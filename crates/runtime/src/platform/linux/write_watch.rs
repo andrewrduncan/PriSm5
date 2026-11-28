@@ -414,7 +414,7 @@ pub fn check() -> Result<(), String> {
     Ok(())
 }
 
-/// `DS_LINUX_ARMING=1` with `--write-watch-check`: page arming over the check's mapping
+/// Page arming on (the default; not `DS_LINUX_ARMING=0`) with `--write-watch-check`: page arming over the check's mapping
 /// [a, a + pages*4K) (`hosted`): faults posted exactly once per written page, other pages
 /// still armed, writes landing, concurrent writers, kernel copies after `disarm_if_armed`,
 /// and the uffd take still seeing the armed pages' writes.

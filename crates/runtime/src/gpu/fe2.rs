@@ -1212,10 +1212,18 @@ pub fn wanted() -> bool {
 /// the graphics CP's takes with the host's bit. `DS_FE2_ARM_GPU=0`: never
 /// armed (the fallback; they are the pages the GPU writes through their
 /// imports); `=2`: protected but kept unarmed in front end 2's records
-/// (`arm_gpu_os`, diagnosis).
+/// (`arm_gpu_os`, diagnosis). On Linux they are never armed unless
+/// `DS_FE2_ARM_GPU=1`: armed there, textures flickered for the first ~30 s of
+/// a level (2026-11-26, watched; not seen in two watched runs without them,
+/// 2026-11-28). Cause open: a GPU write to such a page does not fault, so a
+/// page found clean can be served from a stale copy.
 fn arm_gpu() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *W.get_or_init(|| !matches!(std::env::var("DS_FE2_ARM_GPU").ok().as_deref(), Some("0") | Some("2")))
+    *W.get_or_init(|| match std::env::var("DS_FE2_ARM_GPU").ok().as_deref() {
+        Some("0") | Some("2") => false,
+        Some("1") => true,
+        _ => !cfg!(target_os = "linux"),
+    })
 }
 
 /// `DS_FE2_ARM_GPU=2` (diagnosis of the device losses): the pages
@@ -6338,7 +6346,7 @@ fn c4_wanted() -> bool {
 }
 
 /// The host serves C4's held pages: Windows' debugger host. Linux's in-process arming
-/// (`DS_LINUX_ARMING=1`) serves no held pages, so C4 stays off there: its translations
+/// (on by default) serves no held pages, so C4 stays off there: its translations
 /// (`Spec::marks_held`) stay the ones the pipeline store holds (turned on with arming, every
 /// affected pipeline was made anew in play, 3,412 of them in a 2.5-minute session).
 fn hosted_c4() -> bool {
