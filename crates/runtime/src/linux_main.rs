@@ -35,6 +35,8 @@ fn fatal_exit(code: u32, why: &str) -> ! {
 }
 
 fn main() {
+    // Before any thread is pinned: the process's CPUs (`os::launch_cpu_mask`).
+    crate::platform::os::launch_cpu_mask();
     if let Err(e) = run() {
         eprintln!("Linux bootstrap: {e}");
         log::flush();

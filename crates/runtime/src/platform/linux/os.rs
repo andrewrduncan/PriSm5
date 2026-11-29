@@ -1030,16 +1030,26 @@ pub unsafe fn GetDiskFreeSpaceExW(
     }
     1
 }
-pub unsafe fn GetProcessAffinityMask(_h: HANDLE, process: *mut usize, system: *mut usize) -> i32 {
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    if unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&set), &mut set) } != 0 {
-        return 0;
-    }
-    let mut mask = 0;
-    for cpu in 0..64 {
-        if unsafe { libc::CPU_ISSET(cpu, &set) } {
-            mask |= 1usize << cpu;
+/// The logical CPUs the process was started on (the main thread's mask, read
+/// once; `linux_main` reads it before any thread is pinned). Linux affinity is
+/// per thread, so `sched_getaffinity(0)` on a thread pinned by `tune cp_cpus` or
+/// `DS_GFX_CPUS` would report that thread's CPUs as the process's: worker counts
+/// sized from it halved (8 chunk workers became 4 with the front end on 8 CPUs),
+/// and "back to the process's mask" kept the pin. 0 when unreadable.
+pub fn launch_cpu_mask() -> usize {
+    static MASK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sched_getaffinity(libc::getpid(), std::mem::size_of_val(&set), &mut set) } != 0 {
+            return 0;
         }
+        (0..64).filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) }).fold(0usize, |mask, cpu| mask | (1usize << cpu))
+    })
+}
+pub unsafe fn GetProcessAffinityMask(_h: HANDLE, process: *mut usize, system: *mut usize) -> i32 {
+    let mask = launch_cpu_mask();
+    if mask == 0 {
+        return 0;
     }
     unsafe {
         *process = mask;
@@ -1048,12 +1058,7 @@ pub unsafe fn GetProcessAffinityMask(_h: HANDLE, process: *mut usize, system: *m
     1
 }
 pub unsafe fn SetThreadAffinityMask(h: HANDLE, mask: usize) -> usize {
-    static ALLOWED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let allowed = *ALLOWED.get_or_init(|| {
-        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        if unsafe { libc::sched_getaffinity(libc::getpid(), std::mem::size_of_val(&set), &mut set) } != 0 { return 0; }
-        (0..64).filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) }).fold(0usize, |mask, cpu| mask | (1usize << cpu))
-    });
+    let allowed = launch_cpu_mask();
     let mask = mask & allowed;
     if mask == 0 { return 0; }
 

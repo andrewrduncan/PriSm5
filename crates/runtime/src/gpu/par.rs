@@ -55,7 +55,7 @@ pub fn workers() -> usize {
     match super::tune::par() {
         1000 => {
             static AUTO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *AUTO.get_or_init(|| std::thread::available_parallelism().map_or(5, |n| (n.get() / 2).clamp(2, 8)))
+            *AUTO.get_or_init(|| super::prio::logical_cpus().map_or(5, |n| (n / 2).clamp(2, 8)))
         }
         v => (v as usize).min(16),
     }

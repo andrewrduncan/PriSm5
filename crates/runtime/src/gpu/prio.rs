@@ -115,6 +115,22 @@ pub fn apply() {
             cpus = own;
         }
     }
+    // The graphics command processor on CPUs of its own (`DS_GFX_CPUS=<mask>`,
+    // decimal; unset or 0: as the other front-end threads), e.g. the P-cores
+    // of a hybrid CPU while its parallel workers stay anywhere.
+    if MAIN.with(|m| m.get()) {
+        static GFX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let own = *GFX.get_or_init(|| {
+            let m = std::env::var("DS_GFX_CPUS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if m != 0 {
+                crate::info!("gpu: the graphics command processor on logical CPUs {m:#x} (DS_GFX_CPUS)");
+            }
+            m
+        });
+        if own != 0 {
+            cpus = own;
+        }
+    }
     let want = (level, cpus);
     let had = APPLIED.with(|a| a.replace(want));
     if had != want {
@@ -149,6 +165,21 @@ fn set(had: (u64, u64), want: (u64, u64)) {
             crate::warn!("gpu: thread affinity {mask:#x} not set ({})", std::io::Error::last_os_error());
         }
     }
+}
+
+/// How many logical CPUs the process may use, for sizing worker pools: the
+/// launch mask on Linux (`os::launch_cpu_mask`), not the calling thread's, which
+/// a pin (`tune cp_cpus`, `DS_GFX_CPUS`) narrows; `available_parallelism`
+/// elsewhere (process-wide there).
+pub fn logical_cpus() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let n = crate::platform::os::launch_cpu_mask().count_ones() as usize;
+        if n > 0 {
+            return Some(n);
+        }
+    }
+    std::thread::available_parallelism().ok().map(|n| n.get())
 }
 
 /// The logical CPUs `cp_cpus` AUTO stands for: the first last-level-cache

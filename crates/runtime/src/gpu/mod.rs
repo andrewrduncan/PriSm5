@@ -1043,7 +1043,7 @@ pub mod tune {
         match get(83) {
             COMPILE_AHEAD_AUTO => {
                 static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-                *N.get_or_init(|| (std::thread::available_parallelism().map_or(6, |n| n.get()) as u64 / 3).clamp(2, 12))
+                *N.get_or_init(|| (crate::gpu::prio::logical_cpus().unwrap_or(6) as u64 / 3).clamp(2, 12))
             }
             n => n,
         }
@@ -1415,7 +1415,7 @@ pub mod tune {
     /// 755 (at most 2.1 against 4.2 s), its frames x0.976 while it compiled).
     pub fn async_gfx_workers() -> usize {
         match get(171) {
-            0 => (std::thread::available_parallelism().map_or(8, |n| n.get()) / 3).max(2),
+            0 => (crate::gpu::prio::logical_cpus().unwrap_or(8) / 3).max(2),
             n => (n as usize).min(16),
         }
     }

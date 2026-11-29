@@ -59,7 +59,7 @@ static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
 /// Helper threads: the CPUs the process may use, at most 8 with the caller
 /// (as the scoped threads were).
 pub fn threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8)
+    super::prio::logical_cpus().unwrap_or(4).min(8)
 }
 
 fn pool() -> &'static Pool {
