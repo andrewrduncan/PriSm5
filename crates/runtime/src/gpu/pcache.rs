@@ -48,10 +48,14 @@ const BIN_BUDGET: u64 = 4 << 30;
 /// Pipeline binary files: magic, the global key, the fingerprint of the
 /// pipeline's SPIR-V (`fingerprint`: the store's keys name translations, not
 /// their code, and binaries of other code must never be used), the binaries
-/// (key, data; data of SHARED_MIN bytes or more kept once, in `<key>.shared`,
-/// and marked u64::MAX here), an FNV-1a hash of all before it.
+/// (key, data; data of SHARED_MIN bytes or more kept once for each content, in
+/// `<key>-<hash>.shared`, and marked SHARED_BY_HASH and its hash here), an FNV-1a hash of all
+/// before it.
 const PB_MAGIC: &[u8; 8] = b"DSPBIN04";
 const SHARED_MIN: usize = 1 << 20;
+/// A record's length field for a shared binary named by the hash of its data (the hash
+/// follows); u64::MAX: one named by its key alone (records before 2026-11-29).
+const SHARED_BY_HASH: u64 = u64::MAX - 1;
 /// [pipelines made from binaries, their ns, binaries refused or failed,
 /// pipelines whose binaries were captured, their bytes, capture ns, captures
 /// failed, ns reading and decoding the files, making the binary objects,
@@ -1387,7 +1391,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
         if let Some(stored) = stored {
             let tb = std::time::Instant::now();
             let shared_ok = stored.iter().all(|part| match part {
-                super::vk::pbin::Part::Shared(k) => pb.has_shared(k) || load_shared(k).is_some_and(|d| pb.share(k, &d).is_ok()),
+                super::vk::pbin::Part::Shared(k, h) => pb.has_shared(k, *h) || load_shared(k, *h).is_some_and(|d| pb.share(k, *h, &d).is_ok()),
                 super::vk::pbin::Part::Own(..) => true,
             });
             // (`DS_SIM_PB_REFUSE=1`, a test: every stored binary refused, as the other PC's
@@ -1455,7 +1459,9 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
     let target = if collided { &variant } else { &path };
     if let (Ok(pipe), Some(p), false) = (&r, target, stepped) {
         let t = std::time::Instant::now();
-        match pb.capture(*pipe, &|k| shared_path(k).is_some_and(|p| p.exists())) {
+        // (Every capture fetches its shared binaries' data: their key does not name their
+        // content, `pbin::Part`; the record names the hash of the data it was captured with.)
+        match pb.capture(*pipe, &|_| false) {
             Ok(bins) => {
                 let enc = match encode_pb(&pb.global, fp, &bins) {
                     Ok(enc) => enc,
@@ -1473,7 +1479,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
                     let started = std::time::Instant::now();
                     let parts = decode_pb(&enc, &pb.global, fp).expect("just encoded pipeline binary");
                     let ready = parts.iter().all(|p| match p {
-                        super::vk::pbin::Part::Shared(k) => pb.has_shared(k) || load_shared(k).is_some_and(|d| pb.share(k, &d).is_ok()),
+                        super::vk::pbin::Part::Shared(k, h) => pb.has_shared(k, *h) || load_shared(k, *h).is_some_and(|d| pb.share(k, *h, &d).is_ok()),
                         _ => true,
                     });
                     let result = if ready { pb.from_parts(&parts).map_err(|e| e.to_string()).and_then(|(all, own)| {
@@ -1549,18 +1555,23 @@ fn hex(b: &[u8]) -> String {
 
 /// Shared data is valid only within its device compatibility namespace, just like
 /// the parent pipeline file. A matching binary key alone cannot validate old data.
-fn shared_name(global: &[u8], key: &[u8]) -> String {
-    format!("{}-{}.shared", hex(global), hex(key))
+/// A shared binary's file: by its key and the hash of its data (None: a record from before,
+/// `pbin::Part`, whose file is named by the key alone).
+fn shared_name(global: &[u8], key: &[u8], hash: Option<u64>) -> String {
+    match hash {
+        Some(h) => format!("{}-{}-{h:016x}.shared", hex(global), hex(key)),
+        None => format!("{}-{}.shared", hex(global), hex(key)),
+    }
 }
-fn shared_path(key: &[u8]) -> Option<PathBuf> {
+fn shared_path(key: &[u8], hash: Option<u64>) -> Option<PathBuf> {
     let dir = BIN_DIR.get()?;
     let pb = ctx().pbin.as_ref()?;
-    Some(dir.join(shared_name(&pb.global, key)))
+    Some(dir.join(shared_name(&pb.global, key, hash)))
 }
 
-/// Stores a shared binary's data once (`SHARED_MIN`).
+/// Stores a shared binary's data once for each content (`SHARED_MIN`).
 fn store_shared(key: &[u8], data: &[u8]) -> bool {
-    let Some(p) = shared_path(key) else { return false };
+    let Some(p) = shared_path(key, Some(fnv64(data))) else { return false };
     store_shared_at(&p, data)
 }
 fn store_shared_at(p: &Path, data: &[u8]) -> bool {
@@ -1571,8 +1582,9 @@ fn store_shared_at(p: &Path, data: &[u8]) -> bool {
     write_file(p, &w)
 }
 
-fn load_shared(key: &[u8]) -> Option<Vec<u8>> {
-    load_shared_at(&shared_path(key)?)
+fn load_shared(key: &[u8], hash: Option<u64>) -> Option<Vec<u8>> {
+    let d = load_shared_at(&shared_path(key, hash)?)?;
+    hash.is_none_or(|h| fnv64(&d) == h).then_some(d)
 }
 fn load_shared_at(path: &Path) -> Option<Vec<u8>> {
     let mut b = std::fs::read(path).ok()?;
@@ -1604,10 +1616,13 @@ fn encode_pb_with(global: &[u8], fp: u64, bins: &[(Vec<u8>, Vec<u8>)], store: im
     for (k, d) in bins {
         w.extend_from_slice(&(k.len() as u32).to_le_bytes());
         w.extend_from_slice(k);
-        if d.is_empty() || d.len() >= SHARED_MIN {
-            // (Empty: a shared binary stored before, `pbin::Fns::capture`.)
+        if d.is_empty() {
+            // (A capture that skipped the data: its content cannot be named.)
+            return Err(format!("shared binary {} captured without its data; pipeline record not written", hex(k)));
+        } else if d.len() >= SHARED_MIN {
             if !store(k, d) { return Err(format!("shared binary {} could not be stored/read; pipeline record not written", hex(k))); }
-            w.extend_from_slice(&u64::MAX.to_le_bytes());
+            w.extend_from_slice(&SHARED_BY_HASH.to_le_bytes());
+            w.extend_from_slice(&fnv64(d).to_le_bytes());
         } else {
             w.extend_from_slice(&(d.len() as u64).to_le_bytes());
             w.extend_from_slice(d);
@@ -1669,7 +1684,10 @@ fn decode_pb(b: &[u8], global: &[u8], fp: u64) -> Option<Vec<super::vk::pbin::Pa
         let k = take(kl)?.to_vec();
         let dl = u64::from_le_bytes(take(8)?.try_into().ok()?);
         if dl == u64::MAX {
-            out.push(super::vk::pbin::Part::Shared(k));
+            out.push(super::vk::pbin::Part::Shared(k, None));
+        } else if dl == SHARED_BY_HASH {
+            let h = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            out.push(super::vk::pbin::Part::Shared(k, Some(h)));
         } else {
             let d = take(dl as usize)?.to_vec();
             out.push(super::vk::pbin::Part::Own(k, d));
@@ -1764,31 +1782,64 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let global = [1; 36];
         let bins = vec![(vec![2; 8], vec![5; 32]), (vec![3; 8], vec![7; SHARED_MIN])];
-        let store = |key: &[u8], bytes: &[u8]| store_shared_at(&root.join(shared_name(&global, key)), bytes);
+        let store = |key: &[u8], bytes: &[u8]| store_shared_at(&root.join(shared_name(&global, key, Some(fnv64(bytes)))), bytes);
+        let load = |k: &[u8], h: Option<u64>| load_shared_at(&root.join(shared_name(&global, k, h))).unwrap();
+        let replay = |encoded: &[u8]| -> Vec<(Vec<u8>, Vec<u8>)> {
+            decode_pb(encoded, &global, 123).unwrap().into_iter().map(|p| match p {
+                super::super::vk::pbin::Part::Own(k, d) => (k, d),
+                super::super::vk::pbin::Part::Shared(k, h) => { let d = load(&k, h); (k, d) }
+            }).collect()
+        };
         let encoded = encode_pb_with(&global, 123, &bins, store).unwrap();
         let path = root.join("c123.pb");
         assert!(write_file(&path, &encoded));
-        let parts = decode_pb(&std::fs::read(&path).unwrap(), &global, 123).unwrap();
-        let replay: Vec<_> = parts.into_iter().map(|p| match p {
-            super::super::vk::pbin::Part::Own(k, d) => (k, d),
-            super::super::vk::pbin::Part::Shared(k) => { let d = load_shared_at(&root.join(shared_name(&global, &k))).unwrap(); (k, d) }
-        }).collect();
-        assert_eq!(replay, bins, "fake driver accepts only its original ordered keys/data");
-        // A capture that skipped already-known shared bytes still reloads the stored data.
+        assert_eq!(replay(&std::fs::read(&path).unwrap()), bins, "fake driver accepts only its original ordered keys/data");
+        // Another session's dictionary under the same key (NVIDIA's `_NVDICT_`): each record
+        // replays with the data it was captured with, not the first one stored.
+        let mut later = bins.clone(); later[1].1 = vec![9; SHARED_MIN];
+        let encoded_later = encode_pb_with(&global, 123, &later, store).unwrap();
+        assert_eq!(replay(&encoded_later), later);
+        assert_eq!(replay(&encoded), bins);
+        // A capture without the shared data cannot name it, and a failed shared write may not
+        // publish a dangling record.
         let mut known = bins.clone(); known[1].1.clear();
-        assert!(encode_pb_with(&global, 123, &known, store).is_ok());
-        // Neither a failed shared write nor missing known data may publish a dangling record.
-        assert!(encode_pb_with(&global, 123, &bins, |_, _| false).is_err());
-        std::fs::remove_file(root.join(shared_name(&global, &bins[1].0))).unwrap();
         assert!(encode_pb_with(&global, 123, &known, store).is_err());
+        assert!(encode_pb_with(&global, 123, &bins, |_, _| false).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn shared_data_is_scoped_to_device_contract() {
-        assert_ne!(shared_name(&[1, 2], &[3, 4]), shared_name(&[1, 5], &[3, 4]));
-        assert_ne!(shared_name(&[1, 2], &[3, 4]), shared_name(&[1, 2], &[3, 5]));
-        assert_eq!(shared_name(&[1, 2], &[3, 4]), "0102-0304.shared");
+    fn legacy_shared_records_still_decode() {
+        // A record from before 2026-11-29: the shared binary named by its key alone.
+        let global = [4; 12];
+        let (k, d) = (vec![6; 8], vec![1; 16]);
+        let mut w = Vec::new();
+        w.extend_from_slice(PB_MAGIC);
+        w.extend_from_slice(&(global.len() as u32).to_le_bytes());
+        w.extend_from_slice(&global);
+        w.extend_from_slice(&5u64.to_le_bytes());
+        w.extend_from_slice(&2u32.to_le_bytes());
+        w.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        w.extend_from_slice(&k);
+        w.extend_from_slice(&u64::MAX.to_le_bytes());
+        w.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        w.extend_from_slice(&k);
+        w.extend_from_slice(&(d.len() as u64).to_le_bytes());
+        w.extend_from_slice(&d);
+        let h = fnv64(&w);
+        w.extend_from_slice(&h.to_le_bytes());
+        let parts = decode_pb(&w, &global, 5).unwrap();
+        assert!(matches!(&parts[0], super::super::vk::pbin::Part::Shared(key, None) if *key == k));
+        assert!(matches!(&parts[1], super::super::vk::pbin::Part::Own(key, data) if *key == k && *data == d));
+    }
+
+    #[test]
+    fn shared_data_is_scoped_to_device_contract_and_content() {
+        assert_ne!(shared_name(&[1, 2], &[3, 4], Some(1)), shared_name(&[1, 5], &[3, 4], Some(1)));
+        assert_ne!(shared_name(&[1, 2], &[3, 4], Some(1)), shared_name(&[1, 2], &[3, 5], Some(1)));
+        assert_ne!(shared_name(&[1, 2], &[3, 4], Some(1)), shared_name(&[1, 2], &[3, 4], Some(2)));
+        assert_eq!(shared_name(&[1, 2], &[3, 4], None), "0102-0304.shared");
+        assert_eq!(shared_name(&[1, 2], &[3, 4], Some(0xab)), "0102-0304-00000000000000ab.shared");
     }
 
     #[test]

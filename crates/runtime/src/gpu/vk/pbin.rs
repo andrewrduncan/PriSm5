@@ -176,14 +176,21 @@ pub struct Fns {
     pub global: Vec<u8>,
     /// Binaries every pipeline shares (the driver's 2 MB dictionary), made
     /// once a session from their stored data, by key.
-    shared: parking_lot::Mutex<Vec<(Vec<u8>, Binary)>>,
+    /// Shared binaries made this session: key, content hash (None: a legacy record), handle.
+    shared: parking_lot::Mutex<Vec<(Vec<u8>, Option<u64>, Binary)>>,
 }
 
-/// A pipeline's binary as stored: its own key and data, or the key of a
-/// shared one (`Fns::share`).
+/// A pipeline's binary as stored: its own key and data, or a shared one
+/// (`Fns::share`) by its key and the hash of its data. NVIDIA's shared binary
+/// (its compression dictionary, key `<uuid>_NVDICT_ffffffff`) has one key but
+/// other data in every session, and a pipeline's own parts decode only against
+/// the dictionary they were captured with (2026-11-29: 1,736 of 2,512 stored
+/// pipelines refused in every later session while the store kept the first
+/// session's dictionary under the key alone). None: a record from before,
+/// naming the key only.
 pub enum Part {
     Own(Vec<u8>, Vec<u8>),
-    Shared(Vec<u8>),
+    Shared(Vec<u8>, Option<u64>),
 }
 
 /// Whether the device has the extension and its feature, by the structures
@@ -237,22 +244,23 @@ impl Fns {
         Some(Fns { device, create, destroy, data, release, global, shared: parking_lot::Mutex::new(Vec::new()) })
     }
 
-    /// Whether the shared binary of `key` is made this session.
-    pub fn has_shared(&self, key: &[u8]) -> bool {
-        self.shared.lock().iter().any(|e| e.0 == key)
+    /// Whether the shared binary of `key` with data of `hash` is made this session.
+    pub fn has_shared(&self, key: &[u8], hash: Option<u64>) -> bool {
+        self.shared.lock().iter().any(|e| e.0 == key && e.1 == hash)
     }
 
-    /// Makes the shared binary of `key` from its data (once a session).
-    pub fn share(&self, key: &[u8], data: &[u8]) -> Result<(), vk::Result> {
-        if self.has_shared(key) {
+    /// Makes the shared binary of `key` from its data (once a session for each
+    /// content: records captured in other sessions name other data under the key).
+    pub fn share(&self, key: &[u8], hash: Option<u64>, data: &[u8]) -> Result<(), vk::Result> {
+        if self.has_shared(key, hash) {
             return Ok(());
         }
         let h = self.make(&[(key, data)])?;
         let mut g = self.shared.lock();
-        if g.iter().any(|e| e.0 == key) {
+        if g.iter().any(|e| e.0 == key && e.1 == hash) {
             self.destroy(&h);
         } else {
-            g.push((key.to_vec(), h[0]));
+            g.push((key.to_vec(), hash, h[0]));
         }
         Ok(())
     }
@@ -337,7 +345,7 @@ impl Fns {
             .iter()
             .filter_map(|p| match p {
                 Part::Own(k, d) => Some((k.as_slice(), d.as_slice())),
-                Part::Shared(_) => None,
+                Part::Shared(..) => None,
             })
             .collect();
         let made = if own.is_empty() { Vec::new() } else { self.make(&own)? };
@@ -347,8 +355,8 @@ impl Fns {
         for p in parts {
             match p {
                 Part::Own(..) => all.push(*it.next().unwrap_or(&0)),
-                Part::Shared(k) => match shared.iter().find(|e| &e.0 == k) {
-                    Some(e) => all.push(e.1),
+                Part::Shared(k, hash) => match shared.iter().find(|e| &e.0 == k && e.1 == *hash) {
+                    Some(e) => all.push(e.2),
                     None => {
                         drop(shared);
                         self.destroy(&made);
