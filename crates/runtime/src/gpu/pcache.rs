@@ -510,6 +510,7 @@ pub fn set_dir(dir: PathBuf) {
         prune(&dir, "bin", BUDGET);
         if bins {
             prune(&bin, "pb", BIN_BUDGET);
+            prune_shared(&bin, std::time::SystemTime::now());
         }
     });
 }
@@ -1569,10 +1570,14 @@ fn shared_path(key: &[u8], hash: Option<u64>) -> Option<PathBuf> {
     Some(dir.join(shared_name(&pb.global, key, hash)))
 }
 
-/// Stores a shared binary's data once for each content (`SHARED_MIN`).
+/// Stores a shared binary's data once for each content (`SHARED_MIN`); one stored before is
+/// marked used (`prune_shared`).
 fn store_shared(key: &[u8], data: &[u8]) -> bool {
     let Some(p) = shared_path(key, Some(fnv64(data))) else { return false };
-    store_shared_at(&p, data)
+    let had = p.exists();
+    let ok = store_shared_at(&p, data);
+    if ok && had { touch_later(&p); }
+    ok
 }
 fn store_shared_at(p: &Path, data: &[u8]) -> bool {
     if load_shared_at(p).is_some() { return true; }
@@ -1583,8 +1588,72 @@ fn store_shared_at(p: &Path, data: &[u8]) -> bool {
 }
 
 fn load_shared(key: &[u8], hash: Option<u64>) -> Option<Vec<u8>> {
-    let d = load_shared_at(&shared_path(key, hash)?)?;
-    hash.is_none_or(|h| fnv64(&d) == h).then_some(d)
+    let p = shared_path(key, hash)?;
+    let d = load_shared_at(&p)?;
+    let d = hash.is_none_or(|h| fnv64(&d) == h).then_some(d)?;
+    touch_later(&p);
+    Some(d)
+}
+
+/// Shared binaries kept for each driver and key whatever their age (`prune_shared`).
+const SHARED_KEEP: usize = 4;
+/// A shared binary unused this long, past the `SHARED_KEEP` newest of its key, is removed.
+const SHARED_IDLE: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 3600);
+
+/// Removes shared binaries no session has used for `SHARED_IDLE` (their last use is their
+/// modification time: `load_shared`, `store_shared`), past the `SHARED_KEEP` used last of each
+/// driver and key. NVIDIA's dictionary has other data in sessions that compile other things
+/// (`pbin::Part`), 2 MiB each; a record naming a removed one is refused once and captured
+/// again.
+fn prune_shared(dir: &Path, now: std::time::SystemTime) {
+    if READ_ONLY.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let files: Vec<(String, std::time::SystemTime)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            name.ends_with(".shared").then_some(())?;
+            Some((name, e.metadata().ok()?.modified().ok()?))
+        })
+        .collect();
+    let gone = shared_to_remove(&files, now);
+    let mut removed = 0;
+    for name in &gone {
+        if std::fs::remove_file(dir.join(name)).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        crate::info!("pipeline cache: {removed} of {} shared binaries unused for {} days removed", files.len(), SHARED_IDLE.as_secs() / 86400);
+    }
+}
+
+/// `prune_shared`'s choice: names `<global>-<key>[-<hash>].shared` (or `<key>.shared`, the
+/// oldest records) grouped by their global and key, the `SHARED_KEEP` used last of each kept,
+/// the rest removed once unused for `SHARED_IDLE`.
+fn shared_to_remove(files: &[(String, std::time::SystemTime)], now: std::time::SystemTime) -> Vec<String> {
+    let mut groups: std::collections::HashMap<&str, Vec<&(String, std::time::SystemTime)>> = std::collections::HashMap::new();
+    for f in files {
+        let stem = f.0.strip_suffix(".shared").unwrap_or(&f.0);
+        let group = match stem.match_indices('-').nth(1) {
+            Some((i, _)) => &stem[..i],
+            None => stem,
+        };
+        groups.entry(group).or_default().push(f);
+    }
+    let mut out = Vec::new();
+    for mut g in groups.into_values() {
+        g.sort_by(|a, b| b.1.cmp(&a.1));
+        for f in g.into_iter().skip(SHARED_KEEP) {
+            if now.duration_since(f.1).is_ok_and(|age| age >= SHARED_IDLE) {
+                out.push(f.0.clone());
+            }
+        }
+    }
+    out.sort();
+    out
 }
 fn load_shared_at(path: &Path) -> Option<Vec<u8>> {
     let mut b = std::fs::read(path).ok()?;
@@ -1806,6 +1875,27 @@ mod tests {
         assert!(encode_pb_with(&global, 123, &known, store).is_err());
         assert!(encode_pb_with(&global, 123, &bins, |_, _| false).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_binaries_pruned_past_the_newest_once_idle() {
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000 * 86400);
+        let days = |d: u64| now - std::time::Duration::from_secs(d * 86400);
+        let f = |n: &str, d: u64| (n.to_string(), days(d));
+        let files = vec![
+            // One driver's dictionary key: six contents, two legacy-named.
+            f("g1-dict-0000000000000001.shared", 1), f("g1-dict-0000000000000002.shared", 30),
+            f("g1-dict-0000000000000003.shared", 40), f("g1-dict-0000000000000004.shared", 50),
+            f("g1-dict-0000000000000005.shared", 60), f("g1-dict.shared", 70),
+            // Another key of the same driver, and another driver's same key: under SHARED_KEEP.
+            f("g1-other-0000000000000009.shared", 90), f("g2-dict.shared", 90),
+            // The oldest naming, no driver in it.
+            f("dict.shared", 90),
+        ];
+        assert_eq!(shared_to_remove(&files, now), vec!["g1-dict-0000000000000005.shared".to_string(), "g1-dict.shared".to_string()]);
+        // Nothing idle long enough: nothing removed, however many.
+        let fresh: Vec<_> = (0..9).map(|i| f(&format!("g1-dict-{i:016x}.shared"), 2)).collect();
+        assert!(shared_to_remove(&fresh, now).is_empty());
     }
 
     #[test]
