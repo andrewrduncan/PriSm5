@@ -22,6 +22,10 @@
 - 6 GB graphics cards are treated as the small cards they are, and the game no longer
   overcommits a card's video memory (issue #27). That made the driver fail and the game lose its
   graphics device on a 6 GB laptop.
+- Fewer sound dropouts when the game is busy, such as when hitting enemies (issue #5). The game's
+  sound now has a little more buffer on PC.
+- The shader preparation after a driver update or a new version is shorter. Shader variants that
+  the game can make while it plays, without stutter, are left out of it.
 - Levels played long ago load with fewer shader stutters. The game now remembers which shaders
   each level used and prepares them while the level loads.
 
