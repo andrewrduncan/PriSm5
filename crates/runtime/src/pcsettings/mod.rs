@@ -322,6 +322,14 @@ pub fn game_items() -> Vec<Item> {
         },
         toggle("PadSpeaker", "Pad Speaker", "Plays the controller speaker's sounds with the game's.", false),
         toggle("SkipIntro", "Skip Intro Logos", "Skips the logos when the game starts.", false),
+        // (Issue #29: every release holds the text of 25 languages and offers its region's list:
+        // `region_param`.)
+        Item {
+            id: s("LanguageRegion"),
+            label: s("Language Region"),
+            tooltip: s("Picks the language list of Settings > Language, from the next start. Asia has Thai, Korean and Chinese."),
+            kind: ItemKind::Choice(vec![s("Game's Own"), s("Americas"), s("Europe"), s("Japan"), s("Asia")], 0),
+        },
         Item {
             id: s("SaveFolder"),
             label: s("Save Folder"),
@@ -513,6 +521,23 @@ pub fn safe_area() -> Option<f32> {
 /// HUD Margin's safe-area ratios (the title draws its HUD inside that part of the screen).
 pub const HUD_MARGINS: [f32; 5] = [1.0, 0.95, 0.9, 0.85, 0.8];
 
+/// The region value the game reads as `userDefinedParam1` once at boot (its release's own from
+/// param.json, `own`: 2 in the European release), which picks the language list of its Language
+/// settings (issue #29, each value's list read in its menu on 2026-12-01): 1 English, French,
+/// Portuguese (Brazil), Spanish (Latin America); 2 English (UK) and 14 European languages and
+/// Arabic; 3 English (UK), Japanese; 4 English (UK), Thai, Korean, Simplified and Traditional
+/// Chinese. The PC tab's Language Region chooses one (Game's Own: the release's).
+/// `DS_APP_PARAM1=<n>` (a test) answers n.
+pub fn region_param(own: i32) -> i32 {
+    if let Some(v) = std::env::var("DS_APP_PARAM1").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        return v;
+    }
+    match store::value("Setting_PC_LanguageRegion") {
+        Some(v @ 1..=4) => v as i32,
+        _ => own,
+    }
+}
+
 /// The PC tab's Window Mode (0 windowed, 1 borderless, 2 exclusive fullscreen).
 pub fn window_mode() -> Option<u32> {
     store::value("Setting_PC_WindowMode")
@@ -547,7 +572,7 @@ pub fn state_report() {
         format!("UiSize {} (scale {:.2})", v("UiSize"), ui_size()),
         format!("HudMargin {} (safe area {:?})", v("HudMargin"), safe_area()),
         format!("ButtonPrompts {} (in effect {})", v("ButtonPrompts"), prompts::MODE.load(Relaxed)),
-        format!("SkipIntro {} / PadSpeaker {} / SaveFolder {} / ImportSaves {}", v("SkipIntro"), v("PadSpeaker"), v("SaveFolder"), v("ImportSaves")),
+        format!("SkipIntro {} / PadSpeaker {} / SaveFolder {} / ImportSaves {} / LanguageRegion {}", v("SkipIntro"), v("PadSpeaker"), v("SaveFolder"), v("ImportSaves"), v("LanguageRegion")),
     ];
     crate::info!("pc settings: state: {}", lines.join("; "));
     convar::report();

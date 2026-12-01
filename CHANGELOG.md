@@ -16,6 +16,14 @@
   says so in its log (issue #38).
 - The Shaders page can move prepared shaders and logs to another drive or folder (issues #19 and
   #41). If that drive is missing later, the launcher and the game say so.
+- Language Region in the PC settings picks which of the game's language lists Settings > Language
+  offers, from the next start (issue #29). Asia's list has Thai, Korean and Chinese, Japan's has
+  Japanese. The game files of every release hold them all.
+- 6 GB graphics cards are treated as the small cards they are, and the game no longer
+  overcommits a card's video memory (issue #27). That made the driver fail and the game lose its
+  graphics device on a 6 GB laptop.
+- Levels played long ago load with fewer shader stutters. The game now remembers which shaders
+  each level used and prepares them while the level loads.
 
 ## 0.1.9
 
