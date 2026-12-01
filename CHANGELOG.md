@@ -24,6 +24,8 @@
 - 6 GB graphics cards are treated as the small cards they are, and the game no longer
   overcommits a card's video memory (issue #27). That made the driver fail and the game lose its
   graphics device on a 6 GB laptop.
+- On cards with little video memory, such as 6 GB laptops, large textures are drawn at half
+  resolution so they fit. Before, floors, walls and characters could turn black (issue #27).
 - Fewer sound dropouts when the game is busy, such as when hitting enemies (issue #5). The game's
   sound now has a little more buffer on PC.
 - The shader preparation after a driver update or a new version is shorter. Shader variants that

@@ -289,6 +289,16 @@ pub fn mirror_clamp() -> bool {
     MIRROR_CLAMP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The device makes sparse 2D images whose unbound memory reads as zero and drops writes
+/// (`sparseResidencyImage2D`, `residencyNonResidentStrict`, on the main queue's family) and views
+/// with a least level of detail (VK_EXT_image_view_min_lod): a small card's textures without their
+/// top level (`images::top_out`, issue #27).
+static SPARSE_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn sparse_images() -> bool {
+    SPARSE_IMAGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn ctx() -> &'static Ctx {
     CTX.get().expect("Vulkan not initialized")
 }
@@ -860,6 +870,24 @@ fn init_inner() -> Result<(), String> {
         if (super::resident::wanted() || super::fe2::wanted()) && !sparse_buffers {
             crate::warn!("front end 2 (the default), DS_RESIDENT or DS_RGM wanted but the device or the main queue family has no sparse buffers");
         }
+        // Sparse 2D images and views with a least level of detail (issue #27; `images::top_out`):
+        // on the same queue as the sparse buffers' binds.
+        let min_lod_ext = dev_has(ash::ext::image_view_min_lod::NAME);
+        let mut min_lod_supported = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
+        if min_lod_ext {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut min_lod_supported);
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let sparse_images = sparse_buffers && min_lod_ext && min_lod_supported.min_lod != 0 && {
+            let f = instance.get_physical_device_features(pdev);
+            let sp = instance.get_physical_device_properties(pdev).sparse_properties;
+            f.sparse_residency_image2_d != 0 && sp.residency_non_resident_strict != 0
+        };
+        if sparse_images {
+            dexts.push(ash::ext::image_view_min_lod::NAME.as_ptr());
+        }
+        SPARSE_IMAGES.store(sparse_images, std::sync::atomic::Ordering::Relaxed);
+        let mut min_lod_f = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
         // Storage images bound one view per mip level are indexed per
         // invocation (image_store_mip / image_load_mip).
         let core = instance.get_physical_device_features(pdev);
@@ -917,7 +945,8 @@ fn init_inner() -> Result<(), String> {
             .multi_draw_indirect(core.multi_draw_indirect != 0)
             .sample_rate_shading(core.sample_rate_shading != 0)
             .sparse_binding(sparse_buffers)
-            .sparse_residency_buffer(sparse_buffers);
+            .sparse_residency_buffer(sparse_buffers)
+            .sparse_residency_image2_d(sparse_images);
         // Image tables are indexed per invocation (non-uniform indexing).
         let mut f12_supported = vk::PhysicalDeviceVulkan12Features::default();
         let mut f11_supported = vk::PhysicalDeviceVulkan11Features::default();
@@ -1046,6 +1075,9 @@ fn init_inner() -> Result<(), String> {
         }
         if has_stats {
             dci = dci.push_next(&mut stats_f);
+        }
+        if sparse_images {
+            dci = dci.push_next(&mut min_lod_f);
         }
         if pbins {
             dci = dci.push_next(&mut m5);
