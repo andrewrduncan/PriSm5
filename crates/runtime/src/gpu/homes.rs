@@ -37,6 +37,7 @@
 //! CPU rewrites those records at level loads (4-2 drew without boulders when
 //! partly covered pages were left out).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::ranges::Ranges;
 use super::vk::ctx;
 use ash::vk;
@@ -61,7 +62,7 @@ impl Drop for HomeBuf {
         super::vk::note_gpu_freed(self.buf);
         unsafe {
             ctx().device.destroy_buffer(self.buf, None);
-            ctx().device.free_memory(self.mem, None);
+            ctx().device.free_tracked(self.mem, None);
         }
         USED.fetch_sub(self.size, Ordering::Relaxed);
     }

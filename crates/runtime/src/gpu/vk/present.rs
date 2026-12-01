@@ -7,6 +7,7 @@
 //! 2:1 it skips texels (a 3840x2160 frame in a 1280x720 window was point
 //! sampled: aliased HUD text and edges).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::{ctx, window};
 use ash::vk;
 use parking_lot::Mutex;
@@ -195,10 +196,10 @@ impl TextBox {
             for (b, m, _) in self.staging {
                 c.device.destroy_buffer(b, None);
                 c.device.unmap_memory(m);
-                c.device.free_memory(m, None);
+                c.device.free_tracked(m, None);
             }
             c.device.destroy_image(self.image, None);
-            c.device.free_memory(self.memory, None);
+            c.device.free_tracked(self.memory, None);
         }
     }
 }
@@ -233,7 +234,7 @@ unsafe fn ensure_box(fences: &[vk::Fence], slot: usize, boxed: &mut Option<TextB
         };
         if c.device.bind_image_memory(image, memory, 0).is_err() {
             c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
+            c.device.free_tracked(memory, None);
             return false;
         }
         let mut staging = Vec::new();
@@ -1059,7 +1060,7 @@ pub fn present(src: Source) -> bool {
             }
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         let scs = [p.swapchain];
         let idxs = [idx];
@@ -1188,7 +1189,7 @@ unsafe fn half_image(p: &mut Presenter, current: usize, level: usize, format: vk
         c.device.wait_for_fences(&others, true, u64::MAX).ok();
         for old in p.halves.drain(level..) {
             c.device.destroy_image(old.image, None);
-            c.device.free_memory(old.memory, None);
+            c.device.free_tracked(old.memory, None);
         }
         let ici = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)

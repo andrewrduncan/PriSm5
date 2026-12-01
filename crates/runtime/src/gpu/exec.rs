@@ -12,6 +12,7 @@
 //!
 //! Enabled with `DS_GPU=1` (dispatches are otherwise only decoded).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::cp::{Cp, Space};
 use super::shaders::{self, Prepared, Resolved};
 use super::verify;
@@ -1054,7 +1055,7 @@ fn reap_dead_spans() {
         let t = std::time::Instant::now();
         unsafe {
             ctx().device.destroy_buffer(span.buffer, None);
-            ctx().device.free_memory(span.mem, None);
+            ctx().device.free_tracked(span.mem, None);
         }
         if import_log() {
             crate::info!("gpu: freed import {:#x}..{:#x} ({} MiB) in {} us", span.start, span.end, (span.end - span.start) >> 20, t.elapsed().as_micros());
@@ -1361,8 +1362,18 @@ fn pipe_budget() -> usize {
     } else {
         500_000
     };
-    ((phys / 4 / each.max(1)) as usize).clamp(1500, 20_000)
+    // And video memory: a live pipeline's code holds ~0.17 MiB of it (the compile bench's memory
+    // test, 1,000 compute pipelines on driver 621.40, 2026-12-01), which the driver keeps for its
+    // next creations once a pipeline goes; at most a tenth of the card for it. Issue #27's 6 GB
+    // card held ~1.4 GB of pipelines' code beside the scene, went 1.7 GB past its budget and lost
+    // its device; a 24 GB card is not limited by it (~14,000).
+    let card = super::vk::card_room();
+    let by_vram = if card > 0 { (card / 10 / PIPE_VRAM_EACH) as usize } else { usize::MAX };
+    ((phys / 4 / each.max(1)) as usize).min(by_vram).clamp(1500, 20_000)
 }
+
+/// The video memory a live pipeline's code holds (bytes; `pipe_budget`).
+const PIPE_VRAM_EACH: u64 = 180_000;
 
 /// Windows' commit left to this process (MEMORYSTATUSEX's available page file: the commit limit
 /// less every process's commit), and the limit.
@@ -2769,7 +2780,7 @@ pub fn pt_audit() -> String {
     };
     unsafe {
         c.device.destroy_buffer(hb, None);
-        c.device.free_memory(hmem, None);
+        c.device.free_tracked(hmem, None);
     }
     out
 }
@@ -3555,7 +3566,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
                 IMPORTS_RACED.fetch_add(1, Ordering::Relaxed);
                 unsafe {
                     ctx().device.destroy_buffer(buffer, None);
-                    ctx().device.free_memory(mem, None);
+                    ctx().device.free_tracked(mem, None);
                 }
                 return None;
             }
@@ -3786,6 +3797,10 @@ pub(crate) fn compute_pipe_known(p: &Prepared) -> bool {
 
 /// Whether the compute pipeline of a translation is made (a first use of a
 /// specialized key runs the run-time variant meanwhile, `shaders`).
+/// Dispatches whose turn to measure LOD statistics came before their measuring variant's pipeline
+/// was made: they carried their textures' recent measurements (`lodstats` status).
+pub(crate) static LOD_CS_LATER: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn compute_pipe_ready(tr: &super::shaders::Translated) -> bool {
     let key = push_key(tr.key, push_fits_tr(tr));
     PIPES.lock().as_ref().is_some_and(|m| m.contains_key(&key))
@@ -14228,7 +14243,7 @@ impl Exec {
             if which == 0 && s.shadow != vk::Buffer::null() {
                 super::vk::note_gpu_freed(s.shadow);
                 c.device.destroy_buffer(s.shadow, None);
-                c.device.free_memory(s.shadow_mem, None);
+                c.device.free_tracked(s.shadow_mem, None);
                 SLOT_MEM[1].fetch_sub(s.shadow_cap, Ordering::Relaxed);
                 (s.shadow, s.shadow_mem, s.shadow_cap) = (vk::Buffer::null(), vk::DeviceMemory::null(), 0);
             }
@@ -14236,7 +14251,7 @@ impl Exec {
                 if let Some(b) = s.pre_buf.take() {
                     super::vk::note_gpu_freed(b);
                     c.device.destroy_buffer(b, None);
-                    c.device.free_memory(s.pre_mem, None);
+                    c.device.free_tracked(s.pre_mem, None);
                     SLOT_MEM[2].fetch_sub(s.pre_cap, Ordering::Relaxed);
                     (s.pre_mem, s.pre_cap) = (vk::DeviceMemory::null(), 0);
                 }
@@ -14394,7 +14409,7 @@ impl Exec {
             for (b, m, _) in std::mem::take(&mut self.slots[self.cur].stage_extra) {
                 unsafe {
                     ctx().device.destroy_buffer(b, None);
-                    ctx().device.free_memory(m, None);
+                    ctx().device.free_tracked(m, None);
                 }
             }
         }
@@ -16586,7 +16601,7 @@ impl Exec {
             unsafe {
                 if o.0 != vk::Buffer::null() {
                     c.device.destroy_buffer(o.0, None);
-                    c.device.free_memory(o.1, None);
+                    c.device.free_tracked(o.1, None);
                 }
             }
             let cap = bytes.max(1 << 20).next_power_of_two();
@@ -20512,6 +20527,11 @@ impl Exec {
                             match span {
                                 Some((buffer, start, end)) => {
                                     placement = Placement::Host;
+                                    // (Front end 2's binding served by the guest memory's import
+                                    // instead: the mirror refused or had no room, issue #27.)
+                                    if super::fe2::on() {
+                                        super::images::BINDINGS_FALLBACK[0].fetch_add(1, Ordering::Relaxed);
+                                    }
                                     if super::resident::enabled() {
                                         note_in_place(found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), size, p.addr);
                                     }
@@ -20610,6 +20630,8 @@ impl Exec {
                                             UNIMPORTABLE_SNAPS.fetch_add(1, Ordering::Relaxed);
                                         }
                                         None => {
+                                            // (Read as zeros after every fallback: counted.)
+                                            super::images::BINDINGS_FALLBACK[1].fetch_add(1, Ordering::Relaxed);
                                             let why = unmapped_reason(base, size);
                                             self.report(format!("{:?} shader {:#x}: buffer {base:#x}+{size:#x} is not mapped GPU memory (bound as zeros): {why}", p.stage, p.addr));
                                         }
@@ -22020,8 +22042,19 @@ impl Exec {
         let lod_rotated = shaders::cs_lod_rotated(&p);
         let lod_measure = lod_rotated && super::lodstats::rotate_cs(&p.resources);
         if lod_measure {
-            p = shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64))?;
-            super::lodstats::bound(&p.resources);
+            let m = shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64))?;
+            // (The measuring variant measures once its pipeline is made: until then this dispatch
+            // carries its textures' recent measurements and the variant is made in the
+            // background, so no dispatch waits for its compile and the shader preparation leaves
+            // these variants out, docs/SHADERS.md P2; `shaders::lod_cs_wait`.)
+            if compute_pipe_ready(&m.tr) || shaders::lod_cs_wait() || !super::compile::enabled() {
+                p = m;
+                super::lodstats::bound(&p.resources);
+            } else {
+                super::lodstats::carry(&p.resources);
+                LOD_CS_LATER.fetch_add(1, Ordering::Relaxed);
+                super::compile::submit_optional(m);
+            }
         }
         if super::drawcensus::on() {
             super::drawcensus::observe_cs(&self.name, p.addr, &p.tr.plan, indirect.is_some());

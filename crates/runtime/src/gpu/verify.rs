@@ -19,6 +19,7 @@
 //! batch, or a later batch: the title copies into one staging range from
 //! many sources).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::desc::Vsharp;
 use super::shaders::Prepared;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -103,7 +104,7 @@ impl Drop for Staging {
         let c = super::vk::ctx();
         unsafe {
             c.device.destroy_buffer(self.buf, None);
-            c.device.free_memory(self.mem, None);
+            c.device.free_tracked(self.mem, None);
         }
     }
 }

@@ -18,6 +18,7 @@
 //! for ~3 s, its smaller view taken for a menu's, and the composite drawn from an older frame's
 //! image without the TAA's exposure flashed bright and dark, 115-300 frames a session.)
 
+use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -128,7 +129,7 @@ unsafe fn destroy(i: Img) {
     unsafe {
         c.device.destroy_image_view(i.view, None);
         c.device.destroy_image(i.image, None);
-        c.device.free_memory(i.memory, None);
+        c.device.free_tracked(i.memory, None);
     }
 }
 
@@ -154,7 +155,7 @@ unsafe fn make(format: vk::Format, w: u32, h: u32, usage: vk::ImageUsageFlags) -
         };
         if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
             c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
+            c.device.free_tracked(memory, None);
             return Err(e.to_string());
         }
         let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
@@ -162,7 +163,7 @@ unsafe fn make(format: vk::Format, w: u32, h: u32, usage: vk::ImageUsageFlags) -
             Ok(v) => v,
             Err(e) => {
                 c.device.destroy_image(image, None);
-                c.device.free_memory(memory, None);
+                c.device.free_tracked(memory, None);
                 return Err(e.to_string());
             }
         };

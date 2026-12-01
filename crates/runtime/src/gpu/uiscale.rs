@@ -7,6 +7,7 @@
 //! (a parallel chunk that stops at the composite, a held batch dropped and recorded again) gives
 //! the same picture. The pointer maps through the same scale (`pcsettings::pointer`).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -63,7 +64,7 @@ fn spare(format: vk::Format, w: u32, h: u32) -> Result<(vk::Image, vk::ImageView
         };
         if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
             c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
+            c.device.free_tracked(memory, None);
             return Err(e.to_string());
         }
         let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
@@ -71,7 +72,7 @@ fn spare(format: vk::Format, w: u32, h: u32) -> Result<(vk::Image, vk::ImageView
             Ok(v) => v,
             Err(e) => {
                 c.device.destroy_image(image, None);
-                c.device.free_memory(memory, None);
+                c.device.free_tracked(memory, None);
                 return Err(e.to_string());
             }
         };

@@ -84,7 +84,13 @@ pub fn status() -> String {
     } else {
         String::new()
     };
-    format!("    LOD statistics measured on the GPU: {} reports, {} with sampled banks, {} banks sampled (finest mip:banks {}){rotated}\n", t[0], t[1], t[2], mips.join(" "))
+    let later = super::exec::LOD_CS_LATER.load(Ordering::Relaxed);
+    let cs = if later > 0 || super::compile::optional_count() > 0 {
+        format!("; compute dispatches measuring before their measuring variant was made: {later} (they carried; {} variants made in the background)", super::compile::optional_count())
+    } else {
+        String::new()
+    };
+    format!("    LOD statistics measured on the GPU: {} reports, {} with sampled banks, {} banks sampled (finest mip:banks {}){rotated}{cs}\n", t[0], t[1], t[2], mips.join(" "))
 }
 
 /// Reports with reset so far (the streamer's frames), and the draws of

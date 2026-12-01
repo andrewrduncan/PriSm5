@@ -8,6 +8,7 @@
 //! back together. A report from a design that draws wrongly, beside one from a design that draws
 //! right, says whether the declaration's guarantee is what differs (issue #4, 2026-11-24).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
 use rspirv::binary::Assemble;
@@ -188,7 +189,7 @@ impl Drop for Objects {
                 d.destroy_buffer(self.buf, None);
             }
             if self.mem != vk::DeviceMemory::null() {
-                d.free_memory(self.mem, None);
+                d.free_tracked(self.mem, None);
             }
         }
     }

@@ -10,6 +10,7 @@
 //! and after a flash of 8 cells or more as `flash_<ms>_{a,b,c}.png` (at most 60, or
 //! `DS_FRAME_WATCH_SAVES`; from the log time `DS_FRAME_WATCH_FROM` in ms on, when given).
 
+use crate::gpu::vk::FreeTracked as _;
 use ash::vk;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -358,13 +359,13 @@ impl Watch {
             for (b, m, _) in self.bufs {
                 c.device.destroy_buffer(b, None);
                 c.device.unmap_memory(m);
-                c.device.free_memory(m, None);
+                c.device.free_tracked(m, None);
             }
             c.device.destroy_image(self.image, None);
-            c.device.free_memory(self.memory, None);
+            c.device.free_tracked(self.memory, None);
             for (i, m) in self.ring {
                 c.device.destroy_image(i, None);
-                c.device.free_memory(m, None);
+                c.device.free_tracked(m, None);
             }
             if let Some((_, f)) = self.one_shot {
                 c.device.destroy_fence(f, None);
@@ -375,7 +376,7 @@ impl Watch {
             if let Some((b, m, _)) = self.ring_buf {
                 c.device.destroy_buffer(b, None);
                 c.device.unmap_memory(m);
-                c.device.free_memory(m, None);
+                c.device.free_tracked(m, None);
             }
         }
     }

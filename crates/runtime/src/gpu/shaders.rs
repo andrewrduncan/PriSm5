@@ -190,6 +190,17 @@ pub fn cs_lod_rotation() -> bool {
     matches!(super::tune::lod_stats(), 3 | 4) && super::tune::lod_cs() >= 2
 }
 
+/// `DS_LOD_CS_WAIT=1`: a dispatch's LOD-measuring variant made where the dispatch stands when it
+/// is missing, and the shader preparation making them all (before 2026-12-01). Else it measures
+/// once its pipeline is made, made meanwhile in the background (`compile::submit_optional`; the
+/// dispatch carries its textures' recent measurements until then), so no dispatch waits for one
+/// and the preparation leaves them out (4,116 of its 13,529 compute pipelines on 2026-11-23:
+/// docs/SHADERS.md P2, from the `shader-prep` branch).
+pub fn lod_cs_wait() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_LOD_CS_WAIT").ok().as_deref() == Some("1"))
+}
+
 /// Whether `p` is a compute stage prepared without the LOD statistics its
 /// dispatches measure when they bind counted textures (`cs_lod_rotation`).
 pub fn cs_lod_rotated(p: &Prepared) -> bool {

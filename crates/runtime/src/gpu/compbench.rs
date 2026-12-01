@@ -1039,7 +1039,10 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
                 plain.lod_stats = false;
                 plain.lod_lean = false;
                 first.push((h, code.clone(), plain, n));
-                if spec.resources.iter().any(|r| matches!(r, rdna::translate::ResSpec::Image { .. })) {
+                // (The measuring variants: made in the background at a dispatch's first turn to
+                // measure since 2026-12-01, none waiting for them, so not prepared, unless
+                // `DS_LOD_CS_WAIT=1`. docs/SHADERS.md P2.)
+                if super::shaders::lod_cs_wait() && spec.resources.iter().any(|r| matches!(r, rdna::translate::ResSpec::Image { .. })) {
                     second.push((h, code.clone(), spec, n));
                 }
             } else {
@@ -1158,8 +1161,11 @@ fn memtest(n: usize) -> i32 {
         }
     }
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    // (And the device-local heap's use: the video memory a live pipeline holds, issue #27.)
+    let vram = || super::vk::ctx().device_budget().map_or(0, |(u, _)| u);
     let c0 = private_bytes();
-    crate::info!("memtest: {} translations ready; committed {:.3} GiB", trs.len(), gib(c0));
+    let v0 = vram();
+    crate::info!("memtest: {} translations ready; committed {:.3} GiB, video memory {:.3} GiB", trs.len(), gib(c0), gib(v0));
     let t = Instant::now();
     let mut kept = Vec::new();
     for tr in &trs {
@@ -1169,13 +1175,29 @@ fn memtest(n: usize) -> i32 {
         }
     }
     let c1 = private_bytes();
-    crate::info!("memtest: {} pipelines made and kept in {:.1} s: committed {:.3} GiB (+{:.2} MiB a pipeline)", kept.len(), t.elapsed().as_secs_f64(), gib(c1), (c1 as f64 - c0 as f64) / (1u64 << 20) as f64 / kept.len().max(1) as f64);
+    let v1 = vram();
+    crate::info!(
+        "memtest: {} pipelines made and kept in {:.1} s: committed {:.3} GiB (+{:.2} MiB a pipeline), video memory {:.3} GiB (+{:.3} MiB a pipeline)",
+        kept.len(),
+        t.elapsed().as_secs_f64(),
+        gib(c1),
+        (c1 as f64 - c0 as f64) / (1u64 << 20) as f64 / kept.len().max(1) as f64,
+        gib(v1),
+        (v1 as f64 - v0 as f64) / (1u64 << 20) as f64 / kept.len().max(1) as f64
+    );
     let made = kept.len();
     for p in kept.drain(..) {
         super::exec::destroy_pipeline_parts(p);
     }
     let c2 = private_bytes();
-    crate::info!("memtest: all destroyed: committed {:.3} GiB ({:+.2} MiB a pipeline against before)", gib(c2), (c2 as f64 - c0 as f64) / (1u64 << 20) as f64 / made.max(1) as f64);
+    let v2 = vram();
+    crate::info!(
+        "memtest: all destroyed: committed {:.3} GiB ({:+.2} MiB a pipeline against before), video memory {:.3} GiB ({:+.3} MiB a pipeline)",
+        gib(c2),
+        (c2 as f64 - c0 as f64) / (1u64 << 20) as f64 / made.max(1) as f64,
+        gib(v2),
+        (v2 as f64 - v0 as f64) / (1u64 << 20) as f64 / made.max(1) as f64
+    );
     let t = Instant::now();
     for tr in &trs {
         if let Ok(p) = super::exec::store_compute_pipeline_parts(tr) {

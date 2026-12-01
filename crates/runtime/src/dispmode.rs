@@ -545,19 +545,32 @@ pub extern "sysv64" fn hook_render_size(regs: *const u64, _arg: u32) {
     let rbp = unsafe { *regs.add(5) };
     swap_output(rbp.wrapping_sub(0x3C), 0);
     let r = RENDER.load(Ordering::Relaxed);
-    if r == 0 {
+    let o = OUTPUT.load(Ordering::Relaxed);
+    if r == 0 && o == 0 {
         return;
     }
     // Only for the 4K-output modes (the boot's 1080p mode keeps its own).
     let out = rbp.wrapping_sub(0x3C);
     let (ow, oh) = unsafe { ((out as *const u32).read_volatile(), ((out + 4) as *const u32).read_volatile()) };
-    let o = OUTPUT.load(Ordering::Relaxed);
     if (ow, oh) != (3840, 2160) && (o == 0 || (ow as u64, oh as u64) != (o >> 32, o & 0xFFFF_FFFF)) {
         return;
     }
-    let (w, h) = ((r >> 32) as u32, r as u32);
     let at = rbp.wrapping_sub(0x4C);
     let old = unsafe { ((at as *const u32).read_volatile(), ((at + 4) as *const u32).read_volatile()) };
+    let (w, h) = if r != 0 {
+        ((r >> 32) as u32, r as u32)
+    } else {
+        // No size held yet (a window before its first mode pulse, which `DS_DISPLAY_MODE=4`
+        // never has) at an output wider than 16:9: the mode's lines at the output's shape, at
+        // most `max_lines`, as a mode pulse would set them. The mode's own 2160 lines there
+        // went past the title's render-target pool (issue #20's crash; the cap had been only in
+        // the sizes the port holds, the review of 2026-11-25).
+        let (sw, sh) = output_size();
+        if old.1 as u64 <= max_lines(sw, sh) {
+            return;
+        }
+        shaped_lines(old.1, sw, sh)
+    };
     unsafe {
         (at as *mut u32).write_volatile(w);
         ((at + 4) as *mut u32).write_volatile(h);

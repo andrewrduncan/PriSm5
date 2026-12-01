@@ -6,6 +6,7 @@
 //! that alpha and applying the exposure the TAA applies to its input (its output is pre-exposed:
 //! the first float of the TAA's own constant buffer; `rdna::kernels::rgb_merge`).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -165,7 +166,7 @@ unsafe fn destroy(img: Img) {
     unsafe {
         c.device.destroy_image_view(img.view, None);
         c.device.destroy_image(img.image, None);
-        c.device.free_memory(img.memory, None);
+        c.device.free_tracked(img.memory, None);
     }
     IMAGES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }

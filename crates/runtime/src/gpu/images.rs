@@ -7,6 +7,7 @@
 //! All images stay in VK_IMAGE_LAYOUT_GENERAL; work is ordered by the
 //! executor's global memory barriers.
 
+use crate::gpu::vk::FreeTracked as _;
 use super::desc::Tsharp;
 use super::tiling;
 use super::vk::ctx;
@@ -1521,7 +1522,7 @@ fn free_left_targets(frame: u64) {
 /// its next use as an upload.
 const PROMOTE_MAX: u64 = 128 << 20;
 
-/// On a card with less than `SMALL_CARD` of video memory (`vk::card_size`), an image of
+/// On a card with less than `SMALL_CARD` of room for the game (`vk::card_room`), an image of
 /// `BIG_IMAGE` bytes or more is made in system memory from the start (render targets, grown depth
 /// images, storage images and textures; `create_in`): the shadow atlas's depth (320 MiB), the
 /// lighting volumes (~280 MiB), texture arrays (342 and 86 MiB) and the title's 3840x2160 RGBA16F
@@ -1545,7 +1546,9 @@ fn big_on_small_card(key: &ImageKey) -> bool {
     if !super::vk::system_fallback() {
         return false;
     }
-    let card = super::vk::card_size();
+    // (The room the process has, not the heap's size alone: a 6 GB card's heap is past the line,
+    // its room is not; issue #27.)
+    let card = super::vk::card_room();
     let line = if card < TINY_CARD { BIG_IMAGE_TINY } else if card < SMALL_CARD { BIG_IMAGE } else { return false };
     // (Block-compressed formats: `texel_bytes` is a 4x4 block's; until the pre-release review of
     // 2026-11-22 afternoon a texel was counted as a block, every BC texture 16 times its size.)
@@ -1603,6 +1606,10 @@ pub fn note_pressure() {
 /// MiB (`maybe_evict`'s readings, every `EVICT_CHECK_MS`; the preparation's health line).
 pub static VRAM_PEAK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Buffer bindings: [served by the guest memory's import under front end 2 (the mirror missed or
+/// was not asked), read as zeros after every fallback] (`exec`; issue #27).
+pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
@@ -1610,8 +1617,10 @@ pub fn pressure_line() -> String {
         return String::new();
     }
     format!(
-        "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements bound as zeros, {} images not made\n",
+        "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements without the mirror (then a fallback: {} bindings through the guest memory's import, {} read as zeros after every fallback), {} images not made\n",
         ZERO_PLACEMENTS.load(std::sync::atomic::Ordering::Relaxed),
+        BINDINGS_FALLBACK[0].load(std::sync::atomic::Ordering::Relaxed),
+        BINDINGS_FALLBACK[1].load(std::sync::atomic::Ordering::Relaxed),
         IMAGE_FAILS.load(std::sync::atomic::Ordering::Relaxed)
     )
 }
@@ -1634,7 +1643,7 @@ pub fn over_budget_line(used: u64, budget: u64) -> String {
         _ => None,
     };
     format!(
-        "video memory over this process's budget: {} of {} MiB at flip {}: images {} MiB, the mirror {} MiB, batch slots {} MiB, the rest {} MiB; device allocations failed {}, refused with no driver call {}",
+        "video memory over this process's budget: {} of {} MiB at flip {}: images {} MiB, the mirror {} MiB, batch slots {} MiB, the rest {} MiB; device allocations failed {}, refused with no driver call {}; {}",
         used >> 20,
         budget >> 20,
         super::FRAMES.load(std::sync::atomic::Ordering::Relaxed),
@@ -1644,6 +1653,7 @@ pub fn over_budget_line(used: u64, budget: u64) -> String {
         mib(rest),
         super::vk::GATE_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
         super::vk::GATE_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
+        super::vk::mem_owners_line(),
     )
 }
 
@@ -2004,7 +2014,7 @@ fn staging_free(buf: vk::Buffer, mem: vk::DeviceMemory) {
     unsafe {
         c.device.destroy_buffer(buf, None);
         c.device.unmap_memory(mem);
-        c.device.free_memory(mem, None);
+        c.device.free_tracked(mem, None);
     }
 }
 
@@ -3912,7 +3922,7 @@ impl Images {
             unsafe {
                 c.device.destroy_buffer(buf, None);
                 c.device.unmap_memory(mem);
-                c.device.free_memory(mem, None);
+                c.device.free_tracked(mem, None);
             }
             if bc1 {
                 let rgb = |c: u16| [((c >> 11) & 31) as f32 / 31.0, ((c >> 5) & 63) as f32 / 63.0, (c & 31) as f32 / 31.0];
@@ -4208,7 +4218,7 @@ impl Images {
             }
             unsafe {
                 ctx().device.destroy_buffer(b.0, None);
-                ctx().device.free_memory(b.1, None);
+                ctx().device.free_tracked(b.1, None);
             }
         }
     }
@@ -4478,7 +4488,7 @@ impl Images {
             unsafe {
                 c.device.destroy_buffer(rbuf, None);
                 c.device.unmap_memory(rmem);
-                c.device.free_memory(rmem, None);
+                c.device.free_tracked(rmem, None);
             }
         }
         GPU_DETILE[0].fetch_add(1, Relaxed);
@@ -4831,7 +4841,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         self.uploads += 1;
         Ok((t.base, size))
@@ -5042,7 +5052,7 @@ impl Images {
                 unsafe {
                     c.device.destroy_buffer(rbuf, None);
                     c.device.unmap_memory(rmem);
-                    c.device.free_memory(rmem, None);
+                    c.device.free_tracked(rmem, None);
                 }
             }
             GPU_DETILE[0].fetch_add(1, Relaxed);
@@ -6871,7 +6881,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         let mut items = Vec::new();
         let mut empty = 0u32;
@@ -6909,7 +6919,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(hb, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         Some(raw)
     }
@@ -6946,7 +6956,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         Some(raw)
     }
@@ -7015,7 +7025,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         let mut out = Vec::with_capacity(picks.len());
         for (k, _, _, _, bw, bh, off, (tb, ch, kind), layer) in picks {
@@ -7109,7 +7119,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         Ok(out)
     }
@@ -7146,7 +7156,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         Ok(out)
     }
@@ -7236,7 +7246,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         // Its base mip differs from the guest data: every mip's share.
         if per_mip {
@@ -7289,7 +7299,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, vlay.size(1) as usize) };
         let mut lin = Vec::new();
@@ -7356,7 +7366,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         Some((differ, total))
     }

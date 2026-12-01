@@ -1382,6 +1382,7 @@ pub fn start_commit_census() {
     let _ = std::thread::Builder::new().name("mem-census".into()).spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(120));
         crate::info!("{}", commit_census());
+        crate::info!("{}", crate::gpu::vk::mem_owners_line());
     });
 }
 

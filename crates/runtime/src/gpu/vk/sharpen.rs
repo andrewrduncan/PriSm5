@@ -3,6 +3,7 @@
 //! compute kernel (`rdna::kernels::sharpen`: each pixel moved away from its neighbours' mean,
 //! within its 3x3 neighbourhood's range) into a second one, and that is blitted to the window.
 
+use crate::gpu::vk::FreeTracked as _;
 use super::ctx;
 use ash::vk;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -93,7 +94,7 @@ impl Sharpen {
                 unsafe {
                     c.device.destroy_image_view(i.view, None);
                     c.device.destroy_image(i.image, None);
-                    c.device.free_memory(i.memory, None);
+                    c.device.free_tracked(i.memory, None);
                 }
             }
         }
@@ -117,7 +118,7 @@ impl Sharpen {
                     let c = ctx();
                     c.device.destroy_image_view(a.view, None);
                     c.device.destroy_image(a.image, None);
-                    c.device.free_memory(a.memory, None);
+                    c.device.free_tracked(a.memory, None);
                     return Err(e);
                 }
             };

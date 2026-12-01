@@ -6,11 +6,17 @@
 //! precompile of every learned spec and recipe made ~15,000 pipelines a
 //! boot, ~2,000 of them used, and the process committed 73 GB.
 //!
-//! The file holds lines `<session> <key>` (a pipeline map key: compute
+//! The file holds lines `<session> <key> <world>` (a pipeline map key: compute
 //! `push_key(translation key, push mode)`, graphics the pipeline-state
-//! hash), one per pipeline a session used, appended every 10 s by a
-//! background thread. A session's number is the file's highest plus one.
-//! "Recent": used in one of the last `DS_PIPE_RECENT` sessions (default 16).
+//! hash; the world the title last loaded, `1-1`, absent before one and in
+//! files of before 2026-12-01), one per pipeline and world a session used,
+//! appended every 10 s by a background thread. A session's number is the
+//! file's highest plus one. "Recent": used in one of the last
+//! `DS_PIPE_RECENT` sessions (default 16), or in the world being played in one
+//! of the last `DS_PIPE_RECENT_VISITS` sessions that visited it (default 8):
+//! a level's stored pipelines are made ahead at its load however long ago it
+//! was last played (docs/SHADERS.md P1.1; until then a level left for 16
+//! sessions had its stored pipelines made again at their first draws).
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -23,19 +29,27 @@ static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 struct State {
     session: u64,
     recent: HashSet<u64>,
+    /// The keys each world used in its last `keep_visits` visiting sessions.
+    by_world: HashMap<String, HashSet<u64>>,
 }
 
+/// The worlds the title loaded this session (their ids: index + 1) and the current one's id (0:
+/// none yet), set at each "Loading world" line (`note_world`).
+static WORLDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static WORLD: AtomicU64 = AtomicU64::new(0);
+
 static STATE: OnceLock<State> = OnceLock::new();
-/// Keys used this session, noted once each, and those not written yet.
-static NOTED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
-static PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-/// [keys used this session, keys written, recent keys loaded, lines read].
-static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Keys used this session, noted once each a world, and those not written yet (key, world id).
+static NOTED: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+static PENDING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// [keys used this session (once a world), keys written, recent keys loaded, lines read, keys of
+/// the worlds' recent visits loaded, answers recent only for the world being played].
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 thread_local! {
-    /// Keys this thread noted already (no global lock after a key's first
-    /// use on a thread).
-    static HERE: std::cell::RefCell<HashSet<u64>> = std::cell::RefCell::new(HashSet::new());
+    /// Keys this thread noted already in the current world (its id first: no global lock after
+    /// a key's first use on a thread in a world).
+    static HERE: std::cell::RefCell<(u64, HashSet<u64>)> = std::cell::RefCell::new((0, HashSet::new()));
 }
 
 /// The usage file beside the shader-spec store (`precompile::set_store`).
@@ -49,9 +63,39 @@ fn keep_sessions() -> u64 {
     std::env::var("DS_PIPE_RECENT").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
 }
 
+fn keep_visits() -> usize {
+    std::env::var("DS_PIPE_RECENT_VISITS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+}
+
+/// The title loads world `name` (its "Loading world 1-1 (area:2 block:0)" line, `fs`): the uses
+/// noted from now on are this world's, and `recent` answers for it too.
+pub fn note_world(name: &str) {
+    let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(24).collect();
+    if name.is_empty() {
+        return;
+    }
+    let mut w = WORLDS.lock();
+    let id = match w.iter().position(|n| *n == name) {
+        Some(i) => i + 1,
+        None => {
+            w.push(name);
+            w.len()
+        }
+    } as u64;
+    WORLD.store(id, Ordering::Release);
+}
+
+/// The current world's name, if the title loaded one.
+fn world_name(id: u64) -> Option<String> {
+    (id > 0).then(|| WORLDS.lock().get(id as usize - 1).cloned()).flatten()
+}
+
 fn state() -> &'static State {
     STATE.get_or_init(|| {
         let mut last: HashMap<u64, u64> = HashMap::new();
+        // Per world: the sessions that visited it, and each key's last session there.
+        let mut visits: HashMap<String, std::collections::BTreeSet<u64>> = HashMap::new();
+        let mut world_last: HashMap<String, HashMap<u64, u64>> = HashMap::new();
         let mut top = 0u64;
         let mut lines = 0u64;
         if let Some(text) = PATH.get().and_then(|p| std::fs::read_to_string(p).ok()) {
@@ -62,19 +106,45 @@ fn state() -> &'static State {
                 top = top.max(s);
                 let e = last.entry(k).or_insert(0);
                 *e = (*e).max(s);
+                if let Some(w) = it.next() {
+                    visits.entry(w.to_string()).or_default().insert(s);
+                    let e = world_last.entry(w.to_string()).or_default().entry(k).or_insert(0);
+                    *e = (*e).max(s);
+                }
             }
         }
         let session = top + 1;
         let keep = keep_sessions();
         let recent: HashSet<u64> = last.iter().filter(|&(_, &s)| s + keep >= session).map(|(&k, _)| k).collect();
+        // A world's window: its last `keep_visits` visiting sessions.
+        let first_kept = |w: &str| visits.get(w).and_then(|v| v.iter().rev().nth(keep_visits().saturating_sub(1)).copied()).unwrap_or(0);
+        // (`DS_PIPE_RECENT_VISITS=0`: none, the sessions' rule alone.)
+        let by_world: HashMap<String, HashSet<u64>> = world_last
+            .iter()
+            .filter(|_| keep_visits() > 0)
+            .map(|(w, keys)| {
+                let from = first_kept(w);
+                (w.clone(), keys.iter().filter(|&(_, &s)| s >= from).map(|(&k, _)| k).collect())
+            })
+            .collect();
         // A file of many repeated or old lines is written again with each
-        // key's last session (keys older than four times the window go).
-        if lines > 2 * last.len() as u64 + 4096 {
+        // key's last session (keys older than four times the window go) and,
+        // for each world, each key's last session in the world's window.
+        let world_lines: usize = world_last.values().map(|m| m.len()).sum();
+        if lines > 2 * (last.len() + world_lines) as u64 + 4096 {
             if let Some(p) = PATH.get() {
                 let mut out = String::new();
                 for (k, s) in &last {
                     if s + 4 * keep >= session {
                         out.push_str(&format!("{s} {k:016x}\n"));
+                    }
+                }
+                for (w, keys) in &world_last {
+                    let from = first_kept(w);
+                    for (k, s) in keys {
+                        if *s >= from {
+                            out.push_str(&format!("{s} {k:016x} {w}\n"));
+                        }
                     }
                 }
                 let tmp = p.with_extension("used.tmp");
@@ -85,36 +155,62 @@ fn state() -> &'static State {
         }
         STATS[2].store(recent.len() as u64, Ordering::Relaxed);
         STATS[3].store(lines, Ordering::Relaxed);
-        crate::info!("gpu: pipeline uses: session {session}, {} pipelines used in the last {keep} sessions ({lines} lines read)", recent.len());
+        STATS[4].store(by_world.values().map(|s| s.len() as u64).sum(), Ordering::Relaxed);
+        crate::info!(
+            "gpu: pipeline uses: session {session}, {} pipelines used in the last {keep} sessions, {} worlds with their last {} visits' ({} keys) ({lines} lines read)",
+            recent.len(),
+            by_world.len(),
+            keep_visits(),
+            STATS[4].load(Ordering::Relaxed)
+        );
         let _ = std::thread::Builder::new().name("pipe-uses".into()).spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(10));
             flush();
         });
-        State { session, recent }
+        State { session, recent, by_world }
     })
 }
 
-/// Whether a recent session used the pipeline of `key`.
+/// Whether a recent session used the pipeline of `key`, or a recent visit of the world being
+/// played (`note_world`).
 pub fn recent(key: u64) -> bool {
-    state().recent.contains(&key)
+    let s = state();
+    if s.recent.contains(&key) {
+        return true;
+    }
+    let here = world_name(WORLD.load(Ordering::Acquire)).and_then(|w| s.by_world.get(&w)).is_some_and(|k| k.contains(&key));
+    if here {
+        STATS[5].fetch_add(1, Ordering::Relaxed);
+    }
+    here
 }
 
 /// A draw or dispatch used the pipeline of `key`.
 #[inline]
 pub fn note(key: u64) {
-    if HERE.with(|h| h.borrow().contains(&key)) {
+    let world = WORLD.load(Ordering::Relaxed);
+    if HERE.with(|h| {
+        let h = h.borrow();
+        h.0 == world && h.1.contains(&key)
+    }) {
         return;
     }
-    note_slow(key);
+    note_slow(key, world);
 }
 
 #[cold]
-fn note_slow(key: u64) {
-    HERE.with(|h| h.borrow_mut().insert(key));
-    let first = NOTED.lock().get_or_insert_with(HashSet::new).insert(key);
+fn note_slow(key: u64, world: u64) {
+    HERE.with(|h| {
+        let mut h = h.borrow_mut();
+        if h.0 != world {
+            *h = (world, HashSet::new());
+        }
+        h.1.insert(key);
+    });
+    let first = NOTED.lock().get_or_insert_with(HashSet::new).insert((key, world));
     if first {
         STATS[0].fetch_add(1, Ordering::Relaxed);
-        PENDING.lock().push(key);
+        PENDING.lock().push((key, world));
     }
 }
 
@@ -126,9 +222,12 @@ fn flush() {
     }
     let Some(p) = PATH.get() else { return };
     let s = state().session;
-    let mut out = String::with_capacity(keys.len() * 24);
-    for k in &keys {
-        out.push_str(&format!("{s} {k:016x}\n"));
+    let mut out = String::with_capacity(keys.len() * 30);
+    for (k, w) in &keys {
+        match world_name(*w) {
+            Some(name) => out.push_str(&format!("{s} {k:016x} {name}\n")),
+            None => out.push_str(&format!("{s} {k:016x}\n")),
+        }
     }
     match std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| f.write_all(out.as_bytes())) {
         Ok(()) => {
@@ -149,10 +248,12 @@ pub fn line() -> String {
         return String::new();
     }
     format!(
-        "pipeline uses (session {}): {} pipelines used this session, {} written; {} used in recent sessions",
+        "pipeline uses (session {}): {} pipelines used this session (once a world), {} written; {} used in recent sessions, {} in the worlds' recent visits; {} kept or made ahead only for the world being played",
         state().session,
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
-        STATS[2].load(Ordering::Relaxed)
+        STATS[2].load(Ordering::Relaxed),
+        STATS[4].load(Ordering::Relaxed),
+        STATS[5].load(Ordering::Relaxed)
     )
 }
