@@ -389,6 +389,11 @@ pub fn tick(app: &mut App) {
 }
 
 pub fn command(app: &mut App, id: i32, code: u32) {
+    // (The game's check writes in the logs folder, which a move is copying.)
+    if crate::cachemove::moving(app) && matches!((id, code), (ID_CHECK | ID_BROWSE | ID_ZAR | ID_COMPRESS, 0)) {
+        app.set_status("Prepared shaders and logs are being moved. Wait until it is done.");
+        return;
+    }
     match (id, code) {
         (ID_CHECK, 0) => check_field(app),
         (ID_BROWSE, 0) => {

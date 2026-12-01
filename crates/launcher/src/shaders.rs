@@ -608,6 +608,8 @@ pub struct Page {
     prepare: usize,
     stop: usize,
     auto: usize,
+    /// Where the prepared shaders are kept (`show_folder`).
+    folder: usize,
     child: Option<Child>,
     /// The step the child runs.
     step: Option<Step>,
@@ -1204,21 +1206,52 @@ pub fn build(app: &mut App) {
         let r = (16, 256, 748, 40);
         app.shaders.auto = app.put(2, b.check("Prepare the shaders when Play is pressed and they are not prepared yet.", r, ID_AUTO), r) as usize;
         ui::set_check(h(app.shaders.auto), app.launch.prepare_shaders);
-        let where_ = format!(
-            "Prepared shaders are kept in {}. They take up to 5 GB. Preparing uses up to {} of this PC's {} processor threads.",
-            ui::short(&app.paths.shaders(), 70),
-            sys::compute_threads(),
-            sys::threads()
-        );
         let r = (16, 306, 748, 60);
-        app.put(2, b.label(&where_, r, -1), r);
+        app.shaders.folder = app.put(2, b.label("", r, -1), r) as usize;
+        // (The installed layout's folder can move to another drive, issues #41 and #19. A
+        // portable copy keeps its files beside it.)
+        if app.paths.layout == dsconfig::paths::Layout::Installed {
+            let r = (16, 370, 200, 30);
+            app.put(2, b.button("Move to another folder...", r, crate::cachemove::ID_MOVE), r);
+        }
     }
+    show_folder(app);
     refresh(app);
+}
+
+/// The page's line on where prepared shaders and logs are kept (again after a move).
+pub fn show_folder(app: &App) {
+    let where_ = format!(
+        "Prepared shaders and logs are kept in {}. Prepared shaders take up to 5 GB. Preparing uses up to {} of this PC's {} processor threads.",
+        ui::short(&app.paths.cache, 70),
+        sys::compute_threads(),
+        sys::threads()
+    );
+    unsafe { ui::set_text(h(app.shaders.folder), &where_) };
+}
+
+/// The page during a move of its folder (`cachemove::tick`): its text and progress, Stop for
+/// the move.
+pub fn show_move(app: &App, text: &str, permille: u32) {
+    unsafe {
+        ui::set_text(h(app.shaders.status), text);
+        ui::show(h(app.shaders.bar), app.page == 2);
+        ui::set_progress(h(app.shaders.bar), permille);
+        ui::enable(h(app.shaders.prepare), false);
+        ui::enable(h(app.shaders.stop), true);
+    }
+}
+
+/// Whether the game's check or the prepared shaders' probe runs now (they write in the logs).
+pub fn checking(app: &App) -> bool {
+    let _ = app;
+    check_pending() || probe_in_flight()
 }
 
 /// The page's state when nothing runs.
 pub fn refresh(app: &mut App) {
-    if running(app) {
+    // (A move of the folder shows its own progress: `show_move`.)
+    if running(app) || crate::cachemove::moving(app) {
         return;
     }
     // (A preparation waiting for the game's check: its own text and buttons, which a page change
@@ -1274,6 +1307,10 @@ pub fn stopping(app: &App) -> bool {
 pub fn start(app: &mut App, play_after: bool) {
     // (Not without the game's files: it ended with "an error (code 3)", 2026-11-19.)
     if running(app) || app.running.is_some() || !app.game.ok {
+        return;
+    }
+    if crate::cachemove::moving(app) {
+        app.set_status("Prepared shaders and logs are being moved. Prepare the shaders when it is done.");
         return;
     }
     // (Not while an update is being downloaded: it replaces the game's program file at its end.)
@@ -2083,7 +2120,9 @@ fn estimate(app: &App, step: Step, frac: f64, compute: Option<(u64, u64)>) -> Op
 pub fn command(app: &mut App, id: i32, code: u32) {
     match (id, code) {
         (ID_PREPARE, 0) => start(app, false),
+        (ID_STOP, 0) if crate::cachemove::moving(app) => crate::cachemove::stop(app),
         (ID_STOP, 0) => stop(app),
+        (crate::cachemove::ID_MOVE, 0) => crate::cachemove::start(app),
         (ID_AUTO, 0) => {
             app.launch.prepare_shaders = unsafe { ui::checked(h(app.shaders.auto)) };
             app.save_launch();

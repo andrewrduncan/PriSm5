@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- The US release of the game (PPSA01342, version 1.07) is supported. Its files are the same as
+  the European release's.
+- DLSS is offered again on PCs where it was missing. A crash of another program's overlay during
+  the game's first start no longer turns DLSS off for good.
+- Fixed DLSS starts that ended the game at once on some PCs. NVIDIA's driver needs a free block
+  of memory addresses that the game had taken. The game now keeps that block free for it.
+- GTX 10-series cards (such as the GTX 1080 Ti) can start the game again (issue #34). The game
+  asked for a graphics feature those cards do not have.
+- Prepared shaders are made faster and take less memory while the game runs (issue #38). The
+  game now asks the graphics driver's own shader cache first.
+- When Windows runs short of memory, the game lets go of shaders it has not used for a while and
+  says so in its log (issue #38).
+- The Shaders page can move prepared shaders and logs to another drive or folder (issues #19 and
+  #41). If that drive is missing later, the launcher and the game say so.
+
 ## 0.1.9
 
 - The launcher checks for a new version of Regaliant at every start. When one is out, Update

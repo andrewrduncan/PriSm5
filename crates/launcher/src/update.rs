@@ -407,6 +407,10 @@ fn busy(app: &App) -> Option<&'static str> {
     if crate::game::compressing(app) {
         return Some("The game folder is being compressed. Wait until it is done.");
     }
+    // (Its download goes in that folder.)
+    if crate::cachemove::moving(app) {
+        return Some("Prepared shaders and logs are being moved. Wait until it is done.");
+    }
     None
 }
 

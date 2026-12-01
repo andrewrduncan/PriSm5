@@ -198,6 +198,10 @@ pub fn run(app: &mut App) {
         app.set_status("Close the game first.");
         return;
     }
+    if crate::cachemove::moving(app) {
+        app.set_status("Prepared shaders and logs are being moved. Wait until it is done.");
+        return;
+    }
     if crate::shaders::running(app) || crate::game::compressing(app) {
         app.set_status("Stop the shader preparation or the compression first.");
         return;

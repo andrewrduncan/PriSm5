@@ -2392,6 +2392,14 @@ This happens when other software takes that range. Restart the PC and try again.
         }
     };
     let mut cfg = parse_args();
+    // A folder for prepared shaders and logs that the player chose (the launcher's Move) and that
+    // is not there now: said, rather than the default folder taking its place in silence, where
+    // the shaders would be compiled again (issue #41). The launcher asks about it itself.
+    if let Some(why) = cfg.paths.cache_problem() {
+        eprintln!("{why}");
+        player_error(&format!("{why}\n\nPlug that drive in, or start the launcher to choose the folder again."));
+        std::process::exit(EXIT_EARLY as i32);
+    }
     // The shader preparation's self-play: its own folders, the player's shader store, no window,
     // sound or system input (before any thread starts).
     if let Some(stage) = cfg.prepare_play {

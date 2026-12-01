@@ -14,6 +14,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod cachemove;
 mod display;
 mod dlss;
 mod game;
@@ -91,6 +92,8 @@ pub struct App {
     pub update: update::Page,
     /// The game's process id while it runs.
     pub running: Option<u32>,
+    /// The folder of prepared shaders and logs being moved (the Shaders page's Move).
+    pub cachemove: Option<cachemove::Job>,
 }
 
 thread_local! {
@@ -176,6 +179,10 @@ pub fn play(app: &mut App) {
         app.set_status("An update is being downloaded. Press Play when it is done.");
         return;
     }
+    if cachemove::moving(app) {
+        app.set_status("Prepared shaders and logs are being moved. Press Play when it is done.");
+        return;
+    }
     if shaders::running(app) {
         let t = "The shaders are still being prepared. Stop preparing them and start the game now?\n\nThe next preparation goes on where this one stops.";
         if unsafe { ui::message(app.hwnd, t, TITLE, MB_ICONQUESTION | MB_YESNO) } == IDYES {
@@ -221,6 +228,10 @@ pub fn start_game(app: &mut App) {
     // would start the game.)
     if game::compressing(app) {
         app.set_status("The game folder is being compressed. Press Play when it is done.");
+        return;
+    }
+    if cachemove::moving(app) {
+        app.set_status("Prepared shaders and logs are being moved. Press Play when it is done.");
         return;
     }
     let exe = dsconfig::paths::game_exe_in(&app.paths.exe_dir);
@@ -354,6 +365,9 @@ fn reset_settings(app: &mut App) {
 
 /// Closing while the shaders are prepared: they stop after their current ones.
 fn close(app: &mut App) -> bool {
+    if !cachemove::end_for_close(app) {
+        return false;
+    }
     if game::compressing(app) {
         let t = "The game is still being compressed. Stop and close?\n\nThe unfinished archive is removed.";
         if unsafe { ui::message(app.hwnd, t, TITLE, MB_ICONQUESTION | MB_YESNO) } == IDYES {
@@ -418,6 +432,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == game::TIMER => with_app(game::tick).is_some(),
         WM_TIMER if wp == update::TIMER => with_app(update::tick).is_some(),
         WM_TIMER if wp == dlss::TIMER => with_app(dlss::tick).is_some(),
+        WM_TIMER if wp == cachemove::TIMER => with_app(cachemove::tick).is_some(),
         WM_TIMER if wp == update::RETRY_TIMER => {
             update::retry_now(hwnd);
             true
@@ -489,6 +504,16 @@ fn main() {
         let _ = std::fs::write(dir.join("fetch-result.txt"), format!("{r:?}\n"));
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
+    // Tests: `--test-move-cache <folder>` moves the folder of prepared shaders and logs there as
+    // the Shaders page's Move does after its questions (no window; the installed layout, a test
+    // giving its own APPDATA and LOCALAPPDATA), the outcome in move-result.txt beside the
+    // launcher and the exit code.
+    if let Some(dir) = arg("--test-move-cache") {
+        let r = cachemove::test_move(std::path::Path::new(&dir));
+        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+        let _ = std::fs::write(exe_dir.join("move-result.txt"), format!("{r:?}\n"));
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
@@ -538,7 +563,8 @@ fn main() {
         AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
         SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
 
-        let paths = Paths::current();
+        // (A chosen folder for prepared shaders and logs that is not there is asked about first.)
+        let paths = cachemove::startup(Paths::current(), arg("--shot").is_none());
         let launch = Launch::load(&paths);
         let font = ui::message_font(dpi, false, 100);
         let bold = ui::message_font(dpi, true, 110);
@@ -562,6 +588,7 @@ fn main() {
             dlss: dlss::Row::default(),
             update: update::Page::default(),
             running: None,
+            cachemove: None,
         };
         let b = app.builder();
         let rt = (12, 10, 756, 30);
