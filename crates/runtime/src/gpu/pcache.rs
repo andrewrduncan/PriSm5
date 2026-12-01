@@ -1416,6 +1416,13 @@ fn decode_pb(b: &[u8], global: &[u8], fp: u64) -> Option<Vec<super::vk::pbin::Pa
 }
 
 /// One status line.
+/// How this session's stored or new pipelines were made: (from the driver's own cache or compiled
+/// here, from stored binaries); the live budget weighs the driver's memory by it
+/// (`exec::pipe_budget`).
+pub fn made_mix() -> (u64, u64) {
+    (CHEAP[0].load(Ordering::Relaxed) + PB[3].load(Ordering::Relaxed) + PB[6].load(Ordering::Relaxed), PB[0].load(Ordering::Relaxed))
+}
+
 pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let l: Vec<u64> = LAPS.iter().map(|c| c.load(Ordering::Relaxed)).collect();

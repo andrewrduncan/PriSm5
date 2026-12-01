@@ -1340,23 +1340,50 @@ pub(crate) static TINY_BOUND: AtomicU64 = AtomicU64::new(0);
 /// Pipelines unused for this many flips may be evicted (~1-2 minutes).
 const PIPE_IDLE_FLIPS: u32 = 3600;
 
-/// How many pipelines stay alive before idle ones are evicted
-/// (`DS_PIPE_BUDGET`; default a quarter of the physical memory at the
-/// driver's host memory a pipeline: 2.65 MiB made from binaries, 0.47
-/// through cache files; FINDINGS.md 2026-11-09).
+/// How many pipelines stay alive before idle ones are evicted (`DS_PIPE_BUDGET`; default a
+/// quarter of the physical memory at the driver's host memory a pipeline holds, weighed by how this
+/// session's were made: ~0.9 MB from the driver's own cache or compiled here, ~2.78 MB from stored
+/// binaries, ~0.5 MB with cache files; FINDINGS.md 2026-11-09 and 2026-12-01).
 fn pipe_budget() -> usize {
-    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *B.get_or_init(|| {
-        if let Some(n) = std::env::var("DS_PIPE_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()) {
-            return n.max(64);
-        }
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static PHYS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(n) = *FIXED.get_or_init(|| std::env::var("DS_PIPE_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).map(|n| n.max(64))) {
+        return n;
+    }
+    let phys = *PHYS.get_or_init(|| {
         let mut st: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         st.dwLength = std::mem::size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
-        let phys = if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut st) } != 0 { st.ullTotalPhys } else { 16 << 30 };
-        let each: u64 = if ctx().pbin.is_some() { 2_780_000 } else { 500_000 };
-        ((phys / 4 / each) as usize).clamp(1500, 20_000)
-    })
+        if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut st) } != 0 { st.ullTotalPhys } else { 16 << 30 }
+    });
+    let each: u64 = if ctx().pbin.is_some() {
+        let (cheap, bins) = super::pcache::made_mix();
+        if cheap + bins == 0 { 2_780_000 } else { (cheap * 900_000 + bins * 2_780_000) / (cheap + bins) }
+    } else {
+        500_000
+    };
+    ((phys / 4 / each.max(1)) as usize).clamp(1500, 20_000)
 }
+
+/// Windows' commit left to this process (MEMORYSTATUSEX's available page file: the commit limit
+/// less every process's commit), and the limit.
+fn commit_left() -> Option<(u64, u64)> {
+    let mut st: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    st.dwLength = std::mem::size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut st) } != 0;
+    // (`DS_SIM_COMMIT_LEFT=<GiB>`, a test: Windows' commit left taken as that much.)
+    static SIM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(g) = *SIM.get_or_init(|| std::env::var("DS_SIM_COMMIT_LEFT").ok().and_then(|v| v.trim().parse::<u64>().ok())) {
+        return Some((g << 30, st.ullTotalPageFile));
+    }
+    ok.then_some((st.ullAvailPageFile, st.ullTotalPageFile))
+}
+
+/// The commit guard: below this much of Windows' commit left, pipelines idle for a minute or more
+/// and the heap's free pages go back (issue #38: the commit ran out on a 32 GB PC with others' programs holding 19 GB,
+/// and Windows refused the game's next commits, error 1455).
+const COMMIT_SHORT: u64 = 3 << 30;
+/// [pressure spells, pipelines let go in them].
+static COMMIT_GUARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Pipelines taken out of the maps, destroyed once no batch can name them:
 /// the generation is taken 10 s after (a thread that looked one up before
@@ -1387,24 +1414,48 @@ fn maybe_evict_pipes() {
     }
     let live = PIPES.lock().as_ref().map_or(0, |m| m.len()) + GFX_PIPES.lock().as_ref().map_or(0, |m| m.len());
     PIPE_EVICTS[3].fetch_max(live as u64, Ordering::Relaxed);
+    // The commit guard (`COMMIT_SHORT`): with Windows' commit running short, pipelines idle for 10 s
+    // go down to half of those alive, and the heap gives its free pages back; said once a spell.
+    static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let short = commit_left().filter(|(left, _)| *left < COMMIT_SHORT);
+    if short.is_none() {
+        SHORT.store(false, Ordering::Relaxed);
+    }
     let budget = pipe_budget();
-    if live <= budget {
+    if live <= budget && short.is_none() {
         return;
     }
     let now = flip_now();
-    // The idle ones, the longest idle first; down to 90% of the budget,
-    // at most 1,000 a round.
+    // (Under the guard too only pipelines idle for 1-2 minutes go: the driver keeps a destroyed
+    // pipeline's memory for its next creations, so letting more go stops the growth, not the
+    // commit, and would only make them again; FINDINGS.md 2026-12-01.)
+    let idle_flips = PIPE_IDLE_FLIPS;
+    // The idle ones, the longest idle first; down to 90% of the budget (all of them while the
+    // commit runs short), at most 1,000 a round (2,000).
     let mut cands: Vec<(u32, bool, u64)> = Vec::new();
     for (gfx, map) in [(false, &PIPES), (true, &GFX_PIPES)] {
         if let Some(m) = map.lock().as_ref() {
-            cands.extend(m.iter().filter(|(_, e)| now.wrapping_sub(e.last) >= PIPE_IDLE_FLIPS).map(|(k, e)| (e.last, gfx, *k)));
+            cands.extend(m.iter().filter(|(_, e)| now.wrapping_sub(e.last) >= idle_flips).map(|(k, e)| (e.last, gfx, *k)));
+        }
+    }
+    if let Some((left, limit)) = short {
+        crate::heap::give_back();
+        if !SHORT.swap(true, Ordering::Relaxed) {
+            COMMIT_GUARD[0].fetch_add(1, Ordering::Relaxed);
+            crate::warn!(
+                "memory: Windows' commit is running short ({:.1} GiB left of {:.1}): pipelines idle for a minute or more ({} of {live}) and the heap's free pages given back; {}",
+                left as f64 / (1u64 << 30) as f64,
+                limit as f64 / (1u64 << 30) as f64,
+                cands.len(),
+                crate::mem::commit_census()
+            );
         }
     }
     if cands.is_empty() {
         return;
     }
     cands.sort_unstable_by_key(|c| std::cmp::Reverse(now.wrapping_sub(c.0)));
-    let n = (live - budget * 9 / 10).min(cands.len()).min(1000);
+    let n = if short.is_some() { cands.len().min(2000) } else { live.saturating_sub(budget * 9 / 10).min(cands.len()).min(1000) };
     let mut dead = Vec::with_capacity(n);
     for &(_, gfx, k) in &cands[..n] {
         let map = if gfx { &GFX_PIPES } else { &PIPES };
@@ -1419,6 +1470,9 @@ fn maybe_evict_pipes() {
     }
     PIPE_EVICTS[0].fetch_add(dead.len() as u64, Ordering::Relaxed);
     PIPE_EVICTS[2].fetch_add(1, Ordering::Relaxed);
+    if short.is_some() {
+        COMMIT_GUARD[1].fetch_add(dead.len() as u64, Ordering::Relaxed);
+    }
     if !dead.is_empty() {
         // (The recording threads' caches let go of them: `PIPE_TL`.)
         PIPES_GEN.fetch_add(1, Ordering::AcqRel);
@@ -1471,12 +1525,14 @@ fn reap_dead_pipes() {
 pub(crate) fn pipe_evict_line() -> String {
     let live = PIPES.lock().as_ref().map_or(0, |m| m.len()) + GFX_PIPES.lock().as_ref().map_or(0, |m| m.len());
     format!(
-        "pipelines alive {live} (at most {} at once; budget {}), {} evicted idle in {} rounds, {} destroyed",
+        "pipelines alive {live} (at most {} at once; budget {}), {} evicted idle in {} rounds, {} destroyed; the commit guard's spells {} ({} pipelines let go)",
         PIPE_EVICTS[3].load(Ordering::Relaxed).max(live as u64),
         pipe_budget(),
         PIPE_EVICTS[0].load(Ordering::Relaxed),
         PIPE_EVICTS[2].load(Ordering::Relaxed),
-        PIPE_EVICTS[1].load(Ordering::Relaxed)
+        PIPE_EVICTS[1].load(Ordering::Relaxed),
+        COMMIT_GUARD[0].load(Ordering::Relaxed),
+        COMMIT_GUARD[1].load(Ordering::Relaxed)
     )
 }
 
