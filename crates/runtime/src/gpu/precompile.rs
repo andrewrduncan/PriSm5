@@ -150,6 +150,11 @@ const DIFF: usize = 5;
 const DIFF_NAMES: [&str; 10] = ["wave64", "thread-group size", "RSRC2", "user data", "resource count", "a buffer", "an image's dimension", "an image's class", "an image's depth view", "another field"];
 const LATER: usize = 15;
 const LEARNT: usize = 16;
+
+/// Compute specs learned so far: the self-play's per-step yield (`prepplay`).
+pub fn learned_count() -> u64 {
+    STATS[LEARNT].load(Ordering::Relaxed)
+}
 const LOADED: usize = 17;
 /// Programs' code loaded, kept this session, pipelines queued early.
 const CODES_LOADED: usize = 18;

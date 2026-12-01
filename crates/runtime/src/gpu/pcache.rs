@@ -53,6 +53,12 @@ const SHARED_MIN: usize = 1 << 20;
 /// failed, ns reading and decoding the files, making the binary objects,
 /// making the pipelines, destroying the binary objects].
 static PB: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Pipelines made from stored binaries and binaries captured (new) so far: the self-play's
+/// per-step yield (`prepplay`).
+pub fn binary_counts() -> (u64, u64) {
+    (PB[0].load(Ordering::Relaxed), PB[3].load(Ordering::Relaxed))
+}
 /// Binary files of other code under a pipeline's key (made again).
 static PB_STALE: AtomicU64 = AtomicU64::new(0);
 /// Stored binaries made under another global key (the driver's: a store it no longer takes).

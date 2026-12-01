@@ -1174,11 +1174,13 @@ impl Play {
         let mut fog_presses: Vec<u64> = Vec::new();
         loop {
             if self.w.found("dsport-tour: done", m) {
+                crate::info!("prepare-play: counters at the end: {}", yield_counters());
                 self.coverage("the end");
                 return Ok(());
             }
             let n = self.w.count("dsport-tour: step", m);
             if n > seen {
+                crate::info!("prepare-play: counters at step {n}: {}", yield_counters());
                 for _ in seen..n {
                     self.done_steps = (self.done_steps + 1).min(self.total);
                 }
@@ -1202,6 +1204,7 @@ impl Play {
             }
             let l = self.w.count("dsport-tour: level", m);
             if l > levels {
+                crate::info!("prepare-play: counters at level {l}: {}", yield_counters());
                 levels = l;
                 self.coverage(&format!("level {l} starts"));
                 note_resume(RESUME_BASE.load(Relaxed) as usize + l - 1);
@@ -1295,6 +1298,23 @@ impl Play {
             crate::gpu::exec::import_backlog()
         );
     }
+}
+
+/// The pipeline and store counters so far, logged at each tour step and level (`prepare-play:
+/// counters at ...`): what each step made, its yield (the measure of the preparation's
+/// shortening, docs/SHADERS.md; from the `shader-prep` branch's 2ca6ed9d).
+fn yield_counters() -> String {
+    use crate::gpu::exec::{PIPES_CREATED, PIPES_NS};
+    let (from_store, captured) = crate::gpu::pcache::binary_counts();
+    format!(
+        "compute {} ({} ms), graphics {} ({} ms), from binaries {from_store}, new binaries {captured}, translations stored {}, specs learned {}",
+        PIPES_CREATED[0].load(Relaxed),
+        PIPES_NS[0].load(Relaxed) / 1_000_000,
+        PIPES_CREATED[1].load(Relaxed),
+        PIPES_NS[1].load(Relaxed) / 1_000_000,
+        crate::gpu::trcache::stored_count(),
+        crate::gpu::precompile::learned_count()
+    )
 }
 
 /// The levels stage's choices: `DS_PREPARE_TOUR=<camera positions a level>[:<headings>[:<dwell
