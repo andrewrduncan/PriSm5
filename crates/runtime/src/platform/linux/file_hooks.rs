@@ -79,8 +79,11 @@ pub fn note_kernel_read(base: u64, len: u64, offset: u64, result: &std::io::Resu
     if !read_history_enabled() { return; }
     let text = format!("{} at {:.0} ms, flip {}: destination {base:#x}+{len:#x}, offset {offset:#x}, result {result:?}",
         what(), crate::log::elapsed_ms(), crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+    // (`DS_LINUX_IO_HISTORY_MAX=<n>`: reads kept, 8192 by default.)
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let max = *MAX.get_or_init(|| std::env::var("DS_LINUX_IO_HISTORY_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8192).max(1));
     let mut reads = READS.lock();
-    if reads.len() >= 8192 { reads.pop_front(); }
+    if reads.len() >= max { reads.pop_front(); }
     reads.push_back(ReadNote { base, end: base.saturating_add(len), text });
 }
 pub fn read_history(address: u64) -> Vec<String> {
