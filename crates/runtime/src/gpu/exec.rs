@@ -3526,9 +3526,12 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
     // one slot), the window narrowed to the binding when the run is not.
     let mut alias = 0u64;
     if crate::sections::on() || crate::mem::view_window(start) {
-        let slot = crate::sections::alias_slot_for(start, end - start).or_else(|| {
+        // (A slot whose views map the mappings there now: an alias kept for an
+        // import after its guest view went maps the pages the title had there
+        // before, `mem::alias_slot_current`.)
+        let slot = crate::mem::alias_slot_current(start, end).or_else(|| {
             (start, end) = ((base & !(a - 1)).max(vs), (base + size).next_multiple_of(a).min(ve));
-            crate::sections::alias_slot_for(start, end - start).or_else(|| if crate::sections::on() { crate::mem::bridge_aliases(start, end) } else { None })
+            crate::mem::alias_slot_current(start, end).or_else(|| if crate::sections::on() { crate::mem::bridge_aliases(start, end) } else { None })
         });
         let Some(slot) = slot else {
             ALIAS_MISSES.fetch_add(1, Ordering::Relaxed);

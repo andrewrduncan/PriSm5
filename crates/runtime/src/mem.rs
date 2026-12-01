@@ -2740,12 +2740,20 @@ pub fn bridge_aliases(start: u64, end: u64) -> Option<u8> {
     if p < end {
         return None;
     }
-    let slot = (0..sec::ALIAS_SLOTS as u8).find(|&slot| vmas.iter().all(|v| sec::alias_covers(v.start, v.size, slot) || sec::alias_free(v.start, v.size, slot)))?;
+    let target = |v: &Vma| if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
+    // (An alias in the slot over a mapping counts only when it maps that
+    // mapping's section pages: `sections::alias_maps`.)
+    let slot = (0..sec::ALIAS_SLOTS as u8).find(|&slot| {
+        vmas.iter().all(|v| {
+            let (which, off) = target(v);
+            sec::alias_maps(v.start, v.size, slot, which, off) || sec::alias_free(v.start, v.size, slot)
+        })
+    })?;
     for v in &vmas {
-        if sec::alias_covers(v.start, v.size, slot) {
+        let (which, off) = target(v);
+        if sec::alias_maps(v.start, v.size, slot, which, off) {
             continue;
         }
-        let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
         if let Err(e) = sec::map_alias_in(v.start, v.size, which, off, slot) {
             crate::warn!("mem: bridging aliases for {start:#x}..{end:#x}: {e}");
             return None;
@@ -2756,6 +2764,32 @@ pub fn bridge_aliases(start: u64, end: u64) -> Option<u8> {
         BRIDGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Some(slot)
+}
+
+/// The alias slot whose views map guest [start, end) to the section pages
+/// its mappings have now, without a gap (`sections::alias_maps`); None when
+/// none does (or a part is not mapped).
+pub fn alias_slot_current(start: u64, end: u64) -> Option<u8> {
+    use crate::sections::{self as sec, Sec};
+    let st = MEM.lock();
+    let vmas = st.overlapping(start, end);
+    let mut p = start;
+    for v in &vmas {
+        if v.start > p || v.kind == VmaKind::Reserved {
+            return None;
+        }
+        p = v.end();
+    }
+    if p < end {
+        return None;
+    }
+    (0..sec::ALIAS_SLOTS as u8).find(|&slot| {
+        vmas.iter().all(|v| {
+            let (lo, hi) = (v.start.max(start), v.end().min(end));
+            let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
+            sec::alias_maps(lo, hi - lo, slot, which, off + (lo - v.start))
+        })
+    })
 }
 
 /// Splits the guest view of mapping `v` at `at` (`sections`): views cannot

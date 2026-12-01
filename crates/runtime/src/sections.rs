@@ -136,6 +136,12 @@ pub fn dmem_allocated(start: u64, len: u64) {
 struct Alias {
     size: u64,
     refs: u64,
+    /// The section and offset it maps (its first byte): an alias stays
+    /// mapped after its guest view went while an import may use it
+    /// (`alias_unref`), and the title may map other section pages at the
+    /// same guest addresses meanwhile (`alias_maps`).
+    sec: Sec,
+    off: u64,
 }
 
 unsafe impl Send for State {}
@@ -521,7 +527,7 @@ pub fn map_alias_in(va: u64, n: u64, sec: Sec, off: u64, slot: u8) -> Result<(),
     }
     map_view(alias_of(va, slot), n, sec, off, PAGE_READWRITE)?;
     if let Some(s) = STATE.lock().as_mut() {
-        s.aliases.insert((slot, va), Alias { size: n, refs: n });
+        s.aliases.insert((slot, va), Alias { size: n, refs: n, sec, off });
     }
     Ok(())
 }
@@ -541,6 +547,26 @@ fn covers(s: &State, slot: u8, a: u64, n: u64) -> bool {
     while p < a + n {
         match s.aliases.range(..=(slot, p)).next_back() {
             Some((&(sl, st), al)) if sl == slot && st <= p && p < st + al.size => p = st + al.size,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether alias views in `slot` cover guest [a, a+n) without a gap and map
+/// it to `sec` at `off` (its first byte), as the guest's view there does now.
+/// An alias left mapped for an import after the guest view it served went
+/// (`alias_unref`) still covers those addresses, but maps the pages the
+/// title had there before: an import made through it read them, and the
+/// GPU drew and stored stale data there (front end 2's audit, 2026-11-30:
+/// level reloads' meshes over textures that pools held before).
+pub fn alias_maps(a: u64, n: u64, slot: u8, sec: Sec, off: u64) -> bool {
+    let g = STATE.lock();
+    let Some(s) = g.as_ref() else { return false };
+    let mut p = a;
+    while p < a + n {
+        match s.aliases.range(..=(slot, p)).next_back() {
+            Some((&(sl, st), al)) if sl == slot && st <= p && p < st + al.size && al.sec == sec && al.off + (p - st) == off + (p - a) => p = st + al.size,
             _ => return false,
         }
     }
