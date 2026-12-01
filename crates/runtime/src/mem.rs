@@ -1320,6 +1320,10 @@ pub fn commit_census() -> String {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let t0 = std::time::Instant::now();
     let (mut guest, mut low, mut high, mut mapped, mut image, mut regions) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    // (`DS_MEM_TOP=1`, diagnosis: the largest committed allocations outside the guest range, by
+    // their allocation base: (committed bytes, regions, the protections seen).)
+    let top_wanted = env_is("DS_MEM_TOP", "1");
+    let mut by_base: std::collections::HashMap<u64, (u64, u32, u32)> = std::collections::HashMap::new();
     let mut a: u64 = 0x1_0000;
     let top: u64 = 0x7FFF_FFFE_0000;
     while a < top {
@@ -1330,6 +1334,12 @@ pub fn commit_census() -> String {
         let (start, size) = (info.BaseAddress as u64, info.RegionSize as u64);
         regions += 1;
         if info.State == MEM_COMMIT {
+            if top_wanted && !(GUEST_BASE..GUEST_END).contains(&start) && info.Type != MEM_IMAGE {
+                let e = by_base.entry(info.AllocationBase as u64).or_insert((0, 0, 0));
+                e.0 += size;
+                e.1 += 1;
+                e.2 |= info.Protect;
+            }
             match info.Type {
                 MEM_PRIVATE if (GUEST_BASE..GUEST_END).contains(&start) => guest += size,
                 MEM_PRIVATE if start < GUEST_BASE => low += size,
@@ -1344,8 +1354,18 @@ pub fn commit_census() -> String {
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) } != 0;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let top = if top_wanted {
+        let mut v: Vec<(u64, (u64, u32, u32))> = by_base.into_iter().collect();
+        v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        let n = v.len();
+        let shown: Vec<String> = v.iter().take(16).map(|(b, (c, r, p))| format!("{b:#x} {:.0} MiB ({r} regions, protect {p:#x})", *c as f64 / (1u64 << 20) as f64)).collect();
+        let small: u64 = v.iter().filter(|(_, (c, _, _))| *c < (16 << 20)).map(|(_, (c, _, _))| *c).sum();
+        format!("; largest of {n} allocations outside the guest range: {}; those under 16 MiB {:.2} GiB together", shown.join(", "), gib(small))
+    } else {
+        String::new()
+    };
     format!(
-        "memory: private commit {:.2} GiB, working set {:.2} GiB (Windows); committed: guest range {:.2} GiB, below it {:.2}, above it {:.2}, mapped sections {:.2}, modules {:.2} ({regions} regions, {} ms)",
+        "memory: private commit {:.2} GiB, working set {:.2} GiB (Windows); committed: guest range {:.2} GiB, below it {:.2}, above it {:.2}, mapped sections {:.2}, modules {:.2} ({regions} regions, {} ms){top}",
         if ok { gib(c.PrivateUsage as u64) } else { f64::NAN },
         if ok { gib(c.WorkingSetSize as u64) } else { f64::NAN },
         gib(guest),
