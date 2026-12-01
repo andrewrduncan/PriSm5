@@ -1837,8 +1837,13 @@ pub fn tick(app: &mut App) {
         let compiler_crash = failed && crashed_lines(app) > app.shaders.crashed_at_begin;
         if compiler_crash && retryable && app.shaders.crash_retries < MAX_CRASH_RETRIES {
             app.shaders.crash_retries += 1;
-            log(app, &format!("step {step:?} begun again: {why}, in the graphics driver's shader compiler (that pipeline is left out from now on)"));
-            app.set_status("A step of the shader preparation ended in the graphics driver's shader compiler. It runs again without that shader.");
+            log(app, &format!("step {step:?} begun again: {why}, in the graphics driver's shader compiler (that pipeline is left out from now on; {} of {MAX_CRASH_RETRIES})", app.shaders.crash_retries));
+            // (The count shown: the same line again and again looked like a loop that never ends,
+            // issue #23.)
+            app.set_status(&format!(
+                "The graphics driver's shader compiler crashed on a shader ({} of at most {MAX_CRASH_RETRIES} times). The preparation goes on without it.",
+                app.shaders.crash_retries
+            ));
             // (A part goes on from the level it reached, that shader left out; a new game runs
             // again without its background list, `newgame_no_list`.)
             app.shaders.resuming = matches!(step, Step::Levels(_));
@@ -1849,6 +1854,22 @@ pub fn tick(app: &mut App) {
             if begin(app, step) {
                 return;
             }
+        }
+        // (The driver's compiler crashed on more shaders than a preparation leaves out: it ends
+        // here, said plainly, and the game can be played. Until 2026-12-01 such a step was begun
+        // again as an ordinary failure, with the same line each time: issue #23's RTX 2060.)
+        if compiler_crash && retryable {
+            record_outcome(app, &format!("the graphics driver's shader compiler crashed {MAX_CRASH_RETRIES} times and once more ({why})"));
+            finish(app, None);
+            app.set_status("The graphics driver's shader compiler keeps crashing, so the shader preparation stopped. Updating the graphics driver may fix it.");
+            let t = "The graphics driver's shader compiler keeps crashing, so the shader preparation stopped.
+
+Updating the graphics driver may fix it. Then press Prepare now on the Shaders page. You can play now.";
+            unsafe { ui::message(app.hwnd, t, crate::TITLE, windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING | windows_sys::Win32::UI::WindowsAndMessaging::MB_OK) };
+            if std::mem::take(&mut app.shaders.play_after) {
+                crate::start_game(app);
+            }
+            return;
         }
         if failed && !compiler_crash && app.shaders.last_failed {
             record_outcome(app, &format!("its steps kept failing, the last because {why}"));
