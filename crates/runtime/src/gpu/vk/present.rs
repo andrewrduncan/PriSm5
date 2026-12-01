@@ -60,6 +60,12 @@ struct Presenter {
     perf_box: Option<TextBox>,
     /// The last present's id on this swapchain (`DS_PRESENT_STATS=1`: `waiter`).
     present_id: u64,
+    /// Presents and acquires in a row that failed with a result other than the swapchain's own
+    /// (out of date, suboptimal, exclusive fullscreen lost) while the GPU worked on (`refused`).
+    failing: u32,
+    /// The recoveries tried for them this session, and the earliest time of the next.
+    recoveries: u32,
+    next_try: Option<std::time::Instant>,
 }
 
 /// On-screen frame times (`DS_PRESENT_STATS=1`): each present's id goes to a thread that waits
@@ -385,6 +391,103 @@ pub enum Source {
     Pixels { data: Vec<u8>, width: u32, height: u32 },
 }
 
+/// Exclusive fullscreen given up for the session: its recoveries did not bring the frames back
+/// (`refused`); the window shows them as borderless fullscreen.
+static EXCLUSIVE_GIVEN_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The exclusive fullscreen the swapchain should hold: the window's wish, unless given up.
+fn exclusive_target() -> Option<isize> {
+    if EXCLUSIVE_GIVEN_UP.load(std::sync::atomic::Ordering::Relaxed) || ctx().fse.is_none() {
+        return None;
+    }
+    window::exclusive_wanted()
+}
+
+/// `DS_SIM_PRESENT_LOST=<frame>[:<count>]` (a test of issue #1's frozen picture): from that
+/// presenter frame the presents report the device lost (made all the same, so the swapchain's
+/// images come back as the player's did through 303 refused presents), until a recovery
+/// (count 0, as the player's driver did until the game left exclusive fullscreen and came back)
+/// or for `count` frames whatever is done (a fault that stays: the give-up path).
+fn sim_present_lost(frame: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SIM: std::sync::OnceLock<Option<(usize, u32)>> = std::sync::OnceLock::new();
+    let Some((from, count)) = *SIM.get_or_init(|| {
+        let v = std::env::var("DS_SIM_PRESENT_LOST").ok()?;
+        let (f, n) = v.trim().split_once(':').unwrap_or((v.trim(), "0"));
+        Some((f.parse().ok()?, n.parse().ok()?))
+    }) else {
+        return false;
+    };
+    if frame < from || SIM_CURED.load(Relaxed) {
+        return false;
+    }
+    count == 0 || SIM_COUNT.fetch_add(1, Relaxed) < count
+}
+static SIM_CURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SIM_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Frames failed in a row before a recovery is tried, and the longest pause between two.
+const REFUSED_FRAMES: u32 = 3;
+const RECOVERY_MAX_GAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// Recoveries of exclusive fullscreen tried before it is given up for the session.
+const EXCLUSIVE_TRIES: u32 = 3;
+
+/// A present or acquire failed with `e`, not the swapchain's own result (issue #1: an RTX 4090's
+/// presents in exclusive fullscreen with HDR reported the device lost for 24 s while the GPU
+/// worked on, and only leaving exclusive fullscreen for the desktop and coming back brought the
+/// frames back; FINDINGS.md 2026-11-24 morning). After a few such frames the swapchain is made
+/// again with exclusive fullscreen given up and taken anew, paced (2 s, then twice as long each
+/// time up to 30 s: each new swapchain waits for an idle queue); after `EXCLUSIVE_TRIES` that do
+/// not help, the session goes on in borderless fullscreen. Nothing while the device itself is lost.
+fn refused(p: &mut Presenter, what: &str, e: vk::Result) {
+    use std::sync::atomic::Ordering::Relaxed;
+    p.failing += 1;
+    if p.failing <= 3 || p.failing % 300 == 0 {
+        crate::error!("{what}: {e} ({} in a row)", p.failing);
+    }
+    if crate::gpu::exec::DEVICE_LOST.load(Relaxed) || p.failing < REFUSED_FRAMES {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if p.next_try.is_some_and(|t| now < t) {
+        return;
+    }
+    let c = ctx();
+    if p.exclusive.is_some() && p.recoveries >= EXCLUSIVE_TRIES {
+        EXCLUSIVE_GIVEN_UP.store(true, Relaxed);
+        crate::warn!("present: the driver still takes no frames after {} times exclusive fullscreen was given up and taken again: borderless fullscreen for this session", p.recoveries);
+    } else if let (Some(f), Some(_)) = (c.fse.as_ref(), p.exclusive) {
+        // (Given up here, so the new swapchain takes it anew rather than inheriting it.)
+        let r = unsafe { f.release_full_screen_exclusive_mode(p.swapchain) };
+        crate::warn!(
+            "present: the driver takes no frames ({e}, {} in a row): exclusive fullscreen given up and taken again with a new swapchain (try {}{})",
+            p.failing,
+            p.recoveries + 1,
+            r.err().map(|e| format!("; its release: {e}")).unwrap_or_default()
+        );
+    } else {
+        crate::warn!("present: the driver takes no frames ({e}, {} in a row): a new swapchain (try {})", p.failing, p.recoveries + 1);
+    }
+    p.recoveries += 1;
+    p.next_try = Some(now + std::time::Duration::from_secs(1u64 << p.recoveries.min(5)).min(RECOVERY_MAX_GAP));
+    SIM_CURED.store(true, Relaxed);
+    window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A frame shown: the presents' failures, if any, are over.
+fn shown(p: &mut Presenter) {
+    if p.failing > 0 {
+        crate::info!(
+            "present: frames shown again after {} refused ({} recoveries this session{})",
+            p.failing,
+            p.recoveries,
+            if p.exclusive.is_some() { ", exclusive fullscreen" } else { "" }
+        );
+        p.failing = 0;
+        p.next_try = None;
+    }
+}
+
 unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
     let c = ctx();
     unsafe {
@@ -449,7 +552,7 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         // Exclusive fullscreen: held by the swapchain when the window asks for it (the PC tab's
         // Fullscreen), and never taken by the driver on its own for a window or borderless
         // fullscreen (a driver may change a display's mode for a window that covers it).
-        let exclusive = if c.fse.is_some() { window::exclusive_wanted() } else { None };
+        let exclusive = exclusive_target();
         let mut fse_info = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(if exclusive.is_some() {
             vk::FullScreenExclusiveEXT::APPLICATION_CONTROLLED
         } else {
@@ -514,12 +617,39 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
                 m.set_hdr_metadata(&[sc], &[md]);
             }
         }
-        p.images = c.swapchain_d.get_swapchain_images(sc).map_err(|e| format!("swapchain images: {e}"))?;
+        // (The images and their semaphores made before the presenter takes them: a failure here
+        // leaves no swapchain rather than one whose images outnumber their semaphores, which the
+        // next present indexed; the review of 2026-11-24.)
+        let made = (|| -> Result<(Vec<vk::Image>, Vec<vk::Semaphore>), String> {
+            let images = c.swapchain_d.get_swapchain_images(sc).map_err(|e| format!("swapchain images: {e}"))?;
+            let mut done = Vec::with_capacity(images.len());
+            for _ in 0..images.len() {
+                match c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) {
+                    Ok(s) => done.push(s),
+                    Err(e) => {
+                        for s in done {
+                            c.device.destroy_semaphore(s, None);
+                        }
+                        return Err(format!("swapchain semaphores: {e}"));
+                    }
+                }
+            }
+            Ok((images, done))
+        })();
+        let (images, done) = match made {
+            Ok(v) => v,
+            Err(e) => {
+                c.swapchain_d.destroy_swapchain(sc, None);
+                p.swapchain = vk::SwapchainKHR::null();
+                p.images.clear();
+                p.exclusive = None;
+                return Err(e);
+            }
+        };
+        p.images = images;
+        p.done = done;
         p.format = fmt.format;
         p.extent = extent;
-        for _ in 0..p.images.len() {
-            p.done.push(c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?);
-        }
         p.exclusive = None;
         if let (Some(f), Some(mon)) = (c.fse.as_ref(), exclusive) {
             match f.acquire_full_screen_exclusive_mode(sc) {
@@ -831,6 +961,9 @@ pub fn init(title: &str) -> Result<(), String> {
             text_box: None,
             perf_box: None,
             present_id: 0,
+            failing: 0,
+            recoveries: 0,
+            next_try: None,
         };
         super::framewatch::init_from_env();
         create_swapchain(&mut p)?;
@@ -879,14 +1012,26 @@ pub fn present(src: Source) -> bool {
             }
         }
         // The window's exclusive fullscreen changed (Alt+Tab, the mode): a new swapchain.
-        if window::exclusive_wanted() != p.exclusive && c.fse.is_some() {
+        if exclusive_target() != p.exclusive && c.fse.is_some() {
+            window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        // (No swapchain after a failed creation: tried again at the recoveries' pace.)
+        if p.swapchain == vk::SwapchainKHR::null() && !p.next_try.is_some_and(|t| std::time::Instant::now() < t) {
             window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         if window::RESIZED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             if let Err(e) = create_swapchain(p) {
                 crate::debug!("swapchain recreate: {e}");
+                if p.swapchain == vk::SwapchainKHR::null() {
+                    crate::error!("present: no swapchain ({e}): tried again shortly");
+                    p.recoveries += 1;
+                    p.next_try = Some(std::time::Instant::now() + std::time::Duration::from_secs(1u64 << p.recoveries.min(5)).min(RECOVERY_MAX_GAP));
+                }
                 return false;
             }
+        }
+        if p.swapchain == vk::SwapchainKHR::null() {
+            return false;
         }
         let f = p.frame % FRAMES;
         p.frame += 1;
@@ -901,7 +1046,7 @@ pub fn present(src: Source) -> bool {
                 return false;
             }
             Err(e) => {
-                crate::error!("acquire: {e}");
+                refused(p, "acquire", e);
                 return false;
             }
         };
@@ -1078,7 +1223,8 @@ pub fn present(src: Source) -> bool {
         }
         let q = c.queue.lock();
         // (Through Streamline's present once DLSS runs: its per-frame bookkeeping.)
-        let presented = match crate::gpu::upscale::present_hook() {
+        let presented = {
+            match crate::gpu::upscale::present_hook() {
             Some(f) => {
                 let _call = crate::gpu::upscale::sl_present_call();
                 let r = f(*q, &pi);
@@ -1090,8 +1236,12 @@ pub fn present(src: Source) -> bool {
                 }
             }
             None => c.swapchain_d.queue_present(*q, &pi),
+            }
         };
         drop(q);
+        // (The simulated refusal: the frame presented, so its image goes back to the swapchain
+        // and the acquires go on as the player's did, and reported refused.)
+        let presented = if sim_present_lost(p.frame) { Err(vk::Result::ERROR_DEVICE_LOST) } else { presented };
         if pw && presented.is_ok() {
             use ash::vk::Handle;
             let mut tx = PW_TX.lock();
@@ -1105,9 +1255,12 @@ pub fn present(src: Source) -> bool {
             }
         }
         match presented {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst),
-            Err(e) => crate::error!("present: {e}"),
+            Ok(false) => shown(p),
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => {
+                shown(p);
+                window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst)
+            }
+            Err(e) => refused(p, "present", e),
         }
     }
     true

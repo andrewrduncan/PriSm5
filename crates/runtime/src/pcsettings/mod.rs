@@ -303,6 +303,12 @@ pub fn game_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("None"), s("5%"), s("10%"), s("15%"), s("20%")], 0),
         },
         Item {
+            id: s("HudArea"),
+            label: s("HUD Area"),
+            tooltip: s("Keeps the HUD in the middle of a wide screen, from the next start."),
+            kind: ItemKind::Choice(vec![s("Full Width"), s("16:9"), s("21:9")], 0),
+        },
+        Item {
             id: s("ButtonPrompts"),
             label: s("Button Prompts"),
             tooltip: s("Which buttons the game shows. Automatic follows the device you use."),
@@ -521,6 +527,18 @@ pub fn safe_area() -> Option<f32> {
 /// HUD Margin's safe-area ratios (the title draws its HUD inside that part of the screen).
 pub const HUD_MARGINS: [f32; 5] = [1.0, 0.95, 0.9, 0.85, 0.8];
 
+/// HUD Area's shapes (issue #33): the whole width, 16:9, 21:9 (the Aspect Ratio option's 21:9).
+pub const HUD_AREAS: [f32; 3] = [0.0, 16.0 / 9.0, 64.0 / 27.0];
+
+/// The share of the output's width the HUD keeps to (HUD Area, read when the HUD file loads);
+/// None when it has the whole width (Full Width, or an output no wider than the area).
+fn hud_area_fraction() -> Option<f32> {
+    let a = *HUD_AREAS.get(store::value("Setting_PC_HudArea").unwrap_or(0) as usize)?;
+    let (w, h) = crate::dispmode::output_size();
+    let k = a / (w as f32 / h as f32);
+    (a > 0.0 && k < 0.99).then_some(k)
+}
+
 /// The region value the game reads as `userDefinedParam1` once at boot (its release's own from
 /// param.json, `own`: 2 in the European release), which picks the language list of its Language
 /// settings (issue #29, each value's list read in its menu on 2026-12-01): 1 English, French,
@@ -570,7 +588,7 @@ pub fn state_report() {
         format!("MouseMotionBlur {} (in effect {})", v("MouseMotionBlur"), MOUSE_BLUR.load(Relaxed)),
         format!("PerfOverlay {} ({})", v("PerfOverlay"), crate::perfhud::status()),
         format!("UiSize {} (scale {:.2})", v("UiSize"), ui_size()),
-        format!("HudMargin {} (safe area {:?})", v("HudMargin"), safe_area()),
+        format!("HudMargin {} (safe area {:?}), HudArea {} (fraction {:?})", v("HudMargin"), safe_area(), v("HudArea"), hud_area_fraction()),
         format!("ButtonPrompts {} (in effect {})", v("ButtonPrompts"), prompts::MODE.load(Relaxed)),
         format!("SkipIntro {} / PadSpeaker {} / SaveFolder {} / ImportSaves {} / LanguageRegion {}", v("SkipIntro"), v("PadSpeaker"), v("SaveFolder"), v("ImportSaves"), v("LanguageRegion")),
     ];
@@ -813,6 +831,20 @@ pub fn generated(guest: &str) -> Option<Arc<Vec<u8>>> {
             }
             Err(e) => {
                 crate::warn!("wide screen: {guest} not adapted: {e}");
+                Ok(d)
+            }
+        },
+        (b, _) => b,
+    };
+    // HUD Area: the HUD's edge-anchored scenes in the middle of a wide output.
+    let built = match (built, hud_area_fraction()) {
+        (Ok(d), Some(k)) if guest == HUD => match wide::hud_area(&d, k) {
+            Ok((out, scenes)) => {
+                crate::info!("hud area: {} of the output's width for {}", k, scenes.join(", "));
+                Ok(out)
+            }
+            Err(e) => {
+                crate::warn!("hud area: the HUD keeps the whole width ({e})");
                 Ok(d)
             }
         },

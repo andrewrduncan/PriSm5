@@ -638,6 +638,13 @@ fn cheap_first() -> bool {
 /// [made from the driver's cache, asked and not there, ns spent on the hits, ns on the misses].
 static CHEAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// The launcher's store check and probe (`pb_check`) test the stored binaries themselves, so
+/// the driver's cache is not asked first there: it holds the check's pipelines from the write
+/// step, served them, and the check took the binaries it never read for stale (status 21 at
+/// every preparation, the probe unable to see a refusing driver; the full preparation of
+/// 2026-12-01 night).
+static NO_CHEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 thread_local! {
     /// What this thread is having the driver compile (`Crumb`): named in the log when the
     /// driver faults inside it (`exception::veh_body`; the driver's compiler crashed so in
@@ -1171,7 +1178,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
     };
     let path = BIN_DIR.get().map(|dir| dir.join(format!("{kind}{key:016x}.pb")));
     // The cheaper live form first, for a pipeline the store holds (`cheap_first`).
-    if cheap_first() && path.as_ref().is_some_and(|p| p.exists()) && !sim_refuse() {
+    if cheap_first() && !NO_CHEAP.load(Ordering::Relaxed) && path.as_ref().is_some_and(|p| p.exists()) && !sim_refuse() {
         let t = std::time::Instant::now();
         CREATING.fetch_add(1, Ordering::Relaxed);
         let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None, fail_on_compile: true });
@@ -1647,6 +1654,7 @@ pub fn pb_check(phase: &str) -> i32 {
         return crate::EXIT_NO_GPU as i32;
     }
     let c = ctx();
+    NO_CHEAP.store(true, Ordering::Relaxed);
     // (`probe`, the launcher's at its start once a store is prepared: a read that changes nothing,
     // to find a store whose pipelines the driver no longer takes; 2026-11-20 night: this PC's
     // driver refused ~3,400 stored pipelines, binaries and cache data alike, after a Windows

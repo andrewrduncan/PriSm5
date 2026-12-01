@@ -16,6 +16,8 @@
   says so in its log (issue #38).
 - The Shaders page can move prepared shaders and logs to another drive or folder (issues #19 and
   #41). If that drive is missing later, the launcher and the game say so.
+- HUD Area in the PC settings keeps the HUD in the middle of a wide screen, in a 16:9 or 21:9
+  area (issue #33). It applies from the next start.
 - Language Region in the PC settings picks which of the game's language lists Settings > Language
   offers, from the next start (issue #29). Asia's list has Thai, Korean and Chinese, Japan's has
   Japanese. The game files of every release hold them all.
