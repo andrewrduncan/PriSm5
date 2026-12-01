@@ -3202,7 +3202,9 @@ impl Exec {
         let mut bounds = std::mem::take(&mut self.draw_bounds);
         bounds.clear();
         let mut sgpr_at = [0u64; 2];
-        let mut sgpr_ring = vk::Buffer::null();
+        // Each stage's SGPR data ring (the one it binds: a stage's data goes to the system ring
+        // when the video-memory ring is full, so the two can differ).
+        let mut sgpr_rings = [vk::Buffer::null(); 2];
         let mut notes: [Option<([u64; 3], bool)>; 2] = [None; 2];
         // A buffer-delta draw's images and samplers are the last draw's
         // while their memos' generations and the frame hold.
@@ -3267,7 +3269,7 @@ impl Exec {
             }
             let (ring, at) = self.bind_sgpr(p, &mut b)?;
             sgpr_at[k] = at;
-            sgpr_ring = ring;
+            sgpr_rings[k] = ring;
             bounds.push(b);
             lap.mark(10 + k.min(1));
         }
@@ -3741,7 +3743,8 @@ impl Exec {
                 // A GPU-resolved pair's run: its later draws are appended from
                 // this draw's bound SGPR data.
                 let gpu_run = gpu_pair.as_ref().map(|d| Box::new(GpuDrawRun::new((vs_addr, ps_addr), d, &vs, ps.as_ref().unwrap(), [cp.reg(Space::Sh, 0x8B), cp.reg(Space::Sh, 0x0B)], base_slot, self.fe2_run_want())));
-                self.draw_run_open(cmd, layout, a, base_vertex, index, sgpr_ring, sgpr_at, appendable, gpu_run)?;
+                let ps_ring = if sgpr_rings[1] == vk::Buffer::null() { sgpr_rings[0] } else { sgpr_rings[1] };
+                self.draw_run_open(cmd, layout, a, base_vertex, index, [sgpr_rings[0], ps_ring], sgpr_at, appendable, gpu_run)?;
             } else {
             match a.index {
                 Some((_, size)) if snap.is_some() => {
@@ -3940,7 +3943,11 @@ pub(crate) struct DrawRun {
     /// until the full draw that opened it was recorded to its end.
     uses: u64,
     fresh: bool,
+    /// The vertex stage's SGPR data ring (its count, arguments and table are there: the vertex
+    /// stage reads its table entry through its own binding of that ring) and the pixel stage's
+    /// (the ring its data is in, which it binds).
     ring: vk::Buffer,
+    ps_ring: vk::Buffer,
     count: *mut u32,
     args: *mut u32,
     table: *mut u32,
@@ -4120,7 +4127,12 @@ impl Exec {
     /// each draw's first index its byte offset from there / size (at its own
     /// offset and not appendable if not a multiple), one indirect-count draw.
     #[allow(clippy::too_many_arguments)]
-    fn draw_run_open(&mut self, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, a: &DrawArgs, base_vertex: i32, index: Option<(vk::Buffer, u64, u32)>, ring: vk::Buffer, at: [u64; 2], appendable: bool, gpu: Option<Box<GpuDrawRun>>) -> Result<(), String> {
+    fn draw_run_open(&mut self, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, a: &DrawArgs, base_vertex: i32, index: Option<(vk::Buffer, u64, u32)>, rings: [vk::Buffer; 2], at: [u64; 2], appendable: bool, gpu: Option<Box<GpuDrawRun>>) -> Result<(), String> {
+        // (The table in the vertex stage's ring: before 2026-12-01 it went to the pixel stage's,
+        // the ring its data happened to land in; when the 512 KiB video-memory ring filled
+        // between the two stages, the vertex stage read its table entry from the other ring and
+        // its draws read wild addresses: FINDINGS.md 2026-12-01 "Item runs".)
+        let [ring, ps_ring] = rings;
         let which = if self.slots[self.cur].rings[1].is_some_and(|r| r.0 == ring) { 1 } else { 0 };
         let rec = if index.is_some() { 5u64 } else { 4 };
         let mut max = DRAW_RUN_MAX as u64;
@@ -4218,6 +4230,7 @@ impl Exec {
                 uses: 0,
                 fresh: true,
                 ring,
+                ps_ring,
                 count,
                 args,
                 table,
@@ -4383,17 +4396,18 @@ impl Exec {
         }
         mark(3);
         // Both stages' SGPR data: the run's first draw's with this draw's
-        // user data, in the run's ring (the stages bind it whole).
-        let which = if self.slots[self.cur].rings[1].is_some_and(|x| x.0 == r.ring) { 1 } else { 0 };
+        // user data, each in its stage's ring (the stages bind them whole).
         let mut items = [0u64; 2];
         for k in 0..2 {
+            let want = if k == 0 { r.ring } else { r.ps_ring };
+            let which = if self.slots[self.cur].rings[1].is_some_and(|x| x.0 == want) { 1 } else { 0 };
             let bytes = 4 * g.templates[k].len() as u64;
             let Some(off) = self.ring_alloc(which, bytes) else {
                 stats[3].fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             };
             let Some((ring, rp)) = self.slots[self.cur].rings[which] else { return Ok(None) };
-            if ring != r.ring {
+            if ring != want {
                 stats[3].fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
