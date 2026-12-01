@@ -416,8 +416,12 @@ pub fn apply() {
     let factor = UPSCALE_FACTORS.get(get("UpscaleMode").unwrap_or(1) as usize).copied().unwrap_or(150);
     crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
     // The window: applied when it changes (the window opens with it, `window_mode`).
+    // `DS_FULLSCREEN` (0, 1 or 2; test runs) holds over the setting for the whole run, not only
+    // at the window's opening: until 2026-12-01 the first application here turned a test's
+    // window (`DS_FULLSCREEN=0`) into the dev settings' exclusive fullscreen on the user's screen.
     static WINDOW_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-    if let Some(m) = get("WindowMode") {
+    let forced = std::env::var("DS_FULLSCREEN").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    if let Some(m) = forced.or_else(|| get("WindowMode")) {
         if WINDOW_MODE.swap(m, std::sync::atomic::Ordering::Relaxed) != m {
             crate::gpu::vk::window::set_window_mode(m.min(2));
         }
