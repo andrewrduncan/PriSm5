@@ -418,10 +418,14 @@ fn sim_present_lost(frame: usize) -> bool {
     }) else {
         return false;
     };
-    if frame < from || SIM_CURED.load(Relaxed) {
+    if frame < from {
         return false;
     }
-    count == 0 || SIM_COUNT.fetch_add(1, Relaxed) < count
+    // (Cured by a recovery only without a count: with one it stays its frames whatever is done.)
+    if count == 0 {
+        return !SIM_CURED.load(Relaxed);
+    }
+    SIM_COUNT.fetch_add(1, Relaxed) < count
 }
 static SIM_CURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SIM_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
