@@ -1770,6 +1770,9 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         );
         let r = crate::gpu::pcache::create_with('g', hkey, fp, |via| {
             let mut gpci = gpci;
+            if via.fail_on_compile {
+                gpci = gpci.flags(gpci.flags | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
+            }
             let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(gpci.flags.as_raw() as u64 | crate::gpu::vk::pbin::CAPTURE_DATA));
             if via.capture {
                 gpci = gpci.push_next(&mut f2);
@@ -1779,7 +1782,11 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
                 bi = crate::gpu::vk::pbin::BinaryInfo { s_type: crate::gpu::vk::pbin::ST_BINARY_INFO, p_next: gpci.p_next, binary_count: b.len() as u32, p_binaries: b.as_ptr() };
                 gpci.p_next = &bi as *const crate::gpu::vk::pbin::BinaryInfo as *const std::ffi::c_void;
             }
-            c.device.create_graphics_pipelines(via.cache, &[gpci], None).map(|v| v[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"))
+            match c.device.create_graphics_pipelines(via.cache, &[gpci], None) {
+                Ok(v) => Ok(v[0]),
+                Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => Err(crate::gpu::pcache::COMPILE_REQUIRED.to_string()),
+                Err((_, e)) => Err(format!("graphics pipeline: {e}")),
+            }
         });
         for (_, m) in modules {
             c.device.destroy_shader_module(m, None);

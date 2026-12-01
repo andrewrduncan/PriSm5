@@ -605,12 +605,32 @@ pub fn stored_cheap(kind: char, key: u64) -> bool {
 /// How `create_with` has a pipeline made: through `cache`, with its
 /// binaries captured (VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR in a
 /// VkPipelineCreateFlags2CreateInfoKHR with the create info's own flags),
-/// or from `binaries` (a VkPipelineBinaryInfoKHR in its chain, no cache).
+/// or from `binaries` (a VkPipelineBinaryInfoKHR in its chain, no cache);
+/// `fail_on_compile`: only from the driver's own cache
+/// (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT), else the
+/// creator answers `COMPILE_REQUIRED` (`cheap_first`).
 pub struct Via<'a> {
     pub cache: vk::PipelineCache,
     pub capture: bool,
     pub binaries: Option<&'a [super::vk::pbin::Binary]>,
+    pub fail_on_compile: bool,
 }
+
+/// A creator's answer when `Via::fail_on_compile` found no pipeline in the driver's cache.
+pub const COMPILE_REQUIRED: &str = "compile required";
+
+/// The cheaper live form (`DS_PIPE_CHEAP`, default on; FINDINGS.md 2026-12-01 "Issue #38's commit
+/// and the stutter after a preparation"): a stored pipeline is asked of the driver's own cache
+/// first, without its binaries and without a compile (0.78 MiB of the driver's host memory while
+/// it lives on driver 621.40 and 0.47 on 621.24, against 1.31 and 2.65 made from binaries, and no
+/// file read), and made from its binaries only when the driver's cache lacks it.
+fn cheap_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PIPE_CHEAP").map_or(true, |v| v.trim() != "0"))
+}
+
+/// [made from the driver's cache, asked and not there, ns spent on the hits, ns on the misses].
+static CHEAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 thread_local! {
     /// What this thread is having the driver compile (`Crumb`): named in the log when the
@@ -1141,9 +1161,31 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
         }
     }
     let Some(pb) = ctx().pbin.as_ref() else {
-        return with_cache(kind, key, |cache| create(Via { cache, capture: false, binaries: None }));
+        return with_cache(kind, key, |cache| create(Via { cache, capture: false, binaries: None, fail_on_compile: false }));
     };
     let path = BIN_DIR.get().map(|dir| dir.join(format!("{kind}{key:016x}.pb")));
+    // The cheaper live form first, for a pipeline the store holds (`cheap_first`).
+    if cheap_first() && path.as_ref().is_some_and(|p| p.exists()) && !sim_refuse() {
+        let t = std::time::Instant::now();
+        CREATING.fetch_add(1, Ordering::Relaxed);
+        let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None, fail_on_compile: true });
+        CREATING.fetch_sub(1, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
+        match r {
+            Ok(pipe) => {
+                CHEAP[0].fetch_add(1, Ordering::Relaxed);
+                CHEAP[2].fetch_add(ns, Ordering::Relaxed);
+                if let Some(p) = &path {
+                    touch_later(p);
+                }
+                return Ok(pipe);
+            }
+            Err(_) => {
+                CHEAP[1].fetch_add(1, Ordering::Relaxed);
+                CHEAP[3].fetch_add(ns, Ordering::Relaxed);
+            }
+        }
+    }
     // (Under the validation layer the driver refuses some graphics
     // pipelines' binaries that it takes without the layer (2026-11-08
     // night): such a boot keeps the files as they are.)
@@ -1168,7 +1210,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
                     PB[8].fetch_add(tb.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     let tc = std::time::Instant::now();
                     CREATING.fetch_add(1, Ordering::Relaxed);
-                    let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: Some(&handles) });
+                    let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: Some(&handles), fail_on_compile: false });
                     CREATING.fetch_sub(1, Ordering::Relaxed);
                     PB[9].fetch_add(tc.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     let td = std::time::Instant::now();
@@ -1196,7 +1238,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
                     }
                     if keep {
                         CREATING.fetch_add(1, Ordering::Relaxed);
-                        let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None });
+                        let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None, fail_on_compile: false });
                         CREATING.fetch_sub(1, Ordering::Relaxed);
                         return r;
                     }
@@ -1210,7 +1252,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
     // when it holds it, `pbin::Fns::probe`, gives the same.)
     CREATING.fetch_add(1, Ordering::Relaxed);
     sim_compile_delay();
-    let r = create(Via { cache: vk::PipelineCache::null(), capture: true, binaries: None });
+    let r = create(Via { cache: vk::PipelineCache::null(), capture: true, binaries: None, fail_on_compile: false });
     CREATING.fetch_sub(1, Ordering::Relaxed);
     // (A compile whose driver stopped on a debug break that was stepped over: made for this
     // session, its binaries not kept, as the break may have been an assertion.)
@@ -1405,7 +1447,11 @@ pub fn status() -> String {
             String::new()
         } else {
             format!(
-                "    pipeline binaries: {} pipelines made from them ({:.0} us each: file {:.0}, binary objects {:.0}, pipeline {:.0}, destroy {:.0}), {} refused or failed, {} of other code; {} captured ({} MiB, {:.0} us each), {} captures failed\n",
+                "    pipeline binaries: {} stored pipelines made from the driver's own cache ({:.0} us each; {} not there, {:.0} us each to ask), {} pipelines made from them ({:.0} us each: file {:.0}, binary objects {:.0}, pipeline {:.0}, destroy {:.0}), {} refused or failed, {} of other code; {} captured ({} MiB, {:.0} us each), {} captures failed\n",
+                CHEAP[0].load(Ordering::Relaxed),
+                CHEAP[2].load(Ordering::Relaxed) as f64 / CHEAP[0].load(Ordering::Relaxed).max(1) as f64 / 1000.0,
+                CHEAP[1].load(Ordering::Relaxed),
+                CHEAP[3].load(Ordering::Relaxed) as f64 / CHEAP[1].load(Ordering::Relaxed).max(1) as f64 / 1000.0,
                 b[0],
                 b[1] as f64 / b[0].max(1) as f64 / 1000.0,
                 b[7] as f64 / b[0].max(1) as f64 / 1000.0,
