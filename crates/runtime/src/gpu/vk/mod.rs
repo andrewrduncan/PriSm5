@@ -1063,7 +1063,14 @@ fn init_inner() -> Result<(), String> {
             }
         }
         init_stage(3);
-        let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
+        // (CUDA's address-space window free for it: NVIDIA's driver starts CUDA here when DLSS's
+        // VK_NVX_binary_import is on, `mem::with_cuda_window`.)
+        // (On DLSS's trial while its extensions are on: `upscale::device_call`.)
+        let device = {
+            let _trial = crate::gpu::upscale::device_call();
+            crate::mem::with_cuda_window("the game's Vulkan device", || instance.create_device(pdev, &dci, None))
+        }
+        .map_err(|e| format!("vkCreateDevice: {e}"))?;
         // The upscalers get the device (Streamline's DLSS starts on a thread of its own).
         crate::gpu::upscale::device_created(&instance, pdev, &device, qf, qci.iter().find(|q| q.queue_family_index == qf).map_or(1, |q| q.queue_count));
         // Its command functions go through deferred recording's (`defer`).

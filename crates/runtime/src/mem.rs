@@ -1,4 +1,4 @@
-//! Guest virtual memory.
+﻿//! Guest virtual memory.
 //!
 //! The PS4 address range used by the guest is reserved once in the host process
 //! and pages are committed/decommitted at 4 KiB granularity inside it, so guest
@@ -1009,9 +1009,177 @@ pub fn reserve_guest_range_early() {
         }
         reserve_guest_range_once();
         if RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
+            cuda_guard_start();
             return;
         }
     }
+}
+
+/// CUDA's window (FINDINGS.md 2026-12-01 "CUDA's window"): NVIDIA's driver starts CUDA inside
+/// vkCreateDevice when VK_NVX_binary_import is on (DLSS needs it, so every start on an NVIDIA card
+/// with DLSS installed), and CUDA takes a block of at least 4 GiB on a 4 GiB boundary at or above
+/// 8 GiB, or the driver ends the process inside vkCreateDevice. The guest range takes 16 GiB to
+/// 8 TiB, and the process's other memory fills the address space bottom-up (the heap's segments,
+/// hinted into the guest range, land low too), so only [8, 12) and [12, 16) GiB can hold that
+/// block, and on a player's laptop both were taken by the device's creation (every start ended
+/// there, with RivaTuner's layer on the stack). The window is reserved at the start beside the
+/// guest range, so nothing else of the process lands in it, and opened only around the calls that
+/// start CUDA (`with_cuda_window`), until CUDA's block is there. With it a spare of up to 2 GiB
+/// below 8 GiB: the driver reserves ~1 GiB bottom-up inside vkCreateDevice before CUDA's block,
+/// which went into the window when nothing below 8 GiB was free (`DS_SIM_LOW_VA=16`: CUDA then
+/// took [12, 16) GiB); released with the window, the spare takes it instead.
+const CUDA_LO: u64 = 0x2_0000_0000; // 8 GiB
+const CUDA_HI: u64 = GUEST_BASE; // 16 GiB
+const CUDA_BLOCK: u64 = 0x1_0000_0000; // 4 GiB
+const CUDA_SPARE: u64 = 0x8000_0000; // 2 GiB
+/// The guard's pieces (base, size), kept without allocating: the window's free runs, then the
+/// spare.
+const CUDA_PIECES: usize = 16;
+static CUDA_GUARD: [std::sync::atomic::AtomicU64; 2 * CUDA_PIECES] = [const { std::sync::atomic::AtomicU64::new(0) }; 2 * CUDA_PIECES];
+static CUDA_GUARD_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The guard was made at the start (the bytes it held then: `CUDA_AT_START`).
+static CUDA_MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CUDA_AT_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// CUDA's block is there: the window is the process's like any other memory from then on.
+static CUDA_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The guard, once, beside the guest range (`reserve_guest_range_early`). Allocates nothing.
+fn cuda_guard_start() {
+    if CUDA_MADE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    CUDA_AT_START.store(cuda_guard_make(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Reserves the window's free runs and the spare (at most `CUDA_PIECES` pieces): the window's
+/// bytes held. Allocates nothing.
+fn cuda_guard_make() -> u64 {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let query = |a: u64| {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        (unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0).then(|| (info.BaseAddress as u64, info.BaseAddress as u64 + info.RegionSize as u64, info.State == MEM_FREE))
+    };
+    let mut n = CUDA_GUARD_N.load(Relaxed);
+    let keep = |s: u64, len: u64, n: &mut usize| {
+        if *n < CUDA_PIECES && len > 0 && !unsafe { VirtualAlloc(s as _, len as usize, MEM_RESERVE, PAGE_NOACCESS) }.is_null() {
+            CUDA_GUARD[2 * *n].store(s, Relaxed);
+            CUDA_GUARD[2 * *n + 1].store(len, Relaxed);
+            *n += 1;
+            return len;
+        }
+        0
+    };
+    let mut total = 0;
+    let mut a = CUDA_LO;
+    while a < CUDA_HI {
+        let Some((start, end, free)) = query(a) else { break };
+        if free {
+            // (Free runs start and end on the 64 KiB allocation granularity.)
+            let (s, e) = (start.max(CUDA_LO), end.min(CUDA_HI));
+            total += keep(s, e - s, &mut n);
+        }
+        a = end.max(a + 0x1_0000);
+    }
+    // The spare: the top of the largest free run in [4, 8) GiB, up to `CUDA_SPARE` of it (the low
+    // 4 GiB left alone: some software needs addresses there).
+    let (mut best, mut top) = (0u64, 0u64);
+    let mut a = 0x1_0000_0000;
+    while a < CUDA_LO {
+        let Some((start, end, free)) = query(a) else { break };
+        let (s, e) = (start.max(0x1_0000_0000), end.min(CUDA_LO));
+        if free && e - s > best {
+            (best, top) = (e - s, e);
+        }
+        a = end.max(a + 0x1_0000);
+    }
+    let len = best.min(CUDA_SPARE);
+    keep(top - len, len, &mut n);
+    CUDA_GUARD_N.store(n, Release);
+    total
+}
+
+/// Releases the guard's pieces.
+fn cuda_guard_drop() {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    let n = CUDA_GUARD_N.swap(0, AcqRel);
+    for i in 0..n {
+        unsafe { VirtualFree(CUDA_GUARD[2 * i].load(Relaxed) as _, 0, MEM_RELEASE) };
+    }
+}
+
+/// CUDA's block once it is there: a reservation of 4 GiB or more starting on a 4 GiB boundary of
+/// the window (its base and size; asked while the guard's own pieces are released).
+fn cuda_block() -> Option<(u64, u64)> {
+    let query = |a: u64| {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        (unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0).then_some(info)
+    };
+    let mut b = CUDA_LO;
+    while b < CUDA_HI {
+        if let Some(info) = query(b).filter(|i| i.State != MEM_FREE && i.AllocationBase as u64 == b) {
+            // (Its size: its regions' together, parts of it may be committed.)
+            let mut end = info.BaseAddress as u64 + info.RegionSize as u64;
+            while let Some(i) = query(end).filter(|i| i.State != MEM_FREE && i.AllocationBase as u64 == b) {
+                end = i.BaseAddress as u64 + i.RegionSize as u64;
+            }
+            if end - b >= CUDA_BLOCK {
+                return Some((b, end - b));
+            }
+        }
+        b += CUDA_BLOCK;
+    }
+    None
+}
+
+/// Runs `f`, a call that may start CUDA (the game's vkCreateDevice with DLSS's extensions; NGX's
+/// start on a driver that would start CUDA later), with CUDA's window free (`CUDA_LO`), and keeps
+/// the window again afterwards unless CUDA's block is there by then. Once it is, a plain call.
+pub fn with_cuda_window<R>(why: &str, f: impl FnOnce() -> R) -> R {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _l = LOCK.lock();
+    if CUDA_DONE.load(Acquire) || !CUDA_MADE.load(Acquire) {
+        return f();
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let (below, _, _) = free_in(0x1_0000, CUDA_LO);
+    let spare = {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = CUDA_GUARD_N.load(Relaxed);
+        (0..n).map(|i| (CUDA_GUARD[2 * i].load(Relaxed), CUDA_GUARD[2 * i + 1].load(Relaxed))).find(|&(s, _)| s < CUDA_LO).map_or(0, |(_, len)| len)
+    };
+    cuda_guard_drop();
+    let r = f();
+    match cuda_block() {
+        Some((b, n)) => {
+            CUDA_DONE.store(true, Release);
+            crate::info!(
+                "address space: CUDA's block {b:#x}+{:.2} GiB made in {why} (its 8-16 GiB window kept free since the start; below 8 GiB {:.2} GiB free then and a spare of {:.2} GiB for the call's own memory)",
+                gib(n),
+                gib(below),
+                gib(spare)
+            );
+        }
+        None => {
+            let back = cuda_guard_make();
+            crate::debug!("address space: no CUDA block after {why}: its window kept again ({:.2} GiB)", gib(back));
+        }
+    }
+    r
+}
+
+/// The address space at the start (`note_address_space`): CUDA's window's guard.
+fn cuda_note() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !CUDA_MADE.load(Relaxed) {
+        return String::new();
+    }
+    let held = CUDA_AT_START.load(Relaxed);
+    format!(
+        "; the 8-16 GiB window CUDA needs (DLSS) kept free until the GPU starts it: {:.2} GiB of it{}",
+        held as f64 / (1u64 << 30) as f64,
+        if held == CUDA_HI - CUDA_LO { "" } else { " (the rest held before the start)" }
+    )
 }
 
 /// Whether the guest range is reserved (`reserve_guest_range_early`): the heap uses Windows'
@@ -1073,6 +1241,73 @@ fn reserve_guest_range_once() {
     if !p.is_null() {
         RESERVED_EARLY.store(true, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// `DS_SIM_LOW_VA=<GiB>` (a test, 1-64): that much address space reserved bottom-up in 64 MiB
+/// pieces right after the guest range, as the process's own growth before its Vulkan device takes
+/// it on some PCs (the heap's segments, hinted into the guest range, land low; other modules and
+/// drivers add theirs): on a player's laptop the 8-16 GiB window CUDA needs was full by the
+/// device's creation, and NVIDIA's driver ended the process inside vkCreateDevice (FINDINGS.md
+/// 2026-12-01 "CUDA's window"). [GiB asked, bytes placed below 16 GiB, bytes placed above.]
+static SIM_LOW_VA: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `DS_SIM_LOW_VA` (`SIM_LOW_VA`). Allocates nothing.
+fn sim_low_va() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(gib) = env_u32("DS_SIM_LOW_VA").filter(|g| (1..=64).contains(g)) else { return };
+    let want = (gib as u64) << 30;
+    let piece = 64u64 << 20;
+    let (mut low, mut high) = (0u64, 0u64);
+    while low + high < want {
+        let p = unsafe { VirtualAlloc(std::ptr::null(), piece as usize, MEM_RESERVE, PAGE_NOACCESS) };
+        if p.is_null() {
+            break;
+        }
+        if (p as u64) < GUEST_BASE {
+            low += piece;
+        } else {
+            high += piece;
+        }
+    }
+    SIM_LOW_VA[0].store(gib as u64, Relaxed);
+    SIM_LOW_VA[1].store(low, Relaxed);
+    SIM_LOW_VA[2].store(high, Relaxed);
+}
+
+/// Free address space in [lo, hi): (bytes, the largest run's size and base).
+fn free_in(lo: u64, hi: u64) -> (u64, u64, u64) {
+    let (mut total, mut big, mut at) = (0u64, 0u64, 0u64);
+    let mut a = lo;
+    while a < hi {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let (start, end) = (info.BaseAddress as u64, info.BaseAddress as u64 + info.RegionSize as u64);
+        if info.State == MEM_FREE {
+            let (s, e) = (start.max(lo), end.min(hi));
+            total += e - s;
+            if e - s > big {
+                (big, at) = (e - s, s);
+            }
+        }
+        a = end.max(a + 0x1_0000);
+    }
+    (total, big, at)
+}
+
+/// The address space below the guest range, once the log exists (with `DS_SIM_LOW_VA`'s pieces).
+pub fn note_address_space() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let (low, big, at) = free_in(0x1_0000, GUEST_BASE);
+    let sim = SIM_LOW_VA[0].load(Relaxed);
+    let sim = if sim == 0 {
+        String::new()
+    } else {
+        format!(" (`DS_SIM_LOW_VA={sim}`: {:.2} GiB taken below 16 GiB, {:.2} GiB above the guest range)", gib(SIM_LOW_VA[1].load(Relaxed)), gib(SIM_LOW_VA[2].load(Relaxed)))
+    };
+    crate::info!("address space: {:.2} GiB free below 16 GiB, the largest run {:.2} GiB at {at:#x}{sim}{}", gib(low), gib(big), cuda_note());
 }
 
 /// `DS_SIM_MODULE=<dll path>` (a test, with `DS_SIM_OCCUPIED=1`): that module loaded before the
@@ -2117,7 +2352,9 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
 pub fn reserve_guest_range() -> Result<(), String> {
     // (Tried again for up to a second at the first allocation: `reserve_guest_range_early`.)
     reserve_guest_range_early();
-    if !RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
+    if RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
+        sim_low_va();
+    } else {
         let err = last_error();
         // Find what occupies the range for a useful diagnostic: each region's kind and, for a
         // module or a mapped file, its file (it names the program that put it there).

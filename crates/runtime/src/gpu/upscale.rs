@@ -1602,7 +1602,7 @@ fn streamline_crashed_before(dir: &Path) -> Option<String> {
             }
             let line = line.to_string();
             let _ = std::fs::remove_file(&claimed);
-            note_streamline_death(&cache, &line, &format!("an earlier start (process {pid}) ended while it loaded Streamline (DLSS)"));
+            note_streamline_death(&cache, &line, &format!("an earlier start (process {pid}) ended while it started DLSS (Streamline's load, the GPU device with DLSS's extensions or NGX)"));
         }
     }
     let was = std::fs::read_to_string(&crashed).ok()?;
@@ -1752,6 +1752,22 @@ impl Drop for SlCall {
 /// The present through Streamline as a call on trial (`vk::present`: the first one of a start).
 pub fn sl_present_call() -> impl Drop {
     sl_call()
+}
+
+/// The game's vkCreateDevice as a call on trial while it enables DLSS's extensions (NVIDIA's driver
+/// starts CUDA there for VK_NVX_binary_import): a start that ends inside it counts as a death in
+/// DLSS's start, so two in a row leave DLSS and its extensions out instead of ending every start
+/// there. (Left out of the trial on the morning of 2026-12-01, when only Streamline's own calls
+/// stayed on it: a PC whose address space left CUDA no room then ended at every start, FINDINGS.md
+/// 2026-12-01 "CUDA's window".)
+pub fn device_call() -> impl Drop {
+    let on = DLSS_DEVICE_OK.load(Relaxed) && SL_TRIAL.lock().as_ref().is_some_and(|t| !t.settled);
+    let call = sl_call_if(on);
+    // (Diagnosis: `DS_SL_CRASH_TEST=7` ends the start here, as a death in the device would.)
+    if on && std::env::var_os("DS_SL_CRASH_TEST").is_some_and(|v| v == "7") {
+        std::process::abort();
+    }
+    call
 }
 
 /// Streamline's trial in this start ended without a death (`why`: its load, support query,
@@ -2114,7 +2130,9 @@ fn dlss_device_created(instance: &ash::Instance, pdev: vk::PhysicalDevice, devic
         // (The device's hand-over to Streamline and NGX's start: on trial.)
         let _call = sl_call();
         let t0 = std::time::Instant::now();
-        let r = unsafe { (s.set_vulkan_info)(&info) };
+        // (CUDA's window free, should this driver start CUDA with NGX rather than with the
+        // device: `mem::with_cuda_window`, a plain call once CUDA's block is there.)
+        let r = crate::mem::with_cuda_window("Streamline's start of NGX", || unsafe { (s.set_vulkan_info)(&info) });
         if r != SL_OK {
             fail(Kind::Dlss, format!("slSetVulkanInfo failed ({r})"));
             return;
