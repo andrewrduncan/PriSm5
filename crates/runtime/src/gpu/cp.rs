@@ -7738,6 +7738,17 @@ impl Cp {
                 let own = self.exec.as_ref().map(|e| e.wait_report()).unwrap_or_default();
                 history.push_str(&format!("; completed through {}; this queue: {own}; queues: {}", super::exec::completed_seq(), states.join(" | ")));
                 crate::warn!("gpu[{}]: waiting > 3 s: {what}{}{detail}{history}", self.name, if marker.is_empty() { String::new() } else { format!(" (marker '{marker}')") });
+                // (The label's page as the GPU's imports hold it: a write that went through an
+                // import of other pages than the guest's leaves the label unwritten, the tours'
+                // hangs, 2026-11-30. On a thread of its own: its readbacks wait for the GPU.)
+                if a != 0 {
+                    static LABEL_IMPORTS: AtomicU64 = AtomicU64::new(0);
+                    if LABEL_IMPORTS.fetch_add(1, Ordering::Relaxed) < 4 {
+                        let _ = std::thread::Builder::new().name("label-imports".into()).spawn(move || {
+                            crate::warn!("gpu: the waited label {a:#x}: {}; through its imports: {}; mapping {}", super::exec::import_diag(a), super::exec::import_contents(a), crate::mem::describe_host(a, 8));
+                        });
+                    }
+                }
             }
         }
         set_state(&self.name, "running".into());

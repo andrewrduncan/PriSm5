@@ -45,6 +45,8 @@ pub fn console_line(line: &str) {
 pub fn save_root(path: std::path::PathBuf) -> std::path::PathBuf { path }
 
 pub fn prepare_kernel_io(_base:u64,_len:u64,_into_guest:bool) {}
+/// The file reads into `address` kept for diagnostics (Linux only).
+pub fn read_history(_address: u64) -> Vec<String> { Vec::new() }
 pub fn is_memory_fault(e: &std::io::Error) -> bool { matches!(e.raw_os_error(),Some(998|1784)) }
 
 // Windows retains its existing retry-based kernel-I/O path.

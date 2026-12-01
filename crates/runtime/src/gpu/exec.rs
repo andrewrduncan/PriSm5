@@ -756,6 +756,44 @@ static GRAVEYARD_LEN: AtomicU64 = AtomicU64::new(0);
 /// and the import list's generation. A page-table entry that matches a
 /// dropped import, or no import at all, means the write-back stored the
 /// GPU's words into pages the title no longer has mapped there.
+/// Diagnosis (`fe2` audit): page `guest` as each live import over it holds
+/// it (a GPU copy from the import into host memory), against guest memory:
+/// "same" or the first differing offset and words.
+pub fn import_contents(guest: u64) -> String {
+    let page = guest & !(super::resident::PAGE - 1);
+    let n = super::resident::PAGE;
+    let spans: Vec<(u64, u64, u64, vk::Buffer)> = spans_read().iter().filter(|s| s.start <= page && page < s.end).map(|s| (s.start, s.end, s.born, s.buffer)).collect();
+    let c = ctx();
+    let mut out = Vec::new();
+    for (start, end, born, buf) in spans {
+        let Ok((hb, hm, hp)) = c.host_buffer(n, vk::BufferUsageFlags::TRANSFER_DST) else { continue };
+        let r = super::resident::one_off_now(|cmd| unsafe {
+            c.device.cmd_copy_buffer(cmd, buf, hb, &[vk::BufferCopy { src_offset: page - start, dst_offset: 0, size: n }]);
+        });
+        let text = match r {
+            Ok(()) => {
+                let imp = unsafe { std::slice::from_raw_parts(hp, n as usize) };
+                let g = unsafe { std::slice::from_raw_parts(page as *const u8, n as usize) };
+                match imp.iter().zip(g).position(|(a, b)| a != b) {
+                    None => "same as guest memory".to_string(),
+                    Some(k) => {
+                        let at = k & !15;
+                        let w = |b: &[u8]| b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ");
+                        format!("differs from guest memory at +{k:#x}: import {} guest {} ({} bytes differ)", w(&imp[at..at + 16]), w(&g[at..at + 16]), imp.iter().zip(g).filter(|(a, b)| a != b).count())
+                    }
+                }
+            }
+            Err(e) => format!("not read: {e}"),
+        };
+        unsafe {
+            c.device.destroy_buffer(hb, None);
+            c.device.free_memory(hm, None);
+        }
+        out.push(format!("import {start:#x}..{end:#x} (born flip {born}): {text}"));
+    }
+    out.join("; ")
+}
+
 pub fn import_diag(guest: u64) -> String {
     let page = guest & !(super::resident::PAGE - 1);
     let c = ctx();
@@ -16230,6 +16268,7 @@ impl Exec {
                     }
                     for &(cx, ce) in &runs {
                         self.pre_copies.push((buf, mbuf, vk::BufferCopy { src_offset: cx - start, dst_offset: cx - MIRROR_BASE, size: ce - cx }));
+                        super::fe2::stamp_upload(cx, ce);
                         super::fe2::upload_census(cx, ce);
                         crate::engine::note_upload_prog(cx, ce - cx, self.sync_readers[0], self.sync_readers[1]);
                         match up.last_mut() {

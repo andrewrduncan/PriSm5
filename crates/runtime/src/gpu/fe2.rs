@@ -141,6 +141,10 @@ struct Chunk {
     /// Armings of the page that ended in a write (each doubles the quiet
     /// time before the next).
     level: Box<[AtomicU8]>,
+    /// Diagnosis (`DS_FE2_AUDIT`): the flip, plus one, of the page's last
+    /// validation, invalidation, take that found it clean, arming, upload
+    /// recorded and upload left to an earlier part's copy (`STAMP_*`).
+    stamps: Box<[[AtomicU32; STAMPS]]>,
     /// Epochs a take looked at the word in since a write to one of its pages
     /// was last found (at most ARM_USES), and the last epoch counted. (Per
     /// page until 2026-10-27 late night: every take over a pool of ~113 MB
@@ -986,6 +990,7 @@ pub fn run_claim(a: u64, b: u64, run: u64, chunk: u32, out: &mut Vec<(u64, u64)>
             push(p, p + PAGE);
         } else {
             left += 1;
+            stamp(p, p + PAGE, STAMP_LEFT);
         }
         if traced(p, p + PAGE).is_some() {
             trace_event(p, &format!("run {r:#x} part {chunk}: {} (page generation {g})", if won { "claimed for this part's copy" } else { "left to an earlier part's copy" }));
@@ -1321,6 +1326,7 @@ fn make_chunk(slot: &'static AtomicPtr<Chunk>) -> &'static Chunk {
         wrote: (0..CHUNK_PAGES).map(|_| AtomicU32::new(0)).collect(),
         pgen: (0..CHUNK_PAGES).map(|_| AtomicU32::new(0)).collect(),
         level: (0..CHUNK_PAGES).map(|_| AtomicU8::new(0)).collect(),
+        stamps: (0..if audit_wanted() { CHUNK_PAGES } else { 0 }).map(|_| std::array::from_fn(|_| AtomicU32::new(0))).collect(),
         uses: std::array::from_fn(|_| AtomicU8::new(0)),
         use_ep: std::array::from_fn(|_| AtomicU32::new(0)),
         seen: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -1340,6 +1346,43 @@ fn make_chunk(slot: &'static AtomicPtr<Chunk>) -> &'static Chunk {
 }
 
 const CHUNK_BYTES: u64 = 1 << CHUNK_SHIFT;
+
+const STAMPS: usize = 6;
+const STAMP_VALID: usize = 0;
+const STAMP_INVAL: usize = 1;
+const STAMP_CLEAN: usize = 2;
+const STAMP_ARM: usize = 3;
+const STAMP_REC: usize = 4;
+const STAMP_LEFT: usize = 5;
+const STAMP_NAMES: [&str; STAMPS] = ["validated", "invalidated", "found clean", "armed", "upload recorded", "upload left to another"];
+
+/// Stamps event `k` on the pages of [a, b) (diagnosis: `DS_FE2_AUDIT`).
+#[inline]
+fn stamp(a: u64, b: u64, k: usize) {
+    if !audit_on() {
+        return;
+    }
+    let f = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
+    let mut x = a & !(PAGE - 1);
+    while x < b {
+        if let Some(c) = chunk(x, false) {
+            if let Some(s) = c.stamps.get(idx(x)) {
+                s[k].store(f, Ordering::Relaxed);
+            }
+        }
+        x += PAGE;
+    }
+}
+
+/// Stamps from outside (`exec`: an upload recorded into the mirror).
+pub fn stamp_upload(a: u64, b: u64) {
+    stamp(a, b, STAMP_REC);
+}
+
+fn audit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(audit_wanted)
+}
 
 /// Whether chunk `c` (at `a`) has a summary that meets `want`.
 #[inline]
@@ -3115,6 +3158,7 @@ fn set_clean(a: u64, b: u64, ep: u32, validate: bool) {
         if validate {
             c.valid[w].fetch_or(mask, Ordering::AcqRel);
         }
+        stamp(x, e, if validate { STAMP_VALID } else { STAMP_CLEAN });
         if whole {
             c.wclean[w].store(ep, Ordering::Release);
         }
@@ -4171,6 +4215,7 @@ fn hold_part(x: u64, y: u64) {
             if let Some(c) = chunk(a, false) {
                 c.varmed[idx(a) / 64].fetch_and(!word_mask(a, e), Ordering::AcqRel);
                 c.armed[idx(a) / 64].fetch_or(word_mask(a, e), Ordering::AcqRel);
+                stamp(a, e, STAMP_ARM);
                 if let Some(t) = traced(a, e) {
                     trace_event(t, "armed (a run)");
                 }
@@ -4389,6 +4434,7 @@ pub fn invalidate(base: u64, len: u64) {
             x = ((x >> CHUNK_SHIFT) + 1) << CHUNK_SHIFT;
         }
     }
+    stamp(lo, hi, STAMP_INVAL);
     if let Some(p) = traced(lo, hi) {
         trace_event(p, &format!("invalidated with {base:#x}+{len:#x}"));
     }
@@ -5651,6 +5697,9 @@ pub fn init() {
                     crate::info!("fe2: front end 4's held pages on (`DS_C4=0` turns them off): GPU-written pages of the GPU page allocator's and heaps' records held in the mirror, released on a CPU access");
                 }
                 let _ = std::thread::Builder::new().name("fe2-faults".into()).spawn(watch);
+                if audit_wanted() {
+                    let _ = std::thread::Builder::new().name("fe2-audit".into()).spawn(audit_thread);
+                }
                 if arm_behind_wanted() {
                     let _ = std::thread::Builder::new().name("fe2-armer".into()).spawn(behind_thread);
                 }
@@ -8068,4 +8117,152 @@ fn c4_line() -> String {
     }
     let top: Vec<String> = rips.iter().take(8).map(|&((rip, w), n)| format!("{n} {} at {}", if w { "writes" } else { "reads" }, describe_code(rip))).collect();
     line + &format!("    front end 4's held pages: releases by code: {} ({} places)\n", top.join(", "), rips.len())
+}
+
+/// `DS_FE2_AUDIT=1` (diagnosis): a thread compares the pages front end 2
+/// trusts without a check (valid, armed by us with the host's bit still set,
+/// not GPU-written) against guest memory, a sample each round. Such a
+/// page's mirror copy must equal guest memory: a write to it ends its arming
+/// (a fault) before it lands. A difference seen twice, a second apart, with
+/// the page's state unchanged meanwhile, is a write the protection missed
+/// (the black geometry after deaths and returns with arming on, 2026-11-30):
+/// logged with its mapping and the other direct mappings of its physical
+/// pages. `DS_FE2_AUDIT_PAGES` sets the pages compared a round (default 512).
+fn audit_wanted() -> bool {
+    std::env::var("DS_FE2_AUDIT").ok().as_deref() == Some("1")
+}
+
+static AUDIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The audit's counters: [pages compared, differences seen once, confirmed
+/// holes, rounds].
+pub fn audit_counts() -> [u64; 4] {
+    std::array::from_fn(|i| AUDIT[i].load(Ordering::Relaxed))
+}
+
+/// A page front end 2 trusts unchecked, and its state's generations (any
+/// change between two looks voids the comparison).
+fn audit_trusted(p: u64) -> Option<(u32, u32)> {
+    let c = chunk(p, false)?;
+    let (w, b) = (idx(p) / 64, 1u64 << (idx(p) % 64));
+    let ok = c.valid[w].load(Ordering::Acquire) & b != 0
+        && c.armed[w].load(Ordering::Acquire) & b != 0
+        && c.gpu[w].load(Ordering::Acquire) & b == 0
+        && crate::hosted::armed_word(p & !(64 * PAGE - 1)) & b != 0;
+    ok.then(|| (c.wgen[w].load(Ordering::Acquire), c.pgen[idx(p)].load(Ordering::Acquire)))
+}
+
+fn audit_thread() {
+    let per_round: usize = std::env::var("DS_FE2_AUDIT_PAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+    crate::info!("fe2 audit: on ({per_round} trusted pages compared with guest memory a round, one readback each)");
+    let mut cursor = MIRROR_BASE;
+    let mut suspects: Vec<(u64, u32, u32, u64)> = Vec::new();
+    let mut last_note = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        AUDIT[3].fetch_add(1, Ordering::Relaxed);
+        // Suspects from the last round first, then a sample of trusted
+        // pages, round-robin over the mirror's chunks.
+        let mut batch: Vec<(u64, u32, u32, u64, bool)> = std::mem::take(&mut suspects).into_iter().map(|(p, g, pg, f)| (p, g, pg, f, true)).collect();
+        let mut scanned_chunks = 0;
+        while batch.len() < per_round && scanned_chunks < CHUNKS {
+            let next_chunk = (cursor & !(CHUNK_BYTES - 1)) + CHUNK_BYTES;
+            if chunk(cursor, false).is_none() {
+                cursor = if next_chunk >= MIRROR_END { MIRROR_BASE } else { next_chunk };
+                scanned_chunks += 1;
+                continue;
+            }
+            let mut p = cursor;
+            while p < next_chunk && batch.len() < per_round {
+                if let Some((g, pg)) = audit_trusted(p) {
+                    batch.push((p, g, pg, super::FRAMES.load(Ordering::Relaxed), false));
+                }
+                p += PAGE;
+            }
+            if p >= next_chunk {
+                cursor = if next_chunk >= MIRROR_END { MIRROR_BASE } else { next_chunk };
+                scanned_chunks += 1;
+            } else {
+                cursor = p;
+            }
+        }
+        // Guest copies first, then the mirror's in one readback, then the
+        // states again: a page whose state changed meanwhile is left out.
+        batch.retain(|b| super::cp::guest_readable(b.0, PAGE));
+        let mut guest = vec![0u8; batch.len() * PAGE as usize];
+        for (i, b) in batch.iter().enumerate() {
+            unsafe { std::ptr::copy_nonoverlapping(b.0 as *const u8, guest.as_mut_ptr().add(i * PAGE as usize), PAGE as usize) };
+        }
+        let pages: Vec<u64> = batch.iter().map(|b| b.0).collect();
+        let Ok(mirror) = super::resident::readback_pages(&pages) else { continue };
+        for (i, &(p, g, pg, flip, again)) in batch.iter().enumerate() {
+            let r = i * PAGE as usize..(i + 1) * PAGE as usize;
+            let Some(off) = guest[r.clone()].iter().zip(&mirror[r]).position(|(a, b)| a != b) else {
+                if !again {
+                    AUDIT[0].fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            };
+            if audit_trusted(p) != Some((g, pg)) {
+                continue;
+            }
+            if again {
+                let n = AUDIT[2].fetch_add(1, Ordering::Relaxed);
+                if n < 40 {
+                    let r = i * PAGE as usize..(i + 1) * PAGE as usize;
+                    let at = off & !15;
+                    let hex = |b: &[u8]| b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ");
+                    let words = format!("at +{at:#x} guest {} mirror {}; bytes differing in the page {}", hex(&guest[r.start + at..r.start + at + 16]), hex(&mirror[r.start + at..r.start + at + 16]), guest[r.clone()].iter().zip(&mirror[r]).filter(|(a, b)| a != b).count());
+                    audit_report(p, off, flip, &words);
+                }
+            } else {
+                AUDIT[0].fetch_add(1, Ordering::Relaxed);
+                AUDIT[1].fetch_add(1, Ordering::Relaxed);
+                suspects.push((p, g, pg, flip));
+            }
+        }
+        if last_note.elapsed() >= std::time::Duration::from_secs(60) {
+            last_note = std::time::Instant::now();
+            let a = audit_counts();
+            crate::info!("fe2 audit: {} trusted pages compared, {} differed once, {} confirmed holes, {} rounds (flip {})", a[0], a[1], a[2], a[3], super::FRAMES.load(Ordering::Relaxed));
+        }
+    }
+}
+
+fn audit_report(p: u64, off: usize, flip: u64, words: &str) {
+    let (map, others) = match crate::mem::MEM.try_lock() {
+        Some(m) => {
+            let v = m.find(p);
+            let map = v.map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} prot {:#x} phys {:#x} '{}' born flip {}", v.start, v.size, v.kind, v.prot, v.phys, v.name, v.born));
+            // Other direct mappings of the same physical page.
+            let others: Vec<String> = match v.filter(|v| matches!(v.kind, crate::mem::VmaKind::Direct)) {
+                Some(v) => {
+                    let ph = v.phys + (p - v.start);
+                    m.vmas
+                        .values()
+                        .filter(|o| matches!(o.kind, crate::mem::VmaKind::Direct) && o.start != v.start && o.phys <= ph && ph < o.phys + o.size)
+                        .map(|o| format!("{:#x} (in {:#x}+{:#x} '{}' born flip {})", o.start + (ph - o.phys), o.start, o.size, o.name, o.born))
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            (map, others)
+        }
+        None => ("busy".into(), Vec::new()),
+    };
+    let c = chunk(p, false);
+    let wrote = c.map_or(0, |c| c.wrote[idx(p)].load(Ordering::Relaxed));
+    let stamps = c.and_then(|c| c.stamps.get(idx(p))).map_or_else(String::new, |s| {
+        STAMP_NAMES.iter().enumerate().map(|(k, n)| format!("{n} {}", s[k].load(Ordering::Relaxed) as i64 - 1)).collect::<Vec<_>>().join(", ")
+    });
+    crate::warn!(
+        "fe2 audit: page {p:#x} trusted (armed, valid) but guest memory differs from the mirror at +{off:#x} (first seen flip {flip}, now {}; last CPU write found at flip {}); {words}; last flips: {stamps}; mapping {map}; other direct mappings of its physical page: [{}]; {}; file reads into it, newest first: [{}]; imports: {}",
+        super::FRAMES.load(Ordering::Relaxed),
+        wrote.saturating_sub(1),
+        others.join("; "),
+        page_state(p, 0),
+        crate::platform::file_hooks::read_history(p).join(" | "),
+        super::exec::import_diag(p)
+    );
+    crate::warn!("fe2 audit: page {p:#x} through its imports: {}", super::exec::import_contents(p));
 }

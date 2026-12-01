@@ -2908,6 +2908,29 @@ pub fn readback_now(at: u64, n: u64) -> Result<Vec<u8>, String> {
     out
 }
 
+/// Reads whole pages `pages` (guest addresses in the mirror's span, backed)
+/// in one submission, back to back (diagnosis: `fe2` audit).
+pub fn readback_pages(pages: &[u64]) -> Result<Vec<u8>, String> {
+    let m = MIRROR.get().ok_or("no mirror")?;
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = ctx();
+    let n = pages.len() as u64 * PAGE;
+    let (dbuf, dmem, ptr) = c.host_buffer(n, vk::BufferUsageFlags::TRANSFER_DST)?;
+    let regions: Vec<vk::BufferCopy> = pages.iter().enumerate().map(|(i, &p)| vk::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: i as u64 * PAGE, size: PAGE }).collect();
+    let r = one_off(|cmd| unsafe {
+        c.device.cmd_copy_buffer(cmd, m.buf, dbuf, &regions);
+    });
+    let out = r.map(|_| unsafe { std::slice::from_raw_parts(ptr, n as usize) }.to_vec());
+    unsafe {
+        c.device.destroy_buffer(dbuf, None);
+        c.device.free_memory(dmem, None);
+    }
+    STATS[S_READBACKS].fetch_add(1, Ordering::Relaxed);
+    out
+}
+
 /// Makes the mirror and runs the self-test (after Vulkan initialization,
 /// when `wanted`). On failure residency stays off.
 pub fn init() {
