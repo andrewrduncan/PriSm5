@@ -1310,6 +1310,61 @@ pub fn note_address_space() {
     crate::info!("address space: {:.2} GiB free below 16 GiB, the largest run {:.2} GiB at {at:#x}{sim}{}", gib(low), gib(big), cuda_note());
 }
 
+/// The process's committed memory by area (issue #38: players ran out of commit with 40-44 GB of it
+/// the game's, and the log said nothing of where it went): Windows' private usage and working set,
+/// then the committed pages by kind and place: private ones inside the guest range, below it and
+/// above it (the heap's segments, the drivers' and the port's own allocations), mapped sections and
+/// modules. A line every two minutes (`start_commit_census`) and in the end's summary.
+pub fn commit_census() -> String {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let t0 = std::time::Instant::now();
+    let (mut guest, mut low, mut high, mut mapped, mut image, mut regions) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut a: u64 = 0x1_0000;
+    let top: u64 = 0x7FFF_FFFE_0000;
+    while a < top {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let (start, size) = (info.BaseAddress as u64, info.RegionSize as u64);
+        regions += 1;
+        if info.State == MEM_COMMIT {
+            match info.Type {
+                MEM_PRIVATE if (GUEST_BASE..GUEST_END).contains(&start) => guest += size,
+                MEM_PRIVATE if start < GUEST_BASE => low += size,
+                MEM_PRIVATE => high += size,
+                MEM_MAPPED => mapped += size,
+                _ => image += size,
+            }
+        }
+        a = (start + size).max(a + 0x1000);
+    }
+    let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) } != 0;
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    format!(
+        "memory: private commit {:.2} GiB, working set {:.2} GiB (Windows); committed: guest range {:.2} GiB, below it {:.2}, above it {:.2}, mapped sections {:.2}, modules {:.2} ({regions} regions, {} ms)",
+        if ok { gib(c.PrivateUsage as u64) } else { f64::NAN },
+        if ok { gib(c.WorkingSetSize as u64) } else { f64::NAN },
+        gib(guest),
+        gib(low),
+        gib(high),
+        gib(mapped),
+        gib(image),
+        t0.elapsed().as_millis()
+    )
+}
+
+/// `commit_census` every two minutes (a thread of its own; nothing else waits for it).
+pub fn start_commit_census() {
+    let _ = std::thread::Builder::new().name("mem-census".into()).spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        crate::info!("{}", commit_census());
+    });
+}
+
 /// `DS_SIM_MODULE=<dll path>` (a test, with `DS_SIM_OCCUPIED=1`): that module loaded before the
 /// reservation, as a tool another program puts into every process would be, for the failed
 /// start's list of such modules (`foreign_modules`). Read without allocating (the heap may not be

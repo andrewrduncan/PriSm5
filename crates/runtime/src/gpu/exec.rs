@@ -23217,6 +23217,7 @@ pub fn status() -> String {
             XCOPY[0].load(Ordering::Relaxed),
             XCOPY[1].load(Ordering::Relaxed) >> 20
         )
+        + &format!("    {}\n", crate::mem::commit_census())
         + &format!(
             "    guest memory imports: {} ({} MiB), {} over several mappings, {} dropped after remapping ({} freed, {} MiB; {} waiting); memory: {}\n",
             IMPORTS.load(Ordering::Relaxed),
