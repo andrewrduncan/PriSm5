@@ -2189,7 +2189,7 @@ pub fn shutdown(code: i32) -> ! {
     // (A clean end: faults the driver took itself were not crashes, `pcache::note_crash_suspect`;
     // nor did Streamline end the start, `upscale::streamline_settled`.)
     gpu::pcache::clear_crash_suspects();
-    gpu::upscale::streamline_settled("the start ended cleanly first");
+    gpu::upscale::streamline_trial_end();
     // (The exact key specs still queued: written, the session's last ones.)
     gpu::precompile::exact_flush();
     info!("shutdown with status {code}\n{}", thread_summary());

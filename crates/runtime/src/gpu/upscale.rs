@@ -1380,6 +1380,25 @@ struct SlDlssOptions {
     alpha_upscaling_enabled: u8,
 }
 
+/// sl::DLSSOptimalSettings (sl_dlss.h of Streamline 2.14.16, its version 1): the render sizes
+/// DLSS takes for an output size and mode.
+#[repr(C)]
+struct SlDlssOptimalSettings {
+    base: SlBase,
+    optimal_render_width: u32,
+    optimal_render_height: u32,
+    optimal_sharpness: f32,
+    render_width_min: u32,
+    render_height_min: u32,
+    render_width_max: u32,
+    render_height_max: u32,
+}
+
+const SL_DLSS_OPTIMAL_SETTINGS: SlType = SlType(0xef1d0957, 0xfd58, 0x4df7, [0xb5, 0x04, 0x8b, 0x69, 0xd8, 0xaa, 0x6b, 0x76]);
+
+/// slDLSSGetOptimalSettings (from the plugin, once the device is set).
+type DlssGetOptimal = unsafe extern "C" fn(*const SlDlssOptions, *mut SlDlssOptimalSettings) -> i32;
+
 /// The port's NGX project id (Streamline passes it with the engine type
 /// "custom" when no NVIDIA application id is given).
 const NGX_PROJECT_ID: &CStr = c"48421953-2aae-4cec-9b59-7e92288edb4a";
@@ -1640,44 +1659,125 @@ fn load_sl() -> Result<SlLib, LoadError> {
                 )
                 .into());
             }
+            // (Out of time, ended from outside or not started: no fault of Streamline's seen, so
+            // no death counted; this start goes without DLSS and the next checks again. Until
+            // 2026-12-01 each counted, and two in a row left DLSS out for good on a slow PC.)
             ProbeEnd::Other(why) => {
-                note_streamline_death(&cache, &line, &format!("Streamline's separate check {why}"));
+                crate::warn!("upscaler: Streamline's separate check {why}: DLSS is left out for this start (the next start checks again)");
                 return Err(format!("Streamline's separate check {why}: DLSS is left out for this start").into());
             }
         }
     }
-    // (Left behind only if the process dies while Streamline is on trial: from its load to
-    // DLSS's first frame presented through it, `streamline_settled`. Until 0.1.7 it covered the
-    // load alone, and a player's start that died in DLSS's support query right after it, with
-    // their own nvngx_dlss.dll, died the same way at every start: 2026-11-25.)
-    let marker = cache.join(format!("streamline-loading-{}.txt", std::process::id()));
-    let _ = std::fs::write(&marker, format!("{line}\n{}", process_created(std::process::id()).unwrap_or(0)));
+    // Streamline on trial in this start (`SL_TRIAL`): its calls leave the marker while they run.
+    *SL_TRIAL.lock() = Some(Trial {
+        marker: cache.join(format!("streamline-loading-{}.txt", std::process::id())),
+        text: format!("{line}\n{}", process_created(std::process::id()).unwrap_or(0)),
+        depth: 0,
+        settled: false,
+    });
+    let _call = sl_call();
     // (Diagnosis: `DS_SL_CRASH_TEST=2` ends the process here, as a crash in the load would; `1`
     // ends the separate check instead.)
     if std::env::var_os("DS_SL_CRASH_TEST").is_some_and(|v| v == "2") {
         crate::warn!("upscaler: DS_SL_CRASH_TEST: ending the process while Streamline loads");
         std::process::abort();
     }
-    let r = load_sl_from(&dir);
-    if r.is_ok() {
-        *SL_MARKER.lock() = Some(marker);
-    } else {
-        let _ = std::fs::remove_file(&marker);
-    }
-    r
+    load_sl_from(&dir)
 }
 
-/// This start's marker while Streamline is on trial (`load_sl`).
-static SL_MARKER: parking_lot::Mutex<Option<PathBuf>> = parking_lot::Mutex::new(None);
+/// Streamline on trial in this start (`load_sl` to `streamline_settled`): while one of its own
+/// calls runs (`sl_call`: its load, the support query, slSetVulkanInfo, the first present through
+/// it, DLSS's first evaluations), this start's marker `streamline-loading-<pid>.txt` is in the
+/// cache folder, and a start that dies inside one leaves it for the next to count
+/// (`streamline_crashed_before`). Between its calls there is no marker: a start that ends
+/// elsewhere (an overlay's fault in the device's creation, the title's own, Task Manager) is not
+/// Streamline's death. (From 0.1.8 to 2026-12-01 the marker stayed from the load to DLSS's first
+/// frame presented through Streamline, and any end in that time counted: a player whose starts
+/// ended in their overlays' Vulkan layers kept losing DLSS, the user's log of 2026-12-01; before
+/// 0.1.8 it covered the load alone and missed the support query, 2026-11-25.)
+struct Trial {
+    marker: PathBuf,
+    text: String,
+    /// Streamline calls running now (they may overlap: slSetVulkanInfo has a thread of its own).
+    depth: u32,
+    /// The load, the support query, the device's hand-over and a present went through: from now
+    /// only DLSS's first evaluations are on trial (`DLSS_EVALS_ON_TRIAL`).
+    settled: bool,
+}
 
-/// Streamline's trial in this start ended without a death (`why`: DLSS presented a frame through
-/// it, failed without a crash, or the start ended cleanly first): the marker goes and so do the
-/// deaths in a row.
+static SL_TRIAL: parking_lot::Mutex<Option<Trial>> = parking_lot::Mutex::new(None);
+
+/// DLSS's evaluations of a start that are on trial whenever they come (the first ones make its
+/// feature: a player who chose DLSS late in a session is covered too).
+const DLSS_EVALS_ON_TRIAL: u32 = 3;
+static DLSS_EVALS: AtomicU32 = AtomicU32::new(0);
+
+/// A Streamline call on trial (`SL_TRIAL`): the marker is there while it runs.
+struct SlCall(bool);
+
+fn sl_call_if(on: bool) -> SlCall {
+    if !on {
+        return SlCall(false);
+    }
+    let mut g = SL_TRIAL.lock();
+    let Some(t) = g.as_mut() else { return SlCall(false) };
+    if t.depth == 0 {
+        let _ = std::fs::write(&t.marker, &t.text);
+    }
+    t.depth += 1;
+    SlCall(true)
+}
+
+/// A Streamline call of the start's trial (nothing once it settled).
+fn sl_call() -> SlCall {
+    let on = SL_TRIAL.lock().as_ref().is_some_and(|t| !t.settled);
+    sl_call_if(on)
+}
+
+impl Drop for SlCall {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let mut g = SL_TRIAL.lock();
+        if let Some(t) = g.as_mut() {
+            t.depth = t.depth.saturating_sub(1);
+            if t.depth == 0 {
+                let _ = std::fs::remove_file(&t.marker);
+            }
+        }
+    }
+}
+
+/// The present through Streamline as a call on trial (`vk::present`: the first one of a start).
+pub fn sl_present_call() -> impl Drop {
+    sl_call()
+}
+
+/// Streamline's trial in this start ended without a death (`why`: its load, support query,
+/// device hand-over and a present went through, DLSS failed without a crash, or the start ended
+/// cleanly): no more markers but for DLSS's first evaluations, and the deaths in a row go.
 pub fn streamline_settled(why: &str) {
-    let Some(m) = SL_MARKER.lock().take() else { return };
-    let _ = std::fs::remove_file(&m);
+    let mut g = SL_TRIAL.lock();
+    let Some(t) = g.as_mut() else { return };
+    if t.settled {
+        return;
+    }
+    t.settled = true;
+    if t.depth == 0 {
+        let _ = std::fs::remove_file(&t.marker);
+    }
+    drop(g);
     let _ = std::fs::remove_file(crate::paths().cache.join("streamline-deaths.txt"));
     crate::info!("upscaler: Streamline's start went through ({why})");
+}
+
+/// The start ends cleanly: no marker stays, whatever runs.
+pub fn streamline_trial_end() {
+    let mut g = SL_TRIAL.lock();
+    if let Some(t) = g.take() {
+        let _ = std::fs::remove_file(&t.marker);
+    }
 }
 
 /// Exit codes of `dsport --probe-streamline`: loaded, refused without a fault, out of time (its
@@ -1792,7 +1892,45 @@ fn probe_support(lib: &SlLib) {
     }
 }
 
+/// Other programs' Vulkan layers kept out of Streamline's own work while it loads
+/// (`load_sl_from`): slInit and its requirements make a Vulkan instance of Streamline's (two
+/// instances in a start's loader log: Streamline's, then the game's), and may make devices, to
+/// ask NGX about the GPUs. An overlay's implicit layer wraps those too, and RivaTuner's
+/// vkCreateDevice goes on to use the device whatever vkCreateDevice returned, so a device
+/// Streamline could not make became a fault in vulkan-1.dll (the user's log of 2026-12-01: a
+/// start that died inside Streamline's load, a read of 0xffffffffffffffff, with RivaTuner's
+/// vkCreateDevice and OBS's capture hook on the stack, an AMD integrated GPU beside the RTX 5080;
+/// the separate check, where no overlay hooks, passed). The game's own instance, made later,
+/// keeps them: the overlays draw on the game as before. (`VK_LOADER_LAYERS_DISABLE=~implicit~`
+/// is read by the loader at each instance it makes, from 1.3.234; RivaTuner's and OBS's own
+/// switches cover older loaders.)
+struct NoForeignLayers(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+fn no_foreign_layers() -> NoForeignLayers {
+    let mut old = Vec::new();
+    for (k, v) in [("VK_LOADER_LAYERS_DISABLE", "~implicit~"), ("DISABLE_RTSS_LAYER", "1"), ("DISABLE_VULKAN_OBS_CAPTURE", "1")] {
+        old.push((k, std::env::var_os(k)));
+        // SAFETY: Windows' environment calls hold the process's environment lock; nothing else
+        // of the port reads these names.
+        unsafe { std::env::set_var(k, v) };
+    }
+    NoForeignLayers(old)
+}
+
+impl Drop for NoForeignLayers {
+    fn drop(&mut self) {
+        for (k, v) in self.0.drain(..) {
+            // SAFETY: as in `no_foreign_layers`.
+            match v {
+                Some(v) => unsafe { std::env::set_var(k, v) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+    }
+}
+
 fn load_sl_from(dir: &Path) -> Result<SlLib, LoadError> {
+    let _shield = no_foreign_layers();
     let dir = dir.to_path_buf();
     let path = dir.join("sl.interposer.dll");
     let h = load_lib(&path, "NVIDIA Corporation")?;
@@ -1888,26 +2026,37 @@ fn dlss_device_needs(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Opti
         return None;
     }
     let info = SlAdapterInfo { base: SlBase::new(SL_ADAPTER_INFO, 1), luid: std::ptr::null(), luid_size: 0, vk_physical_device: pdev };
-    // (Diagnosis: `DS_SL_CRASH_TEST=3` ends the process here, as the player's DLSS file did in
-    // 0.1.7, 2026-11-25.)
-    if std::env::var_os("DS_SL_CRASH_TEST").is_some_and(|v| v == "3") {
-        crate::warn!("upscaler: DS_SL_CRASH_TEST: ending the process at DLSS's support query");
+    let crash_test = std::env::var("DS_SL_CRASH_TEST").unwrap_or_default();
+    // (Diagnosis: `DS_SL_CRASH_TEST=6` ends the process here, between Streamline's calls, as an
+    // overlay's or the title's fault would: the next start does not count it as Streamline's.)
+    if crash_test == "6" {
+        crate::warn!("upscaler: DS_SL_CRASH_TEST: ending the process between Streamline's calls");
         crate::log::flush();
         std::process::abort();
     }
-    // (Diagnosis: `DS_SL_CRASH_TEST=5` breaks here only for a debugger, as NVIDIA's code does:
-    // with the host's flag hidden (`hosted`) the start goes on, with `DS_KEEP_DEBUGGER_FLAG=1` it
-    // ends here and the host writes where into the log.)
-    if std::env::var_os("DS_SL_CRASH_TEST").is_some_and(|v| v == "5") {
-        use windows_sys::Win32::System::Diagnostics::Debug::{DebugBreak, IsDebuggerPresent};
-        let debugged = unsafe { IsDebuggerPresent() } != 0;
-        crate::warn!("upscaler: DS_SL_CRASH_TEST=5: a break at DLSS's support query only for a debugger ({})", if debugged { "one is seen: breaking" } else { "none is seen" });
-        crate::log::flush();
-        if debugged {
-            unsafe { DebugBreak() };
+    let r = {
+        let _call = sl_call();
+        // (Diagnosis: `DS_SL_CRASH_TEST=3` ends the process inside DLSS's support query, as the
+        // player's DLSS file did in 0.1.7, 2026-11-25.)
+        if crash_test == "3" {
+            crate::warn!("upscaler: DS_SL_CRASH_TEST: ending the process at DLSS's support query");
+            crate::log::flush();
+            std::process::abort();
         }
-    }
-    let r = unsafe { (s.is_supported)(SL_FEATURE_DLSS, &info) };
+        // (Diagnosis: `DS_SL_CRASH_TEST=5` breaks here only for a debugger, as NVIDIA's code
+        // does: with the host's flag hidden (`hosted`) the start goes on, with
+        // `DS_KEEP_DEBUGGER_FLAG=1` it ends here and the host writes where into the log.)
+        if crash_test == "5" {
+            use windows_sys::Win32::System::Diagnostics::Debug::{DebugBreak, IsDebuggerPresent};
+            let debugged = unsafe { IsDebuggerPresent() } != 0;
+            crate::warn!("upscaler: DS_SL_CRASH_TEST=5: a break at DLSS's support query only for a debugger ({})", if debugged { "one is seen: breaking" } else { "none is seen" });
+            crate::log::flush();
+            if debugged {
+                unsafe { DebugBreak() };
+            }
+        }
+        unsafe { (s.is_supported)(SL_FEATURE_DLSS, &info) }
+    };
     if r != SL_OK {
         fail(Kind::Dlss, format!("not supported on this GPU or driver (Streamline result {r})"));
         return None;
@@ -1962,6 +2111,8 @@ fn dlss_device_created(instance: &ash::Instance, pdev: vk::PhysicalDevice, devic
         optical_flow_queue_create_flags: 0,
     };
     let spawned = std::thread::Builder::new().name("dlss-init".into()).spawn(move || {
+        // (The device's hand-over to Streamline and NGX's start: on trial.)
+        let _call = sl_call();
         let t0 = std::time::Instant::now();
         let r = unsafe { (s.set_vulkan_info)(&info) };
         if r != SL_OK {
@@ -1997,8 +2148,11 @@ type DlssSetOptions = unsafe extern "C" fn(*const SlViewport, *const SlDlssOptio
 
 struct DlssState {
     set_options: DlssSetOptions,
+    optimal: Option<DlssGetOptimal>,
     key: (u32, u32, u32, u32, bool),
     frame: u32,
+    /// DLSS takes the key's render size for its output and mode (`slDLSSGetOptimalSettings`).
+    fits: bool,
 }
 
 static DLSS_STATE: Mutex<Option<DlssState>> = Mutex::new(None);
@@ -2025,6 +2179,30 @@ fn sl_resource(t: &Tex) -> SlResource {
     }
 }
 
+/// DLSS's options for a replacement in `mode` (sl::DLSSOptions, version 3).
+fn dlss_options(inp: &Inputs, mode: u32) -> SlDlssOptions {
+    SlDlssOptions {
+        base: SlBase::new(SL_DLSS_OPTIONS, 3),
+        mode,
+        output_width: inp.width,
+        output_height: inp.height,
+        sharpness: 0.0,
+        pre_exposure: 1.0,
+        exposure_scale: 1.0,
+        color_buffers_hdr: if inp.ldr || env_flag("DS_DLSS_HDR") == Some(false) { SL_FALSE } else { SL_TRUE },
+        indicator_invert_x: SL_FALSE,
+        indicator_invert_y: SL_FALSE,
+        dlaa_preset: 0,
+        quality_preset: 0,
+        balanced_preset: 0,
+        performance_preset: 0,
+        ultra_performance_preset: 0,
+        ultra_quality_preset: 0,
+        use_auto_exposure: if inp.ldr || env_flag("DS_DLSS_AUTOEXP") == Some(false) { SL_FALSE } else { SL_TRUE },
+        alpha_upscaling_enabled: SL_FALSE,
+    }
+}
+
 fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
     let Some(s) = sl() else { return false };
     let mut st = DLSS_STATE.lock();
@@ -2037,19 +2215,66 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
         }
         // SAFETY: sl_dlss.h's PFun_slDLSSSetOptions.
         let set_options: DlssSetOptions = unsafe { std::mem::transmute(p) };
-        *st = Some(DlssState { set_options, key: (0, 0, 0, 0, false), frame: 0 });
+        let mut q: *const c_void = std::ptr::null();
+        let r = unsafe { (s.feature_function)(SL_FEATURE_DLSS, c"slDLSSGetOptimalSettings".as_ptr(), &mut q) };
+        // SAFETY: sl_dlss.h's PFun_slDLSSGetOptimalSettings (references as pointers).
+        let optimal = (r == SL_OK && !q.is_null()).then(|| unsafe { std::mem::transmute::<*const c_void, DlssGetOptimal>(q) });
+        *st = Some(DlssState { set_options, optimal, key: (0, 0, 0, 0, false), frame: 0, fits: true });
     }
     let d = st.as_mut().unwrap();
     let key = (inp.in_width, inp.in_height, inp.width, inp.height, inp.ldr);
     let new_size = d.key != key;
     let mode = dlss_mode(inp.ratio());
     if new_size {
+        // The render sizes DLSS takes for this output and mode: outside them it fails each
+        // evaluation (NGX's invalid parameter, 0xbad00005: issue #38's 114 of them, a menu's
+        // 427x240 view with Ultra Performance), so the game's TAA keeps such a view.
+        d.fits = true;
+        if let Some(q) = d.optimal {
+            let o = dlss_options(inp, mode);
+            let mut os = SlDlssOptimalSettings {
+                base: SlBase::new(SL_DLSS_OPTIMAL_SETTINGS, 1),
+                optimal_render_width: 0,
+                optimal_render_height: 0,
+                optimal_sharpness: 0.0,
+                render_width_min: 0,
+                render_height_min: 0,
+                render_width_max: 0,
+                render_height_max: 0,
+            };
+            let r = {
+                let _call = sl_call();
+                unsafe { q(&o, &mut os) }
+            };
+            if r == SL_OK && os.render_width_max > 0 && os.render_height_max > 0 {
+                d.fits = (os.render_width_min..=os.render_width_max).contains(&inp.in_width) && (os.render_height_min..=os.render_height_max).contains(&inp.in_height);
+                if !d.fits {
+                    crate::info!(
+                        "upscaler: DLSS takes {}x{} to {}x{} render sizes for {}x{} in mode {mode}, not {}x{}: the game's TAA for this view",
+                        os.render_width_min,
+                        os.render_height_min,
+                        os.render_width_max,
+                        os.render_height_max,
+                        inp.width,
+                        inp.height,
+                        inp.in_width,
+                        inp.in_height
+                    );
+                }
+            }
+        }
+        d.key = key;
+        if !d.fits {
+            return false;
+        }
         if inp.upscales() {
             crate::info!("upscaler: DLSS upscaling {}x{} to {}x{} (mode {mode}) after the game's TAA", inp.in_width, inp.in_height, inp.width, inp.height);
         } else {
             crate::info!("upscaler: DLSS native anti-aliasing (DLAA) at {}x{} after the game's TAA", inp.width, inp.height);
         }
-        d.key = key;
+    }
+    if !d.fits {
+        return false;
     }
     let (jx, jy) = (inp.jitter_x, inp.jitter_y);
     let (sx, sy) = jitter_scale();
@@ -2094,26 +2319,7 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
         motion_vectors_jittered: SL_FALSE,
         min_relative_linear_depth_object_separation: 40.0,
     };
-    let opts = SlDlssOptions {
-        base: SlBase::new(SL_DLSS_OPTIONS, 3),
-        mode,
-        output_width: inp.width,
-        output_height: inp.height,
-        sharpness: 0.0,
-        pre_exposure: 1.0,
-        exposure_scale: 1.0,
-        color_buffers_hdr: if inp.ldr || env_flag("DS_DLSS_HDR") == Some(false) { SL_FALSE } else { SL_TRUE },
-        indicator_invert_x: SL_FALSE,
-        indicator_invert_y: SL_FALSE,
-        dlaa_preset: 0,
-        quality_preset: 0,
-        balanced_preset: 0,
-        performance_preset: 0,
-        ultra_performance_preset: 0,
-        ultra_quality_preset: 0,
-        use_auto_exposure: if inp.ldr || env_flag("DS_DLSS_AUTOEXP") == Some(false) { SL_FALSE } else { SL_TRUE },
-        alpha_upscaling_enabled: SL_FALSE,
-    };
+    let opts = dlss_options(inp, mode);
     let res = [sl_resource(&inp.depth), sl_resource(&inp.velocity), sl_resource(&inp.color), sl_resource(&inp.output)];
     let extent = SlExtent { top: 0, left: 0, width: inp.in_width, height: inp.in_height };
     let out_extent = SlExtent { top: 0, left: 0, width: inp.width, height: inp.height };
@@ -2134,6 +2340,8 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
             let viewport = SlViewport { base: SlBase::new(SL_VIEWPORT, 1), value: 0 };
             let mut token: *const c_void = std::ptr::null();
             EVAL_OK.store(false, Relaxed);
+            // (A start's first evaluations make DLSS's feature: on trial whenever they come.)
+            let _call = sl_call_if(DLSS_EVALS.fetch_add(1, Relaxed) < DLSS_EVALS_ON_TRIAL);
             let r = frame_token(&mut token, std::ptr::null());
             if r != SL_OK || token.is_null() {
                 warn_some(&N_TOKEN, "slGetNewFrameToken", r);

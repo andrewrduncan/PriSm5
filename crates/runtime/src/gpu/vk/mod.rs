@@ -943,6 +943,12 @@ fn init_inner() -> Result<(), String> {
         // reported the samplers.)
         let mirror_clamp = f12_supported.sampler_mirror_clamp_to_edge != 0;
         MIRROR_CLAMP.store(mirror_clamp, std::sync::atomic::Ordering::Relaxed);
+        // (shaderFloat16, the 8-bit storage features and shaderInt8: no program the port makes
+        // uses them, and the upscalers ask for theirs; on where the device has them, as always,
+        // and off where it has not: until 2026-12-01 they were asked for on every card, and a
+        // GTX 1080 Ti, which has no shaderFloat16, failed vkCreateDevice: issue #34. Under an
+        // overlay's Vulkan layer that does not look at vkCreateDevice's result, such a failure
+        // was a crash in vulkan-1.dll instead: the user's log of 2026-12-01.)
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .sampler_mirror_clamp_to_edge(mirror_clamp)
             .buffer_device_address(device_addresses)
@@ -952,10 +958,10 @@ fn init_inner() -> Result<(), String> {
             .shader_storage_image_array_non_uniform_indexing(storage_nonuniform)
             .timeline_semaphore(true)
             .scalar_block_layout(true)
-            .shader_float16(true)
-            .storage_buffer8_bit_access(true)
-            .uniform_and_storage_buffer8_bit_access(true)
-            .shader_int8(true);
+            .shader_float16(f12_supported.shader_float16 != 0)
+            .storage_buffer8_bit_access(f12_supported.storage_buffer8_bit_access != 0)
+            .uniform_and_storage_buffer8_bit_access(f12_supported.uniform_and_storage_buffer8_bit_access != 0)
+            .shader_int8(f12_supported.shader_int8 != 0);
         // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
         // library makes one at its start (the validation layer reported the feature missing,
         // 2026-11-11).
@@ -968,6 +974,27 @@ fn init_inner() -> Result<(), String> {
         // (pipelineCreationCacheControl, required in 1.3: `pcache::pb_check` asks the driver to
         // serve a pipeline from cache data or fail.)
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty()).private_data(private_data).pipeline_creation_cache_control(true);
+        // The features the port cannot do without, checked before the device is made: one the
+        // card or its driver lacks is named, and vkCreateDevice is not tried (its failure under
+        // some overlays' layers ends the process).
+        {
+            let mut s13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut s13);
+            instance.get_physical_device_features2(pdev, &mut f2);
+            let need = [
+                ("timelineSemaphore", f12_supported.timeline_semaphore),
+                ("scalarBlockLayout", f12_supported.scalar_block_layout),
+                ("dynamicRendering", s13.dynamic_rendering),
+                ("synchronization2", s13.synchronization2),
+                ("maintenance4", s13.maintenance4),
+                ("pipelineCreationCacheControl", s13.pipeline_creation_cache_control),
+                ("subgroupSizeControl", if subgroup32.is_empty() { vk::TRUE } else { s13.subgroup_size_control }),
+            ];
+            let lacks: Vec<&str> = need.iter().filter(|(_, v)| *v == vk::FALSE).map(|(n, _)| *n).collect();
+            if !lacks.is_empty() {
+                return Err(format!("the graphics card {device_name} or its driver lacks the Vulkan feature(s) {} that the game needs (a newer graphics driver may add them)", lacks.join(", ")));
+            }
+        }
         // Pipeline binaries (`pipeline_binaries`): VK_KHR_maintenance5 (for
         // the capture flag) and VK_KHR_pipeline_binary with its feature.
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
