@@ -749,6 +749,37 @@ struct Dead {
 
 static GRAVEYARD: Mutex<Vec<Dead>> = Mutex::new(Vec::new());
 static GRAVEYARD_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnosis (a forwarded copy that did not land): the imports over guest
+/// page `guest`, live and dropped, with the device address each gives it,
+/// against the guest page table's entry, the page's front end 2 write mark,
+/// and the import list's generation. A page-table entry that matches a
+/// dropped import, or no import at all, means the write-back stored the
+/// GPU's words into pages the title no longer has mapped there.
+pub fn import_diag(guest: u64) -> String {
+    let page = guest & !(super::resident::PAGE - 1);
+    let c = ctx();
+    let live: Vec<String> = spans_read()
+        .iter()
+        .filter(|s| s.start <= page && page < s.end)
+        .map(|s| format!("{:#x}..{:#x} valid {} born flip {} dev {:#x}", s.start, s.end, s.valid, s.born, c.buffer_address(s.buffer) + (page - s.start)))
+        .collect();
+    let dead: Vec<String> = GRAVEYARD
+        .lock()
+        .iter()
+        .filter(|d| d.span.start <= page && page < d.span.end)
+        .map(|d| format!("{:#x}..{:#x} born flip {} held {} dev {:#x}", d.span.start, d.span.end, d.span.born, d.held, c.buffer_address(d.span.buffer) + (page - d.span.start)))
+        .collect();
+    let entry = super::pagetable::read_entry(page);
+    format!(
+        "page {page:#x}: page-table entry {}; live imports [{}]; dropped imports [{}]; GPU-written mark {}; span generation {}",
+        entry.map_or("unread".to_string(), |e| format!("{e:#x}")),
+        live.join("; "),
+        dead.join("; "),
+        super::fe2::gpu_pages(page, page + super::resident::PAGE),
+        SPAN_GEN.load(Ordering::Relaxed)
+    )
+}
 /// Imports freed after remapping: [count, bytes].
 static SPANS_FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 

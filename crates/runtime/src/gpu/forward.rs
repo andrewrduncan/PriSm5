@@ -1160,6 +1160,8 @@ pub fn completed(done: u64) {
                             Ok(b) => {
                                 let m: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                                 crate::warn!("gpu: the mirror at {a:#x} after the copy that did not land: {} (the copy's {}, before it {})", hex(&m), hex(&copied), hex(&before));
+                                // Where the write-back would have stored them.
+                                crate::warn!("gpu: imports at the copy that did not land: {}", super::exec::import_diag(a));
                             }
                             Err(err) => crate::warn!("gpu: the mirror at {a:#x} not read back: {err}"),
                         }
