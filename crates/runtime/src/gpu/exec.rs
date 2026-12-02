@@ -1299,9 +1299,8 @@ const TINY_SNAP_BYTES: u64 = 256;
 /// in about one frame in 1,500 with the player's save in the Nexus, and the quads became huge
 /// flat-coloured triangles and screen halves (FINDINGS.md 2026-11-19). Their vertex buffers
 /// are bound from a snapshot of the bytes each draw reads, taken as it is recorded, in held
-/// batches too since 2026-12-02 (until then those ~7 a frame read the mirror, and its stale
-/// bytes still made a top half black for one frame in ~40,000) (`DS_IMM_SNAP=0`: the mirror,
-/// as before).
+/// batches too since 2026-12-02 (until then those ~7 a frame, 4%, read the mirror the 11-19
+/// snapshots were made to avoid) (`DS_IMM_SNAP=0`: the mirror, as before).
 const IMM_PROGS: [u64; 1] = [0x7536_75b8_fbec_e491];
 
 fn imm_snap_on() -> bool {
@@ -1338,24 +1337,6 @@ const IMM_MISS_WHY: [&str; 10] = [
     "other",
 ];
 static IMM_MISS_LINES: AtomicU64 = AtomicU64::new(0);
-/// The immediate-mode quads snapshotted in held stretches: [checked when their stretch
-/// committed, whose bytes had changed by then (what the mirror would have served them)].
-static HELD_IMM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// The first 8 words of guest [base, base + size) (readable: the caller checked; 0 past its end).
-fn imm_words(base: u64, size: u64) -> [u32; 8] {
-    let mut w = [0u32; 8];
-    for (j, v) in w.iter_mut().enumerate().take((size / 4).min(8) as usize) {
-        *v = unsafe { std::ptr::read_unaligned((base + 4 * j as u64) as *const u32) };
-    }
-    w
-}
-
-/// FNV-1a over guest [base, base + size) (readable: the caller checked).
-fn imm_hash(base: u64, size: u64) -> u64 {
-    let b = unsafe { std::slice::from_raw_parts(base as *const u8, size as usize) };
-    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
-}
 
 fn imm_line() -> String {
     let hit = SNAP_PROG_BINDS[1].load(Ordering::Relaxed);
@@ -1364,12 +1345,7 @@ fn imm_line() -> String {
         return String::new();
     }
     let why: Vec<String> = IMM_MISSES.iter().zip(IMM_MISS_WHY).filter(|(n, _)| n.load(Ordering::Relaxed) > 0).map(|(n, w)| format!("{w} {}", n.load(Ordering::Relaxed))).collect();
-    format!(
-        "    immediate-mode quads' vertex bindings: {hit} from snapshots, {miss} from the mirror ({}); taken in held stretches {}, of them changed before the stretch committed {}\n",
-        if why.is_empty() { "none".to_string() } else { why.join(", ") },
-        HELD_IMM[0].load(Ordering::Relaxed),
-        HELD_IMM[1].load(Ordering::Relaxed)
-    )
+    format!("    immediate-mode quads' vertex bindings: {hit} from snapshots, {miss} from the mirror ({})\n", if why.is_empty() { "none".to_string() } else { why.join(", ") })
 }
 
 thread_local! {
@@ -8530,7 +8506,7 @@ fn journal_note_one(w: (u64, u64), who: &str) {
 }
 
 /// Kinds of the CPU reads of held recording (`Exec::note_held_reads`).
-pub const HELD_READ_KINDS: [&str; 6] = ["shared copy", "texture", "binding", "CP label poll", "CP read", "register pairs"];
+pub const HELD_READ_KINDS: [&str; 7] = ["shared copy", "texture", "binding", "CP label poll", "CP read", "register pairs", "snapshot"];
 
 thread_local! {
     /// The compute batch the next closed batch this thread submits waits for (`commit_after`).
@@ -12305,9 +12281,6 @@ pub struct Exec {
     /// Guest ranges it read on the CPU while recording (stage preparations,
     /// command-processor reads, textures' guest memory), since `held_reset`.
     held_reads: Vec<(u64, u64)>,
-    /// The immediate-mode quads' vertex ranges it snapshotted while held, with a hash of their
-    /// bytes then: checked again when the stretch commits (`HELD_IMM`).
-    held_imm: Vec<(u64, u64, u64, [u32; 8])>,
     /// Each held read's kind (`HELD_READ_KINDS`), with `DS_TRACE_PAST_DROPS`.
     held_kinds: Vec<u8>,
     /// GPU-performed CP writes recorded while held (diagnostics).
@@ -14095,7 +14068,6 @@ impl Exec {
                 past: false,
                 held_promises: Vec::new(),
                 held_reads: Vec::new(),
-                held_imm: Vec::new(),
                 held_kinds: Vec::new(),
                 cp_written: Vec::new(),
                 past_grow: false,
@@ -19070,10 +19042,9 @@ impl Exec {
         // Held batches copy at their start instead: on the GPU, after the
         // work they follow (whose writes a copy taken now would miss). Data
         // only the CPU writes (`cpu_data`: the immediate-mode quads' vertices,
-        // `snap_prog`) is taken in held batches too: as they read the mirror,
-        // the stretch's commit uploaded pages found written since from guest
-        // memory as it was then, after the title had begun writing its next
-        // quads there (one-frame half-screen flashes, FINDINGS.md 2026-12-02).
+        // `snap_prog`) is taken in held batches too, noted as a held read so
+        // the stretch's checks see it (FINDINGS.md 2026-12-02: their bytes
+        // never changed between recording and the stretch's commit).
         if size == 0 || size > limit || self.snap_failed || (self.held && !cpu_data) || super::homes::overlaps(base, size) {
             return None;
         }
@@ -19111,6 +19082,11 @@ impl Exec {
         let at = off;
         unsafe { std::ptr::copy_nonoverlapping(al as *const u8, ptr.add(at as usize), n as usize) };
         snap_count(n, !reuse);
+        if self.held {
+            // (Taken before the stretch settles: checked then, as a shared copy is.)
+            self.held_reads.push((base, size));
+            self.note_kinds(6, 1);
+        }
         // (Kept for later copies of the range in the batch to reuse; a copy
         // that must be taken anew each time is never looked up: front end
         // 2's tiny buffers, ~5,300 a flip at the vista.)
@@ -19508,7 +19484,6 @@ impl Exec {
         self.held = true;
         self.past = true;
         self.held_reset();
-        self.held_imm.clear();
         // (Its work so far was submitted: a request now is for a label it
         // holds, `held_label_requested`.)
         self.submit_request.store(false, Ordering::SeqCst);
@@ -19741,19 +19716,6 @@ impl Exec {
     /// `past_commit` up to the submission of its closed batches (`Cp::held_commit` submits
     /// them between the held runs' chunks).
     pub fn past_commit_begin(&mut self) {
-        // The quads it took snapshots of: how many had other bytes by now (what a binding from
-        // the mirror would have read after this commit's uploads).
-        for (base, size, h, then) in std::mem::take(&mut self.held_imm) {
-            HELD_IMM[0].fetch_add(1, Ordering::Relaxed);
-            if super::cp::guest_readable(base, size) && imm_hash(base, size) != h {
-                let n = HELD_IMM[1].fetch_add(1, Ordering::Relaxed);
-                if n < 40 {
-                    let now = imm_words(base, size);
-                    let f = |w: &[u32; 8]| w.iter().map(|&x| format!("{:.3}", f32::from_bits(x))).collect::<Vec<_>>().join(",");
-                    crate::info!("gpu[{}]: immediate-mode quads: the bytes of a held draw's vertices {base:#x}+{size:#x} changed before its stretch committed (flip {}): as recorded [{}] ({:08x?}), now [{}] ({:08x?})", self.name, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, f(&then), then, f(&now), now);
-                }
-            }
-        }
         // Its forwarded copies become everyone's before its batches are
         // submitted (`forward::submitted` dates them).
         super::forward::hold_commit();
@@ -19786,7 +19748,6 @@ impl Exec {
     /// closed batches and its open one (begun past the run: the batch
     /// before it was submitted) never go to the GPU.
     pub fn past_drop(&mut self) {
-        self.held_imm.clear();
         super::forward::hold_drop();
         super::forward::drop_entries(&std::mem::take(&mut self.forward_ids));
         self.discard_closed();
@@ -20444,10 +20405,6 @@ impl Exec {
                         }
                         let mut tiny = if (tiny_ok && super::tune::copy_snap() && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, 4096, false, imm.is_some()) } else { None };
                         if listed {
-                            // (Held: its bytes as taken, checked again when the stretch commits.)
-                            if tiny.is_some() && self.held && imm.is_some() && super::cp::guest_readable(base, size) {
-                                self.held_imm.push((base, size, imm_hash(base, size), imm_words(base, size)));
-                            }
                             if tiny.is_none() {
                                 let why = if imm.is_none() { 0 } else { self.snap_refusal(base, size, 4096, true) };
                                 IMM_MISSES[why].fetch_add(1, Ordering::Relaxed);
