@@ -2886,6 +2886,12 @@ impl MemState {
         if cand + size <= limit { Some(cand) } else { None }
     }
 
+    /// The mappings overlapping [a, e), ascending.
+    pub fn vmas_over(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
+        let first = self.find(a).map_or(a, |v| v.start);
+        self.vmas.range(first..e.max(first)).map(|(_, v)| v)
+    }
+
     pub fn find(&self, addr: u64) -> Option<&Vma> {
         self.vmas.range(..=addr).next_back().map(|(_, v)| v).filter(|v| addr < v.end())
     }
@@ -2970,6 +2976,7 @@ impl MemState {
             }
         }
         self.rg_update(start, end);
+        crate::gpu::dmempool::unmapped(start, end);
     }
 
     /// Maps [addr, addr+size). For fixed mappings any existing mapping there is replaced.
@@ -3092,6 +3099,9 @@ impl MemState {
         }
         self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
         self.rg_update(addr, addr + size);
+        if kind == VmaKind::Direct && prot != 0 {
+            crate::gpu::dmempool::mapped(addr, size, phys);
+        }
         bump_gen(addr, addr + size);
         trace_map("map", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} '{name}'"));
         Ok(addr)

@@ -1863,8 +1863,11 @@ fn revalidate_spans() {
         // The changed pages leave the guest page table (whichever window,
         // listed or dropped and held for its re-import, led there): the
         // other pages of dropped windows keep their entries until the
-        // windows imported again replace them (`reimport_dropped`).
-        super::pagetable::unmap(a, n);
+        // windows imported again replace them (`reimport_dropped`). Direct
+        // memory imported once: the title's thread changed them already.
+        if !super::dmempool::on() {
+            super::pagetable::unmap(a, n);
+        }
     }
     // Imports in progress over the changed pages are dropped when they end
     // (they may pin pages no longer mapped there): before the list is
@@ -1953,7 +1956,16 @@ struct Reimport {
 fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: bool) {
     if super::pagetable::made() && !DEVICE_LOST.load(Ordering::Relaxed) {
         let oldest_open = oldest_open_gen();
+        let pool = super::dmempool::on();
         for r in ranges_dead.iter_mut() {
+            // Direct memory imported once (`dmempool`): its pages lead there, with no import. The
+            // window's other memory, and one holding front end 4's pages, as below.
+            if pool && !super::fe2::c4_any_held(r.start, r.end) {
+                super::dmempool::repoint(r.start, r.end - r.start, false, Some(&mut r.covered));
+                if !super::dmempool::other_memory(r.start, r.end) {
+                    continue;
+                }
+            }
             // (A window unused for `REIMPORT_COLD_FLIPS` and by every batch still open
             // (`window_cold`): its pages leave the table now and are imported again at their next
             // use, as after a failed re-import. Until 2026-11-22 every dropped window was imported
@@ -2003,7 +2015,13 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
                     Some(&(s, e)) if s <= x => x = e,
                     next => {
                         let n = next.map_or(r.end, |c| c.0.min(r.end));
-                        super::pagetable::unmap(x, n - x);
+                        // (Looked up again for the pool: another thread may have mapped
+                        // and pointed at pages there meanwhile.)
+                        if pool {
+                            super::dmempool::repoint(x, n - x, true, None);
+                        } else {
+                            super::pagetable::unmap(x, n - x);
+                        }
                         x = n;
                     }
                 }
@@ -2757,6 +2775,21 @@ pub fn pt_audit() -> String {
             wins.sort_unstable();
             let t = unsafe { std::slice::from_raw_parts(hptr as *const u64, entries as usize) };
             let (mut n, mut stale, mut other, mut dead) = (0u64, 0u64, 0u64, 0u64);
+            let (mut pooled, mut pool_other, mut pool_unmapped) = (0u64, 0u64, 0u64);
+            let (mut missing, mut missing_first) = (0u64, Vec::new());
+            for s in spans_read().iter().filter(|s| s.valid) {
+                let (lo, hi) = (s.start.max(rdna::translate::PT_BASE), s.end.min(rdna::translate::PT_END));
+                let mut p = lo;
+                while p < hi {
+                    if t[((p - rdna::translate::PT_BASE) >> rdna::translate::PT_PAGE_SHIFT) as usize] == 0 {
+                        missing += 1;
+                        if missing_first.len() < 4 {
+                            missing_first.push(format!("{p:#x} in {:#x}..{:#x}", s.start, s.end));
+                        }
+                    }
+                    p += 1 << rdna::translate::PT_PAGE_SHIFT;
+                }
+            }
             let mut first: Vec<String> = Vec::new();
             for (i, &e) in t.iter().enumerate() {
                 if e == 0 {
@@ -2766,6 +2799,21 @@ pub fn pt_audit() -> String {
                 let guest = rdna::translate::PT_BASE + ((i as u64) << rdna::translate::PT_PAGE_SHIFT);
                 let k = wins.partition_point(|w| w.0 <= e);
                 match k.checked_sub(1).map(|j| wins[j]).filter(|w| e < w.1) {
+                    None if super::dmempool::phys_of(e).is_some() => {
+                        pooled += 1;
+                        let phys = super::dmempool::phys_of(e);
+                        let now = crate::mem::MEM.lock().find(guest).map(|v| (v.kind == crate::mem::VmaKind::Direct).then(|| v.phys + (guest - v.start)));
+                        match now {
+                            Some(Some(p)) if Some(p) == phys => {}
+                            None => pool_unmapped += 1,
+                            _ => {
+                                pool_other += 1;
+                                if first.len() < 8 {
+                                    first.push(format!("{guest:#x} -> pool {phys:x?}, mapped {now:x?}"));
+                                }
+                            }
+                        }
+                    }
                     None => {
                         stale += 1;
                         if first.len() < 8 {
@@ -2782,7 +2830,7 @@ pub fn pt_audit() -> String {
                     }
                 }
             }
-            format!("{n} entries over {} windows: {stale} in no live window (first: {}), {other} at another guest page than theirs, {dead} in dropped windows not freed yet", wins.len(), first.join(", "))
+            format!("{n} entries over {} windows: {stale} in no live window (first: {}), {other} at another guest page than theirs, {dead} in dropped windows not freed yet; {pooled} in direct memory imported once, {pool_other} of them at another page than mapped, {pool_unmapped} unmapped since; {missing} pages of live windows with no entry (first: {})", wins.len(), first.join(", "), missing_first.join(", "))
         }
     };
     unsafe {
@@ -3133,7 +3181,17 @@ fn import_written(lo: u64, hi: u64) -> bool {
     let mut ok = true;
     let mut a = lo;
     let force = fallback_force();
+    let pool = super::dmempool::on() && !force;
     while a < hi {
+        if pool {
+            // (A window this thread knows over it: other memory, or direct memory it led to.)
+            let known = span_cached(CACHE_GEN.load(Ordering::Acquire), a, hi).is_some();
+            let e = if known { a } else { super::dmempool::written(a, hi) };
+            if e > a {
+                a = e;
+                continue;
+            }
+        }
         let (_, e) = crate::mem::same_backing(a, a, hi);
         if e <= a || (force && e - a <= FORCE_MAX && !listed_over_any(a, e) && force_unmapped(a, e)) || (span(a, e - a).is_none() && !import_narrow(a, e - a)) {
             ok = false;

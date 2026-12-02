@@ -161,28 +161,32 @@ pub fn unmap(guest: u64, len: u64) {
         return;
     }
     let Some((first, n, _)) = pages(guest, len) else { return };
-    PENDING.lock().push((first, n, 0));
+    let mut p = PENDING.lock();
+    p.push((first, n, 0));
+    super::dmempool::note(first, n, false);
+    drop(p);
     STATS[1].fetch_add(n, Ordering::Relaxed);
 }
 
 /// Clears guest [guest, guest+len) and maps `maps` (guest, bytes, device
 /// address) over it as one update: a batch submitted between a clear and
-/// its maps would read nothing there.
-pub fn unmap_then_map(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
+/// its maps would read nothing there. (`dmempool::repoint`.)
+pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     if !made() {
         return;
     }
     let mut p = PENDING.lock();
-    if let Some((first, n, _)) = pages(guest, len) {
-        p.push((first, n, 0));
-        STATS[1].fetch_add(n, Ordering::Relaxed);
+    if len > 0 {
+        if let Some((first, n, _)) = pages(guest, len) {
+            p.push((first, n, 0));
+            super::dmempool::note(first, n, false);
+            STATS[1].fetch_add(n, Ordering::Relaxed);
+        }
     }
     for &(g, l, dev) in maps {
-        if dev == 0 {
-            continue;
-        }
         if let Some((first, n, lo)) = pages(g, l) {
             p.push((first, n, dev.wrapping_add(lo.wrapping_sub(g))));
+            super::dmempool::note(first, n, true);
             STATS[0].fetch_add(n, Ordering::Relaxed);
         }
     }

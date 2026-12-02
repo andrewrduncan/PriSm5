@@ -393,6 +393,23 @@ fn handle(sec: Sec) -> Option<HANDLE> {
     })
 }
 
+/// A view of all of direct memory of the port's own (offset = physical address), made once:
+/// never unmapped or protected, what `gpu::dmempool` imports.
+#[cfg(target_os = "linux")]
+pub fn dmem_view() -> Result<u64, String> {
+    static VIEW: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
+    VIEW.get_or_init(|| {
+        let h = handle(Sec::Dmem).ok_or("sections not set up")?;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), crate::mem::DMEM_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_NORESERVE, h as usize as i32 - 1, 0) };
+        if p == libc::MAP_FAILED { Err(format!("mapping direct memory: {}", std::io::Error::last_os_error())) } else { Ok(p as u64) }
+    }).clone()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn dmem_view() -> Result<u64, String> {
+    Err("Linux only".into())
+}
+
 /// Maps a view of `sec` at [va, va+n) (offset `off`) into placeholders,
 /// commits its pages and gives it protection `prot`.
 pub fn map_view(va: u64, n: u64, sec: Sec, off: u64, prot: u32) -> Result<(), String> {
