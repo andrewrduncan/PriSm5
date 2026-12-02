@@ -1573,6 +1573,35 @@ static KEEP_WHOLE: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::n
 pub static TOP_OUT_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 const TOP_OUT_MIN: u32 = 512;
 
+thread_local! {
+    /// This thread makes a texture's memory (`create_texture`), not a render target's.
+    static TEXTURE_ALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `TEXTURE_ALLOC` set while it lives.
+struct TextureAlloc(bool);
+
+impl TextureAlloc {
+    fn new() -> Self {
+        TextureAlloc(TEXTURE_ALLOC.with(|t| t.replace(true)))
+    }
+}
+
+impl Drop for TextureAlloc {
+    fn drop(&mut self) {
+        TEXTURE_ALLOC.with(|t| t.set(self.0));
+    }
+}
+
+/// Whether memory past this process's budget goes to system memory for the image being made
+/// (`slab::own`): a texture's always, a render target's only on a small card (`SMALL_CARD`). On a
+/// larger card a render target, drawn and read every frame, keeps video memory past the budget as
+/// in 0.1.9 rather than slowing every frame from system memory for its lifetime (the review of
+/// 2026-12-02); textures there have their own fallbacks and the mirror its imports.
+pub fn past_budget_to_system() -> bool {
+    TEXTURE_ALLOC.with(|t| t.get()) || super::vk::card_room() < SMALL_CARD
+}
+
 /// Whether the cached image of `key` was made without its top level (`TOP_OUT`).
 pub fn top_out(key: &ImageKey) -> bool {
     TOP_OUT.lock().as_ref().is_some_and(|s| s.contains(key))
@@ -3670,6 +3699,7 @@ impl Images {
     /// the GPU writes such an image, which then never leaves its memory (the review of
     /// 2026-11-22 morning).
     fn create_texture(&mut self, key: ImageKey, storage: bool) -> Result<(vk::Image, super::slab::Mem, u64), String> {
+        let _texture = TextureAlloc::new();
         let pressure = !storage && (under_pressure() || OVER_HIGH.load(std::sync::atomic::Ordering::Relaxed));
         // Without its top level on a small card (`TOP_OUT`); whole when that cannot be made.
         if !storage && top_out_wanted(&key) {
@@ -3799,17 +3829,18 @@ impl Images {
                 }
             };
             let t_bind = std::time::Instant::now();
+            // (Its own fence waited for without a limit, as the mirror's binds are: a bind that went
+            // through is done before the image or its memory could be freed; a refused one did
+            // nothing. No device-wide idle wait while other threads submit, the review of
+            // 2026-12-02.)
             let bound = {
                 let q = c.queue.lock();
                 c.device.queue_bind_sparse(*q, &[info], fence)
             }
             .map_err(|e| format!("vkQueueBindSparse: {e}"))
-            .and_then(|_| c.device.wait_for_fences(&[fence], true, 10_000_000_000).map_err(|e| format!("its fence: {e}")));
+            .and_then(|_| c.device.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| format!("its fence: {e}")));
             c.device.destroy_fence(fence, None);
             if let Err(e) = bound {
-                // (A bind that may have gone through: the image and its memory left to the device's
-                // idle point rather than freed under work that may use them.)
-                c.device.device_wait_idle().ok();
                 c.device.destroy_image(image, None);
                 super::slab::free(mem);
                 return Err(e);
@@ -8005,7 +8036,14 @@ impl Images {
                 }
             }
         }
-        let key = self.image_for(t, frame, storage)?;
+        let mut key = self.image_for(t, frame, storage)?;
+        // (A view of the top level alone of a texture made without it (`TOP_OUT`): made whole and
+        // looked up again, as that level holds no memory and a least level of detail past a
+        // view's last level is not allowed; the review of 2026-12-02.)
+        if !storage && t.base_level == 0 && t.last_level == 0 && top_out(&key) {
+            self.make_whole(&key);
+            key = self.image_for(t, frame, storage)?;
+        }
         let req = vk_format(t.format).unwrap();
         let depth = is_depth(key.format);
         let stencil = depth && req == vk::Format::R8_UINT;
@@ -8098,7 +8136,7 @@ impl Images {
         // (A texture without its top level, `TOP_OUT`: sampled from the second level on, its
         // sizes and coordinates the title's.)
         let mut least = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(1.0);
-        let ci = if !storage && base_level == 0 && top_out(&img.key) { ci.push_next(&mut least) } else { ci };
+        let ci = if !storage && base_level == 0 && levels.saturating_sub(base_level) >= 2 && top_out(&img.key) { ci.push_next(&mut least) } else { ci };
         let v = unsafe { ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("image view {vkey:?}: {e}"))?;
         img.views.insert(vkey, v);
         Ok((v, img.image, img.used))

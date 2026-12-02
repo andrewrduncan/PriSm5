@@ -1854,11 +1854,18 @@ pub fn tick(app: &mut App) {
             if begin(app, step) {
                 return;
             }
+            // (Not begun again: `begin` recorded why, a full drive or the like, and that stands;
+            // the review of 2026-12-02 found it overwritten by the compiler's message below.)
+            finish(app, None);
+            if std::mem::take(&mut app.shaders.play_after) {
+                crate::start_game(app);
+            }
+            return;
         }
         // (The driver's compiler crashed on more shaders than a preparation leaves out: it ends
         // here, said plainly, and the game can be played. Until 2026-12-01 such a step was begun
         // again as an ordinary failure, with the same line each time: issue #23's RTX 2060.)
-        if compiler_crash && retryable {
+        if compiler_crash && retryable && app.shaders.crash_retries >= MAX_CRASH_RETRIES {
             record_outcome(app, &format!("the graphics driver's shader compiler crashed {MAX_CRASH_RETRIES} times and once more ({why})"));
             finish(app, None);
             app.set_status("The graphics driver's shader compiler keeps crashing, so the shader preparation stopped. Updating the graphics driver may fix it.");

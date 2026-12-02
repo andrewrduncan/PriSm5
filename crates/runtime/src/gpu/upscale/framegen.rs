@@ -17,6 +17,7 @@
 //! The swapchain goes through Streamline's proxies while frame generation is chosen
 //! (`swap_fns`), and is made again without them when it is not (Streamline's guide, section 18).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::*;
 
 const SL_FEATURE_DLSS_G: u32 = 1000;
@@ -356,7 +357,20 @@ fn only_generated() -> bool {
 
 /// The swapchain goes through Streamline's proxies: frame generation can run and is chosen.
 pub fn wants_proxy() -> bool {
-    ready() && wanted() > 1
+    ready() && wanted() > 1 && !LEFT_OUT.load(Relaxed)
+}
+
+/// Frame generation left out for the session (`leave_out`).
+static LEFT_OUT: AtomicBool = AtomicBool::new(false);
+
+/// Streamline's surface or swapchain could not be made (`present::create_swapchain`): frame
+/// generation is left out for the session and the window's surface and swapchain are made
+/// natively at once. Until the review of 2026-12-02 the same failing call was made again at each
+/// frame and at each start, the picture frozen, and a failed surface left none at all.
+pub fn leave_out(why: &str) {
+    if !LEFT_OUT.swap(true, Relaxed) {
+        crate::warn!("upscaler: frame generation left out for this session: Streamline's swapchain could not be made ({why})");
+    }
 }
 
 /// Streamline's swapchain functions (`wants_proxy`).
@@ -544,8 +558,13 @@ static CONSTANTS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The last frame whose scene was tagged, and whether its camera was known.
 static SCENE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static SCENE_CAMERA: AtomicBool = AtomicBool::new(false);
-/// The display buffers' frames: (buffer address, title frame) of the output passes recorded.
-static BUFFERS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// The display buffers' frames: (buffer address, title frame, its camera known) of the output
+/// passes recorded.
+static BUFFERS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
+/// The scene frame the last output pass was given (`output`), and the frame the output pass
+/// recorded last shows (u64::MAX: none, no scene tagged since the one before it).
+static LAST_OUTPUT_SCENE: AtomicU64 = AtomicU64::new(u64::MAX);
+static OUTPUT_MAPPED: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Streamline's token of title frame `frame` (the same index for every call of a frame).
 pub(super) fn token(s: &SlLib, frame: u64) -> Option<*const c_void> {
@@ -623,35 +642,66 @@ pub fn scene(cmd: vk::CommandBuffer, frame: u64, depth: Tex, mvec: Tex, extent: 
     }
 }
 
-/// The frame tagged last (`scene`): the output pass recorded next is its own (the command
-/// processor records it in order while frame generation runs, `Exec::draw`).
+/// The frame the output pass recorded last shows (`output`): its frame without the HUD is made
+/// (`Exec::output_hudless`). None when no scene was tagged since the output pass before it.
 pub fn scene_frame() -> Option<u64> {
-    let f = SCENE_FRAME.load(Relaxed);
+    let f = OUTPUT_MAPPED.load(Relaxed);
     (f != u64::MAX).then_some(f)
 }
 
 /// The frame display buffer `buffer` shows (its output pass's, `output`).
 pub fn frame_of(buffer: u64) -> Option<u64> {
-    BUFFERS.lock().iter().rev().find(|(b, _)| *b == buffer).map(|(_, f)| *f)
+    BUFFERS.lock().iter().rev().find(|(b, _, _)| *b == buffer).map(|(_, f, _)| *f)
 }
 
-/// The output pass of the frame tagged last (`scene`) draws display buffer `buffer`: its present
-/// is that frame's.
+/// The output pass drawing display buffer `buffer`: its present is the frame tagged since the
+/// output pass before it (`scene`, the command processor records them in order while frame
+/// generation runs), or no frame of frame generation's when none was tagged (loading screens,
+/// menus and videos after play), which turns it off for that present. Until the review of
+/// 2026-12-02 every later output pass was given the last scene's frame, so frame generation
+/// stayed on through loading screens and videos with a stale frame.
 pub fn output(buffer: u64) {
     if !active() {
         return;
     }
     let frame = SCENE_FRAME.load(Relaxed);
-    if frame == u64::MAX {
+    let mut b = BUFFERS.lock();
+    b.retain(|(a, _, _)| *a != buffer);
+    let fresh = frame != u64::MAX && LAST_OUTPUT_SCENE.swap(frame, Relaxed) != frame;
+    OUTPUT_MAPPED.store(if fresh { frame } else { u64::MAX }, Relaxed);
+    if !fresh {
         return;
     }
-    let mut b = BUFFERS.lock();
-    b.retain(|(a, _)| *a != buffer);
-    b.push((buffer, frame));
+    b.push((buffer, frame, SCENE_CAMERA.load(Relaxed)));
     while b.len() > 8 {
         b.remove(0);
     }
 }
+
+/// Frame generation no longer runs (`present_begin`): the frames' state cleared and its images
+/// put aside, freed once the frames that may use them are done (finding 3 of the review of
+/// 2026-12-02: about 250 MiB at 4K were kept until the game ended).
+fn wind_down() {
+    BUFFERS.lock().clear();
+    SCENE_FRAME.store(u64::MAX, Relaxed);
+    LAST_OUTPUT_SCENE.store(u64::MAX, Relaxed);
+    OUTPUT_MAPPED.store(u64::MAX, Relaxed);
+    for k in CAPTURES.lock().drain(..).flatten() {
+        retire(k.hudless);
+        retire(k.alpha);
+    }
+    if let Some((h, a, one, _)) = BACK.lock().take() {
+        retire(h);
+        retire(a);
+        retire(one);
+    }
+    if let Some((e, _)) = EMPTY.lock().take() {
+        retire(e);
+    }
+}
+
+/// Whether frame generation ran at the last present (`present_begin`).
+static WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Before the swapchain changes (a new size, mode or API: Streamline's guide, section 17): frame
 /// generation off, as a window change with it on may deadlock.
@@ -683,8 +733,17 @@ static PRESENTS_ON: AtomicU64 = AtomicU64::new(0);
 pub fn present_begin(buffer: Option<u64>) -> Option<u64> {
     let fns = FNS.get()?;
     let s = sl()?;
-    let frame = buffer.and_then(|a| BUFFERS.lock().iter().rev().find(|(b, _)| *b == a).map(|(_, f)| *f));
-    let on = active() && frame.is_some() && SCENE_CAMERA.load(Relaxed);
+    // (Off, or turned off: no frame of its own and no markers; its images put aside once.)
+    let running = active();
+    if WAS_ACTIVE.swap(running, Relaxed) && !running {
+        wind_down();
+    }
+    if !running {
+        free_retired();
+    }
+    let found = if running { buffer.and_then(|a| BUFFERS.lock().iter().rev().find(|(b, _, _)| *b == a).map(|(_, f, cam)| (*f, *cam))) } else { None };
+    let frame = found.map(|(f, _)| f);
+    let on = running && found.is_some_and(|(_, cam)| cam);
     let (mode, generated) = if on { (DLSSG_ON, wanted() - 1) } else { (DLSSG_OFF, 0) };
     let flags = DLSSG_RETAIN_WHEN_OFF | if only_generated() { DLSSG_SHOW_ONLY_INTERPOLATED } else { 0 };
     {
@@ -791,14 +850,14 @@ unsafe fn make_img(format: vk::Format, w: u32, h: u32, usage: vk::ImageUsageFlag
         };
         if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
             c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
+            c.device.free_tracked(memory, None);
             return Err(e.to_string());
         }
         match c.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(COLOR), None) {
             Ok(view) => Ok(Img { image, memory, view, format, w, h }),
             Err(e) => {
                 c.device.destroy_image(image, None);
-                c.device.free_memory(memory, None);
+                c.device.free_tracked(memory, None);
                 Err(e.to_string())
             }
         }
@@ -823,7 +882,7 @@ fn free_retired() {
         unsafe {
             c.device.destroy_image_view(i.view, None);
             c.device.destroy_image(i.image, None);
-            c.device.free_memory(i.memory, None);
+            c.device.free_tracked(i.memory, None);
         }
         false
     });
@@ -1181,7 +1240,7 @@ pub fn finish_shot(fence: vk::Fence) {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
     }
 }

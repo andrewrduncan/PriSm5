@@ -1635,6 +1635,9 @@ pub fn card_size() -> u64 {
 /// (issue #27's RTX 3060 Laptop: a budget of 5,226 MiB): by its heap it missed `SMALL_CARD`
 /// (5,632 MiB) and kept its large images in video memory, while the simulation of it
 /// (`DS_SIM_VRAM_MIB=5226`, which lowers the card's size itself) took the small card's rules.
+/// The heaps under which the budget at start makes a card's room (`card_room`).
+const ROOM_BY_BUDGET_BELOW: u64 = 6656 << 20;
+
 pub fn card_room() -> u64 {
     static ROOM: OnceLock<u64> = OnceLock::new();
     let card = card_size();
@@ -1643,7 +1646,11 @@ pub fn card_room() -> u64 {
     }
     *ROOM.get_or_init(|| {
         let budget = CTX.get().and_then(|c| c.device_budget()).map_or(0, |(_, b)| b);
-        let room = if budget > 0 { card.min(budget) } else { card };
+        // (Only a card whose heap is near the small cards' line: a 6 GB card's heap is past it,
+        // its budget is not, issue #27. An 8 GB card whose budget was low at this first moment,
+        // other programs holding memory then, took the small cards' rules for the whole session:
+        // the review of 2026-12-02.)
+        let room = if budget > 0 && card < ROOM_BY_BUDGET_BELOW { card.min(budget) } else { card };
         if room < card {
             crate::info!("gpu: the room on the card taken as this process's budget, {} MiB (the card's heap {} MiB)", room >> 20, card >> 20);
         }

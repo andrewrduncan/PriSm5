@@ -178,7 +178,7 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     let t0 = std::time::Instant::now();
     // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27.)
     if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-        if ctx().past_budget(ty, req.size) {
+        if ctx().past_budget(ty, req.size) && super::images::past_budget_to_system() {
             return system(req).ok_or_else(|| format!("vkAllocateMemory({}): {} (refused: past this process's video memory budget)", req.size, super::vk::SIM_OOM));
         }
     }

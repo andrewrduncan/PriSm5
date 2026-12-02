@@ -69,6 +69,9 @@ struct Presenter {
     /// The recoveries tried for them this session, and the earliest time of the next.
     recoveries: u32,
     next_try: Option<std::time::Instant>,
+    /// Swapchains not made in a row (their own count: exclusive fullscreen's give-up counts the
+    /// refusals' recoveries alone).
+    create_fails: u32,
 }
 
 /// On-screen frame times (`DS_PRESENT_STATS=1`): each present's id goes to a thread that waits
@@ -500,7 +503,23 @@ fn shown(p: &mut Presenter) {
     }
 }
 
+/// The window's swapchain made (`create_swapchain_once`). Through Streamline's proxies a failure
+/// leaves frame generation out for the session and makes the surface and swapchain natively at
+/// once (the review of 2026-12-02: the same failing call came again each frame and at each start,
+/// the picture frozen, and a failed proxied surface left none, a crash when frame generation was
+/// turned off).
 unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
+    let proxied = crate::gpu::upscale::framegen::wants_proxy();
+    match unsafe { create_swapchain_once(p) } {
+        Err(e) if proxied => {
+            crate::gpu::upscale::framegen::leave_out(&e);
+            unsafe { create_swapchain_once(p) }
+        }
+        r => r,
+    }
+}
+
+unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
     let c = ctx();
     unsafe {
         // Through Streamline's proxies while frame generation is chosen (it renders into images of
@@ -508,8 +527,8 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         // is not (Streamline's guide, section 18: no extra copy then). Frame generation off first.
         let want = if crate::gpu::upscale::framegen::wants_proxy() { crate::gpu::upscale::framegen::swap_fns() } else { None };
         crate::gpu::upscale::framegen::swapchain_changing();
-        if want.is_some() != p.proxy.is_some() {
-            // (Another API: the old swapchain goes first, not handed to the new one's creation, and
+        if want.is_some() != p.proxy.is_some() || p.surface == vk::SurfaceKHR::null() {
+            // (Another API, or no surface after a failure: the old swapchain goes first, not handed to the new one's creation, and
             // the window's surface is made again with that API: Streamline learns the window from
             // a surface made through its proxy.)
             if p.swapchain != vk::SwapchainKHR::null() {
@@ -530,7 +549,10 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
                 Some(f) => (f.destroy_surface)(c.instance.handle(), p.surface, std::ptr::null()),
                 None => c.surface_i.destroy_surface(p.surface, None),
             }
+            // (No surface, so no API, until the new one is made: `p.proxy` always names the
+            // surface's own.)
             p.surface = vk::SurfaceKHR::null();
+            p.proxy = None;
             let w = window::get().ok_or("no window")?;
             let sci = vk::Win32SurfaceCreateInfoKHR::default().hinstance(w.hinstance as vk::HINSTANCE).hwnd(w.hwnd as vk::HWND);
             p.surface = match want {
@@ -734,7 +756,6 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             Err(e) => {
                 destroy_with(c, want, sc);
                 p.swapchain = vk::SwapchainKHR::null();
-                p.proxy = None;
                 p.images.clear();
                 p.exclusive = None;
                 return Err(e);
@@ -1070,6 +1091,7 @@ pub fn init(title: &str) -> Result<(), String> {
             failing: 0,
             recoveries: 0,
             next_try: None,
+            create_fails: 0,
         };
         super::framewatch::init_from_env();
         create_swapchain(&mut p)?;
@@ -1138,11 +1160,12 @@ pub fn present(src: Source) -> bool {
                 crate::debug!("swapchain recreate: {e}");
                 if p.swapchain == vk::SwapchainKHR::null() {
                     crate::error!("present: no swapchain ({e}): tried again shortly");
-                    p.recoveries += 1;
-                    p.next_try = Some(std::time::Instant::now() + std::time::Duration::from_secs(1u64 << p.recoveries.min(5)).min(RECOVERY_MAX_GAP));
+                    p.create_fails += 1;
+                    p.next_try = Some(std::time::Instant::now() + std::time::Duration::from_secs(1u64 << p.create_fails.min(5)).min(RECOVERY_MAX_GAP));
                 }
                 return false;
             }
+            p.create_fails = 0;
         }
         if p.swapchain == vk::SwapchainKHR::null() {
             return false;
