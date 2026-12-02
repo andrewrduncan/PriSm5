@@ -18,6 +18,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{IDOK, KillTimer, MB_ICONERROR,
 
 /// DLSS's file's name in the upscalers folder.
 pub const FILE: &str = "nvngx_dlss.dll";
+/// Whether frame generation's file is offered: not while the game leaves frame generation out
+/// (0.1.10, the user's word of 2026-12-02; the game's `framegen::enabled`).
+const FG_OFFERED: bool = false;
 /// Frame generation's.
 pub const FG_FILE: &str = "nvngx_dlssg.dll";
 
@@ -55,6 +58,8 @@ pub const ID_LICENSE: i32 = 451;
 pub struct Job {
     done: Arc<AtomicU64>,
     total: u64,
+    /// "file" or "files": how many it fetches, for its texts.
+    noun: &'static str,
     result: Arc<Mutex<Option<Result<(), String>>>>,
 }
 
@@ -83,9 +88,9 @@ pub fn build(app: &mut App, page: usize) {
     refresh(app);
 }
 
-/// NVIDIA's files not in the upscalers folder.
+/// NVIDIA's files not in the upscalers folder (of those offered).
 fn missing(dir: &Path) -> Vec<&'static NvFile> {
-    FILES.iter().filter(|f| !dir.join(f.name).is_file()).collect()
+    FILES.iter().filter(|f| (FG_OFFERED || f.name != FG_FILE) && !dir.join(f.name).is_file()).collect()
 }
 
 /// The row's text and button as things stand.
@@ -95,9 +100,9 @@ pub fn refresh(app: &App) {
     }
     let miss = missing(&app.paths.upscalers());
     let text = if app.dlss.job.is_some() {
-        "Downloading NVIDIA's DLSS files."
+        if FG_OFFERED { "Downloading NVIDIA's DLSS files." } else { "Downloading NVIDIA's DLSS file." }
     } else if miss.is_empty() {
-        "DLSS and frame generation: NVIDIA's files are in place."
+        if FG_OFFERED { "DLSS and frame generation: NVIDIA's files are in place." } else { "DLSS: NVIDIA's file is in the upscalers folder." }
     } else if miss.len() == 2 {
         "DLSS needs NVIDIA's files, nvngx_dlss.dll and nvngx_dlssg.dll."
     } else if miss[0].name == FG_FILE {
@@ -127,10 +132,19 @@ fn start(app: &mut App) {
     }
     let total: u64 = miss.iter().map(|f| f.size).sum();
     let names = miss.iter().map(|f| f.name).collect::<Vec<_>>().join(" and ");
-    let text = format!(
-        "Download NVIDIA's DLSS files ({names}, {} MB) from NVIDIA's DLSS SDK on GitHub?\n\nThey are NVIDIA's software. By downloading them you accept NVIDIA's license:\n{LICENSE}\n\nThe launcher checks the files and puts them in the upscalers folder.",
-        (total + 500_000) / 1_000_000
-    );
+    let one = miss.len() == 1;
+    let noun = if one { "file" } else { "files" };
+    let text = if one {
+        format!(
+            "Download NVIDIA's DLSS file ({names}, {} MB) from NVIDIA's DLSS SDK on GitHub?\n\nIt is NVIDIA's software. By downloading it you accept NVIDIA's license:\n{LICENSE}\n\nThe launcher checks the file and puts it in the upscalers folder.",
+            (total + 500_000) / 1_000_000
+        )
+    } else {
+        format!(
+            "Download NVIDIA's DLSS files ({names}, {} MB) from NVIDIA's DLSS SDK on GitHub?\n\nThey are NVIDIA's software. By downloading them you accept NVIDIA's license:\n{LICENSE}\n\nThe launcher checks the files and puts them in the upscalers folder.",
+            (total + 500_000) / 1_000_000
+        )
+    };
     if unsafe { ui::message(app.hwnd, &text, crate::TITLE, MB_ICONQUESTION | MB_OKCANCEL) } != IDOK {
         return;
     }
@@ -141,8 +155,8 @@ fn start(app: &mut App) {
         let out = fetch(&dir, &d);
         *r.lock().unwrap() = Some(out);
     });
-    app.dlss.job = Some(Job { done, total, result });
-    crate::shaders::log(app, &format!("DLSS files: the player accepted NVIDIA's license, the download of {names} started"));
+    app.dlss.job = Some(Job { done, total, noun, result });
+    crate::shaders::log(app, &format!("DLSS {noun}: the player accepted NVIDIA's license, the download of {names} started"));
     unsafe { SetTimer(app.hwnd, TIMER, 250, None) };
     refresh(app);
 }
@@ -198,26 +212,30 @@ pub fn tick(app: &mut App) {
     };
     let r = job.result.lock().unwrap().take();
     let Some(r) = r else {
-        app.set_status(&format!("Downloading NVIDIA's DLSS files: {} of {} MB.", job.done.load(Relaxed) / 1_000_000, (job.total + 500_000) / 1_000_000));
+        app.set_status(&format!("Downloading NVIDIA's DLSS {}: {} of {} MB.", job.noun, job.done.load(Relaxed) / 1_000_000, (job.total + 500_000) / 1_000_000));
         return;
     };
     unsafe { KillTimer(app.hwnd, TIMER) };
+    let noun = job.noun;
     app.dlss.job = None;
+    let (is, were) = if noun == "file" { ("is", "was") } else { ("are", "were") };
     match r {
         Ok(()) => {
-            crate::shaders::log(app, "DLSS files: downloaded and checked");
-            app.set_status("NVIDIA's DLSS files are ready.");
-            let text = if app.running.is_some() {
-                "DLSS is ready from the game's next start. Choose it in SETTINGS > PC, Anti-Aliasing, and Frame Generation under Graphics & Display."
-            } else {
-                "DLSS is ready. Choose it in the game's SETTINGS > PC tab, Anti-Aliasing, and Frame Generation under Graphics & Display."
+            crate::shaders::log(app, &format!("DLSS {noun}: downloaded and checked"));
+            app.set_status(&format!("NVIDIA's DLSS {noun} {is} ready."));
+            let text = match (app.running.is_some(), FG_OFFERED) {
+                (true, true) => "DLSS is ready from the game's next start. Choose it in SETTINGS > PC, Anti-Aliasing, and Frame Generation under Graphics & Display.",
+                (false, true) => "DLSS is ready. Choose it in the game's SETTINGS > PC tab, Anti-Aliasing, and Frame Generation under Graphics & Display.",
+                (true, false) => "DLSS is ready from the game's next start. Then choose it in SETTINGS > PC, Anti-Aliasing.",
+                (false, false) => "DLSS is ready. Choose it in the game's SETTINGS > PC tab, Anti-Aliasing.",
             };
             unsafe { ui::message(app.hwnd, text, crate::TITLE, MB_ICONINFORMATION | MB_OK) };
         }
         Err(e) => {
-            crate::shaders::log(app, &format!("DLSS files: not downloaded: {e}"));
-            app.set_status("NVIDIA's DLSS files were not downloaded.");
-            let text = format!("NVIDIA's DLSS files could not be downloaded: {e}.\n\nYou can copy your own nvngx_dlss.dll and nvngx_dlssg.dll into the upscalers folder instead.");
+            crate::shaders::log(app, &format!("DLSS {noun}: not downloaded: {e}"));
+            app.set_status(&format!("NVIDIA's DLSS {noun} {were} not downloaded."));
+            let own = if FG_OFFERED { "nvngx_dlss.dll and nvngx_dlssg.dll" } else { "nvngx_dlss.dll" };
+            let text = format!("NVIDIA's DLSS {noun} could not be downloaded: {e}.\n\nYou can copy your own {own} into the upscalers folder instead.");
             unsafe { ui::message(app.hwnd, &text, crate::TITLE, MB_ICONERROR | MB_OK) };
         }
     }

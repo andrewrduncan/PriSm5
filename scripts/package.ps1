@@ -88,9 +88,11 @@ foreach ($f in $programs.Keys) {
 # The upscalers' libraries and their licenses (an allowlist of names). DLSS itself,
 # nvngx_dlss.dll, and its frame generation, nvngx_dlssg.dll, are not among them: they are under
 # NVIDIA's own license, so players add their own (the launcher downloads them on consent).
+# Streamline's frame generation plugins (sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll) are left out
+# while the game leaves frame generation out (0.1.10: the game's framegen::enabled).
 $upNames = @(
   'libxess.dll', 'libxess.license.txt', 'libxess.third-party-programs.txt',
-  'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'streamline.license.txt', 'streamline.3rd-party-licenses.md',
+  'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'streamline.license.txt', 'streamline.3rd-party-licenses.md',
   'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll', 'fidelityfx.license.md'
 )
 if (-not $NoUpscalers) {

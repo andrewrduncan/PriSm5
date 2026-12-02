@@ -203,7 +203,7 @@ pub const SHADOW_REACH: [Option<f32>; 4] = [None, Some(60.0), Some(40.0), Some(2
 pub fn graphics_items() -> Vec<Item> {
     let s = |v: &str| v.to_string();
     let toggle = |id: &str, label: &str, tooltip: &str, on| Item { id: s(id), label: s(label), tooltip: s(tooltip), kind: ItemKind::Toggle(on) };
-    vec![
+    let items = vec![
         Item {
             id: s("QualityPreset"),
             label: s("Quality Preset"),
@@ -281,7 +281,9 @@ pub fn graphics_items() -> Vec<Item> {
             tooltip: s("Shows the frame rate and the PC's load in the bottom-right corner."),
             kind: ItemKind::Choice(vec![s("Off"), s("Frame Rate"), s("Full")], 0),
         },
-    ]
+    ];
+    // (Frame Generation only where the game has it: `framegen::enabled`, not in 0.1.10.)
+    items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::gpu::upscale::framegen::enabled()).collect()
 }
 
 /// Geometry Detail's tessellation per option (density, fade-out start, smallest edge): None for
@@ -436,7 +438,9 @@ pub fn apply() {
     let factor = UPSCALE_FACTORS.get(get("UpscaleMode").unwrap_or(1) as usize).copied().unwrap_or(150);
     crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
     // Frame Generation (`upscale::framegen`): Off or the multiplier (the card's largest at most).
-    crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);
+    if crate::gpu::upscale::framegen::enabled() {
+        crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);
+    }
     // The window: applied when it changes (the window opens with it, `window_mode`).
     // `DS_FULLSCREEN` (0, 1 or 2; test runs) holds over the setting for the whole run, not only
     // at the window's opening: until 2026-12-01 the first application here turned a test's
@@ -1559,4 +1563,16 @@ fn text(orig: &[u8]) -> Vec<u8> {
         out.extend_from_slice(format!("{k}:{:X}={v}\n", cgpr::fnv1a(k.as_bytes())).as_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod frame_generation_tests {
+    /// Frame generation is left out of 0.1.10: no row for it unless `DS_FRAMEGEN` puts it in the
+    /// game (`framegen::enabled`).
+    #[test]
+    fn frame_generation_row_only_with_the_switch() {
+        if std::env::var_os("DS_FRAMEGEN").is_none() {
+            assert!(super::graphics_items().iter().all(|i| i.id != "FrameGeneration"));
+        }
+    }
 }

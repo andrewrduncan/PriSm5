@@ -24,7 +24,6 @@ This is an early version.
 - 16:9, 16:10, 21:9 and 32:9 without stretching. A wider screen shows more to the sides, and the HUD can stay in a 16:9 or 21:9 area.
 - HDR output through the game's own HDR mode.
 - NVIDIA DLSS, AMD FSR and Intel XeSS, fed the game's own motion vectors and jitter: upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which the launcher can download for you.
-- DLSS Frame Generation on RTX 40 and 50 cards, with NVIDIA's frame generation file, which the launcher can download too.
 - Every language of the game's releases, Thai, Korean and Chinese included.
 - Render scale, sharpening, quality presets, geometry detail, shadow distance, texture filtering, bloom and vignette.
 - A frame rate limit of 30, 60 or uncapped. The game keeps its normal speed at any frame rate.

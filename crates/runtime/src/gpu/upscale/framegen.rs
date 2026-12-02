@@ -355,6 +355,16 @@ fn only_generated() -> bool {
     on
 }
 
+/// Frame generation is in this build's game: only with `DS_FRAMEGEN=<n>` (development; n the
+/// multiplier from the start, 1 off, `wanted`). Left out of 0.1.10 by the user's word of
+/// 2026-12-02 (on the screen it was shaky, its generated frames did not reach a borderless
+/// window, and the game's own rate fell 47.5 -> 40.8 fps: FINDINGS.md): without it Streamline
+/// starts with DLSS alone, as in 0.1.9, and the PC tab has no row for it.
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FRAMEGEN").ok().and_then(|v| v.trim().parse::<u32>().ok()).is_some())
+}
+
 /// The swapchain goes through Streamline's proxies: frame generation can run and is chosen.
 pub fn wants_proxy() -> bool {
     ready() && wanted() > 1 && !LEFT_OUT.load(Relaxed)

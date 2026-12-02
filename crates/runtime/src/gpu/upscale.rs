@@ -2034,14 +2034,16 @@ fn load_sl_from(dir: &Path) -> Result<SlLib, LoadError> {
         let t0 = std::time::Instant::now();
         let dir_w = dir.as_os_str().encode_wide_null();
         let paths = [dir_w.as_ptr()];
-        // (Frame generation's three features too when its files are there: `framegen`.
-        // `DS_FRAMEGEN_OFF=1`, diagnosis: DLSS alone, as before it.)
-        let fg = framegen::files_present(&dir) && std::env::var("DS_FRAMEGEN_OFF").ok().as_deref() != Some("1");
+        // (Frame generation's three features too when it is in the game (`DS_FRAMEGEN=<n>`, not
+        // in 0.1.10) and its files are there: `framegen`. Else DLSS alone, as in 0.1.9.)
+        let fg = framegen::enabled() && framegen::files_present(&dir);
         let mut features = vec![SL_FEATURE_DLSS];
         if fg {
             features.extend(framegen::FEATURES);
-        } else {
+        } else if framegen::enabled() {
             framegen::left_out("its files are not in the upscalers folder (Streamline's sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll, NVIDIA's nvngx_dlssg.dll)");
+        } else {
+            framegen::left_out("not in this version (DS_FRAMEGEN=<n> for development)");
         }
         let prefs = SlPreferences {
             base: SlBase::new(SL_PREFERENCES, 1),

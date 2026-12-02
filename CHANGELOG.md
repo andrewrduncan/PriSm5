@@ -3,8 +3,6 @@
 ## 0.1.10
 
 - The US release (PPSA01342, version 1.07) is supported.
-- DLSS Frame Generation for RTX 40 and 50 cards, in Graphics & Display. The launcher can
-  download NVIDIA's file for it.
 - DLSS is offered again where it was missing, and no longer ends the game at start on some PCs.
 - GTX 10-series cards start again (issue #34).
 - Fewer shader stutters and less memory: prepared shaders load faster, each level's are made

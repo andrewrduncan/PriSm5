@@ -84,7 +84,7 @@ The game's SETTINGS screen has a PC tab with the port's settings. Most take effe
   rate limit (30, 60 or uncapped) and mouse sensitivity.
 - Graphics & Display: quality preset, geometry detail, texture filtering, sharpening, Motion
   Blur Fix, bloom, vignette, HDR, aspect ratio (16:9, 16:10, 21:9, 32:9), monitor, refresh
-  rate, frame generation (DLSS, RTX 40 and 50 cards) and the performance overlay.
+  rate and the performance overlay.
 
 Upscaling sets how far below your screen's resolution DLSS, FSR or XeSS render: Quality,
 Balanced, Performance or Ultra Performance. The upscaler then fills in to your screen's
@@ -112,9 +112,7 @@ DLSS needs one more file. NVIDIA's nvngx_dlss.dll is under NVIDIA's own license 
 come with the port. On the launcher's Display page, "Download DLSS..." fetches it from NVIDIA's
 DLSS SDK on GitHub once you accept NVIDIA's license, and checks it. You can also copy your own
 into the "upscalers" folder beside regaliant.exe. Games with DLSS have the file in their
-installation folder. Then DLSS appears in the Anti-Aliasing list. Frame generation needs
-NVIDIA's nvngx_dlssg.dll in the same way: the launcher's download fetches it too, and Frame
-Generation in Graphics & Display turns it on, on RTX 40 and 50 cards. XeSS and
+installation folder. Then DLSS appears in the Anti-Aliasing list. XeSS and
 FSR are in the "upscalers" folder already. Each library is checked for its maker's digital
 signature before it is loaded. NVIDIA and DLSS are trademarks of NVIDIA Corporation. Intel and
 XeSS are trademarks of Intel Corporation. AMD and FSR are trademarks of Advanced Micro Devices,
