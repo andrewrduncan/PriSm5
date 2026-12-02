@@ -2746,6 +2746,22 @@ fn span_cache_put(generation: u64, st: u64, e: u64, b: vk::Buffer) {
 /// would fault), those in a window but at another guest page than theirs,
 /// and the first stale ones.
 pub fn pt_audit() -> String {
+    // (The table is read back first and the mappings looked up after, updates still queued not
+    // in it: what a second scan half a second on finds too is not that.)
+    let mut bad = std::collections::BTreeSet::new();
+    let out = pt_audit_scan(&mut bad);
+    if bad.is_empty() {
+        return out;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut again = std::collections::BTreeSet::new();
+    let second = pt_audit_scan(&mut again);
+    let both: Vec<String> = bad.intersection(&again).take(8).map(|(g, k)| format!("{g:#x} {k}")).collect();
+    format!("{out}; {} mismatches, {} of them in a second scan 500 ms later too (first: {}); second scan: {second}", bad.len(), bad.intersection(&again).count(), both.join(", "))
+}
+
+/// One scan (`pt_audit`); its mismatches (guest page, kind) go to `bad`.
+fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> String {
     let Some(tbuf) = super::pagetable::buffer() else { return "no guest page table".into() };
     let c = ctx();
     let entries = (rdna::translate::PT_END - rdna::translate::PT_BASE) >> rdna::translate::PT_PAGE_SHIFT;
@@ -2783,6 +2799,7 @@ pub fn pt_audit() -> String {
                 while p < hi {
                     if t[((p - rdna::translate::PT_BASE) >> rdna::translate::PT_PAGE_SHIFT) as usize] == 0 {
                         missing += 1;
+                        bad.insert((p, "missing"));
                         if missing_first.len() < 4 {
                             missing_first.push(format!("{p:#x} in {:#x}..{:#x}", s.start, s.end));
                         }
@@ -2805,9 +2822,13 @@ pub fn pt_audit() -> String {
                         let now = crate::mem::MEM.lock().find(guest).map(|v| (v.kind == crate::mem::VmaKind::Direct).then(|| v.phys + (guest - v.start)));
                         match now {
                             Some(Some(p)) if Some(p) == phys => {}
-                            None => pool_unmapped += 1,
+                            None => {
+                                pool_unmapped += 1;
+                                bad.insert((guest, "unmapped"));
+                            }
                             _ => {
                                 pool_other += 1;
+                                bad.insert((guest, "other page"));
                                 if first.len() < 8 {
                                     first.push(format!("{guest:#x} -> pool {phys:x?}, mapped {now:x?}"));
                                 }
@@ -2816,6 +2837,7 @@ pub fn pt_audit() -> String {
                     }
                     None => {
                         stale += 1;
+                        bad.insert((guest, "no window"));
                         if first.len() < 8 {
                             first.push(format!("{guest:#x} -> {e:#x}"));
                         }
@@ -2823,6 +2845,7 @@ pub fn pt_audit() -> String {
                     Some((va, _, start, valid)) => {
                         if e - va != guest - start {
                             other += 1;
+                            bad.insert((guest, "window's other page"));
                         }
                         if !valid {
                             dead += 1;
