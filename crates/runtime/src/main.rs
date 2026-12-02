@@ -1323,6 +1323,24 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 gpu::upscale::set_choice(v);
                 Ok(())
             }
+            "fgshot" => {
+                // `fgshot <name>`: frame generation's inputs of the next present as PNGs (diagnosis).
+                gpu::upscale::framegen::shot(parts.next().unwrap_or("fg"));
+                Ok(())
+            }
+            "framegen" => {
+                // `framegen <n>`: frame generation's multiplier from now on (1 off; tests).
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2);
+                gpu::upscale::framegen::set_test_choice(n);
+                Ok(())
+            }
+            "viewdump" => {
+                // `viewdump <n>`: the main camera's view object for the next n title frames,
+                // written to the run folder (diagnosis: frame generation's camera constants).
+                let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4);
+                jitter::camdump(n);
+                Ok(())
+            }
             "upjitter" => {
                 // `upjitter <x> <y>`: the upscalers' jitter scale from now on (tests).
                 let x = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5);

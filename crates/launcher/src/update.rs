@@ -203,7 +203,8 @@ fn valid_name(n: &str) -> Option<String> {
         }
     }
     let lower = n.to_ascii_lowercase();
-    if lower == PORTABLE_MARKER || lower.starts_with("user\\") || lower == "upscalers\\nvngx_dlss.dll" || lower.starts_with(".regaliant-") {
+    // (NVIDIA's files are the player's own: an update never writes them.)
+    if lower == PORTABLE_MARKER || lower.starts_with("user\\") || lower == "upscalers\\nvngx_dlss.dll" || lower == "upscalers\\nvngx_dlssg.dll" || lower.starts_with(".regaliant-") {
         return None;
     }
     Some(n)
@@ -1376,6 +1377,8 @@ mod tests {
             "upscalers/nvngx_dlss.dll",
             "upscalers/nvngx_dlss.dll.",
             "UPSCAL~1/nvngx_dlss.dll",
+            "upscalers/nvngx_dlssg.dll",
+            "upscalers/NVNGX_DLSSG.DLL",
             "upscalers/NVNGX_~1.DLL",
             "NUL",
             "con.txt",

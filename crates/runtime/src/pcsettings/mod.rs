@@ -235,6 +235,12 @@ pub fn graphics_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("Off"), s("25%"), s("50%"), s("75%"), s("100%")], 0),
         },
         Item {
+            id: s("FrameGeneration"),
+            label: s("Frame Generation"),
+            tooltip: s("Shows generated frames between the game's on RTX 40 and 50 cards. 3x and 4x need an RTX 50."),
+            kind: ItemKind::Choice(vec![s("Off"), s("2x"), s("3x"), s("4x")], 0),
+        },
+        Item {
             id: s("MouseMotionBlur"),
             label: s("Motion Blur Fix"),
             // (Named by what each gives: "Off" read as no blur and gave the game's full blur to a
@@ -429,6 +435,8 @@ pub fn apply() {
     // frames").
     let factor = UPSCALE_FACTORS.get(get("UpscaleMode").unwrap_or(1) as usize).copied().unwrap_or(150);
     crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
+    // Frame Generation (`upscale::framegen`): Off or the multiplier (the card's largest at most).
+    crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);
     // The window: applied when it changes (the window opens with it, `window_mode`).
     // `DS_FULLSCREEN` (0, 1 or 2; test runs) holds over the setting for the whole run, not only
     // at the window's opening: until 2026-12-01 the first application here turned a test's

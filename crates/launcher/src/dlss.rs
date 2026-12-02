@@ -1,10 +1,12 @@
-//! NVIDIA's DLSS file on the Display page. nvngx_dlss.dll is NVIDIA's software under NVIDIA's
-//! license and never part of the port's package: the player's own copy (README). While it is
-//! missing the page offers to fetch it from NVIDIA's own DLSS SDK on GitHub (the v310.9.16
-//! release's file, the same as Streamline SDK 2.14.16's copy) once the player accepts NVIDIA's
-//! license. The download must be exactly that file (its size and SHA-256), and the game checks
-//! NVIDIA's signature before it loads it, as for any copy. (Players' suggestion of 2026-11-26
-//! evening: copying the file by hand kept many from DLSS.)
+//! NVIDIA's DLSS files on the Display page. nvngx_dlss.dll (DLSS) and nvngx_dlssg.dll (its frame
+//! generation) are NVIDIA's software under NVIDIA's license and never part of the port's package:
+//! the player's own copies (README). While one is missing the page offers to fetch the missing
+//! ones from NVIDIA's own DLSS SDK on GitHub (the v310.9.16 release's files, the same as
+//! Streamline SDK 2.14.16's copies) once the player accepts NVIDIA's license. Each download must be
+//! exactly that file (its size and SHA-256), and the game checks NVIDIA's signature before it
+//! loads it, as for any copy. (Players' suggestion of 2026-11-26 evening: copying the file by hand
+//! kept many from DLSS. Frame generation's file since 2026-12-01: a player who downloaded DLSS's
+//! with 0.1.9 is offered the one missing.)
 
 use crate::ui::{self, Builder};
 use crate::App;
@@ -14,14 +16,37 @@ use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDOK, KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_OKCANCEL, SetTimer};
 
-/// The file's name in the upscalers folder.
+/// DLSS's file's name in the upscalers folder.
 pub const FILE: &str = "nvngx_dlss.dll";
-/// NVIDIA's DLSS SDK, the v310.9.16 release's file.
-const URL: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll";
-/// NVIDIA's license for it (shown before the download and on the page's button).
+/// Frame generation's.
+pub const FG_FILE: &str = "nvngx_dlssg.dll";
+
+/// One of NVIDIA's files: its name, its place in NVIDIA's DLSS SDK (the v310.9.16 release), its
+/// size and SHA-256.
+struct NvFile {
+    name: &'static str,
+    url: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
+const FILES: [NvFile; 2] = [
+    NvFile {
+        name: FILE,
+        url: "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll",
+        size: 58_956_912,
+        sha256: "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e",
+    },
+    NvFile {
+        name: FG_FILE,
+        url: "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlssg.dll",
+        size: 7_506_544,
+        sha256: "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
+    },
+];
+
+/// NVIDIA's license for them (shown before the download and on the page's button).
 pub const LICENSE: &str = "https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt";
-const SIZE: u64 = 58_956_912;
-const SHA256: &str = "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e";
 
 pub const TIMER: usize = 21;
 pub const ID_GET: i32 = 450;
@@ -29,6 +54,7 @@ pub const ID_LICENSE: i32 = 451;
 
 pub struct Job {
     done: Arc<AtomicU64>,
+    total: u64,
     result: Arc<Mutex<Option<Result<(), String>>>>,
 }
 
@@ -57,8 +83,9 @@ pub fn build(app: &mut App, page: usize) {
     refresh(app);
 }
 
-fn installed(app: &App) -> bool {
-    app.paths.upscalers().join(FILE).is_file()
+/// NVIDIA's files not in the upscalers folder.
+fn missing(dir: &Path) -> Vec<&'static NvFile> {
+    FILES.iter().filter(|f| !dir.join(f.name).is_file()).collect()
 }
 
 /// The row's text and button as things stand.
@@ -66,17 +93,21 @@ pub fn refresh(app: &App) {
     if app.dlss.status == 0 {
         return;
     }
-    let have = installed(app);
+    let miss = missing(&app.paths.upscalers());
     let text = if app.dlss.job.is_some() {
-        "Downloading NVIDIA's DLSS file."
-    } else if have {
-        "DLSS: NVIDIA's file is in the upscalers folder."
+        "Downloading NVIDIA's DLSS files."
+    } else if miss.is_empty() {
+        "DLSS and frame generation: NVIDIA's files are in place."
+    } else if miss.len() == 2 {
+        "DLSS needs NVIDIA's files, nvngx_dlss.dll and nvngx_dlssg.dll."
+    } else if miss[0].name == FG_FILE {
+        "Frame generation needs NVIDIA's nvngx_dlssg.dll."
     } else {
         "DLSS needs NVIDIA's file, nvngx_dlss.dll."
     };
     unsafe {
         ui::set_text(h(app.dlss.status), text);
-        ui::enable(h(app.dlss.get), !have && app.dlss.job.is_none());
+        ui::enable(h(app.dlss.get), !miss.is_empty() && app.dlss.job.is_none());
     }
 }
 
@@ -89,16 +120,20 @@ pub fn command(app: &mut App, id: i32) {
 }
 
 fn start(app: &mut App) {
-    if app.dlss.job.is_some() || installed(app) {
+    let dir = app.paths.upscalers();
+    let miss = missing(&dir);
+    if app.dlss.job.is_some() || miss.is_empty() {
         return;
     }
+    let total: u64 = miss.iter().map(|f| f.size).sum();
+    let names = miss.iter().map(|f| f.name).collect::<Vec<_>>().join(" and ");
     let text = format!(
-        "Download NVIDIA's DLSS file (nvngx_dlss.dll, 59 MB) from NVIDIA's DLSS SDK on GitHub?\n\nIt is NVIDIA's software. By downloading it you accept NVIDIA's license:\n{LICENSE}\n\nThe launcher checks the file and puts it in the upscalers folder."
+        "Download NVIDIA's DLSS files ({names}, {} MB) from NVIDIA's DLSS SDK on GitHub?\n\nThey are NVIDIA's software. By downloading them you accept NVIDIA's license:\n{LICENSE}\n\nThe launcher checks the files and puts them in the upscalers folder.",
+        (total + 500_000) / 1_000_000
     );
     if unsafe { ui::message(app.hwnd, &text, crate::TITLE, MB_ICONQUESTION | MB_OKCANCEL) } != IDOK {
         return;
     }
-    let dir = app.paths.upscalers();
     let done = Arc::new(AtomicU64::new(0));
     let result = Arc::new(Mutex::new(None));
     let (d, r) = (done.clone(), result.clone());
@@ -106,30 +141,54 @@ fn start(app: &mut App) {
         let out = fetch(&dir, &d);
         *r.lock().unwrap() = Some(out);
     });
-    app.dlss.job = Some(Job { done, result });
-    crate::shaders::log(app, "DLSS file: the player accepted NVIDIA's license, the download started");
+    app.dlss.job = Some(Job { done, total, result });
+    crate::shaders::log(app, &format!("DLSS files: the player accepted NVIDIA's license, the download of {names} started"));
     unsafe { SetTimer(app.hwnd, TIMER, 250, None) };
     refresh(app);
 }
 
-/// The download into `dir` (resumed where an earlier try stopped), checked, then named.
+/// The missing files' downloads into `dir` (each resumed where an earlier try stopped), checked,
+/// then named; `done` counts the bytes of all of them.
 pub fn fetch(dir: &Path, done: &AtomicU64) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("the upscalers folder: {e}"))?;
-    let part: PathBuf = dir.join(format!("{FILE}.part"));
-    crate::update::download(URL, &part, SIZE, done)?;
-    let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    let sha = dsconfig::sha::file_sha256(&part).map_err(|e| format!("reading the download: {e}"))?;
-    if got != SIZE || !sha.eq_ignore_ascii_case(SHA256) {
-        let _ = std::fs::remove_file(&part);
-        return Err("the download is not NVIDIA's file as released".into());
+    let mut before = 0u64;
+    for f in missing(dir) {
+        let part: PathBuf = dir.join(format!("{}.part", f.name));
+        let this = AtomicU64::new(0);
+        let r = std::thread::scope(|s| {
+            let watch = s.spawn(|| {
+                // (The whole download's count for the page: the files before this one and this one's.)
+                while done.load(Relaxed) != u64::MAX {
+                    done.store(before + this.load(Relaxed), Relaxed);
+                    if this.load(Relaxed) >= f.size {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            });
+            let r = crate::update::download(f.url, &part, f.size, &this);
+            this.store(f.size, Relaxed);
+            let _ = watch.join();
+            r
+        });
+        r?;
+        let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let sha = dsconfig::sha::file_sha256(&part).map_err(|e| format!("reading the download: {e}"))?;
+        if got != f.size || !sha.eq_ignore_ascii_case(f.sha256) {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("the download of {} is not NVIDIA's file as released", f.name));
+        }
+        let to = dir.join(f.name);
+        if to.exists() {
+            // (One appeared meanwhile, the player's own: it stays.)
+            let _ = std::fs::remove_file(&part);
+        } else {
+            std::fs::rename(&part, &to).map_err(|e| format!("naming {}: {e}", f.name))?;
+        }
+        before += f.size;
+        done.store(before, Relaxed);
     }
-    let to = dir.join(FILE);
-    if to.exists() {
-        // (One appeared meanwhile, the player's own: it stays.)
-        let _ = std::fs::remove_file(&part);
-        return Ok(());
-    }
-    std::fs::rename(&part, &to).map_err(|e| format!("naming the file: {e}"))
+    Ok(())
 }
 
 pub fn tick(app: &mut App) {
@@ -139,26 +198,26 @@ pub fn tick(app: &mut App) {
     };
     let r = job.result.lock().unwrap().take();
     let Some(r) = r else {
-        app.set_status(&format!("Downloading NVIDIA's DLSS file: {} of {} MB.", job.done.load(Relaxed) / 1_000_000, (SIZE + 500_000) / 1_000_000));
+        app.set_status(&format!("Downloading NVIDIA's DLSS files: {} of {} MB.", job.done.load(Relaxed) / 1_000_000, (job.total + 500_000) / 1_000_000));
         return;
     };
     unsafe { KillTimer(app.hwnd, TIMER) };
     app.dlss.job = None;
     match r {
         Ok(()) => {
-            crate::shaders::log(app, "DLSS file: downloaded and checked");
-            app.set_status("NVIDIA's DLSS file is ready.");
+            crate::shaders::log(app, "DLSS files: downloaded and checked");
+            app.set_status("NVIDIA's DLSS files are ready.");
             let text = if app.running.is_some() {
-                "DLSS is ready from the game's next start. Then choose it in SETTINGS > PC, Anti-Aliasing."
+                "DLSS is ready from the game's next start. Choose it in SETTINGS > PC, Anti-Aliasing, and Frame Generation under Graphics & Display."
             } else {
-                "DLSS is ready. Choose it in the game's SETTINGS > PC tab, Anti-Aliasing."
+                "DLSS is ready. Choose it in the game's SETTINGS > PC tab, Anti-Aliasing, and Frame Generation under Graphics & Display."
             };
             unsafe { ui::message(app.hwnd, text, crate::TITLE, MB_ICONINFORMATION | MB_OK) };
         }
         Err(e) => {
-            crate::shaders::log(app, &format!("DLSS file: not downloaded: {e}"));
-            app.set_status("NVIDIA's DLSS file was not downloaded.");
-            let text = format!("NVIDIA's DLSS file could not be downloaded: {e}.\n\nYou can copy your own nvngx_dlss.dll into the upscalers folder instead.");
+            crate::shaders::log(app, &format!("DLSS files: not downloaded: {e}"));
+            app.set_status("NVIDIA's DLSS files were not downloaded.");
+            let text = format!("NVIDIA's DLSS files could not be downloaded: {e}.\n\nYou can copy your own nvngx_dlss.dll and nvngx_dlssg.dll into the upscalers folder instead.");
             unsafe { ui::message(app.hwnd, &text, crate::TITLE, MB_ICONERROR | MB_OK) };
         }
     }

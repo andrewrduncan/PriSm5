@@ -21074,6 +21074,25 @@ impl Exec {
         }
     }
 
+    /// Frame generation (`upscale::framegen`) after the title's TAA dispatch: the frame's constants
+    /// and its depth and motion vectors (the TAA's inputs, at the render size) for Streamline, by
+    /// the title's frame. Nothing is bound (Streamline copies the images in its own commands).
+    fn taa_framegen(&mut self, p: &Prepared) {
+        if !super::upscale::framegen::active() {
+            return;
+        }
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        let [Some(Resolved::Image(tc)), Some(Resolved::Image(td)), Some(Resolved::Image(tv)), Some(Resolved::Image(to))] = TAA_RES.map(|i| p.resources.get(i)) else { return };
+        if !super::upscale::main_view(to.width, to.height, frame) {
+            return;
+        }
+        let Some(j) = crate::jitter::for_flip(frame) else { return };
+        let r = super::images::with(|im| -> Result<_, String> { Ok((im.upscale_tex(td, false, frame)?, im.upscale_tex(tv, false, frame)?)) });
+        let Ok((depth, velocity)) = r else { return };
+        let cmd = self.cmd();
+        super::upscale::framegen::scene(cmd, j.frame, depth, velocity, (tc.width, tc.height), (j.x, j.y));
+    }
+
     /// The chosen upscaler after the title's TAA dispatch (`gpu::upscale`): the TAA's colour,
     /// depth and motion vectors in, the frame's jitter from the title's jitter function
     /// (`crate::jitter`), its own output image out, whose colour then replaces the TAA output's
@@ -21148,6 +21167,7 @@ impl Exec {
             ldr: false,
             jitter_x: j.map_or(0.0, |j| j.x),
             jitter_y: j.map_or(0.0, |j| j.y),
+            frame: j.map(|j| j.frame),
         };
         if !super::upscale::record(cmd, &inp) {
             return false;
@@ -22893,8 +22913,10 @@ impl Exec {
             }
         }
         }
-        // The chosen upscaler after the title's TAA (`gpu::upscale`, `gpu::upmerge`).
+        // Frame generation's inputs and the chosen upscaler after the title's TAA (`gpu::upscale`,
+        // `gpu::upmerge`).
         if !batched && p.addr == TAA_CS && indirect.is_none() {
+            self.taa_framegen(&p);
             self.taa_upscale(&p, &bound);
         }
         trace_cs_images(&self.name, &p, &bound);

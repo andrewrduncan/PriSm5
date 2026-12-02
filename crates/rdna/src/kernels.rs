@@ -2566,3 +2566,87 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.execution_mode(f, ExecutionMode::LocalSize, [SHARPEN_LOCAL, SHARPEN_LOCAL, 1]);
     Ok(b.module().assemble())
 }
+
+/// Workgroup side of `fg_ui_alpha`.
+pub const FG_UI_ALPHA_LOCAL: u32 = 8;
+
+/// Frame generation's UI alpha (`gpu::upscale::framegen`): each pixel of binding 1 (an R32F
+/// storage image, the title's interface layer's size) takes the alpha of the same pixel of
+/// binding 0 (the interface layer as the output pass samples it: a sampled image, fetched).
+/// Push constants: width, height.
+pub fn fg_ui_alpha() -> Vec<u32> {
+    build_fg_ui_alpha().expect("frame generation UI alpha kernel")
+}
+
+fn build_fg_ui_alpha() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::{Dim, ImageFormat, ImageOperands};
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v3u = b.type_vector(u32t, 3);
+    let v2i = b.type_vector(i32t, 2);
+    let v4f = b.type_vector(f32t, 4);
+    let simg = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let p_simg = b.type_pointer(None, StorageClass::UniformConstant, simg);
+    let oimg = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::R32f, None);
+    let p_oimg = b.type_pointer(None, StorageClass::UniformConstant, oimg);
+    let pc = b.type_struct([u32t, u32t]);
+    b.decorate(pc, Decoration::Block, []);
+    b.member_decorate(pc, 0, Decoration::Offset, [lit(0)]);
+    b.member_decorate(pc, 1, Decoration::Offset, [lit(4)]);
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let src = global(&mut b, p_simg, StorageClass::UniformConstant);
+    b.decorate(src, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(src, Decoration::Binding, [lit(0)]);
+    let dst = global(&mut b, p_oimg, StorageClass::UniformConstant);
+    b.decorate(dst, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(dst, Decoration::Binding, [lit(1)]);
+    b.decorate(dst, Decoration::NonReadable, []);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let (u0, u1) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1));
+    let (i0, f0) = (b.constant_bit32(i32t, 0), b.constant_bit32(f32t, 0f32.to_bits()));
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let g = b.load(v3u, None, gid, None, [])?;
+    let gx = b.composite_extract(u32t, None, g, [0])?;
+    let gy = b.composite_extract(u32t, None, g, [1])?;
+    let pw = b.access_chain(p_pcu, None, pcv, [u0])?;
+    let w = b.load(u32t, None, pw, None, [])?;
+    let ph = b.access_chain(p_pcu, None, pcv, [u1])?;
+    let h = b.load(u32t, None, ph, None, [])?;
+    let in_x = b.u_less_than(bool_, None, gx, w)?;
+    let in_y = b.u_less_than(bool_, None, gy, h)?;
+    let inside = b.logical_and(bool_, None, in_x, in_y)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let x = b.bitcast(i32t, None, gx)?;
+    let y = b.bitcast(i32t, None, gy)?;
+    let at = b.composite_construct(v2i, None, [x, y])?;
+    let si = b.load(simg, None, src, None, [])?;
+    let s = b.image_fetch(v4f, None, si, at, Some(ImageOperands::LOD), [Operand::IdRef(i0)])?;
+    let a = b.composite_extract(f32t, None, s, [3])?;
+    let out = b.composite_construct(v4f, None, [a, f0, f0, f0])?;
+    let oi = b.load(oimg, None, dst, None, [])?;
+    b.image_write(oi, at, out, None, [])?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [FG_UI_ALPHA_LOCAL, FG_UI_ALPHA_LOCAL, 1]);
+    Ok(b.module().assemble())
+}

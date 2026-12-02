@@ -496,8 +496,9 @@ fn startup_status(app: &mut App) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    // Tests: `--test-fetch-dlss <folder>` fetches and checks NVIDIA's DLSS file into that folder as
-    // the Display page does (no window), the result in <folder>\fetch-result.txt and the exit code.
+    // Tests: `--test-fetch-dlss <folder>` fetches and checks NVIDIA's DLSS files missing in that
+    // folder as the Display page does (no window), the result in <folder>\fetch-result.txt and the
+    // exit code.
     if let Some(dir) = arg("--test-fetch-dlss") {
         let dir = std::path::PathBuf::from(dir);
         let r = dlss::fetch(&dir, &std::sync::atomic::AtomicU64::new(0));

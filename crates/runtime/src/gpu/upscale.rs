@@ -43,6 +43,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::HMODULE;
 
+pub mod framegen;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Off = 0,
@@ -542,6 +544,20 @@ pub fn instance_extensions(avail: &[vk::ExtensionProperties]) -> Vec<CString> {
             }
         }
     }
+    // Frame generation's (with DLSS's: left out alone when one is missing).
+    if let Some(fg) = sl().filter(|_| !DLSS_FAILED.load(Relaxed)).and_then(|s| s.fg.as_ref()) {
+        match fg.instance_ext.iter().find(|e| !has(e)) {
+            Some(e) => framegen::left_out(&format!("the Vulkan loader lacks the instance extension {}", e.to_string_lossy())),
+            None => {
+                for e in &fg.instance_ext {
+                    if !out.contains(e) {
+                        out.push(e.clone());
+                    }
+                }
+                FG_INSTANCE_OK.store(true, Relaxed);
+            }
+        }
+    }
     out
 }
 
@@ -553,6 +569,30 @@ pub struct DeviceNeeds {
     pub mutable_descriptor: bool,
     /// Vulkan 1.0-1.3 features by name (`apply_features`).
     pub features: Vec<String>,
+    /// Streamline's own queues (frame generation's) in the graphics family, after the port's:
+    /// graphics ones, then compute ones (`frame_generation_queues`).
+    pub sl_graphics_queues: u32,
+    pub sl_compute_queues: u32,
+}
+
+/// Frame generation's device needs were added (its extensions, features and queues).
+static FG_DEVICE_OK: AtomicBool = AtomicBool::new(false);
+/// Its instance extensions are in the instance (`instance_extensions`).
+static FG_INSTANCE_OK: AtomicBool = AtomicBool::new(false);
+/// Streamline's queue counts in the graphics family (graphics, compute), once the device has them.
+static FG_QUEUES: Mutex<(u32, u32)> = Mutex::new((0, 0));
+
+/// The device made Streamline's extra queues in its graphics family after the port's
+/// (`vk::init`): `graphics` of them, then `compute`.
+pub fn frame_generation_queues(graphics: u32, compute: u32) {
+    *FG_QUEUES.lock() = (graphics, compute);
+}
+
+/// The device could not take Streamline's extra queues in its graphics family (`vk::init`):
+/// frame generation is left out.
+pub fn frame_generation_queues_missing(have: u32, want: u32) {
+    FG_DEVICE_OK.store(false, Relaxed);
+    framegen::left_out(&format!("the graphics queue family has {have} queues, frame generation needs {want}"));
 }
 
 static XESS_DEVICE_OK: AtomicBool = AtomicBool::new(false);
@@ -583,6 +623,8 @@ pub fn device_needs(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Devic
             }
         }
         n.mutable_descriptor |= d.mutable_descriptor;
+        n.sl_graphics_queues += d.sl_graphics_queues;
+        n.sl_compute_queues += d.sl_compute_queues;
         ok.store(true, Relaxed);
     }
     n
@@ -608,6 +650,10 @@ fn feature_slot<'a>(
         "shaderStorageBufferArrayNonUniformIndexing" => &mut f12.shader_storage_buffer_array_non_uniform_indexing,
         "subgroupSizeControl" => &mut f13.subgroup_size_control,
         "computeFullSubgroups" => &mut f13.compute_full_subgroups,
+        // (Frame generation's: Streamline's sl.dlss_g asks for synchronization2.)
+        "synchronization2" => &mut f13.synchronization2,
+        "maintenance4" => &mut f13.maintenance4,
+        "dynamicRendering" => &mut f13.dynamic_rendering,
         _ => return None,
     })
 }
@@ -720,6 +766,9 @@ pub struct Inputs {
     /// The frame's jitter, in pixels of the render size (the title's, `crate::jitter`).
     pub jitter_x: f32,
     pub jitter_y: f32,
+    /// The title's frame counter (`crate::jitter`): Streamline's frame index, the same for every
+    /// call of a frame (frame generation's tags and markers too). None: Streamline counts.
+    pub frame: Option<u64>,
 }
 
 impl Inputs {
@@ -988,7 +1037,7 @@ fn xess_device_needs(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Opti
         return None;
     }
     crate::info!("upscaler: XeSS asks for device extensions {extensions:?} and mutableDescriptorType");
-    Some(DeviceNeeds { extensions, mutable_descriptor: true, features: Vec::new() })
+    Some(DeviceNeeds { extensions, mutable_descriptor: true, features: Vec::new(), ..Default::default() })
 }
 
 unsafe extern "C" fn xess_log(msg: *const c_char, level: i32) {
@@ -1423,6 +1472,10 @@ struct SlLib {
     version: unsafe extern "C" fn(u32, *mut SlFeatureVersion) -> i32,
     gipa: vk::PFN_vkGetInstanceProcAddr,
     reqs: DlssReqs,
+    /// slSetTagForFrame (frame generation's tags).
+    set_tag: Option<unsafe extern "C" fn(*const c_void, *const SlViewport, *const SlResourceTag, u32, vk::CommandBuffer) -> i32>,
+    /// Frame generation loaded with DLSS: its requirements (`framegen`).
+    fg: Option<framegen::FgReqs>,
 }
 
 // SAFETY: plain function pointers into a library that stays loaded.
@@ -1476,8 +1529,15 @@ unsafe extern "C" fn sl_log(ty: u32, msg: *const c_char) {
     match ty {
         2 => crate::warn!("Streamline error: {m}"),
         1 => crate::warn!("Streamline: {m}"),
+        _ if sl_verbose() => crate::info!("Streamline: {m}"),
         _ => crate::debug!("Streamline: {m}"),
     }
+}
+
+/// `DS_SL_LOG=verbose` (diagnosis): Streamline's verbose log, its information lines in the log.
+fn sl_verbose() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_SL_LOG").is_ok_and(|v| v == "verbose"))
 }
 
 /// The system folder (nvapi64.dll, NVIDIA's driver library, is there with every NVIDIA driver).
@@ -1492,7 +1552,7 @@ fn system_dir() -> Option<PathBuf> {
 /// is made again once it differs, a driver update included).
 fn streamline_files_line(dir: &Path) -> String {
     let mut v = vec![format!("Regaliant {}", env!("REGALIANT_VERSION"))];
-    let files = ["nvngx_dlss.dll", "sl.interposer.dll", "sl.common.dll", "sl.dlss.dll"].map(|f| dir.join(f));
+    let files = ["nvngx_dlss.dll", "sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"].map(|f| dir.join(f));
     for p in files.iter().cloned().chain(system_dir().map(|s| s.join("nvapi64.dll"))) {
         let m = std::fs::metadata(&p).ok();
         let t = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
@@ -1965,6 +2025,8 @@ fn load_sl_from(dir: &Path) -> Result<SlLib, LoadError> {
             version: std::mem::transmute(f(c"slGetFeatureVersion")?),
             gipa: std::mem::transmute(f(c"vkGetInstanceProcAddr")?),
             reqs: DlssReqs::default(),
+            set_tag: f(c"slSetTagForFrame").ok().map(|p| std::mem::transmute::<*const c_void, unsafe extern "C" fn(*const c_void, *const SlViewport, *const SlResourceTag, u32, vk::CommandBuffer) -> i32>(p)),
+            fg: None,
         };
         // slInit: DLSS only, the port restores its own command buffer state
         // (it does after any foreign recording), manual hooking, no
@@ -1972,20 +2034,28 @@ fn load_sl_from(dir: &Path) -> Result<SlLib, LoadError> {
         let t0 = std::time::Instant::now();
         let dir_w = dir.as_os_str().encode_wide_null();
         let paths = [dir_w.as_ptr()];
-        let features = [SL_FEATURE_DLSS];
+        // (Frame generation's three features too when its files are there: `framegen`.
+        // `DS_FRAMEGEN_OFF=1`, diagnosis: DLSS alone, as before it.)
+        let fg = framegen::files_present(&dir) && std::env::var("DS_FRAMEGEN_OFF").ok().as_deref() != Some("1");
+        let mut features = vec![SL_FEATURE_DLSS];
+        if fg {
+            features.extend(framegen::FEATURES);
+        } else {
+            framegen::left_out("its files are not in the upscalers folder (Streamline's sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll, NVIDIA's nvngx_dlssg.dll)");
+        }
         let prefs = SlPreferences {
             base: SlBase::new(SL_PREFERENCES, 1),
             show_console: false,
-            log_level: 1,
+            log_level: if sl_verbose() { 2 } else { 1 },
             paths_to_plugins: paths.as_ptr(),
             num_paths_to_plugins: 1,
             path_to_logs_and_data: std::ptr::null(),
             allocate_callback: std::ptr::null(),
             release_callback: std::ptr::null(),
             log_message_callback: Some(sl_log),
-            flags: SL_DISABLE_CL_STATE_TRACKING | SL_USE_MANUAL_HOOKING,
+            flags: SL_DISABLE_CL_STATE_TRACKING | SL_USE_MANUAL_HOOKING | if fg { framegen::SL_FRAME_BASED_TAGGING } else { 0 },
             features_to_load: features.as_ptr(),
-            num_features_to_load: 1,
+            num_features_to_load: features.len() as u32,
             application_id: 0,
             engine: 0,
             engine_version: c"1.0".as_ptr(),
@@ -2032,6 +2102,24 @@ fn load_sl_from(dir: &Path) -> Result<SlLib, LoadError> {
             lib.reqs.features13,
             lib.reqs.queues
         );
+        if fg {
+            match framegen::requirements(requirements) {
+                Ok(r) => {
+                    crate::info!(
+                        "upscaler: frame generation asks for instance extensions {:?}, device extensions {:?}, Vulkan 1.2 features {:?}, 1.3 features {:?}, {} graphics, {} compute and {} optical flow queues",
+                        r.instance_ext,
+                        r.device_ext,
+                        r.features12,
+                        r.features13,
+                        r.graphics_queues,
+                        r.compute_queues,
+                        r.optical_flow_queues
+                    );
+                    lib.fg = Some(r);
+                }
+                Err(e) => framegen::left_out(&e),
+            }
+        }
         Ok(lib)
     }
 }
@@ -2101,7 +2189,56 @@ fn dlss_device_needs(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Opti
             extensions.push(e);
         }
     }
-    Some(DeviceNeeds { extensions, mutable_descriptor: false, features: s.reqs.features12.clone() })
+    let mut needs = DeviceNeeds { extensions, mutable_descriptor: false, features: s.reqs.features12.clone(), ..Default::default() };
+    if let Some(fg) = s.fg.as_ref() {
+        match fg_device_needs(s, fg, instance, pdev) {
+            Ok(exts) => {
+                for e in exts {
+                    if !needs.extensions.contains(&e) {
+                        needs.extensions.push(e);
+                    }
+                }
+                for f in fg.features12.iter().chain(fg.features13.iter()) {
+                    if !needs.features.contains(f) {
+                        needs.features.push(f.clone());
+                    }
+                }
+                needs.sl_graphics_queues = fg.graphics_queues;
+                needs.sl_compute_queues = fg.compute_queues;
+                FG_DEVICE_OK.store(true, Relaxed);
+            }
+            Err(e) => framegen::left_out(&e),
+        }
+    }
+    Some(needs)
+}
+
+/// Frame generation's device extensions, when this card and device can take it all.
+fn fg_device_needs(s: &SlLib, fg: &framegen::FgReqs, instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Result<Vec<CString>, String> {
+    if !FG_INSTANCE_OK.load(Relaxed) {
+        return Err("its instance extensions are missing".into());
+    }
+    framegen::supported(s, pdev)?;
+    // (Its optical flow queue is for NVIDIA's native optical flow; without one, as here, DLSS-G
+    // runs optical flow through CUDA interop: Streamline's guide, section 3.1, and its manual
+    // hooking guide, section 5.2.1.)
+    if fg.optical_flow_queues > 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::info!("upscaler: frame generation's optical flow runs through CUDA (no native optical flow queue)"));
+    }
+    let wanted: Vec<String> = fg.features12.iter().chain(fg.features13.iter()).cloned().collect();
+    features_supported(instance, pdev, &wanted)?;
+    let avail = unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
+    let has = |n: &CStr| avail.iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == n);
+    let mut out = Vec::new();
+    for e in &fg.device_ext {
+        let e = if e.as_c_str() == ash::ext::buffer_device_address::NAME { ash::khr::buffer_device_address::NAME.to_owned() } else { e.clone() };
+        if !has(&e) {
+            return Err(format!("the device lacks {}", e.to_string_lossy()));
+        }
+        out.push(e);
+    }
+    Ok(out)
 }
 
 /// Hands the device to Streamline (slSetVulkanInfo, which starts NGX) on a
@@ -2109,13 +2246,16 @@ fn dlss_device_needs(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Opti
 /// once that is done.
 fn dlss_device_created(instance: &ash::Instance, pdev: vk::PhysicalDevice, device: &ash::Device, qf: u32, queues: u32) {
     let Some(s) = sl() else { return };
-    // (No extra queues: Streamline's would start after the port's.)
+    // (Streamline's own queues, frame generation's, follow the port's in the graphics family:
+    // its graphics ones, then its compute ones; none without it.)
+    let fg = FG_DEVICE_OK.load(Relaxed);
+    let (g, _) = if fg { *FG_QUEUES.lock() } else { (0, 0) };
     let info = SlVulkanInfo {
         base: SlBase::new(SL_VULKAN_INFO, 3),
         device: device.handle(),
         instance: instance.handle(),
         physical_device: pdev,
-        compute_queue_index: queues,
+        compute_queue_index: queues + g,
         compute_queue_family: qf,
         graphics_queue_index: queues,
         graphics_queue_family: qf,
@@ -2155,9 +2295,55 @@ fn dlss_device_created(instance: &ash::Instance, pdev: vk::PhysicalDevice, devic
         DLSS_READY.store(true, SeqCst);
         crate::info!("upscaler: DLSS ready in {:.2} s (Streamline {}.{}.{}{ngx}): in use from the first present through Streamline", t0.elapsed().as_secs_f32(), ver.sl[0], ver.sl[1], ver.sl[2]);
         let _ = SL_PRESENT.set(present);
+        if fg {
+            framegen::device_ready(s, info.instance, info.device);
+        }
     });
     if let Err(e) = spawned {
         fail(Kind::Dlss, format!("no thread for its start ({e})"));
+    }
+}
+
+/// Streamline's constants of a frame without its camera (`framegen::fill_camera` adds it): the
+/// title's jitter (pixels of the render size) and motion vectors, its reversed depth.
+fn base_constants(jitter: (f32, f32), render: (u32, u32), reset: bool) -> SlConstants {
+    let (jx, jy) = jitter;
+    let (sx, sy) = jitter_scale();
+    // The game's motion vectors: screen fraction, current - previous;
+    // Streamline's: scaled into [-1, 1] screen fractions, current ->
+    // previous.
+    let (mx, my) = mv_scale();
+    SlConstants {
+        base: SlBase::new(SL_CONSTANTS, 2),
+        // (DLSS's upscaling reads the jitter and the motion vectors; the camera's matrices and
+        // vectors are frame generation's: neutral values until `framegen::fill_camera`.)
+        camera_view_to_clip: IDENTITY,
+        clip_to_camera_view: IDENTITY,
+        clip_to_lens_clip: IDENTITY,
+        clip_to_prev_clip: IDENTITY,
+        prev_clip_to_clip: IDENTITY,
+        // (DLSS's jitter: the image's shift, as rendered.)
+        jitter_offset: [jx * sx, jy * sy],
+        mvec_scale: [-mx, -my],
+        camera_pinhole_offset: [0.0, 0.0],
+        camera_pos: [0.0, 0.0, 0.0],
+        camera_up: [0.0, 1.0, 0.0],
+        camera_right: [1.0, 0.0, 0.0],
+        camera_fwd: [0.0, 0.0, 1.0],
+        camera_near: 0.1,
+        camera_far: 10000.0,
+        camera_fov: 1.0,
+        camera_aspect_ratio: render.0 as f32 / render.1.max(1) as f32,
+        motion_vectors_invalid_value: 0.0,
+        // (The title's depth is reversed: near 1, far 0.)
+        depth_inverted: SL_TRUE,
+        camera_motion_included: SL_TRUE,
+        motion_vectors_3d: SL_FALSE,
+        reset: if reset { SL_TRUE } else { SL_FALSE },
+        orthographic_projection: SL_FALSE,
+        motion_vectors_dilated: SL_FALSE,
+        motion_vectors_jittered: SL_FALSE,
+        min_relative_linear_depth_object_separation: 40.0,
     }
 }
 
@@ -2294,54 +2480,23 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
     if !d.fits {
         return false;
     }
-    let (jx, jy) = (inp.jitter_x, inp.jitter_y);
-    let (sx, sy) = jitter_scale();
-    // The game's motion vectors: screen fraction, current - previous;
-    // Streamline's: scaled into [-1, 1] screen fractions, current ->
-    // previous.
-    let (mx, my) = mv_scale();
     let reset = reset || d.frame == 0 || new_size;
     d.frame += 1;
     let set_options = d.set_options;
     drop(st);
-    let consts = SlConstants {
-        base: SlBase::new(SL_CONSTANTS, 2),
-        // (DLSS's upscaling reads the jitter and the motion vectors; the
-        // camera's matrices and vectors are for frame generation: neutral
-        // values.)
-        camera_view_to_clip: IDENTITY,
-        clip_to_camera_view: IDENTITY,
-        clip_to_lens_clip: IDENTITY,
-        clip_to_prev_clip: IDENTITY,
-        prev_clip_to_clip: IDENTITY,
-        // (DLSS's jitter: the image's shift, as rendered.)
-        jitter_offset: [jx * sx, jy * sy],
-        mvec_scale: [-mx, -my],
-        camera_pinhole_offset: [0.0, 0.0],
-        camera_pos: [0.0, 0.0, 0.0],
-        camera_up: [0.0, 1.0, 0.0],
-        camera_right: [1.0, 0.0, 0.0],
-        camera_fwd: [0.0, 0.0, 1.0],
-        camera_near: 0.1,
-        camera_far: 10000.0,
-        camera_fov: 1.0,
-        camera_aspect_ratio: inp.in_width as f32 / inp.in_height.max(1) as f32,
-        motion_vectors_invalid_value: 0.0,
-        // (The title's depth is reversed: near 1, far 0.)
-        depth_inverted: SL_TRUE,
-        camera_motion_included: SL_TRUE,
-        motion_vectors_3d: SL_FALSE,
-        reset: if reset { SL_TRUE } else { SL_FALSE },
-        orthographic_projection: SL_FALSE,
-        motion_vectors_dilated: SL_FALSE,
-        motion_vectors_jittered: SL_FALSE,
-        min_relative_linear_depth_object_separation: 40.0,
-    };
+    let mut consts = base_constants((inp.jitter_x, inp.jitter_y), (inp.in_width, inp.in_height), reset);
+    // (The camera for frame generation, which reads these constants too: set once a frame.)
+    if let Some(f) = inp.frame.filter(|_| framegen::active()) {
+        framegen::fill_camera(&mut consts, f);
+    }
     let opts = dlss_options(inp, mode);
     let res = [sl_resource(&inp.depth), sl_resource(&inp.velocity), sl_resource(&inp.color), sl_resource(&inp.output)];
     let extent = SlExtent { top: 0, left: 0, width: inp.in_width, height: inp.in_height };
     let out_extent = SlExtent { top: 0, left: 0, width: inp.width, height: inp.height };
     let (frame_token, set_constants, evaluate) = (s.frame_token, s.set_constants, s.evaluate);
+    // (The title's frame as the index only while frame generation runs: its calls for this frame
+    // must use the same. Without it DLSS's evaluations count as before.)
+    let frame = inp.frame.filter(|_| framegen::active());
     // Recorded into the command buffer the deferred list is played into (`cb`), not the one it was
     // recorded for (`cmd`): a batch fused into an earlier one's buffer at submission plays there,
     // and its own buffer is never begun. Until 2026-11-25 the upscalers recorded into `cmd`: with
@@ -2360,14 +2515,24 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
             EVAL_OK.store(false, Relaxed);
             // (A start's first evaluations make DLSS's feature: on trial whenever they come.)
             let _call = sl_call_if(DLSS_EVALS.fetch_add(1, Relaxed) < DLSS_EVALS_ON_TRIAL);
-            let r = frame_token(&mut token, std::ptr::null());
+            // (The title's frame as Streamline's index: frame generation's calls for this frame use
+            // the same; else Streamline counts.)
+            let index = frame.map(|f| f as u32);
+            let r = frame_token(&mut token, index.as_ref().map_or(std::ptr::null(), |i| i as *const u32));
             if r != SL_OK || token.is_null() {
                 warn_some(&N_TOKEN, "slGetNewFrameToken", r);
                 return;
             }
-            let r = set_constants(&consts, token, &viewport);
-            if r != SL_OK {
-                warn_some(&N_CONST, "slSetConstants", r);
+            match frame {
+                Some(f) => {
+                    framegen::set_constants_once(set_constants, &consts, token, f);
+                }
+                None => {
+                    let r = set_constants(&consts, token, &viewport);
+                    if r != SL_OK {
+                        warn_some(&N_CONST, "slSetConstants", r);
+                    }
+                }
             }
             let r = set_options(&viewport, &opts);
             if r != SL_OK {
@@ -2606,7 +2771,7 @@ fn fsr_device_needs(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Optio
     let have = device_features(instance, pdev, &want);
     let features: Vec<String> = want.iter().zip(have).filter(|(_, h)| *h == Some(true)).map(|(n, _)| n.to_string()).collect();
     crate::info!("upscaler: FSR gets the device features {features:?}");
-    Some(DeviceNeeds { extensions: Vec::new(), mutable_descriptor: false, features })
+    Some(DeviceNeeds { extensions: Vec::new(), mutable_descriptor: false, features, ..Default::default() })
 }
 
 unsafe extern "C" fn ffx_log(ty: u32, msg: *const u16) {

@@ -60,6 +60,9 @@ struct Presenter {
     perf_box: Option<TextBox>,
     /// The last present's id on this swapchain (`DS_PRESENT_STATS=1`: `waiter`).
     present_id: u64,
+    /// The swapchain went through Streamline's proxies (frame generation, `upscale::framegen`):
+    /// their functions, used for it until it goes.
+    proxy: Option<crate::gpu::upscale::framegen::SwapFns>,
     /// Presents and acquires in a row that failed with a result other than the swapchain's own
     /// (out of date, suboptimal, exclusive fullscreen lost) while the GPU worked on (`refused`).
     failing: u32,
@@ -295,24 +298,24 @@ unsafe fn upload_box(cmd: vk::CommandBuffer, t: &TextBox, slot: usize, px: &[u8]
 
 /// Draws the system text box (the character's name: `hle::libs::ime_dialog`) over the frame in
 /// `dst` (TRANSFER_DST_OPTIMAL), centred across the picture at 38% of its height.
-unsafe fn draw_text_box(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst: vk::Image, picture: (u32, u32, u32, u32)) {
+unsafe fn draw_text_box(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst: vk::Image, picture: (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
     // A size whose image or staging buffers could not be made, and when: tried again after 2 s,
     // not every frame.
     static FAILED: Mutex<Option<((u32, u32), std::time::Instant)>> = Mutex::new(None);
     // (The text entry's box, or the save list's: `hle::libs::savedata`.)
-    let Some((generation, content)) = crate::hle::libs::ime_dialog::overlay().or_else(crate::hle::libs::savedata::overlay) else { return };
+    let (generation, content) = crate::hle::libs::ime_dialog::overlay().or_else(crate::hle::libs::savedata::overlay)?;
     let c = ctx();
     let (rx, ry, rw, rh) = picture;
     let (w, h) = crate::textbox::size_for(rh, &content);
     if w > rw || h > rh || FAILED.lock().is_some_and(|(s, at)| s == (w, h) && at.elapsed() < std::time::Duration::from_secs(2)) {
-        return;
+        return None;
     }
     unsafe {
         if !ensure_box(&p.fences, slot, &mut p.text_box, w, h, "text box") {
             if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(s, _)| s != (w, h)) {
                 crate::warn!("text box: no image of {w}x{h} for it (tried again every 2 s)");
             }
-            return;
+            return None;
         }
         let hdr = p.hdr;
         let t = p.text_box.as_mut().unwrap();
@@ -330,19 +333,20 @@ unsafe fn draw_text_box(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, 
         let x = rx + (rw - w) / 2;
         let y = (ry + rh * 38 / 100).saturating_sub(h / 2).max(ry);
         blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, w, h), dst, (x, y, w, h));
+        Some((x, y, w, h))
     }
 }
 
 /// Draws the performance overlay (`crate::perfhud`) in the picture's bottom-right corner (the
 /// HUD keeps its health bar top left, its souls top right and its items bottom left).
-unsafe fn draw_perf(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst: vk::Image, picture: (u32, u32, u32, u32)) {
+unsafe fn draw_perf(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst: vk::Image, picture: (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
     static FAILED: Mutex<Option<((u32, u32), std::time::Instant)>> = Mutex::new(None);
     let (rx, ry, rw, rh) = picture;
-    let Some(pic) = crate::perfhud::picture(rh, p.hdr) else { return };
+    let pic = crate::perfhud::picture(rh, p.hdr)?;
     let (w, h) = (pic.w, pic.h);
     let margin = (rh / 90).max(6);
     if w + 2 * margin > rw || h + 2 * margin > rh || FAILED.lock().is_some_and(|(s, at)| s == (w, h) && at.elapsed() < std::time::Duration::from_secs(2)) {
-        return;
+        return None;
     }
     let c = ctx();
     unsafe {
@@ -350,7 +354,7 @@ unsafe fn draw_perf(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst:
             if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(s, _)| s != (w, h)) {
                 crate::warn!("performance overlay: no image of {w}x{h} for it (tried again every 2 s)");
             }
-            return;
+            return None;
         }
         let t = p.perf_box.as_mut().unwrap();
         let key = (pic.generation, pic.frame, false);
@@ -359,7 +363,9 @@ unsafe fn draw_perf(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst:
             t.key = Some(key);
         }
         barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, w, h), dst, (rx + rw - margin - w, ry + rh - margin - h, w, h));
+        let at = (rx + rw - margin - w, ry + rh - margin - h, w, h);
+        blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, w, h), dst, at);
+        Some(at)
     }
 }
 
@@ -385,8 +391,9 @@ fn window_shot(frame: usize) -> bool {
 
 pub enum Source {
     /// An image in TRANSFER_SRC_OPTIMAL-compatible state; `layout` is its current layout; `hdr`:
-    /// its values are HDR10 (PQ-encoded BT.2020, the title's HDR output).
-    Image { image: vk::Image, format: vk::Format, layout: vk::ImageLayout, width: u32, height: u32, hdr: bool },
+    /// its values are HDR10 (PQ-encoded BT.2020, the title's HDR output); `buffer`: the display
+    /// buffer it shows (its guest address; frame generation finds the frame by it), 0 none.
+    Image { image: vk::Image, format: vk::Format, layout: vk::ImageLayout, width: u32, height: u32, hdr: bool, buffer: u64 },
     /// Linear BGRA8 pixels.
     Pixels { data: Vec<u8>, width: u32, height: u32 },
 }
@@ -460,8 +467,9 @@ fn refused(p: &mut Presenter, what: &str, e: vk::Result) {
     if p.exclusive.is_some() && p.recoveries >= EXCLUSIVE_TRIES {
         EXCLUSIVE_GIVEN_UP.store(true, Relaxed);
         crate::warn!("present: the driver still takes no frames after {} times exclusive fullscreen was given up and taken again: borderless fullscreen for this session", p.recoveries);
-    } else if let (Some(f), Some(_)) = (c.fse.as_ref(), p.exclusive) {
-        // (Given up here, so the new swapchain takes it anew rather than inheriting it.)
+    } else if let (Some(f), Some(_), None) = (c.fse.as_ref(), p.exclusive, p.proxy) {
+        // (Given up here, so the new swapchain takes it anew rather than inheriting it; not on
+        // Streamline's proxied swapchain, whose handle is its own: that one is only made again.)
         let r = unsafe { f.release_full_screen_exclusive_mode(p.swapchain) };
         crate::warn!(
             "present: the driver takes no frames ({e}, {} in a row): exclusive fullscreen given up and taken again with a new swapchain (try {}{})",
@@ -495,6 +503,52 @@ fn shown(p: &mut Presenter) {
 unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
     let c = ctx();
     unsafe {
+        // Through Streamline's proxies while frame generation is chosen (it renders into images of
+        // its own and presents through a swapchain of its own); made again without them when it
+        // is not (Streamline's guide, section 18: no extra copy then). Frame generation off first.
+        let want = if crate::gpu::upscale::framegen::wants_proxy() { crate::gpu::upscale::framegen::swap_fns() } else { None };
+        crate::gpu::upscale::framegen::swapchain_changing();
+        if want.is_some() != p.proxy.is_some() {
+            // (Another API: the old swapchain goes first, not handed to the new one's creation, and
+            // the window's surface is made again with that API: Streamline learns the window from
+            // a surface made through its proxy.)
+            if p.swapchain != vk::SwapchainKHR::null() {
+                c.device.wait_for_fences(&p.fences, true, u64::MAX).ok();
+                {
+                    let q = c.queue.lock();
+                    c.device.queue_wait_idle(*q).ok();
+                }
+                let _pw = PW_LOCK.lock();
+                PW_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                destroy_with(c, p.proxy, p.swapchain);
+                for s in p.done.drain(..) {
+                    c.device.destroy_semaphore(s, None);
+                }
+                p.swapchain = vk::SwapchainKHR::null();
+            }
+            match p.proxy {
+                Some(f) => (f.destroy_surface)(c.instance.handle(), p.surface, std::ptr::null()),
+                None => c.surface_i.destroy_surface(p.surface, None),
+            }
+            p.surface = vk::SurfaceKHR::null();
+            let w = window::get().ok_or("no window")?;
+            let sci = vk::Win32SurfaceCreateInfoKHR::default().hinstance(w.hinstance as vk::HINSTANCE).hwnd(w.hwnd as vk::HWND);
+            p.surface = match want {
+                Some(f) => {
+                    let mut s = vk::SurfaceKHR::null();
+                    let r = (f.create_surface)(c.instance.handle(), &sci, std::ptr::null(), &mut s);
+                    if r != vk::Result::SUCCESS {
+                        return Err(format!("create surface (through Streamline): {r}"));
+                    }
+                    s
+                }
+                None => c.win32_i.create_win32_surface(&sci, None).map_err(|e| format!("create surface: {e}"))?,
+            };
+            p.proxy = want;
+            if !c.surface_i.get_physical_device_surface_support(c.pdev, c.queue_family, p.surface).unwrap_or(false) {
+                return Err("the queue family cannot present to the new surface".into());
+            }
+        }
         let caps = c.surface_i.get_physical_device_surface_capabilities(c.pdev, p.surface).map_err(|e| format!("surface caps: {e}"))?;
         let formats = c.surface_i.get_physical_device_surface_formats(c.pdev, p.surface).map_err(|e| format!("surface formats: {e}"))?;
         {
@@ -553,6 +607,15 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         }
         let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
         let old = p.swapchain;
+        // FIFO (each frame at a refresh); with frame generation not: on Vulkan it has no VSync
+        // (Streamline's guide, section 22.5) and presents the real and generated frames itself,
+        // immediately where the display allows it (G-Sync and FreeSync screens keep them whole).
+        let present_mode = if want.is_some() {
+            let modes = c.surface_i.get_physical_device_surface_present_modes(c.pdev, p.surface).unwrap_or_default();
+            [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO)
+        } else {
+            vk::PresentModeKHR::FIFO
+        };
         // Exclusive fullscreen: held by the swapchain when the window asks for it (the PC tab's
         // Fullscreen), and never taken by the driver on its own for a window or borderless
         // fullscreen (a driver may change a display's mode for a window that covers it).
@@ -574,7 +637,7 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-            .present_mode(vk::PresentModeKHR::FIFO)
+            .present_mode(present_mode)
             .clipped(true)
             .old_swapchain(old);
         if c.fse.is_some() {
@@ -583,7 +646,17 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
                 sci = sci.push_next(&mut fse_win);
             }
         }
-        let sc = c.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
+        let sc = match want {
+            Some(f) => {
+                let mut sc = vk::SwapchainKHR::null();
+                let r = (f.create)(c.device.handle(), &sci, std::ptr::null(), &mut sc);
+                if r != vk::Result::SUCCESS {
+                    return Err(format!("create swapchain (through Streamline): {r}"));
+                }
+                sc
+            }
+            None => c.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?,
+        };
         if old != vk::SwapchainKHR::null() {
             // The old swapchain's images are only the presenter's: its frames done and the queue
             // idle under the queue's lock (a device-wide idle wait touches the queue while the
@@ -596,12 +669,14 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             // (No present wait on it meanwhile, and none after: `present_waiter`.)
             let _pw = PW_LOCK.lock();
             PW_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            c.swapchain_d.destroy_swapchain(old, None);
+            destroy_with(c, p.proxy, old);
             for s in p.done.drain(..) {
                 c.device.destroy_semaphore(s, None);
             }
         }
         p.swapchain = sc;
+        p.proxy = want;
+        crate::gpu::upscale::framegen::note_proxied(want.is_some());
         p.present_id = 0;
         p.hdr = fmt.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT;
         if p.hdr {
@@ -623,9 +698,23 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         }
         // (The images and their semaphores made before the presenter takes them: a failure here
         // leaves no swapchain rather than one whose images outnumber their semaphores, which the
-        // next present indexed; the review of 2026-11-24.)
+        // next present indexed; the review of 2026-11-24. Through Streamline's proxy while frame
+        // generation holds the swapchain.)
         let made = (|| -> Result<(Vec<vk::Image>, Vec<vk::Semaphore>), String> {
-            let images = c.swapchain_d.get_swapchain_images(sc).map_err(|e| format!("swapchain images: {e}"))?;
+            let images = match want {
+                Some(f) => {
+                    let mut n = 0u32;
+                    let r = (f.images)(c.device.handle(), sc, &mut n, std::ptr::null_mut());
+                    let mut v = vec![vk::Image::null(); n as usize];
+                    let r2 = if r == vk::Result::SUCCESS { (f.images)(c.device.handle(), sc, &mut n, v.as_mut_ptr()) } else { r };
+                    if r2 != vk::Result::SUCCESS {
+                        return Err(format!("swapchain images (through Streamline): {r2}"));
+                    }
+                    v.truncate(n as usize);
+                    v
+                }
+                None => c.swapchain_d.get_swapchain_images(sc).map_err(|e| format!("swapchain images: {e}"))?,
+            };
             let mut done = Vec::with_capacity(images.len());
             for _ in 0..images.len() {
                 match c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) {
@@ -643,8 +732,9 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         let (images, done) = match made {
             Ok(v) => v,
             Err(e) => {
-                c.swapchain_d.destroy_swapchain(sc, None);
+                destroy_with(c, want, sc);
                 p.swapchain = vk::SwapchainKHR::null();
+                p.proxy = None;
                 p.images.clear();
                 p.exclusive = None;
                 return Err(e);
@@ -662,16 +752,27 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             }
         }
         crate::info!(
-            "swapchain {}x{} {:?} {:?} ({} images{})",
+            "swapchain {}x{} {:?} {:?} ({} images, {present_mode:?}{}{})",
             extent.width,
             extent.height,
             fmt.format,
             fmt.color_space,
             p.images.len(),
-            if p.exclusive.is_some() { ", exclusive fullscreen" } else { "" }
+            if p.exclusive.is_some() { ", exclusive fullscreen" } else { "" },
+            if p.proxy.is_some() { ", through Streamline for frame generation" } else { "" }
         );
     }
     Ok(())
+}
+
+/// Destroys swapchain `sc` with the functions it was made with (Streamline's proxies or Vulkan's).
+unsafe fn destroy_with(c: &super::Ctx, proxy: Option<crate::gpu::upscale::framegen::SwapFns>, sc: vk::SwapchainKHR) {
+    unsafe {
+        match proxy {
+            Some(f) => (f.destroy)(c.device.handle(), sc, std::ptr::null()),
+            None => c.swapchain_d.destroy_swapchain(sc, None),
+        }
+    }
 }
 
 /// Runs without a window (`--headless`: the drivers' measurement runs) present too: one
@@ -965,6 +1066,7 @@ pub fn init(title: &str) -> Result<(), String> {
             text_box: None,
             perf_box: None,
             present_id: 0,
+            proxy: None,
             failing: 0,
             recoveries: 0,
             next_try: None,
@@ -1023,6 +1125,14 @@ pub fn present(src: Source) -> bool {
         if p.swapchain == vk::SwapchainKHR::null() && !p.next_try.is_some_and(|t| std::time::Instant::now() < t) {
             window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        // Frame generation chosen or no longer: a swapchain through Streamline's proxies or not.
+        if crate::gpu::upscale::framegen::wants_proxy() != p.proxy.is_some() {
+            window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let buffer = match &src {
+            Source::Image { buffer, .. } if *buffer != 0 => Some(*buffer),
+            _ => None,
+        };
         if window::RESIZED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             if let Err(e) = create_swapchain(p) {
                 crate::debug!("swapchain recreate: {e}");
@@ -1043,7 +1153,18 @@ pub fn present(src: Source) -> bool {
         if let Some(w) = p.watch.as_mut() {
             w.collect(f);
         }
-        let (idx, _) = match c.swapchain_d.acquire_next_image(p.swapchain, u64::MAX, p.acquire[f], vk::Fence::null()) {
+        let acquired = match p.proxy {
+            Some(fns) => {
+                let mut i = 0u32;
+                match (fns.acquire)(c.device.handle(), p.swapchain, u64::MAX, p.acquire[f], vk::Fence::null(), &mut i) {
+                    vk::Result::SUCCESS => Ok((i, false)),
+                    vk::Result::SUBOPTIMAL_KHR => Ok((i, true)),
+                    e => Err(e),
+                }
+            }
+            None => c.swapchain_d.acquire_next_image(p.swapchain, u64::MAX, p.acquire[f], vk::Fence::null()),
+        };
+        let (idx, _) = match acquired {
             Ok(r) => r,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => {
                 window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1157,9 +1278,15 @@ pub fn present(src: Source) -> bool {
             }
         }
         // The system text box (the character's name) over the frame.
-        draw_text_box(p, cmd, f, dst, (rx, ry, rw, rh));
+        let mut boxes = Vec::new();
+        boxes.extend(draw_text_box(p, cmd, f, dst, (rx, ry, rw, rh)));
         // The performance overlay (a PC setting) in the picture's corner.
-        draw_perf(p, cmd, f, dst, (rx, ry, rw, rh));
+        boxes.extend(draw_perf(p, cmd, f, dst, (rx, ry, rw, rh)));
+        // Frame generation's frame without the HUD and the HUD's alpha for this frame, at the
+        // window's size, the boxes as UI (`upscale::framegen::present_ui`).
+        if let Some(fg) = buffer.filter(|_| crate::gpu::upscale::framegen::active()).and_then(crate::gpu::upscale::framegen::frame_of) {
+            crate::gpu::upscale::framegen::present_ui(cmd, fg, p.extent.width, p.extent.height, p.format, (rx, ry, rw, rh), &boxes);
+        }
         if p.logged != (sw, sh, p.extent.width, p.extent.height) {
             p.logged = (sw, sh, p.extent.width, p.extent.height);
             crate::info!("present: {sw}x{sh} frame into a {}x{} window at {rw}x{rh}+{rx}+{ry}: {level} halving(s), then {fw}x{fh} -> {rw}x{rh}", p.extent.width, p.extent.height);
@@ -1196,6 +1323,7 @@ pub fn present(src: Source) -> bool {
             crate::error!("{e}");
             return false;
         }
+        crate::gpu::upscale::framegen::finish_shot(p.fences[f]);
         if let Some((buf, mem, ptr, w, h)) = shot {
             c.device.wait_for_fences(&[p.fences[f]], true, 5_000_000_000).ok();
             let raw = std::slice::from_raw_parts(ptr, (w * h * 4) as usize).to_vec();
@@ -1226,6 +1354,8 @@ pub fn present(src: Source) -> bool {
             pi = pi.push_next(&mut pid);
         }
         let q = c.queue.lock();
+        // (Frame generation's markers for the frame this buffer shows, and its options.)
+        let fg_frame = crate::gpu::upscale::framegen::present_begin(buffer);
         // (Through Streamline's present once DLSS runs: its per-frame bookkeeping.)
         let presented = {
             match crate::gpu::upscale::present_hook() {
@@ -1242,6 +1372,7 @@ pub fn present(src: Source) -> bool {
             None => c.swapchain_d.queue_present(*q, &pi),
             }
         };
+        crate::gpu::upscale::framegen::present_end(fg_frame);
         drop(q);
         // (The simulated refusal: the frame presented, so its image goes back to the swapchain
         // and the acquires go on as the player's did, and reported refused.)

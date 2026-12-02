@@ -562,6 +562,8 @@ fn init_inner() -> Result<(), String> {
         // (Two queues of the graphics family when it has them: the second for the hidden
         // present, `Ctx::present_queue`.)
         let prio2 = [1.0f32, 0.5];
+        // (With Streamline's queues too, frame generation's: `up_dev` below.)
+        let mut prio_all: Vec<f32> = Vec::new();
         // (`DS_PRESENT_QUEUE=0`: one queue, as on a device with one in that family: a test.)
         let gfx_queues = if std::env::var("DS_PRESENT_QUEUE").ok().as_deref() == Some("0") { 1 } else { instance.get_physical_device_queue_family_properties(pdev).get(qf as usize).map_or(1, |q| q.queue_count) };
         let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(if gfx_queues >= 2 { &prio2[..] } else { &prio[..] })];
@@ -613,6 +615,19 @@ fn init_inner() -> Result<(), String> {
         }
         // The upscalers' device extensions and features (`super::upscale`).
         let up_dev = crate::gpu::upscale::device_needs(&instance, pdev);
+        // Streamline's own queues (frame generation's) after the port's in the graphics family.
+        let host_q = qci[0].queue_count;
+        let sl_q = up_dev.sl_graphics_queues + up_dev.sl_compute_queues;
+        if sl_q > 0 {
+            let have = instance.get_physical_device_queue_family_properties(pdev).get(qf as usize).map_or(0, |q| q.queue_count);
+            if host_q + sl_q <= have {
+                prio_all = (0..host_q + sl_q).map(|i| if i == 0 { 1.0 } else { 0.5 }).collect();
+                qci[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio_all);
+                crate::gpu::upscale::frame_generation_queues(up_dev.sl_graphics_queues, up_dev.sl_compute_queues);
+            } else {
+                crate::gpu::upscale::frame_generation_queues_missing(have, host_q + sl_q);
+            }
+        }
         for e in &up_dev.extensions {
             if !dexts.iter().any(|&x| CStr::from_ptr(x) == e.as_c_str()) {
                 dexts.push(e.as_ptr());
@@ -1104,7 +1119,7 @@ fn init_inner() -> Result<(), String> {
         }
         .map_err(|e| format!("vkCreateDevice: {e}"))?;
         // The upscalers get the device (Streamline's DLSS starts on a thread of its own).
-        crate::gpu::upscale::device_created(&instance, pdev, &device, qf, qci.iter().find(|q| q.queue_family_index == qf).map_or(1, |q| q.queue_count));
+        crate::gpu::upscale::device_created(&instance, pdev, &device, qf, host_q);
         // Its command functions go through deferred recording's (`defer`).
         let device = defer::install(device);
         init_stage(4);

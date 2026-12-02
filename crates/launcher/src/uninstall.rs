@@ -5,7 +5,8 @@
 //!   have put the package in a folder with other files, even the game's), the prepared shaders,
 //!   logs and the game's runtime folders (the cache folder), and the settings (the user folder).
 //! - Kept always: the game's folder and its .zar archive (Regaliant only reads them), add-on
-//!   packages ("Add-ons" folders: the player's own), the player's own `nvngx_dlss.dll`.
+//!   packages ("Add-ons" folders: the player's own), the player's own `nvngx_dlss.dll` and
+//!   `nvngx_dlssg.dll`.
 //! - Saves (each Save Folder's saves, the save backups, the PS5 Saves import folder, the trophy
 //!   progress): kept unless the player chooses to delete them.
 //!
@@ -31,6 +32,9 @@ pub(crate) const PACKAGE_FILES: &[&str] = &[
     "upscalers\\sl.interposer.dll",
     "upscalers\\sl.common.dll",
     "upscalers\\sl.dlss.dll",
+    "upscalers\\sl.dlss_g.dll",
+    "upscalers\\sl.reflex.dll",
+    "upscalers\\sl.pcl.dll",
     "upscalers\\streamline.license.txt",
     "upscalers\\streamline.3rd-party-licenses.md",
     "upscalers\\amd_fidelityfx_loader_vk.dll",
