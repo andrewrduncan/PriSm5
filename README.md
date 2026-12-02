@@ -10,7 +10,7 @@
 
 Regaliant is an unofficial PC port of Demon's Souls (PS5) for Windows. It runs the game's own PS5 program from your copy of the game, with no CPU emulation. The PS5's system libraries are reimplemented for Windows, and the game's graphics run on Vulkan.
 
-**You need your own copy of the game.** Regaliant contains no game data, no game code and no keys, and it decrypts nothing. It needs Demon's Souls for PS5 (PPSA01341) at version 01.007.000, with its executable and two libraries decrypted. See the [install guide](docs/install.md).
+**You need your own copy of the game.** Regaliant contains no game data, no game code and no keys, and it decrypts nothing. It needs Demon's Souls for PS5 (PPSA01341, or the US release PPSA01342) at version 01.007.000, with its executable and two libraries decrypted. See the [install guide](docs/install.md).
 
 Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
 
@@ -21,9 +21,11 @@ This is an early version.
 - No CPU emulation: the game's own x86-64 code runs directly on your processor.
 - A PC tab in the game's own SETTINGS screen. Most settings take effect at once.
 - Windowed, borderless or exclusive fullscreen with a choice of monitor, resolution and refresh rate.
-- 16:9, 16:10, 21:9 and 32:9 without stretching. A wider screen shows more to the sides.
+- 16:9, 16:10, 21:9 and 32:9 without stretching. A wider screen shows more to the sides, and the HUD can stay in a 16:9 or 21:9 area.
 - HDR output through the game's own HDR mode.
 - NVIDIA DLSS, AMD FSR and Intel XeSS, fed the game's own motion vectors and jitter: upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which the launcher can download for you.
+- DLSS Frame Generation on RTX 40 and 50 cards, with NVIDIA's frame generation file, which the launcher can download too.
+- Every language of the game's releases, Thai, Korean and Chinese included.
 - Render scale, sharpening, quality presets, geometry detail, shadow distance, texture filtering, bloom and vignette.
 - A frame rate limit of 30, 60 or uncapped. The game keeps its normal speed at any frame rate.
 - A performance overlay with the frame rate, its 1% and 0.1% lows, and the CPU, GPU and memory use.

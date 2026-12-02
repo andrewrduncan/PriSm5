@@ -1,11 +1,11 @@
 Regaliant {VERSION} - an unofficial PC port of Demon's Souls for Windows (64-bit)
 =============================================================================
 
-Regaliant is an unofficial PC port of Demon's Souls (PS5, PPSA01341). It is not rebuilt from the game's
-source code. It runs the game's own PS5 program from your copy of the game's files. The
-program's x86-64 code runs directly on your processor. The PS5 system libraries it calls are
-reimplemented for Windows, and its graphics commands and shaders are translated to Vulkan.
-Nothing of the game is included.
+Regaliant is an unofficial PC port of Demon's Souls (PS5, PPSA01341 or the US release
+PPSA01342). It is not rebuilt from the game's source code. It runs the game's own PS5 program
+from your copy of the game's files. The program's x86-64 code runs directly on your processor.
+The PS5 system libraries it calls are reimplemented for Windows, and its graphics commands and
+shaders are translated to Vulkan. Nothing of the game is included.
 
 Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games,
 FromSoftware or any other rights holder.
@@ -18,9 +18,10 @@ Bug reports: https://github.com/SulphurS16/Regaliant/issues
 
 What you need
 -------------
-- Your own copy of Demon's Souls for PS5 (PPSA01341) at version 01.007.000, as a folder or as
-  a .zar archive of that folder. The folder holds sce_sys, the game's data folders and
-  eboot.bin. The executable and its two libraries must be decrypted: a decrypted eboot.bin (in
+- Your own copy of Demon's Souls for PS5 (PPSA01341, or the US release PPSA01342) at version
+  01.007.000, as a folder or as a .zar archive of that folder. The folder holds sce_sys, the
+  game's data folders and eboot.bin. The executable and its two libraries must be decrypted: a
+  decrypted eboot.bin (in
   the folder or in its "decrypted" folder) and decrypted libc.prx and libSceNpCppWebApi.prx in
   sce_module, as plain ELF files or in their SELF containers with the segments decrypted.
 - Windows 10 or 11, 64-bit.
@@ -83,13 +84,15 @@ The game's SETTINGS screen has a PC tab with the port's settings. Most take effe
   rate limit (30, 60 or uncapped) and mouse sensitivity.
 - Graphics & Display: quality preset, geometry detail, texture filtering, sharpening, Motion
   Blur Fix, bloom, vignette, HDR, aspect ratio (16:9, 16:10, 21:9, 32:9), monitor, refresh
-  rate and the performance overlay.
+  rate, frame generation (DLSS, RTX 40 and 50 cards) and the performance overlay.
 
 Upscaling sets how far below your screen's resolution DLSS, FSR or XeSS render: Quality,
 Balanced, Performance or Ultra Performance. The upscaler then fills in to your screen's
 resolution. Performance runs faster, Quality looks sharper. Native AA renders at your screen's
 resolution and only smooths edges. With the game's TAA, Render Scale sets the resolution instead.
-- Controls, Sound & Saves: mouse inversion, menu and HUD size, HUD margin, button prompts,
+- Controls, Sound & Saves: mouse inversion, menu and HUD size, HUD margin, HUD area (the HUD
+  in a 16:9 or 21:9 area of a wider screen), language region (the game's other language
+  lists, Thai, Korean and Chinese included), button prompts,
   sound output (headphones, stereo, 5.1, 7.1, Windows Sonic or Dolby Atmos) and device, the
   controller speaker's sounds through your speakers (Pad Speaker), skip intro logos, save
   folder, import of a PS5 save.
@@ -109,7 +112,9 @@ DLSS needs one more file. NVIDIA's nvngx_dlss.dll is under NVIDIA's own license 
 come with the port. On the launcher's Display page, "Download DLSS..." fetches it from NVIDIA's
 DLSS SDK on GitHub once you accept NVIDIA's license, and checks it. You can also copy your own
 into the "upscalers" folder beside regaliant.exe. Games with DLSS have the file in their
-installation folder. Then DLSS appears in the Anti-Aliasing list. XeSS and
+installation folder. Then DLSS appears in the Anti-Aliasing list. Frame generation needs
+NVIDIA's nvngx_dlssg.dll in the same way: the launcher's download fetches it too, and Frame
+Generation in Graphics & Display turns it on, on RTX 40 and 50 cards. XeSS and
 FSR are in the "upscalers" folder already. Each library is checked for its maker's digital
 signature before it is loaded. NVIDIA and DLSS are trademarks of NVIDIA Corporation. Intel and
 XeSS are trademarks of Intel Corporation. AMD and FSR are trademarks of Advanced Micro Devices,
@@ -217,10 +222,12 @@ a smaller card is.
 - 12 GB or more: the game fits.
 - 8 to 12 GB: in busy places the game keeps some textures in system memory. The picture stays
   right. The frame rate there can drop.
-- 6 GB: the game fits once some textures go to system memory. In the tested levels it drew
-  right, at the same frame rates as with 7 GB on the 4090.
+- 6 GB: large textures are drawn at half resolution so the game fits, and some go to system
+  memory. In a simulation of a 6 GB card in a 16 GB PC the tested walk drew whole. A real 6 GB
+  card has not been tested.
 - 4 GB: the game runs and draws right in the tested levels, but even on the 4090 it ran at
-  about 9 to 30 frames a second with what a 4 GB card leaves a game. Cards with 4 GB are
+  about 9 to 30 frames a second with what a 4 GB card leaves a game. Large textures are drawn
+  at half resolution there. Cards with 4 GB are
   usually slow graphics chips too, so expect low frame rates. The Low preset in the game's PC
   tab lowers the graphics card's work. A 4 GB card in a PC with 16 GB of memory has not been
   tested.
@@ -253,8 +260,9 @@ Known issues
 - AMD and Intel graphics cards have not been tested.
 - On graphics cards with 12 GB or less the game can run short of graphics memory in busy
   places. It then keeps some textures in system memory, and the frame rate there can drop.
-- On cards with 4 or 5 GB the game keeps its large images in system memory from the start. It
-  runs, but slowly.
+- On cards with 6 GB or less, large textures are drawn at half resolution so they fit. On
+  cards with 4 or 5 GB the game also keeps its large images in system memory from the start.
+  It runs, but slowly.
 - PCs with 16 GB of memory have not been tested on a real PC. A simulation of one played the
   tested levels. 32 GB is recommended.
 - Graphics cards without fragment shader barycentrics draw some surfaces through an extra
