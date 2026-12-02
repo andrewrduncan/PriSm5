@@ -43,11 +43,22 @@ fn thread_cycles(tid: u32) -> Option<u64> {
 /// The calling thread's cycles so far (the timeline's recording spans: CPU
 /// time beside wall time).
 pub fn own_cycles() -> u64 {
-    use crate::platform::os::Win32::System::Threading::GetCurrentThread;
-    use crate::platform::os::Win32::System::WindowsProgramming::QueryThreadCycleTime;
-    let mut c = 0u64;
-    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
-    c
+    // (Linux: the thread's CPU clock, in time-stamp counter cycles like Windows's count.)
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        let ns = ts.tv_sec as f64 * 1e9 + ts.tv_nsec as f64;
+        (ns * tsc_hz() / 1e9) as u64
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use crate::platform::os::Win32::System::Threading::GetCurrentThread;
+        use crate::platform::os::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+        let mut c = 0u64;
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+        c
+    }
 }
 
 /// Cycles so far of the threads of one sampler kind ("par", "cpar", ...): the

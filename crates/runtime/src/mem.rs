@@ -722,6 +722,19 @@ thread_local! {
 /// descriptor and buffer they read, ~2.3 million times per second in the
 /// courtyard; the mapping table lock is shared with the title's threads).
 pub fn readable_span(a: u64) -> Option<(u64, u64)> {
+    readable_span_with(a, true)
+}
+
+/// `readable_span` without waiting for the memory map's lock: None as well when a
+/// change holds it and the answer is not cached (`fe2::widen`, an optimization:
+/// a mapping change held the lock across its kernel call, 5-68 ms, and every
+/// small take's widening waited for it; 0.48 of 0.54 s of slow checks' runs,
+/// 2026-12-01).
+pub fn readable_span_nowait(a: u64) -> Option<(u64, u64)> {
+    readable_span_with(a, false)
+}
+
+fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
     SPAN_CALLS_LOCAL.with(|n| {
         let k = n.get() + 1;
         if k == SPAN_CALLS_BATCH {
@@ -752,8 +765,17 @@ pub fn readable_span(a: u64) -> Option<(u64, u64)> {
     if found.is_some() {
         SPAN_SHARED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let (start, end, ok) = found.unwrap_or_else(|| {
-        let st = MEM.lock();
+    let (start, end, ok) = match found { Some(r) => r, None => {
+        let pl = (crate::gpu::fe2::slow_place_us() != 0).then(std::time::Instant::now);
+        let st = if wait {
+            MEM.lock()
+        } else {
+            match MEM.try_lock() {
+                Some(g) => g,
+                None => return None,
+            }
+        };
+        crate::gpu::fe2::probe_ns(crate::gpu::fe2::P_MEMLOCK_NS, pl);
         // (Unchanged while the lock is held: changes bump it inside.)
         let now = MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
         let usable = |v: &Vma| v.kind != VmaKind::Reserved && v.prot != 0;
@@ -785,7 +807,7 @@ pub fn readable_span(a: u64) -> Option<(u64, u64)> {
         };
         share_run(run, now);
         run
-    });
+    } };
     READABLE.with(|c| {
         let mut c = c.borrow_mut();
         if c.0 != generation {
@@ -2180,6 +2202,38 @@ pub fn retry_deferred() {
 /// `os_readable`, or with the mapping table before taking this and
 /// `table_view_held` after.
 pub static GUEST_READERS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+/// Every wait of a `guest_readers`/`guest_readers_recursive` caller behind an exclusive
+/// holder (a decommit or protection change): [count, total us].
+pub static GUEST_READER_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `GUEST_READERS` shared, its wait counted and put on the timeline.
+#[track_caller]
+pub fn guest_readers() -> parking_lot::RwLockReadGuard<'static, ()> {
+    if let Some(g) = GUEST_READERS.try_read() { return g; }
+    guest_readers_slow(false, std::panic::Location::caller())
+}
+
+/// `guest_readers`, recursive (even while a writer waits).
+#[track_caller]
+pub fn guest_readers_recursive() -> parking_lot::RwLockReadGuard<'static, ()> {
+    if let Some(g) = GUEST_READERS.try_read_recursive() { return g; }
+    guest_readers_slow(true, std::panic::Location::caller())
+}
+
+#[cold]
+fn guest_readers_slow(recursive: bool, at: &'static std::panic::Location<'static>) -> parking_lot::RwLockReadGuard<'static, ()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t = std::time::Instant::now();
+    let g = if recursive { GUEST_READERS.read_recursive() } else { GUEST_READERS.read() };
+    let us = t.elapsed().as_micros() as u64;
+    GUEST_READER_WAITS[0].fetch_add(1, Relaxed);
+    GUEST_READER_WAITS[1].fetch_add(us, Relaxed);
+    if us >= 20 {
+        crate::gpu::timeline::span_ago(us, || format!("wait: guest readers ({}:{})", at.file().rsplit('/').next().unwrap_or(""), at.line()));
+    }
+    g
+}
 
 /// Whether a view of the mapping table taken at generation `g0` (`MAP_GEN`
 /// read before the table checks) still holds now that `GUEST_READERS` is

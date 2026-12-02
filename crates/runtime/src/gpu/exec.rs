@@ -2182,7 +2182,7 @@ fn audit_round(buf: vk::Buffer, ptr: *mut u8, next: usize) -> usize {
     };
     // The CPU's view of page `p` (None: not readable now).
     let cpu = |p: u64| -> Option<Vec<u8>> {
-        let _readers = crate::mem::GUEST_READERS.read_recursive();
+        let _readers = crate::mem::guest_readers_recursive();
         if !crate::mem::os_readable(p, 4096) {
             return None;
         }
@@ -15834,6 +15834,9 @@ impl Exec {
             return None;
         }
         let lo = base & !(PAGE - 1);
+        let probe_on = super::fe2::slow_place_us() != 0;
+        let pt = || probe_on.then(std::time::Instant::now);
+        let ps = pt();
         // (The run of mappings around `base`, from this thread's cache. R2:
         // a range over at most 65 granules the readability map has each in
         // one usable mapping lies inside the run `readable_span` gives (it
@@ -15853,10 +15856,14 @@ impl Exec {
             let (_, mapped_end) = crate::mem::readable_span(base)?;
             end.next_multiple_of(PAGE).min(mapped_end.next_multiple_of(PAGE))
         };
+        super::fe2::probe_ns(super::fe2::P_SPAN_NS, ps);
         if hi <= base {
             return None;
         }
-        if let Err(e) = super::resident::back(lo, hi - lo) {
+        let pb = pt();
+        let backed = super::resident::back(lo, hi - lo);
+        super::fe2::probe_ns(super::fe2::P_BACK_NS, pb);
+        if let Err(e) = backed {
             self.report_error("front end 2: no video memory for the mirror (bound as zeros)", || format!("{lo:#x}..{hi:#x}: {e}"));
             super::images::ZERO_PLACEMENTS.fetch_add(1, Ordering::Relaxed);
             // (No pressure noted here: a real failure noted it (`vk::note_alloc_fail`), and a page
@@ -15870,15 +15877,20 @@ impl Exec {
         // closed the batch, and a deferred executor's next batch may take
         // another slot, whose prologue an earlier open would not have begun).
         let tb = tsc();
+        let pg = pt();
         if !self.recording {
             self.begin();
             if !self.recording || self.stopped {
                 return None;
             }
         }
+        super::fe2::probe_ns(super::fe2::P_BEGIN_NS, pg);
         let tb = tsc().wrapping_sub(tb);
         if written {
-            if !import_written(lo, hi) {
+            let pi = pt();
+            let imported = import_written(lo, hi);
+            super::fe2::probe_ns(super::fe2::P_IMPORT_NS, pi);
+            if !imported {
                 super::fe2::note_unscatterable();
                 self.report_error("front end 2: a written range cannot be imported (the CPU stores its GPU writes after the batch)", || format!("{lo:#x}..{hi:#x}"));
                 if self.unimported.is_empty() {
@@ -15920,7 +15932,9 @@ impl Exec {
         let run = Some(self.fe2_share()).filter(|r| r.0 != 0 && super::fe2::run_any(r.0)).unwrap_or((0, 0));
         let mine_any = !mine.is_empty() || run.0 != 0;
         let m1 = rd();
+        let pe = pt();
         let r = super::fe2::ensure(lo, hi, want, ep, written, &|p| (!mine.is_empty() && mine.contains(&p)) || (run.0 != 0 && super::fe2::run_shared(p, run.0, run.1)), mine_any, &mut |a, b| self.fe2_upload(mbuf, a, b, &mut up), &fe2_armable);
+        super::fe2::probe_ns(super::fe2::P_ENSURE_NS, pe);
         // Past a label wait the CPU may write the pages it rewrites every
         // frame again before the label (FINDINGS.md 2026-10-29): a small
         // binding's such pages are uploaded as they are when the stretch
@@ -16685,7 +16699,7 @@ impl Exec {
         if claim.is_empty() && copy.is_empty() {
             return true;
         }
-        let _readers = crate::mem::GUEST_READERS.read();
+        let _readers = crate::mem::guest_readers();
         // Readable where pages are copied (GPU-owned pages in between are
         // no-access: the mirror holds them).
         if !staged_readable(claim, copy) {
@@ -16804,7 +16818,7 @@ impl Exec {
             res::mark_host(a, e - a);
             return Some(4);
         }
-        let _readers = crate::mem::GUEST_READERS.read();
+        let _readers = crate::mem::guest_readers();
         if !crate::mem::os_readable(lo, hi - lo) {
             return Some(6);
         }

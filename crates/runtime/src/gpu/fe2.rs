@@ -1699,8 +1699,8 @@ pub fn slow_place_us() -> u64 {
 
 /// What this thread's checks did since `probe_take` (`DS_SLOW_PLACE`):
 /// `PROBE_NAMES`.
-pub const PROBE_N: usize = 16;
-pub const PROBE_NAMES: [&str; PROBE_N] = ["checks", "range-cache hits", "words scanned", "chunks by summary", "runs to check", "their pages", "hot runs uploaded", "their pages", "runs after another's take", "runs taken", "their pages", "scan us", "runs us", "arming us", "takes us", "uploads and clean marks us"];
+pub const PROBE_N: usize = 28;
+pub const PROBE_NAMES: [&str; PROBE_N] = ["checks", "range-cache hits", "words scanned", "chunks by summary", "runs to check", "their pages", "hot runs uploaded", "their pages", "runs after another's take", "runs taken", "their pages", "scan us", "runs us", "arming us", "takes us", "uploads and clean marks us", "span us", "backing us", "batch begin us", "import us", "check us", "arming ended us", "hot uploads us", "following others us", "check_run us", "widen us", "take_run us", "memory map lock us"];
 const P_CHECKS: usize = 0;
 const P_HITS: usize = 1;
 const P_WORDS: usize = 2;
@@ -1720,6 +1720,27 @@ const P_FIX_NS: usize = 15;
 
 thread_local! {
     static PROBE: std::cell::Cell<[u64; PROBE_N]> = const { std::cell::Cell::new([0; PROBE_N]) };
+}
+
+/// Placement phases timed in `exec` for `DS_SLOW_PLACE` (`PROBE_NAMES` 16..21).
+pub const P_SPAN_NS: usize = 16;
+pub const P_BACK_NS: usize = 17;
+pub const P_BEGIN_NS: usize = 18;
+pub const P_IMPORT_NS: usize = 19;
+pub const P_ENSURE_NS: usize = 20;
+const P_ENDED_NS: usize = 21;
+const P_HOTUP_NS: usize = 22;
+const P_FOLLOW_NS: usize = 23;
+const P_CHECKRUN_NS: usize = 24;
+const P_WIDEN_NS: usize = 25;
+const P_TAKERUN_NS: usize = 26;
+pub const P_MEMLOCK_NS: usize = 27;
+
+/// `probe_add` from outside (`exec`'s placement phases).
+pub fn probe_ns(k: usize, t: Option<std::time::Instant>) {
+    if let Some(t) = t {
+        probe_add(k, t.elapsed().as_nanos() as u64);
+    }
 }
 
 #[inline]
@@ -2051,10 +2072,20 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
         let rd = || if wl { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let w0 = rd();
         let frame = super::FRAMES.load(Ordering::Relaxed);
+        let pon = slow_place_us() != 0;
+        let pt = || pon.then(std::time::Instant::now);
+        let pdone = |k: usize, t: Option<std::time::Instant>| {
+            if let Some(t) = t {
+                probe_add(k, t.elapsed().as_nanos() as u64);
+            }
+        };
         for &(a, b) in bad.iter() {
             let wr = rd();
+            let pe = pt();
             note_arming_ended(a, b);
+            pdone(P_ENDED_NS, pe);
             // Every page written lately: uploaded as it is, without a take.
+            let ph = pt();
             if hot_run(a, b, frame) {
                 probe_add(P_HOT, 1);
                 probe_add(P_HOT_PAGES, (b - a) / PAGE);
@@ -2082,6 +2113,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
                     x = y;
                 }
                 caller_since(C_UPLOAD, tu);
+                pdone(P_HOTUP_NS, ph);
                 if wl {
                     work_part(0, rd().wrapping_sub(wr), (b - a) / PAGE);
                 }
@@ -2090,6 +2122,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
             // Another thread's take around this run, for a requirement at
             // least ours, instead of one of our own (`follow_take`).
             let tf = tsc();
+            let pf = pt();
             if follow_take(a, b, want) {
                 probe_add(P_FOLLOW, 1);
                 let r = {
@@ -2097,6 +2130,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
                     followed(a, b, want, mine, upload)
                 };
                 caller_since(C_FOLLOW, tf);
+                pdone(P_FOLLOW_NS, pf);
                 match r {
                     Ok(true) => {
                         if wl {
@@ -2121,7 +2155,10 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
             let reasons = (callers_on() && CALLER.with(|c| c.get()) == 0).then(|| take_reasons(a, b, want));
             probe_add(P_TAKES, 1);
             probe_add(P_TAKE_PAGES, (b - a) / PAGE);
-            if let Err(e) = check_run(a, b, ep, frame, !gpu_writes, mine, upload, armable, written, class) {
+            let pc = pt();
+            let checked = check_run(a, b, ep, frame, !gpu_writes, mine, upload, armable, written, class);
+            pdone(P_CHECKRUN_NS, pc);
+            if let Err(e) = checked {
                 STATS[S_SLOW_NS].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return Err(e);
             }
@@ -2162,10 +2199,14 @@ impl Drop for ProbeRuns {
 /// M lacks (not `mine`), and marks its valid pages clean in epoch `ep`.
 #[allow(clippy::too_many_arguments)]
 fn check_run(a: u64, b: u64, ep: u32, frame: u64, arm: bool, mine: &dyn Fn(u64) -> bool, upload: &mut dyn FnMut(u64, u64) -> bool, armable: &Armable, written: &mut Vec<u64>, class: &[AtomicU64; 4]) -> Result<(), &'static str> {
+    let pw = (slow_place_us() != 0).then(std::time::Instant::now);
     let (ta, tb) = widen(a, b);
+    probe_ns(P_WIDEN_NS, pw);
     // (Until its pages are stamped: `follow_take`.)
     let _taking = Taking::new(ta, tb, ep);
+    let pr = (slow_place_us() != 0).then(std::time::Instant::now);
     take_run(a, b, ta, tb, frame, arm, armable, written, class);
+    probe_ns(P_TAKERUN_NS, pr);
     let t = tsc();
     let tp = (slow_place_us() != 0).then(std::time::Instant::now);
     let r = fix_run(a, b, ep, mine, upload);
@@ -2209,7 +2250,8 @@ fn widen(a: u64, b: u64) -> (u64, u64) {
     // (`tune fe2_wide_pages`: the window in pages, whole words.)
     let w = super::tune::fe2_wide_pages().max(64).next_multiple_of(64) * PAGE;
     let (wa, wb) = (a - a % w, b.next_multiple_of(w));
-    let Some((s, e)) = crate::mem::readable_span(a).filter(|&(s, e)| s <= a && b <= e) else { return (a, b) };
+    // (Without waiting for a mapping change in progress: the run alone then.)
+    let Some((s, e)) = crate::mem::readable_span_nowait(a).filter(|&(s, e)| s <= a && b <= e) else { return (a, b) };
     let (lo, hi) = (wa.max(s.next_multiple_of(PAGE)), wb.min(e & !(PAGE - 1)));
     // (Past one word only pages a take saw before: a first look at a page
     // counts as a write, `set_clean`, and its next checks would upload it.)
@@ -3230,6 +3272,7 @@ pub fn host_write_end(base: u64, len: u64) {
     }
     hold_end(base, len);
     invalidate(base, len);
+    super::resident::back_ahead_for(base, len);
 }
 
 /// Guest [base, base+len) armed by none until `hold_end` (`HOST_WRITES`).
@@ -3704,7 +3747,7 @@ fn behind_note_armed(x: u64, y: u64) {
 /// bit and the host's), held pages apart: `armbehind off`.
 fn behind_disarm_all() -> u64 {
     let m = behind_map();
-    let _readers = crate::mem::GUEST_READERS.read_recursive();
+    let _readers = crate::mem::guest_readers_recursive();
     let _arming = super::resident::arm_guard();
     // (No arming between a page's bit cleared and its protection gone: an
     // arming in between would leave the bit clear over a protected page, or
@@ -4009,7 +4052,7 @@ fn burst(k: usize, n: u32, total: u32, frame: u64, rip: u64) {
         // No mapping change meanwhile, no arming between our bits and the
         // host's (ours go first: a take seeing the host's gone and ours set
         // would count the arming as ended by a write).
-        let _readers = crate::mem::GUEST_READERS.read_recursive();
+        let _readers = crate::mem::guest_readers_recursive();
         let _arming = super::resident::arm_guard();
         let _lock = crate::hosted::arm_lock();
         let mut pend: Option<(u64, u64)> = None;
@@ -4102,7 +4145,7 @@ fn arm_part(x: u64, y: u64, frame: u64) {
     // No mapping change meanwhile (`resident::remap_guard`), and no other
     // arm or disarm between the checks and the arming (`hosted::arm_lock`:
     // a file read beginning now waits, then disarms what is armed).
-    let _readers = crate::mem::GUEST_READERS.read_recursive();
+    let _readers = crate::mem::guest_readers_recursive();
     let _arming = super::resident::arm_guard();
     let _lock = crate::hosted::arm_lock();
     if host_writing(x, y) || !plain_rw(x, y - x) {
@@ -7230,7 +7273,7 @@ fn c4_hold_runs(runs: &[(u64, u64)]) {
 
 fn c4_hold_parts(runs: &[(u64, u64)], c5_pages: &mut Vec<u64>) {
     for part in runs.chunks(crate::hosted::HOLD_RUNS) {
-        let _readers = crate::mem::GUEST_READERS.read_recursive();
+        let _readers = crate::mem::guest_readers_recursive();
         let _arming = super::resident::arm_guard();
         let _lock = crate::hosted::arm_lock();
         if C4_OFF.load(Ordering::Acquire) {
@@ -7373,7 +7416,7 @@ fn c4_release_thread() {
 /// (`mem::GUEST_READERS`, `resident::arm_guard`): a page committed again
 /// would take the old words.
 fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
-    let _readers = crate::mem::GUEST_READERS.read_recursive();
+    let _readers = crate::mem::guest_readers_recursive();
     let _arming = super::resident::arm_guard();
     let c = ctx();
     let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -7863,7 +7906,7 @@ fn late_worker() {
         };
         let Some(f) = f else { continue };
         if !super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
-            let _readers = crate::mem::GUEST_READERS.read_recursive();
+            let _readers = crate::mem::guest_readers_recursive();
             let _arming = super::resident::arm_guard();
             let lock = crate::hosted::arm_lock();
             store_pages(&f, lock);

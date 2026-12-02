@@ -194,6 +194,22 @@ impl Watch {
 }
 
 static SCAN_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Scans by the kind of thread that made them: [scans, pages walked] per kind (`status`).
+const SCAN_KINDS: [&str; 8] = ["graphics CP and workers", "queue 0x50", "other compute queues", "title job threads", "file reads", "arming behind", "texture scrub", "other"];
+static SCANS_BY: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
+
+fn scan_kind() -> usize {
+    thread_local! { static K: std::cell::Cell<u8> = const { std::cell::Cell::new(u8::MAX) }; }
+    K.with(|k| {
+        if k.get() == u8::MAX {
+            let n = crate::log::thread_name();
+            let i = if n.starts_with("gpu-gfx") { 0 } else if n.starts_with("gpu-acb0x50") { 1 } else if n.starts_with("gpu-acb") { 2 } else if n.starts_with("BPE") { 3 } else if n.starts_with("apr") { 4 } else if n.starts_with("fe2-armer") { 5 } else if n.contains("texscrub") { 6 } else { 7 };
+            k.set(i);
+        }
+        k.get() as usize
+    })
+}
 /// PAGEMAP_SCAN over [lo, hi): appends the pages written since their last scan and
 /// write-protects them again (WP_MATCHING | CHECK_WPASYNC). Needs no watch mutex.
 fn scan_fd(fd: i32, lo: u64, hi: u64, out: &mut Vec<u64>) -> Result<(), String> {
@@ -212,6 +228,9 @@ fn scan_fd(fd: i32, lo: u64, hi: u64, out: &mut Vec<u64>) -> Result<(), String> 
             crate::info!("pagemap scan {at:#x}..{:#x} ({} pages walked, {n} regions) took {us} us", arg.walk_end, (arg.walk_end.max(at) - at) / PAGE);
         }
         STATS[1].fetch_add(1, Relaxed);
+        let kind = &SCANS_BY[scan_kind()];
+        kind[0].fetch_add(1, Relaxed);
+        kind[1].fetch_add((arg.walk_end.max(at) - at) / PAGE, Relaxed);
         if n < 0 { return Err(error("PAGEMAP_SCAN")); }
         if n as usize > regions.len() || arg.walk_end <= at || arg.walk_end > hi { return Err("PAGEMAP_SCAN invalid progress".into()); }
         for r in &regions[..n as usize] {
@@ -363,7 +382,8 @@ pub fn counters() -> [u64; 7] { STATS.each_ref().map(|v| v.load(Relaxed)) }
 pub fn status() -> String {
     if !enabled() { return String::new(); }
     let [takes, scans, pages, ns, registrations, errors, host] = counters();
-    format!("Linux async write watch: {takes} takes, {scans} scans, {pages} pages, {:.2} us/take including lock; {registrations} registrations, {errors} errors, {host} announced host writes", ns as f64 / takes.max(1) as f64 / 1000.0)
+    let by: Vec<String> = SCAN_KINDS.iter().zip(SCANS_BY.iter()).filter(|(_, c)| c[0].load(Relaxed) != 0).map(|(n, c)| format!("{n} {} ({} pages)", c[0].load(Relaxed), c[1].load(Relaxed))).collect();
+    format!("Linux async write watch: {takes} takes, {scans} scans, {pages} pages, {:.2} us/take including lock; {registrations} registrations, {errors} errors, {host} announced host writes; scans by thread: {}", ns as f64 / takes.max(1) as f64 / 1000.0, by.join(", "))
 }
 
 /// CPU-only functional check and repeatable tracking workload, used by the GPU relay before

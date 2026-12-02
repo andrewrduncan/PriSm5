@@ -240,6 +240,7 @@ fn run() -> Result<(), String> {
         // workers can initialize Vulkan. Offscreen flips use the same GPU image readback as
         // Windows captures; they never acquire a hidden Wayland swapchain image.
         gpu::vk::init()?;
+        start_freeze_watch();
         if !offscreen { gpu::vk::present::init("Regaliant - Demon's Souls")?; }
         else {
             let c = gpu::vk::ctx();
@@ -389,9 +390,9 @@ fn run() -> Result<(), String> {
             let [uffd_takes, uffd_scans, uffd_pages, uffd_ns, _, uffd_errors, _] = platform::write_watch::counters();
             let [dirty_pages, unarmable_pages] = gpu::resident::dirty_counters();
             let [kernel_read_shorts, kernel_read_eof, kernel_read_errors] = mem::KERNEL_READ_STATUS.each_ref().map(|v| v.load(Relaxed));
-            info!("Linux heartbeat: {seconds}s flips={} submits={} draws={} dispatches={} recovered_faults={} direct_faults={} kernel_io_retries={} kernel_read_shorts={kernel_read_shorts} kernel_read_eof={kernel_read_eof} kernel_read_errors={kernel_read_errors} upload_bytes={upload_bytes} writeback_bytes={writeback_bytes} upload_runs={upload_runs} dirty_pages={dirty_pages} unarmable_pages={unarmable_pages} uffd_takes={uffd_takes} uffd_scans={uffd_scans} uffd_pages={uffd_pages} uffd_ns={uffd_ns} uffd_errors={uffd_errors}",
+            info!("Linux heartbeat: {seconds}s flips={} submits={} draws={} dispatches={} recovered_faults={} direct_faults={} kernel_io_retries={} kernel_read_shorts={kernel_read_shorts} kernel_read_eof={kernel_read_eof} kernel_read_errors={kernel_read_errors} upload_bytes={upload_bytes} writeback_bytes={writeback_bytes} upload_runs={upload_runs} dirty_pages={dirty_pages} unarmable_pages={unarmable_pages} uffd_takes={uffd_takes} uffd_scans={uffd_scans} uffd_pages={uffd_pages} uffd_ns={uffd_ns} uffd_errors={uffd_errors} mapping_waits={} mapping_wait_us={} reader_waits={} reader_wait_us={}",
                 gpu::FRAMES.load(Relaxed), gpu::SUBMITS.load(Relaxed), gpu::cp::DRAWS.load(Relaxed), gpu::cp::DISPATCHES.load(Relaxed),
-                platform::signals::RECOVERED.load(Relaxed), platform::signals::DIRECT.load(Relaxed), mem::KERNEL_IO[1].load(Relaxed));
+                platform::signals::RECOVERED.load(Relaxed), platform::signals::DIRECT.load(Relaxed), mem::KERNEL_IO[1].load(Relaxed), gpu::resident::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed), mem::GUEST_READER_WAITS[0].load(Relaxed), mem::GUEST_READER_WAITS[1].load(Relaxed));
             if platform::write_watch::play_telemetry() {
                 let [fg_generated, fg_dispatches, fg_ns, fg_pace_ns, fg_retired, fg_pool_deferred, fg_failed] = gpu::framegen::telemetry();
                 let [fg_packets, fg_real_shown, fg_generated_shown, fg_repeats, fg_drops, fg_copy_ns, fg_age_ns] = gpu::framegen::adaptive_counters();
@@ -467,6 +468,34 @@ pub(crate) fn stacks_hotkey() {
         BUSY.store(false, Ordering::SeqCst);
     });
     if spawned.is_err() { BUSY.store(false, Ordering::SeqCst); }
+}
+
+/// Freezes caught as they happen: no flip for FREEZE_SECS once flips have begun (a 92 s one in
+/// play on 2026-12-01, the graphics CP inside one page check, with nothing to say where) writes
+/// the Ctrl+F10 thread report, at most FREEZE_REPORTS a session, one a freeze
+/// (`DS_FREEZE_REPORT=0`: never).
+fn start_freeze_watch() {
+    const FREEZE_SECS: u64 = 8;
+    const FREEZE_REPORTS: u32 = 3;
+    if std::env::var("DS_FREEZE_REPORT").ok().as_deref() == Some("0") { return; }
+    let _ = std::thread::Builder::new().name("freeze-watch".into()).spawn(|| {
+        use std::sync::atomic::Ordering;
+        let (mut last, mut since, mut reported, mut made) = (0u64, std::time::Instant::now(), false, 0u32);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let f = gpu::FRAMES.load(Ordering::Relaxed);
+            if f != last { (last, since, reported) = (f, std::time::Instant::now(), false); continue; }
+            if f < 100 || reported || made >= FREEZE_REPORTS || since.elapsed().as_secs() < FREEZE_SECS { continue; }
+            reported = true;
+            made += 1;
+            let Some(root) = run_dir() else { continue };
+            let dir = root.join(format!("freeze-{f}"));
+            if std::fs::create_dir_all(&dir).is_err() { continue; }
+            warn!("no flip for {} s after flip {f}: thread report in {}", since.elapsed().as_secs(), dir.display());
+            if let Err(e) = platform::hang::dump(&dir, "freeze: no flip") { warn!("freeze report: {e}"); }
+            info!("gpu queues at the freeze:\n{}", gpu::status());
+        }
+    });
 }
 
 pub fn hung(why:&str,code:i32)->!{

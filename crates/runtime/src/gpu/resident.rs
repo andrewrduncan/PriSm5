@@ -1764,6 +1764,8 @@ pub fn arm_guard() -> parking_lot::RwLockReadGuard<'static, ()> {
 
 /// Readers' waits behind mapping changes: [count over 1 ms, total us, longest us].
 pub static ARM_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Every reader's wait behind a mapping change, however short: [count, total us].
+pub static ARM_WAITS_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static ARM_WAIT_LOGGED: AtomicU64 = AtomicU64::new(0);
 
 /// `ARM_LOCK` shared (`recursive`: even while a writer waits), its wait counted and the
@@ -1778,6 +1780,11 @@ fn arm_read(recursive: bool) -> parking_lot::RwLockReadGuard<'static, ()> {
     let t = std::time::Instant::now();
     let g = if recursive { ARM_LOCK.read_recursive() } else { ARM_LOCK.read() };
     let us = t.elapsed().as_micros() as u64;
+    ARM_WAITS_ALL[0].fetch_add(1, Ordering::Relaxed);
+    ARM_WAITS_ALL[1].fetch_add(us, Ordering::Relaxed);
+    if us >= 20 {
+        super::timeline::span_ago(us, || format!("wait: mapping change ({}:{})", at.file().rsplit('/').next().unwrap_or(""), at.line()));
+    }
     if us >= 1_000 {
         ARM_WAITS[0].fetch_add(1, Ordering::Relaxed);
         ARM_WAITS[1].fetch_add(us, Ordering::Relaxed);
@@ -2294,6 +2301,32 @@ fn back_ahead_thread() {
         }
         work.clear();
     }
+}
+
+/// Streamed data's mirror pages bound ahead (`fe2::host_write_end`: a file read into guest
+/// memory the mirror spans): what the title reads in is drawn soon after, and a first use that
+/// binds its pages waited 13-21 ms a bind on the recording thread, other threads waiting for
+/// that bind (0.65-1.2 s of the benchmark's slow placements, 2026-12-01). `DS_BACK_READS=0`:
+/// off.
+pub fn back_ahead_for(base: u64, len: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_BACK_READS").ok().as_deref() != Some("0")) {
+        return;
+    }
+    back_ahead_for_any(base, len);
+}
+
+fn back_ahead_for_any(base: u64, len: u64) {
+    let Some(m) = MIRROR.get() else { return };
+    let (lo, hi) = (base.max(MIRROR_BASE), base.saturating_add(len).min(MIRROR_END));
+    if lo >= hi {
+        return;
+    }
+    let (a, e) = (lo & !(m.page - 1), hi.next_multiple_of(m.page));
+    if backed_now(a, e - a) {
+        return;
+    }
+    back_ahead_queue(a, e - a);
 }
 
 /// Backing ahead's status line ("" before any).
@@ -3714,7 +3747,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
     // The memory manager's lock order: its table, guest readers, arming (it
     // holds the first across mapping changes, which take the others).
     let st = crate::mem::MEM.lock();
-    let _readers = crate::mem::GUEST_READERS.read();
+    let _readers = crate::mem::guest_readers();
     let _arming = arm_read(false);
     for &(ra, rk) in &runs {
         let a = MIRROR_BASE + order[ra].0 as u64 * PAGE;

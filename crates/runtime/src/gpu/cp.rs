@@ -2220,6 +2220,42 @@ pub fn wait_stats() -> String {
     s
 }
 
+fn cpwait_captures_max() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_TIMELINE_ON_CPWAIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+static CPWAIT_CAPTURES: AtomicU64 = AtomicU64::new(0);
+fn cpwait_captures_left() -> bool {
+    let m = cpwait_captures_max();
+    m != 0
+        && CPWAIT_CAPTURES.load(Ordering::Relaxed) < m as u64
+        && !super::timeline::on()
+        && super::FRAMES.load(Ordering::Relaxed) >= CPWAIT_NEXT_FLIP.load(Ordering::Relaxed).max(cpwait_after_flip())
+}
+/// `DS_TIMELINE_ON_CPWAIT_AFTER=<flip>`: no capture before that flip; later captures at least
+/// `DS_TIMELINE_ON_CPWAIT_GAP` flips apart (default 600), so they spread over a long session.
+fn cpwait_after_flip() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_TIMELINE_ON_CPWAIT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+fn cpwait_gap() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_TIMELINE_ON_CPWAIT_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(600))
+}
+static CPWAIT_NEXT_FLIP: AtomicU64 = AtomicU64::new(0);
+fn cpwait_capture_start(a: u64) {
+    let n = CPWAIT_CAPTURES.fetch_add(1, Ordering::Relaxed);
+    if n >= cpwait_captures_max() as u64 {
+        return;
+    }
+    CPWAIT_NEXT_FLIP.store(super::FRAMES.load(Ordering::Relaxed) + cpwait_gap(), Ordering::Relaxed);
+    let by = last_write(a).map(|w| w.0).unwrap_or_default();
+    match super::timeline::start(3) {
+        Ok(()) => crate::info!("timeline on a graphics CP wait: label {a:#x} written by {by}, 10 ms in (capture {})", n + 1),
+        Err(e) => crate::warn!("timeline on a graphics CP wait: {e}"),
+    }
+}
+
 /// Blocking label waits by waiter and writer, longest total first.
 fn wait_stats_inner() -> String {
     let g = WAIT_STATS.lock();
@@ -7595,10 +7631,18 @@ impl Cp {
         let counter_moved = std::cell::Cell::new(false);
         let history_moved = std::cell::Cell::new(false);
         let submitted_at = self.submitted_at;
+        // (`DS_TIMELINE_ON_CPWAIT=<n>`: the first n waits of the graphics CP of 10 ms or more on
+        // a compute queue's label start a timeline of the next flips, `timeline`.)
+        let cpwait_capture = self.name == "gpu-gfx" && gpu_label && cpwait_captures_left();
+        let captured = std::cell::Cell::new(false);
         let r = self.poll_until_wake(
             at,
             &what,
             || {
+                if cpwait_capture && !captured.get() && t0.elapsed() >= std::time::Duration::from_millis(10) {
+                    captured.set(true);
+                    cpwait_capture_start(a);
+                }
                 hit.load(Ordering::SeqCst)
                     || compare(func, read() & mask, reference & mask)
                     || (use_promise && promises_moved() && promised(a, wide, func, mask, reference).is_some())

@@ -2844,7 +2844,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
         }
     }
     let t_table = std::time::Instant::now();
-    let readers = crate::mem::GUEST_READERS.read();
+    let readers = crate::mem::guest_readers();
     let t_locked = std::time::Instant::now();
     let held_all = crate::mem::table_view_held(g0);
     let held = held_all || crate::mem::table_view_held_for(g0, t.base, t.base + size);
@@ -4027,7 +4027,7 @@ impl Images {
                 })
                 .filter(|&(_, a, n)| super::cp::valid(a, n) && crate::mem::host_readable(a, n))
                 .collect();
-            let readers = crate::mem::GUEST_READERS.read();
+            let readers = crate::mem::guest_readers();
             let held = crate::mem::table_view_held(g0);
             let now: Vec<(usize, u64, u64, u64)> = todo.iter().filter(|&&(_, a, n)| held || crate::mem::os_readable(a, n)).map(|&(i, a, n)| (i, a, n, hash_bytes(a, n as usize))).collect();
             drop(readers);
@@ -4727,7 +4727,7 @@ impl Images {
             }
         }
         let table = super::cp::valid(t.base, size) && crate::mem::host_readable(t.base, size);
-        let readers = crate::mem::GUEST_READERS.read();
+        let readers = crate::mem::guest_readers();
         let held_all = crate::mem::table_view_held(g0);
         let held = held_all || crate::mem::table_view_held_for(g0, t.base, t.base + size);
         UPLOAD_TABLE[usize::from(!held)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5237,7 +5237,7 @@ impl Images {
         if let Some((_, regs)) = &c.tail {
             want.extend(regs.iter().map(|r| (r.0, 0)));
         }
-        let _readers = crate::mem::GUEST_READERS.read();
+        let _readers = crate::mem::guest_readers();
         want.into_iter()
             .filter(|&(m, _)| (m as usize) < lay.mips.len())
             .filter_map(|(m, l)| {
