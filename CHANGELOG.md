@@ -18,6 +18,7 @@
   there instead of turning black (issue #27).
 - The game recovers on its own when the graphics driver stops showing frames (issue #1).
 - Fewer sound dropouts in busy moments (issue #5).
+- A rare one-frame black flash over the top half of the picture is gone.
 
 ## 0.1.9
 
