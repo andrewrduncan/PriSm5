@@ -1,7 +1,9 @@
 //! Frame generation: NVIDIA's DLSS Frame Generation through Streamline's sl.dlss_g, with
-//! sl.reflex and sl.pcl, on cards that have it (RTX 40 and 50; docs/FRAMEGEN.md). Streamline's
-//! plugins ship beside sl.dlss.dll; NVIDIA's nvngx_dlssg.dll is the player's own, as
-//! nvngx_dlss.dll is (the launcher downloads both on consent).
+//! sl.reflex and sl.pcl, on cards that have it (RTX 40 and 50; docs/FRAMEGEN.md). Left out of
+//! 0.1.10 (the user's word of 2026-12-02): in the game only with `DS_FRAMEGEN=<n>` (`enabled`),
+//! its plugins not in the package and NVIDIA's nvngx_dlssg.dll not offered by the launcher; when
+//! it ships, the plugins go beside sl.dlss.dll and nvngx_dlssg.dll is the player's own, as
+//! nvngx_dlss.dll is.
 //!
 //! One title frame `f` (the title's own frame counter, `crate::jitter`) goes through:
 //! - the jitter hook (the title's thread): `note_camera` keeps f's camera, read from the view
@@ -338,8 +340,13 @@ pub fn wanted() -> u32 {
     n.clamp(1, 4)
 }
 
-/// `framegen <n>` (control, tests): the multiplier from now on.
+/// `framegen <n>` (control, tests): the multiplier from now on (only where the game has frame
+/// generation, `enabled`: else nothing to choose, and no swapchain made again for it).
 pub fn set_test_choice(n: u32) {
+    if !enabled() {
+        crate::info!("upscaler: frame generation {}x asked for (control): not in this version (DS_FRAMEGEN=<n> from the start)", n.clamp(1, 4));
+        return;
+    }
     TEST_CHOICE.store(n.clamp(1, 4), Relaxed);
     crate::info!("upscaler: frame generation {}x chosen (control)", n.clamp(1, 4));
     crate::gpu::vk::window::RESIZED.store(true, SeqCst);

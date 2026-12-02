@@ -87,7 +87,7 @@ foreach ($f in $programs.Keys) {
 }
 # The upscalers' libraries and their licenses (an allowlist of names). DLSS itself,
 # nvngx_dlss.dll, and its frame generation, nvngx_dlssg.dll, are not among them: they are under
-# NVIDIA's own license, so players add their own (the launcher downloads them on consent).
+# NVIDIA's own license, so players add their own (the launcher downloads DLSS's on consent).
 # Streamline's frame generation plugins (sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll) are left out
 # while the game leaves frame generation out (0.1.10: the game's framegen::enabled).
 $upNames = @(

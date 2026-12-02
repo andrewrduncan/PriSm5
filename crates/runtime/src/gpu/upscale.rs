@@ -2043,7 +2043,7 @@ fn load_sl_from(dir: &Path) -> Result<SlLib, LoadError> {
         } else if framegen::enabled() {
             framegen::left_out("its files are not in the upscalers folder (Streamline's sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll, NVIDIA's nvngx_dlssg.dll)");
         } else {
-            framegen::left_out("not in this version (DS_FRAMEGEN=<n> for development)");
+            framegen::left_out("not in this version");
         }
         let prefs = SlPreferences {
             base: SlBase::new(SL_PREFERENCES, 1),
