@@ -1,37 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.1.10
 
-- The US release of the game (PPSA01342, version 1.07) is supported. Its files are the same as
-  the European release's.
-- DLSS is offered again on PCs where it was missing. A crash of another program's overlay during
-  the game's first start no longer turns DLSS off for good.
-- Fixed DLSS starts that ended the game at once on some PCs. NVIDIA's driver needs a free block
-  of memory addresses that the game had taken. The game now keeps that block free for it.
-- GTX 10-series cards (such as the GTX 1080 Ti) can start the game again (issue #34). The game
-  asked for a graphics feature those cards do not have.
-- Prepared shaders are made faster and take less memory while the game runs (issue #38). The
-  game now asks the graphics driver's own shader cache first.
-- When Windows runs short of memory, the game lets go of shaders it has not used for a while and
-  says so in its log (issue #38).
-- The Shaders page can move prepared shaders and logs to another drive or folder (issues #19 and
-  #41). If that drive is missing later, the launcher and the game say so.
-- HUD Area in the PC settings keeps the HUD in the middle of a wide screen, in a 16:9 or 21:9
-  area (issue #33). It applies from the next start.
-- Language Region in the PC settings picks which of the game's language lists Settings > Language
-  offers, from the next start (issue #29). Asia's list has Thai, Korean and Chinese, Japan's has
-  Japanese. The game files of every release hold them all.
-- 6 GB graphics cards are treated as the small cards they are, and the game no longer
-  overcommits a card's video memory (issue #27). That made the driver fail and the game lose its
-  graphics device on a 6 GB laptop.
-- On cards with little video memory, such as 6 GB laptops, large textures are drawn at half
-  resolution so they fit. Before, floors, walls and characters could turn black (issue #27).
-- Fewer sound dropouts when the game is busy, such as when hitting enemies (issue #5). The game's
-  sound now has a little more buffer on PC.
-- The shader preparation after a driver update or a new version is shorter. Shader variants that
-  the game can make while it plays, without stutter, are left out of it.
-- Levels played long ago load with fewer shader stutters. The game now remembers which shaders
-  each level used and prepares them while the level loads.
+- The US release (PPSA01342, version 1.07) is supported.
+- DLSS Frame Generation for RTX 40 and 50 cards, in Graphics & Display. The launcher can
+  download NVIDIA's file for it.
+- DLSS is offered again where it was missing, and no longer ends the game at start on some PCs.
+- GTX 10-series cards start again (issue #34).
+- Fewer shader stutters and less memory: prepared shaders load faster, each level's are made
+  while it loads, and unused ones are freed when memory runs low (issue #38).
+- A shorter shader preparation, after driver updates too.
+- The Shaders page can move prepared shaders and logs to another drive (issues #19 and #41).
+- HUD Area keeps the HUD in a 16:9 or 21:9 area on wide screens (issue #33).
+- Language Region offers the game's other language lists, with Thai, Korean and Chinese
+  (issue #29).
+- 6 GB cards no longer lose the graphics device, and large textures are drawn at half resolution
+  there instead of turning black (issue #27).
+- The game recovers on its own when the graphics driver stops showing frames (issue #1).
+- Fewer sound dropouts in busy moments (issue #5).
 
 ## 0.1.9
 
