@@ -1418,6 +1418,7 @@ fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
         m.insert(addr & !7, (queue.to_string(), value, at, addr));
     }
     latch_waits(addr & !7, 8);
+    audit_label(addr, || format!("{queue} CPU write note {value:#x} packet {at:#x}"));
     label_event(queue, b'W', addr, value, 0, at);
 }
 
@@ -1597,6 +1598,40 @@ thread_local! {
 static LABEL_LOG: parking_lot::Mutex<std::collections::VecDeque<LabelEvent>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
 static WAITED: parking_lot::Mutex<Option<HashSet<u64>>> = parking_lot::Mutex::new(None);
 
+/// Extra write-side evidence for a stalled label. Keep exact addresses (including
+/// the high dword) and retain no handles or pointers that need dereferencing.
+pub(super) fn label_audit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LABEL_AUDIT").as_deref() == Ok("1"))
+}
+
+pub(super) fn audit_label(addr: u64, describe: impl FnOnce() -> String) {
+    if label_audit_on() && cp_waited(addr) {
+        let entry = (Instant::now(), addr, describe());
+        let mut ring = LABEL_AUDIT.lock();
+        if ring.len() == LABEL_LOG_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(entry);
+    }
+}
+
+static LABEL_AUDIT: parking_lot::Mutex<std::collections::VecDeque<(Instant, u64, String)>> =
+    parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+fn label_audit_report(addr: u64, submitted: Option<Instant>, poll: Instant) -> String {
+    let ring = LABEL_AUDIT.lock();
+    let now = Instant::now();
+    let age = |t| now.duration_since(t).as_micros();
+    let events: Vec<_> = ring.iter().rev().filter(|e| e.1 == addr).take(12).collect();
+    let mut out = format!("; label audit (ages in us): submission {:?}, poll {}, oldest retained event {:?}",
+        submitted.map(age), age(poll), ring.front().map(|e| age(e.0)));
+    for (t, _, event) in events.into_iter().rev() {
+        out.push_str(&format!("\n    {} us ago: {event}", age(*t)));
+    }
+    out
+}
+
 /// Whether a command processor of ours has waited on the label at `a`
 /// (WAIT_REG_MEM on memory: `tune fe2_cpw_waited`).
 pub(super) fn cp_waited(a: u64) -> bool {
@@ -1658,6 +1693,7 @@ pub(super) fn promise(seq: u64, addr: u64, value: u64, bytes: u8, by_cpu: bool, 
     drop(g);
     PROMISE_GEN.fetch_add(1, Ordering::Release);
     wake_label(addr, bytes);
+    audit_label(addr, || format!("promise batch #{seq} value {value:#x}/{bytes} CPU effect {by_cpu}"));
 }
 
 /// The batch whose promised write to `addr` satisfies the comparison,
@@ -7780,6 +7816,9 @@ impl Cp {
                 // 2026-11-01.)
                 let states: Vec<String> = STATE.lock().iter().map(|(n, s)| format!("{n}: {s}")).collect();
                 let own = self.exec.as_ref().map(|e| e.wait_report()).unwrap_or_default();
+                if a != 0 && label_audit_on() {
+                    history.push_str(&label_audit_report(a, self.submitted_at, start));
+                }
                 history.push_str(&format!("; completed through {}; this queue: {own}; queues: {}", super::exec::completed_seq(), states.join(" | ")));
                 crate::warn!("gpu[{}]: waiting > 3 s: {what}{}{detail}{history}", self.name, if marker.is_empty() { String::new() } else { format!(" (marker '{marker}')") });
                 // (The label's page as the GPU's imports hold it: a write that went through an

@@ -3489,11 +3489,13 @@ fn import_log() -> bool {
 /// writing meanwhile, every thread's lookups waited (282 waits, 959 ms,
 /// against 296 ms of imports in a stream-in window, 2026-10-28 night); an
 /// import over the same window waits for the one in progress instead.
+#[track_caller]
 fn import_span(base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
     import_span_win(base, size, 0)
 }
 
 /// `import_span` in windows of `window` bytes (0: the usual ones).
+#[track_caller]
 fn import_span_win(base: u64, size: u64, window: u64) -> Option<(vk::Buffer, u64, u64)> {
     // (A mapping change met the import: made again, three times at most.)
     for _ in 0..3 {
@@ -3542,6 +3544,7 @@ fn import_overlaps(a: u64, b: u64) -> String {
 }
 
 /// One `import_span`: None when a mapping change met the import.
+#[track_caller]
 fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, u64, u64)>> {
     // Residency: smaller windows (their pages become host class).
     // Mirror mode: exact pages (imports are only for what the mirror cannot
@@ -3667,7 +3670,12 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
                 crate::info!("gpu: imported {start:#x}..{end:#x} ({} MiB) in {} us", (end - start) >> 20, ns / 1000);
             }
             if ms >= 50 {
-                crate::info!("gpu: importing guest {start:#x}..{end:#x} ({} MiB) took {ms} ms", (end - start) >> 20);
+                if super::cp::label_audit_on() {
+                    let site = IMPORT_SITE.with(|c| c.get()).unwrap_or(std::panic::Location::caller());
+                    crate::info!("label audit: slow import {start:#x}..{end:#x} for {base:#x}+{size:#x} mapping run {vs:#x}..{ve:#x} alias delta {alias:#x} at {site} took {ms} ms");
+                } else {
+                    crate::info!("gpu: importing guest {start:#x}..{end:#x} ({} MiB) took {ms} ms", (end - start) >> 20);
+                }
             }
             IMPORT_WIN[0].fetch_add(1, Ordering::Relaxed);
             IMPORT_WIN[1].fetch_add(end - start, Ordering::Relaxed);
@@ -9189,6 +9197,7 @@ fn completion_thread() {
         // Label writes the GPU performed within the batch (before its CP
         // effects, which come after its work).
         for &(a, v, n) in &b.gpu_labels {
+            super::cp::audit_label(a, || format!("{} fence released batch #{} value {v:#x}/{n}", b.name, b.seq));
             super::cp::gpu_label_written(&b.name, a, v, n);
         }
         let ta = std::time::Instant::now();
@@ -18806,6 +18815,8 @@ impl Exec {
             self.ordered_since(a, bytes);
         }
         if let Some((v, n)) = label {
+            super::cp::audit_label(a, || format!("{} recorded value {v:#x}/{n} local batch {} held {} buffer {buffer:?} offset {:#x} device page {:#x} mirror {}",
+                self.name, self.batch_count, self.held, a - start, ctx().buffer_address(buffer) + ((a - start) & !4095), fe2_mirror.is_some()));
             self.pending_promises.push((a, v, n));
             // (Past a run, a request ends the stretch: `Cp::run` settles it
             // and submits. A parallel worker's batch goes at its turn.)
