@@ -210,18 +210,34 @@ fn arm_as(base: u64, len: u64, prot: i32) -> Result<(), String> {
         }
     }
     STATS[S_ARMED_PAGES].fetch_add(newly.len() as u64, Ordering::Relaxed);
-    if !mprotect(lo, hi - lo, prot) {
-        let err = std::io::Error::last_os_error();
-        STATS[S_FAILED].fetch_add(1, Ordering::Relaxed);
-        // (This call's pages go back: mprotect stops at the first hole, having changed the
-        // mappings before it, so they are made read-write again, then their bits cleared (a set
-        // bit on a writable page would pass its writes unseen). Pages armed before keep theirs.)
-        for a in newly {
-            if mprotect(a, PAGE, libc::PROT_READ | libc::PROT_WRITE) || std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
-                clear_bits(a, a + PAGE);
-            }
+    // Only the pages this call armed are protected, run by run. A page armed before is
+    // read-only already, unless a write fault on it was answered after its bit was looked at
+    // above (`answer`, in the signal handler, takes no lock): then it is read-write with its bit
+    // cleared, and protecting it again left it read-only with no bit, every later write to it
+    // faulting and retried without end (a preparation tour, 2026-12-02: 47.6 million faults on
+    // one address in 3 minutes, the game hung).
+    let mut i = 0;
+    while i < newly.len() {
+        let mut j = i + 1;
+        while j < newly.len() && newly[j] == newly[j - 1] + PAGE {
+            j += 1;
         }
-        return Err(format!("mprotect {lo:#x}+{:#x}: {err}", hi - lo));
+        let (a, e) = (newly[i], newly[j - 1] + PAGE);
+        if !mprotect(a, e - a, prot) {
+            let err = std::io::Error::last_os_error();
+            STATS[S_FAILED].fetch_add(1, Ordering::Relaxed);
+            // (This call's pages go back: mprotect stops at the first hole, having changed the
+            // mappings before it, so they are made read-write again, then their bits cleared (a
+            // set bit on a writable page would pass its writes unseen). Pages armed before keep
+            // theirs.)
+            for &a in &newly[i..] {
+                if mprotect(a, PAGE, libc::PROT_READ | libc::PROT_WRITE) || std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
+                    clear_bits(a, a + PAGE);
+                }
+            }
+            return Err(format!("mprotect {a:#x}+{:#x}: {err}", e - a));
+        }
+        i = j;
     }
     STATS[S_ARMS].fetch_add(1, Ordering::Relaxed);
     Ok(())
