@@ -1095,6 +1095,28 @@ pub fn batch_marked(addr: u64) -> bool {
     batchable(addr) || PENDING_BATCHED.iter().any(|a| a.load(std::sync::atomic::Ordering::Relaxed) == addr)
 }
 
+// tessellation-morph-interior/cs_main_70fc2a2e.csdr. Its batches dominate the
+// castle tunnel hitches. Try its ordinary buffer bindings and direct dispatches.
+const TESS_MORPH_INTERIOR_HASH: u64 = 0x305e_c68a_09f0_111f;
+
+fn unbatch_tess_morph_interior() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_UNBATCH_TESS_MORPH_INTERIOR").as_deref() == Ok("1"))
+}
+
+fn cs_batch_enabled(requested: bool, code_hash: u64, unbatch_morph: bool) -> bool {
+    requested && !(unbatch_morph && code_hash == TESS_MORPH_INTERIOR_HASH)
+}
+
+#[cfg(test)]
+#[test]
+fn tess_morph_batching_is_selective_and_opt_in() {
+    assert!(cs_batch_enabled(true, TESS_MORPH_INTERIOR_HASH, false));
+    assert!(!cs_batch_enabled(true, TESS_MORPH_INTERIOR_HASH, true));
+    assert!(cs_batch_enabled(true, TESS_MORPH_INTERIOR_HASH + 1, true));
+    assert!(!cs_batch_enabled(false, TESS_MORPH_INTERIOR_HASH + 1, true));
+}
+
 /// Marks program `addr` batchable (at most 64 programs). A program with a
 /// pipeline already (`compile::has_pipeline`), or whose learned specs are all
 /// unbatched (made ahead from its kept code, `precompile::learned_unbatched_only`),
@@ -1105,6 +1127,11 @@ pub fn batch_marked(addr: u64) -> bool {
 pub fn mark_batchable(addr: u64) -> bool {
     use std::sync::atomic::Ordering;
     if batch_marked(addr) {
+        return false;
+    }
+    if unbatch_tess_morph_interior() && program_hash(addr).ok() == Some(TESS_MORPH_INTERIOR_HASH) {
+        static LOG: std::sync::Once = std::sync::Once::new();
+        LOG.call_once(|| crate::info!("gpu: tessellation-morph-interior at {addr:#x} kept unbatched"));
         return false;
     }
     // (Every program since 2026-11-18, not only those with a pipeline or unbatched learned
@@ -2122,6 +2149,7 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
 fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64) -> Spec {
     let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
     let (ps_inputs, resources) = spec_vecs();
+    let batched = cs_batch_enabled(super::tune::batch_cs() && batchable(addr), code_hash, unbatch_tess_morph_interior());
     let mut spec = Spec {
         stage: Stage::Compute,
         user_sgprs,
@@ -2158,8 +2186,8 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         hw_bounds: super::tune::hw_bounds_on(),
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Compute)),
-        addresses: super::tune::batch_cs() && batchable(addr),
-        batched: super::tune::batch_cs() && batchable(addr),
+        addresses: batched,
+        batched,
         write_marks: marks_wanted(),
         marks_untouched: !super::tune::mark_touch(),
         touch_test: touch_test_wanted(),
@@ -4356,6 +4384,7 @@ pub(crate) fn dispatch_variants(spec: Spec) -> Vec<Spec> {
 }
 
 pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3], wave64: bool, resources: Vec<ResSpec>, batched: bool) -> Spec {
+    let batched = cs_batch_enabled(super::tune::batch_cs() && batched, code_hash, unbatch_tess_morph_interior());
     let mut spec = Spec {
         stage: Stage::Compute,
         user_sgprs: ((rsrc2 >> 1) & 0x1F).min(16) as u16,
@@ -4392,8 +4421,8 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         hw_bounds: super::tune::hw_bounds_on(),
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Compute)),
-        addresses: super::tune::batch_cs() && batched,
-        batched: super::tune::batch_cs() && batched,
+        addresses: batched,
+        batched,
         write_marks: marks_wanted(),
         marks_untouched: !super::tune::mark_touch(),
         touch_test: touch_test_wanted(),
