@@ -545,6 +545,32 @@ pub unsafe fn MapViewOfFile3(
     );
     MEMORY_MAPPED_VIEW_ADDRESS { Value: p }
 }
+/// Give the upper half its own allocation base so UnmapViewOfFile2 can
+/// release either half independently. The caller holds the guest VMA lock.
+pub(crate) fn split_section_view(base: usize, at: usize, end: usize) -> bool {
+    if !(base < at && at < end && at % PAGE == 0) {
+        return false;
+    }
+    let mut maps = MAPS.lock();
+    // VirtualProtect may already have split this view into several records.
+    // Verify the entire allocation before changing any of them.
+    let mut next = base;
+    for (&start, r) in maps.regions.range(base..end) {
+        if start != next || r.allocation != base || !r.committed || !r.mapped {
+            return false;
+        }
+        next = r.end;
+    }
+    if next != end || maps.regions.range(end..).next().is_some_and(|(_, r)| r.allocation == base) {
+        return false;
+    }
+    maps.split(at);
+    for (_, r) in maps.regions.range_mut(at..end) {
+        r.allocation = at;
+    }
+    true
+}
+
 pub unsafe fn UnmapViewOfFile2(
     _process: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
@@ -1264,6 +1290,38 @@ mod tests {
             assert!(file.as_raw_fd() >= 0);
             drop(_write);
             assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
+        }
+    }
+
+    #[test]
+    fn split_section_preserves_protection_and_independent_unmap() {
+        unsafe {
+            let len = 4 * PAGE;
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile3(section, GetCurrentProcess(), std::ptr::null(), 0, len, 0, PAGE_READWRITE, std::ptr::null(), 0);
+            assert!(!view.Value.is_null());
+            let base = view.Value as usize;
+            let mid = base + PAGE;
+            let tail = base + 3 * PAGE;
+            *(tail as *mut u8) = 37;
+            let mut old = 0;
+            assert_eq!(VirtualProtect(tail as _, PAGE, PAGE_READONLY, &mut old), 1);
+            assert!(!split_section_view(base, mid, tail));
+            assert!(split_section_view(base, mid, base + len));
+            assert!(split_section_view(mid, tail, base + len));
+            let release = |a: usize| UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: a as _ }, MEM_PRESERVE_PLACEHOLDER);
+            assert_eq!(release(mid), 1);
+            assert!(!mapping_allows(mid, false));
+            assert!(mapping_allows(base, true));
+            assert_eq!(release(base), 1);
+            assert_eq!(*(tail as *const u8), 37);
+            assert!(!mapping_allows(tail, true));
+            assert_eq!(release(tail), 1);
+            for a in [base, mid, tail] {
+                assert_eq!(VirtualFree(a as _, 0, MEM_RELEASE), 1);
+            }
+            CloseHandle(section);
         }
     }
 

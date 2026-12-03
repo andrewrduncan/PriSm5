@@ -2875,6 +2875,12 @@ pub fn alias_slot_current(start: u64, end: u64) -> Option<u8> {
 /// pages are reset.
 fn section_split(v: &Vma, at: u64, why: usize) {
     use crate::sections::{self as sec, Sec};
+    // Linux can give each half a distinct release boundary while retaining
+    // its actual pages, protections, write tracking and outstanding imports.
+    #[cfg(target_os = "linux")]
+    if sec::try_split_in_place(v.start, at, v.end()) {
+        return;
+    }
     let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
     crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_PROTECT);
     let _readers_out = GUEST_READERS.write();

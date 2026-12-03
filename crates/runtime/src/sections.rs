@@ -270,11 +270,31 @@ pub fn zeroed() -> (u64, u64) {
     (ZEROED[0].load(Ordering::Relaxed), ZEROED[1].load(Ordering::Relaxed))
 }
 
+#[cfg(target_os = "linux")]
+static IN_PLACE_SPLITS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+pub fn try_split_in_place(base: u64, at: u64, end: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS_SECTION_SPLIT_IN_PLACE").as_deref() == Ok("1"))
+        && crate::platform::os::split_section_view(base as usize, at as usize, end as usize)
+    {
+        IN_PLACE_SPLITS.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 /// Splits so far and the last one (diagnostics).
 pub fn split_line() -> String {
     let (lo, hi, at) = *LAST_SPLIT.lock();
     let n: Vec<u64> = SPLITS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    format!("{} view splits (mappings over a part {}, parts unmapped {}, parts protected {}; last {lo:#x}..{hi:#x} at {at:.0} ms)", n.iter().sum::<u64>(), n[0], n[1], n[2])
+    let line = format!("{} view splits (mappings over a part {}, parts unmapped {}, parts protected {}; last {lo:#x}..{hi:#x} at {at:.0} ms)", n.iter().sum::<u64>(), n[0], n[1], n[2]);
+    #[cfg(target_os = "linux")]
+    if let count @ 1.. = IN_PLACE_SPLITS.load(Ordering::Relaxed) {
+        return format!("{line}, {count} additional view splits in place");
+    }
+    line
 }
 
 /// The split is done.
