@@ -6670,6 +6670,16 @@ impl Cp {
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         let dispatch = matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
         let draw = matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
+        // (`DS_MARKER_CENSUS`: the command's recording time under its pass's markers.)
+        let census = ((draw || dispatch) && super::markers::on()).then(std::time::Instant::now);
+        let flow = self.packet_timed(opcode, h, at, n, p, draw, dispatch);
+        if let Some(t) = census {
+            super::markers::record(&self.name, &self.markers, dispatch, t.elapsed().as_nanos() as u64);
+        }
+        flow
+    }
+
+    fn packet_timed(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, draw: bool, dispatch: bool) -> Flow {
         let early = (draw || dispatch) && super::nan_probe::early(self, dispatch);
         if (draw || dispatch) && (super::nan_probe::active() || early) {
             // Capture disables parallel recording already. Complete this queue before and

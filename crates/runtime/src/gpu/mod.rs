@@ -2162,6 +2162,7 @@ pub mod compile;
 pub mod pacing;
 pub mod pagetable;
 pub(crate) mod dmempool;
+pub(crate) mod markers;
 pub mod gpures;
 pub mod drawcensus;
 pub mod itemcensus;
@@ -3817,6 +3818,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&exec::status());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());
+    s.push_str(&markers::line());
     s.push_str(&gpures::status());
     s.push_str(&profile_summary());
     s.push_str(&exec::shader_profile());
