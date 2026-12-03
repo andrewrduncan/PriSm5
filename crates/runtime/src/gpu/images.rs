@@ -3188,6 +3188,54 @@ struct RefreshJob {
 struct RefreshWait {
     done: Mutex<bool>,
     cv: parking_lot::Condvar,
+    /// Run by a background worker (`remap_async`): bindings meanwhile use
+    /// the image as it is, without waiting.
+    background: bool,
+}
+
+/// Re-uploads after mapping changes (the title's texture streaming
+/// committing or decommitting pages under a texture) prepared and recorded
+/// by background workers, bindings meanwhile sampling the image as it was
+/// (`DS_REMAP_ASYNC=0`: by the binding thread after its lock, as other
+/// re-uploads, the bindings waiting for them). Their number grows with the
+/// title's mapping fragmentation over a session.
+fn remap_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_REMAP_ASYNC").ok().as_deref() != Some("0"))
+}
+
+/// [handed to the workers, finished, failed, ns run].
+static REMAP_BG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn remap_queue(job: RefreshJob) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<RefreshJob>>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<RefreshJob>();
+        let rx = std::sync::Arc::new(Mutex::new(rx));
+        for i in 0..2 {
+            let rx = rx.clone();
+            // (A guest signal stack, as every thread reading guest memory.)
+            let _ = crate::thread::spawn_host(&format!("gpu-remap-up{i}"), 8 << 20, Box::new(move || loop {
+                let job = match rx.lock().recv() {
+                    Ok(j) => j,
+                    Err(_) => return,
+                };
+                let t0 = std::time::Instant::now();
+                let r = run_refresh(job);
+                REMAP_BG[if r.is_ok() { 1 } else { 2 }].fetch_add(1, Relaxed);
+                REMAP_BG[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                if let Err(e) = r {
+                    crate::warn!("images: background re-upload after a mapping change: {e}");
+                }
+            }));
+        }
+        Mutex::new(tx)
+    });
+    REMAP_BG[0].fetch_add(1, Relaxed);
+    if let Err(std::sync::mpsc::SendError(job)) = tx.lock().send(job) {
+        let _ = run_refresh(job);
+    }
 }
 
 /// A deferred re-upload detiled into a staging buffer of its own: the copy
@@ -5757,7 +5805,7 @@ impl Images {
                 let ts = timed();
                 self.refresh(key, t, frame)?;
                 note_step(0, ts);
-            } else if let Some(w) = self.refreshing.get(&k).filter(|_| REFRESH_DEFER.with(|d| d.get())) {
+            } else if let Some(w) = self.refreshing.get(&k).filter(|w| !w.background && REFRESH_DEFER.with(|d| d.get())) {
                 // (Another view of an image whose upload a thread left for
                 // after the lock: waited for as `refresh` does.)
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6302,7 +6350,7 @@ impl Images {
         // A re-upload of it left for after the lock (`RefreshJob`): waited
         // for there; its marks are not taken again meanwhile.
         if let Some(w) = self.refreshing.get(&key) {
-            if REFRESH_DEFER.with(|d| d.get()) {
+            if !w.background && REFRESH_DEFER.with(|d| d.get()) {
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let w = w.clone();
                 REFRESH_WAITS.with(|v| v.borrow_mut().push(w));
@@ -6377,16 +6425,22 @@ impl Images {
             // recorded under it again.
             if REFRESH_DEFER.with(|d| d.get()) && reupload_on_cpu(&key, t) {
                 let cause = REUPLOAD_CAUSE.with(|c| c.replace(0));
-                let wait = std::sync::Arc::new(RefreshWait::default());
-                self.refreshing.insert(key, wait.clone());
-                REFRESH_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let remap = match why {
                     super::track::Why::Remap(rb, rl, op) => Some((rb, rl, op)),
                     _ => None,
                 };
+                let background = remap.is_some() && remap_async();
+                let wait = std::sync::Arc::new(RefreshWait { background, ..Default::default() });
+                self.refreshing.insert(key, wait.clone());
+                REFRESH_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let all = matches!(why, super::track::Why::Forced);
                 let keep = self.map[&key].gpu_parts.clone();
-                REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (b, n), parts, all, cause, remap, wait, first: false, keep }));
+                let job = RefreshJob { key, image, t: *t, region, range: (b, n), parts, all, cause, remap, wait, first: false, keep };
+                if background {
+                    remap_queue(job);
+                } else {
+                    REFRESH_JOBS.with(|j| j.borrow_mut().push(job));
+                }
                 return Ok(());
             }
             // (`DS_SKIP_REUPLOADS`: timing only, the image keeps its contents.)
@@ -7931,7 +7985,7 @@ impl Images {
         let o: Vec<u64> = REFRESH_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let f: Vec<u64> = FIRST_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if o[0] + o[3] + f[0] > 0 {
-            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms)", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000)
+            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000)
         } else {
             gpu
         };
