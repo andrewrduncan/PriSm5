@@ -7482,11 +7482,24 @@ fn texture_bytes(t: &super::desc::Tsharp) -> u64 {
     })
 }
 
-/// Most batch slots per queue (`tune slots`, default 4): one batch recording
+/// Ordinary rotation limit outside the main graphics CP (`tune slots`, default 4): one batch recording
 /// while the batches of the others execute. A queue reuses a slot only after
 /// its batch completed, so more slots let a command processor run further
 /// ahead of the GPU. Slots are created when first used.
 pub const MAX_SLOTS: usize = 8;
+
+/// Graphics can opt into the same depth its held recording already supports.
+fn rotation_limit(name: &str) -> usize {
+    if name == "gpu-gfx" { HELD_SLOTS } else { MAX_SLOTS }
+}
+
+#[cfg(test)]
+#[test]
+fn only_main_graphics_can_rotate_through_twelve_slots() {
+    assert_eq!(rotation_limit("gpu-gfx"), 12);
+    assert_eq!(rotation_limit("gpu-gfx-par0"), 8);
+    assert_eq!(rotation_limit("gpu-acb0x50"), 8);
+}
 
 /// Largest read-only binding of memory the driver cannot import that is
 /// copied by the CPU (`Exec::snapshot`) instead of bound as zeros.
@@ -14032,7 +14045,7 @@ impl Exec {
                 xfamily,
                 slots,
                 cur: 0,
-                slot_limit: MAX_SLOTS,
+                slot_limit: rotation_limit(name),
                 seg_full: std::env::var("DS_SLOT_SEGS").ok().as_deref() == Some("full"),
                 seg_want: if std::env::var("DS_SLOT_SEGS").ok().as_deref() == Some("full") { [SHADOW_BYTES, PRE_SEG] } else { [SHADOW_INIT, PRE_INIT] },
                 seg_peak: [0; 2],
@@ -15043,7 +15056,7 @@ impl Exec {
         self.recording = false;
         // The graphics queue's batches wait for slots most (`tune slots_gfx`).
         let want = if self.name == "gpu-gfx" { super::tune::slots_gfx() } else { super::tune::slots() };
-        let n = (want as usize).clamp(2, MAX_SLOTS).min(self.slot_limit);
+        let n = want.clamp(2, self.slot_limit as u64) as usize;
         self.cur = (self.cur + 1) % n;
         self.ring_used = [0; 2];
         self.snap_used = 0;

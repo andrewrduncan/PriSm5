@@ -946,7 +946,7 @@ pub mod tune {
         get(74)
     }
 
-    /// Batch slots of the graphics queue's command processor (`slots` for
+    /// Batch slots of the graphics queue's command processor (2..=12, default 8; `slots` for
     /// the others): its batches wait for a slot when the GPU is behind. 8
     /// against 4: level until 2026-11-12 (TRIED.md); 8 since then, once the
     /// SGPR rings moved to video memory (Castlewall Front x1.008, the swamp

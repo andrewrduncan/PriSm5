@@ -2729,6 +2729,30 @@ fn own_part_hash(lay: &tiling::Layout, elem: u64, base: u64, mip: usize, layer: 
 /// [checked, left as the GPU wrote them (guest bytes unchanged), uploaded (changed)].
 pub static GPU_PARTS_KEPT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Write-watch runs are sorted and disjoint. Tracker ranges may arrive in any order.
+fn dirty_part(base: u64, len: u64, written: &[(u64, u64)], tracked: &[(u64, u64)]) -> bool {
+    let end = base.saturating_add(len);
+    let i = written.partition_point(|&(p, n)| p.saturating_add(n) <= base);
+    written.get(i).is_some_and(|&(p, _)| p < end)
+        || tracked.iter().any(|&(p, n)| p < end && base < p.saturating_add(n))
+}
+
+#[test]
+fn remap_residency_includes_all_dirty_sources() {
+    // Two mips in the tail share the same storage. The last tracker mark
+    // is only one of the inputs; a separate CPU-written page also counts.
+    let parts = [(0, 8), (0, 8), (8, 16), (24, 8), (32, 8), (40, 8)];
+    let selected = parts.map(|(p, n)| dirty_part(p, n, &[(32, 8)], &[(24, 8), (1, 1)]));
+    assert_eq!(selected, [true, true, false, true, true, false]);
+}
+
+fn remap_candidate_queries() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_REMAP_CANDIDATE_QUERIES").ok().as_deref() == Some("1"))
+}
+
+static REMAP_PART_QUERIES_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Chooses what an upload of a 2D texture reads (`Images::upload_parts`'
 /// first half, without the cache: under its lock for its own uploads, after
 /// it for re-uploads left by `refresh`): `first` (no image yet), `region`
@@ -2813,16 +2837,36 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     let g0 = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let table_whole = super::cp::valid(t.base, size) && crate::mem::host_readable(t.base, size);
     let n_parts = key.levels as usize * layers as usize;
+    let candidate = |mip: usize, layer: u32| -> bool {
+        if !precise {
+            return true;
+        }
+        let (s, n) = range(mip, layer);
+        dirty_part(t.base + s, n, &written, only.unwrap_or_default())
+    };
+    // Only the precise CPU path consumes residency solely for candidates.
+    // GPU windows and the full-image upload checker need the complete table.
+    let narrow = !table_whole && precise && !gpu && !upload_check()
+        && REUPLOAD_CAUSE.with(|c| matches!(c.get(), 1 | 2)) && remap_candidate_queries();
+    let mut saved = 0;
     let table_parts: Vec<bool> = if table_whole {
         Vec::new()
     } else {
         (0..n_parts)
             .map(|i| {
-                let (s, n) = range(i / layers as usize, (i % layers as usize) as u32);
+                let (mip, layer) = (i / layers as usize, (i % layers as usize) as u32);
+                if narrow && !candidate(mip, layer) {
+                    saved += 1;
+                    return false;
+                }
+                let (s, n) = range(mip, layer);
                 super::cp::valid(t.base + s, n) && crate::mem::host_readable(t.base + s, n)
             })
             .collect()
     };
+    if saved != 0 {
+        REMAP_PART_QUERIES_SAVED.fetch_add(saved, std::sync::atomic::Ordering::Relaxed);
+    }
     // GPU detiling: the import windows over the mapped parts, made now
     // (making one takes the mapping table's lock, which the guest-reader
     // lock's holders must not: decommits hold it while they wait for
@@ -2870,16 +2914,6 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
         }
         let (s, n) = range(mip, layer);
         super::cp::valid(t.base + s, n) && crate::mem::os_readable(t.base + s, n)
-    };
-    let candidate = |mip: usize, layer: u32| -> bool {
-        if !precise {
-            return true;
-        }
-        let (s, n) = range(mip, layer);
-        let (a, e) = (t.base + s, t.base + s + n);
-        // `written` is ascending and disjoint.
-        let i = written.partition_point(|&(pb, pl)| pb + pl <= a);
-        written.get(i).is_some_and(|&(pb, _)| pb < e) || only.is_some_and(|parts| parts.iter().any(|&(pb, pl)| pb < e && a < pb.saturating_add(pl)))
     };
     // Of the candidates, those whose bytes changed since their last
     // upload (hashes kept per (mip, layer)): the title rewrites texture
@@ -7999,6 +8033,11 @@ impl Images {
             .zip(&REMAP_UPLOADS)
             .map(|(what, s)| format!("{what} {} ({} unchanged, {} partial, {} ms)", s[0].load(Relaxed), s[1].load(Relaxed), s[2].load(Relaxed), s[3].load(Relaxed) / 1_000_000))
             .collect();
+        let query_savings = if remap_candidate_queries() {
+            format!("; remap part residency checks skipped {}", REMAP_PART_QUERIES_SAVED.load(Relaxed))
+        } else {
+            String::new()
+        };
         let p = &PART_UPLOADS;
         let ww = &crate::mem::WRITE_WATCH_STATS;
         let check = if upload_check() {
@@ -8027,7 +8066,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded; re-uploads after mapping changes: {}{gpu}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded; re-uploads after mapping changes: {}{query_savings}{gpu}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),

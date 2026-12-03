@@ -2256,6 +2256,15 @@ fn widen(a: u64, b: u64) -> (u64, u64) {
     // (Past one word only pages a take saw before: a first look at a page
     // counts as a write, `set_clean`, and its next checks would upload it.)
     let seen_only = w > 64 * PAGE;
+    static WORD_SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *WORD_SCAN.get_or_init(|| std::env::var("DS_FE2_WIDEN_WORDS").as_deref() == Ok("1")) {
+        return widen_words(a, b, lo, hi, |p| {
+            let Some(c) = chunk(p, false) else { return 0 };
+            let word = idx(p) / 64;
+            let gpu = c.gpu[word].load(Ordering::Relaxed);
+            if seen_only { gpu & c.seen[word].load(Ordering::Relaxed) } else { gpu }
+        });
+    }
     let gpu = |p: u64| chunk(p, false).is_some_and(|c| (c.gpu[idx(p) / 64].load(Ordering::Relaxed) & if seen_only { c.seen[idx(p) / 64].load(Ordering::Relaxed) } else { u64::MAX }) >> (idx(p) % 64) & 1 != 0);
     let (mut ta, mut tb) = (a, b);
     while ta > lo && gpu(ta - PAGE) {
@@ -2265,6 +2274,56 @@ fn widen(a: u64, b: u64) -> (u64, u64) {
         tb += PAGE;
     }
     (ta, tb)
+}
+
+/// Extend across contiguous eligible neighbours within the readable window.
+fn widen_words(mut a: u64, mut b: u64, lo: u64, hi: u64, eligible: impl Fn(u64) -> u64) -> (u64, u64) {
+    while a > lo {
+        let last = a - PAGE;
+        let bit = idx(last) % 64;
+        let pages = (eligible(last) << (63 - bit)).leading_ones() as u64;
+        let limit = ((a - lo) / PAGE).min(bit as u64 + 1);
+        a -= pages.min(limit) * PAGE;
+        if pages < limit {
+            break;
+        }
+    }
+    while b < hi {
+        let bit = idx(b) % 64;
+        let pages = (eligible(b) >> bit).trailing_ones() as u64;
+        let limit = ((hi - b) / PAGE).min(64 - bit as u64);
+        b += pages.min(limit) * PAGE;
+        if pages < limit {
+            break;
+        }
+    }
+    (a, b)
+}
+
+#[test]
+fn widen_words_matches_page_walk() {
+    // Exercise word and chunk crossings, clipped windows, and holes on either side.
+    let base = CHUNK_BYTES - 64 * PAGE;
+    for words in [[0; 3], [u64::MAX; 3], [u64::MAX, !1, !8], [!(1 << 63), !0x180, 0x55]] {
+        let word = |p| words[((p - base) / (64 * PAGE)) as usize];
+        let page = |p| word(p) & (1 << (idx(p) % 64)) != 0;
+        for (lo, hi) in [(0, 192), (3, 177), (64, 128), (60, 69)] {
+            let (lo, hi) = (base + lo * PAGE, base + hi * PAGE);
+            for a in (lo..hi).step_by(PAGE as usize) {
+                for len in 1..=WIDE_TAKE {
+                    let b = (a + len * PAGE).min(hi);
+                    let (mut left, mut right) = (a, b);
+                    while left > lo && page(left - PAGE) {
+                        left -= PAGE;
+                    }
+                    while right < hi && page(right) {
+                        right += PAGE;
+                    }
+                    assert_eq!(widen_words(a, b, lo, hi, word), (left, right));
+                }
+            }
+        }
+    }
 }
 
 /// `DS_FE2_TAKE_CENSUS=1` (diagnosis): the takes of the threads that take
