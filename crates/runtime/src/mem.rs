@@ -284,7 +284,7 @@ pub fn remap_status() -> String {
         String::new()
     };
     format!(
-        "    direct memory remaps: {} in place ({} MiB, zeroed here), {} of pages last mapped elsewhere ({} MiB, contents not carried); mapping changes {}; readable-range checks {} ({} cache misses, {} with the cache full, {} served by the shared runs); decommits deferred under GPU imports {} ({} MiB; {} done later, {} mapped again first, {} waiting)\n",
+        "    direct memory remaps: {} in place ({} MiB, zeroed here), {} of pages last mapped elsewhere ({} MiB, contents not carried); mapping changes {}; readable-range checks {} ({} cache misses, {} with the cache full, {} served by the shared runs); mapping bounds looked up {} times from the threads' caches, {} under the table's lock (`DS_VMA_REVALIDATE`: {}); decommits deferred under GPU imports {} ({} MiB; {} done later, {} mapped again first, {} waiting)\n",
         r.in_place,
         r.in_place_bytes >> 20,
         r.moved,
@@ -294,6 +294,9 @@ pub fn remap_status() -> String {
         SPAN_MISSES.load(o),
         SPAN_FULL.load(o),
         SPAN_SHARED_HITS.load(o),
+        VMA_STATS[0].load(o),
+        VMA_STATS[1].load(o),
+        if vma_revalidate() { "kept over changes" } else { "emptied at each change" },
         DEFERRED_STATS[0].load(o),
         DEFERRED_STATS[3].load(o) >> 20,
         DEFERRED_STATS[1].load(o),
@@ -368,13 +371,23 @@ fn revalidate(runs: &mut Vec<(u64, u64, bool)>, from: u64, to: u64) -> bool {
 }
 
 thread_local! {
-    /// This thread's recently found mappings (`vma_bounds`): [start, end),
-    /// sorted and disjoint, valid for one MAP_GEN value.
-    static VMAS: std::cell::RefCell<(u64, Vec<(u64, u64)>)> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+    /// This thread's recently found mappings (`vma_bounds`): [start, end, unused),
+    /// sorted and disjoint, valid for one MAP_GEN value (carried over changes by `revalidate`).
+    static VMAS: std::cell::RefCell<(u64, Vec<(u64, u64, bool)>)> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
 }
 
 /// Mappings cached per thread (`vma_bounds`).
 const VMA_CACHED: usize = 256;
+
+/// `vma_bounds`' cache carried over mapping changes (`tune map_ranges`; `DS_VMA_REVALIDATE=0`:
+/// emptied at every change, as before 2026-12-03).
+fn vma_revalidate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_VMA_REVALIDATE").ok().as_deref() != Some("0")) && crate::gpu::tune::map_ranges()
+}
+
+/// `vma_bounds`: [cache hits, lookups under the mapping table's lock].
+pub static VMA_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The guest mapping holding `a`: start, size, name (diagnostics: takes the
 /// mapping table's lock).
@@ -392,16 +405,25 @@ pub fn vma_bounds(a: u64) -> Option<(u64, u64)> {
     let hit = VMAS.with(|c| {
         let mut c = c.borrow_mut();
         if c.0 != generation {
+            // Only the mappings the changes since touched leave the cache (`revalidate`, as the
+            // readable runs'): emptied at every change, the cache missed through the title's
+            // texture streaming, and each miss took the mapping table's lock, which the title's
+            // threads hold through their mapping changes: 37% of the recording workers' blocked
+            // samples in three tours were here (DS_SLOW_CHUNK_MS, 2026-12-03).
+            let from = c.0;
+            if !vma_revalidate() || !revalidate(&mut c.1, from, generation) {
+                c.1.clear();
+            }
             c.0 = generation;
-            c.1.clear();
-            return None;
         }
         let i = c.1.partition_point(|r| r.0 <= a);
-        i.checked_sub(1).map(|i| c.1[i]).filter(|r| a < r.1)
+        i.checked_sub(1).map(|i| c.1[i]).filter(|r| a < r.1).map(|r| (r.0, r.1))
     });
     if hit.is_some() {
+        VMA_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return hit;
     }
+    VMA_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let found = {
         let st = MEM.lock();
         st.find(a).filter(|v| v.kind != VmaKind::Reserved).map(|v| (v.start, v.end()))
@@ -418,7 +440,7 @@ pub fn vma_bounds(a: u64) -> Option<(u64, u64)> {
                 c.1.clear();
             }
             let i = c.1.partition_point(|r| r.0 < s);
-            c.1.insert(i, (s, e));
+            c.1.insert(i, (s, e, true));
         });
     }
     found
