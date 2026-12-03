@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
+mod fastpipe;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, set_equal_bias, toggle_skip_vs};
 
 /// Dispatches of compute shaders on this list are skipped (`skipcs` control
@@ -1237,6 +1238,7 @@ static GFX_PIPES: Mutex<Option<HashMap<u64, PipeEntry>>> = Mutex::new(None);
 struct PipeEntry {
     pipe: Pipe,
     last: u32,
+    fast_ticket: u64,
 }
 
 fn flip_now() -> u32 {
@@ -1431,10 +1433,22 @@ fn pipe_budget() -> usize {
 /// it was taken out records it within its command), then every batch open
 /// at that generation must be submitted and complete (`reap_dead_pipes`).
 struct DeadPipe {
+    readers: Option<fastpipe::Readers>,
     pipe: Pipe,
     at: std::time::Instant,
     generation: Option<u64>,
     seq: Option<u64>,
+}
+
+impl DeadPipe {
+    /// After the recording generation has drained, every possible use has a
+    /// submission sequence. Freeze that boundary while later submissions run.
+    fn submissions_complete(&mut self, oldest_open: u64, next: u64, done: u64) -> bool {
+        if self.seq.is_none() && self.generation.is_some_and(|g| oldest_open >= g) {
+            self.seq = Some(next - 1);
+        }
+        self.seq.is_some_and(|s| done >= s)
+    }
 }
 
 static PIPE_GRAVE: Mutex<Vec<DeadPipe>> = Mutex::new(Vec::new());
@@ -1481,7 +1495,11 @@ fn maybe_evict_pipes() {
         // (Used since it was picked: kept.)
         if m.get(&k).is_some_and(|e| now.wrapping_sub(e.last) >= PIPE_IDLE_FLIPS) {
             if let Some(e) = m.remove(&k) {
-                dead.push(DeadPipe { pipe: e.pipe, at: std::time::Instant::now(), generation: None, seq: None });
+                let readers = (e.fast_ticket != 0).then(|| {
+                    PIPES_GEN.fetch_add(1, Ordering::AcqRel);
+                    fastpipe::readers()
+                });
+                dead.push(DeadPipe { readers, pipe: e.pipe, at: std::time::Instant::now(), generation: None, seq: None });
             }
         }
     }
@@ -1509,13 +1527,21 @@ fn reap_dead_pipes() {
         let mut i = 0;
         while i < g.len() {
             let d = &mut g[i];
+            if let Some(readers) = &d.readers {
+                if fastpipe::finished(readers) {
+                    // Every dispatch holding the removed handle has recorded or
+                    // returned. Take a fresh executor snapshot on the next pass.
+                    d.generation = Some(SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1);
+                    d.readers = None;
+                }
+                i += 1;
+                continue;
+            }
             if d.generation.is_none() && d.at.elapsed() >= std::time::Duration::from_secs(10) {
                 d.generation = Some(SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1);
             }
-            if d.seq.is_none() && d.generation.is_some_and(|g0| oldest_open >= g0) {
-                d.seq = Some(next - 1);
-            }
-            if out.len() < 200 && d.seq.is_some_and(|s| done >= s) && !DEVICE_LOST.load(Ordering::Relaxed) {
+            let complete = d.submissions_complete(oldest_open, next, done);
+            if out.len() < 200 && complete && !DEVICE_LOST.load(Ordering::Relaxed) {
                 out.push(g.swap_remove(i).pipe);
             } else {
                 i += 1;
@@ -3850,7 +3876,7 @@ fn async_worker(name: String) {
         };
         let t = std::time::Instant::now();
         let created = std::cell::Cell::new(false);
-        match compute_pipe_with(&tr, addr, &created) {
+        match compute_pipe_with(&tr, addr, &created, false) {
             Ok(_) => {
                 if created.get() {
                     ASYNC_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -3884,7 +3910,7 @@ pub fn async_line() -> String {
         v[2] as f64 / 1e9,
         v[3],
         ASYNC_JOBS.lock().len()
-    )
+    ) + &fastpipe::status()
 }
 
 /// Whether the compute pipeline of a prepared shader exists or is being
@@ -3932,7 +3958,7 @@ pub fn precompile(p: &Prepared) -> Option<bool> {
         return Some(false);
     }
     let created = std::cell::Cell::new(false);
-    let r = compute_pipe_with(&p.tr, p.addr, &created);
+    let r = compute_pipe_with(&p.tr.0, p.addr, &created, false);
     if compile_trace() && created.get() {
         let key = push_key(p.tr.key, push_fits(&[p]));
         AHEAD_KEYS.lock().get_or_insert_with(HashSet::new).insert(key);
@@ -4002,7 +4028,7 @@ pub(crate) fn compile_trace_on() -> bool {
 /// the map's lock; a pipeline another queue created meanwhile wins; one in
 /// flight on another thread is waited for; a dispatch's: its use noted).
 fn compute_pipe(p: &Prepared) -> Result<Pipe, String> {
-    let r = compute_pipe_with(&p.tr, p.addr, &std::cell::Cell::new(false));
+    let r = compute_pipe_with(&p.tr.0, p.addr, &std::cell::Cell::new(false), true);
     if r.is_ok() {
         super::pipeuse::note(push_key(p.tr.key, push_fits_tr(&p.tr)));
     }
@@ -4027,7 +4053,7 @@ pub(crate) fn precompile_live() -> [u64; 6] {
 /// use. A pipeline costs the driver ~2.6 MiB of host memory while it lives
 /// (FINDINGS.md 2026-11-09): every learned spec kept alive made ~15,000 a
 /// boot, ~2,000 of them used.
-pub(crate) fn precompile_or_warm(tr: &super::shaders::Translated, addr: u64, keep_ok: bool) -> Option<bool> {
+pub(crate) fn precompile_or_warm(tr: &std::sync::Arc<super::shaders::Translated>, addr: u64, keep_ok: bool) -> Option<bool> {
     let key = push_key(tr.key, push_fits_tr(tr));
     if keep_ok && super::pipeuse::recent(key) {
         PRECOMPILE_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4051,16 +4077,16 @@ fn push_fits_tr(tr: &super::shaders::Translated) -> bool {
 /// (`gpu::precompile`) under the key its dispatches look up: Some(true)
 /// when created here, Some(false) when it existed or was in flight, None
 /// when creating it failed.
-pub(crate) fn precompile_translation(tr: &super::shaders::Translated, addr: u64) -> Option<bool> {
+pub(crate) fn precompile_translation(tr: &std::sync::Arc<super::shaders::Translated>, addr: u64) -> Option<bool> {
     let key = push_key(tr.key, push_fits_tr(tr));
     if PIPES.lock().as_ref().is_some_and(|m| m.contains_key(&key)) || PIPE_FLIGHTS.lock().as_ref().is_some_and(|m| m.contains_key(&key)) {
         return Some(false);
     }
     let created = std::cell::Cell::new(false);
-    compute_pipe_with(tr, addr, &created).ok().map(|_| created.get())
+    compute_pipe_with(tr, addr, &created, false).ok().map(|_| created.get())
 }
 
-fn compute_pipe_with(tr: &super::shaders::Translated, addr: u64, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
+fn compute_pipe_with(tr: &std::sync::Arc<super::shaders::Translated>, addr: u64, created: &std::cell::Cell<bool>, dispatch: bool) -> Result<Pipe, String> {
     let push_mode = push_fits_tr(tr);
     let key = push_key(tr.key, push_mode);
     if let Some(x) = PIPES.lock().as_ref().and_then(|m| m.get(&key)) {
@@ -4102,10 +4128,17 @@ fn compute_pipe_with(tr: &super::shaders::Translated, addr: u64, created: &std::
         }
         if r.is_ok() {
             PIPE_FLIGHT_WAITS[2].fetch_add(1, Ordering::Relaxed);
-            return r;
+            if !fastpipe::enabled() {
+                return r;
+            }
+            // The job can swap (or eviction can retire) the flight's first
+            // result before this waiter wakes. Take the current entry.
+            if let Some(pipe) = PIPES.lock().as_ref().and_then(|m| m.get(&key)).map(|e| e.pipe) {
+                return Ok(pipe);
+            }
         }
-        // The other attempt failed: this one reports its own error.
-        return compute_pipe_create(tr, addr, push_mode, key, created);
+        // The other attempt failed or its result was evicted: this one reports its own error.
+        return compute_pipe_create(tr, addr, push_mode, key, created, dispatch);
     }
     // Stored meanwhile by a thread that finished just before this one
     // registered.
@@ -4113,7 +4146,7 @@ fn compute_pipe_with(tr: &super::shaders::Translated, addr: u64, created: &std::
     // A panic must not leave the threads waiting for it blocked.
     let r = match stored {
         Some(x) => Ok(x),
-        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute_pipe_create(tr, addr, push_mode, key, created))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string())),
+        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute_pipe_create(tr, addr, push_mode, key, created, dispatch))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string())),
     };
     *flight.done.lock() = Some(r.clone());
     flight.cv.notify_all();
@@ -4123,10 +4156,12 @@ fn compute_pipe_with(tr: &super::shaders::Translated, addr: u64, created: &std::
     r
 }
 
-fn compute_pipe_create(tr: &super::shaders::Translated, addr: u64, push_mode: bool, key: u64, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
+fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u64, push_mode: bool, key: u64, created: &std::cell::Cell<bool>, dispatch: bool) -> Result<Pipe, String> {
     created.set(true);
     let t0 = std::time::Instant::now();
-    let pipe = compute_pipeline(&tr.out, push_mode, Some(key), Some(tr.program_hash))?;
+    let temporary = std::cell::Cell::new(None);
+    let pipe = build_compute_pipeline(&tr.out, push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary))?;
+    let foreground = t0.elapsed();
     super::compile::note_program(addr);
     super::precompile::note_compute_pipeline(addr, tr);
     PIPES_CREATED[0].fetch_add(1, Ordering::Relaxed);
@@ -4139,6 +4174,14 @@ fn compute_pipe_create(tr: &super::shaders::Translated, addr: u64, push_mode: bo
     let ms = t0.elapsed().as_millis();
     if ms >= 200 {
         crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms", addr, tr.out.spirv.len());
+    }
+    if let Some(first) = temporary.get() {
+        let ticket = fastpipe::made();
+        let kept = keep_pipe_tagged(&PIPES, key, pipe, ticket);
+        if kept.pipeline == pipe.pipeline {
+            fastpipe::queue(tr.clone(), key, push_mode, ticket, foreground, first, dispatch);
+        }
+        return Ok(kept);
     }
     Ok(keep_pipe(&PIPES, key, pipe))
 }
@@ -4161,6 +4204,10 @@ fn keep_gfx_pipe(hkey: u64, pipe: Pipe) -> Pipe {
 /// Stores a newly created pipeline unless another queue stored one under
 /// the same key meanwhile (then the new one is destroyed unused).
 fn keep_pipe(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe: Pipe) -> Pipe {
+    keep_pipe_tagged(map, key, pipe, 0)
+}
+
+fn keep_pipe_tagged(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe: Pipe, fast_ticket: u64) -> Pipe {
     let mut g = map.lock();
     let m = g.get_or_insert_with(HashMap::new);
     if let Some(x) = m.get(&key) {
@@ -4172,7 +4219,7 @@ fn keep_pipe(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe: Pipe)
         }
         return x.pipe;
     }
-    m.insert(key, PipeEntry { pipe, last: flip_now() });
+    m.insert(key, PipeEntry { pipe, last: flip_now(), fast_ticket });
     pipe
 }
 
@@ -4495,6 +4542,11 @@ static EXTRA_PIPE_FLAGS: AtomicU64 = AtomicU64::new(0);
 /// (`push_mode`: a push descriptor layout if it fits, `push_layout`; with
 /// `cache_key`, through that key's pipeline cache file).
 fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: Option<u64>, program_hash: Option<u64>) -> Result<Pipe, String> {
+    build_compute_pipeline(out, push_mode, cache_key, program_hash, None)
+}
+
+fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: Option<u64>, program_hash: Option<u64>, temporary: Option<&std::cell::Cell<Option<fastpipe::FirstBuildTiming>>>) -> Result<Pipe, String> {
+    use super::pcache::CreateMode;
     let c = ctx();
     // (A pipeline whose compile crashed this driver: refused before its layouts and module are
     // made, which a refusal inside `pcache::create_with` made and leaked at every use.)
@@ -4530,8 +4582,15 @@ fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: O
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE | super::pstats::flags() | extra);
             // (Through the pipeline store: its cache file, or its binaries,
             // `pcache::create_with`.)
-            let make = |via: super::pcache::Via| -> Result<vk::Pipeline, String> {
+            let compile_required = std::cell::Cell::new(false);
+            let make = |via: super::pcache::Via, mode: CreateMode| -> Result<vk::Pipeline, String> {
                 let mut ci = ci;
+                if mode == CreateMode::Probe && via.binaries.is_none() {
+                    ci.flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+                }
+                if mode == CreateMode::Temporary {
+                    ci.flags |= vk::PipelineCreateFlags::DISABLE_OPTIMIZATION;
+                }
                 let mut f2 = super::vk::pbin::creation_flags(ci.flags, via.capture);
                 if via.capture || via.binaries.is_some() { ci = ci.push_next(&mut f2); }
                 let bi;
@@ -4540,13 +4599,28 @@ fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: O
                     ci.p_next = &bi as *const super::vk::pbin::BinaryInfo as *const std::ffi::c_void;
                 }
                 let _permit = crate::gpu::compile::driver_permit();
-                c.device.create_compute_pipelines(via.cache, &[ci], None).map(|v| v[0]).map_err(|(_, e)| format!("compute pipeline: {e}"))
+                c.device.create_compute_pipelines(via.cache, &[ci], None).map(|v| v[0]).map_err(|(_, e)| {
+                    compile_required.set(mode == CreateMode::Probe && via.binaries.is_none() && e == vk::Result::PIPELINE_COMPILE_REQUIRED);
+                    format!("compute pipeline: {e}")
+                })
             };
             // (The module as the driver gets it: `module_code`'s declaration included.)
             let _crumb = super::pcache::Crumb::set(|| format!("compute pipeline c{:016x} program={:016x}", cache_key.unwrap_or(0), program_hash.unwrap_or(0)), || vec![("cs", module_code(&out.spirv).into_owned())]);
             let pipeline = match cache_key {
-                Some(k) => super::pcache::create_with('c', k, super::pcache::creation_fingerprint(super::pcache::translated_fingerprint(&[&code]), &bindings, &ranges, flags, ci.flags, c.subgroup32 & vk::ShaderStageFlags::COMPUTE), make),
-                None => make(super::pcache::Via { cache: vk::PipelineCache::null(), capture: false, binaries: None }),
+                Some(k) => {
+                    let code_fp = super::pcache::translated_fingerprint(&[&code]);
+                    let build = |mode| {
+                        let flags_for_key = if mode == CreateMode::Temporary { ci.flags | vk::PipelineCreateFlags::DISABLE_OPTIMIZATION } else { ci.flags };
+                        let fp = super::pcache::creation_fingerprint(code_fp, &bindings, &ranges, flags, flags_for_key, c.subgroup32 & vk::ShaderStageFlags::COMPUTE);
+                        super::pcache::create_with_mode('c', k, fp, mode, |via| make(via, mode))
+                    };
+                    if let Some(temporary) = temporary {
+                        fastpipe::first_build(build, &compile_required, temporary)
+                    } else {
+                        build(CreateMode::Stored)
+                    }
+                }
+                None => make(super::pcache::Via { cache: vk::PipelineCache::null(), capture: false, binaries: None }, CreateMode::Stored),
             };
             c.device.destroy_shader_module(module, None);
             match pipeline {
@@ -22497,6 +22571,7 @@ impl Exec {
             }
         }
         lap.mark(3);
+        let _recording = fastpipe::enabled().then(fastpipe::recording);
         let Pipe { pipeline, layout, set_layout, push } = match cached_compute_pipe(&p) {
             Some(x) => {
                 if compile_trace() {

@@ -560,6 +560,10 @@ fn prune(dir: &Path, ext: &str, budget: u64) {
 pub static CREATING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn with_cache<T>(kind: char, key: u64, create: impl FnOnce(vk::PipelineCache) -> T) -> T {
+    with_cache_mode(kind, key, false, create)
+}
+
+fn with_cache_mode<T>(kind: char, key: u64, probe: bool, create: impl FnOnce(vk::PipelineCache) -> T) -> T {
     let d = &ctx().device;
     let t = std::time::Instant::now();
     let lap = |k: usize, t: &mut std::time::Instant| {
@@ -588,7 +592,7 @@ pub fn with_cache<T>(kind: char, key: u64, create: impl FnOnce(vk::PipelineCache
     lap(1, &mut t);
     CREATING.fetch_add(1, Ordering::Relaxed);
     let tc = std::time::Instant::now();
-    if file.is_empty() {
+    if !probe && file.is_empty() {
         sim_compile_delay();
     }
     let r = create(cache);
@@ -599,7 +603,7 @@ pub fn with_cache<T>(kind: char, key: u64, create: impl FnOnce(vk::PipelineCache
         DATA.with(|b| *b.borrow_mut() = decoded);
         return r;
     }
-    if let Some(p) = &path {
+    if let Some(p) = path.as_ref().filter(|_| !probe) {
         // The creation added nothing when the cache's size is unchanged
         // (the data itself, ~2 MB, is read back only when it grew).
         let mut size = 0usize;
@@ -1256,8 +1260,24 @@ fn process_alive(pid: u32) -> bool {
 /// stored binaries when it has them (and they were made from the same code,
 /// `fp`), else made anew with its binaries captured into the store; without
 /// them through its cache file (`with_cache`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CreateMode {
+    Stored,
+    // Replay binaries normally. Source callbacks must set FAIL_ON_PIPELINE_COMPILE_REQUIRED.
+    Probe,
+    // Journal the source compile but never store the temporary pipeline.
+    Temporary,
+}
+
 pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result<vk::Pipeline, String>) -> Result<vk::Pipeline, String> {
+    create_with_mode(kind, key, fp, CreateMode::Stored, create)
+}
+
+pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create: impl Fn(Via) -> Result<vk::Pipeline, String>) -> Result<vk::Pipeline, String> {
     let create = |via: Via<'_>| {
+        if mode == CreateMode::Probe {
+            return create(via);
+        }
         let source = via.binaries.is_none();
         let t = std::time::Instant::now();
         #[cfg(target_os = "linux")]
@@ -1326,8 +1346,12 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
             }
         }
     }
+    if mode == CreateMode::Temporary {
+        return create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None });
+    }
+    let probe = mode == CreateMode::Probe;
     let Some(pb) = ctx().pbin.as_ref() else {
-        return with_cache(kind, key, |cache| create(Via { cache, capture: false, binaries: None }));
+        return with_cache_mode(kind, key, probe, |cache| create(Via { cache, capture: false, binaries: None }));
     };
     let path = BIN_DIR.get().map(|dir| dir.join(format!("{kind}{key:016x}.pb")));
     // (Under the validation layer the driver refuses some graphics
@@ -1335,7 +1359,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
     // night): such a boot keeps the files as they are.)
     // (Nor does the launcher's probe change them: a refused binary stays, the pipeline made without
     // capturing.)
-    let keep = ctx().validation || READ_ONLY.load(Ordering::Relaxed);
+    let keep = probe || ctx().validation || READ_ONLY.load(Ordering::Relaxed);
     // Another variant of the key (the same pipeline key made from other code: the precompile's
     // guessed bindings against a session's own, 49 particle programs in a session of
     // 2026-11-26, up to 6.9 s each) lives beside the key's file, named by its fingerprint,
@@ -1443,6 +1467,9 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
                 }
             }
         }
+    }
+    if probe {
+        return create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None });
     }
     // (Made with CAPTURE_DATA, without a cache object (VUID 09617), its
     // binaries then captured from it: what the driver's internal cache holds,
