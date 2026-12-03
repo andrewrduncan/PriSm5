@@ -226,6 +226,21 @@ pub fn end_min(t0: Option<i64>, min_us: i64, name: impl FnOnce() -> String) {
     }
 }
 
+fn meets_min(ticks: i64, hz: i64, min_us: i64) -> bool {
+    i128::from(ticks) * 1_000_000 >= i128::from(min_us) * i128::from(hz)
+}
+
+/// Record previously sampled endpoints without extending a measured lock hold.
+pub(super) fn interval_min(t0: i64, t1: i64, min_us: i64, name: impl FnOnce() -> String) {
+    if meets_min(t1 - t0, freq(), min_us) {
+        if let Some(s) = STATE.lock().as_mut() {
+            if t0 >= s.started && s.spans.len() < MAX_SPANS {
+                s.spans.push(Span { track: crate::log::thread_name(), name: name(), t0, t1 });
+            }
+        }
+    }
+}
+
 /// Starts recording for the next `flips` flips.
 pub fn start(flips: u32) -> Result<(), String> {
     let c = super::vk::try_ctx().ok_or("no Vulkan device")?;
@@ -337,6 +352,14 @@ fn write(mut st: State, flip: u64) {
 #[cfg(all(test, target_os = "linux"))]
 mod writer_tests {
     use super::*;
+    #[test]
+    fn lock_thresholds_include_exact_boundary() {
+        for us in [200, 1000] {
+            assert!(!meets_min(us * 10 - 1, 10_000_000, us));
+            assert!(meets_min(us * 10, 10_000_000, us));
+        }
+    }
+
     #[test]
     fn writer_work_remains_busy_after_capture_stops() {
         assert!(!on());

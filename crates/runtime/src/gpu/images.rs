@@ -1687,10 +1687,14 @@ pub fn maybe_evict() {
     // as fit under it, `PROMOTE_MAX` a check at most: evicted, they come back to video memory at
     // their next use.)
     if budget > 0 && used < low && !under_pressure() && super::vk::SYSTEM_STATS[0].load(Relaxed) > 0 {
+        let requested = super::timeline::mark();
         if let Some(mut g) = IMAGES.try_lock() {
+            let timing = CacheTiming::acquired(requested);
             if let Some(im) = g.as_mut() {
                 let out = im.promote(frame, (low - used).min(PROMOTE_MAX));
+                let publish = timing.map(|t| t.releasing(im.map.len()));
                 drop(g);
+                if let Some(publish) = publish { publish(); }
                 if !out.is_empty() {
                     super::vk::SYSTEM_STATS[3].fetch_add(out.len() as u64, Relaxed);
                     super::exec::bury_images(out);
@@ -1702,7 +1706,9 @@ pub fn maybe_evict() {
         return;
     }
     let want = used.saturating_sub(low);
+    let requested = super::timeline::mark();
     let Some(mut g) = IMAGES.try_lock() else { return };
+    let timing = CacheTiming::acquired(requested);
     let Some(im) = g.as_mut() else { return };
     let out = im.evict(frame, want);
     // (Over budget: the GPU-written images' census beside the warning, at most every 10 s.)
@@ -1737,7 +1743,9 @@ pub fn maybe_evict() {
     }
     // What holds the memory (the first reports).
     let largest = if EVICTED[2].load(Relaxed) < 5 { format!("; largest: {}", im.largest(6)) } else { String::new() };
+    let publish = timing.map(|t| t.releasing(im.map.len()));
     drop(g);
+    if let Some(publish) = publish { publish(); }
     if out.0.is_empty() {
         return;
     }
@@ -3492,6 +3500,30 @@ fn push_zero_regions(lay: &tiling::Layout, block: bool, off: u64, zeroed: &[(usi
     }
 }
 
+struct CacheTiming {
+    requested: i64,
+    acquired: i64,
+    site: &'static std::panic::Location<'static>,
+}
+
+impl CacheTiming {
+    #[track_caller]
+    fn acquired(requested: Option<i64>) -> Option<Self> {
+        let requested = requested?;
+        Some(Self { requested, acquired: super::timeline::now(), site: std::panic::Location::caller() })
+    }
+
+    // Sample while the guard is live, then publish after unlocking.
+    fn releasing(self, images: usize) -> impl FnOnce() {
+        let released = super::timeline::now();
+        move || {
+            let site = self.site;
+            super::timeline::interval_min(self.requested, self.acquired, 200, || format!("wait: image cache ({}:{})", site.file(), site.line()));
+            super::timeline::interval_min(self.acquired, released, 1000, || format!("image cache held ({}:{}) ({images} images)", site.file(), site.line()));
+        }
+    }
+}
+
 #[track_caller]
 pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     static SCRUBBER: std::sync::Once = std::sync::Once::new();
@@ -3501,6 +3533,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         }
     });
     let asked = holds_on().then(std::time::Instant::now);
+    let requested = super::timeline::mark();
     let mut g = if holder_trace() {
         match IMAGES.try_lock_for(std::time::Duration::from_millis(1)) {
             Some(g) => g,
@@ -3512,6 +3545,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     } else {
         super::lockstat::IMAGE_CACHE.lock(&IMAGES)
     };
+    let timing = CacheTiming::acquired(requested);
     if holder_trace() {
         let l = std::panic::Location::caller();
         *HOLDER_AT.lock() = (crate::log::thread_name(), l.file(), l.line());
@@ -3573,6 +3607,9 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     if holder_trace() {
         HOLDER.store(0, std::sync::atomic::Ordering::Release);
     }
+    let publish = timing.map(|t| t.releasing(im.map.len()));
+    drop(g);
+    if let Some(publish) = publish { publish(); }
     r
 }
 
