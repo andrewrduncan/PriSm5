@@ -47,6 +47,10 @@ struct Region {
 const MAX_PARTS: usize = 64;
 
 impl Region {
+    fn pending_remap(&self) -> bool {
+        !self.gpu && matches!(self.why, Why::Remap(..))
+    }
+
     /// Marks the region dirty: `part` written (None: unknown parts).
     fn mark(&mut self, part: Option<(u64, u64)>, why: Why) {
         self.generation.fetch_add(1, Ordering::Release);
@@ -438,10 +442,20 @@ fn arm_locked(t: &mut Tracker, id: u32, spans: &[(u64, u64, u32)]) {
 /// `rearm` before reading the memory): why (the last cause), and the ranges
 /// written when known (None: any part may have changed).
 pub fn take_dirty(id: u32) -> Option<(Why, Option<Vec<(u64, u64)>>)> {
+    take_dirty_if(id, |_| true)
+}
+
+// A newer overlapping remap, recorded after the original job took its marks.
+// Test and take under one lock. Leave GPU writes for their full-image check.
+pub(super) fn take_pending_remap(id: u32) -> Option<(Why, Option<Vec<(u64, u64)>>)> {
+    take_dirty_if(id, Region::pending_remap)
+}
+
+fn take_dirty_if(id: u32, eligible: impl FnOnce(&Region) -> bool) -> Option<(Why, Option<Vec<(u64, u64)>>)> {
     let mut g = TRACK.lock();
     let t = g.as_mut()?;
     match t.regions.get_mut(id as usize).and_then(|r| r.as_mut()) {
-        Some(r) if r.dirty => {
+        Some(r) if r.dirty && eligible(r) => {
             r.dirty = false;
             r.gpu = false;
             RESET_GEN.fetch_add(1, Ordering::Release);
@@ -458,6 +472,37 @@ pub fn take_dirty(id: u32) -> Option<(Why, Option<Vec<(u64, u64)>>)> {
         }
         _ => None,
     }
+}
+
+#[test]
+fn only_new_remap_marks_are_taken_by_a_worker() {
+    // No guest mapping or protection changes. Exercise the same conditional
+    // take as the worker, including its lock and clearing the consumed marks.
+    let id = {
+        let mut g = TRACK.lock();
+        g.get_or_insert_with(Tracker::default).add(0x7890_0000, PAGE)
+    };
+    let mark = |why, part| {
+        let mut g = TRACK.lock();
+        g.as_mut().unwrap().regions[id as usize].as_mut().unwrap().mark(Some(part), why);
+    };
+    let a = (0x7890_0000, 32);
+    let b = (a.0 + 128, 16);
+    assert!(take_pending_remap(id).is_none());
+    mark(Why::HostWrite(a.0), a);
+    assert!(take_pending_remap(id).is_none());
+    mark(Why::Remap(b.0, b.1, REMAP_COMMIT), b);
+    assert_eq!(take_pending_remap(id).unwrap().1.unwrap(), [a, b]);
+    assert!(take_pending_remap(id).is_none());
+
+    // GPU completion remains independently pending even when a later remap
+    // becomes the last reason. A later bind must perform its GPU hash check.
+    gpu_written(a.0, a.1);
+    mark(Why::Remap(a.0, a.1, REMAP_DECOMMIT), a);
+    assert!(take_pending_remap(id).is_none());
+    assert!(take_gpu_written(id));
+    assert_eq!(take_dirty(id).unwrap().1.unwrap(), [a]);
+    unwatch(id);
 }
 
 /// Marks a region dirty, written by the CPU somewhere (sampled hashes
