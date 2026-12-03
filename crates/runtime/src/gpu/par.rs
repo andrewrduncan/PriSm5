@@ -545,7 +545,11 @@ impl Pool {
                     } else if let Some(id) = qname.strip_prefix("gpu-acb").and_then(|h| u32::from_str_radix(h.trim_start_matches("0x"), 16).ok()) {
                         super::prio::set_compute_worker(id);
                     }
-                    run_worker(&w2, &tname, compute);
+                    #[cfg(target_os = "linux")]
+                    if let Some(watch) = crate::platform::hang::slow_chunk::register(&tname) {
+                        return run_worker(&w2, &tname, compute, |run, chunk| watch.enter(run, chunk));
+                    }
+                    run_worker(&w2, &tname, compute, |_, _| ());
                 }),
             );
             if let Err(e) = r {
@@ -576,7 +580,7 @@ impl Pool {
     }
 }
 
-fn run_worker(w: &Worker, name: &str, compute: bool) {
+fn run_worker<G>(w: &Worker, name: &str, compute: bool, enter: impl Fn(u64, usize) -> G) {
     let k = compute as usize;
     let census = super::threadcpu::idle_census();
     loop {
@@ -612,7 +616,7 @@ fn run_worker(w: &Worker, name: &str, compute: bool) {
         // recording or committing its chunks, not for those given it that
         // are still busy with earlier runs.)
         run.active.fetch_add(1, Ordering::SeqCst);
-        take_chunks(w, &run, name, k, census);
+        take_chunks(w, &run, name, k, census, &enter);
         run.leave();
         if census {
             IDLE[k][2].fetch_add(super::threadcpu::own_cycles().wrapping_sub(c0), Ordering::Relaxed);
@@ -622,7 +626,7 @@ fn run_worker(w: &Worker, name: &str, compute: bool) {
 
 /// Records, submits and posts chunks of `run` until none is left or the run
 /// is cancelled.
-fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
+fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, enter: &impl Fn(u64, usize) -> G) {
     let mut first = true;
     let lap = |k: usize, t: &mut std::time::Instant| {
         let now = std::time::Instant::now();
@@ -635,6 +639,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         }
         let i = run.next.fetch_add(1, Ordering::AcqRel);
         let Some((state, from, to)) = run.chunks.get(i) else { return };
+        let recording = enter(run.id, i);
         let Some(state) = state.lock().take() else { return };
         let (from, to) = (*from, *to);
         let mut t = std::time::Instant::now();
@@ -664,10 +669,12 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         if run.held {
             let held = cp.held_chunk_end();
             lap(3, &mut t);
+            drop(recording);
             post_held(run, i, cp, stopped, failed, state, held, w.idx);
             continue;
         }
         lap(3, &mut t);
+        drop(recording);
         let ready = || run.turn.load(Ordering::Acquire) > i || run.cancelled.load(Ordering::Acquire);
         if !ready() {
             let tl = super::timeline::mark();

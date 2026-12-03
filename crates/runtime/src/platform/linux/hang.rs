@@ -11,12 +11,17 @@ struct Sample {
     stack: [AtomicU64; 64],
     returns: [AtomicU64; 32],
 }
-static SAMPLES: [Sample; LIMIT] = [const { Sample {
-    tid: AtomicI32::new(0), state: AtomicUsize::new(0),
-    registers: [const { AtomicU64::new(0) }; 3],
-    stack: [const { AtomicU64::new(0) }; 64],
-    returns: [const { AtomicU64::new(0) }; 32],
-} }; LIMIT];
+impl Sample {
+    const fn new() -> Self {
+        Self {
+            tid: AtomicI32::new(0), state: AtomicUsize::new(0),
+            registers: [const { AtomicU64::new(0) }; 3],
+            stack: [const { AtomicU64::new(0) }; 64],
+            returns: [const { AtomicU64::new(0) }; 32],
+        }
+    }
+}
+static SAMPLES: [Sample; LIMIT] = [const { Sample::new() }; LIMIT];
 static REPORT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 unsafe fn read(at: u64, words: &mut [u64]) -> usize {
@@ -26,27 +31,33 @@ unsafe fn read(at: u64, words: &mut [u64]) -> usize {
     let n = unsafe { libc::syscall(libc::SYS_process_vm_readv, libc::getpid(), &local, 1, &remote, 1, 0) };
     n.max(0) as usize / 8
 }
+// Called only with the kernel-supplied machine context on the interrupted thread.
+unsafe fn capture(s: &Sample, context: *mut libc::c_void, stack_only: bool, read_words: impl Fn(u64, &mut [u64]) -> usize) {
+    let g = &unsafe { &*(context as *const libc::ucontext_t) }.uc_mcontext.gregs;
+    for (v, r) in s.registers.iter().zip([libc::REG_RIP, libc::REG_RSP, libc::REG_RBP]) {
+        v.store(g[r as usize] as u64, Relaxed);
+    }
+    let mut words = [0; 64];
+    let sp = g[libc::REG_RSP as usize] as u64;
+    let n = read_words(sp, &mut words);
+    for (v, w) in s.stack.iter().zip(&words[..n]) { v.store(*w, Relaxed); }
+    let mut bp = g[libc::REG_RBP as usize] as u64;
+    for v in &s.returns {
+        let mut pair = [0; 2];
+        if stack_only && (bp < sp || bp - sp > 16 * 1024 * 1024 || bp % 8 != 0) { break; }
+        if read_words(bp, &mut pair) != 2 { break; }
+        v.store(pair[1], Relaxed);
+        if pair[0] <= bp || pair[0] - bp > 16 * 1024 * 1024 { break; }
+        bp = pair[0];
+    }
+}
 unsafe extern "C" fn handler(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
     let errno = unsafe { libc::__errno_location() };
     let saved = unsafe { *errno };
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
     if let Some(s) = SAMPLES.iter().find(|s| s.tid.load(Acquire) == tid) {
         if !context.is_null() && s.state.compare_exchange(1, 2, AcqRel, Acquire).is_ok() {
-            let g = &unsafe { &*(context as *const libc::ucontext_t) }.uc_mcontext.gregs;
-            for (v, r) in s.registers.iter().zip([libc::REG_RIP, libc::REG_RSP, libc::REG_RBP]) {
-                v.store(g[r as usize] as u64, Relaxed);
-            }
-            let mut words = [0; 64];
-            let n = unsafe { read(g[libc::REG_RSP as usize] as u64, &mut words) };
-            for (v, w) in s.stack.iter().zip(&words[..n]) { v.store(*w, Relaxed); }
-            let mut bp = g[libc::REG_RBP as usize] as u64;
-            for v in &s.returns {
-                let mut pair = [0; 2];
-                if unsafe { read(bp, &mut pair) } != 2 { break; }
-                v.store(pair[1], Relaxed);
-                if pair[0] <= bp || pair[0] - bp > 16 * 1024 * 1024 { break; }
-                bp = pair[0];
-            }
+            unsafe { capture(s, context, false, |at, words| read(at, words)) };
             s.state.store(3, Release);
         }
     }
@@ -54,7 +65,12 @@ unsafe extern "C" fn handler(_: i32, _: *mut libc::siginfo_t, context: *mut libc
 }
 
 fn arm() -> std::io::Result<i32> {
-    let signal = libc::SIGRTMIN() + 6;
+    install(libc::SIGRTMIN() + 6, handler)
+}
+
+type Handler = unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void);
+
+fn install(signal: i32, handler: Handler) -> std::io::Result<i32> {
     let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
     if unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) } != 0 { return Err(std::io::Error::last_os_error()); }
     if old.sa_sigaction == handler as *const () as usize { return Ok(signal); }
@@ -137,6 +153,9 @@ pub fn dump(dir: &std::path::Path, why: &str) -> std::io::Result<()> {
     writeln!(f, "{}", crate::gpu::cp::hang_waits())?;
     f.sync_all()
 }
+
+#[path = "slow_chunk.rs"]
+pub mod slow_chunk;
 
 #[cfg(test)]
 mod tests {
