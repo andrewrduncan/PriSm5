@@ -75,7 +75,9 @@ const BATCHED: usize = 11;
 const BATCHED_MADE: usize = 12;
 /// Batched programs' run-time variants made beside them (`run_batched`).
 const BATCHED_RT: usize = 13;
-static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// Optional stages handed over (`submit_optional`: dispatches' LOD-measuring variants).
+const OPTIONAL: usize = 14;
+static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 /// Compute programs whose pipeline was created or found present: scans skip
 /// them before their per-scan limit (it filled with programs compiled
@@ -539,6 +541,33 @@ pub fn submit_prepared(p: Prepared) {
     STATS[AT_WAITS].fetch_add(1, Ordering::Relaxed);
     POOL.jobs.lock().push_front(Job::Prepared(Box::new(p)));
     POOL.cv.notify_one();
+}
+
+/// Hands an optional compute stage whose pipeline is missing to the workers, after the work
+/// queued: a dispatch's LOD-measuring variant (`exec`), which its dispatches run without until it
+/// is made, so nothing waits on it. False when the workers are off (`enabled`) or it is queued
+/// already. (From the `shader-prep` branch's 2ca6ed9d, 2026-11-23.)
+pub fn submit_optional(p: Prepared) -> bool {
+    if !enabled() {
+        return false;
+    }
+    {
+        let mut q = QUEUED.lock();
+        if q.contains(&p.tr.key) {
+            return false;
+        }
+        q.push(p.tr.key);
+    }
+    ensure_workers();
+    STATS[OPTIONAL].fetch_add(1, Ordering::Relaxed);
+    POOL.jobs.lock().push_back(Job::Prepared(Box::new(p)));
+    POOL.cv.notify_one();
+    true
+}
+
+/// Optional stages handed over so far (`submit_optional`).
+pub fn optional_count() -> u64 {
+    STATS[OPTIONAL].load(Ordering::Relaxed)
 }
 
 /// Scans at first uses by why they ended (`ahead::END_*` or an opcode:

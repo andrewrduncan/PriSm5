@@ -507,6 +507,11 @@ pub fn flip(n: u64, us: u64) {
         if kinds.is_empty() { "no long work noted meanwhile".to_string() } else { kinds.join(", ") },
         if longest.is_empty() { String::new() } else { format!("longest: {}", longest.join("; ")) }
     );
+    // Where the player was (the gameplay camera's copy; only while it takes stick input
+    // freely), to place hitches on the map.
+    if let Some([x, y, z]) = crate::camhook::player_pos() {
+        crate::info!("hitch pos: flip {n} at {x:.1} {y:.1} {z:.1}");
+    }
     // The title's main thread meanwhile (`DS_HITCH_TRACE=1`).
     if let Some(t) = crate::guestprof::explain(prev, us) {
         crate::info!("hitch title: flip {n}: {t}");

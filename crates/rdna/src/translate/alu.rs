@@ -43,6 +43,28 @@ fn nonzero64(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
     nonzero(tr, o)
 }
 
+/// The f32 `x`'s bits without the sign, and the exponent field all ones, for the bit tests below.
+fn abs_bits(tr: &mut T, x: Word) -> R<(Word, Word)> {
+    let bits = tr.to_u(x)?;
+    let m = tr.u(0x7fff_ffff);
+    let abs = e(tr.b.bitwise_and(tr.t.u32, None, bits, m))?;
+    Ok((abs, tr.u(0x7f80_0000)))
+}
+
+/// Whether the f32 `x` is a NaN (exponent all ones, fraction nonzero), read from its bits: a
+/// driver free to assume no NaNs (a module without `SignedZeroInfNanPreserve`, the RTX 40
+/// series and older here) may fold `OpIsNan` to false, never an integer test.
+pub(crate) fn nan_bits(tr: &mut T, x: Word) -> R<Word> {
+    let (abs, inf) = abs_bits(tr, x)?;
+    e(tr.b.u_greater_than(tr.t.bool_, None, abs, inf))
+}
+
+/// Whether the f32 `x` is a NaN or an infinity (exponent all ones), from its bits as `nan_bits`.
+pub(crate) fn nonfinite_bits(tr: &mut T, x: Word) -> R<Word> {
+    let (abs, inf) = abs_bits(tr, x)?;
+    e(tr.b.u_greater_than_equal(tr.t.bool_, None, abs, inf))
+}
+
 /// Whole-quad mode: each 4-bit group becomes 0xF if any bit is set.
 fn wqm32(tr: &mut T, v: Word) -> R<Word> {
     let mut acc = tr.u(0);
@@ -1331,8 +1353,18 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: &str) -> R<Option<Word>> {
         "gt" => e(tr.b.f_ord_greater_than(bt, None, a, b))?,
         "lg" => e(tr.b.f_ord_not_equal(bt, None, a, b))?,
         "ge" => e(tr.b.f_ord_greater_than_equal(bt, None, a, b))?,
-        "o" => e(tr.b.ordered(bt, None, a, b))?,
-        "u" => e(tr.b.unordered(bt, None, a, b))?,
+        // (Ordered / unordered from the bits, `nan_bits`: v_cmp_u x, x is the title's NaN test,
+        // and `OpUnordered` may be folded as `OpIsNan` may.)
+        "o" | "u" => {
+            let na = nan_bits(tr, a)?;
+            let nb = nan_bits(tr, b)?;
+            let un = e(tr.b.logical_or(bt, None, na, nb))?;
+            if c == "u" {
+                un
+            } else {
+                e(tr.b.logical_not(bt, None, un))?
+            }
+        }
         "nge" => e(tr.b.f_unord_less_than(bt, None, a, b))?,
         "nlg" => e(tr.b.f_unord_equal(bt, None, a, b))?,
         "ngt" => e(tr.b.f_unord_less_than_equal(bt, None, a, b))?,
@@ -1383,24 +1415,6 @@ fn fclass_bits(b: &mut rspirv::dr::Builder, u: Word, bt: Word, raw: Word, mask: 
     let class = e(b.select(u, None, nan, nan_class, class))?;
     let selected = e(b.bitwise_and(u, None, mask, class))?;
     e(b.i_not_equal(bt, None, selected, zero))
-}
-
-/// RDNA med3 returns min3 if ANY operand is NaN. The sorting network alone
-/// gives the wrong result when one of its NMin/NMax calls drops a NaN.
-fn fmed3(b: &mut rspirv::dr::Builder, f: Word, bt: Word, glsl: Word, a: Word, c: Word, d: Word) -> R<Word> {
-    use rspirv::dr::Operand::IdRef;
-    let an = e(b.is_nan(bt, None, a))?;
-    let cn = e(b.is_nan(bt, None, c))?;
-    let dn = e(b.is_nan(bt, None, d))?;
-    let nan = e(b.logical_or(bt, None, an, cn))?;
-    let nan = e(b.logical_or(bt, None, nan, dn))?;
-    let mut op = |which: GLOp, x, y| e(b.ext_inst(f, None, glsl, which as u32, [IdRef(x), IdRef(y)]));
-    let mn = op(GLOp::NMin, a, c)?;
-    let mx = op(GLOp::NMax, a, c)?;
-    let lo = op(GLOp::NMin, mn, d)?;
-    let mid = op(GLOp::NMin, mx, d)?;
-    let mid = op(GLOp::NMax, mn, mid)?;
-    e(b.select(f, None, nan, lo, mid))
 }
 
 /// Masks of the lanes below this one (lo, hi) for v_mbcnt.
@@ -1829,7 +1843,24 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     tr.glsl2(f, GLOp::NMax, m, c)?
                 }
                 _ => {
-                    fmed3(&mut tr.b, f, bt, tr.glsl, a, b, c)?
+                    // As the hardware does it (AMD's RDNA2 ISA reference, V_MED3_F32): with a
+                    // NaN among the inputs the result is V_MIN3_F32 of them, the smallest of
+                    // the others; else the median. The median of NMin/NMax alone gave the
+                    // first input's partner (a NaN first or second) or the larger of the first
+                    // two (a NaN third): the fog's slice clamp med3(71.0, x, 0) made a NaN x
+                    // slice 71 where the console makes it 0.
+                    let mn = tr.glsl2(f, GLOp::NMin, a, b)?;
+                    let mx = tr.glsl2(f, GLOp::NMax, a, b)?;
+                    let m2 = tr.glsl2(f, GLOp::NMin, mx, c)?;
+                    let med = tr.glsl2(f, GLOp::NMax, mn, m2)?;
+                    let min3 = tr.glsl2(f, GLOp::NMin, mn, c)?;
+                    let bt = tr.t.bool_;
+                    let na = nan_bits(tr, a)?;
+                    let nb = nan_bits(tr, b)?;
+                    let nc = nan_bits(tr, c)?;
+                    let n1 = e(tr.b.logical_or(bt, None, na, nb))?;
+                    let n = e(tr.b.logical_or(bt, None, n1, nc))?;
+                    e(tr.b.select(f, None, n, min3, med))?
                 }
             };
             fout(tr, &v, r)?;
@@ -1909,7 +1940,17 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let z = tr.f(0.0);
                     let mx = tr.f(4294967040.0);
                     let c = tr.glsl3(f, GLOp::NClamp, a, z, mx)?;
-                    e(tr.b.convert_f_to_u(u, None, c))?
+                    let cv = e(tr.b.convert_f_to_u(u, None, c))?;
+                    // Saturated as the hardware does it: 2^32 and above (infinity too) give
+                    // 0xffffffff (NClamp's bound gave 0xffffff00); a NaN gives 0, from the bits.
+                    let bt = tr.t.bool_;
+                    let top = tr.f(4294967296.0);
+                    let over = e(tr.b.f_ord_greater_than_equal(bt, None, a, top))?;
+                    let all = tr.u(u32::MAX);
+                    let cv = e(tr.b.select(u, None, over, all, cv))?;
+                    let n = nan_bits(tr, a)?;
+                    let zu = tr.u(0);
+                    e(tr.b.select(u, None, n, zu, cv))?
                 }
                 _ => {
                     let x = match name {
@@ -1924,8 +1965,20 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let lo = tr.f(-2147483648.0);
                     let hi = tr.f(2147483520.0);
                     let c = tr.glsl3(f, GLOp::NClamp, x, lo, hi)?;
-                    let x = e(tr.b.convert_f_to_s(i, None, c))?;
-                    tr.to_u(x)?
+                    let cv = e(tr.b.convert_f_to_s(i, None, c))?;
+                    let cv = tr.to_u(cv)?;
+                    // Saturated as the hardware does it: 2^31 and above (infinity too) give
+                    // 0x7fffffff, where NClamp's bound gave 0x7fffff80; a NaN converts to 0 (the
+                    // D3D rule; NClamp made it -2147483648), tested on the source's bits (floor
+                    // and +0.5 keep a NaN, a driver free to assume none need not).
+                    let bt = tr.t.bool_;
+                    let top = tr.f(2147483648.0);
+                    let over = e(tr.b.f_ord_greater_than_equal(bt, None, x, top))?;
+                    let imax = tr.u(0x7fff_ffff);
+                    let cv = e(tr.b.select(u, None, over, imax, cv))?;
+                    let n = nan_bits(tr, a)?;
+                    let z = tr.u(0);
+                    e(tr.b.select(u, None, n, z, cv))?
                 }
             };
             uout(tr, &v, r)?;
@@ -1980,6 +2033,18 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         "v_cvt_pkrtz_f16_f32" | "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
             let a = fsrc(tr, ins, &v, 0)?;
             let b = fsrc(tr, ins, &v, 1)?;
+            // (The norm packs: a NaN packs as 0, as the hardware; GLSL's packs clamp with
+            // FClamp, undefined for a NaN.)
+            let (a, b) = if name == "v_cvt_pkrtz_f16_f32" {
+                (a, b)
+            } else {
+                let z = tr.f(0.0);
+                let na = nan_bits(tr, a)?;
+                let a = e(tr.b.select(f, None, na, z, a))?;
+                let nb = nan_bits(tr, b)?;
+                let b = e(tr.b.select(f, None, nb, z, b))?;
+                (a, b)
+            };
             let vv = e(tr.b.composite_construct(tr.t.v2f, None, [a, b]))?;
             let op = match name {
                 "v_cvt_pknorm_i16_f32" => GLOp::PackSnorm2x16,
@@ -2598,60 +2663,4 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn med3_spirv_uses_minimum_for_every_nan_operand_position() {
-        let mut b = Builder::new();
-        let f = b.type_float(32, None);
-        let bt = b.type_bool();
-        let glsl = b.ext_inst_import("GLSL.std.450");
-        let ty = b.type_function(f, [f, f, f]);
-        b.begin_function(f, None, FunctionControl::NONE, ty).unwrap();
-        let args = std::array::from_fn::<_, 3, _>(|_| b.function_parameter(f).unwrap());
-        b.begin_block(None).unwrap();
-        let result = fmed3(&mut b, f, bt, glsl, args[0], args[1], args[2]).unwrap();
-        b.ret_value(result).unwrap();
-        b.end_function().unwrap();
-        let module = b.module();
-        let eval = |input: [f32; 3]| {
-            let mut values: std::collections::HashMap<_, _> = args.into_iter().zip(input.map(f32::to_bits)).collect();
-            for i in &module.functions[0].blocks[0].instructions {
-                let get = |n| match i.operands[n] {
-                    Operand::IdRef(id) => values[&id],
-                    _ => panic!("operand"),
-                };
-                let x = match i.class.opcode {
-                    Op::IsNan => f32::from_bits(get(0)).is_nan() as u32,
-                    Op::LogicalOr => get(0) | get(1),
-                    Op::Select => if get(0) != 0 { get(1) } else { get(2) },
-                    Op::ExtInst => {
-                        let Operand::LiteralExtInstInteger(op) = i.operands[1] else { panic!("ext op") };
-                        let (a, c) = (f32::from_bits(get(2)), f32::from_bits(get(3)));
-                        match op {
-                            x if x == GLOp::NMin as u32 => a.min(c).to_bits(),
-                            x if x == GLOp::NMax as u32 => a.max(c).to_bits(),
-                            _ => panic!("unexpected GLSL op {op}"),
-                        }
-                    }
-                    Op::ReturnValue => return f32::from_bits(get(0)),
-                    op => panic!("unexpected {op:?}"),
-                };
-                values.insert(i.result_id.unwrap(), x);
-            }
-            panic!("no result")
-        };
-        let cases = [f32::NEG_INFINITY, -3., -0., 0., 2., 5., f32::INFINITY, f32::NAN, f32::from_bits(0xffff_ffff)];
-        for a in cases {
-            for c in cases {
-                for d in cases {
-                    let input = [a, c, d];
-                    let mut finite: Vec<_> = input.into_iter().filter(|v| !v.is_nan()).collect();
-                    finite.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                    let want = match finite.len() { 0 => f32::NAN, 3 => finite[1], _ => finite[0] };
-                    let got = eval(input);
-                    assert!(if want.is_nan() { got.is_nan() } else { got == want }, "{input:?}: {got} != {want}");
-                }
-            }
-        }
-    }
-
 }

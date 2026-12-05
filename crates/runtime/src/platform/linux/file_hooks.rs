@@ -1,5 +1,5 @@
 pub fn generated(path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
-    crate::pcsettings::generated(path)
+    crate::pcsettings::generated(path).or_else(|| crate::hle::kernel::fs::skipped_movie_audio(path))
 }
 pub fn setting(name: &str) -> Option<u32> {
     crate::pcsettings::store::value(name)
@@ -14,8 +14,10 @@ pub fn note_since(t: std::time::Instant, f: impl FnOnce() -> String) {
     crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, t, f);
 }
 pub fn console_line(line: &str) {
-    if line.contains("Loading world") {
+    if let Some(rest) = line.split("Loading world ").nth(1) {
         crate::cullread::note_level_load();
+        // (The world's name, "1-1", for the pipelines' use record: `pipeuse::note_world`.)
+        crate::gpu::pipeuse::note_world(rest.split([' ', '(']).next().unwrap_or(""));
     }
     if let Some(rest) = line.split("dsport-shot:").nth(1) {
         let name: String = rest
@@ -34,8 +36,10 @@ pub fn console_line(line: &str) {
     if line.contains("dsport-textreset") { crate::text_hooks::text_reset(); }
     if let Some(rest) = line.split("dsport-control:").nth(1) {
         let command = rest.trim();
-        if !command.is_empty() && !crate::input::control_now(command) {
-            crate::warn!("unsupported Linux automation control: {command}");
+        // Frame-timed presses and sticks at once (the self-play); anything else is a control
+        // command, run with the control file's next lines (`--control`).
+        if !command.is_empty() && !crate::bench::control(command) && !crate::input::control_now(command) {
+            crate::control::INJECTED.lock().push(command.to_string());
         }
     }
 }

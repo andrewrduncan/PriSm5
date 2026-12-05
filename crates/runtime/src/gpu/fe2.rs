@@ -49,6 +49,7 @@
 //!   other batches once it is queued (`uploaded`): batches queued later run
 //!   after it; until then other batches upload such pages themselves.
 
+use crate::gpu::vk::FreeTracked as _;
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use super::vk::ctx;
 use ash::vk;
@@ -5355,7 +5356,7 @@ pub fn wb_buckets_line() -> String {
         }
         unsafe {
             c.device.destroy_buffer(hbuf, None);
-            c.device.free_memory(hmem, None);
+            c.device.free_tracked(hmem, None);
         }
         if let Err(e) = r {
             return format!("    write-back buckets (`DS_WB_BUCKETS`): read-back failed: {e}\n");
@@ -5861,9 +5862,9 @@ fn protection_test() -> String {
             if !before && unsafe { VirtualProtect(h as _, PAGE as usize, prot, &mut old) } == 0 {
                 unsafe {
                     c.device.destroy_buffer(rb, None);
-                    c.device.free_memory(rbm, None);
+                    c.device.free_tracked(rbm, None);
                     c.device.destroy_buffer(hb, None);
-                    c.device.free_memory(hm, None);
+                    c.device.free_tracked(hm, None);
                 }
                 return Err("VirtualProtect".into());
             }
@@ -5882,9 +5883,9 @@ fn protection_test() -> String {
             let kept = (512..1024u32).filter(|&i| unsafe { words.add(i as usize).read_volatile() } == 0x1111_0000 + i).count();
             unsafe {
                 c.device.destroy_buffer(rb, None);
-                c.device.free_memory(rbm, None);
+                c.device.free_tracked(rbm, None);
                 c.device.destroy_buffer(hb, None);
-                c.device.free_memory(hm, None);
+                c.device.free_tracked(hm, None);
             }
             r?;
             Ok(format!("{name}: the GPU's read {}, its fill landed in {filled} of 512 dwords ({kept} of 512 kept), {ms:.2} ms", if read_ok { "saw the pattern" } else if read_zero { "saw zeros" } else { "saw other words" }))
@@ -5951,9 +5952,9 @@ fn self_test() -> Result<String, String> {
         let left: Vec<u32> = (0..35).map(|k| unsafe { std::ptr::read_volatile((rbp as *const u32).add(k)) }).collect();
         unsafe {
             c.device.destroy_buffer(rb, None);
-            c.device.free_memory(rbm, None);
+            c.device.free_tracked(rbm, None);
             c.device.destroy_buffer(hb, None);
-            c.device.free_memory(hm, None);
+            c.device.free_tracked(hm, None);
         }
         r?;
         for i in 0..1024u32 {
@@ -6026,7 +6027,7 @@ fn scatter_bench() -> Result<String, String> {
             Err(e) => {
                 unsafe {
                     c.device.destroy_buffer(hb, None);
-                    c.device.free_memory(hm, None);
+                    c.device.free_tracked(hm, None);
                 }
                 return Err(format!("query pool: {e}"));
             }
@@ -6156,7 +6157,7 @@ fn scatter_bench() -> Result<String, String> {
         })();
         unsafe {
             c.device.destroy_buffer(drv, None);
-            c.device.free_memory(drv_mem, None);
+            c.device.free_tracked(drv_mem, None);
         }
         // Its pages unmapped and their marks cleared again, whatever happened.
         let zeros_t = vec![0u8; entries.len()];
@@ -6171,7 +6172,7 @@ fn scatter_bench() -> Result<String, String> {
         unsafe {
             c.device.destroy_query_pool(qp, None);
             c.device.destroy_buffer(hb, None);
-            c.device.free_memory(hm, None);
+            c.device.free_tracked(hm, None);
         }
         res?;
         cleared?;
@@ -7569,7 +7570,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         if let Some((sbuf, smem, _)) = staged {
             unsafe {
                 c.device.destroy_buffer(sbuf, None);
-                c.device.free_memory(smem, None);
+                c.device.free_tracked(smem, None);
             }
         }
         drop(spans);
@@ -7631,7 +7632,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         }
         unsafe {
             c.device.destroy_buffer(sbuf, None);
-            c.device.free_memory(smem, None);
+            c.device.free_tracked(smem, None);
         }
     }
     drop(lock);

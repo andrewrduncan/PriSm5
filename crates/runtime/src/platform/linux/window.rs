@@ -183,6 +183,10 @@ impl State {
                         self.swallowed.insert(k);
                         continue;
                     }
+                    if !repeat && k == K::F8 && crate::bench::hotkey() {
+                        self.swallowed.insert(k);
+                        continue;
+                    }
                     if !repeat && k == K::F10 {
                         if ctrl { crate::stacks_hotkey(); }
                         else { crate::hle::libs::videoout::burst_hotkey(); }
@@ -705,7 +709,8 @@ mod tests {
         let pad = crate::input::pad_state();
         assert_eq!(pad.lx, 0);
         assert_eq!(pad.r2, 255);
-        assert_eq!(pad.buttons, crate::input::BTN_CROSS | crate::input::BTN_R2 | crate::input::BTN_TOUCHPAD);
+        // (The touch pad's click carries its half, the left one by default: `input::TOUCHPAD_L`.)
+        assert_eq!(pad.buttons, crate::input::BTN_CROSS | crate::input::BTN_R2 | crate::input::TOUCHPAD_L);
         input.keys.extend([Key::W, Key::LAlt, Key::LShift]);
         input.mouse_buttons.insert(sdl3::mouse::MouseButton::Left);
         publish(&input, true);

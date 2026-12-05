@@ -699,6 +699,22 @@ unsafe fn mix_port_body(p: &Port, n: usize, out: &mut [f32], och: usize) {
     }
 }
 
+/// The PC's slack on a context's queue (`DS_AUDIO_SLACK_MS`, default 21; 0 none): grains of about
+/// that many milliseconds beyond the title's `queue_depth`, four of 256 samples, two of 512. The
+/// PS5's audio hardware drains the queue on time and nothing holds the title's job workers up;
+/// here a frame its job workers spent 40 ms or more on (hits, effects, a burst of textures)
+/// emptied the 8-grain queue (42.7 ms) and the output ran dry: issue #5's dropouts when hitting
+/// enemies at ultra settings (an RTX 5060 Ti's 0.1.9 log: 5,313 of 290,959 pushes found the
+/// queue empty, 44 underruns of 0.7-10 ms). The title still sees its own depth
+/// (`ContextGetQueueLevel`); its push blocks only past the slack, so its sound plays that much
+/// later.
+fn slack(grain_samples: u32) -> u32 {
+    static MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("DS_AUDIO_SLACK_MS").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(21.0).clamp(0.0, 200.0));
+    let grain_ms = grain_samples.max(1) as f64 * 1000.0 / 48000.0;
+    ((ms / grain_ms).ceil() as u32).min(16)
+}
+
 sysv! {
     fn sceAudioOut2Initialize() -> i32 {
         crate::audio::init();
@@ -758,6 +774,7 @@ sysv! {
         }
         0
     }
+    /// (The push blocks past the title's depth and the PC's slack, `slack`.)
     fn sceAudioOut2ContextPush(ctx: u32, blocking: u32) -> i32 {
         let Some((n, depth, stream)) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get_mut(&ctx).map(|c| {
             c.pushes += 1;
@@ -782,6 +799,7 @@ sysv! {
         }) else {
             return ERR_INVALID_PARAM;
         };
+        let depth = depth + slack(n as u32);
         if blocking == 0 && crate::audio::queued_grains(stream) >= depth as usize {
             return ERR_NOT_READY;
         }
@@ -864,11 +882,13 @@ sysv! {
         crate::audio::push_stream_ch(stream, mix, och, depth as usize);
         0
     }
+    /// The title's own view: at most its depth queued, room until the depth and the PC's slack
+    /// are full (`slack`), at most its depth.
     fn sceAudioOut2ContextGetQueueLevel(ctx: u32, level: *mut u32, available: *mut u32) -> i32 {
-        let (depth, stream) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get(&ctx).map(|c| (c.queue_depth, c.stream)).unwrap_or((4, usize::MAX));
-        let q = (crate::audio::queued_grains(stream) as u32).min(depth);
-        if !level.is_null() { *level = q; }
-        if !available.is_null() { *available = depth - q; }
+        let (depth, stream, grains) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get(&ctx).map(|c| (c.queue_depth, c.stream, c.num_grains)).unwrap_or((4, usize::MAX, 512));
+        let q = crate::audio::queued_grains(stream) as u32;
+        if !level.is_null() { *level = q.min(depth); }
+        if !available.is_null() { *available = (depth + slack(grains)).saturating_sub(q).min(depth); }
         0
     }
     fn sceAudioOut2UserCreate(user: u32, out: *mut u32) -> i32 {

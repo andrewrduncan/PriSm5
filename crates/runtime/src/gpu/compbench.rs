@@ -860,7 +860,7 @@ fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64,
         // (One the store holds, as an earlier stage of the shader preparation left it: its key
         // looked up before translating, `shaders::translate_code_unkept`'s.)
         let plan_key = h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56;
-        if store_trusted() && super::exec::compute_key_stored(plan_key ^ spec_hash(spec).rotate_left(1)) {
+        if store_trusted() && super::exec::compute_key_prepared(plan_key ^ spec_hash(spec).rotate_left(1)) {
             STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return (0, *n as u64, true);
         }
@@ -1039,7 +1039,10 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
                 plain.lod_stats = false;
                 plain.lod_lean = false;
                 first.push((h, code.clone(), plain, n));
-                if spec.resources.iter().any(|r| matches!(r, rdna::translate::ResSpec::Image { .. })) {
+                // (The measuring variants: made in the background at a dispatch's first turn to
+                // measure since 2026-12-01, none waiting for them, so not prepared, unless
+                // `DS_LOD_CS_WAIT=1`. docs/SHADERS.md P2.)
+                if super::shaders::lod_cs_wait() && spec.resources.iter().any(|r| matches!(r, rdna::translate::ResSpec::Image { .. })) {
                     second.push((h, code.clone(), spec, n));
                 }
             } else {
@@ -1062,11 +1065,21 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     // a spec equal to a guess is made once, the store then holds it).
     let (learned, recipes) = super::precompile::learned_work();
     let guessed = progs.len();
+    // (Keys specialized to one buffer format: their dispatches run the run-time variant, which
+    // the guesses above make, while the specialized one is made in the background at its first
+    // use (`shaders::fmt_line`), so the preparation leaves them out unless `DS_FMT_PREPARE=1`:
+    // ~2,870 of the list, docs/SHADERS.md P2.)
+    let keep_fmt = std::env::var("DS_FMT_PREPARE").ok().as_deref() == Some("1");
+    let mut fmt_left = 0usize;
     {
         let have: std::collections::HashSet<(u64, u64)> = progs.iter().map(|p| (p.0, spec_hash(&p.2))).collect();
         let mut extra: Vec<(u64, std::sync::Arc<Vec<u32>>, rdna::translate::Spec, usize)> = Vec::new();
         for (h, code, specs) in learned {
             for spec in specs {
+                if !keep_fmt && format_specialized(&spec) {
+                    fmt_left += 1;
+                    continue;
+                }
                 if !have.contains(&(h, spec_hash(&spec))) {
                     extra.push((h, code.clone(), spec, code.len()));
                 }
@@ -1086,6 +1099,10 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
             // modes, as 0.1.0's on a card that now runs the portable translation, would make a
             // pipeline no dispatch looks up.)
             super::shaders::apply_modes(&mut spec, h);
+            if !keep_fmt && format_specialized(&spec) {
+                fmt_left += 1;
+                continue;
+            }
             if !have.contains(&(h, spec_hash(&spec))) {
                 let n = code.len();
                 extra.push((h, code, spec, n));
@@ -1108,13 +1125,13 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     // list and its progress are the work left. `work_item` looks again for those made since.)
     let listed = progs.len();
     if store_trusted() {
-        progs.retain(|(h, _, spec, _)| !super::exec::compute_key_stored(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1)));
+        progs.retain(|(h, _, spec, _)| !super::exec::compute_key_prepared(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1)));
     }
     let held = listed - progs.len();
     let gfx_words: usize = recipes.iter().map(|r| r.1).sum();
     let total_words: usize = progs.iter().map(|p| p.3).sum::<usize>() + gfx_words;
     crate::info!(
-        "precompile all: {} compute pipelines left to make ({} code words; {held} of the {listed} listed held by the store already; the engine's image variants {} of the listed, {} words; the player's learned specs {learned_n}, the exact specs sessions made {exact_n} more) and {} learned graphics pipelines on {threads} threads",
+        "precompile all: {} compute pipelines left to make ({} code words; {held} of the {listed} listed held by the store already; the engine's image variants {} of the listed, {} words; the player's learned specs {learned_n}, the exact specs sessions made {exact_n} more; {fmt_left} keys specialized to one buffer format left to their first use) and {} learned graphics pipelines on {threads} threads",
         progs.len(),
         total_words - gfx_words,
         variants[0],
@@ -1122,6 +1139,12 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         recipes.len()
     );
     (progs, recipes, total_words)
+}
+
+/// Whether `spec` fixes a buffer's format the run-time variant reads at run time
+/// (`translate::FORMAT_RT`): made in the background at its first use, not prepared.
+fn format_specialized(spec: &rdna::translate::Spec) -> bool {
+    spec.resources.iter().any(|r| matches!(r, rdna::translate::ResSpec::Buffer { format, .. } if *format != rdna::translate::FORMAT_RT))
 }
 
 /// The process's committed private bytes.
@@ -1158,8 +1181,11 @@ fn memtest(n: usize) -> i32 {
         }
     }
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    // (And the device-local heap's use: the video memory a live pipeline holds, issue #27.)
+    let vram = || super::vk::ctx().device_budget().map_or(0, |(u, _)| u);
     let c0 = private_bytes();
-    crate::info!("memtest: {} translations ready; committed {:.3} GiB", trs.len(), gib(c0));
+    let v0 = vram();
+    crate::info!("memtest: {} translations ready; committed {:.3} GiB, video memory {:.3} GiB", trs.len(), gib(c0), gib(v0));
     let t = Instant::now();
     let mut kept = Vec::new();
     for tr in &trs {
@@ -1169,13 +1195,29 @@ fn memtest(n: usize) -> i32 {
         }
     }
     let c1 = private_bytes();
-    crate::info!("memtest: {} pipelines made and kept in {:.1} s: committed {:.3} GiB (+{:.2} MiB a pipeline)", kept.len(), t.elapsed().as_secs_f64(), gib(c1), (c1 as f64 - c0 as f64) / (1u64 << 20) as f64 / kept.len().max(1) as f64);
+    let v1 = vram();
+    crate::info!(
+        "memtest: {} pipelines made and kept in {:.1} s: committed {:.3} GiB (+{:.2} MiB a pipeline), video memory {:.3} GiB (+{:.3} MiB a pipeline)",
+        kept.len(),
+        t.elapsed().as_secs_f64(),
+        gib(c1),
+        (c1 as f64 - c0 as f64) / (1u64 << 20) as f64 / kept.len().max(1) as f64,
+        gib(v1),
+        (v1 as f64 - v0 as f64) / (1u64 << 20) as f64 / kept.len().max(1) as f64
+    );
     let made = kept.len();
     for p in kept.drain(..) {
         super::exec::destroy_pipeline_parts(p);
     }
     let c2 = private_bytes();
-    crate::info!("memtest: all destroyed: committed {:.3} GiB ({:+.2} MiB a pipeline against before)", gib(c2), (c2 as f64 - c0 as f64) / (1u64 << 20) as f64 / made.max(1) as f64);
+    let v2 = vram();
+    crate::info!(
+        "memtest: all destroyed: committed {:.3} GiB ({:+.2} MiB a pipeline against before), video memory {:.3} GiB ({:+.3} MiB a pipeline)",
+        gib(c2),
+        (c2 as f64 - c0 as f64) / (1u64 << 20) as f64 / made.max(1) as f64,
+        gib(v2),
+        (v2 as f64 - v0 as f64) / (1u64 << 20) as f64 / made.max(1) as f64
+    );
     let t = Instant::now();
     for tr in &trs {
         if let Ok(p) = super::exec::store_compute_pipeline_parts(tr) {

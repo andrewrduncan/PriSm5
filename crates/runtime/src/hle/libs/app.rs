@@ -137,9 +137,17 @@ sysv! {
         if value.is_null() { return 0x80D9_0002u32 as i32; }
         *value = match id {
             0 => 3, // SKU_FLAG_FULL
-            1..=4 => json_int(&format!("userDefinedParam{id}")).unwrap_or(0) as i32,
+            // (The region value: the PC tab's Language Region may answer another region's,
+            // `pcsettings::region_param`.)
+            1 => crate::pcsettings::region_param(json_int("userDefinedParam1").unwrap_or(0) as i32),
+            2..=4 => json_int(&format!("userDefinedParam{id}")).unwrap_or(0) as i32,
             _ => return 0x80D9_0002u32 as i32,
         };
+        // (Once: when the game asks, and what for the region value.)
+        static ASKED: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+        if (0..5).contains(&id) && !ASKED[id as usize].swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::info!("app: the game asked its parameter {id}: {}", *value);
+        }
         crate::debug!("sceAppContentAppParamGetInt({id}) = {}", *value);
         0
     }

@@ -132,10 +132,15 @@ impl Item {
 /// 1-9; option 0, the default, is the title's own render size (the Visual Mode's).
 pub const RENDER_SCALES: [u32; 9] = [50, 60, 67, 75, 85, 100, 125, 150, 200];
 
+/// The Upscaling modes' factors, the screen's size over the render size per side, x100 (the
+/// vendors' own: Native AA 1, Quality 1.5, Balanced 1.72, Performance 2, Ultra Performance 3).
+pub const UPSCALE_FACTORS: [u32; 5] = [100, 150, 172, 200, 300];
+
 /// The PC tab's items, in order (each one works: what it changes is in `apply`). The tab shows
 /// 11 rows (rows past them are reached but never drawn: the four list openers were, 2026-11-13):
 /// these 7, then the openers of the Graphics & Display, Controls, Sound & Saves, Key Bindings
-/// and Controller Bindings lists.
+/// and Controller Bindings lists. (Upscaling took Motion Blur Fix's row, 2026-11-26 evening:
+/// that one is in the Graphics & Display list now.)
 pub fn items() -> Vec<Item> {
     let s = |v: &str| v.to_string();
     vec![
@@ -154,7 +159,7 @@ pub fn items() -> Vec<Item> {
         Item {
             id: s("RenderScale"),
             label: s("Render Scale"),
-            tooltip: s("Lower runs faster, higher looks sharper."),
+            tooltip: s("Lower runs faster, higher looks sharper. With DLSS, FSR or XeSS, Upscaling sets it instead."),
             kind: ItemKind::Choice(std::iter::once(s("Visual Mode")).chain(RENDER_SCALES.iter().map(|p| format!("{p}%"))).collect(), 0),
         },
         Item {
@@ -164,18 +169,16 @@ pub fn items() -> Vec<Item> {
             kind: ItemKind::AntiAliasing,
         },
         Item {
+            id: s("UpscaleMode"),
+            label: s("Upscaling"),
+            tooltip: s("How far below the screen's resolution DLSS, FSR or XeSS render. Performance runs faster, Quality looks sharper."),
+            kind: ItemKind::Choice(vec![s("Native AA"), s("Quality"), s("Balanced"), s("Performance"), s("Ultra Performance")], 1),
+        },
+        Item {
             id: s("FrameRateLimit"),
             label: s("Frame Rate Limit"),
             tooltip: s("60 FPS is the original. Uncapped shows frames as soon as they are ready."),
             kind: ItemKind::Choice(vec![s("30 FPS"), s("60 FPS"), s("Uncapped")], 1),
-        },
-        Item {
-            id: s("MouseMotionBlur"),
-            label: s("Motion Blur Fix"),
-            // (Named by what each gives: "Off" read as no blur and gave the game's full blur to a
-            // player who saw every camera move smear, issue #6, 2026-11-25. The values stay.)
-            tooltip: s("No Blur keeps plants sharp while the camera moves. Game's Blur uses the game's Motion Blur."),
-            kind: ItemKind::Choice(vec![s("Game's Blur"), s("Reduced Blur"), s("No Blur")], 2),
         },
         Item {
             id: s("MouseSensitivity"),
@@ -200,7 +203,7 @@ pub const SHADOW_REACH: [Option<f32>; 4] = [None, Some(60.0), Some(40.0), Some(2
 pub fn graphics_items() -> Vec<Item> {
     let s = |v: &str| v.to_string();
     let toggle = |id: &str, label: &str, tooltip: &str, on| Item { id: s(id), label: s(label), tooltip: s(tooltip), kind: ItemKind::Toggle(on) };
-    vec![
+    let items = vec![
         Item {
             id: s("QualityPreset"),
             label: s("Quality Preset"),
@@ -230,6 +233,21 @@ pub fn graphics_items() -> Vec<Item> {
             label: s("Sharpening"),
             tooltip: s("Sharpens the image. Off is the original."),
             kind: ItemKind::Choice(vec![s("Off"), s("25%"), s("50%"), s("75%"), s("100%")], 0),
+        },
+        #[cfg(windows)]
+        Item {
+            id: s("FrameGeneration"),
+            label: s("Frame Generation"),
+            tooltip: s("Shows generated frames between the game's on RTX 40 and 50 cards. 3x and 4x need an RTX 50."),
+            kind: ItemKind::Choice(vec![s("Off"), s("2x"), s("3x"), s("4x")], 0),
+        },
+        Item {
+            id: s("MouseMotionBlur"),
+            label: s("Motion Blur Fix"),
+            // (Named by what each gives: "Off" read as no blur and gave the game's full blur to a
+            // player who saw every camera move smear, issue #6, 2026-11-25. The values stay.)
+            tooltip: s("No Blur keeps plants sharp while the camera moves. Game's Blur uses the game's Motion Blur."),
+            kind: ItemKind::Choice(vec![s("Game's Blur"), s("Reduced Blur"), s("No Blur")], 2),
         },
         toggle("Bloom", "Bloom", "The glow around bright lights.", true),
         toggle("Vignette", "Vignette", "The darkening toward the image's edges.", true),
@@ -265,7 +283,20 @@ pub fn graphics_items() -> Vec<Item> {
             tooltip: s("The screen's refresh rate in Fullscreen mode (Automatic keeps motion even)."),
             kind: ItemKind::Display(2),
         },
-    ]
+        Item {
+            id: s("PerfOverlay"),
+            label: s("Performance Overlay"),
+            // (Players' suggestion of 2026-11-26 evening: `crate::perfhud`.)
+            tooltip: s("Shows the frame rate and the PC's load in the bottom-right corner."),
+            kind: ItemKind::Choice(vec![s("Off"), s("Frame Rate"), s("Full")], 0),
+        },
+    ];
+    // (Frame Generation only where the game has it: `framegen::enabled`, not in 0.1.10.)
+    // (Linux keeps its own FSR3 row, `crate::gpu::framegen`; the filter is for the Streamline one.)
+    #[cfg(windows)]
+    return items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::gpu::upscale::framegen::enabled()).collect();
+    #[cfg(not(windows))]
+    items
 }
 
 /// Geometry Detail's tessellation per option (density, fade-out start, smallest edge): None for
@@ -293,6 +324,12 @@ pub fn game_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("None"), s("5%"), s("10%"), s("15%"), s("20%")], 0),
         },
         Item {
+            id: s("HudArea"),
+            label: s("HUD Area"),
+            tooltip: s("Keeps the HUD in the middle of a wide screen, from the next start."),
+            kind: ItemKind::Choice(vec![s("Full Width"), s("16:9"), s("21:9")], 0),
+        },
+        Item {
             id: s("ButtonPrompts"),
             label: s("Button Prompts"),
             tooltip: s("Which buttons the game shows. Automatic follows the device you use."),
@@ -312,6 +349,14 @@ pub fn game_items() -> Vec<Item> {
         },
         toggle("PadSpeaker", "Pad Speaker", "Plays the controller speaker's sounds with the game's.", false),
         toggle("SkipIntro", "Skip Intro Logos", "Skips the logos when the game starts.", false),
+        // (Issue #29: every release holds the text of 25 languages and offers its region's list:
+        // `region_param`.)
+        Item {
+            id: s("LanguageRegion"),
+            label: s("Language Region"),
+            tooltip: s("Picks the language list of Settings > Language, from the next start. Asia has Thai, Korean and Chinese."),
+            kind: ItemKind::Choice(vec![s("Game's Own"), s("Americas"), s("Europe"), s("Japan"), s("Asia")], 0),
+        },
         Item {
             id: s("SaveFolder"),
             label: s("Save Folder"),
@@ -321,7 +366,7 @@ pub fn game_items() -> Vec<Item> {
         Item {
             id: s("ImportSaves"),
             label: s("Import PS5 Saves"),
-            tooltip: s("Imports a decrypted PS5 save from the PS5 Saves folder at the next start."),
+            tooltip: s("Imports the saves put in the PS5 Saves folder at the next start."),
             kind: ItemKind::Choice(vec![s("No"), s("At Next Start")], 0),
         },
     ]
@@ -347,6 +392,7 @@ pub fn apply() {
     crate::input::PC_INVERT_Y.store(get("InvertMouseY") == Some(1), std::sync::atomic::Ordering::Relaxed);
     prompts::MODE.store(get("ButtonPrompts").unwrap_or(0).min(3) as u8, std::sync::atomic::Ordering::Relaxed);
     MOUSE_BLUR.store(get("MouseMotionBlur").unwrap_or(2).min(2) as u8, std::sync::atomic::Ordering::Relaxed);
+    crate::perfhud::set_mode(get("PerfOverlay").unwrap_or(0).min(2) as u8);
     let geo = GEOMETRY_DETAIL.get(get("GeometryDetail").unwrap_or(0) as usize).copied().flatten();
     convar::want("r_tessellationDensity", geo.map(|g| convar::float(g.0)));
     convar::want("r_tessellationFadeOutStart", geo.map(|g| convar::float(g.1)));
@@ -412,9 +458,24 @@ pub fn apply() {
     // Option 0: the title's own render size (0); 1-9 the percentages.
     let scale = get("RenderScale").unwrap_or(0).checked_sub(1).and_then(|i| RENDER_SCALES.get(i as usize).copied()).unwrap_or(0);
     crate::dispmode::SCALE_PCT.store(scale, std::sync::atomic::Ordering::Relaxed);
+    // While DLSS, FSR or XeSS replaces the TAA, the Upscaling mode sets the render size instead:
+    // the screen's over the mode's factor, the upscaler's output at the screen's (`dispmode::tick`).
+    // Until 2026-11-26 evening only Render Scale set it, by default the title's 1440 lines: at a
+    // 1440p or 1080p screen the upscalers only anti-aliased, at a cost (players' "DLSS gives no
+    // frames").
+    let factor = UPSCALE_FACTORS.get(get("UpscaleMode").unwrap_or(1) as usize).copied().unwrap_or(150);
+    crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
+    // Frame Generation (`upscale::framegen`): Off or the multiplier (the card's largest at most).
+    if crate::gpu::upscale::framegen::enabled() {
+        crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);
+    }
     // The window: applied when it changes (the window opens with it, `window_mode`).
+    // `DS_FULLSCREEN` (0, 1 or 2; test runs) holds over the setting for the whole run, not only
+    // at the window's opening: until 2026-12-01 the first application here turned a test's
+    // window (`DS_FULLSCREEN=0`) into the dev settings' exclusive fullscreen on the user's screen.
     static WINDOW_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-    if let Some(m) = get("WindowMode") {
+    let forced = std::env::var("DS_FULLSCREEN").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    if let Some(m) = forced.or_else(|| get("WindowMode")) {
         if WINDOW_MODE.swap(m, std::sync::atomic::Ordering::Relaxed) != m {
             crate::gpu::vk::window::set_window_mode(m.min(2));
         }
@@ -506,6 +567,35 @@ pub fn safe_area() -> Option<f32> {
 /// HUD Margin's safe-area ratios (the title draws its HUD inside that part of the screen).
 pub const HUD_MARGINS: [f32; 5] = [1.0, 0.95, 0.9, 0.85, 0.8];
 
+/// HUD Area's shapes (issue #33): the whole width, 16:9, 21:9 (the Aspect Ratio option's 21:9).
+pub const HUD_AREAS: [f32; 3] = [0.0, 16.0 / 9.0, 64.0 / 27.0];
+
+/// The share of the output's width the HUD keeps to (HUD Area, read when the HUD file loads);
+/// None when it has the whole width (Full Width, or an output no wider than the area).
+fn hud_area_fraction() -> Option<f32> {
+    let a = *HUD_AREAS.get(store::value("Setting_PC_HudArea").unwrap_or(0) as usize)?;
+    let (w, h) = crate::dispmode::output_size();
+    let k = a / (w as f32 / h as f32);
+    (a > 0.0 && k < 0.99).then_some(k)
+}
+
+/// The region value the game reads as `userDefinedParam1` once at boot (its release's own from
+/// param.json, `own`: 2 in the European release), which picks the language list of its Language
+/// settings (issue #29, each value's list read in its menu on 2026-12-01): 1 English, French,
+/// Portuguese (Brazil), Spanish (Latin America); 2 English (UK) and 14 European languages and
+/// Arabic; 3 English (UK), Japanese; 4 English (UK), Thai, Korean, Simplified and Traditional
+/// Chinese. The PC tab's Language Region chooses one (Game's Own: the release's).
+/// `DS_APP_PARAM1=<n>` (a test) answers n.
+pub fn region_param(own: i32) -> i32 {
+    if let Some(v) = std::env::var("DS_APP_PARAM1").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        return v;
+    }
+    match store::value("Setting_PC_LanguageRegion") {
+        Some(v @ 1..=4) => v as i32,
+        _ => own,
+    }
+}
+
 /// The PC tab's Window Mode (0 windowed, 1 borderless, 2 exclusive fullscreen).
 pub fn window_mode() -> Option<u32> {
     store::value("Setting_PC_WindowMode")
@@ -523,6 +613,7 @@ pub fn state_report() {
         format!("HdrOutput {} (HDR allowed {}, output range {})", v("HdrOutput"), hdr_allowed(), crate::hle::libs::videoout::dynamic_range()),
         format!("AspectRatio {} (output {:?})", v("AspectRatio"), crate::dispmode::output_size()),
         format!("RenderScale {} (scale {}%)", v("RenderScale"), crate::dispmode::SCALE_PCT.load(Relaxed)),
+        format!("UpscaleMode {} (factor {:.2}, upscaler in use {}, output {:?}, render {:?})", v("UpscaleMode"), crate::dispmode::UPSCALE_FACTOR.load(Relaxed) as f32 / 100.0, crate::gpu::upscale::active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
         format!("Sharpness {} (amount {:.2})", v("Sharpness"), f32::from_bits(crate::gpu::vk::sharpen::AMOUNT.load(Relaxed))),
         format!("MouseSensitivity {} (in effect {:.2})", f("MouseSensitivity"), f32::from_bits(crate::input::PC_SENSITIVITY.load(Relaxed))),
         format!("InvertMouseY {} (in effect {})", v("InvertMouseY"), crate::input::PC_INVERT_Y.load(Relaxed)),
@@ -535,10 +626,11 @@ pub fn state_report() {
         format!("Bloom {} / Vignette {}", v("Bloom"), v("Vignette")),
         format!("FrameRateLimit {} (frame cap {}, uncapped {})", v("FrameRateLimit"), crate::gpu::tune::frame_cap(), crate::gpu::tune::uncapped()),
         format!("MouseMotionBlur {} (in effect {})", v("MouseMotionBlur"), MOUSE_BLUR.load(Relaxed)),
+        format!("PerfOverlay {} ({})", v("PerfOverlay"), crate::perfhud::status()),
         format!("UiSize {} (scale {:.2})", v("UiSize"), ui_size()),
-        format!("HudMargin {} (safe area {:?})", v("HudMargin"), safe_area()),
+        format!("HudMargin {} (safe area {:?}), HudArea {} (fraction {:?})", v("HudMargin"), safe_area(), v("HudArea"), hud_area_fraction()),
         format!("ButtonPrompts {} (in effect {})", v("ButtonPrompts"), prompts::MODE.load(Relaxed)),
-        format!("SkipIntro {} / PadSpeaker {} / SaveFolder {} / ImportSaves {}", v("SkipIntro"), v("PadSpeaker"), v("SaveFolder"), v("ImportSaves")),
+        format!("SkipIntro {} / PadSpeaker {} / SaveFolder {} / ImportSaves {} / LanguageRegion {}", v("SkipIntro"), v("PadSpeaker"), v("SaveFolder"), v("ImportSaves"), v("LanguageRegion")),
     ];
     crate::info!("pc settings: state: {}", lines.join("; "));
     convar::report();
@@ -693,6 +785,8 @@ pub extern "sysv64" fn changed_hook(regs: *const u64, _arg: u32) {
 }
 
 const START_MENU: &str = "/app0/ui/scripts/_cmn/uistartmenu.cgpr";
+/// The title menu (Continue, Load Game, New Game, Settings, Gallery): Exit Game added (`quit`).
+const FRONT_END: &str = "/app0/ui/scripts/_cmn/uifrontend.cgpr";
 const HUD: &str = "/app0/ui/scripts/_cmn/uihud.cgpr";
 const GLOBAL: &str = "/app0/ui/scripts/_cmn/uiglobal.cgpr";
 /// UI files whose directly drawn button icons get keyboard and Xbox copies (`prompts::variants`).
@@ -723,7 +817,7 @@ fn ui_file(guest: &str) -> bool {
 
 /// Whether the port extends this guest path (a cheap test: every file lookup asks).
 fn extends(guest: &str) -> bool {
-    guest == START_MENU || guest == HUD || guest == GLOBAL || ICON_FILES.contains(&guest) || (guest.starts_with(TEXT_DIR) && guest.ends_with(".ctxt")) || prompts::serves(guest) || (ui_file(guest) && wide_factor().is_some())
+    guest == START_MENU || guest == FRONT_END || guest == HUD || guest == GLOBAL || ICON_FILES.contains(&guest) || (guest.starts_with(TEXT_DIR) && guest.ends_with(".ctxt")) || prompts::serves(guest) || (ui_file(guest) && wide_factor().is_some())
 }
 
 static GENERATED: Mutex<Option<HashMap<String, Option<Arc<Vec<u8>>>>>> = Mutex::new(None);
@@ -746,6 +840,16 @@ pub fn generated(guest: &str) -> Option<Arc<Vec<u8>>> {
         let orig = crate::hle::kernel::fs::read_file(guest).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "not in the game tree" } else { "unreadable" })?;
         if guest == START_MENU {
             start_menu(&orig)
+        } else if guest == FRONT_END {
+            // (The title menu as it is when Exit Game cannot be added: still adapted to a wide
+            // output below, the review of 2026-11-26 night.)
+            match front_end(&orig) {
+                Ok(d) => Ok(d),
+                Err(e) => {
+                    crate::warn!("pc settings: the title menu without Exit Game ({e})");
+                    Ok(orig)
+                }
+            }
         } else if guest == HUD {
             hud::build(&orig)
         } else if guest == GLOBAL {
@@ -767,6 +871,20 @@ pub fn generated(guest: &str) -> Option<Arc<Vec<u8>>> {
             }
             Err(e) => {
                 crate::warn!("wide screen: {guest} not adapted: {e}");
+                Ok(d)
+            }
+        },
+        (b, _) => b,
+    };
+    // HUD Area: the HUD's edge-anchored scenes in the middle of a wide output.
+    let built = match (built, hud_area_fraction()) {
+        (Ok(d), Some(k)) if guest == HUD => match wide::hud_area(&d, k) {
+            Ok((out, scenes)) => {
+                crate::info!("hud area: {} of the output's width for {}", k, scenes.join(", "));
+                Ok(out)
+            }
+            Err(e) => {
+                crate::warn!("hud area: the HUD keeps the whole width ({e})");
                 Ok(d)
             }
         },
@@ -1182,6 +1300,89 @@ fn bindings_browser(f: &mut cgpr::File, choice: &cgpr::Entity, names: &ListNames
     Ok(opener)
 }
 
+/// Save and Quit to Desktop for the PC page's end (`quit`): a copy of the EXIT GAME page's Save
+/// and Exit Game button (the game's own save and exit to the title: its ExitGameToFrontEnd and
+/// decide handler, its look), its text and tooltip the port's, its Element `quit::BUTTON_HEIGHT`
+/// high (the original 50: how the port tells it from other items), hidden on the title screen as
+/// the game hides its EXIT GAME tab there (the game's own HideCondition on 'Dialog_IsInFrontEnd';
+/// the title menu has EXIT GAME). (On the EXIT GAME page beside the game's button it could not be
+/// reached: that page's lists take no cursor input, 2026-11-26's boots.)
+fn quit_button(f: &mut cgpr::File) -> Result<cgpr::Entity, String> {
+    let line = cgpr::lstr("SETTINGS_ENTRY_EXIT_GAME_LINE");
+    let mut button = None;
+    for r in &f.roots {
+        let Some(path) = r.path_to("ExitButton") else { continue };
+        if let Some(b) = r.at(&path).kids.iter().find(|k| k.name == b"ExitGameButton" && k.comps.iter().any(|(_, i)| cgpr::contains(&f.comps[*i as usize].payload, &line))) {
+            button = Some(b.clone());
+            break;
+        }
+    }
+    let button = button.ok_or("no EXIT GAME page button")?;
+    let front_end = cgpr::lstr("Dialog_IsInFrontEnd");
+    let hide = f
+        .comps
+        .iter()
+        .position(|c| cgpr::contains(&c.payload, &front_end) && Payload::parse(&c.payload).is_some_and(|p| p.value.hash == h("HideCondition")))
+        .ok_or("no HideCondition on Dialog_IsInFrontEnd")?;
+    let repl = vec![
+        (b"SETTINGS_ENTRY_EXIT_GAME_LINE".to_vec(), b"PC_QUIT_GAME_LINE".to_vec()),
+        (b"SETTINGS_TOOLTIP_EXIT_GAME_TAB".to_vec(), b"PC_QUIT_GAME_TIP".to_vec()),
+    ];
+    let salt = cgpr::salt("QuitGameButton");
+    let mut copy = cgpr::clone_entity(&mut f.comps, &button, &repl, &salt);
+    copy.name = b"QuitGameButton".to_vec();
+    edit_descendant(f, &mut copy, "QuitGameButton", h("Element"), |p| set_float(p, h("Height"), crate::quit::BUTTON_HEIGHT))?;
+    copy.comps.push((cgpr::salted(&copy.guid, &cgpr::salt("QuitGameHide")), hide as u32));
+    let mut idx = Vec::new();
+    cgpr::comp_indices(&copy, &mut idx);
+    let has = |s: &str| idx.iter().any(|&i| cgpr::contains(&f.comps[i as usize].payload, s.as_bytes()));
+    if !has("PC_QUIT_GAME_LINE") || has("SETTINGS_ENTRY_EXIT_GAME_LINE") {
+        return Err("the button's copy kept the game's text".into());
+    }
+    Ok(copy)
+}
+
+/// The PC page's list box as a share of its page's height (the DISPLAY page's own: 0.9, eleven
+/// rows): room for a twelfth, Save and Quit to Desktop.
+const PC_LIST_HEIGHT: f32 = 0.98;
+
+/// The title menu with Exit Game after Gallery (`quit`): a copy of its Settings item showing
+/// the game's own `SETTINGS_HEADING_EXITGAME` ("EXIT GAME", upper case as the title menu's own
+/// items, in every language: the in-game SETTINGS tab's heading), its choice `QuitGame`
+/// (`SetUIToGameValue 'FrontEnd_MainMenu_Selection'`), hidden where Settings is.
+fn front_end(orig: &[u8]) -> Result<Vec<u8>, String> {
+    // (Without the hook that answers it, the item would do nothing.)
+    if !crate::titlefix::applied("title menu Exit Game") {
+        return Err("its hook is not applied (`titlefix`)".into());
+    }
+    let mut f = cgpr::parse(orig).ok_or("unexpected layout")?;
+    if cgpr::serialize(&f) != orig {
+        return Err("does not serialize back to the same bytes".into());
+    }
+    let ri = f.roots.iter().position(|r| r.name == b"FE_MainMenu_StartMenuChoose").ok_or("no FE_MainMenu_StartMenuChoose")?;
+    let mut path = f.roots[ri].path_to("MainMenu").ok_or("no MainMenu")?;
+    let li = f.roots[ri].at(&path).kids.iter().position(|k| k.name == b"ListProvider").ok_or("no ListProvider")?;
+    path.push(li);
+    let list = f.roots[ri].at(&path);
+    if list.kids.iter().any(|k| k.name == b"QuitGame") {
+        return Err("the title menu has a QuitGame item already".into());
+    }
+    let item = list.kids.iter().find(|k| k.name == b"Settings").ok_or("no Settings item")?.clone();
+    let repl = vec![(b"UI_FRONTEND_SETTINGS".to_vec(), b"SETTINGS_HEADING_EXITGAME".to_vec()), (b"Settings".to_vec(), b"QuitGame".to_vec())];
+    let mut copy = cgpr::clone_entity(&mut f.comps, &item, &repl, &cgpr::salt("QuitGame"));
+    copy.name = b"QuitGame".to_vec();
+    // (Both strings replaced, or no item: a copy still choosing Settings would open Settings.)
+    let mut idx = Vec::new();
+    cgpr::comp_indices(&copy, &mut idx);
+    let has = |s: &str| idx.iter().any(|&i| cgpr::contains(&f.comps[i as usize].payload, s.as_bytes()));
+    if !has("SETTINGS_HEADING_EXITGAME") || !has("QuitGame") || has("UI_FRONTEND_SETTINGS") {
+        return Err("the Settings item's copy kept its text or choice".into());
+    }
+    f.roots[ri].at_mut(&path).kids.push(copy);
+    crate::info!("pc settings: the title menu has Exit Game after Gallery (`quit`)");
+    Ok(cgpr::serialize(&f))
+}
+
 fn start_menu(orig: &[u8]) -> Result<Vec<u8>, String> {
     let mut f = cgpr::parse(orig).ok_or("unexpected layout")?;
     if cgpr::serialize(&f) != orig {
@@ -1255,6 +1456,19 @@ fn start_menu(orig: &[u8]) -> Result<Vec<u8>, String> {
                     Ok(opener) => page.at_mut(&contents_rel).kids.push(opener),
                     Err(e) => crate::warn!("pc settings: no {} list ({e})", names.screen),
                 }
+            }
+            // Save and Quit to Desktop at the page's end (`quit`).
+            // (The DISPLAY page's list box, 0.9 of the page, holds eleven rows from y 68, 48
+            // apart; a twelfth is placed but clipped: the PC page's list gets 0.98.)
+            match quit_button(&mut f).and_then(|b| {
+                edit_descendant(&mut f, &mut page, "MenuContents", h("FitRelativeToParent"), |p| set_float(p, h("Height"), PC_LIST_HEIGHT))?;
+                Ok(b)
+            }) {
+                Ok(b) => {
+                    page.at_mut(&contents_rel).kids.push(b);
+                    crate::info!("pc settings: the PC page ends with Save and Quit to Desktop (`quit`)");
+                }
+                Err(e) => crate::warn!("pc settings: no Save and Quit to Desktop ({e})"),
             }
         }
         if tab.id == "PCTrophies" {
@@ -1338,6 +1552,8 @@ fn text(orig: &[u8]) -> Vec<u8> {
             lines.extend(item.options().into_iter().filter_map(|(k, t)| t.map(|t| (k, t))));
         }
     }
+    lines.push(("PC_QUIT_GAME_LINE".into(), "Save and Quit to Desktop".into()));
+    lines.push(("PC_QUIT_GAME_TIP".into(), "Saves the current game and quits to the desktop.".into()));
     lines.push(("PC_BINDINGS_OPEN".into(), "Key Bindings".into()));
     lines.push(("PC_BINDINGS_OPEN_TIP".into(), "The keys and mouse buttons for every action.".into()));
     lines.push(("PC_BINDINGS_HEADING".into(), "KEY BINDINGS".into()));
@@ -1375,4 +1591,26 @@ fn text(orig: &[u8]) -> Vec<u8> {
         out.extend_from_slice(format!("{k}:{:X}={v}\n", cgpr::fnv1a(k.as_bytes())).as_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod frame_generation_tests {
+    /// Linux keeps its FSR3 row whatever the Streamline side says (`gpu::framegen`; the 0.1.10
+    /// merge's filter hid it, and the bench replays ran without frame generation).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_keeps_its_fsr3_row() {
+        let rows: Vec<_> = super::graphics_items().into_iter().filter(|i| i.id == "FrameGeneration").collect();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].label.contains("Experimental"));
+    }
+    /// Frame generation is left out of 0.1.10: no row for it unless `DS_FRAMEGEN` puts it in the
+    /// game (`framegen::enabled`).
+    #[test]
+    #[cfg(windows)]
+    fn frame_generation_row_only_with_the_switch() {
+        if std::env::var_os("DS_FRAMEGEN").is_none() {
+            assert!(super::graphics_items().iter().all(|i| i.id != "FrameGeneration"));
+        }
+    }
 }

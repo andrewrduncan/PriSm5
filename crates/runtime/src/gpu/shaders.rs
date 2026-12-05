@@ -190,6 +190,17 @@ pub fn cs_lod_rotation() -> bool {
     matches!(super::tune::lod_stats(), 3 | 4) && super::tune::lod_cs() >= 2
 }
 
+/// `DS_LOD_CS_WAIT=1`: a dispatch's LOD-measuring variant made where the dispatch stands when it
+/// is missing, and the shader preparation making them all (before 2026-12-01). Else it measures
+/// once its pipeline is made, made meanwhile in the background (`compile::submit_optional`; the
+/// dispatch carries its textures' recent measurements until then), so no dispatch waits for one
+/// and the preparation leaves them out (4,116 of its 13,529 compute pipelines on 2026-11-23:
+/// docs/SHADERS.md P2, from the `shader-prep` branch).
+pub fn lod_cs_wait() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_LOD_CS_WAIT").ok().as_deref() == Some("1"))
+}
+
 /// Whether `p` is a compute stage prepared without the LOD statistics its
 /// dispatches measure when they bind counted textures (`cs_lod_rotation`).
 pub fn cs_lod_rotated(p: &Prepared) -> bool {
@@ -3330,6 +3341,37 @@ pub fn read_sources(p: &Prepared) -> Vec<(String, u64, u64)> {
     v
 }
 
+/// The engine allocator owning `a`, for captures (" ~<name>"; "" outside every known one).
+fn owner_tag(a: u64) -> String {
+    static NAMES: Mutex<Option<HashMap<u8, String>>> = Mutex::new(None);
+    let id = crate::engine::owner(a);
+    if id == 0 {
+        return String::new();
+    }
+    let mut g = NAMES.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if !m.contains_key(&id) {
+        for al in crate::engine::allocators() {
+            m.insert(al.id, format!("{} ({})", al.name, if al.mtype == 2 { "GPU" } else { "CPU" }));
+        }
+    }
+    format!(" ~{}", m.get(&id).map_or("?", |s| s.as_str()))
+}
+
+/// The guest ranges a stage's preparation read, counted by the allocator owning them (captures).
+pub fn describe_read_owners(p: &Prepared) -> String {
+    let mut by: Vec<(String, u32)> = Vec::new();
+    for &(a, _) in &p.found.reads {
+        let t = owner_tag(a);
+        let t = if t.is_empty() { "none".to_string() } else { t[2..].to_string() };
+        match by.iter_mut().find(|x| x.0 == t) {
+            Some(x) => x.1 += 1,
+            None => by.push((t, 1)),
+        }
+    }
+    format!("reads by owner: {}", by.iter().map(|(t, n)| format!("{t} {n}")).collect::<Vec<_>>().join(", "))
+}
+
 pub fn describe_resources(p: &Prepared) -> Vec<String> {
     p.resources
         .iter()
@@ -3337,12 +3379,12 @@ pub fn describe_resources(p: &Prepared) -> Vec<String> {
         .map(|(i, r)| {
             let used = &p.tr.plan.resources[i];
             let from = match p.res_addrs.get(i).copied().flatten() {
-                Some(a) => format!(" @{a:#x}"),
+                Some(a) => format!(" @{a:#x}{}", owner_tag(a)),
                 None => String::new(),
             };
             let rw = format!("{}{}{from}", if used.read { "r" } else { "" }, if used.written { "w" } else { "" });
             match r {
-                Resolved::Buffer(v) => format!("{i}: V# {:#x} stride {} records {} format {} dst_sel {:#x} oob {} {rw}", v.base, v.stride, v.num_records, v.format, v.dst_sel, v.oob_select),
+                Resolved::Buffer(v) => format!("{i}: V# {:#x}{} stride {} records {} format {} dst_sel {:#x} oob {} {rw}", v.base, owner_tag(v.base), v.stride, v.num_records, v.format, v.dst_sel, v.oob_select),
                 Resolved::Global(a, n) => format!("{i}: global {a:#x}{} {rw}", n.map(|n| format!("+{n:#x}")).unwrap_or_default()),
                 Resolved::ImageTable(e) => {
                     let list: Vec<String> = e.iter().enumerate().filter_map(|(k, t)| t.map(|t| format!("{k}:{:#x} {}x{}x{} f{}", t.base, t.width, t.height, t.depth, t.format))).collect();

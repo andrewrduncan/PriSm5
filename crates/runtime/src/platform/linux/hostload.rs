@@ -7,3 +7,6 @@ pub fn start() {}
 pub fn window_report_and_reset() -> String {
     "external GPU load unavailable on Linux".into()
 }
+
+/// (Windows counts video memory on the card with this LUID; Linux has no such counter.)
+pub fn set_adapter_luid(_luid: [u8; 8]) {}

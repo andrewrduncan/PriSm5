@@ -18,6 +18,19 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 pub struct HostAlloc;
 
+unsafe extern "C" {
+    /// mimalloc's own: its free pages given back to Windows (`force`: all of them now).
+    fn mi_collect(force: bool);
+}
+
+/// The heap's free pages given back to Windows (the commit guard, `exec::maybe_evict_pipes`): with
+/// mimalloc, its collection; Windows' heap keeps its own.
+pub fn give_back() {
+    if MODE.load(Ordering::Acquire) == MIMALLOC {
+        unsafe { mi_collect(true) };
+    }
+}
+
 const UNDECIDED: u8 = 0;
 const MIMALLOC: u8 = 1;
 const SYSTEM: u8 = 2;

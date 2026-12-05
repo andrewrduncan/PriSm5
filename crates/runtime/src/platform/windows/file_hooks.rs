@@ -5,8 +5,10 @@ pub fn trace_writes(f: impl Fn() -> String, base: u64, size: u64) { crate::gpu::
 pub fn note_since(t: std::time::Instant, f: impl FnOnce() -> String) { crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, t, f); }
 pub fn console_line(line: &str) {
         // The title loads a world (its own line at every level load): `maskwait subload`'s window.
-        if line.contains("Loading world") {
+        if let Some(rest) = line.split("Loading world ").nth(1) {
             crate::cullread::note_level_load();
+            // (The world's name, "1-1", for the pipelines' use record: `pipeuse::note_world`.)
+            crate::gpu::pipeuse::note_world(rest.split([' ', '(']).next().unwrap_or(""));
         }
         // Developer automation (tools/tour.py) asks for a screenshot by
         // printing `dsport-shot: <name>` (taken at the next flip).

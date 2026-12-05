@@ -203,6 +203,10 @@ record temperature without SIGSTOP and abort on sustained 105 °C. Cold pipeline
 validation, or thermal pauses invalidate performance comparisons. KHR presentation completion
 is not a physical input-to-photon latency measurement. Watch moving scenes as well as PNGs.
 
+For scripted or agent-driven runs, `--control <file>` and `--rpc <socket>` take commands
+(buttons, sticks, screenshots, counters), and `tools/regaliant-mcp` exposes the socket over
+MCP. See [linux-control.md](linux-control.md).
+
 ## Unsupported or pending
 
 - Windows graphical launcher and archive-creation UI; use the Linux CLI.

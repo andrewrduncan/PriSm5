@@ -41,7 +41,9 @@ fn apply_diagnostics() -> Vec<String> {
         }
         // (Test switches stay out of the players' file: `DS_SIM_*` make the game fail on purpose,
         // and `DS_SIM_MODULE` loads the module it names; the review of 2026-11-25 evening.)
-        if k.starts_with("DS_SIM_") {
+        // (Frame generation too while it is left out of the release, 2026-12-02: `DS_FRAMEGEN*`
+        // would put it in the game, `framegen::enabled`.)
+        if k.starts_with("DS_SIM_") || k.starts_with("DS_FRAMEGEN") {
             notes.push(format!("'{k}' left (a test switch)"));
             continue;
         }

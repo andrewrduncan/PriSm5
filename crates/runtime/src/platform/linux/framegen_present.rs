@@ -160,7 +160,7 @@ fn worker() {
             if !repeat && f.shot { vk::present::shot_next(); }
             // FIFO retains the last image when no new source is ready.
             let ok = !repeat && vk::present::present(vk::present::Source::Image { image: image.image(), format: COLOR,
-                layout: v::ImageLayout::GENERAL, width: image.desc.width, height: image.desc.height, hdr: false });
+                layout: v::ImageLayout::GENERAL, width: image.desc.width, height: image.desc.height, hdr: false, buffer: 0 });
             // Linux present() waits its blit fence before returning. This CPU Arc is
             // therefore sufficient to keep the source alive, including resize/minimize.
             if ok || repeat {

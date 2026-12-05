@@ -837,6 +837,7 @@ pub fn draw(cp: &Cp, what: &str) {
                 for l in super::shaders::describe_loads(&p) {
                     let _ = writeln!(s, "      {name} {l}");
                 }
+                let _ = writeln!(s, "      {name} {}", super::shaders::describe_read_owners(&p));
                 // The SPIR-V used at run time (specialized to this draw).
                 if let Some(dir) = crate::run_dir() {
                     let sdir = dir.join("shaders");

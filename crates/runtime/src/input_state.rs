@@ -14,6 +14,19 @@ pub const BTN_CIRCLE: u32 = 0x2000;
 pub const BTN_CROSS: u32 = 0x4000;
 pub const BTN_SQUARE: u32 = 0x8000;
 pub const BTN_TOUCHPAD: u32 = 0x100000;
+/// The touch pad's halves: marks beside `BTN_TOUCHPAD` that never reach the game (`devices`
+/// takes them off and puts a finger on that half). The game gives each half a mode in its
+/// settings (Left / Right TouchPad Mode: the Tool Belt, gestures, messages, photo mode) and tells
+/// a click's half by the finger's place: a click with no finger did nothing (the Tool Belt from
+/// every device's binding, a Discord report on 0.1.7, 2026-11-25).
+pub const TOUCH_LEFT: u32 = 0x2000_0000;
+pub const TOUCH_RIGHT: u32 = 0x4000_0000;
+pub const TOUCH_SIDES: u32 = TOUCH_LEFT | TOUCH_RIGHT;
+/// A click on the touch pad's left half (`touchpad`, `touchpad_l`) and on its right (`touchpad_r`).
+pub const TOUCHPAD_L: u32 = BTN_TOUCHPAD | TOUCH_LEFT;
+pub const TOUCHPAD_R: u32 = BTN_TOUCHPAD | TOUCH_RIGHT;
+/// The View button's place in `PAD_BUTTONS` (a PlayStation controller's touch pad click).
+pub const PAD_VIEW: usize = 10;
 
 /// Pad state in DS4 terms (sticks 0..255, centre 0x80; y grows downwards).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

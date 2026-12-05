@@ -26,6 +26,13 @@ pub static TRACE_HLE: AtomicBool = AtomicBool::new(false);
 
 static SINK: Mutex<Option<BufWriter<File>>> = Mutex::new(None);
 static START: OnceLock<Instant> = OnceLock::new();
+/// The log file (`init`): the port's host adds a line there when the game ends at an exception
+/// nothing handled (`hosted`).
+static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+pub fn path() -> Option<&'static Path> {
+    PATH.get().map(|p| p.as_path())
+}
 
 /// A tap of the lines written (`prepplay`'s self-play reads the log as the development drivers
 /// do): while on, each line is kept, the last `TAP_KEEP`, with a running count.
@@ -51,10 +58,22 @@ pub fn tap_read(cursor: u64) -> (Vec<String>, u64) {
 
 thread_local! {
     static THREAD_NAME: RefCell<String> = RefCell::new(String::new());
+    /// The lines this thread logs inside `capture`.
+    static CAPTURED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, returning with its result the messages it logged on this thread (without the
+/// time/thread prefix; they are logged as usual too): a control command's report.
+pub fn capture<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let outer = CAPTURED.with(|c| c.borrow_mut().replace(Vec::new()));
+    let r = f();
+    let lines = CAPTURED.with(|c| std::mem::replace(&mut *c.borrow_mut(), outer)).unwrap_or_default();
+    (r, lines)
 }
 
 pub fn init(path: &Path) -> std::io::Result<()> {
     START.get_or_init(Instant::now);
+    let _ = PATH.set(path.to_path_buf());
     let f = File::create(path)?;
     *SINK.lock() = Some(BufWriter::with_capacity(1 << 20, f));
     // Buffered lines reach the file within a quarter second (warnings are not flushed where they
@@ -161,6 +180,13 @@ pub fn write(level: Level, args: fmt::Arguments) {
         Level::Trace => "T",
     };
     let line = format!("[{:>10.3}][{}] {}: {}\n", elapsed_ms(), thread_name(), tag, args);
+    let _ = CAPTURED.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            if let Some(v) = c.as_mut() {
+                v.push(format!("{tag}: {args}"));
+            }
+        }
+    });
     let line = redact(&line);
     if TAP_ON.load(Ordering::Relaxed) {
         let mut t = TAP.lock();

@@ -433,6 +433,9 @@ fn vblank_thread() {
         }
         if let Some(n) = flipped {
             crate::gpu::timeline::flipped(n as u64);
+            // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
+            // outside the display's lock, which the completion thread needs.)
+            crate::gpu::upscale::free_retired();
         }
         if let Some(b) = show {
             let present_mark = crate::gpu::timeline::mark();
@@ -761,7 +764,7 @@ fn present_buffer(b: &DisplayBuffer) {
             // HDR display buffers: the format's color space bits (0x0704: PQ-encoded BT.2020, what
             // the title registers while the output is reported as HDR; SDR has none).
             let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
-            crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr });
+            crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer: b.addr });
             return;
         }
     }
@@ -814,6 +817,34 @@ fn half_rgba(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     (out, hw, hh)
 }
 pub static BURST: Mutex<Option<Burst>> = Mutex::new(None);
+
+/// The benchmark's frames (`bench frames start|stop`): every presented frame saved, reduced by
+/// a whole factor, as `bf_<flips since the start>.png` in the run directory (the replay is
+/// indexed by game frames, so frame N of two runs shows the same view): the start flip and
+/// the factor.
+pub static BENCH_FRAMES: Mutex<Option<(u64, u32)>> = Mutex::new(None);
+
+/// An RGBA8 frame reduced by a whole factor (each f x f block averaged).
+fn reduce_rgba(rgba: &[u8], w: u32, h: u32, f: u32) -> (Vec<u8>, u32, u32) {
+    let (rw, rh) = (w / f, h / f);
+    let mut out = Vec::with_capacity((rw * rh * 4) as usize);
+    for y in 0..rh {
+        for x in 0..rw {
+            let mut s = [0u32; 4];
+            for dy in 0..f {
+                let row = ((y * f + dy) * w + x * f) as usize * 4;
+                for dx in 0..f as usize {
+                    for c in 0..4 {
+                        s[c] += rgba[row + dx * 4 + c] as u32;
+                    }
+                }
+            }
+            let n = f * f;
+            out.extend(s.iter().map(|v| ((v + n / 2) / n) as u8));
+        }
+    }
+    (out, rw, rh)
+}
 
 /// A crop of an RGBA8 frame (clamped to it).
 fn crop_rgba(rgba: &[u8], w: u32, h: u32, c: (u32, u32, u32, u32)) -> (Vec<u8>, u32, u32) {
@@ -904,6 +935,13 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     };
     let mut crop = None;
     let mut half = false;
+    let mut reduce = 1u32;
+    if requested.is_none() {
+        if let Some((start, f)) = *BENCH_FRAMES.lock() {
+            requested = Some(format!("bf_{:05}", flip.saturating_sub(start)));
+            reduce = f.max(1);
+        }
+    }
     if requested.is_none() {
         let mut g = BURST.lock();
         if let Some(b) = g.as_mut() {
@@ -967,6 +1005,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
                         None => (rgba, w, h),
                     };
                     let (rgba, w, h) = if half { half_rgba(&rgba, w, h) } else { (rgba, w, h) };
+                    let (rgba, w, h) = if reduce > 1 { reduce_rgba(&rgba, w, h, reduce) } else { (rgba, w, h) };
                     std::fs::write(&path, crate::gpu::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
                 });
                 match r {

@@ -12,6 +12,7 @@
 //!
 //! Enabled with `DS_GPU=1` (dispatches are otherwise only decoded).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::cp::{Cp, Space};
 use super::shaders::{self, Prepared, Resolved};
 use super::verify;
@@ -693,6 +694,7 @@ pub fn enabled() -> bool {
             Ok(()) => {
                 crate::info!("gpu: executing the GPU work on Vulkan");
                 super::reconv::check();
+                super::reconv::nan_check();
                 super::resident::init();
                 super::fe2::init();
                 super::resident::section_test_maybe();
@@ -1123,7 +1125,7 @@ fn reap_dead_spans() {
         let t = std::time::Instant::now();
         unsafe {
             ctx().device.destroy_buffer(span.buffer, None);
-            ctx().device.free_memory(span.mem, None);
+            ctx().device.free_tracked(span.mem, None);
         }
         if import_log() {
             crate::info!("gpu: freed import {:#x}..{:#x} ({} MiB) in {} us", span.start, span.end, (span.end - span.start) >> 20, t.elapsed().as_micros());
@@ -1367,8 +1369,9 @@ const TINY_SNAP_BYTES: u64 = 256;
 /// rest of the block, 3,072 records); front end 2's mirror served other bytes for those pages
 /// in about one frame in 1,500 with the player's save in the Nexus, and the quads became huge
 /// flat-coloured triangles and screen halves (FINDINGS.md 2026-11-19). Their vertex buffers
-/// are bound from a snapshot of the bytes each draw reads, taken as it is recorded
-/// (`DS_IMM_SNAP=0`: the mirror, as before).
+/// are bound from a snapshot of the bytes each draw reads, taken as it is recorded, in held
+/// batches too since 2026-12-02 (until then those ~7 a frame, 4%, read the mirror the 11-19
+/// snapshots were made to avoid) (`DS_IMM_SNAP=0`: the mirror, as before).
 const IMM_PROGS: [u64; 1] = [0x7536_75b8_fbec_e491];
 
 fn imm_snap_on() -> bool {
@@ -1387,6 +1390,34 @@ fn snap_prog(h: u64) -> bool {
 
 /// `snap_prog`'s programs' vertex buffers: [not bound from a snapshot, bound from one].
 pub(crate) static SNAP_PROG_BINDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `snap_prog`'s bindings that missed their snapshot (and read the mirror), by why
+/// (`IMM_MISS_WHY`; the status line's `immediate-mode`, and a line per miss with its flip, the
+/// first 400: the one-frame half-screen flashes of 2026-12-02).
+pub(crate) static IMM_MISSES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+const IMM_MISS_WHY: [&str; 10] = [
+    "not a vertex buffer it can size",
+    "no snapshot segment",
+    "a held batch",
+    "a video-memory home",
+    "a deferred CP write",
+    "GPU work writing it",
+    "this executor's pending writes",
+    "no space",
+    "not readable",
+    "other",
+];
+static IMM_MISS_LINES: AtomicU64 = AtomicU64::new(0);
+
+fn imm_line() -> String {
+    let hit = SNAP_PROG_BINDS[1].load(Ordering::Relaxed);
+    let miss = SNAP_PROG_BINDS[0].load(Ordering::Relaxed);
+    if hit + miss == 0 {
+        return String::new();
+    }
+    let why: Vec<String> = IMM_MISSES.iter().zip(IMM_MISS_WHY).filter(|(n, _)| n.load(Ordering::Relaxed) > 0).map(|(n, w)| format!("{w} {}", n.load(Ordering::Relaxed))).collect();
+    format!("    immediate-mode quads' vertex bindings: {hit} from snapshots, {miss} from the mirror ({})\n", if why.is_empty() { "none".to_string() } else { why.join(", ") })
+}
 
 thread_local! {
     /// The draw being recorded, when it is non-indexed and of one instance: its first vertex
@@ -1410,23 +1441,68 @@ pub(crate) static TINY_BOUND: AtomicU64 = AtomicU64::new(0);
 /// Pipelines unused for this many flips may be evicted (~1-2 minutes).
 const PIPE_IDLE_FLIPS: u32 = 3600;
 
-/// How many pipelines stay alive before idle ones are evicted
-/// (`DS_PIPE_BUDGET`; default a quarter of the physical memory at the
-/// driver's host memory a pipeline: 2.65 MiB made from binaries, 0.47
-/// through cache files; FINDINGS.md 2026-11-09).
+/// How many pipelines stay alive before idle ones are evicted (`DS_PIPE_BUDGET`; default a
+/// quarter of the physical memory at the driver's host memory a pipeline holds, weighed by how this
+/// session's were made: ~0.9 MB from the driver's own cache or compiled here, ~2.78 MB from stored
+/// binaries, ~0.5 MB with cache files; FINDINGS.md 2026-11-09 and 2026-12-01).
 fn pipe_budget() -> usize {
-    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *B.get_or_init(|| {
-        if let Some(n) = std::env::var("DS_PIPE_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()) {
-            return n.max(64);
-        }
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static PHYS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(n) = *FIXED.get_or_init(|| std::env::var("DS_PIPE_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).map(|n| n.max(64))) {
+        return n;
+    }
+    let phys = *PHYS.get_or_init(|| {
         let mut st: crate::platform::os::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         st.dwLength = std::mem::size_of::<crate::platform::os::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
-        let phys = if unsafe { crate::platform::os::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut st) } != 0 { st.ullTotalPhys } else { 16 << 30 };
-        let each: u64 = if ctx().pbin.is_some() { 2_780_000 } else { 500_000 };
-        ((phys / 4 / each) as usize).clamp(1500, 20_000)
-    })
+        if unsafe { crate::platform::os::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut st) } != 0 { st.ullTotalPhys } else { 16 << 30 }
+    });
+    let each: u64 = if ctx().pbin.is_some() {
+        let (cheap, bins) = super::pcache::made_mix();
+        if cheap + bins == 0 { 2_780_000 } else { (cheap * 900_000 + bins * 2_780_000) / (cheap + bins) }
+    } else {
+        500_000
+    };
+    // And video memory: a live pipeline's code holds ~0.17 MiB of it (the compile bench's memory
+    // test, 1,000 compute pipelines on driver 621.40, 2026-12-01), which the driver keeps for its
+    // next creations once a pipeline goes; at most a tenth of the card for it. Issue #27's 6 GB
+    // card held ~1.4 GB of pipelines' code beside the scene, went 1.7 GB past its budget and lost
+    // its device; a 24 GB card is not limited by it (~14,000).
+    let card = super::vk::card_room();
+    let by_vram = if card > 0 { (card / 10 / PIPE_VRAM_EACH) as usize } else { usize::MAX };
+    ((phys / 4 / each.max(1)) as usize).min(by_vram).clamp(1500, 20_000)
 }
+
+/// The video memory a live pipeline's code holds (bytes; `pipe_budget`).
+const PIPE_VRAM_EACH: u64 = 180_000;
+
+/// Windows' commit left to this process (MEMORYSTATUSEX's available page file: the commit limit
+/// less every process's commit), and the limit.
+/// (Linux has no commit limit to run out of: the kernel overcommits, and its free memory leaves
+/// out the page cache, so a guard on it would let pipelines go for nothing. None there.)
+#[cfg(target_os = "linux")]
+fn commit_left() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(windows)]
+fn commit_left() -> Option<(u64, u64)> {
+    let mut st: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    st.dwLength = std::mem::size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut st) } != 0;
+    // (`DS_SIM_COMMIT_LEFT=<GiB>`, a test: Windows' commit left taken as that much.)
+    static SIM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(g) = *SIM.get_or_init(|| std::env::var("DS_SIM_COMMIT_LEFT").ok().and_then(|v| v.trim().parse::<u64>().ok())) {
+        return Some((g << 30, st.ullTotalPageFile));
+    }
+    ok.then_some((st.ullAvailPageFile, st.ullTotalPageFile))
+}
+
+/// The commit guard: below this much of Windows' commit left, pipelines idle for a minute or more
+/// and the heap's free pages go back (issue #38: the commit ran out on a 32 GB PC with others' programs holding 19 GB,
+/// and Windows refused the game's next commits, error 1455).
+const COMMIT_SHORT: u64 = 3 << 30;
+/// [pressure spells, pipelines let go in them].
+static COMMIT_GUARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Pipelines taken out of the maps, destroyed once no batch can name them:
 /// the generation is taken 10 s after (a thread that looked one up before
@@ -1469,24 +1545,48 @@ fn maybe_evict_pipes() {
     }
     let live = PIPES.lock().as_ref().map_or(0, |m| m.len()) + GFX_PIPES.lock().as_ref().map_or(0, |m| m.len());
     PIPE_EVICTS[3].fetch_max(live as u64, Ordering::Relaxed);
+    // The commit guard (`COMMIT_SHORT`): with Windows' commit running short, pipelines idle for 10 s
+    // go down to half of those alive, and the heap gives its free pages back; said once a spell.
+    static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let short = commit_left().filter(|(left, _)| *left < COMMIT_SHORT);
+    if short.is_none() {
+        SHORT.store(false, Ordering::Relaxed);
+    }
     let budget = pipe_budget();
-    if live <= budget {
+    if live <= budget && short.is_none() {
         return;
     }
     let now = flip_now();
-    // The idle ones, the longest idle first; down to 90% of the budget,
-    // at most 1,000 a round.
+    // (Under the guard too only pipelines idle for 1-2 minutes go: the driver keeps a destroyed
+    // pipeline's memory for its next creations, so letting more go stops the growth, not the
+    // commit, and would only make them again; FINDINGS.md 2026-12-01.)
+    let idle_flips = PIPE_IDLE_FLIPS;
+    // The idle ones, the longest idle first; down to 90% of the budget (all of them while the
+    // commit runs short), at most 1,000 a round (2,000).
     let mut cands: Vec<(u32, bool, u64)> = Vec::new();
     for (gfx, map) in [(false, &PIPES), (true, &GFX_PIPES)] {
         if let Some(m) = map.lock().as_ref() {
-            cands.extend(m.iter().filter(|(_, e)| now.wrapping_sub(e.last) >= PIPE_IDLE_FLIPS).map(|(k, e)| (e.last, gfx, *k)));
+            cands.extend(m.iter().filter(|(_, e)| now.wrapping_sub(e.last) >= idle_flips).map(|(k, e)| (e.last, gfx, *k)));
+        }
+    }
+    if let Some((left, limit)) = short {
+        crate::heap::give_back();
+        if !SHORT.swap(true, Ordering::Relaxed) {
+            COMMIT_GUARD[0].fetch_add(1, Ordering::Relaxed);
+            crate::warn!(
+                "memory: Windows' commit is running short ({:.1} GiB left of {:.1}): pipelines idle for a minute or more ({} of {live}) and the heap's free pages given back; {}",
+                left as f64 / (1u64 << 30) as f64,
+                limit as f64 / (1u64 << 30) as f64,
+                cands.len(),
+                crate::mem::commit_census()
+            );
         }
     }
     if cands.is_empty() {
         return;
     }
     cands.sort_unstable_by_key(|c| std::cmp::Reverse(now.wrapping_sub(c.0)));
-    let n = (live - budget * 9 / 10).min(cands.len()).min(1000);
+    let n = if short.is_some() { cands.len().min(2000) } else { live.saturating_sub(budget * 9 / 10).min(cands.len()).min(1000) };
     let mut dead = Vec::with_capacity(n);
     for &(_, gfx, k) in &cands[..n] {
         let map = if gfx { &GFX_PIPES } else { &PIPES };
@@ -1505,6 +1605,9 @@ fn maybe_evict_pipes() {
     }
     PIPE_EVICTS[0].fetch_add(dead.len() as u64, Ordering::Relaxed);
     PIPE_EVICTS[2].fetch_add(1, Ordering::Relaxed);
+    if short.is_some() {
+        COMMIT_GUARD[1].fetch_add(dead.len() as u64, Ordering::Relaxed);
+    }
     if !dead.is_empty() {
         // (The recording threads' caches let go of them: `PIPE_TL`.)
         PIPES_GEN.fetch_add(1, Ordering::AcqRel);
@@ -1565,12 +1668,14 @@ fn reap_dead_pipes() {
 pub(crate) fn pipe_evict_line() -> String {
     let live = PIPES.lock().as_ref().map_or(0, |m| m.len()) + GFX_PIPES.lock().as_ref().map_or(0, |m| m.len());
     format!(
-        "pipelines alive {live} (at most {} at once; budget {}), {} evicted idle in {} rounds, {} destroyed",
+        "pipelines alive {live} (at most {} at once; budget {}), {} evicted idle in {} rounds, {} destroyed; the commit guard's spells {} ({} pipelines let go)",
         PIPE_EVICTS[3].load(Ordering::Relaxed).max(live as u64),
         pipe_budget(),
         PIPE_EVICTS[0].load(Ordering::Relaxed),
         PIPE_EVICTS[2].load(Ordering::Relaxed),
-        PIPE_EVICTS[1].load(Ordering::Relaxed)
+        PIPE_EVICTS[1].load(Ordering::Relaxed),
+        COMMIT_GUARD[0].load(Ordering::Relaxed),
+        COMMIT_GUARD[1].load(Ordering::Relaxed)
     )
 }
 
@@ -2884,7 +2989,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
     };
     unsafe {
         c.device.destroy_buffer(hb, None);
-        c.device.free_memory(hmem, None);
+        c.device.free_tracked(hmem, None);
     }
     out
 }
@@ -3686,7 +3791,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
                 IMPORTS_RACED.fetch_add(1, Ordering::Relaxed);
                 unsafe {
                     ctx().device.destroy_buffer(buffer, None);
-                    ctx().device.free_memory(mem, None);
+                    ctx().device.free_tracked(mem, None);
                 }
                 return None;
             }
@@ -3922,6 +4027,10 @@ pub(crate) fn compute_pipe_known(p: &Prepared) -> bool {
 
 /// Whether the compute pipeline of a translation is made (a first use of a
 /// specialized key runs the run-time variant meanwhile, `shaders`).
+/// Dispatches whose turn to measure LOD statistics came before their measuring variant's pipeline
+/// was made: they carried their textures' recent measurements (`lodstats` status).
+pub(crate) static LOD_CS_LATER: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn compute_pipe_ready(tr: &super::shaders::Translated) -> bool {
     let key = push_key(tr.key, push_fits_tr(tr));
     PIPES.lock().as_ref().is_some_and(|m| m.contains_key(&key))
@@ -3931,6 +4040,11 @@ pub(crate) fn compute_pipe_ready(tr: &super::shaders::Translated) -> bool {
 /// in either push mode (before translating, `shaders::fmt_run_time`).
 pub(crate) fn compute_key_stored(key: u64) -> bool {
     super::pcache::stored_cheap('c', push_key(key, true)) || super::pcache::stored_cheap('c', push_key(key, false))
+}
+
+/// Store coverage before the offline work list translates a program and knows its push mode.
+pub(super) fn compute_key_prepared(key: u64) -> bool {
+    super::pcache::stored_for_precompile('c', push_key(key, true)) || super::pcache::stored_for_precompile('c', push_key(key, false))
 }
 
 /// Whether the store holds the compute pipeline of a translation (its
@@ -4059,7 +4173,7 @@ pub(crate) fn precompile_or_warm(tr: &std::sync::Arc<super::shaders::Translated>
         PRECOMPILE_LIVE[0].fetch_add(1, Ordering::Relaxed);
         return precompile_translation(tr, addr);
     }
-    if PIPES.lock().as_ref().is_some_and(|m| m.contains_key(&key)) || PIPE_FLIGHTS.lock().as_ref().is_some_and(|m| m.contains_key(&key)) || super::pcache::stored_cheap('c', key) {
+    if PIPES.lock().as_ref().is_some_and(|m| m.contains_key(&key)) || PIPE_FLIGHTS.lock().as_ref().is_some_and(|m| m.contains_key(&key)) || super::pcache::stored_for_precompile('c', key) {
         PRECOMPILE_LIVE[2].fetch_add(1, Ordering::Relaxed);
         return Some(false);
     }
@@ -4357,7 +4471,7 @@ pub(super) fn declare_max_reconvergence(spirv: &[u32]) -> Option<Vec<u32>> {
 }
 
 /// `SignedZeroInfNanPreserve` for 16-, 32- and 64-bit floats (`vk::nan_preserve`).
-const NAN_PRESERVE_MODES: &[(u32, u32)] = &[
+pub(super) const NAN_PRESERVE_MODES: &[(u32, u32)] = &[
     (rspirv::spirv::ExecutionMode::SignedZeroInfNanPreserve as u32, 16),
     (rspirv::spirv::ExecutionMode::SignedZeroInfNanPreserve as u32, 32),
     (rspirv::spirv::ExecutionMode::SignedZeroInfNanPreserve as u32, 64),
@@ -4585,7 +4699,10 @@ fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_
             let compile_required = std::cell::Cell::new(false);
             let make = |via: super::pcache::Via, mode: CreateMode| -> Result<vk::Pipeline, String> {
                 let mut ci = ci;
-                if mode == CreateMode::Probe && via.binaries.is_none() {
+                // (A source creation probed for the driver's cache, `CreateMode::Probe`, or the
+                // store's cheaper live form first, `Via::fail_on_compile`: only from the driver's
+                // own cache.)
+                if via.fail_on_compile || (mode == CreateMode::Probe && via.binaries.is_none()) {
                     ci.flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
                 }
                 if mode == CreateMode::Temporary {
@@ -4599,10 +4716,14 @@ fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_
                     ci.p_next = &bi as *const super::vk::pbin::BinaryInfo as *const std::ffi::c_void;
                 }
                 let _permit = crate::gpu::compile::driver_permit();
-                c.device.create_compute_pipelines(via.cache, &[ci], None).map(|v| v[0]).map_err(|(_, e)| {
-                    compile_required.set(mode == CreateMode::Probe && via.binaries.is_none() && e == vk::Result::PIPELINE_COMPILE_REQUIRED);
-                    format!("compute pipeline: {e}")
-                })
+                match c.device.create_compute_pipelines(via.cache, &[ci], None) {
+                    Ok(v) => Ok(v[0]),
+                    Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => {
+                        compile_required.set(mode == CreateMode::Probe && via.binaries.is_none());
+                        Err(super::pcache::COMPILE_REQUIRED.to_string())
+                    }
+                    Err((_, e)) => Err(format!("compute pipeline: {e}")),
+                }
             };
             // (The module as the driver gets it: `module_code`'s declaration included.)
             let _crumb = super::pcache::Crumb::set(|| format!("compute pipeline c{:016x} program={:016x}", cache_key.unwrap_or(0), program_hash.unwrap_or(0)), || vec![("cs", module_code(&out.spirv).into_owned())]);
@@ -4620,7 +4741,7 @@ fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_
                         build(CreateMode::Stored)
                     }
                 }
-                None => make(super::pcache::Via { cache: vk::PipelineCache::null(), capture: false, binaries: None }, CreateMode::Stored),
+                None => make(super::pcache::Via { cache: vk::PipelineCache::null(), capture: false, binaries: None, fail_on_compile: false }, CreateMode::Stored),
             };
             c.device.destroy_shader_module(module, None);
             match pipeline {
@@ -5855,6 +5976,13 @@ fn tap_recheck() -> bool {
 static TAP_LAST: Mutex<Option<HashMap<(u64, usize), (u64, Vec<u32>, u64, String)>>> = Mutex::new(None);
 /// Rechecks made, and those that found words changed.
 static TAP_RECHECKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+thread_local! {
+    /// Diagnosis (`DS_TRACE_CLEARS`): the path that last applied fast clears on this thread.
+    static CLEAR_VIA: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
+    /// Diagnosis: the caller of the coming `resolve_fast_clears` (a draw or a dispatch).
+    pub(crate) static RESOLVE_SITE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
+}
 
 impl Exec {
     fn tap_cs(&mut self, p: &Prepared, bound: &Bound) {
@@ -8675,7 +8803,7 @@ fn journal_note_one(w: (u64, u64), who: &str) {
 }
 
 /// Kinds of the CPU reads of held recording (`Exec::note_held_reads`).
-pub const HELD_READ_KINDS: [&str; 6] = ["shared copy", "texture", "binding", "CP label poll", "CP read", "register pairs"];
+pub const HELD_READ_KINDS: [&str; 7] = ["shared copy", "texture", "binding", "CP label poll", "CP read", "register pairs", "snapshot"];
 
 thread_local! {
     /// The compute batch the next closed batch this thread submits waits for (`commit_after`).
@@ -12436,6 +12564,14 @@ pub struct Exec {
     /// Its copy, recorded where the composite begins rendering (its batch open then): the layer,
     /// our image, the size, the scale and the filter (`uiscale::record`).
     pub(super) ui_job: Option<super::uiscale::Job>,
+    /// Real upscaling's stage B (`gpu::upcomp`): this draw is the title's composite, to be drawn
+    /// again at the upscaler's size (`Exec::composite_up`) from what this frame's TAA replacement
+    /// left.
+    pub(super) up_plan: Option<super::upcomp::Plan>,
+    /// The output pass reads our composite: the view of the title's in the draw's bindings and
+    /// ours, and its size constants' sizes (the render size, ours).
+    pub(super) out_sub: Option<(vk::ImageView, vk::ImageView)>,
+    pub(super) up_consts: Option<((u32, u32), (u32, u32))>,
     /// A parallel worker's chunk: the guest ranges CP writes of its run's
     /// earlier chunks write (`par::Run::cp_writes`); a CPU read of one stops
     /// the chunk (those batches are not submitted yet).
@@ -14242,6 +14378,9 @@ impl Exec {
                 par_worker: false,
                 ui_sub: None,
                 ui_job: None,
+                up_plan: None,
+                out_sub: None,
+                up_consts: None,
                 run_writes: Vec::new(),
                 hs_seg: 0,
                 effect_writes: Default::default(),
@@ -14454,7 +14593,7 @@ impl Exec {
             if which == 0 && s.shadow != vk::Buffer::null() {
                 super::vk::note_gpu_freed(s.shadow);
                 c.device.destroy_buffer(s.shadow, None);
-                c.device.free_memory(s.shadow_mem, None);
+                c.device.free_tracked(s.shadow_mem, None);
                 SLOT_MEM[1].fetch_sub(s.shadow_cap, Ordering::Relaxed);
                 (s.shadow, s.shadow_mem, s.shadow_cap) = (vk::Buffer::null(), vk::DeviceMemory::null(), 0);
             }
@@ -14462,7 +14601,7 @@ impl Exec {
                 if let Some(b) = s.pre_buf.take() {
                     super::vk::note_gpu_freed(b);
                     c.device.destroy_buffer(b, None);
-                    c.device.free_memory(s.pre_mem, None);
+                    c.device.free_tracked(s.pre_mem, None);
                     SLOT_MEM[2].fetch_sub(s.pre_cap, Ordering::Relaxed);
                     (s.pre_mem, s.pre_cap) = (vk::DeviceMemory::null(), 0);
                 }
@@ -14621,7 +14760,7 @@ impl Exec {
             for (b, m, _) in std::mem::take(&mut self.slots[self.cur].stage_extra) {
                 unsafe {
                     ctx().device.destroy_buffer(b, None);
-                    ctx().device.free_memory(m, None);
+                    ctx().device.free_tracked(m, None);
                 }
             }
         }
@@ -16832,7 +16971,7 @@ impl Exec {
             unsafe {
                 if o.0 != vk::Buffer::null() {
                     c.device.destroy_buffer(o.0, None);
-                    c.device.free_memory(o.1, None);
+                    c.device.free_tracked(o.1, None);
                 }
             }
             let cap = bytes.max(1 << 20).next_power_of_two();
@@ -17379,6 +17518,7 @@ impl Exec {
     /// never compressed, so the metadata is read back and the image cleared.
     /// Runs before a draw or dispatch reserves its slot (it flushes).
     pub(crate) fn resolve_fast_clears(&mut self, keys: &[super::images::ImageKey]) {
+        // (Diagnosis, `DS_TRACE_CLEARS`: which path resolves; the draw's and the dispatch's set it.)
         if self.held && !keys.is_empty() {
             // Clears of the work before the stretch are not its to take; its
             // own are, once their values are known (else they wait for its
@@ -17416,6 +17556,7 @@ impl Exec {
             });
             note_clear_resolve(self.rendering.is_some());
             self.end_rendering();
+            CLEAR_VIA.with(|v| v.set("held resolve"));
             self.record_fast_clears(clears, false);
             return;
         }
@@ -17436,6 +17577,7 @@ impl Exec {
             }
         }
         let clears = super::images::with(|im| im.take_clears(keys));
+        CLEAR_VIA.with(|v| v.set(RESOLVE_SITE.with(|s| s.get())));
         self.record_fast_clears(clears, check);
     }
 
@@ -17473,10 +17615,17 @@ impl Exec {
             }
             return;
         }
-        if super::images::pending_meta_hit(meta) {
-            super::images::with(|im| im.claim_meta(key, meta, clear));
+        let hit = super::images::pending_meta_hit(meta);
+        if hit {
+            let moved = super::images::with(|im| im.claim_meta(key, meta, clear));
+            if super::images::trace_clears() {
+                crate::info!("trace clears: {:#x} ({}x{}) bound with metadata {meta:#x}: claim {} (for flip {}, [{}])", key.base, key.width, key.height, if moved { "took another image's clear" } else { "found none elsewhere" }, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name);
+            }
+        } else if super::images::trace_clears() && super::images::with(|im| im.meta_pending_elsewhere(key, meta)) {
+            crate::info!("trace clears: {:#x} ({}x{}) bound with metadata {meta:#x}: a clear pends there under another image, but the published set missed it (for flip {}, [{}])", key.base, key.width, key.height, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name);
         }
     }
+
 
     /// Records `clears` (`resolve_fast_clears`): each image cleared to the
     /// value its metadata gives (known, else read now); `check`: known
@@ -17586,7 +17735,7 @@ impl Exec {
             };
             let k = c.key;
             if super::images::trace_clears() {
-                crate::info!("trace clears: {:#x} ({:?} {}x{}) applied, metadata {:#x} = {v:#x}{} clear words {:08x?} layers {:#x} (for flip {}, [{}] before programs {:#x}/{:#x})", k.base, k.format, k.width, k.height, c.meta, if c.known.is_some() { " (from the fill)" } else { " (read)" }, c.clear, c.layers, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, self.sync_readers[0], self.sync_readers[1]);
+                crate::info!("trace clears: {:#x} ({:?} {}x{}) applied, metadata {:#x} = {v:#x}{} clear words {:08x?} layers {:#x} (for flip {}, [{}] before programs {:#x}/{:#x}; held {}, via {})", k.base, k.format, k.width, k.height, c.meta, if c.known.is_some() { " (from the fill)" } else { " (read)" }, c.clear, c.layers, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, self.sync_readers[0], self.sync_readers[1], self.held, CLEAR_VIA.with(|v| v.get()));
             }
             let (first, count) = run.unwrap_or((0, vk::REMAINING_ARRAY_LAYERS));
             if run.is_some() {
@@ -19190,20 +19339,60 @@ impl Exec {
     /// `limit` (0: off), GPU work not yet complete (or a deferred CP write)
     /// writes it, or no space.
     pub(super) fn snapshot(&mut self, base: u64, size: u64, limit: u64) -> Option<(vk::Buffer, u64, u64)> {
-        self.snapshot_as(base, size, limit, true)
+        self.snapshot_as(base, size, limit, true, false)
     }
 
     /// A snapshot of [base, base + size) as memory holds it now, never one
     /// taken earlier in the batch (CP writes may have changed it since).
     pub(super) fn snapshot_exact(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
         DATA_SNAPS.fetch_add(1, Ordering::Relaxed);
-        self.snapshot_as(base, size, 65536, false)
+        self.snapshot_as(base, size, 65536, false, false)
     }
 
-    fn snapshot_as(&mut self, base: u64, size: u64, limit: u64, reuse: bool) -> Option<(vk::Buffer, u64, u64)> {
+    /// Why `snapshot_as` refused [base, base + size) (`IMM_MISS_WHY`'s index; its checks in its
+    /// order, for diagnosis).
+    fn snap_refusal(&mut self, base: u64, size: u64, limit: u64, cpu_data: bool) -> usize {
+        if size == 0 || size > limit {
+            return 0;
+        }
+        if self.snap_failed {
+            return 1;
+        }
+        if self.held && !cpu_data {
+            return 2;
+        }
+        if super::homes::overlaps(base, size) {
+            return 3;
+        }
+        let r = [(base, size)];
+        if CP_WRITES.latest(&r).is_some() {
+            return 4;
+        }
+        if INFLIGHT.latest(&r).is_some() {
+            return 5;
+        }
+        if self.overlaps_pending(&r) {
+            return 6;
+        }
+        let al = base & !15;
+        let n = (base - al + size).next_multiple_of(4);
+        if self.slots[self.cur].snap.is_some() && self.snap_used.next_multiple_of(self.ring_align) + n > SNAP_SEG {
+            return 7;
+        }
+        if !super::cp::guest_readable(al, n) {
+            return 8;
+        }
+        9
+    }
+
+    fn snapshot_as(&mut self, base: u64, size: u64, limit: u64, reuse: bool, cpu_data: bool) -> Option<(vk::Buffer, u64, u64)> {
         // Held batches copy at their start instead: on the GPU, after the
-        // work they follow.
-        if size == 0 || size > limit || self.snap_failed || self.held || super::homes::overlaps(base, size) {
+        // work they follow (whose writes a copy taken now would miss). Data
+        // only the CPU writes (`cpu_data`: the immediate-mode quads' vertices,
+        // `snap_prog`) is taken in held batches too, noted as a held read so
+        // the stretch's checks see it (FINDINGS.md 2026-12-02: their bytes
+        // never changed between recording and the stretch's commit).
+        if size == 0 || size > limit || self.snap_failed || (self.held && !cpu_data) || super::homes::overlaps(base, size) {
             return None;
         }
         let r = [(base, size)];
@@ -19240,6 +19429,11 @@ impl Exec {
         let at = off;
         unsafe { std::ptr::copy_nonoverlapping(al as *const u8, ptr.add(at as usize), n as usize) };
         snap_count(n, !reuse);
+        if self.held {
+            // (Taken before the stretch settles: checked then, as a shared copy is.)
+            self.held_reads.push((base, size));
+            self.note_kinds(6, 1);
+        }
         // (Kept for later copies of the range in the batch to reuse; a copy
         // that must be taken anew each time is never looked up: front end
         // 2's tiny buffers, ~5,300 a flip at the vista.)
@@ -20561,8 +20755,15 @@ impl Exec {
                         if let Some(n) = imm {
                             size = size.min(n.next_multiple_of(16));
                         }
-                        let mut tiny = if (tiny_ok && super::tune::copy_snap() && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, 4096, false) } else { None };
+                        let mut tiny = if (tiny_ok && super::tune::copy_snap() && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, 4096, false, imm.is_some()) } else { None };
                         if listed {
+                            if tiny.is_none() {
+                                let why = if imm.is_none() { 0 } else { self.snap_refusal(base, size, 4096, true) };
+                                IMM_MISSES[why].fetch_add(1, Ordering::Relaxed);
+                                if IMM_MISS_LINES.fetch_add(1, Ordering::Relaxed) < 400 {
+                                    crate::info!("gpu[{}]: immediate-mode quads: {base:#x}+{size:#x} from the mirror at flip {} ({}; held {}, deferred {})", self.name, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, IMM_MISS_WHY[why], self.held, self.deferred);
+                                }
+                            }
                             let k = SNAP_PROG_BINDS[tiny.is_some() as usize].fetch_add(1, Ordering::Relaxed);
                             if k < 4 {
                                 crate::info!("gpu[{}]: immediate-mode program {:#018x}: {base:#x}+{size:#x} {}", self.name, p.code_hash, if tiny.is_some() { "bound from a snapshot" } else if imm.is_none() { "not a draw's vertex buffer it can size (the mirror)" } else { "not snapshotted (pending writes, a held batch or no space)" });
@@ -20636,7 +20837,7 @@ impl Exec {
                             })
                         };
                         if tiny_ok && tiny.is_none() && home.is_none() {
-                            tiny = self.snapshot_as(base, size, 4096, false);
+                            tiny = self.snapshot_as(base, size, 4096, false, false);
                         }
                         if imm_state_on() && home.is_some() && tiny.is_none() && read_only && IMM_PROGS.contains(&p.code_hash) && matches!(*res_i, Resolved::Buffer(_)) {
                             let ep = super::precache::epoch() as u32;
@@ -20759,6 +20960,11 @@ impl Exec {
                             match span {
                                 Some((buffer, start, end)) => {
                                     placement = Placement::Host;
+                                    // (Front end 2's binding served by the guest memory's import
+                                    // instead: the mirror refused or had no room, issue #27.)
+                                    if super::fe2::on() {
+                                        super::images::BINDINGS_FALLBACK[0].fetch_add(1, Ordering::Relaxed);
+                                    }
                                     if super::resident::enabled() {
                                         note_in_place(found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), size, p.addr);
                                     }
@@ -20857,6 +21063,8 @@ impl Exec {
                                             UNIMPORTABLE_SNAPS.fetch_add(1, Ordering::Relaxed);
                                         }
                                         None => {
+                                            // (Read as zeros after every fallback: counted.)
+                                            super::images::BINDINGS_FALLBACK[1].fetch_add(1, Ordering::Relaxed);
                                             let why = unmapped_reason(base, size);
                                             self.report(format!("{:?} shader {:#x}: buffer {base:#x}+{size:#x} is not mapped GPU memory (bound as zeros): {why}", p.stage, p.addr));
                                         }
@@ -21335,6 +21543,25 @@ impl Exec {
         } else if let Err(e) = r { super::framegen::note("TAA lookup failed", e); }
     }
 
+    /// Frame generation (`upscale::framegen`) after the title's TAA dispatch: the frame's constants
+    /// and its depth and motion vectors (the TAA's inputs, at the render size) for Streamline, by
+    /// the title's frame. Nothing is bound (Streamline copies the images in its own commands).
+    fn taa_framegen(&mut self, p: &Prepared) {
+        if !super::upscale::framegen::active() {
+            return;
+        }
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        let [Some(Resolved::Image(tc)), Some(Resolved::Image(td)), Some(Resolved::Image(tv)), Some(Resolved::Image(to))] = TAA_RES.map(|i| p.resources.get(i)) else { return };
+        if !super::upscale::main_view(to.width, to.height, frame) {
+            return;
+        }
+        let Some(j) = crate::jitter::for_flip(frame) else { return };
+        let r = super::images::with(|im| -> Result<_, String> { Ok((im.upscale_tex(td, false, frame)?, im.upscale_tex(tv, false, frame)?)) });
+        let Ok((depth, velocity)) = r else { return };
+        let cmd = self.cmd();
+        super::upscale::framegen::scene(cmd, j.frame, depth, velocity, (tc.width, tc.height), (j.x, j.y));
+    }
+
     /// The chosen upscaler after the title's TAA dispatch (`gpu::upscale`): the TAA's colour,
     /// depth and motion vectors in, the frame's jitter from the title's jitter function
     /// (`crate::jitter`), its own output image out, whose colour then replaces the TAA output's
@@ -21378,7 +21605,12 @@ impl Exec {
                 return false;
             }
         };
-        let output = match super::upmerge::target(to.width, to.height) {
+        // The upscaler's output: above the render size the screen's (the title's composite is then
+        // drawn again from it at that size, `gpu::upcomp`), else the TAA output's own (Native AA:
+        // its colour goes into the TAA's output).
+        let up = super::upcomp::size_for((to.width, to.height)).filter(|_| (tc.width, tc.height) == (to.width, to.height));
+        let (uw, uh) = up.unwrap_or((to.width, to.height));
+        let output = match super::upmerge::target(uw, uh) {
             Ok(t) => t,
             Err(e) => {
                 static N: AtomicU64 = AtomicU64::new(0);
@@ -21399,17 +21631,25 @@ impl Exec {
             output,
             in_width: tc.width,
             in_height: tc.height,
-            width: to.width,
-            height: to.height,
+            width: uw,
+            height: uh,
             ldr: false,
             jitter_x: j.map_or(0.0, |j| j.x),
             jitter_y: j.map_or(0.0, |j| j.y),
+            frame: j.map(|j| j.frame),
         };
         if !super::upscale::record(cmd, &inp) {
             return false;
         }
         let (src, view, w, h) = (inp.output.view, taa_out.view, to.width, to.height);
-        super::vk::defer::external(cmd, Box::new(move |cb| super::upmerge::record(cb, src, view, w, h, exposure)));
+        if up.is_some() {
+            // (The TAA's output stays the title's TAA's: the depth of field, bloom and the next
+            // frame's TAA read it; the composite drawn again reads ours.)
+            super::vk::defer::external(cmd, Box::new(move |cb| super::upmerge::record_up(cb, src, uw, uh, view, w, h, exposure)));
+            super::upcomp::note_plan(super::upcomp::Plan { taa_base: to.base, r: (w, h), o: (uw, uh), up_view: src });
+        } else {
+            super::vk::defer::external(cmd, Box::new(move |cb| super::upmerge::record(cb, src, uw, uh, view, w, h, exposure)));
+        }
         // (The upscaler and the merge bound pipelines and descriptors of their own.)
         self.dyncache = Default::default();
         true
@@ -22140,6 +22380,9 @@ impl Exec {
             None => shaders::prepare_compute(cp, wave64)?,
         };
         taa_probe(&p);
+        if super::passmap::armed() {
+            super::passmap::dispatch(&self.name, &p, groups);
+        }
         // (`atprobe <n> <hex cs> <hex image base> <u> <v>` (diagnosis): before each of the next n
         // dispatches of that program, the frame's work before it completed, a 4x4 block of the
         // image at that base.)
@@ -22293,8 +22536,19 @@ impl Exec {
         let lod_rotated = shaders::cs_lod_rotated(&p);
         let lod_measure = lod_rotated && super::lodstats::rotate_cs(&p.resources);
         if lod_measure {
-            p = shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64))?;
-            super::lodstats::bound(&p.resources);
+            let m = shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64))?;
+            // (The measuring variant measures once its pipeline is made: until then this dispatch
+            // carries its textures' recent measurements and the variant is made in the
+            // background, so no dispatch waits for its compile and the shader preparation leaves
+            // these variants out, docs/SHADERS.md P2; `shaders::lod_cs_wait`.)
+            if compute_pipe_ready(&m.tr) || shaders::lod_cs_wait() || !super::compile::enabled() {
+                p = m;
+                super::lodstats::bound(&p.resources);
+            } else {
+                super::lodstats::carry(&p.resources);
+                LOD_CS_LATER.fetch_add(1, Ordering::Relaxed);
+                super::compile::submit_optional(m);
+            }
         }
         if super::drawcensus::on() {
             super::drawcensus::observe_cs(&self.name, p.addr, &p.tr.plan, indirect.is_some());
@@ -22446,6 +22700,7 @@ impl Exec {
         keys.clear();
         let hz = image_hazards(&[&p], &mut keys);
         if self.held_hit(&keys) || hz {
+            RESOLVE_SITE.with(|s| s.set("dispatch"));
             self.resolve_fast_clears(&keys);
             self.resolve_overwrites(&keys);
             self.sync_block_textures(&keys);
@@ -23133,8 +23388,10 @@ impl Exec {
             }
         }
         }
-        // The chosen upscaler after the title's TAA (`gpu::upscale`, `gpu::upmerge`).
+        // Frame generation's inputs and the chosen upscaler after the title's TAA (`gpu::upscale`,
+        // `gpu::upmerge`).
         if !batched && p.addr == TAA_CS && indirect.is_none() {
+            self.taa_framegen(&p);
             self.taa_upscale(&p, &bound);
             #[cfg(target_os = "linux")]
             self.capture_framegen_inputs(&p);
@@ -23419,6 +23676,7 @@ pub fn status() -> String {
         + &clear_pass_line()
         + &super::images::pressure_line()
         + &super::upmerge::status_line()
+        + &super::upcomp::status_line()
         + &super::vk::gate_line()
         + &super::fe2::unimported_line()
         + &super::vk::system_line()
@@ -23534,6 +23792,7 @@ pub fn status() -> String {
         + &in_place_line()
         + &journal_line()
         + &sync_why_status()
+        + &imm_line()
         + &match HW_BOUNDS_NARROWED.load(Ordering::Relaxed) {
             0 => String::new(),
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
@@ -23554,6 +23813,7 @@ pub fn status() -> String {
             XCOPY[0].load(Ordering::Relaxed),
             XCOPY[1].load(Ordering::Relaxed) >> 20
         )
+        + &format!("    {}\n", crate::mem::commit_census())
         + &format!(
             "    guest memory imports: {} ({} MiB), {} over several mappings, {} dropped after remapping ({} freed, {} MiB; {} waiting); memory: {}\n",
             IMPORTS.load(Ordering::Relaxed),

@@ -1,10 +1,14 @@
+mod cachemove;
 mod display;
+mod dlss;
 mod game;
 mod saves;
 mod shaders;
 mod shot;
 mod sys;
 mod ui;
+mod uninstall;
+mod update;
 
 use dsconfig::paths::{Launch, Paths};
 use std::cell::RefCell;
@@ -18,6 +22,8 @@ use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, DPI_AWARENESS_CONT
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const TITLE: &str = "Regaliant";
+/// The release version (the workspace's, this package's own).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CLIENT: (i32, i32) = (780, 600);
 
 /// Posted when the game exits (WPARAM: its exit code).
@@ -31,6 +37,7 @@ const ID_RESET: i32 = 903;
 const ID_LOGS: i32 = 904;
 const ID_DISCORD: i32 = 905;
 const ID_STATUS_BAR: i32 = 906;
+const ID_UNINSTALL: i32 = 907;
 
 /// The community's Discord invite (the button "Join the Discord").
 const DISCORD: &str = "https://discord.gg/rSr5JhxxtZ";
@@ -64,8 +71,13 @@ pub struct App {
     pub display: display::Page,
     pub shaders: shaders::Page,
     pub saves: saves::Page,
+    /// NVIDIA's DLSS file's row on the Display page (`dlss`).
+    pub dlss: dlss::Row,
+    pub update: update::Page,
     /// The game's process id while it runs.
     pub running: Option<u32>,
+    /// The folder of prepared shaders and logs being moved (the Shaders page's Move).
+    pub cachemove: Option<cachemove::Job>,
 }
 
 thread_local! {
@@ -147,6 +159,14 @@ pub fn play(app: &mut App) {
     if app.running.is_some() || !app.game.ok || game::compressing(app) {
         return;
     }
+    if update::downloading(app) {
+        app.set_status("An update is being downloaded. Press Play when it is done.");
+        return;
+    }
+    if cachemove::moving(app) {
+        app.set_status("Prepared shaders and logs are being moved. Press Play when it is done.");
+        return;
+    }
     if shaders::running(app) {
         let t = "The shaders are still being prepared. Stop preparing them and start the game now?\n\nThe next preparation goes on where this one stops.";
         if unsafe { ui::message(app.hwnd, t, TITLE, MB_ICONQUESTION | MB_YESNO) } == IDYES {
@@ -192,6 +212,10 @@ pub fn start_game(app: &mut App) {
     // would start the game.)
     if game::compressing(app) {
         app.set_status("The game folder is being compressed. Press Play when it is done.");
+        return;
+    }
+    if cachemove::moving(app) {
+        app.set_status("Prepared shaders and logs are being moved. Press Play when it is done.");
         return;
     }
     let exe = dsconfig::paths::game_exe_in(&app.paths.exe_dir);
@@ -269,7 +293,12 @@ fn game_exited(app: &mut App, code: i32) {
         ui::redraw(app.hwnd);
     }
     match code {
-        0 => app.set_status(shaders::battery_note(app).unwrap_or("")),
+        0 => {
+            app.set_status(shaders::battery_note(app).unwrap_or(""));
+            // (The update's backup is no longer needed once a session of the new version ended
+            // normally.)
+            update::session_ok(app);
+        }
         EXIT_GAME_FILES => app.set_status("The game could not use its game files. The Game page shows why."),
         EXIT_NO_GPU => app.set_status("The game could not start the graphics card. Restart Windows, or update the graphics driver."),
         EXIT_CPU | EXIT_DEVICE_LOST | EXIT_MEMORY | EXIT_RUNNING | EXIT_EARLY | 0xD500..=0xD5FF => app.set_status(&format!("The game stopped with an error (code {code:#x}). Open logs shows its log.")),
@@ -320,6 +349,9 @@ fn reset_settings(app: &mut App) {
 
 /// Closing while the shaders are prepared: they stop after their current ones.
 fn close(app: &mut App) -> bool {
+    if !cachemove::end_for_close(app) {
+        return false;
+    }
     if game::compressing(app) {
         let t = "The game is still being compressed. Stop and close?\n\nThe unfinished archive is removed.";
         if unsafe { ui::message(app.hwnd, t, TITLE, MB_ICONQUESTION | MB_YESNO) } == IDYES {
@@ -348,6 +380,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_RESET => reset_settings(app),
                 ID_LOGS => open_logs(app),
                 ID_DISCORD => ui::open_url(DISCORD),
+                ID_UNINSTALL => uninstall::run(app),
+                update::ID_UPDATE | update::ID_CHECK_UPDATES => update::command(app, id),
+                dlss::ID_GET | dlss::ID_LICENSE => dlss::command(app, id),
                 100..=199 => game::command(app, id, code),
                 200..=299 => shaders::command(app, id, code),
                 300..=399 => saves::command(app, id, code),
@@ -379,6 +414,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == shaders::TIMER => with_app(shaders::tick).is_some(),
         WM_TIMER if wp == shaders::CHECK_TIMER => with_app(shaders::check_tick).is_some(),
         WM_TIMER if wp == game::TIMER => with_app(game::tick).is_some(),
+        WM_TIMER if wp == update::TIMER => with_app(update::tick).is_some(),
+        WM_TIMER if wp == dlss::TIMER => with_app(dlss::tick).is_some(),
+        WM_TIMER if wp == cachemove::TIMER => with_app(cachemove::tick).is_some(),
+        WM_TIMER if wp == update::RETRY_TIMER => {
+            update::retry_now(hwnd);
+            true
+        }
+        // (Came while a dialog held the app: posted again shortly, not lost.)
+        update::WM_CHECKED | update::WM_STARTED => {
+            if with_app(|app| update::message(app, msg, wp)).is_none() {
+                update::retry_later(hwnd, msg, wp);
+            }
+            true
+        }
         WM_GAME_EXIT => {
             handle_exit(hwnd, wp);
             true
@@ -411,7 +460,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// The opening status line: a game still running, or a session that did not end normally.
 fn startup_status(app: &mut App) {
     let marker = app.paths.running_marker();
-    let Ok(t) = std::fs::read_to_string(&marker) else { return };
+    let Ok(t) = std::fs::read_to_string(&marker) else {
+        return;
+    };
     let pid = t.lines().find_map(|l| l.strip_prefix("pid ")).and_then(|p| p.trim().parse::<u32>().ok());
     if let Some(pid) = pid.filter(|&p| sys::process_alive(p)) {
         app.running = Some(pid);
@@ -429,6 +480,25 @@ fn startup_status(app: &mut App) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    // Tests: `--test-fetch-dlss <folder>` fetches and checks NVIDIA's DLSS files missing in that
+    // folder as the Display page does (no window), the result in <folder>\fetch-result.txt and the
+    // exit code.
+    if let Some(dir) = arg("--test-fetch-dlss") {
+        let dir = std::path::PathBuf::from(dir);
+        let r = dlss::fetch(&dir, &std::sync::atomic::AtomicU64::new(0));
+        let _ = std::fs::write(dir.join("fetch-result.txt"), format!("{r:?}\n"));
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
+    // Tests: `--test-move-cache <folder>` moves the folder of prepared shaders and logs there as
+    // the Shaders page's Move does after its questions (no window; the installed layout, a test
+    // giving its own APPDATA and LOCALAPPDATA), the outcome in move-result.txt beside the
+    // launcher and the exit code.
+    if let Some(dir) = arg("--test-move-cache") {
+        let r = cachemove::test_move(std::path::Path::new(&dir));
+        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+        let _ = std::fs::write(exe_dir.join("move-result.txt"), format!("{r:?}\n"));
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
@@ -436,9 +506,13 @@ fn main() {
         InitCommonControlsEx(&icc);
         let hinst = GetModuleHandleW(std::ptr::null());
         let class = wide("regaliant_launcher");
+        // (Started by an update: the launcher that started it waits, hidden, until this one says it
+        // is up, and puts the earlier version back otherwise.)
+        let after_update = arg("--after-update").and_then(|p| p.parse::<u32>().ok());
         // One launcher at a time (two could prepare the shaders twice): a second start brings
-        // the first one to the front. (`--shot` runs are layout checks: they may run beside one.)
-        if arg("--shot").is_none() {
+        // the first one to the front. (`--shot` runs are layout checks: they may run beside one;
+        // so does a launcher an update started, beside the hidden one that started it.)
+        if arg("--shot").is_none() && after_update.is_none() {
             let other = FindWindowW(class.as_ptr(), std::ptr::null());
             if !other.is_null() {
                 ShowWindow(other, SW_RESTORE);
@@ -463,7 +537,7 @@ fn main() {
         };
         RegisterClassExW(&wc);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let title = wide(&format!("{TITLE} {}", dsconfig::VERSION));
+        let title = wide(&format!("{TITLE} {}", VERSION));
         let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, 800, 640, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
         if hwnd.is_null() {
             return;
@@ -474,7 +548,8 @@ fn main() {
         AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
         SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
 
-        let paths = Paths::current();
+        // (A chosen folder for prepared shaders and logs that is not there is asked about first.)
+        let paths = cachemove::startup(Paths::current(), arg("--shot").is_none());
         let launch = Launch::load(&paths);
         let font = ui::message_font(dpi, false, 100);
         let bold = ui::message_font(dpi, true, 110);
@@ -495,7 +570,10 @@ fn main() {
             display: display::Page::default(),
             shaders: shaders::Page::default(),
             saves: saves::Page::default(),
+            dlss: dlss::Row::default(),
+            update: update::Page::default(),
             running: None,
+            cachemove: None,
         };
         let b = app.builder();
         let rt = (12, 10, 756, 30);
@@ -515,6 +593,8 @@ fn main() {
         app.put(usize::MAX, b.button("Reset settings...", r, ID_RESET), r);
         let r = (282, 548, 110, 36);
         app.put(usize::MAX, b.button("Open logs", r, ID_LOGS), r);
+        let r = (400, 548, 110, 36);
+        app.put(usize::MAX, b.button("Uninstall...", r, ID_UNINSTALL), r);
         // (At the row's right end.)
         let r = (614, 548, 150, 36);
         app.put(usize::MAX, b.button("Join the Discord", r, ID_DISCORD), r);
@@ -523,6 +603,7 @@ fn main() {
         game::build(&mut app);
         display::build(&mut app);
         shaders::build(&mut app);
+        update::build(&mut app);
         let first = arg("--page").and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).min(3);
         SendMessageW(app.tabs, TCM_SETCURSEL, first, 0);
         app.show_page(first);
@@ -536,11 +617,28 @@ fn main() {
             shaders::start_check(&app);
             SetTimer(hwnd, shaders::CHECK_TIMER, 500, None);
         }
+        // (A newer release asked for at every start, the player's check box allowing.)
+        if arg("--shot").is_none() {
+            update::start_check(&app);
+        }
         // `--shot <file>`: each page as <file>-<page>.png, then exit (layout checks).
         let shot = arg("--shot").map(PathBuf::from);
         APP.with(|a| *a.borrow_mut() = Some(app));
-        ShowWindow(hwnd, SW_SHOW);
+        // (`DS_WINDOW_BEHIND=1`, tests on a shared desktop, as the game's: shown without taking
+        // the focus, below the other windows.)
+        if std::env::var("DS_WINDOW_BEHIND").is_ok_and(|v| v.trim() == "1") {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
         ui::redraw(hwnd);
+        // (Up: the launcher that started this one may close. Then what the update changed, once,
+        // over the shown window.)
+        if let Some(pid) = after_update {
+            update::signal_ready(pid);
+            with_app(update::after_start);
+        }
         if let Some(file) = shot {
             for n in 0..4 {
                 with_app(|app| {

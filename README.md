@@ -7,7 +7,7 @@
 
 Regaliant is an unofficial PC port of Demon's Souls (PS5). It runs the game's own PS5 program from your copy of the game, with no CPU emulation. The PS5's system libraries are reimplemented for the PC, and the game's graphics run on Vulkan. The original project targets Windows. This fork adds a native Linux build.
 
-**You need your own copy of the game.** Regaliant contains no game data, no game code and no keys, and it decrypts nothing. It needs Demon's Souls for PS5 (PPSA01341) at version 01.007.000, with its executable and two libraries decrypted. See the [install guide](docs/install.md).
+**You need your own copy of the game.** Regaliant contains no game data, no game code and no keys, and it decrypts nothing. It needs Demon's Souls for PS5 (PPSA01341, or the US release PPSA01342) at version 01.007.000, with its executable and two libraries decrypted. See the [install guide](docs/install.md).
 
 Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
 
@@ -39,17 +39,19 @@ Testing so far has been on one NVIDIA PC. The Features, Performance and Known is
 - No CPU emulation: the game's own x86-64 code runs directly on your processor.
 - A PC tab in the game's own SETTINGS screen. Most settings take effect at once.
 - Windowed, borderless or exclusive fullscreen with a choice of monitor, resolution and refresh rate.
-- 16:9, 16:10, 21:9 and 32:9 without stretching. A wider screen shows more to the sides.
+- 16:9, 16:10, 21:9 and 32:9 without stretching. A wider screen shows more to the sides, and the HUD can stay in a 16:9 or 21:9 area.
 - HDR output through the game's own HDR mode.
-- NVIDIA DLSS, AMD FSR and Intel XeSS as anti-aliasing, fed the game's own motion vectors and jitter. DLSS needs your own copy of NVIDIA's DLSS file.
+- NVIDIA DLSS, AMD FSR and Intel XeSS, fed the game's own motion vectors and jitter: upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which the launcher can download for you.
+- Every language of the game's releases, Thai, Korean and Chinese included.
 - Render scale, sharpening, quality presets, geometry detail, shadow distance, texture filtering, bloom and vignette.
 - A frame rate limit of 30, 60 or uncapped. The game keeps its normal speed at any frame rate.
+- A performance overlay with the frame rate, its 1% and 0.1% lows, and the CPU, GPU and memory use.
 - Even frame pacing at any refresh rate, with G-SYNC and FreeSync.
 - Keyboard and mouse with raw mouse look, a mouse pointer in menus and prompts for the keys you bound. Every key can be changed in the game.
 - Xbox and PlayStation controllers with their own button prompts. A DualSense works directly over USB or Bluetooth, without Steam Input.
 - 5.1 and 7.1 sound, and headphone output of the game's 3D sound, also through Windows Sonic or Dolby Atmos for Headphones.
 - Trophies as achievements with a pop-up and a list.
-- A launcher that checks your game files, sets the display before the game starts, prepares the shaders ahead (the game plays itself in the background, hidden and silent, once: about an hour on a fast PC, longer on others), backs up and restores saves, and offers a safe mode.
+- A launcher that checks your game files, sets the display before the game starts, prepares the shaders ahead (the game plays itself in the background, hidden and silent, once: about an hour on a fast PC, longer on others), backs up, restores and imports saves, offers a safe mode, and updates Regaliant when you choose.
 - The game can also be one .zar archive, about two thirds of the folder's size and read in place. The launcher makes one from your game folder ([what you trade](docs/install.md#save-disk-space-with-a-zar-archive)).
 
 ## Performance

@@ -1,5 +1,100 @@
 # Changelog
 
+## 0.1.10
+
+- The US release (PPSA01342, version 1.07) is supported.
+- DLSS is offered again where it was missing, and no longer ends the game at start on some PCs.
+- GTX 10-series cards start again (issue #34).
+- Fewer shader stutters and less memory: prepared shaders load faster, each level's are made
+  while it loads, and unused ones are freed when memory runs low (issue #38).
+- A shorter shader preparation, after driver updates too.
+- The Shaders page can move prepared shaders and logs to another drive (issues #19 and #41).
+- HUD Area keeps the HUD in a 16:9 or 21:9 area on wide screens (issue #33).
+- Language Region offers the game's other language lists, with Thai, Korean and Chinese
+  (issue #29).
+- 6 GB cards no longer lose the graphics device, and large textures are drawn at half resolution
+  there instead of turning black (issue #27).
+- The game recovers on its own when the graphics driver stops showing frames (issue #1).
+- Fewer sound dropouts in busy moments (issue #5).
+- A rare one-frame black flash over the top half of the picture is fixed.
+
+## 0.1.9
+
+- The launcher checks for a new version of Regaliant at every start. When one is out, Update
+  downloads it, checks that it is a genuine Regaliant release and restarts the launcher. Nothing
+  changes until you press it, and your saves, settings and prepared shaders are kept. Until a game
+  session of the new version ends normally, Roll back puts the earlier version back. A check box
+  on the Game page turns the check off. This version still has to be installed by hand once.
+- The README's first line names the version it came with. Before, it always said 0.1.2.
+- DLSS, FSR and XeSS really upscale now. The PC tab's new Upscaling row sets how far below your
+  screen's resolution the game renders (Quality, Balanced, Performance, Ultra Performance), and
+  the upscaler fills in to your screen's resolution. Native AA keeps the full resolution. Before,
+  they only smoothed edges at the game's own render size, so they gave no frames. Motion Blur Fix
+  moved to the Graphics & Display list to make room.
+- Fixed the frame rate falling after several changes of Render Scale, Upscaling or the
+  upscaler, until a restart (issue #26). FSR and XeSS kept their working memory for every size
+  they had run at, and for an upscaler no longer chosen. It is now freed.
+- Probably fixed starts with DLSS that ended at once on some PCs, seen with an RTX 5080 beside
+  an integrated graphics chip. Code in NVIDIA's files stops when it sees a debugger, and
+  Regaliant runs the game under a helper that Windows counts as one. The game's files no longer
+  see it. If the game still ends at an error, its log now says where.
+- Graphics & Display has a Performance Overlay. In the bottom-right corner it shows the frame
+  rate and its 1% and 0.1% lows, the CPU use of the game's busiest thread, the GPU's use, clock
+  and video memory, and memory. Frame Rate shows the first line only.
+- Uninstall no longer removes the launcher's own file through a hidden command. Antivirus
+  programs flag that method as malware, and Kaspersky reported 0.1.8's launcher (issue #11). After
+  an uninstall the launcher now shows its folder for you to delete.
+- The launcher's Display page can download NVIDIA's DLSS file. It fetches it from NVIDIA's own
+  DLSS SDK on GitHub after you accept NVIDIA's license, and checks it is NVIDIA's file as
+  released. Copying your own file still works.
+- Saves made in another program can be brought over now. The launcher's Saves page has Import
+  saves: choose the folder that holds them, such as that program's own folder or a decrypted PS5
+  save. Saves copied into the save folder by hand are found at the next start too. Before, only
+  the PS5 Saves folder was read, and saves copied in by hand were not seen. The saves an import
+  replaces are kept as backups.
+
+## 0.1.8
+
+- Fixed the washed-out, too bright picture with ghosting and black blotches at Render Scale
+  100% on a 4K screen (issue #6). Above 2048 lines two of the game's render targets share one
+  compression block, and Regaliant sometimes cleared only one of them. A clear now reaches both,
+  so the full 2160 lines render right.
+- Fixed white specks like stars in the sky on RTX 50-series cards. Regaliant handled one of the
+  game's shader rules for invalid numbers differently from the console, and those cards keep
+  such numbers where others drop them. After the update the launcher prepares the shaders once
+  more.
+- Fixed the character preview in character creation and the equipment menu showing in a corner
+  of the screen, at the screen's edge or dark when Render Scale is set to a percentage or the
+  screen is wider than 16:9 (issue #1). The menus took their render size from the game's own mode
+  table instead of the size Regaliant renders at.
+- Changing Render Scale or Visual Mode, resizing the window or switching between the window and
+  fullscreen no longer keeps the old size's render images in video memory until the game restarts (issue #1).
+  Each change kept another set, up to about 1 GB at 4K, and the game then had to load its
+  textures again and again, which made it stutter.
+- Fixed the game closing at every start with some DLSS files (`nvngx_dlss.dll`). The check
+  before DLSS loads now also asks DLSS whether it supports your card, the step that crashed,
+  and a start that ends before DLSS has drawn its first frame is counted. A DLSS file that
+  crashes is left out, and the game starts with its own TAA.
+- Fixed "status 10" at every start on PCs where Windows itself puts a few thread stacks into
+  the memory range the game needs (issue #15). The game now leaves those few megabytes out and
+  starts.
+- Fixed the Tool Belt not opening (the touch pad, or View on an Xbox controller), from any
+  controller, keyboard or mouse. The game asks which half of the touch pad was pressed, and no
+  finger was reported. The left half opens the Tool Belt by default, the new binding "Touch Pad
+  Right" presses the right half, and a PlayStation controller's own touch pad presses the half
+  you touch.
+- On PCs with integrated graphics beside the graphics card, other programs' video memory was
+  counted on both, which could make the game drop textures early. Only the card the game uses
+  counts now.
+- Quit Game where a PC game has one. The title menu has EXIT GAME after Settings and Gallery, in
+  the game's own words and look in every language. In game, the PC page of SETTINGS ends with Save and Quit
+  to Desktop, a copy of the game's own Save and Exit Game button: the game saves and leaves for
+  the title as its own button does, then Regaliant closes. Quitting, and closing the window,
+  wait for a save the game is still writing.
+- The launcher has an Uninstall button (issue #19). It removes Regaliant's program files,
+  prepared shaders, logs and settings, never your game files or add-ons, and asks before
+  deleting your saves.
+
 ## 0.1.7
 
 - Fixed the crash with Aspect Ratio 21:9 or 32:9 and Visual Mode Cinematic, also at every

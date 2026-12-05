@@ -1,4 +1,4 @@
-//! Guest virtual memory.
+﻿//! Guest virtual memory.
 //!
 //! The PS4 address range used by the guest is reserved once in the host process
 //! and pages are committed/decommitted at 4 KiB granularity inside it, so guest
@@ -1053,9 +1053,177 @@ pub fn reserve_guest_range_early() {
         }
         reserve_guest_range_once();
         if RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
+            cuda_guard_start();
             return;
         }
     }
+}
+
+/// CUDA's window (FINDINGS.md 2026-12-01 "CUDA's window"): NVIDIA's driver starts CUDA inside
+/// vkCreateDevice when VK_NVX_binary_import is on (DLSS needs it, so every start on an NVIDIA card
+/// with DLSS installed), and CUDA takes a block of at least 4 GiB on a 4 GiB boundary at or above
+/// 8 GiB, or the driver ends the process inside vkCreateDevice. The guest range takes 16 GiB to
+/// 8 TiB, and the process's other memory fills the address space bottom-up (the heap's segments,
+/// hinted into the guest range, land low too), so only [8, 12) and [12, 16) GiB can hold that
+/// block, and on a player's laptop both were taken by the device's creation (every start ended
+/// there, with RivaTuner's layer on the stack). The window is reserved at the start beside the
+/// guest range, so nothing else of the process lands in it, and opened only around the calls that
+/// start CUDA (`with_cuda_window`), until CUDA's block is there. With it a spare of up to 2 GiB
+/// below 8 GiB: the driver reserves ~1 GiB bottom-up inside vkCreateDevice before CUDA's block,
+/// which went into the window when nothing below 8 GiB was free (`DS_SIM_LOW_VA=16`: CUDA then
+/// took [12, 16) GiB); released with the window, the spare takes it instead.
+const CUDA_LO: u64 = 0x2_0000_0000; // 8 GiB
+const CUDA_HI: u64 = GUEST_BASE; // 16 GiB
+const CUDA_BLOCK: u64 = 0x1_0000_0000; // 4 GiB
+const CUDA_SPARE: u64 = 0x8000_0000; // 2 GiB
+/// The guard's pieces (base, size), kept without allocating: the window's free runs, then the
+/// spare.
+const CUDA_PIECES: usize = 16;
+static CUDA_GUARD: [std::sync::atomic::AtomicU64; 2 * CUDA_PIECES] = [const { std::sync::atomic::AtomicU64::new(0) }; 2 * CUDA_PIECES];
+static CUDA_GUARD_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The guard was made at the start (the bytes it held then: `CUDA_AT_START`).
+static CUDA_MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CUDA_AT_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// CUDA's block is there: the window is the process's like any other memory from then on.
+static CUDA_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The guard, once, beside the guest range (`reserve_guest_range_early`). Allocates nothing.
+fn cuda_guard_start() {
+    if CUDA_MADE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    CUDA_AT_START.store(cuda_guard_make(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Reserves the window's free runs and the spare (at most `CUDA_PIECES` pieces): the window's
+/// bytes held. Allocates nothing.
+fn cuda_guard_make() -> u64 {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let query = |a: u64| {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        (unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0).then(|| (info.BaseAddress as u64, info.BaseAddress as u64 + info.RegionSize as u64, info.State == MEM_FREE))
+    };
+    let mut n = CUDA_GUARD_N.load(Relaxed);
+    let keep = |s: u64, len: u64, n: &mut usize| {
+        if *n < CUDA_PIECES && len > 0 && !unsafe { VirtualAlloc(s as _, len as usize, MEM_RESERVE, PAGE_NOACCESS) }.is_null() {
+            CUDA_GUARD[2 * *n].store(s, Relaxed);
+            CUDA_GUARD[2 * *n + 1].store(len, Relaxed);
+            *n += 1;
+            return len;
+        }
+        0
+    };
+    let mut total = 0;
+    let mut a = CUDA_LO;
+    while a < CUDA_HI {
+        let Some((start, end, free)) = query(a) else { break };
+        if free {
+            // (Free runs start and end on the 64 KiB allocation granularity.)
+            let (s, e) = (start.max(CUDA_LO), end.min(CUDA_HI));
+            total += keep(s, e - s, &mut n);
+        }
+        a = end.max(a + 0x1_0000);
+    }
+    // The spare: the top of the largest free run in [4, 8) GiB, up to `CUDA_SPARE` of it (the low
+    // 4 GiB left alone: some software needs addresses there).
+    let (mut best, mut top) = (0u64, 0u64);
+    let mut a = 0x1_0000_0000;
+    while a < CUDA_LO {
+        let Some((start, end, free)) = query(a) else { break };
+        let (s, e) = (start.max(0x1_0000_0000), end.min(CUDA_LO));
+        if free && e - s > best {
+            (best, top) = (e - s, e);
+        }
+        a = end.max(a + 0x1_0000);
+    }
+    let len = best.min(CUDA_SPARE);
+    keep(top - len, len, &mut n);
+    CUDA_GUARD_N.store(n, Release);
+    total
+}
+
+/// Releases the guard's pieces.
+fn cuda_guard_drop() {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    let n = CUDA_GUARD_N.swap(0, AcqRel);
+    for i in 0..n {
+        unsafe { VirtualFree(CUDA_GUARD[2 * i].load(Relaxed) as _, 0, MEM_RELEASE) };
+    }
+}
+
+/// CUDA's block once it is there: a reservation of 4 GiB or more starting on a 4 GiB boundary of
+/// the window (its base and size; asked while the guard's own pieces are released).
+fn cuda_block() -> Option<(u64, u64)> {
+    let query = |a: u64| {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        (unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0).then_some(info)
+    };
+    let mut b = CUDA_LO;
+    while b < CUDA_HI {
+        if let Some(info) = query(b).filter(|i| i.State != MEM_FREE && i.AllocationBase as u64 == b) {
+            // (Its size: its regions' together, parts of it may be committed.)
+            let mut end = info.BaseAddress as u64 + info.RegionSize as u64;
+            while let Some(i) = query(end).filter(|i| i.State != MEM_FREE && i.AllocationBase as u64 == b) {
+                end = i.BaseAddress as u64 + i.RegionSize as u64;
+            }
+            if end - b >= CUDA_BLOCK {
+                return Some((b, end - b));
+            }
+        }
+        b += CUDA_BLOCK;
+    }
+    None
+}
+
+/// Runs `f`, a call that may start CUDA (the game's vkCreateDevice with DLSS's extensions; NGX's
+/// start on a driver that would start CUDA later), with CUDA's window free (`CUDA_LO`), and keeps
+/// the window again afterwards unless CUDA's block is there by then. Once it is, a plain call.
+pub fn with_cuda_window<R>(why: &str, f: impl FnOnce() -> R) -> R {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _l = LOCK.lock();
+    if CUDA_DONE.load(Acquire) || !CUDA_MADE.load(Acquire) {
+        return f();
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let (below, _, _) = free_in(0x1_0000, CUDA_LO);
+    let spare = {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = CUDA_GUARD_N.load(Relaxed);
+        (0..n).map(|i| (CUDA_GUARD[2 * i].load(Relaxed), CUDA_GUARD[2 * i + 1].load(Relaxed))).find(|&(s, _)| s < CUDA_LO).map_or(0, |(_, len)| len)
+    };
+    cuda_guard_drop();
+    let r = f();
+    match cuda_block() {
+        Some((b, n)) => {
+            CUDA_DONE.store(true, Release);
+            crate::info!(
+                "address space: CUDA's block {b:#x}+{:.2} GiB made in {why} (its 8-16 GiB window kept free since the start; below 8 GiB {:.2} GiB free then and a spare of {:.2} GiB for the call's own memory)",
+                gib(n),
+                gib(below),
+                gib(spare)
+            );
+        }
+        None => {
+            let back = cuda_guard_make();
+            crate::debug!("address space: no CUDA block after {why}: its window kept again ({:.2} GiB)", gib(back));
+        }
+    }
+    r
+}
+
+/// The address space at the start (`note_address_space`): CUDA's window's guard.
+fn cuda_note() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !CUDA_MADE.load(Relaxed) {
+        return String::new();
+    }
+    let held = CUDA_AT_START.load(Relaxed);
+    format!(
+        "; the 8-16 GiB window CUDA needs (DLSS) kept free until the GPU starts it: {:.2} GiB of it{}",
+        held as f64 / (1u64 << 30) as f64,
+        if held == CUDA_HI - CUDA_LO { "" } else { " (the rest held before the start)" }
+    )
 }
 
 /// Whether the guest range is reserved (`reserve_guest_range_early`): the heap uses Windows'
@@ -1067,11 +1235,20 @@ pub fn guest_range_reserved() -> bool {
 /// One attempt at the whole range (`reserve_guest_range_early`).
 fn reserve_guest_range_once() {
     let size = (GUEST_END - GUEST_BASE) as usize;
-    // (`DS_SIM_OCCUPIED=1`, a test: 64 KiB of the range taken first, as another program's
-    // module or memory took part of it on a player's PC (issue #15): the start then ends with
-    // status 10, naming the region.)
-    if env_is("DS_SIM_OCCUPIED", "1") {
-        unsafe { VirtualAlloc((GUEST_BASE + 0x1000_0000) as _, 0x1_0000, MEM_RESERVE, PAGE_NOACCESS) };
+    // (`DS_SIM_OCCUPIED`, a test: part of the range taken first, as another program's module or
+    // Windows' own threads' stacks took part of it on players' PCs (issue #15): `1` 64 KiB at
+    // 16.25 GiB, `0x<address>` 64 KiB there, both left out since 2026-11-25 night
+    // (`reserve_around_holes`); `big` 8 GiB, more than is left out: the start ends with status
+    // 10, naming the region.)
+    let sim = if env_is("DS_SIM_OCCUPIED", "1") {
+        Some((GUEST_BASE + 0x1000_0000, 0x1_0000u64))
+    } else if env_is("DS_SIM_OCCUPIED", "big") {
+        Some((GUEST_BASE + 0x1000_0000, 8u64 << 30))
+    } else {
+        env_hex("DS_SIM_OCCUPIED").filter(|a| (GUEST_BASE..GUEST_END - 0x1_0000).contains(a)).map(|a| (a & !0xFFFF, 0x1_0000u64))
+    };
+    if let Some((a, n)) = sim {
+        unsafe { VirtualAlloc(a as _, n as usize, MEM_RESERVE, PAGE_NOACCESS) };
         crate::platform::memory_diagnostics::sim_module();
     }
     // Section-backed guest memory (no write watching: views have none).
@@ -1081,17 +1258,19 @@ fn reserve_guest_range_once() {
     }
     // The mixed range (`mixed`): one placeholder, windows made at first use.
     if !env_is("DS_MIXED", "0") && !env_is("DS_WRITE_WATCH", "0") {
+        if let Some(s) = env_u32("DS_MIXED_SHIFT").filter(|s| (MIXED_MIN_SHIFT..=30).contains(s)) {
+            MIXED_SHIFT.store(s, std::sync::atomic::Ordering::Relaxed);
+        }
         let p = unsafe { VirtualAlloc2(std::ptr::null_mut(), GUEST_BASE as _, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
-        if !p.is_null() {
-            if let Some(s) = env_u32("DS_MIXED_SHIFT").filter(|s| (MIXED_MIN_SHIFT..=30).contains(s)) {
-                MIXED_SHIFT.store(s, std::sync::atomic::Ordering::Relaxed);
-            }
+        // (Part of the range held already: the rest reserved around the windows it touches.)
+        let err = if p.is_null() { last_error() } else { 0 };
+        if !p.is_null() || reserve_around_holes() {
             MIXED.store(true, std::sync::atomic::Ordering::Release);
             WRITE_WATCH.store(true, std::sync::atomic::Ordering::Release);
             RESERVED_EARLY.store(true, std::sync::atomic::Ordering::Release);
             return;
         }
-        WRITE_WATCH_ERROR.store(last_error(), std::sync::atomic::Ordering::Release);
+        WRITE_WATCH_ERROR.store(err, std::sync::atomic::Ordering::Release);
     }
     if !env_is("DS_WRITE_WATCH", "0") {
         let p = unsafe { VirtualAlloc(GUEST_BASE as _, size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS) };
@@ -1107,6 +1286,160 @@ fn reserve_guest_range_once() {
         RESERVED_EARLY.store(true, std::sync::atomic::Ordering::Release);
     }
 }
+
+/// `DS_SIM_LOW_VA=<GiB>` (a test, 1-64): that much address space reserved bottom-up in 64 MiB
+/// pieces right after the guest range, as the process's own growth before its Vulkan device takes
+/// it on some PCs (the heap's segments, hinted into the guest range, land low; other modules and
+/// drivers add theirs): on a player's laptop the 8-16 GiB window CUDA needs was full by the
+/// device's creation, and NVIDIA's driver ended the process inside vkCreateDevice (FINDINGS.md
+/// 2026-12-01 "CUDA's window"). [GiB asked, bytes placed below 16 GiB, bytes placed above.]
+static SIM_LOW_VA: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `DS_SIM_LOW_VA` (`SIM_LOW_VA`). Allocates nothing.
+fn sim_low_va() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(gib) = env_u32("DS_SIM_LOW_VA").filter(|g| (1..=64).contains(g)) else { return };
+    let want = (gib as u64) << 30;
+    let piece = 64u64 << 20;
+    let (mut low, mut high) = (0u64, 0u64);
+    while low + high < want {
+        let p = unsafe { VirtualAlloc(std::ptr::null(), piece as usize, MEM_RESERVE, PAGE_NOACCESS) };
+        if p.is_null() {
+            break;
+        }
+        if (p as u64) < GUEST_BASE {
+            low += piece;
+        } else {
+            high += piece;
+        }
+    }
+    SIM_LOW_VA[0].store(gib as u64, Relaxed);
+    SIM_LOW_VA[1].store(low, Relaxed);
+    SIM_LOW_VA[2].store(high, Relaxed);
+}
+
+/// Free address space in [lo, hi): (bytes, the largest run's size and base).
+fn free_in(lo: u64, hi: u64) -> (u64, u64, u64) {
+    let (mut total, mut big, mut at) = (0u64, 0u64, 0u64);
+    let mut a = lo;
+    while a < hi {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let (start, end) = (info.BaseAddress as u64, info.BaseAddress as u64 + info.RegionSize as u64);
+        if info.State == MEM_FREE {
+            let (s, e) = (start.max(lo), end.min(hi));
+            total += e - s;
+            if e - s > big {
+                (big, at) = (e - s, s);
+            }
+        }
+        a = end.max(a + 0x1_0000);
+    }
+    (total, big, at)
+}
+
+/// The address space below the guest range, once the log exists (with `DS_SIM_LOW_VA`'s pieces).
+pub fn note_address_space() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let (low, big, at) = free_in(0x1_0000, GUEST_BASE);
+    let sim = SIM_LOW_VA[0].load(Relaxed);
+    let sim = if sim == 0 {
+        String::new()
+    } else {
+        format!(" (`DS_SIM_LOW_VA={sim}`: {:.2} GiB taken below 16 GiB, {:.2} GiB above the guest range)", gib(SIM_LOW_VA[1].load(Relaxed)), gib(SIM_LOW_VA[2].load(Relaxed)))
+    };
+    crate::info!("address space: {:.2} GiB free below 16 GiB, the largest run {:.2} GiB at {at:#x}{sim}{}", gib(low), gib(big), cuda_note());
+}
+
+/// The process's committed memory by area (issue #38: players ran out of commit with 40-44 GB of it
+/// the game's, and the log said nothing of where it went): Windows' private usage and working set,
+/// then the committed pages by kind and place: private ones inside the guest range, below it and
+/// above it (the heap's segments, the drivers' and the port's own allocations), mapped sections and
+/// modules. A line every two minutes (`start_commit_census`) and in the end's summary.
+#[cfg(target_os = "linux")]
+pub fn commit_census() -> String {
+    // (Linux: the kernel's own account of the process, `/proc/self/status`.)
+    let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |k: &str| st.lines().find_map(|l| l.strip_prefix(k)).and_then(|r| r.trim().trim_end_matches(" kB").trim().parse::<u64>().ok()).unwrap_or(0);
+    let gib = |k: u64| k as f64 / (1u64 << 20) as f64;
+    format!("memory: resident {:.2} GiB (anonymous {:.2}, file {:.2}, shared {:.2}), virtual {:.2} GiB (Linux)", gib(kb("VmRSS:")), gib(kb("RssAnon:")), gib(kb("RssFile:")), gib(kb("RssShmem:")), gib(kb("VmSize:")))
+}
+
+#[cfg(windows)]
+pub fn commit_census() -> String {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let t0 = std::time::Instant::now();
+    let (mut guest, mut low, mut high, mut mapped, mut image, mut regions) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    // (`DS_MEM_TOP=1`, diagnosis: the largest committed allocations outside the guest range, by
+    // their allocation base: (committed bytes, regions, the protections seen).)
+    let top_wanted = env_is("DS_MEM_TOP", "1");
+    let mut by_base: std::collections::HashMap<u64, (u64, u32, u32)> = std::collections::HashMap::new();
+    let mut a: u64 = 0x1_0000;
+    let top: u64 = 0x7FFF_FFFE_0000;
+    while a < top {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(a as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let (start, size) = (info.BaseAddress as u64, info.RegionSize as u64);
+        regions += 1;
+        if info.State == MEM_COMMIT {
+            if top_wanted && !(GUEST_BASE..GUEST_END).contains(&start) && info.Type != MEM_IMAGE {
+                let e = by_base.entry(info.AllocationBase as u64).or_insert((0, 0, 0));
+                e.0 += size;
+                e.1 += 1;
+                e.2 |= info.Protect;
+            }
+            match info.Type {
+                MEM_PRIVATE if (GUEST_BASE..GUEST_END).contains(&start) => guest += size,
+                MEM_PRIVATE if start < GUEST_BASE => low += size,
+                MEM_PRIVATE => high += size,
+                MEM_MAPPED => mapped += size,
+                _ => image += size,
+            }
+        }
+        a = (start + size).max(a + 0x1000);
+    }
+    let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) } != 0;
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let top = if top_wanted {
+        let mut v: Vec<(u64, (u64, u32, u32))> = by_base.into_iter().collect();
+        v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        let n = v.len();
+        let shown: Vec<String> = v.iter().take(16).map(|(b, (c, r, p))| format!("{b:#x} {:.0} MiB ({r} regions, protect {p:#x})", *c as f64 / (1u64 << 20) as f64)).collect();
+        let small: u64 = v.iter().filter(|(_, (c, _, _))| *c < (16 << 20)).map(|(_, (c, _, _))| *c).sum();
+        format!("; largest of {n} allocations outside the guest range: {}; those under 16 MiB {:.2} GiB together", shown.join(", "), gib(small))
+    } else {
+        String::new()
+    };
+    format!(
+        "memory: private commit {:.2} GiB, working set {:.2} GiB (Windows); committed: guest range {:.2} GiB, below it {:.2}, above it {:.2}, mapped sections {:.2}, modules {:.2} ({regions} regions, {} ms){top}",
+        if ok { gib(c.PrivateUsage as u64) } else { f64::NAN },
+        if ok { gib(c.WorkingSetSize as u64) } else { f64::NAN },
+        gib(guest),
+        gib(low),
+        gib(high),
+        gib(mapped),
+        gib(image),
+        t0.elapsed().as_millis()
+    )
+}
+
+/// `commit_census` every two minutes (a thread of its own; nothing else waits for it).
+pub fn start_commit_census() {
+    let _ = std::thread::Builder::new().name("mem-census".into()).spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        crate::info!("{}", commit_census());
+        crate::info!("{}", crate::gpu::vk::mem_owners_line());
+    });
+}
+
 
 /// VirtualAlloc's MEM_WRITE_WATCH and GetWriteWatch's WRITE_WATCH_FLAG_RESET
 /// (not named by windows-sys).
@@ -1137,6 +1470,163 @@ const MIXED_MIN_SHIFT: u32 = 21;
 const MIXED_MAX_WINDOWS: usize = ((GUEST_END - GUEST_BASE) >> MIXED_MIN_SHIFT) as usize;
 /// The windows made (their allocation in place), a bit each.
 static MIXED_MADE: [std::sync::atomic::AtomicU64; MIXED_MAX_WINDOWS.div_ceil(64)] = [const { std::sync::atomic::AtomicU64::new(0) }; MIXED_MAX_WINDOWS.div_ceil(64)];
+/// Windows of the mixed range left out at the reservation, a bit each: other memory of the
+/// process sat in them (issue #15, 2026-11-25: on a player's PC the stacks of Windows' own
+/// threads lay inside the range at every start, and the start ended with status 10). The guest
+/// map holds them as taken (`note_host_holes`) and none is made (`mixed_make`).
+static MIXED_HOLES: [std::sync::atomic::AtomicU64; MIXED_MAX_WINDOWS.div_ceil(64)] = [const { std::sync::atomic::AtomicU64::new(0) }; MIXED_MAX_WINDOWS.div_ceil(64)];
+/// Windows left out (`MIXED_HOLES`) and what sat in them: (base, size, type) of at most 16
+/// regions, kept without allocating for `note_host_holes`.
+static HOLE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HOLE_OCC: [std::sync::atomic::AtomicU64; 48] = [const { std::sync::atomic::AtomicU64::new(0) }; 48];
+static HOLE_OCC_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// At most this many windows are left out (4 GiB of 64 MiB windows): more is no stray block.
+const MAX_HOLE_WINDOWS: usize = 64;
+/// The guest map's name for a window left out (`note_host_holes`; `map` never replaces one).
+const HOST_HOLE_NAME: &str = "held by the host at the start";
+/// The main module's fixed place (`MODULE_BASE`, its image and trampolines): a held window there
+/// fails the reservation as before (status 10 naming the region) instead of the module's load.
+const MODULE_SPAN: u64 = 256 << 20;
+
+/// Whether the window holding guest address `a` was left out (`MIXED_HOLES`).
+fn mixed_hole(a: u64) -> bool {
+    if !(GUEST_BASE..GUEST_END).contains(&a) {
+        return false;
+    }
+    let w = ((a - GUEST_BASE) >> mixed_shift()) as usize;
+    MIXED_HOLES[w / 64].load(std::sync::atomic::Ordering::Acquire) >> (w % 64) & 1 != 0
+}
+
+/// The mixed range reserved in pieces, one placeholder for each run of windows nothing holds
+/// yet, the windows other memory of the process holds left out (`MIXED_HOLES`). False, nothing
+/// kept: nothing held (the whole range failed for another reason), more than
+/// `MAX_HOLE_WINDOWS` windows held, or a piece failed. Allocates nothing (it may run inside the
+/// heap's first allocation).
+fn reserve_around_holes() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let win = mixed_window();
+    let shift = mixed_shift();
+    let clear = || MIXED_HOLES.iter().for_each(|b| b.store(0, Relaxed));
+    let (mut holes, mut occ) = (0usize, 0usize);
+    let mut addr = GUEST_BASE;
+    while addr < GUEST_END {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(addr as _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            clear();
+            return false;
+        }
+        let (start, end) = (info.BaseAddress as u64, info.BaseAddress as u64 + info.RegionSize as u64);
+        if info.State != MEM_FREE {
+            if occ < 16 {
+                HOLE_OCC[3 * occ].store(start, Relaxed);
+                HOLE_OCC[3 * occ + 1].store(end - start, Relaxed);
+                HOLE_OCC[3 * occ + 2].store(info.Type as u64, Relaxed);
+                occ += 1;
+            }
+            if start < MODULE_BASE + MODULE_SPAN && MODULE_BASE < end {
+                clear();
+                return false;
+            }
+            let mut w = start.max(GUEST_BASE) & !(win - 1);
+            while w < end.min(GUEST_END) {
+                let i = ((w - GUEST_BASE) >> shift) as usize;
+                if MIXED_HOLES[i / 64].fetch_or(1 << (i % 64), Relaxed) >> (i % 64) & 1 == 0 {
+                    holes += 1;
+                }
+                w += win;
+            }
+            if holes > MAX_HOLE_WINDOWS {
+                clear();
+                return false;
+            }
+        }
+        addr = end.max(addr + PAGE);
+    }
+    if holes == 0 {
+        return false;
+    }
+    let mut made = [(0u64, 0u64); MAX_HOLE_WINDOWS + 1];
+    let mut n = 0;
+    let mut w = GUEST_BASE;
+    while w < GUEST_END {
+        if mixed_hole(w) {
+            w += win;
+            continue;
+        }
+        let s = w;
+        while w < GUEST_END && !mixed_hole(w) {
+            w += win;
+        }
+        let p = unsafe { VirtualAlloc2(std::ptr::null_mut(), s as _, (w - s) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
+        if p.is_null() || n == made.len() {
+            for &(a, _) in &made[..n] {
+                unsafe { VirtualFree(a as _, 0, MEM_RELEASE) };
+            }
+            if !p.is_null() {
+                unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+            }
+            clear();
+            return false;
+        }
+        made[n] = (s, w - s);
+        n += 1;
+    }
+    HOLE_COUNT.store(holes, Relaxed);
+    HOLE_OCC_N.store(occ, Relaxed);
+    true
+}
+
+/// The windows the reservation left out (`reserve_around_holes`), once the log exists: logged
+/// with what sat in them, and entered in the guest map as taken, so no mapping is placed there.
+pub fn note_host_holes() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = HOLE_COUNT.load(Relaxed);
+    if n == 0 {
+        return;
+    }
+    let win = mixed_window();
+    let mut runs = Vec::new();
+    let mut w = GUEST_BASE;
+    while w < GUEST_END {
+        if !mixed_hole(w) {
+            w += win;
+            continue;
+        }
+        let s = w;
+        while w < GUEST_END && mixed_hole(w) {
+            w += win;
+        }
+        runs.push((s, w - s));
+    }
+    let occ: Vec<String> = (0..HOLE_OCC_N.load(Relaxed))
+        .map(|i| {
+            let (b, z, t) = (HOLE_OCC[3 * i].load(Relaxed), HOLE_OCC[3 * i + 1].load(Relaxed), HOLE_OCC[3 * i + 2].load(Relaxed) as u32);
+            let kind = match t {
+                MEM_IMAGE => "a module",
+                MEM_MAPPED => "a mapped file",
+                _ => "private memory",
+            };
+            let mut name = [0u16; 512];
+            #[cfg(windows)]
+            let len = if t == MEM_IMAGE || t == MEM_MAPPED {
+                unsafe { windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW(windows_sys::Win32::System::Threading::GetCurrentProcess(), b as _, name.as_mut_ptr(), name.len() as u32) as usize }
+            } else {
+                0
+            };
+            #[cfg(not(windows))]
+            let len = { let _ = (b, t); 0usize };
+            let file = if len > 0 { format!(" {}", users_folder_hidden(&crate::log::redact(&String::from_utf16_lossy(&name[..len.min(name.len())])))) } else { String::new() };
+            format!("{b:#x}+{z:#x} {kind}{file}")
+        })
+        .collect();
+    let list: Vec<String> = runs.iter().map(|&(s, z)| format!("{s:#x}+{z:#x}")).collect();
+    crate::info!("mem: the guest range is reserved around {n} window(s) of {} MiB that other memory of this process held at the start ({}); held there: {}", win >> 20, list.join(", "), occ.join("; "));
+    let mut st = MEM.lock();
+    for &(s, z) in &runs {
+        st.vmas.insert(s, Vma { start: s, size: z, kind: VmaKind::Reserved, prot: 0, phys: 0, mtype: 0, name: HOST_HOLE_NAME.to_string(), slots: 0, off: 0, born: 0 });
+    }
+}
+
 /// Serializes the making of windows.
 static MIXED_LOCK: Mutex<()> = Mutex::new(());
 /// [windows made, failures to make one, host calls split at a window
@@ -1182,6 +1672,30 @@ fn env_u32(name: &str) -> Option<u32> {
     Some(v)
 }
 
+/// Environment variable `name` (ASCII) as a hexadecimal number (`0x` first), read without
+/// allocating (`env_is`).
+fn env_hex(name: &str) -> Option<u64> {
+    use crate::platform::os::Win32::System::Environment::GetEnvironmentVariableW;
+    let mut n = [0u16; 64];
+    if name.len() >= n.len() {
+        return None;
+    }
+    for (d, c) in n.iter_mut().zip(name.bytes()) {
+        *d = c as u16;
+    }
+    let mut buf = [0u16; 24];
+    let len = unsafe { GetEnvironmentVariableW(n.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len < 3 || len >= buf.len() || buf[0] != '0' as u16 || (buf[1] | 0x20) != 'x' as u16 {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in &buf[2..len] {
+        let d = (c as u8 as char).to_digit(16).filter(|_| c < 128)? as u64;
+        v = v.checked_mul(16)?.checked_add(d)?;
+    }
+    Some(v)
+}
+
 /// The mixed guest range is on (unless `DS_MIXED=0`; set at the reservation).
 pub fn mixed() -> bool {
     MIXED.load(std::sync::atomic::Ordering::Acquire)
@@ -1203,6 +1717,12 @@ fn mixed_make(a: u64, e: u64) -> Result<(), u32> {
     let win = mixed_window();
     let mut w = a & !(win - 1);
     while w < e {
+        // (Left out at the reservation: other memory of the process is in it.)
+        if mixed_hole(w) {
+            MIXED_STATS[1].fetch_add(1, Ordering::Relaxed);
+            crate::warn!("mem: the guest range's window {w:#x} was left out at the start (other memory of the process is in it): no mapping there");
+            return Err(487);
+        }
         if !mixed_made(w) && !view_window(w) {
             let _g = MIXED_LOCK.lock();
             if !mixed_made(w) {
@@ -1948,7 +2468,9 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
 pub fn reserve_guest_range() -> Result<(), String> {
     // (Tried again for up to a second at the first allocation: `reserve_guest_range_early`.)
     reserve_guest_range_early();
-    if !RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
+    if RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
+        sim_low_va();
+    } else {
         let err = last_error();
         // Find what occupies the range for a useful diagnostic: each region's kind and, for a
         // module or a mapped file, its file (it names the program that put it there).
@@ -3023,6 +3545,11 @@ impl MemState {
             return Err(MemError::Invalid);
         }
         let existing = self.overlapping(addr, addr + size);
+        // (A window other memory of the process held at the start is never mapped over: its
+        // window cannot be made, `mixed_make`; the review of 2026-11-25 night.)
+        if existing.iter().any(|v| v.kind == VmaKind::Reserved && v.name == HOST_HOLE_NAME) {
+            return Err(MemError::Busy);
+        }
         if kind == VmaKind::Direct {
             // Diagnostics: contents the console would keep.
             let same = existing

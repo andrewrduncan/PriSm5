@@ -225,13 +225,24 @@ pub fn max_reconvergence() -> bool {
 /// is made, with the widths the device allows (bit 0: 16, bit 1: 32, bit 2: 64).
 static NAN_PRESERVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The widths the device lets a module declare SignedZeroInfNanPreserve for, whether or not the
+/// translated shaders declare it (the NaN rules check runs both ways: `reconv::nan_check`).
+static NAN_OFFERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The widths the device offers for SignedZeroInfNanPreserve (bit 0: 16, bit 1: 32, bit 2: 64).
+pub fn nan_preserve_offered() -> u32 {
+    NAN_OFFERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether every translated shader declares `SignedZeroInfNanPreserve` (SPV_KHR_float_controls).
 /// Without it Vulkan lets a compiler assume that no value is a NaN or an infinity and ignore the
-/// sign of zero, so it may fold an `OpIsNan` or `OpIsInf` to false. The translation relies on
-/// them where the console's hardware does: a vertex whose position has a NaN or infinite
-/// component is moved outside the clip volume so that its primitive is dropped, as the console's
-/// clipper drops it (the title's instancing gives unused instance slots NaN positions;
-/// `translate::mem`'s position export), and v_cmp_class tests classes. On the RTX 40 series the
+/// sign of zero, so it may fold an `OpIsNan` or `OpIsInf` to false. The translation tests NaNs
+/// where the console's hardware does: a vertex whose position has a NaN or infinite component is
+/// moved outside the clip volume so that its primitive is dropped, as the console's clipper drops
+/// it (the title's instancing gives unused instance slots NaN positions; `translate::mem`'s
+/// position export), v_cmp_class tests classes, v_cmp_u / v_cmp_o and v_med3 test their inputs;
+/// since 2026-11-26 those tests read the bits (`alu::nan_bits`), which no driver can fold, and the
+/// declaration still keeps the arithmetic's NaNs (`reconv::nan_check` logs both ways). On the RTX 40 series the
 /// tests held without the declaration; before that guard the RTX 4090 drew those primitives as
 /// streaks across the tutorial's opening tunnel, and on the RTX 50 series (driver 621.24 and
 /// 621.35) players see that tunnel black with "vertex explosions" (issues #4 and #6, 2026-11-24):
@@ -295,6 +306,16 @@ pub static PRESENT_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// Whether samplers may use `MIRROR_CLAMP_TO_EDGE` (`Images::sampler`).
 pub fn mirror_clamp() -> bool {
     MIRROR_CLAMP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The device makes sparse 2D images whose unbound memory reads as zero and drops writes
+/// (`sparseResidencyImage2D`, `residencyNonResidentStrict`, on the main queue's family) and views
+/// with a least level of detail (VK_EXT_image_view_min_lod): a small card's textures without their
+/// top level (`images::top_out`, issue #27).
+static SPARSE_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn sparse_images() -> bool {
+    SPARSE_IMAGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn ctx() -> &'static Ctx {
@@ -513,6 +534,19 @@ fn init_inner() -> Result<(), String> {
         // (The design decides the translation's subgroup modes: `shaders::plain_modes`.)
         let checked = modes_checked_on(props.vendor_id, props.device_id);
         SUBGROUP_MODES_CHECKED.store(checked, std::sync::atomic::Ordering::Relaxed);
+        // (The card's adapter id: other programs' video memory is counted on this card only,
+        // `hostload`; a PC with an integrated GPU beside it lists both, and their sum read 40-68 GB
+        // on a 12 GB card, issue #5 and a Discord report of 2026-11-25.)
+        {
+            let mut idp = vk::PhysicalDeviceIDProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut idp);
+            instance.get_physical_device_properties2(pdev, &mut p2);
+            if idp.device_luid_valid == vk::TRUE {
+                crate::hostload::set_adapter_luid(idp.device_luid);
+            }
+            // (NVIDIA's NVML names the same card by this id: the overlay's GPU figures.)
+            crate::perfhud::set_device(props.vendor_id, idp.device_uuid);
+        }
         crate::info!(
             "Vulkan device ids: PCI {:04x}:{:04x}; the translation's subgroup modes {} (DS_PLAIN_MODES=1 or 0 overrides)",
             props.vendor_id,
@@ -550,6 +584,8 @@ fn init_inner() -> Result<(), String> {
         // (Two queues of the graphics family when it has them: the second for the hidden
         // present, `Ctx::present_queue`.)
         let prio2 = [1.0f32, 0.5];
+        // (With Streamline's queues too, frame generation's: `up_dev` below.)
+        let mut prio_all: Vec<f32> = Vec::new();
         // (`DS_PRESENT_QUEUE=0`: one queue, as on a device with one in that family: a test.)
         let gfx_queues = if std::env::var("DS_PRESENT_QUEUE").ok().as_deref() == Some("0") { 1 } else { instance.get_physical_device_queue_family_properties(pdev).get(qf as usize).map_or(1, |q| q.queue_count) };
         let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(if gfx_queues >= 2 { &prio2[..] } else { &prio[..] })];
@@ -601,6 +637,19 @@ fn init_inner() -> Result<(), String> {
         }
         // The upscalers' device extensions and features (`super::upscale`).
         let up_dev = crate::gpu::upscale::device_needs(&instance, pdev);
+        // Streamline's own queues (frame generation's) after the port's in the graphics family.
+        let host_q = qci[0].queue_count;
+        let sl_q = up_dev.sl_graphics_queues + up_dev.sl_compute_queues;
+        if sl_q > 0 {
+            let have = instance.get_physical_device_queue_family_properties(pdev).get(qf as usize).map_or(0, |q| q.queue_count);
+            if host_q + sl_q <= have {
+                prio_all = (0..host_q + sl_q).map(|i| if i == 0 { 1.0 } else { 0.5 }).collect();
+                qci[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio_all);
+                crate::gpu::upscale::frame_generation_queues(up_dev.sl_graphics_queues, up_dev.sl_compute_queues);
+            } else {
+                crate::gpu::upscale::frame_generation_queues_missing(have, host_q + sl_q);
+            }
+        }
         for e in &up_dev.extensions {
             if !dexts.iter().any(|&x| CStr::from_ptr(x) == e.as_c_str()) {
                 dexts.push(e.as_ptr());
@@ -798,8 +847,8 @@ fn init_inner() -> Result<(), String> {
         };
         crate::info!("{sg_note}");
         // (What the driver lets a module declare about denormals, signed zeros, infinities, NaNs and
-        // rounding: translated modules declare none of it, so the driver's defaults decide; players'
-        // logs say what their design offers.)
+        // rounding: translated modules declare only the NaN preservation below, where it is on, so
+        // the driver's defaults decide the rest; players' logs say what their design offers.)
         {
             let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
@@ -815,6 +864,7 @@ fn init_inner() -> Result<(), String> {
             let preserve_default = nan_preserve_default(props.vendor_id, props.device_id);
             let on = forced.unwrap_or(preserve_default) && widths & 2 != 0;
             NAN_PRESERVE.store(if on { widths } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+            NAN_OFFERED.store(widths, std::sync::atomic::Ordering::Relaxed);
             crate::info!(
                 "Vulkan: NaN, infinity and signed-zero preservation {} ({}; DS_NAN_PRESERVE=1 or 0 overrides)",
                 if on { "declared by every translated shader" } else { "not declared" },
@@ -862,6 +912,24 @@ fn init_inner() -> Result<(), String> {
         if (super::resident::wanted() || super::fe2::wanted()) && !sparse_buffers {
             crate::warn!("front end 2 (the default), DS_RESIDENT or DS_RGM wanted but the device or the main queue family has no sparse buffers");
         }
+        // Sparse 2D images and views with a least level of detail (issue #27; `images::top_out`):
+        // on the same queue as the sparse buffers' binds.
+        let min_lod_ext = dev_has(ash::ext::image_view_min_lod::NAME);
+        let mut min_lod_supported = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
+        if min_lod_ext {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut min_lod_supported);
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let sparse_images = sparse_buffers && min_lod_ext && min_lod_supported.min_lod != 0 && {
+            let f = instance.get_physical_device_features(pdev);
+            let sp = instance.get_physical_device_properties(pdev).sparse_properties;
+            f.sparse_residency_image2_d != 0 && sp.residency_non_resident_strict != 0
+        };
+        if sparse_images {
+            dexts.push(ash::ext::image_view_min_lod::NAME.as_ptr());
+        }
+        SPARSE_IMAGES.store(sparse_images, std::sync::atomic::Ordering::Relaxed);
+        let mut min_lod_f = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
         // Storage images bound one view per mip level are indexed per
         // invocation (image_store_mip / image_load_mip).
         let core = instance.get_physical_device_features(pdev);
@@ -919,7 +987,8 @@ fn init_inner() -> Result<(), String> {
             .multi_draw_indirect(core.multi_draw_indirect != 0)
             .sample_rate_shading(core.sample_rate_shading != 0)
             .sparse_binding(sparse_buffers)
-            .sparse_residency_buffer(sparse_buffers);
+            .sparse_residency_buffer(sparse_buffers)
+            .sparse_residency_image2_d(sparse_images);
         // Image tables are indexed per invocation (non-uniform indexing).
         let mut f12_supported = vk::PhysicalDeviceVulkan12Features::default();
         let mut f11_supported = vk::PhysicalDeviceVulkan11Features::default();
@@ -945,6 +1014,12 @@ fn init_inner() -> Result<(), String> {
         // reported the samplers.)
         let mirror_clamp = f12_supported.sampler_mirror_clamp_to_edge != 0;
         MIRROR_CLAMP.store(mirror_clamp, std::sync::atomic::Ordering::Relaxed);
+        // (shaderFloat16, the 8-bit storage features and shaderInt8: no program the port makes
+        // uses them, and the upscalers ask for theirs; on where the device has them, as always,
+        // and off where it has not: until 2026-12-01 they were asked for on every card, and a
+        // GTX 1080 Ti, which has no shaderFloat16, failed vkCreateDevice: issue #34. Under an
+        // overlay's Vulkan layer that does not look at vkCreateDevice's result, such a failure
+        // was a crash in vulkan-1.dll instead: the user's log of 2026-12-01.)
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .sampler_mirror_clamp_to_edge(mirror_clamp)
             .buffer_device_address(device_addresses)
@@ -954,10 +1029,10 @@ fn init_inner() -> Result<(), String> {
             .shader_storage_image_array_non_uniform_indexing(storage_nonuniform)
             .timeline_semaphore(true)
             .scalar_block_layout(true)
-            .shader_float16(true)
-            .storage_buffer8_bit_access(true)
-            .uniform_and_storage_buffer8_bit_access(true)
-            .shader_int8(true);
+            .shader_float16(f12_supported.shader_float16 != 0)
+            .storage_buffer8_bit_access(f12_supported.storage_buffer8_bit_access != 0)
+            .uniform_and_storage_buffer8_bit_access(f12_supported.uniform_and_storage_buffer8_bit_access != 0)
+            .shader_int8(f12_supported.shader_int8 != 0);
         // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
         // library makes one at its start (the validation layer reported the feature missing,
         // 2026-11-11).
@@ -970,6 +1045,27 @@ fn init_inner() -> Result<(), String> {
         // (pipelineCreationCacheControl, required in 1.3: `pcache::pb_check` asks the driver to
         // serve a pipeline from cache data or fail.)
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty()).private_data(private_data).pipeline_creation_cache_control(true);
+        // The features the port cannot do without, checked before the device is made: one the
+        // card or its driver lacks is named, and vkCreateDevice is not tried (its failure under
+        // some overlays' layers ends the process).
+        {
+            let mut s13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut s13);
+            instance.get_physical_device_features2(pdev, &mut f2);
+            let need = [
+                ("timelineSemaphore", f12_supported.timeline_semaphore),
+                ("scalarBlockLayout", f12_supported.scalar_block_layout),
+                ("dynamicRendering", s13.dynamic_rendering),
+                ("synchronization2", s13.synchronization2),
+                ("maintenance4", s13.maintenance4),
+                ("pipelineCreationCacheControl", s13.pipeline_creation_cache_control),
+                ("subgroupSizeControl", if subgroup32.is_empty() { vk::TRUE } else { s13.subgroup_size_control }),
+            ];
+            let lacks: Vec<&str> = need.iter().filter(|(_, v)| *v == vk::FALSE).map(|(n, _)| *n).collect();
+            if !lacks.is_empty() {
+                return Err(format!("the graphics card {device_name} or its driver lacks the Vulkan feature(s) {} that the game needs (a newer graphics driver may add them)", lacks.join(", ")));
+            }
+        }
         // Pipeline binaries (`pipeline_binaries`): VK_KHR_maintenance5 (for
         // the capture flag) and VK_KHR_pipeline_binary with its feature.
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
@@ -1059,6 +1155,9 @@ fn init_inner() -> Result<(), String> {
         if has_stats {
             dci = dci.push_next(&mut stats_f);
         }
+        if sparse_images {
+            dci = dci.push_next(&mut min_lod_f);
+        }
         if pbins {
             dci = dci.push_next(&mut m5);
             pb_feat.p_next = dci.p_next as *mut std::ffi::c_void;
@@ -1075,9 +1174,16 @@ fn init_inner() -> Result<(), String> {
             }
         }
         init_stage(3);
-        let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
+        // (CUDA's address-space window free for it: NVIDIA's driver starts CUDA here when DLSS's
+        // VK_NVX_binary_import is on, `mem::with_cuda_window`.)
+        // (On DLSS's trial while its extensions are on: `upscale::device_call`.)
+        let device = {
+            let _trial = crate::gpu::upscale::device_call();
+            crate::mem::with_cuda_window("the game's Vulkan device", || instance.create_device(pdev, &dci, None))
+        }
+        .map_err(|e| format!("vkCreateDevice: {e}"))?;
         // The upscalers get the device (Streamline's DLSS starts on a thread of its own).
-        crate::gpu::upscale::device_created(&instance, pdev, &device, qf, qci.iter().find(|q| q.queue_family_index == qf).map_or(1, |q| q.queue_count));
+        crate::gpu::upscale::device_created(&instance, pdev, &device, qf, host_q);
         // Its command functions go through deferred recording's (`defer`).
         let device = defer::install(device);
         init_stage(4);
@@ -1249,6 +1355,21 @@ impl Ctx {
 
     /// Each memory heap: size, flags and (VK_EXT_memory_budget) this
     /// process's usage against its budget, MiB.
+    /// The largest device-local heap's use by this process (VK_EXT_memory_budget; None without
+    /// it) and its size, bytes: the performance overlay's video memory (`perfhud`).
+    pub fn local_heap_use(&self) -> Option<(u64, u64)> {
+        if !self.memory_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
+        let props = p2.memory_properties;
+        let heaps = props.memory_heap_count as usize;
+        let i = (0..heaps).filter(|&i| props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| props.memory_heaps[i].size)?;
+        Some((budget.heap_usage[i], props.memory_heaps[i].size))
+    }
+
     pub fn heap_report(&self) -> String {
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut p2 = vk::PhysicalDeviceMemoryProperties2::default();
@@ -1342,6 +1463,40 @@ impl Ctx {
     /// Whether an allocation of `size` bytes in memory type `ty` is refused before any driver
     /// call: inside the refusal window (`gate_refuses`) or as on a card with less room
     /// (`sim_alloc_fails`, noted as a failure). Other heaps' types are never refused here.
+    /// Whether `size` more bytes of video memory would take this process past its budget
+    /// (VK_EXT_memory_budget; counted). The mirror's blocks and the image slabs, which have a
+    /// fallback (the guest memory's import, system memory), take that as a refusal instead of
+    /// overcommitting the card: a driver lets an allocation past the budget succeed and pages the
+    /// card's memory out meanwhile. Issue #27's 6 GB card used 6,924 MiB of its 5,994 MiB heap
+    /// (budget 5,226): its imports failed, then its device. A refusal here starts the refusal
+    /// window as a failed allocation does (`note_alloc_fail`).
+    pub fn past_budget(&self, ty: u32, size: u64) -> bool {
+        if !self.in_main_heap(ty) {
+            return false;
+        }
+        // (The budget asked of the driver at most every 20 ms: under pressure every placement
+        // over pages not yet backed asks, 294,202 refusals in a 6 GB room's walk.)
+        static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static KNOWN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = gate_clock_ms();
+        let (used, budget) = if now < AT.load(Relaxed) + 20 {
+            (KNOWN[0].load(Relaxed), KNOWN[1].load(Relaxed))
+        } else {
+            let Some((u, b)) = self.device_budget() else { return false };
+            KNOWN[0].store(u, Relaxed);
+            KNOWN[1].store(b, Relaxed);
+            AT.store(now, Relaxed);
+            (u, b)
+        };
+        let past = budget > 0 && used.saturating_add(size) > budget;
+        if past {
+            PAST_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.note_alloc_fail(ty, size);
+        }
+        past
+    }
+
     pub fn refuse_alloc(&self, ty: u32, size: u64) -> bool {
         if !self.in_main_heap(ty) {
             return false;
@@ -1386,6 +1541,85 @@ impl Ctx {
 
 /// `DS_IMPORT_LOG=1` (diagnosis): a memory allocation logged with its time, to line the
 /// driver's submission stalls up with the allocations beside them.
+/// Device memory the port allocated, by what it is for (`track_mem`; freed through
+/// `FreeTracked::free_tracked`): the census of video memory by owner (`mem_owners_line`). The
+/// device-local heap's usage beyond it is the driver's and the libraries' own (pipelines' code,
+/// the swapchain, DLSS and frame generation, the sparse mirror's tables): issue #27's session on
+/// a 6 GB card used 6,924 MiB of a 5,226 MiB budget with 1.7 GB of it named by nothing in its log.
+/// Each allocation: (its tag's file or name, its line or 0, bytes, in a device-local heap).
+static TRACKED: parking_lot::Mutex<Option<std::collections::HashMap<u64, (&'static str, u32, u64, bool)>>> = parking_lot::Mutex::new(None);
+
+/// Notes an allocation for the census: `name` for a fixed owner, else the caller's place
+/// (`alloc` and the buffer helpers are `#[track_caller]`).
+pub fn track_mem(mem: vk::DeviceMemory, name: Option<&'static str>, at: &'static std::panic::Location<'static>, size: u64, local: bool) {
+    let (tag, line) = match name {
+        Some(n) => (n, 0),
+        None => (at.file(), at.line()),
+    };
+    TRACKED.lock().get_or_insert_with(std::collections::HashMap::new).insert(vk::Handle::as_raw(mem), (tag, line, size, local));
+}
+
+/// `vkFreeMemory` with the census told (`track_mem`): every free of the port's device memory.
+pub trait FreeTracked {
+    /// # Safety
+    /// As `ash::Device::free_memory`.
+    unsafe fn free_tracked(&self, mem: vk::DeviceMemory, cb: Option<&vk::AllocationCallbacks<'_>>);
+}
+
+impl FreeTracked for ash::Device {
+    unsafe fn free_tracked(&self, mem: vk::DeviceMemory, cb: Option<&vk::AllocationCallbacks<'_>>) {
+        if mem != vk::DeviceMemory::null() {
+            if let Some(m) = TRACKED.lock().as_mut() {
+                m.remove(&vk::Handle::as_raw(mem));
+            }
+        }
+        unsafe { self.free_memory(mem, cb) };
+    }
+}
+
+/// Video memory by owner: the device-local heap's use, the port's allocations in it by owner
+/// (the largest eight; a place in the code `file:line` where no name is given), and the rest
+/// (the driver's and the libraries' own); system memory the port allocated beside it.
+pub fn mem_owners_line() -> String {
+    let mut by: std::collections::HashMap<(&'static str, u32), (u64, u64)> = std::collections::HashMap::new();
+    let (mut local, mut host, mut n) = (0u64, 0u64, 0u64);
+    if let Some(m) = TRACKED.lock().as_ref() {
+        for &(tag, line, size, dl) in m.values() {
+            n += 1;
+            if dl {
+                local += size;
+                let e = by.entry((tag, line)).or_default();
+                e.0 += size;
+                e.1 += 1;
+            } else {
+                host += size;
+            }
+        }
+    }
+    let mut v: Vec<((&'static str, u32), (u64, u64))> = by.into_iter().collect();
+    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    let parts: Vec<String> = v
+        .iter()
+        .take(8)
+        .map(|((tag, line), (bytes, count))| {
+            let name = if *line == 0 { tag.to_string() } else { format!("{}:{line}", tag.rsplit(['/', '\\']).next().unwrap_or(tag)) };
+            format!("{name} {} MiB ({count})", bytes >> 20)
+        })
+        .collect();
+    let used = CTX.get().and_then(|c| c.device_budget());
+    let (heap, rest) = match used {
+        Some((u, b)) => (format!("{} of {} MiB", u >> 20, b >> 20), format!("{} MiB", u.saturating_sub(local) >> 20)),
+        None => ("?".to_string(), "?".to_string()),
+    };
+    format!(
+        "video memory by owner: the device-local heap {heap} used; the port's {} MiB in {n} allocations ({}), the driver's and libraries' own (pipelines' code, the swapchain, DLSS, the mirror's tables) {rest}; the port's system memory for the GPU {} MiB; mirror blocks and image slabs kept within the budget {}",
+        local >> 20,
+        parts.join(", "),
+        host >> 20,
+        PAST_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 pub fn note_alloc(what: &str, size: u64, t0: std::time::Instant) {
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *LOG.get_or_init(|| std::env::var("DS_IMPORT_LOG").ok().as_deref() == Some("1")) {
@@ -1463,6 +1697,36 @@ pub fn card_size() -> u64 {
     CTX.get().map_or(0, |c| c.device_heap_size()).min(sim_vram_limit().unwrap_or(u64::MAX))
 }
 
+/// The room this process has on the card, for the choices that follow what the game can use
+/// (the small-card rules, `images::big_on_small_card`; the live pipelines' share): the card's
+/// size (`card_size`), or this process's budget when that is smaller, taken once at its first
+/// ask after the device is made. A 6 GB card reports a 5,994 MiB heap and gives a game ~5.2 GB
+/// (issue #27's RTX 3060 Laptop: a budget of 5,226 MiB): by its heap it missed `SMALL_CARD`
+/// (5,632 MiB) and kept its large images in video memory, while the simulation of it
+/// (`DS_SIM_VRAM_MIB=5226`, which lowers the card's size itself) took the small card's rules.
+/// The heaps under which the budget at start makes a card's room (`card_room`).
+const ROOM_BY_BUDGET_BELOW: u64 = 6656 << 20;
+
+pub fn card_room() -> u64 {
+    static ROOM: OnceLock<u64> = OnceLock::new();
+    let card = card_size();
+    if card == 0 {
+        return 0;
+    }
+    *ROOM.get_or_init(|| {
+        let budget = CTX.get().and_then(|c| c.device_budget()).map_or(0, |(_, b)| b);
+        // (Only a card whose heap is near the small cards' line: a 6 GB card's heap is past it,
+        // its budget is not, issue #27. An 8 GB card whose budget was low at this first moment,
+        // other programs holding memory then, took the small cards' rules for the whole session:
+        // the review of 2026-12-02.)
+        let room = if budget > 0 && card < ROOM_BY_BUDGET_BELOW { card.min(budget) } else { card };
+        if room < card {
+            crate::info!("gpu: the room on the card taken as this process's budget, {} MiB (the card's heap {} MiB)", room >> 20, card >> 20);
+        }
+        room
+    })
+}
+
 /// `DS_SIM_HOST_MIB=<n>` (a test of a PC with less memory, 2026-11-22): the budget of the heap
 /// that imported guest memory and the system-memory fallback use is at most n MiB, as on a PC
 /// whose graphics share of memory (Windows gives about half the installed memory) is that small:
@@ -1486,6 +1750,9 @@ pub fn sim_host_count_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_SIM_HOST_COUNT").ok().as_deref() == Some("1"))
 }
+
+/// The mirror's blocks and image slabs refused for passing this process's budget (`past_budget`).
+pub static PAST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Device-local allocations failed by `DS_SIM_VRAM_MIB`.
 pub static SIM_VRAM_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2022,7 +2289,10 @@ impl Ctx {
         let r = unsafe { self.device.allocate_memory(&ai, None) };
         note_alloc("system memory for want of video memory", size, t0);
         match r {
-            Ok(m) => Some((m, ty)),
+            Ok(m) => {
+                track_mem(m, Some("system memory for want of video memory"), std::panic::Location::caller(), size, self.is_local(ty));
+                Some((m, ty))
+            }
             Err(e) => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| crate::warn!("gpu: system memory for want of video memory failed ({size} bytes, memory type {ty}): {e}"));
@@ -2032,6 +2302,12 @@ impl Ctx {
         }
     }
 
+    /// Whether memory type `ty` is in a device-local heap (the census, `track_mem`).
+    pub fn is_local(&self, ty: u32) -> bool {
+        self.mem_props.memory_types.get(ty as usize).is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+    }
+
+    #[track_caller]
     pub fn alloc(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
         if self.refuse_alloc(ty, req.size) {
@@ -2044,11 +2320,15 @@ impl Ctx {
             format!("vkAllocateMemory({}): {e}", req.size)
         });
         note_alloc("memory", req.size, t0);
+        if let Ok(m) = r {
+            track_mem(m, None, std::panic::Location::caller(), req.size, self.is_local(ty));
+        }
         r
     }
 
     /// `alloc` for buffer memory: with bufferDeviceAddress the buffers bound
     /// to it may be addressed by shaders (`buffer_address`).
+    #[track_caller]
     pub fn alloc_buffer_mem(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
         if !self.device_addresses {
             return self.alloc(req, want);
@@ -2065,6 +2345,9 @@ impl Ctx {
             format!("vkAllocateMemory({}): {e}", req.size)
         });
         note_alloc("buffer memory", req.size, t0);
+        if let Ok(m) = r {
+            track_mem(m, None, std::panic::Location::caller(), req.size, self.is_local(ty));
+        }
         r
     }
 
@@ -2085,6 +2368,7 @@ impl Ctx {
 
     /// Device-local buffer with a GPU address (0 without bufferDeviceAddress):
     /// video-memory homes, named in device fault reports.
+    #[track_caller]
     pub fn device_buffer_addressed(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         if !self.device_addresses {
             let (b, m) = self.device_buffer(size, usage)?;
@@ -2112,9 +2396,10 @@ impl Ctx {
                     return Err(format!("vkAllocateMemory({}): {e}", req.size));
                 }
             };
+            track_mem(mem, None, std::panic::Location::caller(), req.size, self.is_local(ty));
             if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0) {
                 self.device.destroy_buffer(buf, None);
-                self.device.free_memory(mem, None);
+                self.device.free_tracked(mem, None);
                 return Err(format!("bind buffer: {e}"));
             }
             let va = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
@@ -2133,6 +2418,7 @@ impl Ctx {
     }
 
     /// Device-local buffer (not host-visible).
+    #[track_caller]
     pub fn device_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
@@ -2149,7 +2435,7 @@ impl Ctx {
             };
             if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0) {
                 self.device.destroy_buffer(buf, None);
-                self.device.free_memory(mem, None);
+                self.device.free_tracked(mem, None);
                 return Err(format!("bind buffer: {e}"));
             }
             Ok((buf, mem))
@@ -2198,9 +2484,10 @@ impl Ctx {
                     return Err(format!("vkAllocateMemory(import {size:#x}): {e}"));
                 }
             };
+            track_mem(mem, Some("guest memory imports"), std::panic::Location::caller(), size, self.is_local(ty));
             if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0) {
                 self.device.destroy_buffer(buf, None);
-                self.device.free_memory(mem, None);
+                self.device.free_tracked(mem, None);
                 return Err(format!("bind imported buffer: {e}"));
             }
             let va = if self.device_addresses { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
@@ -2211,6 +2498,7 @@ impl Ctx {
     /// Device-local buffer the CPU writes through its mapping (the PCIe BAR
     /// window; writes are write-combined, reads by the CPU are very slow).
     /// GPU reads stay in video memory, unlike `host_buffer`.
+    #[track_caller]
     pub fn bar_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
@@ -2239,7 +2527,7 @@ impl Ctx {
             Err(e) => {
                 unsafe {
                     self.device.destroy_buffer(buf, None);
-                    self.device.free_memory(mem, None);
+                    self.device.free_tracked(mem, None);
                 }
                 Err(e)
             }
@@ -2247,6 +2535,7 @@ impl Ctx {
     }
 
     /// Host-visible, coherent buffer (staging / per-draw data).
+    #[track_caller]
     pub fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
@@ -2269,6 +2558,7 @@ impl Ctx {
     /// Buffer in system memory (never the PCIe BAR window's video memory)
     /// that the CPU fills and the GPU reads across PCIe: write-combined
     /// where the driver offers it, else cached.
+    #[track_caller]
     pub fn upload_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
@@ -2298,6 +2588,7 @@ impl Ctx {
                     return Err(format!("vkAllocateMemory({}): {e}", req.size));
                 }
             };
+            track_mem(mem, None, std::panic::Location::caller(), req.size, self.is_local(ty));
             note_alloc("upload memory", req.size, t0);
             self.bind_map(buf, mem, size)
         }

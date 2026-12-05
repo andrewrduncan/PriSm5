@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.7"
+version = "0.1.10"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.85"
@@ -20,6 +20,21 @@ panic = "abort"
 # Whole-program optimization for measurement and release builds (slower to
 # build; `release` stays the daily build): `scripts/cargo.ps1 build --profile
 # release-lto`, run with DSPORT_PROFILE=release-lto (scripts/gpu-run.ps1).
+[profile.fastrel]
+# The dev/test loop (benchmark A/B runs): release code with incremental compilation and
+# without release's crate-local ThinLTO (which redid every code unit after any edit), so a
+# one-line change rebuilds in ~8-12 s rather than ~38 s. Slightly slower code than release:
+# compare A/B arms built alike, and confirm wins on a release build.
+inherits = "release"
+incremental = true
+lto = "off"
+
+[profile.fastdev]
+# fastrel without line tables: ~15% faster rebuilds; the slow-chunk symbolizer then gets
+# function names only (no file:line, no inlined frames).
+inherits = "fastrel"
+debug = 0
+
 [profile.release-lto]
 inherits = "release"
 lto = "fat"

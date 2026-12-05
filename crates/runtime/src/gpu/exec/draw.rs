@@ -24,6 +24,9 @@ struct RcRun {
 
 thread_local! {
     static RC_RUN: std::cell::RefCell<Option<RcRun>> = const { std::cell::RefCell::new(None) };
+    /// Diagnosis (`DS_TRACE_CLEARS`): each colour target's metadata as last bound by a draw on this
+    /// thread (a change is logged: issue #6's render target never claiming on its block).
+    static BOUND_META: std::cell::RefCell<std::collections::HashMap<u64, u64>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Draws without visible effect here (metadata passes, all writes disabled).
@@ -549,6 +552,28 @@ pub fn set_equal_bias(v: Option<f32>) {
     EQUAL_BIAS.store(v.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
 }
 
+/// Real upscaling's stage B: the output pass's size constants (its scene image's width, height and
+/// their reciprocals, f32, as its bicubic reads them) given for our composite at `o` instead of the
+/// render size `r`, in the pixel stage's SGPR data as read. Returns the blocks changed.
+fn patch_size_consts(data: &mut [u32], r: (u32, u32), o: (u32, u32)) -> usize {
+    let (rw, rh) = ((r.0 as f32).to_bits(), (r.1 as f32).to_bits());
+    let near = |w: u32, v: f32| (f32::from_bits(w) - v).abs() <= v * 1e-4;
+    let (mut n, mut i) = (0, 0);
+    while i + 4 <= data.len() {
+        if data[i] == rw && data[i + 1] == rh && near(data[i + 2], 1.0 / r.0 as f32) && near(data[i + 3], 1.0 / r.1 as f32) {
+            data[i] = (o.0 as f32).to_bits();
+            data[i + 1] = (o.1 as f32).to_bits();
+            data[i + 2] = (1.0 / o.0 as f32).to_bits();
+            data[i + 3] = (1.0 / o.1 as f32).to_bits();
+            n += 1;
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    n
+}
+
 /// Whether a draw trace is on (`DS_TRACE_PS`, `DS_TRACE_PS_BINS`, `DS_TRACE_ARGS`,
 /// `DS_TRACE_DEPTH`): the draw path's one check while they are off.
 #[inline]
@@ -982,7 +1007,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     // (Kept alive only when a recent session used it; else made through the
     // store and let go when the store lacks it: `precompile_or_warm`.)
     if !(keep_ok && super::super::pipeuse::recent(hkey)) {
-        if crate::gpu::pcache::stored_cheap('g', hkey) {
+        if crate::gpu::pcache::stored_for_precompile('g', hkey) {
             super::PRECOMPILE_LIVE[5].fetch_add(1, Ordering::Relaxed);
             return Some(false);
         }
@@ -1818,6 +1843,9 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         );
         let r = crate::gpu::pcache::create_with('g', hkey, crate::gpu::pcache::creation_fingerprint(fp, &bindings, &ranges, flags, gpci.flags, c.subgroup32 & (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT)), |via| {
             let mut gpci = gpci;
+            if via.fail_on_compile {
+                gpci = gpci.flags(gpci.flags | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
+            }
             let mut f2 = crate::gpu::vk::pbin::creation_flags(gpci.flags, via.capture);
             if via.capture || via.binaries.is_some() { gpci = gpci.push_next(&mut f2); }
             let bi;
@@ -1826,7 +1854,11 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
                 gpci.p_next = &bi as *const crate::gpu::vk::pbin::BinaryInfo as *const std::ffi::c_void;
             }
             let _permit = crate::gpu::compile::driver_permit();
-            c.device.create_graphics_pipelines(via.cache, &[gpci], None).map(|v| v[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"))
+            match c.device.create_graphics_pipelines(via.cache, &[gpci], None) {
+                Ok(v) => Ok(v[0]),
+                Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => Err(crate::gpu::pcache::COMPILE_REQUIRED.to_string()),
+                Err((_, e)) => Err(format!("graphics pipeline: {e}")),
+            }
         });
         for (_, m) in modules {
             c.device.destroy_shader_module(m, None);
@@ -1891,12 +1923,35 @@ impl Exec {
         }
         let t_prog = super::prog_census().then(std::time::Instant::now);
         self.census_kind = 0;
-        // Menu & HUD Size: the interface layer scaled before the title composites it.
-        if super::super::uiscale::scale() < 1.0 {
-            let ps = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
-            if ps == super::super::uiscale::COMPOSITE_PS {
-                self.scale_ui_layer(cp);
+        let ps_now = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
+        // Real upscaling's stage B (`gpu::upcomp`): the title's composite drawn again at the
+        // upscaler's size after its own draw, and the output pass reading that.
+        let stage_b = (ps_now == super::super::upcomp::SCENE_COMPOSITE_PS || ps_now == super::super::uiscale::COMPOSITE_PS) && super::super::upcomp::size_for(crate::dispmode::render_size()).is_some();
+        // (Frame generation's output pass too: its frame is the one tagged last, in program order.)
+        let fg_output = ps_now == super::super::uiscale::COMPOSITE_PS && super::super::upscale::framegen::active();
+        if (stage_b || fg_output) && self.deferred {
+            // (A worker stops here: the command processor records the composite and the output
+            // pass after the chunks before them, so the handovers follow program order.)
+            self.stop("the composite or output pass of an upscaled frame");
+            return "stopped (parallel run)".into();
+        }
+        if ps_now == super::super::upcomp::SCENE_COMPOSITE_PS {
+            self.up_plan = super::super::upcomp::take_plan();
+        } else if ps_now == super::super::uiscale::COMPOSITE_PS {
+            // (A composite handed over while stage B still runs: one left from before it stopped,
+            // the player back on the TAA, is dropped.)
+            if let Some(d) = super::super::upcomp::take_done().filter(|_| super::super::upcomp::size_for(crate::dispmode::render_size()).is_some()) {
+                self.output_up(cp, d);
             }
+        }
+        // Frame generation: the display buffer the output pass draws shows the frame tagged last.
+        if ps_now == super::super::uiscale::COMPOSITE_PS {
+            let cb0 = (ctx_reg(cp, 0x28C60) as u64) << 8 | ((ctx_reg(cp, 0x28E40) as u64 & 0xFF) << 40);
+            super::super::upscale::framegen::output(cb0);
+        }
+        // Menu & HUD Size: the interface layer scaled before the title composites it.
+        if super::super::uiscale::scale() < 1.0 && ps_now == super::super::uiscale::COMPOSITE_PS {
+            self.scale_ui_layer(cp);
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
         set_snap_verts(if args.index.is_none() && args.instances == 1 { Some((args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, args.count as u64)) } else { None });
@@ -1904,6 +1959,9 @@ impl Exec {
         set_snap_verts(None);
         self.ui_sub = None;
         self.ui_job = None;
+        self.up_plan = None;
+        self.out_sub = None;
+        self.up_consts = None;
         if let Some(t) = t_prog {
             let ps = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
             let ns = t.elapsed().as_nanos() as u64;
@@ -1962,6 +2020,268 @@ impl Exec {
             // (Rendering begins again at the composite: the copy goes in before it.)
             self.end_rendering();
         }
+    }
+
+    /// Real upscaling's stage B (`gpu::upcomp`): the output pass reads our composite at the
+    /// upscaler's size (drawn just before by `composite_up`) in the title's composite's place
+    /// (`out_sub`, read where the draw binds its pixel stage), its size constants given for ours
+    /// (`up_consts`).
+    fn output_up(&mut self, cp: &Cp, d: super::super::upcomp::Done) {
+        let Ok(p) = shaders::prepare_ps(cp) else { return };
+        let frame = super::super::FRAMES.load(Ordering::Relaxed);
+        for r in p.resources.iter() {
+            let super::Resolved::Image(t) = r else { continue };
+            if t.base != d.base || (t.width, t.height) != d.r {
+                continue;
+            }
+            if let Ok(tex) = super::super::images::with(|im| im.upscale_tex(t, false, frame)) {
+                self.out_sub = Some((tex.view, d.view));
+                self.up_consts = Some((d.r, d.o));
+            }
+            break;
+        }
+    }
+
+    /// Real upscaling's stage B (`gpu::upcomp`): the title's composite, just recorded at the
+    /// render size, drawn again with the same pipeline into our image at the upscaler's size, the
+    /// upscaler's output (`upmerge::record_up`) in the TAA output's place and the depth of field's
+    /// tiles enlarged to match (nearest: its pixel stage reads them at its position / 16). True when
+    /// recorded: the descriptors and dynamic state bound are then ours.
+    #[allow(clippy::too_many_arguments)]
+    fn composite_up(&mut self, plan: super::super::upcomp::Plan, bounds: &mut [super::Bound], layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: vk::Viewport, sc: (i32, i32, i32, i32)) -> bool {
+        use super::super::upcomp;
+        let (Some(t0), Some(ps)) = (colors[0], ps) else { return false };
+        let r = (t0.width, t0.height);
+        // (This frame's TAA replacement ran at this size and stage B still holds.)
+        if plan.r != r || upcomp::wanted(r) != Some(plan.o) {
+            return false;
+        }
+        let o = plan.o;
+        if depth.is_some() || colors[1..].iter().any(Option::is_some) || a.index.is_some() || bounds.len() < 2 {
+            upcomp::fail("the composite draws with other attachments or indices than expected");
+            return false;
+        }
+        let (up_view, taa_base) = (plan.up_view, plan.taa_base);
+        let (tw, th) = (r.0.div_ceil(16), r.1.div_ceil(16));
+        let frame = super::super::FRAMES.load(Ordering::Relaxed);
+        let (mut taa, mut tile) = (None, None);
+        for res in ps.resources.iter() {
+            let super::Resolved::Image(t) = res else { continue };
+            if t.base == taa_base && (t.width, t.height) == r {
+                taa = Some(t.clone());
+            } else if (t.width, t.height) == (tw, th) && tile.is_none() {
+                tile = Some(t.clone());
+            }
+        }
+        let (Some(taa), Some(tile)) = (taa, tile) else {
+            // (Not the main view's composite, or another frame's TAA: this frame stays the title's.)
+            return false;
+        };
+        let texes = super::super::images::with(|im| -> Result<_, String> { Ok((im.upscale_tex(&taa, false, frame)?, im.upscale_tex(&tile, false, frame)?, im.upscale_tex(&tile, true, frame).ok())) });
+        let Ok((taa_tex, tile_tex, tile_st)) = texes else { return false };
+        let (otw, oth) = (o.0.div_ceil(16), o.1.div_ceil(16));
+        let (cimg, cview) = match upcomp::composite_image(t0.format, o.0, o.1) {
+            Ok(v) => v,
+            Err(e) => {
+                upcomp::fail(&e);
+                return false;
+            }
+        };
+        let (timg, tview) = match upcomp::tile_image(tile_tex.format, otw, oth) {
+            Ok(v) => v,
+            Err(e) => {
+                upcomp::fail(&e);
+                return false;
+            }
+        };
+        // The pixel stage's views: ours in place of the TAA output and the tiles.
+        let tile_views: Vec<vk::ImageView> = std::iter::once(tile_tex.view).chain(tile_st.as_ref().map(|s| s.view)).collect();
+        let mut swapped: Vec<(usize, vk::ImageView, vk::ImageLayout)> = Vec::new();
+        for (i, e) in bounds[1].imgs.iter_mut().enumerate() {
+            let v = e.2.image_view;
+            let to = if v == taa_tex.view {
+                Some(up_view)
+            } else if tile_views.contains(&v) {
+                Some(tview)
+            } else {
+                None
+            };
+            if let Some(to) = to {
+                swapped.push((i, v, e.2.image_layout));
+                e.2.image_view = to;
+                e.2.image_layout = vk::ImageLayout::GENERAL;
+            }
+        }
+        let restore = |bounds: &mut [super::Bound], swapped: &[(usize, vk::ImageView, vk::ImageLayout)]| {
+            for &(i, v, l) in swapped {
+                bounds[1].imgs[i].2.image_view = v;
+                bounds[1].imgs[i].2.image_layout = l;
+            }
+        };
+        if swapped.len() < 2 {
+            restore(bounds, &swapped);
+            upcomp::fail(&format!("{} of the composite's two views found in its bindings", swapped.len()));
+            return false;
+        }
+        let set = if push {
+            None
+        } else {
+            match self.alloc_set(set_layout) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    restore(bounds, &swapped);
+                    upcomp::fail(&e);
+                    return false;
+                }
+            }
+        };
+        if let Some(s) = set {
+            self.write_set(s, bounds);
+        }
+        self.end_rendering();
+        let cmd = self.cmd();
+        let c = ctx();
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let bar = |img: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout| {
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .old_layout(old)
+                .new_layout(new)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(img)
+                .subresource_range(range)
+        };
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        unsafe {
+            let b0 = [bar(timg, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL), bar(cimg, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)];
+            c.device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &b0);
+            let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let region = vk::ImageBlit {
+                src_subresource: sub,
+                src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: tw as i32, y: th as i32, z: 1 }],
+                dst_subresource: sub,
+                dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: otw as i32, y: oth as i32, z: 1 }],
+            };
+            c.device.cmd_blit_image(cmd, tile_tex.image, vk::ImageLayout::GENERAL, timg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::NEAREST);
+            c.device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &[bar(timg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL)]);
+            super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, bounds, &mut super::PushedSet::default(), true);
+            super::push_sgpr_bases(cmd, layout, false, bounds);
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(cview)
+                .image_layout(vk::ImageLayout::GENERAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })];
+            let ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: o.0, height: o.1 } }).layer_count(1).color_attachments(&att);
+            c.device.cmd_begin_rendering(cmd, &ri);
+            // (The title's viewport and scissor scaled to ours: its viewport is flipped, a negative
+            // height from the bottom edge, as the port maps the title's.)
+            let (fx, fy) = (o.0 as f32 / r.0 as f32, o.1 as f32 / r.1 as f32);
+            let svp = vk::Viewport { x: vp.x * fx, y: vp.y * fy, width: vp.width * fx, height: vp.height * fy, min_depth: vp.min_depth, max_depth: vp.max_depth };
+            c.device.cmd_set_viewport(cmd, 0, &[svp]);
+            let sx = |v: i32| ((v as f32 * fx).round() as i32).clamp(0, o.0 as i32);
+            let sy = |v: i32| ((v as f32 * fy).round() as i32).clamp(0, o.1 as i32);
+            let (x0, y0, x1, y1) = (sx(sc.0), sy(sc.1), sx(sc.2), sy(sc.3));
+            c.device.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }]);
+            c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance);
+            c.device.cmd_end_rendering(cmd);
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            c.device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        }
+        restore(bounds, &swapped);
+        // (The pipeline stays bound; the descriptors and dynamic state are ours now.)
+        self.dyncache = Default::default();
+        upcomp::note_done(upcomp::Done { base: t0.key.base, view: cview, r, o });
+        if upcomp::DRAWN.fetch_add(1, Ordering::Relaxed) == 0 {
+            crate::info!("upscaler: the title's composite drawn again at {}x{} from the upscaler's output (render {}x{}; depth-of-field tiles {tw}x{th} to {otw}x{oth}; {} views of ours; the title's viewport {:?}, scissor {:?})", o.0, o.1, r.0, r.1, swapped.len(), vp, sc);
+        }
+        true
+    }
+
+    /// Frame generation's frame without the HUD (`upscale::framegen`): the output pass, just
+    /// recorded, drawn again with the same pipeline into our image of the display buffer's size and
+    /// format with an empty image in the interface layer's place (its pixel stage's resource 0, or
+    /// Menu & HUD Size's copy of it), then the layer's alpha copied. True when recorded: the
+    /// descriptors and dynamic state bound are then ours.
+    #[allow(clippy::too_many_arguments)]
+    fn output_hudless(&mut self, bounds: &mut [super::Bound], layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: vk::Viewport, sc: (i32, i32, i32, i32)) -> bool {
+        use super::super::upscale::framegen;
+        let (Some(t0), Some(ps)) = (colors[0], ps) else { return false };
+        let Some(frame) = framegen::scene_frame() else { return false };
+        let once = |what: &str| {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 2 {
+                crate::warn!("upscaler: frame generation's frame without the HUD: {what} (generated without it)");
+            }
+        };
+        if depth.is_some() || colors[1..].iter().any(Option::is_some) || a.index.is_some() || bounds.len() < 2 {
+            once("the output pass draws with other attachments or indices than expected");
+            return false;
+        }
+        let fr = super::super::FRAMES.load(Ordering::Relaxed);
+        let Some(super::Resolved::Image(t)) = ps.resources.first() else {
+            once("the output pass's first resource is not the interface layer");
+            return false;
+        };
+        let Ok(tex) = super::super::images::with(|im| im.upscale_tex(t, false, fr)) else { return false };
+        // (Menu & HUD Size binds its scaled copy in the layer's place.)
+        let layer_view = self.ui_sub.map_or(tex.view, |(_, sub)| sub);
+        let Some(i) = bounds[1].imgs.iter().position(|e| e.2.image_view == layer_view) else {
+            once("the interface layer is not among the output pass's bindings");
+            return false;
+        };
+        self.end_rendering();
+        let cmd = self.cmd();
+        let Some(tg) = framegen::output_targets(cmd, frame, t0.format, t0.width, t0.height) else { return false };
+        let (old_view, old_layout) = (bounds[1].imgs[i].2.image_view, bounds[1].imgs[i].2.image_layout);
+        bounds[1].imgs[i].2.image_view = tg.empty_view;
+        bounds[1].imgs[i].2.image_layout = vk::ImageLayout::GENERAL;
+        let set = if push {
+            None
+        } else {
+            match self.alloc_set(set_layout) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    bounds[1].imgs[i].2.image_view = old_view;
+                    bounds[1].imgs[i].2.image_layout = old_layout;
+                    once(&e);
+                    return false;
+                }
+            }
+        };
+        if let Some(s) = set {
+            self.write_set(s, bounds);
+        }
+        let c = ctx();
+        unsafe {
+            super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, bounds, &mut super::PushedSet::default(), true);
+            super::push_sgpr_bases(cmd, layout, false, bounds);
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(tg.hudless_view)
+                .image_layout(vk::ImageLayout::GENERAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })];
+            let ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: t0.width, height: t0.height } }).layer_count(1).color_attachments(&att);
+            c.device.cmd_begin_rendering(cmd, &ri);
+            c.device.cmd_set_viewport(cmd, 0, &[vp]);
+            let (x0, y0, x1, y1) = sc;
+            c.device.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }]);
+            c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance);
+            c.device.cmd_end_rendering(cmd);
+        }
+        bounds[1].imgs[i].2.image_view = old_view;
+        bounds[1].imgs[i].2.image_layout = old_layout;
+        framegen::capture_alpha(cmd, &tg, layer_view, old_layout);
+        // (The pipeline stays bound; the descriptors and dynamic state are ours now.)
+        self.dyncache = Default::default();
+        static DRAWN: AtomicU64 = AtomicU64::new(0);
+        if DRAWN.fetch_add(1, Ordering::Relaxed) == 0 {
+            crate::info!("upscaler: frame generation: the output pass drawn again without the HUD at {}x{} ({:?})", t0.width, t0.height, t0.format);
+        }
+        true
     }
 
     /// The same for an indexed indirect draw whose arguments the CPU read
@@ -2772,6 +3092,28 @@ impl Exec {
                         masks[i as usize] = m as u8;
                     }
                 }
+                // (Diagnosis: a colour target bound with another metadata than this thread's
+                // draws last bound it with, `DS_TRACE_CLEARS`.)
+                if images::trace_clears() {
+                    for i in 0..MAX_RT {
+                        if let Some(t) = &colors[i] {
+                            let meta = color_metas[i].0;
+                            let changed = BOUND_META.with(|m| m.borrow_mut().insert(t.key.base, meta) != Some(meta));
+                            if changed {
+                                crate::info!(
+                                    "trace clears: draw binds {:#x} ({}x{}) as colour target {i} with metadata {meta:#x} (for flip {}, [{}] programs {:#x}/{:#x})",
+                                    t.key.base,
+                                    t.key.width,
+                                    t.key.height,
+                                    crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1,
+                                    self.name,
+                                    self.sync_readers[0],
+                                    self.sync_readers[1]
+                                );
+                            }
+                        }
+                    }
+                }
                 lap.mark(5);
                 // Depth/stencil.
                 let dctl = reg(0x28800);
@@ -3012,6 +3354,7 @@ impl Exec {
                     return Err(super::STOPPED.into());
                 }
                 if pending {
+                    super::RESOLVE_SITE.with(|s| s.set("draw"));
                     self.resolve_fast_clears(&used);
                     self.resolve_overwrites(&used);
                     self.sync_block_textures(&used);
@@ -3075,7 +3418,9 @@ impl Exec {
         let mut bounds = std::mem::take(&mut self.draw_bounds);
         bounds.clear();
         let mut sgpr_at = [0u64; 2];
-        let mut sgpr_ring = vk::Buffer::null();
+        // Each stage's SGPR data ring (the one it binds: a stage's data goes to the system ring
+        // when the video-memory ring is full, so the two can differ).
+        let mut sgpr_rings = [vk::Buffer::null(); 2];
         let mut notes: [Option<([u64; 3], bool)>; 2] = [None; 2];
         // A buffer-delta draw's images and samplers are the last draw's
         // while their memos' generations and the frame hold.
@@ -3114,6 +3459,23 @@ impl Exec {
                         e.2.image_view = to;
                     }
                 }
+                // Real upscaling's stage B: the output pass reads our composite and its size.
+                if let Some((from, to)) = self.out_sub {
+                    let mut n = 0;
+                    for e in b.imgs.iter_mut().filter(|e| e.2.image_view == from) {
+                        e.2.image_view = to;
+                        e.2.image_layout = vk::ImageLayout::GENERAL;
+                        n += 1;
+                    }
+                    // (Its size constants only with its view swapped: else it reads the title's
+                    // composite, at the render size.)
+                    if let Some((r, o)) = self.up_consts.filter(|_| n > 0) {
+                        let patched = patch_size_consts(&mut p.sgpr_data, r, o);
+                        if super::super::upcomp::READ.fetch_add(1, Ordering::Relaxed) == 0 {
+                            crate::info!("upscaler: the output pass reads the composite at {}x{} ({n} view(s) swapped, {patched} size constant block(s) given for it)", o.0, o.1);
+                        }
+                    }
+                }
             }
             if self.stopped {
                 return Err(super::STOPPED.into());
@@ -3123,7 +3485,7 @@ impl Exec {
             }
             let (ring, at) = self.bind_sgpr(p, &mut b)?;
             sgpr_at[k] = at;
-            sgpr_ring = ring;
+            sgpr_rings[k] = ring;
             #[cfg(target_os = "linux")]
             if k == 1 {
                 if let Some(view) = fg_ui {
@@ -3209,6 +3571,9 @@ impl Exec {
             let same = self.rendering.as_ref().is_some_and(|r| r.colors == colors && r.depth == depth);
             if draw_traces() {
                 trace_ps_targets(ps_addr, &colors, &depth);
+            }
+            if super::super::passmap::armed() {
+                super::super::passmap::draw(&self.name, vs.addr, ps.as_ref(), &colors, &depth, !same);
             }
             if (!same || feedback) && expect.is_some() {
                 delta_mismatch(3, vs.addr, ps_addr);
@@ -3605,7 +3970,8 @@ impl Exec {
                 // A GPU-resolved pair's run: its later draws are appended from
                 // this draw's bound SGPR data.
                 let gpu_run = gpu_pair.as_ref().map(|d| Box::new(GpuDrawRun::new((vs_addr, ps_addr), d, &vs, ps.as_ref().unwrap(), [cp.reg(Space::Sh, 0x8B), cp.reg(Space::Sh, 0x0B)], base_slot, self.fe2_run_want())));
-                self.draw_run_open(cmd, layout, a, base_vertex, index, sgpr_ring, sgpr_at, appendable, gpu_run)?;
+                let ps_ring = if sgpr_rings[1] == vk::Buffer::null() { sgpr_rings[0] } else { sgpr_rings[1] };
+                self.draw_run_open(cmd, layout, a, base_vertex, index, [sgpr_rings[0], ps_ring], sgpr_at, appendable, gpu_run)?;
             } else {
             match a.index {
                 Some((_, size)) if snap.is_some() => {
@@ -3654,6 +4020,20 @@ impl Exec {
             }
         }
         lap.mark(16);
+        // Real upscaling's stage B: the title's composite drawn again at the upscaler's size.
+        let redone = match self.up_plan.take().filter(|_| ps_addr == super::super::upcomp::SCENE_COMPOSITE_PS) {
+            Some(plan) => {
+                let bv = a.base_vertex.unwrap_or(reg(0x28408) as i32);
+                self.composite_up(plan, &mut bounds, layout, set_layout, push, &colors, &depth, a, bv, ps.as_ref(), vp, (x0, y0, x1, y1))
+            }
+            None => false,
+        };
+        // Frame generation's frame without the HUD: the output pass drawn again with an empty
+        // interface layer, and the layer's alpha (`upscale::framegen`).
+        let redone = redone || (ps_addr == super::super::uiscale::COMPOSITE_PS && super::super::upscale::framegen::active() && {
+            let bv = a.base_vertex.unwrap_or(reg(0x28408) as i32);
+            self.output_hudless(&mut bounds, layout, set_layout, push, &colors, &depth, a, bv, ps.as_ref(), vp, (x0, y0, x1, y1))
+        });
         // Another draw like it can be recorded on the state this one left
         // (`draw_repeat`): GPU-read arguments, indices and arguments in
         // homes, no buffer writes, no timestamps around it.
@@ -3661,7 +4041,7 @@ impl Exec {
         // (Not after a batched draw: its pipeline's vertex stage reads its
         // SGPR data from the run's table by draw index.)
         let repeat = match (&index_home, a.index) {
-            _ if batched || fg_composite => None,
+            _ if batched || fg_composite || redone => None,
             (Some(ih), Some((_, size))) if a.base_inst.is_some() && untimed && no_writes && self.recording && super::super::tune::draw_repeat() && !sync_mode() => {
                 Some(Repeat { batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ih.0, index_off: ih.1 })
             }
@@ -3713,7 +4093,7 @@ impl Exec {
         }
         if delta.is_some() {
             self.delta.at = Some(self.last_draw_end);
-        } else if has_sig && !fixed.writes && !fixed.hazard && !clear_z && !clear_s && !touches {
+        } else if has_sig && !fixed.writes && !fixed.hazard && !clear_z && !clear_s && !touches && !redone {
             let d = &mut self.delta;
             d.textures.clear();
             d.textures.extend(self.tex_scratch.iter().map(|x| x.0));
@@ -3806,7 +4186,11 @@ pub(crate) struct DrawRun {
     /// until the full draw that opened it was recorded to its end.
     uses: u64,
     fresh: bool,
+    /// The vertex stage's SGPR data ring (its count, arguments and table are there: the vertex
+    /// stage reads its table entry through its own binding of that ring) and the pixel stage's
+    /// (the ring its data is in, which it binds).
     ring: vk::Buffer,
+    ps_ring: vk::Buffer,
     count: *mut u32,
     args: *mut u32,
     table: *mut u32,
@@ -3986,7 +4370,12 @@ impl Exec {
     /// each draw's first index its byte offset from there / size (at its own
     /// offset and not appendable if not a multiple), one indirect-count draw.
     #[allow(clippy::too_many_arguments)]
-    fn draw_run_open(&mut self, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, a: &DrawArgs, base_vertex: i32, index: Option<(vk::Buffer, u64, u32)>, ring: vk::Buffer, at: [u64; 2], appendable: bool, gpu: Option<Box<GpuDrawRun>>) -> Result<(), String> {
+    fn draw_run_open(&mut self, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, a: &DrawArgs, base_vertex: i32, index: Option<(vk::Buffer, u64, u32)>, rings: [vk::Buffer; 2], at: [u64; 2], appendable: bool, gpu: Option<Box<GpuDrawRun>>) -> Result<(), String> {
+        // (The table in the vertex stage's ring: before 2026-12-01 it went to the pixel stage's,
+        // the ring its data happened to land in; when the 512 KiB video-memory ring filled
+        // between the two stages, the vertex stage read its table entry from the other ring and
+        // its draws read wild addresses: FINDINGS.md 2026-12-01 "Item runs".)
+        let [ring, ps_ring] = rings;
         let which = if self.slots[self.cur].rings[1].is_some_and(|r| r.0 == ring) { 1 } else { 0 };
         let rec = if index.is_some() { 5u64 } else { 4 };
         let mut max = DRAW_RUN_MAX as u64;
@@ -4084,6 +4473,7 @@ impl Exec {
                 uses: 0,
                 fresh: true,
                 ring,
+                ps_ring,
                 count,
                 args,
                 table,
@@ -4251,17 +4641,18 @@ impl Exec {
         }
         mark(3);
         // Both stages' SGPR data: the run's first draw's with this draw's
-        // user data, in the run's ring (the stages bind it whole).
-        let which = if self.slots[self.cur].rings[1].is_some_and(|x| x.0 == r.ring) { 1 } else { 0 };
+        // user data, each in its stage's ring (the stages bind them whole).
         let mut items = [0u64; 2];
         for k in 0..2 {
+            let want = if k == 0 { r.ring } else { r.ps_ring };
+            let which = if self.slots[self.cur].rings[1].is_some_and(|x| x.0 == want) { 1 } else { 0 };
             let bytes = 4 * g.templates[k].len() as u64;
             let Some(off) = self.ring_alloc(which, bytes) else {
                 stats[3].fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             };
             let Some((ring, rp)) = self.slots[self.cur].rings[which] else { return Ok(None) };
-            if ring != r.ring {
+            if ring != want {
                 stats[3].fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }

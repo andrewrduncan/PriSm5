@@ -10,6 +10,8 @@ fn utc_stamp() -> String { dsconfig::utc_stamp() }
 const EXIT_CPU: u32 = 8;
 fn player_error(message: &str) { eprintln!("{message}"); }
 fn shutdown(code: i32) -> ! {
+    crate::bench::save_on_exit();
+    control::rpc::stop();
     gpu::framegen::stop_presenter();
     platform::present_timing::end("exit");
     hle::libs::videoout::wait_shots();
@@ -30,13 +32,36 @@ fn shutdown(code: i32) -> ! {
 }
 fn fatal_exit(code: u32, why: &str) -> ! {
     error!("{why}; exit {code:#x}");
+    crate::bench::save_on_exit();
     log::flush();
     unsafe { libc::_exit((code & 255) as i32) };
+}
+
+/// `DS_THP_DISABLE=1`: 1 when transparent huge pages were turned off for the process, 2 when
+/// the kernel refused.
+static THP_DISABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The kernel's page migration and compaction counters (`/proc/vmstat`) and free memory, for
+/// the heartbeat: threads that wait on a page being migrated stall behind the mmap lock.
+fn vmstat_line() -> Option<String> {
+    let v = std::fs::read_to_string("/proc/vmstat").ok()?;
+    let get = |k: &str| v.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix(' ')).and_then(|n| n.trim().parse::<u64>().ok())).unwrap_or(0);
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |k: &str| m.lines().find_map(|l| l.strip_prefix(k).map(|r| r.trim().trim_end_matches(" kB").trim().parse::<u64>().unwrap_or(0))).unwrap_or(0);
+    Some(format!("compact_stall={} compact_daemon_migrate_scanned={} pgmigrate_success={} pgmigrate_fail={} thp_fault_alloc={} thp_collapse_alloc={} mem_free_mib={} mem_available_mib={}",
+        get("compact_stall"), get("compact_daemon_migrate_scanned"), get("pgmigrate_success"), get("pgmigrate_fail"), get("thp_fault_alloc"), get("thp_collapse_alloc"), kb("MemFree:") / 1024, kb("MemAvailable:") / 1024))
 }
 
 fn main() {
     // Before any thread is pinned: the process's CPUs (`os::launch_cpu_mask`).
     crate::platform::os::launch_cpu_mask();
+    // `DS_THP_DISABLE=1`: no transparent huge pages for this process, so khugepaged does not
+    // collapse (migrate) the title's pages under it while it runs (threads then wait on the
+    // pages' migration entries behind the mmap lock).
+    if std::env::var("DS_THP_DISABLE").as_deref() == Ok("1") {
+        let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+        THP_DISABLED.store(if r == 0 { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Err(e) = run() {
         eprintln!("Linux bootstrap: {e}");
         log::flush();
@@ -69,6 +94,8 @@ fn run() -> Result<(), String> {
     let mut prepare_chunk = None;
     let mut progress = None;
     let mut pb_check = None;
+    let mut control_file: Option<PathBuf> = None;
+    let mut rpc_path = std::env::var_os("DS_LINUX_RPC").filter(|v| !v.is_empty()).map(PathBuf::from);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--scatter-check") => scatter_check = Some((PathBuf::from(args.next().ok_or("--scatter-check needs a fixture directory")?), PathBuf::from(args.next().ok_or("--scatter-check needs an output directory")?))),
@@ -92,6 +119,8 @@ fn run() -> Result<(), String> {
                 if !["write", "read", "probe"].contains(&p.as_str()) { return Err("--pb-check needs write/read/probe".into()); }
                 pb_check = Some(p);
             }
+            Some("--control") => control_file = Some(PathBuf::from(args.next().ok_or("--control needs a file")?)),
+            Some("--rpc") => rpc_path = Some(PathBuf::from(args.next().ok_or("--rpc needs a socket path")?)),
             Some("--relay-newgame") => relay = true,
             Some("--relay-continue") => { relay = true; relay_continue = true; },
             Some("--headless") => headless = true,
@@ -105,7 +134,7 @@ fn run() -> Result<(), String> {
             Some("--write-watch-check") => write_watch_check = true,
             Some("--load-only") => load_only = true,
             Some("--help" | "-h") => {
-                println!("dsport --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N resumes isolated new-game, compute preparation and the full shared level tour.\n--prepare-seconds N bounds that invocation (default14400); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.");
+                println!("dsport --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N resumes isolated new-game, compute preparation and the full shared level tour.\n--prepare-seconds N bounds that invocation (default14400); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
@@ -291,6 +320,13 @@ fn run() -> Result<(), String> {
     drop(unresolved);
     log::flush();
     if load_only { log::flush(); return Ok(()); }
+    if let Some(path) = &rpc_path {
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let path = platform::files::output_path(&path, &[&game.app]).map_err(|e| format!("--rpc: {e}"))?;
+        control::rpc::start(&path)?;
+    }
+    let mut control_file = control_file.map(|p| (p, 0u64));
+    if let Some((p, _)) = &control_file { info!("control file: {}", p.display()); }
     if prepare_stage.is_some() { prepplay::start(); }
     if relay { prepplay::start_relay(relay_continue)?; }
     if !headless {
@@ -393,14 +429,14 @@ fn run() -> Result<(), String> {
             info!("Linux heartbeat: {seconds}s flips={} submits={} draws={} dispatches={} recovered_faults={} direct_faults={} kernel_io_retries={} kernel_read_shorts={kernel_read_shorts} kernel_read_eof={kernel_read_eof} kernel_read_errors={kernel_read_errors} upload_bytes={upload_bytes} writeback_bytes={writeback_bytes} upload_runs={upload_runs} dirty_pages={dirty_pages} unarmable_pages={unarmable_pages} uffd_takes={uffd_takes} uffd_scans={uffd_scans} uffd_pages={uffd_pages} uffd_ns={uffd_ns} uffd_errors={uffd_errors} mapping_waits={} mapping_wait_us={} reader_waits={} reader_wait_us={}",
                 gpu::FRAMES.load(Relaxed), gpu::SUBMITS.load(Relaxed), gpu::cp::DRAWS.load(Relaxed), gpu::cp::DISPATCHES.load(Relaxed),
                 platform::signals::RECOVERED.load(Relaxed), platform::signals::DIRECT.load(Relaxed), mem::KERNEL_IO[1].load(Relaxed), gpu::resident::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed), mem::GUEST_READER_WAITS[0].load(Relaxed), mem::GUEST_READER_WAITS[1].load(Relaxed));
+            // The player's position (the gameplay camera's copy, while it takes stick input
+            // freely), to place each stretch of the play on the map.
+            if let Some(v) = vmstat_line() { info!("Linux vmstat: {seconds}s {v} thp_disabled={}", THP_DISABLED.load(Relaxed)); }
+            if let Some([x, y, z]) = crate::camhook::player_pos() { info!("Linux position: {seconds}s at {x:.1} {y:.1} {z:.1}"); }
             if platform::write_watch::play_telemetry() {
-                let [fg_generated, fg_dispatches, fg_ns, fg_pace_ns, fg_retired, fg_pool_deferred, fg_failed] = gpu::framegen::telemetry();
                 let [fg_packets, fg_real_shown, fg_generated_shown, fg_repeats, fg_drops, fg_copy_ns, fg_age_ns] = gpu::framegen::adaptive_counters();
                 info!("Linux adaptive: {seconds}s fg_packets={fg_packets} fg_real_shown={fg_real_shown} fg_generated_shown={fg_generated_shown} fg_repeats={fg_repeats} fg_drops={fg_drops} fg_copy_ns={fg_copy_ns} fg_age_ns={fg_age_ns}");
-                let [pb_hits, pb_refused, pb_missing, pb_source_calls, pb_source_ns, pb_active] = gpu::pcache::play_counters();
-                let [ww_samples, ww_mapping_ns, ww_lock_ns, ww_work_ns, ww_regions, ww_journal, ww_writers] = platform::write_watch::detail();
-                let [texture_zero_parts, texture_missing_parts, texture_gpu_upload_bytes, texture_upload_ns, texture_remaps] = gpu::images::play_counters();
-                info!("Linux play: {seconds}s fg_generated={fg_generated} fg_dispatches={fg_dispatches} fg_ns={fg_ns} fg_pace_ns={fg_pace_ns} fg_retired={fg_retired} fg_pool_deferred={fg_pool_deferred} fg_failed={fg_failed} pb_hits={pb_hits} pb_refused={pb_refused} pb_missing={pb_missing} pb_source_calls={pb_source_calls} pb_source_ns={pb_source_ns} pb_active={pb_active} ww_samples={ww_samples} ww_mapping_ns={ww_mapping_ns} ww_lock_ns={ww_lock_ns} ww_work_ns={ww_work_ns} ww_regions={ww_regions} ww_journal={ww_journal} ww_writers={ww_writers} texture_zero_parts={texture_zero_parts} texture_missing_parts={texture_missing_parts} texture_gpu_upload_bytes={texture_gpu_upload_bytes} texture_upload_ns={texture_upload_ns} texture_remaps={texture_remaps} remaps={} remap_held_us={} remap_wait_us={} remap_max_us={} arm_waits={} arm_wait_us={} arm_wait_max_us={}", gpu::resident::REMAP_STATS[0].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::REMAP_STATS[1].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::REMAP_STATS[2].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::REMAP_STATS[3].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::ARM_WAITS[0].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::ARM_WAITS[1].load(std::sync::atomic::Ordering::Relaxed), gpu::resident::ARM_WAITS[2].load(std::sync::atomic::Ordering::Relaxed));
+                info!("Linux play: {seconds}s {}", play_counters().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
             }
             // (Every `DS_LINUX_SHOT_SECONDS`, 5 by default: short-lived artifacts show in more of
             // them. ~18 MB each at 4K; the run directory's screenshots are diagnosis, cleaned up.)
@@ -431,18 +467,53 @@ fn run() -> Result<(), String> {
             info!("relay thermal/cancellation stop requested; flushing completed saves");
             shutdown(75);
         }
+        if let Some((path, offset)) = control_file.as_mut() { control::poll_file(path, offset); }
+        control::rpc::poll();
         if run_seconds.is_some_and(|limit| seconds >= limit) {
             info!("bounded Linux run finished after {seconds}s; waiting for frame PNG writers");
             hle::libs::videoout::wait_shots();
             shutdown(0);
         }
-        if !headless && !gpu::vk::window::poll() { info!("SDL window-close received; flushing completed saves"); shutdown(0); }
+        if !headless && !gpu::vk::window::poll() { info!("SDL window-close received; flushing completed saves"); quit::wait_for_saves(); shutdown(0); }
+        if quit::REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+            info!("quit: the session ends (the player's Exit Game)");
+            quit::wait_for_saves();
+            shutdown(0);
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     thread.join().map_err(|_| "guest thread panicked")?;
     shutdown(0)
 }
 
+
+/// The "Linux play:" heartbeat's counters, cumulative (the RPC server's `status` too).
+pub fn play_counters() -> Vec<(&'static str, u64)> {
+    let [fg_generated, fg_dispatches, fg_ns, fg_pace_ns, fg_retired, fg_pool_deferred, fg_failed] = gpu::framegen::telemetry();
+    let [pb_hits, pb_refused, pb_missing, pb_source_calls, pb_source_ns, pb_active] = gpu::pcache::play_counters();
+    let [ww_samples, ww_mapping_ns, ww_lock_ns, ww_work_ns, ww_regions, ww_journal, ww_writers] = platform::write_watch::detail();
+    let [texture_zero_parts, texture_missing_parts, texture_gpu_upload_bytes, texture_upload_ns, texture_remaps] = gpu::images::play_counters();
+    let rs = gpu::resident::REMAP_STATS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+    let aw = gpu::resident::ARM_WAITS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+    vec![("fg_generated", fg_generated), ("fg_dispatches", fg_dispatches), ("fg_ns", fg_ns), ("fg_pace_ns", fg_pace_ns), ("fg_retired", fg_retired),
+        ("fg_pool_deferred", fg_pool_deferred), ("fg_failed", fg_failed), ("pb_hits", pb_hits), ("pb_refused", pb_refused), ("pb_missing", pb_missing),
+        ("pb_source_calls", pb_source_calls), ("pb_source_ns", pb_source_ns), ("pb_active", pb_active), ("ww_samples", ww_samples),
+        ("ww_mapping_ns", ww_mapping_ns), ("ww_lock_ns", ww_lock_ns), ("ww_work_ns", ww_work_ns), ("ww_regions", ww_regions), ("ww_journal", ww_journal),
+        ("ww_writers", ww_writers), ("texture_zero_parts", texture_zero_parts), ("texture_missing_parts", texture_missing_parts),
+        ("texture_gpu_upload_bytes", texture_gpu_upload_bytes), ("texture_upload_ns", texture_upload_ns), ("texture_remaps", texture_remaps),
+        ("remaps", rs[0]), ("remap_held_us", rs[1]), ("remap_wait_us", rs[2]), ("remap_max_us", rs[3]),
+        ("arm_waits", aw[0]), ("arm_wait_us", aw[1]), ("arm_wait_max_us", aw[2]),
+        ("arm_waits_all", gpu::resident::ARM_WAITS_ALL[0].load(std::sync::atomic::Ordering::Relaxed)),
+        ("arm_wait_all_us", gpu::resident::ARM_WAITS_ALL[1].load(std::sync::atomic::Ordering::Relaxed))]
+}
+
+/// A few of the "Linux heartbeat:" counters (the RPC server's `status`).
+pub fn heartbeat_counters() -> Vec<(&'static str, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    vec![("flips", gpu::FRAMES.load(Relaxed)), ("submits", gpu::SUBMITS.load(Relaxed)), ("draws", gpu::cp::DRAWS.load(Relaxed)),
+        ("dispatches", gpu::cp::DISPATCHES.load(Relaxed)), ("recovered_faults", platform::signals::RECOVERED.load(Relaxed)),
+        ("direct_faults", platform::signals::DIRECT.load(Relaxed))]
+}
 
 pub const EXIT_DEVICE_LOST:u32=5;
 pub const EXIT_NO_GPU:u32=11;

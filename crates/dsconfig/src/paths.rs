@@ -10,13 +10,70 @@
 //!   `<exe folder>\user` (or that folder).
 //! - Installed (anything else): settings, key bindings, saves and their backups in
 //!   `%APPDATA%\Regaliant`; logs, prepared shaders and the game's own runtime folders in
-//!   `%LOCALAPPDATA%\Regaliant`.
+//!   `%LOCALAPPDATA%\Regaliant`, or in `<folder>\Regaliant` when `cache-folder.txt` in the
+//!   settings folder names another folder (the launcher's Move, issue #41: `folder = <path>`).
+//!   The launcher hands the folder it resolved to the processes it starts (`DSPORT_CACHE`); a
+//!   named folder that is not there is reported (`cache_problem`), never replaced in silence.
 
 use std::path::{Path, PathBuf};
 
 /// The folder name under `%APPDATA%` and `%LOCALAPPDATA%`.
 pub const APP_FOLDER: &str = "Regaliant";
 pub const PORTABLE_MARKER: &str = "portable.txt";
+/// The file in the installed layout's settings folder naming another folder for prepared shaders,
+/// logs and the game's runtime folders (issue #41): a line `folder = <absolute path>`, `#` lines
+/// comments; Regaliant keeps its files in its own `Regaliant` folder there.
+pub const CACHE_POINTER: &str = "cache-folder.txt";
+/// The folder the launcher resolved for prepared shaders and logs, handed to the processes it
+/// starts (one answer for all of them, read before `CACHE_POINTER`).
+pub const CACHE_ENV: &str = "DSPORT_CACHE";
+
+/// The folder `CACHE_POINTER` in `user` names, with Regaliant's own folder in it: Ok(None) without
+/// the file, Err(why) when the file names no usable folder (no `folder =` line, a relative path).
+pub fn read_cache_pointer(user: &Path) -> Result<Option<PathBuf>, String> {
+    let file = user.join(CACHE_POINTER);
+    let Ok(bytes) = std::fs::read(&file) else { return Ok(None) };
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim_start_matches('\u{feff}');
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if !key.trim().eq_ignore_ascii_case("folder") {
+            continue;
+        }
+        let value = value.trim().trim_matches('"').trim();
+        let p = PathBuf::from(value);
+        // (Absolute with a root: `D:data` follows the current directory, the review of
+        // 2026-11-25.)
+        if value.is_empty() || !p.is_absolute() {
+            return Err(format!("{} names the folder \"{value}\", which is not a full path such as D:\\Games.", file.display()));
+        }
+        return Ok(Some(p.join(APP_FOLDER)));
+    }
+    Err(format!("{} names no folder. It needs a line such as \"folder = D:\\Games\".", file.display()))
+}
+
+/// Records `folder` (the chosen one, Regaliant's own folder inside it) as the folder for prepared
+/// shaders and logs.
+pub fn write_cache_pointer(user: &Path, folder: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(user)?;
+    let text = format!(
+        "# Where Regaliant keeps its prepared shaders, logs and the game's runtime folders\r\n# (the launcher's Move on the Shaders page; its files are in a Regaliant folder there).\r\nfolder = {}\r\n",
+        folder.display()
+    );
+    std::fs::write(user.join(CACHE_POINTER), text)
+}
+
+/// Back to the default folder.
+pub fn clear_cache_pointer(user: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(user.join(CACHE_POINTER)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
 /// The runtime's and the launcher's file names as shipped (the package names the development
 /// build's runtime, `GAME_EXE_DEV`, `GAME_EXE`).
 #[cfg(windows)]
@@ -96,16 +153,46 @@ impl Paths {
         Paths::installed(&exe_dir)
     }
 
-    /// The installed layout's folders for a program in `exe_dir`.
+    /// The installed layout's folders for a program in `exe_dir`: the cache folder the launcher
+    /// handed over (`CACHE_ENV`), else the one `CACHE_POINTER` names when it is there, else the
+    /// default (`cache_problem` says when a named one is not usable).
     #[cfg(windows)]
     pub fn installed(exe_dir: &Path) -> Paths {
         let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_else(|| exe_dir.to_path_buf());
-        Paths {
-            layout: Layout::Installed,
-            exe_dir: exe_dir.to_path_buf(),
-            user: env_dir("APPDATA").join(APP_FOLDER),
-            cache: env_dir("LOCALAPPDATA").join(APP_FOLDER),
-            root: None,
+        let user = env_dir("APPDATA").join(APP_FOLDER);
+        let cache = match std::env::var_os(CACHE_ENV).filter(|v| !v.is_empty()) {
+            Some(d) => PathBuf::from(d),
+            None => match read_cache_pointer(&user) {
+                Ok(Some(d)) if d.is_dir() => d,
+                _ => Paths::default_cache(),
+            },
+        };
+        Paths { layout: Layout::Installed, exe_dir: exe_dir.to_path_buf(), user, cache, root: None }
+    }
+
+    /// The installed layout's default cache folder.
+    #[cfg(windows)]
+    pub fn default_cache() -> PathBuf {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join(APP_FOLDER)
+    }
+
+    /// The installed layout's default cache folder (XDG).
+    #[cfg(target_os = "linux")]
+    pub fn default_cache() -> PathBuf {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".cache")).join(APP_FOLDER)
+    }
+
+    /// Why the folder `CACHE_POINTER` names cannot be used (installed layout, not handed over by the
+    /// launcher): the default would otherwise take its place without a word.
+    pub fn cache_problem(&self) -> Option<String> {
+        if self.layout != Layout::Installed || std::env::var_os(CACHE_ENV).is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        match read_cache_pointer(&self.user) {
+            Ok(Some(d)) if !d.is_dir() => Some(format!("The folder for prepared shaders and logs, {}, is not there. Its drive may be unplugged or renamed.", d.display())),
+            Err(e) => Some(e),
+            _ => None,
         }
     }
 
@@ -118,7 +205,9 @@ impl Paths {
             layout: Layout::Installed,
             exe_dir: exe_dir.to_path_buf(),
             user: xdg("XDG_DATA_HOME", ".local/share").join(APP_FOLDER),
-            cache: xdg("XDG_CACHE_HOME", ".cache").join(APP_FOLDER),
+            // A cache folder the launcher handed over (`CACHE_ENV`), as on Windows.
+            cache: std::env::var_os(CACHE_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
+                .unwrap_or_else(|| xdg("XDG_CACHE_HOME", ".cache").join(APP_FOLDER)),
             root: None,
         }
     }
@@ -273,20 +362,22 @@ pub struct Launch {
     pub safe_mode: bool,
     /// Prepare the game's shaders before the first start (the launcher's job).
     pub prepare_shaders: bool,
+    /// Ask GitHub for a newer release at every start (the launcher's updates, docs/UPDATES.md).
+    pub check_updates: bool,
 }
 
 impl Launch {
     pub fn load(p: &Paths) -> Launch {
         let kv = read_kv(&p.launch_file());
         let get = |k: &str| kv.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
-        Launch { safe_mode: get("safe_mode") == Some("1"), prepare_shaders: get("prepare_shaders") != Some("0") }
+        Launch { safe_mode: get("safe_mode") == Some("1"), prepare_shaders: get("prepare_shaders") != Some("0"), check_updates: get("check_updates") != Some("0") }
     }
 
     pub fn save(&self, p: &Paths) -> std::io::Result<()> {
         std::fs::create_dir_all(&p.user)?;
         let t = format!(
-            "# The launcher's options for the next start; written by the launcher\nsafe_mode = {}\nprepare_shaders = {}\n",
-            self.safe_mode as u8, self.prepare_shaders as u8
+            "# The launcher's options for the next start; written by the launcher\nsafe_mode = {}\nprepare_shaders = {}\ncheck_updates = {}\n",
+            self.safe_mode as u8, self.prepare_shaders as u8, self.check_updates as u8
         );
         std::fs::write(p.launch_file(), t)
     }
@@ -344,11 +435,46 @@ mod tests {
     }
 
     #[test]
+    // (Windows paths: `D:\\Games` is a full path only there; Linux reads no cache pointer.)
+    #[cfg(windows)]
+    fn cache_pointer() {
+        let tmp = std::env::temp_dir().join(format!("dsconfig-cachefolder-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert_eq!(read_cache_pointer(&tmp), Ok(None));
+        let f = tmp.join(CACHE_POINTER);
+        std::fs::write(&f, "\u{feff}# a comment\r\n\r\nFolder = \"D:\\Games\"\r\n").unwrap();
+        assert_eq!(read_cache_pointer(&tmp), Ok(Some(PathBuf::from("D:\\Games").join(APP_FOLDER))));
+        // (An older portable.txt's habits: a word alone, a relative or drive-relative path.)
+        for bad in ["portable\r\n", "ECHO is on.\r\n", "folder = Games\r\n", "folder = D:Games\r\n", "folder =\r\n"] {
+            std::fs::write(&f, bad).unwrap();
+            assert!(read_cache_pointer(&tmp).is_err(), "{bad:?}");
+        }
+        write_cache_pointer(&tmp, Path::new("E:\\Data")).unwrap();
+        assert_eq!(read_cache_pointer(&tmp), Ok(Some(PathBuf::from("E:\\Data").join(APP_FOLDER))));
+        // (A named folder that is not there is said, the default standing in meanwhile; the test
+        // runs without the launcher's hand-over.)
+        if std::env::var_os(CACHE_ENV).is_none() {
+            let p = Paths { layout: Layout::Installed, exe_dir: tmp.clone(), user: tmp.clone(), cache: Paths::default_cache(), root: None };
+            assert!(p.cache_problem().is_some_and(|w| w.contains("E:\\Data\\Regaliant") && w.ends_with('.')));
+            write_cache_pointer(&tmp, &tmp).unwrap();
+            assert_eq!(p.cache_problem(), Some(format!("The folder for prepared shaders and logs, {}, is not there. Its drive may be unplugged or renamed.", tmp.join(APP_FOLDER).display())));
+            std::fs::create_dir_all(tmp.join(APP_FOLDER)).unwrap();
+            assert_eq!(p.cache_problem(), None);
+            std::fs::write(&f, "folder = Games\r\n").unwrap();
+            assert!(p.cache_problem().is_some_and(|w| w.contains("not a full path")));
+        }
+        clear_cache_pointer(&tmp).unwrap();
+        clear_cache_pointer(&tmp).unwrap();
+        assert_eq!(read_cache_pointer(&tmp), Ok(None));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn launch_options() {
         let tmp = std::env::temp_dir().join(format!("dsconfig-launch-{}", std::process::id()));
         let p = Paths { layout: Layout::Portable, exe_dir: tmp.clone(), user: tmp.clone(), cache: tmp.clone(), root: None };
-        assert_eq!(Launch::load(&p), Launch { safe_mode: false, prepare_shaders: true });
-        let l = Launch { safe_mode: true, prepare_shaders: false };
+        assert_eq!(Launch::load(&p), Launch { safe_mode: false, prepare_shaders: true, check_updates: true });
+        let l = Launch { safe_mode: true, prepare_shaders: false, check_updates: false };
         l.save(&p).unwrap();
         assert_eq!(Launch::load(&p), l);
         let _ = std::fs::remove_dir_all(&tmp);

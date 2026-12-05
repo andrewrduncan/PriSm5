@@ -359,6 +359,8 @@ pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
 /// application object, r13b the title's own "one fixed step" request).
 pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     let app = unsafe { *regs.add(3) };
+    // (The benchmark's camera path, `bench::frame`: inert unless recording.)
+    crate::bench::frame(app);
     // (`DS_PACE_PAIR=1`: the flip that will show this frame, by the title's ring of frame
     // packets, whose index was just moved on for it.)
     let own_flip = if pair_diag() {

@@ -32,6 +32,8 @@ pub struct Page {
     pub ok: bool,
     /// The checked game's folder when it is a folder (what Compress makes an archive of).
     folder: Option<PathBuf>,
+    /// The checked game's title id (its saves' folder: `saves::import`).
+    pub id: Option<String>,
     /// The game's check, shown again under the compression's progress.
     text: String,
     job: Option<Job>,
@@ -86,7 +88,7 @@ pub fn build(app: &mut App) {
         crate::shaders::log(app, &format!("this PC: {}", pc.replace('\n', " | ")));
     }
     if dir.is_empty() {
-        unsafe { ui::set_text(h(app.game.status), "Choose the game's folder or its .zar archive: the PS5 game Demon's Souls (PPSA01341), version 01.007.000, with its executable decrypted.") };
+        unsafe { ui::set_text(h(app.game.status), "Choose the game's folder or its .zar archive: the PS5 game Demon's Souls (PPSA01341 or PPSA01342), version 01.007.000, with its executable decrypted.") };
         app.game.ok = false;
     } else {
         check(app, Path::new(&dir), false);
@@ -157,8 +159,9 @@ pub fn check(app: &mut App, dir: &Path, keep: bool) {
             }
             let what = if g.source.is_archive() { "Found in the archive" } else { "Found in" };
             let mut t = format!("Demon's Souls {} is ready.\n{what} {}.", g.version, ui::short(&g.app, 90));
-            if g.id != dsconfig::game::TITLE_ID {
-                t.push_str(&format!("\nThis is the {} release. The port was tested with {}.", g.id, dsconfig::game::TITLE_ID));
+            match dsconfig::game::release_region(&g.id) {
+                Some(region) => t.push_str(&format!("\nThe release for {region} ({}).", g.id)),
+                None => t.push_str(&format!("\nThis is the {} release. The port was made for PPSA01341 and PPSA01342.", g.id)),
             }
             match dsconfig::game::tested_executable(&g) {
                 Ok(true) => {}
@@ -166,10 +169,12 @@ pub fn check(app: &mut App, dir: &Path, keep: bool) {
                 Err(e) => t.push_str(&format!("\nIts executable could not be read ({e}).")),
             }
             app.game.folder = (!g.source.is_archive()).then(|| g.app.clone());
+            app.game.id = Some(g.id.clone());
             (true, t)
         }
         Err(e) => {
             app.game.folder = None;
+            app.game.id = None;
             (false, e.to_string())
         }
     };
@@ -384,16 +389,21 @@ pub fn tick(app: &mut App) {
 }
 
 pub fn command(app: &mut App, id: i32, code: u32) {
+    // (The game's check writes in the logs folder, which a move is copying.)
+    if crate::cachemove::moving(app) && matches!((id, code), (ID_CHECK | ID_BROWSE | ID_ZAR | ID_COMPRESS, 0)) {
+        app.set_status("Prepared shaders and logs are being moved. Wait until it is done.");
+        return;
+    }
     match (id, code) {
         (ID_CHECK, 0) => check_field(app),
         (ID_BROWSE, 0) => {
-            if let Some(p) = ui::pick_folder(app.hwnd, "The Demon's Souls game folder (PPSA01341, 01.007.000)") {
+            if let Some(p) = ui::pick_folder(app.hwnd, "The Demon's Souls game folder (PPSA01341 or PPSA01342, 01.007.000)") {
                 unsafe { ui::set_text(h(app.game.dir), &p.display().to_string()) };
                 check_field(app);
             }
         }
         (ID_ZAR, 0) => {
-            if let Some(p) = ui::pick_file(app.hwnd, "The Demon's Souls game as a .zar archive (PPSA01341, 01.007.000)", ".zar archives", "*.zar", None) {
+            if let Some(p) = ui::pick_file(app.hwnd, "The Demon's Souls game as a .zar archive (PPSA01341 or PPSA01342, 01.007.000)", ".zar archives", "*.zar", None) {
                 unsafe { ui::set_text(h(app.game.dir), &p.display().to_string()) };
                 check_field(app);
             }

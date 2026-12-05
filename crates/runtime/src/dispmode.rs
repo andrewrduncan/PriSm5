@@ -56,10 +56,22 @@ static MODE: AtomicU32 = AtomicU32::new(0);
 static RENDER: AtomicU64 = AtomicU64::new(0);
 /// Times the render size was set.
 static RENDER_SET: AtomicU64 = AtomicU64::new(0);
+/// Times the mode's size getter was given the port's render size (`hook_size_getter`), for its
+/// first log lines.
+static GETTER_SET: AtomicU64 = AtomicU64::new(0);
 /// Frames the mode was held.
 static HELD: AtomicU64 = AtomicU64::new(0);
 /// The PC tab's render scale (percent of the window's 16:9 area; 0: the title's own size).
 pub static SCALE_PCT: AtomicU32 = AtomicU32::new(0);
+/// The Upscaling mode's factor, used while DLSS, FSR or XeSS replaces the TAA
+/// (`upscale::active`): the screen's size over the render size per side, x100
+/// (`pcsettings::UPSCALE_FACTORS`; 150 Quality).
+pub static UPSCALE_FACTOR: AtomicU32 = AtomicU32::new(150);
+/// The upscaler's output size while an upscaler runs (width << 32 | height; 0: none): the screen's
+/// size at the output's shape, at most the title's output. Above the render size the title's
+/// composite is drawn again at that size from it (`gpu::upcomp`); at the render size (Native AA)
+/// its colour goes into the TAA's output (`gpu::upmerge`).
+static UPSCALE_OUT: AtomicU64 = AtomicU64::new(0);
 /// `DS_RENDER_SIZE` set the render size (the setting then leaves it alone).
 static RENDER_FROM_ENV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The options' mode at the title's display call (the pulse's other mode is chosen from it).
@@ -77,6 +89,49 @@ static WANT_TICKS: AtomicU32 = AtomicU32::new(0);
 /// `rsize` (width << 32 | height; 0: the title's own), for in-run
 /// comparisons: applied by a mode pulse as the Render Scale is.
 static HEADLESS_WANT: AtomicU64 = AtomicU64::new(0);
+
+/// The upscaler's output size while an upscaler runs (the screen's, at most the title's output).
+pub fn upscale_output() -> Option<(u32, u32)> {
+    let v = UPSCALE_OUT.load(Ordering::Relaxed);
+    (v != 0).then_some(((v >> 32) as u32, v as u32))
+}
+
+/// Tests: `DS_UPSCALE_SCREEN=<w>x<h>` stands for the screen in a run without a window (the
+/// upscalers' render and output sizes as at that screen).
+fn test_screen() -> Option<(u32, u32)> {
+    static V: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("DS_UPSCALE_SCREEN").ok()?;
+        let size = v.trim().split_once(['x', 'X']).and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
+        match size {
+            Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => {
+                crate::info!("upscaler sizes as at a {w}x{h} screen (DS_UPSCALE_SCREEN)");
+                Some((w, h))
+            }
+            _ => {
+                crate::warn!("DS_UPSCALE_SCREEN={v}: not a size (WxH, 640x360 to 7680x4320)");
+                None
+            }
+        }
+    })
+}
+
+/// The render size and the upscaler's output size at the Upscaling mode's factor: the output the
+/// screen's area at the output's shape (at most the title's output; the output itself without a
+/// screen), the render that over the factor, rounded up to a multiple of 4 lines (at least 360),
+/// so that each upscaler runs at its own mode's ratio.
+fn upscaling_sizes(area: Option<(u32, u32)>) -> ((u32, u32), (u32, u32)) {
+    let (ow, oh) = output_size();
+    let (uw, uh) = match area {
+        Some((w, h)) => scaled_for(w, h, 100, ow, oh),
+        None => (ow, oh),
+    };
+    let f = UPSCALE_FACTOR.load(Ordering::Relaxed).clamp(100, 400) as u64;
+    let lines = (uh as u64 * 100).div_ceil(f).div_ceil(4) * 4;
+    let rh = lines.clamp(360, uh.max(360) as u64) as u32;
+    let rw = ((rh as u64 * ow as u64 / oh as u64 + 2) / 4 * 4).min(7680) as u32;
+    ((rw, rh), (uw, uh))
+}
 
 /// `rsize <w>x<h>` (0x0: the title's own size again; no window only).
 pub fn set_headless_size(w: u32, h: u32) -> Result<(), String> {
@@ -138,6 +193,18 @@ pub fn sizes(mode: u32) -> ((u32, u32), (u32, u32)) {
 
 /// The Aspect Ratio setting's shapes (options 1-4): 16:9, 16:10, 21:9 (64:27), 32:9.
 const ASPECTS: [f32; 4] = [16.0 / 9.0, 16.0 / 10.0, 64.0 / 27.0, 32.0 / 9.0];
+
+/// The render size now: the one applied, or the title's own for its mode.
+pub fn render_size() -> (u32, u32) {
+    let r = RENDER.load(Ordering::Relaxed);
+    if r == 0 { sizes(TITLE_MODE.load(Ordering::Relaxed)).0 } else { ((r >> 32) as u32, r as u32) }
+}
+
+/// The title's own render size for its Visual Mode (2560x1440 in Performance), whatever size the
+/// port holds.
+pub fn title_render_size() -> (u32, u32) {
+    sizes(TITLE_MODE.load(Ordering::Relaxed)).0
+}
 
 /// The output size (the title's 3840x2160 unless an aspect or `DS_OUTPUT_SIZE` changed it).
 pub fn output_size() -> (u32, u32) {
@@ -290,14 +357,19 @@ pub fn scaled_size(w: u32, h: u32, pct: u32) -> (u32, u32) {
     scaled_for(w, h, pct, ow, oh)
 }
 
-/// The most lines the title's render targets take at the output's shape: 2160, and at shapes
-/// wider than 16:9 1512 (issue #20: its render-target pool, RTSharedAllocator, is one 687 MiB
-/// block made after the targets at the render and output sizes, from what they leave; at 21:9
-/// and 32:9 a render of 1868 or 2160 lines left less than that and the title stopped on its
+/// The most lines the port renders at the output's shape: the title's own 2160, and at shapes
+/// wider than 16:9 1512 (issue #20: the title's render-target pool, RTSharedAllocator, is one
+/// 687 MiB block made after the targets at the render and output sizes, from what they leave; at
+/// 21:9 and 32:9 a render of 1868 or 2160 lines left less than that and the title stopped on its
 /// out-of-memory assertion, eboot+0x7f9cab, while 1440 to 1524 lines played in: Visual Mode
-/// Cinematic's 2160 lines at those shapes now render as Performance's largest, 1512).
+/// Cinematic's 2160 lines at those shapes now render as Performance's largest, 1512). 0.1.8's
+/// package of 2026-11-26 03:42 held 2048 lines (issue #6: above 2048 lines two of the title's
+/// targets share a compression block and the port's fast clear went to one of them by the binds'
+/// timing, washed out and ghosting); since the fix (`Images::meta_reach`: a fill reaches every
+/// image whose metadata starts at its address) the title's 2160 is right again.
+pub const MAX_LINES: u64 = 2160;
 fn max_lines(ow: u32, oh: u32) -> u64 {
-    if ow as u64 * 9 > oh as u64 * 16 { 1512 } else { 2160 }
+    if ow as u64 * 9 > oh as u64 * 16 { 1512 } else { MAX_LINES }
 }
 
 fn scaled_for(w: u32, h: u32, pct: u32, ow: u32, oh: u32) -> (u32, u32) {
@@ -316,23 +388,96 @@ fn scaled_for(w: u32, h: u32, pct: u32, ow: u32, oh: u32) -> (u32, u32) {
 
 /// Each vblank: the render size the setting and the window ask for; a settled change is applied
 /// by a mode pulse (in the 4K-output modes; none in headless runs, which keep the title's size).
+/// The render size in effect at the last tick (`tick`): the port's (`RENDER`) or, when it holds
+/// none, the title's own for its Visual Mode; 0 before the title chose a mode.
+static EFFECTIVE: AtomicU64 = AtomicU64::new(0);
+
+fn effective_size() -> u64 {
+    let r = RENDER.load(Ordering::Relaxed);
+    if r != 0 {
+        return r;
+    }
+    let title = TITLE_MODE.load(Ordering::Relaxed);
+    if !(3..=5).contains(&title) {
+        return 0;
+    }
+    let (w, h) = sizes(title).0;
+    (w as u64) << 32 | h as u64
+}
+
+/// The upscaler's output size asked for and the ticks it has held (`tick`).
+static OUT_PENDING: AtomicU64 = AtomicU64::new(0);
+static OUT_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub fn tick() {
     apply_aspect();
+    // (The textures' bias for the upscaler's ratio, from the sizes in effect.)
+    crate::gpu::upscale::note_sizes(render_size(), upscale_output().unwrap_or_else(output_size));
     if RENDER_FROM_ENV.load(Ordering::Relaxed) || PULSE_LEFT.load(Ordering::Relaxed) > 0 {
         return;
     }
+    // (A size change the port did not make: the game's own Visual Mode changed in its menu while
+    // the port holds no size (Render Scale Automatic). That size's targets are left as a pulse's
+    // are, `images::note_left_size`; until 2026-11-26 only the port's own changes were noted.)
+    let eff = effective_size();
+    let last = EFFECTIVE.swap(eff, Ordering::Relaxed);
+    if last != 0 && eff != 0 && last != eff && RENDER.load(Ordering::Relaxed) == 0 {
+        crate::gpu::images::note_left_size((last >> 32) as u32, last as u32);
+    }
     let pct = SCALE_PCT.load(Ordering::Relaxed);
-    let want = match crate::gpu::vk::present::area() {
-        Some((w, h)) if pct != 0 => {
-            let (rw, rh) = scaled_size(w, h, pct);
+    let area = crate::gpu::vk::present::area().or_else(test_screen);
+    let headless_want = HEADLESS_WANT.load(Ordering::Relaxed);
+    // An upscaler in the TAA's place: its Upscaling mode's size below the screen's, its output
+    // at the screen's (`rsize` decides in a run without a window, for comparisons).
+    let upscaling = crate::gpu::upscale::active() && !(crate::gpu::vk::present::area().is_none() && headless_want != 0);
+    let want = if upscaling {
+        let ((rw, rh), (uw, uh)) = upscaling_sizes(area);
+        let (ow, oh) = output_size();
+        let (uw, uh) = (uw.min(ow), uh.min(oh));
+        let out = (uw as u64) << 32 | uh as u64;
+        // (A new output size once it held 20 ticks, as the render size: a window's edge dragged
+        // gave every frame another one, each a new upscaler context and new images; the review
+        // of 2026-11-27.)
+        let cur = UPSCALE_OUT.load(Ordering::Relaxed);
+        if out != cur {
+            if OUT_PENDING.swap(out, Ordering::Relaxed) != out {
+                OUT_TICKS.store(0, Ordering::Relaxed);
+            }
+            if cur == 0 || OUT_TICKS.fetch_add(1, Ordering::Relaxed) >= 20 {
+                UPSCALE_OUT.store(out, Ordering::Relaxed);
+                crate::info!("upscaler: output {uw}x{uh} for the screen, render {rw}x{rh} (Upscaling at {:.2}x)", UPSCALE_FACTOR.load(Ordering::Relaxed) as f32 / 100.0);
+            }
+        }
+        // (The title's own size needs no pulse while the port holds none.)
+        let title = TITLE_MODE.load(Ordering::Relaxed);
+        if RENDER.load(Ordering::Relaxed) == 0 && (3..=5).contains(&title) && (rw, rh) == sizes(title).0 && (ow, oh) == (3840, 2160) {
+            0
+        } else {
             (rw as u64) << 32 | rh as u64
         }
-        // No window: the title's own size, or its shape's for another aspect
-        // (`rsize`: the size asked for).
-        _ => match HEADLESS_WANT.load(Ordering::Relaxed) {
-            0 => headless_render(),
-            v => v,
-        },
+    } else {
+        UPSCALE_OUT.store(0, Ordering::Relaxed);
+        match area {
+            Some((w, h)) if pct != 0 && crate::gpu::vk::present::area().is_some() => {
+                let (rw, rh) = scaled_size(w, h, pct);
+                (rw as u64) << 32 | rh as u64
+            }
+            // No window: the title's own size, or its shape's for another aspect
+            // (`rsize`: the size asked for).
+            _ => match headless_want {
+                0 => headless_render(),
+                v => v,
+            },
+        }
+    };
+    // (Back to the title's own size by a pulse: in Cinematic, 2160 lines at 16:9 (`MAX_LINES`);
+    // at wider shapes the capped size.)
+    let want = if want == 0 && RENDER.load(Ordering::Relaxed) != 0 && TITLE_MODE.load(Ordering::Relaxed) == 4 {
+        let (ow, oh) = output_size();
+        let (w, h) = shaped_lines(2160, ow, oh);
+        (w as u64) << 32 | h as u64
+    } else {
+        want
     };
     if WANT.swap(want, Ordering::Relaxed) != want {
         WANT_TICKS.store(0, Ordering::Relaxed);
@@ -345,7 +490,16 @@ pub fn tick() {
     if !(3..=5).contains(&title) || MODE.load(Ordering::Relaxed) != 0 {
         return;
     }
-    RENDER.store(want, Ordering::Relaxed);
+    let old = RENDER.swap(want, Ordering::Relaxed);
+    // (The size left: its render targets are freed once the change settled, `images::note_left_size`.)
+    let size_of = |r: u64| if r == 0 { sizes(title).0 } else { ((r >> 32) as u32, r as u32) };
+    if size_of(old) != size_of(want) {
+        let (w, h) = size_of(old);
+        crate::gpu::images::note_left_size(w, h);
+    }
+    // (The size in effect is the new one: the check above must not note the old one again.)
+    let (nw, nh) = size_of(want);
+    EFFECTIVE.store((nw as u64) << 32 | nh as u64, Ordering::Relaxed);
     PULSE_MODE.store(if title == 4 { 3 } else { 4 }, Ordering::Relaxed);
     PULSE_LEFT.store(2, Ordering::Relaxed);
     let n = PULSES.fetch_add(1, Ordering::Relaxed);
@@ -390,19 +544,32 @@ pub extern "sysv64" fn hook_render_size(regs: *const u64, _arg: u32) {
     let rbp = unsafe { *regs.add(5) };
     swap_output(rbp.wrapping_sub(0x3C), 0);
     let r = RENDER.load(Ordering::Relaxed);
-    if r == 0 {
+    let o = OUTPUT.load(Ordering::Relaxed);
+    if r == 0 && o == 0 {
         return;
     }
     // Only for the 4K-output modes (the boot's 1080p mode keeps its own).
     let out = rbp.wrapping_sub(0x3C);
     let (ow, oh) = unsafe { ((out as *const u32).read_volatile(), ((out + 4) as *const u32).read_volatile()) };
-    let o = OUTPUT.load(Ordering::Relaxed);
     if (ow, oh) != (3840, 2160) && (o == 0 || (ow as u64, oh as u64) != (o >> 32, o & 0xFFFF_FFFF)) {
         return;
     }
-    let (w, h) = ((r >> 32) as u32, r as u32);
     let at = rbp.wrapping_sub(0x4C);
     let old = unsafe { ((at as *const u32).read_volatile(), ((at + 4) as *const u32).read_volatile()) };
+    let (w, h) = if r != 0 {
+        ((r >> 32) as u32, r as u32)
+    } else {
+        // No size held yet (a window before its first mode pulse, which `DS_DISPLAY_MODE=4`
+        // never has) at an output wider than 16:9: the mode's lines at the output's shape, at
+        // most `max_lines`, as a mode pulse would set them. The mode's own 2160 lines there
+        // went past the title's render-target pool (issue #20's crash; the cap had been only in
+        // the sizes the port holds, the review of 2026-11-25).
+        let (sw, sh) = output_size();
+        if old.1 as u64 <= max_lines(sw, sh) {
+            return;
+        }
+        shaped_lines(old.1, sw, sh)
+    };
     unsafe {
         (at as *mut u32).write_volatile(w);
         ((at + 4) as *mut u32).write_volatile(h);
@@ -442,6 +609,36 @@ pub extern "sysv64" fn hook_targets(regs: *const u64, _arg: u32) {
 pub extern "sysv64" fn hook_size_getter(regs: *const u64, _arg: u32) {
     let o = OUTPUT.load(Ordering::Relaxed);
     let (w, h) = unsafe { (*regs.add(9) as u32, *regs.add(10) as u32) };
+    // The mode's render size, stored already at [rsi+4] (width) and [rsi+8] (height) from the
+    // mode's table: the port's render size when it holds one, as the render resolution manager
+    // gets it (`hook_render_size`). Code that asks this getter (the menus' and character
+    // creation's 3D previews) had the mode's own size beside targets made at the port's: the
+    // preview drawn into a corner of its space and dark (the known issue of Render Scale
+    // percentages; issue #1's dark shop preview at a 4K render). Only for the 4K-output modes.
+    let r = RENDER.load(Ordering::Relaxed);
+    if r != 0 && ((w, h) == (3840, 2160) || (o != 0 && (w as u64, h as u64) == (o >> 32, o & 0xFFFF_FFFF))) {
+        let rsi = unsafe { *regs.add(6) };
+        let at = rsi.wrapping_add(4) as *mut u32;
+        let (rw, rh) = ((r >> 32) as u32, r as u32);
+        let old = unsafe { (at.read_volatile(), at.add(1).read_volatile()) };
+        if old != (rw, rh) {
+            unsafe {
+                at.write_volatile(rw);
+                at.add(1).write_volatile(rh);
+            }
+            if GETTER_SET.fetch_add(1, Ordering::Relaxed) < 8 {
+                // The caller: the getter has no frame, so the guest's [rsp] is its return
+                // address; the trampoline's saved rsp is 0x80 (red zone) and 11 pushes below it.
+                let ret = unsafe { ((*regs.add(4)).wrapping_add(0xd8) as *const u64).read_unaligned() };
+                crate::info!(
+                    "render size {rw}x{rh} given by the mode's size getter to {} (the mode's was {}x{})",
+                    crate::loader::describe_addr(ret.wrapping_sub(5)),
+                    old.0,
+                    old.1
+                );
+            }
+        }
+    }
     if o == 0 || (w, h) != (3840, 2160) {
         return;
     }
@@ -513,7 +710,10 @@ mod tests {
         // Visual Mode at the output's shape: 16:9 and 16:10 keep their lines, wider shapes take
         // at most 1512 (issue #20: 21:9 and 32:9 at 1440-1524 lines played in, 1868 and 2160
         // stopped the title on its render-target pool).
+        // (16:9 and 16:10 at most 2048 lines from 2026-11-25 night until issue #6's fix.)
         assert_eq!(shaped_lines(2160, 3840, 2160), (3840, 2160));
+        assert_eq!(shaped_lines(2048, 3840, 2160), (3640, 2048));
+        assert_eq!(shaped_lines(1440, 3840, 2160), (2560, 1440));
         assert_eq!(shaped_lines(2160, 3456, 2160), (3456, 2160));
         assert_eq!(shaped_lines(1440, 7680, 2160), (5120, 1440));
         assert_eq!(shaped_lines(1512, 5120, 2160), (3584, 1512));
@@ -522,8 +722,11 @@ mod tests {
         // Render Scale: 150% of a 3440x1440 window at 21:9, and of a 5120x1440 one at 32:9.
         assert_eq!(scaled_for(3440, 1440, 150, 5120, 2160), (3584, 1512));
         assert_eq!(scaled_for(5120, 1440, 150, 7680, 2160), (5376, 1512));
-        // 100% of those windows as before; 16:9 at 150% of 2560x1440 as before (2160 lines).
+        // 100% of those windows as before; 16:9 at 150% of 2560x1440 and 100% of a 4K window
+        // the title's 2160 lines.
         assert_eq!(scaled_for(3440, 1440, 100, 5120, 2160), (3412, 1440));
         assert_eq!(scaled_for(2560, 1440, 150, 3840, 2160), (3840, 2160));
+        assert_eq!(scaled_for(3840, 2160, 100, 3840, 2160), (3840, 2160));
+        assert_eq!(scaled_for(3840, 2160, 90, 3840, 2160), (3456, 1944));
     }
 }

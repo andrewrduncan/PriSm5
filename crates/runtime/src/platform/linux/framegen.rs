@@ -1073,6 +1073,7 @@ pub fn present_pair(src: &vk::present::Source) -> bool {
         width,
         height,
         hdr,
+        ..
     } = *src
     else {
         note("present deferred", "buffer source; requires a rendered image; retry next present");
@@ -1256,6 +1257,7 @@ pub fn present_pair(src: &vk::present::Source) -> bool {
                 width,
                 height,
                 hdr: false,
+                buffer: 0,
             });
             drop(present_scope);
             if shots() && (n <= 3 || n % 300 == 0 || dump_now) {

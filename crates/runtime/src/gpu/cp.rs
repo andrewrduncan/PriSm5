@@ -1276,8 +1276,9 @@ fn missed_write(addr: u64, wide: bool, func: u32, mask: u64, reference: u64, sin
 /// throughout; the title's frame counters count by 1 and by 2), and it rose
 /// by two steps or more (a frame counter; a flag set from 0 to 1 is not
 /// one). Run 20261011-103835: acb0x48 waited for 0x801 at 0x805 after cold
-/// pipeline compiles and every queue stopped.
-fn counter_passed(addr: u64, wide: bool, func: u32, mask: u64, reference: u64) -> bool {
+/// pipeline compiles and every queue stopped. `stalled`: the wait has gone on
+/// for `STALL_ONE_STEP` (its polling), which also lets one step on pass (below).
+fn counter_passed(addr: u64, wide: bool, func: u32, mask: u64, reference: u64, stalled: bool) -> bool {
     if func & 7 != 3 {
         return false;
     }
@@ -1303,13 +1304,27 @@ fn counter_passed(addr: u64, wide: bool, func: u32, mask: u64, reference: u64) -
     if start > 0 && run.windows(2).filter(|w| w[1] != w[0]).count() < 8 {
         return false;
     }
-    let later = match run.iter().rposition(|&v| v == r) {
-        Some(i) => &run[i..],
-        None if start == 0 && run.len() >= 3 && run[0] > r && (run[0] - r) % step == 0 && run[0] - r < 64 * step => run,
+    let (later, written) = match run.iter().rposition(|&v| v == r) {
+        Some(i) => (&run[i..], true),
+        None if start == 0 && run.len() >= 3 && run[0] > r && (run[0] - r) % step == 0 && run[0] - r < 64 * step => (run, false),
         None => return false,
     };
-    later.last().is_some_and(|&l| l >= r.wrapping_add(2 * step))
+    // Two steps on; one step on only for a wait that has stalled (`STALL_ONE_STEP`), when the
+    // waited value is in the history and the whole recorded window is one run of 8 steps or more:
+    // a queue that reaches its wait a frame late (behind a long compile) waits for a value its
+    // writer has passed, while the writer waits on that queue through other labels (2026-11-26
+    // -060518: acb0x48 waited for 0x140e with the counter at 0x1410, counting by 2 over 12
+    // writes, and every queue stopped). (Not at a wait's first check, and not after a break in
+    // the window: a label that cycles, reset each frame or a ring, would let a waiter of the next
+    // cycle pass at this cycle's next value, and one that cycles within 64 writes shows a break;
+    // the review of 2026-11-26, as first written one step on was the rule for every counter.)
+    let steps = run.windows(2).filter(|w| w[1] != w[0]).count();
+    later.last().is_some_and(|&l| l >= r.wrapping_add(2 * step) || (stalled && written && start == 0 && steps >= 8 && l == r.wrapping_add(step)))
 }
+
+/// How long a label wait goes on before `counter_passed` lets one step on pass (a deadlock
+/// breaker: a wait of the next cycle on a fast writer is met well within it).
+const STALL_ONE_STEP: Duration = Duration::from_secs(1);
 
 /// The recorded writes of a waited-on label (wait reports).
 fn label_writes(addr: u64) -> String {
@@ -1436,6 +1451,10 @@ struct ActiveWait {
     mask: u64,
     reference: u64,
     hit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When the wait began (`label_sampler` watches waits blocked `SAMPLE_AFTER`).
+    since: Instant,
+    /// The value the label sampler saw last (`u64::MAX` before its first look).
+    seen: AtomicU64,
 }
 
 static ACTIVE_WAITS: parking_lot::Mutex<Vec<ActiveWait>> = parking_lot::Mutex::new(Vec::new());
@@ -1474,6 +1493,81 @@ fn wake_label(addr: u64, bytes: u8) {
     if bytes >= 8 {
         // A 32-bit wait on its upper half.
         unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll((addr + 4) as *const core::ffi::c_void) };
+    }
+}
+
+/// How long a wait blocks before the label sampler watches its word (`label_sampler`).
+const SAMPLE_AFTER: Duration = Duration::from_millis(100);
+/// Waits the label sampler latched: it read a value satisfying them that their waiter had not
+/// polled yet (diagnostics; the waiter may have seen some of them itself an instant later).
+pub static SAMPLER_LATCHED: AtomicU64 = AtomicU64::new(0);
+/// Value changes the label sampler saw on blocked waits' words that no CP event explains (the
+/// CPU's or shader work's writes; diagnostics).
+pub static SAMPLER_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Starts the label sampler once (`label_sampler`).
+fn ensure_label_sampler() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        // (`DS_LABEL_SAMPLER=0`: none, the waiters alone as before 0.1.9.)
+        if std::env::var("DS_LABEL_SAMPLER").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        if let Err(e) = crate::thread::spawn_host("gpu-labelsample", 1 << 20, Box::new(label_sampler)) {
+            crate::warn!("gpu: no label sampler ({e})");
+        }
+    });
+}
+
+/// One thread reads the word of every wait blocked `SAMPLE_AFTER` or longer about every 50 us:
+/// a change goes to the label log (`V`, a value no CP write made: the CPU's or shader work's),
+/// and a value that satisfies the wait latches it (`Q`), as a CP write's does and as a hardware
+/// queue polling the label would see it. The waiters sleep up to 1 ms on the label's address,
+/// which only CP writes wake, and prepare work ahead between polls: in 2026-11-23 -030658 the
+/// compute queues slept through flags set to 1 and reset by the CPU or shader work, 3-5 s
+/// stalls each time (FINDINGS.md 2026-11-26). Waits shorter than `SAMPLE_AFTER` (nearly all of
+/// them in play) are left to their waiters; with none longer the thread sleeps 5 ms a look.
+fn label_sampler() {
+    crate::log::set_thread_name("gpu-labelsample");
+    loop {
+        if crate::gpu::shutting_down() {
+            return;
+        }
+        let mut long = false;
+        let mut woke: Vec<(u64, u64, u64, u8)> = Vec::new();
+        let mut changed: Vec<(u64, u64)> = Vec::new();
+        if ACTIVE_COUNT.load(Ordering::Acquire) != 0 {
+            let g = ACTIVE_WAITS.lock();
+            for w in g.iter() {
+                if w.since.elapsed() < SAMPLE_AFTER || w.hit.load(Ordering::Relaxed) {
+                    continue;
+                }
+                long = true;
+                // (Mapped too: the sampler must not fault where a waiter's own read would not run.)
+                if !guest_readable(w.addr, if w.wide { 8 } else { 4 }) {
+                    continue;
+                }
+                let v = unsafe { if w.wide { rd64(w.addr) } else { rd32(w.addr) as u64 } };
+                let prev = w.seen.swap(v, Ordering::Relaxed);
+                if prev != u64::MAX && prev != v {
+                    changed.push((w.addr, v));
+                }
+                if compare(w.func, v & w.mask, w.reference & w.mask) {
+                    w.hit.store(true, Ordering::SeqCst);
+                    woke.push((w.addr, v, w.reference, if w.wide { 8 } else { 4 }));
+                }
+            }
+        }
+        for (a, v) in changed {
+            SAMPLER_CHANGES.fetch_add(1, Ordering::Relaxed);
+            label_event("gpu-labelsample", b'V', a, v, 0, 0);
+        }
+        for (a, v, r, bytes) in woke {
+            SAMPLER_LATCHED.fetch_add(1, Ordering::Relaxed);
+            label_event("gpu-labelsample", b'Q', a, v, r, 0);
+            wake_label(a, bytes);
+        }
+        crate::thread::short_sleep(if long { Duration::from_micros(50) } else { Duration::from_millis(5) });
     }
 }
 
@@ -1764,6 +1858,8 @@ fn label_history(addr: u64, max: usize) -> String {
             b'P' => format!("wait ref {:#x}: passed on a promised write (value now {:#x})", e.reference, e.value),
             b'M' => format!("wait ref {:#x}: passed on a write made after its submission (value now {:#x})", e.reference, e.value),
             b'K' => format!("wait ref {:#x}: passed, its counter moved on past it (value now {:#x})", e.reference, e.value),
+            b'V' => format!("changed to {:#x}, seen by the label sampler (no CP wrote it: the CPU or shader work)", e.value),
+            b'Q' => format!("a wait for {:#x} latched by the label sampler (value {:#x})", e.reference, e.value),
             _ => format!("wait ref {:#x}: satisfied (value {:#x})", e.reference, e.value),
         };
         out.push_str(&format!("\n    {:>10.3} ms {} {what} (packet {:#x})", e.us as f64 / 1000.0, e.queue, e.packet));
@@ -2685,7 +2781,7 @@ impl Cp {
             label_event(&self.name, b'p', a, read(), reference, at);
             return Flow::Next;
         }
-        if self.submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since)) || counter_passed(a, wide, func, mask, reference) {
+        if self.submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since)) || counter_passed(a, wide, func, mask, reference, false) {
             label_event(&self.name, b'm', a, read(), reference, at);
             return Flow::Next;
         }
@@ -7553,7 +7649,7 @@ impl Cp {
         // An equality wait on a counter that has moved past the value (its
         // command buffer came after the write: run 20261011-082829, acb0x48
         // waited for 0x706 at 0x70a while pipelines compiled).
-        if counter_passed(a, wide, func, mask, reference) {
+        if counter_passed(a, wide, func, mask, reference, false) {
             if COUNTER_PASSED.fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu[{}]: WAIT_REG_MEM at {at:#x} for [{a:#x}] == {reference:#x} passed: the counter is at {v0:#x}", self.name);
             }
@@ -7614,7 +7710,8 @@ impl Cp {
             f.store(true, Ordering::SeqCst);
         }
         let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        ACTIVE_WAITS.lock().push(ActiveWait { addr: a, wide, func, mask, reference, hit: hit.clone() });
+        ACTIVE_WAITS.lock().push(ActiveWait { addr: a, wide, func, mask, reference, hit: hit.clone(), since: Instant::now(), seen: AtomicU64::new(u64::MAX) });
+        ensure_label_sampler();
         ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
         let t0 = Instant::now();
         let tw = super::timeline::wait_start();
@@ -7681,6 +7778,9 @@ impl Cp {
         // a compute queue's label start a timeline of the next flips, `timeline`.)
         let cpwait_capture = self.name == "gpu-gfx" && gpu_label && cpwait_captures_left();
         let captured = std::cell::Cell::new(false);
+        // (Checked again once the wait has stalled, when one step on may pass too.)
+        let waited_from = Instant::now();
+        let counter_stalled = std::cell::Cell::new(false);
         let r = self.poll_until_wake(
             at,
             &what,
@@ -7694,13 +7794,17 @@ impl Cp {
                     || (use_promise && promises_moved() && promised(a, wide, func, mask, reference).is_some())
                     || {
                         let g = LABEL_WRITES_GEN.load(Ordering::Acquire);
-                        counter_gen.replace(g) != g && {
+                        let stalled = waited_from.elapsed() >= STALL_ONE_STEP;
+                        let new_writes = counter_gen.replace(g) != g;
+                        let newly_stalled = counter_stalled.replace(stalled) != stalled;
+                        (new_writes || newly_stalled) && {
                             // A write can land between the first missed_write check and
                             // ACTIVE_WAITS registration, then be reset. Recheck history,
                             // not only counters: a 0/1 flag is deliberately no counter.
-                            let missed = submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since));
+                            // (Once stalled, a counter one step on may pass too.)
+                            let missed = new_writes && submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since));
                             history_moved.set(missed);
-                            let counter = !missed && counter_passed(a, wide, func, mask, reference);
+                            let counter = !missed && counter_passed(a, wide, func, mask, reference, stalled);
                             counter_moved.set(counter);
                             missed || counter
                         }
@@ -8077,7 +8181,7 @@ mod tests {
         // No active waiter yet; the GPU writes and the title resets the word.
         gpu_label_written("test-late-flag", addr, 1, 4);
         assert!(missed_write(addr, false, 3, u32::MAX as u64, 1, since));
-        assert!(!counter_passed(addr, false, 3, u32::MAX as u64, 1));
+        assert!(!counter_passed(addr, false, 3, u32::MAX as u64, 1, false));
         // A second submission must not consume the earlier frame's flag. A repeated
         // write refreshes the time AND generation so its poll sees this frame's write.
         let later = Instant::now();
@@ -8094,41 +8198,54 @@ mod tests {
     fn counter_passed_rule() {
         let m = 0xFFFF_FFFF;
         history(0x1000, &[0x7fe, 0x7ff, 0x800, 0x801, 0x802, 0x803, 0x804, 0x805]);
-        assert!(counter_passed(0x1000, false, 3, m, 0x801));
-        assert!(!counter_passed(0x1000, false, 3, m, 0x804), "one step behind may still come");
-        assert!(!counter_passed(0x1000, false, 3, m, 0x806), "not reached yet");
-        assert!(!counter_passed(0x1000, false, 2, m, 0x801), "only equality waits");
+        assert!(counter_passed(0x1000, false, 3, m, 0x801, false));
+        assert!(!counter_passed(0x1000, false, 3, m, 0x804, false), "one step behind may still come");
+        assert!(!counter_passed(0x1000, false, 3, m, 0x806, false), "not reached yet");
+        assert!(!counter_passed(0x1000, false, 2, m, 0x801, false), "only equality waits");
         // Counting by 2 (run 20261011-105452: 0x82c 0x82e 0x830 0x832).
         history(0x1008, &[0x82c, 0x82e, 0x830, 0x832, 0x834]);
-        assert!(counter_passed(0x1008, false, 3, m, 0x82e));
-        assert!(!counter_passed(0x1008, false, 3, m, 0x832));
+        assert!(counter_passed(0x1008, false, 3, m, 0x82e, false));
+        assert!(!counter_passed(0x1008, false, 3, m, 0x832, false));
         // The waited value before the recorded window.
         history(0x1010, &[0x802, 0x803, 0x803, 0x804, 0x805]);
-        assert!(counter_passed(0x1010, false, 3, m, 0x801));
-        assert!(!counter_passed(0x1010, false, 3, m, 0x700), "too far behind the window");
+        assert!(counter_passed(0x1010, false, 3, m, 0x801, false));
+        assert!(!counter_passed(0x1010, false, 3, m, 0x700, false), "too far behind the window");
         // A flag (0 -> 1 -> 0) is not a counter.
         history(0x1018, &[0, 1, 0, 1]);
-        assert!(!counter_passed(0x1018, false, 3, m, 0));
+        assert!(!counter_passed(0x1018, false, 3, m, 0, false));
         // A counter that was reset is not trusted, while the reset is in the window (for the
         // values after it too).
         history(0x1020, &[0x10, 0x11, 0x0, 0x1, 0x2, 0x3]);
-        assert!(!counter_passed(0x1020, false, 3, m, 0x11));
-        assert!(!counter_passed(0x1020, false, 3, m, 0x1));
+        assert!(!counter_passed(0x1020, false, 3, m, 0x11, false));
+        assert!(!counter_passed(0x1020, false, 3, m, 0x1, false));
         // A ring (values counted modulo 4) is no counter: a queue waiting at 2 for its next 1 is
         // not passed at 3 (the review of 2026-11-24).
         history(0x1030, &[0, 1, 2, 3, 0, 1, 2, 3]);
-        assert!(!counter_passed(0x1030, false, 3, m, 1));
+        assert!(!counter_passed(0x1030, false, 3, m, 1, false));
         // A counter reset (at a load, say) is trusted again once it has counted 8 steps.
         history(0x1038, &[0x10, 0x11, 0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9]);
-        assert!(counter_passed(0x1038, false, 3, m, 0x2));
-        assert!(!counter_passed(0x1038, false, 3, m, 0x11), "before the reset");
+        assert!(counter_passed(0x1038, false, 3, m, 0x2, false));
+        assert!(!counter_passed(0x1038, false, 3, m, 0x11, false), "before the reset");
         // A queue that reaches its wait one step late is not passed then, but once the counter
         // moves on again, which the wait's polling now checks (2026-11-24: acb0x48 waited for
         // 0xa20 while the counter went on to 0xa84, and every queue stopped).
         history(0x1028, &[0xa1c, 0xa1e, 0xa20, 0xa22]);
-        assert!(!counter_passed(0x1028, false, 3, m, 0xa20), "one step on: may still be a flag");
+        assert!(!counter_passed(0x1028, false, 3, m, 0xa20, false), "one step on: may still be a flag");
         history(0x1028, &[0xa1c, 0xa1e, 0xa20, 0xa22, 0xa24]);
-        assert!(counter_passed(0x1028, false, 3, m, 0xa20));
+        assert!(counter_passed(0x1028, false, 3, m, 0xa20, false));
+        // One step on passes only a stalled wait, when the waited value was written and the whole
+        // window is one run of 8 steps or more (2026-11-26 -060518: the wait for 0x140e at 0x1410,
+        // counting by 2 over 12 writes).
+        history(0x1040, &[0x13fa, 0x13fc, 0x13fe, 0x1400, 0x1402, 0x1404, 0x1406, 0x1408, 0x140a, 0x140c, 0x140e, 0x1410]);
+        assert!(!counter_passed(0x1040, false, 3, m, 0x140e, false), "one step on: only once stalled");
+        assert!(counter_passed(0x1040, false, 3, m, 0x140e, true));
+        assert!(!counter_passed(0x1040, false, 3, m, 0x1410, true), "the value now");
+        assert!(!counter_passed(0x1040, false, 3, m, 0x1412, true), "not reached yet");
+        // Not after a break in the window, stalled or not (a label reset each cycle: a waiter of
+        // the next cycle must not pass at this cycle's next value; the review of 2026-11-26).
+        history(0x1048, &[0x10, 0x11, 0x0, 0x2, 0x4, 0x6, 0x8, 0xa, 0xc, 0xe, 0x10, 0x12]);
+        assert!(!counter_passed(0x1048, false, 3, m, 0x10, true), "one step on after a reset");
+        assert!(counter_passed(0x1048, false, 3, m, 0xe, true), "two steps on, as before");
     }
 
     #[test]

@@ -131,6 +131,17 @@ const FIXES: &[Fix] = &[
         why: "the mouse aims the bow by its counts, not through the stick",
         only_with: None,
     },
+    // The replayable benchmark (`bench`): the area loader's update, after it took the active
+    // camera (eboot+0xF0B483: `mov rdi,rax; mov rbx,rax`; rax the camera, r13 the loader).
+    Fix {
+        name: "benchmark camera path (area loader update)",
+        offset: 0xf0b483,
+        from: (6, 0x92db398c73698f6d),
+        change: Change::Hook { at: 0, handler: crate::bench::area_hook },
+        kind: "benchmark",
+        why: "the camera path a benchmark replays, and the zones its streaming saw",
+        only_with: Some("DS_BENCH_RECORD|DS_BENCH_TRACE"),
+    },
     // Diagnosis (`DS_CAMDEBUG=1`): the camera rig update's entry
     // (eboot+0x181b00: `push rbp; mov rbp,rsp; push r15`), rdi the rig: the
     // rigs seen, for the `cam` control command.
@@ -401,6 +412,19 @@ const FIXES: &[Fix] = &[
         change: Change::Hook { at: 0, handler: crate::dispmode::hook_ui_canvas },
         kind: "PC settings (Aspect Ratio), `DS_OUTPUT_SIZE`",
         why: "the UI is laid out on a 3840x2160 canvas in modes 3-5",
+        only_with: None,
+    },
+    // The title menu's handler of a choice (eboot+0x7c9ae0): r12d the chosen item's hash, read
+    // from the game values and compared with its items' from eboot+0x7c9d70, `cmp r12d,imm32`
+    // (7 bytes; an unknown choice leaves the menu as it was). `quit::menu_hook` answers the
+    // port's Exit Game item (`QuitGame`, `pcsettings::front_end`).
+    Fix {
+        name: "title menu Exit Game",
+        offset: 0x7c9d70,
+        from: (7, 0xd918dc0def1635c6),
+        change: Change::Hook { at: 0, handler: crate::quit::menu_hook },
+        kind: "Quit Game (the title menu's Exit Game)",
+        why: "the port's Exit Game item on the title menu ends the session",
         only_with: None,
     },
     // The title's handler of a changed setting (eboot+0xb4700, an observer of
@@ -788,5 +812,5 @@ pub fn status() -> String {
         .map(|(i, f)| format!("'{}' ran {} times", f.name, RUNS[i].load(Ordering::Relaxed)))
         .collect();
     let fixes = if runs.is_empty() { String::new() } else { format!("    title fixes: {}\n", runs.join(", ")) };
-    fixes + &crate::cullread::status() + &crate::cpudraw::status() + &crate::jobidle::status() + &crate::gamestep::status() + &crate::camhook::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
+    fixes + &crate::cullread::status() + &crate::cpudraw::status() + &crate::jobidle::status() + &crate::gamestep::status() + &crate::camhook::status() + &crate::bench::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
 }

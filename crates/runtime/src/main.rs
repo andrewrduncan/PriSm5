@@ -11,6 +11,7 @@ include!("diagnostics.rs");
 #[macro_use]
 mod log;
 mod ehframe;
+mod control;
 mod achievements;
 mod audio;
 mod cpucheck;
@@ -41,7 +42,13 @@ mod sections;
 mod spatial;
 mod patch;
 mod pcsettings;
+#[cfg(windows)]
+mod perfhud;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/perfhud.rs"]
+mod perfhud;
 mod jobidle;
+mod bench;
 mod camhook;
 mod gamestep;
 mod game;
@@ -65,6 +72,7 @@ mod tls;
 // The shared self-play also contains the Windows launcher's tour/preparation entry points.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod prepplay;
+mod quit;
 
 #[cfg(windows)]
 include!("windows_main.rs");

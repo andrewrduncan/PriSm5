@@ -49,6 +49,11 @@ pub(crate) const TRANSLATOR_ENV: [&str; 18] = [
 /// verified equal, verified different].
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Translations stored (new) so far: the self-play's per-step yield (`prepplay`).
+pub fn stored_count() -> u64 {
+    STATS[2].load(Ordering::Relaxed)
+}
+
 /// Translations waiting for the `trcache-write` thread: (file, encoded).
 static QUEUE: Mutex<Vec<(PathBuf, Vec<u8>)>> = Mutex::new(Vec::new());
 static QUEUED: Condvar = Condvar::new();

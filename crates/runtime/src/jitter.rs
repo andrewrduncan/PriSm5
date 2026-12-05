@@ -64,6 +64,51 @@ fn point(base: u64, i: u64) -> (f32, f32) {
     }
 }
 
+/// Diagnosis (`viewdump <n>`, control): the main camera's view object (rdi, its first
+/// `CAMDUMP_BYTES`) written for the next `n` title frames into the run folder
+/// (`viewdump-<frame>.bin`), to find its matrices (frame generation's camera constants).
+static CAMDUMP_LEFT: AtomicU64 = AtomicU64::new(0);
+const CAMDUMP_BYTES: usize = 0x2000;
+
+/// Arms `viewdump` for the next `n` main-camera frames.
+pub fn camdump(n: u64) {
+    CAMDUMP_LEFT.store(n, Ordering::Relaxed);
+    crate::info!("viewdump: the next {n} main-camera views written to the run folder");
+}
+
+fn camdump_once(rdi: u64, rsi: u64, frame: u64) {
+    let left = CAMDUMP_LEFT.load(Ordering::Relaxed);
+    if left == 0 || CAMDUMP_LEFT.compare_exchange(left, left - 1, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let Some(dir) = crate::run_dir() else { return };
+    if !crate::mem::readable(rdi, CAMDUMP_BYTES as u64) {
+        crate::warn!("viewdump: view {rdi:#x} not readable");
+        return;
+    }
+    // SAFETY: readable guest memory (checked above), copied as it is now.
+    let bytes = unsafe { std::slice::from_raw_parts(rdi as *const u8, CAMDUMP_BYTES) }.to_vec();
+    let path = dir.join(format!("viewdump-{frame}.bin"));
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => crate::info!("viewdump: view {rdi:#x} (scale at {rsi:#x}) of frame {frame} written to {}", path.display()),
+        Err(e) => crate::warn!("viewdump: {e}"),
+    }
+    // The objects its first fields point to (not its own stack frame's): `viewdump-<frame>-<field>.bin`.
+    let mut followed = Vec::new();
+    for off in (0..0x240usize).step_by(8) {
+        let p = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap_or_default());
+        if !(0x10_0000_0000..0x800_0000_0000).contains(&p) || p.abs_diff(rdi) < 0x1_0000 || !crate::mem::readable(p, CAMDUMP_BYTES as u64) {
+            continue;
+        }
+        // SAFETY: readable guest memory (checked above).
+        let t = unsafe { std::slice::from_raw_parts(p as *const u8, CAMDUMP_BYTES) }.to_vec();
+        if std::fs::write(dir.join(format!("viewdump-{frame}-{off:03x}.bin")), &t).is_ok() {
+            followed.push(format!("+{off:#x} -> {p:#x}"));
+        }
+    }
+    crate::info!("viewdump: frame {frame}: followed {}", followed.join(", "));
+}
+
 /// eboot+0x9ed8d0 entry: rdi the view, rsi the scale pair, edx the phase count.
 pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
@@ -75,6 +120,14 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     let main = j.scale.0 > 0.0 && j.scale.0 < 0.01 && j.scale.1 > 0.0 && j.scale.1 < 0.01;
     if !main {
         return;
+    }
+    if CAMDUMP_LEFT.load(Ordering::Relaxed) != 0 {
+        camdump_once(rdi, rsi, j.frame);
+    }
+    // The frame's camera for frame generation: the view constants it builds (`[rdi+0x40]`).
+    if crate::gpu::upscale::framegen::ready() {
+        let vc = unsafe { ((rdi + 0x40) as *const u64).read_volatile() };
+        crate::gpu::upscale::framegen::note_camera(j.frame, vc);
     }
     let mut q = QUEUE.lock();
     // (One camera view a frame: a second call in the same frame replaces the first.)

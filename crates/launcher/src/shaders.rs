@@ -133,7 +133,7 @@ static GAME_ID: std::sync::Mutex<Option<(String, String, String)>> = std::sync::
 fn version_mismatch() -> Option<String> {
     let g = GAME_ID.lock().unwrap_or_else(|e| e.into_inner());
     let (v, _, _) = g.as_ref()?;
-    (v != dsconfig::VERSION).then(|| format!("The game's program is version {v}, the launcher {}. Close the game, then unpack the whole new version again. Nothing is prepared until then.", dsconfig::VERSION))
+    (v != crate::VERSION).then(|| format!("The game's program is version {v}, the launcher {}. Close the game, then unpack the whole new version again. Nothing is prepared until then.", crate::VERSION))
 }
 static CHECK_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// When the check began (`check_pending`'s deadline).
@@ -410,7 +410,7 @@ fn log_check_line(app: &App, r: &Result<String, String>) {
         return;
     }
     let id = GAME_ID.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    log(app, &format!("launcher {} started; the game's check: translation {}; game {}", dsconfig::VERSION, r.as_deref().unwrap_or_else(|e| e), id.map_or("unknown".to_string(), |(v, d, r)| if d.is_empty() { format!("{v}, no graphics card reported") } else { format!("{v} on {d}, driver {r}") })));
+    log(app, &format!("launcher {} started; the game's check: translation {}; game {}", crate::VERSION, r.as_deref().unwrap_or_else(|e| e), id.map_or("unknown".to_string(), |(v, d, r)| if d.is_empty() { format!("{v}, no graphics card reported") } else { format!("{v} on {d}, driver {r}") })));
 }
 
 /// The check's answer once it has one.
@@ -608,6 +608,8 @@ pub struct Page {
     prepare: usize,
     stop: usize,
     auto: usize,
+    /// Where the prepared shaders are kept (`show_folder`).
+    folder: usize,
     child: Option<Child>,
     /// The step the child runs.
     step: Option<Step>,
@@ -1204,21 +1206,52 @@ pub fn build(app: &mut App) {
         let r = (16, 256, 748, 40);
         app.shaders.auto = app.put(2, b.check("Prepare the shaders when Play is pressed and they are not prepared yet.", r, ID_AUTO), r) as usize;
         ui::set_check(h(app.shaders.auto), app.launch.prepare_shaders);
-        let where_ = format!(
-            "Prepared shaders are kept in {}. They take up to 5 GB. Preparing uses up to {} of this PC's {} processor threads.",
-            ui::short(&app.paths.shaders(), 70),
-            sys::compute_threads(),
-            sys::threads()
-        );
         let r = (16, 306, 748, 60);
-        app.put(2, b.label(&where_, r, -1), r);
+        app.shaders.folder = app.put(2, b.label("", r, -1), r) as usize;
+        // (The installed layout's folder can move to another drive, issues #41 and #19. A
+        // portable copy keeps its files beside it.)
+        if app.paths.layout == dsconfig::paths::Layout::Installed {
+            let r = (16, 370, 200, 30);
+            app.put(2, b.button("Move to another folder...", r, crate::cachemove::ID_MOVE), r);
+        }
     }
+    show_folder(app);
     refresh(app);
+}
+
+/// The page's line on where prepared shaders and logs are kept (again after a move).
+pub fn show_folder(app: &App) {
+    let where_ = format!(
+        "Prepared shaders and logs are kept in {}. Prepared shaders take up to 5 GB. Preparing uses up to {} of this PC's {} processor threads.",
+        ui::short(&app.paths.cache, 70),
+        sys::compute_threads(),
+        sys::threads()
+    );
+    unsafe { ui::set_text(h(app.shaders.folder), &where_) };
+}
+
+/// The page during a move of its folder (`cachemove::tick`): its text and progress, Stop for
+/// the move.
+pub fn show_move(app: &App, text: &str, permille: u32) {
+    unsafe {
+        ui::set_text(h(app.shaders.status), text);
+        ui::show(h(app.shaders.bar), app.page == 2);
+        ui::set_progress(h(app.shaders.bar), permille);
+        ui::enable(h(app.shaders.prepare), false);
+        ui::enable(h(app.shaders.stop), true);
+    }
+}
+
+/// Whether the game's check or the prepared shaders' probe runs now (they write in the logs).
+pub fn checking(app: &App) -> bool {
+    let _ = app;
+    check_pending() || probe_in_flight()
 }
 
 /// The page's state when nothing runs.
 pub fn refresh(app: &mut App) {
-    if running(app) {
+    // (A move of the folder shows its own progress: `show_move`.)
+    if running(app) || crate::cachemove::moving(app) {
         return;
     }
     // (A preparation waiting for the game's check: its own text and buttons, which a page change
@@ -1274,6 +1307,15 @@ pub fn stopping(app: &App) -> bool {
 pub fn start(app: &mut App, play_after: bool) {
     // (Not without the game's files: it ended with "an error (code 3)", 2026-11-19.)
     if running(app) || app.running.is_some() || !app.game.ok {
+        return;
+    }
+    if crate::cachemove::moving(app) {
+        app.set_status("Prepared shaders and logs are being moved. Prepare the shaders when it is done.");
+        return;
+    }
+    // (Not while an update is being downloaded: it replaces the game's program file at its end.)
+    if crate::update::downloading(app) {
+        app.set_status("An update is being downloaded. Prepare the shaders when it is done.");
         return;
     }
     let exe = dsconfig::paths::game_exe_in(&app.paths.exe_dir);
@@ -1795,8 +1837,13 @@ pub fn tick(app: &mut App) {
         let compiler_crash = failed && crashed_lines(app) > app.shaders.crashed_at_begin;
         if compiler_crash && retryable && app.shaders.crash_retries < MAX_CRASH_RETRIES {
             app.shaders.crash_retries += 1;
-            log(app, &format!("step {step:?} begun again: {why}, in the graphics driver's shader compiler (that pipeline is left out from now on)"));
-            app.set_status("A step of the shader preparation ended in the graphics driver's shader compiler. It runs again without that shader.");
+            log(app, &format!("step {step:?} begun again: {why}, in the graphics driver's shader compiler (that pipeline is left out from now on; {} of {MAX_CRASH_RETRIES})", app.shaders.crash_retries));
+            // (The count shown: the same line again and again looked like a loop that never ends,
+            // issue #23.)
+            app.set_status(&format!(
+                "The graphics driver's shader compiler crashed on a shader ({} of at most {MAX_CRASH_RETRIES} times). The preparation goes on without it.",
+                app.shaders.crash_retries
+            ));
             // (A part goes on from the level it reached, that shader left out; a new game runs
             // again without its background list, `newgame_no_list`.)
             app.shaders.resuming = matches!(step, Step::Levels(_));
@@ -1807,6 +1854,29 @@ pub fn tick(app: &mut App) {
             if begin(app, step) {
                 return;
             }
+            // (Not begun again: `begin` recorded why, a full drive or the like, and that stands;
+            // the review of 2026-12-02 found it overwritten by the compiler's message below.)
+            finish(app, None);
+            if std::mem::take(&mut app.shaders.play_after) {
+                crate::start_game(app);
+            }
+            return;
+        }
+        // (The driver's compiler crashed on more shaders than a preparation leaves out: it ends
+        // here, said plainly, and the game can be played. Until 2026-12-01 such a step was begun
+        // again as an ordinary failure, with the same line each time: issue #23's RTX 2060.)
+        if compiler_crash && retryable && app.shaders.crash_retries >= MAX_CRASH_RETRIES {
+            record_outcome(app, &format!("the graphics driver's shader compiler crashed {MAX_CRASH_RETRIES} times and once more ({why})"));
+            finish(app, None);
+            app.set_status("The graphics driver's shader compiler keeps crashing, so the shader preparation stopped. Updating the graphics driver may fix it.");
+            let t = "The graphics driver's shader compiler keeps crashing, so the shader preparation stopped.
+
+Updating the graphics driver may fix it. Then press Prepare now on the Shaders page. You can play now.";
+            unsafe { ui::message(app.hwnd, t, crate::TITLE, windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING | windows_sys::Win32::UI::WindowsAndMessaging::MB_OK) };
+            if std::mem::take(&mut app.shaders.play_after) {
+                crate::start_game(app);
+            }
+            return;
         }
         if failed && !compiler_crash && app.shaders.last_failed {
             record_outcome(app, &format!("its steps kept failing, the last because {why}"));
@@ -2078,7 +2148,9 @@ fn estimate(app: &App, step: Step, frac: f64, compute: Option<(u64, u64)>) -> Op
 pub fn command(app: &mut App, id: i32, code: u32) {
     match (id, code) {
         (ID_PREPARE, 0) => start(app, false),
+        (ID_STOP, 0) if crate::cachemove::moving(app) => crate::cachemove::stop(app),
         (ID_STOP, 0) => stop(app),
+        (crate::cachemove::ID_MOVE, 0) => crate::cachemove::start(app),
         (ID_AUTO, 0) => {
             app.launch.prepare_shaders = unsafe { ui::checked(h(app.shaders.auto)) };
             app.save_launch();

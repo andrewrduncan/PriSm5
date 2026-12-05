@@ -328,6 +328,11 @@ fn title_args() -> Option<String> {
     if crate::platform::file_hooks::setting("Setting_PC_SkipIntro") == Some(1) {
         v.push_str(" +cp11_debug_skipSplashScreens=1");
     }
+    // `DS_BENCH_PLAN`: the benchmark's automation plan from boot (`bench`).
+    if let Some(b) = crate::bench::title_args() {
+        v.push(' ');
+        v.push_str(&b);
+    }
     let v = v.trim();
     (!v.is_empty()).then(|| v.to_string())
 }
@@ -346,12 +351,128 @@ fn open_merged_args(r: &Resolved, path: &str, extra: &str) -> Option<i32> {
     Some(alloc_fd(Fd { kind: Kind::File { file, writable: false }, pos: Mutex::new(0), path: path.to_string() }))
 }
 
+/// Whether `DS_SKIP_MOVIES` names this movie (its file name without `.bk2`, or `all`; the main
+/// menu's movie is never skipped).
+fn skipped_movie(path: &str) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| std::env::var("DS_SKIP_MOVIES").map(|v| v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()).unwrap_or_default());
+    if list.is_empty() {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    let Some(name) = lower.strip_prefix("/app0/movies/").and_then(|n| n.strip_suffix(".bk2")) else { return false };
+    !name.starts_with("main_menu") && list.iter().any(|s| s == "all" || s == name)
+}
+
+/// The streamed soundtracks of the movies `DS_SKIP_MOVIES` can skip (`/app0/sound/streams/...`
+/// file names without `.at9`). The title plays a movie's audio as separate ATRAC9 streams that
+/// run their full length even when the movie's one-frame copy has ended (the attract movie's
+/// is the opening cinematic's: ~2 minutes of voice, effects and music).
+const MOVIE_AUDIO: &[(&str, &[&str])] = &[
+    ("attract_movie", &["pr_demons_souls_intro_vo", "pr_demons_souls_intro_sfx", "pr_demons_souls_intro_music"]),
+    ("logo_intro", &["cp11_logo_sur_20200428_rvb"]),
+];
+
+/// A skipped movie's soundtrack stream (`MOVIE_AUDIO`) as a silent-length copy: the RIFF/WAVE
+/// ATRAC9 header kept, its data chunk cut to one block and its `fact` sample count to that
+/// block's samples, the rest of the file kept as it is (the title's stream reader and the APR
+/// reads see the same size as before; the decoder may read ahead past the cut into valid
+/// frames, which zeros there would turn into decode errors; ~20 ms play). Served to both the
+/// kernel open and the APR path (`file_hooks::generated`). None for any other file.
+pub fn skipped_movie_audio(path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    static CACHE: Mutex<Vec<(String, std::sync::Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+    let lower = path.to_ascii_lowercase();
+    let name = lower.strip_prefix("/app0/sound/streams/")?.rsplit('/').next()?.strip_suffix(".at9")?.to_string();
+    let movie = MOVIE_AUDIO.iter().find(|(_, stems)| stems.contains(&name.as_str()))?.0;
+    if !skipped_movie(&format!("/app0/movies/{movie}.bk2")) {
+        return None;
+    }
+    if let Some((_, d)) = CACHE.lock().iter().find(|(p, _)| *p == lower) {
+        return Some(d.clone());
+    }
+    let r = resolve(path)?;
+    let host = r.candidates.iter().find(|p| p.is_file())?;
+    let mut d = std::fs::read(host).ok()?;
+    let len = d.len();
+    if len < 12 || &d[..4] != b"RIFF" || &d[8..12] != b"WAVE" {
+        return None;
+    }
+    let u16_at = |d: &[u8], o: usize| u16::from_le_bytes([d[o], d[o + 1]]) as usize;
+    let u32_at = |d: &[u8], o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) as usize;
+    let (mut block, mut samples, mut fact, mut data) = (0usize, 0usize, None, None);
+    let mut o = 12;
+    while o + 8 <= len {
+        let size = u32_at(&d, o + 4);
+        match &d[o..o + 4] {
+            b"fmt " if size >= 20 && o + 8 + 20 <= len => {
+                block = u16_at(&d, o + 8 + 12);
+                samples = u16_at(&d, o + 8 + 18);
+            }
+            b"fact" if size >= 4 => fact = Some(o + 8),
+            b"data" => {
+                data = Some(o);
+                break;
+            }
+            _ => {}
+        }
+        o += 8 + size + (size & 1);
+    }
+    let (Some(fact), Some(data)) = (fact, data) else { return None };
+    if block == 0 || samples == 0 || data + 8 + block > len {
+        return None;
+    }
+    let end = data + 8 + block;
+    d[fact..fact + 4].copy_from_slice(&(samples as u32).to_le_bytes());
+    d[data + 4..data + 8].copy_from_slice(&(block as u32).to_le_bytes());
+    d[4..8].copy_from_slice(&((end - 8) as u32).to_le_bytes());
+    crate::info!("'{path}': the skipped {movie} movie's soundtrack cut to one block ({block} bytes, {samples} samples; DS_SKIP_MOVIES)");
+    let d = std::sync::Arc::new(d);
+    CACHE.lock().push((lower, d.clone()));
+    Some(d)
+}
+
+/// A Bink 2 movie cut to its first frame: the header's frame counts (+8, +16) set to 1 and the
+/// file ended where its second frame starts (the frame index at +48 holds absolute offsets, the
+/// low bit a key frame mark; the movie's audio is a separate stream). None if the header is not
+/// one this understands.
+fn one_frame_movie(p: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = File::open(p).ok()?;
+    let mut head = vec![0u8; 64];
+    f.read_exact(&mut head).ok()?;
+    if &head[..3] != b"KB2" {
+        return None;
+    }
+    let u = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let frames = u(&head, 8);
+    if frames < 2 || u(&head, 16) != frames {
+        return None;
+    }
+    let second = (u(&head, 52) & !1) as usize;
+    let first = (u(&head, 48) & !1) as usize;
+    if first < 48 + 4 * (frames as usize + 1) || second <= first || second > 64 << 20 {
+        return None;
+    }
+    let mut d = head;
+    d.resize(second, 0);
+    f.read_exact(&mut d[64..]).ok()?;
+    d[4..8].copy_from_slice(&((second - 8) as u32).to_le_bytes());
+    d[8..12].copy_from_slice(&1u32.to_le_bytes());
+    d[16..20].copy_from_slice(&1u32.to_le_bytes());
+    Some(d)
+}
+
 pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
     let Some(r) = resolve(path) else {
         crate::warn!("open '{path}': no mount");
         return sce(ENOENT);
     };
     let wants_write = flags & O_ACCMODE != 0 || flags & (O_CREAT | O_TRUNC | O_APPEND) != 0;
+    // (Save and Quit to Desktop's end at the title's movies: every open, a `.zar` game's too, the
+    // review of 2026-11-26 night.)
+    if !wants_write {
+        crate::quit::note_open(path);
+    }
     if path == DEVLOG_ARGS && !wants_write {
         if let Some(fd) = title_args().and_then(|extra| open_merged_args(&r, path, &extra)) {
             return fd;
@@ -361,6 +482,16 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
         if let Some(d) = crate::platform::file_hooks::generated(path) {
             crate::info!("open '{path}': the port's extended copy ({} bytes)", d.len());
             return alloc_fd(Fd { kind: Kind::Mem(d), pos: Mutex::new(0), path: path.to_string() });
+        }
+    }
+    // `DS_SKIP_MOVIES=<name>,...` (e.g. `attract_movie,logo_intro`; `all` for every movie but
+    // the main menu's): those movies under /app0/movies are served as a one-frame copy of
+    // themselves (`one_frame_movie`), so the title plays them out at once and goes on. (A movie
+    // that is not found is asked for again every frame: the front end waits for it.)
+    if !wants_write && skipped_movie(path) {
+        if let Some(d) = r.candidates.iter().find(|p| p.is_file()).and_then(|p| one_frame_movie(p)) {
+            crate::info!("open '{path}': a one-frame copy ({} bytes; DS_SKIP_MOVIES)", d.len());
+            return alloc_fd(Fd { kind: Kind::Mem(std::sync::Arc::new(d)), pos: Mutex::new(0), path: path.to_string() });
         }
     }
     if wants_write && !r.writable {

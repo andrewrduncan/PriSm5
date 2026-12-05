@@ -53,6 +53,7 @@
 //! here would. Pages another armed through the host (front end 2) are
 //! joined, not taken for read-only to the guest (`host_mark`).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -2003,7 +2004,8 @@ fn refill_spare(m: &Mirror) {
     let c = ctx();
     // (Not inside the refusal window after a failure, `Ctx::refuse_alloc`: every placement over
     // pages not yet backed comes here, and while memory was out each made a failing driver call.)
-    if !c.refuse_alloc(m.mem_type, BLOCK) {
+    // (Nor past this process's budget, `Ctx::past_budget`: issue #27.)
+    if !c.refuse_alloc(m.mem_type, BLOCK) && !c.past_budget(m.mem_type, BLOCK) {
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(m.mem_type);
         let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
@@ -2013,6 +2015,7 @@ fn refill_spare(m: &Mirror) {
         SPARE_ALLOCATING.store(false, Release);
         if let Ok(mem) = r {
             super::vk::note_alloc("a spare mirror block", BLOCK, ta);
+            super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
             let mut g = m.blocks.lock();
             if g.spare.is_none() {
                 g.spare = Some(mem);
@@ -2020,7 +2023,7 @@ fn refill_spare(m: &Mirror) {
                 SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
             } else {
                 drop(g);
-                unsafe { c.device.free_memory(mem, None) };
+                unsafe { c.device.free_tracked(mem, None) };
             }
         } else {
             c.note_alloc_fail(m.mem_type, BLOCK);
@@ -2080,11 +2083,16 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
                 if c.refuse_alloc(m.mem_type, BLOCK) {
                     return Err(format!("vkAllocateMemory (mirror block): {} (refused: video memory ran out moments ago, or DS_SIM_VRAM_MIB)", super::vk::SIM_OOM));
                 }
+                // (Past this process's budget: refused rather than overcommitting the card, issue #27.)
+                if c.past_budget(m.mem_type, BLOCK) {
+                    return Err(format!("vkAllocateMemory (mirror block): {} (refused: past this process's video memory budget)", super::vk::SIM_OOM));
+                }
                 let mem = unsafe { c.device.allocate_memory(&ai, None) }.map_err(|e| {
                     c.note_alloc_fail(m.mem_type, BLOCK);
                     format!("vkAllocateMemory (mirror block): {e}")
                 })?;
                 super::vk::note_alloc("a mirror block", BLOCK, ta);
+                super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
                 *alloc_ns += ta.elapsed().as_nanos() as u64;
                 mem
             };
@@ -2267,6 +2275,37 @@ fn back_ahead_queue(base: u64, len: u64) {
     AHEAD_CV.notify_one();
 }
 
+/// Video memory to spare (`ROOMY_BYTES` or more past this process's use, as the cold sweep last
+/// saw it): cold words stay bound.
+static ROOMY: AtomicBool = AtomicBool::new(false);
+const ROOMY_BYTES: u64 = 16 << 30;
+
+/// Streamed data's mirror pages bound ahead (`fe2::host_write_end`: a file read into guest
+/// memory the mirror spans): what the title reads in is drawn soon after, and a first use that
+/// binds its pages waited 13-21 ms a bind on the recording thread, other threads waiting for
+/// that bind (0.65-1.2 s of the benchmark's slow placements, 2026-12-01). `DS_BACK_READS=0`:
+/// off.
+pub fn back_ahead_for(base: u64, len: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_BACK_READS").ok().as_deref() != Some("0")) {
+        return;
+    }
+    back_ahead_for_any(base, len);
+}
+
+fn back_ahead_for_any(base: u64, len: u64) {
+    let Some(m) = MIRROR.get() else { return };
+    let (lo, hi) = (base.max(MIRROR_BASE), base.saturating_add(len).min(MIRROR_END));
+    if lo >= hi {
+        return;
+    }
+    let (a, e) = (lo & !(m.page - 1), hi.next_multiple_of(m.page));
+    if backed_now(a, e - a) {
+        return;
+    }
+    back_ahead_queue(a, e - a);
+}
+
 /// The helper: backs what in-order growth queued (`back_in`, the same
 /// synchronous bind), skipping ranges bound meanwhile.
 fn back_ahead_thread() {
@@ -2303,39 +2342,13 @@ fn back_ahead_thread() {
     }
 }
 
-/// Streamed data's mirror pages bound ahead (`fe2::host_write_end`: a file read into guest
-/// memory the mirror spans): what the title reads in is drawn soon after, and a first use that
-/// binds its pages waited 13-21 ms a bind on the recording thread, other threads waiting for
-/// that bind (0.65-1.2 s of the benchmark's slow placements, 2026-12-01). `DS_BACK_READS=0`:
-/// off.
-pub fn back_ahead_for(base: u64, len: u64) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("DS_BACK_READS").ok().as_deref() != Some("0")) {
-        return;
-    }
-    back_ahead_for_any(base, len);
-}
-
-fn back_ahead_for_any(base: u64, len: u64) {
-    let Some(m) = MIRROR.get() else { return };
-    let (lo, hi) = (base.max(MIRROR_BASE), base.saturating_add(len).min(MIRROR_END));
-    if lo >= hi {
-        return;
-    }
-    let (a, e) = (lo & !(m.page - 1), hi.next_multiple_of(m.page));
-    if backed_now(a, e - a) {
-        return;
-    }
-    back_ahead_queue(a, e - a);
-}
-
 /// Backing ahead's status line ("" before any).
 pub fn back_ahead_line() -> String {
     let v: Vec<u64> = AHEAD.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     if v[0] == 0 {
         return String::new();
     }
-    format!("    mirror backings ahead of in-order growth ({} granules): {} ranges queued, {} backed by the helper, {} found backed already, {:.0} ms of the helper\n", BACK_AHEAD, v[0], v[1], v[2], v[3] as f64 / 1e6)
+    format!("    mirror backings ahead of in-order growth ({} granules): {} ranges queued, {} backed by the helper, {} found backed already, {:.0} ms of the helper; room to spare in video memory: {}\n", BACK_AHEAD, v[0], v[1], v[2], v[3] as f64 / 1e6, ROOMY.load(Ordering::Relaxed))
 }
 
 fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), String> {
@@ -2709,8 +2722,14 @@ pub fn maybe_unback() {
                     rate = (f - last_flips) as f64 / dt;
                 }
                 (last_flips, last_at) = (f, at);
+                // (With room to spare in video memory, 16 GiB or more past this process's use, cold
+                // words stay bound unless `DS_MIRROR_COLD` asks otherwise: each one unbound and
+                // bound again later cost a 13-50 ms bind on a recording thread, 4.9 GB of them in a
+                // 13-minute session on a 96 GB card, 2026-12-01; `roomy`.)
+                let roomy = super::vk::try_ctx().and_then(|c| c.device_budget()).is_some_and(|(used, budget)| budget.saturating_sub(used) >= ROOMY_BYTES);
+                ROOMY.store(roomy, Ordering::Relaxed);
                 let cold = super::tune::mirror_cold().min(u32::MAX as u64) as u32;
-                if cold == 0 {
+                if cold == 0 || (roomy && !pressure && std::env::var_os("DS_MIRROR_COLD").is_none()) {
                     continue;
                 }
                 let pressure_flips = ((rate * PRESSURE_COLD_SECS) as u32).max(PRESSURE_COLD_FLIPS);
@@ -2837,7 +2856,7 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
             for b in 0..g.mems.len() {
                 if Some(b) != g.cur && g.block_used[b] == 0 && g.mems[b] != vk::DeviceMemory::null() {
                     g.free.retain(|&(fb, _)| fb != b);
-                    unsafe { c.device.free_memory(g.mems[b], None) };
+                    unsafe { c.device.free_tracked(g.mems[b], None) };
                     g.mems[b] = vk::DeviceMemory::null();
                     freed += 1;
                 }
@@ -2918,7 +2937,7 @@ pub fn upload_now(at: u64, data: &[u8]) -> Result<(), String> {
     });
     unsafe {
         c.device.destroy_buffer(sbuf, None);
-        c.device.free_memory(smem, None);
+        c.device.free_tracked(smem, None);
     }
     STATS[S_UPLOADS].fetch_add(1, Ordering::Relaxed);
     r
@@ -2935,7 +2954,7 @@ pub fn readback_now(at: u64, n: u64) -> Result<Vec<u8>, String> {
     let out = r.map(|_| unsafe { std::slice::from_raw_parts(ptr, n as usize) }.to_vec());
     unsafe {
         c.device.destroy_buffer(dbuf, None);
-        c.device.free_memory(dmem, None);
+        c.device.free_tracked(dmem, None);
     }
     STATS[S_READBACKS].fetch_add(1, Ordering::Relaxed);
     out
@@ -3148,7 +3167,7 @@ fn mixed_test() -> Result<String, String> {
                 Ok(())
             })();
             c.device.destroy_buffer(buf, None);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
             r.map(|_| out.join("; "))
         })();
         VirtualFree(base, 0, MEM_RELEASE);
@@ -3218,7 +3237,7 @@ fn section_test() -> Result<String, String> {
                 Ok(())
             })();
             c.device.destroy_buffer(buf, None);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
             r.map(|_| out.join("; "))
         })();
         UnmapViewOfFile2(GetCurrentProcess(), a, MEM_PRESERVE_PLACEHOLDER);
@@ -3265,7 +3284,7 @@ fn section_test() -> Result<String, String> {
                     }
                 });
                 c.device.destroy_buffer(buf, None);
-                c.device.free_memory(mem, None);
+                c.device.free_tracked(mem, None);
                 r?;
                 if !(0..4usize).all(|i| std::ptr::read_volatile(((at + i * piece) + 4092) as *const u32) == 0xC0DE_0000 + i as u32) {
                     return Err("GPU fills across views landed wrong".into());
@@ -3395,7 +3414,7 @@ fn protect_test() -> Result<String, String> {
                 let f = one_off(|cmd| unsafe { c.device.cmd_fill_buffer(cmd, b, PART as u64, PART as u64, 0x77) });
                 unsafe {
                     c.device.destroy_buffer(b, None);
-                    c.device.free_memory(m, None);
+                    c.device.free_tracked(m, None);
                 }
                 match f {
                     Ok(()) => "imported, GPU fill done".to_string(),
@@ -3427,7 +3446,7 @@ fn protect_test() -> Result<String, String> {
     });
     unsafe {
         c.device.destroy_buffer(buf, None);
-        c.device.free_memory(mem, None);
+        c.device.free_tracked(mem, None);
         VirtualFree(base as _, 0, MEM_RELEASE);
     }
     r
@@ -3714,7 +3733,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
     if x.stage.3 < bytes {
         unsafe {
             c.device.destroy_buffer(x.stage.0, None);
-            c.device.free_memory(x.stage.1, None);
+            c.device.free_tracked(x.stage.1, None);
         }
         let capb = bytes.next_power_of_two();
         match c.host_buffer(capb, vk::BufferUsageFlags::TRANSFER_DST) {

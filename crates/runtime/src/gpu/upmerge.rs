@@ -1,10 +1,12 @@
 //! The upscalers' output beside the title's TAA (`gpu::upscale`, `Exec::taa_upscale`). The
 //! title's TAA runs as before: its output's alpha packs per-pixel data (from the depth and
 //! stencil) that later passes read, which no upscaler writes. The upscaler writes an image of its
-//! own at the output's size, and a kernel then copies its colour into the TAA's output, keeping
+//! own at the output's size (or the screen's, when that is smaller: `dispmode::upscale_output`),
+//! and a kernel then copies its colour into the TAA's output (sampled when smaller), keeping
 //! that alpha and applying the exposure the TAA applies to its input (its output is pre-exposed:
 //! the first float of the TAA's own constant buffer; `rdna::kernels::rgb_merge`).
 
+use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -32,6 +34,12 @@ struct Retired {
 struct Merge {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// The linear sampler the merge reads an output smaller than the TAA's with.
+    sampler: vk::Sampler,
+    /// The merge-up (`record_up`: the upscaler's output at the screen's size made ready for the
+    /// title's composite drawn at that size, `gpu::upcomp`).
+    up_layout: vk::PipelineLayout,
+    up_pipeline: vk::Pipeline,
     target: Option<Img>,
     /// Images of other sizes. Until 2026-11-24 they were kept for good: the title's small views'
     /// TAA (the equipment menu's character preview at 640x360) changed the size every frame or
@@ -56,17 +64,21 @@ unsafe fn new_merge() -> Result<Merge, String> {
     let c = ctx();
     let d = &c.device;
     unsafe {
-        let bindings = [0, 1, 2].map(|b| {
+        let bindings = [0, 1, 2, 3].map(|b| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(b)
-                .descriptor_type(if b == 2 { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::STORAGE_IMAGE })
+                .descriptor_type(match b {
+                    2 => vk::DescriptorType::STORAGE_BUFFER,
+                    3 => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    _ => vk::DescriptorType::STORAGE_IMAGE,
+                })
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         });
         let dsl = d
             .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings), None)
             .map_err(|e| format!("merge set layout: {e}"))?;
-        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 8 }];
+        let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: rdna::kernels::RGB_MERGE_PC_BYTES }];
         let dsls = [dsl];
         let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None).map_err(|e| format!("merge layout: {e}"))?;
         let code = rdna::kernels::rgb_merge();
@@ -74,7 +86,36 @@ unsafe fn new_merge() -> Result<Merge, String> {
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("merge pipeline: {e}"))?[0];
         d.destroy_shader_module(module, None);
-        Ok(Merge { layout, pipeline, target: None, retired: Vec::new() })
+        let sci = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .max_lod(0.0);
+        let sampler = d.create_sampler(&sci, None).map_err(|e| format!("merge sampler: {e}"))?;
+        let up_bindings = [0, 1, 2].map(|b| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(b)
+                .descriptor_type(if b == 2 { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::STORAGE_IMAGE })
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        });
+        let up_dsl = d
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&up_bindings), None)
+            .map_err(|e| format!("merge-up set layout: {e}"))?;
+        let up_dsls = [up_dsl];
+        let up_pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 16 }];
+        let up_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&up_dsls).push_constant_ranges(&up_pcr), None).map_err(|e| format!("merge-up layout: {e}"))?;
+        let up_code = rdna::kernels::rgb_merge_up();
+        let up_module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&up_code), None).map_err(|e| format!("merge-up module: {e}"))?;
+        let up_stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(up_module).name(c"main");
+        let up_pipeline = d
+            .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(up_stage).layout(up_layout)], None)
+            .map_err(|(_, e)| format!("merge-up pipeline: {e}"))?[0];
+        d.destroy_shader_module(up_module, None);
+        Ok(Merge { layout, pipeline, sampler, up_layout, up_pipeline, target: None, retired: Vec::new() })
     }
 }
 
@@ -125,7 +166,7 @@ unsafe fn destroy(img: Img) {
     unsafe {
         c.device.destroy_image_view(img.view, None);
         c.device.destroy_image(img.image, None);
-        c.device.free_memory(img.memory, None);
+        c.device.free_tracked(img.memory, None);
     }
     IMAGES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -180,6 +221,11 @@ pub fn target(w: u32, h: u32) -> Result<super::upscale::Tex, String> {
     })
 }
 
+/// The upscaler's output image when it is the current one at `w`x`h` (made by `target`).
+pub fn current_view(w: u32, h: u32) -> Option<vk::ImageView> {
+    MERGE.lock().as_ref().and_then(|m| m.target.as_ref().filter(|t| (t.w, t.h) == (w, h)).map(|t| t.view))
+}
+
 /// The output image's first use in a frame: GENERAL layout from UNDEFINED (its contents are the
 /// upscaler's each frame).
 pub fn begin(cb: vk::CommandBuffer, image: vk::Image) {
@@ -198,11 +244,13 @@ pub fn begin(cb: vk::CommandBuffer, image: vk::Image) {
     unsafe { c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[b]) };
 }
 
-/// Records into `cb` the merge of the upscaler's output (`src_view`, the image `target` gave for
-/// this TAA: by the time a deferred recording replays this, another size may be the current
-/// one) into the TAA's (`out_view`, a storage view of it, `w`x`h`; `exposure` the TAA's constant
-/// buffer as it binds it), with barriers before and after.
-pub fn record(cb: vk::CommandBuffer, src_view: vk::ImageView, out_view: vk::ImageView, w: u32, h: u32, exposure: vk::DescriptorBufferInfo) {
+/// Records into `cb` the merge of the upscaler's output (`src_view`, `sw`x`sh`, the image `target`
+/// gave for this TAA: by the time a deferred recording replays this, another size may be the
+/// current one) into the TAA's (`out_view`, a storage view of it, `w`x`h`; `exposure` the TAA's
+/// constant buffer as it binds it), with barriers before and after. An output smaller than the
+/// TAA's (the screen's size) is sampled at each pixel's place.
+#[allow(clippy::too_many_arguments)]
+pub fn record(cb: vk::CommandBuffer, src_view: vk::ImageView, sw: u32, sh: u32, out_view: vk::ImageView, w: u32, h: u32, exposure: vk::DescriptorBufferInfo) {
     let c = ctx();
     // (The upscaler's evaluation, recorded just before, failed: the TAA's output stays.)
     if !super::upscale::last_eval_ok() {
@@ -217,6 +265,43 @@ pub fn record(cb: vk::CommandBuffer, src_view: vk::ImageView, out_view: vk::Imag
         let infos = [
             [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: src_view, image_layout: vk::ImageLayout::GENERAL }],
             [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: out_view, image_layout: vk::ImageLayout::GENERAL }],
+            [vk::DescriptorImageInfo { sampler: m.sampler, image_view: src_view, image_layout: vk::ImageLayout::GENERAL }],
+        ];
+        let ebuf = [exposure];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[0]),
+            vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[1]),
+            vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ebuf),
+            vk::WriteDescriptorSet::default().dst_binding(3).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&infos[2]),
+        ];
+        c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, m.layout, 0, &writes);
+        let pc = [w, h, sw, sh];
+        c.device.cmd_push_constants(cb, m.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), 16));
+        let local = rdna::kernels::RGB_MERGE_LOCAL;
+        c.device.cmd_dispatch(cb, w.div_ceil(local), h.div_ceil(local), 1);
+        c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+    }
+}
+
+/// Records into `cb` the merge-up (`rdna::kernels::rgb_merge_up`): in the upscaler's output
+/// (`io_view`, `ow`x`oh`, the screen's size) the colour times the TAA's exposure and the alpha of
+/// the TAA output's pixel under each one (`taa_view`, `rw`x`rh`), for the title's composite drawn
+/// at the screen's size (`gpu::upcomp`); the TAA's output is left as the title's TAA made it.
+#[allow(clippy::too_many_arguments)]
+pub fn record_up(cb: vk::CommandBuffer, io_view: vk::ImageView, ow: u32, oh: u32, taa_view: vk::ImageView, rw: u32, rh: u32, exposure: vk::DescriptorBufferInfo) {
+    let c = ctx();
+    if !super::upscale::last_eval_ok() {
+        return;
+    }
+    let g = MERGE.lock();
+    let Some(m) = g.as_ref() else { return };
+    let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    unsafe {
+        c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, m.up_pipeline);
+        let infos = [
+            [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: io_view, image_layout: vk::ImageLayout::GENERAL }],
+            [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: taa_view, image_layout: vk::ImageLayout::GENERAL }],
         ];
         let ebuf = [exposure];
         let writes = [
@@ -224,11 +309,11 @@ pub fn record(cb: vk::CommandBuffer, src_view: vk::ImageView, out_view: vk::Imag
             vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[1]),
             vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ebuf),
         ];
-        c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, m.layout, 0, &writes);
-        let pc = [w, h];
-        c.device.cmd_push_constants(cb, m.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), 8));
+        c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, m.up_layout, 0, &writes);
+        let pc = [ow, oh, rw, rh];
+        c.device.cmd_push_constants(cb, m.up_layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), 16));
         let local = rdna::kernels::RGB_MERGE_LOCAL;
-        c.device.cmd_dispatch(cb, w.div_ceil(local), h.div_ceil(local), 1);
+        c.device.cmd_dispatch(cb, ow.div_ceil(local), oh.div_ceil(local), 1);
         c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
     }
 }

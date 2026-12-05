@@ -1,6 +1,8 @@
 [package]
 name = "dsconfig"
-version.workspace = true
+# Fixed, as the runtime's (crates/runtime/Cargo.toml says why): cargo mixes this crate's version
+# into the runtime's symbol hashes. Never change it with a release.
+version = "0.1.7"
 description = "Shared by Regaliant's runtime and launcher: where its files are kept, the game folder's checks"
 edition.workspace = true
 license.workspace = true
@@ -17,6 +19,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
