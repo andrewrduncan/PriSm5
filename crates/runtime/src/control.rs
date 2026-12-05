@@ -1,0 +1,1449 @@
+//! The development control channel (`--control <file>` on Windows and Linux, and the Linux RPC
+//! server's commands, `control::rpc`): one text line a command, run on the supervising thread.
+
+use crate::{audio, camhook, cullread, dispmode, displayclock, engine, exception, gamestep, gpu, hle, input, log, mem, pcsettings, thread, uistate};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+pub mod rpc;
+
+/// Development control channel (`--control <file>`): executes complete lines
+/// appended to the file since the last poll.
+///   press <buttons> [hold]   e.g. `press down`, `press cross 10`, `press ls_up+r1 30`; the hold
+///                            is in flips (default 6), or wall-clock with a suffix: `4s`, `300ms`
+///   key <input> [ms]         hold a key or mouse button of the keyboard and mouse layout
+///                            (controls.txt names: `key W 1000`, `key Mouse1`; default 200 ms)
+///   mouse <dx> <dy>          mouse motion in counts; `wheel <n>` wheel notches (up positive)
+///   capture on|off           mouse input as if the window had captured the cursor (headless)
+///   stick l|r <x> <y> [ms]   hold a stick at a tilt (-128..127 from the centre; default 1000 ms)
+///   find32 <hex u32>|<lo>-<hi>  guest addresses (4-byte aligned) holding a 32-bit value (first 64)
+///   fscan start|changed|same|floats [+|-|=|*]  search the title's flexible memory for a value by
+///                            how it changes (pages, then f32 values; see `fscan`)
+///   fmat                     yaw-only rotation matrices in the title's flexible memory (see `fmat`)
+///   cam                      the gameplay camera's controllers (raw mouse look), with
+///                            DS_CAMDEBUG=1 also its rigs
+///   pcset <setting> <value>  a PC setting (`Setting_PC_...`) as if changed in the SETTINGS screen
+///   convars                  the PC settings' title console variables and their values
+///   convar <name> <value>    one of them set (`title`: the title's own again; tests)
+///   shot <name>              screenshot of the next presented flip -> <name>.png (the run directory)
+///   burst <name> <n> [x y w h] [half]  shots of the next n flips, each one (cropped, at half size) -> <name>_NNN.png
+///   dump                     dump all GPU images at the next flip
+///   trace                    log every draw/dispatch of an upcoming flip (FRAME lines)
+///   loglevel trace|debug|info  change logging at run time (trace = every HLE call)
+///   textreset                log text-hook strings again (`DS_TEXT_HOOK`)
+///   mem <addr> <len>         write guest memory (hex) to mem-<addr>.bin in the run directory
+///   emucheck <cs,..>[:<n>]   interpreter check of the next dispatches of those shaders (`off`)
+///   find <hex u64>|<lo>-<hi> guest addresses (8-byte aligned) holding that value (or a value
+///                            in [lo, hi), listed) (first 64)
+///   watch <slot> <addr>|off [w|rw] [len] [all|guest]  hardware watchpoint (DR0-3) at run time
+///   findstr <text>           guest addresses holding that ASCII text (first 64)
+///   poke <addr> <u64> [<mask>]  write guest memory (experiments; logged)
+///   note <text>              log the text (a marker for scripted runs)
+///   quit                     orderly shutdown
+pub fn poll_file(path: &Path, offset: &mut u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    // Lines the title's automation asked for first (`INJECTED`).
+    let mut buf: String = std::mem::take(&mut *INJECTED.lock()).into_iter().map(|l| l + "\n").collect();
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < *offset {
+            *offset = 0; // truncated: start over
+        }
+        let mut file = String::new();
+        if len > *offset && f.seek(SeekFrom::Start(*offset)).is_ok() && f.read_to_string(&mut file).is_ok() {
+            if let Some(end) = file.rfind('\n') {
+                *offset += end as u64 + 1;
+                buf.push_str(&file[..=end]);
+            }
+        }
+    }
+    if buf.is_empty() {
+        return;
+    }
+    for line in buf.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let _ = run_line(line);
+    }
+}
+
+/// One control line run on this thread, its outcome logged (`control: '<line>' at flip <n>`, or a
+/// warning with the error). Returns the lines the command logged on this thread meanwhile (its
+/// report), with the error if it failed. (`quit` does not return.)
+pub fn run_line(line: &str) -> Result<Vec<String>, (String, Vec<String>)> {
+    let flip = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let (result, logged) = crate::log::capture(|| dispatch(line, flip));
+    match result {
+        Ok(()) => {
+            info!("control: '{line}' at flip {flip}");
+            Ok(logged)
+        }
+        Err(e) => {
+            warn!("control: '{line}': {e}");
+            Err((e, logged))
+        }
+    }
+}
+
+/// The command names `dispatch` knows (the RPC server's methods, `docs/linux-control.md`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const COMMANDS: &[&str] = &[
+    "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "bindinput", "pointer", "uinodes", "uistack",
+    "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "eqbias", "find", "fmat", "note", "camdump",
+    "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "mousemove", "mouse", "wheel", "capture", "watch",
+    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "stacks", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
+    "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
+    "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
+    "vmas", "quit",
+];
+
+fn dispatch(line: &str, flip: u64) -> Result<(), String> {
+    let mut parts = line.split_whitespace();
+    let cmd = parts.next().unwrap_or("");
+    {
+        let result = match cmd {
+            "press" => {
+                let names = parts.next().unwrap_or("");
+                match parts.next() {
+                    Some(h) if h.ends_with("ms") => match h.trim_end_matches("ms").parse::<u64>() {
+                        Ok(ms) => input::press_for(names, Duration::from_millis(ms)),
+                        Err(_) => Err(format!("bad hold '{h}'")),
+                    },
+                    Some(h) if h.ends_with('s') => match h.trim_end_matches('s').parse::<f64>() {
+                        Ok(s) if s > 0.0 && s < 3600.0 => input::press_for(names, Duration::from_secs_f64(s)),
+                        _ => Err(format!("bad hold '{h}'")),
+                    },
+                    h => input::press_now(names, h.and_then(|h| h.parse().ok()).unwrap_or(6)),
+                }
+            }
+            "gamestep" => {
+                // `gamestep`: the title's frame steps since the last report (game time against
+                // real time); `gamestep log <n>`: the last n, one a line.
+                match (parts.next(), parts.next().and_then(|v| v.parse::<usize>().ok())) {
+                    (Some("log"), n) => info!("gamestep log:\n{}", gamestep::log(n.unwrap_or(120))),
+                    (Some("pair"), n) => gamestep::pair_log(n.unwrap_or(60) as u32),
+                    (Some("dump"), n) => info!("{}", gamestep::dump(n.unwrap_or(2000))),
+                    _ => info!("{}", gamestep::report()),
+                }
+                Ok(())
+            }
+            "walktest" => {
+                // `walktest <x> <y> <ms> [name]`: the left stick held at a tilt, the player's
+                // speed over the hold's steady part logged (`gamestep::walktest`).
+                let x = parts.next().and_then(|v| v.parse::<i32>().ok());
+                let y = parts.next().and_then(|v| v.parse::<i32>().ok());
+                let ms = parts.next().and_then(|v| v.parse::<u64>().ok());
+                match (x, y, ms) {
+                    (Some(x), Some(y), Some(ms)) if (1000..=60_000).contains(&ms) => {
+                        gamestep::walktest(x, y, ms, parts.next().unwrap_or("-").to_string());
+                        Ok(())
+                    }
+                    _ => Err("usage: walktest <x> <y> <ms 1000..60000> [name]".into()),
+                }
+            }
+            "itemcensus" => {
+                // `itemcensus` (`DS_ITEM_CENSUS=1`): a frame's prepared draws against the frame
+                // before by content, the totals since the last report.
+                info!("{}", gpu::itemcensus::report());
+                Ok(())
+            }
+            "turntest" => {
+                // `turntest <x> <ms> [name]`: the right stick held sideways, the camera's turn
+                // over the hold's steady part logged (`gamestep::turntest`).
+                let x = parts.next().and_then(|v| v.parse::<i32>().ok());
+                let ms = parts.next().and_then(|v| v.parse::<u64>().ok());
+                match (x, ms) {
+                    (Some(x), Some(ms)) if (2000..=60_000).contains(&ms) => {
+                        gamestep::turntest(x, ms, parts.next().unwrap_or("-").to_string());
+                        Ok(())
+                    }
+                    _ => Err("usage: turntest <x> <ms 2000..60000> [name]".into()),
+                }
+            }
+            "pcset" => {
+                // `pcset <Setting_PC_...> <value>`: a PC setting as if changed in the menu.
+                let name = parts.next().unwrap_or("");
+                let value = parts.next().unwrap_or("");
+                pcsettings::store::set_by_name(name, value)
+            }
+            "rsize" => {
+                // Diagnosis: `rsize <w>x<h>` (0x0: the title's own) in a run without a window.
+                let v = parts.next().unwrap_or("");
+                match v.split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))) {
+                    Some((w, h)) => dispmode::set_headless_size(w, h),
+                    None => Err(format!("rsize: '{v}' is not <w>x<h>")),
+                }
+            }
+            "uielems" => {
+                // Diagnosis: `uielems <tag>` writes every UIElement component's first bytes.
+                let tag = parts.next().unwrap_or("x");
+                match crate::run_dir() {
+                    Some(dir) => uistate::dump_elements(dir, tag).map(|m| info!("{m}")),
+                    None => Err("no run directory".into()),
+                }
+            }
+            "bindinput" => {
+                // Tests: `bindinput <input>` (as in controls.txt) for a key binding waiting for its key.
+                pcsettings::bindings::test_input(parts.next().unwrap_or(""))
+            }
+            "pointer" => {
+                // Tests: `pointer <x> <y>` moves the menu pointer to canvas coordinates (1920x1080);
+                // `pointer screen <x> <y>` to a point of the picture as shown, through the window;
+                // `pointer click|right|wheel <n>`.
+                use pcsettings::pointer::{Event, event, test_move, test_screen};
+                match (parts.next(), parts.next()) {
+                    (Some("screen"), Some(x)) => match (x.parse::<f32>(), parts.next().and_then(|y| y.parse::<f32>().ok())) {
+                        (Ok(x), Some(y)) => test_screen(x, y),
+                        _ => Err("usage: pointer screen <x> <y>".into()),
+                    },
+                    (Some("click"), _) => {
+                        event(Event::Left);
+                        Ok(())
+                    }
+                    (Some("right"), _) => {
+                        event(Event::Right);
+                        Ok(())
+                    }
+                    (Some("wheel"), Some(n)) => n.parse::<i32>().map(|n| event(Event::Wheel(n))).map_err(|e| e.to_string()),
+                    (Some(x), Some(y)) => match (x.parse::<f32>(), y.parse::<f32>()) {
+                        (Ok(x), Ok(y)) => {
+                            test_move(x, y);
+                            Ok(())
+                        }
+                        _ => Err("usage: pointer <x> <y> | click | right | wheel <n>".into()),
+                    },
+                    _ => Err("usage: pointer <x> <y> | click | right | wheel <n>".into()),
+                }
+            }
+            "uinodes" => {
+                // Diagnosis: `uinodes <tag>` writes every runtime UI node's first bytes.
+                let tag = parts.next().unwrap_or("x");
+                match crate::run_dir() {
+                    Some(dir) => uistate::dump_nodes(dir, tag).map(|m| info!("{m}")),
+                    None => Err("no run directory".into()),
+                }
+            }
+            "uistack" => {
+                // Diagnosis: the title's UI manager: the active menu stack and HUD scenes.
+                info!("{}", uistate::report());
+                Ok(())
+            }
+            "convars" => {
+                crate::pcsettings::convar::report();
+                Ok(())
+            }
+            "convar" => {
+                // `convar <name> <value|title>`: one of the PC settings' title console variables.
+                let name = parts.next().unwrap_or("");
+                let value = parts.next().unwrap_or("");
+                crate::pcsettings::convar::set_for_test(name, value)
+            }
+            "shot" => {
+                let name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
+                Ok(())
+            }
+            "framewatch" => {
+                // `framewatch 1|0`: the presenter's one-frame flash watch (`gpu::vk::framewatch`).
+                let on = parts.next() != Some("0");
+                gpu::vk::framewatch::ON.store(on, std::sync::atomic::Ordering::Relaxed);
+                info!("control: frame watch {}", if on { "on" } else { "off" });
+                Ok(())
+            }
+            "burst" => {
+                let name: String = parts.next().unwrap_or("burst").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30).clamp(1, 600);
+                let rest: Vec<&str> = parts.collect();
+                let half = rest.contains(&"half");
+                let nums: Vec<u32> = rest.iter().filter_map(|v| v.parse().ok()).collect();
+                let crop = (nums.len() == 4).then(|| (nums[0], nums[1], nums[2], nums[3]));
+                *hle::libs::videoout::BURST.lock() = Some(hle::libs::videoout::Burst { name, left: count, index: 0, crop, half });
+                Ok(())
+            }
+            "dump" => {
+                gpu::DUMP_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            "breaklog" => Err("logging breakpoints are Windows-only".into()),
+            #[cfg(windows)]
+            "breaklog" => {
+                let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1000);
+                exception::BREAK_VERBOSE.store(n, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            "loglevel" => {
+                let (lvl, hle) = match parts.next().unwrap_or("") {
+                    "trace" => (log::Level::Debug, true),
+                    "debug" => (log::Level::Debug, false),
+                    "info" => (log::Level::Info, false),
+                    other => {
+                        warn!("control: unknown log level '{other}'");
+                        (log::Level::Info, false)
+                    }
+                };
+                log::LEVEL.store(lvl as u8, std::sync::atomic::Ordering::Relaxed);
+                log::TRACE_HLE.store(hle, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            "ime" => {
+                // Text for a pending system IME dialog (e.g. the character name).
+                let text = line.trim_start().strip_prefix("ime").unwrap_or("").trim().to_string();
+                *hle::libs::ime_dialog::CONTROL_TEXT.lock() = Some(text);
+                Ok(())
+            }
+            "eqbias" => {
+                // Diagnosis of EQUAL depth tests: `eqbias <units>|always|off`.
+                let v = match parts.next().unwrap_or("off") {
+                    "off" => None,
+                    "always" => Some(f32::INFINITY),
+                    x => x.parse().ok(),
+                };
+                gpu::exec::set_equal_bias(v);
+                Ok(())
+            }
+            "find" => {
+                // Debug: `find <hex u64>` or `find <hex lo>-<hex hi>`: readable
+                // guest memory holding the value (or a value in [lo, hi)) at an
+                // 8-byte aligned address (first 64 hits; ranges list the values).
+                let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+                let arg = parts.next().unwrap_or("");
+                let range = match arg.split_once('-') {
+                    Some((lo, hi)) => hex(lo).zip(hex(hi)),
+                    None => hex(arg).map(|v| (v, v + 1)),
+                };
+                match range {
+                    Some((vlo, vhi)) => {
+                        let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 1 != 0).map(|m| (m.start, m.end(), m.name.clone())).collect();
+                        let mut hits = Vec::new();
+                        let t0 = Instant::now();
+                        for (lo, hi, name) in &spans {
+                            let mut a = (*lo + 7) & !7;
+                            while a + 8 <= *hi && hits.len() < 64 {
+                                let v = unsafe { *(a as *const u64) };
+                                if (vlo..vhi).contains(&v) {
+                                    hits.push(if vhi - vlo > 1 { format!("{a:#x} ({name}) = {v:#x}") } else { format!("{a:#x} ({name})") });
+                                }
+                                a += 8;
+                            }
+                        }
+                        info!("find {arg}: {} hit(s) in {} mappings ({} ms): {}", hits.len(), spans.len(), t0.elapsed().as_millis(), hits.join(", "));
+                        Ok(())
+                    }
+                    None => Err("usage: find <hex u64> | <hex lo>-<hex hi>".into()),
+                }
+            }
+            "fmat" => fmat(),
+            "bench" => {
+                if crate::bench::control(line) { Ok(()) } else { Err("usage: bench record start|go|stop".into()) }
+            }
+            "note" => {
+                // A marker in the log for scripted runs.
+                info!("control: note {}", parts.by_ref().collect::<Vec<_>>().join(" "));
+                Ok(())
+            }
+            "camdump" => {
+                // Debug (`DS_CAMDEBUG=1`): the camera rigs' controllers' fields.
+                info!("camdump:
+{}", camhook::dump());
+                Ok(())
+            }
+            "cam" => {
+                // Debug: the gameplay camera's controllers (`camhook`) and,
+                // with DS_CAMDEBUG=1, its rigs.
+                info!("cam: {}", camhook::describe());
+                Ok(())
+            }
+            "wshot" => {
+                // The next presented frame as the window shows it
+                // (`window-<n>.png` in the run directory).
+                gpu::vk::present::shot_next();
+                Ok(())
+            }
+            "window" => {
+                // `window fullscreen|windowed|toggle`: what Alt+Enter does;
+                // `window size <w>x<h>`: the windowed window's client size.
+                let size = |v: &str| v.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))).filter(|&(w, h)| (160..=16384).contains(&w) && (90..=16384).contains(&h));
+                match (parts.next(), parts.next()) {
+                    (Some("fullscreen"), _) => Ok(gpu::vk::window::set_fullscreen(Some(true))),
+                    (Some("windowed"), _) => Ok(gpu::vk::window::set_fullscreen(Some(false))),
+                    (Some("toggle"), _) => Ok(gpu::vk::window::set_fullscreen(None)),
+                    (Some("exclusive"), _) => Ok(gpu::vk::window::set_window_mode(2)),
+                    // `window background` / `window foreground`: what Alt+Tab away and back does
+                    // (the window's own activation messages).
+                    (Some("background"), _) => Ok(gpu::vk::window::simulate_activation(false)),
+                    (Some("foreground"), _) => Ok(gpu::vk::window::simulate_activation(true)),
+                    // `window displaychange`: what a monitor's mode change sends the window.
+                    (Some("displaychange"), _) => Ok(gpu::vk::window::simulate_display_change()),
+                    (Some("size"), Some(v)) if size(v).is_some() => {
+                        let (w, h) = size(v).unwrap();
+                        gpu::vk::window::set_client_size(w, h);
+                        Ok(())
+                    }
+                    _ => Err("usage: window fullscreen|exclusive|windowed|toggle|background|foreground | window size <w>x<h>".into()),
+                }
+            }
+            "fscan" => {
+                // Debug (finding a value the title keeps, e.g. the camera's
+                // angles): `fscan start` hashes the pages of the title's
+                // flexible memory; `fscan changed` keeps the pages that changed
+                // since (intersected with earlier ones), `fscan same` drops the
+                // pages that changed and copies the rest once few remain;
+                // `fscan floats [+|-|=|*]` lists the copied pages' f32 values
+                // that rose, fell, stayed or changed since the copy (keeping
+                // those as the candidates, first 48 listed) and copies again.
+                fscan(parts.next().unwrap_or(""), parts.next().unwrap_or("*"))
+            }
+            "find32" => {
+                // Debug: `find32 <hex u32>` or `find32 <hex lo>-<hex hi>`: readable
+                // guest memory holding the 32-bit value (or one in [lo, hi)) at a
+                // 4-byte aligned address (first 64 hits, with the value as f32).
+                let hex = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+                let arg = parts.next().unwrap_or("");
+                let range = match arg.split_once('-') {
+                    Some((lo, hi)) => hex(lo).zip(hex(hi)),
+                    None => hex(arg).map(|v| (v, v.saturating_add(1))),
+                };
+                match range {
+                    Some((vlo, vhi)) => {
+                        let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 1 != 0).map(|m| (m.start, m.end(), m.name.clone())).collect();
+                        let mut hits = Vec::new();
+                        let t0 = Instant::now();
+                        for (lo, hi, name) in &spans {
+                            let mut a = (*lo + 3) & !3;
+                            while a + 4 <= *hi && hits.len() < 64 {
+                                let v = unsafe { *(a as *const u32) };
+                                if (vlo..vhi).contains(&v) {
+                                    hits.push(format!("{a:#x} ({name}) = {v:#x} ({})", f32::from_bits(v)));
+                                }
+                                a += 4;
+                            }
+                        }
+                        info!("find32 {arg}: {} hit(s) in {} mappings ({} ms): {}", hits.len(), spans.len(), t0.elapsed().as_millis(), hits.join(", "));
+                        Ok(())
+                    }
+                    None => Err("usage: find32 <hex u32> | <hex lo>-<hex hi>".into()),
+                }
+            }
+            "stick" => {
+                // Diagnosis: `stick l|r <x> <y> [ms]`: holds a stick at a tilt
+                // (-128..127 from the centre, y down; default 1000 ms).
+                let side = parts.next();
+                let x = parts.next().and_then(|v| v.parse::<i32>().ok());
+                let y = parts.next().and_then(|v| v.parse::<i32>().ok());
+                let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000);
+                match (side, x, y) {
+                    (Some(sd @ ("l" | "r")), Some(x), Some(y)) => {
+                        input::hold_stick(sd == "r", x, y, Duration::from_millis(ms));
+                        Ok(())
+                    }
+                    _ => Err("usage: stick l|r <x> <y> [ms]".into()),
+                }
+            }
+            "poke" => {
+                // Experiment: `poke <hex address> <hex u64> [<hex mask>]`: writes
+                // (old & !mask) | (value & mask) to the 8-byte aligned guest
+                // address (mask: all bits by default); logs old and new values.
+                let hex = |s: Option<&str>| s.and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                match (hex(parts.next()), hex(parts.next())) {
+                    (Some(a), Some(v)) if a % 8 == 0 && gpu::cp::guest_readable(a, 8) => {
+                        let mask = hex(parts.next()).unwrap_or(u64::MAX);
+                        let p = a as *mut u64;
+                        let old = unsafe { p.read_volatile() };
+                        let new = (old & !mask) | (v & mask);
+                        unsafe { p.write_volatile(new) };
+                        info!("control: poke {a:#x}: {old:#018x} -> {new:#018x}");
+                        Ok(())
+                    }
+                    _ => Err("usage: poke <hex 8-byte aligned address> <hex u64> [<hex mask>]".into()),
+                }
+            }
+            "findstr" => {
+                // Debug: `findstr <text>`: readable guest memory holding the
+                // ASCII text (first 64 hits; the rest of the line is the text).
+                let text = line.trim_start().strip_prefix("findstr").unwrap_or("").trim();
+                if text.is_empty() {
+                    Err("usage: findstr <text>".into())
+                } else {
+                    let needle = text.as_bytes();
+                    let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 1 != 0).map(|m| (m.start, m.end(), m.name.clone())).collect();
+                    let mut hits = Vec::new();
+                    let t0 = Instant::now();
+                    for (lo, hi, name) in &spans {
+                        if hits.len() >= 64 || hi - lo < needle.len() as u64 {
+                            continue;
+                        }
+                        let hay = unsafe { std::slice::from_raw_parts(*lo as *const u8, (hi - lo) as usize) };
+                        let mut i = 0;
+                        while let Some(k) = hay[i..].windows(needle.len()).position(|w| w == needle) {
+                            hits.push(format!("{:#x} ({name})", lo + (i + k) as u64));
+                            i += k + 1;
+                            if hits.len() >= 64 {
+                                break;
+                            }
+                        }
+                    }
+                    info!("findstr {text}: {} hit(s) in {} mappings ({} ms): {}", hits.len(), spans.len(), t0.elapsed().as_millis(), hits.join(", "));
+                    Ok(())
+                }
+            }
+            "key" => {
+                // Diagnosis: `key <input> [ms]` holds a key or mouse button of
+                // the keyboard and mouse layout (default 200 ms).
+                let name = parts.next().unwrap_or("");
+                let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(200);
+                input::inject_hold(name, Duration::from_millis(ms))
+            }
+            "mousemove" => {
+                // Diagnosis: `mousemove <dx/s> <dy/s> <ms>` steady mouse motion (counts a second)
+                // fed at every vblank, as a polled mouse delivers it.
+                let dx = parts.next().and_then(|v| v.parse::<f64>().ok());
+                let dy = parts.next().and_then(|v| v.parse::<f64>().ok());
+                let ms = parts.next().and_then(|v| v.parse::<u64>().ok());
+                match (dx, dy, ms) {
+                    (Some(dx), Some(dy), Some(ms)) => {
+                        input::inject_motion_for(dx, dy, std::time::Duration::from_millis(ms));
+                        Ok(())
+                    }
+                    _ => Err("usage: mousemove <dx/s> <dy/s> <ms>".into()),
+                }
+            }
+            "mouse" => {
+                // Diagnosis: `mouse <dx> <dy>` mouse motion in counts.
+                let dx = parts.next().and_then(|v| v.parse::<i64>().ok());
+                let dy = parts.next().and_then(|v| v.parse::<i64>().ok());
+                match (dx, dy) {
+                    (Some(dx), Some(dy)) => {
+                        input::inject_motion(dx, dy, 0);
+                        Ok(())
+                    }
+                    _ => Err("usage: mouse <dx> <dy>".into()),
+                }
+            }
+            "wheel" => {
+                // Diagnosis: `wheel <notches>` (up positive).
+                match parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                    Some(n) => {
+                        input::inject_motion(0, 0, n);
+                        Ok(())
+                    }
+                    None => Err("usage: wheel <notches>".into()),
+                }
+            }
+            "capture" if matches!(parts.clone().next(), Some("on" | "off")) => {
+                // Diagnosis: `capture on|off`: mouse input counts as if the
+                // window had captured the cursor (headless runs). Any other
+                // `capture` is a frame capture (below).
+                let on = parts.next() == Some("on");
+                gpu::vk::window::CAPTURE_TEST.store(on, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            "watch" => Err("hardware watchpoints (DR0-3) are Windows-only".into()),
+            #[cfg(windows)]
+            "watch" => {
+                // Debug: `watch <slot 0-3> <hex address> [w|rw] [1|2|4|8] [all|guest]`
+                // or `watch <slot> off`: hardware watchpoint on every
+                // registered thread (writes: all threads by default; rw:
+                // guest threads by default). Hits are logged (`watch N ...`).
+                // (The address as `debug_addr` reads it: a pointer chain from the executable too.)
+                let slot = parts.next().and_then(|v| v.parse::<usize>().ok()).filter(|&s| s < 4);
+                let arg = parts.next().unwrap_or("");
+                let addr = if arg == "off" { Some(0) } else { debug_addr(arg).ok() };
+                let (mut rw, mut len, mut guest) = (1u32, 8u32, None::<bool>);
+                for o in parts.by_ref() {
+                    match o {
+                        "w" => rw = 1,
+                        "rw" => rw = 3,
+                        "1" | "2" | "4" | "8" => len = o.parse().unwrap(),
+                        "all" => guest = Some(false),
+                        "guest" => guest = Some(true),
+                        _ => {}
+                    }
+                }
+                match (slot, addr) {
+                    (Some(s), Some(a)) => {
+                        let guest_only = guest.unwrap_or(rw == 3);
+                        let n = exception::set_watch(s, a, rw, len, guest_only);
+                        info!("control: watch {s} {a:#x} {} len {len}{}: {n} thread(s) armed", if rw == 3 { "rw" } else { "w" }, if guest_only { " (guest threads)" } else { "" });
+                        Ok(())
+                    }
+                    _ => Err("usage: watch <slot 0-3> <hex address>|off [w|rw] [1|2|4|8] [all|guest]".into()),
+                }
+            }
+            "watchwrites" => {
+                // Diagnosis: `watchwrites <hex lo>:<hex hi>` / `watchwrites off`: the GPU-side
+                // writers of that guest range logged from now on (`DS_WATCH_WRITES`'s notes).
+                let arg = parts.next().unwrap_or("");
+                let p = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+                let r = if arg == "off" { Some(None) } else { arg.split_once(':').and_then(|(a, b)| Some(Some((p(a)?, p(b)?)))) };
+                match r {
+                    Some(r) => {
+                        gpu::exec::set_watch_range(r);
+                        info!("control: watchwrites {}", r.map_or("off".to_string(), |(a, b)| format!("{a:#x}..{b:#x}")));
+                        Ok(())
+                    }
+                    None => Err("usage: watchwrites <hex lo>:<hex hi>|off".into()),
+                }
+            }
+            "emucheck" => {
+                // Diagnosis: `emucheck <hex shader>[,...][:<groups>]` / `emucheck off`.
+                let rest = line.trim_start().strip_prefix("emucheck").unwrap_or("").trim();
+                gpu::emucheck::arm(rest)
+            }
+            "probe" => {
+                // Diagnosis: `probe <shader>:<pc>:<v<k>|s<k>>[u|i][:<frames>]` / `probe off`.
+                let rest = line.trim_start().strip_prefix("probe").unwrap_or("").trim();
+                gpu::shaders::set_probe(rest)
+            }
+            "csdump" => {
+                // Diagnosis: `csdump <hex compute shader address>`: its next dispatch writes
+                // its buffer resources' guest memory to the run directory.
+                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                    Some(a) => {
+                        gpu::exec::request_cs_dump(a);
+                        Ok(())
+                    }
+                    None => Err("usage: csdump <hex address>".into()),
+                }
+            }
+            "skipcs" => {
+                // Diagnosis: `skipcs <hex compute shader address>` toggles
+                // skipping its dispatches.
+                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                    Some(a) => {
+                        let on = gpu::exec::toggle_skip_cs(a);
+                        info!("control: dispatches of compute shader {a:#x} {}", if on { "skipped" } else { "run again" });
+                        Ok(())
+                    }
+                    None => Err("usage: skipcs <hex address>".into()),
+                }
+            }
+            "skipvs" => {
+                // Diagnosis: `skipvs <hex vertex shader address>` toggles
+                // skipping the draws that use it.
+                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                    Some(a) => {
+                        let on = gpu::exec::toggle_skip_vs(a);
+                        info!("control: draws with vertex shader {a:#x} {}", if on { "skipped" } else { "drawn again" });
+                        Ok(())
+                    }
+                    None => Err("usage: skipvs <hex address>".into()),
+                }
+            }
+            "textreset" => {
+                crate::text_hooks::text_reset();
+                Ok(())
+            }
+            "engine" => {
+                // `engine reset` restarts the engine census and front end 4's
+                // counters; `engine report` logs them (`engine`).
+                match parts.next() {
+                    Some("reset") => {
+                        engine::reset();
+                        Ok(())
+                    }
+                    Some("report") => {
+                        info!("engine report at flip {flip}:\n{}", engine::report());
+                        Ok(())
+                    }
+                    _ => Err("usage: engine reset|report".into()),
+                }
+            }
+            "profile" => {
+                // `profile reset` restarts the DS_PROFILE_GPU sampling and
+                // dispatch timings; `profile report` logs them.
+                match parts.next() {
+                    Some("reset") => {
+                        gpu::reset_profile();
+                        Ok(())
+                    }
+                    Some("report") => {
+                        info!("profile at flip {flip}:\n{}", gpu::profile_report());
+                        Ok(())
+                    }
+                    _ => Err("usage: profile reset|report".into()),
+                }
+            }
+            "replay" => {
+                // `replay <iterations> [<switch> <a> <b>] [timeline=<k>]`: one
+                // frame of the title replayed through the GPU front end with
+                // the title held, optionally alternating a `tune` switch, and
+                // the timeline of the last k iterations (`gpu::replay`).
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=200).contains(n));
+                let mut rest: Vec<&str> = parts.by_ref().collect();
+                let mut timeline = 0u32;
+                if let Some(k) = rest.last().and_then(|t| t.strip_prefix("timeline=")).and_then(|k| k.parse().ok()) {
+                    timeline = k;
+                    rest.pop();
+                }
+                let ab = match rest.as_slice() {
+                    [] => Ok(None),
+                    [name, a, b] => match (a.parse::<u64>(), b.parse::<u64>()) {
+                        (Ok(a), Ok(b)) => Ok(Some((name.to_string(), a, b))),
+                        _ => Err(()),
+                    },
+                    _ => Err(()),
+                };
+                match (n, ab) {
+                    (Some(n), Ok(ab)) => gpu::replay::start(n, ab, timeline),
+                    _ => Err("usage: replay <iterations 1-200> [<switch> <a> <b>] [timeline=<k>]".into()),
+                }
+            }
+            "timeline" => {
+                // `timeline <flips>`: spans of command processing and GPU
+                // batches over the next flips (`gpu::timeline`).
+                match parts.next().and_then(|n| n.parse::<u32>().ok()) {
+                    Some(n) if n > 0 => gpu::timeline::start(n),
+                    _ => Err("usage: timeline <flips>".into()),
+                }
+            }
+            "labels" => {
+                // `labels <n>`: the last n events of the queues' label log
+                // (waits, CP writes, flips) to labels-<flip>.txt in the run
+                // directory (`gpu::cp::label_dump`, `tools/labelflow.py`).
+                match (parts.next().and_then(|n| n.parse::<usize>().ok()), crate::run_dir()) {
+                    (Some(n), Some(dir)) if n > 0 => std::fs::write(dir.join(format!("labels-{flip}.txt")), gpu::cp::label_dump(n)).map_err(|e| e.to_string()),
+                    _ => Err("usage: labels <events>".into()),
+                }
+            }
+            "stacks" => {
+                info!("guest thread stacks:\n{}", thread_summary_ex(true));
+                Ok(())
+            }
+            "status" => {
+                // The status report without stacks (GPU, image cache with its
+                // upload breakdown, audio, file traffic).
+                info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
+                Ok(())
+            }
+            "waits" => {
+                // `DS_WAIT_CENSUS=1`: the title's waits since the last report.
+                info!("waits at flip {flip}:\n{}", hle::waitcensus::report());
+                Ok(())
+            }
+            "iostat" => {
+                info!("file traffic at flip {flip}:\n{}", hle::iostat::status());
+                Ok(())
+            }
+            "wbs" => {
+                // `wbs on|off` (`DS_WB_SAME=2`): write-backs leave out the
+                // pages they would store unchanged.
+                match gpu::fe2::wbs_control(parts.next().unwrap_or("")) {
+                    Ok(m) => {
+                        info!("control: wbs: {m} at flip {flip}");
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "ptaudit" => {
+                // `ptaudit` (diagnosis): the guest page table read back,
+                // each entry checked against the live import windows.
+                info!("control: ptaudit at flip {flip}: {}", gpu::exec::pt_audit());
+                Ok(())
+            }
+            "decalwait" => {
+                // `decalwait off|on|sub` (A/B, `cullread::DECAL_WAIT`): the title's walks of the
+                // static sections' decal masks wait for the GPU's writes (`sub`: first for the
+                // graphics CP to take up the title's earlier submissions too).
+                let v = match parts.next().unwrap_or("") {
+                    "off" | "0" => Some(0),
+                    "on" | "1" => Some(1),
+                    "sub" | "2" => Some(2),
+                    _ => None,
+                };
+                match v {
+                    Some(v) => {
+                        cullread::DECAL_WAIT.store(v, std::sync::atomic::Ordering::Relaxed);
+                        info!("control: decalwait {v} at flip {flip}");
+                        Ok(())
+                    }
+                    None => Err("decalwait: off, on or sub".into()),
+                }
+            }
+            "maskwait" => {
+                // `maskwait off|on` (A/B, `cullread`): the title's walks of
+                // its GPU frustum culling masks wait for the GPU's writes.
+                match parts.next().unwrap_or("") {
+                    v @ ("on" | "1" | "off" | "0" | "sub" | "subhard" | "suball" | "subload") => {
+                        let on = v != "off" && v != "0";
+                        cullread::MASK_WAIT_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+                        cullread::MASK_WAIT_SUB.store(v.starts_with("sub"), std::sync::atomic::Ordering::Relaxed);
+                        cullread::MASK_KNOWN.store(v != "subhard", std::sync::atomic::Ordering::Relaxed);
+                        cullread::MASK_ALL.store(v == "suball", std::sync::atomic::Ordering::Relaxed);
+                        cullread::MASK_LOAD_ONLY.store(v == "subload", std::sync::atomic::Ordering::Relaxed);
+                        info!("control: maskwait {v} at flip {flip}");
+                        Ok(())
+                    }
+                    other => Err(format!("maskwait: on, off, sub, subhard, suball or subload, not {other:?}")),
+                }
+            }
+            "c4" => {
+                // `c4 off|on` (`DS_C4=1`): front end 4's held pages (off
+                // releases them all).
+                match gpu::fe2::c4_control(parts.next().unwrap_or("")) {
+                    Ok(m) => {
+                        info!("control: c4: {m} at flip {flip}");
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "armbehind" => {
+                // `armbehind off|on` (front end 2's arming behind the
+                // graphics CP and queue 0x50): off disarms what it armed.
+                match gpu::fe2::behind_control(parts.next().unwrap_or("")) {
+                    Ok(m) => {
+                        info!("control: armbehind: {m} at flip {flip}");
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "c4arm" => {
+                // `c4arm off|on` (front end 4's own arming): off releases
+                // the held pages its rounds armed and holds none of them.
+                match gpu::fe2::c4_arm_control(parts.next().unwrap_or("")) {
+                    Ok(m) => {
+                        info!("control: c4arm: {m} at flip {flip}");
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "c5" => {
+                // `c5 off|on` (front end 4's C5): stores into held pages
+                // marked again, or not.
+                match gpu::fe2::c5_control(parts.next().unwrap_or("")) {
+                    Ok(m) => {
+                        info!("control: c5: {m} at flip {flip}");
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "wbb" => {
+                // `wbb lazy|eager` (`DS_WB_BUCKETS=1`, diagnosis): the
+                // write-back leaves out the last census's untouched buckets.
+                match gpu::fe2::wbb_control(parts.next().unwrap_or("")) {
+                    Ok(m) => {
+                        info!("control: wbb: {m} at flip {flip}");
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "audio" => {
+                // `audio capture <seconds>`: the mix as played, to
+                // `<run dir>/audio-<n>.wav`.
+                match (parts.next(), parts.next().and_then(|s| s.parse::<f64>().ok())) {
+                    (Some("capture"), Some(s)) if s > 0.0 && s <= 600.0 => audio::start_capture(s),
+                    // `audio split <seconds>`: each AudioOut2 port group's mix to its own file.
+                    (Some("split"), Some(s)) if s > 0.0 && s <= 120.0 => hle::libs::audio2::start_split(s),
+                    // `audio ports <seconds>`: each AudioOut port's buffers as the title wrote them.
+                    (Some("ports"), Some(s)) if s > 0.0 && s <= 300.0 => hle::libs::devices::start_raw_capture(s),
+                    _ => Err("usage: audio capture <seconds 0-600> | audio split <seconds 0-120> | audio ports <seconds 0-300>".into()),
+                }
+            }
+            "frametimes" => {
+                // Intervals between presented flips since the last
+                // `frametimes` (`gpu::pacing`).
+                info!("frame times at flip {flip}: {}", gpu::pacing::report_and_reset());
+                Ok(())
+            }
+            "capture" => {
+                // `capture [<from>-<to>] [dispatches] [images=<base>[,..]]
+                // [buffers=<shader>[,..]] [pixel=<x>,<y>]`:
+                // the next frame, optionally with per-draw reports for that
+                // range of its events, dumps of the images its dispatches
+                // write and of the buffers those compute shaders bind.
+                for arg in parts.by_ref() {
+                    if arg == "dispatches" {
+                        gpu::capture::set_dispatch_dumps(true);
+                    } else if let Some(p) = arg.strip_prefix("pixel=") {
+                        // ... reporting the cb0 value of that pixel per draw.
+                        let xy: Vec<u32> = p.split(',').filter_map(|v| v.parse().ok()).collect();
+                        gpu::capture::set_watch_pixel((xy.len() == 2).then(|| (xy[0], xy[1])));
+                    } else if let Some(list) = arg.strip_prefix("ps=") {
+                        // ... reports of the targets of draws with these pixel shaders.
+                        gpu::capture::set_draw_ps(list.split(',').filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect());
+                    } else if let Some(list) = arg.strip_prefix("vs=") {
+                        // ... and of draws with these vertex programs (with
+                        // DS_VS_DUMP, their vertices' registers or positions).
+                        gpu::capture::set_draw_vs(list.split(',').filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect());
+                    } else if let Some(list) = arg.strip_prefix("images=") {
+                        // ... only these images (PNG and raw texels) after
+                        // each dispatch that writes them.
+                        gpu::capture::set_dispatch_dumps(true);
+                        gpu::capture::set_image_dumps(list.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect());
+                    } else if let Some(cs) = arg.strip_prefix("buffers=") {
+                        // ... and the buffers that compute shader binds.
+                        gpu::capture::set_dispatch_dumps(true);
+                        gpu::capture::set_buffer_dumps(cs.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect());
+                    } else if let Some((a, b)) = arg.split_once('-') {
+                        match (a.parse(), b.parse()) {
+                            (Ok(a), Ok(b)) => gpu::capture::set_draw_range((a, b)),
+                            _ => warn!("control: bad draw range '{a}-{b}'"),
+                        }
+                    }
+                }
+                gpu::capture::arm_next();
+                Ok(())
+            }
+            "peek" => {
+                // Debug: `peek <address> [<hex length up to 0x100>]`: logs the bytes at the
+                // address (`debug_addr`: hex, `eboot+<hex>`, `,<hex>` pointer steps).
+                let spec = parts.next().unwrap_or("");
+                let n = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(8).clamp(1, 0x100);
+                match debug_addr(spec) {
+                    Ok(a) if gpu::cp::guest_readable(a, n) || mem::os_readable(a, n) => {
+                        let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+                        let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                        info!("control: peek {spec} = {a:#x}: {}", hex.join(" "));
+                        Ok(())
+                    }
+                    Ok(a) => Err(format!("{a:#x}+{n:#x} is not readable memory")),
+                    Err(e) => Err(format!("usage: peek <hex address | eboot+<hex>>[,<hex step>...] [<hex length>]: {e}")),
+                }
+            }
+            "mem" => {
+                // Debug: `mem <hex address> <hex length>` writes guest memory
+                // to mem-<address>.bin in the run directory.
+                let hex = |s: Option<&str>| s.and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                match (hex(parts.next()), hex(parts.next())) {
+                    (Some(a), Some(n)) if n > 0 && n <= 256 << 20 => {
+                        // Guest memory GPU work may read, or any readable process
+                        // memory (the title's heap objects live outside those ranges).
+                        if !gpu::cp::guest_readable(a, n) && !mem::os_readable(a, n) {
+                            Err(format!("{a:#x}+{n:#x} is not readable memory"))
+                        } else if let Some(dir) = crate::run_dir() {
+                            let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+                            std::fs::write(dir.join(format!("mem-{a:x}.bin")), bytes).map_err(|e| e.to_string())
+                        } else {
+                            Err("no run directory".into())
+                        }
+                    }
+                    _ => Err("usage: mem <hex address> <hex length up to 0x10000000>".into()),
+                }
+            }
+            "fillimg" => {
+                // Experiment: `fillimg <hex address> <value>` fills the cached
+                // images at that guest address with one value (all channels,
+                // layers and mips); `fillimg cs=<hex shader> <value>` those
+                // the compute shader last bound as storage images.
+                let arg = parts.next().unwrap_or("");
+                let v = parts.next().and_then(|v| v.parse::<f32>().ok());
+                let hex = |a: &str| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok();
+                match (arg.strip_prefix("cs="), v) {
+                    (Some(cs), Some(v)) => match hex(cs) {
+                        Some(cs) => {
+                            let (bases, n) = gpu::images::with(|im| {
+                                let b = im.written_by(cs);
+                                let n: usize = b.iter().map(|&a| im.fill_at(a, v)).sum();
+                                (b, n)
+                            });
+                            info!("control: fillimg cs={cs:#x} {v}: {n} image(s) filled at {bases:x?}");
+                            Ok(())
+                        }
+                        None => Err("usage: fillimg cs=<hex shader> <value>".into()),
+                    },
+                    (None, Some(v)) => match hex(arg) {
+                        Some(a) => {
+                            let n = gpu::images::with(|im| im.fill_at(a, v));
+                            info!("control: fillimg {a:#x} {v}: {n} image(s) filled");
+                            Ok(())
+                        }
+                        None => Err("usage: fillimg <hex address>|cs=<hex shader> <value>".into()),
+                    },
+                    _ => Err("usage: fillimg <hex address>|cs=<hex shader> <value>".into()),
+                }
+            }
+            "passmap" => {
+                // Diagnosis: `passmap <flips>` (at most 4): the queues' passes in order (`gpu::passmap`).
+                crate::gpu::passmap::arm(parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1))
+            }
+            "fgshot" => {
+                // `fgshot <name>`: frame generation's inputs of the next present as PNGs (diagnosis).
+                crate::gpu::upscale::framegen::shot(parts.next().unwrap_or("fg"));
+                Ok(())
+            }
+            "framegen" => {
+                // `framegen <n>`: frame generation's multiplier from now on (1 off; tests).
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2);
+                crate::gpu::upscale::framegen::set_test_choice(n);
+                Ok(())
+            }
+            "viewdump" => {
+                // `viewdump <n>`: the main camera's view object for the next n title frames,
+                // written to the run folder (diagnosis: frame generation's camera constants).
+                let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4);
+                crate::jitter::camdump(n);
+                Ok(())
+            }
+            "upscaler" => {
+                // `upscaler off|dlss|fsr|xess`: the Anti-Aliasing's upscaler, live (tests).
+                let v = parts.next().unwrap_or("off");
+                gpu::upscale::set_choice(v);
+                Ok(())
+            }
+            "upjitter" => {
+                // `upjitter <x> <y>`: the upscalers' jitter scale from now on (tests).
+                let x = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5);
+                let y = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(-0.5);
+                gpu::upscale::set_jitter_scale(x, y);
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            "wsinfo" | "wstrim" => {
+                // Linux: the resident set from /proc (`wstrim` trims nothing here).
+                let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+                let field = |k: &str| status.lines().find(|l| l.starts_with(k)).map(|l| l[k.len()..].trim().to_string()).unwrap_or_default();
+                info!("wsinfo: resident {} (peak {}), virtual {}{}", field("VmRSS:"), field("VmHWM:"), field("VmSize:"), if cmd == "wstrim" { " (wstrim: no working-set trim on Linux)" } else { "" });
+                Ok(())
+            }
+            #[cfg(windows)]
+            "wsinfo" | "wstrim" => {
+                // Diagnosis: `wsinfo` logs the process's working set, private bytes and page
+                // faults; `wstrim` empties the working set first (what play touches again in a
+                // while is its hot set: the RAM it needs to run without paging).
+                use windows_sys::Win32::System::ProcessStatus::{EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+                use windows_sys::Win32::System::Threading::GetCurrentProcess;
+                let info = || {
+                    let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+                    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
+                    format!("working set {} MiB (peak {}), private {} MiB, page faults {}", c.WorkingSetSize >> 20, c.PeakWorkingSetSize >> 20, c.PrivateUsage >> 20, c.PageFaultCount)
+                };
+                if cmd == "wstrim" {
+                    info!("wstrim: before: {}", info());
+                    let t = Instant::now();
+                    unsafe { EmptyWorkingSet(GetCurrentProcess()) };
+                    info!("wstrim: emptied in {:.0} ms: {}", t.elapsed().as_secs_f64() * 1000.0, info());
+                } else {
+                    info!("wsinfo: {}", info());
+                }
+                Ok(())
+            }
+            "pcstate" => {
+                // Tests: every PC setting's stored value beside what is in effect, and the
+                // title's console variables (settings tests: an effect, and the same after a
+                // restart).
+                pcsettings::state_report();
+                Ok(())
+            }
+            "devicelost" => {
+                // Tests: the GPU device taken as lost (the game ends as on a real loss).
+                warn!("devicelost: the GPU device taken as lost (test)");
+                gpu::exec::lose_device();
+                Ok(())
+            }
+            "taadump" => {
+                // `taadump <name>`: the TAA's input colour at its next dispatch (diagnosis).
+                let name: String = parts.next().unwrap_or("taa").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ':').collect();
+                *gpu::exec::TAA_DUMP.lock() = Some(name);
+                Ok(())
+            }
+            "imgpng" => {
+                // Diagnosis: `imgpng <hex address> <name>`: the GPU image at that guest address as
+                // <run dir>/<name>.png.
+                let a = parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+                let name: String = parts.next().unwrap_or("img").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                match (a, crate::run_dir()) {
+                    (Some(a), Some(dir)) => {
+                        let r = gpu::images::with(|im| im.dump_one(a, dir, &name));
+                        info!("control: imgpng {a:#x} {name}: {}", r.as_deref().unwrap_or_else(|e| e));
+                        r.map(|_| ())
+                    }
+                    _ => Err("usage: imgpng <hex address> <name>".into()),
+                }
+            }
+            "imgprobe" => {
+                // Diagnosis: `imgprobe <flips> <u> <v>`: at each of the next flips, a 4x4 block's
+                // means at (u, v) of every GPU-written image used in the last two frames.
+                // (`taa` last: at the TAA's dispatch, the frame's work before it completed.)
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(60).clamp(1, 600);
+                let u = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5);
+                let v = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5);
+                if parts.next() == Some("taa") {
+                    *gpu::exec::TAA_IMG_PROBE.lock() = Some((n, u, v));
+                } else {
+                    *hle::libs::videoout::PROBE.lock() = Some((n, u, v));
+                }
+                Ok(())
+            }
+            "skiprw" => {
+                // Diagnosis: `skiprw <hex image base>|off`: draws whose pixel stage writes the image
+                // at that base left out from now on (the G-buffer's in-place decals).
+                let arg = parts.next().unwrap_or("");
+                let v = if arg == "off" { Some(0) } else { u64::from_str_radix(arg.trim_start_matches("0x"), 16).ok() };
+                let lo = parts.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+                let hi = parts.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(u64::MAX);
+                match v {
+                    Some(v) => {
+                        *gpu::exec::draw::SKIP_RW_RANGE.lock() = (lo, hi);
+                        let was = gpu::exec::draw::SKIP_RW.swap(v, std::sync::atomic::Ordering::Relaxed);
+                        info!("control: skiprw {v:#x} (was {was:#x}; {} draws left out so far)", gpu::exec::draw::SKIP_RW_N.load(std::sync::atomic::Ordering::Relaxed));
+                        Ok(())
+                    }
+                    None => Err("usage: skiprw <hex image base>|off".into()),
+                }
+            }
+            "atprobe" => {
+                // Diagnosis: `atprobe <n> <hex cs> <hex image base> <u> <v>`: before each of the
+                // next n dispatches of that program (its earlier work completed), a 4x4 block at
+                // (u, v) of the GPU-written image at that base.
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(60).clamp(1, 20000);
+                let h = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+                let cs: Vec<u64> = parts.next().unwrap_or("").split(',').filter_map(h).collect();
+                let base = parts.next().and_then(|x| if x == "0" { Some(0) } else { h(x) });
+                let u = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5);
+                let v = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5);
+                match base {
+                    Some(base) if !cs.is_empty() => {
+                        *gpu::exec::AT_PROBE.lock() = Some((n, cs, base, u, v));
+                        gpu::exec::AT_PROBE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+                        gpu::exec::start_mem_poll();
+                        Ok(())
+                    }
+                    _ => Err("usage: atprobe <n> <hex cs>[,<hex cs>...] <hex image base> <u> <v>".into()),
+                }
+            }
+            "atlasprobe" => {
+                // Diagnosis: `atlasprobe <flips> <hex base>`: at each of the next flips' TAA
+                // dispatch, the frame's work before it completed, each layer of the GPU-written
+                // image at that base sampled every 16th row: its covered texels and a hash.
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(60).clamp(1, 1200);
+                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                    Some(b) => {
+                        *gpu::exec::TAA_ATLAS_PROBE.lock() = Some((n, b));
+                        Ok(())
+                    }
+                    None => Err("usage: atlasprobe <flips> <hex base>".into()),
+                }
+            }
+            "metamap" => {
+                // Diagnosis: `metamap` logs every fast-clear metadata address and its surface.
+                let lines = gpu::images::with(|im| im.meta_report());
+                info!("control: metamap: {} metadata address(es)\n    {}", lines.len(), lines.join("\n    "));
+                Ok(())
+            }
+            "metadrop" => {
+                // Diagnosis: `metadrop <hex address>[,...]` forgets the surfaces of those metadata
+                // addresses (their writes then clear nothing).
+                let list: Vec<u64> = parts.next().unwrap_or("").split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect();
+                if list.is_empty() {
+                    Err("usage: metadrop <hex address>[,...]".into())
+                } else {
+                    for m in list {
+                        let r = gpu::images::with(|im| im.meta_drop(m));
+                        info!("control: metadrop {}", r.unwrap_or_else(|| format!("{m:#x}: no surface")));
+                    }
+                    Ok(())
+                }
+            }
+            "imgstat" => {
+                // Diagnosis: `imgstat <hex address>` logs value statistics of
+                // the cached images at that guest address.
+                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                    Some(a) => {
+                        let lines = gpu::images::with(|im| im.stats_at(a));
+                        info!("control: imgstat {a:#x}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
+                        Ok(())
+                    }
+                    None => Err("usage: imgstat <hex address>".into()),
+                }
+            }
+            "tune" => {
+                // Measurements: `tune <switch> <value>` (`gpu::tune`)
+                // changes a GPU switch for the rest of the run.
+                match (parts.next(), parts.next().and_then(|v| v.parse::<u64>().ok())) {
+                    (Some(name), Some(v)) if gpu::tune::set(name, v) => {
+                        info!("control: tune {name} = {v} at flip {}", gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+                        if name == "guest_cpus" {
+                            thread::apply_guest_cpus(gpu::tune::guest_cpus());
+                        }
+                        if name == "power_optout" {
+                            thread::apply_power_optout(v != 0);
+                        }
+                        Ok(())
+                    }
+                    _ => Err("usage: tune <switch> <value> (see gpu::tune)".into()),
+                }
+            }
+            "tiny" => {
+                // Diagnosis: `tiny <hex ps>` toggles limiting that pixel
+                // shader's draws to one pixel (vertex cost vs pixel cost).
+                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                    Some(a) => {
+                        let mut g = gpu::exec::draw::TINY_SCISSOR.lock();
+                        let on = if let Some(i) = g.iter().position(|&x| x == a) { g.remove(i); false } else { g.push(a); true };
+                        gpu::exec::draw::TINY_ANY.store(!g.is_empty(), std::sync::atomic::Ordering::Relaxed);
+                        info!("control: draws with ps {a:#x} {}", if on { "limited to one pixel" } else { "full again" });
+                        Ok(())
+                    }
+                    None => Err("usage: tiny <hex ps address>".into()),
+                }
+            }
+            "texcheck" => {
+                // Diagnosis: `texcheck` lists the textures whose guest bytes
+                // changed since their last upload with no write marked.
+                for l in gpu::images::Images::check_sources() {
+                    info!("{l}");
+                }
+                Ok(())
+            }
+            "reupload" => {
+                // Diagnosis: `reupload [<hex address>]` uploads the textures
+                // sourced from guest memory (at that address) again at their
+                // next use.
+                let base = parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+                let n = gpu::images::with(|im| im.force_reupload(base));
+                info!("control: {n} texture(s) marked for upload");
+                Ok(())
+            }
+            "clearimg" => {
+                // Diagnosis: `clearimg <hex address>` zero-fills the cached
+                // images at that guest address.
+                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                    Some(a) => {
+                        let n = gpu::images::with(|im| im.clear_at(a));
+                        info!("control: cleared {n} image(s) at {a:#x}");
+                        Ok(())
+                    }
+                    None => Err("usage: clearimg <hex address>".into()),
+                }
+            }
+            "vmas" => {
+                // Debug: guest address space layout.
+                let m = crate::mem::MEM.lock();
+                let mut s = format!("{} guest mappings:", m.vmas.len());
+                for v in m.vmas.values() {
+                    s.push_str(&format!("\n  {:#014x}-{:#014x} {:>10} KiB {:?} prot {:#x} phys {:#x} '{}'", v.start, v.end(), v.size >> 10, v.kind, v.prot, v.phys, v.name));
+                }
+                drop(m);
+                info!("{s}");
+                Ok(())
+            }
+            "quit" => {
+                info!("control: quit at flip {flip}");
+                crate::shutdown(0);
+            }
+            _ => Err(format!("unknown command '{cmd}'")),
+        };
+        result
+    }
+}
+
+/// Control lines asked for by the title's developer automation (a guest
+/// print of `dsport-control: <line>`, `hle::kernel::fs`), run before the
+/// control file's next lines (tools/devscript.sh scripts pressing buttons at
+/// their own points, e.g. at a boss's fog door).
+pub static INJECTED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// `fscan` state: page hashes, candidate pages, their copies, candidate
+/// float addresses.
+#[derive(Default)]
+struct FScan {
+    pages: Vec<(u64, u64)>,
+    cand: Option<Vec<u64>>,
+    copy: std::collections::BTreeMap<u64, Vec<u8>>,
+    floats: Option<Vec<u64>>,
+}
+
+static FSCAN: parking_lot::Mutex<Option<FScan>> = parking_lot::Mutex::new(None);
+/// Candidate pages copied for `fscan floats` (64 MiB) at most.
+const FSCAN_COPY_PAGES: usize = 16384;
+
+/// An address for the debug commands (`peek`, `watch`): hex, or `eboot+<hex>` (the main
+/// executable's load address plus an offset), then `,<hex>` steps that each read the 8 bytes at
+/// the address so far and add the offset: `eboot+330ccb0,720,e8` is a field of an object a field
+/// of the object a global points to points to.
+fn debug_addr(spec: &str) -> Result<u64, String> {
+    let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).map_err(|_| format!("{s}: not hex"));
+    let mut steps = spec.split(',');
+    let first = steps.next().unwrap_or("");
+    let mut a = match first.strip_prefix("eboot+") {
+        Some(o) => pcsettings::convar::base().checked_add(hex(o)?).filter(|_| pcsettings::convar::base() != 0).ok_or("the executable's address is not known yet")?,
+        None => hex(first)?,
+    };
+    for s in steps {
+        if !(gpu::cp::guest_readable(a, 8) || mem::os_readable(a, 8)) {
+            return Err(format!("{a:#x} is not readable"));
+        }
+        a = unsafe { (a as *const u64).read_unaligned() }.wrapping_add(hex(s)?);
+    }
+    Ok(a)
+}
+
+fn page_hash(a: u64) -> u64 {
+    let p = a as *const u64;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for i in 0..512 {
+        h = (h ^ unsafe { p.add(i).read_volatile() }).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// Debug (finding the gameplay camera's frame): 4x4 f32 matrices in the
+/// title's flexible memory whose upper 3x3 is a rotation about the vertical
+/// axis only (rows [c 0 s] [0 1 0] [-s 0 c], 16 bytes apart, c*c + s*s = 1,
+/// not the identity); logs each with c, s and its fourth row (translation),
+/// at most 64.
+fn fmat() -> Result<(), String> {
+    let t0 = Instant::now();
+    let spans: Vec<(u64, u64)> = mem::MEM.lock().vmas.values().filter(|m| m.kind == mem::VmaKind::Flexible && m.prot & 3 == 3).map(|m| (m.start, m.end())).collect();
+    let rd = |a: u64| f32::from_bits(unsafe { (a as *const u32).read_volatile() });
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    let mut found: Vec<String> = Vec::new();
+    let mut n = 0usize;
+    for (lo, hi) in spans {
+        let mut a = lo.next_multiple_of(16);
+        while a + 64 <= hi {
+            let (c, s) = (rd(a), rd(a + 8));
+            if c.is_finite() && s.is_finite() && c.abs() <= 1.0 && s.abs() > 1e-3 && near(c * c + s * s, 1.0) && near(rd(a + 0x28), c) && near(rd(a + 0x20), -s) && near(rd(a + 0x14), 1.0) && near(rd(a + 4), 0.0) && near(rd(a + 0x10), 0.0) && near(rd(a + 0x18), 0.0) && near(rd(a + 0x24), 0.0) {
+                n += 1;
+                if found.len() < 64 {
+                    found.push(format!("{a:#x} c {c:.5} s {s:.5} t ({:.3}, {:.3}, {:.3})", rd(a + 0x30), rd(a + 0x34), rd(a + 0x38)));
+                }
+            }
+            a += 16;
+        }
+    }
+    info!("fmat: {n} yaw matrices ({} ms): {}", t0.elapsed().as_millis(), found.join("; "));
+    Ok(())
+}
+
+fn fscan(cmd: &str, arg: &str) -> Result<(), String> {
+    let t0 = Instant::now();
+    let mut g = FSCAN.lock();
+    if cmd == "start" {
+        let spans: Vec<(u64, u64)> = mem::MEM.lock().vmas.values().filter(|m| m.kind == mem::VmaKind::Flexible && m.prot & 3 == 3).map(|m| (m.start, m.end())).collect();
+        let mut st = FScan::default();
+        for (lo, hi) in spans {
+            let mut a = lo;
+            while a + 4096 <= hi {
+                st.pages.push((a, page_hash(a)));
+                a += 4096;
+            }
+        }
+        info!("fscan start: {} pages ({} ms)", st.pages.len(), t0.elapsed().as_millis());
+        *g = Some(st);
+        return Ok(());
+    }
+    let st = g.as_mut().ok_or("fscan start first")?;
+    match cmd {
+        "changed" | "same" => {
+            let mut changed = std::collections::HashSet::new();
+            for (a, h) in st.pages.iter_mut() {
+                let n = page_hash(*a);
+                if n != *h {
+                    changed.insert(*a);
+                    *h = n;
+                }
+            }
+            let prev = st.cand.take().unwrap_or_else(|| st.pages.iter().map(|p| p.0).collect());
+            let next: Vec<u64> = prev.into_iter().filter(|a| changed.contains(a) == (cmd == "changed")).collect();
+            if next.len() <= FSCAN_COPY_PAGES {
+                st.copy = next.iter().map(|&a| (a, unsafe { std::slice::from_raw_parts(a as *const u8, 4096) }.to_vec())).collect();
+            }
+            let listed = if next.len() <= 16 { format!(": {}", next.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" ")) } else { String::new() };
+            info!("fscan {cmd}: {} pages changed, {} candidate pages{} ({} ms){listed}", changed.len(), next.len(), if next.len() <= FSCAN_COPY_PAGES { " (copied)" } else { "" }, t0.elapsed().as_millis());
+            st.cand = Some(next);
+            Ok(())
+        }
+        "floats" => {
+            if st.copy.is_empty() {
+                return Err("no copied pages (fscan same first)".into());
+            }
+            let mut found: Vec<(u64, f32, f32)> = Vec::new();
+            for (&a, old) in st.copy.iter_mut() {
+                let now = unsafe { std::slice::from_raw_parts(a as *const u8, 4096) };
+                for i in (0..4096).step_by(4) {
+                    let (o, n) = (f32::from_le_bytes(old[i..i + 4].try_into().unwrap()), f32::from_le_bytes(now[i..i + 4].try_into().unwrap()));
+                    let addr = a + i as u64;
+                    if let Some(f) = &st.floats {
+                        if f.binary_search(&addr).is_err() {
+                            continue;
+                        }
+                    }
+                    // Not plausible values: non-finite, huge, or tiny (integers
+                    // and pointers read as floats).
+                    let odd = |v: f32| !v.is_finite() || v.abs() > 1e5 || (v != 0.0 && v.abs() < 1e-6);
+                    if odd(o) || odd(n) {
+                        continue;
+                    }
+                    let keep = match arg {
+                        "+" => n > o,
+                        "-" => n < o,
+                        "=" => n == o,
+                        _ => n != o,
+                    };
+                    if keep {
+                        found.push((addr, o, n));
+                    }
+                }
+                old.copy_from_slice(now);
+            }
+            let list: Vec<String> = found.iter().take(48).map(|(a, o, n)| format!("{a:#x} {o} -> {n}")).collect();
+            info!("fscan floats {arg}: {} candidates ({} ms): {}", found.len(), t0.elapsed().as_millis(), list.join(", "));
+            st.floats = Some(found.iter().map(|f| f.0).collect());
+            Ok(())
+        }
+        "reset" => {
+            st.floats = None;
+            info!("fscan reset: float candidates cleared");
+            Ok(())
+        }
+        _ => Err("usage: fscan start|changed|same|floats [+|-|=|*]|reset".into()),
+    }
+}
+
+pub fn thread_summary() -> String {
+    thread_summary_ex(false)
+}
+
+pub fn thread_summary_ex(with_stacks: bool) -> String {
+    let mut s = String::new();
+    let list: Vec<&'static thread::GuestThread> = match thread::THREADS.try_lock() {
+        Some(threads) => threads.iter().copied().collect(),
+        None => return s,
+    };
+    for t in list {
+        let state = match t.exited.try_lock() {
+            Some(g) => match *g {
+                Some(v) => format!("exited({v:#x}) at {:.3} s", t.exit_ms.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0),
+                None => "running".into(),
+            },
+            None => "?".into(),
+        };
+        let tid = t.host_tid.load(std::sync::atomic::Ordering::Relaxed);
+        s.push_str(&format!("    thread {} '{}' host-tid {} {}\n", t.id, t.name(), tid, state));
+        if state == "running" {
+            if let Some(w) = thread::describe_wait(t) {
+                s.push_str(&format!("        {w}\n"));
+            }
+        }
+        if with_stacks && state == "running" {
+            if let Some(st) = exception::sample_thread(tid as u32, 16) {
+                s.push_str(&format!("        {st}\n"));
+            }
+        }
+    }
+    // (Not before the Vulkan device exists: its sections read it. A preparation stopped 10 s in,
+    // before the device, panicked here: "Vulkan not initialized", the other PC, 2026-11-21.)
+    if gpu::vk::try_ctx().is_some() {
+        s.push_str(&gpu::status_ex(with_stacks));
+    } else {
+        s.push_str("    gpu: no Vulkan device yet\n");
+    }
+    s.push_str(&displayclock::status_line());
+    if gpu::vk::try_ctx().is_some() {
+        s.push_str(&gpu::vk::present::stats_line());
+    }
+    s.push_str(&audio::status());
+    s.push_str(&hle::libs::audio2::status());
+    s.push_str(&hle::libs::ajm::status());
+    s.push_str(&hle::iostat::status());
+    s
+}

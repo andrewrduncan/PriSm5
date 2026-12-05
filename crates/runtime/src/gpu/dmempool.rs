@@ -1,0 +1,313 @@
+//! Direct memory imported once (`DS_IMPORT_ONCE=1`, Linux, section-backed memory).
+//!
+//! All of the title's direct memory is one memory file whose offset is the physical address
+//! (`sections`), and nothing ever punches pages out of it. So each chunk of the file is
+//! imported for the GPU once, through a view of the port's own that is never unmapped or
+//! protected, and the guest page table is pointed at the chunk holding a page's physical
+//! address: a remap changes table entries and makes no driver call.
+//!
+//! Without it, the windows a remap drops are imported again one by one on the thread that
+//! meets the drop (`exec::reimport_dropped`): 13,142 in 5.95 s at a quit to the title, and
+//! 47,000 in 91 s at a level load (2026-12-02: the freezes).
+//!
+//! The title's thread changes the entries with its mappings (`mapped`, `unmapped`), under
+//! `mem::MEM`, which every mapping change holds throughout; other threads that make entries
+//! (`repoint`) look the mappings up and queue the update under it too. So an entry for a mapping
+//! that goes is followed by that change's own update, never the reverse. (2026-12-02: the GPU's
+//! threads did this at every remap they met, waiting for the lock that the title's threads held:
+//! page checks in hitches rose from 0.9 to 5.5 s in six minutes of play.)
+
+use rdna::translate::{PT_BASE, PT_END, PT_PAGE_SHIFT};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+const CHUNK: u64 = 32 << 20;
+const PAGE: u64 = 1 << PT_PAGE_SHIFT;
+/// A chunk's import failed: not tried again.
+const FAILED: u64 = 1;
+
+/// [chunks imported, ns importing, failures, repoints, pages repointed, written runs passed,
+/// dropped windows repointed, ns repoints waited for `MEM`, the title's updates].
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+fn wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(target_os = "linux") && std::env::var("DS_IMPORT_ONCE").is_ok_and(|v| v == "1"))
+}
+
+/// The pool serves the guest page table.
+pub fn on() -> bool {
+    wanted() && crate::sections::on() && super::pagetable::made() && !super::exec::DEVICE_LOST.load(Ordering::Relaxed)
+}
+
+/// Device address of each chunk (0: not imported, `FAILED`).
+static CHUNKS: [AtomicU64; (crate::mem::DMEM_SIZE / CHUNK) as usize] = [const { AtomicU64::new(0) }; (crate::mem::DMEM_SIZE / CHUNK) as usize];
+static IMPORTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Pages of the table led to by the pool or a window over them: one bit a page, changed with
+/// the updates that change the entries (`pagetable`, under its queue's lock).
+static BITS: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
+
+fn bits() -> &'static [AtomicU64] {
+    BITS.get_or_init(|| (0..((PT_END - PT_BASE) >> PT_PAGE_SHIFT).div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+}
+
+/// Table pages [first, first+n) are mapped by the pool (`set`) or left the table.
+pub(super) fn note(first: u64, n: u64, set: bool) {
+    if !wanted() {
+        return;
+    }
+    let b = bits();
+    let (mut p, end) = (first, first + n);
+    while p < end {
+        let k = (64 - p % 64).min(end - p);
+        let mask = (u64::MAX >> (64 - k)) << (p % 64);
+        match set {
+            true => b[(p / 64) as usize].fetch_or(mask, Ordering::AcqRel),
+            false => b[(p / 64) as usize].fetch_and(!mask, Ordering::AcqRel),
+        };
+        p += k;
+    }
+}
+
+/// The end of the run of mapped table pages from guest `a`'s on, at most `hi` (`a`: none).
+fn run_end(a: u64, hi: u64) -> u64 {
+    if a < PT_BASE || hi > PT_END || a >= hi {
+        return a;
+    }
+    let b = bits();
+    let (mut p, end) = ((a - PT_BASE) >> PT_PAGE_SHIFT, (hi - PT_BASE).div_ceil(PAGE));
+    while p < end {
+        let left = 64 - p % 64;
+        let ones = (!(b[(p / 64) as usize].load(Ordering::Acquire) >> (p % 64))).trailing_zeros() as u64;
+        p += ones.min(left);
+        if ones < left {
+            break;
+        }
+    }
+    (PT_BASE + (p.min(end) << PT_PAGE_SHIFT)).clamp(a, hi)
+}
+
+/// Whether the table leads to guest [a, hi) already or does after its mappings are looked up:
+/// the end of the part from `a` on that it does.
+pub(super) fn written(a: u64, hi: u64) -> u64 {
+    let mut e = run_end(a, hi);
+    if e == a {
+        // (Nothing cleared: other memory's entries lead to its windows.)
+        repoint(a, hi - a, false, None);
+        e = run_end(a, hi);
+    }
+    if e > a {
+        STATS[5].fetch_add(1, Ordering::Relaxed);
+    }
+    e
+}
+
+/// The device address of physical [phys, ..) in its chunk and the bytes left in it, imported
+/// when `make` (a driver call: never under `MEM`).
+fn chunk(phys: u64, make: bool) -> Option<(u64, u64)> {
+    let i = (phys / CHUNK) as usize;
+    let c = CHUNKS.get(i)?;
+    let mut dev = c.load(Ordering::Acquire);
+    if dev == 0 && make {
+        let _g = IMPORTING.lock();
+        dev = c.load(Ordering::Acquire);
+        if dev == 0 {
+            dev = import(i as u64).unwrap_or_else(|e| {
+                STATS[2].fetch_add(1, Ordering::Relaxed);
+                crate::warn!("gpu: direct memory {:#x}+{CHUNK:#x} not imported once: {e}", i as u64 * CHUNK);
+                FAILED
+            });
+            c.store(dev, Ordering::Release);
+        }
+    }
+    (dev > FAILED).then(|| (dev + phys % CHUNK, CHUNK - phys % CHUNK))
+}
+
+fn import(i: u64) -> Result<u64, String> {
+    audit_start();
+    fill_start();
+    let t = std::time::Instant::now();
+    let usage = ash::vk::BufferUsageFlags::STORAGE_BUFFER | ash::vk::BufferUsageFlags::TRANSFER_SRC | ash::vk::BufferUsageFlags::TRANSFER_DST;
+    let at = crate::sections::dmem_view()? + i * CHUNK;
+    let (buffer, _mem, va) = super::vk::ctx().import_host(at, CHUNK, usage)?;
+    super::vk::note_gpu_range(buffer, va, CHUNK, || format!("direct memory {:#x}+{CHUNK:#x}", i * CHUNK));
+    if va == 0 {
+        return Err("no device address".into());
+    }
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    super::hitch::note_since(super::hitch::Kind::Mirror, t, || format!("direct memory chunk {i} imported once"));
+    Ok(va)
+}
+
+/// The direct mappings of guest [a, e), clipped: (guest, bytes, physical address).
+fn direct(st: &crate::mem::MemState, a: u64, e: u64) -> Vec<(u64, u64, u64)> {
+    st.vmas_over(a, e)
+        .filter(|v| v.kind == crate::mem::VmaKind::Direct && v.prot != 0)
+        .map(|v| {
+            let (s, t) = (v.start.max(a), v.end().min(e));
+            (s, t - s, v.phys + (s - v.start))
+        })
+        .collect()
+}
+
+/// `direct` pieces cut at chunk ends, each with its device address; those of chunks not
+/// imported are left out.
+fn pieces(list: &[(u64, u64, u64)], mut dev: impl FnMut(u64) -> Option<(u64, u64)>) -> Vec<(u64, u64, u64)> {
+    let mut out = Vec::new();
+    for &(mut g, mut n, mut p) in list {
+        while n > 0 {
+            let k = (CHUNK - p % CHUNK).min(n);
+            if let Some((d, _)) = dev(p) {
+                out.push((g, k, d));
+            }
+            (g, n, p) = (g + k, n - k, p + k);
+        }
+    }
+    out
+}
+
+/// Points the table at the direct memory guest [a, a+n) maps now; `clear`: its other pages
+/// leave the table in the same update. The ranges pointed at go to `covered`.
+pub(super) fn repoint(a: u64, n: u64, clear: bool, covered: Option<&mut Vec<(u64, u64)>>) {
+    let (a, e) = (a.max(PT_BASE) & !(PAGE - 1), a.saturating_add(n).min(PT_END).next_multiple_of(PAGE));
+    if a >= e {
+        return;
+    }
+    // The chunks needed, imported before the lock is taken for the entries.
+    let t = std::time::Instant::now();
+    let need = direct(&crate::mem::MEM.lock(), a, e);
+    let waited = t.elapsed();
+    pieces(&need, |p| chunk(p, true));
+    let t = std::time::Instant::now();
+    let st = crate::mem::MEM.lock();
+    STATS[7].fetch_add((waited + t.elapsed()).as_nanos() as u64, Ordering::Relaxed);
+    let maps = pieces(&direct(&st, a, e), |p| chunk(p, false));
+    super::pagetable::repoint(a, if clear { e - a } else { 0 }, &maps);
+    drop(st);
+    STATS[3].fetch_add(1, Ordering::Relaxed);
+    STATS[4].fetch_add(maps.iter().map(|m| m.1 / PAGE).sum(), Ordering::Relaxed);
+    if let Some(c) = covered {
+        STATS[6].fetch_add(1, Ordering::Relaxed);
+        c.extend(maps.iter().map(|m| (m.0, m.0 + m.1)));
+    }
+}
+
+/// The title mapped direct memory `phys` at guest [a, a+n) (under `MEM`): its entries, those in
+/// chunks not imported yet left to their first use.
+pub(crate) fn mapped(a: u64, n: u64, phys: u64) {
+    if !on() || a >= PT_END || a + n <= PT_BASE {
+        return;
+    }
+    STATS[8].fetch_add(1, Ordering::Relaxed);
+    super::pagetable::repoint(a, 0, &pieces(&[(a, n, phys)], |p| chunk(p, false)));
+}
+
+/// The title unmapped guest [a, e) (under `MEM`): its pages leave the table.
+pub(crate) fn unmapped(a: u64, e: u64) {
+    if on() && a < PT_END && e > PT_BASE {
+        STATS[8].fetch_add(1, Ordering::Relaxed);
+        super::pagetable::repoint(a, e - a, &[]);
+    }
+}
+
+/// Imports every chunk on a thread of its own (the first import starts it) where the host heap
+/// has room for all of them twice: otherwise each is imported at its first use, ~7 ms then.
+fn fill_start() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if !super::vk::ctx().host_budget().is_some_and(|(used, budget)| budget.saturating_sub(used) >= 2 * crate::mem::DMEM_SIZE) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("dmem-fill".into()).spawn(|| {
+        for i in 0..CHUNKS.len() as u64 {
+            if super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
+                return;
+            }
+            chunk(i * CHUNK, true);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+}
+
+/// Whether guest [a, e) has usable memory the pool's entries do not lead to.
+pub(super) fn other_memory(a: u64, e: u64) -> bool {
+    crate::mem::MEM.lock().vmas_over(a, e).any(|v| {
+        let usable = v.kind != crate::mem::VmaKind::Reserved && v.prot != 0;
+        usable && run_end(v.start.max(a), v.end().min(e)) < v.end().min(e)
+    })
+}
+
+/// Direct memory's physical address behind device address `d`, if a chunk holds it.
+pub(super) fn phys_of(d: u64) -> Option<u64> {
+    CHUNKS.iter().enumerate().find_map(|(i, c)| {
+        let dev = c.load(Ordering::Acquire);
+        (dev > FAILED && (dev..dev + CHUNK).contains(&d)).then(|| i as u64 * CHUNK + (d - dev))
+    })
+}
+
+/// `DS_POOL_AUDIT=<s>` (diagnosis): the whole table against the mappings every that many
+/// seconds (`exec::pt_audit`).
+pub(super) fn audit_start() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let Some(s) = std::env::var("DS_POOL_AUDIT").ok().and_then(|v| v.parse::<u64>().ok()).filter(|s| *s > 0) else { return };
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("pool-audit".into()).spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(s));
+        if super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
+            return;
+        }
+        crate::info!("pool audit: {}", super::exec::pt_audit());
+    });
+}
+
+/// Status part.
+pub fn line() -> String {
+    if !wanted() {
+        return String::new();
+    }
+    let s = STATS.each_ref().map(|v| v.load(Ordering::Relaxed));
+    format!(
+        "    direct memory imported once (`DS_IMPORT_ONCE`, {}): {} chunks of {} MiB in {} ms, {} failed; {} repoints of {} pages, {} dropped windows repointed, {} written runs passed without an import; the title's own updates {}, repoints' waits for the memory table {} ms\n",
+        if on() { "on" } else { "not in use" }, s[0], CHUNK >> 20, s[1] / 1_000_000, s[2], s[3], s[4], s[6], s[5], s[8], s[7] / 1_000_000
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pieces_cut_at_chunks_and_skip_missing() {
+        let dev = |p: u64| (p / CHUNK != 1).then(|| (0x1_0000_0000 + p, 0));
+        let got = pieces(&[(0x10_0000_0000, 3 * CHUNK, CHUNK / 2)], dev);
+        let g = 0x10_0000_0000;
+        // Chunk 0's second half, (chunk 1 missing), chunk 2, chunk 3's first half.
+        assert_eq!(got, vec![
+            (g, CHUNK / 2, 0x1_0000_0000 + CHUNK / 2),
+            (g + CHUNK / 2 + CHUNK, CHUNK, 0x1_0000_0000 + 2 * CHUNK),
+            (g + CHUNK / 2 + 2 * CHUNK, CHUNK / 2, 0x1_0000_0000 + 3 * CHUNK),
+        ]);
+    }
+
+    #[test]
+    fn runs_follow_the_bits() {
+        unsafe { std::env::set_var("DS_IMPORT_ONCE", "1") };
+        let at = PT_BASE + 100 * PAGE;
+        assert_eq!(run_end(at, at + 300 * PAGE), at);
+        note(100, 200, true);
+        assert_eq!(run_end(at, at + 300 * PAGE), at + 200 * PAGE);
+        assert_eq!(run_end(at + 3 * PAGE, at + 9 * PAGE), at + 9 * PAGE);
+        assert_eq!(run_end(at + 8, at + 2 * PAGE - 4), at + 2 * PAGE - 4);
+        note(164, 1, false);
+        assert_eq!(run_end(at, at + 300 * PAGE), at + 64 * PAGE);
+        assert_eq!(run_end(at + 64 * PAGE, at + 300 * PAGE), at + 64 * PAGE);
+        // Outside the table: never.
+        assert_eq!(run_end(PT_BASE - PAGE, PT_BASE), PT_BASE - PAGE);
+        assert_eq!(run_end(PT_END - PAGE, PT_END + PAGE), PT_END - PAGE);
+    }
+}
