@@ -559,6 +559,20 @@ pub fn no_per_vertex() -> bool {
     NO_PER_VERTEX.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `NO_PER_VERTEX`: a vertex stage also writes parameter p (p < `FLAT_COPIES`) at location
+/// `FLAT_COPY_BASE + p`, and a pixel stage reading p both interpolated and flat (an ID or bits
+/// packed in a float beside interpolated values) takes the flat reads there, declared flat: the
+/// provoking vertex's exact bits. (Interpolating three equal values rounds, and the bits read
+/// as an integer were garbage: a different material per triangle, 2026-12-07.) Below
+/// `BATCH_VARYING`; only when the vertex stage writes no parameter at the copies' locations.
+pub const FLAT_COPY_BASE: u32 = 16;
+pub const FLAT_COPIES: u32 = BATCH_VARYING - FLAT_COPY_BASE;
+
+/// Whether vertex program `code` exports no parameter at or above `FLAT_COPY_BASE`.
+fn flat_copy_fits(code: &[Inst]) -> bool {
+    code.iter().filter(|i| i.enc == Enc::Exp).all(|i| !(32..64).contains(&i.exp_target()) || i.exp_target() - 32 < FLAT_COPY_BASE)
+}
+
 /// With `NO_PER_VERTEX`: P10 and P20 recovered from screen-space derivatives (a 2x2 solve per
 /// quad) instead of zero. Exact in theory, but small and thin triangles amplify rounding into a
 /// different wrong shade per triangle (2026-12-07: characters and foliage came out faceted), so
@@ -576,7 +590,7 @@ impl std::hash::Hash for Spec {
             0x5b0f_7b0d_u32.hash(state);
         }
         if no_per_vertex() {
-            if pv_derivatives() { 0x9e7b_0a12_u32 } else { 0x9e7b_0a13_u32 }.hash(state);
+            if pv_derivatives() { 0x9e7b_0a12_u32 } else { 0x9e7b_0a14_u32 }.hash(state);
         }
         self.stage.hash(state);
         self.user_sgprs.hash(state);
@@ -1067,6 +1081,10 @@ pub(crate) struct T<'a> {
     /// `Spec::barycentric`), and their per-vertex input arrays.
     pub per_vertex_locs: BTreeSet<u32>,
     pub per_vertex_in: HashMap<u32, Word>,
+    /// `NO_PER_VERTEX`: the flat copies of per-vertex locations a pixel stage reads exactly
+    /// (location L's at `FLAT_COPY_BASE + L`), and whether a vertex stage writes them.
+    pub per_vertex_flat: HashMap<u32, Word>,
+    pub flat_copy: bool,
     /// `Spec::bary_gs`: where the geometry shader puts each vertex's values
     /// and the barycentrics, and the three flat inputs of each per-vertex
     /// location.
@@ -2835,6 +2853,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
         per_vertex_in: HashMap::default(),
+        per_vertex_flat: HashMap::default(),
+        flat_copy: spec.stage == Stage::Vertex && no_per_vertex() && flat_copy_fits(code),
         bary_io,
         per_vertex_gs: HashMap::default(),
         bary: None,

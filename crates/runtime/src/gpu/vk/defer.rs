@@ -671,8 +671,8 @@ unsafe fn index_bind(cb: vk::CommandBuffer, b: vk::Buffer, o: vk::DeviceSize, t:
         let shift = (t == vk::IndexType::UINT16 && o % 4 == 2) as u32;
         if shift != 0 {
             let n = MISALIGNED_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n == 0 {
-                crate::info!("defer: 16-bit index buffers bound at 2 bytes past 4-byte alignment: rebound aligned, first index + 1 (Metal)");
+            if n.is_power_of_two() {
+                crate::info!("defer: {} 16-bit index buffers bound at 2 bytes past 4-byte alignment: rebound aligned, first index + 1 (Metal)", n + 1);
             }
         }
         INDEX_SHIFT.lock().insert(vk::Handle::as_raw(cb), shift);
@@ -681,6 +681,21 @@ unsafe fn index_bind(cb: vk::CommandBuffer, b: vk::Buffer, o: vk::DeviceSize, t:
     }
     #[allow(unreachable_code)]
     unsafe { f(cb, b, o, t) }
+}
+
+/// Indirect indexed draws over a misaligned 16-bit index buffer (their first index comes from
+/// GPU memory: the shift cannot reach it).
+pub static MISALIGNED_INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static INDIRECT_INDEXED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_indirect_shift(cb: vk::CommandBuffer) {
+    INDIRECT_INDEXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if index_shift(cb) != 0 {
+        let n = MISALIGNED_INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n.is_power_of_two() {
+            crate::warn!("defer: {} indirect indexed draws over a misaligned 16-bit index buffer (of {})", n + 1, INDIRECT_INDEXED.load(std::sync::atomic::Ordering::Relaxed));
+        }
+    }
 }
 
 fn index_shift(cb: vk::CommandBuffer) -> u32 {
@@ -810,9 +825,15 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::Draw(a, b, x, y) => (f0.cmd_draw)(cb, a, b, x, y),
                 Op::DrawIndexed(a, b, x, y, z) => (f0.cmd_draw_indexed)(cb, a, b, x + index_shift(cb), y, z),
                 Op::DrawIndirect(b, o, n, s) => (f0.cmd_draw_indirect)(cb, b, o, n, s),
-                Op::DrawIndexedIndirect(b, o, n, s) => (f0.cmd_draw_indexed_indirect)(cb, b, o, n, s),
+                Op::DrawIndexedIndirect(b, o, n, s) => {
+                    note_indirect_shift(cb);
+                    (f0.cmd_draw_indexed_indirect)(cb, b, o, n, s)
+                }
                 Op::DrawIndirectCount(b, o, k, ko, m, s) => (f2.cmd_draw_indirect_count)(cb, b, o, k, ko, m, s),
-                Op::DrawIndexedIndirectCount(b, o, k, ko, m, s) => (f2.cmd_draw_indexed_indirect_count)(cb, b, o, k, ko, m, s),
+                Op::DrawIndexedIndirectCount(b, o, k, ko, m, s) => {
+                    note_indirect_shift(cb);
+                    (f2.cmd_draw_indexed_indirect_count)(cb, b, o, k, ko, m, s)
+                }
                 Op::Dispatch(x, y, z) => (f0.cmd_dispatch)(cb, x, y, z),
                 Op::DispatchBase(v) => (f1.cmd_dispatch_base)(cb, v[0], v[1], v[2], v[3], v[4], v[5]),
                 Op::DispatchIndirect(b, o) => (f0.cmd_dispatch_indirect)(cb, b, o),
