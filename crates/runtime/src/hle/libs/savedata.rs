@@ -65,7 +65,7 @@ pub fn init(root: PathBuf) {
 /// Persist files the title has already written. Do not commit unfinished transactions:
 /// recovery at the next mount preserves the previous committed save. This cannot make
 /// the guest create a new checkpoint; players should quit through the game's menu first.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn flush_on_exit() {
     fn sync_tree(path: &Path) -> std::io::Result<u64> {
         let mut files = 0;

@@ -118,7 +118,7 @@ pub(crate) fn meta_claim_enabled(format: vk::Format) -> bool {
         // On Linux the colour handoff overexposed the scene (mean brightness of the saved
         // tunnel scene 0.60 with it, 0.07 without; depth handoff alone is fine), so Linux
         // claims depth only until the colour case is understood. Windows keeps upstream's 3.
-        let default = if cfg!(target_os = "linux") { 2 } else { 3 };
+        let default = if cfg!(unix) { 2 } else { 3 };
         let mask = std::env::var("DS_META_CLAIMS").ok().and_then(|v| v.parse::<u8>().ok()).filter(|&v| v <= 3).unwrap_or(default);
         crate::info!("images: metadata claim mask {mask} (1 colour, 2 depth; 3 upstream default, 2 the Linux default); claim rebind invalidation {}", meta_claim_rebind());
         mask
@@ -2332,6 +2332,23 @@ pub fn flush_uploads() {
 /// slices, one slice per frame (a change is seen within SLICES frames).
 const SLICES: usize = 8;
 
+/// Sampled hashes of each 4 KiB page of uploaded textures, by (base, size), on platforms without
+/// write tracking (`no_write_tracking`).
+static PAGE_HASHES: parking_lot::Mutex<std::collections::BTreeMap<(u64, u64), Vec<u64>>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// A page's sampled hash: its first 256 bytes (as `slice_hash` samples each page).
+fn page_hash(base: u64, size: u64, page: usize) -> u64 {
+    let a = base + 4096 * page as u64;
+    let n = 256.min(base + size - a) as usize;
+    if super::cp::guest_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 }
+}
+
+/// The platform tracks no CPU writes to guest memory (macOS: no userfaultfd, and Rosetta 2
+/// cannot recover from the faults mprotect-based tracking raises in AVX stores).
+fn no_write_tracking() -> bool {
+    cfg!(target_os = "macos") && std::env::var("DS_TEX_SLICE_CHECK").ok().as_deref() != Some("1")
+}
+
 /// Re-uploads after mapping changes (diagnostics), by kind of change
 /// (`track::REMAP_*`): [count, with the sampled hashes unchanged, covering
 /// part of the texture only, upload ns].
@@ -3469,7 +3486,7 @@ fn partial_residency_note(key: ImageKey, skipped: usize, first: bool) -> String 
 }
 // Counts unavailable subresources reported by upload jobs, not distinct resident textures.
 static PARTIAL_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn play_counters() -> [u64; 5] {
     use std::sync::atomic::Ordering::Relaxed;
     [PARTIAL_NOTES[0].load(Relaxed), PARTIAL_NOTES[1].load(Relaxed), GPU_DETILE[2].load(Relaxed),
@@ -7046,17 +7063,46 @@ impl Images {
             }
         }
         if !super::track::protected() && !scrubbing() && self.map[&key].checked_frame != frame {
-            // CPU writes: one slice of the sampled hash per frame.
+            // CPU writes: one slice of the sampled hash per frame. Without any write tracking
+            // (macOS) the written pages are not known: each page keeps a sampled hash of its
+            // own (`PAGE_HASHES`), this frame's slice of pages is compared, and the parts the
+            // changed pages fall in are uploaded (a movie frame, one part, whole; a streamed
+            // array its changed layers). Without it the change uploaded nothing (no marks)
+            // and the movies showed stale tiles; uploading everything on a change was 2 fps.
+            let pages_mode = no_write_tracking();
             let img = self.map.get_mut(&key).unwrap();
             img.checked_frame = frame;
             let s = (frame as usize) % SLICES;
             let baseline = img.hashes.as_ref().map(|h| h[s]);
-            if baseline.is_none_or(|h| slice_hash(b, n, s) != h) {
+            let mut changed_pages: Vec<(u64, u64)> = Vec::new();
+            let changed = if pages_mode {
+                let npages = n.div_ceil(4096) as usize;
+                let mut map = PAGE_HASHES.lock();
+                let fresh = !map.contains_key(&(b, n));
+                let ph = map.entry((b, n)).or_insert_with(|| (0..npages).map(|p| page_hash(b, n, p)).collect());
+                if !fresh {
+                    for p in (s..npages).step_by(SLICES) {
+                        let h = page_hash(b, n, p);
+                        if h != ph[p] {
+                            ph[p] = h;
+                            changed_pages.push((b + 4096 * p as u64, 4096.min(b + n - (b + 4096 * p as u64))));
+                        }
+                    }
+                }
+                !changed_pages.is_empty()
+            } else {
+                baseline.is_none_or(|h| slice_hash(b, n, s) != h)
+            };
+            if changed {
                 self.reuploads += 1;
                 self.report(format!("texture {:#x} {}x{} re-uploaded (CPU write)", t.base, t.width, t.height));
                 REUPLOAD_CAUSE.with(|c| c.set(4));
                 // (`DS_SKIP_REUPLOADS`: timing only, the image keeps its contents.)
-                let r = self.upload_parts(image, key, t, if baseline.is_some() { Some(&[]) } else { None }, false);
+                let r = if pages_mode {
+                    self.upload_parts(image, key, t, Some(&changed_pages), false)
+                } else {
+                    self.upload_parts(image, key, t, if baseline.is_some() { Some(&[]) } else { None }, false)
+                };
                 REUPLOAD_CAUSE.with(|c| c.set(0));
                 r?;
                 self.map.get_mut(&key).unwrap().hashes = Some(all_hashes(b, n));

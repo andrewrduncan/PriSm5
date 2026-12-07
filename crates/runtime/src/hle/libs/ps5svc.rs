@@ -579,7 +579,7 @@ mod tests {
     use super::{addon_label, labels_in_bytes};
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn addon_scan_skips_symlinks() {
         let base = std::env::temp_dir().join(format!("dsport-addons-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);

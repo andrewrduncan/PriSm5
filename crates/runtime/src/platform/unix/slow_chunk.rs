@@ -69,9 +69,9 @@ impl Worker {
 }
 
 unsafe extern "C" fn handler(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
-    let errno = unsafe { libc::__errno_location() };
+    let errno = unsafe { crate::platform::sys::errno() };
     let saved = unsafe { *errno };
-    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+    let tid = unsafe { (crate::platform::sys::gettid() as i64) } as i32;
     for w in WORKERS.iter().filter_map(OnceLock::get) {
         if w.tid != tid
             || w.sample
@@ -107,7 +107,7 @@ unsafe extern "C" fn handler(_: i32, _: *mut libc::siginfo_t, context: *mut libc
 }
 
 fn start(ms: u64) -> std::io::Result<i32> {
-    let signal = super::install(libc::SIGRTMIN() + 7, handler)?;
+    let signal = super::install(crate::platform::sys::rt_signal(7), handler)?;
     std::thread::Builder::new()
         .name("chunk-sampler".into())
         .spawn(move || {
@@ -141,7 +141,11 @@ pub fn register(name: &str) -> Option<&'static Worker> {
             .ok()
     }))?;
     let mut clock = 0;
+    #[cfg(target_os = "linux")]
     let err = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+    // (macOS: no per-thread CPU clock to arm a timer on; the sampler stays off.)
+    #[cfg(target_os = "macos")]
+    let err = libc::ENOTSUP;
     if err != 0 {
         crate::warn!("slow chunk sampler: {name} CPU clock unavailable ({err})");
         return None;
@@ -155,7 +159,7 @@ pub fn register(name: &str) -> Option<&'static Worker> {
             return None;
         }
     }
-    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+    let tid = unsafe { (crate::platform::sys::gettid() as i64) } as i32;
     let mut worker = Worker {
         name: name.into(),
         tid,
@@ -230,7 +234,7 @@ impl Observer {
             word.store(0, Relaxed);
         }
         w.sample.state.store(1, Release);
-        if unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), w.tid, signal) } == 0 {
+        if unsafe { crate::platform::sys::signal_thread( w.tid, signal) } == 0 {
             self.pending = Some((chunk, wall, cpu));
         } else {
             w.sample.state.store(0, Release);
@@ -337,7 +341,7 @@ mod tests {
         let mut mask = unsafe { std::mem::zeroed() };
         unsafe {
             libc::sigemptyset(&mut mask);
-            libc::sigaddset(&mut mask, libc::SIGRTMIN() + 7);
+            libc::sigaddset(&mut mask, crate::platform::sys::rt_signal(7));
             assert_eq!(
                 libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
                 0

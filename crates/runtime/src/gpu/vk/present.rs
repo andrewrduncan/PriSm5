@@ -112,14 +112,14 @@ fn present_waiter(rx: std::sync::mpsc::Receiver<(u64, u64, u64, std::time::Insta
             match r {
                 Ok(()) => {
                     let now = std::time::Instant::now();
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     crate::platform::present_timing::completed(id);
                     let q = (now.saturating_duration_since(at).as_secs_f64() * 4000.0) as usize;
                     PW_LATENCY.lock()[q.min(256)] += 1;
                     if let Some(p) = prev {
                         let gap = now.duration_since(p).as_secs_f64();
                         let refresh = crate::displayclock::snapshot().map_or(1.0 / 60.0, |s| s.period.as_secs_f64());
-                        #[cfg(target_os = "linux")]
+                        #[cfg(unix)]
                         let refresh = { let _ = refresh; 1.0 / crate::displayclock::nominal_refresh() };
                         let n = ((gap / refresh).round() as usize).clamp(1, 8);
                         let mut s = PW_STATS.lock();
@@ -180,7 +180,7 @@ pub fn stats_line() -> String {
     }
     let pct = |n: u64| 100.0 * n as f64 / s.1 as f64;
     let refresh = crate::displayclock::snapshot().map_or(1000.0 / 60.0, |x| x.period.as_secs_f64() * 1e3);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let refresh = { let _ = refresh; 1000.0 / crate::displayclock::nominal_refresh() };
     format!(
         "    on screen (present waits): {} frame intervals; shown 1 refresh {:.1}%, 2 {:.1}%, 3 {:.1}%, 4 {:.1}%, 5+ {:.1}% (a refresh {:.2} ms); over 25 ms {}{}\n",
@@ -658,7 +658,7 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
             vk::FullScreenExclusiveEXT::DISALLOWED
         });
         let mut fse_win = vk::SurfaceFullScreenExclusiveWin32InfoEXT::default().hmonitor(exclusive.unwrap_or(0) as vk::HMONITOR);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let present_mode = {
             let modes = c.surface_i.get_physical_device_surface_present_modes(c.pdev, p.surface).map_err(|e| format!("surface present modes: {e}"))?;
             let requested = std::env::var("DS_LINUX_PRESENT_MODE").ok();
@@ -1134,7 +1134,7 @@ fn barrier(c: &super::Ctx, cmd: vk::CommandBuffer, img: vk::Image, old: vk::Imag
 
 /// Presents one frame. Returns false if presentation is not possible (minimized).
 pub fn present(src: Source) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if !crate::gpu::framegen::bypass_present_hook() && ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(ok) = crate::gpu::framegen::adaptive_present(&src) { return ok; }
         crate::gpu::framegen::present_pair(&src);
@@ -1191,7 +1191,14 @@ pub fn present(src: Source) -> bool {
         if p.swapchain == vk::SwapchainKHR::null() {
             return false;
         }
-        #[cfg(target_os = "linux")]
+        // macOS: a window out of view gets no drawables back, and an acquire then waits for one
+        // (the game ran at 2 fps behind other windows); its frames are not shown meanwhile.
+        // `DS_PRESENT_OCCLUDED=1` presents anyway.
+        #[cfg(target_os = "macos")]
+        if window::OCCLUDED.load(std::sync::atomic::Ordering::Acquire) && std::env::var("DS_PRESENT_OCCLUDED").ok().as_deref() != Some("1") {
+            return false;
+        }
+        #[cfg(unix)]
         let frame_start = std::time::Instant::now();
         let f = p.frame % FRAMES;
         p.frame += 1;
@@ -1199,7 +1206,7 @@ pub fn present(src: Source) -> bool {
         if let Some(w) = p.watch.as_mut() {
             w.collect(f);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let acquire_start = std::time::Instant::now();
         let acquired = match p.proxy {
             Some(fns) => {
@@ -1223,7 +1230,7 @@ pub fn present(src: Source) -> bool {
                 return false;
             }
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let record_start = std::time::Instant::now();
         c.device.reset_fences(&[p.fences[f]]).ok();
         let cmd = p.cmds[f];
@@ -1370,7 +1377,7 @@ pub fn present(src: Source) -> bool {
         c.device.end_command_buffer(cmd).ok();
         let done = p.done[idx as usize];
         // The acquire orders the first layout transition as well as the blit.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let acquire_stage = vk::PipelineStageFlags::ALL_COMMANDS;
         #[cfg(windows)]
         let acquire_stage = vk::PipelineStageFlags::TRANSFER;
@@ -1378,22 +1385,22 @@ pub fn present(src: Source) -> bool {
             crate::error!("{e}");
             return false;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let ready_start = std::time::Instant::now();
         // Earlier queue submissions can wait on cpu_done, signalled from the completion
         // thread after their CPU effects. WSI binary waits cannot depend on a timeline
         // signal that has not happened/submitted yet (VUID-03268). Wait outside the queue
         // lock so the completion/submission threads can resolve those dependencies.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if let Err(e) = c.device.wait_for_fences(&[p.fences[f]], true, u64::MAX) {
             crate::error!("present completion fence: {e}");
             return false;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let ready_end = std::time::Instant::now();
         // The census used to drain only through optional framewatch. Instrumentation
         // alone then logged shader identities but never any measured positions.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if p.watch.is_none() && crate::gpu::shaders::vs_outlier().is_some() {
             crate::gpu::exec::outlier_note(crate::log::elapsed_ms(), crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         }
@@ -1404,14 +1411,14 @@ pub fn present(src: Source) -> bool {
             let raw = std::slice::from_raw_parts(ptr, (w * h * 4) as usize).to_vec();
             if let Some(rgba) = crate::gpu::images::to_rgba8(p.format, &raw) {
                 if let Some(dir) = crate::run_dir() {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     let prefix = if crate::gpu::framegen::presenting() { "generated" } else { "window" };
                     #[cfg(windows)]
                     let prefix = "window";
                     let path = dir.join(format!("{prefix}-{}.png", p.frame));
                     // Linux WSI uses OPAQUE composition. A generated image's alpha is
                     // an SDK inpainting mask, not window transparency.
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     let png = crate::gpu::png::encode_opaque(w, h, &rgba);
                     #[cfg(windows)]
                     let png = crate::gpu::png::encode(w, h, &rgba);
@@ -1442,7 +1449,7 @@ pub fn present(src: Source) -> bool {
         // (Frame generation's markers for the frame this buffer shows, and its options.)
         let fg_frame = crate::gpu::upscale::framegen::present_begin(buffer);
         // (Through Streamline's present once DLSS runs: its per-frame bookkeeping.)
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let present_start = std::time::Instant::now();
         let presented = {
             match crate::gpu::upscale::present_hook() {
@@ -1464,7 +1471,7 @@ pub fn present(src: Source) -> bool {
         // (The simulated refusal: the frame presented, so its image goes back to the swapchain
         // and the acquires go on as the player's did, and reported refused.)
         let presented = if sim_present_lost(p.frame) { Err(vk::Result::ERROR_DEVICE_LOST) } else { presented };
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             if presented.is_ok() {
                 crate::platform::present_timing::submit(if pw { p.present_id } else { p.frame as u64 }, [frame_start, acquire_start, record_start, ready_start, ready_end, present_start, std::time::Instant::now()]);
@@ -1668,7 +1675,7 @@ mod tests {
 // FIFO gave the most consistent warm movement intervals on the Linux relay.
 // MAILBOX remains available explicitly; both are synchronized to the compositor.
 // FIFO is mandatory and is also the fallback for unsupported requests.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn linux_present_mode(modes: &[vk::PresentModeKHR], requested: Option<&str>) -> vk::PresentModeKHR {
     let want = match requested {
         Some("fifo") => vk::PresentModeKHR::FIFO,
@@ -1679,7 +1686,7 @@ fn linux_present_mode(modes: &[vk::PresentModeKHR], requested: Option<&str>) -> 
     if modes.contains(&want) { want } else { vk::PresentModeKHR::FIFO }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod linux_tests {
     use super::*;
     #[test]

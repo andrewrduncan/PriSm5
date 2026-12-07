@@ -5,7 +5,7 @@ use crate::{audio, camhook, cullread, dispmode, displayclock, engine, exception,
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod rpc;
 
 /// Development control channel (`--control <file>`): executes complete lines
@@ -85,7 +85,7 @@ pub fn run_line(line: &str) -> Result<Vec<String>, (String, Vec<String>)> {
 }
 
 /// The command names `dispatch` knows (the RPC server's methods, `docs/linux-control.md`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "bindinput", "pointer", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "eqbias", "find", "fmat", "note", "camdump",
@@ -994,7 +994,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 gpu::upscale::set_jitter_scale(x, y);
                 Ok(())
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             "wsinfo" | "wstrim" => {
                 // Linux: the resident set from /proc (`wstrim` trims nothing here).
                 let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;

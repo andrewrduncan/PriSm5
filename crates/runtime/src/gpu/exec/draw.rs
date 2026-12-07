@@ -1672,7 +1672,7 @@ fn link_missing_vertex_outputs() {
         assert!(module.functions[0].blocks[0].instructions.iter().any(|i|
             i.class.opcode == Op::Store && i.operands[0] == dec.operands[0]));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::{io::Write, process::{Command, Stdio}};
         match Command::new("spirv-val").args(["--target-env","vulkan1.1","-"]).stdin(Stdio::piped()).spawn() {
@@ -2568,7 +2568,7 @@ impl Exec {
         self.fe2_min_want = u32::MAX;
         let delta_at = self.delta.at.take();
         if a.count == 0 || a.instances == 0 {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: zero draw count", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
             return Ok(false);
         }
@@ -2579,7 +2579,7 @@ impl Exec {
             self.note_huge_draw(cp, a);
             if a.count as u64 * a.instances as u64 >= ABSURD_DRAW {
                 ABSURD_DROPPED.fetch_add(1, Ordering::Relaxed);
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 if fg_hudless { crate::gpu::framegen::note("HUDless skip: absurd draw dropped", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
                 return Ok(false);
             }
@@ -2600,13 +2600,13 @@ impl Exec {
             if cb_mode == 3 {
                 self.report("MSAA resolve pass not implemented (skipped)".into());
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: metadata CB mode", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
             return Ok(false);
         }
         let clip = reg(0x28810);
         if clip & (1 << 22) != 0 {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: rasterization disabled", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
             return Ok(false); // DX_RASTERIZATION_KILL
         }
@@ -2631,12 +2631,12 @@ impl Exec {
         }
         // Shader stages.
         let ps_addr = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let fg_composite = crate::gpu::framegen::composite(ps_addr);
         #[cfg(windows)]
         let fg_composite = { let _ = fg_hudless; false };
         if fg_composite && self.held { self.stop("frame generation pre-UI snapshot"); return Err(super::STOPPED.into()); }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if fg_composite && !fg_hudless {
             // The final SDR shader reads the scene AND the UI and applies gamma. With
             // a transparent UI input it writes the exact HUDless display colour. The
@@ -2761,7 +2761,7 @@ impl Exec {
                             });
                             crate::info!("skiprw: draw {n} of flip {}: ps {:#x} record {:x?}", flip + 1, p.addr, rec);
                         }
-                        #[cfg(target_os = "linux")]
+                        #[cfg(unix)]
                         if fg_hudless { crate::gpu::framegen::note("HUDless skip: diagnostic skiprw", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
                         return Ok(false);
                     }
@@ -3159,7 +3159,7 @@ impl Exec {
                 lap.mark(6);
                 let mem_writes = vs.tr.plan.resources.iter().any(|r| r.written) || ps.as_ref().is_some_and(|p| p.tr.plan.resources.iter().any(|r| r.written));
                 if colors.iter().all(Option::is_none) && !z_write && !s_write && !clear_z && !clear_s && !mem_writes {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     if fg_hudless { crate::gpu::framegen::note("HUDless skip: no writable attachments", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
                     return Ok(false);
                 }
@@ -3180,7 +3180,7 @@ impl Exec {
                 }
                 let (x0, y0, x1, y1) = scissor(cp, area);
                 if x1 <= x0 || y1 <= y0 {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     if fg_hudless { crate::gpu::framegen::note("HUDless skip: empty scissor", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
                     return Ok(false);
                 }
@@ -3265,7 +3265,7 @@ impl Exec {
                                             }
                                             ASYNC_GFX_WAITED[3].fetch_add(1, Ordering::Relaxed);
                                         }
-                                        #[cfg(target_os = "linux")]
+                                        #[cfg(unix)]
                                         if fg_hudless { crate::gpu::framegen::note("HUDless skip: pipeline compiling asynchronously", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
                                         return Ok(false);
                                     }
@@ -3410,7 +3410,7 @@ impl Exec {
         }
         lap.mark(9);
         // The vector is kept for the next draw (empty: it drains at the end).
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let fg_ui = if fg_hudless {
             self.end_rendering();
             Some(crate::gpu::framegen::transparent_ui(self.cmd())?)
@@ -3486,7 +3486,7 @@ impl Exec {
             let (ring, at) = self.bind_sgpr(p, &mut b)?;
             sgpr_at[k] = at;
             sgpr_rings[k] = ring;
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if k == 1 {
                 if let Some(view) = fg_ui {
                     let binding = p.tr.out.bindings.iter().find(|b| matches!(b.kind, BindingKind::Image(0)))
@@ -4009,7 +4009,7 @@ impl Exec {
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if fg_hudless {
             self.end_rendering();
             if let Some(target) = colors[0] {

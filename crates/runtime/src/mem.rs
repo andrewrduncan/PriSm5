@@ -1282,7 +1282,7 @@ fn reserve_guest_range_once() {
         WRITE_WATCH_ERROR.store(last_error(), std::sync::atomic::Ordering::Release);
     }
     let p = unsafe { VirtualAlloc(GUEST_BASE as _, size, MEM_RESERVE, PAGE_NOACCESS) };
-    if !p.is_null() || reserve_plain_around_refused() {
+    if !p.is_null() || reserve_guest_around_refused(false) {
         RESERVED_EARLY.store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -1359,7 +1359,7 @@ pub fn note_address_space() {
 /// then the committed pages by kind and place: private ones inside the guest range, below it and
 /// above it (the heap's segments, the drivers' and the port's own allocations), mapped sections and
 /// modules. A line every two minutes (`start_commit_census`) and in the end's summary.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn commit_census() -> String {
     // (Linux: the kernel's own account of the process, `/proc/self/status`.)
     let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -1526,14 +1526,16 @@ fn probe_refused_as(s: u64, e: u64, win: u64, shift: u32, refused: &mut usize, p
     probe_refused_as(s, mid, win, shift, refused, placeholder) && probe_refused_as(mid, e, win, shift, refused, placeholder)
 }
 
-/// The plain reservation (no write watching) in pieces around the spans the host refuses
-/// (`probe_refused`), left out as `reserve_around_holes` leaves out held windows. Allocates
-/// nothing.
-fn reserve_plain_around_refused() -> bool {
+/// The guest range reserved in pieces (placeholders or plain reservations) around the spans
+/// the host refuses (`probe_refused`), left out as `reserve_around_holes` leaves out held
+/// windows; `note_host_holes` enters them in the guest map. False, nothing kept: nothing
+/// refused (the whole range failed for another reason), too much, the main module's place, or
+/// a piece failed. Allocates nothing.
+pub fn reserve_guest_around_refused(placeholder: bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let (win, shift) = (mixed_window(), mixed_shift());
     let mut refused = 0usize;
-    if !probe_refused_as(GUEST_BASE, GUEST_END, win, shift, &mut refused, false) || refused == 0 || mixed_hole(MODULE_BASE) {
+    if !probe_refused_as(GUEST_BASE, GUEST_END, win, shift, &mut refused, placeholder) || refused == 0 || mixed_hole(MODULE_BASE) {
         MIXED_HOLES.iter().for_each(|b| b.store(0, Relaxed));
         return false;
     }
@@ -1547,7 +1549,12 @@ fn reserve_plain_around_refused() -> bool {
         while w < GUEST_END && !mixed_hole(w) {
             w += win;
         }
-        if unsafe { VirtualAlloc(s as _, (w - s) as usize, MEM_RESERVE, PAGE_NOACCESS) }.is_null() {
+        let p = if placeholder {
+            unsafe { VirtualAlloc2(std::ptr::null_mut(), s as _, (w - s) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) }
+        } else {
+            unsafe { VirtualAlloc(s as _, (w - s) as usize, MEM_RESERVE, PAGE_NOACCESS) }
+        };
+        if p.is_null() {
             return false;
         }
     }
@@ -3273,6 +3280,13 @@ static COMMIT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Maps the views of a new mapping (`sections`): the guest view and its
 /// alias. Returns (alias slots, as `Vma::slots`; anonymous-section offset).
+/// Mappings kept in the process's private memory even when guest memory is section-backed:
+/// on macOS the loaded modules, whose code must become executable, which shared memory can
+/// never be there (the kernel caps a shared mapping's protection at read and write).
+fn private_host(kind: VmaKind) -> bool {
+    cfg!(target_os = "macos") && kind == VmaKind::Module
+}
+
 fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> Result<(u8, u64), MemError> {
     use crate::sections::{self as sec, Sec};
     crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
@@ -3497,7 +3511,7 @@ fn section_split(v: &Vma, at: u64, why: usize) {
     use crate::sections::{self as sec, Sec};
     // Linux can give each half a distinct release boundary while retaining
     // its actual pages, protections, write tracking and outstanding imports.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if sec::try_split_in_place(v.start, at, v.end()) {
         return;
     }
@@ -3613,7 +3627,7 @@ impl MemState {
                 park(v.start, v.phys, v.size);
             }
             if v.kind != VmaKind::Reserved {
-                if crate::sections::on() {
+                if crate::sections::on() && !private_host(v.kind) {
                     section_release(&v);
                 } else {
                     host_decommit(v.start, v.size);
@@ -3696,7 +3710,7 @@ impl MemState {
             mixed_views_make(addr, size, phys, prot);
         }
         if kind != VmaKind::Reserved {
-            if crate::sections::on() {
+            if crate::sections::on() && !private_host(kind) {
                 (slots, off) = section_commit(addr, size, kind, prot, phys)?;
             } else if let Err(e) = host_commit(addr, size, prot) {
                 if views_on() {

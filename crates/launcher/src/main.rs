@@ -16,7 +16,7 @@
 
 #[cfg(windows)]
 include!("windows_main.rs");
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 include!("linux_main.rs");
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, unix)))]
 compile_error!("Regaliant supports Windows and Linux x86-64");

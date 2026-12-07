@@ -172,7 +172,7 @@ fn set(had: (u64, u64), want: (u64, u64)) {
 /// a pin (`tune cp_cpus`, `DS_GFX_CPUS`) narrows; `available_parallelism`
 /// elsewhere (process-wide there).
 pub fn logical_cpus() -> Option<usize> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         let n = crate::platform::os::launch_cpu_mask().count_ones() as usize;
         if n > 0 {

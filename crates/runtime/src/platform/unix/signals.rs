@@ -87,15 +87,15 @@ impl Line {
 unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // POSIX permits saving/restoring errno in a handler. Host FS remains installed, so this
     // libc TLS slot is valid even when the interrupted code is a guest instruction.
-    let errno = unsafe { libc::__errno_location() };
+    let errno = unsafe { crate::platform::sys::errno() };
     let saved_errno = unsafe { *errno };
-    if signal == libc::SIGSEGV && !info.is_null() && !context.is_null() {
+    if crate::platform::sys::is_access_fault(signal) && !info.is_null() && !context.is_null() {
         let uc = unsafe { &*(context as *const libc::ucontext_t) };
-        let error = uc.uc_mcontext.gregs[libc::REG_ERR as usize] as u64;
+        let error = unsafe { crate::platform::sys::page_error(uc) };
         // An armed page (`hosted`, Linux page arming): a data access (an armed page never
         // touched yet faults as not present, so the present bit is not asked for).
         if error & (16 | 32 | 64) == 0
-            && crate::hosted::linux_fault(unsafe { (*info).si_addr() } as u64, error & 2 != 0, uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64)
+            && crate::hosted::linux_fault(unsafe { (*info).si_addr() } as u64, error & 2 != 0, unsafe { crate::platform::sys::gregs(uc)[crate::platform::sys::REG_RIP] } as u64)
         {
             unsafe {
                 *errno = saved_errno;
@@ -113,9 +113,9 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
             return;
         }
     }
-    if signal == libc::SIGSEGV && !info.is_null() && !context.is_null() {
+    if crate::platform::sys::is_access_fault(signal) && !info.is_null() && !context.is_null() {
         let uc = unsafe { &*(context as *const libc::ucontext_t) };
-        let error = uc.uc_mcontext.gregs[libc::REG_ERR as usize] as u64;
+        let error = unsafe { crate::platform::sys::page_error(uc) };
         if error & (16 | 32 | 64) == 0
             && unsafe {
                 recover(
@@ -139,8 +139,8 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
     line.text(b"FATAL Linux signal ");
     line.hex(signal as u64);
     let uc = unsafe { &*(context as *const libc::ucontext_t) };
-    let g = &uc.uc_mcontext.gregs;
-    let rip = g[libc::REG_RIP as usize] as u64;
+    let g = unsafe { crate::platform::sys::gregs(uc) };
+    let rip = g[crate::platform::sys::REG_RIP as usize] as u64;
     line.text(b" rip=");
     line.hex(rip);
     if let Some(mods) = MODULES.get() {
@@ -154,66 +154,92 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
             }
         }
     }
+    // (macOS: the host library and symbol at rip, as no system crash report is written once
+    // this handler ends the process. dladdr is not async-signal-safe; the process ends here.)
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(rip as *const libc::c_void, &mut info) != 0 {
+            line.text(b" host ");
+            if !info.dli_fname.is_null() {
+                line.text(std::ffi::CStr::from_ptr(info.dli_fname).to_bytes());
+            }
+            line.text(b"+");
+            line.hex(rip.wrapping_sub(info.dli_fbase as u64));
+            if !info.dli_sname.is_null() {
+                line.text(b" ");
+                line.text(std::ffi::CStr::from_ptr(info.dli_sname).to_bytes());
+                line.text(b"+");
+                line.hex(rip.wrapping_sub(info.dli_saddr as u64));
+            }
+        }
+    }
     line.text(b" address=");
     line.hex(unsafe { (*info).si_addr() } as u64);
     line.text(b" code=");
     line.hex(unsafe { (*info).si_code } as u64);
     for (name, reg) in [
-        (b"\nrsp=".as_slice(), libc::REG_RSP),
-        (b" rbp=", libc::REG_RBP),
-        (b" rax=", libc::REG_RAX),
-        (b" rbx=", libc::REG_RBX),
-        (b" rcx=", libc::REG_RCX),
-        (b" rdx=", libc::REG_RDX),
-        (b"\nrdi=", libc::REG_RDI),
-        (b" rsi=", libc::REG_RSI),
-        (b" r8=", libc::REG_R8),
-        (b" r9=", libc::REG_R9),
-        (b"\nr10=", libc::REG_R10),
-        (b" r11=", libc::REG_R11),
-        (b" r12=", libc::REG_R12),
-        (b" r13=", libc::REG_R13),
-        (b" r14=", libc::REG_R14),
-        (b" r15=", libc::REG_R15),
-        (b"\neflags=", libc::REG_EFL),
-        (b" page_error=", libc::REG_ERR),
+        (b"\nrsp=".as_slice(), crate::platform::sys::REG_RSP),
+        (b" rbp=", crate::platform::sys::REG_RBP),
+        (b" rax=", crate::platform::sys::REG_RAX),
+        (b" rbx=", crate::platform::sys::REG_RBX),
+        (b" rcx=", crate::platform::sys::REG_RCX),
+        (b" rdx=", crate::platform::sys::REG_RDX),
+        (b"\nrdi=", crate::platform::sys::REG_RDI),
+        (b" rsi=", crate::platform::sys::REG_RSI),
+        (b" r8=", crate::platform::sys::REG_R8),
+        (b" r9=", crate::platform::sys::REG_R9),
+        (b"\nr10=", crate::platform::sys::REG_R10),
+        (b" r11=", crate::platform::sys::REG_R11),
+        (b" r12=", crate::platform::sys::REG_R12),
+        (b" r13=", crate::platform::sys::REG_R13),
+        (b" r14=", crate::platform::sys::REG_R14),
+        (b" r15=", crate::platform::sys::REG_R15),
+        (b"\neflags=", crate::platform::sys::REG_EFL),
     ] {
         line.text(name);
         line.hex(g[reg as usize] as u64);
     }
+    line.text(b" page_error=");
+    line.hex(unsafe { crate::platform::sys::page_error(uc) });
     line.text(b"\nstack words (rsp):");
     let mut words = [0u64; 24];
-    let local = libc::iovec {
-        iov_base: words.as_mut_ptr().cast(),
-        iov_len: std::mem::size_of_val(&words),
-    };
-    let remote = libc::iovec {
-        iov_base: g[libc::REG_RSP as usize] as *mut _,
-        iov_len: local.iov_len,
-    };
-    let n = unsafe {
-        libc::syscall(
-            libc::SYS_process_vm_readv,
-            libc::getpid(),
-            &local,
-            1,
-            &remote,
-            1,
-            0,
-        )
-    };
+    let n = unsafe { crate::platform::sys::read_memory(g[crate::platform::sys::REG_RSP] as u64, words.as_mut_ptr().cast(), std::mem::size_of_val(&words)) };
     for word in words.iter().take(n.max(0) as usize / 8) {
         line.text(b" ");
         line.hex(*word);
     }
     line.text(b"\n");
+    // (macOS: the stack words that are host code addresses, by library and symbol: a
+    // backtrace of sorts for crashes inside MoltenVK and the system libraries.)
+    #[cfg(target_os = "macos")]
+    unsafe {
+        for word in words.iter().take(n.max(0) as usize / 8) {
+            let mut info: libc::Dl_info = std::mem::zeroed();
+            if *word < 0x1_0000_0000 || libc::dladdr(*word as *const libc::c_void, &mut info) == 0 || info.dli_sname.is_null() {
+                continue;
+            }
+            line.text(b"  ");
+            line.hex(*word);
+            line.text(b" ");
+            if !info.dli_fname.is_null() {
+                let name = std::ffi::CStr::from_ptr(info.dli_fname).to_bytes();
+                line.text(name.rsplit(|b| *b == b'/').next().unwrap_or(name));
+            }
+            line.text(b" ");
+            line.text(std::ffi::CStr::from_ptr(info.dli_sname).to_bytes());
+            line.text(b"+");
+            line.hex(*word - info.dli_saddr as u64);
+            line.text(b"\n");
+        }
+    }
     unsafe {
         line.write(libc::STDERR_FILENO);
         let fd = REPORT_FD.load(Ordering::Relaxed);
         if fd >= 0 {
             line.write(fd);
         }
-        report::fatal(rip, g[libc::REG_RSI as usize] as u64, &words[..n.max(0) as usize / 8], fd);
+        report::fatal(rip, g[crate::platform::sys::REG_RSI as usize] as u64, &words[..n.max(0) as usize / 8], fd);
         libc::_exit(128 + signal);
     }
 }
@@ -494,11 +520,11 @@ struct Request {
 
 // Only raw syscalls, fixed stack storage and lock-free atomics run in signal context.
 unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool {
-    let registers = &context.uc_mcontext.gregs;
-    let rip = registers[libc::REG_RIP as usize] as u64;
+    let registers = unsafe { crate::platform::sys::gregs(context) };
+    let rip = registers[crate::platform::sys::REG_RIP as usize] as u64;
     let fd = REQUEST_FD.load(Ordering::Acquire);
     if fd < 0
-        || unsafe { libc::syscall(libc::SYS_gettid) } as i32 == SERVICE_TID.load(Ordering::Relaxed)
+        || unsafe { (crate::platform::sys::gettid() as i64) } as i32 == SERVICE_TID.load(Ordering::Relaxed)
     {
         return false;
     }
@@ -506,7 +532,7 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
         address,
         write,
         rip,
-        pointers: [libc::REG_RBX, libc::REG_RSI, libc::REG_RDI, libc::REG_RSP]
+        pointers: [crate::platform::sys::REG_RBX, crate::platform::sys::REG_RSI, crate::platform::sys::REG_RDI, crate::platform::sys::REG_RSP]
             .map(|r| registers[r as usize] as u64),
         done: AtomicI32::new(0),
     };
@@ -526,17 +552,9 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
             tv_sec: 30,
             tv_nsec: 0,
         };
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_futex,
-                request.done.as_ptr(),
-                libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-                0,
-                &timeout,
-            )
-        };
+        let result = unsafe { crate::platform::sys::futex_wait(request.done.as_ptr().cast(), 0, Some(&timeout)) };
         if result == -1
-            && unsafe { *libc::__errno_location() } == libc::ETIMEDOUT
+            && unsafe { *crate::platform::sys::errno() } == libc::ETIMEDOUT
             && request.done.load(Ordering::Acquire) == 0
         {
             // Never abandon a live request: its address is on this signal stack. Terminate
@@ -552,7 +570,7 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
             line.text(b" write=");
             line.hex(write as u64);
             line.text(b" tid=");
-            line.hex(unsafe { libc::syscall(libc::SYS_gettid) } as u64);
+            line.hex(unsafe { (crate::platform::sys::gettid() as i64) } as u64);
             line.text(b"\n");
             unsafe {
                 line.write(libc::STDERR_FILENO);
@@ -615,18 +633,11 @@ fn answer(pointer: usize) {
     let done = r.done.as_ptr();
     r.done.store(if handled { 1 } else { 2 }, Ordering::Release);
     // The handler may return immediately; do not dereference the request after this store.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            done,
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            1,
-        );
-    }
+    unsafe { crate::platform::sys::futex_wake(done.cast(), false) }
 }
 fn start_service() -> std::io::Result<()> {
     let mut pipe = [-1; 2];
-    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    if unsafe { crate::platform::sys::pipe_cloexec(&mut pipe) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     REQUEST_FD.store(pipe[1], Ordering::Release);
@@ -635,7 +646,7 @@ fn start_service() -> std::io::Result<()> {
         .stack_size(2 << 20)
         .spawn(move || {
             SERVICE_TID.store(
-                unsafe { libc::syscall(libc::SYS_gettid) } as i32,
+                unsafe { (crate::platform::sys::gettid() as i64) } as i32,
                 Ordering::Release,
             );
             let _stack = SignalStack::new().expect("fault service signal stack");

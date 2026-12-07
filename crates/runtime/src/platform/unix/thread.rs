@@ -5,25 +5,21 @@ pub fn enter(t: &'static GuestThread) {
     crate::tls::set_current_tp(t.tp.load(Ordering::SeqCst));
     crate::log::set_thread_name(&t.name());
     crate::platform::fpu::enter();
-    t.host_tid.store(unsafe { libc::syscall(libc::SYS_gettid) } as u64, Ordering::SeqCst);
+    t.host_tid.store(unsafe { (crate::platform::sys::gettid() as i64) } as u64, Ordering::SeqCst);
 }
 
 pub fn apply_guest_cpus(mask: u64) {
     // The mask uses host logical CPU numbers, matching the development control on Windows.
     let tids: Vec<_> = THREADS.lock().iter().filter(|t| t.exited.try_lock().is_some_and(|e| e.is_none()))
         .map(|t| t.host_tid.load(Ordering::Relaxed) as libc::pid_t).filter(|&t| t != 0).collect();
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     // The launch affinity is a ceiling, including for live guest_cpus overrides.
-    if unsafe { libc::sched_getaffinity(std::process::id() as _, std::mem::size_of_val(&set), &mut set) } != 0 {
+    let process = crate::platform::sys::process_cpu_mask();
+    if process == 0 {
         crate::warn!("read process CPU affinity: {}", std::io::Error::last_os_error()); return;
     }
-    if mask != 0 {
-        for cpu in 0..libc::CPU_SETSIZE as usize {
-            if cpu >= 64 || mask & (1 << cpu) == 0 { unsafe { libc::CPU_CLR(cpu, &mut set) }; }
-        }
-    }
+    let set = if mask != 0 { process & mask as usize } else { process };
     for tid in tids {
-        if unsafe { libc::sched_setaffinity(tid, std::mem::size_of_val(&set), &set) } != 0 {
+        if crate::platform::sys::set_thread_cpus(tid as i32, set) != 0 {
             crate::warn!("thread {tid} affinity {mask:#x}: {}", std::io::Error::last_os_error());
         }
     }

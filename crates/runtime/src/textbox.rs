@@ -302,7 +302,7 @@ pub fn to_pq(bgra: &mut [u8], nits: f32) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
     let rows = c.keys.as_ref().map_or(0, |k| k.rows.len());
     let (w,h) = size_for(frame_h, c);
@@ -360,7 +360,7 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
     (canvas.pixels,w,h)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod linux_tests {
     #[test]
     fn save_list_draws_rows_and_selection_at_display_scale() {

@@ -1,14 +1,14 @@
 //! Opt-in recording experiments. Neither changes guest memory reads or queue ordering.
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn tsc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_RECORD_TSC").ok().as_deref() == Some("1"))
 }
 
 pub fn static_bind() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("DS_RECORD_STATIC_BIND").ok().as_deref() == Some("1"))
@@ -22,13 +22,13 @@ pub fn static_bind() -> bool {
 #[derive(Clone, Copy)]
 pub enum Timer {
     Host(Instant),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Tsc { start: u64, ns_per_tick: f64 },
 }
 impl Timer {
     #[inline]
     pub fn start() -> Self {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if tsc() && !super::timeline::on() && !super::exec::profiling_on() {
             static INVARIANT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             // __cpuid required unsafe on older supported toolchains.
@@ -49,12 +49,12 @@ impl Timer {
     pub fn elapsed(&self) -> Duration {
         match *self {
             Self::Host(t) => t.elapsed(),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Self::Tsc { start, ns_per_tick } => ticks_elapsed(start, unsafe { core::arch::x86_64::_rdtsc() }, ns_per_tick),
         }
     }
 }
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(unix, test))]
 fn ticks_elapsed(start: u64, end: u64, ns_per_tick: f64) -> Duration {
     Duration::from_nanos((end.saturating_sub(start) as f64 * ns_per_tick) as u64)
 }

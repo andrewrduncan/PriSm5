@@ -1459,7 +1459,7 @@ struct ActiveWait {
 
 static ACTIVE_WAITS: parking_lot::Mutex<Vec<ActiveWait>> = parking_lot::Mutex::new(Vec::new());
 /// Linux watchdog: bounded registry read, no guest memory dereference or driver call.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn hang_waits() -> String {
     let mut out = String::new();
     if let Some(waits) = ACTIVE_WAITS.try_lock() {

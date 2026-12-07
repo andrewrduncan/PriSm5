@@ -31,9 +31,10 @@ pub struct PatchStats {
     pub syscalls: Vec<u64>,
 }
 
-/// TEB offset of TlsSlots[slot] on x64.
+/// The GS offset of guest TLS slot `slot` (`platform::tls::gs_offset`): the TEB's
+/// TlsSlots[slot] on Windows and Linux, a pthread TSD slot on macOS.
 pub fn teb_tls_slot_offset(slot: u32) -> u32 {
-    0x1480 + slot * 8
+    crate::platform::tls::gs_offset(slot)
 }
 
 fn gpr64_index(r: Register) -> Option<u8> {
@@ -179,7 +180,7 @@ impl<'a> Patcher<'a> {
         // Linux cannot tolerate an unpatched FS access (FS belongs to libc). iced-x86's
         // displacement size describes the address size here: 8 for a sign-extended disp32
         // with a 64-bit base. Keep the existing Windows patch policy unchanged in this port.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         rewritten.set_memory_displ_size(if disp == 0 { 0 } else { 8 });
         list.push(rewritten);
         list.push(e(Instruction::with1(Code::Pop_r64, scratch))?);
@@ -494,7 +495,7 @@ pub fn dump_around(base: u64, range: (u64, u64), site: u64) {
     crate::info!("function {:#x}..{:#x} around {:#x}:\n{}", range.0, range.1, site, out);
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod linux_tests {
     use super::*;
     use crate::platform::{tls, vm};

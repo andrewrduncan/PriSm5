@@ -629,9 +629,112 @@ unsafe fn play_list(cb: vk::CommandBuffer, l: &mut List, skip: u8) {
     unsafe { play_list_cut(cb, l, skip, &[]) }
 }
 
+/// Open dynamic rendering instances by command buffer (macOS, `play_list_cut`).
+#[cfg(target_os = "macos")]
+static PASS_OPEN: parking_lot::Mutex<std::collections::BTreeMap<u64, bool>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// Draws and attachment clears left out for being outside a rendering instance (macOS).
+#[cfg(target_os = "macos")]
+pub static OUTSIDE_PASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The direct path's rendering state (macOS): `begin`/`end` mark it, `ok` tells whether a
+/// draw or clear on `cb` lies inside a rendering instance (counting and logging those that
+/// do not, which are left out).
+#[cfg(target_os = "macos")]
+fn pass_mark(cb: vk::CommandBuffer, open: bool) {
+    PASS_OPEN.lock().insert(vk::Handle::as_raw(cb), open);
+}
+#[cfg(target_os = "macos")]
+fn pass_ok(cb: vk::CommandBuffer, what: &str) -> bool {
+    if PASS_OPEN.lock().get(&vk::Handle::as_raw(cb)).copied().unwrap_or(false) {
+        return true;
+    }
+    let n = OUTSIDE_PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 8 || n.is_power_of_two() {
+        crate::warn!("defer: direct {what} outside a rendering instance left out (MoltenVK would crash; {} so far)\n{}", n + 1, std::backtrace::Backtrace::force_capture());
+    }
+    false
+}
+
+/// Metal reads an index buffer only from an offset that is a multiple of 4, and MoltenVK hands
+/// it Vulkan's (2-byte aligned for 16-bit indices) as it is: the indices were read from the
+/// wrong place and the triangles spanned the screen (2026-12-07). A 16-bit index buffer bound
+/// 2 bytes past alignment is bound 2 bytes earlier and its indexed draws start one index later
+/// (MoltenVK adds first index * 2 to the offset: the same bytes, aligned). Indirect indexed
+/// draws keep the shift unknown to them (`MISALIGNED_INDIRECT`). Elsewhere: no shift.
+#[cfg(target_os = "macos")]
+static INDEX_SHIFT: parking_lot::Mutex<std::collections::BTreeMap<u64, u32>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// Index buffers bound misaligned and corrected (macOS).
+pub static MISALIGNED_INDEX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+unsafe fn index_bind(cb: vk::CommandBuffer, b: vk::Buffer, o: vk::DeviceSize, t: vk::IndexType, f: vk::PFN_vkCmdBindIndexBuffer) {
+    #[cfg(target_os = "macos")]
+    {
+        let shift = (t == vk::IndexType::UINT16 && o % 4 == 2) as u32;
+        if shift != 0 {
+            let n = MISALIGNED_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n == 0 {
+                crate::info!("defer: 16-bit index buffers bound at 2 bytes past 4-byte alignment: rebound aligned, first index + 1 (Metal)");
+            }
+        }
+        INDEX_SHIFT.lock().insert(vk::Handle::as_raw(cb), shift);
+        unsafe { f(cb, b, o - 2 * shift as u64, t) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    unsafe { f(cb, b, o, t) }
+}
+
+fn index_shift(cb: vk::CommandBuffer) -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        return INDEX_SHIFT.lock().get(&vk::Handle::as_raw(cb)).copied().unwrap_or(0);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = cb;
+        0
+    }
+}
+
+/// Stores a replay's final rendering state for its command buffer when the replay ends.
+#[cfg(target_os = "macos")]
+struct PassWriteBack(vk::CommandBuffer, *const bool);
+#[cfg(target_os = "macos")]
+impl Drop for PassWriteBack {
+    fn drop(&mut self) {
+        let open = unsafe { *self.1 };
+        PASS_OPEN.lock().insert(vk::Handle::as_raw(self.0), open);
+    }
+}
+
+/// An op's name for diagnostics.
+#[cfg(target_os = "macos")]
+fn op_name(op: &Op) -> &'static str {
+    match op {
+        Op::Begin(..) => "Begin",
+        Op::End => "End",
+        Op::BeginRendering(..) => "BeginRendering",
+        Op::EndRendering => "EndRendering",
+        Op::Draw(..) => "Draw",
+        Op::DrawIndexed(..) => "DrawIndexed",
+        Op::DrawIndirect(..) => "DrawIndirect",
+        Op::DrawIndexedIndirect(..) => "DrawIndexedIndirect",
+        Op::DrawIndirectCount(..) => "DrawIndirectCount",
+        Op::DrawIndexedIndirectCount(..) => "DrawIndexedIndirectCount",
+        Op::ClearAttachments(..) => "ClearAttachments",
+        Op::Dispatch(..) | Op::DispatchBase(..) | Op::DispatchIndirect(..) => "Dispatch",
+        Op::Barrier(..) => "Barrier",
+        Op::PushDescriptors(..) => "PushDescriptors",
+        Op::PushConstants(..) => "PushConstants",
+        Op::External(..) => "External",
+        _ => "other",
+    }
+}
+
 /// `play_list` without the ops of `cuts` ([begin, end), an attachment-only
 /// barrier in their place when marked so: seamless chunks).
 unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(u32, u32, bool)]) {
+    // (macOS: device memory is not freed while commands are encoded, `super::EncodeGuard`.)
+    let _encoding = super::EncodeGuard::enter();
     let d = real();
     let (f0, f1, f2, f3) = (d.fp_v1_0(), d.fp_v1_1(), d.fp_v1_2(), d.fp_v1_3());
     let c = super::ctx();
@@ -642,7 +745,30 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
     let mut counts = [[0u64; 4]; 10];
     thread_local! { static SAMPLE: Cell<usize> = const { Cell::new(0) }; }
     let phase = if profile { SAMPLE.with(|n| { let v = n.get(); n.set((v+1)&63); v }) } else { 0 };
+    // (macOS: whether a dynamic rendering instance is open on `cb`, carried between lists
+    // replayed into it: MoltenVK ends the process on a draw or attachment clear outside one,
+    // which other drivers ignore; those are left out and counted, `OUTSIDE_PASS`.)
+    #[cfg(target_os = "macos")]
+    let mut in_pass = PASS_OPEN.lock().get(&vk::Handle::as_raw(cb)).copied().unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    let _write_back = PassWriteBack(cb, &in_pass as *const bool);
     for (k, op) in l.ops.iter().enumerate() {
+        #[cfg(target_os = "macos")]
+        {
+            match op {
+                Op::Begin(..) | Op::EndRendering => in_pass = false,
+                Op::BeginRendering(..) => in_pass = true,
+                Op::Draw(..) | Op::DrawIndexed(..) | Op::DrawIndirect(..) | Op::DrawIndexedIndirect(..) | Op::DrawIndirectCount(..) | Op::DrawIndexedIndirectCount(..) | Op::ClearAttachments(..) if !in_pass && cuts.iter().all(|c| (k as u32) < c.0 || (k as u32) >= c.1) => {
+                    let n = OUTSIDE_PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 8 || n.is_power_of_two() {
+                        let prev: Vec<String> = l.ops[k.saturating_sub(6)..k].iter().map(|o| format!("{}", op_name(o))).collect();
+                        crate::warn!("defer: {} outside a rendering instance left out (MoltenVK would crash; {} so far); ops before it: {}", op_name(op), n + 1, prev.join(", "));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if !cuts.is_empty() {
             let k = k as u32;
             if let Some(c) = cuts.iter().find(|c| k >= c.0 && k < c.1) {
@@ -679,10 +805,10 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::StencilWriteMask(f, v) => (f0.cmd_set_stencil_write_mask)(cb, f, v),
                 Op::StencilReference(f, v) => (f0.cmd_set_stencil_reference)(cb, f, v),
                 Op::BindSets(bp, layout, first, s, o) => (f0.cmd_bind_descriptor_sets)(cb, bp, layout, first, s.n, at(s).cast(), o.n, at(o).cast()),
-                Op::BindIndexBuffer(b, o, t) => (f0.cmd_bind_index_buffer)(cb, b, o, t),
+                Op::BindIndexBuffer(b, o, t) => index_bind(cb, b, o, t, f0.cmd_bind_index_buffer),
                 Op::BindVertexBuffers(first, b, o) => (f0.cmd_bind_vertex_buffers)(cb, first, b.n, at(b).cast(), at(o).cast()),
                 Op::Draw(a, b, x, y) => (f0.cmd_draw)(cb, a, b, x, y),
-                Op::DrawIndexed(a, b, x, y, z) => (f0.cmd_draw_indexed)(cb, a, b, x, y, z),
+                Op::DrawIndexed(a, b, x, y, z) => (f0.cmd_draw_indexed)(cb, a, b, x + index_shift(cb), y, z),
                 Op::DrawIndirect(b, o, n, s) => (f0.cmd_draw_indirect)(cb, b, o, n, s),
                 Op::DrawIndexedIndirect(b, o, n, s) => (f0.cmd_draw_indexed_indirect)(cb, b, o, n, s),
                 Op::DrawIndirectCount(b, o, k, ko, m, s) => (f2.cmd_draw_indirect_count)(cb, b, o, k, ko, m, s),
@@ -844,6 +970,22 @@ pub fn checkpoint(cb: vk::CommandBuffer, marker: u64) -> bool {
 
 /// A command whose arguments are values: `$op` into the list, else to the
 /// driver's `$fp().$f`.
+/// `shim` for draws (macOS: the direct path leaves out those outside a rendering instance).
+macro_rules! shim_draw {
+    ($name:ident, $fp:ident . $f:ident, ($($a:ident: $t:ty),*), $op:expr) => {
+        unsafe extern "system" fn $name(cb: vk::CommandBuffer, $($a: $t),*) {
+            if !record(cb, |l| l.ops.push($op)) {
+                direct(cb);
+                #[cfg(target_os = "macos")]
+                if !pass_ok(cb, stringify!($name)) {
+                    return;
+                }
+                unsafe { (real().$fp().$f)(cb, $($a),*) }
+            }
+        }
+    };
+}
+
 macro_rules! shim {
     ($name:ident, $fp:ident . $f:ident, ($($a:ident: $t:ty),*), $op:expr) => {
         unsafe extern "system" fn $name(cb: vk::CommandBuffer, $($a: $t),*) {
@@ -862,11 +1004,25 @@ shim!(set_depth_bounds, fp_v1_0.cmd_set_depth_bounds, (a: f32, b: f32), Op::Dept
 shim!(set_stencil_compare_mask, fp_v1_0.cmd_set_stencil_compare_mask, (f: vk::StencilFaceFlags, v: u32), Op::StencilCompareMask(f, v));
 shim!(set_stencil_write_mask, fp_v1_0.cmd_set_stencil_write_mask, (f: vk::StencilFaceFlags, v: u32), Op::StencilWriteMask(f, v));
 shim!(set_stencil_reference, fp_v1_0.cmd_set_stencil_reference, (f: vk::StencilFaceFlags, v: u32), Op::StencilReference(f, v));
-shim!(bind_index_buffer, fp_v1_0.cmd_bind_index_buffer, (b: vk::Buffer, o: vk::DeviceSize, t: vk::IndexType), Op::BindIndexBuffer(b, o, t));
-shim!(draw, fp_v1_0.cmd_draw, (a: u32, b: u32, x: u32, y: u32), Op::Draw(a, b, x, y));
-shim!(draw_indexed, fp_v1_0.cmd_draw_indexed, (a: u32, b: u32, x: u32, y: i32, z: u32), Op::DrawIndexed(a, b, x, y, z));
-shim!(draw_indirect, fp_v1_0.cmd_draw_indirect, (b: vk::Buffer, o: vk::DeviceSize, n: u32, s: u32), Op::DrawIndirect(b, o, n, s));
-shim!(draw_indexed_indirect, fp_v1_0.cmd_draw_indexed_indirect, (b: vk::Buffer, o: vk::DeviceSize, n: u32, s: u32), Op::DrawIndexedIndirect(b, o, n, s));
+unsafe extern "system" fn bind_index_buffer(cb: vk::CommandBuffer, b: vk::Buffer, o: vk::DeviceSize, t: vk::IndexType) {
+    if !record(cb, |l| l.ops.push(Op::BindIndexBuffer(b, o, t))) {
+        direct(cb);
+        unsafe { index_bind(cb, b, o, t, real().fp_v1_0().cmd_bind_index_buffer) }
+    }
+}
+shim_draw!(draw, fp_v1_0.cmd_draw, (a: u32, b: u32, x: u32, y: u32), Op::Draw(a, b, x, y));
+unsafe extern "system" fn draw_indexed(cb: vk::CommandBuffer, a: u32, b: u32, x: u32, y: i32, z: u32) {
+    if !record(cb, |l| l.ops.push(Op::DrawIndexed(a, b, x, y, z))) {
+        direct(cb);
+        #[cfg(target_os = "macos")]
+        if !pass_ok(cb, "draw_indexed") {
+            return;
+        }
+        unsafe { (real().fp_v1_0().cmd_draw_indexed)(cb, a, b, x + index_shift(cb), y, z) }
+    }
+}
+shim_draw!(draw_indirect, fp_v1_0.cmd_draw_indirect, (b: vk::Buffer, o: vk::DeviceSize, n: u32, s: u32), Op::DrawIndirect(b, o, n, s));
+shim_draw!(draw_indexed_indirect, fp_v1_0.cmd_draw_indexed_indirect, (b: vk::Buffer, o: vk::DeviceSize, n: u32, s: u32), Op::DrawIndexedIndirect(b, o, n, s));
 shim!(dispatch, fp_v1_0.cmd_dispatch, (x: u32, y: u32, z: u32), Op::Dispatch(x, y, z));
 shim!(dispatch_indirect, fp_v1_0.cmd_dispatch_indirect, (b: vk::Buffer, o: vk::DeviceSize), Op::DispatchIndirect(b, o));
 shim!(fill_buffer, fp_v1_0.cmd_fill_buffer, (b: vk::Buffer, o: vk::DeviceSize, n: vk::DeviceSize, v: u32), Op::FillBuffer(b, o, n, v));
@@ -881,19 +1037,26 @@ shim!(
     Op::CopyQueryPoolResults(p, a, n, b, o, s, f)
 );
 shim!(dispatch_base, fp_v1_1.cmd_dispatch_base, (a: u32, b: u32, x: u32, y: u32, z: u32, w: u32), Op::DispatchBase([a, b, x, y, z, w]));
-shim!(
+shim_draw!(
     draw_indirect_count,
     fp_v1_2.cmd_draw_indirect_count,
     (b: vk::Buffer, o: vk::DeviceSize, k: vk::Buffer, ko: vk::DeviceSize, m: u32, s: u32),
     Op::DrawIndirectCount(b, o, k, ko, m, s)
 );
-shim!(
+shim_draw!(
     draw_indexed_indirect_count,
     fp_v1_2.cmd_draw_indexed_indirect_count,
     (b: vk::Buffer, o: vk::DeviceSize, k: vk::Buffer, ko: vk::DeviceSize, m: u32, s: u32),
     Op::DrawIndexedIndirectCount(b, o, k, ko, m, s)
 );
-shim!(end_rendering, fp_v1_3.cmd_end_rendering, (), Op::EndRendering);
+unsafe extern "system" fn end_rendering(cb: vk::CommandBuffer) {
+    if !record(cb, |l| l.ops.push(Op::EndRendering)) {
+        direct(cb);
+        #[cfg(target_os = "macos")]
+        pass_mark(cb, false);
+        unsafe { (real().fp_v1_3().cmd_end_rendering)(cb) }
+    }
+}
 shim!(set_cull_mode, fp_v1_3.cmd_set_cull_mode, (m: vk::CullModeFlags), Op::CullMode(m));
 shim!(set_front_face, fp_v1_3.cmd_set_front_face, (f: vk::FrontFace), Op::FrontFace(f));
 shim!(set_primitive_topology, fp_v1_3.cmd_set_primitive_topology, (t: vk::PrimitiveTopology), Op::Topology(t));
@@ -918,6 +1081,8 @@ unsafe extern "system" fn begin_command_buffer(cb: vk::CommandBuffer, info: *con
         return vk::Result::SUCCESS;
     }
     direct(cb);
+    #[cfg(target_os = "macos")]
+    pass_mark(cb, false);
     unsafe { (real().fp_v1_0().begin_command_buffer)(cb, info) }
 }
 
@@ -1070,6 +1235,10 @@ unsafe extern "system" fn clear_attachments(cb: vk::CommandBuffer, n: u32, att: 
         l.ops.push(Op::ClearAttachments(a, r));
     }) {
         direct(cb);
+        #[cfg(target_os = "macos")]
+        if !pass_ok(cb, "clear_attachments") {
+            return;
+        }
         unsafe { (real().fp_v1_0().cmd_clear_attachments)(cb, n, att, rn, rects) }
     }
 }
@@ -1176,6 +1345,8 @@ unsafe extern "system" fn begin_rendering(cb: vk::CommandBuffer, ri: *const vk::
         l.ops.push(Op::BeginRendering(r.flags, r.render_area, r.layer_count, r.view_mask, colors, depth, stencil));
     }) {
         direct(cb);
+        #[cfg(target_os = "macos")]
+        pass_mark(cb, true);
         unsafe { (real().fp_v1_3().cmd_begin_rendering)(cb, ri) }
     }
 }

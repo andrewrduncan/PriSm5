@@ -29,7 +29,7 @@
 //! alone did not spare a compile once the driver's cache was reset
 //! (FINDINGS.md 2026-11-08 evening).
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[path = "compile_journal.rs"]
 mod compile_journal;
 
@@ -104,13 +104,13 @@ fn reuse_event(kind: char, key: u64, fp: u64, reason: &str) {
     if events.len() < 256 { events.push(serde_json::json!({"key":format!("{kind}{key:016x}"), "fingerprint":format!("{fp:016x}"), "reason":reason})); }
 }
 /// Cheap cumulative counters for Linux's per-second play telemetry; no ledger lock/copy.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn play_counters() -> [u64; 6] {
     [PB[0].load(Ordering::Relaxed), PB[2].load(Ordering::Relaxed), PB_MISSING.load(Ordering::Relaxed),
         SOURCE_CALLS.load(Ordering::Relaxed), SOURCE_NS.load(Ordering::Relaxed), SOURCE_ACTIVE.load(Ordering::Relaxed)]
 }
 /// Machine-readable actual binary reuse, independent of asynchronous scheduling counters.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn reuse_report() -> serde_json::Value {
     serde_json::json!({"binary_mode":super::vk::try_ctx().is_some_and(|c| c.pbin.is_some()), "binary_hits":PB[0].load(Ordering::Relaxed), "binary_refused":PB[2].load(Ordering::Relaxed),
         "missing":PB_MISSING.load(Ordering::Relaxed), "invalid":PB_INVALID.load(Ordering::Relaxed),
@@ -767,7 +767,7 @@ pub fn stepped_in_compile() -> bool {
 
 /// A pipeline compile's note (`CRUMB`) for as long as it lives.
 pub struct Crumb {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     _signal: crate::platform::signals::CompileNote,
 }
 
@@ -778,7 +778,7 @@ impl Crumb {
         let code = if keep { code() } else { Vec::new() };
         let what = what();
         // Opt-in capture is written before entering the driver, never by a signal handler.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let signal = {
             if keep {
                 if let Some(dir) = crate::run_dir() {
@@ -810,7 +810,7 @@ impl Crumb {
             }
         });
         Crumb {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             _signal: signal,
         }
     }
@@ -1011,7 +1011,7 @@ fn crashed_file() -> Option<PathBuf> {
 
 fn crash_identity() -> Option<&'static str> {
     let (_, id) = IDENTITY.get()?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         static SCOPE: OnceLock<String> = OnceLock::new();
         Some(SCOPE.get_or_init(|| format!("{id}/{}", rdna::SOURCE_HASH)).as_str())
@@ -1116,7 +1116,7 @@ fn crumb_key(what: &str) -> Option<(char, u64)> {
 #[cfg(test)]
 mod crash_tests {
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn inflight_preserves_linux_scope_and_counts_a_dead_session_once() {
         const NAME: &str = "gpu::pcache::crash_tests::inflight_preserves_linux_scope_and_counts_a_dead_session_once";
         if std::env::var_os("REGALIANT_INFLIGHT_CHILD").is_none() {
@@ -1343,7 +1343,7 @@ pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create:
         }
         let source = via.binaries.is_none();
         let t = std::time::Instant::now();
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let pending = if source && !READ_ONLY.load(Ordering::Relaxed) {
             match (DIR.get(), crash_identity()) {
                 (Some(dir), Some(id)) => Some(compile_journal::Pending::begin(dir, id, kind, key, fp)?),
@@ -1360,7 +1360,7 @@ pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create:
             SOURCE_STARTED.fetch_add(1, Ordering::SeqCst);
         }
         let result = create(via);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if let Some(pending) = pending {
             if let Err(e) = pending.finish(result.is_ok()) { crate::warn!("{e}"); }
         }
@@ -1400,7 +1400,7 @@ pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create:
                 // SAFETY: a deliberate breakpoint exception, as the driver's own.
                 #[cfg(windows)]
                 unsafe { windows_sys::Win32::System::Diagnostics::Debug::DebugBreak() };
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 unsafe { libc::raise(libc::SIGTRAP) };
             } else {
                 SIM_CRASHING.with(|c| c.set(true));
@@ -2194,7 +2194,7 @@ static IDENTITY: OnceLock<(String, String)> = OnceLock::new();
 pub fn set_identity(device: &str, cache_id: &str) {
     crate::info!("pipeline store identity: {device}; {cache_id}; {:?}", DIR.get());
     let _ = IDENTITY.set((device.to_string(), cache_id.to_string()));
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if !READ_ONLY.load(Ordering::Relaxed) {
         if let Some(path) = crashed_file() { crate::platform::signals::compiler_crash_file(&path); }
     }
@@ -2219,14 +2219,14 @@ fn binary_override(t: &str, device: &str, cache_id: &str) -> Option<String> {
     let get = |k: &str| t.lines().find_map(|l| l.split_once('=').filter(|(a, _)| a.trim() == k).map(|(_, b)| b.trim().to_string()));
     // An old store can contain stale entries alongside freshly rebuilt binaries.
     // Let each entry be replaced independently and keep explicit device overrides.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if get("why").is_some_and(|why| why.starts_with("a session's driver refused ")) {
         return None;
     }
     (get("binaries").as_deref() == Some("off") && get("device").as_deref() == Some(device) && get("cache_id").as_deref() == Some(cache_id)).then(|| get("why").unwrap_or_default())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 #[test]
 fn legacy_session_refusals_do_not_disable_fresh_binaries() {
     let header = "binaries = off\ndevice = gpu\ncache_id = id\n";
@@ -2274,7 +2274,7 @@ pub fn pb_check(phase: &str) -> i32 {
     let c = ctx();
     // Linux's supervisor captures stdout, not the runtime's info-only log sink.
     // This accompanies the existing stdout result protocol and keeps driver changes visible.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some((device, id)) = IDENTITY.get() {
         println!("pipeline store identity: {device}; {id}");
     }

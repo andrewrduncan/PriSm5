@@ -194,7 +194,7 @@ pub unsafe fn VirtualAlloc(
             libc::MAP_PRIVATE
                 | libc::MAP_ANONYMOUS
                 | libc::MAP_NORESERVE
-                | if a != 0 { libc::MAP_FIXED_NOREPLACE } else { 0 },
+                | if a != 0 { crate::platform::sys::MAP_FIXED_NOREPLACE } else { 0 },
             -1,
             0,
         )
@@ -495,22 +495,11 @@ pub unsafe fn CreateFileMappingW(
     lo: u32,
     _name: *const u16,
 ) -> HANDLE {
-    // Sealable: udmabuf only accepts a memfd that cannot shrink (`section_pieces`).
-    let fd = unsafe { libc::memfd_create(c"regaliant-section".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    // (Linux: a memfd sealed against shrinking, which udmabuf requires: `section_pieces`.)
+    let len = ((hi as u64) << 32) | lo as u64;
+    let fd = crate::platform::sys::shared_memory_file(len);
     if fd < 0 {
         return failure();
-    }
-    let len = ((hi as u64) << 32) | lo as u64;
-    if unsafe { libc::ftruncate(fd, len as i64) } != 0 {
-        unsafe {
-            libc::close(fd);
-        }
-        return failure();
-    }
-    // (Best effort: without the seal udmabuf refuses this section and only the
-    // host-pointer import is tried, as before.)
-    unsafe {
-        libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK);
     }
     (fd as usize + 1) as HANDLE
 }
@@ -535,7 +524,7 @@ pub unsafe fn MapViewOfFile3(
     } else if flags & MEM_REPLACE_PLACEHOLDER != 0 && maps.owns(a, e) {
         libc::MAP_FIXED
     } else {
-        libc::MAP_FIXED_NOREPLACE
+        crate::platform::sys::MAP_FIXED_NOREPLACE
     };
     let p = unsafe {
         libc::mmap(
@@ -787,13 +776,13 @@ pub unsafe fn GetCurrentProcessId() -> u32 {
     std::process::id()
 }
 pub unsafe fn GetCurrentThreadId() -> u32 {
-    unsafe { libc::syscall(libc::SYS_gettid) as u32 }
+    unsafe { (crate::platform::sys::gettid() as i64) as u32 }
 }
 pub unsafe fn GetCurrentThread() -> HANDLE {
     unsafe { (-(GetCurrentThreadId() as isize) - 2) as HANDLE }
 }
 pub unsafe fn GetCurrentProcessorNumber() -> u32 {
-    unsafe { libc::sched_getcpu().max(0) as u32 }
+    crate::platform::sys::current_cpu()
 }
 pub unsafe fn QueryPerformanceCounter(out: *mut i64) -> i32 {
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
@@ -847,19 +836,11 @@ unsafe fn wait_on_address(address: *const c_void, compare: *const c_void, size: 
             // Compare against the caller's snapshot, not a newly loaded word that could
             // have changed since memcmp. EAGAIN is a valid early wake too.
             let seen = unsafe { if return_on_wake { std::ptr::read_unaligned(compare as *const u32) } else { std::ptr::read_volatile(address as *const u32) } };
-            let result = unsafe {
-                libc::syscall(
-                    libc::SYS_futex,
-                    address,
-                    libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-                    seen,
-                    &ts,
-                )
-            };
+            let result = unsafe { crate::platform::sys::futex_wait(address, seen, Some(&ts)) };
             // A wake can publish a GPU label promise without writing the guest word.
             // The caller rechecks both conditions. Hiding that wake here forced a full
             // 1ms timeout per cross-queue wait. Do not weaken any renderer dependency.
-            if return_on_wake && (result == 0 || unsafe { *libc::__errno_location() } == libc::EAGAIN) {
+            if return_on_wake && (result == 0 || unsafe { *crate::platform::sys::errno() } == libc::EAGAIN) {
                 return 1;
             }
         } else {
@@ -868,14 +849,7 @@ unsafe fn wait_on_address(address: *const c_void, compare: *const c_void, size: 
     }
 }
 pub unsafe fn WakeByAddressAll(address: *const c_void) {
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            address,
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            i32::MAX,
-        );
-    }
+    unsafe { crate::platform::sys::futex_wake(address, true) }
 }
 pub const THREAD_PRIORITY_NORMAL: i32 = 0;
 pub const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
@@ -887,7 +861,7 @@ pub const THREAD_SET_LIMITED_INFORMATION: u32 = 0;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0;
 pub unsafe fn SetThreadPriority(_h: HANDLE, _priority: i32) -> i32 {
     unsafe {
-        *libc::__errno_location() = libc::ENOTSUP;
+        *crate::platform::sys::errno() = libc::ENOTSUP;
     }
     0
 } // No silent realtime elevation.
@@ -914,15 +888,7 @@ pub unsafe fn ReadProcessMemory(
     size: usize,
     read: *mut usize,
 ) -> i32 {
-    let local = libc::iovec {
-        iov_base: to,
-        iov_len: size,
-    };
-    let remote = libc::iovec {
-        iov_base: base as _,
-        iov_len: size,
-    };
-    let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+    let n = unsafe { crate::platform::sys::read_memory(base as u64, to, size) };
     if !read.is_null() {
         unsafe {
             *read = n.max(0) as usize;
@@ -962,16 +928,14 @@ pub struct MEMORYSTATUSEX {
     pub ullAvailExtendedVirtual: u64,
 }
 pub unsafe fn GlobalMemoryStatusEx(out: *mut MEMORYSTATUSEX) -> i32 {
-    let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
-    if unsafe { libc::sysinfo(&mut info) } != 0 {
+    let Some((total, free, swap, swap_free)) = crate::platform::sys::physical_memory() else {
         return 0;
-    }
-    let u = info.mem_unit as u64;
+    };
     unsafe {
-        (*out).ullTotalPhys = info.totalram * u;
-        (*out).ullAvailPhys = info.freeram * u;
-        (*out).ullTotalPageFile = (info.totalram + info.totalswap) * u;
-        (*out).ullAvailPageFile = (info.freeram + info.freeswap) * u;
+        (*out).ullTotalPhys = total;
+        (*out).ullAvailPhys = free;
+        (*out).ullTotalPageFile = total + swap;
+        (*out).ullAvailPageFile = free + swap_free;
     }
     1
 }
@@ -1104,13 +1068,13 @@ pub unsafe fn GetDiskFreeSpaceExW(
     }
     unsafe {
         if !free.is_null() {
-            *free = st.f_bavail * st.f_frsize;
+            *free = st.f_bavail as u64 * st.f_frsize as u64;
         }
         if !total.is_null() {
-            *total = st.f_blocks * st.f_frsize;
+            *total = st.f_blocks as u64 * st.f_frsize as u64;
         }
         if !available.is_null() {
-            *available = st.f_bfree * st.f_frsize;
+            *available = st.f_bfree as u64 * st.f_frsize as u64;
         }
     }
     1
@@ -1124,11 +1088,7 @@ pub unsafe fn GetDiskFreeSpaceExW(
 pub fn launch_cpu_mask() -> usize {
     static MASK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MASK.get_or_init(|| {
-        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        if unsafe { libc::sched_getaffinity(libc::getpid(), std::mem::size_of_val(&set), &mut set) } != 0 {
-            return 0;
-        }
-        (0..64).filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) }).fold(0usize, |mask, cpu| mask | (1usize << cpu))
+        crate::platform::sys::process_cpu_mask()
     })
 }
 pub unsafe fn GetProcessAffinityMask(_h: HANDLE, process: *mut usize, system: *mut usize) -> i32 {
@@ -1147,21 +1107,7 @@ pub unsafe fn SetThreadAffinityMask(h: HANDLE, mask: usize) -> usize {
     let mask = mask & allowed;
     if mask == 0 { return 0; }
 
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    for cpu in 0..64 {
-        if mask & (1 << cpu) != 0 {
-            unsafe {
-                libc::CPU_SET(cpu, &mut set);
-            }
-        }
-    }
-    if unsafe {
-        libc::sched_setaffinity(
-            (-(h as isize) - 2) as i32,
-            std::mem::size_of_val(&set),
-            &set,
-        )
-    } == 0
+    if crate::platform::sys::set_thread_cpus((-(h as isize) - 2) as i32, mask) == 0
     {
         mask
     } else {

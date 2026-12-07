@@ -40,7 +40,9 @@ std::arch::global_asm!(
 );
 
 unsafe extern "sysv64" {
+    #[cfg_attr(target_os = "macos", link_name = "\x01ds_guest_thread_call")]
     fn ds_guest_thread_call(entry: u64, a0: u64, a1: u64, saved_rsp: *mut u64) -> u64;
+    #[cfg_attr(target_os = "macos", link_name = "\x01ds_guest_thread_exit")]
     fn ds_guest_thread_exit(saved_rsp: u64, value: u64) -> !;
 }
 
@@ -225,8 +227,8 @@ pub fn run_key_destructors(t: &'static GuestThread) {
 #[cfg(windows)]
 #[path = "platform/windows/thread.rs"]
 mod host;
-#[cfg(target_os = "linux")]
-#[path = "platform/linux/thread.rs"]
+#[cfg(unix)]
+#[path = "platform/unix/thread.rs"]
 mod host;
 pub use host::*;
 

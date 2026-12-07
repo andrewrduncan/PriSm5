@@ -28,15 +28,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 // within a bounded sleep. Keep the Windows policy unchanged.
 #[cfg(windows)]
 pub const DEFAULT_IDLE: u64 = 50;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub const DEFAULT_IDLE: u64 = 10;
 #[cfg(windows)]
 pub const DEFAULT_SLEEP: u64 = 200;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub const DEFAULT_SLEEP: u64 = 500;
 #[cfg(windows)]
 pub const DEFAULT_WATCH: u64 = 2000;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub const DEFAULT_WATCH: u64 = 0;
 
 /// The three hooks are in place (`titlefix::apply`).
@@ -190,7 +190,7 @@ pub fn status() -> String {
 }
 
 /// Relay-only snapshots: scheduled CPU seconds of BPE workers, not elapsed sleeps.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn relay_snapshot() -> serde_json::Value {
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let mut workers = serde_json::Map::new();
@@ -209,7 +209,7 @@ pub fn relay_snapshot() -> serde_json::Value {
         "flips": crate::gpu::FRAMES.load(Ordering::Relaxed)})
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn relay_delta(before: &serde_json::Value, after: &serde_json::Value, seconds: f64, policy: &str) -> serde_json::Value {
     let workers = after["workers"].as_object().unwrap();
     let cpu: f64 = workers.iter().filter_map(|(id, v)| Some((v.as_f64()? - before["workers"][id].as_f64()?).max(0.0))).sum();

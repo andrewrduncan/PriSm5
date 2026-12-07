@@ -251,7 +251,7 @@ pub fn graphics_items() -> Vec<Item> {
         },
         toggle("Bloom", "Bloom", "The glow around bright lights.", true),
         toggle("Vignette", "Vignette", "The darkening toward the image's edges.", true),
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         Item {
             id: s("FrameGeneration"),
             label: s("Frame Generation (Experimental)"),
@@ -410,9 +410,9 @@ pub fn apply() {
     // Frame generation interpolates from the TAA pass's depth, motion vectors and camera: with
     // the TAA off it has no inputs and stops (a player's session, 2026-11-25: Anti-Aliasing Off
     // mid-game, and every frame after it real only). While it is on, Off keeps the TAA.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let fg = crate::gpu::framegen::wanted(get("FrameGeneration").unwrap_or(0));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let fg = false;
     if aa == AA_OFF && fg {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -439,7 +439,7 @@ pub fn apply() {
     // start only away from the default), and as defaults: DS_FRAME_CAP and DS_UNCAPPED, and
     // scripts' `tune` lines, still decide where they are given.
     static FRAME_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     crate::gpu::framegen::set_choice(get("FrameGeneration").unwrap_or(0));
     let limit = get("FrameRateLimit").unwrap_or(1).min(2);
     let was = FRAME_LIMIT.swap(limit, std::sync::atomic::Ordering::Relaxed);
@@ -1598,7 +1598,7 @@ mod frame_generation_tests {
     /// Linux keeps its FSR3 row whatever the Streamline side says (`gpu::framegen`; the 0.1.10
     /// merge's filter hid it, and the bench replays ran without frame generation).
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn linux_keeps_its_fsr3_row() {
         let rows: Vec<_> = super::graphics_items().into_iter().filter(|i| i.id == "FrameGeneration").collect();
         assert_eq!(rows.len(), 1);

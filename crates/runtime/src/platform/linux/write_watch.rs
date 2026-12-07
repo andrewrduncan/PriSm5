@@ -671,7 +671,7 @@ mod tests {
         // No protected bit may leak from an old mapping into a fresh incarnation.
         assert_eq!(unsafe { libc::munmap(p, n as usize) }, 0);
         w.forget(a, a+n);
-        let new = unsafe { libc::mmap(p, n as usize, 3, libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE, fd.as_raw_fd(), 0) };
+        let new = unsafe { libc::mmap(p, n as usize, 3, libc::MAP_SHARED | crate::platform::sys::MAP_FIXED_NOREPLACE, fd.as_raw_fd(), 0) };
         assert_eq!(new, p);
         w.register(a, a+n).unwrap();
         out.clear(); w.scan(a, a+n, &mut out).unwrap(); assert_eq!(out.len(), 1024);

@@ -387,41 +387,41 @@ pub fn mark_host(base: u64, len: u64) {
 // Linux section tracking has logical guest permissions in `os`, and temporary read-only
 // permissions here. Keeping those separate avoids allocating/splitting the VMA map per fault.
 // Mirror/held-page modes still use the service thread (they can require GPU readback).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static LINUX_DIRECT: AtomicBool = AtomicBool::new(false);
 // Leaving a page unarmed saves faults but reports it dirty at every epoch. On Linux
 // the old 32..1024-frame backoff copied unchanged pages into VRAM thousands of times.
 // Keep it available for relay comparisons; exact tracking is the default. Read by
 // the signal handler, so initialize outside it and use only an atomic load there.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static LINUX_VOLATILE_BACKOFF: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static LINUX_REMAP: AtomicU32 = AtomicU32::new(0);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const LINUX_WRITER: u32 = 1 << 31;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static LINUX_FAULT_TIMING: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static LINUX_FAULT_SAMPLES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn linux_clock_ns(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe { libc::syscall(libc::SYS_clock_gettime, clock, &mut ts) } != 0 { return 0; }
+    if unsafe { crate::platform::sys::clock_gettime( clock, &mut ts) } != 0 { return 0; }
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn linux_fault_samples() -> [u64; 3] {
     LINUX_FAULT_SAMPLES.each_ref().map(|x| x.load(Ordering::Relaxed))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn linux_fault_timing() -> String {
     let [n, wall, cpu] = LINUX_FAULT_SAMPLES.each_ref().map(|x| x.load(Ordering::Relaxed));
     format!("Linux direct fault timing: {n} samples (1/256 attempts), mean {:.2} us wall / {:.2} us thread CPU; excludes kernel signal delivery and service-thread faults", wall as f64 / n.max(1) as f64 / 1000.0, cpu as f64 / n.max(1) as f64 / 1000.0)
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn init_linux_faults() {
     crate::platform::write_watch::initialize();
     let on = crate::sections::on() && !wanted() && !crate::platform::write_watch::enabled() && std::env::var("DS_LINUX_DIRECT_FAULT").ok().as_deref() != Some("0");
@@ -439,7 +439,7 @@ pub fn init_linux_faults() {
 
 /// VirtualQuery's actual permissions: arming is temporary, distinct from guest permissions.
 /// Bound each query's scan; callers already walk successive regions.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn linux_protection_span(a: u64, end: u64) -> (u64, bool) {
     if !LINUX_DIRECT.load(Ordering::Acquire) { return (end, false); }
     let armed = state(a) & ST_ARMED != 0;
@@ -452,7 +452,7 @@ pub fn linux_protection_span(a: u64, end: u64) -> (u64, bool) {
 /// Admits a signal-context reader of guest mappings (async-signal-safe): false while a remap
 /// holds or is taking `remap_guard` (the fault then goes to the service thread). Pair with
 /// `signal_leave`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn signal_admit() -> bool {
     let gate = LINUX_REMAP.load(Ordering::Acquire);
     gate & LINUX_WRITER == 0 && LINUX_REMAP.compare_exchange(gate, gate + 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
@@ -463,7 +463,7 @@ pub fn signal_admit() -> bool {
 /// admitted before it reads the range, so a remap that publishes its range later waits for
 /// it; a range read while a later remap replaces it belongs to one that has not begun its
 /// change (it is still waiting for this reader). Pair with `signal_leave`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn signal_admit_page(page: u64) -> bool {
     if !REMAP_RANGE_GATE.load(Ordering::Relaxed) {
         return signal_admit();
@@ -489,18 +489,18 @@ pub fn signal_admit_page(page: u64) -> bool {
 
 /// The range the remap holding (or taking) `remap_guard` changes; the whole space for one
 /// that names none.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static REMAP_LO: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static REMAP_HI: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signal readers admitted during a remap, their page outside its range.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub static REMAP_OUTSIDE: AtomicU64 = AtomicU64::new(0);
 /// `DS_REMAP_RANGE_GATE=0`: every signal reader waits out every remap (the old gate).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub static REMAP_RANGE_GATE: AtomicBool = AtomicBool::new(true);
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn signal_leave() {
     LINUX_REMAP.fetch_sub(1, Ordering::Release);
 }
@@ -508,7 +508,7 @@ pub fn signal_leave() {
 /// Async-signal-safe: permanent table chunks, atomics and one mprotect syscall only.
 /// Never wait on ST_BUSY: the interrupted thread might hold it. Remaps exclude this path
 /// with a lock-free reader count; the slow service handles collisions and readback faults.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn linux_write_fault(addr: u64) -> bool {
     if !LINUX_DIRECT.load(Ordering::Acquire) { return false; }
     let Some(c) = chunk(addr, false) else { return false };
@@ -522,7 +522,7 @@ pub fn linux_write_fault(addr: u64) -> bool {
     let mut ok = false;
     if cur & (ST_ARMED | ST_BUSY) == ST_ARMED && s.compare_exchange(cur, cur | ST_BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         let page = addr & !(PAGE - 1);
-        if unsafe { libc::syscall(libc::SYS_mprotect, page, PAGE, libc::PROT_READ | libc::PROT_WRITE) } == 0 {
+        if unsafe { crate::platform::sys::mprotect( page, PAGE, libc::PROT_READ | libc::PROT_WRITE) } == 0 {
             let frame = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
             let volatile = note_write_fault(c, i, frame);
             // Publish dirty state before attention, as on_fault does. A take can clear
@@ -553,7 +553,7 @@ fn protect(a: u64, n: u64, prot: u32) -> bool {
     let mut old = 0u32;
     #[cfg(windows)]
     let ok = unsafe { VirtualProtect(a as _, n as usize, prot, &mut old) } != 0;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let ok = if LINUX_DIRECT.load(Ordering::Acquire) && matches!(prot, PAGE_READONLY | crate::platform::os::Win32::System::Memory::PAGE_READWRITE) {
         let native = if prot == PAGE_READONLY { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
         unsafe { libc::mprotect(a as _, n as usize, native) == 0 }
@@ -814,12 +814,12 @@ fn host_answered(c: &Chunk, i: usize, frame: u32) {
 /// stays unarmed VOL_BASE << level frames, its level one up). A fault more
 /// than QUIET_FRAMES after the page's last stay ended resets its level.
 fn note_write_fault(c: &Chunk, i: usize, frame: u32) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if !LINUX_VOLATILE_BACKOFF.load(Ordering::Relaxed) { return false; }
     let last = c.faulted[i].swap(frame, Ordering::AcqRel);
     #[cfg(windows)]
     let volatile = last != 0 && frame.wrapping_sub(last) <= VOLATILE_FRAMES;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let volatile = last != 0 && (frame.wrapping_sub(last) <= 64 ||
         (c.vol_level[i].load(Ordering::Acquire) != 0 && frame.wrapping_sub(c.vol_until[i].load(Ordering::Acquire)) <= VOLATILE_FRAMES));
     if volatile {
@@ -911,7 +911,7 @@ fn arm_with(base: u64, len: u64, extra: u8) -> u64 {
     // queries and attention clearing too; recursive read cannot block behind a writer.
     #[cfg(windows)]
     let _arming = ARM_LOCK.read();
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let _arming = arm_read(true);
     // Write tracking through the host (`via_host`): no other arm or disarm
     // between a page's host bit and protection being looked at and its
@@ -1126,7 +1126,7 @@ pub fn remap_guard() -> parking_lot::RwLockWriteGuard<'static, ()> {
     ARM_LOCK.write()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub struct RemapGuard {
     _lock: parking_lot::RwLockWriteGuard<'static, ()>,
     /// Where it was taken, when, and how long taking it waited for the readers.
@@ -1134,7 +1134,7 @@ pub struct RemapGuard {
     held: std::time::Instant,
     wait_us: u64,
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for RemapGuard {
     fn drop(&mut self) {
         // (Readers of pages outside the range may still be in: only the writer bit goes.)
@@ -1158,18 +1158,18 @@ impl Drop for RemapGuard {
     }
 }
 /// Mapping changes under `remap_guard`: [count, us held, us waited for readers, longest hold us].
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static REMAP_LOGGED: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub static REMAP_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[track_caller]
 pub fn remap_guard() -> RemapGuard {
     remap_guard_at(0, u64::MAX, std::panic::Location::caller())
 }
 
 /// `remap_guard` for a change of [base, base+len) alone: signal readers of other pages go on.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[track_caller]
 pub fn remap_guard_for(base: u64, len: u64) -> RemapGuard {
     let lo = base & !(PAGE - 1);
@@ -1181,7 +1181,7 @@ pub fn remap_guard_for(_base: u64, _len: u64) -> parking_lot::RwLockWriteGuard<'
     ARM_LOCK.write()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn remap_guard_at(lo: u64, hi: u64, at: &'static std::panic::Location<'static>) -> RemapGuard {
     let t = std::time::Instant::now();
     let lock = ARM_LOCK.write();
@@ -1216,7 +1216,7 @@ fn remap_guard_at(lo: u64, hi: u64, at: &'static std::panic::Location<'static>) 
 /// writable would hide CPU writes from every later take; one reset before
 /// the change left armed pages read-only and unmarked until it landed).
 pub fn settled(base: u64, len: u64) {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     crate::platform::write_watch::remapped(base, len);
     remapped(base, len);
     crate::hosted::forget(base, len);
@@ -1233,13 +1233,13 @@ pub fn settled(base: u64, len: u64) {
 /// (the table's read lock only).
 /// Whether recovery can wait for GPU ownership/readback. The Linux fault dispatcher sends
 /// these to independent workers so a wait cannot block the faults of a GPU worker.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn fault_may_wait(addr: u64) -> bool {
     mirror_mode() && chunk(addr, false).is_some_and(|c| is_gprot(c, idx(addr)) || is_dirty(c, idx(addr)))
 }
 
 pub fn on_fault(addr: u64, write: bool) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let _remap = LINUX_DIRECT.load(Ordering::Acquire).then(|| arm_read(false));
     use crate::platform::os::Win32::System::Memory::PAGE_READWRITE;
     if !tracking() {
@@ -1323,11 +1323,11 @@ pub static TAKE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// write faults and clears the mark; volatile and host-class pages, and
 /// pages a file read is writing, stay unarmed and are always reported.
 pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>) -> Option<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if crate::platform::write_watch::enabled() { return crate::platform::write_watch::take(base, size, out); }
     // Match uffd: a commit/remap must not flag a page between a cached Uncommitted
     // region query and clear_attn below, which would discard the new mapping's dirtiness.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let _mapping = arm_guard();
     if size == 0 {
         return Some(());
@@ -1581,7 +1581,7 @@ pub fn claim_pages(pages: &[u64]) -> usize {
 /// [base, base+len): its pages in the mirror's span are disarmed and stay
 /// out of the mirror until `host_write_end`.
 pub fn host_write_begin(base: u64, len: u64) {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if crate::platform::write_watch::enabled() { crate::platform::write_watch::host_write(base, len, true); return; }
     if !tracking() || len == 0 {
         return;
@@ -1666,7 +1666,7 @@ pub fn describe(base: u64, len: u64) -> String {
 /// The write announced by `host_write_begin(base, len)` ended: its pages
 /// may be armed again (the mirror's copies of them are stale).
 pub fn host_write_end(base: u64, len: u64) {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if crate::platform::write_watch::enabled() { crate::platform::write_watch::host_write(base, len, false); return; }
     if !tracking() || len == 0 {
         return;
@@ -1803,12 +1803,12 @@ fn arm_read(recursive: bool) -> parking_lot::RwLockReadGuard<'static, ()> {
 /// change in progress; a change publishes its range, then reads the slots. Not nested
 /// within itself, nor taken by a thread holding `remap_guard`; a thread past the slots,
 /// or `DS_RANGED_TAKES=0`, takes `arm_guard`.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub enum RangedGuard {
     Slot(&'static AtomicU64),
     Whole(parking_lot::RwLockReadGuard<'static, ()>),
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for RangedGuard {
     fn drop(&mut self) {
         if let RangedGuard::Slot(s) = self {
@@ -1816,26 +1816,26 @@ impl Drop for RangedGuard {
         }
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const RANGED_SLOTS: usize = 1024;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static RANGED: [AtomicU64; RANGED_SLOTS] = [const { AtomicU64::new(0) }; RANGED_SLOTS];
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static RANGED_NEXT: AtomicU32 = AtomicU32::new(0);
 /// The mapping change in progress: `REMAP_ACTIVE` | its packed range (`pack_range`); 0: none.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static REMAP_WORD: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const REMAP_ACTIVE: u64 = 1 << 63;
 /// `DS_RANGED_TAKES=0`: takes wait for every mapping change (`arm_guard`), as before.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub static RANGED_TAKES: AtomicBool = AtomicBool::new(true);
 /// Ranged readers that met a change of their own range and waited for it; that did not.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub static RANGED_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// [lo, hi) as first page << 32 | end page (31 bits each; an end past them: unbounded).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn pack_range(lo: u64, hi: u64) -> u64 {
     const M: u64 = 0x7fff_ffff;
     let a = (lo / PAGE).min(M - 1);
@@ -1844,7 +1844,7 @@ fn pack_range(lo: u64, hi: u64) -> u64 {
 }
 
 /// Whether packed slot `slot` (0: free) overlaps change word `word` (0: none).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn overlaps(slot: u64, word: u64) -> bool {
     if slot == 0 || word & REMAP_ACTIVE == 0 {
         return false;
@@ -1855,7 +1855,7 @@ fn overlaps(slot: u64, word: u64) -> bool {
     sa < we && wa < se
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[track_caller]
 pub fn ranged_guard(lo: u64, hi: u64) -> RangedGuard {
     thread_local! {
@@ -3476,7 +3476,7 @@ pub fn view_census() -> String {
 }
 
 /// Lightweight relay counters; no page walks or GPU synchronization.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn dirty_counters() -> [u64; 2] {
     if crate::platform::write_watch::enabled() { return [crate::platform::write_watch::counters()[2], 0]; }
     [TAKE_STATS[1].load(Ordering::Relaxed), TAKE_STATS[5].load(Ordering::Relaxed)]
@@ -4996,7 +4996,7 @@ mod tests {
 
     /// Exercise real signal recovery in isolated processes: policy initialization and
     /// section tracking must not race the other tests' global residency state.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn linux_exact_tracking_across_epochs() {
         let Ok(policy) = std::env::var("REGALIANT_TRACKING_TEST") else {
@@ -5063,7 +5063,7 @@ mod tests {
         #[cfg(windows)]
         let a = unsafe { VirtualAlloc(std::ptr::null(), n as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as u64;
         // Linux mmap(NULL) normally lives above the guest tracking table's span.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let a = commit_at(MIRROR_END - (8 << 20), n).expect("test memory inside the tracked guest span");
         assert_ne!(a, 0);
         assert_eq!(arm(a + 10, 2 * PAGE), 3);
@@ -5086,7 +5086,7 @@ mod tests {
         // A remap resets armed pages' state (the guest's protection applies).
         remapped(a + 2 * PAGE, PAGE);
         assert_eq!(state(a + 2 * PAGE), 0);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             let _stack = crate::platform::signals::SignalStack::new().unwrap();
             crate::platform::signals::ensure_installed().unwrap();
@@ -5145,7 +5145,7 @@ mod tests {
         assert!(!plain_rw(a + 2 * PAGE, PAGE), "armed again");
         assert_eq!(state(a + 2 * PAGE) & ST_VOLATILE, 0);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             for _ in 0..4 {
                 assert!(on_fault(a + 2 * PAGE, true));

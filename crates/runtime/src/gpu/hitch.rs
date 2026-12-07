@@ -450,7 +450,7 @@ pub fn flip(n: u64, us: u64) {
     }
     s.recent.push_back(d.min(u32::MAX as u64) as u32);
     let hitch = !(s.recent.len() < 9 || d * 2 < median * 3 || d < median + 16_667);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let hitch = hitch || d >= 250_000;
     // Its GPU time once its batches are in (`take_pending`).
     s.pending.push_back(Pending { n, start: prev, end: us, median, hitch });
@@ -481,7 +481,7 @@ pub fn flip(n: u64, us: u64) {
         }
     }
     over.sort_by(|a, b| b.0.cmp(&a.0));
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if d >= 250_000 && crate::platform::stalls::enabled() {
         crate::platform::stalls::record(n, prev, us, median, over.iter().map(|(_, e)| serde_json::json!({
             "start_us":e.start,"end_us":e.end,"kind":NAMES[e.kind as usize],"thread":e.thread,"reason":e.what

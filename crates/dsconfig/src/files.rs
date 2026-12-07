@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 pub fn game_path(root: &Path, rel: &str) -> std::io::Result<PathBuf> {
     Ok(rel.split(['/', '\\']).filter(|c| !c.is_empty()).fold(root.to_path_buf(), |p, c| p.join(c)))
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn game_path(root: &Path, rel: &str) -> std::io::Result<PathBuf> {
     use std::io::{Error, ErrorKind};
     let base = root.canonicalize()?;
@@ -30,11 +30,11 @@ pub fn game_path(root: &Path, rel: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub trait FileExt {
     fn seek_read(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize>;
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl FileExt for std::fs::File {
     fn seek_read(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
         std::os::unix::fs::FileExt::read_at(self, buf, offset)
@@ -42,7 +42,7 @@ impl FileExt for std::fs::File {
 }
 
 /// Linux archive creation follows the runtime's read-only game-source rule.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn archive_output(src: &Path, out: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     let root = src.canonicalize()?;

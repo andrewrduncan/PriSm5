@@ -136,7 +136,7 @@ fn is_armed(a: u64) -> bool {
 }
 
 fn mprotect(a: u64, n: u64, prot: i32) -> bool {
-    unsafe { libc::syscall(libc::SYS_mprotect, a, n, prot) == 0 }
+    unsafe { crate::platform::sys::mprotect( a, n, prot) == 0 }
 }
 
 /// Clears the bits of [lo, hi) (counting a leaf event per leaf touched); the pages' protection
@@ -418,7 +418,7 @@ pub static REFUSED_WAIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn now_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::syscall(libc::SYS_clock_gettime, libc::CLOCK_MONOTONIC, &mut ts) };
+    unsafe { crate::platform::sys::clock_gettime( libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 

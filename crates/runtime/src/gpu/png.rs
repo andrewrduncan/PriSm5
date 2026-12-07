@@ -39,7 +39,7 @@ pub fn encode(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
 /// A display screenshot has opaque coverage, even when a shader uses alpha as scratch
 /// data (FSR interpolation stores its inpainting weight there). Keep RGB unchanged.
 /// Raw image dumps and ordinary encode() retain the original alpha.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(unix, test))]
 pub fn encode_opaque(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let mut pixels = rgba.to_vec();
     for p in pixels.chunks_exact_mut(4) { p[3] = 255; }

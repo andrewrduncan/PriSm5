@@ -18,7 +18,7 @@
 //! Policy (`DS_LINUX_IMPORT`): `auto` (default) tries the host pointer first and
 //! turns to dma-bufs for the rest of the run once a host import failed where a
 //! dma-buf import worked; `dmabuf` uses dma-bufs first; `host` never uses them.
-use super::{Ctx, FreeTracked, track_mem};
+use super::super::{Ctx, FreeTracked, track_mem};
 use ash::vk;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::OnceLock;

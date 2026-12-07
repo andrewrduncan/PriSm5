@@ -78,7 +78,7 @@ pub fn report_and_reset() -> String {
 }
 
 /// Start/end an isolated relay interval, excluding the gap before its first flip.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn take_intervals() -> Vec<(u32, u64)> {
     let mut s = STATE.lock();
     s.last = None;

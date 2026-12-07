@@ -19,7 +19,7 @@ impl Reservation {
         if size == 0 || size % PAGE != 0 || address % PAGE != 0 || address.checked_add(size).is_none() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "unaligned or overflowing reservation"));
         }
-        let fixed = if address == 0 { 0 } else { libc::MAP_FIXED_NOREPLACE };
+        let fixed = if address == 0 { 0 } else { crate::platform::sys::MAP_FIXED_NOREPLACE };
         let p = unsafe { libc::mmap(address as *mut _, size, NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | fixed, -1, 0) };
         if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
         if address != 0 && p as usize != address {

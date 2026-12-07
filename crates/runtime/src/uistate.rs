@@ -63,7 +63,7 @@ pub fn menu_depth() -> Option<u64> {
 }
 
 /// Identity of the current menu, for retrying a relay's known offline dialog only.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn top_menu() -> Option<u64> {
     let m = manager()?;
     let n = vec_len(m, 0x1260)?;

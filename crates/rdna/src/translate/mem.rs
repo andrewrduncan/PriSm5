@@ -53,9 +53,17 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.b.capability(rspirv::spirv::Capability::FragmentBarycentricKHR);
                 tr.b.extension("SPV_KHR_fragment_shader_barycentric");
                 let p = tr.input(tr.t.v3f, Some(BuiltIn::BaryCoordKHR), None);
-                let l = tr.input(tr.t.v3f, Some(BuiltIn::BaryCoordNoPerspKHR), None);
                 let pv = e(tr.b.load(tr.t.v3f, None, p, None, []))?;
-                let lv = e(tr.b.load(tr.t.v3f, None, l, None, []))?;
+                // The linear ones only when the stage reads LINEAR_* (i, j): Metal (MoltenVK)
+                // allows one barycentric input per shader, and most stages read only the
+                // perspective-correct ones (and per-vertex values, through them).
+                let ia = if tr.spec.ps_input_addr == 0 { 0x2 } else { tr.spec.ps_input_addr };
+                let lv = if ia & 0x70 != 0 {
+                    let l = tr.input(tr.t.v3f, Some(BuiltIn::BaryCoordNoPerspKHR), None);
+                    e(tr.b.load(tr.t.v3f, None, l, None, []))?
+                } else {
+                    pv
+                };
                 tr.bary = Some((pv, lv));
                 Some((pv, lv))
             } else if let Some(io) = tr.bary_io.clone() {
@@ -529,6 +537,15 @@ fn dword_ref(tr: &mut T, var: Word, idx: Word) -> R<(Word, Option<Word>)> {
         let (p, inr) = addr_ref(tr, r, off, u, 4)?;
         return Ok((p, Some(inr)));
     }
+    if super::soft_bounds() {
+        // (`SOFT_BOUNDS`: inside the binding, else dword 0, whose access the caller skips.)
+        let u = tr.t.u32;
+        let len = e(tr.b.array_length(u, None, var, 0))?;
+        let inr = e(tr.b.u_less_than(tr.t.bool_, None, idx, len))?;
+        let z = tr.u(0);
+        let safe = e(tr.b.select(u, None, inr, idx, z))?;
+        return Ok((dword_ptr(tr, var, safe)?, Some(inr)));
+    }
     Ok((dword_ptr(tr, var, idx)?, None))
 }
 
@@ -539,6 +556,12 @@ fn aligned(n: u32) -> (Option<spirv::MemoryAccess>, [Operand; 1]) {
 
 fn load_dword(tr: &mut T, var: Word, idx: Word) -> R<Word> {
     let (p, inr) = dword_ref(tr, var, idx)?;
+    if let (Some(c), None) = (inr, addressed(tr, var)) {
+        // Software bounds: the read past the binding gives 0.
+        let v = e(tr.b.load(tr.t.u32, None, p, None, []))?;
+        let z = tr.u(0);
+        return e(tr.b.select(tr.t.u32, None, c, v, z));
+    }
     if inr.is_some() {
         let (ma, ops) = aligned(4);
         return e(tr.b.load(tr.t.u32, None, p, ma, ops));
@@ -574,6 +597,10 @@ fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>>
         let vt = if n == 2 { tr.t.v2u } else { tr.t.v4u };
         let (p, inr) = addr_ref(tr, r, addr, vt, 4 * n)?;
         return Ok(Some(VecAccess::Addr(p, inr)));
+    }
+    // (Software bounds: dword by dword, each checked.)
+    if super::soft_bounds() {
+        return Ok(None);
     }
     Ok(tr.vec_view(var, n).map(VecAccess::View))
 }
@@ -933,6 +960,75 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
     let flat = pi.is_some_and(|p| p.flat);
     let loc = pi.map(|p| p.param as u32).unwrap_or(attr);
     tr.params = tr.params.max(attr + 1);
+    if super::no_per_vertex() && tr.bary_io.is_none() {
+        // (`NO_PER_VERTEX`: the attribute interpolated, or flat, as an ordinary input.)
+        let v = match tr.per_vertex_in.get(&loc) {
+            Some(&v) => v,
+            None => {
+                let v = tr.input(tr.t.v4f, None, Some(loc));
+                if flat {
+                    tr.b.decorate(v, Decoration::Flat, []);
+                }
+                tr.per_vertex_in.insert(loc, v);
+                v
+            }
+        };
+        let pf = tr.b.type_pointer(None, StorageClass::Input, f);
+        let kc = tr.u(chan);
+        let p = e(tr.b.access_chain(pf, None, v, [kc]))?;
+        let x = e(tr.b.load(f, None, p, None, []))?;
+        let mov = ins.base_name() == Some("v_interp_mov_f32");
+        let val = if !mov || flat {
+            x
+        } else if let (true, Some((pv, _))) = (super::pv_derivatives(), tr.bary) {
+            // Inside a triangle x = P0 + i*P10 + j*P20 with (i, j) its perspective-correct
+            // barycentrics: their screen-space derivatives give P10 and P20 (a 2x2 solve; the
+            // quad's helper lanes lie on the same triangle), and P0 = x - i*P10 - j*P20.
+            let bi = e(tr.b.composite_extract(f, None, pv, [1]))?;
+            let bj = e(tr.b.composite_extract(f, None, pv, [2]))?;
+            let dxv = e(tr.b.d_pdx(f, None, x))?;
+            let dyv = e(tr.b.d_pdy(f, None, x))?;
+            let dxi = e(tr.b.d_pdx(f, None, bi))?;
+            let dyi = e(tr.b.d_pdy(f, None, bi))?;
+            let dxj = e(tr.b.d_pdx(f, None, bj))?;
+            let dyj = e(tr.b.d_pdy(f, None, bj))?;
+            let m1 = e(tr.b.f_mul(f, None, dxi, dyj))?;
+            let m2 = e(tr.b.f_mul(f, None, dxj, dyi))?;
+            let det = e(tr.b.f_sub(f, None, m1, m2))?;
+            let z = tr.f(0.0);
+            let ok_ = e(tr.b.f_unord_not_equal(tr.t.bool_, None, det, z))?;
+            let one = tr.f(1.0);
+            let safe = e(tr.b.select(f, None, ok_, det, one))?;
+            let inv = e(tr.b.f_div(f, None, one, safe))?;
+            // P10 = (dxv*dyj - dxj*dyv) / det, P20 = (dxi*dyv - dxv*dyi) / det.
+            let a1 = e(tr.b.f_mul(f, None, dxv, dyj))?;
+            let a2 = e(tr.b.f_mul(f, None, dxj, dyv))?;
+            let n10 = e(tr.b.f_sub(f, None, a1, a2))?;
+            let b1 = e(tr.b.f_mul(f, None, dxi, dyv))?;
+            let b2 = e(tr.b.f_mul(f, None, dxv, dyi))?;
+            let n20 = e(tr.b.f_sub(f, None, b1, b2))?;
+            let p10 = e(tr.b.f_mul(f, None, n10, inv))?;
+            let p20 = e(tr.b.f_mul(f, None, n20, inv))?;
+            let p10 = e(tr.b.select(f, None, ok_, p10, z))?;
+            let p20 = e(tr.b.select(f, None, ok_, p20, z))?;
+            match ins.intrp_vsrc() & 3 {
+                0 => p10,
+                1 => p20,
+                _ => {
+                    let t1 = e(tr.b.f_mul(f, None, bi, p10))?;
+                    let t2 = e(tr.b.f_mul(f, None, bj, p20))?;
+                    let s1 = e(tr.b.f_sub(f, None, x, t1))?;
+                    e(tr.b.f_sub(f, None, s1, t2))?
+                }
+            }
+        } else if ins.intrp_vsrc() & 3 != 2 {
+            tr.f(0.0)
+        } else {
+            x
+        };
+        let u = tr.to_u(val)?;
+        return tr.set_vreg(ins.vdst() as u32, u);
+    }
     // Each vertex's value: a per-vertex input array, or without fragment
     // barycentrics three flat inputs the geometry shader writes
     // (`gs::bary_gs`: vertex 0's at the location itself).

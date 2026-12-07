@@ -28,7 +28,7 @@ pub fn compiler_crash_file(path: &std::path::Path) {
 pub struct CompileNote(Option<usize>);
 impl CompileNote {
     pub fn new(text: &str) -> Self {
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        let tid = unsafe { (crate::platform::sys::gettid() as i64) as i32 };
         for (i, s) in COMPILES.iter().enumerate() {
             if s.tid.compare_exchange(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                 for (j, b) in s.text.iter().enumerate() {
@@ -67,15 +67,13 @@ unsafe fn emit(line: &Line, fd: i32) {
     unsafe { line.write(libc::STDERR_FILENO); if fd >= 0 { line.write(fd); } }
 }
 unsafe fn read_memory(addr: u64, bytes: &mut [u8]) -> usize {
-    let local = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
-    let remote = libc::iovec { iov_base: addr as *mut _, iov_len: bytes.len() };
-    unsafe { libc::syscall(libc::SYS_process_vm_readv, libc::getpid(), &local, 1, &remote, 1, 0).max(0) as usize }
+    unsafe { crate::platform::sys::read_memory(addr, bytes.as_mut_ptr().cast(), bytes.len()).max(0) as usize }
 }
 
 pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
-    let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+    let tid = unsafe { (crate::platform::sys::gettid() as i64) as i32 };
     let mut name = [0u8; 16];
-    unsafe { libc::syscall(libc::SYS_prctl, libc::PR_GET_NAME, name.as_mut_ptr(), 0, 0, 0); }
+    crate::platform::sys::thread_name(&mut name);
     let mut l = Line { bytes: [0; 2048], used: 0 };
     l.text(b"fault tid="); l.hex(tid as u64); l.text(b" name=");
     l.text(&name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())]);
@@ -101,7 +99,7 @@ pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
     }
     // Stream /proc, rather than a fixed full snapshot that truncates late mappings or one
     // captured at startup before the driver loads its compiler. Bounded memory, raw syscalls.
-    let maps = unsafe { libc::syscall(libc::SYS_openat, libc::AT_FDCWD, c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC, 0) as i32 };
+    let maps = unsafe { crate::platform::sys::raw_open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     let mut compiler = false;
     let mut found = [false; 25];
     if maps >= 0 {
@@ -109,7 +107,7 @@ pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
         let mut row = [0u8; 1536];
         let mut used = 0;
         loop {
-            let n = unsafe { libc::syscall(libc::SYS_read, maps, buf.as_mut_ptr(), buf.len()) };
+            let n = unsafe { crate::platform::sys::raw_read(maps, buf.as_mut_ptr().cast(), buf.len()) };
             if n <= 0 { break; }
             for &b in &buf[..n as usize] {
                 if b != b'\n' { if used < row.len() { row[used] = b; used += 1; } continue; }
@@ -127,7 +125,7 @@ pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
                 used = 0;
             }
         }
-        unsafe { libc::syscall(libc::SYS_close, maps); }
+        unsafe { crate::platform::sys::raw_close(maps); }
     }
     for (i, addr) in std::iter::once(rip).chain(words.iter().copied()).enumerate() {
         if !found[i] {

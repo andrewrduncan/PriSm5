@@ -1228,7 +1228,7 @@ fn arm_gpu() -> bool {
     *W.get_or_init(|| match std::env::var("DS_FE2_ARM_GPU").ok().as_deref() {
         Some("0") | Some("2") => false,
         Some("1") => true,
-        _ => !cfg!(target_os = "linux"),
+        _ => !cfg!(unix),
     })
 }
 
@@ -6185,7 +6185,7 @@ fn scatter_bench() -> Result<String, String> {
 /// One status line ("" when off).
 /// Scheduled upload bytes and completed write-back bytes (different pipeline stages).
 /// Read atomics only: unlike status(), safe to sample without GPU counter readbacks.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn traffic_counters() -> [u64; 3] {
     [STATS[S_UPLOAD_PAGES].load(Ordering::Relaxed) * PAGE,
      WB64[1].load(Ordering::Relaxed) * 4, STATS[S_UPLOADS].load(Ordering::Relaxed)]

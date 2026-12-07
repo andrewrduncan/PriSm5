@@ -1241,5 +1241,5 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn text_mask(text: &str, cx: f32, cy: f32, max_w: f32, max_h: f32) -> Option<Vec<u8>> { crate::platform::text::mask(text, S, S, (cx * U, cy * U, max_w * U, max_h * U)) }

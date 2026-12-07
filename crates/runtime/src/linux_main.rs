@@ -59,7 +59,7 @@ fn main() {
     // collapse (migrate) the title's pages under it while it runs (threads then wait on the
     // pages' migration entries behind the mmap lock).
     if std::env::var("DS_THP_DISABLE").as_deref() == Ok("1") {
-        let r = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+        let r = crate::platform::sys::disable_transparent_huge_pages();
         THP_DISABLED.store(if r == 0 { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     }
     if let Err(e) = run() {
@@ -234,6 +234,8 @@ fn run() -> Result<(), String> {
     info!("decrypted eboot SHA-256 {hash}; tested fingerprint match {}", hash == dsconfig::game::TESTED_EBOOT);
     cpucheck::check();
     mem::reserve_guest_range()?;
+    // (Spans of the guest range the host refused, macOS's own reservation: entered as taken.)
+    mem::note_host_holes();
     gpu::resident::init_linux_faults();
     hosted::init();
     tls::init_slot()?;

@@ -85,7 +85,7 @@ pub(crate) unsafe fn set_unless_given(k: &str, v: &str) {
 }
 
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod diagnostics_tests {
     #[test]
     fn settings_file_and_environment_precedence() {
