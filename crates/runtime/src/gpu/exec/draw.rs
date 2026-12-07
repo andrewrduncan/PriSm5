@@ -1277,6 +1277,18 @@ fn ahead_gfx_diff(key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Option<
 /// A stage of a graphics pipeline: its translation and program address.
 type StageTr<'a> = (&'a super::super::shaders::Translated, u64);
 
+/// Graphics pipelines made with `gs::bary_tess`'s stages (`Ctx::bary_tess`): drawn as
+/// three-point patches (`PATCH_LIST`, set at each draw over the dynamic topology).
+pub static TESS_PIPELINES: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+/// Draws of tessellation pipelines whose primitives are not a triangle list (strips, fans,
+/// restart): drawn as patches anyway, their triangles regrouped wrong.
+pub static TESS_NON_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The winding `gs::bary_tess` gives its triangle (`DS_BARY_TESS_CW=1`: clockwise).
+fn bary_tess_ccw() -> bool {
+    std::env::var("DS_BARY_TESS_CW").ok().as_deref() != Some("1")
+}
+
 /// The barycentric geometry shader's generator version (`rdna::translate::gs::bary_gs`, in
 /// the pipelines' fingerprints).
 const BARY_GS_VERSION: u32 = 1;
@@ -1724,9 +1736,17 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
             super::super::vk::name_object(modules[modules.len() - 1].1, &format!("rect-list gs {mask:#x}"));
         } else if let Some((io, batch)) = bary_gs_of(key, vs, ps) {
             let p = ps.expect("a pixel stage");
-            modules.push((vk::ShaderStageFlags::GEOMETRY, module(&rdna::translate::gs::bary_gs(vs.0.out.param_mask, p.0.out.in_mask, io, batch))?));
+            if c.bary_tess {
+                // (Metal: the same inputs from tessellation stages, `gs::bary_tess`.)
+                let (tcs, tes) = rdna::translate::gs::bary_tess(vs.0.out.param_mask, p.0.out.in_mask, io, batch, bary_tess_ccw());
+                modules.push((vk::ShaderStageFlags::TESSELLATION_CONTROL, module(&tcs)?));
+                modules.push((vk::ShaderStageFlags::TESSELLATION_EVALUATION, module(&tes)?));
+            } else {
+                modules.push((vk::ShaderStageFlags::GEOMETRY, module(&rdna::translate::gs::bary_gs(vs.0.out.param_mask, p.0.out.in_mask, io, batch))?));
+            }
             super::super::vk::name_object(modules[modules.len() - 1].1, &format!("barycentric gs for ps {:#x}", p.1));
         }
+        let tess = c.bary_tess && key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_some();
         if let Some(p) = ps {
             let g = super::super::vk::creating(|| format!("ps {:#x}", p.1));
             modules.push((vk::ShaderStageFlags::FRAGMENT, module(&p.0.out.spirv)?));
@@ -1749,7 +1769,8 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
             1 => vk::PrimitiveTopology::LINE_LIST,
             _ => vk::PrimitiveTopology::TRIANGLE_LIST,
         };
-        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topo);
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(if tess { vk::PrimitiveTopology::PATCH_LIST } else { topo });
+        let tsi = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
         let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(key.depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
         let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -1807,6 +1828,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
             .stages(&stages)
             .vertex_input_state(&vi)
             .input_assembly_state(&ia)
+            .tessellation_state(&tsi)
             .viewport_state(&vps)
             .rasterization_state(&rs)
             .multisample_state(&ms)
@@ -1826,7 +1848,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
             // (The barycentric geometry shader's version and inputs: pipelines
             // without one keep their fingerprints.)
             match bary_gs_of(key, vs, ps) {
-                Some((_, batch)) => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code, &[BARY_GS_VERSION, batch as u32]]),
+                Some((_, batch)) => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code, &[BARY_GS_VERSION, batch as u32, if tess { 0x7e55_0001 | (bary_tess_ccw() as u32) << 8 } else { 0 }]]),
                 None => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code]),
             }
         };
@@ -1875,6 +1897,9 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
             crate::info!("vertex link: supplied mask {missing:#x} vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1));
         }
         crate::gpu::pstats::report(pipeline, &format!("vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1)));
+        if tess {
+            TESS_PIPELINES.lock().insert(vk::Handle::as_raw(pipeline));
+        }
         Ok(Pipe { pipeline, layout, set_layout, push })
     }
 }
@@ -3738,10 +3763,20 @@ impl Exec {
                 if dc.set(1, front.as_raw() as u64) {
                     c.device.cmd_set_front_face(cmd, front);
                 }
+                // (A tessellation pipeline's draws are patches, `TESS_PIPELINES`.)
+                let tess = c.bary_tess && TESS_PIPELINES.lock().contains(&vk::Handle::as_raw(pipeline));
+                let restart = reg(0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) && a.index.is_some();
+                if tess && (topology != vk::PrimitiveTopology::TRIANGLE_LIST || restart) {
+                    let n = TESS_NON_LIST.fetch_add(1, Ordering::Relaxed);
+                    if n.is_power_of_two() {
+                        crate::warn!("draw: {} draws needing per-vertex values over {topology:?} (restart {restart}) drawn as patches", n + 1);
+                    }
+                }
+                let topology = if tess { vk::PrimitiveTopology::PATCH_LIST } else { topology };
+                let restart = restart && !tess;
                 if dc.set(2, topology.as_raw() as u64) {
                     c.device.cmd_set_primitive_topology(cmd, topology);
                 }
-                let restart = reg(0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) && a.index.is_some();
                 if dc.set(3, restart as u64) {
                     c.device.cmd_set_primitive_restart_enable(cmd, restart);
                 }

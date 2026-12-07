@@ -71,6 +71,8 @@ pub struct Ctx {
     /// Without it: pixel stages that read per vertex get each vertex's
     /// values from a generated geometry shader (`rdna::translate::Spec::bary_gs`).
     pub bary_gs: bool,
+    /// `bary_gs` through generated tessellation stages instead of a geometry shader (Metal).
+    pub bary_tess: bool,
     /// VK_NV_shader_subgroup_partitioned enabled (`subgroup_partitioned`).
     pub partitioned: bool,
     /// VK_EXT_memory_budget enabled (`heap_report`).
@@ -765,9 +767,7 @@ fn init_inner() -> Result<(), String> {
         let _ = r2_supported.robust_buffer_access2;
         let soft_bounds = std::env::var("DS_SOFT_BOUNDS").ok().as_deref() == Some("1");
         rdna::translate::SOFT_BOUNDS.store(soft_bounds, std::sync::atomic::Ordering::Relaxed);
-        // MoltenVK (Metal) has no per-vertex fragment inputs (`rdna::translate::NO_PER_VERTEX`).
-        let no_per_vertex = cfg!(target_os = "macos") && std::env::var("DS_PER_VERTEX").ok().as_deref() != Some("1");
-        rdna::translate::NO_PER_VERTEX.store(no_per_vertex, std::sync::atomic::Ordering::Relaxed);
+
         rdna::translate::PV_DERIVATIVES.store(std::env::var("DS_PV_DERIVATIVES").ok().as_deref() == Some("1"), std::sync::atomic::Ordering::Relaxed);
         crate::info!("shader buffer accesses checked in software (no robustBufferAccess2): {soft_bounds}");
         // Fragment barycentrics: the title interpolates some attributes itself
@@ -782,12 +782,27 @@ fn init_inner() -> Result<(), String> {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut bary_supported);
             instance.get_physical_device_features2(pdev, &mut f2);
         }
-        let barycentric = has_bary_ext && bary_supported.fragment_shader_barycentric != 0 && gpu_compat() != Some("intel");
+        // (macOS: MoltenVK reports fragment barycentrics, but Metal has no per-vertex inputs,
+        // which the title's pixel stages need: the tessellation route below instead.)
+        let barycentric = has_bary_ext && bary_supported.fragment_shader_barycentric != 0 && gpu_compat() != Some("intel")
+            && (!cfg!(target_os = "macos") || std::env::var("DS_PER_VERTEX").ok().as_deref() == Some("1"));
         // The title interpolates packed 16-bit attributes itself from each vertex's value and
         // the barycentric registers: without the extension a geometry shader hands those pixel
         // stages each vertex's values and the barycentrics (`DS_BARY_GS=0`: none, every pixel
         // gets vertex 0's value and surfaces look faceted, FINDINGS.md 2026-11-11).
-        let bary_gs = !barycentric && instance.get_physical_device_features(pdev).geometry_shader != 0 && std::env::var("DS_BARY_GS").ok().as_deref() != Some("0");
+        let core_f = instance.get_physical_device_features(pdev);
+        // Without geometry shaders (Metal) the same stage inputs come from generated
+        // tessellation stages: each triangle a three-point patch, tessellated once
+        // (`rdna::translate::gs::bary_tess`; opt-in, `DS_BARY_TESS=1`: on MoltenVK the GPU
+        // stopped completing work in the first level's arrival scene, 2026-12-07).
+        let bary_tess = !barycentric && core_f.geometry_shader == 0 && core_f.tessellation_shader != 0 && std::env::var("DS_BARY_TESS").ok().as_deref() == Some("1") && std::env::var("DS_BARY_GS").ok().as_deref() != Some("0");
+        let bary_gs = !barycentric && (core_f.geometry_shader != 0 || bary_tess) && std::env::var("DS_BARY_GS").ok().as_deref() != Some("0");
+        if bary_tess {
+            crate::info!("Vulkan: no fragment shader barycentrics or geometry shaders: pixel shaders that interpolate their own attributes get each vertex's values from generated tessellation stages");
+        }
+        // MoltenVK (Metal) has no per-vertex fragment inputs (`rdna::translate::NO_PER_VERTEX`).
+        let no_per_vertex = cfg!(target_os = "macos") && !bary_gs && !barycentric && std::env::var("DS_PER_VERTEX").ok().as_deref() != Some("1");
+        rdna::translate::NO_PER_VERTEX.store(no_per_vertex, std::sync::atomic::Ordering::Relaxed);
         if bary_gs {
             crate::info!("Vulkan: no fragment shader barycentrics (VK_KHR_fragment_shader_barycentric): pixel shaders that interpolate their own attributes get them from a geometry shader");
         } else if !barycentric {
@@ -1004,6 +1019,7 @@ fn init_inner() -> Result<(), String> {
             .draw_indirect_first_instance(first_instance)
             .robust_buffer_access(true)
             .geometry_shader(core.geometry_shader != 0)
+            .tessellation_shader(core.tessellation_shader != 0)
             .independent_blend(core.independent_blend != 0)
             .dual_src_blend(core.dual_src_blend != 0)
             .logic_op(core.logic_op != 0)
@@ -1369,6 +1385,7 @@ fn init_inner() -> Result<(), String> {
             host_query_reset,
             barycentric,
             bary_gs,
+            bary_tess,
             partitioned,
             memory_budget,
             subgroup_size,

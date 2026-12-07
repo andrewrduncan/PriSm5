@@ -336,3 +336,305 @@ mod tests {
         }
     }
 }
+
+/// `bary_gs` for devices without geometry shaders (Metal, through MoltenVK): the same stage
+/// inputs for the pixel stage from generated tessellation stages. Each triangle is a
+/// three-point patch tessellated once (every level 1: the evaluation stage runs at the three
+/// corners only), so the control stage passes its vertices through and the evaluation stage,
+/// seeing all three, writes what `bary_gs` writes: the parameters of its own corner, each
+/// per-vertex location's three values flat at the locations `io` names, and the barycentrics
+/// (its corner's tessellation coordinate) perspective-correct and linear. Corner values are
+/// selected, not weighted (a weight of 0 times another corner's infinity would be NaN).
+/// `ccw`: the generated triangle's winding in the domain (it must keep the input triangle's).
+/// Returns (control stage, evaluation stage).
+pub fn bary_tess(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool, ccw: bool) -> (Vec<u32>, Vec<u32>) {
+    let added = io.added();
+    let bases: u32 = io.per_vertex.iter().fold(0, |m, (l, _)| m | 1u32.checked_shl(*l).unwrap_or(0));
+    let b31 = if batch { 1u32 << super::BATCH_VARYING } else { 0 };
+    let wanted = (ps_in_mask & !added & !b31) | bases;
+    let locs: Vec<u32> = (0..32).filter(|l| wanted & param_mask & (1 << l) != 0).collect();
+    (bary_tcs(&locs, batch), bary_tes(&locs, ps_in_mask, io, batch, ccw))
+}
+
+fn location(b: &mut Builder, v: u32, l: u32) {
+    b.decorate(v, Decoration::Location, [Operand::LiteralBit32(l)]);
+}
+
+/// The pass-through control stage of `bary_tess` (parameters at `locs`).
+fn bary_tcs(locs: &[u32], batch: bool) -> Vec<u32> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(spirv::Capability::Tessellation);
+    b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let u32t = b.type_int(32, 0);
+    let v4 = b.type_vector(f32t, 4);
+    let n_in = b.constant_bit32(u32t, 32);
+    let n_out = b.constant_bit32(u32t, 3);
+    let per_vertex = b.type_struct([v4]);
+    b.decorate(per_vertex, Decoration::Block, []);
+    b.member_decorate(per_vertex, 0, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    let arr_in_pv = b.type_array(per_vertex, n_in);
+    let arr_out_pv = b.type_array(per_vertex, n_out);
+    let p_in_pv = b.type_pointer(None, StorageClass::Input, arr_in_pv);
+    let p_out_pv = b.type_pointer(None, StorageClass::Output, arr_out_pv);
+    let gl_in = global(&mut b, p_in_pv, StorageClass::Input);
+    let gl_out = global(&mut b, p_out_pv, StorageClass::Output);
+    let p_in_u = b.type_pointer(None, StorageClass::Input, u32t);
+    let inv = global(&mut b, p_in_u, StorageClass::Input);
+    b.decorate(inv, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::InvocationId)]);
+    let four = b.constant_bit32(u32t, 4);
+    let two = b.constant_bit32(u32t, 2);
+    let arr_f4 = b.type_array(f32t, four);
+    let arr_f2 = b.type_array(f32t, two);
+    let p_out_f4 = b.type_pointer(None, StorageClass::Output, arr_f4);
+    let p_out_f2 = b.type_pointer(None, StorageClass::Output, arr_f2);
+    let outer = global(&mut b, p_out_f4, StorageClass::Output);
+    b.decorate(outer, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::TessLevelOuter)]);
+    b.decorate(outer, Decoration::Patch, []);
+    let inner = global(&mut b, p_out_f2, StorageClass::Output);
+    b.decorate(inner, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::TessLevelInner)]);
+    b.decorate(inner, Decoration::Patch, []);
+    let mut iface = vec![gl_in, gl_out, inv, outer, inner];
+    let arr_in_v4 = b.type_array(v4, n_in);
+    let arr_out_v4 = b.type_array(v4, n_out);
+    let p_in_arr = b.type_pointer(None, StorageClass::Input, arr_in_v4);
+    let p_out_arr = b.type_pointer(None, StorageClass::Output, arr_out_v4);
+    let mut pairs = Vec::new();
+    for &l in locs {
+        let iv = global(&mut b, p_in_arr, StorageClass::Input);
+        location(&mut b, iv, l);
+        let ov = global(&mut b, p_out_arr, StorageClass::Output);
+        location(&mut b, ov, l);
+        iface.push(iv);
+        iface.push(ov);
+        pairs.push((iv, ov));
+    }
+    let batch_io = batch.then(|| {
+        let a_in = b.type_array(u32t, n_in);
+        let a_out = b.type_array(u32t, n_out);
+        let pi = b.type_pointer(None, StorageClass::Input, a_in);
+        let po = b.type_pointer(None, StorageClass::Output, a_out);
+        let iv = global(&mut b, pi, StorageClass::Input);
+        location(&mut b, iv, super::BATCH_VARYING);
+        let ov = global(&mut b, po, StorageClass::Output);
+        location(&mut b, ov, super::BATCH_VARYING);
+        (iv, ov)
+    });
+    if let Some((iv, ov)) = batch_io {
+        iface.push(iv);
+        iface.push(ov);
+    }
+    let fn_ty = b.type_function(void, []);
+    let func = b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty).unwrap();
+    b.begin_block(None).unwrap();
+    let k0 = b.constant_bit32(u32t, 0);
+    let id = b.load(u32t, None, inv, None, []).unwrap();
+    let p_in_v4 = b.type_pointer(None, StorageClass::Input, v4);
+    let p_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let src = b.access_chain(p_in_v4, None, gl_in, [id, k0]).unwrap();
+    let pos = b.load(v4, None, src, None, []).unwrap();
+    let dst = b.access_chain(p_out_v4, None, gl_out, [id, k0]).unwrap();
+    b.store(dst, pos, None, []).unwrap();
+    for (iv, ov) in pairs {
+        let s = b.access_chain(p_in_v4, None, iv, [id]).unwrap();
+        let v = b.load(v4, None, s, None, []).unwrap();
+        let d = b.access_chain(p_out_v4, None, ov, [id]).unwrap();
+        b.store(d, v, None, []).unwrap();
+    }
+    if let Some((iv, ov)) = batch_io {
+        let p_out_u = b.type_pointer(None, StorageClass::Output, u32t);
+        let s = b.access_chain(p_in_u, None, iv, [id]).unwrap();
+        let v = b.load(u32t, None, s, None, []).unwrap();
+        let d = b.access_chain(p_out_u, None, ov, [id]).unwrap();
+        b.store(d, v, None, []).unwrap();
+    }
+    // Every level 1 (each invocation writes the same values).
+    let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let p_out_f = b.type_pointer(None, StorageClass::Output, f32t);
+    for k in 0..4u32 {
+        let kc = b.constant_bit32(u32t, k);
+        let d = b.access_chain(p_out_f, None, outer, [kc]).unwrap();
+        b.store(d, one, None, []).unwrap();
+        if k < 2 {
+            let d = b.access_chain(p_out_f, None, inner, [kc]).unwrap();
+            b.store(d, one, None, []).unwrap();
+        }
+    }
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::TessellationControl, func, "main", iface);
+    b.execution_mode(func, ExecutionMode::OutputVertices, [3]);
+    b.module().assemble()
+}
+
+/// The evaluation stage of `bary_tess`.
+fn bary_tes(locs: &[u32], ps_in_mask: u32, io: &BaryIo, batch: bool, ccw: bool) -> Vec<u32> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(spirv::Capability::Tessellation);
+    b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let boolt = b.type_bool();
+    let f32t = b.type_float(32, None);
+    let u32t = b.type_int(32, 0);
+    let v3 = b.type_vector(f32t, 3);
+    let v4 = b.type_vector(f32t, 4);
+    let b4 = b.type_vector(boolt, 4);
+    let n_in = b.constant_bit32(u32t, 32);
+    let per_vertex = b.type_struct([v4]);
+    b.decorate(per_vertex, Decoration::Block, []);
+    b.member_decorate(per_vertex, 0, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    let arr_in_pv = b.type_array(per_vertex, n_in);
+    let p_in_pv = b.type_pointer(None, StorageClass::Input, arr_in_pv);
+    let gl_in = global(&mut b, p_in_pv, StorageClass::Input);
+    // (The output block is the same type: the builder merges equal types.)
+    let p_out_pv = b.type_pointer(None, StorageClass::Output, per_vertex);
+    let gl_out = global(&mut b, p_out_pv, StorageClass::Output);
+    let p_in_v3 = b.type_pointer(None, StorageClass::Input, v3);
+    let tcv = global(&mut b, p_in_v3, StorageClass::Input);
+    b.decorate(tcv, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::TessCoord)]);
+    let mut iface = vec![gl_in, gl_out, tcv];
+    let arr_in_v4 = b.type_array(v4, n_in);
+    let p_in_arr = b.type_pointer(None, StorageClass::Input, arr_in_v4);
+    let p_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let mut ins: Vec<(u32, u32)> = Vec::new();
+    for &l in locs {
+        let iv = global(&mut b, p_in_arr, StorageClass::Input);
+        location(&mut b, iv, l);
+        iface.push(iv);
+        ins.push((l, iv));
+    }
+    let added = io.added();
+    let bases: u32 = io.per_vertex.iter().fold(0, |m, (l, _)| m | 1u32.checked_shl(*l).unwrap_or(0));
+    let b31 = if batch { 1u32 << super::BATCH_VARYING } else { 0 };
+    let mut pass: Vec<(u32, Option<u32>)> = Vec::new();
+    for l in 0..32u32 {
+        if ps_in_mask & !added & !bases & !b31 & (1 << l) == 0 {
+            continue;
+        }
+        let ov = global(&mut b, p_out_v4, StorageClass::Output);
+        location(&mut b, ov, l);
+        iface.push(ov);
+        pass.push((ov, ins.iter().find(|(x, _)| *x == l).map(|(_, v)| *v)));
+    }
+    let mut flat: Vec<(u32, Option<u32>, u32)> = Vec::new();
+    for (l, more) in &io.per_vertex {
+        let src = ins.iter().find(|(x, _)| x == l).map(|(_, v)| *v);
+        for (k, at) in [*l, more[0], more[1]].into_iter().enumerate() {
+            let ov = global(&mut b, p_out_v4, StorageClass::Output);
+            location(&mut b, ov, at);
+            b.decorate(ov, Decoration::Flat, []);
+            iface.push(ov);
+            flat.push((ov, src, k as u32));
+        }
+    }
+    let bary_p = global(&mut b, p_out_v4, StorageClass::Output);
+    location(&mut b, bary_p, io.bary[0]);
+    let bary_l = global(&mut b, p_out_v4, StorageClass::Output);
+    location(&mut b, bary_l, io.bary[1]);
+    b.decorate(bary_l, Decoration::NoPerspective, []);
+    iface.push(bary_p);
+    iface.push(bary_l);
+    let batch_io = batch.then(|| {
+        let a_in = b.type_array(u32t, n_in);
+        let pi = b.type_pointer(None, StorageClass::Input, a_in);
+        let iv = global(&mut b, pi, StorageClass::Input);
+        location(&mut b, iv, super::BATCH_VARYING);
+        let po = b.type_pointer(None, StorageClass::Output, u32t);
+        let ov = global(&mut b, po, StorageClass::Output);
+        location(&mut b, ov, super::BATCH_VARYING);
+        b.decorate(ov, Decoration::Flat, []);
+        (iv, ov)
+    });
+    if let Some((iv, ov)) = batch_io {
+        iface.push(iv);
+        iface.push(ov);
+    }
+    let fn_ty = b.type_function(void, []);
+    let func = b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty).unwrap();
+    b.begin_block(None).unwrap();
+    let k0 = b.constant_bit32(u32t, 0);
+    let idx = [b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1), b.constant_bit32(u32t, 2)];
+    let f0 = b.constant_bit32(f32t, 0);
+    let half = b.constant_bit32(f32t, 0.5f32.to_bits());
+    let zero4 = b.constant_composite(v4, [f0, f0, f0, f0]);
+    let tc = b.load(v3, None, tcv, None, []).unwrap();
+    let tx = b.composite_extract(f32t, None, tc, [0]).unwrap();
+    let ty = b.composite_extract(f32t, None, tc, [1]).unwrap();
+    let tz = b.composite_extract(f32t, None, tc, [2]).unwrap();
+    let is0 = b.f_ord_greater_than(boolt, None, tx, half).unwrap();
+    let is1 = b.f_ord_greater_than(boolt, None, ty, half).unwrap();
+    let c0 = b.composite_construct(b4, None, [is0, is0, is0, is0]).unwrap();
+    let c1 = b.composite_construct(b4, None, [is1, is1, is1, is1]).unwrap();
+    let p_in_v4 = b.type_pointer(None, StorageClass::Input, v4);
+    let mut pick = |b: &mut Builder, vs: [u32; 3]| -> u32 {
+        let x = b.select(v4, None, c1, vs[1], vs[2]).unwrap();
+        b.select(v4, None, c0, vs[0], x).unwrap()
+    };
+    let load3 = |b: &mut Builder, arr: u32, block: bool| -> [u32; 3] {
+        let mut out = [0u32; 3];
+        for (v, i) in idx.iter().enumerate() {
+            let p = if block { b.access_chain(p_in_v4, None, arr, [*i, k0]).unwrap() } else { b.access_chain(p_in_v4, None, arr, [*i]).unwrap() };
+            out[v] = b.load(v4, None, p, None, []).unwrap();
+        }
+        out
+    };
+    let pos3 = load3(&mut b, gl_in, true);
+    let pos = pick(&mut b, pos3);
+    let mut vals: std::collections::HashMap<u32, [u32; 3]> = std::collections::HashMap::new();
+    for (_, iv) in &ins {
+        let v = load3(&mut b, *iv, false);
+        vals.insert(*iv, v);
+    }
+    let out_pos = b.access_chain(p_out_v4, None, gl_out, [k0]).unwrap();
+    b.store(out_pos, pos, None, []).unwrap();
+    for (ov, src) in &pass {
+        let v = match src {
+            Some(iv) => pick(&mut b, vals[iv]),
+            None => zero4,
+        };
+        b.store(*ov, v, None, []).unwrap();
+    }
+    for (ov, src, k) in &flat {
+        let v = src.map_or(zero4, |iv| vals[&iv][*k as usize]);
+        b.store(*ov, v, None, []).unwrap();
+    }
+    let bc = b.composite_construct(v4, None, [tx, ty, tz, f0]).unwrap();
+    b.store(bary_p, bc, None, []).unwrap();
+    b.store(bary_l, bc, None, []).unwrap();
+    if let Some((iv, ov)) = batch_io {
+        let p_in_u = b.type_pointer(None, StorageClass::Input, u32t);
+        let p = b.access_chain(p_in_u, None, iv, [k0]).unwrap();
+        let v = b.load(u32t, None, p, None, []).unwrap();
+        b.store(ov, v, None, []).unwrap();
+    }
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::TessellationEvaluation, func, "main", iface);
+    b.execution_mode(func, ExecutionMode::Triangles, []);
+    b.execution_mode(func, ExecutionMode::SpacingEqual, []);
+    b.execution_mode(func, if ccw { ExecutionMode::VertexOrderCcw } else { ExecutionMode::VertexOrderCw }, []);
+    b.module().assemble()
+}
+
+#[cfg(test)]
+mod bary_tess_tests {
+    use super::*;
+
+    /// Writes a sample pair for spirv-val and spirv-cross (`BARY_TESS_DUMP=<dir>`).
+    #[test]
+    fn bary_tess_assembles() {
+        let io = BaryIo { per_vertex: vec![(1, [4, 5])], bary: [6, 7] };
+        let (tcs, tes) = bary_tess(0b111, 0b1111_0111, &io, true, true);
+        assert!(tcs.len() > 20 && tes.len() > 20);
+        if let Ok(dir) = std::env::var("BARY_TESS_DUMP") {
+            let w = |n: &str, v: &[u32]| std::fs::write(format!("{dir}/{n}"), v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            w("tcs.spv", &tcs);
+            w("tes.spv", &tes);
+        }
+    }
+}
