@@ -961,23 +961,35 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
     let loc = pi.map(|p| p.param as u32).unwrap_or(attr);
     tr.params = tr.params.max(attr + 1);
     if super::no_per_vertex() && tr.bary_io.is_none() {
-        // (`NO_PER_VERTEX`: the attribute interpolated, or flat, as an ordinary input.)
-        let v = match tr.per_vertex_in.get(&loc) {
-            Some(&v) => v,
-            None => {
-                let v = tr.input(tr.t.v4f, None, Some(loc));
-                if flat {
+        // (`NO_PER_VERTEX`: interpolated reads from the location itself, never declared flat;
+        // flat reads and vertex 0's value from its flat copy, `FLAT_COPY_BASE`.)
+        let mov = ins.base_name() == Some("v_interp_mov_f32");
+        let want_flat = flat || (mov && ins.intrp_vsrc() & 3 == 2);
+        let copies_free = tr.spec.ps_inputs.iter().all(|i| (i.param as u32) < super::FLAT_COPY_BASE);
+        let v = if want_flat && loc < super::FLAT_COPIES && copies_free {
+            match tr.per_vertex_flat.get(&loc) {
+                Some(&v) => v,
+                None => {
+                    let v = tr.input(tr.t.v4f, None, Some(super::FLAT_COPY_BASE + loc));
                     tr.b.decorate(v, Decoration::Flat, []);
+                    tr.per_vertex_flat.insert(loc, v);
+                    v
                 }
-                tr.per_vertex_in.insert(loc, v);
-                v
+            }
+        } else {
+            match tr.per_vertex_in.get(&loc) {
+                Some(&v) => v,
+                None => {
+                    let v = tr.input(tr.t.v4f, None, Some(loc));
+                    tr.per_vertex_in.insert(loc, v);
+                    v
+                }
             }
         };
         let pf = tr.b.type_pointer(None, StorageClass::Input, f);
         let kc = tr.u(chan);
         let p = e(tr.b.access_chain(pf, None, v, [kc]))?;
         let x = e(tr.b.load(f, None, p, None, []))?;
-        let mov = ins.base_name() == Some("v_interp_mov_f32");
         let val = if !mov || flat {
             x
         } else if let (true, Some((pv, _))) = (super::pv_derivatives(), tr.bary) {
@@ -3730,6 +3742,19 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             }
             let pv = e(tr.b.composite_construct(tr.t.v4f, None, cs))?;
             ok(tr.b.store(var, pv, None, []))?;
+            // (`NO_PER_VERTEX`: the copy the pixel stage reads flat, `FLAT_COPY_BASE`.)
+            if tr.flat_copy && p < super::FLAT_COPIES {
+                let at = super::FLAT_COPY_BASE + p;
+                let copy = match tr.out_params.get(&at) {
+                    Some(&v) => v,
+                    None => {
+                        let v = tr.output(tr.t.v4f, None, Some(at));
+                        tr.out_params.insert(at, v);
+                        v
+                    }
+                };
+                ok(tr.b.store(copy, pv, None, []))?;
+            }
         }
         _ => tr.warn(format!("export target {tgt} ignored")),
     }
