@@ -439,7 +439,8 @@ pub use regs::*;
 pub unsafe fn gregs<'a>(uc: *const libc::ucontext_t) -> &'a mut [i64] {
     #[cfg(target_os = "linux")]
     {
-        unsafe { &mut (*(uc as *mut libc::ucontext_t)).uc_mcontext.gregs[..] }
+        let gregs = unsafe { &mut (*(uc as *mut libc::ucontext_t)).uc_mcontext.gregs };
+        &mut gregs[..]
     }
     #[cfg(target_os = "macos")]
     {
