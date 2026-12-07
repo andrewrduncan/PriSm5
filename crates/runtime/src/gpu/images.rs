@@ -109,11 +109,11 @@ pub fn trace_clears() -> bool {
 
 /// Bisect the metadata handoff added upstream: bit 0 colour targets, bit 1 depth targets.
 /// 3 is unchanged behaviour; 0 restores the old bind/resolve path, not a rendering fix.
-fn meta_claim_kind(mask: u8, format: vk::Format) -> bool {
+fn meta_claim_kind(mask: u8, format: hal::Format) -> bool {
     mask & if is_depth(format) { 2 } else { 1 } != 0
 }
 
-pub(crate) fn meta_claim_enabled(format: vk::Format) -> bool {
+pub(crate) fn meta_claim_enabled(format: hal::Format) -> bool {
     static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let mask = *MASK.get_or_init(|| {
         // On Linux the colour handoff overexposed the scene (mean brightness of the saved
@@ -247,14 +247,14 @@ mod clear_tests {
     use super::*;
 
     fn key(base: u64) -> ImageKey {
-        ImageKey { base, format: vk::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false }
+        ImageKey { base, format: hal::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false }
     }
 
     #[test]
     fn metadata_claim_controls_separate_colour_and_depth() {
         for (mask, colour, depth) in [(0, false, false), (1, true, false), (2, false, true), (3, true, true)] {
-            assert_eq!(meta_claim_kind(mask, vk::Format::R16G16B16A16_SFLOAT), colour);
-            assert_eq!(meta_claim_kind(mask, vk::Format::D32_SFLOAT_S8_UINT), depth);
+            assert_eq!(meta_claim_kind(mask, hal::Format::R16G16B16A16_SFLOAT), colour);
+            assert_eq!(meta_claim_kind(mask, hal::Format::D32_SFLOAT_S8_UINT), depth);
         }
     }
 
@@ -398,7 +398,7 @@ mod clear_tests {
     #[test]
     fn layer_clears() {
         // The shadow atlas: 1024x1024 D32, 80 layers, 64 KiB of HTILE a layer.
-        let atlas = ImageKey { base: 0x10_ab90_0000, format: vk::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 80, levels: 1, ty3d: false, cube: false };
+        let atlas = ImageKey { base: 0x10_ab90_0000, format: hal::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 80, levels: 1, ty3d: false, cube: false };
         let per = meta_layer_bytes(&atlas).unwrap();
         assert_eq!(per, 0x10000);
         let m = 0x10_0820_0000u64;
@@ -411,7 +411,7 @@ mod clear_tests {
         assert_eq!(layers_reached(m, per, 80, m + per - 8, m + per + 2, true), 0);
         // One layer image and colour images: whole-image clears.
         assert_eq!(meta_layer_bytes(&ImageKey { layers: 1, ..atlas }), None);
-        assert_eq!(meta_layer_bytes(&ImageKey { format: vk::Format::R16G16B16A16_SFLOAT, ..atlas }), None);
+        assert_eq!(meta_layer_bytes(&ImageKey { format: hal::Format::R16G16B16A16_SFLOAT, ..atlas }), None);
         // Pending layers add up; a whole-image clear wins.
         let mut c: HashMap<ImageKey, PendingClear> = HashMap::default();
         merge_clear(&mut c, atlas, m, Some(0), 1);
@@ -427,7 +427,7 @@ mod clear_tests {
     /// the layers it filled, and fills of other values over other layers take none.
     #[test]
     fn layer_merges() {
-        let atlas = ImageKey { base: 0x10_ab90_0000, format: vk::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 80, levels: 1, ty3d: false, cube: false };
+        let atlas = ImageKey { base: 0x10_ab90_0000, format: hal::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 80, levels: 1, ty3d: false, cube: false };
         let m = 0x10_0820_0000u64;
         let mut c: HashMap<ImageKey, PendingClear> = HashMap::default();
         // Layer 3 filled, then an unknown write reaching layer 5 only: layer 3's value is not
@@ -833,7 +833,7 @@ pub fn target(s: &Surface) -> Result<Target, String> {
 }
 
 /// `Images::depth_to_grow`, from this thread's memo when it holds.
-pub fn depth_to_grow(base: u64, width: u32, height: u32, format: vk::Format, layers: u32) -> Option<ImageKey> {
+pub fn depth_to_grow(base: u64, width: u32, height: u32, format: hal::Format, layers: u32) -> Option<ImageKey> {
     let k = (base, width, height, format.as_raw(), layers);
     if let Some(r) = tls(|m| m.grows.get(&k).copied()) {
         return r;
@@ -883,8 +883,8 @@ pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
 /// The color format GPU work writes a depth surface's depth plane through
 /// (the title's compute shaders store depth as R32 float texels under D32,
 /// R16 unorm under D16).
-fn depth_feed_format(depth: vk::Format) -> Option<vk::Format> {
-    use vk::Format as F;
+fn depth_feed_format(depth: hal::Format) -> Option<hal::Format> {
+    use hal::Format as F;
     match depth {
         F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => Some(F::R32_SFLOAT),
         F::D16_UNORM | F::D16_UNORM_S8_UINT => Some(F::R16_UNORM),
@@ -939,8 +939,8 @@ pub struct DepthCopy {
 }
 
 /// Vulkan format of a gfx10 image FORMAT.
-pub fn vk_format(fmt: u16) -> Option<vk::Format> {
-    use vk::Format as F;
+pub fn vk_format(fmt: u16) -> Option<hal::Format> {
+    use hal::Format as F;
     Some(match fmt {
         1 => F::R8_UNORM,
         2 => F::R8_SNORM,
@@ -1026,19 +1026,8 @@ fn is_block(fmt: u16) -> bool {
 }
 
 /// Bytes per texel (per 4x4 block for compressed formats); 0 if unknown.
-pub fn texel_bytes(f: vk::Format) -> u32 {
-    use vk::Format as F;
-    match f {
-        F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT | F::R8_SRGB | F::S8_UINT => 1,
-        F::R16_UNORM | F::R16_SNORM | F::R16_UINT | F::R16_SINT | F::R16_SFLOAT | F::R8G8_UNORM | F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT | F::R8G8_SRGB | F::B5G6R5_UNORM_PACK16 | F::D16_UNORM => 2,
-        F::R32_UINT | F::R32_SINT | F::R32_SFLOAT | F::R16G16_UNORM | F::R16G16_SNORM | F::R16G16_UINT | F::R16G16_SINT | F::R16G16_SFLOAT | F::B10G11R11_UFLOAT_PACK32 | F::A2B10G10R10_UNORM_PACK32 | F::A2B10G10R10_UINT_PACK32
-        | F::A2R10G10B10_UNORM_PACK32 | F::R8G8B8A8_UNORM | F::R8G8B8A8_SNORM | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT | F::R8G8B8A8_SRGB | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::E5B9G9R9_UFLOAT_PACK32 | F::D32_SFLOAT => 4,
-        F::R32G32_UINT | F::R32G32_SINT | F::R32G32_SFLOAT | F::R16G16B16A16_UNORM | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R16G16B16A16_SFLOAT | F::D32_SFLOAT_S8_UINT => 8,
-        F::R32G32B32A32_UINT | F::R32G32B32A32_SINT | F::R32G32B32A32_SFLOAT => 16,
-        F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => 8,
-        F::BC2_UNORM_BLOCK | F::BC2_SRGB_BLOCK | F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK | F::BC5_UNORM_BLOCK | F::BC5_SNORM_BLOCK | F::BC6H_UFLOAT_BLOCK | F::BC6H_SFLOAT_BLOCK | F::BC7_UNORM_BLOCK | F::BC7_SRGB_BLOCK => 16,
-        _ => 0,
-    }
+pub fn texel_bytes(f: hal::Format) -> u32 {
+    f.texel_bytes()
 }
 
 /// GPU-owned images cleared right after a zero fill of their memory
@@ -1047,37 +1036,32 @@ pub static ZERO_FILL_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// `Images::keyed_views`.
 static KEYED_VIEWS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-pub fn is_depth(f: vk::Format) -> bool {
-    matches!(f, vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D16_UNORM_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::S8_UINT)
+pub fn is_depth(f: hal::Format) -> bool {
+    f.is_depth()
 }
 
-pub fn has_stencil(f: vk::Format) -> bool {
-    matches!(f, vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D16_UNORM_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::S8_UINT)
+pub fn has_stencil(f: hal::Format) -> bool {
+    f.has_stencil()
 }
 
 /// All aspects of a format.
-pub fn aspects(f: vk::Format) -> vk::ImageAspectFlags {
-    match f {
-        vk::Format::D16_UNORM | vk::Format::D32_SFLOAT => vk::ImageAspectFlags::DEPTH,
-        vk::Format::S8_UINT => vk::ImageAspectFlags::STENCIL,
-        f if is_depth(f) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
-        _ => vk::ImageAspectFlags::COLOR,
-    }
+pub fn aspects(f: hal::Format) -> vk::ImageAspectFlags {
+    hal::vulkan::aspects(f.aspects())
 }
 
-fn is_compressed(f: vk::Format) -> bool {
-    (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&f.as_raw())
+fn is_compressed(f: hal::Format) -> bool {
+    f.is_compressed()
 }
 
 /// Two formats can view the same image (MUTABLE_FORMAT): same texel size,
 /// both color, both compressed or both not.
-fn view_compatible(a: vk::Format, b: vk::Format) -> bool {
+fn view_compatible(a: hal::Format, b: hal::Format) -> bool {
     a == b || (texel_bytes(a) != 0 && texel_bytes(a) == texel_bytes(b) && !is_depth(a) && !is_depth(b) && is_compressed(a) == is_compressed(b))
 }
 
 /// CB color format (CB_COLORn_INFO FORMAT, NUMBER_TYPE, COMP_SWAP) -> Vulkan format.
-pub fn cb_format(fmt: u32, ntype: u32, swap: u32) -> Option<vk::Format> {
-    use vk::Format as F;
+pub fn cb_format(fmt: u32, ntype: u32, swap: u32) -> Option<hal::Format> {
+    use hal::Format as F;
     // NUMBER_TYPE: 0 unorm, 1 snorm, 4 uint, 5 sint, 6 srgb, 7 float.
     let f = match (fmt, ntype) {
         (1, 0) => F::R8_UNORM,
@@ -1148,8 +1132,8 @@ pub fn half_to_f32(h: u16) -> f32 {
 }
 
 /// Converts tightly packed texels to RGBA8 (screenshots, dumps).
-pub fn to_rgba8(format: vk::Format, raw: &[u8]) -> Option<Vec<u8>> {
-    use vk::Format as F;
+pub fn to_rgba8(format: hal::Format, raw: &[u8]) -> Option<Vec<u8>> {
+    use hal::Format as F;
     let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     Some(match format {
         F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB => raw.to_vec(),
@@ -1200,8 +1184,8 @@ pub fn to_rgba8(format: vk::Format, raw: &[u8]) -> Option<Vec<u8>> {
 
 /// Per-channel statistics of a float image (finite min / max / mean, NaN
 /// and infinity counts): HDR targets clamp to white or black as PNG.
-pub fn float_stats(format: vk::Format, raw: &[u8]) -> Option<String> {
-    use vk::Format as F;
+pub fn float_stats(format: hal::Format, raw: &[u8]) -> Option<String> {
+    use hal::Format as F;
     let (channels, half) = match format {
         F::R16G16B16A16_SFLOAT => (4, true),
         F::R16G16_SFLOAT => (2, true),
@@ -1251,7 +1235,7 @@ pub struct Target {
     /// The image's use stamp (memoized targets stamp it too).
     pub used: UseStamp,
     /// Attachment (view) format.
-    pub format: vk::Format,
+    pub format: hal::Format,
     /// Size of the attached mip level.
     pub width: u32,
     pub height: u32,
@@ -1261,7 +1245,7 @@ pub struct Target {
 #[derive(Clone, Copy, Debug)]
 pub struct Surface {
     pub base: u64,
-    pub format: vk::Format,
+    pub format: hal::Format,
     pub width: u32,
     pub height: u32,
     /// Array layers of the resource (3D: depth).
@@ -1318,11 +1302,11 @@ pub struct BlockCopy {
 }
 
 /// UNORM equivalent of sRGB formats (storage views cannot be sRGB).
-fn storage_format(f: vk::Format) -> vk::Format {
+fn storage_format(f: hal::Format) -> hal::Format {
     match f {
-        vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
-        vk::Format::R8G8_SRGB => vk::Format::R8G8_UNORM,
-        vk::Format::R8_SRGB => vk::Format::R8_UNORM,
+        hal::Format::R8G8B8A8_SRGB => hal::Format::R8G8B8A8_UNORM,
+        hal::Format::R8G8_SRGB => hal::Format::R8G8_UNORM,
+        hal::Format::R8_SRGB => hal::Format::R8_UNORM,
         x => x,
     }
 }
@@ -1330,7 +1314,7 @@ fn storage_format(f: vk::Format) -> vk::Format {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageKey {
     pub base: u64,
-    pub format: vk::Format,
+    pub format: hal::Format,
     pub width: u32,
     pub height: u32,
     /// Array layers (cube faces), or depth of 3D images.
@@ -1346,7 +1330,7 @@ pub struct Image {
     /// Views by (format, type, base mip, mips, base layer, layers, swizzle,
     /// usage: 0 sampled, 1 storage, 2 attachment). Usage is part of the key:
     /// a view created for one usage is not valid for another.
-    views: HashMap<(vk::Format, vk::ImageViewType, u32, u32, u32, u32, [u8; 4], u32), vk::ImageView>,
+    views: HashMap<(hal::Format, vk::ImageViewType, u32, u32, u32, u32, [u8; 4], u32), vk::ImageView>,
     /// Written by the GPU: guest memory is no longer its source.
     pub gpu_written: bool,
     /// Write-tracking region of the guest bytes the upload came from.
@@ -4087,7 +4071,7 @@ impl Images {
         let c = ctx();
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED;
         unsafe {
-            let sp = c.instance.get_physical_device_sparse_image_format_properties(c.pdev, key.format, vk::ImageType::TYPE_2D, vk::SampleCountFlags::TYPE_1, usage, vk::ImageTiling::OPTIMAL);
+            let sp = c.instance.get_physical_device_sparse_image_format_properties(c.pdev, hal::vulkan::format(key.format), vk::ImageType::TYPE_2D, vk::SampleCountFlags::TYPE_1, usage, vk::ImageTiling::OPTIMAL);
             if !sp.iter().any(|p| p.aspect_mask.contains(vk::ImageAspectFlags::COLOR)) {
                 return Ok(None);
             }
@@ -4100,7 +4084,7 @@ impl Images {
             let ci = vk::ImageCreateInfo::default()
                 .flags(flags)
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(key.format)
+                .format(hal::vulkan::format(key.format))
                 .extent(vk::Extent3D { width: key.width, height: key.height, depth: 1 })
                 .mip_levels(key.levels)
                 .array_layers(layers)
@@ -4235,14 +4219,14 @@ impl Images {
 
     fn create_inner(&mut self, key: ImageKey, system_first: bool) -> Result<(vk::Image, super::slab::Mem, u64), String> {
         let c = ctx();
-        let props = unsafe { c.instance.get_physical_device_format_properties(c.pdev, key.format) };
+        let props = unsafe { c.instance.get_physical_device_format_properties(c.pdev, hal::vulkan::format(key.format)) };
         let f = props.optimal_tiling_features;
         let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
         if f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
             usage |= vk::ImageUsageFlags::SAMPLED;
         }
         if !is_depth(key.format) {
-            let sprops = unsafe { c.instance.get_physical_device_format_properties(c.pdev, storage_format(key.format)) };
+            let sprops = unsafe { c.instance.get_physical_device_format_properties(c.pdev, hal::vulkan::format(storage_format(key.format))) };
             if sprops.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
                 usage |= vk::ImageUsageFlags::STORAGE;
             }
@@ -4265,7 +4249,7 @@ impl Images {
         let ci = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(ty)
-            .format(key.format)
+            .format(hal::vulkan::format(key.format))
             .extent(extent)
             .mip_levels(key.levels)
             .array_layers(layers)
@@ -4506,11 +4490,11 @@ impl Images {
         let mut out = Vec::new();
         for (image, k) in imgs {
             let bpp = texel_bytes(k.format) as u64;
-            let half = matches!(k.format, vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16_SFLOAT);
-            let full = matches!(k.format, vk::Format::R32G32B32A32_SFLOAT | vk::Format::R32G32_SFLOAT | vk::Format::R32_SFLOAT);
-            let bc1 = matches!(k.format, vk::Format::BC1_RGBA_SRGB_BLOCK | vk::Format::BC1_RGBA_UNORM_BLOCK);
-            let unorm8 = matches!(k.format, vk::Format::R8_UNORM | vk::Format::R8G8_UNORM | vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM);
-            let unorm16 = matches!(k.format, vk::Format::R16_UNORM | vk::Format::R16G16_UNORM | vk::Format::R16G16B16A16_UNORM);
+            let half = matches!(k.format, hal::Format::R16G16B16A16_SFLOAT | hal::Format::R16G16_SFLOAT | hal::Format::R16_SFLOAT);
+            let full = matches!(k.format, hal::Format::R32G32B32A32_SFLOAT | hal::Format::R32G32_SFLOAT | hal::Format::R32_SFLOAT);
+            let bc1 = matches!(k.format, hal::Format::BC1_RGBA_SRGB_BLOCK | hal::Format::BC1_RGBA_UNORM_BLOCK);
+            let unorm8 = matches!(k.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM | hal::Format::R8G8B8A8_UNORM | hal::Format::B8G8R8A8_UNORM);
+            let unorm16 = matches!(k.format, hal::Format::R16_UNORM | hal::Format::R16G16_UNORM | hal::Format::R16G16B16A16_UNORM);
             if bpp == 0 || !(half || full || bc1 || unorm8 || unorm16) {
                 out.push(format!("{base:#x} {}x{}x{} {:?}: not a float format", k.width, k.height, k.layers, k.format));
                 continue;
@@ -4764,7 +4748,7 @@ impl Images {
     /// Zero-fills every cached image at guest address `base` (diagnosis:
     /// `clearimg` control command); returns how many.
     pub fn clear_at(&mut self, base: u64) -> usize {
-        let images: Vec<(vk::Image, vk::Format)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key.format)).collect();
+        let images: Vec<(vk::Image, hal::Format)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key.format)).collect();
         for &(image, format) in &images {
             self.one_shot(|cmd| unsafe {
                 let range = vk::ImageSubresourceRange { aspect_mask: aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
@@ -4784,7 +4768,7 @@ impl Images {
     }
 
     /// Moves a new image to GENERAL and zero-fills it (depth: 0, stencil: 0).
-    fn to_general(&mut self, image: vk::Image, format: vk::Format) {
+    fn to_general(&mut self, image: vk::Image, format: hal::Format) {
         self.one_shot(|cmd| unsafe {
             let range = vk::ImageSubresourceRange { aspect_mask: aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
             let b = hal::ImageBarrier::new(image, hal::vulkan::from_vk_subresources(range), hal::Layout::Undefined, hal::Layout::General)
@@ -5666,13 +5650,13 @@ impl Images {
         if let Some(&v) = self.dummies.get(&vt) {
             return Ok(v);
         }
-        let key = ImageKey { base: 0, format: vk::Format::R8G8B8A8_UNORM, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
+        let key = ImageKey { base: 0, format: hal::Format::R8G8B8A8_UNORM, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
         let (image, _, _) = self.create(key)?;
         self.to_general(image, key.format);
         let ci = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vt)
-            .format(key.format)
+            .format(hal::vulkan::format(key.format))
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: if ty3d { 1 } else { layers } });
         let v = unsafe { ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("dummy view {vt:?}: {e}"))?;
         self.dummies.insert(vt, v);
@@ -5704,7 +5688,7 @@ impl Images {
     /// views name only their slice range (DB_DEPTH_VIEW), so a shadow array
     /// rendered slice by slice, or sampled whole, makes its image grow
     /// (`grow_depth`) instead of splitting into one image per view.
-    pub fn depth_to_grow(&self, base: u64, width: u32, height: u32, depths: &[vk::Format], layers: u32) -> Option<ImageKey> {
+    pub fn depth_to_grow(&self, base: u64, width: u32, height: u32, depths: &[hal::Format], layers: u32) -> Option<ImageKey> {
         let same = |k: &ImageKey| k.width == width && k.height == height && !k.ty3d && depths.contains(&k.format);
         let at = self.by_base.get(&base)?;
         if at.iter().any(|k| same(k) && k.layers >= layers) {
@@ -5715,8 +5699,8 @@ impl Images {
 
     /// Depth formats a sampled texture of `format` can read (R32 float over
     /// D32, R16 unorm over D16), or a depth surface's own format.
-    pub fn depth_family(format: vk::Format) -> &'static [vk::Format] {
-        use vk::Format as F;
+    pub fn depth_family(format: hal::Format) -> &'static [hal::Format] {
+        use hal::Format as F;
         match format {
             F::R32_SFLOAT | F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => &[F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT],
             F::R16_UNORM | F::D16_UNORM | F::D16_UNORM_S8_UINT => &[F::D16_UNORM, F::D16_UNORM_S8_UINT],
@@ -5782,11 +5766,11 @@ impl Images {
     /// memory under them is stale (a reversed-Z depth of 0 is the far plane,
     /// stencil 0 no material: the lighting saw only sky).
     fn depth_alias(&self, key: &ImageKey) -> Option<ImageKey> {
-        use vk::Format as F;
+        use hal::Format as F;
         if key.format == F::R8_UINT {
             return self.stencil_of.get(&key.base).filter(|k| k.width == key.width && k.height == key.height && k.layers >= key.layers && self.map.contains_key(k)).copied();
         }
-        let depths: &[vk::Format] = match key.format {
+        let depths: &[hal::Format] = match key.format {
             F::R32_SFLOAT => &[F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT],
             F::R16_UNORM => &[F::D16_UNORM, F::D16_UNORM_S8_UINT],
             _ => return None,
@@ -5831,7 +5815,7 @@ impl Images {
             }
             if !storage {
                 if let Some(k) = self.depth_alias(key) {
-                    return Some((k, if key.format == vk::Format::R8_UINT { "stencil of" } else { "depth of" }));
+                    return Some((k, if key.format == hal::Format::R8_UINT { "stencil of" } else { "depth of" }));
                 }
             }
         }
@@ -5942,7 +5926,7 @@ impl Images {
                 width: k.width,
                 height: k.height,
                 layers: k.layers.min(src.key.layers).max(1),
-                texel: if feed == vk::Format::R32_SFLOAT { 4 } else { 2 },
+                texel: if feed == hal::Format::R32_SFLOAT { 4 } else { 2 },
                 seq: src.write_gen,
             });
         }
@@ -6241,7 +6225,7 @@ impl Images {
 
     /// The GPU-owned images a zero fill of [base, base+len) clears as
     /// `zero_filled` chooses them, nothing noted (held executors).
-    pub fn zero_fill_targets(&self, base: u64, len: u64) -> Vec<(ImageKey, vk::Image, vk::Format)> {
+    pub fn zero_fill_targets(&self, base: u64, len: u64) -> Vec<(ImageKey, vk::Image, hal::Format)> {
         let mut out = Vec::new();
         if len == 0 || self.owned.is_empty() {
             return out;
@@ -6254,7 +6238,7 @@ impl Images {
                 if !img.gpu_written || is_compressed(k.format) || !(base <= k.base && k.base + span <= end && len <= 2 * span + (64 << 10)) {
                     continue;
                 }
-                if !out.iter().any(|x: &(ImageKey, vk::Image, vk::Format)| x.0 == k) {
+                if !out.iter().any(|x: &(ImageKey, vk::Image, hal::Format)| x.0 == k) {
                     out.push((k, img.image, k.format));
                 }
             }
@@ -6696,7 +6680,7 @@ impl Images {
         out
     }
 
-    pub fn zero_filled(&mut self, base: u64, len: u64) -> Vec<(vk::Image, vk::Format)> {
+    pub fn zero_filled(&mut self, base: u64, len: u64) -> Vec<(vk::Image, hal::Format)> {
         let mut out = Vec::new();
         if len == 0 || self.owned.is_empty() {
             return out;
@@ -7440,7 +7424,7 @@ impl Images {
                 let ci = vk::ImageViewCreateInfo::default()
                     .image(img.image)
                     .view_type(if img.key.ty3d { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D })
-                    .format(s.format)
+                    .format(hal::vulkan::format(s.format))
                     .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspects(s.format), base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: 1 });
                 let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if depth { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT });
                 let ci = if depth { ci } else { ci.push_next(&mut usage) };
@@ -7503,7 +7487,7 @@ impl Images {
         let pick = self
             .map
             .values()
-            .filter(|i| i.key.base == base && i.gpu_written && !i.key.ty3d && matches!(i.key.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::R32_SFLOAT | vk::Format::R32_UINT))
+            .filter(|i| i.key.base == base && i.gpu_written && !i.key.ty3d && matches!(i.key.format, hal::Format::D32_SFLOAT | hal::Format::D32_SFLOAT_S8_UINT | hal::Format::R32_SFLOAT | hal::Format::R32_UINT))
             .max_by_key(|i| (i.key.layers, i.key.width))
             .map(|i| (i.key, i.image));
         let Some((k, image)) = pick else { return "no such image".into() };
@@ -7585,7 +7569,7 @@ impl Images {
     /// the GPU-written 4-byte-texel image at `base`, centred at (u, v), as the GPU holds it now
     /// (texels row by row), for `atprobe`'s per-frame dumps.
     pub fn dump_region(&mut self, base: u64, layer: u32, u: f32, v: f32, w: u32, h: u32) -> Option<Vec<u8>> {
-        use vk::Format as F;
+        use hal::Format as F;
         let i = self.map.values().filter(|i| i.key.base == base && i.gpu_written && !i.key.ty3d && layer < i.key.layers.max(1)).max_by_key(|i| i.used.get())?;
         let k = i.key;
         if !matches!(k.format, F::R32_UINT | F::R32_SFLOAT | F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::A2B10G10R10_UNORM_PACK32 | F::B10G11R11_UFLOAT_PACK32) {
@@ -7619,10 +7603,10 @@ impl Images {
     }
 
     pub fn probe_used(&mut self, u: f32, v: f32) -> Vec<String> {
-        use vk::Format as F;
+        use hal::Format as F;
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         // (Bytes a texel takes in the copy, channels, decoder kind.)
-        let shape = |f: vk::Format| -> Option<(u64, usize, u8)> {
+        let shape = |f: hal::Format| -> Option<(u64, usize, u8)> {
             Some(match f {
                 F::R16G16B16A16_SFLOAT => (8, 4, 1),
                 F::R16G16_SFLOAT => (4, 2, 1),
@@ -7725,7 +7709,7 @@ impl Images {
     /// size first (the title draws a display buffer at another size after
     /// it changes its display mode, and the larger image of the old size
     /// stays at the address, no longer drawn), else the largest.
-    pub fn rendered_at(&self, base: u64, size: Option<(u32, u32)>) -> Option<(vk::Image, vk::Format, u32, u32)> {
+    pub fn rendered_at(&self, base: u64, size: Option<(u32, u32)>) -> Option<(vk::Image, hal::Format, u32, u32)> {
         let at = || self.map.values().filter(|i| i.key.base == base && i.gpu_written && !is_depth(i.key.format));
         let area = |i: &&Image| i.key.width as u64 * i.key.height as u64;
         size.and_then(|(w, h)| at().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area))
@@ -7739,7 +7723,7 @@ impl Images {
     }
 
     /// Reads mip 0 / layer 0 of a color image back (tightly packed texels).
-    pub fn read_back(&mut self, image: vk::Image, format: vk::Format, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    pub fn read_back(&mut self, image: vk::Image, format: hal::Format, width: u32, height: u32) -> Result<Vec<u8>, String> {
         if texel_bytes(format) == 0 || is_compressed(format) || is_depth(format) {
             return Err(format!("read back of {format:?} unsupported"));
         }
@@ -7748,11 +7732,11 @@ impl Images {
 
     /// One texel at (x, y) of mip 0 / layer 0 of one aspect, in the layout
     /// of `read_back_aspect` (pixel watches of frame captures).
-    pub fn read_back_texel(&mut self, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, x: u32, y: u32) -> Result<Vec<u8>, String> {
+    pub fn read_back_texel(&mut self, image: vk::Image, format: hal::Format, aspect: vk::ImageAspectFlags, x: u32, y: u32) -> Result<Vec<u8>, String> {
         let bpp = if aspect == vk::ImageAspectFlags::STENCIL {
             1
         } else if aspect == vk::ImageAspectFlags::DEPTH {
-            if matches!(format, vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT) { 2 } else { 4 }
+            if matches!(format, hal::Format::D16_UNORM | hal::Format::D16_UNORM_S8_UINT) { 2 } else { 4 }
         } else {
             texel_bytes(format) as u64
         };
@@ -7783,22 +7767,22 @@ impl Images {
 
     /// Reads mip 0 / layer 0 of one aspect back: color texels, depth as 32-bit
     /// float (D32 formats) or 16-bit unorm (D16), stencil as bytes.
-    pub fn read_back_aspect(&mut self, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    pub fn read_back_aspect(&mut self, image: vk::Image, format: hal::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32) -> Result<Vec<u8>, String> {
         self.read_back_level(image, format, aspect, width, height, 0)
     }
 
     /// `read_back_aspect` of one mip level (`width`, `height`: that level's size).
-    pub fn read_back_level(&mut self, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, level: u32) -> Result<Vec<u8>, String> {
+    pub fn read_back_level(&mut self, image: vk::Image, format: hal::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, level: u32) -> Result<Vec<u8>, String> {
         self.read_back_slice(image, format, aspect, width, height, level, 0, 1, 1)
     }
 
     /// Readback of consecutive array layers, or a whole 3D mip (depth > 1).
     #[allow(clippy::too_many_arguments)]
-    fn read_back_slice(&mut self, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32) -> Result<Vec<u8>, String> {
+    fn read_back_slice(&mut self, image: vk::Image, format: hal::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32) -> Result<Vec<u8>, String> {
         let bpp = if aspect == vk::ImageAspectFlags::STENCIL {
             1
         } else if aspect == vk::ImageAspectFlags::DEPTH {
-            if matches!(format, vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT) { 2 } else { 4 }
+            if matches!(format, hal::Format::D16_UNORM | hal::Format::D16_UNORM_S8_UINT) { 2 } else { 4 }
         } else {
             texel_bytes(format) as u64
         };
@@ -8058,13 +8042,13 @@ impl Images {
         let (view, image) = self.view(t, storage, frame)?;
         let key = self.map.values().find(|i| i.image == image).map(|i| i.key).ok_or("its image is not in the cache")?;
         let c = ctx();
-        let f = unsafe { c.instance.get_physical_device_format_properties(c.pdev, key.format) }.optimal_tiling_features;
+        let f = unsafe { c.instance.get_physical_device_format_properties(c.pdev, hal::vulkan::format(key.format)) }.optimal_tiling_features;
         let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
         if f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
             usage |= vk::ImageUsageFlags::SAMPLED;
         }
         if !is_depth(key.format) {
-            let sprops = unsafe { c.instance.get_physical_device_format_properties(c.pdev, storage_format(key.format)) };
+            let sprops = unsafe { c.instance.get_physical_device_format_properties(c.pdev, hal::vulkan::format(storage_format(key.format))) };
             if sprops.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
                 usage |= vk::ImageUsageFlags::STORAGE;
             }
@@ -8080,7 +8064,7 @@ impl Images {
             image,
             view,
             range: vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
-            format: key.format,
+            format: hal::vulkan::format(key.format),
             size: (key.width, key.height),
             usage,
             layout: vk::ImageLayout::GENERAL,
@@ -8114,13 +8098,13 @@ impl Images {
         // Float images as their raw texels too (`<name>.raw`: width, height as u32, then the
         // texels): a PNG clamps their range. R32F images with mips: each further level as
         // `<name>_m<level>.raw` (depth pyramids).
-        if matches!(k.format, vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32B32A32_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::R32_SFLOAT) {
+        if matches!(k.format, hal::Format::R16G16B16A16_SFLOAT | hal::Format::R32G32B32A32_SFLOAT | hal::Format::R16G16_SFLOAT | hal::Format::B10G11R11_UFLOAT_PACK32 | hal::Format::R32_SFLOAT) {
             let mut out = Vec::with_capacity(raw.len() + 8);
             out.extend_from_slice(&k.width.to_le_bytes());
             out.extend_from_slice(&k.height.to_le_bytes());
             out.extend_from_slice(&raw);
             std::fs::write(dir.join(format!("{name}.raw")), out).map_err(|e| e.to_string())?;
-            if k.format == vk::Format::R32_SFLOAT && !k.ty3d && k.layers == 1 {
+            if k.format == hal::Format::R32_SFLOAT && !k.ty3d && k.layers == 1 {
                 for level in 1..k.levels {
                     let (w, h) = ((k.width >> level).max(1), (k.height >> level).max(1));
                     let raw = self.read_back_level(image, k.format, vk::ImageAspectFlags::COLOR, w, h, level)?;
@@ -8201,7 +8185,7 @@ impl Images {
                         if let Err(e) = std::fs::write(dir.join(format!("{name}_depth.raw")), bytes) { stats.push_str(&format!("{name}: depth write failed: {e}\n")); }
                     }
                     if raw.len() as u64 == 4 * k.width as u64 * k.height as u64 {
-                        if let Some(s) = float_stats(vk::Format::R32_SFLOAT, &raw) {
+                        if let Some(s) = float_stats(hal::Format::R32_SFLOAT, &raw) {
                             stats.push_str(&format!("{name} depth: {s}\n"));
                         }
                         // Depth as gray, scaled to the largest value.
@@ -8268,7 +8252,7 @@ impl Images {
         }
         if is_depth(key.format) {
             // Rendered depth or stencil read as a texture (R32F / R16 / R8 uint).
-            let aspect = if want.format == vk::Format::R8_UINT { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+            let aspect = if want.format == hal::Format::R8_UINT { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
             let raw = self.read_back_aspect(image, key.format, aspect, key.width, key.height)?;
             let texel = (raw.len() as u64 / (key.width as u64 * key.height as u64).max(1)) as u32;
             return Ok((raw, key.width, key.height, texel));
@@ -8280,7 +8264,7 @@ impl Images {
     /// One texel of the cached image a T# resolves to (mip 0, layer 0; depth
     /// images: the aspect the T# reads), with the image's size and format
     /// (pixel watches of captures).
-    pub fn texel_of(&mut self, t: &Tsharp, x: u32, y: u32) -> Result<(Vec<u8>, u32, u32, vk::Format), String> {
+    pub fn texel_of(&mut self, t: &Tsharp, x: u32, y: u32) -> Result<(Vec<u8>, u32, u32, hal::Format), String> {
         let want = Self::key_of(t).ok_or("unsupported format")?;
         let key = match self.lookup(&want, false) {
             Some((k, _)) => k,
@@ -8290,7 +8274,7 @@ impl Images {
         let (x, y) = (x.min(key.width.saturating_sub(1)), y.min(key.height.saturating_sub(1)));
         let aspect = if !is_depth(key.format) {
             vk::ImageAspectFlags::COLOR
-        } else if want.format == vk::Format::R8_UINT {
+        } else if want.format == hal::Format::R8_UINT {
             vk::ImageAspectFlags::STENCIL
         } else {
             vk::ImageAspectFlags::DEPTH
@@ -8481,7 +8465,7 @@ impl Images {
         }
         let req = vk_format(t.format).unwrap();
         let depth = is_depth(key.format);
-        let stencil = depth && req == vk::Format::R8_UINT;
+        let stencil = depth && req == hal::Format::R8_UINT;
         if depth && storage {
             return Err(format!("texture {:#x} aliases a depth surface (storage access not supported)", t.base));
         }
@@ -8520,7 +8504,7 @@ impl Images {
             self.write_seq += 1;
         }
         let seq = self.write_seq;
-        if storage && matches!(key.format, vk::Format::R32_SFLOAT | vk::Format::R16_UNORM) && self.depth_feeds.insert(key.base) {
+        if storage && matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && self.depth_feeds.insert(key.base) {
             // A possible compute view of a depth plane: memos of
             // `depth_copies_possible` see it from now on.
             LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -8565,7 +8549,7 @@ impl Images {
         let ci = vk::ImageViewCreateInfo::default()
             .image(img.image)
             .view_type(vt)
-            .format(fmt)
+            .format(hal::vulkan::format(fmt))
             .components(vk::ComponentMapping { r: comp(swz[0]), g: comp(swz[1]), b: comp(swz[2]), a: comp(swz[3]) })
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: if stencil { vk::ImageAspectFlags::STENCIL } else if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR },
@@ -8806,7 +8790,7 @@ mod refresh_completion_tests {
     // CPU-only fixture. No operation in these error paths needs a Vulkan device.
     fn pending(base: u64) -> (Images, RefreshJob) {
         let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
-        let key = ImageKey { base, format: vk::Format::R8_UNORM, width: 32, height: 32, layers: 1, levels: 1, ty3d: false, cube: false };
+        let key = ImageKey { base, format: hal::Format::R8_UNORM, width: 32, height: 32, layers: 1, levels: 1, ty3d: false, cube: false };
         let region = super::super::track::watch(base, 4096).unwrap();
         let image = vk::Image::null();
         let mut t = Tsharp::decode(&[0; 8]);
@@ -8869,3 +8853,4 @@ mod refresh_completion_tests {
         super::super::track::unwatch(new_job.region);
     }
 }
+

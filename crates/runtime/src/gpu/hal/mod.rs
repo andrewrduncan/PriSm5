@@ -10,7 +10,9 @@
 //! of the interface have no users yet.
 #![allow(dead_code)]
 
+mod format;
 mod sync;
+pub use format::Format;
 pub use sync::*;
 
 pub mod vulkan;

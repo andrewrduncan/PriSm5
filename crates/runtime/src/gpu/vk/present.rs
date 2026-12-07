@@ -1409,7 +1409,7 @@ pub fn present(src: Source) -> bool {
             #[cfg(windows)]
             c.device.wait_for_fences(&[p.fences[f]], true, 5_000_000_000).ok();
             let raw = std::slice::from_raw_parts(ptr, (w * h * 4) as usize).to_vec();
-            if let Some(rgba) = crate::gpu::images::to_rgba8(p.format, &raw) {
+            if let Some(rgba) = crate::gpu::images::to_rgba8(crate::gpu::hal::vulkan::from_vk_format(p.format), &raw) {
                 if let Some(dir) = crate::run_dir() {
                     #[cfg(unix)]
                     let prefix = if crate::gpu::framegen::presenting() { "generated" } else { "window" };
