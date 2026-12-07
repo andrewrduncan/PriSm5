@@ -587,7 +587,7 @@ pub fn pv_derivatives() -> bool {
 impl std::hash::Hash for Spec {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         if soft_bounds() {
-            0x5b0f_7b0d_u32.hash(state);
+            0x5b0f_7b0e_u32.hash(state);
         }
         if no_per_vertex() {
             if pv_derivatives() { 0x9e7b_0a12_u32 } else { 0x9e7b_0a14_u32 }.hash(state);

@@ -22,3 +22,4 @@ __pycache__/
 /target-win
 /target-mac
 /target-mac-next
+/target-bisect

@@ -538,13 +538,21 @@ fn dword_ref(tr: &mut T, var: Word, idx: Word) -> R<(Word, Option<Word>)> {
         return Ok((p, Some(inr)));
     }
     if super::soft_bounds() {
-        // (`SOFT_BOUNDS`: inside the binding, else dword 0, whose access the caller skips.)
-        let u = tr.t.u32;
-        let len = e(tr.b.array_length(u, None, var, 0))?;
-        let inr = e(tr.b.u_less_than(tr.t.bool_, None, idx, len))?;
-        let z = tr.u(0);
-        let safe = e(tr.b.select(u, None, inr, idx, z))?;
-        return Ok((dword_ptr(tr, var, safe)?, Some(inr)));
+        // (`SOFT_BOUNDS`: inside the resource's bound bytes, from its resource info (bias,
+        // bound size: what robust access would allow), else dword 0, whose access the caller
+        // skips. A variable that is no resource of the plan keeps no check.)
+        if let Some(r) = tr.buffers.iter().find(|e| *e.1 == var).map(|e| *e.0) {
+            let u = tr.t.u32;
+            let two = tr.u(2);
+            let byte = e(tr.b.shift_left_logical(u, None, idx, two))?;
+            let bias = tr.res_info(r, 0)?;
+            let size = tr.res_info(r, 2)?;
+            let rel = e(tr.b.i_sub(u, None, byte, bias))?;
+            let inr = e(tr.b.u_less_than(tr.t.bool_, None, rel, size))?;
+            let z = tr.u(0);
+            let safe = e(tr.b.select(u, None, inr, idx, z))?;
+            return Ok((dword_ptr(tr, var, safe)?, Some(inr)));
+        }
     }
     Ok((dword_ptr(tr, var, idx)?, None))
 }

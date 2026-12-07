@@ -761,11 +761,13 @@ fn init_inner() -> Result<(), String> {
         // Without robustBufferAccess2 (MoltenVK: Metal has no buffer robustness) a write past a
         // binding lands in whatever memory follows it, where the hardware drops it; the
         // translator then checks each access itself (`rdna::translate::SOFT_BOUNDS`).
-        // Opt-in (`DS_SOFT_BOUNDS=1`) for now: MoltenVK's buffer sizes behind OpArrayLength are
-        // wrong for some bindings (2026-12-07: every read of them gave 0 and the picture went
-        // black), so the checks wait for the runtime's own binding ranges.
-        let _ = r2_supported.robust_buffer_access2;
-        let soft_bounds = std::env::var("DS_SOFT_BOUNDS").ok().as_deref() == Some("1");
+        // (The checks use each resource's bound bytes from its resource info, not
+        // OpArrayLength: MoltenVK's buffer sizes behind it were wrong for some bindings.)
+        let soft_bounds = match std::env::var("DS_SOFT_BOUNDS").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => r2_supported.robust_buffer_access2 == 0,
+        };
         rdna::translate::SOFT_BOUNDS.store(soft_bounds, std::sync::atomic::Ordering::Relaxed);
 
         rdna::translate::PV_DERIVATIVES.store(std::env::var("DS_PV_DERIVATIVES").ok().as_deref() == Some("1"), std::sync::atomic::Ordering::Relaxed);
