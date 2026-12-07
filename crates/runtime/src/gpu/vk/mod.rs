@@ -1,6 +1,8 @@
 //! Vulkan device context shared by the renderer and the presenter.
 
 pub mod defer;
+#[cfg(target_os = "linux")]
+pub mod dmabuf;
 pub mod framewatch;
 pub mod pbin;
 pub mod present;
@@ -41,6 +43,11 @@ pub struct Ctx {
     pub max_push: u32,
     /// VK_EXT_external_memory_host (zero-copy access to guest memory).
     pub ext_host: Option<ash::ext::external_memory_host::Device>,
+    /// VK_KHR_external_memory_fd with VK_EXT_external_memory_dma_buf (Linux): guest
+    /// section memory imported as a udmabuf dma-buf where the host-pointer import is
+    /// refused (amdgpu accepts only anonymous memory there: `dmabuf`).
+    #[cfg(target_os = "linux")]
+    pub ext_fd: Option<ash::khr::external_memory_fd::Device>,
     /// VK_NV_device_diagnostic_checkpoints (DS_GPU_CHECKPOINTS=1): markers
     /// read back after a device loss.
     pub checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
@@ -604,6 +611,17 @@ fn init_inner() -> Result<(), String> {
         if host_import {
             dexts.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        #[cfg(target_os = "linux")]
+        let dmabuf_import = {
+            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            let has = |n: &CStr| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+            let ok = dmabuf::wanted() && has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME);
+            if ok {
+                dexts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+                dexts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+            }
+            ok
+        };
         // Exclusive fullscreen under the application's control, and borderless windows the
         // driver may not turn into exclusive mode (`present`); HDR metadata for HDR10 output.
         let dev_exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
@@ -1270,6 +1288,8 @@ fn init_inner() -> Result<(), String> {
             push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
             max_push,
             ext_host: host_import.then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),
+            #[cfg(target_os = "linux")]
+            ext_fd: dmabuf_import.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device)),
             checkpoints: has_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
             exec_props: has_stats.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device)),
             calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
@@ -2447,6 +2467,16 @@ impl Ctx {
     /// The third value is the buffer's GPU address (0 without bufferDeviceAddress).
     pub fn import_host(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         let usage = if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
+        #[cfg(target_os = "linux")]
+        if self.ext_fd.is_some() {
+            return dmabuf::import(self, ptr, size, usage, |u| self.import_host_pointer(ptr, size, u));
+        }
+        self.import_host_pointer(ptr, size, usage)
+    }
+
+    /// `import_host` through VK_EXT_external_memory_host (`usage` complete).
+    #[track_caller]
+    pub(crate) fn import_host_pointer(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         let ext = self.ext_host.as_ref().ok_or("VK_EXT_external_memory_host not available")?;
         let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         unsafe {

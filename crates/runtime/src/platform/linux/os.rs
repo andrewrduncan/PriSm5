@@ -44,6 +44,16 @@ fn prot(p: u32) -> i32 {
 fn writable(p: u32) -> bool {
     prot(p) & libc::PROT_WRITE != 0
 }
+/// The section behind a mapped view: its file and the file offset of the view's
+/// first byte. The descriptor is a duplicate kept for the view's lifetime (the
+/// title closes the section handle once mapped), so the pages can be handed to the
+/// GPU as a dma-buf (`section_pieces`).
+#[derive(Clone)]
+struct Backing {
+    fd: std::sync::Arc<std::os::fd::OwnedFd>,
+    base: usize,
+    off: u64,
+}
 #[derive(Clone)]
 struct Region {
     end: usize,
@@ -52,6 +62,7 @@ struct Region {
     committed: bool,
     mapped: bool,
     watch: bool,
+    backing: Option<Backing>,
 }
 struct Maps {
     regions: BTreeMap<usize, Region>,
@@ -207,6 +218,7 @@ pub unsafe fn VirtualAlloc(
             committed: commit,
             mapped: false,
             watch,
+            backing: None,
         },
     );
     p
@@ -279,6 +291,7 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
                 committed: false,
                 mapped: false,
                 watch: false,
+                backing: None,
             },
         );
         return 1;
@@ -305,6 +318,7 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
                     committed: false,
                     mapped: false,
                     watch: false,
+                    backing: None,
                 },
             );
         } else {
@@ -481,7 +495,8 @@ pub unsafe fn CreateFileMappingW(
     lo: u32,
     _name: *const u16,
 ) -> HANDLE {
-    let fd = unsafe { libc::memfd_create(c"regaliant-section".as_ptr(), libc::MFD_CLOEXEC) };
+    // Sealable: udmabuf only accepts a memfd that cannot shrink (`section_pieces`).
+    let fd = unsafe { libc::memfd_create(c"regaliant-section".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return failure();
     }
@@ -491,6 +506,11 @@ pub unsafe fn CreateFileMappingW(
             libc::close(fd);
         }
         return failure();
+    }
+    // (Best effort: without the seal udmabuf refuses this section and only the
+    // host-pointer import is tried, as before.)
+    unsafe {
+        libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK);
     }
     (fd as usize + 1) as HANDLE
 }
@@ -531,6 +551,15 @@ pub unsafe fn MapViewOfFile3(
         return MEMORY_MAPPED_VIEW_ADDRESS { Value: failure() };
     }
     let s = p as usize;
+    // (A duplicate: the title may close the section handle while the view lives.)
+    let backing = unsafe {
+        let d = libc::fcntl(section as i32 - 1, libc::F_DUPFD_CLOEXEC, 3);
+        (d >= 0).then(|| Backing {
+            fd: std::sync::Arc::new(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(d)),
+            base: s,
+            off,
+        })
+    };
     maps.remove(s, s + size);
     maps.regions.insert(
         s,
@@ -541,9 +570,38 @@ pub unsafe fn MapViewOfFile3(
             committed: true,
             mapped: true,
             watch: false,
+            backing,
         },
     );
     MEMORY_MAPPED_VIEW_ADDRESS { Value: p }
+}
+/// One contiguous piece of section memory behind a guest range: the section's
+/// file, the offset of the piece in it, and its length.
+pub struct SectionPiece {
+    pub fd: std::sync::Arc<std::os::fd::OwnedFd>,
+    pub off: u64,
+    pub len: u64,
+}
+/// The section pieces behind `a..a+n`, in address order, adjacent pieces of one
+/// file merged; `None` when any page of it is not a mapped section view.
+pub fn section_pieces(a: usize, n: usize) -> Option<Vec<SectionPiece>> {
+    let maps = MAPS.lock();
+    let end = a.checked_add(n)?;
+    let mut out: Vec<SectionPiece> = Vec::new();
+    let mut at = a;
+    while at < end {
+        let (_, r) = maps.find(at)?;
+        let b = r.backing.as_ref().filter(|_| r.mapped)?;
+        let stop = r.end.min(end);
+        let off = b.off + (at - b.base) as u64;
+        let len = (stop - at) as u64;
+        match out.last_mut() {
+            Some(l) if std::sync::Arc::ptr_eq(&l.fd, &b.fd) && l.off + l.len == off => l.len += len,
+            _ => out.push(SectionPiece { fd: b.fd.clone(), off, len }),
+        }
+        at = stop;
+    }
+    Some(out)
 }
 /// Give the upper half its own allocation base so UnmapViewOfFile2 can
 /// release either half independently. The caller holds the guest VMA lock.
@@ -612,6 +670,7 @@ pub unsafe fn UnmapViewOfFile2(
                 protection: PAGE_NOACCESS,
                 committed: false,
                 mapped: false,
+                backing: None,
                 ..r
             },
         );
