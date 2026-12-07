@@ -47,6 +47,11 @@ pub fn wanted() -> bool {
 
 /// Set once dma-bufs took over from failing host-pointer imports (`Auto`).
 static PREFER: AtomicBool = AtomicBool::new(false);
+/// Whether guest memory goes to the GPU as dma-bufs (then every live import is in every
+/// submission's buffer list: `exec::import_cap`).
+pub fn active() -> bool {
+    policy() == Policy::DmaBuf || PREFER.load(Ordering::Relaxed)
+}
 pub static IMPORTS: AtomicU64 = AtomicU64::new(0);
 pub static FAILS: AtomicU64 = AtomicU64::new(0);
 
