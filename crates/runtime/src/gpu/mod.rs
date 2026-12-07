@@ -2293,6 +2293,7 @@ pub mod uiscale;
 pub mod verify;
 #[cfg(unix)]
 pub mod scatter_check;
+pub mod hal;
 pub mod vk;
 pub mod xwait;
 pub mod census;

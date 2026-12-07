@@ -53,6 +53,7 @@
 //! here would. Pages another armed through the host (front end 2) are
 //! joined, not taken for read-only to the guest (`host_mark`).
 
+use crate::gpu::hal;
 use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
@@ -4875,8 +4876,8 @@ fn make_marks() -> Result<(), String> {
         let header: Vec<u8> = [0u32, 1, 1, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
         one_off(|cmd| unsafe {
             c.device.cmd_fill_buffer(cmd, buf, 0, vk::WHOLE_SIZE, 0);
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
             c.device.cmd_update_buffer(cmd, buf, rdna::kernels::MARK_LIST_AT as u64 * 4, &header);
         })?;
         Ok(buf)
@@ -4962,8 +4963,8 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
                 c.device.cmd_fill_buffer(cmd, b, k * page, page.min(MARK_BYTES - k * page), 0);
             }
         }
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         for &b in &bufs {
             c.device.cmd_update_buffer(cmd, b, rdna::kernels::MARK_LIST_AT as u64 * 4, &header);
         }

@@ -12,6 +12,7 @@
 //!
 //! Enabled with `DS_GPU=1` (dispatches are otherwise only decoded).
 
+use crate::gpu::hal;
 use crate::gpu::vk::FreeTracked as _;
 use super::cp::{Cp, Space};
 use super::shaders::{self, Prepared, Resolved};
@@ -5400,9 +5401,9 @@ fn finish_main(cmd: vk::CommandBuffer, bq: vk::QueryPool, has_pre: bool) {
                 c.device.cmd_reset_query_pool(cmd, bq, BQ_PRE, 2);
             }
         }
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::HOST_READ);
         super::vk::defer::seam_mark(cmd, super::vk::defer::SEAM_TAIL, true);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::HOST, &[mb], &[]);
         super::vk::defer::seam_mark(cmd, super::vk::defer::SEAM_TAIL, false);
         c.device.end_command_buffer(cmd).ok();
     }
@@ -5884,10 +5885,8 @@ fn global_barrier(cmd: vk::CommandBuffer) {
         let l = std::panic::Location::caller();
         *BARRIER_SITES.lock().get_or_insert_with(HashMap::new).entry((l.file(), l.line())).or_default() += 1;
     }
-    let mb = vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-    unsafe { ctx().device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
+    let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[mb], &[]);
 }
 
 /// SGPR data ring space per slot.
@@ -15578,8 +15577,8 @@ impl Exec {
         let d = &ctx().device;
         let cmd = self.cmd();
         unsafe {
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             for &(image, format) in images {
                 let range = vk::ImageSubresourceRange { aspect_mask: super::images::aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
                 if super::images::is_depth(format) {
@@ -15588,8 +15587,8 @@ impl Exec {
                     d.cmd_clear_color_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
                 }
             }
-            let a = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[a], &[], &[]);
+            let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
         }
         if seg_stamps() {
             self.barrier();
@@ -16802,8 +16801,8 @@ impl Exec {
         unsafe {
             c.device.cmd_copy_buffer(cmd, counters, buf, &[vk::BufferCopy { src_offset: 0, dst_offset: at, size: 8 }]);
             if rec != 0 {
-                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
             }
         }
         out
@@ -16946,8 +16945,8 @@ impl Exec {
         // Ranges an earlier gather left marks in, by range (after the list:
         // its pages' records come first).
         if !regather.is_empty() {
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-            unsafe { c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
+            let mb = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::COMPUTE, &[mb], &[]);
             const PART: u64 = 1 << 20;
             for &(a, e) in &regather {
                 let n_all = (e - a) / res::PAGE;
@@ -16961,10 +16960,8 @@ impl Exec {
                 }
             }
         }
-        unsafe {
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
-        }
+        let mb = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::HOST_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::HOST, &[mb], &[]);
         let base = optr as usize;
         let action: Action = Box::new(move || {
             let out = base as *const u32;
@@ -17974,9 +17971,7 @@ impl Exec {
         self.end_rendering_then_barrier();
         let c = ctx();
         let cmd = self.cmd();
-        let transfer = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::TRANSFER_READ)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+        let transfer = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE | hal::Access::TRANSFER_READ, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
         let mut first = true;
         for d in &copies {
             let row = d.width as u64 * d.texel as u64;
@@ -17987,7 +17982,7 @@ impl Exec {
                     let h = band.min(d.height - y);
                     if !first {
                         // The buffer's previous band is read out before it is overwritten.
-                        unsafe { c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[transfer], &[], &[]) };
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
                     }
                     first = false;
                     let region = |aspect| vk::BufferImageCopy {
@@ -18000,7 +17995,7 @@ impl Exec {
                     };
                     unsafe {
                         c.device.cmd_copy_image_to_buffer(cmd, d.src, vk::ImageLayout::GENERAL, buf, &[region(vk::ImageAspectFlags::COLOR)]);
-                        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[transfer], &[], &[]);
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
                         c.device.cmd_copy_buffer_to_image(cmd, buf, d.dst, vk::ImageLayout::GENERAL, &[region(vk::ImageAspectFlags::DEPTH)]);
                     }
                     y += h;
@@ -18094,13 +18089,13 @@ impl Exec {
                 // execution dependency a fill may overtake the copy and the title reads "nothing
                 // sampled" for every bank; the validation layer's synchronization check reported
                 // it every frame, 2026-11-24.)
-                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[]);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[], &[]);
                 let m = super::lodstats::MIN_BYTES;
                 d.cmd_fill_buffer(cmd, fx.lodstats, 0, m, 15);
                 d.cmd_fill_buffer(cmd, fx.lodstats, m, bytes - m, 0);
             }
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
         }
         self.barrier();
     }
@@ -19002,12 +18997,12 @@ impl Exec {
             // which it does not hold later work back for (as on the console);
             // later transfers wait for it. A wait on it in this batch orders
             // the work after it (`order_after_open_writes`).
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
             unsafe {
                 // (Right after front end 2's write-back none: its last
                 // barrier holds all later work, its first all earlier work.)
                 if super::tune::skip_barriers() & 256 == 0 && !after_scatter {
-                    ctx().device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
                 } else if after_scatter {
                     EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
                 }
@@ -19016,7 +19011,7 @@ impl Exec {
                 // Diagnosis (`tune skip_copies` 1024, timing only): written
                 // twice, with a barrier between (what one more costs).
                 if super::tune::skip_copies() & 1024 != 0 {
-                    ctx().device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
                     ctx().device.cmd_update_buffer(cmd, buffer, a - start, &raw);
                 }
             }
@@ -23095,8 +23090,8 @@ impl Exec {
                                     if let Some((check, rb)) = verify::shared_check((sh.guest, sh.range), sh.range) {
                                         c.device.cmd_copy_buffer(self.cmd(), sh.host, rb, &[vk::BufferCopy { src_offset: sh.host_off, dst_offset: 0, size: sh.range }]);
                                         c.device.cmd_copy_buffer(self.cmd(), buf, rb, &[vk::BufferCopy { src_offset: at, dst_offset: sh.range, size: sh.range }]);
-                                        let hb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-                                        c.device.cmd_pipeline_barrier(self.cmd(), vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[hb], &[], &[]);
+                                        let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                                        hal::Cmd::raw(self.cmd()).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
                                         self.checks.push(check);
                                     }
                                 }
@@ -23107,8 +23102,8 @@ impl Exec {
                             }
                         }
                     }
-                    let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-                    c.device.cmd_pipeline_barrier(self.cmd(), vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ);
+                    hal::Cmd::raw(self.cmd()).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                     for sh in &fresh {
                         let r = vk::BufferCopy { src_offset: sh.pristine_off, dst_offset: sh.shadow_off, size: sh.range };
                         c.device.cmd_copy_buffer(self.cmd(), self.shadow(), self.shadow(), &[r]);
@@ -23119,8 +23114,8 @@ impl Exec {
                         c.device.cmd_copy_buffer(self.cmd(), sh.host, self.shadow(), &[r]);
                     }
                 }
-                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-                c.device.cmd_pipeline_barrier(self.cmd(), vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
+                hal::Cmd::raw(self.cmd()).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[mb], &[]);
             } }
         }
         stamp(1);

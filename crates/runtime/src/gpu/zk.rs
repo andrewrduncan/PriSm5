@@ -23,6 +23,7 @@
 //! (diagnosis): pages left out are read and their non-zero dwords counted (status line): a
 //! writer that left a bit set.
 
+use crate::gpu::hal;
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use super::vk::ctx;
 use ash::vk;
@@ -187,8 +188,8 @@ fn record_clear_pages(cmd: vk::CommandBuffer, z: &Zk, p0: u64, p1: u64) {
     let (w0, w1) = (p0 / 32, p1.div_ceil(32));
     unsafe {
         ctx().device.cmd_fill_buffer(cmd, z.bits, w0 * 4, (w1 - w0) * 4, 0);
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-        ctx().device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[mb], &[]);
     }
 }
 
@@ -301,18 +302,18 @@ pub fn record_store(cmd: vk::CommandBuffer, dst: u64, base: u64, len: u64) -> Op
         .collect();
     let c = ctx();
     unsafe {
-        let before = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[before], &[], &[]);
+        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::COMPUTE, &[before], &[]);
         c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, z.pipeline);
         c.device.cmd_push_constants(cmd, z.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
         c.device.cmd_dispatch(cmd, groups, 1, 1);
-        let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_READ);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
+        let after = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::ALL | hal::Stages::HOST, &[after], &[]);
         if STATS[0].fetch_add(1, Ordering::Relaxed) % COUNTER_COPY_EVERY == COUNTER_COPY_EVERY - 1 {
             let bytes = 4 * rdna::kernels::ZERO_STORE_COUNTERS as u64;
             c.device.cmd_copy_buffer(cmd, z.counters, z.readback, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
         }
     }
     STATS[1].fetch_add(len, Ordering::Relaxed);
