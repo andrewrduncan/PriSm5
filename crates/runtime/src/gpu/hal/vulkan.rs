@@ -4,7 +4,7 @@
 //! (`gpu::vk::defer`) may have replaced, so moving a call site onto `hal` changes nothing about how
 //! the command is recorded or replayed.
 
-use super::{Access, Aspects, ImageBarrier, Layout, MemoryBarrier, Stages, Subresources};
+use super::{Access, Aspects, Format, ImageBarrier, Layout, MemoryBarrier, Stages, Subresources};
 use ash::vk;
 
 /// An image (a transparent `VkImage` until the image area moves onto `hal`).
@@ -154,6 +154,15 @@ pub fn from_vk_subresources(r: vk::ImageSubresourceRange) -> Subresources {
     Subresources { aspects: from_vk_aspects(r.aspect_mask), base_level: r.base_mip_level, levels: r.level_count, base_layer: r.base_array_layer, layers: r.layer_count }
 }
 
+/// The Vulkan format (`Format` is numbered as `VkFormat`).
+pub const fn format(f: Format) -> vk::Format {
+    vk::Format::from_raw(f.as_raw())
+}
+
+pub const fn from_vk_format(f: vk::Format) -> Format {
+    Format::from_raw(f.as_raw())
+}
+
 pub fn layout(l: Layout) -> vk::ImageLayout {
     match l {
         Layout::Undefined => vk::ImageLayout::UNDEFINED,
@@ -179,5 +188,12 @@ mod tests {
         assert_eq!(stages(Stages::TRANSFER | Stages::HOST), vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST);
         assert_eq!(subresources(Subresources::COLOR).layer_count, vk::REMAINING_ARRAY_LAYERS);
         assert_eq!(subresources(Subresources::COLOR).level_count, vk::REMAINING_MIP_LEVELS);
+    }
+
+    #[test]
+    fn formats_are_numbered_as_vulkan() {
+        for f in Format::ALL {
+            assert_eq!(format!("{:?}", format(*f)), f.name().unwrap());
+        }
     }
 }

@@ -550,14 +550,14 @@ fn save_readbacks(rows: Vec<Readback>, n: u64, params: &Params, current_id: u64,
                 if let Err(e) = std::fs::write(p.join(format!("{}.raw", r.name)), raw) {
                     crate::warn!("FG input dump: {e}");
                 }
-                if let Some(rgba) = crate::gpu::images::to_rgba8(format, raw) {
+                if let Some(rgba) = crate::gpu::images::to_rgba8(crate::gpu::hal::vulkan::from_vk_format(format), raw) {
                     let _ = std::fs::write(
                         p.join(format!("{}.png", r.name)),
                         crate::gpu::png::encode_opaque(r.desc.width, r.desc.height, &rgba),
                     );
                 }
             }
-            manifest.push(serde_json::json!({"name":r.name,"width":r.desc.width,"height":r.desc.height,"format":format.as_raw(),"format_name":format!("{format:?}"),"bytes":r.bytes,"stats":crate::gpu::images::float_stats(format,raw),"image_handle":r.desc.image}));
+            manifest.push(serde_json::json!({"name":r.name,"width":r.desc.width,"height":r.desc.height,"format":format.as_raw(),"format_name":format!("{format:?}"),"bytes":r.bytes,"stats":crate::gpu::images::float_stats(crate::gpu::hal::vulkan::from_vk_format(format),raw),"image_handle":r.desc.image}));
             let d = &ctx().device;
             d.destroy_buffer(r.buffer, None);
             d.unmap_memory(r.memory);
@@ -895,7 +895,7 @@ pub fn capture_hudless(cmd: v::CommandBuffer, target: crate::gpu::images::Target
     captured.hudless = Some(hud);
     captured.linear = matches!(
         target.format,
-        v::Format::R8G8B8A8_SRGB | v::Format::B8G8R8A8_SRGB
+        crate::gpu::hal::Format::R8G8B8A8_SRGB | crate::gpu::hal::Format::B8G8R8A8_SRGB
     );
     if captured.id <= 4 {
         crate::info!(

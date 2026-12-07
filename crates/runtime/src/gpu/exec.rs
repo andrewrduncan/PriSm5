@@ -9561,7 +9561,7 @@ fn pending_for(keys: &[super::images::ImageKey]) -> bool {
 /// Clear color of a DCC fast-clear code (gfx10: 00 -> 0000, 40 -> 0001,
 /// 80 -> 1110, C0 -> 1111, RGBA; 20 -> the CLEAR_WORD registers; FF:
 /// uncompressed, nothing to clear). Codes from Mesa radeonsi si_clear.c.
-fn dcc_clear_color(code: u32, format: vk::Format, words: [u32; 2]) -> Result<Option<vk::ClearColorValue>, String> {
+fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Option<vk::ClearColorValue>, String> {
     let f = |v: [f32; 4]| Some(vk::ClearColorValue { float32: v });
     match code {
         0x00 => Ok(f([0.0, 0.0, 0.0, 0.0])),
@@ -9574,9 +9574,9 @@ fn dcc_clear_color(code: u32, format: vk::Format, words: [u32; 2]) -> Result<Opt
         0x10 | 0x20 => {
             let h = |x: u32| super::images::half_to_f32(x as u16);
             match format {
-                vk::Format::R16G16B16A16_SFLOAT => Ok(f([h(words[0]), h(words[0] >> 16), h(words[1]), h(words[1] >> 16)])),
-                vk::Format::R32_SFLOAT => Ok(f([f32::from_bits(words[0]), 0.0, 0.0, 0.0])),
-                vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
+                hal::Format::R16G16B16A16_SFLOAT => Ok(f([h(words[0]), h(words[0] >> 16), h(words[1]), h(words[1] >> 16)])),
+                hal::Format::R32_SFLOAT => Ok(f([f32::from_bits(words[0]), 0.0, 0.0, 0.0])),
+                hal::Format::R8G8B8A8_UNORM | hal::Format::R8G8B8A8_SRGB => {
                     let u = |s: u32| ((words[0] >> s) & 0xFF) as f32 / 255.0;
                     Ok(f([u(0), u(8), u(16), u(24)]))
                 }
@@ -15566,7 +15566,7 @@ impl Exec {
     /// Clears images to zero in the batch being recorded (after the fill of
     /// their memory recorded just before: `Images::zero_filled`), between
     /// barriers.
-    fn clear_images_zero(&mut self, images: &[(vk::Image, vk::Format)]) {
+    fn clear_images_zero(&mut self, images: &[(vk::Image, hal::Format)]) {
         self.begin();
         self.end_rendering();
         // (`DS_PROFILE_GPU_STAMPS=seg`: the clears timed apart, a barrier-only segment by its
@@ -20320,7 +20320,7 @@ impl Exec {
 
     /// Its notes of a buffer fill of `v` over [base, base+len) recorded in
     /// place; the GPU-owned images a zero fill clears (`zero_filled`).
-    fn held_fill(&mut self, base: u64, len: u64, v: u32) -> Vec<(vk::Image, vk::Format)> {
+    fn held_fill(&mut self, base: u64, len: u64, v: u32) -> Vec<(vk::Image, hal::Format)> {
         let zero = v == 0 && super::tune::zero_fill_clears();
         let r = [(base, len)];
         let (clears, over, zeroed) = super::images::with(|im| {
@@ -21205,7 +21205,7 @@ impl Exec {
                         Some((view, image)) => {
                             bound.imgs.push((b.binding, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }));
                             bound.images.push(image);
-                            if super::images::vk_format(t.format) == Some(vk::Format::R8_UINT) {
+                            if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
                                 bound.stencil_views.push(image);
                             }
                         }
@@ -21269,7 +21269,7 @@ impl Exec {
                         bound.images.push(image);
                         if storage {
                             bound.stored.push(image);
-                        } else if super::images::vk_format(t.format) == Some(vk::Format::R8_UINT) {
+                        } else if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
                             bound.stencil_views.push(image);
                         }
                     }

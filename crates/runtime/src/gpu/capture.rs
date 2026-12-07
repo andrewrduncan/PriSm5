@@ -3,6 +3,7 @@
 //! shader program to `<run dir>/shaders/<address>.bin`. Armed with the
 //! `capture` control command or `DS_CAPTURE=<flip number>`.
 
+use crate::gpu::hal;
 use super::cp::{Cp, Space};
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
@@ -570,7 +571,7 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
     if let Some(s) = super::exec::color_surface(cp, 0).ok().flatten() {
         let (x, y) = scaled(x, y, s.width, s.height);
         if x < s.width && y < s.height {
-            if let Ok((raw, fmt)) = super::images::with(|im| -> Result<(Vec<u8>, ash::vk::Format), String> {
+            if let Ok((raw, fmt)) = super::images::with(|im| -> Result<(Vec<u8>, hal::Format), String> {
                 let t = im.target(&s)?;
                 Ok((im.read_back_texel(t.image, t.key.format, ash::vk::ImageAspectFlags::COLOR, x, y)?, t.key.format))
             }) {
@@ -612,7 +613,7 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
     if let Some(s) = super::exec::color_surface(cp, 0).ok().flatten() {
         let dir = crate::run_dir()?.join("draws");
         let _ = std::fs::create_dir_all(&dir);
-        let r = super::images::with(|im| -> Result<(Vec<u8>, u32, u32, ash::vk::Format), String> {
+        let r = super::images::with(|im| -> Result<(Vec<u8>, u32, u32, hal::Format), String> {
             let t = im.target(&s)?;
             let raw = im.read_back(t.image, t.key.format, t.key.width, t.key.height)?;
             Ok((raw, t.key.width, t.key.height, t.key.format))

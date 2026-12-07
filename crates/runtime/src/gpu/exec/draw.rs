@@ -899,9 +899,9 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
     let sinfo = ctx_reg(cp, 0x28044);
     let format = match (zinfo & 3, sinfo & 1) {
         (0, 0) => return None,
-        (1, 0) => vk::Format::D16_UNORM,
-        (3, 0) => vk::Format::D32_SFLOAT,
-        (_, 1) => vk::Format::D32_SFLOAT_S8_UINT,
+        (1, 0) => hal::Format::D16_UNORM,
+        (3, 0) => hal::Format::D32_SFLOAT,
+        (_, 1) => hal::Format::D32_SFLOAT_S8_UINT,
         _ => return None,
     };
     // DB_STENCIL_READ_BASE: the stencil plane lives at its own address.
@@ -1136,7 +1136,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         _ => return None,
     };
     let mrt_mask = ps.map(|p| p.tr.out.mrt_mask).unwrap_or(0);
-    let mut colors = [vk::Format::UNDEFINED.as_raw(); MAX_RT];
+    let mut colors = [hal::Format::UNDEFINED.as_raw(); MAX_RT];
     let mut blend = [0u32; MAX_RT];
     let mut masks = [0u8; MAX_RT];
     let mut any_color = false;
@@ -1159,9 +1159,9 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
     }
     let dformat = match (g.zinfo & 3, g.sinfo & 1) {
         (0, 0) => None,
-        (1, 0) => Some(vk::Format::D16_UNORM),
-        (3, 0) => Some(vk::Format::D32_SFLOAT),
-        (_, 1) => Some(vk::Format::D32_SFLOAT_S8_UINT),
+        (1, 0) => Some(hal::Format::D16_UNORM),
+        (3, 0) => Some(hal::Format::D32_SFLOAT),
+        (_, 1) => Some(hal::Format::D32_SFLOAT_S8_UINT),
         _ => None,
     };
     let (has_z, has_s) = match dformat {
@@ -1189,7 +1189,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         colors,
         blend,
         masks,
-        depth: depth.map(|d| d.as_raw()).unwrap_or(vk::Format::UNDEFINED.as_raw()),
+        depth: depth.map(|d| d.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
         topology_class: class,
         depth_clamp: g.clip & (3 << 26) != 0,
     };
@@ -1776,12 +1776,12 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(key.depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
         let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let ds = vk::PipelineDepthStencilStateCreateInfo::default();
-        let n = key.colors.iter().rposition(|&f| f != vk::Format::UNDEFINED.as_raw()).map(|i| i + 1).unwrap_or(0);
-        let formats: Vec<vk::Format> = key.colors[..n].iter().map(|&f| vk::Format::from_raw(f)).collect();
+        let n = key.colors.iter().rposition(|&f| f != hal::Format::UNDEFINED.as_raw()).map(|i| i + 1).unwrap_or(0);
+        let formats: Vec<hal::Format> = key.colors[..n].iter().map(|&f| hal::Format::from_raw(f)).collect();
         let atts: Vec<vk::PipelineColorBlendAttachmentState> = (0..n)
             .map(|i| {
                 let b = key.blend[i];
-                let enable = b & (1 << 30) != 0 && formats[i] != vk::Format::UNDEFINED;
+                let enable = b & (1 << 30) != 0 && formats[i] != hal::Format::UNDEFINED;
                 let sep = b & (1 << 29) != 0;
                 let (cs, cf, cd) = (b & 0x1F, (b >> 5) & 7, (b >> 8) & 0x1F);
                 let (asrc, af, ad) = if sep { ((b >> 16) & 0x1F, (b >> 21) & 7, (b >> 24) & 0x1F) } else { (cs, cf, cd) };
@@ -1820,10 +1820,12 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
             vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
         ];
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
-        let depth = vk::Format::from_raw(key.depth);
-        let mut rinfo = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats).depth_attachment_format(depth);
+        let depth = hal::Format::from_raw(key.depth);
+        let vk_formats: Vec<vk::Format> = formats.iter().map(|&f| hal::vulkan::format(f)).collect();
+        let vk_depth = hal::vulkan::format(depth);
+        let mut rinfo = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&vk_formats).depth_attachment_format(vk_depth);
         if images::has_stencil(depth) {
-            rinfo = rinfo.stencil_attachment_format(depth);
+            rinfo = rinfo.stencil_attachment_format(vk_depth);
         }
         let gpci = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
@@ -2106,7 +2108,7 @@ impl Exec {
         let texes = super::super::images::with(|im| -> Result<_, String> { Ok((im.upscale_tex(&taa, false, frame)?, im.upscale_tex(&tile, false, frame)?, im.upscale_tex(&tile, true, frame).ok())) });
         let Ok((taa_tex, tile_tex, tile_st)) = texes else { return false };
         let (otw, oth) = (o.0.div_ceil(16), o.1.div_ceil(16));
-        let (cimg, cview) = match upcomp::composite_image(t0.format, o.0, o.1) {
+        let (cimg, cview) = match upcomp::composite_image(hal::vulkan::format(t0.format), o.0, o.1) {
             Ok(v) => v,
             Err(e) => {
                 upcomp::fail(&e);
@@ -2251,7 +2253,7 @@ impl Exec {
         };
         self.end_rendering();
         let cmd = self.cmd();
-        let Some(tg) = framegen::output_targets(cmd, frame, t0.format, t0.width, t0.height) else { return false };
+        let Some(tg) = framegen::output_targets(cmd, frame, hal::vulkan::format(t0.format), t0.width, t0.height) else { return false };
         let (old_view, old_layout) = (bounds[1].imgs[i].2.image_view, bounds[1].imgs[i].2.image_layout);
         bounds[1].imgs[i].2.image_view = tg.empty_view;
         bounds[1].imgs[i].2.image_layout = vk::ImageLayout::GENERAL;
@@ -3207,10 +3209,10 @@ impl Exec {
                     vs: vs.tr.key,
                     ps: ps.as_ref().map(|p| p.tr.key).unwrap_or(0),
                     rect_gs: rect.then(|| rect_gs_mask(vs.tr.out.param_mask, ps.as_ref().map_or(0, |p| p.tr.out.in_mask))),
-                    colors: colors.map(|c| c.map(|t| t.format.as_raw()).unwrap_or(vk::Format::UNDEFINED.as_raw())),
+                    colors: colors.map(|c| c.map(|t| t.format.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw())),
                     blend,
                     masks,
-                    depth: depth.map(|d| d.format.as_raw()).unwrap_or(vk::Format::UNDEFINED.as_raw()),
+                    depth: depth.map(|d| d.format.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
                     topology_class: class,
                     depth_clamp,
                 };

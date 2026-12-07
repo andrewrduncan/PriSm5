@@ -764,7 +764,7 @@ fn present_buffer(b: &DisplayBuffer) {
             // HDR display buffers: the format's color space bits (0x0704: PQ-encoded BT.2020, what
             // the title registers while the output is reported as HDR; SDR has none).
             let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
-            crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer: b.addr });
+            crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format: crate::gpu::hal::vulkan::format(format), layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer: b.addr });
             return;
         }
     }
@@ -979,11 +979,11 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     // and write run on a thread of their own: on this thread they held the
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
-    let read = || -> Result<(Vec<u8>, ash::vk::Format, u32, u32, std::path::PathBuf), String> {
+    let read = || -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32, std::path::PathBuf), String> {
         if crate::gpu::vk::try_ctx().is_none() || !crate::gpu::exec::enabled() {
             return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
         }
-        let (raw, format, w, h) = crate::gpu::images::with(|im| -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
+        let (raw, format, w, h) = crate::gpu::images::with(|im| -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32), String> {
             let (image, format, w, h) = im.rendered_at(b.addr, registered_size(b)).ok_or("nothing was rendered to the buffer")?;
             Ok((im.read_back(image, format, w, h)?, format, w, h))
         })?;
