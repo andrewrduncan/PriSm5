@@ -1142,6 +1142,27 @@ fn init_inner() -> Result<(), String> {
             dexts.push(ash::ext::image_view_min_lod::NAME.as_ptr());
         }
         crate::info!("Vulkan image views clamped to the T# MIN_LOD: {view_min_lod}");
+        // RADV (Mesa 26.3) gives a fragment shader that writes depth, stencil or the sample mask
+        // a PS epilog when depth/stencil test enable is dynamic (core in Vulkan 1.3, used here),
+        // but creates its epilog cache only when extendedDynamicState (or GPL, shader objects,
+        // some EDS3 states) is enabled as a feature: the first such draw called through a null
+        // `cache->ops->hash` in `radv_shader_part_cache_get` on the submission thread (the
+        // shader-preparation tour, 2026-12-07, RX 9070 XT). Enabling the feature creates the
+        // cache; nothing else changes. `DS_EDS_FEATURE=0` leaves it off.
+        let eds = cfg!(target_os = "linux")
+            && std::env::var("DS_EDS_FEATURE").ok().as_deref() != Some("0")
+            && instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::extended_dynamic_state::NAME)
+            && {
+                let mut f = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+                instance.get_physical_device_features2(pdev, &mut f2);
+                f.extended_dynamic_state != 0
+            };
+        let mut eds_f = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
+        if eds {
+            dexts.push(ash::ext::extended_dynamic_state::NAME.as_ptr());
+        }
+        crate::info!("Vulkan extendedDynamicState feature enabled (RADV PS epilog cache): {eds}");
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
             .enabled_extension_names(&dexts)
@@ -1169,6 +1190,9 @@ fn init_inner() -> Result<(), String> {
         }
         if view_min_lod {
             dci = dci.push_next(&mut vml);
+        }
+        if eds {
+            dci = dci.push_next(&mut eds_f);
         }
         if has_stats {
             dci = dci.push_next(&mut stats_f);
