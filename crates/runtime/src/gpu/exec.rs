@@ -3153,8 +3153,10 @@ const EVICT_MIN_FLIPS: u32 = 120;
 fn import_cap() -> usize {
     static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let fixed = *CAP.get_or_init(|| std::env::var("DS_IMPORT_MAX").ok().and_then(|v| v.trim().parse().ok()));
+    // (Windows sharing dma-buf chunks share their memory objects: the count of windows is no
+    // longer the count of buffers in each submission, `dmabuf::chunk_bytes`.)
     #[cfg(target_os = "linux")]
-    let default = if super::vk::dmabuf::active() { 512 } else { 0 };
+    let default = if super::vk::dmabuf::active() && super::vk::dmabuf::chunk_bytes() == 0 { 512 } else { 0 };
     #[cfg(not(target_os = "linux"))]
     let default = 0;
     fixed.unwrap_or(default)

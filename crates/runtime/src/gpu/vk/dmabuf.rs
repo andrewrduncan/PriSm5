@@ -100,8 +100,214 @@ fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
     Ok(unsafe { OwnedFd::from_raw_fd(r) })
 }
 
-/// Imports `ptr..ptr+size` as a dma-buf buffer (`usage` complete).
+
+// --- Shared chunks ---------------------------------------------------------------------------
+//
+// RADV puts every imported memory object in every submission's buffer list (an imported buffer
+// is never local: `radv_amdgpu_winsys_bo_make_resident` adds it to the winsys' global list), and
+// the kernel locks, validates and fences each of them at each submission. One dma-buf per import
+// window made that thousands of buffers in a busy session (3,961 in the shader-preparation tour,
+// the submission thread 97% in the kernel at ~10 fps). The list holds memory objects, not
+// buffers, so the windows of one section now share memory: one dma-buf per `chunk_bytes()`
+// stretch of a section's file, imported once, each window a VkBuffer bound into it at its
+// offset. The windows keep their own buffers, addresses and lifetimes; the chunk's memory is
+// freed with its last window (`release_shared`). A window across a chunk boundary, or over more
+// than one section piece, is imported alone as before.
+
+/// Chunk size (`DS_DMABUF_CHUNK_MIB`, a power of two of 4-1024 MiB; 0: one dma-buf per window).
+/// Every page of a chunk with a window in it is pinned, so larger chunks mean fewer buffers in
+/// each submission and more pinned memory.
+pub fn chunk_bytes() -> u64 {
+    static C: OnceLock<u64> = OnceLock::new();
+    *C.get_or_init(|| {
+        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64);
+        if mib == 0 || !mib.is_power_of_two() || !(4..=1024).contains(&mib) {
+            if mib != 0 {
+                crate::warn!("gpu: DS_DMABUF_CHUNK_MIB={mib} is not a power of two of 4-1024: one dma-buf per import window");
+            }
+            0
+        } else {
+            mib << 20
+        }
+    })
+}
+
+struct Chunk {
+    mem: vk::DeviceMemory,
+    ty: u32,
+    refs: u64,
+    len: u64,
+}
+
+/// (section file's device, inode, chunk index)
+type ChunkKey = (u64, u64, u64);
+
+#[derive(Default)]
+struct Chunks {
+    by_key: std::collections::HashMap<ChunkKey, Chunk>,
+    by_mem: std::collections::HashMap<u64, ChunkKey>,
+}
+
+static CHUNKS: parking_lot::Mutex<Option<Chunks>> = parking_lot::Mutex::new(None);
+/// [chunks made, chunks freed, windows bound into chunks, windows imported alone]
+pub static CHUNK_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The live chunks, the windows bound into them and their bytes (diagnostics).
+pub fn chunk_census() -> (usize, u64, u64) {
+    let g = CHUNKS.lock();
+    g.as_ref().map_or((0, 0, 0), |c| (c.by_key.len(), c.by_key.values().map(|k| k.refs).sum(), c.by_key.values().map(|k| k.len).sum()))
+}
+
+/// `FreeTracked::free_tracked` of `mem`: true when `mem` is a shared chunk that other windows
+/// still use (the caller frees nothing); false when the caller frees it (not a chunk, or the
+/// chunk's last window: its entry is gone now).
+pub fn release_shared(mem: vk::DeviceMemory) -> bool {
+    let raw = vk::Handle::as_raw(mem);
+    let mut g = CHUNKS.lock();
+    let Some(c) = g.as_mut() else { return false };
+    let Some(&key) = c.by_mem.get(&raw) else { return false };
+    let ch = c.by_key.get_mut(&key).expect("chunk of a listed memory");
+    ch.refs -= 1;
+    if ch.refs > 0 {
+        return true;
+    }
+    c.by_key.remove(&key);
+    c.by_mem.remove(&raw);
+    CHUNK_STATS[1].fetch_add(1, Ordering::Relaxed);
+    false
+}
+
+fn udmabuf_list(items: &[(i32, u64, u64)]) -> Result<OwnedFd, String> {
+    let dev = device()?;
+    let mut words: Vec<u64> = Vec::with_capacity(1 + items.len() * 3);
+    words.push(UDMABUF_FLAGS_CLOEXEC as u64 | (items.len() as u64) << 32);
+    for &(fd, off, len) in items {
+        words.push(fd as u32 as u64);
+        words.push(off);
+        words.push(len);
+    }
+    let r = unsafe { libc::ioctl(dev, UDMABUF_CREATE_LIST, words.as_mut_ptr()) };
+    if r < 0 {
+        return Err(format!("udmabuf over {} piece(s): {}", items.len(), std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(r) })
+}
+
+/// `ptr..ptr+size` as a buffer bound into its section chunk's shared memory; None when it
+/// cannot be (not one section piece, across a chunk boundary, alignment or memory type).
+fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<Option<(vk::Buffer, vk::DeviceMemory, u64)>, String> {
+    let cb = chunk_bytes();
+    if cb == 0 {
+        return Ok(None);
+    }
+    let Some(pieces) = crate::platform::os::section_pieces(ptr as usize, size as usize) else { return Ok(None) };
+    let [p] = &pieces[..] else { return Ok(None) };
+    let k = p.off / cb;
+    let chunk_off = k * cb;
+    if p.off + p.len > chunk_off + cb {
+        return Ok(None);
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(p.fd.as_raw_fd(), &mut st) } != 0 {
+        return Ok(None);
+    }
+    let file_len = (st.st_size as u64) & !4095;
+    let chunk_len = cb.min(file_len.saturating_sub(chunk_off));
+    if chunk_len == 0 || p.off + p.len > chunk_off + chunk_len {
+        return Ok(None);
+    }
+    let ht = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let ext = c.ext_fd.as_ref().ok_or("VK_EXT_external_memory_dma_buf not enabled")?;
+    unsafe {
+        let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
+        let bi = c.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ebi);
+        let buf = c.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+        let req = c.device.get_buffer_memory_requirements(buf);
+        let offset = p.off - chunk_off;
+        if req.alignment > 1 && offset % req.alignment != 0 || req.size > chunk_len - offset {
+            c.device.destroy_buffer(buf, None);
+            return Ok(None);
+        }
+        let key: ChunkKey = (st.st_dev as u64, st.st_ino as u64, k);
+        let mut g = CHUNKS.lock();
+        let chunks = g.get_or_insert_with(Chunks::default);
+        if !chunks.by_key.contains_key(&key) {
+            let fd = match udmabuf_list(&[(p.fd.as_raw_fd(), chunk_off, chunk_len)]) {
+                Ok(f) => f,
+                Err(e) => {
+                    c.device.destroy_buffer(buf, None);
+                    return Err(e);
+                }
+            };
+            let mut props = vk::MemoryFdPropertiesKHR::default();
+            let r = (ext.fp().get_memory_fd_properties_khr)(c.device.handle(), ht, fd.as_raw_fd(), &mut props);
+            if r != vk::Result::SUCCESS {
+                c.device.destroy_buffer(buf, None);
+                return Err(format!("vkGetMemoryFdPropertiesKHR: {r}"));
+            }
+            let bits = req.memory_type_bits & props.memory_type_bits;
+            let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let ty = c
+                .memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED)
+                .or_else(|| c.memory_type(bits, hv))
+                .or_else(|| c.memory_type(bits, vk::MemoryPropertyFlags::empty()));
+            let Some(ty) = ty else {
+                c.device.destroy_buffer(buf, None);
+                return Ok(None);
+            };
+            let raw = fd.into_raw_fd();
+            let mut imp = vk::ImportMemoryFdInfoKHR::default().handle_type(ht).fd(raw);
+            let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(chunk_len).memory_type_index(ty).push_next(&mut imp);
+            let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
+            let mem = match c.device.allocate_memory(&ai, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    libc::close(raw);
+                    c.device.destroy_buffer(buf, None);
+                    return Err(format!("vkAllocateMemory(dma-buf chunk {chunk_len:#x}): {e}"));
+                }
+            };
+            track_mem(mem, Some("guest memory imports"), std::panic::Location::caller(), chunk_len, c.is_local(ty));
+            chunks.by_mem.insert(vk::Handle::as_raw(mem), key);
+            chunks.by_key.insert(key, Chunk { mem, ty, refs: 0, len: chunk_len });
+            let made = CHUNK_STATS[0].fetch_add(1, Ordering::Relaxed);
+            if made < 4 || made.is_power_of_two() {
+                crate::info!("gpu: dma-buf chunk {} made ({} MiB of section inode {} at {chunk_off:#x}); {} live", made + 1, chunk_len >> 20, st.st_ino, chunks.by_key.len());
+            }
+        }
+        let ch = chunks.by_key.get_mut(&key).expect("chunk");
+        if req.memory_type_bits & (1 << ch.ty) == 0 {
+            c.device.destroy_buffer(buf, None);
+            return Ok(None);
+        }
+        if let Err(e) = c.device.bind_buffer_memory(buf, ch.mem, offset) {
+            c.device.destroy_buffer(buf, None);
+            return Err(format!("bind a window into its dma-buf chunk: {e}"));
+        }
+        ch.refs += 1;
+        let mem = ch.mem;
+        drop(g);
+        CHUNK_STATS[2].fetch_add(1, Ordering::Relaxed);
+        let va = if c.device_addresses { c.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
+        Ok(Some((buf, mem, va)))
+    }
+}
+
+/// Imports `ptr..ptr+size` as a dma-buf buffer (`usage` complete): bound into its section
+/// chunk where it can be (`import_chunked`), else a dma-buf of its own.
 fn import_dmabuf(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+    match import_chunked(c, ptr, size, usage) {
+        Ok(Some(r)) => return Ok(r),
+        Ok(None) => {}
+        Err(e) => {
+            static WARNED: AtomicU64 = AtomicU64::new(0);
+            if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::warn!("gpu: dma-buf chunk import of {ptr:#x}+{size:#x} failed ({e}); a dma-buf of its own instead");
+            }
+        }
+    }
+    CHUNK_STATS[3].fetch_add(1, Ordering::Relaxed);
     let ext = c.ext_fd.as_ref().ok_or("VK_EXT_external_memory_dma_buf not enabled")?;
     let fd = create(ptr, size)?;
     let ht = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;

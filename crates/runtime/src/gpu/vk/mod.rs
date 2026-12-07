@@ -1612,6 +1612,11 @@ pub trait FreeTracked {
 
 impl FreeTracked for ash::Device {
     unsafe fn free_tracked(&self, mem: vk::DeviceMemory, cb: Option<&vk::AllocationCallbacks<'_>>) {
+        // (A dma-buf chunk other import windows still use: `dmabuf::release_shared`.)
+        #[cfg(target_os = "linux")]
+        if mem != vk::DeviceMemory::null() && dmabuf::release_shared(mem) {
+            return;
+        }
         if mem != vk::DeviceMemory::null() {
             if let Some(m) = TRACKED.lock().as_mut() {
                 m.remove(&vk::Handle::as_raw(mem));
