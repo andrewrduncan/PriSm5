@@ -653,7 +653,7 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn clipboard_text() -> Option<String> {
     unsafe {
         let p = sdl3::sys::clipboard::SDL_GetClipboardText();

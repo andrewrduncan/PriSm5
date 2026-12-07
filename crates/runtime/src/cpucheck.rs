@@ -195,9 +195,9 @@ mod tests {
             a.ret().unwrap();
             #[cfg(windows)]
             let mem = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as *mut u8;
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             let allocation = crate::platform::vm::Reservation::new_at(0, 4096).unwrap();
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             let mem = {
                 allocation.protect(0, 4096, crate::platform::vm::READ | crate::platform::vm::WRITE | crate::platform::vm::EXEC).unwrap();
                 allocation.base() as *mut u8

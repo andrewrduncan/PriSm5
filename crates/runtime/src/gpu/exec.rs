@@ -1479,7 +1479,7 @@ const PIPE_VRAM_EACH: u64 = 180_000;
 /// less every process's commit), and the limit.
 /// (Linux has no commit limit to run out of: the kernel overcommits, and its free memory leaves
 /// out the page cache, so a guard on it would let pipelines go for nothing. None there.)
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn commit_left() -> Option<(u64, u64)> {
     None
 }
@@ -3155,10 +3155,7 @@ fn import_cap() -> usize {
     let fixed = *CAP.get_or_init(|| std::env::var("DS_IMPORT_MAX").ok().and_then(|v| v.trim().parse().ok()));
     // (Windows sharing dma-buf chunks share their memory objects: the count of windows is no
     // longer the count of buffers in each submission, `dmabuf::chunk_bytes`.)
-    #[cfg(target_os = "linux")]
-    let default = if super::vk::dmabuf::active() && super::vk::dmabuf::chunk_bytes() == 0 { 512 } else { 0 };
-    #[cfg(not(target_os = "linux"))]
-    let default = 0;
+    let default = super::vk::hostmem::default_import_cap();
     fixed.unwrap_or(default)
 }
 
@@ -5734,7 +5731,7 @@ static LAST_MAIN_SUBMITTED: AtomicU64 = AtomicU64::new(0);
 
 // Linux FG snapshot retirement uses the sequence of already-numbered driver replay.
 // Immediate recording (including an early defer flush) deliberately returns None.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) mod replay_completion {
     thread_local! {
         static SEQUENCE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -5756,7 +5753,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
     if specs.is_empty() || DEVICE_LOST.load(Ordering::Relaxed) {
         return;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let _replay = replay_completion::enter(specs.iter().map(|s| s.0).max());
     let fail = |e: String, name: &str| {
         if lose_device() {
@@ -8458,7 +8455,7 @@ mod float_modes_tests {
         assert!(super::declare_float_modes(&code, super::NAN_PRESERVE_MODES, 1).is_none());
         #[cfg(windows)]
         let val = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local-data/research/vulkan-sdk/1.4.363.0/Bin/spirv-val.exe");
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let val = std::path::PathBuf::from("/usr/bin/spirv-val");
         if val.is_file() {
             let p = std::env::temp_dir().join(format!("nan-preserve-{}.spv", std::process::id()));
@@ -21544,7 +21541,7 @@ impl Exec {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn capture_framegen_inputs(&mut self, p: &Prepared) {
         if !super::framegen::enabled() { return; }
         // Resource indices and constant offsets below are tied to decoded code,
@@ -22521,7 +22518,7 @@ impl Exec {
         }
         // (`imgprobe <n> <u> <v> taa`: every image probed before the TAA, the frame's work
         // before it completed first.)
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if p.addr == TAA_CS && self.held && super::framegen::enabled() {
             self.stop("frame generation TAA snapshot");
             return Err(STOPPED.into());
@@ -23424,7 +23421,7 @@ impl Exec {
         if !batched && p.addr == TAA_CS && indirect.is_none() {
             self.taa_framegen(&p);
             self.taa_upscale(&p, &bound);
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             self.capture_framegen_inputs(&p);
         }
         trace_cs_images(&self.name, &p, &bound);

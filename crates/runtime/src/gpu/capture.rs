@@ -46,14 +46,14 @@ pub fn arm_next() {
     ARMED.store(super::FRAMES.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn scene_probe_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_SCENE_PROBE").ok().as_deref() == Some("1"))
 }
 
 /// Explicit player diagnostic at the current camera angle; never armed by normal play.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn arm_scene_probe() {
     if CAPTURE_ON.load(Ordering::Acquire) || SCENE_PROBE.swap(true, Ordering::AcqRel) { return; }
     crate::info!("scene probe: capture requested at the current camera angle (F9); readback can stall this frame");

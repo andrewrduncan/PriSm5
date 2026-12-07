@@ -1,13 +1,12 @@
 //! Vulkan device context shared by the renderer and the presenter.
 
 pub mod defer;
-#[cfg(target_os = "linux")]
-pub mod dmabuf;
+pub mod hostmem;
 pub mod framewatch;
 pub mod pbin;
 pub mod present;
 pub mod sharpen;
-#[cfg_attr(target_os = "linux", path = "../../platform/linux/window.rs")]
+#[cfg_attr(unix, path = "../../platform/unix/window.rs")]
 pub mod window;
 
 // Preserve the existing presence switch, but an explicit zero disables validation.
@@ -43,9 +42,10 @@ pub struct Ctx {
     pub max_push: u32,
     /// VK_EXT_external_memory_host (zero-copy access to guest memory).
     pub ext_host: Option<ash::ext::external_memory_host::Device>,
-    /// VK_KHR_external_memory_fd with VK_EXT_external_memory_dma_buf (Linux): guest
-    /// section memory imported as a udmabuf dma-buf where the host-pointer import is
-    /// refused (amdgpu accepts only anonymous memory there: `dmabuf`).
+    /// The platform's guest-memory import backend is on (`hostmem`: udmabuf dma-bufs on
+    /// Linux, no-copy Metal buffers on macOS).
+    pub hostmem: bool,
+    /// VK_KHR_external_memory_fd with VK_EXT_external_memory_dma_buf (Linux, `hostmem::dmabuf`).
     #[cfg(target_os = "linux")]
     pub ext_fd: Option<ash::khr::external_memory_fd::Device>,
     /// VK_NV_device_diagnostic_checkpoints (DS_GPU_CHECKPOINTS=1): markers
@@ -201,7 +201,7 @@ fn modes_checked_on(vendor: u32, device: u32) -> bool {
     // 10de:2bb1, driver 615.78): with them and rdna's NaN handling the tutorial and the tunnel
     // render right, while the portable translation drew the 3D scene as scattered coloured
     // specks. So NVIDIA keeps the modes on Linux whatever the design (DS_PLAIN_MODES overrides).
-    vendor == 0x10de && (device < 0x2b80 || cfg!(target_os = "linux"))
+    vendor == 0x10de && (device < 0x2b80 || cfg!(unix))
 }
 
 // Subgroup control flow and floating-point preservation are independent policies. Linux
@@ -454,7 +454,13 @@ fn init_inner() -> Result<(), String> {
                 exts.push(e.as_ptr());
             }
         }
+        // Portability drivers (MoltenVK on macOS) are listed only to instances that ask for them.
+        let portability = cfg!(target_os = "macos") && inst_has(ash::khr::portability_enumeration::NAME);
+        if portability {
+            exts.push(ash::khr::portability_enumeration::NAME.as_ptr());
+        }
         let ici = vk::InstanceCreateInfo::default().application_info(&app).enabled_layer_names(&layers).enabled_extension_names(&exts);
+        let ici = if portability { ici.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR) } else { ici };
         let instance = entry.create_instance(&ici, None).map_err(|e| format!("vkCreateInstance: {e}"))?;
         init_stage(2);
         if validation {
@@ -523,7 +529,7 @@ fn init_inner() -> Result<(), String> {
                     };
                     // Preserve Linux's NVIDIA preference among usable native devices.
                     let rank = if layered { 0 } else { 20 } + kind * 2
-                        + i32::from(cfg!(target_os = "linux") && props.vendor_id == 0x10de);
+                        + i32::from(cfg!(unix) && props.vendor_id == 0x10de);
                     if rank > chosen_rank || (rank == chosen_rank && discrete) {
                         chosen_rank = rank;
                         chosen = Some((pd, qf as u32, props));
@@ -611,16 +617,12 @@ fn init_inner() -> Result<(), String> {
         if host_import {
             dexts.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
-        #[cfg(target_os = "linux")]
-        let dmabuf_import = {
+        // The platform's way of importing guest memory, when the host-pointer route is not
+        // enough (`hostmem`).
+        let hostmem_on = {
             let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
             let has = |n: &CStr| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
-            let ok = dmabuf::wanted() && has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME);
-            if ok {
-                dexts.push(ash::khr::external_memory_fd::NAME.as_ptr());
-                dexts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
-            }
-            ok
+            hostmem::device_extensions(&has, &mut dexts)
         };
         // Exclusive fullscreen under the application's control, and borderless windows the
         // driver may not turn into exclusive mode (`present`); HDR metadata for HDR10 output.
@@ -754,6 +756,20 @@ fn init_inner() -> Result<(), String> {
         if has_robust2 {
             dexts.push(ash::ext::robustness2::NAME.as_ptr());
         }
+        // Without robustBufferAccess2 (MoltenVK: Metal has no buffer robustness) a write past a
+        // binding lands in whatever memory follows it, where the hardware drops it; the
+        // translator then checks each access itself (`rdna::translate::SOFT_BOUNDS`).
+        // Opt-in (`DS_SOFT_BOUNDS=1`) for now: MoltenVK's buffer sizes behind OpArrayLength are
+        // wrong for some bindings (2026-12-07: every read of them gave 0 and the picture went
+        // black), so the checks wait for the runtime's own binding ranges.
+        let _ = r2_supported.robust_buffer_access2;
+        let soft_bounds = std::env::var("DS_SOFT_BOUNDS").ok().as_deref() == Some("1");
+        rdna::translate::SOFT_BOUNDS.store(soft_bounds, std::sync::atomic::Ordering::Relaxed);
+        // MoltenVK (Metal) has no per-vertex fragment inputs (`rdna::translate::NO_PER_VERTEX`).
+        let no_per_vertex = cfg!(target_os = "macos") && std::env::var("DS_PER_VERTEX").ok().as_deref() != Some("1");
+        rdna::translate::NO_PER_VERTEX.store(no_per_vertex, std::sync::atomic::Ordering::Relaxed);
+        rdna::translate::PV_DERIVATIVES.store(std::env::var("DS_PV_DERIVATIVES").ok().as_deref() == Some("1"), std::sync::atomic::Ordering::Relaxed);
+        crate::info!("shader buffer accesses checked in software (no robustBufferAccess2): {soft_bounds}");
         // Fragment barycentrics: the title interpolates some attributes itself
         // from each vertex's value (v_interp_mov of P10/P20).
         let has_bary_ext = instance
@@ -1107,7 +1123,7 @@ fn init_inner() -> Result<(), String> {
         let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
         crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         crate::gpu::framegen::apply_features(&core, &mut features);
         crate::info!("Vulkan enabled extensions: {}", dexts.iter().map(|&p| CStr::from_ptr(p).to_string_lossy()).collect::<Vec<_>>().join(", "));
         crate::info!("Vulkan enabled features: synchronization2={} timelineSemaphore={} dynamicRendering={} bufferDeviceAddress={} subgroupSizeControl={}; queues: {}",
@@ -1149,7 +1165,7 @@ fn init_inner() -> Result<(), String> {
         // `cache->ops->hash` in `radv_shader_part_cache_get` on the submission thread (the
         // shader-preparation tour, 2026-12-07, RX 9070 XT). Enabling the feature creates the
         // cache; nothing else changes. `DS_EDS_FEATURE=0` leaves it off.
-        let eds = cfg!(target_os = "linux")
+        let eds = cfg!(unix)
             && std::env::var("DS_EDS_FEATURE").ok().as_deref() != Some("0")
             && instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::extended_dynamic_state::NAME)
             && {
@@ -1163,6 +1179,10 @@ fn init_inner() -> Result<(), String> {
             dexts.push(ash::ext::extended_dynamic_state::NAME.as_ptr());
         }
         crate::info!("Vulkan extendedDynamicState feature enabled (RADV PS epilog cache): {eds}");
+        // A portability driver (MoltenVK) must have its subset extension enabled.
+        if instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::portability_subset::NAME) {
+            dexts.push(ash::khr::portability_subset::NAME.as_ptr());
+        }
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
             .enabled_extension_names(&dexts)
@@ -1312,8 +1332,9 @@ fn init_inner() -> Result<(), String> {
             push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
             max_push,
             ext_host: host_import.then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),
+            hostmem: hostmem_on,
             #[cfg(target_os = "linux")]
-            ext_fd: dmabuf_import.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device)),
+            ext_fd: hostmem_on.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device)),
             checkpoints: has_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
             exec_props: has_stats.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device)),
             calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
@@ -1603,6 +1624,82 @@ pub fn track_mem(mem: vk::DeviceMemory, name: Option<&'static str>, at: &'static
     TRACKED.lock().get_or_insert_with(std::collections::HashMap::new).insert(vk::Handle::as_raw(mem), (tag, line, size, local));
 }
 
+/// MoltenVK hands Metal every buffer with a device address on each dispatch that uses device
+/// addresses, from a device-wide list it copies under its lock and passes on after releasing
+/// it, without references: a buffer whose memory another thread frees meanwhile (legal in
+/// Vulkan: the command buffer being recorded does not use it) reaches Metal freed, and the
+/// process ends in `useResources` or when the command buffer completes. On macOS commands are
+/// therefore encoded (`defer::play_list_cut`, MoltenVK encoding as they are recorded:
+/// MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS) under this lock's read side and device memory is
+/// freed under its write side, never waiting for it: a free that finds commands being encoded
+/// is queued (`PENDING_FREES`) and made by the last encoder to finish or the next free (a
+/// waiting writer would hold new readers back, and an encoder waiting on another encoder then
+/// never finished: the game froze, 2026-12-07); a thread that frees while it encodes queues.
+#[cfg(target_os = "macos")]
+static ENCODE_LOCK: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+#[cfg(target_os = "macos")]
+thread_local! {
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// Device memory whose free waits for no commands being encoded (macOS, `ENCODE_LOCK`).
+#[cfg(target_os = "macos")]
+static PENDING_FREES: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+
+/// Frees the queued device memory if no commands are being encoded now (macOS).
+#[cfg(target_os = "macos")]
+fn drain_pending_frees() {
+    if PENDING_FREES.lock().is_empty() {
+        return;
+    }
+    let Some(_g) = ENCODE_LOCK.try_write() else { return };
+    let pending = std::mem::take(&mut *PENDING_FREES.lock());
+    if let Some(c) = try_ctx() {
+        for m in pending {
+            unsafe { c.device.free_memory(vk::Handle::from_raw(m), None) };
+        }
+    }
+}
+
+/// The read side of `ENCODE_LOCK` while commands are encoded (nothing elsewhere).
+pub struct EncodeGuard {
+    #[cfg(target_os = "macos")]
+    _g: Option<parking_lot::RwLockReadGuard<'static, ()>>,
+}
+
+impl EncodeGuard {
+    pub fn enter() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let outer = DEPTH.with(|d| {
+                let v = d.get();
+                d.set(v + 1);
+                v == 0
+            });
+            // (`read_recursive`: never held back by a writer, which never waits.)
+            Self { _g: outer.then(|| ENCODE_LOCK.read_recursive()) }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self {}
+    }
+}
+
+impl Drop for EncodeGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let outer = DEPTH.with(|d| {
+                let v = d.get() - 1;
+                d.set(v);
+                v == 0
+            });
+            if outer {
+                self._g.take();
+                drain_pending_frees();
+            }
+        }
+    }
+}
+
 /// `vkFreeMemory` with the census told (`track_mem`): every free of the port's device memory.
 pub trait FreeTracked {
     /// # Safety
@@ -1613,8 +1710,7 @@ pub trait FreeTracked {
 impl FreeTracked for ash::Device {
     unsafe fn free_tracked(&self, mem: vk::DeviceMemory, cb: Option<&vk::AllocationCallbacks<'_>>) {
         // (A dma-buf chunk other import windows still use: `dmabuf::release_shared`.)
-        #[cfg(target_os = "linux")]
-        if mem != vk::DeviceMemory::null() && dmabuf::release_shared(mem) {
+        if mem != vk::DeviceMemory::null() && hostmem::release_shared(mem) {
             return;
         }
         if mem != vk::DeviceMemory::null() {
@@ -1622,6 +1718,19 @@ impl FreeTracked for ash::Device {
                 m.remove(&vk::Handle::as_raw(mem));
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            let g = if DEPTH.with(|d| d.get()) == 0 { ENCODE_LOCK.try_write() } else { None };
+            if g.is_none() {
+                PENDING_FREES.lock().push(vk::Handle::as_raw(mem));
+                return;
+            }
+            unsafe { self.free_memory(mem, cb) };
+            drop(g);
+            drain_pending_frees();
+            return;
+        }
+        #[allow(unreachable_code)]
         unsafe { self.free_memory(mem, cb) };
     }
 }
@@ -2496,11 +2605,7 @@ impl Ctx {
     /// The third value is the buffer's GPU address (0 without bufferDeviceAddress).
     pub fn import_host(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         let usage = if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
-        #[cfg(target_os = "linux")]
-        if self.ext_fd.is_some() {
-            return dmabuf::import(self, ptr, size, usage, |u| self.import_host_pointer(ptr, size, u));
-        }
-        self.import_host_pointer(ptr, size, usage)
+        hostmem::import(self, ptr, size, usage)
     }
 
     /// `import_host` through VK_EXT_external_memory_host (`usage` complete).
@@ -2864,8 +2969,8 @@ mod validation_switch_tests {
     fn subgroup_policy_includes_blackwell_boundary() {
         assert!(super::modes_checked_on(0x10de, 0x2684));
         assert!(super::modes_checked_on(0x10de, 0x2b7f));
-        assert_eq!(super::modes_checked_on(0x10de, 0x2b80), cfg!(target_os = "linux"));
-        assert_eq!(super::modes_checked_on(0x10de, 0x2bb1), cfg!(target_os = "linux"));
+        assert_eq!(super::modes_checked_on(0x10de, 0x2b80), cfg!(unix));
+        assert_eq!(super::modes_checked_on(0x10de, 0x2bb1), cfg!(unix));
         assert!(!super::modes_checked_on(0x1002, 0x744c));
         assert!(!super::modes_checked_on(0x8086, 0x56a0));
         // Linux NVIDIA subgroup support must not opt Blackwell out of float preservation.

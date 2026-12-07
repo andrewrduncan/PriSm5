@@ -537,8 +537,47 @@ pub fn sgpr_pc_offset(stage: Stage) -> u32 {
 /// switches are hashed only when set: translations and pipelines keyed by
 /// the hash of a spec without them keep their keys (pipeline cache files
 /// are named by them).
+/// Software bounds for descriptor buffer accesses (set once, before any translation, by a
+/// runtime whose device lacks robustBufferAccess2, e.g. MoltenVK on Metal): every dword a
+/// shader reads or writes through a storage-buffer binding is checked against the binding's
+/// length (`OpArrayLength`); reads past it give 0 and writes and atomics past it do nothing,
+/// as the hardware and robust drivers do. Part of every spec's hash.
+pub static SOFT_BOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn soft_bounds() -> bool {
+    SOFT_BOUNDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// No per-vertex fragment inputs (set once, before any translation, for MoltenVK: Metal's
+/// shading language has no PerVertexKHR): an attribute the pixel stage reads per vertex is an
+/// ordinary interpolated (or flat) input: v_interp_mov's P0 its interpolated value and P10/P20
+/// zero (or, `PV_DERIVATIVES`, recovered from screen-space derivatives); a flat input's every
+/// vertex is the provoking vertex's. Part of every spec's hash.
+pub static NO_PER_VERTEX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn no_per_vertex() -> bool {
+    NO_PER_VERTEX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// With `NO_PER_VERTEX`: P10 and P20 recovered from screen-space derivatives (a 2x2 solve per
+/// quad) instead of zero. Exact in theory, but small and thin triangles amplify rounding into a
+/// different wrong shade per triangle (2026-12-07: characters and foliage came out faceted), so
+/// off by default: P0 = the interpolated value and P10 = P20 = 0 give the interpolated value
+/// exactly to P0 + i*P10 + j*P20, the title's use. Part of every spec's hash.
+pub static PV_DERIVATIVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn pv_derivatives() -> bool {
+    PV_DERIVATIVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl std::hash::Hash for Spec {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if soft_bounds() {
+            0x5b0f_7b0d_u32.hash(state);
+        }
+        if no_per_vertex() {
+            if pv_derivatives() { 0x9e7b_0a12_u32 } else { 0x9e7b_0a13_u32 }.hash(state);
+        }
         self.stage.hash(state);
         self.user_sgprs.hash(state);
         self.user_base.hash(state);

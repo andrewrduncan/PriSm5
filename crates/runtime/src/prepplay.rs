@@ -378,7 +378,7 @@ pub fn setup(stage: Stage, cfg: &mut crate::Config) {
 }
 
 /// Linux's CLI parent has already selected and validated an isolated user/cache root.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn setup_linux(stage: Stage, paths: &dsconfig::paths::Paths, store: &Path, progress: PathBuf, threads: usize, chunk: Option<(usize, usize)>) -> Result<(), String> {
     crate::gpu::upscale::pin_taa("a self-play run presents nothing");
     unsafe {
@@ -691,7 +691,7 @@ fn note_resume(level: usize) {
     let text = format!("chunk={i}/{n}\nlevel={level}\n");
     #[cfg(windows)]
     let _ = std::fs::write(f, text);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let _ = crate::platform::prepare::atomic_write(&f, text.as_bytes());
 }
 
@@ -1094,7 +1094,7 @@ impl Play {
         self.sleep(3.0)?;
         let name = if self.relay { "Regaliant" } else { NAME };
         let name_event = format!("ime dialog: entered '{name}'");
-        if (self.relay || cfg!(target_os = "linux")) && !self.w.found(&name_event, 0) {
+        if (self.relay || cfg!(unix)) && !self.w.found(&name_event, 0) {
             let m = self.w.mark();
             self.press("cross", 300);
             if !self.wait_for(&name_event, m, 12.0)? {
@@ -1186,22 +1186,22 @@ impl Play {
             let seconds = std::env::var("DS_RELAY_GAMEPLAY_SECONDS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).min(180);
             if seconds > 0 {
                 self.sleep(5.0)?;
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 { self.relay_settle()?; self.relay_capture_barrier()?; }
                 self.shot("measurement-scene");
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 self.relay_capture_barrier()?;
-                let cpu_profile = cfg!(target_os = "linux") && std::env::var("DS_RELAY_CPU_PROFILE").ok().as_deref() == Some("1");
+                let cpu_profile = cfg!(unix) && std::env::var("DS_RELAY_CPU_PROFILE").ok().as_deref() == Some("1");
                 if cpu_profile { crate::gpu::reset_profile(); }
                 let _ = crate::gpu::pacing::report_and_reset();
                 self.measuring = true;
                 self.shot("gameplay-measure-begin");
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 crate::hle::libs::videoout::arm_relative_shots("measure", "DS_MEASURE_SHOTS");
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 crate::platform::present_timing::begin();
                 // Wall time: a slow renderer must not extend the measurement.
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 if std::env::var("DS_RELAY_IDLE_COMPARE").ok().as_deref() == Some("1") {
                     let original = [crate::gpu::tune::job_idle(), crate::gpu::tune::job_sleep(), crate::gpu::tune::job_watch()];
                     let mut samples = Vec::new();
@@ -1240,7 +1240,7 @@ impl Play {
                         std::thread::sleep(Duration::from_millis(250));
                     }
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 crate::platform::present_timing::end("gameplay");
                 self.shot("gameplay-measure-end");
                 self.measuring = false;
@@ -1300,7 +1300,7 @@ impl Play {
             return Err(End::Failed("no offline notice".into()));
         }
         self.sleep(2.0)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if self.relay { return self.relay_load_save(); }
         let m = self.w.mark();
         self.press("cross", 300);
@@ -1310,7 +1310,7 @@ impl Play {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn relay_load_save(&mut self) -> Result<(), End> {
         use crate::platform::steady::{ResumeAction, ResumeWait};
         // Continue Offline was just observed. Only retry this same menu with the boot HUD;
@@ -1352,7 +1352,7 @@ impl Play {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn relay_continue(&mut self) -> Result<(), End> {
         self.continue_save()?;
         self.relay_settle()?;
@@ -1412,7 +1412,7 @@ impl Play {
 
     /// Native-resolution benchmark. Wall-clock input slots keep the timed route bounded;
     /// collisions/combat may change pose, so always compare the boundary screenshots too.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn relay_steady(&mut self) -> Result<(), End> {
         let diagnostic = std::env::var("DS_RELAY_STEADY_DIAGNOSTIC").ok().as_deref() == Some("1");
         crate::pcsettings::state_report();
@@ -1513,7 +1513,7 @@ impl Play {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn relay_flips(&self, count: u64) -> Result<(), End> {
         let start = crate::gpu::FRAMES.load(Relaxed);
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -1525,7 +1525,7 @@ impl Play {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn relay_capture_barrier(&self) -> Result<(), End> {
         // A flip only starts readback. Wait for the complete request/readback/PNG
         // lifetime, outside the timed phase. A thermal pause can exceed ten seconds.
@@ -1540,7 +1540,7 @@ impl Play {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn relay_settle(&mut self) -> Result<(), End> {
         // The 1.07 loading screen has HUD=304/768 and can briefly have no menu.
         // Real Outpost gameplay has HUD=880. The shared loose HUD test is for
@@ -1566,7 +1566,7 @@ impl Play {
 
     fn tour(&mut self) -> Result<(), End> {
         self.continue_save()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         self.relay_settle()?;
         self.step("in the game: the tour's start");
         // The automation's own waits, then its views (`dsport-tour:` before each). One that
@@ -2155,9 +2155,9 @@ mod tests {
 
 /// The shared text-driven new-game/continue workflow, in the caller's isolated relay folder.
 /// No preparation folder deletion, player-save copying, or shader-tour changes are performed.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub static RELAY_RESULT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn start_relay(resume: bool) -> Result<(), String> {
     crate::log::tap_on();
     std::thread::Builder::new().name("linux-selfplay".into()).spawn(move || {
@@ -2167,7 +2167,7 @@ pub fn start_relay(resume: bool) -> Result<(), String> {
         let result = if resume { p.relay_continue() } else { p.newgame() };
         let success = result.is_ok();
         let message = match result {
-            Ok(()) => if resume && cfg!(target_os = "linux") && std::env::var("DS_RELAY_SHORT").ok().as_deref() == Some("1") { "saved game resumed, movement and attacks (short relay)" } else if resume { "saved game resumed, movement, attacks and menu" } else { "new game reached gameplay, movement, attacks and menu" }.to_string(),
+            Ok(()) => if resume && cfg!(unix) && std::env::var("DS_RELAY_SHORT").ok().as_deref() == Some("1") { "saved game resumed, movement and attacks (short relay)" } else if resume { "saved game resumed, movement, attacks and menu" } else { "new game reached gameplay, movement, attacks and menu" }.to_string(),
             Err(End::Failed(why)) => format!("FAILED: {why}"),
             Err(_) => "STOPPED before completing self-play".to_string(),
         };

@@ -26,22 +26,20 @@ static REPORT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 unsafe fn read(at: u64, words: &mut [u64]) -> usize {
     let len = std::mem::size_of_val(words);
-    let local = libc::iovec { iov_base: words.as_mut_ptr().cast(), iov_len: len };
-    let remote = libc::iovec { iov_base: at as _, iov_len: len };
-    let n = unsafe { libc::syscall(libc::SYS_process_vm_readv, libc::getpid(), &local, 1, &remote, 1, 0) };
+    let n = unsafe { crate::platform::sys::read_memory(at, words.as_mut_ptr().cast(), len) };
     n.max(0) as usize / 8
 }
 // Called only with the kernel-supplied machine context on the interrupted thread.
 unsafe fn capture(s: &Sample, context: *mut libc::c_void, stack_only: bool, read_words: impl Fn(u64, &mut [u64]) -> usize) {
-    let g = &unsafe { &*(context as *const libc::ucontext_t) }.uc_mcontext.gregs;
-    for (v, r) in s.registers.iter().zip([libc::REG_RIP, libc::REG_RSP, libc::REG_RBP]) {
+    let g = unsafe { crate::platform::sys::gregs(context as *const libc::ucontext_t) };
+    for (v, r) in s.registers.iter().zip([crate::platform::sys::REG_RIP, crate::platform::sys::REG_RSP, crate::platform::sys::REG_RBP]) {
         v.store(g[r as usize] as u64, Relaxed);
     }
     let mut words = [0; 64];
-    let sp = g[libc::REG_RSP as usize] as u64;
+    let sp = g[crate::platform::sys::REG_RSP as usize] as u64;
     let n = read_words(sp, &mut words);
     for (v, w) in s.stack.iter().zip(&words[..n]) { v.store(*w, Relaxed); }
-    let mut bp = g[libc::REG_RBP as usize] as u64;
+    let mut bp = g[crate::platform::sys::REG_RBP as usize] as u64;
     for v in &s.returns {
         let mut pair = [0; 2];
         if stack_only && (bp < sp || bp - sp > 16 * 1024 * 1024 || bp % 8 != 0) { break; }
@@ -52,9 +50,9 @@ unsafe fn capture(s: &Sample, context: *mut libc::c_void, stack_only: bool, read
     }
 }
 unsafe extern "C" fn handler(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
-    let errno = unsafe { libc::__errno_location() };
+    let errno = unsafe { crate::platform::sys::errno() };
     let saved = unsafe { *errno };
-    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+    let tid = unsafe { (crate::platform::sys::gettid() as i64) } as i32;
     if let Some(s) = SAMPLES.iter().find(|s| s.tid.load(Acquire) == tid) {
         if !context.is_null() && s.state.compare_exchange(1, 2, AcqRel, Acquire).is_ok() {
             unsafe { capture(s, context, false, |at, words| read(at, words)) };
@@ -65,7 +63,7 @@ unsafe extern "C" fn handler(_: i32, _: *mut libc::siginfo_t, context: *mut libc
 }
 
 fn arm() -> std::io::Result<i32> {
-    install(libc::SIGRTMIN() + 6, handler)
+    install(crate::platform::sys::rt_signal(6), handler)
 }
 
 type Handler = unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void);
@@ -131,7 +129,7 @@ pub fn dump(dir: &std::path::Path, why: &str) -> std::io::Result<()> {
             if let Ok(signal) = signal {
                 let s = &SAMPLES[i];
                 s.tid.store(*tid, Release); s.state.store(1, Release);
-                let r = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), *tid, signal) };
+                let r = unsafe { crate::platform::sys::signal_thread(*tid, signal) };
                 if r != 0 { writeln!(f, "sample request failed: {}", std::io::Error::last_os_error())?; }
             }
         }
@@ -170,7 +168,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (ready, started) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new().name("hang-test-sleeper".into()).spawn(move || {
-            ready.send(unsafe { libc::syscall(libc::SYS_gettid) } as i32).unwrap();
+            ready.send(unsafe { (crate::platform::sys::gettid() as i64) } as i32).unwrap();
             rx.recv().unwrap();
         }).unwrap();
         let tid = started.recv().unwrap();

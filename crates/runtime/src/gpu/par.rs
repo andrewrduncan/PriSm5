@@ -545,7 +545,7 @@ impl Pool {
                     } else if let Some(id) = qname.strip_prefix("gpu-acb").and_then(|h| u32::from_str_radix(h.trim_start_matches("0x"), 16).ok()) {
                         super::prio::set_compute_worker(id);
                     }
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     if let Some(watch) = crate::platform::hang::slow_chunk::register(&tname) {
                         return run_worker(&w2, &tname, compute, |run, chunk| watch.enter(run, chunk));
                     }

@@ -73,7 +73,7 @@ pub use view::{main_view, SMALL_VIEWS};
 // Streamline (DLSS upscaling and DLSS frame generation, `gpu::upscale` and
 // `gpu::upscale::framegen` on Windows) is not loaded on Linux yet: these are the same entry
 // points, answering "not loaded / off", so the shared code runs unchanged. Linux's own frame
-// generation is FSR3's (`gpu::framegen`, platform/linux/framegen.rs).
+// generation is FSR3's (`gpu::framegen`, platform/unix/framegen.rs).
 use std::sync::atomic::AtomicBool;
 
 /// A helper process (shader preparation, checks): loads no Streamline (as on Windows).

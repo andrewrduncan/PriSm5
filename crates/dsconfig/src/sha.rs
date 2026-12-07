@@ -2,7 +2,7 @@
 #[cfg(windows)]
 #[path = "sha/windows.rs"]
 mod host;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[path = "sha/linux.rs"]
 mod host;
 pub use host::{file_sha256, Sha256};

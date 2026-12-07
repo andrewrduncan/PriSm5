@@ -1042,7 +1042,7 @@ pub fn stats_line() -> String {
 #[allow(dead_code)]
 fn _assert_send(_: OnceLock<()>) {}
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod io_tests {
     use super::*;
     use crate::platform::os::*;

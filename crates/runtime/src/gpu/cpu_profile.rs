@@ -7,7 +7,7 @@ pub enum Part {
     BindStage, Descriptors, Barrier, ImageLookup, BufferLookup, Fe2Placement,
     ResourceSync, Parallel, Wait, Fe2Ensure, Fe2Versions, Fe2Memo,
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod linux {
     use super::Part;
     use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::atomic::{AtomicU8, AtomicU64, Ordering::*}};
@@ -222,15 +222,15 @@ mod linux {
         }
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use linux::*;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 pub struct Scope;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 #[inline]
 pub fn scope(_: Part) -> Scope { Scope }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 #[inline]
 pub fn active() -> bool { false }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 pub fn note_wait(_: &str, _: u64) {}

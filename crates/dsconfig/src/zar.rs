@@ -22,7 +22,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use crate::files::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -697,7 +697,7 @@ impl Source {
                 }
                 // Match NTFS/archive enumeration on Linux too: shader discovery order affects
                 // which duplicate program supplies its resource variants and fingerprint.
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 out.sort_by(|x, y| x.name.bytes().map(|c| c.to_ascii_uppercase()).cmp(y.name.bytes().map(|c| c.to_ascii_uppercase())));
                 Ok(out)
             }
@@ -795,7 +795,7 @@ struct Node {
 /// and an `Interrupted` error returned). The archive is written beside `out` and renamed to it
 /// once complete.
 pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     crate::files::archive_output(src, out)?;
     // The tree, in a stable order: names sorted (the format's order) within each folder.
     let mut nodes = vec![Node { name: String::new(), file: None, children: Vec::new() }];

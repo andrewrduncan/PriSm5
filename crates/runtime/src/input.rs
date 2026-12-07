@@ -396,7 +396,7 @@ static PAD_PS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 pub fn pad_is_playstation() -> bool {
     #[cfg(windows)]
     { PAD_PS.load(Relaxed) }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     { crate::platform::controller::prompt_style() == 1 }
 }
 

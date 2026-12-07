@@ -25,7 +25,7 @@ pub fn import_dir(paths: &dsconfig::paths::Paths) -> PathBuf {
 fn import_root(paths: &dsconfig::paths::Paths) -> &Path {
     paths.root.as_deref().unwrap_or(&paths.user)
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn import_root(paths: &dsconfig::paths::Paths) -> &Path { &paths.user }
 
 /// The login user's directory (`savedata`: saves/<user>/<title>/).
@@ -171,5 +171,5 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn folder(_option: u32, port: &Path) -> PathBuf { port.to_path_buf() }

@@ -20,3 +20,5 @@ Thumbs.db
 .idea/
 __pycache__/
 /target-win
+/target-mac
+/target-mac-next

@@ -78,15 +78,15 @@ pub fn clear_cache_pointer(user: &Path) -> std::io::Result<()> {
 /// build's runtime, `GAME_EXE_DEV`, `GAME_EXE`).
 #[cfg(windows)]
 pub const GAME_EXE: &str = "regaliant.exe";
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub const GAME_EXE: &str = "regaliant";
 #[cfg(windows)]
 pub const GAME_EXE_DEV: &str = "dsport.exe";
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub const GAME_EXE_DEV: &str = "dsport";
 #[cfg(windows)]
 pub const LAUNCHER_EXE: &str = "regaliant-launcher.exe";
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub const LAUNCHER_EXE: &str = "regaliant-launcher";
 
 /// The runtime in the folder `dir` (the launcher's): `GAME_EXE`, or in a development build's
@@ -177,7 +177,7 @@ impl Paths {
     }
 
     /// The installed layout's default cache folder (XDG).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub fn default_cache() -> PathBuf {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".cache")).join(APP_FOLDER)
@@ -196,7 +196,7 @@ impl Paths {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub fn installed(exe_dir: &Path) -> Paths {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| exe_dir.to_path_buf());
         let xdg = |name: &str, fallback: &str| std::env::var_os(name).map(PathBuf::from)
@@ -216,7 +216,7 @@ impl Paths {
         let paths = Paths::for_exe(&std::env::current_exe().unwrap_or_default());
         // Linux player runs use XDG even from target/release. Development wrappers opt into
         // checkout-local output explicitly with DSPORT_HOME; Windows layout detection stays.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if paths.layout == Layout::Dev { return Paths::installed(&paths.exe_dir); }
         paths
     }

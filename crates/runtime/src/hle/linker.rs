@@ -141,6 +141,7 @@ std::arch::global_asm!(
 );
 
 unsafe extern "C" {
+    #[cfg_attr(target_os = "macos", link_name = "\x01ds_unresolved_entry")]
     fn ds_unresolved_entry();
 }
 

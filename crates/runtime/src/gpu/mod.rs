@@ -1278,7 +1278,7 @@ pub mod tune {
     #[inline]
     pub fn frame_cap() -> u64 {
         let cap = get(106);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             // Relay safety ceiling survives self-play changing the live frame_cap.
             static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2284,14 +2284,14 @@ pub mod track;
 pub mod shaders;
 pub mod swizzle_tables;
 pub mod tiling;
-#[cfg_attr(target_os = "linux", path = "../platform/linux/upscale.rs")]
+#[cfg_attr(unix, path = "../platform/unix/upscale.rs")]
 pub mod upscale;
 pub mod upmerge;
 pub mod upcomp;
 pub mod passmap;
 pub mod uiscale;
 pub mod verify;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod scatter_check;
 pub mod vk;
 pub mod xwait;
@@ -3837,6 +3837,6 @@ pub fn status_ex(with_stacks: bool) -> String {
     s
 }
 
-#[cfg(target_os = "linux")]
-#[path = "../platform/linux/framegen.rs"]
+#[cfg(unix)]
+#[path = "../platform/unix/framegen.rs"]
 pub mod framegen;

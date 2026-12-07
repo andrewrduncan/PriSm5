@@ -178,7 +178,7 @@ fn writer() {
 
 /// Drain queued AND in-flight writes before Linux's process-lifetime workers end.
 /// Work still translating may enqueue later; a bounded shutdown never waits forever.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn flush() {
     let start = std::time::Instant::now();
     while PENDING.load(Ordering::Acquire) != 0 && start.elapsed() < std::time::Duration::from_secs(5) {

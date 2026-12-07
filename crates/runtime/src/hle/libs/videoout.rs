@@ -270,7 +270,7 @@ fn vblank_thread() {
             None => {}
         }
         let grid = crate::gpu::tune::flip_grid() && !vrr;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let grid = grid && crate::displayclock::timer_grid();
         // The frame limit off the grid: the least time between flips (the title's flip rate
         // and `tune frame_cap` count there as on the timer's grid).
@@ -446,7 +446,7 @@ fn vblank_thread() {
             maybe_screenshot(&b, n);
             #[cfg(windows)]
             crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if !crate::gpu::framegen::adaptive_mode() {
                 crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
             }
@@ -872,7 +872,7 @@ impl Drop for PendingShot {
     fn drop(&mut self) { SHOTS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn shots_idle() -> bool {
     SHOT_REQUEST.lock().is_none() && SHOTS_PENDING.load(std::sync::atomic::Ordering::Acquire) == 0
 }
@@ -889,11 +889,11 @@ pub fn wait_shots() {
 /// at each of them (`Images::probe_used`).
 pub static PROBE: Mutex<Option<(u32, f32, f32)>> = Mutex::new(None);
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static RELATIVE_SHOTS: Mutex<Vec<(&'static str, u64, Vec<u64>)>> = Mutex::new(Vec::new());
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static RELATIVE_SHOTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn arm_relative_shots(kind: &'static str, variable: &str) {
     let mut offsets: Vec<u64> = std::env::var(variable).unwrap_or_default().split(',')
         .filter_map(|x| x.trim().parse().ok()).filter(|n| (1..=10000).contains(n)).take(8).collect();
@@ -904,7 +904,7 @@ pub fn arm_relative_shots(kind: &'static str, variable: &str) {
     let mut g = RELATIVE_SHOTS.lock(); g.retain(|(k,_,_)| *k != kind); g.push((kind, base, offsets));
     RELATIVE_SHOTS_ON.store(true, std::sync::atomic::Ordering::Release);
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn load_offset(base: u64, flip: u64, offsets: &[u64]) -> Option<u64> {
     flip.checked_sub(base).filter(|n| offsets.contains(n))
 }
@@ -955,7 +955,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if RELATIVE_SHOTS_ON.load(std::sync::atomic::Ordering::Acquire) {
         let g = RELATIVE_SHOTS.lock();
         for (kind, base, offsets) in g.iter() {
@@ -1022,7 +1022,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
 }
 
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod shot_lifetime_tests {
     #[test]
     fn readback_and_failed_writer_remain_pending_until_drop() {
@@ -1035,7 +1035,7 @@ mod shot_lifetime_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod load_shot_tests {
     #[test]
     fn checkpoints_are_relative_to_observed_gameplay_not_startup() {

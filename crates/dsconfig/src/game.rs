@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn folded_source_and_boundaries() {
         let tmp = std::env::temp_dir().join(format!("dsconfig-game-folded-{}", std::process::id()));
         let app = fake(&tmp, VERSION, true);
@@ -402,7 +402,7 @@ mod tests {
         let zar = tmp.join("game.zar");
         crate::zar::write_folder(&app, &zar, 3, 2, &|_, _| true).unwrap();
         assert_eq!(executable_hash(&check(&zar).unwrap()).unwrap(), expected);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             std::fs::rename(app.join("eboot.bin"), app.join("EBOOT.BIN")).unwrap();
             assert_eq!(executable_hash(&check(&app).unwrap()).unwrap(), expected);
@@ -416,7 +416,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let dump = tmp.join("dump");
         let app = fake(&dump, VERSION, true);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         assert!(crate::zar::write_folder(&dump, &app.join("bad.zar"), 3, 2, &|_, _| true).is_err());
         let zar = tmp.join("game.zar");
         crate::zar::write_folder(&dump, &zar, 3, 2, &|_, _| true).unwrap();

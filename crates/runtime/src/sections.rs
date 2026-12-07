@@ -193,7 +193,10 @@ fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: boo
         for slot in (if guest { 0 } else { 1 })..=ALIAS_SLOTS as u64 {
             let at = if slot == 0 { base } else { alias_of(base, (slot - 1) as u8) };
             let p = VirtualAlloc2(std::ptr::null_mut(), at as _, size as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
-            if p.is_null() {
+            // (The guest range itself may cross spans the host refuses, macOS's 63-448 GiB on
+            // Apple silicon: reserved around them, `mem::reserve_guest_around_refused`. The
+            // aliases lie above them.)
+            if p.is_null() && !(slot == 0 && base == crate::mem::GUEST_BASE && size == crate::mem::GUEST_END - crate::mem::GUEST_BASE && crate::mem::reserve_guest_around_refused(true)) {
                 return Err(GetLastError());
             }
         }
@@ -222,10 +225,10 @@ static SPLIT_HI: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// Splits made, and the last one's range and time (`log::elapsed_ms`):
 /// diagnostics of kernel-mode accesses that failed (`mem::kernel_io`).
 static SPLITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static SPLIT_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// A fault service's permission check is valid only if no split changed around it.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn split_generation() -> u64 { SPLIT_GENERATION.load(Ordering::SeqCst) }
 static LAST_SPLIT: Mutex<(u64, u64, f64)> = Mutex::new((0, 0, 0.0));
 /// Causes of splits (`split_begin`): a mapping made over part of a view, a
@@ -241,7 +244,7 @@ pub fn split_begin(lo: u64, hi: u64, why: usize) {
     *LAST_SPLIT.lock() = (lo, hi, crate::log::elapsed_ms());
     SPLIT_LO.store(lo, Ordering::SeqCst);
     SPLIT_HI.store(hi, Ordering::SeqCst);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     SPLIT_GENERATION.fetch_add(1, Ordering::SeqCst);
     // (The host retries faults inside it: handled here they would
     // overwrite the guest's red zone.)
@@ -270,10 +273,10 @@ pub fn zeroed() -> (u64, u64) {
     (ZEROED[0].load(Ordering::Relaxed), ZEROED[1].load(Ordering::Relaxed))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static IN_PLACE_SPLITS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn try_split_in_place(base: u64, at: u64, end: u64) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var("DS_SECTION_SPLIT_IN_PLACE").as_deref() == Ok("1"))
@@ -290,7 +293,7 @@ pub fn split_line() -> String {
     let (lo, hi, at) = *LAST_SPLIT.lock();
     let n: Vec<u64> = SPLITS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let line = format!("{} view splits (mappings over a part {}, parts unmapped {}, parts protected {}; last {lo:#x}..{hi:#x} at {at:.0} ms)", n.iter().sum::<u64>(), n[0], n[1], n[2]);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let count @ 1.. = IN_PLACE_SPLITS.load(Ordering::Relaxed) {
         return format!("{line}, {count} additional view splits in place");
     }
@@ -301,7 +304,7 @@ pub fn split_line() -> String {
 pub fn split_end() {
     SPLIT_HI.store(0, Ordering::SeqCst);
     SPLIT_LO.store(0, Ordering::SeqCst);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     SPLIT_GENERATION.fetch_add(1, Ordering::SeqCst);
     crate::hosted::splitting(0, 0);
 }
@@ -415,7 +418,7 @@ fn handle(sec: Sec) -> Option<HANDLE> {
 
 /// A view of all of direct memory of the port's own (offset = physical address), made once:
 /// never unmapped or protected, what `gpu::dmempool` imports.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn dmem_view() -> Result<u64, String> {
     static VIEW: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
     VIEW.get_or_init(|| {
@@ -425,7 +428,7 @@ pub fn dmem_view() -> Result<u64, String> {
     }).clone()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 pub fn dmem_view() -> Result<u64, String> {
     Err("Linux only".into())
 }
@@ -468,7 +471,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
     // commit and protection after the map (Windows' steps; mprotects here) were two more
     // of those under the mapping guard, every take waiting (2026-11-26: section
     // commits held it 8-38 ms, four gfx workers stalled 107-108 ms at once in play).
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     unsafe {
         let stale = if fresh { stale_for(sec, off, n) } else { Vec::new() };
         // (Writable while stale bytes are zeroed through it.)

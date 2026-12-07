@@ -4,9 +4,7 @@
 fn read_words(address: u64, words: &mut [u64]) -> bool {
     let len = std::mem::size_of_val(words);
     if address.checked_add(len as u64).is_none() { return false; }
-    let local = libc::iovec { iov_base: words.as_mut_ptr().cast(), iov_len: len };
-    let remote = libc::iovec { iov_base: address as _, iov_len: len };
-    unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) == len as isize }
+    unsafe { crate::platform::sys::read_memory(address, words.as_mut_ptr().cast(), len) == len as isize }
 }
 
 pub(super) fn unrecovered(address: u64, rip: u64, pointers: [u64; 4]) {

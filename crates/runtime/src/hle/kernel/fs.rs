@@ -1041,7 +1041,7 @@ pub fn ensure_dir(p: &Path) {
     let _ = std::fs::create_dir_all(p);
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod linux_tests {
     use super::*;
     #[test]
@@ -1067,7 +1067,7 @@ mod linux_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod archive_tests {
     #[test]
     fn mounted_archive_reads_and_refuses_writes() {

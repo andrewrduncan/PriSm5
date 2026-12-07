@@ -31,7 +31,7 @@ static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| cfg!(target_os = "linux") && std::env::var("DS_IMPORT_ONCE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| cfg!(unix) && std::env::var("DS_IMPORT_ONCE").is_ok_and(|v| v == "1"))
 }
 
 /// The pool serves the guest page table.

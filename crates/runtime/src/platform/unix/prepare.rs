@@ -23,7 +23,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 fn bounded(cmd: &mut Command, seconds: u64, stop: &Path) -> Result<i32, String> {
     let parent = unsafe { libc::getpid() };
     unsafe { cmd.pre_exec(move || {
-        if libc::setpgid(0, 0) != 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+        if libc::setpgid(0, 0) != 0 || { crate::platform::sys::die_with_parent(libc::SIGKILL); false } {
             return Err(std::io::Error::last_os_error());
         }
         if libc::getppid() != parent { libc::_exit(125); }

@@ -14,7 +14,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let app = PathBuf::from(args.next().expect("usage: zarself <PPSA01341-app0 folder> <scratch folder>"));
     let parent = PathBuf::from(args.next().expect("usage: zarself <PPSA01341-app0 folder> <scratch folder>"));
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     dsconfig::files::archive_output(&app, &parent).expect("scratch must be outside read-only trees");
     std::fs::create_dir_all(&parent).unwrap();
     let (a, p) = (std::fs::canonicalize(&app).unwrap(), std::fs::canonicalize(&parent).unwrap());

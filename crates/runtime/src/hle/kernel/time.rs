@@ -41,7 +41,7 @@ pub fn tsc_hz() -> u64 {
     clock().tsc_hz
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn initialized_tsc_hz() -> Option<u64> {
     CLOCK.get().map(|c| c.tsc_hz)
 }

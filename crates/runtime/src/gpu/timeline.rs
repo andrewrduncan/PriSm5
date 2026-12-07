@@ -28,7 +28,7 @@ const MAX_SPANS: usize = 1 << 20;
 static WRITERS: AtomicU32 = AtomicU32::new(0);
 struct Writer;
 impl Drop for Writer { fn drop(&mut self) { WRITERS.fetch_sub(1, Ordering::Release); } }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn busy() -> bool { on() || WRITERS.load(Ordering::Acquire) != 0 }
 
 struct Span {
@@ -75,11 +75,11 @@ pub fn mark() -> Option<i64> {
 /// Short, explicitly armed CPU recording detail trace. Normal gameplay and the
 /// ordinary wait trace keep this off (per-packet/lap events can be numerous).
 static CPU_DETAILS: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub struct CpuDetails;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn cpu_details() -> CpuDetails { CPU_DETAILS.store(true, Ordering::Relaxed); CpuDetails }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for CpuDetails { fn drop(&mut self) { CPU_DETAILS.store(false, Ordering::Relaxed); } }
 pub fn detail_mark() -> Option<i64> { if CPU_DETAILS.load(Ordering::Relaxed) { mark() } else { None } }
 pub fn detail(name: &'static str) -> Section { Section { t0: detail_mark(), name, detailed: true } }
@@ -349,7 +349,7 @@ fn write(mut st: State, flip: u64) {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod writer_tests {
     use super::*;
     #[test]

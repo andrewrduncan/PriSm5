@@ -35,7 +35,7 @@ pub struct Mode {
 #[cfg(windows)]
 #[path = "display/windows.rs"]
 mod host;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[path = "display/linux.rs"]
 mod host;
 pub use host::*;

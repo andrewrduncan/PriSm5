@@ -15,7 +15,7 @@ pub use dsconfig::display::{Mode, Monitor, current_mode, modes, monitors};
 use dsconfig::display::registry_mode;
 
 #[cfg_attr(windows, path = "platform/windows/display.rs")]
-#[cfg_attr(target_os = "linux", path = "platform/linux/display.rs")]
+#[cfg_attr(unix, path = "platform/unix/display.rs")]
 mod host;
 pub use host::{set_mode, restore, restore_on_exit, hdr_now};
 

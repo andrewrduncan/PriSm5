@@ -61,14 +61,14 @@ pub fn known_thread_cycles() -> Vec<(u32, u64)> {
 /// time beside wall time).
 pub fn own_cycles() -> u64 {
     // (Linux: the thread's CPU clock, in time-stamp counter cycles like Windows's count.)
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
         let ns = ts.tv_sec as f64 * 1e9 + ts.tv_nsec as f64;
         (ns * tsc_hz() / 1e9) as u64
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
         use crate::platform::os::Win32::System::Threading::GetCurrentThread;
         use crate::platform::os::Win32::System::WindowsProgramming::QueryThreadCycleTime;

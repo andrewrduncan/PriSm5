@@ -8,7 +8,7 @@
 pub mod iostat;
 pub mod waitcensus;
 pub mod kernel;
-#[cfg_attr(target_os = "linux", path = "linux_libs.rs")]
+#[cfg_attr(unix, path = "linux_libs.rs")]
 pub mod libs;
 
 mod support;

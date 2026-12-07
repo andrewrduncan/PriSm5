@@ -43,6 +43,7 @@ const ERR_INVALID: i32 = 0x8059_0004u32 as i32;
 const ERR_PERMISSION: i32 = 0x8059_0005u32 as i32;
 const ERR_STATE: i32 = 0x8059_0006u32 as i32;
 
+#[cfg(not(target_os = "macos"))]
 std::arch::global_asm!(
     // void ds_fiber_switch(u64* save_rsp [rdi], u64 new_rsp [rsi],
     //                      u64* busy [rdx] (0: none))  [sysv64]
@@ -73,6 +74,55 @@ std::arch::global_asm!(
     "add rsp, 8",
     "pop qword ptr gs:[0x10]",
     "pop qword ptr gs:[8]",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+    // First activation of a fiber: r12 = entry, r13 = argOnInitialize, r14 = argOnRun.
+    ".globl ds_fiber_start",
+    "ds_fiber_start:",
+    "mov rdi, r13",
+    "mov rsi, r14",
+    "call r12",
+    "call {returned}",
+    "ud2",
+    returned = sym fiber_entry_returned,
+);
+// macOS: the same switch without the TEB stack bounds (GS is the thread's pthread TSD there).
+#[cfg(target_os = "macos")]
+std::arch::global_asm!(
+    // void ds_fiber_switch(u64* save_rsp [rdi], u64 new_rsp [rsi],
+    //                      u64* busy [rdx] (0: none))  [sysv64]
+    // The busy word is cleared after the outgoing stack pointer is stored:
+    // from then on another thread may resume the outgoing context (this
+    // thread no longer touches that stack).
+    ".globl ds_fiber_switch",
+    "ds_fiber_switch:",
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push 0", // (macOS: GS holds pthread TSD slots, not TEB stack bounds; same frame layout)
+    "push 0",
+    "sub rsp, 8",
+    "stmxcsr [rsp]",
+    "fnstcw [rsp+4]",
+    "mov [rdi], rsp",
+    "test rdx, rdx",
+    "jz 2f",
+    "mov qword ptr [rdx], 0",
+    "2:",
+    "mov rsp, rsi",
+    "ldmxcsr [rsp]",
+    "fldcw [rsp+4]",
+    "add rsp, 8",
+    "add rsp, 8",
+    "add rsp, 8",
     "pop r15",
     "pop r14",
     "pop r13",
@@ -157,12 +207,39 @@ std::arch::global_asm!(
     ".size ds_call_on_stack, .-ds_call_on_stack",
 );
 
+#[cfg(target_os = "macos")]
+std::arch::global_asm!(
+    ".globl ds_call_on_stack",
+    "ds_call_on_stack:",
+    ".cfi_startproc",
+    "push rbp",
+    ".cfi_def_cfa_offset 16",
+    ".cfi_offset rbp, -16",
+    "mov rbp, rsp",
+    ".cfi_def_cfa_register rbp",
+    // (No TEB stack bounds on macOS: GS is the thread's pthread TSD.)
+    "sub rsp, 16",
+    // SysV: rdi=top, rsi=callback, rdx=arg, rcx=limit.
+    "mov rsp, rdi",
+    "and rsp, -16",
+    "mov rdi, rdx",
+    "call rsi",
+    "mov rsp, rbp",
+    "pop rbp",
+    ".cfi_def_cfa rsp, 8",
+    "ret",
+    ".cfi_endproc",
+);
+
 unsafe extern "sysv64" {
+    #[cfg_attr(target_os = "macos", link_name = "\x01ds_fiber_switch")]
     fn ds_fiber_switch(save_rsp: *mut u64, new_rsp: u64, busy: *mut u64);
+    #[cfg_attr(target_os = "macos", link_name = "\x01ds_fiber_start")]
     fn ds_fiber_start();
 }
 
 unsafe extern "C" {
+    #[cfg_attr(target_os = "macos", link_name = "\x01ds_call_on_stack")]
     fn ds_call_on_stack(top: u64, f: unsafe extern "C" fn(*mut u8), arg: *mut u8, limit: u64);
 }
 
@@ -611,7 +688,7 @@ pub fn register(r: &mut Registry) {
     ]);
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod linux_tests {
     use super::*;
 

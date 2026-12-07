@@ -15,27 +15,27 @@ mod control;
 mod achievements;
 mod audio;
 mod cpucheck;
-#[cfg_attr(target_os = "linux", path = "platform/linux/exception.rs")]
+#[cfg_attr(unix, path = "platform/unix/exception.rs")]
 mod exception;
 mod text_hooks;
 mod gpu;
-#[cfg_attr(target_os = "linux", path = "platform/linux/guestprof.rs")]
+#[cfg_attr(unix, path = "platform/unix/guestprof.rs")]
 mod guestprof;
 mod heap;
 mod heapsites;
-#[cfg_attr(target_os = "linux", path = "platform/linux/hosted.rs")]
+#[cfg_attr(unix, path = "platform/unix/hosted.rs")]
 mod hosted;
 mod hostcensus;
 mod placement;
-#[cfg_attr(target_os = "linux", path = "platform/linux/hostload.rs")]
+#[cfg_attr(unix, path = "platform/unix/hostload.rs")]
 mod hostload;
 mod hle;
 mod input;
 mod loader;
 #[cfg(windows)]
 mod pspad;
-#[cfg(target_os = "linux")]
-#[path = "platform/linux/pspad.rs"]
+#[cfg(unix)]
+#[path = "platform/unix/pspad.rs"]
 mod pspad;
 mod mem;
 mod sections;
@@ -44,8 +44,8 @@ mod patch;
 mod pcsettings;
 #[cfg(windows)]
 mod perfhud;
-#[cfg(target_os = "linux")]
-#[path = "platform/linux/perfhud.rs"]
+#[cfg(unix)]
+#[path = "platform/unix/perfhud.rs"]
 mod perfhud;
 mod jobidle;
 mod bench;
@@ -54,7 +54,7 @@ mod gamestep;
 mod game;
 mod dispmode;
 mod display;
-#[cfg_attr(target_os = "linux", path = "platform/linux/displayclock.rs")]
+#[cfg_attr(unix, path = "platform/unix/displayclock.rs")]
 mod displayclock;
 mod jitter;
 mod engine;
@@ -66,17 +66,17 @@ mod cpudraw;
 mod titlemem;
 mod textbox;
 mod uistate;
-#[cfg_attr(target_os = "linux", path = "platform/linux/vrr.rs")]
+#[cfg_attr(unix, path = "platform/unix/vrr.rs")]
 mod vrr;
 mod tls;
 // The shared self-play also contains the Windows launcher's tour/preparation entry points.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(unix, allow(dead_code))]
 mod prepplay;
 mod quit;
 
 #[cfg(windows)]
 include!("windows_main.rs");
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 include!("linux_main.rs");
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, unix)))]
 compile_error!("Regaliant supports Windows and Linux x86-64");

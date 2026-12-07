@@ -13,3 +13,8 @@ pub fn set(slot: u32, tp: u64) {
 pub fn get(slot: u32) -> u64 {
     unsafe { TlsGetValue(slot) as u64 }
 }
+
+/// The GS offset patched guest code reads slot `slot` at: the TEB's TlsSlots[slot].
+pub fn gs_offset(slot: u32) -> u32 {
+    0x1480 + slot * 8
+}

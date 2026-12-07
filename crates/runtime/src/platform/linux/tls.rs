@@ -93,3 +93,8 @@ mod tests {
         for t in threads { t.join().unwrap(); }
     }
 }
+
+/// The GS offset patched guest code reads slot `slot` at: the TEB's TlsSlots[slot].
+pub fn gs_offset(slot: u32) -> u32 {
+    0x1480 + slot * 8
+}

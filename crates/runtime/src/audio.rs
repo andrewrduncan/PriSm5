@@ -233,13 +233,13 @@ fn ensure(streams: &mut Vec<Stream>, id: usize) {
 
 // SDL pulls in device-sized bursts, unlike a steady one-grain consumer. V1 movie ports
 // must hold a complete refill plus one mix chunk while their producer is waking up.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 static LEGACY_BUFFER_FRAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2528);
 
 pub fn legacy_queue_depth(grain_frames: usize) -> usize {
     #[cfg(windows)]
     { let _ = grain_frames; 3 }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     { LEGACY_BUFFER_FRAMES.load(Ordering::Relaxed).div_ceil(grain_frames.max(1)).max(3) }
 }
 
@@ -500,13 +500,13 @@ fn null_device() {
 #[cfg(windows)]
 #[path = "platform/windows/audio.rs"]
 mod host;
-#[cfg(target_os = "linux")]
-#[path = "platform/linux/audio.rs"]
+#[cfg(unix)]
+#[path = "platform/unix/audio.rs"]
 mod host;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use host::{initialize, smoke_test};
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod movie_tests {
     // The actual v1 queue and mixer, with no output device or sleeps. A 1024-frame device
     // consumption causes up to three 480-frame mixes before Bink's producer runs again.

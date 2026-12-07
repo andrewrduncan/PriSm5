@@ -134,6 +134,14 @@ impl State {
                 Event::Window { win_event: WindowEvent::PixelSizeChanged(_, _), .. } => {
                     RESIZED.store(true, Ordering::Release);
                 }
+                // (Hidden from view: macOS stops returning the window's drawables, so presents
+                // block; they are skipped meanwhile, `gpu::vk::present`.)
+                Event::Window { win_event: WindowEvent::Occluded | WindowEvent::Hidden | WindowEvent::Minimized, .. } => {
+                    OCCLUDED.store(true, Ordering::Release);
+                }
+                Event::Window { win_event: WindowEvent::Exposed | WindowEvent::Shown | WindowEvent::Restored, .. } => {
+                    OCCLUDED.store(false, Ordering::Release);
+                }
                 Event::TextInput { text, .. } => {
                     for c in text.encode_utf16() {
                         crate::hle::libs::ime_dialog::char_typed(c, false, 0);
@@ -534,6 +542,9 @@ pub fn poll() -> bool {
         open
     })
 }
+/// The window is out of view (occluded, hidden or minimized).
+pub static OCCLUDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn get() -> Option<&'static Window> {
     WINDOW.get()
 }
