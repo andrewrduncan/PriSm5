@@ -1282,7 +1282,7 @@ fn reserve_guest_range_once() {
         WRITE_WATCH_ERROR.store(last_error(), std::sync::atomic::Ordering::Release);
     }
     let p = unsafe { VirtualAlloc(GUEST_BASE as _, size, MEM_RESERVE, PAGE_NOACCESS) };
-    if !p.is_null() {
+    if !p.is_null() || reserve_plain_around_refused() {
         RESERVED_EARLY.store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -1488,6 +1488,77 @@ const HOST_HOLE_NAME: &str = "held by the host at the start";
 /// fails the reservation as before (status 10 naming the region) instead of the module's load.
 const MODULE_SPAN: u64 = 256 << 20;
 
+/// `HOLE_OCC`'s type for the windows the host refused (`probe_refused`); their base is 0 and
+/// their size the refused windows' total.
+const HOST_REFUSED: u64 = 1;
+/// At most this many refused windows (1 TiB of 64 MiB windows): more is not a host reservation
+/// but placeholders not working at all.
+const MAX_REFUSED_WINDOWS: usize = 16384;
+
+/// Whether [s, e) (whole windows) can be reserved; the windows of it that cannot are marked in
+/// `MIXED_HOLES` and counted in `refused`. False: more than `MAX_REFUSED_WINDOWS` refused.
+/// Allocates nothing.
+fn probe_refused(s: u64, e: u64, win: u64, shift: u32, refused: &mut usize) -> bool {
+    probe_refused_as(s, e, win, shift, refused, true)
+}
+
+/// `probe_refused` with placeholders (`placeholder`) or plain reservations.
+fn probe_refused_as(s: u64, e: u64, win: u64, shift: u32, refused: &mut usize, placeholder: bool) -> bool {
+    if s >= e {
+        return true;
+    }
+    let p = if placeholder {
+        unsafe { VirtualAlloc2(std::ptr::null_mut(), s as _, (e - s) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) }
+    } else {
+        unsafe { VirtualAlloc(s as _, (e - s) as usize, MEM_RESERVE, PAGE_NOACCESS) }
+    };
+    if !p.is_null() {
+        unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+        return true;
+    }
+    if e - s <= win {
+        let i = ((s - GUEST_BASE) >> shift) as usize;
+        MIXED_HOLES[i / 64].fetch_or(1 << (i % 64), std::sync::atomic::Ordering::Relaxed);
+        *refused += 1;
+        return *refused <= MAX_REFUSED_WINDOWS;
+    }
+    let mid = s + ((e - s) / win / 2).max(1) * win;
+    probe_refused_as(s, mid, win, shift, refused, placeholder) && probe_refused_as(mid, e, win, shift, refused, placeholder)
+}
+
+/// The plain reservation (no write watching) in pieces around the spans the host refuses
+/// (`probe_refused`), left out as `reserve_around_holes` leaves out held windows. Allocates
+/// nothing.
+fn reserve_plain_around_refused() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (win, shift) = (mixed_window(), mixed_shift());
+    let mut refused = 0usize;
+    if !probe_refused_as(GUEST_BASE, GUEST_END, win, shift, &mut refused, false) || refused == 0 || mixed_hole(MODULE_BASE) {
+        MIXED_HOLES.iter().for_each(|b| b.store(0, Relaxed));
+        return false;
+    }
+    let mut w = GUEST_BASE;
+    while w < GUEST_END {
+        if mixed_hole(w) {
+            w += win;
+            continue;
+        }
+        let s = w;
+        while w < GUEST_END && !mixed_hole(w) {
+            w += win;
+        }
+        if unsafe { VirtualAlloc(s as _, (w - s) as usize, MEM_RESERVE, PAGE_NOACCESS) }.is_null() {
+            return false;
+        }
+    }
+    HOLE_OCC[0].store(0, Relaxed);
+    HOLE_OCC[1].store((refused as u64) << shift, Relaxed);
+    HOLE_OCC[2].store(HOST_REFUSED, Relaxed);
+    HOLE_OCC_N.store(1, Relaxed);
+    HOLE_COUNT.store(refused, Relaxed);
+    true
+}
+
 /// Whether the window holding guest address `a` was left out (`MIXED_HOLES`).
 fn mixed_hole(a: u64) -> bool {
     if !(GUEST_BASE..GUEST_END).contains(&a) {
@@ -1542,6 +1613,32 @@ fn reserve_around_holes() -> bool {
         }
         addr = end.max(addr + PAGE);
     }
+    // Spans the host refuses although VirtualQuery calls them free (Wine on macOS: the kernel's
+    // own reservation of 63-448 GiB in every Apple silicon process, which Wine does not know
+    // of), found by trial reservations, halving each refused run down to single windows.
+    let mut refused = 0usize;
+    let mut w = GUEST_BASE;
+    while w < GUEST_END {
+        if mixed_hole(w) {
+            w += win;
+            continue;
+        }
+        let s = w;
+        while w < GUEST_END && !mixed_hole(w) {
+            w += win;
+        }
+        if !probe_refused(s, w, win, shift, &mut refused) {
+            clear();
+            return false;
+        }
+    }
+    if refused > 0 && occ < 16 {
+        HOLE_OCC[3 * occ].store(0, Relaxed);
+        HOLE_OCC[3 * occ + 1].store((refused as u64) << shift, Relaxed);
+        HOLE_OCC[3 * occ + 2].store(HOST_REFUSED, Relaxed);
+        occ += 1;
+    }
+    holes += refused;
     if holes == 0 {
         return false;
     }
@@ -1604,6 +1701,7 @@ pub fn note_host_holes() {
             let kind = match t {
                 MEM_IMAGE => "a module",
                 MEM_MAPPED => "a mapped file",
+                t if t as u64 == HOST_REFUSED => "spans the host refused to reserve, in total",
                 _ => "private memory",
             };
             let mut name = [0u16; 512];
