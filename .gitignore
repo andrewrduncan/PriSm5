@@ -23,3 +23,4 @@ __pycache__/
 /target-mac
 /target-mac-next
 /target-bisect
+/target-linuxcheck

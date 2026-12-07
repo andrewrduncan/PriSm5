@@ -122,7 +122,7 @@ Format, Topology {Point, Line, LineStrip, Tri, TriStrip, TriFan, Patch3}, BlendF
 CompareOp, StencilOp, CullMode, FrontFace, Swizzle, AddressMode, Filter, BorderColor,
 DescKind {StorageBuf, UniformBuf, SampledImage, StorageImage, Sampler},
 MemKind {Device, DeviceAddressed, Host, HostCached, Bar, Upload, GuestImport},
-BufUsage, ImageUsage, Hazard, Layout {Undefined, General, TransferSrc, TransferDst, Present}
+BufUsage, ImageUsage, Stages, Access, Aspects, Layout {Undefined, General, TransferSrc, TransferDst, Present}
 
 // device
 caps() -> Caps                      // push_max, subgroup32, per_vertex, sparse_*, device_addresses, ...
@@ -135,7 +135,7 @@ submit(Queue, &[CmdBuf], waits, signals, fence)
 command pools per slot; one_shot(f)
 
 // CmdBuf: the defer::Op set
-barrier(Hazard), image_layout(..), bind_pipeline, push_bindings, bind_set, push_constants,
+barrier(src: Stages, dst: Stages, &[MemoryBarrier], &[ImageBarrier]), bind_pipeline, push_bindings, bind_set, push_constants,
 begin_rendering / end_rendering, the dynamic-state setters, bind_index_buffer, draw*, dispatch*,
 copy_buffer, fill_buffer, update_buffer, copy_buffer_to_image, copy_image_to_buffer, copy_image,
 blit_image, clear_color_image, clear_ds_image, clear_attachments, timestamps, labels, checkpoint
@@ -144,9 +144,12 @@ blit_image, clear_color_image, clear_ds_image, clear_attachments, timestamps, la
 Presenter::frame(Source { image, format, w, h, hdr })   // swapchain / CAMetalLayer
 ```
 
-`Layout` is meaningful to Vulkan and a no-op on Metal. Each `Hazard` emits exactly today's Vulkan
-masks on the Vulkan backend. On Metal it becomes an encoder barrier (`barrierAfterEncoderStages`) or
-an encoder boundary.
+Barriers keep the stage/access form the runtime already writes, over neutral flag sets that hold
+exactly the stages and accesses it uses (10 stages, 12 access kinds). Grouping them into named hazard
+kinds was considered and rejected: the masks are chosen per site, and a lossy grouping could change
+Vulkan behaviour. The Vulkan backend maps each flag one for one. Metal 4 maps stages onto `MTLStages`
+for `barrierAfterQueueStages`/`barrierAfterEncoderStages`, or closes an encoder. `Layout` is
+meaningful to Vulkan and a no-op on Metal.
 
 ## Metal backend design
 
@@ -194,7 +197,7 @@ Each Vulkan-side step is checked two ways before it lands:
 | Step | Change | Notes |
 |---|---|---|
 | 1 | `gpu/hal/{mod,vulkan}.rs` skeleton | Handle types; renames only |
-| 2 | `Hazard`/`Layout` | Replace the 137 barrier sites; each kind emits its current masks |
+| 2 | Barriers | The core's barrier sites go through `hal::Cmd::barrier` with neutral stages, accesses and layouts. Optional Vulkan-only modules keep raw Vulkan |
 | 3 | Formats and fixed-function enums | `vk_format`, `cb_format`, `ImageKey`, `Target`, topology, blend, compare, sampler and swizzle decoders return `hal` types; persisted keys stay on Vulkan numbering |
 | 4 | Bindings | `Bound`/`PushedDesc` hold `hal::Desc`; layout building moves into the backend |
 | 5 | `CmdBuf` newtype | Port `exec`, `exec/draw`, `images`, `fe2`, `resident`, `pagetable`, `homes`, `slab` |

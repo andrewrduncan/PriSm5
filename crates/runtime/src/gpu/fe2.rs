@@ -49,6 +49,7 @@
 //!   other batches once it is queued (`uploaded`): batches queued later run
 //!   after it; until then other batches upload such pages themselves.
 
+use crate::gpu::hal;
 use crate::gpu::vk::FreeTracked as _;
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use super::vk::ctx;
@@ -4810,8 +4811,8 @@ pub fn hash_clear_uploads(cmd: vk::CommandBuffer, copies: &[(vk::Buffer, vk::Buf
     let c = ctx();
     unsafe {
         // (Transfer stages only: the copy queue records these too.)
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         for &(t, _) in &h.tables {
             c.device.cmd_copy_buffer(cmd, h.zeros, t, &regions);
         }
@@ -4983,8 +4984,8 @@ fn hold_thread() {
             for (k, &m) in maps.iter().enumerate() {
                 c.device.cmd_copy_buffer(cmd, m, hbuf, &[vk::BufferCopy { src_offset: at, dst_offset: k as u64 * words * 4, size: words * 4 }]);
             }
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_READ).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_READ, hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
             for &m in &maps {
                 c.device.cmd_fill_buffer(cmd, m, at, words * 4, 0);
             }
@@ -5345,8 +5346,8 @@ pub fn wb_buckets_line() -> String {
         };
         let r = super::resident::one_off_now(|cmd| unsafe {
             c.device.cmd_copy_buffer(cmd, marks, hbuf, &[vk::BufferCopy { src_offset: at, dst_offset: 0, size: words * 4 }]);
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_READ).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_READ, hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
             c.device.cmd_fill_buffer(cmd, marks, at, words * 4, 0);
         });
         if r.is_ok() {
@@ -5501,8 +5502,8 @@ pub fn record_scatter_at(cmd: vk::CommandBuffer, on_c: bool, site: u8) -> Option
                         ctx().device.cmd_fill_buffer(cmd, ht.tables[k].0, (lo - MIRROR_BASE) / PAGE * 8, (hi - lo) / PAGE * 8, 0);
                     }
                 }
-                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-                ctx().device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[mb], &[]);
             }
         }
     }
@@ -5512,8 +5513,8 @@ pub fn record_scatter_at(cmd: vk::CommandBuffer, on_c: bool, site: u8) -> Option
     let pc: Vec<u8> = [m as u32, (m >> 32) as u32, t as u32, (t >> 32) as u32, h as u32, (h >> 32) as u32, other as u32, (other >> 32) as u32, zk as u32, (zk >> 32) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
     let pipeline = s.pipeline;
     unsafe {
-        let all = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT, vk::DependencyFlags::empty(), &[all], &[], &[]);
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::COMPUTE | hal::Stages::DRAW_INDIRECT, &[all], &[]);
         // (`DS_WB_SAME=2`: the skipping write-back while `wbs on`.)
         let pipeline = match SAME_SKIP.get() {
             Some(&p) if SAME_SKIP_ON.load(Ordering::Acquire) => p,
@@ -5528,8 +5529,8 @@ pub fn record_scatter_at(cmd: vk::CommandBuffer, on_c: bool, site: u8) -> Option
         }
         // (The kernel emptied the list; the barrier's first scope holds the
         // dispatch's read of its arguments, a logically earlier stage.)
-        let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_READ);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
+        let after = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::ALL | hal::Stages::HOST, &[after], &[]);
         // (`tune wb_probe`, diagnosis: one workgroup of a ballast kernel
         // running that many steps of a dependent chain into a buffer of its
         // own, between full barriers: only GPU time and order added.)
@@ -5541,13 +5542,13 @@ pub fn record_scatter_at(cmd: vk::CommandBuffer, on_c: bool, site: u8) -> Option
         };
         if probe != 0 && want {
             if let Some(b) = ballast() {
-                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[all], &[], &[]);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::COMPUTE, &[all], &[]);
                 c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, b.pipeline);
                 c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, b.layout, 0, &[b.set], &[]);
                 let pcs: Vec<u8> = [probe.min(u32::MAX as u64) as u32, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
                 c.device.cmd_push_constants(cmd, b.layout, vk::ShaderStageFlags::COMPUTE, 0, &pcs);
                 c.device.cmd_dispatch(cmd, 1, 1, 1);
-                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::ALL | hal::Stages::HOST, &[after], &[]);
                 PROBES.fetch_add(1, Ordering::Relaxed);
                 note_scatter();
                 return Some(b.pipeline);
@@ -5629,13 +5630,13 @@ pub fn wb_probe_line() -> String {
 unsafe fn record_counter_copy(s: &Scatter, cmd: vk::CommandBuffer) {
     let d = s.dev;
     let c = ctx();
-    let to_copy = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+    let to_copy = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::TRANSFER_READ);
     let bytes = 4 * rdna::kernels::SCATTER_COUNTERS as u64;
-    let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
     unsafe {
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[to_copy], &[], &[]);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::TRANSFER, &[to_copy], &[]);
         c.device.cmd_copy_buffer(cmd, d, s.host, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[after], &[]);
     }
 }
 
@@ -5871,8 +5872,8 @@ fn protection_test() -> String {
             let t = std::time::Instant::now();
             let r = super::resident::one_off_now(|cmd| unsafe {
                 c.device.cmd_copy_buffer(cmd, hb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 }]);
-                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_READ).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_READ, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 c.device.cmd_fill_buffer(cmd, hb, 0, 2048, 0xDEAD_BEEF);
             });
             let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -5938,8 +5939,8 @@ fn self_test() -> Result<String, String> {
             c.device.cmd_update_buffer(cmd, marks, page * 128, &mask_bytes);
             c.device.cmd_update_buffer(cmd, marks, pbit_at, &pbit);
             c.device.cmd_update_buffer(cmd, marks, rdna::kernels::MARK_LIST_AT as u64 * 4, &list);
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
             record_scatter(cmd, false);
             if let Some(s) = SCATTER.get() {
                 record_counter_copy(s, cmd);
@@ -6079,26 +6080,26 @@ fn scatter_bench() -> Result<String, String> {
                         update(cmd, marks, p0 * 128, &masks);
                         update(cmd, marks, bits_at, &touched);
                         update(cmd, marks, rdna::kernels::MARK_LIST_AT as u64 * 4, &list);
-                        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-                        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
                         c.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 2 * r);
                         if k < 6 || k >= 9 {
                             record_scatter(cmd, false);
                         } else {
-                            let all = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-                            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[all], &[], &[]);
+                            let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[all], &[]);
                             if k == 6 {
                                 c.device.cmd_copy_buffer(cmd, mirror, hb, &[vk::BufferCopy { src_offset: guest - MIRROR_BASE, dst_offset: 0, size: bytes }]);
                             } else {
                                 c.device.cmd_fill_buffer(cmd, if k == 8 { drv } else { hb }, 0, bytes, 0);
                             }
-                            let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_READ);
-                            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
+                            let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
+                            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL | hal::Stages::HOST, &[after], &[]);
                         }
                         c.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 2 * r + 1);
                         // (The next round's inputs after it.)
-                        let next = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-                        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[next], &[], &[]);
+                        let next = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[next], &[]);
                     }
                 })?;
                 let mut t = vec![0u64; n as usize];
@@ -6135,8 +6136,8 @@ fn scatter_bench() -> Result<String, String> {
                         c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
                         for _ in 0..BENCH_REPS {
                             c.device.cmd_copy_buffer(cb, mirror, hb, &[vk::BufferCopy { src_offset: guest - MIRROR_BASE, dst_offset: 0, size: bytes }]);
-                            let ww = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_READ);
-                            c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[ww], &[], &[]);
+                            let ww = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE | hal::Access::HOST_READ);
+                            hal::Cmd::raw(cb).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER | hal::Stages::HOST, &[ww], &[]);
                         }
                         c.device.end_command_buffer(cb).map_err(|e| format!("end: {e}"))?;
                         let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
@@ -6608,13 +6609,12 @@ fn c5_sync(pages: Option<&[u64]>) {
     let t = std::time::Instant::now();
     let _g = C5_LOCK.lock();
     let mut words = 0u64;
-    let r = super::resident::one_off_side(|cmd| unsafe {
-        let c = ctx();
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+    let r = super::resident::one_off_side(|cmd| {
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         words = c5_record(cmd, pages);
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
     });
     if let Err(e) = r {
         crate::error!("fe2: C5: copying the held map to the GPU failed: {e}");
@@ -7037,8 +7037,8 @@ pub fn c4_drop_sync(base: u64, len: u64) {
     let _c5 = C5_LOCK.lock();
     let r = super::resident::one_off_now(|cmd| unsafe {
         let c = ctx();
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         for &m in &maps {
             for &p in &pages {
                 c.device.cmd_fill_buffer(cmd, m, (p - MIRROR_BASE) / PAGE * 128, 128, 0);
@@ -7048,8 +7048,8 @@ pub fn c4_drop_sync(base: u64, len: u64) {
         if c5_wanted() {
             c5_record(cmd, Some(&pages));
         }
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
     });
     if let Err(e) = r {
         crate::error!("fe2: C4: clearing the marks of {} held pages before a decommit failed: {e}", pages.len());
@@ -7094,8 +7094,8 @@ pub fn c4_forgotten(base: u64, len: u64) {
     let _c5 = C5_LOCK.lock();
     let r = super::resident::one_off_now(|cmd| unsafe {
         let c = ctx();
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         for &m in &maps {
             for &p in &pages {
                 c.device.cmd_fill_buffer(cmd, m, (p - MIRROR_BASE) / PAGE * 128, 128, 0);
@@ -7105,8 +7105,8 @@ pub fn c4_forgotten(base: u64, len: u64) {
         if c5_wanted() {
             c5_record(cmd, Some(&pages));
         }
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
     });
     if let Err(e) = r {
         crate::error!("fe2: C4: clearing the marks of {} dropped held pages failed: {e}", pages.len());
@@ -7523,15 +7523,15 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     let (mbuf, _) = super::resident::mirror_buffer().ok_or("no mirror")?;
     let staged = if cpu.is_empty() { None } else { Some(c.host_buffer(cpu.len() as u64 * PAGE, vk::BufferUsageFlags::TRANSFER_DST)?) };
     let r = super::resident::one_off_now(|cmd| unsafe {
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         // (C5: the GPU marks stores into these pages again from here, so a
         // writer released beside, past its 50 ms, marks its later stores;
         // its earlier ones are in the mirror the copies below read.)
         if c5_guard.is_some() {
             c5_record_clearing(cmd, Some(pages), true);
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
-            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         }
         // (Whole pages into their windows, a copy per window.)
         let mut by_buf: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
@@ -7563,8 +7563,8 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
                 c.device.cmd_fill_buffer(cmd, m, (p - MIRROR_BASE) / PAGE * 128, 128, 0);
             }
         }
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ | hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL | hal::Stages::HOST, &[mb], &[]);
     });
     if let Err(e) = r {
         if let Some((sbuf, smem, _)) = staged {
@@ -7806,8 +7806,8 @@ pub fn record_fallback(cmd: vk::CommandBuffer, on_c: bool, ranges: &[(u64, u64, 
     }
     let c = ctx();
     unsafe {
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         for (si, st) in stages.iter().enumerate() {
             let part = &pages[si * FB_PART..((si + 1) * FB_PART).min(pages.len())];
             let (mut pr, mut mr): (Vec<vk::BufferCopy>, Vec<vk::BufferCopy>) = (Vec::new(), Vec::new());
@@ -7826,8 +7826,8 @@ pub fn record_fallback(cmd: vk::CommandBuffer, on_c: bool, ranges: &[(u64, u64, 
             c.device.cmd_copy_buffer(cmd, mbuf, st.buf, &pr);
             c.device.cmd_copy_buffer(cmd, marks, st.buf, &mr);
         }
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         // (Their mask words cleared: the CPU stores those dwords. Their zero-known bits cleared:
         // guest memory's copies of the pages change.)
         let mut k = 0;
@@ -7841,8 +7841,8 @@ pub fn record_fallback(cmd: vk::CommandBuffer, on_c: bool, ranges: &[(u64, u64, 
             super::zk::clear(cmd, p, n as u64 * PAGE);
             k += n;
         }
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ | hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL | hal::Stages::HOST, &[mb], &[]);
     }
     let id = FB_ID.fetch_add(1, Ordering::Relaxed);
     let mut g = FB_PENDING.lock();

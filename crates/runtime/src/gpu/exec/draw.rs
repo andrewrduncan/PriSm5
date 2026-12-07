@@ -5,6 +5,7 @@
 //! by guest address); draws record into the queue's command buffer inside
 //! dynamic-rendering instances that last while the attachments stay the same.
 
+use crate::gpu::hal;
 use super::*;
 use crate::gpu::images::{self, Surface, Target};
 use std::hash::{Hash, Hasher};
@@ -2166,22 +2167,14 @@ impl Exec {
         self.end_rendering();
         let cmd = self.cmd();
         let c = ctx();
-        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-        let bar = |img: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout| {
-            vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                .old_layout(old)
-                .new_layout(new)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(img)
-                .subresource_range(range)
+        let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+        let bar = |img: vk::Image, old: hal::Layout, new: hal::Layout| {
+            hal::ImageBarrier::new(img, range, old, new).access(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE)
         };
-        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        let all = hal::Stages::ALL;
+        let hcmd = hal::Cmd::raw(cmd);
         unsafe {
-            let b0 = [bar(timg, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL), bar(cimg, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)];
-            c.device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &b0);
+            hcmd.barrier(all, all, &[], &[bar(timg, hal::Layout::Undefined, hal::Layout::TransferDst), bar(cimg, hal::Layout::Undefined, hal::Layout::General)]);
             let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
             let region = vk::ImageBlit {
                 src_subresource: sub,
@@ -2190,7 +2183,7 @@ impl Exec {
                 dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: otw as i32, y: oth as i32, z: 1 }],
             };
             c.device.cmd_blit_image(cmd, tile_tex.image, vk::ImageLayout::GENERAL, timg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::NEAREST);
-            c.device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &[bar(timg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL)]);
+            hcmd.barrier(all, all, &[], &[bar(timg, hal::Layout::TransferDst, hal::Layout::General)]);
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, bounds, &mut super::PushedSet::default(), true);
             super::push_sgpr_bases(cmd, layout, false, bounds);
             let att = [vk::RenderingAttachmentInfo::default()
@@ -2212,8 +2205,7 @@ impl Exec {
             c.device.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }]);
             c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance);
             c.device.cmd_end_rendering(cmd);
-            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-            c.device.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            hcmd.barrier(all, all, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE)], &[]);
         }
         restore(bounds, &swapped);
         // (The pipeline stays bound; the descriptors and dynamic state are ours now.)

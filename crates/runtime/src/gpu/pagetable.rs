@@ -14,6 +14,7 @@
 //! windows' memory, which stays until no batch can use it (`exec`'s
 //! graveyard).
 
+use crate::gpu::hal;
 use crate::gpu::vk::FreeTracked as _;
 use super::vk::{ctx, Ctx};
 use ash::vk;
@@ -94,8 +95,8 @@ fn table() -> Option<&'static Table> {
                 let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
                 c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
                 c.device.cmd_fill_buffer(cmd, buf, 0, vk::WHOLE_SIZE, 0);
-                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 c.device.cmd_update_buffer(cmd, buf, PT_FEEDBACK, &fva.to_le_bytes());
                 c.device.end_command_buffer(cmd).ok();
                 if c.submit(cmd, &[], &[], fence).is_ok() {
@@ -254,15 +255,15 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
         for r in &regions {
             let (a, b) = (r.dst_offset, r.dst_offset + r.size);
             if done.iter().any(|&(x, y)| x < b && a < y) {
-                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 done.clear();
             }
             c.device.cmd_copy_buffer(cmd, staging, t.buf, std::slice::from_ref(r));
             done.push((a, b));
         }
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         c.device.end_command_buffer(cmd).ok();
     }
     match &c.compute {
@@ -303,8 +304,8 @@ pub fn read_entry(guest: u64) -> Option<u64> {
         let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).ok()?[0];
         let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
         c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         c.device.cmd_copy_buffer(cmd, t.buf, hb, &[vk::BufferCopy { src_offset: page * 8, dst_offset: 0, size: 8 }]);
         c.device.end_command_buffer(cmd).ok();
         let ok = c.submit(cmd, &[], &[], fence).is_ok() && c.device.wait_for_fences(&[fence], true, 2_000_000_000).is_ok();
