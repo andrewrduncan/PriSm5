@@ -3142,6 +3142,27 @@ fn evict_cold_on() -> bool {
 const EVICT_COLD_FLIPS: u32 = 600;
 const EVICT_MIN_FLIPS: u32 = 120;
 
+/// The most imports to keep listed (0: no limit): `DS_IMPORT_MAX`, by default 512 once guest
+/// memory goes to the GPU as dma-bufs (Linux, amdgpu) and no limit otherwise. There RADV puts every
+/// imported buffer in every submission's buffer list (`radv_amdgpu_winsys_bo_make_resident`: an
+/// imported buffer is never local), and the kernel locks, validates and fences each of them at each
+/// of ~1,400 submissions a second; with a host heap that never runs short nothing dropped imports,
+/// and a play session's grew from ~500 to 7,300 in 13 minutes while its frame rate fell from 34 to
+/// 2.6 (2026-12-07, RX 9070 XT). Past the limit the coldest unused for `EVICT_COLD_FLIPS` go, down
+/// to three quarters of it.
+fn import_cap() -> usize {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let fixed = *CAP.get_or_init(|| std::env::var("DS_IMPORT_MAX").ok().and_then(|v| v.trim().parse().ok()));
+    #[cfg(target_os = "linux")]
+    let default = if super::vk::dmabuf::active() { 512 } else { 0 };
+    #[cfg(not(target_os = "linux"))]
+    let default = 0;
+    fixed.unwrap_or(default)
+}
+
+/// Imports dropped for their number (`import_cap`): [windows, bytes, passes that dropped some].
+pub static COUNT_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Every second while this process's use of the host heap is within `HOST_ROOM` of its budget: the
 /// listed imports unused for `EVICT_MIN_FLIPS` or more are dropped, the coldest first, until the
 /// use is `HOST_TARGET` below the budget, as a remap drops them (`revalidate_spans`, its guest
@@ -3167,11 +3188,16 @@ fn evict_cold_imports() {
     // (Dropped imports waiting to be freed leave the heap soon on their own.)
     let pending: u64 = GRAVEYARD.lock().iter().map(|d| d.span.end - d.span.start).sum();
     let used = heap_used.saturating_sub(pending);
-    if used.saturating_add(HOST_ROOM) <= budget {
+    // (Too many listed, whatever the heap: `import_cap`.)
+    let cap = import_cap();
+    let listed = if cap != 0 { spans_read().iter().filter(|s| s.valid).count() } else { 0 };
+    let over_count = if cap != 0 && listed > cap { listed - cap * 3 / 4 } else { 0 };
+    let short = used.saturating_add(HOST_ROOM) > budget;
+    if !short && over_count == 0 {
         return;
     }
     // (What to drop: down to the target.)
-    let excess = used.saturating_add(HOST_TARGET).saturating_sub(budget);
+    let excess = if short { used.saturating_add(HOST_TARGET).saturating_sub(budget) } else { 0 };
     let flips = if used.saturating_add(HOST_URGENT) > budget { EVICT_MIN_FLIPS } else { EVICT_COLD_FLIPS };
     // (A new generation each pass: windows used before it and batches begun after it then
     // differ, as they do after any burial, so a window cold now is droppable at the next pass
@@ -3196,7 +3222,7 @@ fn evict_cold_imports() {
     let mut chosen: Vec<usize> = Vec::new();
     let mut sum = 0u64;
     for &(_, i) in &cand {
-        if sum >= excess {
+        if sum >= excess && chosen.len() >= over_count {
             break;
         }
         sum += g[i].end - g[i].start;
@@ -3222,10 +3248,13 @@ fn evict_cold_imports() {
     drop(g);
     let bytes: u64 = dead.iter().map(|d| d.end - d.start).sum();
     let n = dead.len() as u64;
-    let passes = COLD_EVICTED[2].fetch_add(1, Ordering::Relaxed);
-    COLD_EVICTED[0].fetch_add(n, Ordering::Relaxed);
-    COLD_EVICTED[1].fetch_add(bytes, Ordering::Relaxed);
-    if passes < 10 || passes % 100 == 0 {
+    let counters = if short { &COLD_EVICTED } else { &COUNT_EVICTED };
+    let passes = counters[2].fetch_add(1, Ordering::Relaxed);
+    counters[0].fetch_add(n, Ordering::Relaxed);
+    counters[1].fetch_add(bytes, Ordering::Relaxed);
+    if !short && (passes < 10 || passes % 100 == 0) {
+        crate::info!("gpu: {n} cold imports dropped for their number ({listed} listed, at most {cap}; the coldest of {} unused {flips}+ flips, {} MiB; pass {})", cand.len(), bytes >> 20, passes + 1);
+    } else if passes < 10 || passes % 100 == 0 {
         crate::info!("gpu: {n} cold imports dropped ({} MiB of {} wanted, the coldest of {} unused {flips}+ flips): the host heap's use {} MiB ({} of it dropped, waiting to be freed) of a budget of {} (pass {})", bytes >> 20, excess >> 20, cand.len(), heap_used >> 20, pending >> 20, budget >> 20, passes + 1);
     }
     let ranges_dead: Vec<Reimport> = dead.iter().zip(covers).map(|(d, covered)| Reimport { start: d.start, end: d.end, buffer: d.buffer, covered }).collect();
