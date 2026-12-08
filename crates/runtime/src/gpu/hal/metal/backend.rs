@@ -79,42 +79,74 @@ const CHUNK: usize = 1 << CHUNK_BITS;
 /// 4 Mi slots per table.
 const CHUNKS: usize = 1024;
 
-struct Slot<P: ?Sized + 'static> {
-    /// The object (+1 retained), null when free.
-    obj: AtomicPtr<ProtocolObject<P>>,
+/// What a table owns per slot: a retained Metal object, or a boxed Rust value.
+pub trait Owned: Sized {
+    type Target;
+    fn into_raw(self) -> *mut Self::Target;
+    /// # Safety
+    /// `p` came from `into_raw` and is taken back once.
+    unsafe fn from_raw(p: *mut Self::Target) -> Self;
+}
+
+impl<P: ?Sized + 'static> Owned for Retained<ProtocolObject<P>> {
+    type Target = ProtocolObject<P>;
+    fn into_raw(self) -> *mut ProtocolObject<P> {
+        Retained::into_raw(self)
+    }
+    unsafe fn from_raw(p: *mut ProtocolObject<P>) -> Self {
+        unsafe { Retained::from_raw(p) }.unwrap()
+    }
+}
+
+impl<T> Owned for Box<T> {
+    type Target = T;
+    fn into_raw(self) -> *mut T {
+        Box::into_raw(self)
+    }
+    unsafe fn from_raw(p: *mut T) -> Self {
+        unsafe { Box::from_raw(p) }
+    }
+}
+
+/// A retained Metal object.
+pub type Mtl<P> = Retained<ProtocolObject<P>>;
+
+struct Slot<T> {
+    /// The value (owned), null when free.
+    obj: AtomicPtr<T>,
     /// Bumped on every free; part of the handle.
     generation: AtomicU32,
     /// Plain data kept next to the object (per table, see the users).
     meta: [AtomicU64; 2],
 }
 
-/// Objects of one kind behind 64-bit ids (module docs).
-pub struct Table<P: ?Sized + 'static> {
-    chunks: [OnceLock<Box<[Slot<P>]>>; CHUNKS],
+/// Values of one kind behind 64-bit ids (module docs).
+pub struct Table<O: Owned> {
+    chunks: [OnceLock<Box<[Slot<O::Target>]>>; CHUNKS],
     /// Free slot indices, and the next never-used index.
     free: Mutex<(Vec<u32>, u32)>,
     live: AtomicUsize,
 }
 
-impl<P: ?Sized + 'static> Table<P> {
+impl<O: Owned> Table<O> {
     pub const fn new() -> Self {
         Self { chunks: [const { OnceLock::new() }; CHUNKS], free: Mutex::new((Vec::new(), 0)), live: AtomicUsize::new(0) }
     }
 
-    fn new_chunk() -> Box<[Slot<P>]> {
+    fn new_chunk() -> Box<[Slot<O::Target>]> {
         (0..CHUNK).map(|_| Slot { obj: AtomicPtr::new(null_mut()), generation: AtomicU32::new(0), meta: [AtomicU64::new(0), AtomicU64::new(0)] }).collect()
     }
 
     #[inline]
-    fn lookup(&self, id: u64) -> Option<&Slot<P>> {
+    fn lookup(&self, id: u64) -> Option<&Slot<O::Target>> {
         let i = (id as u32).checked_sub(1)?;
         let chunk = self.chunks.get((i >> CHUNK_BITS) as usize)?.get()?;
         let s = &chunk[i as usize & (CHUNK - 1)];
         (s.generation.load(Ordering::Acquire) == (id >> 32) as u32).then_some(s)
     }
 
-    /// Stores `obj`; its id. Gives the object back when the table is full.
-    fn insert(&self, obj: Retained<ProtocolObject<P>>, meta: [u64; 2]) -> Result<u64, Retained<ProtocolObject<P>>> {
+    /// Stores `obj`; its id. Gives the value back when the table is full.
+    pub(crate) fn insert(&self, obj: O, meta: [u64; 2]) -> Result<u64, O> {
         let i = {
             let mut f = self.free.lock().unwrap();
             match f.0.pop() {
@@ -129,13 +161,13 @@ impl<P: ?Sized + 'static> Table<P> {
         let s = &self.chunks[(i >> CHUNK_BITS) as usize].get_or_init(Self::new_chunk)[i as usize & (CHUNK - 1)];
         s.meta[0].store(meta[0], Ordering::Relaxed);
         s.meta[1].store(meta[1], Ordering::Relaxed);
-        s.obj.store(Retained::into_raw(obj), Ordering::Release);
+        s.obj.store(obj.into_raw(), Ordering::Release);
         self.live.fetch_add(1, Ordering::Relaxed);
         Ok(((s.generation.load(Ordering::Relaxed) as u64) << 32) | (i as u64 + 1))
     }
 
-    /// Takes the object out; None for the null handle or a stale one.
-    fn remove(&self, id: u64) -> Option<Retained<ProtocolObject<P>>> {
+    /// Takes the value out; None for the null handle or a stale one.
+    pub(crate) fn remove(&self, id: u64) -> Option<O> {
         let s = self.lookup(id)?;
         let p = s.obj.swap(null_mut(), Ordering::AcqRel);
         if p.is_null() {
@@ -144,13 +176,13 @@ impl<P: ?Sized + 'static> Table<P> {
         s.generation.fetch_add(1, Ordering::Release);
         self.free.lock().unwrap().0.push(id as u32 - 1);
         self.live.fetch_sub(1, Ordering::Relaxed);
-        // SAFETY: `insert` stored a +1 reference, and the swap took it out exactly once.
-        unsafe { Retained::from_raw(p) }
+        // SAFETY: `insert` stored an owned value, and the swap took it out exactly once.
+        Some(unsafe { O::from_raw(p) })
     }
 
     /// The slot's plain data; None for the null handle or a stale one.
     #[inline]
-    fn meta(&self, id: u64) -> Option<[u64; 2]> {
+    pub(crate) fn meta(&self, id: u64) -> Option<[u64; 2]> {
         let s = self.lookup(id)?;
         if s.obj.load(Ordering::Acquire).is_null() {
             return None;
@@ -158,18 +190,18 @@ impl<P: ?Sized + 'static> Table<P> {
         Some([s.meta[0].load(Ordering::Relaxed), s.meta[1].load(Ordering::Relaxed)])
     }
 
-    /// The object.
+    /// The value.
     ///
     /// # Safety
     /// The handle must not be destroyed while the reference is used.
     #[inline]
-    unsafe fn object(&'static self, id: u64) -> Option<&'static ProtocolObject<P>> {
+    pub(crate) unsafe fn object(&'static self, id: u64) -> Option<&'static O::Target> {
         let p = self.lookup(id)?.obj.load(Ordering::Acquire);
-        // SAFETY: non-null slots hold a live +1 reference until `remove` (caller's contract).
+        // SAFETY: non-null slots hold a live value until `remove` (caller's contract).
         unsafe { p.as_ref() }
     }
 
-    /// Live objects.
+    /// Live values.
     pub fn len(&self) -> usize {
         self.live.load(Ordering::Relaxed)
     }
@@ -194,7 +226,7 @@ macro_rules! handle {
 }
 
 handle!(
-    /// A buffer (meta: GPU address, mapping).
+    /// A buffer (meta: GPU address, mapping | 1 when the address is the contract's).
     Buffer
 );
 handle!(
@@ -214,10 +246,10 @@ handle!(
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 pub struct NoMemory;
 
-static BUFFERS: Table<dyn MTLBuffer> = Table::new();
-static IMAGES: Table<dyn MTLTexture> = Table::new();
-static VIEWS: Table<dyn MTLTexture> = Table::new();
-static SAMPLERS: Table<dyn MTLSamplerState> = Table::new();
+static BUFFERS: Table<Mtl<dyn MTLBuffer>> = Table::new();
+static IMAGES: Table<Mtl<dyn MTLTexture>> = Table::new();
+static VIEWS: Table<Mtl<dyn MTLTexture>> = Table::new();
+static SAMPLERS: Table<Mtl<dyn MTLSamplerState>> = Table::new();
 
 /// What a view needs to know about its image (an image slot's second word).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -336,6 +368,11 @@ pub unsafe fn sampler_object(s: Sampler) -> Option<&'static ProtocolObject<dyn M
     unsafe { SAMPLERS.object(s.0) }
 }
 
+/// The GPU address of any live buffer (0: null or destroyed), for bindings and copies.
+pub fn buffer_gpu_address(b: Buffer) -> u64 {
+    BUFFERS.meta(b.0).map_or(0, |m| m[0])
+}
+
 /// Live objects: buffers, images, views, samplers.
 pub fn live_counts() -> [usize; 4] {
     [BUFFERS.len(), IMAGES.len(), VIEWS.len(), SAMPLERS.len()]
@@ -444,8 +481,8 @@ impl Backend for Metal {
             | if shared { MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeDefaultCache } else { MTLResourceOptions::StorageModePrivate };
         let buf = device().dev.newBufferWithLength_options(size.max(1) as usize, opts).ok_or_else(|| format!("Metal refused a {size}-byte {placement:?} buffer"))?;
         let ptr = if shared { buf.contents().as_ptr() as *mut u8 } else { null_mut() };
-        let address = if placement == Placement::DeviceAddressed || usage.contains(BufUsage::ADDRESS) { buf.gpuAddress() } else { 0 };
-        insert_buffer(buf, address, ptr, size)
+        let addressed = placement == Placement::DeviceAddressed || usage.contains(BufUsage::ADDRESS);
+        insert_buffer(buf, addressed, ptr, size)
     }
 
     fn import_guest(ptr: u64, size: u64, usage: BufUsage) -> Result<OwnedBuffer<Self>, String> {
@@ -459,8 +496,7 @@ impl Backend for Metal {
         // the buffer; no deallocator (the guest owns the pages).
         let buf = unsafe { device().dev.newBufferWithBytesNoCopy_length_options_deallocator(NonNull::new(ptr as *mut c_void).unwrap(), size as usize, opts, None) }
             .ok_or_else(|| format!("newBufferWithBytesNoCopy refused {ptr:#x}+{size:#x}"))?;
-        let address = buf.gpuAddress();
-        insert_buffer(buf, address, ptr as *mut u8, size)
+        insert_buffer(buf, true, ptr as *mut u8, size)
     }
 
     fn destroy_buffer(b: OwnedBuffer<Self>) {
@@ -470,7 +506,7 @@ impl Backend for Metal {
     }
 
     fn buffer_address(b: Buffer) -> u64 {
-        BUFFERS.meta(b.0).map_or(0, |m| m[0])
+        BUFFERS.meta(b.0).map_or(0, |m| if m[1] & 1 != 0 { m[0] } else { 0 })
     }
 
     fn create_image(d: &ImageDesc, _system_first: bool) -> Result<(Image, NoMemory, u64), String> {
@@ -498,6 +534,11 @@ impl Backend for Metal {
             td.setMipmapLevelCount(d.levels.max(1) as usize);
         }
         let mut usage = texture_usage(d.usage);
+        // Clears and blits into an image are render passes: a renderable transfer destination
+        // is a render target too.
+        if d.usage.contains(ImageUsage::TRANSFER_DST) && Self::format_caps(d.format).intersects(FormatCaps::COLOR_TARGET | FormatCaps::DEPTH_TARGET) {
+            usage |= MTLTextureUsage::RenderTarget;
+        }
         // Views in other formats: reinterpretation, the depth-stencil format's stencil view
         // (X32_Stencil8), and the UNORM storage view of an sRGB image.
         let srgb = d.format.name().is_some_and(|n| n.contains("SRGB"));
@@ -581,9 +622,13 @@ impl Backend for Metal {
     }
 }
 
-fn insert_buffer(buf: Retained<ProtocolObject<dyn MTLBuffer>>, address: u64, ptr: *mut u8, size: u64) -> Result<OwnedBuffer<Metal>, String> {
+/// Every buffer's slot keeps its GPU address (bindings need it); the low bit of the mapping word
+/// says whether the contract reports it (`buffer_address`).
+fn insert_buffer(buf: Mtl<dyn MTLBuffer>, addressed: bool, ptr: *mut u8, size: u64) -> Result<OwnedBuffer<Metal>, String> {
+    let gpu = buf.gpuAddress();
+    let address = if addressed { gpu } else { 0 };
     resident_add(buf.as_ref());
-    match BUFFERS.insert(buf, [address, ptr as u64]) {
+    match BUFFERS.insert(buf, [gpu, ptr as u64 | addressed as u64]) {
         Ok(id) => Ok(OwnedBuffer { buffer: Buffer(id), memory: NoMemory, ptr, address, size }),
         Err(buf) => {
             resident_remove(ProtocolObject::from_retained(buf));
@@ -591,6 +636,8 @@ fn insert_buffer(buf: Retained<ProtocolObject<dyn MTLBuffer>>, address: u64, ptr
         }
     }
 }
+
+mod gpu;
 
 #[cfg(test)]
 mod tests;

@@ -9,7 +9,9 @@
 //! 8 bytes per descriptor (arrays: 8 per element), and SPIRV-Cross is given ids in that order and
 //! told to keep every declared resource (`force_active_argument_buffer_resources`). Each stage has
 //! its own argument buffer (a mesh or vertex stage and a pixel stage declare different resources).
-//! Push constants go in `PUSH_CONSTANT_INDEX` (`setBytes`).
+//! Push constants go in `PUSH_CONSTANT_INDEX` (an address in the argument table). Compute stages
+//! translated for `vkCmdDispatchBase` read their base workgroup from `DISPATCH_BASE_INDEX` (a
+//! `uint3`; SPIRV-Cross adds it to the workgroup and global invocation ids).
 
 use rspirv::dr::Operand;
 use rspirv::spirv::{Decoration, Dim, ExecutionModel, Op, StorageClass};
@@ -22,6 +24,8 @@ use spirv_cross2::{Compiler, Module};
 pub const ARGUMENT_BUFFER_INDEX: u32 = 0;
 /// Buffer index of the push constants.
 pub const PUSH_CONSTANT_INDEX: u32 = 1;
+/// Buffer index of the base workgroup (`to_msl_with(.., dispatch_base: true)`).
+pub const DISPATCH_BASE_INDEX: u32 = 2;
 /// MSL 3.1: mesh shaders, argument buffers tier 2 with direct writes; every Apple7+ GPU on macOS 14+.
 pub const MSL_VERSION: (u32, u32) = (3, 1);
 
@@ -47,11 +51,38 @@ pub enum SlotKind {
     Sampler,
 }
 
+/// A texture binding's type (for a stand-in where the binding is null).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ImageShape {
+    pub dim: ImageDimKind,
+    pub sample: SampleKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ImageDimKind {
+    D1,
+    D2,
+    D2Array,
+    D3,
+    Cube,
+    CubeArray,
+}
+
+/// The component type a texture binding reads or writes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SampleKind {
+    Float,
+    Uint,
+    Sint,
+}
+
 /// One binding's place in a stage's argument buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Slot {
     pub binding: u32,
     pub kind: SlotKind,
+    /// Textures: their type.
+    pub image: Option<ImageShape>,
     /// Descriptors (array elements).
     pub count: u32,
     /// Byte offset of the first in the argument buffer.
@@ -82,6 +113,8 @@ pub struct Msl {
     pub layout: Layout,
     /// It reads push constants (`PUSH_CONSTANT_INDEX`).
     pub push_constants: bool,
+    /// Threads per workgroup (compute stages; LocalSize, or the WorkgroupSize constant).
+    pub local_size: [u32; 3],
 }
 
 /// The stage and set-0 argument buffer layout of a SPIR-V module.
@@ -124,6 +157,26 @@ pub fn reflect(words: &[u32]) -> Result<(Stage, Layout, bool), String> {
         } else if ty.class.opcode == Op::TypeRuntimeArray {
             return Err(format!("spir-v: binding {binding} is an unsized array"));
         }
+        let mut image = None;
+        if ty.class.opcode == Op::TypeImage {
+            let arrayed = ty.operands[3].unwrap_literal_bit32() != 0;
+            let dim = match (ty.operands[1].unwrap_dim(), arrayed) {
+                (Dim::Dim1D, _) => ImageDimKind::D1,
+                (Dim::Dim2D, false) => ImageDimKind::D2,
+                (Dim::Dim2D, true) => ImageDimKind::D2Array,
+                (Dim::Dim3D, _) => ImageDimKind::D3,
+                (Dim::DimCube, false) => ImageDimKind::Cube,
+                (Dim::DimCube, true) => ImageDimKind::CubeArray,
+                (d, _) => return Err(format!("spir-v: binding {binding}: image dim {d:?} not supported")),
+            };
+            let st = def(ty.operands[0].unwrap_id_ref()).ok_or("spir-v: sampled type")?;
+            let sample = match st.class.opcode {
+                Op::TypeInt if st.operands[1].unwrap_literal_bit32() != 0 => SampleKind::Sint,
+                Op::TypeInt => SampleKind::Uint,
+                _ => SampleKind::Float,
+            };
+            image = Some(ImageShape { dim, sample });
+        }
         let kind = match (sc, ty.class.opcode) {
             (StorageClass::StorageBuffer, _) => SlotKind::Buffer,
             // (A BufferBlock-decorated Uniform block is a storage buffer in older SPIR-V.)
@@ -141,7 +194,7 @@ pub fn reflect(words: &[u32]) -> Result<(Stage, Layout, bool), String> {
             }
             (_, op) => return Err(format!("spir-v: binding {binding}: {op:?} not supported")),
         };
-        slots.push(Slot { binding, kind, count, offset: 0 });
+        slots.push(Slot { binding, kind, image, count, offset: 0 });
     }
     slots.sort_by_key(|s| s.binding);
     if let Some(w) = slots.windows(2).find(|w| w[0].binding == w[1].binding) {
@@ -155,9 +208,39 @@ pub fn reflect(words: &[u32]) -> Result<(Stage, Layout, bool), String> {
     Ok((stage, Layout { slots, size: at }, push_constants))
 }
 
+/// Threads per workgroup of a compute stage: its LocalSize execution mode, or the WorkgroupSize
+/// built-in constant ([1, 1, 1] when neither is given).
+pub fn local_size(words: &[u32]) -> Result<[u32; 3], String> {
+    let m = rspirv::dr::load_words(words).map_err(|e| format!("spir-v: {e}"))?;
+    let mut size = [1, 1, 1];
+    for i in &m.execution_modes {
+        if i.operands.get(1) == Some(&Operand::ExecutionMode(rspirv::spirv::ExecutionMode::LocalSize)) {
+            for (k, o) in i.operands[2..].iter().take(3).enumerate() {
+                size[k] = o.unwrap_literal_bit32();
+            }
+        }
+    }
+    let def = |id: u32| m.types_global_values.iter().find(|i| i.result_id == Some(id));
+    let wg = m.annotations.iter().find(|a| a.class.opcode == Op::Decorate && a.operands.get(1) == Some(&Operand::Decoration(Decoration::BuiltIn)) && a.operands.get(2) == Some(&Operand::BuiltIn(rspirv::spirv::BuiltIn::WorkgroupSize)));
+    if let Some(c) = wg.and_then(|a| def(a.operands[0].unwrap_id_ref())).filter(|c| matches!(c.class.opcode, Op::ConstantComposite | Op::SpecConstantComposite)) {
+        for (k, o) in c.operands.iter().take(3).enumerate() {
+            if let Some(v) = def(o.unwrap_id_ref()) {
+                size[k] = v.operands[0].unwrap_literal_bit32();
+            }
+        }
+    }
+    Ok(size)
+}
+
 /// The MSL of a SPIR-V stage (module documentation).
 pub fn to_msl(words: &[u32]) -> Result<Msl, String> {
+    to_msl_with(words, false)
+}
+
+/// `to_msl`; `dispatch_base`: a compute stage reads its base workgroup from `DISPATCH_BASE_INDEX`.
+pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     let (stage, layout, push_constants) = reflect(words)?;
+    let local_size = if stage == Stage::Compute { local_size(words)? } else { [1, 1, 1] };
     let model = match stage {
         Stage::Vertex => spirv_cross2::spirv::ExecutionModel::Vertex,
         Stage::Fragment => spirv_cross2::spirv::ExecutionModel::Fragment,
@@ -182,8 +265,20 @@ pub fn to_msl(words: &[u32]) -> Result<Msl, String> {
     o.argument_buffers = true;
     o.argument_buffers_tier = ArgumentBuffersTier::Tier2;
     o.force_active_argument_buffer_resources = true;
-    let out = c.compile(&o).map_err(err)?;
-    Ok(Msl { source: out.to_string(), stage, entry: "main0".into(), layout, push_constants })
+    if dispatch_base && stage == Stage::Compute {
+        o.dispatch_base = true;
+        o.indirect_params_buffer_index = DISPATCH_BASE_INDEX;
+    }
+    let mut source = c.compile(&o).map_err(err)?.to_string();
+    if o.dispatch_base {
+        // SPIRV-Cross reads the base from `[[grid_origin]]`, which only a stage-in region sets
+        // (no Metal 4 compute encoder has one): read it from a buffer instead.
+        source = source.replace("uint3 spvDispatchBase [[grid_origin]]", &format!("constant uint3& spvDispatchBase [[buffer({DISPATCH_BASE_INDEX})]]"));
+        if source.contains("[[grid_origin]]") {
+            return Err("msl: dispatch base left on [[grid_origin]]".into());
+        }
+    }
+    Ok(Msl { source, stage, entry: "main0".into(), layout, push_constants, local_size })
 }
 
 #[cfg(test)]
