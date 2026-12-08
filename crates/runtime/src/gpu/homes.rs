@@ -38,10 +38,7 @@
 //! partly covered pages were left out).
 
 use crate::gpu::hal;
-use crate::gpu::vk::FreeTracked as _;
 use super::ranges::Ranges;
-use super::vk::ctx;
-use ash::vk;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -61,10 +58,7 @@ pub struct HomeBuf {
 impl Drop for HomeBuf {
     fn drop(&mut self) {
         hal::note_gpu_freed(self.buf);
-        unsafe {
-            ctx().device.destroy_buffer(self.buf, None);
-            ctx().device.free_tracked(self.mem, None);
-        }
+        hal::free_buffer(self.buf, self.mem);
         USED.fetch_sub(self.size, Ordering::Relaxed);
     }
 }

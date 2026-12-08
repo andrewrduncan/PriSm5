@@ -230,7 +230,8 @@ pub fn import_guest(ptr: u64, size: u64, usage: BufUsage) -> Result<(Buffer, Mem
     Ok((b.buffer, b.memory, b.address))
 }
 
-/// Frees a buffer made by any of the above.
+/// Frees a buffer made by any of the above. A mapped buffer's mapping goes with it (Vulkan
+/// unmaps memory implicitly when it is freed), so callers never unmap first.
 pub fn free_buffer(buffer: Buffer, memory: Memory) {
     super::B::destroy_buffer(OwnedBuffer { buffer, memory, ptr: std::ptr::null_mut(), address: 0, size: 0 });
 }

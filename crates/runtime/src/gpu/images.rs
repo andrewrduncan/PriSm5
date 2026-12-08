@@ -8,7 +8,6 @@
 //! executor's global memory barriers.
 
 use crate::gpu::hal;
-use crate::gpu::vk::FreeTracked as _;
 use super::desc::Tsharp;
 /// Views made with a MIN_LOD clamp (`vk::Ctx::view_min_lod`).
 pub static VIEW_MIN_LOD_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2205,12 +2204,7 @@ fn staging_free(buf: hal::Buffer, mem: hal::Memory) {
             }
         }
     }
-    let c = ctx();
-    unsafe {
-        c.device.destroy_buffer(buf, None);
-        c.device.unmap_memory(mem);
-        c.device.free_tracked(mem, None);
-    }
+    hal::free_buffer(buf, mem);
 }
 
 impl Batched {
@@ -4422,7 +4416,6 @@ impl Images {
             let (layers, depth) = if k.ty3d { (1, k.layers) } else { (k.layers, 1) };
             let slice = if bc1 { bpp * k.width.div_ceil(4) as u64 * k.height.div_ceil(4) as u64 } else { bpp * k.width as u64 * k.height as u64 };
             let size = slice * (layers * depth) as u64;
-            let c = ctx();
             let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else {
                 out.push(format!("{base:#x}: no staging buffer"));
                 continue;
@@ -4438,11 +4431,7 @@ impl Images {
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
             });
             let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
-            unsafe {
-                c.device.destroy_buffer(buf, None);
-                c.device.unmap_memory(mem);
-                c.device.free_tracked(mem, None);
-            }
+            hal::free_buffer(buf, mem);
             if bc1 {
                 let rgb = |c: u16| [((c >> 11) & 31) as f32 / 31.0, ((c >> 5) & 63) as f32 / 63.0, (c & 31) as f32 / 31.0];
                 let per: Vec<String> = raw
@@ -4728,10 +4717,7 @@ impl Images {
                 self.detile_free.push(b);
                 continue;
             }
-            unsafe {
-                ctx().device.destroy_buffer(b.0, None);
-                ctx().device.free_tracked(b.1, None);
-            }
+            hal::free_buffer(b.0, b.1);
         }
     }
 
@@ -4990,11 +4976,7 @@ impl Images {
             }
             GPU_DETILE[6].fetch_add(parts.len() as u64, Relaxed);
             GPU_DETILE[7].fetch_add(differ, Relaxed);
-            unsafe {
-                c.device.destroy_buffer(rbuf, None);
-                c.device.unmap_memory(rmem);
-                c.device.free_tracked(rmem, None);
-            }
+            hal::free_buffer(rbuf, rmem);
         }
         GPU_DETILE[0].fetch_add(1, Relaxed);
         GPU_DETILE[1].fetch_add(parts.len() as u64, Relaxed);
@@ -5317,7 +5299,6 @@ impl Images {
         }
         let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, size as usize) };
         // Detiled straight into the staging buffer (no intermediate copy).
-        let c = ctx();
         let len = lay.width as usize * lay.height as usize * lay.depth as usize * (1usize << el);
         let (buf, mem, ptr) = hal::host_buffer(len.max(4) as u64, hal::BufUsage::TRANSFER_SRC)?;
         lay.detile_into(src, unsafe { std::slice::from_raw_parts_mut(ptr, len) });
@@ -5333,11 +5314,7 @@ impl Images {
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
         });
-        unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
-        }
+        hal::free_buffer(buf, mem);
         self.uploads += 1;
         Ok((t.base, size))
     }
@@ -5537,11 +5514,7 @@ impl Images {
                 }
                 GPU_DETILE[6].fetch_add(n, Relaxed);
                 GPU_DETILE[7].fetch_add(differ, Relaxed);
-                unsafe {
-                    c.device.destroy_buffer(rbuf, None);
-                    c.device.unmap_memory(rmem);
-                    c.device.free_tracked(rmem, None);
-                }
+                hal::free_buffer(rbuf, rmem);
             }
             GPU_DETILE[0].fetch_add(1, Relaxed);
             GPU_DETILE[1].fetch_add(n, Relaxed);
@@ -7417,7 +7390,6 @@ impl Images {
         let row_bytes = 4 * k.width as u64;
         let per_layer = row_bytes * rows.len() as u64;
         let size = per_layer * layers as u64;
-        let c = ctx();
         let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else { return "no staging buffer".into() };
         let aspect = if is_depth(k.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         let mut regions = Vec::with_capacity(rows.len() * layers as usize);
@@ -7440,11 +7412,7 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
         let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
-        unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
-        }
+        hal::free_buffer(buf, mem);
         let mut items = Vec::new();
         let mut empty = 0u32;
         for l in 0..layers as u64 {
@@ -7468,7 +7436,6 @@ impl Images {
     /// Diagnosis (`DS_ATPROBE_MEM`): `len` bytes of `buf` from `off` as the GPU reads them, copied
     /// after the work submitted before.
     pub fn read_buffer(&mut self, buf: hal::Buffer, off: u64, len: u64) -> Option<Vec<u8>> {
-        let c = ctx();
         let (hb, mem, ptr) = hal::host_buffer(len, hal::BufUsage::TRANSFER_DST).ok()?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
@@ -7478,11 +7445,7 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hm], &[]);
         });
         let raw = unsafe { std::slice::from_raw_parts(ptr, len as usize).to_vec() };
-        unsafe {
-            c.device.destroy_buffer(hb, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
-        }
+        hal::free_buffer(hb, mem);
         Some(raw)
     }
 
@@ -7501,7 +7464,6 @@ impl Images {
         let x = ((u.clamp(0.0, 1.0) * k.width as f32) as u32).saturating_sub(w / 2).min(k.width - w);
         let y = ((v.clamp(0.0, 1.0) * k.height as f32) as u32).saturating_sub(h / 2).min(k.height - h);
         let size = 4 * w as u64 * h as u64;
-        let c = ctx();
         let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST).ok()?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
@@ -7515,11 +7477,7 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
         let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
-        unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
-        }
+        hal::free_buffer(buf, mem);
         Some(raw)
     }
 
@@ -7566,7 +7524,6 @@ impl Images {
         if picks.is_empty() {
             return Vec::new();
         }
-        let c = ctx();
         let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else { return vec!["no staging buffer".into()] };
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
@@ -7584,11 +7541,7 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
         let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
-        unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
-        }
+        hal::free_buffer(buf, mem);
         let mut out = Vec::with_capacity(picks.len());
         for (k, _, _, _, bw, bh, off, (tb, ch, kind), layer) in picks {
             let n = (bw * bh) as usize;
@@ -7664,7 +7617,6 @@ impl Images {
         if bpp == 0 || is_compressed(format) {
             return Err(format!("texel read back of {format:?} unsupported"));
         }
-        let c = ctx();
         let (buf, mem, ptr) = hal::host_buffer(bpp.max(4), hal::BufUsage::TRANSFER_DST)?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
@@ -7678,11 +7630,7 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
         let out = unsafe { std::slice::from_raw_parts(ptr, bpp as usize).to_vec() };
-        unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
-        }
+        hal::free_buffer(buf, mem);
         Ok(out)
     }
 
@@ -7708,7 +7656,6 @@ impl Images {
             texel_bytes(format) as u64
         };
         let size = bpp * width as u64 * height as u64 * depth as u64 * layers as u64;
-        let c = ctx();
         let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST)?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
@@ -7721,11 +7668,7 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
         let out = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
-        unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
-        }
+        hal::free_buffer(buf, mem);
         Ok(out)
     }
 
@@ -7763,7 +7706,6 @@ impl Images {
         if size == 0 || size > 64 << 20 {
             return None;
         }
-        let c = ctx();
         let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST).ok()?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
@@ -7829,11 +7771,7 @@ impl Images {
                 }
             }
         }
-        unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
-        }
+        hal::free_buffer(buf, mem);
         // Its base mip differs from the guest data: every mip's share.
         if per_mip {
             let shares: Vec<String> = (0..k.levels).filter_map(|m| self.mip_vs_guest(image, &k, t, m).map(|(d, n)| format!("m{m} {}%", d * 100 / n.max(1)))).collect();
@@ -7869,7 +7807,6 @@ impl Images {
         if !super::cp::guest_readable(t.base, vlay.size(1)) {
             return "; tail view: guest block not readable".into();
         }
-        let c = ctx();
         let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else { return String::new() };
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
@@ -7882,11 +7819,7 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
         let data = unsafe { std::slice::from_raw_parts(ptr, size as usize) }.to_vec();
-        unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
-        }
+        hal::free_buffer(buf, mem);
         let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, vlay.size(1) as usize) };
         let mut lin = Vec::new();
         vlay.detile(src, 0, 0, &mut lin);
@@ -7931,7 +7864,6 @@ impl Images {
         if !super::cp::guest_readable(t.base + s, n) {
             return None;
         }
-        let c = ctx();
         let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST).ok()?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
@@ -7949,11 +7881,7 @@ impl Images {
         lay.detile(src, mip as usize, 0, &mut lin);
         let differ = lin.chunks_exact(e as usize).zip(data.chunks_exact(e as usize)).filter(|(a, b)| a != b).count();
         let total = lin.len() / e as usize;
-        unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
-        }
+        hal::free_buffer(buf, mem);
         Some((differ, total))
     }
 

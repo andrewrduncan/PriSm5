@@ -50,7 +50,6 @@
 //!   after it; until then other batches upload such pages themselves.
 
 use crate::gpu::hal;
-use crate::gpu::vk::FreeTracked as _;
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use super::vk::ctx;
 use ash::vk;
@@ -5314,7 +5313,6 @@ pub fn wb_buckets_line() -> String {
     if !wb_buckets() {
         return String::new();
     }
-    let c = ctx();
     let nb = rdna::kernels::WB_BUCKETS as usize;
     let words = 2 * nb as u64;
     let at = rdna::kernels::MARK_AUX_AT as u64 * 4;
@@ -5335,10 +5333,7 @@ pub fn wb_buckets_line() -> String {
                 *g += unsafe { std::ptr::read_volatile((hptr as *const u32).add(i)) } as u64;
             }
         }
-        unsafe {
-            c.device.destroy_buffer(hbuf, None);
-            c.device.free_tracked(hmem, None);
-        }
+        hal::free_buffer(hbuf, hmem);
         if let Err(e) = r {
             return format!("    write-back buckets (`DS_WB_BUCKETS`): read-back failed: {e}\n");
         }
@@ -5800,7 +5795,6 @@ pub fn init() {
 /// no-access while GPU work may still reach it).
 fn protection_test() -> String {
     use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
-    let c = ctx();
     let mut out = Vec::new();
     // (Also: a page made no-access before its import.)
     for (name, prot, before) in [("no-access", PAGE_NOACCESS, false), ("read-only", PAGE_READONLY, false), ("read-write", PAGE_READWRITE, false), ("no-access before the import", PAGE_NOACCESS, true)] {
@@ -5830,12 +5824,8 @@ fn protection_test() -> String {
             }
             let (rb, rbm, rbp) = hal::host_buffer(4096, hal::BufUsage::TRANSFER_DST)?;
             if !before && unsafe { VirtualProtect(h as _, PAGE as usize, prot, &mut old) } == 0 {
-                unsafe {
-                    c.device.destroy_buffer(rb, None);
-                    c.device.free_tracked(rbm, None);
-                    c.device.destroy_buffer(hb, None);
-                    c.device.free_tracked(hm, None);
-                }
+                hal::free_buffer(rb, rbm);
+                hal::free_buffer(hb, hm);
                 return Err("VirtualProtect".into());
             }
             let t = std::time::Instant::now();
@@ -5851,12 +5841,8 @@ fn protection_test() -> String {
             let read_zero = (0..1024u32).all(|i| unsafe { std::ptr::read_volatile((rbp as *const u32).add(i as usize)) } == 0);
             let filled = (0..512u32).filter(|&i| unsafe { words.add(i as usize).read_volatile() } == 0xDEAD_BEEF).count();
             let kept = (512..1024u32).filter(|&i| unsafe { words.add(i as usize).read_volatile() } == 0x1111_0000 + i).count();
-            unsafe {
-                c.device.destroy_buffer(rb, None);
-                c.device.free_tracked(rbm, None);
-                c.device.destroy_buffer(hb, None);
-                c.device.free_tracked(hm, None);
-            }
+            hal::free_buffer(rb, rbm);
+            hal::free_buffer(hb, hm);
             r?;
             Ok(format!("{name}: the GPU's read {}, its fill landed in {filled} of 512 dwords ({kept} of 512 kept), {ms:.2} ms", if read_ok { "saw the pattern" } else if read_zero { "saw zeros" } else { "saw other words" }))
         })();
@@ -5873,7 +5859,6 @@ fn protection_test() -> String {
 /// must be cleared.
 fn self_test() -> Result<String, String> {
     use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
-    let c = ctx();
     let marks = super::resident::marks().ok_or("no written-bit map")?;
     let table = super::pagetable::buffer().ok_or("no page table")?;
     let guest = MIRROR_END - PAGE;
@@ -5920,12 +5905,8 @@ fn self_test() -> Result<String, String> {
         });
         let after = counters();
         let left: Vec<u32> = (0..35).map(|k| unsafe { std::ptr::read_volatile((rbp as *const u32).add(k)) }).collect();
-        unsafe {
-            c.device.destroy_buffer(rb, None);
-            c.device.free_tracked(rbm, None);
-            c.device.destroy_buffer(hb, None);
-            c.device.free_tracked(hm, None);
-        }
+        hal::free_buffer(rb, rbm);
+        hal::free_buffer(hb, hm);
         r?;
         for i in 0..1024u32 {
             let got = unsafe { words.add(i as usize).read_volatile() };
@@ -5995,10 +5976,7 @@ fn scatter_bench() -> Result<String, String> {
         let qp = match hal::create_query_pool(n) {
             Ok(q) => q,
             Err(e) => {
-                unsafe {
-                    c.device.destroy_buffer(hb, None);
-                    c.device.free_tracked(hm, None);
-                }
+                hal::free_buffer(hb, hm);
                 return Err(format!("query pool: {e}"));
             }
         };
@@ -6125,10 +6103,7 @@ fn scatter_bench() -> Result<String, String> {
             }
             Ok::<(), String>(())
         })();
-        unsafe {
-            c.device.destroy_buffer(drv, None);
-            c.device.free_tracked(drv_mem, None);
-        }
+        hal::free_buffer(drv, drv_mem);
         // Its pages unmapped and their marks cleared again, whatever happened.
         let zeros_t = vec![0u8; entries.len()];
         let zeros_m = vec![0u8; (bench_pages * 128) as usize];
@@ -6141,9 +6116,8 @@ fn scatter_bench() -> Result<String, String> {
         });
         unsafe {
             hal::destroy_query_pool(qp);
-            c.device.destroy_buffer(hb, None);
-            c.device.free_tracked(hm, None);
         }
+        hal::free_buffer(hb, hm);
         res?;
         cleared?;
         Ok(format!("write-back bench ({bench_pages} pages, median of {BENCH_REPS}): {}", lines.join(", ")))
@@ -7444,7 +7418,6 @@ fn c4_release_thread() {
 fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     let _readers = crate::mem::guest_readers_recursive();
     let _arming = super::resident::arm_guard();
-    let c = ctx();
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     for &p in pages {
         match ranges.last_mut() {
@@ -7534,10 +7507,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     });
     if let Err(e) = r {
         if let Some((sbuf, smem, _)) = staged {
-            unsafe {
-                c.device.destroy_buffer(sbuf, None);
-                c.device.free_tracked(smem, None);
-            }
+            hal::free_buffer(sbuf, smem);
         }
         drop(spans);
         drop(gate);
@@ -7596,10 +7566,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         for h in handles {
             unsafe { crate::platform::os::Win32::Foundation::CloseHandle(h) };
         }
-        unsafe {
-            c.device.destroy_buffer(sbuf, None);
-            c.device.free_tracked(smem, None);
-        }
+        hal::free_buffer(sbuf, smem);
     }
     drop(lock);
     drop(gate);
