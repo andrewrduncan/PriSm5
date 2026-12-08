@@ -1,0 +1,673 @@
+//! Graphics on the real GPU (run with `MTL_DEBUG_LAYER=1` too). Shaders: `draw.vert`,
+//! `draw.frag`, `rect.frag` here; the per-vertex fixture is tools/metal-checks/mesh-vertex
+//! (`vs.vert` -> pv_vs.spv, `ref.frag` -> pv_ref.spv, `mesh.frag` -> pv_mesh.spv, compiled with
+//! `glslangValidator -V --target-env vulkan1.3`).
+
+use super::*;
+use crate::gpu::hal::{
+    BlendFactor, BlendOp, ColorAttachment, DepthAttachment, GfxStage, ImageDesc, ImageDim, ImageLayers, ImageUsage, Offset3D, StageKind, Swizzle, ViewDesc, ViewDim, ViewUsage,
+};
+
+type M = Metal;
+
+const DRAW_VS: &[u8] = include_bytes!("draw_vs.spv");
+const DRAW_FS: &[u8] = include_bytes!("draw_fs.spv");
+const RECT_FS: &[u8] = include_bytes!("rect_fs.spv");
+const PV_VS: &[u8] = include_bytes!("pv_vs.spv");
+const PV_REF: &[u8] = include_bytes!("pv_ref.spv");
+const PV_MESH: &[u8] = include_bytes!("pv_mesh.spv");
+
+fn words(b: &[u8]) -> Vec<u32> {
+    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+const SECOND: u64 = 1_000_000_000;
+
+fn one_shot(f: impl FnOnce(Cmd)) {
+    let p = M::create_cmd_pool(Queue::Main, true).unwrap();
+    let c = M::allocate_cmds(p, 1).unwrap()[0];
+    M::begin(c, true).unwrap();
+    f(c);
+    M::end(c).unwrap();
+    let fence = M::create_fence(false).unwrap();
+    M::submit(Queue::Main, &[c], &[], &[], Some(fence)).unwrap();
+    assert!(M::wait_fence(fence, 10 * SECOND).unwrap(), "GPU work did not finish");
+    M::destroy_fence(fence);
+    M::destroy_cmd_pool(p);
+}
+
+fn host(size: u64) -> OwnedBuffer<Metal> {
+    let b = M::create_buffer(size, BufUsage::STORAGE | BufUsage::INDEX | BufUsage::INDIRECT | BufUsage::TRANSFER_SRC | BufUsage::TRANSFER_DST, Placement::Host).unwrap();
+    unsafe { b.ptr.write_bytes(0, size as usize) };
+    b
+}
+
+fn put<T: Copy>(b: &OwnedBuffer<Metal>, at: usize, v: &[T]) {
+    let n = std::mem::size_of_val(v);
+    assert!(at + n <= b.size as usize);
+    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, b.ptr.add(at), n) };
+}
+
+fn read<T: Copy>(b: &OwnedBuffer<Metal>) -> Vec<T> {
+    let n = b.size as usize / std::mem::size_of::<T>();
+    unsafe { std::slice::from_raw_parts(b.ptr as *const T, n) }.to_vec()
+}
+
+/// A render target and its view.
+struct Target {
+    image: Image,
+    view: ImageView,
+    format: Format,
+    w: u32,
+    h: u32,
+}
+
+fn target(format: Format, w: u32, h: u32) -> Target {
+    let ds = format.is_depth() || format == Format::S8_UINT;
+    let usage = if ds { ImageUsage::DEPTH_TARGET } else { ImageUsage::COLOR_TARGET } | ImageUsage::TRANSFER_SRC | ImageUsage::SAMPLED;
+    let d = ImageDesc { format, dim: ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false };
+    let (image, _, _) = M::create_image(&d, false).unwrap();
+    let aspects = if ds { format.aspects() } else { Aspects::COLOR };
+    let vd = ViewDesc {
+        format,
+        dim: ViewDim::D2,
+        swizzle: [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A],
+        range: Subresources::all(aspects),
+        usage: if ds { ViewUsage::Any } else { ViewUsage::ColorTarget },
+        min_lod: 0.0,
+    };
+    Target { image, view: M::create_view(image, &vd).unwrap(), format, w, h }
+}
+
+impl Target {
+    /// The target's texels (one aspect), after the work recorded in `c`.
+    fn read_back(&self, c: Cmd, aspect: Aspects, texel: u32) -> OwnedBuffer<Metal> {
+        let b = host((self.w * self.h * texel) as u64);
+        M::barrier(c, Stages::ALL, Stages::ALL, &[], &[]);
+        let r = BufferImageCopy { image_subresource: ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 }, image_extent: Extent3D { width: self.w, height: self.h, depth: 1 }, image_offset: Offset3D::default(), ..Default::default() };
+        M::copy_image_to_buffer(c, self.image, Layout::General, b.buffer, &[r]);
+        b
+    }
+}
+
+fn no_blend() -> BlendState {
+    BlendState { enable: false, src_color: BlendFactor::One, dst_color: BlendFactor::Zero, color_op: BlendOp::Add, src_alpha: BlendFactor::One, dst_alpha: BlendFactor::Zero, alpha_op: BlendOp::Add, write_mask: 0xf }
+}
+
+fn gfx(stages: &[(StageKind, &[u32])], colors: &[Format], blend: &[BlendState], depth: Format, bindings: &[BindingDesc], push: u32) -> Built<Pipeline, PipelineLayout, BindLayout> {
+    let st: Vec<GfxStage> = stages.iter().map(|(k, w)| GfxStage { kind: *k, spirv: w, name: format!("{k:?}") }).collect();
+    let pc = [PushRange { stages: ShaderStages::VERTEX | ShaderStages::FRAGMENT, offset: 0, size: push }];
+    M::build_graphics(&GfxBuild {
+        stages: &st,
+        bindings,
+        push_mode: true,
+        push_constants: if push > 0 { &pc } else { &[] },
+        topology_class: Topology::TriangleList,
+        patches: false,
+        depth_clamp: false,
+        colors,
+        blend,
+        depth,
+        cache_key: 0,
+        code_fingerprint: 0,
+        describe: &|| "test pipeline".into(),
+    })
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The draw tests' pipeline (vertices from binding 0, an offset per instance in push constants).
+fn draw_pipeline(colors: &[Format], blend: &[BlendState], depth: Format) -> Built<Pipeline, PipelineLayout, BindLayout> {
+    let (vs, fs) = (words(DRAW_VS), words(DRAW_FS));
+    let b = [BindingDesc { binding: 0, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::VERTEX }];
+    gfx(&[(StageKind::Vertex, &vs), (StageKind::Fragment, &fs)], colors, blend, depth, &b, 16)
+}
+
+/// Vertices (x, y, z, colour) as the draw tests' vertex buffer.
+fn vertices(v: &[([f32; 3], [f32; 4])]) -> OwnedBuffer<Metal> {
+    let b = host((v.len() * 32).max(64) as u64);
+    let mut f = Vec::new();
+    for (p, c) in v {
+        f.extend_from_slice(&[p[0], p[1], p[2], 1.0]);
+        f.extend_from_slice(c);
+    }
+    put(&b, 0, &f);
+    b
+}
+
+/// Binds the draw pipeline with `verts` and an instance offset, the viewport (y up, as the core
+/// sets it) and a full scissor.
+fn bind_draw(c: Cmd, p: &Built<Pipeline, PipelineLayout, BindLayout>, verts: &OwnedBuffer<Metal>, w: u32, h: u32) {
+    M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
+    M::push_bindings(c, BindPoint::Graphics, p.layout, &[(0, DescKind::StorageBuffer, M::buffer_range(verts.buffer, 0, verts.size))], &[]);
+    let off: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+    let bytes: Vec<u8> = off.iter().flat_map(|x| x.to_le_bytes()).collect();
+    M::push_constants(c, p.layout, ShaderStages::VERTEX, 0, &bytes);
+    M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
+    M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });
+}
+
+fn color_pass(c: Cmd, t: &Target, clear: [f32; 4], depth: Option<(&Target, f32, u32)>) {
+    let colors = [Some(ColorAttachment { view: t.view, load: LoadOp::Clear, clear: ClearColor::Float(clear) })];
+    let depth = depth.map(|(d, z, s)| DepthAttachment { view: d.view, load: LoadOp::Clear, clear_depth: z, clear_stencil: s, depth: d.format != Format::S8_UINT, stencil: d.format.has_stencil() });
+    M::begin_rendering(c, &RenderingDesc { colors: &colors, depth, area: Rect { x: 0, y: 0, width: t.w, height: t.h } });
+}
+
+fn px(b: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * w + x) * 4) as usize;
+    [b[i], b[i + 1], b[i + 2], b[i + 3]]
+}
+
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// A full-screen triangle at depth `z`.
+fn full(z: f32, c: [f32; 4]) -> [([f32; 3], [f32; 4]); 3] {
+    [([-1.0, -1.0, z], c), ([3.0, -1.0, z], c), ([-1.0, 3.0, z], c)]
+}
+
+#[test]
+fn clear_and_draw_a_triangle() {
+    let (w, h) = (64, 64);
+    let color = target(Format::R8G8B8A8_UNORM, w, h);
+    let depth = target(Format::D32_SFLOAT, w, h);
+    let p = draw_pipeline(&[Format::R8G8B8A8_UNORM], &[no_blend()], Format::D32_SFLOAT);
+    // The top-left half (NDC y up), at depth 0.5.
+    let v = vertices(&[([-1.0, 1.0, 0.5], RED), ([-1.0, -1.0, 0.5], RED), ([1.0, 1.0, 0.5], RED)]);
+    let (mut cb, mut db, mut flipped) = (None, None, None);
+    one_shot(|c| {
+        color_pass(c, &color, BLUE, Some((&depth, 1.0, 0)));
+        bind_draw(c, &p, &v, w, h);
+        M::set_depth_test(c, true);
+        M::set_depth_write(c, true);
+        M::set_depth_compare(c, CompareOp::Less);
+        M::draw(c, 3, 1, 0, 0);
+        M::end_rendering(c);
+        cb = Some(color.read_back(c, Aspects::COLOR, 4));
+        db = Some(depth.read_back(c, Aspects::DEPTH, 4));
+        // A positive height (Vulkan's y down): the same triangle at the bottom left.
+        color_pass(c, &color, BLUE, Some((&depth, 1.0, 0)));
+        bind_draw(c, &p, &v, w, h);
+        M::set_viewport(c, Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 });
+        M::draw(c, 3, 1, 0, 0);
+        M::end_rendering(c);
+        flipped = Some(color.read_back(c, Aspects::COLOR, 4));
+    });
+    let (cb, db, flipped) = (read::<u8>(&cb.unwrap()), read::<f32>(&db.unwrap()), read::<u8>(&flipped.unwrap()));
+    assert_eq!(px(&cb, w, 4, 4), [255, 0, 0, 255], "top left drawn");
+    assert_eq!(px(&cb, w, 60, 60), [0, 0, 255, 255], "bottom right cleared");
+    assert_eq!(db[(4 * w + 4) as usize], 0.5);
+    assert_eq!(db[(60 * w + 60) as usize], 1.0);
+    let drawn = cb.chunks(4).filter(|p| p[0] == 255).count();
+    assert!((drawn as i64 - (w * h / 2) as i64).abs() < 80, "{drawn} pixels");
+    assert_eq!(px(&flipped, w, 4, 59), [255, 0, 0, 255], "positive height: bottom left");
+    assert_eq!(px(&flipped, w, 4, 4)[2], 255, "positive height: top left cleared");
+}
+
+#[test]
+fn blend_depth_stencil_cull_scissor() {
+    let (w, h) = (32, 32);
+    let f = Format::R8G8B8A8_UNORM;
+    let color = target(f, w, h);
+    let ds = target(Format::D32_SFLOAT_S8_UINT, w, h);
+    let half_alpha = BlendState { enable: true, src_color: BlendFactor::SrcAlpha, dst_color: BlendFactor::OneMinusSrcAlpha, color_op: BlendOp::Add, src_alpha: BlendFactor::One, dst_alpha: BlendFactor::Zero, alpha_op: BlendOp::Add, write_mask: 0xf };
+    let constant = BlendState { enable: true, src_color: BlendFactor::ConstantColor, dst_color: BlendFactor::Zero, color_op: BlendOp::Add, src_alpha: BlendFactor::One, dst_alpha: BlendFactor::Zero, alpha_op: BlendOp::Add, write_mask: 0b0111 };
+    let opaque = draw_pipeline(&[f], &[no_blend()], ds.format);
+    let alpha = draw_pipeline(&[f], &[half_alpha], ds.format);
+    let konst = draw_pipeline(&[f], &[constant], ds.format);
+    let near = vertices(&full(0.25, GREEN));
+    let far = vertices(&full(0.75, RED));
+    let translucent = vertices(&full(0.5, [1.0, 0.0, 0.0, 0.5]));
+    let white = vertices(&full(0.5, WHITE));
+    // Counter-clockwise on screen (y up): bottom left, bottom right, top left; and clockwise.
+    let ccw = vertices(&[([-1.0, -1.0, 0.5], GREEN), ([1.0, -1.0, 0.5], GREEN), ([-1.0, 1.0, 0.5], GREEN)]);
+    let cw = vertices(&[([-1.0, -1.0, 0.5], RED), ([-1.0, 1.0, 0.5], RED), ([1.0, -1.0, 0.5], RED)]);
+    let left = vertices(&[([-1.0, -1.0, 0.5], RED), ([0.0, -1.0, 0.5], RED), ([-1.0, 3.0, 0.5], RED)]);
+    let run = |body: &dyn Fn(Cmd)| -> Vec<u8> {
+        let mut out = None;
+        one_shot(|c| {
+            color_pass(c, &color, BLUE, Some((&ds, 1.0, 0)));
+            body(c);
+            M::end_rendering(c);
+            out = Some(color.read_back(c, Aspects::COLOR, 4));
+        });
+        read::<u8>(&out.unwrap())
+    };
+    let depth_test = |c: Cmd, op: CompareOp| {
+        M::set_depth_test(c, true);
+        M::set_depth_write(c, true);
+        M::set_depth_compare(c, op);
+    };
+    // Depth: near then far with Less keeps near; Greater (after clearing to 0) keeps far.
+    let b = run(&|c| {
+        bind_draw(c, &opaque, &near, w, h);
+        depth_test(c, CompareOp::Less);
+        M::draw(c, 3, 1, 0, 0);
+        bind_draw(c, &opaque, &far, w, h);
+        M::draw(c, 3, 1, 0, 0);
+    });
+    assert_eq!(px(&b, w, 16, 16), [0, 255, 0, 255], "depth less");
+    let b = run(&|c| {
+        bind_draw(c, &opaque, &far, w, h);
+        depth_test(c, CompareOp::Less);
+        M::draw(c, 3, 1, 0, 0);
+        bind_draw(c, &opaque, &near, w, h);
+        depth_test(c, CompareOp::Greater);
+        M::draw(c, 3, 1, 0, 0);
+    });
+    assert_eq!(px(&b, w, 16, 16), [255, 0, 0, 255], "depth greater");
+    // Blending: half red over blue; a constant colour with a write mask.
+    let b = run(&|c| {
+        bind_draw(c, &alpha, &translucent, w, h);
+        M::draw(c, 3, 1, 0, 0);
+    });
+    let p = px(&b, w, 16, 16);
+    assert!(p[0].abs_diff(128) <= 1 && p[1] == 0 && p[2].abs_diff(128) <= 1 && p[3].abs_diff(128) <= 1, "alpha blend {p:?}");
+    let b = run(&|c| {
+        bind_draw(c, &konst, &white, w, h);
+        M::set_blend_constants(c, [0.25, 0.5, 0.75, 0.0]);
+        M::draw(c, 3, 1, 0, 0);
+    });
+    let p = px(&b, w, 16, 16);
+    assert!(p[0].abs_diff(64) <= 1 && p[1].abs_diff(128) <= 1 && p[2].abs_diff(191) <= 1 && p[3] == 255, "constant blend, alpha masked {p:?}");
+    // Stencil: the left part writes 7; a full-screen white draw passes only where it equals 7.
+    let b = run(&|c| {
+        bind_draw(c, &opaque, &left, w, h);
+        M::set_stencil_test(c, true);
+        for face in [StencilFace::Front, StencilFace::Back] {
+            M::set_stencil_op(c, face, StencilOp::Keep, StencilOp::Replace, StencilOp::Keep, CompareOp::Always);
+            M::set_stencil_reference(c, face, 7);
+            M::set_stencil_write_mask(c, face, 0xff);
+            M::set_stencil_compare_mask(c, face, 0xff);
+        }
+        M::draw(c, 3, 1, 0, 0);
+        bind_draw(c, &opaque, &white, w, h);
+        for face in [StencilFace::Front, StencilFace::Back] {
+            M::set_stencil_op(c, face, StencilOp::Keep, StencilOp::Keep, StencilOp::Keep, CompareOp::Equal);
+        }
+        M::draw(c, 3, 1, 0, 0);
+    });
+    assert_eq!(px(&b, w, 2, 16), [255, 255, 255, 255], "stencil pass");
+    assert_eq!(px(&b, w, 28, 16), [0, 0, 255, 255], "stencil fail");
+    // Culling: front faces counter-clockwise, back faces culled.
+    let b = run(&|c| {
+        M::set_front_face(c, FrontFace::CounterClockwise);
+        M::set_cull_mode(c, CullMode::Back);
+        bind_draw(c, &opaque, &ccw, w, h);
+        M::draw(c, 3, 1, 0, 0);
+        bind_draw(c, &opaque, &cw, w, h);
+        M::draw(c, 3, 1, 0, 0);
+    });
+    assert_eq!(px(&b, w, 4, 28), [0, 255, 0, 255], "front face drawn, back face culled");
+    let b = run(&|c| {
+        M::set_front_face(c, FrontFace::CounterClockwise);
+        M::set_cull_mode(c, CullMode::Front);
+        bind_draw(c, &opaque, &ccw, w, h);
+        M::draw(c, 3, 1, 0, 0);
+    });
+    assert_eq!(px(&b, w, 4, 28), [0, 0, 255, 255], "front face culled");
+    // Scissor.
+    let b = run(&|c| {
+        bind_draw(c, &opaque, &white, w, h);
+        M::set_scissor(c, Rect { x: 8, y: 8, width: 8, height: 8 });
+        M::draw(c, 3, 1, 0, 0);
+    });
+    assert_eq!(px(&b, w, 10, 10), [255, 255, 255, 255]);
+    assert_eq!(px(&b, w, 20, 10), [0, 0, 255, 255]);
+    assert_eq!(b.chunks(4).filter(|p| p[0] == 255).count(), 64, "8x8 scissor");
+    // Depth bias moves the far triangle in front of the near one.
+    let b = run(&|c| {
+        bind_draw(c, &opaque, &near, w, h);
+        depth_test(c, CompareOp::Less);
+        M::draw(c, 3, 1, 0, 0);
+        bind_draw(c, &opaque, &far, w, h);
+        M::set_depth_bias_enable(c, true);
+        M::set_depth_bias(c, -10_000_000.0, 0.0, 0.0);
+        M::draw(c, 3, 1, 0, 0);
+    });
+    assert_eq!(px(&b, w, 16, 16), [255, 0, 0, 255], "depth bias");
+}
+
+#[test]
+fn indexed_indirect_fan_and_instanced_draws() {
+    let (w, h) = (32, 32);
+    let f = Format::R8G8B8A8_UNORM;
+    let color = target(f, w, h);
+    let p = draw_pipeline(&[f], &[no_blend()], Format::UNDEFINED);
+    // Vertices 0-3: junk; 4-7: the left half's quad corners; 8-11: the right half's.
+    let mut v = vec![([9.0, 9.0, 0.5], RED); 4];
+    for (x0, x1) in [(-1.0, 0.0), (0.0, 1.0)] {
+        v.extend_from_slice(&[([x0, -1.0, 0.5], WHITE), ([x1, -1.0, 0.5], WHITE), ([x1, 1.0, 0.5], WHITE), ([x0, 1.0, 0.5], WHITE)]);
+    }
+    let verts = vertices(&v);
+    let idx = host(256);
+    put(&idx, 0, &[0u16, 1, 2, 0, 2, 3, 0, 0]);
+    put(&idx, 64, &[0u32, 1, 2, 3]);
+    let ind = host(256);
+    put(&ind, 0, &[6u32, 1, 0, 4, 0]); // indexed: 6 indices, 1 instance, first 0, vertex offset 4
+    put(&ind, 32, &[6u32, 1, 0, 8, 0]);
+    put(&ind, 128, &[3u32, 1, 8, 0]); // a triangle from vertex 8
+    let cnt = host(16);
+    put(&cnt, 0, &[1u32]);
+    let run = |body: &dyn Fn(Cmd)| -> Vec<u8> {
+        let mut out = None;
+        one_shot(|c| {
+            color_pass(c, &color, BLUE, None);
+            bind_draw(c, &p, &verts, w, h);
+            body(c);
+            M::end_rendering(c);
+            out = Some(color.read_back(c, Aspects::COLOR, 4));
+        });
+        read::<u8>(&out.unwrap())
+    };
+    let left = |b: &[u8]| px(b, w, 4, 16) == [255; 4];
+    let right = |b: &[u8]| px(b, w, 28, 16) == [255; 4];
+    // 16-bit indices with a vertex offset.
+    let b = run(&|c| {
+        M::bind_index_buffer(c, idx.buffer, 0, IndexType::U16);
+        M::draw_indexed(c, 6, 1, 0, 4, 0);
+    });
+    assert!(left(&b) && !right(&b), "indexed");
+    // Indirect, two draws (both halves); with a count of 1 (left only).
+    let b = run(&|c| {
+        M::bind_index_buffer(c, idx.buffer, 0, IndexType::U16);
+        M::draw_indexed_indirect(c, ind.buffer, 0, 2, 32);
+    });
+    assert!(left(&b) && right(&b), "indexed indirect");
+    let b = run(&|c| {
+        M::bind_index_buffer(c, idx.buffer, 0, IndexType::U16);
+        M::draw_indexed_indirect_count(c, ind.buffer, 0, cnt.buffer, 0, 2, 32);
+    });
+    assert!(left(&b) && !right(&b), "indexed indirect count");
+    let b = run(&|c| M::draw_indirect(c, ind.buffer, 128, 1, 16));
+    assert!(right(&b), "indirect");
+    // Fans: without indices (vertices 4-7), and with 32-bit indices (8-11 by vertex offset).
+    let b = run(&|c| {
+        M::set_topology(c, Topology::TriangleFan);
+        M::draw(c, 4, 1, 4, 0);
+    });
+    assert!(left(&b) && !right(&b), "fan");
+    let b = run(&|c| {
+        M::set_topology(c, Topology::TriangleFan);
+        M::bind_index_buffer(c, idx.buffer, 64, IndexType::U32);
+        M::draw_indexed(c, 4, 1, 0, 8, 0);
+    });
+    assert!(right(&b) && !left(&b), "indexed fan");
+    // Two instances: the second moved right by the push constant's offset.
+    let b = run(&|c| {
+        M::bind_index_buffer(c, idx.buffer, 0, IndexType::U16);
+        M::draw_indexed(c, 6, 2, 0, 4, 0);
+    });
+    assert!(left(&b) && right(&b), "instanced");
+}
+
+#[test]
+fn clears_inside_a_pass() {
+    let (w, h) = (32, 32);
+    let f = Format::R8G8B8A8_UNORM;
+    let color = target(f, w, h);
+    let depth = target(Format::D32_SFLOAT, w, h);
+    let (mut cb, mut db, mut area) = (None, None, None);
+    one_shot(|c| {
+        color_pass(c, &color, BLUE, Some((&depth, 1.0, 0)));
+        M::clear_attachments(c, &[ClearAttachment::Color { index: 0, value: ClearColor::Float(RED) }, ClearAttachment::Depth(0.25)], &[Rect { x: 8, y: 4, width: 4, height: 6 }]);
+        M::end_rendering(c);
+        cb = Some(color.read_back(c, Aspects::COLOR, 4));
+        db = Some(depth.read_back(c, Aspects::DEPTH, 4));
+        // A clear of a render area smaller than the target.
+        let colors = [Some(ColorAttachment { view: color.view, load: LoadOp::Clear, clear: ClearColor::Float(GREEN) })];
+        M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 16, y: 16, width: 16, height: 16 } });
+        M::end_rendering(c);
+        area = Some(color.read_back(c, Aspects::COLOR, 4));
+    });
+    let (cb, db, area) = (read::<u8>(&cb.unwrap()), read::<f32>(&db.unwrap()), read::<u8>(&area.unwrap()));
+    assert_eq!(cb.chunks(4).filter(|p| *p == [255, 0, 0, 255]).count(), 24);
+    assert_eq!(px(&cb, w, 9, 5), [255, 0, 0, 255]);
+    assert_eq!(px(&cb, w, 7, 5), [0, 0, 255, 255]);
+    assert_eq!(db[(5 * w + 9) as usize], 0.25);
+    assert_eq!(db[0], 1.0);
+    assert_eq!(px(&area, w, 20, 20), [0, 255, 0, 255], "inside the render area");
+    assert_eq!(px(&area, w, 9, 5), [255, 0, 0, 255], "outside it, kept");
+}
+
+#[test]
+fn rect_lists() {
+    let (w, h) = (32, 32);
+    let f = Format::R8G8B8A8_UNORM;
+    let color = target(f, w, h);
+    let (vs, fs) = (words(DRAW_VS), words(RECT_FS));
+    // The vertex stage writes location 0; the pixel stage also reads 1 (zeros).
+    let gs = rdna::translate::gs::rect_list_gs(0b1, 0b11);
+    let b = [BindingDesc { binding: 0, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::VERTEX }];
+    let p = gfx(&[(StageKind::Vertex, &vs), (StageKind::Geometry, &gs), (StageKind::Fragment, &fs)], &[f], &[no_blend()], Format::UNDEFINED, &b, 16);
+    // A rect's three corners: (-1, 1) top left, (0, 1) top right, (-1, 0) bottom left; the fourth
+    // (0, 0) derived. Colours: the fourth corner's is v1 + v2 - v0.
+    let v = vertices(&[([-1.0, 1.0, 0.5], [0.5, 0.0, 0.0, 1.0]), ([0.0, 1.0, 0.5], [0.5, 0.5, 0.0, 1.0]), ([-1.0, 0.0, 0.5], [0.5, 0.0, 0.5, 1.0])]);
+    let idx = host(64);
+    put(&idx, 0, &[0u16, 1, 2, 0]);
+    let mut outs = Vec::new();
+    for indexed in [false, true] {
+        let mut out = None;
+        one_shot(|c| {
+            color_pass(c, &color, [0.0, 0.0, 0.0, 0.0], None);
+            bind_draw(c, &p, &v, w, h);
+            if indexed {
+                M::bind_index_buffer(c, idx.buffer, 0, IndexType::U16);
+                M::draw_indexed(c, 3, 1, 0, 0, 0);
+            } else {
+                M::draw(c, 3, 1, 0, 0);
+            }
+            M::end_rendering(c);
+            out = Some(color.read_back(c, Aspects::COLOR, 4));
+        });
+        outs.push(read::<u8>(&out.unwrap()));
+    }
+    for b in &outs {
+        let covered = b.chunks(4).filter(|p| p[3] != 0).count();
+        assert_eq!(covered, 16 * 16, "the top-left quarter, all four corners");
+        // Near the derived corner (bottom right of the rect): v1 + v2 - v0 = (0.5, 0.5, 0.5).
+        let p = px(b, w, 15, 15);
+        assert!(p[0].abs_diff(128) <= 4 && p[1].abs_diff(120) <= 12 && p[2].abs_diff(120) <= 12, "{p:?}");
+    }
+    assert_eq!(outs[0], outs[1], "indexed and not");
+}
+
+#[test]
+fn per_vertex_values_read_back_from_the_geometry_stage() {
+    for (per_vertex, batch) in [(vec![(1, [20, 21])], false), (vec![(3, [4, 5]), (6, [7, 8]), (0, [9, 10])], true)] {
+        let io = BaryIo { per_vertex, bary: [24, 25] };
+        let ps_in = 0b1111_1111_111 | (1 << 24) | (1 << 25) | if batch { 1 << rdna::translate::BATCH_VARYING } else { 0 };
+        let gs = rdna::translate::gs::bary_gs(0xff, ps_in, &io, batch);
+        assert_eq!(bary_io(&gs).unwrap(), (io, batch));
+    }
+    assert!(!is_rect_list(&rdna::translate::gs::bary_gs(1, 1, &BaryIo { per_vertex: vec![], bary: [2, 3] }, false)).unwrap());
+    assert!(is_rect_list(&rdna::translate::gs::rect_list_gs(1, 1)).unwrap());
+}
+
+/// The per-vertex route (mesh pipeline from the vertex stage and the generated geometry stage)
+/// against the vertex pipeline drawing the reference: the same coverage, and the pixel stage's
+/// per-vertex values (rebuilt from the three corners and the barycentrics) equal to the hardware's
+/// interpolation, for lists, strips, fans, 16/32-bit indices with offsets, instancing, more than
+/// one threadgroup, and indirect draws (tools/metal-checks/mesh-vertex draws the same cases).
+#[test]
+fn per_vertex_mesh_route() {
+    let (w, h) = (320, 320);
+    let f32x4 = Format::R32G32B32A32_SFLOAT;
+    let (vs, refs, meshfs) = (words(PV_VS), words(PV_REF), words(PV_MESH));
+    let io = BaryIo { per_vertex: vec![(1, [20, 21])], bary: [24, 25] };
+    let ps_in = super::locations(&meshfs, StorageClass::Input).unwrap();
+    let gs = rdna::translate::gs::bary_gs(0b111, ps_in, &io, false);
+    let blends = [no_blend(), no_blend()];
+    let reference = gfx(&[(StageKind::Vertex, &vs), (StageKind::Fragment, &refs)], &[f32x4, f32x4], &blends, Format::UNDEFINED, &[], 0);
+    let mesh = gfx(&[(StageKind::Vertex, &vs), (StageKind::Geometry, &gs), (StageKind::Fragment, &meshfs)], &[f32x4, f32x4], &blends, Format::UNDEFINED, &[], 0);
+    let t = [target(f32x4, w, h), target(f32x4, w, h)];
+    let idx_data: Vec<u32> = (0..200u32).map(|i| (i * 7 + 3) % 61).collect();
+    let idx32 = host(1024);
+    put(&idx32, 0, &idx_data);
+    let idx16 = host(1024);
+    put(&idx16, 0, &idx_data.iter().map(|x| *x as u16).collect::<Vec<_>>());
+    let ind = host(256);
+    put(&ind, 0, &[30u32, 1, 3, 0]); // 10 triangles from vertex 3
+    put(&ind, 64, &[60u32, 2, 4, 5, 1]); // indexed: 60 indices from 4, vertex offset 5, 2 instances from 1
+    let cnt = host(16);
+    put(&cnt, 0, &[1u32]);
+    #[derive(Clone, Copy)]
+    enum D {
+        Draw(Topology, u32, u32, u32, u32),
+        Indexed(Topology, IndexType, u32, u32, i32, u32),
+        Indirect,
+        IndexedIndirectCount,
+    }
+    let cases = [
+        ("list", D::Draw(Topology::TriangleList, 27, 1, 0, 0)),
+        ("list first 6", D::Draw(Topology::TriangleList, 15, 1, 6, 0)),
+        ("list u32 idx", D::Indexed(Topology::TriangleList, IndexType::U32, 120, 1, 5, 2)),
+        ("list u16 idx odd first", D::Indexed(Topology::TriangleList, IndexType::U16, 120, 1, 7, 3)),
+        ("strip", D::Draw(Topology::TriangleStrip, 22, 1, 0, 0)),
+        ("strip u16 idx", D::Indexed(Topology::TriangleStrip, IndexType::U16, 35, 1, 2, 1)),
+        ("fan", D::Draw(Topology::TriangleFan, 14, 1, 0, 0)),
+        ("list x3 instances", D::Draw(Topology::TriangleList, 30, 3, 0, 2)),
+        ("list 70 tris", D::Indexed(Topology::TriangleList, IndexType::U32, 210 - 15, 1, 0, 0)),
+        ("indirect", D::Indirect),
+        ("indexed indirect count", D::IndexedIndirectCount),
+    ];
+    let draw = |c: Cmd, d: D| match d {
+        D::Draw(t, n, inst, first, finst) => {
+            M::set_topology(c, t);
+            M::draw(c, n, inst, first, finst);
+        }
+        D::Indexed(t, ty, n, inst, voff, first) => {
+            M::set_topology(c, t);
+            let b = if ty == IndexType::U16 { &idx16 } else { &idx32 };
+            M::bind_index_buffer(c, b.buffer, 0, ty);
+            M::draw_indexed(c, n, inst, first, voff, 0);
+        }
+        D::Indirect => {
+            M::set_topology(c, Topology::TriangleList);
+            M::draw_indirect(c, ind.buffer, 0, 1, 16);
+        }
+        D::IndexedIndirectCount => {
+            M::set_topology(c, Topology::TriangleList);
+            M::bind_index_buffer(c, idx32.buffer, 0, IndexType::U32);
+            M::draw_indexed_indirect_count(c, ind.buffer, 64, cnt.buffer, 0, 2, 32);
+        }
+    };
+    let render = |p: &Built<Pipeline, PipelineLayout, BindLayout>, d: D| -> [Vec<f32>; 2] {
+        let mut out = (None, None);
+        one_shot(|c| {
+            let clear = ClearColor::Float([-7.0; 4]);
+            let colors = [Some(ColorAttachment { view: t[0].view, load: LoadOp::Clear, clear }), Some(ColorAttachment { view: t[1].view, load: LoadOp::Clear, clear })];
+            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: w, height: h } });
+            M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
+            M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
+            M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });
+            draw(c, d);
+            M::end_rendering(c);
+            out = (Some(t[0].read_back(c, Aspects::COLOR, 16)), Some(t[1].read_back(c, Aspects::COLOR, 16)));
+        });
+        [read::<f32>(&out.0.unwrap()), read::<f32>(&out.1.unwrap())]
+    };
+    let mut failures = Vec::new();
+    for (name, d) in cases {
+        let [rp, ra] = render(&reference, d);
+        let [mp, ma] = render(&mesh, d);
+        let (mut cov_ref, mut cov_mesh, mut differ, mut worst_pv, mut worst_a) = (0, 0, 0, 0f32, 0f32);
+        for i in (0..rp.len()).step_by(4) {
+            let (r, m) = (rp[i + 3] != -7.0, mp[i + 3] != -7.0);
+            cov_ref += r as u32;
+            cov_mesh += m as u32;
+            if r != m {
+                differ += 1;
+                continue;
+            }
+            if !r {
+                continue;
+            }
+            for k in 0..4 {
+                worst_pv = worst_pv.max((rp[i + k] - mp[i + k]).abs() / rp[i + k].abs().max(1.0));
+                worst_a = worst_a.max((ra[i + k] - ma[i + k]).abs() / ra[i + k].abs().max(1.0));
+            }
+        }
+        let ok = cov_ref > 0 && differ <= cov_ref / 1000 && worst_pv < 1e-3 && worst_a < 1e-3;
+        eprintln!("{name:24} {} coverage ref {cov_ref:6} mesh {cov_mesh:6} differ {differ:4} | pv rel {worst_pv:.2e} | a rel {worst_a:.2e}", if ok { "OK  " } else { "FAIL" });
+        if !ok {
+            failures.push(name);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Every graphics stage of the title-screen capture (`METAL_SPV_IN`, default
+/// ~/Games/regaliant-mac/spv-title) through `to_msl` and Metal: vertex stages as vertex-only
+/// pipelines and as mesh stages (`vertex_to_mesh`), pixel stages as functions.
+#[test]
+fn title_graphics_stages() {
+    let dir = std::env::var("METAL_SPV_IN").unwrap_or_else(|_| format!("{}/Games/regaliant-mac/spv-title", std::env::var("HOME").unwrap_or_default()));
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        eprintln!("title stages: {dir} not there; skipped");
+        return;
+    };
+    let mut paths: Vec<_> = rd.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "spv")).collect();
+    paths.sort();
+    let (mut vs_ok, mut mesh_ok, mut fs_ok, mut other, mut vulkan_only) = (0, 0, 0, 0, 0);
+    let mut failed = Vec::new();
+    let io = BaryIo { per_vertex: vec![(0, [20, 21])], bary: [24, 25] };
+    for path in &paths {
+        let w = words(&std::fs::read(path).unwrap());
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        let Ok((stage, _, _)) = shader::reflect(&w) else {
+            other += 1;
+            continue;
+        };
+        let r = match stage {
+            shader::Stage::Vertex => (|| {
+                let st = [GfxStage { kind: StageKind::Vertex, spirv: &w, name: name.clone() }];
+                let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() };
+                compile(&b)?;
+                vs_ok += 1;
+                let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask: 1 | (1 << 20) | (1 << 21) | (1 << 24) | (1 << 25), batch: false, draw_binding: 60 };
+                let mesh = rdna::translate::mesh::vertex_to_mesh(&w, &spec)?;
+                let m = shader::to_msl(&mesh)?;
+                function(&*lib(&m.source, "mesh stage")?, &m.entry)?;
+                mesh_ok += 1;
+                Ok::<(), String>(())
+            })(),
+            // (Pixel stages translated for hardware barycentrics read PerVertexKHR inputs: the
+            // Vulkan route, never Metal's; counted apart.)
+            shader::Stage::Fragment if rspirv::dr::load_words(&w).is_ok_and(|m| m.annotations.iter().any(|a| a.operands.get(1) == Some(&Operand::Decoration(Decoration::PerVertexKHR)))) => {
+                vulkan_only += 1;
+                Ok(())
+            }
+            shader::Stage::Fragment => (|| {
+                let m = shader::to_msl(&w)?;
+                function(&*lib(&m.source, "pixel stage")?, &m.entry)?;
+                fs_ok += 1;
+                Ok(())
+            })(),
+            _ => {
+                other += 1;
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            failed.push(format!("{name}: {}", e.lines().next().unwrap_or("")));
+        }
+    }
+    for f in failed.iter().take(10) {
+        eprintln!("  {f}");
+    }
+    eprintln!("graphics stages in {dir}: {vs_ok} vertex pipelines, {mesh_ok} mesh stages, {fs_ok} pixel stages, {} failed; {vulkan_only} PerVertexKHR pixel stages (Vulkan only), {other} others", failed.len());
+    assert!(failed.is_empty());
+}
+
+#[test]
+fn refusals() {
+    let vs = words(DRAW_VS);
+    for kind in [StageKind::TessControl, StageKind::Mesh] {
+        let st = [GfxStage { kind: StageKind::Vertex, spirv: &vs, name: "vs".into() }, GfxStage { kind, spirv: &vs, name: "x".into() }];
+        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| "refused".into() };
+        assert!(M::build_graphics(&b).is_err(), "{kind:?}");
+    }
+    assert!(lost().is_ok());
+}
