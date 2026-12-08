@@ -5476,6 +5476,12 @@ impl Cp {
         // Writes recorded into held batches follow the work before them:
         // always recorded into its batch.
         let held = self.held.is_some();
+        // `DS_NO_GPU_CPW=1` (diagnosis): CP writes are never performed by the GPU (CPU effects
+        // after the work before them completes).
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !held && *OFF.get_or_init(|| std::env::var("DS_NO_GPU_CPW").ok().as_deref() == Some("1")) {
+            return false;
+        }
         if !held {
             super::replay::note_cp_write(a, 4 * data.len() as u64);
         }
@@ -7024,7 +7030,14 @@ impl Cp {
                     // `DS_SYNC_BEFORE=<shader>[,...]` (diagnosis): this queue's earlier GPU work and
                     // deferred effects complete before each dispatch of those shaders.
                     if super::emucheck::sync_before(self) {
-                        self.sync();
+                        // (`DS_SYNC_MODE=submit`: the work so far is submitted, not waited for.)
+                        if std::env::var("DS_SYNC_MODE").ok().as_deref() == Some("submit") {
+                            if let Some(e) = self.exec.as_mut() {
+                                e.submit_for("sync-before (diagnosis)");
+                            }
+                        } else {
+                            self.sync();
+                        }
                         if std::env::var("DS_SYNC_AFTER_WAIT").ok().as_deref() == Some("2") {
                             super::images::with(|im| im.one_shot_empty());
                         }

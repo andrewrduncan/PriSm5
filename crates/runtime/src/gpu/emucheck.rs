@@ -217,6 +217,12 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     }
     let addr = cs_addr(cp);
     *DONE.lock().unwrap().get_or_insert_with(HashMap::new).entry(addr).or_insert(0) += 1;
+    // `DS_EMU_STOP=sync|prep|snap` (diagnosis): the check ends after that stage (the sync
+    // before it; `prepare_compute`; reading back every image the dispatch binds).
+    let stop = std::env::var("DS_EMU_STOP").unwrap_or_default();
+    if stop == "sync" {
+        return None;
+    }
     let (insts, _) = match super::shaders::program(addr) {
         Ok(p) => p,
         Err(e) => {
@@ -272,6 +278,19 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
                 }
             }
         }
+    }
+    if stop == "prep" {
+        return None;
+    }
+    if stop == "snap" {
+        if let Ok(p) = prepared.as_ref() {
+            for r in p.resources.iter() {
+                if let super::shaders::Resolved::Image(ts) = r {
+                    let _ = super::images::with(|im| im.snapshot_raw_level(ts, 0));
+                }
+            }
+        }
+        return None;
     }
     let resources = prepared.map(|p| super::shaders::describe_resources(&p)).unwrap_or_default();
     let sh = |i: u32| cp.reg(Space::Sh, i);
@@ -376,6 +395,9 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         return None;
     }
     crate::info!("emu check: cs {addr:#x}: interpreted {n} of {total} groups ({steps} instructions, {} ms)", t0.elapsed().as_millis());
+    if stop == "interp" {
+        return None;
+    }
     Some(Pending { env, groups: n as usize, errors, steps, addr, dump, resources })
 }
 
