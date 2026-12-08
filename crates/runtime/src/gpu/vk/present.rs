@@ -212,9 +212,7 @@ impl TextBox {
         let c = ctx();
         unsafe {
             for (b, m, _) in self.staging {
-                c.device.destroy_buffer(b, None);
-                c.device.unmap_memory(m);
-                c.device.free_tracked(m, None);
+                crate::gpu::hal::free_buffer(b, m);
             }
             c.device.destroy_image(self.image, None);
             c.device.free_tracked(self.memory, None);
@@ -1427,9 +1425,7 @@ pub fn present(src: Source) -> bool {
                     }
                 }
             }
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
+            crate::gpu::hal::free_buffer(buf, mem);
         }
         let scs = [p.swapchain];
         let idxs = [idx];

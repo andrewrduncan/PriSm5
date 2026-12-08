@@ -1255,9 +1255,7 @@ pub fn finish_shot(fence: vk::Fence) {
             }
         }
         unsafe {
-            c.device.destroy_buffer(buf, None);
-            c.device.unmap_memory(mem);
-            c.device.free_tracked(mem, None);
+            hal::free_buffer(buf, mem);
         }
     }
 }

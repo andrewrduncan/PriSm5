@@ -6114,9 +6114,7 @@ fn scatter_bench() -> Result<String, String> {
             update(cmd, marks, bits_at, &zeros_b);
             hal::Cmd::raw(cmd).update_buffer(marks, rdna::kernels::MARK_LIST_AT as u64 * 4, &[0u8; 4]);
         });
-        unsafe {
-            hal::destroy_query_pool(qp);
-        }
+        hal::destroy_query_pool(qp);
         hal::free_buffer(hb, hm);
         res?;
         cleared?;

@@ -50,7 +50,6 @@
 //! write watching (`DS_WRITE_WATCH=0`, or the reservation failed) nothing is
 //! shared.
 
-use crate::gpu::vk::FreeTracked as _;
 use super::fx::Map;
 use super::vk::ctx;
 use ash::vk;
@@ -70,10 +69,7 @@ impl Drop for Chunk {
         // The last reference: no batch binds it (batches hold theirs until
         // they complete).
         super::vk::note_gpu_freed(self.buf);
-        unsafe {
-            ctx().device.destroy_buffer(self.buf, None);
-            ctx().device.free_tracked(self._mem, None);
-        }
+        crate::gpu::hal::free_buffer(self.buf, self._mem);
     }
 }
 
