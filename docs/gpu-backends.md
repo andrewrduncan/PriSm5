@@ -12,12 +12,12 @@ faults came from gaps in that translation, not from Metal:
 
 | Need | MoltenVK | Metal 4 (macOS 26) |
 |---|---|---|
-| Per-vertex pixel inputs (`PerVertexKHR`; the game interpolates packed attributes itself) | unsupported, approximated | `vertex_value<T>` + `[[barycentric_coord]]` |
+| Per-vertex pixel inputs (`PerVertexKHR`; the game interpolates packed attributes itself) | unsupported, approximated | Apple7+: generated mesh shader passing the three vertices' values as per-primitive data, + `[[barycentric_coord]]` (verified exact on M4 Max). Apple10 (M5): `vertex_value<T>` |
 | Out-of-range buffer accesses read 0 / drop | no robustBufferAccess2 | bounds in our own shaders (done: `rdna` soft bounds) |
 | Large binding tables | 128 textures with push descriptors | argument tables / GPU addresses |
 | Partially resident textures and the FE2 sparse buffer mirror | no sparse resources | `MTL4UpdateSparseTextureMappingOperation`, `MTL4UpdateSparseBufferMappingOperation` |
 | Explicit hazards (the runtime already records them) | inferred | Metal 4 explicit stage barriers |
-| Sampler LOD bias, mirror-clamp, border colours | partial | native (`lodBias` is macOS 26) |
+| Sampler LOD bias, mirror-clamp, border colours | partial | mirror-clamp and border colours native; LOD bias native on Apple10 only (Apple7-9: applied in the shader) |
 
 The fix is to give the runtime a neutral GPU interface and implement it natively per platform.
 
@@ -153,7 +153,8 @@ meaningful to Vulkan and a no-op on Metal.
 
 ## Metal backend design
 
-- **API level:** Metal 4. `MTL4CommandQueue`, `MTL4CommandBuffer` with `MTL4CommandAllocator` per slot,
+- **API level:** Metal 4 (argument tables, command allocators and barriers need Apple7; placement
+  sparse resources Apple8). `MTL4CommandQueue`, `MTL4CommandBuffer` with `MTL4CommandAllocator` per slot,
   `MTL4ComputeCommandEncoder` (compute and blit), `MTL4RenderCommandEncoder`, `MTL4ArgumentTable`,
   residency sets, `MTL4Compiler`. Minimum: Apple silicon on macOS 26. The game already requires
   Apple silicon (it runs under Rosetta 2).
@@ -168,13 +169,21 @@ meaningful to Vulkan and a no-op on Metal.
 - **Timelines:** `MTLSharedEvent` (GPU wait/signal, host signal, host wait with timeout).
 - **Sparse:** textures and the FE2 mirror use placement heaps with `MTL4UpdateSparse*MappingOperation`
   on the queue. Until then, FE2 runs off (`DS_FE2=0` path).
-- **Per-vertex inputs:** `vertex_value<T>` (MSL 4.0). No generated GS/tessellation stages.
+- **Per-vertex inputs:** `vertex_value<T>` (MSL 4.0) works only on Apple10 GPUs (M5, A19; Metal
+  Feature Set Tables, "Access to pre-raster per-vertex values"). On an M4 Max (Apple9) it compiles
+  and links but reads zeros. For Apple7-9 the translator generates a mesh shader in place of the
+  geometry shader it generates for Vulkan devices without barycentrics: each triangle is emitted
+  with its three vertices' values as per-primitive data, and the pixel shader reads those with
+  `[[barycentric_coord]]`. Measured on an M4 Max: equal to the hardware's own interpolation within
+  1.1e-5 over every covered pixel (the vertex order and the barycentric weights agree).
+  SPIRV-Cross already converts `MeshEXT` and `PerPrimitiveEXT` to MSL.
 - **Rect lists:** the generated geometry shader is replaced by expansion in the vertex stage (6
   vertices per rect, the corner derived from `vertex_id`).
 - **Triangle fans:** index rewriting at draw time.
 - **Present:** `CAMetalLayer` from the SDL3 window (`SDL_Metal_CreateView`).
 - **Not available, handled explicitly:**
-  - depth bounds test: shader discard
+  - depth bounds test: shader discard (native on Apple10 only)
+  - sampler LOD bias: applied in the shader (native on Apple10 only)
   - D24S8: D32S8
   - `NV_shader_subgroup_partitioned`: already optional
   - Apple GPUs time only at encoder boundaries, so per-dispatch timestamps become per-encoder
