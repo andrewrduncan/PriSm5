@@ -53,8 +53,8 @@ const BUDGET: u64 = 1 << 30;
 
 /// A home's device buffer; destroyed when the last batch using it is done.
 pub struct HomeBuf {
-    pub buf: vk::Buffer,
-    mem: vk::DeviceMemory,
+    pub buf: hal::Buffer,
+    mem: hal::Memory,
     size: u64,
 }
 
@@ -336,7 +336,7 @@ fn taken_for(id: u64) -> Vec<(u64, u64)> {
 /// A binding of guest [base, base+size) in a home.
 pub struct Bound {
     /// The home's buffer (`bind` handed the home to its `keep`).
-    pub buf: vk::Buffer,
+    pub buf: hal::Buffer,
     /// Offset of `base` in the home's buffer.
     pub offset: u64,
     /// Bytes from `base` to the home's end.
@@ -362,7 +362,7 @@ pub fn bind(base: u64, size: u64, written: bool, keep: &mut dyn FnMut(&Arc<HomeB
     // and by reference: the homes' reference counts are shared by all
     // recording threads.
     enum Fast {
-        Hit(vk::Buffer, u64, u64),
+        Hit(hal::Buffer, u64, u64),
         Slow,
         Miss,
     }
@@ -431,7 +431,7 @@ pub fn bind(base: u64, size: u64, written: bool, keep: &mut dyn FnMut(&Arc<HomeB
 
 /// The home whose buffer is `buf` (to keep it for later work), if it
 /// still exists.
-pub fn handle(buf: vk::Buffer) -> Option<Arc<HomeBuf>> {
+pub fn handle(buf: hal::Buffer) -> Option<Arc<HomeBuf>> {
     with_snap(|_, s| s.iter().find(|(h, _)| h.buf == buf).map(|(h, _)| h.clone())).or_else(|| super::lockstat::HOMES.lock(&HOMES).iter().find(|h| h.buf.buf == buf).map(|h| h.buf.clone()))
 }
 

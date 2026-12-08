@@ -1713,7 +1713,7 @@ pub fn dropped(pages: &[u64]) {
 }
 
 /// The mirror buffer and its sparse page size.
-pub fn mirror() -> Option<(vk::Buffer, u64)> {
+pub fn mirror() -> Option<(hal::Buffer, u64)> {
     if !enabled() {
         return None;
     }
@@ -1722,7 +1722,7 @@ pub fn mirror() -> Option<(vk::Buffer, u64)> {
 
 /// The mirror buffer and its sparse page size once made, residency on or
 /// not (front end 2: `fe2`).
-pub fn mirror_buffer() -> Option<(vk::Buffer, u64)> {
+pub fn mirror_buffer() -> Option<(hal::Buffer, u64)> {
     MIRROR.get().map(|m| (m.buf, m.page))
 }
 
@@ -1895,7 +1895,7 @@ pub fn try_arm_guard_for(d: std::time::Duration) -> Option<parking_lot::RwLockRe
 
 /// The mirror: a sparse buffer over [MIRROR_BASE, MIRROR_END).
 struct Mirror {
-    buf: vk::Buffer,
+    buf: hal::Buffer,
     /// Sparse block size (the alignment of its memory requirements).
     page: u64,
     mem_type: u32,
@@ -1921,7 +1921,7 @@ struct Backing {
     /// free offset `next`), the maps' bit pages from blocks of their own
     /// (`mark_cur`: block and next offset), so that a block of mirror pages
     /// can be freed whole (`unback_cold`; the maps' pages stay bound).
-    mems: Vec<vk::DeviceMemory>,
+    mems: Vec<hal::Memory>,
     cur: Option<usize>,
     next: u64,
     mark_cur: Option<(usize, u64)>,
@@ -1949,7 +1949,7 @@ struct Backing {
     draining: std::collections::HashMap<usize, (u64, u32, u32)>,
     /// A block allocated outside this lock (`refill_spare`), which `take_page` takes before
     /// allocating under it.
-    spare: Option<vk::DeviceMemory>,
+    spare: Option<hal::Memory>,
 }
 
 /// The spare block's state (`Backing::spare`): none there, one thread making one, and the
@@ -1971,7 +1971,7 @@ pub fn mirror_bytes() -> Option<u64> {
     let Some(m) = MIRROR.get() else { return Some(0) };
     // (Not waited for: the reaper asks, which must not stand behind a page's allocation.)
     let g = m.blocks.try_lock()?;
-    Some((g.mems.iter().filter(|&&x| x != vk::DeviceMemory::null()).count() as u64 + g.spare.is_some() as u64) * BLOCK)
+    Some((g.mems.iter().filter(|&&x| x != hal::Memory::default()).count() as u64 + g.spare.is_some() as u64) * BLOCK)
 }
 
 /// `take_page`'s answer while another thread makes the spare block under pressure: `back_in` then
@@ -2041,7 +2041,7 @@ fn refill_spare(m: &Mirror) {
 /// mirror held needs ~150-300 MB (FINDINGS.md 2026-11-02).
 struct SparseMarks {
     /// Every map (`MARKS`, then `MARKS_C`), their sparse page size.
-    bufs: Vec<vk::Buffer>,
+    bufs: Vec<hal::Buffer>,
     page: u64,
 }
 
@@ -2051,7 +2051,7 @@ static MARK_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// A page of device memory for a sparse bind: a mirror page (freed pages
 /// first) or, with `marks`, a bit page of the written-bit maps.
-fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Result<(vk::DeviceMemory, u64, usize), String> {
+fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Result<(hal::Memory, u64, usize), String> {
     if !marks {
         if let Some((b, off)) = g.free.pop() {
             g.block_used[b] += 1;
@@ -2135,7 +2135,7 @@ fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> R
 /// there is one (the main queue would wait for the batches queued there),
 /// and waits.
 fn zero_mark_pages(sm: &SparseMarks, pages: &[u64]) -> Result<(), String> {
-    one_off_side(|cmd: vk::CommandBuffer| {
+    one_off_side(|cmd: hal::CmdBuffer| {
         for &b in &sm.bufs {
             for &k in pages {
                 hal::Cmd::raw(cmd).fill_buffer(b, k * sm.page, sm.page.min(MARK_BYTES - k * sm.page), 0);
@@ -2148,7 +2148,7 @@ fn zero_mark_pages(sm: &SparseMarks, pages: &[u64]) -> Result<(), String> {
 /// queue would first finish the batches queued there), else on the main
 /// queue; waited for. Nothing orders it with the other queues' work but
 /// the wait: for writes those queues' later batches may see late.
-pub fn one_off_side(record: impl FnOnce(vk::CommandBuffer)) -> Result<(), String> {
+pub fn one_off_side(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
     let c = ctx();
     let Some(q) = c.copy.as_ref() else { return one_off(record) };
     unsafe {
@@ -2855,10 +2855,10 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
             // Blocks left with no page bound (not the one being filled;
             // the maps' blocks stay bound).
             for b in 0..g.mems.len() {
-                if Some(b) != g.cur && g.block_used[b] == 0 && g.mems[b] != vk::DeviceMemory::null() {
+                if Some(b) != g.cur && g.block_used[b] == 0 && g.mems[b] != hal::Memory::default() {
                     g.free.retain(|&(fb, _)| fb != b);
                     unsafe { c.device.free_tracked(g.mems[b], None) };
-                    g.mems[b] = vk::DeviceMemory::null();
+                    g.mems[b] = hal::Memory::default();
                     freed += 1;
                 }
             }
@@ -2906,7 +2906,7 @@ pub fn marks_mib() -> u64 {
 }
 
 /// Runs `record` in a one-off command buffer on the main queue and waits.
-fn one_off(record: impl FnOnce(vk::CommandBuffer)) -> Result<(), String> {
+fn one_off(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
     let c = ctx();
     unsafe {
         let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(|e| format!("pool: {e}"))?;
@@ -3592,17 +3592,17 @@ const _: () = assert!(MIRROR_END - MIRROR_BASE == rdna::kernels::MARK_SPAN_BYTES
 /// there mark and write back from it; one map for both queues would let one
 /// queue's write-back clear marks and empty the touched-page list under the
 /// other's stores).
-static MARKS: std::sync::OnceLock<vk::Buffer> = std::sync::OnceLock::new();
-static MARKS_C: std::sync::OnceLock<vk::Buffer> = std::sync::OnceLock::new();
+static MARKS: std::sync::OnceLock<hal::Buffer> = std::sync::OnceLock::new();
+static MARKS_C: std::sync::OnceLock<hal::Buffer> = std::sync::OnceLock::new();
 
 /// The written-bit map (mirror mode).
-pub fn marks() -> Option<vk::Buffer> {
+pub fn marks() -> Option<hal::Buffer> {
     MARKS.get().copied()
 }
 
 /// The written-bit map of a batch on the compute family's queue (`on_c`)
 /// or on the main queue.
-pub fn marks_for(on_c: bool) -> Option<vk::Buffer> {
+pub fn marks_for(on_c: bool) -> Option<hal::Buffer> {
     if on_c { MARKS_C.get().copied() } else { MARKS.get().copied() }
 }
 
@@ -3659,11 +3659,11 @@ pub fn lazy_writebacks() -> bool {
 /// The copy context of eager write-backs by copy (the completion thread's):
 /// command buffer, fence and a host staging buffer that grows.
 struct EagerCtx {
-    _pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
+    _pool: hal::CmdPool,
+    cmd: hal::CmdBuffer,
+    fence: hal::Fence,
     copy: bool,
-    stage: (vk::Buffer, vk::DeviceMemory, *mut u8, u64),
+    stage: (hal::Buffer, hal::Memory, *mut u8, u64),
 }
 unsafe impl Send for EagerCtx {}
 static EAGER: Mutex<Option<EagerCtx>> = Mutex::new(None);
@@ -3741,7 +3741,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
             Ok((b, mm, ptr)) => x.stage = (b, mm, ptr, capb),
             Err(e) => {
                 crate::error!("resident: no staging for an eager write-back of {} pages: {e}", order.len());
-                x.stage = (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut(), 0);
+                x.stage = (hal::Buffer::default(), hal::Memory::default(), std::ptr::null_mut(), 0);
                 return 0;
             }
         }
@@ -4670,10 +4670,10 @@ thread_local! {
 
 /// The mirror's read-back context (the boot self-test's copy).
 struct Readback {
-    _pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
-    buf: vk::Buffer,
+    _pool: hal::CmdPool,
+    cmd: hal::CmdBuffer,
+    fence: hal::Fence,
+    buf: hal::Buffer,
     ptr: *mut u8,
     copy: bool,
 }
@@ -4869,7 +4869,7 @@ fn make_marks() -> Result<(), String> {
             Err(e) => crate::warn!("resident: sparse written-bit maps: {e}; dense ones of {} MiB each instead", MARK_BYTES >> 20),
         }
     }
-    let make = || -> Result<vk::Buffer, String> {
+    let make = || -> Result<hal::Buffer, String> {
         let (buf, _mem) = hal::device_buffer(MARK_BYTES, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::INDIRECT)?;
         // Zeroed; the touched-page list's header [count, 1, 1, 0] is the list
         // gather's indirect dispatch.
@@ -4905,7 +4905,7 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
         }
         bufs.push(unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} MiB): {e}", MARK_BYTES >> 20))?);
     }
-    let drop_all = |bufs: &[vk::Buffer]| unsafe {
+    let drop_all = |bufs: &[hal::Buffer]| unsafe {
         for &b in bufs {
             c.device.destroy_buffer(b, None);
         }
@@ -4986,7 +4986,7 @@ const MARK_WORDS_BYTES: u64 = 4 * rdna::kernels::MARK_WORDS as u64;
 
 /// Runs `record` in a one-off command buffer on the main queue and waits
 /// (front end 2's self-test).
-pub fn one_off_now(record: impl FnOnce(vk::CommandBuffer)) -> Result<(), String> {
+pub fn one_off_now(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
     one_off(record)
 }
 

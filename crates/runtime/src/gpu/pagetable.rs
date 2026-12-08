@@ -28,7 +28,7 @@ const PAGES: u64 = (PT_END - PT_BASE) >> PT_PAGE_SHIFT;
 pub const BYTES: u64 = PAGES * 8 + 256;
 
 struct Table {
-    buf: vk::Buffer,
+    buf: hal::Buffer,
     va: u64,
     /// The feedback words (host visible: `PT_FEEDBACK`).
     feedback: *mut u32,
@@ -47,14 +47,14 @@ static PENDING: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 /// Update submissions still running: (command buffer, fence, staging
 /// buffer, its memory), freed once their fence signalled.
 struct Flight {
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
-    staging: vk::Buffer,
-    mem: vk::DeviceMemory,
+    cmd: hal::CmdBuffer,
+    fence: hal::Fence,
+    staging: hal::Buffer,
+    mem: hal::Memory,
 }
 
 struct Updater {
-    pool: vk::CommandPool,
+    pool: hal::CmdPool,
     flights: Vec<Flight>,
 }
 
@@ -132,7 +132,7 @@ pub fn made() -> bool {
 
 /// The table's buffer, made on first use (front end 2's self-test writes an
 /// entry of its own and clears it again).
-pub(super) fn buffer() -> Option<vk::Buffer> {
+pub(super) fn buffer() -> Option<hal::Buffer> {
     table().map(|t| t.buf)
 }
 

@@ -717,8 +717,8 @@ pub fn enabled() -> bool {
 struct Span {
     start: u64,
     end: u64,
-    buffer: vk::Buffer,
-    mem: vk::DeviceMemory,
+    buffer: hal::Buffer,
+    mem: hal::Memory,
     /// Still backed by the pages it was imported with (cleared when guest
     /// pages in its range are committed or decommitted).
     valid: bool,
@@ -766,7 +766,7 @@ static GRAVEYARD_LEN: AtomicU64 = AtomicU64::new(0);
 pub fn import_contents(guest: u64) -> String {
     let page = guest & !(super::resident::PAGE - 1);
     let n = super::resident::PAGE;
-    let spans: Vec<(u64, u64, u64, vk::Buffer)> = spans_read().iter().filter(|s| s.start <= page && page < s.end).map(|s| (s.start, s.end, s.born, s.buffer)).collect();
+    let spans: Vec<(u64, u64, u64, hal::Buffer)> = spans_read().iter().filter(|s| s.start <= page && page < s.end).map(|s| (s.start, s.end, s.born, s.buffer)).collect();
     let c = ctx();
     let mut out = Vec::new();
     for (start, end, born, buf) in spans {
@@ -1142,9 +1142,9 @@ fn reap_dead_spans() {
 
 #[derive(Clone, Copy)]
 struct Pipe {
-    pipeline: vk::Pipeline,
-    layout: vk::PipelineLayout,
-    set_layout: vk::DescriptorSetLayout,
+    pipeline: hal::Pipeline,
+    layout: hal::PipelineLayout,
+    set_layout: hal::BindLayout,
     /// The set layout is a push descriptor layout (`push_layout`): commands
     /// push their descriptors instead of allocating, writing and binding a
     /// set.
@@ -1177,24 +1177,24 @@ fn push_key(key: u64, push: bool) -> u64 {
 
 /// Buffers every queue binds, created once.
 struct Fixed {
-    gds: vk::Buffer,
+    gds: hal::Buffer,
     /// Register dumps (`DS_DUMP`), host visible.
-    debug: vk::Buffer,
+    debug: hal::Buffer,
     debug_ptr: *mut u8,
     /// Loop watchdog record (`rdna::translate::LOOP_LIMIT`), host visible
     /// (mapped at WATCHDOG_PTR).
-    watchdog: vk::Buffer,
+    watchdog: hal::Buffer,
     /// Zero-filled buffer bound for empty or unmapped resources.
-    dummy: vk::Buffer,
+    dummy: hal::Buffer,
     /// Zero-filled and never written (`Spec::addresses`: reads outside a
     /// resource's range load from it; writes there are skipped): its address.
     zero_va: u64,
     /// Hardware LOD statistics measured by the sampling instructions
     /// (`BindingKind::LodStats`; `lodstats`).
-    lodstats: vk::Buffer,
+    lodstats: hal::Buffer,
     /// Copies of them made by GetLodStats packets (lodstats::RING slots),
     /// host visible.
-    lod_readback: vk::Buffer,
+    lod_readback: hal::Buffer,
     lod_readback_ptr: *mut u8,
     import_align: u64,
 }
@@ -1224,7 +1224,7 @@ const SPAN_CACHE_LEN: usize = 16;
 thread_local! {
     /// Recently used imports of this thread (start, end, buffer), valid for
     /// one `CACHE_GEN`, most recent first.
-    static SPAN_CACHE: std::cell::RefCell<(u64, Vec<(u64, u64, vk::Buffer)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+    static SPAN_CACHE: std::cell::RefCell<(u64, Vec<(u64, u64, hal::Buffer)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
     /// The code whose `span` lookup is importing now (hitch notes).
     static IMPORT_SITE: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
 }
@@ -1970,7 +1970,7 @@ pub(super) fn window_of(a: u64) -> Option<(u64, u64, u64)> {
 
 /// The valid import window over guest address `a`: (start, end, device
 /// address, buffer, the flip it was imported at), without importing.
-pub(super) fn window_buffer_of(a: u64) -> Option<(u64, u64, u64, vk::Buffer, u64)> {
+pub(super) fn window_buffer_of(a: u64) -> Option<(u64, u64, u64, hal::Buffer, u64)> {
     spans_read().iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, ctx().buffer_address(s.buffer), s.buffer, s.born))
 }
 
@@ -2074,7 +2074,7 @@ fn revalidate_spans() {
 struct Reimport {
     start: u64,
     end: u64,
-    buffer: vk::Buffer,
+    buffer: hal::Buffer,
     covered: Vec<(u64, u64)>,
 }
 
@@ -2295,7 +2295,7 @@ fn audit_start() {
 
 /// One audit round from span index `next` on (`audit_ms`); the next round's
 /// start.
-fn audit_round(buf: vk::Buffer, ptr: *mut u8, next: usize) -> usize {
+fn audit_round(buf: hal::Buffer, ptr: *mut u8, next: usize) -> usize {
     use std::sync::atomic::Ordering::Relaxed;
     if DEVICE_LOST.load(Relaxed) {
         return next;
@@ -2305,7 +2305,7 @@ fn audit_round(buf: vk::Buffer, ptr: *mut u8, next: usize) -> usize {
     // (No dropped import freed while its page is read.)
     let _gy = GRAVEYARD.lock();
     // (start, end, buffer, page, born)
-    let picks: Vec<(u64, u64, vk::Buffer, u64, u64)> = {
+    let picks: Vec<(u64, u64, hal::Buffer, u64, u64)> = {
         let g = spans_read();
         let n = g.len();
         if n == 0 {
@@ -2395,7 +2395,7 @@ fn audit_round(buf: vk::Buffer, ptr: *mut u8, next: usize) -> usize {
 /// again 50 ms later (an upload queued before the read lands meanwhile) and
 /// logged when it still differs while still current and armed: the mirror
 /// holds what the guest no longer does, and its readers draw that.
-fn audit_mirror(buf: vk::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> Option<Vec<u8>>) {
+fn audit_mirror(buf: hal::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> Option<Vec<u8>>) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some((mbuf, _)) = super::resident::mirror_buffer() else { return };
     let base = super::resident::MIRROR_BASE;
@@ -2469,7 +2469,7 @@ fn audit_mirror(buf: vk::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> 
             // the mirror's bytes while the CPU reads others pins pages that
             // are no longer the guest's (write-backs through it are lost).
             let m_copy = m.to_vec();
-            let spans: Vec<(u64, u64, u64, vk::Buffer)> = spans_read().iter().filter(|s| s.start <= p && p < s.end).map(|s| (s.start, s.end, s.born, s.buffer)).take(AUDIT_SPANS).collect();
+            let spans: Vec<(u64, u64, u64, hal::Buffer)> = spans_read().iter().filter(|s| s.start <= p && p < s.end).map(|s| (s.start, s.end, s.born, s.buffer)).take(AUDIT_SPANS).collect();
             let via: Vec<String> = if super::resident::one_off_now(|cmd| {
                 for (j, sp) in spans.iter().enumerate() {
                     let r = [hal::BufferCopy { src_offset: p - sp.0, dst_offset: ((AUDIT_SPANS + j) * 4096) as u64, size: 4096 }];
@@ -2514,7 +2514,7 @@ fn audit_mirror(buf: vk::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> 
                 let dword_at = off / 128;
                 let page = off / 4096;
                 let page_word_at = (rdna::kernels::MARK_PAGE_BITS_AT as u64 + page / 32) * 4;
-                let fams: Vec<(&str, Option<vk::Buffer>)> = vec![("main", super::resident::marks_for(false)), ("compute", super::resident::marks_for(true))];
+                let fams: Vec<(&str, Option<hal::Buffer>)> = vec![("main", super::resident::marks_for(false)), ("compute", super::resident::marks_for(true))];
                 let slot = |k: usize| ((2 * AUDIT_SPANS - 4 + k) * 4096) as u64;
                 let ok = super::resident::one_off_now(|cmd| {
                     for (k, (_, mb)) in fams.iter().enumerate() {
@@ -2837,12 +2837,12 @@ static MM_IMPORT_REFUSED: Mutex<Option<HashMap<(&'static str, u32), u64>>> = Mut
 /// The import window over guest [base, base+size) for a texture upload read
 /// on the GPU (`images`, `tune gpu_detile`): (buffer, window start, window
 /// end), None when it cannot be imported.
-pub(super) fn import_window(base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+pub(super) fn import_window(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
     span(base, size)
 }
 
 /// This thread's cached import over guest [base, end) at `generation`.
-fn span_cached(generation: u64, base: u64, end: u64) -> Option<(vk::Buffer, u64, u64)> {
+fn span_cached(generation: u64, base: u64, end: u64) -> Option<(hal::Buffer, u64, u64)> {
     SPAN_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.0 != generation {
@@ -2858,7 +2858,7 @@ fn span_cached(generation: u64, base: u64, end: u64) -> Option<(vk::Buffer, u64,
 }
 
 /// Caches import (start, end, buffer) for this thread, found at `generation`.
-fn span_cache_put(generation: u64, st: u64, e: u64, b: vk::Buffer) {
+fn span_cache_put(generation: u64, st: u64, e: u64, b: hal::Buffer) {
     SPAN_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if CACHE_GEN.load(Ordering::Acquire) == generation {
@@ -2997,7 +2997,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
 
 /// Imported buffer covering guest [base, base+size): (buffer, window start, window end).
 #[track_caller]
-fn span(base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
     revalidate_spans();
     let generation = CACHE_GEN.load(Ordering::Acquire);
     let end = base.saturating_add(size);
@@ -3551,7 +3551,7 @@ pub(super) fn fe2_settled_over(a: u64, b: u64) -> Option<bool> {
 }
 
 /// Front end 2: batch `seq` (queued) uploads from these imports.
-fn note_span_uses(used: &[(u64, vk::Buffer)], seq: u64) {
+fn note_span_uses(used: &[(u64, hal::Buffer)], seq: u64) {
     let g = SPANS.read();
     for &(start, buf) in used {
         if let Some(s) = g.iter().find(|s| s.start == start && s.buffer == buf) {
@@ -3593,7 +3593,7 @@ fn staged_readable(claim: &[u64], copy: &[u64]) -> bool {
 
 /// Guest [a, a+n) as pieces of imported buffers: (buffer, offset in it,
 /// guest address, bytes); unmapped parts are left out.
-fn guest_pieces(a: u64, n: u64) -> Vec<(vk::Buffer, u64, u64, u64)> {
+fn guest_pieces(a: u64, n: u64) -> Vec<(hal::Buffer, u64, u64, u64)> {
     if let Some((buf, start, _)) = span(a, n) {
         return vec![(buf, a - start, a, n)];
     }
@@ -3650,13 +3650,13 @@ fn import_log() -> bool {
 /// against 296 ms of imports in a stream-in window, 2026-10-28 night); an
 /// import over the same window waits for the one in progress instead.
 #[track_caller]
-fn import_span(base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+fn import_span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
     import_span_win(base, size, 0)
 }
 
 /// `import_span` in windows of `window` bytes (0: the usual ones).
 #[track_caller]
-fn import_span_win(base: u64, size: u64, window: u64) -> Option<(vk::Buffer, u64, u64)> {
+fn import_span_win(base: u64, size: u64, window: u64) -> Option<(hal::Buffer, u64, u64)> {
     // (A mapping change met the import: made again, three times at most.)
     for _ in 0..3 {
         if let Some(r) = import_once(base, size, window) {
@@ -3705,7 +3705,7 @@ fn import_overlaps(a: u64, b: u64) -> String {
 
 /// One `import_span`: None when a mapping change met the import.
 #[track_caller]
-fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, u64, u64)>> {
+fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer, u64, u64)>> {
     // Residency: smaller windows (their pages become host class).
     // Mirror mode: exact pages (imports are only for what the mirror cannot
     // hold: CP writes, host-class pages), so they cover no mirror page.
@@ -4643,14 +4643,14 @@ pub(super) fn bench_compute_pipeline(tr: &super::shaders::Translated) -> Result<
 /// A compute pipeline made through the pipeline store under the key its
 /// dispatches look up and handed to the caller (`--compile-bench` with
 /// `DS_CB_MEMTEST`): pipeline, layout and set layout.
-pub(super) fn store_compute_pipeline_parts(tr: &super::shaders::Translated) -> Result<(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout), String> {
+pub(super) fn store_compute_pipeline_parts(tr: &super::shaders::Translated) -> Result<(hal::Pipeline, hal::PipelineLayout, hal::BindLayout), String> {
     let push_mode = push_fits_tr(tr);
     let pipe = compute_pipeline(&tr.out, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
     Ok((pipe.pipeline, pipe.layout, pipe.set_layout))
 }
 
 /// Destroys what `store_compute_pipeline_parts` made.
-pub(super) fn destroy_pipeline_parts(p: (vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout)) {
+pub(super) fn destroy_pipeline_parts(p: (hal::Pipeline, hal::PipelineLayout, hal::BindLayout)) {
     unsafe {
         let dev = &ctx().device;
         dev.destroy_pipeline(p.0, None);
@@ -4726,7 +4726,7 @@ fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_
             // (Through the pipeline store: its cache file, or its binaries,
             // `pcache::create_with`.)
             let compile_required = std::cell::Cell::new(false);
-            let make = |via: super::pcache::Via, mode: CreateMode| -> Result<vk::Pipeline, String> {
+            let make = |via: super::pcache::Via, mode: CreateMode| -> Result<hal::Pipeline, String> {
                 let mut ci = ci;
                 // (A source creation probed for the driver's cache, `CreateMode::Probe`, or the
                 // store's cheaper live form first, `Via::fail_on_compile`: only from the driver's
@@ -5082,7 +5082,7 @@ fn binding_count(k: BindingKind) -> u32 {
 }
 
 /// The descriptor writes of a command's stages (`set`: ignored when pushed).
-fn descriptor_writes(set: vk::DescriptorSet, bounds: &[Bound]) -> Vec<vk::WriteDescriptorSet<'_>> {
+fn descriptor_writes(set: hal::DescSet, bounds: &[Bound]) -> Vec<vk::WriteDescriptorSet<'_>> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Descriptors);
     let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(bounds.iter().map(|b| b.bufs.len() + b.imgs.len() + b.img_arrays.len()).sum());
     for b in bounds {
@@ -5102,8 +5102,8 @@ fn descriptor_writes(set: vk::DescriptorSet, bounds: &[Bound]) -> Vec<vk::WriteD
 /// A pushed descriptor's value (`PushedSet`).
 #[derive(Clone, Copy)]
 enum PushedDesc {
-    Buffer(vk::Buffer, u64, u64),
-    Image(hal::DescKind, vk::Sampler, vk::ImageView, vk::ImageLayout),
+    Buffer(hal::Buffer, u64, u64),
+    Image(hal::DescKind, hal::Sampler, hal::ImageView, vk::ImageLayout),
     /// Image arrays are pushed again every time.
     Array,
 }
@@ -5127,8 +5127,8 @@ impl PushedDesc {
 /// draw or dispatch grows with the descriptors pushed.
 #[derive(Default)]
 pub(crate) struct PushedSet {
-    cmd: vk::CommandBuffer,
-    layout: vk::PipelineLayout,
+    cmd: hal::CmdBuffer,
+    layout: hal::PipelineLayout,
     descs: Vec<(u32, PushedDesc)>,
 }
 
@@ -5236,13 +5236,13 @@ pub(super) fn cpw_lazy_line() -> String {
 /// descriptor layouts, `set` None) or its written set bound. `state`: what
 /// this bind point holds; `rebound`: a pipeline was bound for this command
 /// (the push then writes every binding).
-fn bind_descriptors(cmd: vk::CommandBuffer, at: hal::BindPoint, layout: vk::PipelineLayout, set: Option<vk::DescriptorSet>, bounds: &[Bound], state: &mut PushedSet, rebound: bool) {
+fn bind_descriptors(cmd: hal::CmdBuffer, at: hal::BindPoint, layout: hal::PipelineLayout, set: Option<hal::DescSet>, bounds: &[Bound], state: &mut PushedSet, rebound: bool) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Descriptors);
     match set {
         Some(set) => {
             note_pushed(1);
             note_vk(VK_DESCRIPTORS);
-            state.layout = vk::PipelineLayout::null();
+            state.layout = hal::PipelineLayout::default();
             state.descs.clear();
             hal::Cmd::raw(cmd).bind_set(at, layout, set);
         }
@@ -5269,7 +5269,7 @@ fn bind_descriptors(cmd: vk::CommandBuffer, at: hal::BindPoint, layout: vk::Pipe
                     .flat_map(|b| b.imgs.iter().map(|(binding, ty, info)| (*binding, *ty, std::slice::from_ref(info))).chain(b.img_arrays.iter().map(|(binding, ty, infos)| (*binding, *ty, infos.as_slice()))))
                     .collect();
                 hal::Cmd::raw(cmd).push_bindings(at, layout, &bufs, &imgs);
-                state.layout = vk::PipelineLayout::null();
+                state.layout = hal::PipelineLayout::default();
                 state.descs.clear();
                 note_push(false, n, 0);
                 return;
@@ -5363,7 +5363,7 @@ fn lazy_barriers() -> bool {
 }
 
 /// Records prologue copies grouped by (source, destination) buffer.
-fn record_copies(cmd: vk::CommandBuffer, copies: &mut Vec<(vk::Buffer, vk::Buffer, hal::BufferCopy)>) {
+fn record_copies(cmd: hal::CmdBuffer, copies: &mut Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>) {
     if copies.is_empty() {
         return;
     }
@@ -5395,10 +5395,10 @@ fn record_copies(cmd: vk::CommandBuffer, copies: &mut Vec<(vk::Buffer, vk::Buffe
 /// Ends a batch's command buffer: its end timestamp (`Slot::bq`; the
 /// prologue's read as unavailable when it has none) and a barrier making
 /// shader writes to imported memory visible to the host.
-fn finish_main(cmd: vk::CommandBuffer, bq: vk::QueryPool, has_pre: bool) {
+fn finish_main(cmd: hal::CmdBuffer, bq: hal::QueryPool, has_pre: bool) {
     let c = ctx();
     unsafe {
-        if bq != vk::QueryPool::null() {
+        if bq != hal::QueryPool::default() {
             hal::Cmd::raw(cmd).write_timestamp(bq, BQ_BATCH + 1);
             if !has_pre && gpu_qresets() {
                 hal::Cmd::raw(cmd).reset_queries(bq, BQ_PRE, 2);
@@ -5431,7 +5431,7 @@ fn note_copy_waits(own: bool, wait: u64) {
 /// there after all the main queue's work so far. Called in sequence order
 /// (`push_batch`): the timelines' signals increase.
 #[allow(clippy::too_many_arguments)]
-fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::CommandBuffer>, cmd: vk::CommandBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64) -> Result<(), String> {
+fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuffer>, cmd: hal::CmdBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64) -> Result<(), String> {
     let c = ctx();
     // Guest page table updates queued before this batch, ahead of it (after
     // the compute family's queue's batches, which read the old entries),
@@ -5442,7 +5442,7 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
     let mut wait = wait;
     if let Some(x) = xpre {
         let q = c.copy.as_ref().ok_or("no copy queue")?;
-        c.submit_timeline(true, &[x], &[], &[(q.copied, seq)], vk::Fence::null())?;
+        c.submit_timeline(true, &[x], &[], &[(q.copied, seq)], hal::Fence::default())?;
         wait = seq;
     }
     let all = vk::PipelineStageFlags2::ALL_COMMANDS;
@@ -5461,8 +5461,8 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
         // whose writes its uploads would otherwise wait for on the main queue.)
         if pre_on_c {
             waits.push((c.g_progress, c.g_progress_value(), all));
-            let cmds: Vec<vk::CommandBuffer> = pre.into_iter().chain([cmd]).collect();
-            c.submit_timeline_on(false, true, &cmds, &waits, &[(cq.batches, seq)], vk::Fence::null())?;
+            let cmds: Vec<hal::CmdBuffer> = pre.into_iter().chain([cmd]).collect();
+            c.submit_timeline_on(false, true, &cmds, &waits, &[(cq.batches, seq)], hal::Fence::default())?;
             XQ_SUBMITTED.store(seq, Ordering::Release);
             return Ok(());
         }
@@ -5471,11 +5471,11 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
             if xwait > c.batch_value_c() {
                 pw.push((cq.batches, xwait, all));
             }
-            c.submit_timeline_on(false, false, &[p], &pw, &[], vk::Fence::null())?;
+            c.submit_timeline_on(false, false, &[p], &pw, &[], hal::Fence::default())?;
         }
         waits.push((c.g_progress, c.g_progress_value(), all));
         // (Its timeline signal is what the completion thread waits for.)
-        c.submit_timeline_on(false, true, &[cmd], &waits, &[(cq.batches, seq)], vk::Fence::null())?;
+        c.submit_timeline_on(false, true, &[cmd], &waits, &[(cq.batches, seq)], hal::Fence::default())?;
         XQ_SUBMITTED.store(seq, Ordering::Release);
         return Ok(());
     }
@@ -5485,7 +5485,7 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
         }
     }
     let both;
-    let cmds: &[vk::CommandBuffer] = match pre {
+    let cmds: &[hal::CmdBuffer] = match pre {
         Some(p) => {
             both = [p, cmd];
             &both
@@ -5494,7 +5494,7 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
     };
     // On the main queue every batch signals the batch timeline with its
     // sequence (the completion thread waits for that value).
-    c.submit_timeline_on(false, false, cmds, &waits, &[(c.batches, seq)], vk::Fence::null())?;
+    c.submit_timeline_on(false, false, cmds, &waits, &[(c.batches, seq)], hal::Fence::default())?;
     Ok(())
 }
 
@@ -5505,9 +5505,9 @@ fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::Comma
 /// on that queue, its prologue) waits for (`push_batch`), its executor's
 /// name.
 pub(super) struct SubmitSpec {
-    xpre: Option<vk::CommandBuffer>,
-    pre: Option<vk::CommandBuffer>,
-    cmd: vk::CommandBuffer,
+    xpre: Option<hal::CmdBuffer>,
+    pre: Option<hal::CmdBuffer>,
+    cmd: hal::CmdBuffer,
     /// Deferred recording: the batch's lists, played by `submit_specs` just
     /// before it submits (into the batch's own buffers, or fused into an
     /// earlier batch's: `tune submit_fuse`).
@@ -5546,7 +5546,7 @@ pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// barrier cut (the last batch's covers the submission), and the later one's
 /// leading full barrier cut (`light`: an attachment-only barrier by region
 /// in its place). The group's prologue buffer returned (None: none).
-fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::CommandBuffer) -> Option<vk::CommandBuffer> {
+fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: hal::CmdBuffer) -> Option<hal::CmdBuffer> {
     let light = true;
     use super::vk::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
     use ash::vk::Handle;
@@ -5554,7 +5554,7 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::Comma
     let host = lists.iter().position(|l| l.pre_raw() != 0);
     let mut pre_cb = None;
     if let Some(h) = host {
-        let hcb = vk::CommandBuffer::from_raw(lists[h].pre_raw());
+        let hcb = hal::CmdBuffer::from_raw(lists[h].pre_raw());
         // (Merged prologues: between consecutive prologues neither the
         // earlier one's trailing barrier nor the later one's leading one.)
         let pres: Vec<usize> = (h..lists.len()).filter(|&k| lists[k].pre_raw() != 0).collect();
@@ -5827,7 +5827,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             // buffer, then the batches' commands with the seams between a
             // run's pure parts cut: `seamless_replay`.)
             let lists: Vec<super::vk::defer::Lists> = (i..j).map(|k| specs[k].1.lists.take().expect("lists")).collect();
-            let group_pre: Option<Option<vk::CommandBuffer>> = Some(seamless_replay(lists, first_cmd));
+            let group_pre: Option<Option<hal::CmdBuffer>> = Some(seamless_replay(lists, first_cmd));
             let c = ctx();
             if let Err(e) = super::pagetable::submit_pending(c, XQ_SUBMITTED.load(Ordering::Acquire)) {
                 fail(e, &specs[i].1.name);
@@ -5835,7 +5835,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             }
             super::images::flush_uploads();
             let cdone = if c.compute.is_some() { c.batch_value_c() } else { 0 };
-            let cmds: Vec<vk::CommandBuffer> = match group_pre {
+            let cmds: Vec<hal::CmdBuffer> = match group_pre {
                 Some(p) => p.into_iter().chain([first_cmd]).collect(),
                 None => specs[i].1.pre.into_iter().chain([first_cmd]).collect(),
             };
@@ -5844,7 +5844,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             let last = specs[j - 1].0;
             FUSED[0].fetch_add(1, Ordering::Relaxed);
             FUSED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
-            if let Err(e) = c.submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], vk::Fence::null()) {
+            if let Err(e) = c.submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], hal::Fence::default()) {
                 fail(e, &specs[i].1.name);
                 return;
             }
@@ -5866,13 +5866,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
         super::images::flush_uploads();
-        let cmds: Vec<Vec<vk::CommandBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
+        let cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
         let cdone = if c.compute.is_some() { c.batch_value_c() } else { 0 };
-        let list: Vec<(&[vk::CommandBuffer], u64, u64, u64)> = specs[i..j].iter().zip(&cmds).map(|((seq, s), c)| (c.as_slice(), s.wait, *seq, if s.xwait > cdone { s.xwait } else { 0 })).collect();
+        let list: Vec<(&[hal::CmdBuffer], u64, u64, u64)> = specs[i..j].iter().zip(&cmds).map(|((seq, s), c)| (c.as_slice(), s.wait, *seq, if s.xwait > cdone { s.xwait } else { 0 })).collect();
         COALESCED[0].fetch_add(1, Ordering::Relaxed);
         COALESCED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
         // (No fence: these signal the batch timeline, `submit_batch`.)
-        if let Err(e) = c.submit_batches(&list, vk::Fence::null()) {
+        if let Err(e) = c.submit_batches(&list, hal::Fence::default()) {
             fail(e, &specs[i].1.name);
             return;
         }
@@ -5882,7 +5882,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
 }
 
 #[track_caller]
-fn global_barrier(cmd: vk::CommandBuffer) {
+fn global_barrier(cmd: hal::CmdBuffer) {
     note_vk(VK_BARRIERS);
     if profiling() {
         let l = std::panic::Location::caller();
@@ -5941,7 +5941,7 @@ pub(super) fn explain_wait(queue: &str, c: (u64, u64), stages: &[&Prepared]) {
 /// later beside the guest memory's bytes when the dispatch was recorded and the flip it belongs
 /// to (`tap cs` lines). `DS_TAP_FROM=<flip>`: only dispatches from that flip on.
 struct Tap {
-    buf: vk::Buffer,
+    buf: hal::Buffer,
     ptr: *mut u8,
     next: u64,
     pending: std::collections::VecDeque<(u64, u64, usize, u64, u64, Vec<u32>)>,
@@ -6046,7 +6046,7 @@ impl Exec {
                     let Some(bn) = p.tr.out.bindings.iter().find(|b| matches!(b.kind, BindingKind::Buffer(i) if i == res)).map(|b| b.binding) else { continue };
                     let Some(info) = bound.bufs.iter().find(|(x, _)| *x == bn).map(|(_, i)| *i) else { continue };
                     // (An empty or unmapped resource is bound as no buffer: nothing to copy.)
-                    if info.buffer == vk::Buffer::null() {
+                    if info.buffer == hal::Buffer::default() {
                         continue;
                     }
                     let n = info.range.min(want);
@@ -6177,7 +6177,7 @@ impl Exec {
 /// later as 384-byte records (`tap recs` lines: per record its first word, third word, words
 /// 28-30 as floats and an FNV hash of the rest; records all zero end the list).
 struct RecsTap {
-    buf: vk::Buffer,
+    buf: hal::Buffer,
     ptr: *mut u8,
     next: u64,
     pending: std::collections::VecDeque<(u64, u64, u64, u64)>,
@@ -6200,7 +6200,7 @@ fn tap_recs_spec() -> Option<(u64, usize)> {
 /// resource whole (up to 1 MiB) as the GPU holds it, logged 8 taps later as a histogram of its
 /// 32-bit words below 256 (`tap hist` lines: value:count, and the count of other words).
 struct HistTap {
-    buf: vk::Buffer,
+    buf: hal::Buffer,
     ptr: *mut u8,
     next: u64,
     pending: std::collections::VecDeque<(u64, u64, u64, u64)>,
@@ -6228,7 +6228,7 @@ impl Exec {
         let Some(Resolved::Buffer(_)) = p.resources.get(res) else { return };
         let Some(bn) = p.tr.out.bindings.iter().find(|b| matches!(b.kind, BindingKind::Buffer(i) if i == res)).map(|b| b.binding) else { return };
         let Some(info) = bound.bufs.iter().find(|(x, _)| *x == bn).map(|(_, i)| *i) else { return };
-        if info.buffer == vk::Buffer::null() {
+        if info.buffer == hal::Buffer::default() {
             return;
         }
         let n = info.range.min(HIST_SLOT);
@@ -6278,7 +6278,7 @@ impl Exec {
         let Some(Resolved::Buffer(_)) = p.resources.get(res) else { return };
         let Some(bn) = p.tr.out.bindings.iter().find(|b| matches!(b.kind, BindingKind::Buffer(i) if i == res)).map(|b| b.binding) else { return };
         let Some(info) = bound.bufs.iter().find(|(x, _)| *x == bn).map(|(_, i)| *i) else { return };
-        if info.buffer == vk::Buffer::null() {
+        if info.buffer == hal::Buffer::default() {
             return;
         }
         let n = info.range.min(RECS_SLOT);
@@ -6325,7 +6325,7 @@ impl Exec {
 /// `DS_TAP_ARGS` (diagnosis): a host buffer of 16-byte slots the indirect dispatches' arguments are
 /// copied into, and the copies not logged yet (slot, program, flip).
 struct ArgsTap {
-    buf: vk::Buffer,
+    buf: hal::Buffer,
     ptr: *mut u8,
     next: u64,
     pending: std::collections::VecDeque<(u64, u64, u64)>,
@@ -6337,7 +6337,7 @@ const ARGS_TAP_SLOTS: u64 = 4096;
 impl Exec {
     /// `DS_TAP_ARGS`: copies the 12 bytes of an indirect dispatch's arguments at `(buf, off)`, as
     /// the GPU read them, and logs those of dispatches recorded 64 taps earlier (`tap args` lines).
-    fn tap_args(&mut self, addr: u64, buf: vk::Buffer, off: u64) {
+    fn tap_args(&mut self, addr: u64, buf: hal::Buffer, off: u64) {
         let mut g = ARGS_TAP.lock();
         if g.is_none() {
             match hal::host_buffer(ARGS_TAP_SLOTS * 16, hal::BufUsage::TRANSFER_DST) {
@@ -6707,11 +6707,11 @@ struct Bound {
     /// Those described by buffer descriptors (not unbounded pointers).
     sized_writes: Vec<(u64, u64)>,
     /// Images it samples or stores to.
-    images: Vec<vk::Image>,
+    images: Vec<hal::Image>,
     /// Those it stores to, and those it samples through an R8_UINT view
     /// (the stencil aspect of a depth image; other views of one read depth).
-    stored: Vec<vk::Image>,
-    stencil_views: Vec<vk::Image>,
+    stored: Vec<hal::Image>,
+    stencil_views: Vec<hal::Image>,
     /// Buffers bound through a VRAM shadow (copied in before, out after).
     shadows: Vec<Shadow>,
     /// Where each buffer binding was placed (DS_PROFILE_GPU): (Placement,
@@ -6758,7 +6758,7 @@ fn sgpr_pc_ranges(stages: vk::ShaderStageFlags, used: bool) -> &'static [vk::Pus
 
 /// Pushes the SGPR data offsets of a command's stages (`Spec::sgpr_pc`;
 /// `layout` has `sgpr_pc_ranges` when one of them reads it).
-fn push_sgpr_bases(cmd: vk::CommandBuffer, layout: vk::PipelineLayout, compute: bool, bounds: &[Bound]) {
+fn push_sgpr_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, compute: bool, bounds: &[Bound]) {
     let mut v = [0u32; 2];
     let mut any = false;
     for b in bounds {
@@ -6851,31 +6851,31 @@ const STAGE_SEG: u64 = 16 << 20;
 fn imported_overlap(lo: u64, hi: u64) -> Option<(u64, u64)> {
     SPANS.read().iter().find(|s| s.valid && s.start < hi && lo < s.end).map(|s| (s.start.max(lo), s.end.min(hi)))
 }
-static SCRATCH: std::sync::OnceLock<Option<vk::Buffer>> = std::sync::OnceLock::new();
+static SCRATCH: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
 
 /// Size of the buffer depth-plane copies pass through (`sync_depth_views`;
 /// a 2560x1440 D32 plane is 14 MiB).
 const DEPTH_COPY_BYTES: u64 = 16 << 20;
-static DEPTH_COPY_BUF: std::sync::OnceLock<Option<vk::Buffer>> = std::sync::OnceLock::new();
+static DEPTH_COPY_BUF: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
 
 /// The graphics command processor's buffer for depth-plane copies (only it
 /// records them: parallel workers stop for them).
-fn depth_copy_buffer() -> Option<vk::Buffer> {
+fn depth_copy_buffer() -> Option<hal::Buffer> {
     *DEPTH_COPY_BUF.get_or_init(|| hal::device_buffer(DEPTH_COPY_BYTES, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).ok().map(|(b, _)| b))
 }
 
 /// Host memory nothing reads, for `tune skip_copies` 2048 (diagnosis).
-fn host_scratch() -> Option<vk::Buffer> {
-    static B: std::sync::OnceLock<Option<vk::Buffer>> = std::sync::OnceLock::new();
+fn host_scratch() -> Option<hal::Buffer> {
+    static B: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
     *B.get_or_init(|| hal::host_buffer(1 << 20, hal::BufUsage::STORAGE).ok().map(|(b, _, _)| b))
 }
 
 /// Our own write-watched memory imported as guest memory is, nothing else
 /// using it, for `tune skip_copies` 4096 (diagnosis).
-fn imported_scratch() -> Option<vk::Buffer> {
+fn imported_scratch() -> Option<hal::Buffer> {
     use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
     const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-    static B: std::sync::OnceLock<Option<vk::Buffer>> = std::sync::OnceLock::new();
+    static B: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
         let p = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as u64;
         if p == 0 {
@@ -6888,10 +6888,10 @@ fn imported_scratch() -> Option<vk::Buffer> {
 /// `imported_scratch` over SPREAD_BYTES, for `tune skip_copies` 8192
 /// (diagnosis): each window's merge stores at its guest address modulo that
 /// size, over as many pages as into guest memory.
-fn imported_spread() -> Option<vk::Buffer> {
+fn imported_spread() -> Option<hal::Buffer> {
     use crate::platform::os::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
     const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-    static B: std::sync::OnceLock<Option<vk::Buffer>> = std::sync::OnceLock::new();
+    static B: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
         let p = unsafe { VirtualAlloc(std::ptr::null(), SPREAD_BYTES as usize, MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as u64;
         if p == 0 {
@@ -6903,7 +6903,7 @@ fn imported_spread() -> Option<vk::Buffer> {
 
 const SPREAD_BYTES: u64 = 64 << 20;
 
-fn scratch_buffer() -> Option<vk::Buffer> {
+fn scratch_buffer() -> Option<hal::Buffer> {
     *SCRATCH.get_or_init(|| hal::device_buffer(SCRATCH_BYTES, hal::BufUsage::STORAGE).ok().map(|(b, _)| b))
 }
 
@@ -7050,7 +7050,7 @@ fn placement_line(addr: u64) -> Option<String> {
 /// it in and merged it back.
 #[derive(Clone, Copy)]
 struct Shadow {
-    host: vk::Buffer,
+    host: hal::Buffer,
     /// Guest address of the bound window (`host_off`).
     guest: u64,
     /// Bound through a resident shadow of the same window (no copy in).
@@ -7489,7 +7489,7 @@ static BAR_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// this process holds at most BAR_SNAP_CAP there and the heap keeps
 /// BAR_RESERVE free, else system memory the GPU reads across PCIe. None
 /// only when neither can be had.
-fn snap_segment(name: &str) -> Option<(vk::Buffer, *mut u8)> {
+fn snap_segment(name: &str) -> Option<(hal::Buffer, *mut u8)> {
     let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDEX;
     let c = ctx();
     let before = BAR_SNAP_BYTES.fetch_add(SNAP_SEG, Ordering::Relaxed);
@@ -7585,9 +7585,9 @@ fn shadow_merge() -> bool {
 
 /// The shadow write-back kernel (`rdna::kernels::shadow_merge`).
 struct MergePipe {
-    pipeline: vk::Pipeline,
-    layout: vk::PipelineLayout,
-    set_layout: vk::DescriptorSetLayout,
+    pipeline: hal::Pipeline,
+    layout: hal::PipelineLayout,
+    set_layout: hal::BindLayout,
 }
 
 fn merge_pipe() -> Result<&'static MergePipe, String> {
@@ -7759,7 +7759,7 @@ pub type Action = Box<dyn FnOnce() + Send>;
 struct Batch {
     seq: u64,
     /// Null for action-only entries.
-    fence: vk::Fence,
+    fence: hal::Fence,
     /// On the compute family's queue (its releaser is waited for).
     on_c: bool,
     actions: Vec<Action>,
@@ -7779,9 +7779,9 @@ struct Batch {
 /// done with the slot's batch, FINDINGS.md 2026-11-01 late night).
 struct Release {
     seq: u64,
-    queries: vk::QueryPool,
+    queries: hal::QueryPool,
     /// Its batch and prologue timestamps (`Slot::bq`).
-    bq: vk::QueryPool,
+    bq: hal::QueryPool,
     shaders: Vec<u64>,
     submitted: std::time::Instant,
     name: String,
@@ -7912,7 +7912,7 @@ fn releaser_thread(q: usize) {
                 unsafe {
                     c.device.reset_fences(&[x.fence]).ok();
                     for p in x.pools {
-                        if p != vk::CommandPool::null() {
+                        if p != hal::CmdPool::default() {
                             c.device.reset_command_pool(p, vk::CommandPoolResetFlags::empty()).ok();
                         }
                     }
@@ -9243,7 +9243,7 @@ impl SpansGuard {
     /// first), so the window that was settled over it when it was held
     /// still pins its memory after a change elsewhere in its range dropped
     /// it; no window made since covers the page (an import releases it).
-    pub fn window(&self, p: u64) -> Option<(vk::Buffer, u64)> {
+    pub fn window(&self, p: u64) -> Option<(hal::Buffer, u64)> {
         if let Some(s) = self.1.iter().find(|s| s.valid && s.start <= p && p + 4096 <= s.end) {
             return Some((s.buffer, p - s.start));
         }
@@ -9280,7 +9280,7 @@ pub fn wait_done(seq: u64) {
 /// Queues a batch: `submit` runs (the vkQueueSubmit) under the queue lock so
 /// sequence order is submission order.
 #[allow(clippy::too_many_arguments)]
-fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
+fn push_batch(fence: hal::Fence, queries: hal::QueryPool, bq: hal::QueryPool, actions: Vec<Action>, checks: Vec<verify::Check>, shaders: Vec<u64>, name: &str, gpu_labels: Vec<(u64, u64, u8)>, ops: [u64; OPS], segs: Vec<SegMark>, reset: Option<SlotReset>, on_c: bool, xq: Option<XqBatch>, submit: impl FnOnce(u64) -> Option<SubmitSpec> + Send + 'static) -> u64 {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         crate::thread::spawn_host("gpu-complete", 1 << 20, Box::new(completion_thread)).expect("gpu completion thread");
@@ -9314,7 +9314,7 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
         }
         note_submitted(seq);
     }
-    if fence != vk::Fence::null() {
+    if fence != hal::Fence::default() {
         let k = on_c as usize;
         RELEASES[k].lock().push_back(Release { seq, queries, bq, shaders, submitted: std::time::Instant::now(), name: name.to_string(), ops, segs, reset });
         RELEASE_CV[k].notify_one();
@@ -9415,7 +9415,7 @@ fn completion_thread() {
                 BATCHES_CV.wait(&mut q);
             }
         };
-        if b.fence != vk::Fence::null() {
+        if b.fence != hal::Fence::default() {
             // Its GPU work completed and its slot released (`releaser_thread`,
             // which marks it released after a device loss too).
             let k = b.on_c as usize;
@@ -9631,68 +9631,68 @@ struct Slot {
     /// The command buffer the slot's batch records into: `gcmd` (the main
     /// family's) or `ccmd` (the compute family's: ordered async compute;
     /// null without it), and on which the last batch ran.
-    cmd: vk::CommandBuffer,
-    gcmd: vk::CommandBuffer,
-    ccmd: vk::CommandBuffer,
+    cmd: hal::CmdBuffer,
+    gcmd: hal::CmdBuffer,
+    ccmd: hal::CmdBuffer,
     on_c: bool,
-    fence: vk::Fence,
-    desc_pool: vk::DescriptorPool,
+    fence: hal::Fence,
+    desc_pool: hal::DescPool,
     /// Sequence number of the slot's last batch (0: none).
     seq: u64,
     /// Timestamp queries around each dispatch (DS_PROFILE_GPU=1).
-    queries: vk::QueryPool,
+    queries: hal::QueryPool,
     /// The batch's own timestamps (`batch_stamps`): its start and end
     /// (BQ_BATCH) and its prologue's (BQ_PRE).
-    bq: vk::QueryPool,
+    bq: hal::QueryPool,
     /// The SGPR data rings (RING_SEG each): system memory and video memory
     /// (allocated when `tune ring_vram` first chooses it).
-    rings: [Option<(vk::Buffer, *mut u8)>; 2],
+    rings: [Option<(hal::Buffer, *mut u8)>; 2],
     /// Front end 2's write-back counters copied before and after each of
     /// the batch's write-backs (`seg_stamps`; WB_COUNTS records, made on
     /// first use).
-    wb_counts: Option<(vk::Buffer, *mut u8)>,
+    wb_counts: Option<(hal::Buffer, *mut u8)>,
     /// Read-only buffer snapshots (SNAP_SEG, allocated on first use: video
     /// memory the CPU writes or system memory, `snap_segment`).
-    snap: Option<(vk::Buffer, *mut u8)>,
+    snap: Option<(hal::Buffer, *mut u8)>,
     /// Device-local shadow space (working and pristine copies), `shadow_cap`
     /// bytes, made on first use (`Exec::shadow_room`; null before).
-    shadow: vk::Buffer,
-    shadow_mem: vk::DeviceMemory,
+    shadow: hal::Buffer,
+    shadow_mem: hal::Memory,
     shadow_cap: u64,
     /// The batch's prologue: copies of read-only buffers into `pre_buf`
     /// (PRE_SEG, allocated on first use), submitted before `cmd`: `gpre`
     /// (the main family's) or, for a compute batch with `tune xq_pre_c`,
     /// `cpre` (the compute family's: it runs on the compute queue, `pre_on_c`).
-    pre: vk::CommandBuffer,
-    gpre: vk::CommandBuffer,
-    cpre: vk::CommandBuffer,
+    pre: hal::CmdBuffer,
+    gpre: hal::CmdBuffer,
+    cpre: hal::CmdBuffer,
     pre_on_c: bool,
-    pre_buf: Option<vk::Buffer>,
-    pre_mem: vk::DeviceMemory,
+    pre_buf: Option<hal::Buffer>,
+    pre_mem: hal::Memory,
     pre_cap: u64,
     /// The prologue's copies on the copy queue (`DS_COPY_QUEUE`; null
     /// without one): copies of ranges no submitted batch writes.
-    xpre: vk::CommandBuffer,
+    xpre: hal::CmdBuffer,
     /// Video-memory homes the slot's batch binds (kept until it completes).
     homes: Vec<std::sync::Arc<super::homes::HomeBuf>>,
     /// Shared copy chunks the slot's batch binds (kept until it completes).
     keep: Vec<std::sync::Arc<super::precache::Chunk>>,
     /// Staging for the batch's uploads into the residency mirror
     /// (STAGE_SEG of host memory, made on first use).
-    stage: Option<(vk::Buffer, *mut u8)>,
+    stage: Option<(hal::Buffer, *mut u8)>,
     /// Mirror mode: more staging when the batch uploads more than STAGE_SEG
     /// (level loads; freed when the slot is reused).
-    stage_extra: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)>,
+    stage_extra: Vec<(hal::Buffer, hal::Memory, *mut u8)>,
     /// Mirror mode's write-backs: the gather kernel's outputs (host memory;
     /// records with the dwords, records of masks) and their sizes (grown
     /// when a batch needs more).
-    mm_out: [(vk::Buffer, vk::DeviceMemory, *mut u8, u64); 2],
+    mm_out: [(hal::Buffer, hal::Memory, *mut u8, u64); 2],
     /// The slot's own command pools (the main family's; the copy queue's
     /// and the compute family's, null without them), so that a whole slot
     /// can be reset at once.
-    cpool: vk::CommandPool,
-    xcpool: vk::CommandPool,
-    ccpool: vk::CommandPool,
+    cpool: hal::CmdPool,
+    xcpool: hal::CmdPool,
+    ccpool: hal::CmdPool,
     /// The batch whose completion the completion thread resets the slot
     /// after (`SlotReset`; 0: none or done, u64::MAX: resetting).
     reset_state: std::sync::Arc<AtomicU64>,
@@ -9705,11 +9705,11 @@ struct Slot {
 /// then `state` goes to 0. Resetting them took ~18 us of each batch begin
 /// on the recording threads (profile, 2026-10-15 late night).
 struct SlotReset {
-    pools: [vk::CommandPool; 3],
-    desc_pool: vk::DescriptorPool,
-    fence: vk::Fence,
+    pools: [hal::CmdPool; 3],
+    desc_pool: hal::DescPool,
+    fence: hal::Fence,
     /// The slot's batch-stamp queries (reset on the CPU: `host_qreset`).
-    bq: vk::QueryPool,
+    bq: hal::QueryPool,
     state: std::sync::Arc<AtomicU64>,
 }
 
@@ -9775,22 +9775,22 @@ impl Slot {
         let pool = make_pool(family)?;
         let xpool = match xfamily {
             Some(f) => make_pool(f)?,
-            None => vk::CommandPool::null(),
+            None => hal::CmdPool::default(),
         };
         let cpool = match cfamily {
             Some(f) => make_pool(f)?,
-            None => vk::CommandPool::null(),
+            None => hal::CmdPool::default(),
         };
         unsafe {
             let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2)).map_err(|e| e.to_string())?;
             let (cmd, pre) = (cmds[0], cmds[1]);
-            let xpre = if xpool == vk::CommandPool::null() {
-                vk::CommandBuffer::null()
+            let xpre = if xpool == hal::CmdPool::default() {
+                hal::CmdBuffer::default()
             } else {
                 c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(xpool).command_buffer_count(1)).map_err(|e| e.to_string())?[0]
             };
-            let (ccmd, cpre) = if cpool == vk::CommandPool::null() {
-                (vk::CommandBuffer::null(), vk::CommandBuffer::null())
+            let (ccmd, cpre) = if cpool == hal::CmdPool::default() {
+                (hal::CmdBuffer::default(), hal::CmdBuffer::default())
             } else {
                 let v = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cpool).command_buffer_count(2)).map_err(|e| e.to_string())?;
                 (v[0], v[1])
@@ -9811,31 +9811,31 @@ impl Slot {
                 queries: if profiling() {
                     c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(STAMPS * MAX_TIMED), None).map_err(|e| e.to_string())?
                 } else {
-                    vk::QueryPool::null()
+                    hal::QueryPool::default()
                 },
                 bq: if batch_stamps() {
                     let q = c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(4), None).map_err(|e| e.to_string())?;
                     host_qreset(q);
                     q
                 } else {
-                    vk::QueryPool::null()
+                    hal::QueryPool::default()
                 },
                 rings: [Some((ring, ring_ptr)), None],
                 wb_counts: None,
                 snap: None,
-                shadow: vk::Buffer::null(),
-                shadow_mem: vk::DeviceMemory::null(),
+                shadow: hal::Buffer::default(),
+                shadow_mem: hal::Memory::default(),
                 shadow_cap: 0,
                 pre,
                 gpre: pre,
                 cpre,
                 pre_on_c: false,
                 pre_buf: None,
-                pre_mem: vk::DeviceMemory::null(),
+                pre_mem: hal::Memory::default(),
                 pre_cap: 0,
                 stage: None,
                 stage_extra: Vec::new(),
-                mm_out: [(vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut(), 0); 2],
+                mm_out: [(hal::Buffer::default(), hal::Memory::default(), std::ptr::null_mut(), 0); 2],
                 xpre,
                 homes: Vec::new(),
                 keep: Vec::new(),
@@ -9858,9 +9858,9 @@ const BQ_PRE: u32 = 2;
 /// Resets a slot's batch-stamp queries on the CPU (hostQueryReset, when the
 /// device has it): at the slot's creation and each release, after its
 /// timestamps were read.
-fn host_qreset(bq: vk::QueryPool) {
+fn host_qreset(bq: hal::QueryPool) {
     let c = ctx();
-    if c.host_query_reset && bq != vk::QueryPool::null() {
+    if c.host_query_reset && bq != hal::QueryPool::default() {
         unsafe { c.device.reset_query_pool(bq, 0, 4) };
     }
 }
@@ -10088,7 +10088,7 @@ fn seg_kind(a: &[u64; OPS], b: &[u64; OPS]) -> &'static str {
 }
 
 /// Splits a completed batch's time among its barrier segments (`seg_stamps`).
-fn collect_segments(pool: vk::QueryPool, shaders: &[u64], segs: &[SegMark], ops_end: &[u64; OPS], be: [u64; 2], queue: &str, pre_ns: u64) {
+fn collect_segments(pool: hal::QueryPool, shaders: &[u64], segs: &[SegMark], ops_end: &[u64; OPS], be: [u64; 2], queue: &str, pre_ns: u64) {
     let c = ctx();
     let mut t = vec![0u64; segs.len()];
     if !segs.is_empty() && unsafe { c.device.get_query_pool_results(pool, 0, &mut t, vk::QueryResultFlags::TYPE_64) }.is_err() {
@@ -11185,7 +11185,7 @@ struct PlaceMemo {
     want: u32,
     written: bool,
     map_gen: u64,
-    result: (vk::Buffer, u64, u64),
+    result: (hal::Buffer, u64, u64),
     /// The invalidation generations of the words of its first and last pages, read before its
     /// placement's check (`fe2::word_gen`); None for ranges over `PAGE_MEMO_RANGE` pages
     /// (answered without it, as before 2026-11-19).
@@ -11194,7 +11194,7 @@ struct PlaceMemo {
 
 impl Default for PlaceMemo {
     fn default() -> PlaceMemo {
-        PlaceMemo { base: 0, size: 0, batch: 0, ep: 0, want: 0, written: false, map_gen: 0, result: (vk::Buffer::null(), 0, 0), gens: None }
+        PlaceMemo { base: 0, size: 0, batch: 0, ep: 0, want: 0, written: false, map_gen: 0, result: (hal::Buffer::default(), 0, 0), gens: None }
     }
 }
 
@@ -11977,8 +11977,8 @@ fn batch_contents(shaders: &[u64]) -> String {
 /// Reads a completed batch's timestamps: its span on the GPU (`bq`) for the
 /// hitch reports, and with DS_PROFILE_GPU its batch, prologue and dispatch
 /// times (`pool`) into the profile.
-fn collect_timestamps(bq: vk::QueryPool, pool: vk::QueryPool, shaders: &[u64], queue: &str, seq: u64, segs: &[SegMark], ops: &[u64; OPS]) {
-    if bq == vk::QueryPool::null() {
+fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64], queue: &str, seq: u64, segs: &[SegMark], ops: &[u64; OPS]) {
+    if bq == hal::QueryPool::default() {
         return;
     }
     let c = ctx();
@@ -12003,7 +12003,7 @@ fn collect_timestamps(bq: vk::QueryPool, pool: vk::QueryPool, shaders: &[u64], q
             }
         }
     }
-    if pool == vk::QueryPool::null() {
+    if pool == hal::QueryPool::default() {
         return;
     }
     if got_be {
@@ -12348,7 +12348,7 @@ pub struct Exec {
     pre_used: u64,
     pre_open: bool,
     pre_failed: bool,
-    pres: super::fx::Map<(u64, u64), (vk::Buffer, u64)>,
+    pres: super::fx::Map<(u64, u64), (hal::Buffer, u64)>,
     /// Pages this batch uploads into the residency mirror (`resident_bind`),
     /// the same as a set, scratch for the pages a binding needs, and the
     /// bytes of the slot's staging used.
@@ -12367,7 +12367,7 @@ pub struct Exec {
     /// batch of the run uploads need no upload (`fe2_share`).
     pub(super) fe2_run: (u64, u32),
     /// The imports (start, buffer) its uploads read (`Span::first_use`).
-    fe2_spans: Vec<(u64, vk::Buffer)>,
+    fe2_spans: Vec<(u64, hal::Buffer)>,
     fe2_mine: super::fx::Set<u64>,
     /// Scratch: the runs of an upload this batch claimed (`fe2::run_claim`).
     fe2_claimed: Vec<(u64, u64)>,
@@ -12413,11 +12413,11 @@ pub struct Exec {
     fe2_min_want: u32,
     /// Prologue copies not recorded yet (`tune pre_merge`): (source,
     /// destination, region), recorded grouped by buffers by `end_pre`.
-    pre_copies: Vec<(vk::Buffer, vk::Buffer, hal::BufferCopy)>,
+    pre_copies: Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>,
     /// The batch's copies for the copy queue (`Slot::xpre`, recorded by
     /// `end_xpre`), and the copy queue's timeline value the batch waits for
     /// besides its own (shared copies earlier batches made there).
-    xcopies: Vec<(vk::Buffer, vk::Buffer, hal::BufferCopy)>,
+    xcopies: Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>,
     copy_wait: u64,
     ring_align: u64,
     /// Offset alignment of SGPR data bound as a uniform buffer.
@@ -12552,7 +12552,7 @@ pub struct Exec {
     /// `tune join`: what the buffers bound for the command being joined read.
     join_breads: Vec<(u64, u64)>,
     /// The device address of the buffer last asked for in this batch (`buffer_va`).
-    va_memo: (u64, vk::Buffer, u64),
+    va_memo: (u64, hal::Buffer, u64),
     bind_note: Option<([u64; 3], bool)>,
     /// The reads `sync_for_reads` still checks (the vector reused).
     dirty_reads: Vec<(u64, u64)>,
@@ -12591,7 +12591,7 @@ pub struct Exec {
     par_worker: bool,
     /// Menu & HUD Size (`Exec::scale_ui_layer`): the interface layer's view and the view of our
     /// scaled copy that the composite draw being recorded binds in its place.
-    pub(super) ui_sub: Option<(vk::ImageView, vk::ImageView)>,
+    pub(super) ui_sub: Option<(hal::ImageView, hal::ImageView)>,
     /// Its copy, recorded where the composite begins rendering (its batch open then): the layer,
     /// our image, the size, the scale and the filter (`uiscale::record`).
     pub(super) ui_job: Option<super::uiscale::Job>,
@@ -12601,7 +12601,7 @@ pub struct Exec {
     pub(super) up_plan: Option<super::upcomp::Plan>,
     /// The output pass reads our composite: the view of the title's in the draw's bindings and
     /// ours, and its size constants' sizes (the render size, ours).
-    pub(super) out_sub: Option<(vk::ImageView, vk::ImageView)>,
+    pub(super) out_sub: Option<(hal::ImageView, hal::ImageView)>,
     pub(super) up_consts: Option<((u32, u32), (u32, u32))>,
     /// A parallel worker's chunk: the guest ranges CP writes of its run's
     /// earlier chunks write (`par::Run::cp_writes`); a CPU read of one stops
@@ -12765,8 +12765,8 @@ pub struct Exec {
     /// (`tune cpw_lazy`): work recorded before the next full barrier that
     /// touches one of these ranges records that barrier first.
     cpw_open: Vec<(u64, u64)>,
-    since_img_r: Vec<vk::Image>,
-    since_img_w: Vec<vk::Image>,
+    since_img_r: Vec<hal::Image>,
+    since_img_w: Vec<hal::Image>,
     since_gds: bool,
     since_draws: bool,
     /// The batch's barrier segments so far (`seg_stamps`).
@@ -12819,7 +12819,7 @@ pub struct Exec {
     /// Copies recorded into the prologue after its other copies (behind a
     /// barrier): mirror mode's copies of written ranges from the batch's
     /// start (`record_mirror_writeback`).
-    pre_after: Vec<(vk::Buffer, vk::Buffer, hal::BufferCopy)>,
+    pre_after: Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>,
     /// Mirror mode: placements (page ranges) that deferred CP writes not yet
     /// performed write into: the batch is submitted after them, and their
     /// pages those writes changed are copied into the mirror at its close.
@@ -12860,7 +12860,7 @@ struct CsRun {
     batch: u64,
     /// `cmd_uses` right after it was recorded.
     uses: u64,
-    pipeline: vk::Pipeline,
+    pipeline: hal::Pipeline,
     /// The descriptors it was recorded with (buffers and images).
     descs: Vec<u64>,
     /// Its arguments (x, y, z) and table in the ring (host pointers).
@@ -12868,7 +12868,7 @@ struct CsRun {
     table: *mut u32,
     groups: u32,
     /// The ring and its uniform window (`Bound::window`; 0 without one).
-    ring: vk::Buffer,
+    ring: hal::Buffer,
     window: u64,
     /// A GPU-resolved program's run (`gpures`): later commands are appended
     /// with their user data alone (`gpu_append`).
@@ -13944,7 +13944,7 @@ struct Closed {
     slot: usize,
     /// Its write-backs without an import (`Exec::fallback`), stored at its completion.
     fallback: Option<super::fe2::Fallback>,
-    pre: Option<vk::CommandBuffer>,
+    pre: Option<hal::CmdBuffer>,
     shared: Vec<(u64, u64, u64, bool)>,
     /// `Exec::copy_wait` of the batch.
     copy_wait: u64,
@@ -13978,7 +13978,7 @@ struct Closed {
     /// other batches once it is queued, and the imports they read
     /// (`Exec::fe2_spans`).
     fe2_up: Vec<(u64, u64)>,
-    fe2_spans: Vec<(u64, vk::Buffer)>,
+    fe2_spans: Vec<(u64, hal::Buffer)>,
     /// Its commands as lists (`vk::defer`, a worker's batch with `tune
     /// record_defer` 4 or 8): replayed when it is submitted.
     lists: Option<super::vk::defer::Lists>,
@@ -14190,7 +14190,7 @@ pub fn start_mem_poll() {
 /// `DS_ATPROBE_BOUND=1` with `DS_TRACE_PS_REC` (diagnosis): the traced draw's first buffer
 /// resource as last bound (guest address, bytes, buffer, flip), read at each `atprobe` through
 /// that buffer and through every import listed over it.
-pub static PROBE_BIND: parking_lot::Mutex<Option<(u64, u64, vk::Buffer, u64)>> = parking_lot::Mutex::new(None);
+pub static PROBE_BIND: parking_lot::Mutex<Option<(u64, u64, hal::Buffer, u64)>> = parking_lot::Mutex::new(None);
 
 /// `DS_ATPROBE_MEM=<hex address>:<bytes>` (diagnosis): `atprobe`'s guest range read through its import.
 fn atprobe_mem() -> Option<(u64, u64)> {
@@ -14394,7 +14394,7 @@ impl Exec {
                 bind_items: Vec::new(),
                 join_reads: Vec::new(),
                 join_breads: Vec::new(),
-                va_memo: (u64::MAX, vk::Buffer::null(), 0),
+                va_memo: (u64::MAX, hal::Buffer::default(), 0),
                 bind_note: None,
                 dirty_reads: Vec::new(),
                 sync_t: 0,
@@ -14527,14 +14527,14 @@ impl Exec {
     }
 
     #[track_caller]
-    fn cmd(&self) -> vk::CommandBuffer {
+    fn cmd(&self) -> hal::CmdBuffer {
         self.cmd_uses.set(self.cmd_uses.get().wrapping_add(1));
         self.last_cmd_line.set(std::panic::Location::caller().line());
         self.slots[self.cur].cmd
     }
 
     /// The recording slot's shadow buffer.
-    fn shadow(&self) -> vk::Buffer {
+    fn shadow(&self) -> hal::Buffer {
         self.slots[self.cur].shadow
     }
 
@@ -14547,7 +14547,7 @@ impl Exec {
             return false;
         }
         let s = &self.slots[self.cur];
-        if s.shadow != vk::Buffer::null() && s.shadow_cap >= need {
+        if s.shadow != hal::Buffer::default() && s.shadow_cap >= need {
             return true;
         }
         if need > self.seg_want[0] {
@@ -14621,12 +14621,12 @@ impl Exec {
         let c = ctx();
         let s = &mut self.slots[self.cur];
         unsafe {
-            if which == 0 && s.shadow != vk::Buffer::null() {
+            if which == 0 && s.shadow != hal::Buffer::default() {
                 super::vk::note_gpu_freed(s.shadow);
                 c.device.destroy_buffer(s.shadow, None);
                 c.device.free_tracked(s.shadow_mem, None);
                 SLOT_MEM[1].fetch_sub(s.shadow_cap, Ordering::Relaxed);
-                (s.shadow, s.shadow_mem, s.shadow_cap) = (vk::Buffer::null(), vk::DeviceMemory::null(), 0);
+                (s.shadow, s.shadow_mem, s.shadow_cap) = (hal::Buffer::default(), hal::Memory::default(), 0);
             }
             if which == 1 {
                 if let Some(b) = s.pre_buf.take() {
@@ -14634,7 +14634,7 @@ impl Exec {
                     c.device.destroy_buffer(b, None);
                     c.device.free_tracked(s.pre_mem, None);
                     SLOT_MEM[2].fetch_sub(s.pre_cap, Ordering::Relaxed);
-                    (s.pre_mem, s.pre_cap) = (vk::DeviceMemory::null(), 0);
+                    (s.pre_mem, s.pre_cap) = (hal::Memory::default(), 0);
                 }
             }
         }
@@ -14809,7 +14809,7 @@ impl Exec {
             s.cmd = if self.batch_c { s.ccmd } else { s.gcmd };
             s.on_c = self.batch_c;
             // (Its prologue on the compute queue too: `tune xq_pre_c`.)
-            s.pre_on_c = self.batch_c && s.cpre != vk::CommandBuffer::null() && super::tune::xq_pre_c();
+            s.pre_on_c = self.batch_c && s.cpre != hal::CmdBuffer::default() && super::tune::xq_pre_c();
             s.pre = if s.pre_on_c { s.cpre } else { s.gpre };
         }
         // Deferred recording: this thread's commands for the batch's command
@@ -14829,11 +14829,11 @@ impl Exec {
         unsafe {
             ctx().device.begin_command_buffer(self.cmd(), &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
             let qp = self.slots[self.cur].queries;
-            if qp != vk::QueryPool::null() {
+            if qp != hal::QueryPool::default() {
                 hal::Cmd::raw(self.cmd()).reset_queries(qp, 0, STAMPS * MAX_TIMED);
             }
             let bq = self.slots[self.cur].bq;
-            if bq != vk::QueryPool::null() && gpu_qresets() {
+            if bq != hal::QueryPool::default() && gpu_qresets() {
                 hal::Cmd::raw(self.cmd()).reset_queries(bq, BQ_BATCH, 2);
             }
             // Mirror mode: the batch's touched-page list starts empty (the
@@ -14872,7 +14872,7 @@ impl Exec {
         self.barrier_wanted = false;
         self.dispatched = false;
         let bq = self.slots[self.cur].bq;
-        if bq != vk::QueryPool::null() {
+        if bq != hal::QueryPool::default() {
             hal::Cmd::raw(self.cmd()).write_timestamp(bq, BQ_BATCH);
         }
         self.recording = true;
@@ -15385,7 +15385,7 @@ impl Exec {
     /// (buffer, offset of `base`, bytes available, the home when the caller
     /// must keep it for its work: returned only while no batch is being
     /// recorded, else the batch keeps it).
-    pub(super) fn home_bind(&mut self, base: u64, size: u64, written: bool, kind: HomeUse) -> Option<(vk::Buffer, u64, u64, Option<std::sync::Arc<super::homes::HomeBuf>>)> {
+    pub(super) fn home_bind(&mut self, base: u64, size: u64, written: bool, kind: HomeUse) -> Option<(hal::Buffer, u64, u64, Option<std::sync::Arc<super::homes::HomeBuf>>)> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BufferLookup);
         if size == 0 {
             return None;
@@ -15518,7 +15518,7 @@ impl Exec {
     /// Keeps the home whose buffer is `buf` for the batch being recorded
     /// (once per batch; `held`: the home, if the caller has it); false if
     /// it no longer exists.
-    pub(super) fn keep_home(&mut self, buf: vk::Buffer, held: Option<&std::sync::Arc<super::homes::HomeBuf>>) -> bool {
+    pub(super) fn keep_home(&mut self, buf: hal::Buffer, held: Option<&std::sync::Arc<super::homes::HomeBuf>>) -> bool {
         // Front end 2's mirror lives as long as the process.
         if super::fe2::on() && super::resident::mirror_buffer().is_some_and(|(m, _)| m == buf) {
             return true;
@@ -15568,7 +15568,7 @@ impl Exec {
     /// Clears images to zero in the batch being recorded (after the fill of
     /// their memory recorded just before: `Images::zero_filled`), between
     /// barriers.
-    fn clear_images_zero(&mut self, images: &[(vk::Image, hal::Format)]) {
+    fn clear_images_zero(&mut self, images: &[(hal::Image, hal::Format)]) {
         self.begin();
         self.end_rendering();
         // (`DS_PROFILE_GPU_STAMPS=seg`: the clears timed apart, a barrier-only segment by its
@@ -15668,7 +15668,7 @@ impl Exec {
 
     /// Ends the batch's copy prologue, if it was begun: the copies complete
     /// before the batch's work (which begins with a full barrier).
-    fn end_pre(&mut self) -> Option<vk::CommandBuffer> {
+    fn end_pre(&mut self) -> Option<hal::CmdBuffer> {
         if !std::mem::take(&mut self.pre_open) {
             self.pre_copies.clear();
             self.pre_after.clear();
@@ -15691,7 +15691,7 @@ impl Exec {
             if mark {
                 super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_TAIL, false);
             }
-            if bq != vk::QueryPool::null() {
+            if bq != hal::QueryPool::default() {
                 hal::Cmd::raw(pre).write_timestamp(bq, BQ_PRE + 1);
             }
             if super::vk::labels_on() {
@@ -15703,7 +15703,7 @@ impl Exec {
     }
 
     /// Records the batch's copies for the copy queue (`Slot::xpre`), if any.
-    fn end_xpre(&mut self) -> Option<vk::CommandBuffer> {
+    fn end_xpre(&mut self) -> Option<hal::CmdBuffer> {
         if self.xcopies.is_empty() {
             return None;
         }
@@ -15730,7 +15730,7 @@ impl Exec {
     /// in it, bytes available from `base`). Pages the mirror does not hold
     /// yet are uploaded by this batch (staged here, copied in its prologue),
     /// as many as its staging takes; the binding is refused until all are.
-    fn resident_bind(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+    fn resident_bind(&mut self, base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
         use super::resident::{self as res, Page};
         let (mbuf, _) = res::mirror()?;
         let end = base.checked_add(size)?;
@@ -15794,7 +15794,7 @@ impl Exec {
     /// them) and leave the batch with a write-back to record. A range
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
-    fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+    fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Placement);
         if place_census_on() && !self.stopped && !self.past_grow && !super::fe2::callers_on() && super::fe2::slow_place_us() == 0 {
             return self.fe2_place_census(base, size, written);
@@ -15905,7 +15905,7 @@ impl Exec {
     /// full placement (`fe2_place_inner`) would find with nothing to do and place the same way.
     /// None: the full placement runs.
     #[inline]
-    fn fe2_place_quick(&mut self, base: u64, size: u64, want: u32) -> Option<(vk::Buffer, u64, u64)> {
+    fn fe2_place_quick(&mut self, base: u64, size: u64, want: u32) -> Option<(hal::Buffer, u64, u64)> {
         use super::resident::{MIRROR_BASE, PAGE};
         let end = base.checked_add(size)?;
         if size == 0 || !super::fe2::in_span(base, size) {
@@ -15943,7 +15943,7 @@ impl Exec {
     }
 
     /// `fe2_place_memo` with the batch starts' census (`PLACE_CENSUS`).
-    fn fe2_place_census(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+    fn fe2_place_census(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         let ep = super::precache::epoch() as u32;
         let want = self.fe2_want(ep);
         let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
@@ -15970,7 +15970,7 @@ impl Exec {
         r
     }
 
-    fn fe2_place_memo(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+    fn fe2_place_memo(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Memo);
         // A repeat of a placement of this batch at the same epoch, view and
         // mappings: its result. Its checks found the range current for every
@@ -16113,7 +16113,7 @@ impl Exec {
 
     /// `fe2_place_any`, counted and timed by the engine allocator owning
     /// `base` when the engine census is on (`engine::C_PLACE`).
-    fn fe2_place_timed(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+    fn fe2_place_timed(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         if !crate::engine::census_on() {
             return self.fe2_place_any(base, size, written);
         }
@@ -16137,7 +16137,7 @@ impl Exec {
         r
     }
 
-    fn fe2_place_any(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+    fn fe2_place_any(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         if !super::fe2::callers_on() {
             if super::fe2census::on() || super::fe2::quiet_census_on() || super::fe2::up_census_on() {
                 super::fe2::set_caller(&self.name);
@@ -16162,7 +16162,7 @@ impl Exec {
         r
     }
 
-    fn fe2_place_inner(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+    fn fe2_place_inner(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         use super::resident::{MIRROR_BASE, PAGE};
         // (Parts timed for `DS_FE2_CALLERS`.)
         let tsc = || if super::fe2::callers_on() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
@@ -16571,7 +16571,7 @@ impl Exec {
     /// memory the driver cannot import, from the CPU's copy now (current
     /// for this batch only: CPU writes after it are not in it; nor shared with
     /// the run's later parts, `fe2_share`).
-    fn fe2_upload(&mut self, mbuf: vk::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
+    fn fe2_upload(&mut self, mbuf: hal::Buffer, a: u64, b: u64, up: &mut Vec<(u64, u64)>) -> bool {
         watch_note(
             || {
                 let (lo, hi) = watch_range().unwrap_or((a, b));
@@ -16806,7 +16806,7 @@ impl Exec {
         out
     }
 
-    fn mirror_place(&mut self, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+    fn mirror_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BufferLookup);
         use super::resident as res;
         let (mbuf, _) = res::mirror()?;
@@ -16986,13 +16986,13 @@ impl Exec {
     /// records) for mirror write-backs, grown to hold at least `bytes`:
     /// (buffer, its mapping, records it holds of `record` bytes after the
     /// header).
-    fn mm_buffers(&mut self, k: usize, bytes: u64, record: u64) -> Result<(vk::Buffer, *mut u8, u64), String> {
+    fn mm_buffers(&mut self, k: usize, bytes: u64, record: u64) -> Result<(hal::Buffer, *mut u8, u64), String> {
         let c = ctx();
         let s = &mut self.slots[self.cur];
         let o = &mut s.mm_out[k];
         if o.3 < bytes {
             unsafe {
-                if o.0 != vk::Buffer::null() {
+                if o.0 != hal::Buffer::default() {
                     c.device.destroy_buffer(o.0, None);
                     c.device.free_tracked(o.1, None);
                 }
@@ -17033,7 +17033,7 @@ impl Exec {
     /// Uploads the pages of `claim` (claimed and armed first) and `copy`
     /// into the mirror through the batch's staging. False: guest memory not
     /// readable there, or no staging.
-    fn mirror_fill(&mut self, lo: u64, hi: u64, mbuf: vk::Buffer, claim: &mut Vec<u64>, copy: &mut Vec<u64>) -> bool {
+    fn mirror_fill(&mut self, lo: u64, hi: u64, mbuf: hal::Buffer, claim: &mut Vec<u64>, copy: &mut Vec<u64>) -> bool {
         use super::resident as res;
         if claim.is_empty() && copy.is_empty() {
             return true;
@@ -17076,7 +17076,7 @@ impl Exec {
 
     /// Copies the dword runs `runs` (first dword, dwords) of guest page `pg`
     /// into the batch's staging and records their copies into the mirror.
-    fn mirror_stage_runs(&mut self, mbuf: vk::Buffer, pg: u64, runs: &[(u32, u32)]) -> bool {
+    fn mirror_stage_runs(&mut self, mbuf: hal::Buffer, pg: u64, runs: &[(u32, u32)]) -> bool {
         use super::resident as res;
         let bytes: u64 = runs.iter().map(|r| 4 * r.1 as u64).sum();
         if bytes == 0 {
@@ -17117,7 +17117,7 @@ impl Exec {
     /// Copies guest page `pg` into the batch's staging and records its copy
     /// into the mirror (the batch's prologue); past STAGE_SEG, into extra
     /// staging buffers of the slot. Returns where the copy is.
-    fn mirror_stage(&mut self, mbuf: vk::Buffer, pg: u64) -> Option<*const u8> {
+    fn mirror_stage(&mut self, mbuf: hal::Buffer, pg: u64) -> Option<*const u8> {
         use super::resident as res;
         if self.stage_used + res::PAGE <= STAGE_SEG {
             let (sbuf, sptr) = self.stage_buffer()?;
@@ -17150,7 +17150,7 @@ impl Exec {
     /// Uploads `need` (pages of [lo, hi) the mirror lacks) as far as the
     /// batch's staging takes. None when all were uploaded, else why not
     /// (`resident::REFUSE_NAMES` index).
-    fn resident_upload(&mut self, lo: u64, hi: u64, mbuf: vk::Buffer, need: &mut Vec<u64>) -> Option<usize> {
+    fn resident_upload(&mut self, lo: u64, hi: u64, mbuf: hal::Buffer, need: &mut Vec<u64>) -> Option<usize> {
         use super::resident as res;
         // Imported pages cannot be armed: host class from now on.
         if let Some((a, e)) = imported_overlap(lo, hi).filter(|_| !crate::sections::on()) {
@@ -17193,7 +17193,7 @@ impl Exec {
     }
 
     /// The slot's staging ring for mirror uploads (made on first use).
-    fn stage_buffer(&mut self) -> Option<(vk::Buffer, *mut u8)> {
+    fn stage_buffer(&mut self) -> Option<(hal::Buffer, *mut u8)> {
         let s = &mut self.slots[self.cur];
         if s.stage.is_none() {
             match hal::host_buffer(STAGE_SEG, hal::BufUsage::TRANSFER_SRC) {
@@ -17210,7 +17210,7 @@ impl Exec {
         s.stage
     }
 
-    pub(super) fn pre_copy(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+    pub(super) fn pre_copy(&mut self, base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
         let mut clk = PreClock::start();
         // Over `pre_max`: read in place.
         let shares = self.shares_pre && !self.batch_c;
@@ -17283,7 +17283,7 @@ impl Exec {
         // in the prologue on the main queue, after all earlier work. (Not in
         // a parallel chunk: earlier chunks of its run, not submitted yet, may
         // write the range.)
-        let on_copy = self.slots[self.cur].xpre != vk::CommandBuffer::null() && !self.deferred && super::tune::copy_queue() && INFLIGHT.latest(&r).is_none();
+        let on_copy = self.slots[self.cur].xpre != hal::CmdBuffer::default() && !self.deferred && super::tune::copy_queue() && INFLIGHT.latest(&r).is_none();
         if on_copy {
             self.xcopies.push((src, buf, region));
             XCOPY[0].fetch_add(1, Ordering::Relaxed);
@@ -18148,7 +18148,7 @@ impl Exec {
             Some(self.last_seq)
         } else if self.last_seq > done_seq() {
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
-            let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, |_| None);
+            let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
             self.cpu_action_seq = seq;
@@ -18566,13 +18566,13 @@ impl Exec {
 
     /// The batch prologue (`Slot::pre`), begun if it was not yet: it runs
     /// after all earlier submitted work and before this batch's.
-    fn open_pre(&mut self) -> vk::CommandBuffer {
+    fn open_pre(&mut self) -> hal::CmdBuffer {
         let c = ctx();
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
         if !self.pre_open {
             unsafe {
                 c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
-                if bq != vk::QueryPool::null() && gpu_qresets() {
+                if bq != hal::QueryPool::default() && gpu_qresets() {
                     hal::Cmd::raw(pre).reset_queries(bq, BQ_PRE, 2);
                 }
             }
@@ -18592,7 +18592,7 @@ impl Exec {
                     super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_LEAD, false);
                 }
             }
-            if bq != vk::QueryPool::null() {
+            if bq != hal::QueryPool::default() {
                 hal::Cmd::raw(pre).write_timestamp(bq, BQ_PRE);
             }
             self.pre_open = true;
@@ -18977,7 +18977,7 @@ impl Exec {
         let cmd = self.cmd();
         let raw: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.effect_writes.insert(a, bytes);
-        let to_mirror = |cmd: vk::CommandBuffer| {
+        let to_mirror = |cmd: hal::CmdBuffer| {
             if let Some((m, off)) = fe2_mirror {
                 hal::Cmd::raw(cmd).update_buffer(m, off, &raw);
             }
@@ -19163,7 +19163,7 @@ impl Exec {
     /// Indirect arguments at `a` (12 bytes) a resident shadow holds whole and
     /// nothing wrote in place since its copy in (not tainted): its working
     /// copy has the newest of every dword in its window (`tune shadow_args`).
-    fn resident_args(&self, a: u64) -> Option<(vk::Buffer, u64)> {
+    fn resident_args(&self, a: u64) -> Option<(hal::Buffer, u64)> {
         self.resident.iter().find(|r| !r.tainted && r.guest <= a && a + 12 <= r.guest + r.range).map(|r| (self.shadow(), r.shadow_off + (a - r.guest)))
     }
 
@@ -19171,7 +19171,7 @@ impl Exec {
     /// reads its working copy: (buffer, offset of `base`, bytes from `base`
     /// to the copy's end). A binding that overlaps one only partly gets it
     /// merged back first and None.
-    fn resident_read(&mut self, base: u64, size: u64) -> Result<Option<(vk::Buffer, u64, u64)>, String> {
+    fn resident_read(&mut self, base: u64, size: u64) -> Result<Option<(hal::Buffer, u64, u64)>, String> {
         if let Some(r) = self.resident.iter().find(|r| r.guest <= base && base + size <= r.guest + r.range).copied() {
             RESIDENT_READS.fetch_add(1, Ordering::Relaxed);
             return Ok(Some((self.shadow(), r.shadow_off + (base - r.guest), r.guest + r.range - base)));
@@ -19355,13 +19355,13 @@ impl Exec {
     /// `base` in it), as memory holds it now. None: the range is larger than
     /// `limit` (0: off), GPU work not yet complete (or a deferred CP write)
     /// writes it, or no space.
-    pub(super) fn snapshot(&mut self, base: u64, size: u64, limit: u64) -> Option<(vk::Buffer, u64, u64)> {
+    pub(super) fn snapshot(&mut self, base: u64, size: u64, limit: u64) -> Option<(hal::Buffer, u64, u64)> {
         self.snapshot_as(base, size, limit, true, false)
     }
 
     /// A snapshot of [base, base + size) as memory holds it now, never one
     /// taken earlier in the batch (CP writes may have changed it since).
-    pub(super) fn snapshot_exact(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+    pub(super) fn snapshot_exact(&mut self, base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
         DATA_SNAPS.fetch_add(1, Ordering::Relaxed);
         self.snapshot_as(base, size, 65536, false, false)
     }
@@ -19402,7 +19402,7 @@ impl Exec {
         9
     }
 
-    fn snapshot_as(&mut self, base: u64, size: u64, limit: u64, reuse: bool, cpu_data: bool) -> Option<(vk::Buffer, u64, u64)> {
+    fn snapshot_as(&mut self, base: u64, size: u64, limit: u64, reuse: bool, cpu_data: bool) -> Option<(hal::Buffer, u64, u64)> {
         // Held batches copy at their start instead: on the GPU, after the
         // work they follow (whose writes a copy taken now would miss). Data
         // only the CPU writes (`cpu_data`: the immediate-mode quads' vertices,
@@ -19554,7 +19554,7 @@ impl Exec {
         if seg_stamps() {
             let qp = self.slots[self.cur].queries;
             let query = self.segs.len() as u32;
-            if qp != vk::QueryPool::null() && query < STAMPS * MAX_TIMED {
+            if qp != hal::QueryPool::default() && query < STAMPS * MAX_TIMED {
                 hal::Cmd::raw(self.cmd()).write_timestamp(qp, query);
                 self.segs.push(SegMark { query, cmds: self.batch_shaders.len() as u32, ops: self.ops, site: std::panic::Location::caller(), wb: std::mem::take(&mut self.seg_wb) });
             }
@@ -20314,7 +20314,7 @@ impl Exec {
 
     /// Its notes of a buffer fill of `v` over [base, base+len) recorded in
     /// place; the GPU-owned images a zero fill clears (`zero_filled`).
-    fn held_fill(&mut self, base: u64, len: u64, v: u32) -> Vec<(vk::Image, hal::Format)> {
+    fn held_fill(&mut self, base: u64, len: u64, v: u32) -> Vec<(hal::Image, hal::Format)> {
         let zero = v == 0 && super::tune::zero_fill_clears();
         let r = [(base, len)];
         let (clears, over, zeroed) = super::images::with(|im| {
@@ -21120,7 +21120,7 @@ impl Exec {
                         // exactly when o < size, whatever the bias.
                         if found.tr.spec.hw_bounds {
                             if info.buffer == fx.dummy {
-                                info = hal::BufferRange { buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE };
+                                info = hal::BufferRange { buffer: hal::Buffer::default(), offset: 0, range: vk::WHOLE_SIZE };
                             } else if i < 64 && found.tr.out.unchecked_res & (1u64 << i) != 0 {
                                 let exact = (bias & !3) + bound_size.next_multiple_of(4);
                                 if exact < info.range {
@@ -21143,7 +21143,7 @@ impl Exec {
                         if matches!(b.kind, BindingKind::Address(_)) {
                             // The descriptor's range as an address and size (a null
                             // one: the zero page, nothing in range).
-                            let (va, range) = if info.buffer == vk::Buffer::null() { (fx.zero_va, 0) } else { (ctx().buffer_address(info.buffer) + info.offset, info.range) };
+                            let (va, range) = if info.buffer == hal::Buffer::default() { (fx.zero_va, 0) } else { (ctx().buffer_address(info.buffer) + info.offset, info.range) };
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
                             p.sgpr_data[ai] = va as u32;
                             p.sgpr_data[ai + 1] = (va >> 32) as u32;
@@ -21193,7 +21193,7 @@ impl Exec {
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
-                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(vk::ImageView::null())));
+                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
                     }
                     (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) => match super::images::view_hit(t, frame) {
                         Some((view, image)) => {
@@ -21246,7 +21246,7 @@ impl Exec {
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
-                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(vk::ImageView::null())));
+                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
                     }
                     (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_), Some(Resolved::Image(t))) => {
                         let storage = matches!(b.kind, BindingKind::StorageImage(_));
@@ -21302,7 +21302,7 @@ impl Exec {
                         // those past its last level repeat the last.
                         let n = (t.last_level.saturating_sub(t.base_level) + 1).min(rdna::translate::MIP_VIEWS);
                         let mut infos = Vec::with_capacity(rdna::translate::MIP_VIEWS as usize);
-                        let mut image = vk::Image::null();
+                        let mut image = hal::Image::default();
                         for k in 0..n {
                             let mut tk = *t;
                             tk.base_level = t.base_level + k;
@@ -21343,7 +21343,7 @@ impl Exec {
 
     /// Copies a stage's SGPR data into the ring (space reserved) and binds it;
     /// where it went (ring buffer, offset).
-    fn bind_sgpr(&mut self, p: &Prepared, bound: &mut Bound) -> Result<(vk::Buffer, u64), String> {
+    fn bind_sgpr(&mut self, p: &Prepared, bound: &mut Bound) -> Result<(hal::Buffer, u64), String> {
         if p.addr == 0x100892b200 {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.swap(p.tr.key, Ordering::Relaxed) != p.tr.key {
@@ -21445,13 +21445,13 @@ impl Exec {
         }
     }
 
-    fn alloc_set(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet, String> {
+    fn alloc_set(&mut self, layout: hal::BindLayout) -> Result<hal::DescSet, String> {
         let layouts = [layout];
         let ai = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.slots[self.cur].desc_pool).set_layouts(&layouts);
         unsafe { ctx().device.allocate_descriptor_sets(&ai) }.map(|v| v[0]).map_err(|e| format!("descriptor set: {e}"))
     }
 
-    fn write_set(&self, set: vk::DescriptorSet, bounds: &[Bound]) {
+    fn write_set(&self, set: hal::DescSet, bounds: &[Bound]) {
         let writes = descriptor_writes(set, bounds);
         unsafe { ctx().device.update_descriptor_sets(&writes, &[]) };
     }
@@ -21718,7 +21718,7 @@ impl Exec {
 
     /// A buffer's device address (the driver's call once per buffer in a row and batch).
     #[inline]
-    fn buffer_va(&mut self, b: vk::Buffer) -> u64 {
+    fn buffer_va(&mut self, b: hal::Buffer) -> u64 {
         if self.va_memo.0 != self.batch_count || self.va_memo.1 != b {
             self.va_memo = (self.batch_count, b, ctx().buffer_address(b));
         }
@@ -22445,7 +22445,7 @@ impl Exec {
                 // recorded with: `decal check` lines.)
                 if draw::decal_check() != 0 {
                     let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
-                    let list: Vec<(u64, u64, u64, Vec<u8>, vk::Buffer, u64)> = {
+                    let list: Vec<(u64, u64, u64, Vec<u8>, hal::Buffer, u64)> = {
                         let mut g = draw::DECAL_BUFS.lock();
                         let mine: Vec<_> = g.iter().filter(|e| e.0 == flip).cloned().collect();
                         g.retain(|e| e.0 > flip);
@@ -22469,7 +22469,7 @@ impl Exec {
                         use ash::vk::Handle;
                         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
                         let cpu: Vec<u8> = if super::cp::guest_readable(addr, len) { (0..len).map(|k| unsafe { std::ptr::read_volatile((addr + k) as *const u8) }).collect() } else { Vec::new() };
-                        let over: Vec<(vk::Buffer, u64, u64, u64, bool)> = spans_read().iter().filter(|s| s.start <= addr && addr + len <= s.end).map(|s| (s.buffer, s.start, s.end, s.born, s.valid)).collect();
+                        let over: Vec<(hal::Buffer, u64, u64, u64, bool)> = spans_read().iter().filter(|s| s.start <= addr && addr + len <= s.end).map(|s| (s.buffer, s.start, s.end, s.born, s.valid)).collect();
                         let words = |b: &[u8]| b.chunks_exact(4).skip(24).take(8).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect::<Vec<_>>().join(" ");
                         let mut parts = Vec::new();
                         if !over.iter().any(|o| o.0 == bound) {
@@ -22955,9 +22955,9 @@ impl Exec {
         let stamped = !batched && stamp_worth(indirect.map_or(Some(groups[0] as u64 * groups[1] as u64 * groups[2] as u64), |_| None), 256);
         // Counted as a use only when stamps are recorded (an open batched
         // dispatch takes more commands while nothing was recorded since).
-        let stamp_cmd = if qp != vk::QueryPool::null() && ti < MAX_TIMED && stamped { self.cmd() } else { self.slots[self.cur].cmd };
+        let stamp_cmd = if qp != hal::QueryPool::default() && ti < MAX_TIMED && stamped { self.cmd() } else { self.slots[self.cur].cmd };
         let stamp = |k: u32| {
-            if qp != vk::QueryPool::null() && ti < MAX_TIMED && stamped {
+            if qp != hal::QueryPool::default() && ti < MAX_TIMED && stamped {
                 hal::Cmd::raw(stamp_cmd).write_timestamp(qp, STAMPS * ti + k);
             }
         };
@@ -23007,7 +23007,7 @@ impl Exec {
             // writes are followed from now on (its marks so far: the copy
             // runs after them).
             let share = shadow_merge() && super::precache::enabled();
-            let mut kept: Vec<Option<(vk::Buffer, u64)>> = Vec::with_capacity(fresh.len());
+            let mut kept: Vec<Option<(hal::Buffer, u64)>> = Vec::with_capacity(fresh.len());
             for sh in &fresh {
                 if !share || sh.range < super::tune::shadow_share_min() {
                     kept.push(None);
@@ -23601,13 +23601,13 @@ impl Drop for Exec {
                 c.device.destroy_fence(s.fence, None);
                 c.device.destroy_descriptor_pool(s.desc_pool, None);
                 for qp in [s.queries, s.bq] {
-                    if qp != vk::QueryPool::null() {
+                    if qp != hal::QueryPool::default() {
                         c.device.destroy_query_pool(qp, None);
                     }
                 }
                 c.device.destroy_command_pool(s.cpool, None);
                 for p in [s.xcpool, s.ccpool] {
-                    if p != vk::CommandPool::null() {
+                    if p != hal::CmdPool::default() {
                         c.device.destroy_command_pool(p, None);
                     }
                 }

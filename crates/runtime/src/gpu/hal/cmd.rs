@@ -236,3 +236,5 @@ pub type QueryPool = <G as GpuBackend>::QueryPool;
 pub type CmdPool = <G as GpuBackend>::CmdPool;
 pub type Fence = <G as GpuBackend>::Fence;
 pub type Timeline = <G as GpuBackend>::Timeline;
+/// The backend's raw command buffer handle (`Cmd::raw` wraps it).
+pub type CmdBuffer = <G as GpuBackend>::Cmd;
