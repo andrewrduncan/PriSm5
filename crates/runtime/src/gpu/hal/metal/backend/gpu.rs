@@ -1904,6 +1904,13 @@ fn order_submissions() -> bool {
     *ON.get_or_init(|| std::env::var("METAL_SERIAL").ok().as_deref() == Some("1") || std::env::var("METAL_CB_ORDER").ok().as_deref() != Some("0"))
 }
 
+/// `METAL_DISPATCH_BARRIER=1` (diagnostic): a full encoder barrier before every dispatch, so no
+/// two dispatches overlap whatever barriers the core recorded.
+fn dispatch_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("METAL_DISPATCH_BARRIER").ok().as_deref() == Some("1"))
+}
+
 fn serial() -> bool {
     order_submissions()
 }
@@ -2113,6 +2120,9 @@ fn dispatch_at(cmd: Cmd, base: [u32; 3], count: [u32; 3], indirect: Option<u64>)
         unsafe { r.table.setAddress_atIndex(a.gpu, shader::DISPATCH_BASE_INDEX as usize) };
     } else if base != [0; 3] {
         once!("metal: dispatch_base on a pipeline made without dispatch_base; base ignored");
+    }
+    if dispatch_barrier() {
+        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(COMPUTE_STAGES, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
     }
     e.setComputePipelineState(&p.state);
     match indirect {
