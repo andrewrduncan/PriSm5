@@ -1,0 +1,358 @@
+//! The backend contract, part 2: pipelines, commands and submission (`GpuBackend`, which every
+//! `Backend` also implements). Neutral parameter types only; the Vulkan backend converts them one for one,
+//! the Metal backend encodes them into Metal 4 command buffers.
+
+use super::{Aspects, BlendFactor, BlendOp, CompareOp, CullMode, DescKind, Format, FrontFace, StencilFace, StencilOp, Topology};
+
+flag_set! {
+    /// Shader stages a binding or push constant range is visible to.
+    ShaderStages {
+        VERTEX = 0,
+        FRAGMENT = 1,
+        COMPUTE = 2,
+        /// A vertex stage converted to a mesh stage (`rdna::translate::mesh`).
+        MESH = 3,
+    }
+}
+
+/// One binding of a pipeline's set.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BindingDesc {
+    pub binding: u32,
+    pub kind: DescKind,
+    /// Array elements.
+    pub count: u32,
+    pub stages: ShaderStages,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct PushRange {
+    pub stages: ShaderStages,
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// A colour target's blending (the CB_BLENDn_CONTROL decode) and write mask (RGBA bits 0-3).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BlendState {
+    pub enable: bool,
+    pub src_color: BlendFactor,
+    pub dst_color: BlendFactor,
+    pub color_op: BlendOp,
+    pub src_alpha: BlendFactor,
+    pub dst_alpha: BlendFactor,
+    pub alpha_op: BlendOp,
+    pub write_mask: u8,
+}
+
+/// The first stage of a graphics pipeline.
+#[derive(Clone, Copy, Debug)]
+pub enum GeometryStage<'a> {
+    Vertex(&'a [u32]),
+    /// A mesh stage (per-vertex pixel inputs without vertex_value or geometry shaders).
+    Mesh(&'a [u32]),
+}
+
+/// A graphics pipeline. Everything not here is dynamic state (`Cmd` setters) or comes from the
+/// render pass. Vertices are fetched by the shaders (no vertex input state).
+#[derive(Clone, Debug)]
+pub struct GfxDesc<'a, L> {
+    pub geometry: GeometryStage<'a>,
+    pub fragment: Option<&'a [u32]>,
+    pub layout: L,
+    /// Point, line or triangle class; the exact topology is dynamic.
+    pub topology_class: Topology,
+    pub depth_clamp: bool,
+    pub colors: &'a [Format],
+    pub blend: &'a [BlendState],
+    /// `Format::UNDEFINED`: no depth/stencil target.
+    pub depth: Format,
+    pub sample_count: u32,
+}
+
+/// A compute pipeline.
+#[derive(Clone, Copy, Debug)]
+pub struct ComputeDesc<'a, L> {
+    pub spirv: &'a [u32],
+    pub layout: L,
+    /// The translation's cross-lane code needs 32-lane subgroups.
+    pub subgroup32: bool,
+    /// Dispatches may give a base workgroup (`Cmd::dispatch_base`).
+    pub dispatch_base: bool,
+}
+
+// ---- command parameters ------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BindPoint {
+    Graphics,
+    Compute,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum IndexType {
+    U16,
+    U32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct BufferCopy {
+    pub src_offset: u64,
+    pub dst_offset: u64,
+    pub size: u64,
+}
+
+/// Part of one level of an image and its place in a buffer (rows of `row_length` texels or
+/// blocks, `image_height` rows a layer; 0: tightly packed).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BufferImageCopy {
+    pub buffer_offset: u64,
+    pub row_length: u32,
+    pub image_height: u32,
+    pub aspects: Aspects,
+    pub level: u32,
+    pub base_layer: u32,
+    pub layers: u32,
+    pub offset: [i32; 3],
+    pub extent: [u32; 3],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ImageCopy {
+    pub aspects: Aspects,
+    pub src_level: u32,
+    pub src_base_layer: u32,
+    pub dst_level: u32,
+    pub dst_base_layer: u32,
+    pub layers: u32,
+    pub src_offset: [i32; 3],
+    pub dst_offset: [i32; 3],
+    pub extent: [u32; 3],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ImageBlit {
+    pub aspects: Aspects,
+    pub src_level: u32,
+    pub src_base_layer: u32,
+    pub dst_level: u32,
+    pub dst_base_layer: u32,
+    pub layers: u32,
+    pub src: [[i32; 3]; 2],
+    pub dst: [[i32; 3]; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ClearColor {
+    Float([f32; 4]),
+    Uint([u32; 4]),
+    Sint([i32; 4]),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LoadOp {
+    Load,
+    Clear,
+    /// The contents may be discarded.
+    DontCare,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ColorAttachment<V> {
+    pub view: V,
+    pub load: LoadOp,
+    pub clear: ClearColor,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct DepthAttachment<V> {
+    pub view: V,
+    pub load: LoadOp,
+    pub clear_depth: f32,
+    pub clear_stencil: u32,
+    /// The view's format has a stencil plane that is rendered too.
+    pub stencil: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    /// Negative: flipped (Vulkan's y-up convention, which the core uses).
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+/// A render pass: the colour targets, the depth/stencil target and the area.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderingDesc<'a, V> {
+    pub colors: &'a [Option<ColorAttachment<V>>],
+    pub depth: Option<DepthAttachment<V>>,
+    pub area: Rect,
+}
+
+/// A clear of attachments inside a render pass.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ClearAttachment {
+    Color { index: u32, value: ClearColor },
+    Depth(f32),
+    Stencil(u32),
+    DepthStencil(f32, u32),
+}
+
+/// Where a submission goes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Queue {
+    Main,
+    /// A transfer-only queue (absent: `Main`).
+    Copy,
+    /// An ordered async-compute queue (absent: `Main`).
+    Compute,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Wait {
+    /// For transfer work.
+    Transfer,
+    /// For everything.
+    All,
+}
+
+
+/// Pipelines, commands and submission: what every backend provides beyond resources.
+pub trait GpuBackend: super::Backend {
+    type BindLayout: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
+    type PipelineLayout: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
+    type Pipeline: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
+    type Cmd: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
+    type CmdPool: Copy + Eq + Default + std::fmt::Debug + Send + Sync;
+    type Fence: Copy + Eq + Default + std::fmt::Debug + Send + Sync;
+    type Timeline: Copy + Eq + Default + std::fmt::Debug + Send + Sync;
+    type QueryPool: Copy + Eq + Default + std::fmt::Debug + Send + Sync;
+    type DescPool: Copy + Eq + Default + std::fmt::Debug + Send + Sync;
+    type DescSet: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
+    /// A range of a buffer bound to a shader (`buffer`, `offset`, `range` readable).
+    type BufferRange: Copy + std::fmt::Debug + Send + Sync;
+    /// An image view or a sampler bound to a shader.
+    type ImageBinding: Copy + std::fmt::Debug + Send + Sync;
+
+    fn buffer_range(buf: Self::Buffer, offset: u64, range: u64) -> Self::BufferRange;
+    fn image_binding(view: Self::ImageView) -> Self::ImageBinding;
+    fn sampler_binding(sampler: Self::Sampler) -> Self::ImageBinding;
+
+    // ---- pipelines ----
+    /// `push`: the set is pushed with each command (else allocated from a `DescPool`).
+    fn create_bind_layout(bindings: &[BindingDesc], push: bool) -> Result<Self::BindLayout, String>;
+    fn destroy_bind_layout(l: Self::BindLayout);
+    fn create_pipeline_layout(set: Self::BindLayout, push_constants: &[PushRange]) -> Result<Self::PipelineLayout, String>;
+    fn destroy_pipeline_layout(l: Self::PipelineLayout);
+    fn create_compute_pipeline(d: &ComputeDesc<Self::PipelineLayout>) -> Result<Self::Pipeline, String>;
+    fn create_graphics_pipeline(d: &GfxDesc<Self::PipelineLayout>) -> Result<Self::Pipeline, String>;
+    fn destroy_pipeline(p: Self::Pipeline);
+
+    // ---- descriptor sets (layouts that are not pushed) ----
+    fn create_desc_pool(max_sets: u32, per_kind: &[(DescKind, u32)]) -> Result<Self::DescPool, String>;
+    fn destroy_desc_pool(p: Self::DescPool);
+    fn reset_desc_pool(p: Self::DescPool);
+    fn allocate_set(p: Self::DescPool, layout: Self::BindLayout) -> Result<Self::DescSet, String>;
+    fn write_set(set: Self::DescSet, buffers: &[(u32, DescKind, Self::BufferRange)], images: &[(u32, DescKind, &[Self::ImageBinding])]);
+
+    // ---- command buffers ----
+    fn create_cmd_pool(queue: Queue) -> Result<Self::CmdPool, String>;
+    fn destroy_cmd_pool(p: Self::CmdPool);
+    fn reset_cmd_pool(p: Self::CmdPool);
+    fn allocate_cmds(p: Self::CmdPool, n: u32) -> Result<Vec<Self::Cmd>, String>;
+    fn free_cmds(p: Self::CmdPool, cmds: &[Self::Cmd]);
+    /// `once`: submitted once before it is reset.
+    fn begin(cmd: Self::Cmd, once: bool) -> Result<(), String>;
+    fn end(cmd: Self::Cmd) -> Result<(), String>;
+    fn reset(cmd: Self::Cmd) -> Result<(), String>;
+
+    // ---- synchronisation ----
+    fn create_fence(signalled: bool) -> Result<Self::Fence, String>;
+    fn destroy_fence(f: Self::Fence);
+    fn reset_fence(f: Self::Fence);
+    fn fence_done(f: Self::Fence) -> bool;
+    /// False after `timeout_ns`; Err on device loss.
+    fn wait_fence(f: Self::Fence, timeout_ns: u64) -> Result<bool, String>;
+    fn create_timeline(initial: u64) -> Result<Self::Timeline, String>;
+    fn destroy_timeline(t: Self::Timeline);
+    fn timeline_value(t: Self::Timeline) -> u64;
+    fn signal_timeline(t: Self::Timeline, v: u64) -> Result<(), String>;
+    /// False after `timeout_ns`; Err on device loss.
+    fn wait_timeline(t: Self::Timeline, v: u64, timeout_ns: u64) -> Result<bool, String>;
+    /// Runs `cmds` on `queue` after every wait value is reached (GPU-side), then signals every
+    /// (timeline, value) and the fence.
+    fn submit(queue: Queue, cmds: &[Self::Cmd], waits: &[(Self::Timeline, u64, Wait)], signals: &[(Self::Timeline, u64)], fence: Option<Self::Fence>) -> Result<(), String>;
+
+    // ---- timestamps ----
+    fn create_query_pool(n: u32) -> Result<Self::QueryPool, String>;
+    fn destroy_query_pool(p: Self::QueryPool);
+    /// The timestamps [first, first+n) in nanoseconds, None where not written yet.
+    fn query_results(p: Self::QueryPool, first: u32, n: u32) -> Vec<Option<u64>>;
+
+    // ---- recording (every command takes the command buffer first) ----
+    fn barrier(cmd: Self::Cmd, src: super::Stages, dst: super::Stages, memory: &[super::MemoryBarrier], images: &[Self::ImageBarrier]);
+    fn copy_buffer(cmd: Self::Cmd, src: Self::Buffer, dst: Self::Buffer, regions: &[BufferCopy]);
+    fn fill_buffer(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, size: u64, value: u32);
+    /// At most 65536 bytes, a multiple of 4.
+    fn update_buffer(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, data: &[u8]);
+    fn copy_buffer_to_image(cmd: Self::Cmd, src: Self::Buffer, dst: Self::Image, layout: super::Layout, regions: &[BufferImageCopy]);
+    fn copy_image_to_buffer(cmd: Self::Cmd, src: Self::Image, layout: super::Layout, dst: Self::Buffer, regions: &[BufferImageCopy]);
+    fn copy_image(cmd: Self::Cmd, src: Self::Image, src_layout: super::Layout, dst: Self::Image, dst_layout: super::Layout, regions: &[ImageCopy]);
+    fn blit_image(cmd: Self::Cmd, src: Self::Image, src_layout: super::Layout, dst: Self::Image, dst_layout: super::Layout, regions: &[ImageBlit], filter: super::Filter);
+    fn clear_color_image(cmd: Self::Cmd, image: Self::Image, layout: super::Layout, value: ClearColor, ranges: &[super::Subresources]);
+    fn clear_depth_stencil_image(cmd: Self::Cmd, image: Self::Image, layout: super::Layout, depth: f32, stencil: u32, ranges: &[super::Subresources]);
+
+    fn bind_pipeline(cmd: Self::Cmd, at: BindPoint, p: Self::Pipeline);
+    fn bind_set(cmd: Self::Cmd, at: BindPoint, layout: Self::PipelineLayout, set: Self::DescSet);
+    /// The bindings of a push layout (each command's set, written into the command buffer).
+    fn push_bindings(cmd: Self::Cmd, at: BindPoint, layout: Self::PipelineLayout, buffers: &[(u32, DescKind, Self::BufferRange)], images: &[(u32, DescKind, &[Self::ImageBinding])]);
+    fn push_constants(cmd: Self::Cmd, layout: Self::PipelineLayout, stages: ShaderStages, offset: u32, data: &[u8]);
+
+    fn dispatch(cmd: Self::Cmd, x: u32, y: u32, z: u32);
+    fn dispatch_base(cmd: Self::Cmd, base: [u32; 3], count: [u32; 3]);
+    fn dispatch_indirect(cmd: Self::Cmd, buf: Self::Buffer, offset: u64);
+
+    fn begin_rendering(cmd: Self::Cmd, d: &RenderingDesc<Self::ImageView>);
+    fn end_rendering(cmd: Self::Cmd);
+    fn clear_attachments(cmd: Self::Cmd, clears: &[ClearAttachment], rects: &[Rect]);
+    fn set_viewport(cmd: Self::Cmd, v: Viewport);
+    fn set_scissor(cmd: Self::Cmd, r: Rect);
+    fn set_cull_mode(cmd: Self::Cmd, c: CullMode);
+    fn set_front_face(cmd: Self::Cmd, f: FrontFace);
+    fn set_topology(cmd: Self::Cmd, t: Topology);
+    fn set_primitive_restart(cmd: Self::Cmd, on: bool);
+    fn set_rasterizer_discard(cmd: Self::Cmd, on: bool);
+    fn set_depth_test(cmd: Self::Cmd, on: bool);
+    fn set_depth_write(cmd: Self::Cmd, on: bool);
+    fn set_depth_compare(cmd: Self::Cmd, op: CompareOp);
+    fn set_depth_bias(cmd: Self::Cmd, on: bool, constant: f32, clamp: f32, slope: f32);
+    fn set_depth_bounds(cmd: Self::Cmd, on: bool, min: f32, max: f32);
+    fn set_stencil_test(cmd: Self::Cmd, on: bool);
+    fn set_stencil_op(cmd: Self::Cmd, face: StencilFace, fail: StencilOp, pass: StencilOp, depth_fail: StencilOp, compare: CompareOp);
+    fn set_stencil_masks(cmd: Self::Cmd, face: StencilFace, compare_mask: u32, write_mask: u32, reference: u32);
+    fn set_blend_constants(cmd: Self::Cmd, c: [f32; 4]);
+    fn set_line_width(cmd: Self::Cmd, w: f32);
+
+    fn bind_index_buffer(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, ty: IndexType);
+    fn draw(cmd: Self::Cmd, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32);
+    fn draw_indexed(cmd: Self::Cmd, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32);
+    fn draw_indirect(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, count: u32, stride: u32);
+    fn draw_indexed_indirect(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, count: u32, stride: u32);
+    fn draw_indirect_count(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, count_buf: Self::Buffer, count_offset: u64, max: u32, stride: u32);
+    fn draw_indexed_indirect_count(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, count_buf: Self::Buffer, count_offset: u64, max: u32, stride: u32);
+
+    fn write_timestamp(cmd: Self::Cmd, pool: Self::QueryPool, index: u32);
+    fn reset_queries(cmd: Self::Cmd, pool: Self::QueryPool, first: u32, n: u32);
+}
