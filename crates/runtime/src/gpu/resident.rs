@@ -2931,7 +2931,7 @@ pub fn upload_now(at: u64, data: &[u8]) -> Result<(), String> {
     let n = data.len() as u64;
     back(at, n)?;
     let c = ctx();
-    let (sbuf, smem, ptr) = c.host_buffer(n.max(4), vk::BufferUsageFlags::TRANSFER_SRC)?;
+    let (sbuf, smem, ptr) = hal::host_buffer(n.max(4), hal::BufUsage::TRANSFER_SRC)?;
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
     let r = one_off(|cmd| {
         hal::Cmd::raw(cmd).copy_buffer(sbuf, m.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: at - MIRROR_BASE, size: n }]);
@@ -2948,7 +2948,7 @@ pub fn upload_now(at: u64, data: &[u8]) -> Result<(), String> {
 pub fn readback_now(at: u64, n: u64) -> Result<Vec<u8>, String> {
     let m = MIRROR.get().ok_or("no mirror")?;
     let c = ctx();
-    let (dbuf, dmem, ptr) = c.host_buffer(n.max(4), vk::BufferUsageFlags::TRANSFER_DST)?;
+    let (dbuf, dmem, ptr) = hal::host_buffer(n.max(4), hal::BufUsage::TRANSFER_DST)?;
     let r = one_off(|cmd| {
         hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &[vk::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: n }]);
     });
@@ -2970,7 +2970,7 @@ pub fn readback_pages(pages: &[u64]) -> Result<Vec<u8>, String> {
     }
     let c = ctx();
     let n = pages.len() as u64 * PAGE;
-    let (dbuf, dmem, ptr) = c.host_buffer(n, vk::BufferUsageFlags::TRANSFER_DST)?;
+    let (dbuf, dmem, ptr) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST)?;
     let regions: Vec<vk::BufferCopy> = pages.iter().enumerate().map(|(i, &p)| vk::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: i as u64 * PAGE, size: PAGE }).collect();
     let r = one_off(|cmd| {
         hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &regions);
@@ -3131,7 +3131,7 @@ fn mixed_test() -> Result<String, String> {
             // (Committing reads as no write; the marks start clear.)
             take(b0)?;
             take(b0 + m as u64)?;
-            let (buf, mem, _) = c.import_host(b0, 2 * m as u64, vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let (buf, mem, _) = hal::import_guest(b0, 2 * m as u64, hal::BufUsage::TRANSFER_DST | hal::BufUsage::STORAGE)?;
             out.push("one import over two allocations");
             // (What the import itself leaves in the marks: the driver locks
             // the pages for writing.)
@@ -3212,7 +3212,7 @@ fn section_test() -> Result<String, String> {
                 return Err("the views do not share pages".into());
             }
             // The GPU imports view b and fills parts of it.
-            let (buf, mem, _) = c.import_host(pb as u64, size as u64, vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let (buf, mem, _) = hal::import_guest(pb as u64, size as u64, hal::BufUsage::TRANSFER_DST | hal::BufUsage::STORAGE)?;
             let fill = |off: u64, v: u32| one_off(|cmd| hal::Cmd::raw(cmd).fill_buffer(buf, off, 1 << 20, v));
             let check = |off: u64, v: u32| (0..(1 << 18)).step_by(997).all(|i| std::ptr::read_volatile(pa.add(off as usize / 4 + i)) == v);
             let mut out = Vec::new();
@@ -3278,7 +3278,7 @@ fn section_test() -> Result<String, String> {
                 views.push(v);
             }
             let r = (|| -> Result<&'static str, String> {
-                let (buf, mem, _) = c.import_host(at as u64, 4 * piece as u64, vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| format!("importing across views: {e}"))?;
+                let (buf, mem, _) = hal::import_guest(at as u64, 4 * piece as u64, hal::BufUsage::TRANSFER_DST | hal::BufUsage::STORAGE).map_err(|e| format!("importing across views: {e}"))?;
                 let r = one_off(|cmd| {
                     for i in 0..4u64 {
                         hal::Cmd::raw(cmd).fill_buffer(buf, i * piece as u64, piece as u64, 0xC0DE_0000 + i as u32);
@@ -3351,7 +3351,7 @@ fn protect_test() -> Result<String, String> {
     for p in 0..PARTS {
         part(p).fill(0x1000_0000 + p as u32);
     }
-    let (buf, mem, _) = match c.import_host(base as u64, size as u64, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER) {
+    let (buf, mem, _) = match hal::import_guest(base as u64, size as u64, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::STORAGE) {
         Ok(x) => x,
         Err(e) => {
             unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
@@ -3409,7 +3409,7 @@ fn protect_test() -> Result<String, String> {
     let import_over = |p: usize, prot: u32| -> String {
         let mut old = 0u32;
         unsafe { VirtualProtect((base + p * PART) as _, PART, prot, &mut old) };
-        let r = c.import_host((base + p * PART) as u64, 2 * PART as u64, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER);
+        let r = hal::import_guest((base + p * PART) as u64, 2 * PART as u64, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::STORAGE);
         let out = match r {
             Ok((b, m, _)) => {
                 let f = one_off(|cmd| hal::Cmd::raw(cmd).fill_buffer(b, PART as u64, PART as u64, 0x77));
@@ -3678,7 +3678,7 @@ fn eager_ctx() -> Result<EagerCtx, String> {
         let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("pool: {e}"))?;
         let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("cmd: {e}"))?[0];
         let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
-        let (b, m, ptr) = c.host_buffer(16 << 20, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let (b, m, ptr) = hal::host_buffer(16 << 20, hal::BufUsage::TRANSFER_DST)?;
         Ok(EagerCtx { _pool: pool, cmd, fence, copy, stage: (b, m, ptr, 16 << 20) })
     }
 }
@@ -3737,7 +3737,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
             c.device.free_tracked(x.stage.1, None);
         }
         let capb = bytes.next_power_of_two();
-        match c.host_buffer(capb, vk::BufferUsageFlags::TRANSFER_DST) {
+        match hal::host_buffer(capb, hal::BufUsage::TRANSFER_DST) {
             Ok((b, mm, ptr)) => x.stage = (b, mm, ptr, capb),
             Err(e) => {
                 crate::error!("resident: no staging for an eager write-back of {} pages: {e}", order.len());
@@ -4690,7 +4690,7 @@ fn readback_ctx() -> Result<Readback, String> {
         let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("pool: {e}"))?;
         let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("cmd: {e}"))?[0];
         let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
-        let (buf, _mem, ptr) = c.host_buffer(READBACK_MAX, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let (buf, _mem, ptr) = hal::host_buffer(READBACK_MAX, hal::BufUsage::TRANSFER_DST)?;
         Ok(Readback { _pool: pool, cmd, fence, buf, ptr, copy })
     }
 }
@@ -4870,7 +4870,7 @@ fn make_marks() -> Result<(), String> {
         }
     }
     let make = || -> Result<vk::Buffer, String> {
-        let (buf, _mem) = c.device_buffer(MARK_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+        let (buf, _mem) = hal::device_buffer(MARK_BYTES, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::INDIRECT)?;
         // Zeroed; the touched-page list's header [count, 1, 1, 0] is the list
         // gather's indirect dispatch.
         let header: Vec<u8> = [0u32, 1, 1, 0].iter().flat_map(|x| x.to_le_bytes()).collect();

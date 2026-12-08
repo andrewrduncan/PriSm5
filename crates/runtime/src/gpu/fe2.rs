@@ -4593,7 +4593,7 @@ fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatte
         // memory, read by address.)
         if held_map_wanted() && HELD_MAP.get().is_none() {
             let bytes = (HELD_MAP_WORDS * 4) as u64;
-            match c.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER) {
+            match hal::host_buffer(bytes, hal::BufUsage::STORAGE) {
                 Ok((buf, _mem, ptr)) => {
                     std::ptr::write_bytes(ptr, 0, bytes as usize);
                     let addr = c.buffer_address(buf);
@@ -4643,13 +4643,13 @@ fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatte
             // (The tables first: zeroed, and the buffer of zeros.)
             let mut tables = Vec::new();
             for _ in [Some(marks), marks_c].into_iter().flatten() {
-                let (b, _m, a) = c.device_buffer_addressed(HASH_TABLE_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
+                let (b, _m, a) = hal::device_buffer_addressed(HASH_TABLE_BYTES, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST)?;
                 if a == 0 {
                     return Err("the hash tables need device addresses".into());
                 }
                 tables.push((b, a));
             }
-            let (zeros, _zm) = c.device_buffer(HASH_ZERO_BYTES, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)?;
+            let (zeros, _zm) = hal::device_buffer(HASH_ZERO_BYTES, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST)?;
             let tb: Vec<vk::Buffer> = tables.iter().map(|t| t.0).collect();
             super::resident::one_off_now(|cmd| {
                 for &t in &tb {
@@ -4663,9 +4663,9 @@ fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatte
         let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 4 }];
         let pool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None).map_err(|e| format!("scatter pool: {e}"))?;
         let bytes = 4 * rdna::kernels::SCATTER_COUNTERS as u64;
-        let (cbuf, _cmem, cptr) = c.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
+        let (cbuf, _cmem, cptr) = hal::host_buffer(bytes, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST)?;
         std::ptr::write_bytes(cptr, 0, bytes as usize);
-        let (dev, _dmem) = c.device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)?;
+        let (dev, _dmem) = hal::device_buffer(bytes, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST)?;
         super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).fill_buffer(dev, 0, bytes, 0))?;
         // One set per map; the counters are shared (atomics).
         let make_set = |m: vk::Buffer| -> Result<vk::DescriptorSet, String> {
@@ -4971,7 +4971,7 @@ fn hold_thread() {
     let words = HELD_MAP_WORDS as u64;
     let at = rdna::kernels::MARK_AUX_AT as u64 * 4;
     let recent = WB_RECENT.get_or_init(|| (0..HELD_MAP_WORDS).map(|_| AtomicU32::new(0)).collect());
-    let Ok((hbuf, _hmem, hptr)) = c.host_buffer(2 * words * 4, vk::BufferUsageFlags::TRANSFER_DST) else {
+    let Ok((hbuf, _hmem, hptr)) = hal::host_buffer(2 * words * 4, hal::BufUsage::TRANSFER_DST) else {
         crate::warn!("fe2: hold census: no host buffer for the written-back bits");
         return;
     };
@@ -5339,7 +5339,7 @@ pub fn wb_buckets_line() -> String {
     let mut gpu = vec![0u64; 2 * nb];
     for on_c in [false, true] {
         let Some(marks) = super::resident::marks_for(on_c) else { continue };
-        let Ok((hbuf, hmem, hptr)) = c.host_buffer(words * 4, vk::BufferUsageFlags::TRANSFER_DST) else {
+        let Ok((hbuf, hmem, hptr)) = hal::host_buffer(words * 4, hal::BufUsage::TRANSFER_DST) else {
             return "    write-back buckets (`DS_WB_BUCKETS`): no host buffer\n".into();
         };
         let r = super::resident::one_off_now(|cmd| {
@@ -5579,7 +5579,7 @@ fn ballast() -> Option<&'static Ballast> {
         let r = (|| -> Result<Ballast, String> {
             let c = ctx();
             let d = &c.device;
-            let (buf, mem) = c.device_buffer(4 * rdna::kernels::LATENCY_LOCAL_SIZE as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let (buf, mem) = hal::device_buffer(4 * rdna::kernels::LATENCY_LOCAL_SIZE as u64, hal::BufUsage::STORAGE)?;
             std::mem::forget(mem);
             unsafe {
                 let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
@@ -5843,12 +5843,12 @@ fn protection_test() -> String {
             for i in 0..1024u32 {
                 unsafe { words.add(i as usize).write_volatile(0x1111_0000 + i) };
             }
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
             let mut old = 0u32;
             if before && unsafe { VirtualProtect(h as _, PAGE as usize, prot, &mut old) } == 0 {
                 return Err("VirtualProtect before the import".into());
             }
-            let imported = c.import_host(h, PAGE, usage);
+            let imported = hal::import_guest(h, PAGE, usage);
             if before {
                 unsafe { VirtualProtect(h as _, PAGE as usize, PAGE_READWRITE, &mut old) };
             }
@@ -5856,7 +5856,7 @@ fn protection_test() -> String {
             if before {
                 unsafe { VirtualProtect(h as _, PAGE as usize, prot, &mut old) };
             }
-            let (rb, rbm, rbp) = c.host_buffer(4096, vk::BufferUsageFlags::TRANSFER_DST)?;
+            let (rb, rbm, rbp) = hal::host_buffer(4096, hal::BufUsage::TRANSFER_DST)?;
             if !before && unsafe { VirtualProtect(h as _, PAGE as usize, prot, &mut old) } == 0 {
                 unsafe {
                     c.device.destroy_buffer(rb, None);
@@ -5918,8 +5918,8 @@ fn self_test() -> Result<String, String> {
         for i in 0..1024 {
             unsafe { words.add(i).write_volatile(0xAAAA_AAAA) };
         }
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-        let (hb, hm, hva) = c.import_host(h, PAGE, usage)?;
+        let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+        let (hb, hm, hva) = hal::import_guest(h, PAGE, usage)?;
         let dwords = [0u32, 5, 31, 32, 1023];
         let mut mask = [0u32; 32];
         for d in dwords {
@@ -5930,7 +5930,7 @@ fn self_test() -> Result<String, String> {
         let pbit_at = 4 * (rdna::kernels::MARK_PAGE_BITS_AT as u64 + page / 32);
         let pbit = (1u32 << (page % 32)).to_le_bytes();
         let before = counters();
-        let (rb, rbm, rbp) = c.host_buffer(256, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let (rb, rbm, rbp) = hal::host_buffer(256, hal::BufUsage::TRANSFER_DST)?;
         let r = super::resident::one_off_now(|cmd| unsafe {
             hal::Cmd::raw(cmd).update_buffer(table, page * 8, &hva.to_le_bytes());
             hal::Cmd::raw(cmd).update_buffer(marks, page * 128, &mask_bytes);
@@ -6016,8 +6016,8 @@ fn scatter_bench() -> Result<String, String> {
         return Err("VirtualAlloc".into());
     }
     let r = (|| {
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-        let (hb, hm, hva) = c.import_host(h, bench_pages * PAGE, usage)?;
+        let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+        let (hb, hm, hva) = hal::import_guest(h, bench_pages * PAGE, usage)?;
         let entries: Vec<u8> = (0..bench_pages).flat_map(|i| (hva + i * PAGE).to_le_bytes()).collect();
         let n = 2 * BENCH_REPS as u32;
         let qp = match unsafe { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(n), None) } {
@@ -6034,7 +6034,7 @@ fn scatter_bench() -> Result<String, String> {
         let bits_at = 4 * (rdna::kernels::MARK_PAGE_BITS_AT as u64 + p0 / 32);
         let names = ["an empty list", "pages without marks", "1 dword a page", "32 consecutive dwords a page", "32 dwords a page one in 32", "every dword", "copied whole", "filled", "driver memory filled", "2 of every 3 dwords", "every other dword", "2 of every 3 dwords, one page in 4", "31 of every 32 dwords", "two runs of 15 a line"];
         // (Host memory the driver allocated, for case 8.)
-        let (drv, drv_mem, _) = c.host_buffer(bench_pages * PAGE, vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let (drv, drv_mem, _) = hal::host_buffer(bench_pages * PAGE, hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC)?;
         let pattern = |k: usize| -> [u32; 32] {
             let mut m = [0u32; 32];
             match k {
@@ -7515,7 +7515,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     let cpu: Vec<usize> = (0..pages.len()).filter(|&i| wins[i].is_none()).collect();
     let maps: Vec<vk::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
     let (mbuf, _) = super::resident::mirror_buffer().ok_or("no mirror")?;
-    let staged = if cpu.is_empty() { None } else { Some(c.host_buffer(cpu.len() as u64 * PAGE, vk::BufferUsageFlags::TRANSFER_DST)?) };
+    let staged = if cpu.is_empty() { None } else { Some(hal::host_buffer(cpu.len() as u64 * PAGE, hal::BufUsage::TRANSFER_DST)?) };
     let r = super::resident::one_off_now(|cmd| {
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
@@ -7679,7 +7679,7 @@ fn fb_new_stage() -> Option<Stage> {
         FB_MADE.fetch_sub(1, Ordering::AcqRel);
         return None;
     }
-    match ctx().host_buffer(FB_PART as u64 * (PAGE + 128), vk::BufferUsageFlags::TRANSFER_DST) {
+    match hal::host_buffer(FB_PART as u64 * (PAGE + 128), hal::BufUsage::TRANSFER_DST) {
         Ok((buf, mem, ptr)) => Some(Stage { buf, _mem: mem, ptr }),
         Err(e) => {
             FB_MADE.fetch_sub(1, Ordering::AcqRel);

@@ -90,14 +90,14 @@ pub fn init() {
 
 fn make() -> Result<Zk, String> {
     let c = ctx();
-    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
-    let (bits, _m, bits_addr) = c.device_buffer_addressed(BITMAP_BYTES, usage)?;
+    let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
+    let (bits, _m, bits_addr) = hal::device_buffer_addressed(BITMAP_BYTES, usage)?;
     let cbytes = 4 * rdna::kernels::ZERO_STORE_COUNTERS as u64;
-    let (counters, _cm, counters_addr) = c.device_buffer_addressed(cbytes, usage)?;
+    let (counters, _cm, counters_addr) = hal::device_buffer_addressed(cbytes, usage)?;
     if bits_addr == 0 || counters_addr == 0 {
         return Err("no buffer device addresses".into());
     }
-    let (readback, _rm, rptr) = c.host_buffer(cbytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+    let (readback, _rm, rptr) = hal::host_buffer(cbytes, hal::BufUsage::TRANSFER_DST)?;
     unsafe { std::ptr::write_bytes(rptr, 0, cbytes as usize) };
     super::resident::one_off_now(|cmd| {
         hal::Cmd::raw(cmd).fill_buffer(bits, 0, vk::WHOLE_SIZE, 0);

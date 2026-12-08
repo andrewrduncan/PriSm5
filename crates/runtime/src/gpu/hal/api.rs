@@ -109,6 +109,17 @@ pub enum ViewDim {
     CubeArray,
 }
 
+/// What a view is used for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ViewUsage {
+    Sampled,
+    /// Read/write in shaders.
+    Storage,
+    ColorTarget,
+    /// Whatever the image allows (depth targets, placeholder views).
+    Any,
+}
+
 /// A view of an image.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ViewDesc {
@@ -116,8 +127,7 @@ pub struct ViewDesc {
     pub dim: ViewDim,
     pub swizzle: [Swizzle; 4],
     pub range: super::Subresources,
-    /// Read/write in shaders (else sampled).
-    pub storage: bool,
+    pub usage: ViewUsage,
     /// Sampling never uses levels below this (`Caps::view_min_lod`; 0: none).
     pub min_lod: f32,
 }
@@ -152,13 +162,78 @@ pub trait Backend: Sized + 'static {
     /// Guest memory [ptr, ptr+size) as a buffer in place (page aligned): the GPU uses the
     /// game's pages directly. Has a GPU address.
     fn import_guest(ptr: u64, size: u64, usage: BufUsage) -> Result<OwnedBuffer<Self>, String>;
+    /// Uses only `b.buffer` and `b.memory` (the core keeps those two and frees with them).
     fn destroy_buffer(b: OwnedBuffer<Self>);
+    /// The GPU address of an addressed buffer (addressed placement, ADDRESS usage, imports); 0
+    /// otherwise.
+    fn buffer_address(b: Self::Buffer) -> u64;
 
     // ---- images ----
     /// `system_first`: the caller prefers host memory for it (a fallback the backend may ignore).
-    fn create_image(d: &ImageDesc, system_first: bool) -> Result<(Self::Image, Self::ImageMemory), String>;
+    /// The image, its memory and the memory's size in bytes.
+    fn create_image(d: &ImageDesc, system_first: bool) -> Result<(Self::Image, Self::ImageMemory, u64), String>;
     fn destroy_image(image: Self::Image, memory: Self::ImageMemory);
     fn create_view(image: Self::Image, d: &ViewDesc) -> Result<Self::ImageView, String>;
     fn destroy_view(v: Self::ImageView);
     fn create_sampler(d: &SamplerDesc) -> Result<Self::Sampler, String>;
+}
+
+// ---- the selected backend's handles and resource calls, in the shapes the core uses ----------
+
+pub type Buffer = <super::B as Backend>::Buffer;
+pub type Memory = <super::B as Backend>::Memory;
+pub type Image = <super::B as Backend>::Image;
+pub type ImageMemory = <super::B as Backend>::ImageMemory;
+pub type ImageView = <super::B as Backend>::ImageView;
+pub type Sampler = <super::B as Backend>::Sampler;
+
+/// A GPU-only buffer.
+#[track_caller]
+pub fn device_buffer(size: u64, usage: BufUsage) -> Result<(Buffer, Memory), String> {
+    let b = super::B::create_buffer(size, usage, Placement::Device)?;
+    Ok((b.buffer, b.memory))
+}
+
+/// A GPU-only buffer with a GPU address (0 without device addresses).
+#[track_caller]
+pub fn device_buffer_addressed(size: u64, usage: BufUsage) -> Result<(Buffer, Memory, u64), String> {
+    let b = super::B::create_buffer(size, usage, Placement::DeviceAddressed)?;
+    Ok((b.buffer, b.memory, b.address))
+}
+
+/// A host buffer, persistently mapped.
+#[track_caller]
+pub fn host_buffer(size: u64, usage: BufUsage) -> Result<(Buffer, Memory, *mut u8), String> {
+    let b = super::B::create_buffer(size, usage, Placement::Host)?;
+    Ok((b.buffer, b.memory, b.ptr))
+}
+
+/// A host-mapped GPU buffer (resizable BAR), persistently mapped.
+#[track_caller]
+pub fn bar_buffer(size: u64, usage: BufUsage) -> Result<(Buffer, Memory, *mut u8), String> {
+    let b = super::B::create_buffer(size, usage, Placement::Bar)?;
+    Ok((b.buffer, b.memory, b.ptr))
+}
+
+/// An upload buffer (the host writes, the GPU reads), persistently mapped.
+#[track_caller]
+pub fn upload_buffer(size: u64, usage: BufUsage) -> Result<(Buffer, Memory, *mut u8), String> {
+    let b = super::B::create_buffer(size, usage, Placement::Upload)?;
+    Ok((b.buffer, b.memory, b.ptr))
+}
+
+/// Guest memory [ptr, ptr+size) as a buffer in place; the third value is its GPU address.
+#[track_caller]
+pub fn import_guest(ptr: u64, size: u64, usage: BufUsage) -> Result<(Buffer, Memory, u64), String> {
+    let b = super::B::import_guest(ptr, size, usage)?;
+    Ok((b.buffer, b.memory, b.address))
+}
+
+/// Frees a buffer made by any of the above.
+pub fn free_buffer(buffer: Buffer, memory: Memory) {
+    super::B::destroy_buffer(OwnedBuffer { buffer, memory, ptr: std::ptr::null_mut(), address: 0, size: 0 });
+}
+
+pub fn buffer_address(buffer: Buffer) -> u64 {
+    super::B::buffer_address(buffer)
 }

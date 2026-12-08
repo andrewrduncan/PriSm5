@@ -621,6 +621,211 @@ pub fn create_sampler(d: &SamplerDesc) -> Result<Sampler, String> {
     unsafe { crate::gpu::vk::ctx().device.create_sampler(&ci, None) }.map_err(|e| format!("sampler: {e}"))
 }
 
+// ---- the backend contract (`hal::Backend`) ----------------------------------------------------
+
+/// The Vulkan backend.
+pub struct Vulkan;
+
+pub fn buffer_usage(u: super::BufUsage) -> vk::BufferUsageFlags {
+    use super::BufUsage as U;
+    use vk::BufferUsageFlags as F;
+    let map = [(U::STORAGE, F::STORAGE_BUFFER), (U::UNIFORM, F::UNIFORM_BUFFER), (U::INDEX, F::INDEX_BUFFER), (U::INDIRECT, F::INDIRECT_BUFFER), (U::TRANSFER_SRC, F::TRANSFER_SRC), (U::TRANSFER_DST, F::TRANSFER_DST), (U::ADDRESS, F::SHADER_DEVICE_ADDRESS)];
+    map.iter().filter(|(h, _)| u.contains(*h)).fold(F::empty(), |a, (_, v)| a | *v)
+}
+
+pub fn image_usage(u: super::ImageUsage) -> vk::ImageUsageFlags {
+    use super::ImageUsage as U;
+    use vk::ImageUsageFlags as F;
+    let map = [(U::SAMPLED, F::SAMPLED), (U::STORAGE, F::STORAGE), (U::COLOR_TARGET, F::COLOR_ATTACHMENT), (U::DEPTH_TARGET, F::DEPTH_STENCIL_ATTACHMENT), (U::TRANSFER_SRC, F::TRANSFER_SRC), (U::TRANSFER_DST, F::TRANSFER_DST)];
+    map.iter().filter(|(h, _)| u.contains(*h)).fold(F::empty(), |a, (_, v)| a | *v)
+}
+
+pub const fn view_type(d: super::ViewDim) -> vk::ImageViewType {
+    match d {
+        super::ViewDim::D2 => vk::ImageViewType::TYPE_2D,
+        super::ViewDim::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
+        super::ViewDim::D3 => vk::ImageViewType::TYPE_3D,
+        super::ViewDim::Cube => vk::ImageViewType::CUBE,
+        super::ViewDim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+    }
+}
+
+impl super::Backend for Vulkan {
+    type Buffer = vk::Buffer;
+    type Memory = vk::DeviceMemory;
+    type Image = vk::Image;
+    type ImageMemory = crate::gpu::slab::Mem;
+    type ImageView = vk::ImageView;
+    type Sampler = vk::Sampler;
+
+    fn caps() -> super::Caps {
+        let c = crate::gpu::vk::ctx();
+        super::Caps { device_addresses: c.device_addresses, mirror_clamp: crate::gpu::vk::mirror_clamp(), view_min_lod: c.view_min_lod, sparse: true }
+    }
+
+    fn format_caps(f: Format) -> super::FormatCaps {
+        use super::FormatCaps as C;
+        use vk::FormatFeatureFlags as F;
+        let c = crate::gpu::vk::ctx();
+        let feats = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format(f)) }.optimal_tiling_features;
+        let map = [(F::SAMPLED_IMAGE, C::SAMPLED), (F::STORAGE_IMAGE, C::STORAGE), (F::COLOR_ATTACHMENT, C::COLOR_TARGET), (F::DEPTH_STENCIL_ATTACHMENT, C::DEPTH_TARGET), (F::SAMPLED_IMAGE_FILTER_LINEAR, C::FILTER_LINEAR)];
+        map.iter().filter(|(v, _)| feats.contains(*v)).fold(C::empty(), |a, (_, h)| a | *h)
+    }
+
+    #[track_caller]
+    fn create_buffer(size: u64, usage: super::BufUsage, placement: super::Placement) -> Result<super::OwnedBuffer<Self>, String> {
+        use super::Placement as P;
+        let c = crate::gpu::vk::ctx();
+        let u = buffer_usage(usage);
+        let (buffer, memory, ptr, address) = match placement {
+            P::Device => {
+                let (b, m) = c.device_buffer(size, u)?;
+                (b, m, std::ptr::null_mut(), 0)
+            }
+            P::DeviceAddressed => {
+                let (b, m, a) = c.device_buffer_addressed(size, u)?;
+                (b, m, std::ptr::null_mut(), a)
+            }
+            P::Host => {
+                let (b, m, p) = c.host_buffer(size, u)?;
+                (b, m, p, 0)
+            }
+            P::Bar => {
+                let (b, m, p) = c.bar_buffer(size, u)?;
+                (b, m, p, 0)
+            }
+            P::Upload => {
+                let (b, m, p) = c.upload_buffer(size, u)?;
+                (b, m, p, 0)
+            }
+        };
+        Ok(super::OwnedBuffer { buffer, memory, ptr, address, size })
+    }
+
+    #[track_caller]
+    fn import_guest(ptr: u64, size: u64, usage: super::BufUsage) -> Result<super::OwnedBuffer<Self>, String> {
+        let (buffer, memory, address) = crate::gpu::vk::ctx().import_host(ptr, size, buffer_usage(usage))?;
+        Ok(super::OwnedBuffer { buffer, memory, ptr: ptr as *mut u8, address, size })
+    }
+
+    fn destroy_buffer(b: super::OwnedBuffer<Self>) {
+        use crate::gpu::vk::FreeTracked;
+        let c = crate::gpu::vk::ctx();
+        unsafe {
+            c.device.destroy_buffer(b.buffer, None);
+            c.device.free_tracked(b.memory, None);
+        }
+    }
+
+    fn buffer_address(b: vk::Buffer) -> u64 {
+        crate::gpu::vk::ctx().buffer_address(b)
+    }
+
+    fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
+        create_image(d, system_first)
+    }
+
+    fn destroy_image(image: vk::Image, memory: crate::gpu::slab::Mem) {
+        unsafe { crate::gpu::vk::ctx().device.destroy_image(image, None) };
+        crate::gpu::slab::free(memory);
+    }
+
+    fn create_view(image: vk::Image, d: &super::ViewDesc) -> Result<vk::ImageView, String> {
+        let ci = vk::ImageViewCreateInfo::default().image(image).view_type(view_type(d.dim)).format(format(d.format)).components(components(d.swizzle)).subresource_range(subresources(d.range));
+        // (A usage restriction unless the view takes the image's own usages.)
+        let restrict = match d.usage {
+            super::ViewUsage::Sampled => Some(vk::ImageUsageFlags::SAMPLED),
+            super::ViewUsage::Storage => Some(vk::ImageUsageFlags::STORAGE),
+            super::ViewUsage::ColorTarget => Some(vk::ImageUsageFlags::COLOR_ATTACHMENT),
+            super::ViewUsage::Any => None,
+        };
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(restrict.unwrap_or_default());
+        let ci = if restrict.is_some() { ci.push_next(&mut usage) } else { ci };
+        let mut ml = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(d.min_lod);
+        let ci = if d.min_lod != 0.0 { ci.push_next(&mut ml) } else { ci };
+        unsafe { crate::gpu::vk::ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("image view: {e}"))
+    }
+
+    fn destroy_view(v: vk::ImageView) {
+        unsafe { crate::gpu::vk::ctx().device.destroy_image_view(v, None) };
+    }
+
+    fn create_sampler(d: &SamplerDesc) -> Result<vk::Sampler, String> {
+        create_sampler(d)
+    }
+}
+
+/// An image and its memory (from a slab, or an allocation of its own), within the budget gates.
+fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
+    let c = crate::gpu::vk::ctx();
+    let mut flags = if d.mutable_format { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE } else { vk::ImageCreateFlags::empty() };
+    if d.cube {
+        flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+    }
+    let (ty, extent, layers) = match d.dim {
+        super::ImageDim::D3 => (vk::ImageType::TYPE_3D, vk::Extent3D { width: d.width, height: d.height, depth: d.depth_or_layers }, 1),
+        super::ImageDim::D2 => (vk::ImageType::TYPE_2D, vk::Extent3D { width: d.width, height: d.height, depth: 1 }, d.depth_or_layers),
+    };
+    let ci = vk::ImageCreateInfo::default()
+        .flags(flags)
+        .image_type(ty)
+        .format(format(d.format))
+        .extent(extent)
+        .mip_levels(d.levels)
+        .array_layers(layers)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(image_usage(d.usage))
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    // Shared with the compute family's queue when it exists (ordered async compute: its batches
+    // sample and store images in GENERAL layout as the main queue's do).
+    let fams = [c.queue_family, c.compute.as_ref().map_or(c.queue_family, |q| q.family)];
+    let ci = if c.compute.is_some() { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&fams) } else { ci };
+    // (Inside the refusal window after a failed allocation, `vk::gate_refuses`, an image whose
+    // smallest possible size (half a byte a texel, one level) would be refused is not made:
+    // while memory was out every draw sampling a texture not made yet tried again.)
+    // (With the system-memory fallback such an image is made there, unless the fallback
+    // refused moments ago too: `vk::system_refusing`.)
+    let least = (d.width as u64 * d.height as u64 * d.depth_or_layers.max(1) as u64) / 2;
+    if least >= 64 << 10 && (crate::gpu::vk::system_refusing(least) || crate::gpu::vk::images_lack_system_type()) && crate::gpu::vk::gate_refuses(least) {
+        return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", d.width, d.height, d.depth_or_layers, d.format));
+    }
+    unsafe {
+        let t0 = std::time::Instant::now();
+        let image = c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage {d:?}: {e}"))?;
+        // (Whether the driver requires or prefers the image in an allocation of its own.)
+        let mut ded = vk::MemoryDedicatedRequirements::default();
+        let mut req2 = vk::MemoryRequirements2::default().push_next(&mut ded);
+        c.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut req2);
+        let req = req2.memory_requirements;
+        c.note_image_bits(req.memory_type_bits);
+        let (requires, prefers) = (ded.requires_dedicated_allocation != 0, ded.prefers_dedicated_allocation != 0);
+        let t1 = std::time::Instant::now();
+        // (The image destroyed when its memory fails: until 2026-11-21 night each failure left
+        // its VkImage behind, and while memory was out every draw sampling a texture not made
+        // yet failed again.)
+        let mem = match crate::gpu::slab::alloc(req, requires, prefers, system_first) {
+            Ok(m) => m,
+            Err(e) => {
+                c.device.destroy_image(image, None);
+                return Err(e);
+            }
+        };
+        let t2 = std::time::Instant::now();
+        if let Err(e) = c.device.bind_image_memory(image, mem.memory, mem.offset) {
+            c.device.destroy_image(image, None);
+            crate::gpu::slab::free(mem);
+            return Err(format!("bind image: {e}"));
+        }
+        // (Its parts: the image, the memory's allocation, the bind.)
+        crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Upload, t0, || {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            format!("image creation {}x{} ({} MiB; create {:.1}, allocate {:.1}, bind {:.1} ms)", d.width, d.height, req.size >> 20, ms(t1 - t0), ms(t2 - t1), ms(t2.elapsed()))
+        });
+        Ok((image, mem, req.size))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
