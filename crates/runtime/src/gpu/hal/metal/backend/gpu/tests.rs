@@ -5,13 +5,237 @@
 //! stages from `METAL_SPV_IN` (default: ~/Games/regaliant-mac/spv-title) when they are there.
 
 use super::*;
-use crate::gpu::hal::{AddressMode, BorderColor, ImageDesc, ImageDim, ImageLayers, ImageUsage, Offset3D, ViewDesc, ViewDim, ViewUsage};
+use crate::gpu::hal::{AddressMode, BorderColor, GfxStage, ImageDesc, ImageDim, ImageLayers, ImageUsage, Offset3D, ViewDesc, ViewDim, ViewUsage};
 
 type M = Metal;
 
 const MIX: &[u8] = include_bytes!("mix.spv");
 const BASE: &[u8] = include_bytes!("base.spv");
 const CHAIN: &[u8] = include_bytes!("chain.spv");
+const ALIAS: &[u8] = include_bytes!("alias.spv");
+
+/// One storage buffer bound once and declared twice (two block types on binding 0), read and
+/// written through both views; pushed and in a set.
+#[test]
+fn aliased_bindings() {
+    let spirv = words(ALIAS);
+    let (_, layout, _) = shader::reflect(&spirv).unwrap();
+    assert_eq!(layout.slots.iter().filter(|s| s.binding == 0).count(), 2, "one slot per variable: {layout:?}");
+    assert_eq!(layout.slots.iter().filter(|s| s.spirv_binding >= shader::ALIAS_BASE).count(), 1);
+    let bd = |binding| BindingDesc { binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE };
+    for push in [true, false] {
+        let built = M::build_compute(&ComputeBuild { spirv: &spirv, bindings: &[bd(0), bd(1)], push_mode: push, push_constants: &[], cache_key: None, program_hash: None, temporary: None }).unwrap();
+        let shared = host(4096);
+        for (i, w) in u32s(&shared).iter_mut().enumerate() {
+            *w = i as u32 + 1;
+        }
+        let out = host(256);
+        let bufs = [(0, DescKind::StorageBuffer, M::buffer_range(shared.buffer, 0, 4096)), (1, DescKind::StorageBuffer, M::buffer_range(out.buffer, 0, 256))];
+        let pool = M::create_desc_pool(1, &[(DescKind::StorageBuffer, 2)]).unwrap();
+        one_shot(|c| {
+            M::bind_pipeline(c, BindPoint::Compute, built.pipeline);
+            if push {
+                M::push_bindings(c, BindPoint::Compute, built.layout, &bufs, &[]);
+            } else {
+                let set = M::allocate_set(pool, built.set_layout).unwrap();
+                M::write_set(set, &bufs, &[]);
+                M::bind_set(c, BindPoint::Compute, built.layout, set);
+            }
+            M::dispatch(c, 1, 1, 1);
+        });
+        let (w, o) = (u32s(&shared), u32s(&out));
+        for i in 0..64u32 {
+            assert_eq!(o[i as usize], (2 * i + 1) * 1000 + (2 * i + 2), "read through both views, invocation {i}");
+            assert_eq!((w[128 + 2 * i as usize], w[129 + 2 * i as usize]), (i, i + 7), "written through the pair view");
+            assert_eq!(w[256 + i as usize], i * 3, "written through the word view");
+        }
+        M::destroy_desc_pool(pool);
+    }
+}
+
+/// Every captured stage of the title (`METAL_SPV_IN`: a directory of `.spv`, e.g. a
+/// `METAL_SPV_DUMP` of a run; default ~/Games/regaliant-mac/spv-title) through `build_compute` and `build_graphics`: compute stages as
+/// translated programs; vertex stages with no pixel stage; pixel stages after a generated vertex
+/// stage writing what they read, into targets of their outputs' types. Prints each failure
+/// reason with its count.
+#[test]
+fn captured_stages_build() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dirs: Vec<String> = match std::env::var("METAL_SPV_IN") {
+        Ok(d) => vec![d],
+        Err(_) => vec![format!("{home}/Games/regaliant-mac/spv-title")],
+    };
+    let mut total_failures = 0;
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut paths: Vec<_> = rd.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "spv")).collect();
+        paths.sort();
+        let mut reasons: std::collections::BTreeMap<String, (u32, String)> = Default::default();
+        let (mut ok, mut aliased, mut n) = ([0u32; 4], 0, 0);
+        for path in &paths {
+            let w = words(&std::fs::read(path).unwrap());
+            let name = path.file_stem().unwrap().to_string_lossy().to_string();
+            let r = (|| -> Result<usize, String> {
+                if rspirv::dr::load_words(&w).is_ok_and(|m| m.entry_points.first().is_some_and(|e| e.operands[0] == rspirv::dr::Operand::ExecutionModel(rspirv::spirv::ExecutionModel::Geometry))) {
+                    return Ok(3);
+                }
+                let (stage, layout, push) = shader::reflect(&w)?;
+                if layout.slots.iter().any(|s| s.spirv_binding != s.binding) {
+                    aliased += 1;
+                }
+                let bindings: Vec<BindingDesc> = layout
+                    .slots
+                    .iter()
+                    .map(|s| BindingDesc {
+                        binding: s.binding,
+                        kind: match s.kind {
+                            SlotKind::Buffer => DescKind::StorageBuffer,
+                            SlotKind::UniformBuffer => DescKind::UniformBuffer,
+                            SlotKind::Texture => DescKind::SampledImage,
+                            SlotKind::StorageTexture => DescKind::StorageImage,
+                            SlotKind::Sampler => DescKind::Sampler,
+                        },
+                        count: s.count,
+                        stages: ShaderStages::COMPUTE | ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                    })
+                    .collect();
+                let pc = [PushRange { stages: ShaderStages::COMPUTE | ShaderStages::VERTEX | ShaderStages::FRAGMENT, offset: 0, size: 128 }];
+                let pc: &[PushRange] = if push { &pc } else { &[] };
+                let gfx = |stages: &[GfxStage], colors: &[Format]| {
+                    let blend: Vec<crate::gpu::hal::BlendState> = colors.iter().map(|_| crate::gpu::hal::BlendState { enable: false, src_color: crate::gpu::hal::BlendFactor::One, dst_color: crate::gpu::hal::BlendFactor::Zero, color_op: crate::gpu::hal::BlendOp::Add, src_alpha: crate::gpu::hal::BlendFactor::One, dst_alpha: crate::gpu::hal::BlendFactor::Zero, alpha_op: crate::gpu::hal::BlendOp::Add, write_mask: 0xf }).collect();
+                    M::build_graphics(&GfxBuild { stages, bindings: &bindings, push_mode: true, push_constants: pc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, colors, blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).map(|_| ())
+                };
+                match stage {
+                    shader::Stage::Compute => {
+                        M::build_compute(&ComputeBuild { spirv: &w, bindings: &bindings, push_mode: true, push_constants: pc, cache_key: None, program_hash: None, temporary: None })?;
+                        Ok(0)
+                    }
+                    shader::Stage::Vertex => {
+                        gfx(&[GfxStage { kind: StageKind::Vertex, spirv: &w, name: name.clone() }], &[])?;
+                        Ok(1)
+                    }
+                    // (Vulkan-only forms: pixel stages for hardware barycentrics, geometry stages.)
+                    shader::Stage::Fragment if rspirv::dr::load_words(&w).is_ok_and(|m| m.annotations.iter().any(|a| a.operands.get(1) == Some(&rspirv::dr::Operand::Decoration(rspirv::spirv::Decoration::PerVertexKHR)))) => Ok(3),
+                    shader::Stage::Fragment => {
+                        let (vs, colors) = vertex_stage_for(&w)?;
+                        gfx(&[GfxStage { kind: StageKind::Vertex, spirv: &vs, name: "generated vs".into() }, GfxStage { kind: StageKind::Fragment, spirv: &w, name: name.clone() }], &colors)?;
+                        Ok(2)
+                    }
+                    s => Err(format!("{s:?} stage")),
+                }
+            })();
+            n += 1;
+            match r {
+                Ok(k) => ok[k] += 1,
+                Err(e) => {
+                    // (The reason without its specifics: ids, binding numbers, program names.)
+                    let line = e.lines().find(|l| l.contains("error") || l.contains("spir")).unwrap_or(e.lines().next().unwrap_or("")).to_string();
+                    let reason: String = line.split(" (").next().unwrap_or("").chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+                    let r = reasons.entry(reason).or_insert((0, name.clone()));
+                    r.0 += 1;
+                }
+            }
+        }
+        let failed: u32 = reasons.values().map(|r| r.0).sum();
+        total_failures += failed;
+        eprintln!("{dir}: {n} stages, {aliased} with aliased bindings; built: {} compute, {} vertex, {} pixel; {} Vulkan-only (PerVertexKHR pixel stages, geometry stages); {failed} failed", ok[0], ok[1], ok[2], ok[3]);
+        for (reason, (count, example)) in &reasons {
+            eprintln!("  {count:5}  {reason}   (e.g. {example})");
+        }
+    }
+    let _ = total_failures;
+}
+
+/// A vertex stage writing zeros at every location `fs` reads, with the same types, and colour
+/// formats for its outputs (float: RGBA16F, uint: RGBA32Uint, int: RGBA32Sint).
+fn vertex_stage_for(fs: &[u32]) -> Result<(Vec<u32>, Vec<Format>), String> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl, MemoryModel, Op, StorageClass};
+    let m = rspirv::dr::load_words(fs).map_err(|e| format!("spir-v: {e}"))?;
+    let def = |id: u32| m.types_global_values.iter().find(|i| i.result_id == Some(id));
+    let deco = |id: u32, d: Decoration| m.annotations.iter().find(|a| a.class.opcode == Op::Decorate && a.operands[0] == Operand::IdRef(id) && a.operands[1] == Operand::Decoration(d)).map(|a| a.operands.get(2).map(|o| o.unwrap_literal_bit32()).unwrap_or(1));
+    // (component type: 0 float, 1 uint, 2 int; components) of a scalar or vector type.
+    let shape = |ty: u32| -> Option<(u32, u32)> {
+        let t = def(ty)?;
+        let (base, n) = if t.class.opcode == Op::TypeVector { (def(t.operands[0].unwrap_id_ref())?, t.operands[1].unwrap_literal_bit32()) } else { (t, 1) };
+        match base.class.opcode {
+            Op::TypeFloat => Some((0, n)),
+            Op::TypeInt => Some((if base.operands[1].unwrap_literal_bit32() != 0 { 2 } else { 1 }, n)),
+            _ => None,
+        }
+    };
+    let mut ins = Vec::new();
+    let mut outs = Vec::new();
+    for v in m.types_global_values.iter().filter(|i| i.class.opcode == Op::Variable) {
+        let sc = v.operands[0].unwrap_storage_class();
+        if sc != StorageClass::Input && sc != StorageClass::Output {
+            continue;
+        }
+        let id = v.result_id.unwrap();
+        let Some(loc) = deco(id, Decoration::Location) else { continue };
+        let pointee = def(v.result_type.unwrap()).unwrap().operands[1].unwrap_id_ref();
+        let Some(sh) = shape(pointee) else { return Err(format!("pixel stage input/output type at location {loc}")) };
+        if sc == StorageClass::Input {
+            ins.push((loc, sh, deco(id, Decoration::Flat).is_some() || sh.0 != 0, deco(id, Decoration::NoPerspective).is_some()));
+        } else {
+            outs.push((loc, sh));
+        }
+    }
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let fnt = b.type_function(void, []);
+    let p_pos = b.type_pointer(None, StorageClass::Output, v4);
+    let pos = b.variable(p_pos, None, StorageClass::Output, None);
+    b.decorate(pos, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    let mut iface = vec![pos];
+    let mut stores = Vec::new();
+    for (loc, (comp, n), flat, noperspective) in &ins {
+        let base = match comp {
+            0 => b.type_float(32, None),
+            1 => b.type_int(32, 0),
+            _ => b.type_int(32, 1),
+        };
+        let ty = if *n == 1 { base } else { b.type_vector(base, *n) };
+        let p = b.type_pointer(None, StorageClass::Output, ty);
+        let v = b.variable(p, None, StorageClass::Output, None);
+        b.decorate(v, Decoration::Location, [Operand::LiteralBit32(*loc)]);
+        if *flat {
+            b.decorate(v, Decoration::Flat, []);
+        }
+        if *noperspective {
+            b.decorate(v, Decoration::NoPerspective, []);
+        }
+        let zero = b.constant_null(ty);
+        iface.push(v);
+        stores.push((v, zero));
+    }
+    let zero4 = b.constant_null(v4);
+    let main = b.begin_function(void, None, FunctionControl::NONE, fnt).map_err(|e| e.to_string())?;
+    b.begin_block(None).map_err(|e| e.to_string())?;
+    b.store(pos, zero4, None, []).map_err(|e| e.to_string())?;
+    for (v, z) in stores {
+        b.store(v, z, None, []).map_err(|e| e.to_string())?;
+    }
+    b.ret().map_err(|e| e.to_string())?;
+    b.end_function().map_err(|e| e.to_string())?;
+    b.entry_point(ExecutionModel::Vertex, main, "main", iface);
+    let n = outs.iter().map(|o| o.0 + 1).max().unwrap_or(0);
+    let colors = (0..n)
+        .map(|l| match outs.iter().find(|o| o.0 == l).map(|o| o.1 .0) {
+            Some(1) => Format::R32G32B32A32_UINT,
+            Some(2) => Format::R32G32B32A32_SINT,
+            Some(_) => Format::R16G16B16A16_SFLOAT,
+            None => Format::UNDEFINED,
+        })
+        .collect();
+    Ok((b.module().assemble(), colors))
+}
 
 fn words(b: &[u8]) -> Vec<u32> {
     b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
