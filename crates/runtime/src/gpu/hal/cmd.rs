@@ -296,8 +296,17 @@ pub fn create_query_pool(n: u32) -> Result<QueryPool, String> {
 pub fn destroy_query_pool(p: QueryPool) {
     G::destroy_query_pool(p)
 }
-pub fn query_results(p: QueryPool, first: u32, n: u32) -> Vec<Option<u64>> {
-    G::query_results(p, first, n)
+/// Raw timestamps in ticks: Ok(true) all written, Ok(false) not ready yet (without `wait`).
+pub fn query_ticks(p: QueryPool, first: u32, out: &mut [u64], wait: bool) -> Result<bool, String> {
+    G::query_ticks(p, first, out, wait)
+}
+/// Raw timestamps with availability ([ticks, available]).
+pub fn query_ticks_available(p: QueryPool, first: u32, out: &mut [[u64; 2]]) -> Result<(), String> {
+    G::query_ticks_available(p, first, out)
+}
+/// Nanoseconds per timestamp tick.
+pub fn timestamp_period() -> f32 {
+    G::timestamp_period()
 }
 pub fn create_desc_pool(max_sets: u32, per_kind: &[(DescKind, u32)]) -> Result<DescPool, String> {
     G::create_desc_pool(max_sets, per_kind)

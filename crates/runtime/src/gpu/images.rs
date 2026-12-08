@@ -2030,7 +2030,7 @@ fn upload_stamps() -> hal::QueryPool {
     if !super::exec::batch_stamps() {
         return hal::QueryPool::default();
     }
-    unsafe { ctx().device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None) }.unwrap_or(hal::QueryPool::default())
+    hal::create_query_pool(2).unwrap_or(hal::QueryPool::default())
 }
 
 /// Records an upload command buffer's start (k = 0, after a reset) or end
@@ -2057,7 +2057,7 @@ fn note_upload_span(qp: hal::QueryPool, what: impl FnOnce() -> String) {
         return;
     }
     let mut t = [0u64; 2];
-    if unsafe { ctx().device.get_query_pool_results(qp, 0, &mut t, vk::QueryResultFlags::TYPE_64) }.is_ok() {
+    if hal::query_ticks(qp, 0, &mut t, false) == Ok(true) {
         let n = UPLOAD_SPANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         super::hitch::gpu_batch("uploads", n, t[0], t[1], 1, 0, what);
     }
