@@ -774,6 +774,16 @@ impl GpuBackend for Metal {
     fn sampler_binding(sampler: Sampler) -> ImageBinding {
         ImageBinding { view: ImageView::NULL, sampler, id: sampler_resource_id(sampler) }
     }
+    fn binding_view(b: &ImageBinding) -> ImageView {
+        b.view
+    }
+    fn set_binding_view(b: &mut ImageBinding, view: ImageView, _shader_access: bool) {
+        b.view = view;
+        b.id = view_resource_id(view);
+    }
+    fn binding_key(b: &ImageBinding) -> [u64; 3] {
+        [b.sampler.raw(), b.view.raw(), 0]
+    }
 
     // ---- pipelines ----
     fn create_bind_layout(bindings: &[BindingDesc], push: bool) -> Result<BindLayout, String> {
@@ -1486,6 +1496,9 @@ impl GpuBackend for Metal {
         let mut r = rec(cmd);
         r.close();
         unsafe { r.cb.writeTimestampIntoHeap_atIndex(&d.heap, index as usize) };
+    }
+    fn host_reset_queries(pool: QueryPool, first: u32, n: u32) {
+        Self::reset_queries(Cmd::NULL, pool, first, n)
     }
     fn reset_queries(_cmd: Cmd, pool: QueryPool, first: u32, n: u32) {
         let Some(d) = (unsafe { QUERY_POOLS.object(pool.0) }) else { return };

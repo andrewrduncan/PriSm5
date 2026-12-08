@@ -25,6 +25,10 @@ pub fn flags() -> vk::PipelineCreateFlags {
 }
 
 /// Logs the statistics of each executable of `pipeline`.
+#[cfg(gpu_metal)]
+pub fn report(_pipeline: crate::gpu::hal::Pipeline, _label: &str) {}
+
+#[cfg(gpu_vulkan)]
 pub fn report(pipeline: vk::Pipeline, label: &str) {
     let Some(ep) = ctx().exec_props.as_ref() else { return };
     let info = vk::PipelineInfoKHR::default().pipeline(pipeline);

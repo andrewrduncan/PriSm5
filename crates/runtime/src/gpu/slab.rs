@@ -12,7 +12,6 @@
 //! GB), video memory that eviction exists to give back. Smaller cards without a limit keep an
 //! allocation per image, as before.
 
-use crate::gpu::hal;
 use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
@@ -22,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// An image's memory: an allocation of its own or a range of a slab.
 #[derive(Clone, Copy, Debug)]
 pub struct Mem {
-    pub memory: hal::Memory,
+    pub memory: ash::vk::DeviceMemory,
     pub offset: u64,
     size: u64,
     /// Its slab's index, or OWN.
@@ -36,7 +35,7 @@ const SYS: u32 = u32::MAX - 1;
 impl Mem {
     #[cfg(test)]
     pub(super) fn test_empty() -> Self {
-        Self { memory: hal::Memory::default(), offset: 0, size: 0, slab: OWN }
+        Self { memory: ash::vk::DeviceMemory::null(), offset: 0, size: 0, slab: OWN }
     }
 
     /// Whether it is system memory (`SYS`), not video memory.
@@ -51,7 +50,7 @@ impl Mem {
 }
 
 struct Slab {
-    memory: hal::Memory,
+    memory: ash::vk::DeviceMemory,
     ty: u32,
     size: u64,
     used: u64,
@@ -101,7 +100,7 @@ impl Slab {
 struct State {
     slabs: Vec<Option<Slab>>,
     /// Slabs allocated ahead, not in use: (memory type, memory).
-    spare: Vec<(u32, hal::Memory)>,
+    spare: Vec<(u32, ash::vk::DeviceMemory)>,
     /// Memory types the helper is to allocate a spare slab of.
     wanted: Vec<u32>,
     helper: bool,
@@ -160,7 +159,7 @@ fn slab_size() -> u64 {
     *SIZE.get_or_init(|| (card_size() / 64).clamp(64 << 20, 256 << 20) & !((1 << 20) - 1))
 }
 
-fn allocate(ty: u32, size: u64) -> Result<hal::Memory, vk::Result> {
+fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, vk::Result> {
     // (The refusal window after a failure and `DS_SIM_VRAM_MIB`: `Ctx::refuse_alloc`.)
     // (And past this process's budget, `Ctx::past_budget`: the images then go to system memory
     // rather than overcommitting the card; issue #27.)
@@ -305,7 +304,7 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     Ok(placed(i, memory, at, req.size))
 }
 
-fn placed(i: usize, memory: hal::Memory, at: u64, size: u64) -> Mem {
+fn placed(i: usize, memory: ash::vk::DeviceMemory, at: u64, size: u64) -> Mem {
     STATS[0].fetch_add(1, Relaxed);
     STATS[1].fetch_add(size, Relaxed);
     Mem { memory, offset: at, size, slab: i as u32 }
@@ -442,7 +441,7 @@ mod tests {
     use super::*;
 
     fn slab(size: u64) -> Slab {
-        Slab { memory: hal::Memory::default(), ty: 0, size, used: 0, free: vec![(0, size)] }
+        Slab { memory: ash::vk::DeviceMemory::default(), ty: 0, size, used: 0, free: vec![(0, size)] }
     }
 
     #[test]

@@ -15,7 +15,7 @@
 //! graveyard).
 
 use crate::gpu::hal;
-use super::vk::{ctx, Ctx};
+
 use parking_lot::Mutex;
 use rdna::translate::{PT_BASE, PT_END, PT_FEEDBACK, PT_PAGE_SHIFT};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,8 +64,7 @@ static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn table() -> Option<&'static Table> {
     TABLE
         .get_or_init(|| {
-            let c = ctx();
-            if !c.device_addresses {
+            if !hal::caps().device_addresses {
                 crate::warn!("gpu: guest page table: no device addresses");
                 return None;
             }
@@ -196,7 +195,7 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
 /// batch about to be submitted (called in sequence order, `submit_batch`),
 /// after batch `cwait` of the compute family's queue (ordered async
 /// compute: its shaders read the old entries; 0: none).
-pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
+pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
     let _trace = super::timeline::section("submit pagetable");
     if !made() {
         return Ok(());
@@ -218,9 +217,9 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
     up.flights.retain(|f| {
         let done = hal::fence_status(f.fence).unwrap_or(false);
         if done {
-            unsafe {
+            {
                 hal::destroy_fence(f.fence);
-                c.device.free_command_buffers(up.pool, &[f.cmd]);
+                hal::free_cmds(up.pool, &[f.cmd]);
                 hal::free_buffer(f.staging, f.mem);
             }
         }
@@ -263,8 +262,8 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         hal::end(cmd).ok();
     }
-    match &c.compute {
-        Some(q) if cwait > hal::timeline_value(q.batches) => hal::submit(hal::Queue::Main, &[cmd], &[(q.batches, cwait, hal::Wait::All)], &[], Some(fence))?,
+    match hal::timelines().compute {
+        Some(t) if cwait > hal::timeline_value(t) => hal::submit(hal::Queue::Main, &[cmd], &[(t, cwait, hal::Wait::All)], &[], Some(fence))?,
         _ => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence))?,
     }
     up.flights.push(Flight { cmd, fence, staging, mem });

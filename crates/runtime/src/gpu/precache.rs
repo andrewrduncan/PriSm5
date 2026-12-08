@@ -51,8 +51,6 @@
 //! shared.
 
 use super::fx::Map;
-use super::vk::ctx;
-use ash::vk;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,15 +58,15 @@ use std::sync::Arc;
 
 /// A video-memory buffer copies are placed in.
 pub struct Chunk {
-    pub buf: vk::Buffer,
-    _mem: vk::DeviceMemory,
+    pub buf: crate::gpu::hal::Buffer,
+    _mem: crate::gpu::hal::Memory,
 }
 
 impl Drop for Chunk {
     fn drop(&mut self) {
         // The last reference: no batch binds it (batches hold theirs until
         // they complete).
-        super::vk::note_gpu_freed(self.buf);
+        crate::gpu::hal::note_gpu_freed(self.buf);
         crate::gpu::hal::free_buffer(self.buf, self._mem);
     }
 }
@@ -519,12 +517,12 @@ impl Cache {
         // 4 GiB: ~1.44 GiB of a 24 GB GPU's 23 GB budget, ~448 MiB of an 8 GB
         // one; 1 GiB left a quarter of the vista's shareable copies without
         // space, FINDINGS.md 2026-10-27).
-        let mib = super::vk::budget_share(16, super::tune::pre_share_mib() as u64 * (1 << 20));
+        let mib = crate::gpu::hal::budget_share(16, super::tune::pre_share_mib() as u64 * (1 << 20));
         let max = (mib / CHUNK).max(2) as usize;
         let idle = |s: &Slot| s.cap == CHUNK && Arc::strong_count(&s.chunk) == 1;
         let k = match self.chunks.iter().position(idle) {
             Some(k) => k,
-            None if self.chunks.iter().filter(|s| s.cap == CHUNK).count() < max && !self.failed => match ctx().device_buffer(CHUNK, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER) {
+            None if self.chunks.iter().filter(|s| s.cap == CHUNK).count() < max && !self.failed => match crate::gpu::hal::device_buffer(CHUNK, crate::gpu::hal::BufUsage::STORAGE | crate::gpu::hal::BufUsage::TRANSFER_DST | crate::gpu::hal::BufUsage::INDEX) {
                 Ok((buf, mem)) => {
                     self.chunks.push(Slot { chunk: Arc::new(Chunk { buf, _mem: mem }), filled: 0, keys: Vec::new(), live: 0, cap: CHUNK });
                     self.chunks.len() - 1

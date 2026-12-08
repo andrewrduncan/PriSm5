@@ -128,6 +128,22 @@ impl GpuBackend for Vulkan {
     fn sampler_binding(sampler: vk::Sampler) -> vk::DescriptorImageInfo {
         super::vulkan::sampler_binding(sampler)
     }
+    #[inline]
+    fn binding_view(b: &vk::DescriptorImageInfo) -> vk::ImageView {
+        b.image_view
+    }
+    #[inline]
+    fn set_binding_view(b: &mut vk::DescriptorImageInfo, view: vk::ImageView, shader_access: bool) {
+        b.image_view = view;
+        if shader_access {
+            b.image_layout = vk::ImageLayout::GENERAL;
+        }
+    }
+    #[inline]
+    fn binding_key(b: &vk::DescriptorImageInfo) -> [u64; 3] {
+        use ash::vk::Handle;
+        [Handle::as_raw(b.sampler), Handle::as_raw(b.image_view), b.image_layout.as_raw() as u64]
+    }
 
     // ---- pipelines ----
     fn create_bind_layout(bindings: &[BindingDesc], push: bool) -> Result<vk::DescriptorSetLayout, String> {
@@ -603,6 +619,9 @@ impl GpuBackend for Vulkan {
     }
     fn reset_queries(cmd: vk::CommandBuffer, pool: vk::QueryPool, first: u32, n: u32) {
         unsafe { ctx().device.cmd_reset_query_pool(cmd, pool, first, n) };
+    }
+    fn host_reset_queries(pool: vk::QueryPool, first: u32, n: u32) {
+        unsafe { ctx().device.reset_query_pool(pool, first, n) };
     }
 }
 

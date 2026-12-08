@@ -1058,8 +1058,10 @@ fn alpha_kernel() -> Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pi
 }
 
 /// After the output pass's redraw (`t`): the interface layer's alpha (`layer`, as the pass
-/// samples it, in `layout`) copied into the slot, and the slot given to `t`'s frame.
-pub fn capture_alpha(cmd: vk::CommandBuffer, t: &OutputTargets, layer: vk::ImageView, layout: vk::ImageLayout) {
+/// samples it, in the layout of its binding `bound`) copied into the slot, and the slot given to
+/// `t`'s frame.
+pub fn capture_alpha(cmd: vk::CommandBuffer, t: &OutputTargets, layer: vk::ImageView, bound: vk::DescriptorImageInfo) {
+    let layout = bound.image_layout;
     let c = crate::gpu::vk::ctx();
     if let Some((_, pl, pipeline)) = alpha_kernel() {
         unsafe {

@@ -2161,6 +2161,7 @@ pub mod dispbench;
 pub mod compile;
 pub mod pacing;
 pub mod pagetable;
+pub mod defer;
 pub(crate) mod dmempool;
 pub(crate) mod markers;
 pub mod gpures;

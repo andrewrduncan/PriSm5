@@ -58,12 +58,20 @@ pub use sync::*;
 
 pub mod vulkan;
 mod vulkan_gpu;
-pub use vulkan as backend;
-/// The selected backend (`Backend` implementation).
-pub type B = backend::Vulkan;
-
 #[cfg(target_os = "macos")]
 pub mod metal;
+
+#[cfg(gpu_vulkan)]
+pub use vulkan as backend;
+/// The selected backend (`Backend` implementation).
+#[cfg(gpu_vulkan)]
+pub type B = backend::Vulkan;
+
+#[cfg(gpu_metal)]
+pub use metal::backend;
+/// The selected backend (`Backend` implementation).
+#[cfg(gpu_metal)]
+pub type B = backend::Metal;
 
 mod cmd;
 pub use cmd::*;
@@ -75,6 +83,11 @@ pub type ImageBinding = <B as GpuBackend>::ImageBinding;
 
 /// A sampled or storage image binding of `view`.
 #[inline]
+pub fn buffer_range(buffer: Buffer, offset: u64, range: u64) -> BufferRange {
+    <B as GpuBackend>::buffer_range(buffer, offset, range)
+}
+
+#[inline]
 pub fn image_binding(view: ImageView) -> ImageBinding {
     <B as GpuBackend>::image_binding(view)
 }
@@ -83,6 +96,22 @@ pub fn image_binding(view: ImageView) -> ImageBinding {
 #[inline]
 pub fn sampler_binding(sampler: Sampler) -> ImageBinding {
     <B as GpuBackend>::sampler_binding(sampler)
+}
+
+#[inline]
+pub fn binding_view(b: &ImageBinding) -> ImageView {
+    <B as GpuBackend>::binding_view(b)
+}
+
+/// `GpuBackend::set_binding_view`.
+#[inline]
+pub fn set_binding_view(b: &mut ImageBinding, view: ImageView, shader_access: bool) {
+    <B as GpuBackend>::set_binding_view(b, view, shader_access)
+}
+
+#[inline]
+pub fn binding_key(b: &ImageBinding) -> [u64; 3] {
+    <B as GpuBackend>::binding_key(b)
 }
 
 /// A handle's raw value (logs, hashing, signatures), and back (tests that need distinct
