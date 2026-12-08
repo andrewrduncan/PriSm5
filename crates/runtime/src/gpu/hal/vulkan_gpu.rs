@@ -167,6 +167,9 @@ impl GpuBackend for Vulkan {
         // pipeline cache); that path moves here with step 8 of docs/gpu-backends.md.
         Err("Vulkan graphics pipelines are built by exec/draw.rs until step 8".into())
     }
+    fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout>, String> {
+        build_compute(b)
+    }
     fn destroy_pipeline(p: vk::Pipeline) {
         unsafe { ctx().device.destroy_pipeline(p, None) };
     }
@@ -545,5 +548,102 @@ impl GpuBackend for Vulkan {
     }
     fn reset_queries(cmd: vk::CommandBuffer, pool: vk::QueryPool, first: u32, n: u32) {
         unsafe { ctx().device.cmd_reset_query_pool(cmd, pool, first, n) };
+    }
+}
+
+/// A translated compute program's pipeline through the pipeline store (`pcache`): its cache
+/// file or binaries, the compile-crash list, quick temporary first builds (`exec::fastpipe`).
+/// The Vulkan structures (bindings, push constant ranges, flags) are the ones the store's
+/// fingerprints were made of before the contract existed, so stored pipelines stay valid.
+fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout>, String> {
+    use crate::gpu::exec::fastpipe;
+    use crate::gpu::pcache::CreateMode;
+    use std::sync::atomic::Ordering;
+    let c = ctx();
+    let (cache_key, program_hash, temporary) = (b.cache_key, b.program_hash, b.temporary);
+    // (A pipeline whose compile crashed this driver: refused before its layouts and module are
+    // made, which a refusal inside `pcache::create_with` made and leaked at every use.)
+    if let Some(k) = cache_key.filter(|&k| crate::gpu::pcache::crashed_skip('c', k)) {
+        return Err(format!("c{k:016x} left out: its compile crashed this graphics driver before (crashed.txt)"));
+    }
+    unsafe {
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = b.bindings.iter().map(|x| vk::DescriptorSetLayoutBinding::default().binding(x.binding).descriptor_type(descriptor_type(x.kind)).descriptor_count(x.count).stage_flags(shader_stages(x.stages))).collect();
+        // A push descriptor layout when every descriptor fits maxPushDescriptors (`tune::push_desc`).
+        let n: u32 = bindings.iter().map(|x| x.descriptor_count).sum();
+        let (push, flags) = if b.push_mode && n <= c.max_push { (true, vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR) } else { (false, vk::DescriptorSetLayoutCreateFlags::empty()) };
+        let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(|e| format!("set layout: {e}"))?;
+        let layouts = [set_layout];
+        let ranges: Vec<vk::PushConstantRange> = b.push_constants.iter().map(|r| vk::PushConstantRange { stage_flags: shader_stages(r.stages), offset: r.offset, size: r.size }).collect();
+        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("pipeline layout: {e}"))?;
+        let code = crate::gpu::exec::module_code(b.spirv);
+        let tm = std::time::Instant::now();
+        let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("shader module: {e}"))?;
+        crate::gpu::pcache::note_module(tm.elapsed().as_nanos() as u64);
+        let mut req32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+        let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
+            stage = stage.push_next(&mut req32);
+        }
+        let extra = vk::PipelineCreateFlags::from_raw(crate::gpu::exec::EXTRA_PIPE_FLAGS.load(Ordering::Relaxed) as u32);
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE | crate::gpu::pstats::flags() | extra);
+        // (Through the pipeline store: its cache file, or its binaries, `pcache::create_with`.)
+        let compile_required = std::cell::Cell::new(false);
+        let make = |via: crate::gpu::pcache::Via, mode: CreateMode| -> Result<vk::Pipeline, String> {
+            let mut ci = ci;
+            // (A source creation probed for the driver's cache, `CreateMode::Probe`, or the
+            // store's cheaper live form first, `Via::fail_on_compile`: only from the driver's
+            // own cache.)
+            if via.fail_on_compile || (mode == CreateMode::Probe && via.binaries.is_none()) {
+                ci.flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+            }
+            if mode == CreateMode::Temporary {
+                ci.flags |= vk::PipelineCreateFlags::DISABLE_OPTIMIZATION;
+            }
+            let mut f2 = crate::gpu::vk::pbin::creation_flags(ci.flags, via.capture);
+            if via.capture || via.binaries.is_some() {
+                ci = ci.push_next(&mut f2);
+            }
+            let bi;
+            if let Some(bs) = via.binaries {
+                bi = crate::gpu::vk::pbin::BinaryInfo { s_type: crate::gpu::vk::pbin::ST_BINARY_INFO, p_next: ci.p_next, binary_count: bs.len() as u32, p_binaries: bs.as_ptr() };
+                ci.p_next = &bi as *const crate::gpu::vk::pbin::BinaryInfo as *const std::ffi::c_void;
+            }
+            let _permit = crate::gpu::compile::driver_permit();
+            match c.device.create_compute_pipelines(via.cache, &[ci], None) {
+                Ok(v) => Ok(v[0]),
+                Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => {
+                    compile_required.set(mode == CreateMode::Probe && via.binaries.is_none());
+                    Err(crate::gpu::pcache::COMPILE_REQUIRED.to_string())
+                }
+                Err((_, e)) => Err(format!("compute pipeline: {e}")),
+            }
+        };
+        // (The module as the driver gets it: `module_code`'s declaration included.)
+        let _crumb = crate::gpu::pcache::Crumb::set(|| format!("compute pipeline c{:016x} program={:016x}", cache_key.unwrap_or(0), program_hash.unwrap_or(0)), || vec![("cs", crate::gpu::exec::module_code(b.spirv).into_owned())]);
+        let pipeline = match cache_key {
+            Some(k) => {
+                let code_fp = crate::gpu::pcache::translated_fingerprint(&[&code]);
+                let build = |mode| {
+                    let flags_for_key = if mode == CreateMode::Temporary { ci.flags | vk::PipelineCreateFlags::DISABLE_OPTIMIZATION } else { ci.flags };
+                    let fp = crate::gpu::pcache::creation_fingerprint(code_fp, &bindings, &ranges, flags, flags_for_key, c.subgroup32 & vk::ShaderStageFlags::COMPUTE);
+                    crate::gpu::pcache::create_with_mode('c', k, fp, mode, |via| make(via, mode))
+                };
+                if let Some(temporary) = temporary {
+                    fastpipe::first_build(build, &compile_required, temporary)
+                } else {
+                    build(CreateMode::Stored)
+                }
+            }
+            None => make(crate::gpu::pcache::Via { cache: vk::PipelineCache::null(), capture: false, binaries: None, fail_on_compile: false }, CreateMode::Stored),
+        };
+        c.device.destroy_shader_module(module, None);
+        match pipeline {
+            Ok(pipeline) => Ok(Built { pipeline, layout, set_layout, push }),
+            Err(e) => {
+                c.device.destroy_pipeline_layout(layout, None);
+                c.device.destroy_descriptor_set_layout(set_layout, None);
+                Err(e)
+            }
+        }
     }
 }
