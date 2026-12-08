@@ -2185,7 +2185,7 @@ impl Exec {
             };
             hal::Cmd::raw(cmd).blit_image(tile_tex.image, hal::Layout::General, timg, hal::Layout::TransferDst, &[region], hal::Filter::Nearest);
             hcmd.barrier(all, all, &[], &[bar(timg, hal::Layout::TransferDst, hal::Layout::General)]);
-            super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, bounds, &mut super::PushedSet::default(), true);
+            super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, bounds, &mut super::PushedSet::default(), true);
             super::push_sgpr_bases(cmd, layout, false, bounds);
             let att = [Some(hal::ColorAttachment { view: cview, load: hal::LoadOp::Clear, clear: hal::ClearColor::Float([0.0; 4]) })];
             hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: o.0, height: o.1 } });
@@ -2267,7 +2267,7 @@ impl Exec {
             self.write_set(s, bounds);
         }
         {
-            super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, bounds, &mut super::PushedSet::default(), true);
+            super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, bounds, &mut super::PushedSet::default(), true);
             super::push_sgpr_bases(cmd, layout, false, bounds);
             let att = [Some(hal::ColorAttachment { view: tg.hudless_view, load: hal::LoadOp::Clear, clear: hal::ClearColor::Float([0.0; 4]) })];
             hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: t0.width, height: t0.height } });
@@ -3672,7 +3672,7 @@ impl Exec {
                 hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Graphics, pipeline);
                 dc.pipeline = pipeline;
             }
-            super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, &bounds, &mut dc.pushed[0], rebound);
+            super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, &bounds, &mut dc.pushed[0], rebound);
             super::push_sgpr_bases(cmd, layout, false, &bounds);
             if delta.is_none() {
                 let vpw = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];

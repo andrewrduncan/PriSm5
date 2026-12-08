@@ -335,8 +335,26 @@ impl GpuBackend for Vulkan {
         unsafe { ctx().device.cmd_bind_descriptor_sets(cmd, bind_point(at), l, 0, &[set], &[]) };
     }
     fn push_bindings(cmd: vk::CommandBuffer, at: BindPoint, l: vk::PipelineLayout, buffers: &[(u32, DescKind, vk::DescriptorBufferInfo)], images: &[(u32, DescKind, &[vk::DescriptorImageInfo])]) {
-        let w = write(vk::DescriptorSet::null(), buffers, images);
-        unsafe { ctx().push_descriptors(cmd, bind_point(at), l, 0, &w) };
+        // Up to 32 writes from the stack (every command pushes; a vector was one allocation per
+        // command).
+        const STACK_WRITES: usize = 32;
+        let n = buffers.len() + images.len();
+        if n == 0 {
+            return;
+        }
+        if n > STACK_WRITES {
+            let w = write(vk::DescriptorSet::null(), buffers, images);
+            unsafe { ctx().push_descriptors(cmd, bind_point(at), l, 0, &w) };
+            return;
+        }
+        let mut w = [vk::WriteDescriptorSet::default(); STACK_WRITES];
+        for (d, (b, k, info)) in w.iter_mut().zip(buffers) {
+            *d = vk::WriteDescriptorSet { dst_binding: *b, descriptor_count: 1, descriptor_type: descriptor_type(*k), p_buffer_info: info, ..Default::default() };
+        }
+        for (d, (b, k, infos)) in w[buffers.len()..].iter_mut().zip(images) {
+            *d = vk::WriteDescriptorSet { dst_binding: *b, descriptor_count: infos.len() as u32, descriptor_type: descriptor_type(*k), p_image_info: infos.as_ptr(), ..Default::default() };
+        }
+        unsafe { ctx().push_descriptors(cmd, bind_point(at), l, 0, &w[..n]) };
     }
     fn push_constants(cmd: vk::CommandBuffer, l: vk::PipelineLayout, s: ShaderStages, offset: u32, data: &[u8]) {
         unsafe { ctx().device.cmd_push_constants(cmd, l, shader_stages(s), offset, data) };
