@@ -404,6 +404,13 @@ impl Cache {
         match r {
             Some(()) if !new.is_empty() => super::track::cpu_pages(new, except),
             Some(()) => {}
+            // No write watching (macOS): a failed take says nothing about the range. Textures
+            // there find CPU writes by their page hashes (`images::no_write_tracking`), so
+            // marking every one on it written re-uploaded each from guest memory at every take:
+            // four 1440p and 4K textures once or twice a frame in the attract movie, the
+            // graphics queue's thread 60% busy hashing and detiling them, the movie at half
+            // speed (Time Profiler, 2026-12-08). `DS_FAILED_TAKE_MARKS=1` restores the marks.
+            None if super::images::no_write_tracking() && !failed_take_marks() => {}
             None => super::track::cpu_range(base, size, except),
         }
         if homes {
@@ -973,4 +980,11 @@ pub fn status() -> String {
         ENDS[2].load(Ordering::Relaxed),
         super::cp::EPOCH_GPU_WAITS.load(Ordering::Relaxed)
     )
+}
+
+/// `DS_FAILED_TAKE_MARKS=1` (diagnosis): without write watching too, a failed take marks the
+/// texture regions on its range written (`Cache::apply_marks`).
+fn failed_take_marks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FAILED_TAKE_MARKS").ok().as_deref() == Some("1"))
 }
