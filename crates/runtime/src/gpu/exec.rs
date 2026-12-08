@@ -5236,21 +5236,20 @@ pub(super) fn cpw_lazy_line() -> String {
 /// descriptor layouts, `set` None) or its written set bound. `state`: what
 /// this bind point holds; `rebound`: a pipeline was bound for this command
 /// (the push then writes every binding).
-fn bind_descriptors(cmd: vk::CommandBuffer, at: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: Option<vk::DescriptorSet>, bounds: &[Bound], state: &mut PushedSet, rebound: bool) {
+fn bind_descriptors(cmd: vk::CommandBuffer, at: hal::BindPoint, layout: vk::PipelineLayout, set: Option<vk::DescriptorSet>, bounds: &[Bound], state: &mut PushedSet, rebound: bool) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Descriptors);
-    let c = ctx();
     match set {
         Some(set) => {
             note_pushed(1);
             note_vk(VK_DESCRIPTORS);
             state.layout = vk::PipelineLayout::null();
             state.descs.clear();
-            hal::Cmd::raw(cmd).bind_set(if at == vk::PipelineBindPoint::COMPUTE { hal::BindPoint::Compute } else { hal::BindPoint::Graphics }, layout, set);
+            hal::Cmd::raw(cmd).bind_set(at, layout, set);
         }
         None => {
             note_pushed(0);
             note_vk(VK_DESCRIPTORS);
-            // Up to 32 writes from the stack (every command pushes; a vector
+            // Up to 32 bindings from the stack (every command pushes; a vector
             // was one allocation per command).
             const STACK_WRITES: usize = 32;
             let n: usize = bounds.iter().map(|b| b.bufs.len() + b.imgs.len() + b.img_arrays.len()).sum();
@@ -5264,15 +5263,20 @@ fn bind_descriptors(cmd: vk::CommandBuffer, at: vk::PipelineBindPoint, layout: v
                 state.descs.clear();
             }
             if n > STACK_WRITES {
-                let writes = descriptor_writes(vk::DescriptorSet::null(), bounds);
-                unsafe { c.push_descriptors(cmd, at, layout, 0, &writes) };
+                let bufs: Vec<(u32, hal::DescKind, hal::BufferRange)> = bounds.iter().flat_map(|b| b.bufs.iter().map(move |(binding, info)| (*binding, b.buffer_type(*binding), *info))).collect();
+                let imgs: Vec<(u32, hal::DescKind, &[hal::ImageBinding])> = bounds
+                    .iter()
+                    .flat_map(|b| b.imgs.iter().map(|(binding, ty, info)| (*binding, *ty, std::slice::from_ref(info))).chain(b.img_arrays.iter().map(|(binding, ty, infos)| (*binding, *ty, infos.as_slice()))))
+                    .collect();
+                hal::Cmd::raw(cmd).push_bindings(at, layout, &bufs, &imgs);
                 state.layout = vk::PipelineLayout::null();
                 state.descs.clear();
                 note_push(false, n, 0);
                 return;
             }
-            let mut buf = [const { std::mem::MaybeUninit::<vk::WriteDescriptorSet>::uninit() }; STACK_WRITES];
-            let mut k = 0;
+            let mut bw = [(0u32, hal::DescKind::StorageBuffer, hal::BufferRange::default()); STACK_WRITES];
+            let mut iw: [(u32, hal::DescKind, &[hal::ImageBinding]); STACK_WRITES] = [(0, hal::DescKind::Sampler, &[]); STACK_WRITES];
+            let (mut kb, mut ki) = (0, 0);
             let mut j = 0;
             // The binding at push position j: kept from the last push when
             // it holds the same value, else written (and recorded).
@@ -5289,29 +5293,28 @@ fn bind_descriptors(cmd: vk::CommandBuffer, at: vk::PipelineBindPoint, layout: v
             for b in bounds {
                 for (binding, info) in &b.bufs {
                     if !keep(*binding, PushedDesc::Buffer(info.buffer, info.offset, info.range)) {
-                        buf[k].write(vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(b.buffer_type(*binding))).buffer_info(std::slice::from_ref(info)));
-                        k += 1;
+                        bw[kb] = (*binding, b.buffer_type(*binding), *info);
+                        kb += 1;
                     }
                 }
                 for (binding, ty, info) in &b.imgs {
                     if !keep(*binding, PushedDesc::Image(*ty, info.sampler, info.image_view, info.image_layout)) {
-                        buf[k].write(vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(*ty)).image_info(std::slice::from_ref(info)));
-                        k += 1;
+                        iw[ki] = (*binding, *ty, std::slice::from_ref(info));
+                        ki += 1;
                     }
                 }
                 for (binding, ty, infos) in &b.img_arrays {
                     keep(*binding, PushedDesc::Array);
-                    buf[k].write(vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(*ty)).image_info(infos));
-                    k += 1;
+                    iw[ki] = (*binding, *ty, infos.as_slice());
+                    ki += 1;
                 }
             }
+            let k = kb + ki;
             note_push(partial, k, n - k);
             if k == 0 {
                 return;
             }
-            // The first k entries are initialized.
-            let writes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const vk::WriteDescriptorSet, k) };
-            unsafe { c.push_descriptors(cmd, at, layout, 0, writes) };
+            hal::Cmd::raw(cmd).push_bindings(at, layout, &bw[..kb], &iw[..ki]);
         }
     }
 }
@@ -23271,7 +23274,7 @@ impl Exec {
                     hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipeline);
                     self.dyncache.cs_pipeline = pipeline;
                 }
-                bind_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, layout, set, std::slice::from_ref(&bound), &mut self.dyncache.pushed[1], rebound);
+                bind_descriptors(cmd, hal::BindPoint::Compute, layout, set, std::slice::from_ref(&bound), &mut self.dyncache.pushed[1], rebound);
                 match (run_at, ring_ptr) {
                     (Some(off), Some(rp)) => {
                         let args = rp.add(off as usize) as *mut u32;
@@ -23378,7 +23381,7 @@ impl Exec {
                 hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipeline);
                 self.dyncache.cs_pipeline = pipeline;
             }
-            bind_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, layout, set, std::slice::from_ref(&bound), &mut self.dyncache.pushed[1], rebound);
+            bind_descriptors(cmd, hal::BindPoint::Compute, layout, set, std::slice::from_ref(&bound), &mut self.dyncache.pushed[1], rebound);
             push_sgpr_bases(cmd, layout, true, std::slice::from_ref(&bound));
             if let Some((buffer, offset)) = args {
                 lap.mark(12);

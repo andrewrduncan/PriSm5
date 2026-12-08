@@ -69,6 +69,10 @@ impl Cmd {
         G::bind_set(self.0, at, layout, set)
     }
     #[inline]
+    pub fn push_bindings(self, at: BindPoint, layout: PipelineLayout, buffers: &[(u32, DescKind, BufferRange)], images: &[(u32, DescKind, &[ImageBinding])]) {
+        G::push_bindings(self.0, at, layout, buffers, images)
+    }
+    #[inline]
     pub fn push_constants(self, layout: PipelineLayout, stages: ShaderStages, offset: u32, data: &[u8]) {
         G::push_constants(self.0, layout, stages, offset, data)
     }

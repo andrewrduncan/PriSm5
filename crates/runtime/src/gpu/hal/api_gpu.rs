@@ -283,9 +283,9 @@ pub trait GpuBackend: super::Backend {
     type DescPool: Copy + Eq + Default + std::fmt::Debug + Send + Sync;
     type DescSet: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
     /// A range of a buffer bound to a shader (`buffer`, `offset`, `range` readable).
-    type BufferRange: Copy + std::fmt::Debug + Send + Sync;
+    type BufferRange: Copy + Default + std::fmt::Debug + Send + Sync;
     /// An image view or a sampler bound to a shader.
-    type ImageBinding: Copy + std::fmt::Debug + Send + Sync;
+    type ImageBinding: Copy + Default + std::fmt::Debug + Send + Sync;
 
     fn buffer_range(buf: Self::Buffer, offset: u64, range: u64) -> Self::BufferRange;
     fn image_binding(view: Self::ImageView) -> Self::ImageBinding;
