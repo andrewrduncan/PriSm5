@@ -585,7 +585,7 @@ fn translated_compute_stages() {
 }
 
 #[test]
-fn stubs_and_refusals() {
+fn refusals_and_draws_outside_passes() {
     let spirv = words(CHAIN);
     let st = [crate::gpu::hal::GfxStage { kind: StageKind::Geometry, spirv: &spirv, name: "gs".into() }];
     let gb = GfxBuild {
@@ -603,12 +603,12 @@ fn stubs_and_refusals() {
         code_fingerprint: 0,
         describe: &|| String::new(),
     };
-    assert!(M::build_graphics(&gb).unwrap_err().contains("not on Metal"));
+    assert!(M::build_graphics(&gb).unwrap_err().contains("without a vertex stage"));
     assert!(!M::checkpoints_on());
     // A layout with push constants only.
     let l = M::create_pipeline_layout(None, &[PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 16 }]).unwrap();
     M::destroy_pipeline_layout(l);
-    // Stubbed render commands record nothing and do not disturb the command buffer.
+    // Draw commands outside a render pass record nothing and do not disturb the command buffer.
     one_shot(|c| {
         M::set_viewport(c, Viewport::default());
         M::draw(c, 3, 1, 0, 0);

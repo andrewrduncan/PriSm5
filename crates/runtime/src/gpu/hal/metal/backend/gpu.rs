@@ -1,6 +1,6 @@
 //! `hal::GpuBackend` on Metal 4: compute pipelines, bindings, command buffers, transfers,
-//! barriers, timelines, fences and timestamps. Render passes, draws and graphics pipelines are
-//! stubs for now (they log once and do nothing; `create_graphics_pipeline` fails).
+//! barriers, timelines, fences and timestamps. Graphics pipelines, render passes and draws are in
+//! `render`.
 //!
 //! **Handles.** Every handle is an id into a handle table (`Table<Box<..>>`, the tables the
 //! resource part keeps its Metal objects in), 0 being null.
@@ -38,9 +38,9 @@
 //!
 //! **Synchronisation.** Timelines and fences are `MTLSharedEvent`s; a fence is an event and the
 //! value its last submission signals. `submit` commits the residency set, then queues the waits,
-//! the command buffers and the signals. Copy and compute queues are the main queue. Device loss is
-//! not detected (Metal 4 reports it through commit feedback blocks, which would need the `block2`
-//! crate as a direct dependency): waits time out instead.
+//! the command buffers and the signals. Copy and compute queues are the main queue. GPU errors come
+//! back through each commit's feedback block; after one, waits and `fence_status` return Err
+//! (device loss for the contract). Waits check for it every 100 ms.
 //!
 //! **Timestamps.** An `MTL4CounterHeap` of timestamps per query pool, written by the command
 //! buffer between encoders (Apple GPUs time at encoder boundaries; an encoder's own relaxed
@@ -159,7 +159,10 @@ unsafe impl Send for Compiled {}
 unsafe impl Sync for Compiled {}
 
 struct PipelineData {
-    compiled: Arc<Compiled>,
+    /// A compute pipeline.
+    compiled: Option<Arc<Compiled>>,
+    /// A graphics pipeline.
+    gfx: Option<Arc<render::Gfx>>,
     push_size: u32,
 }
 
@@ -211,16 +214,6 @@ static QUERY_POOLS: Table<Box<QueryPoolData>> = Table::new();
 
 fn insert<T>(t: &Table<Box<T>>, v: T, what: &str) -> Result<u64, String> {
     t.insert(Box::new(v), [0, 0]).map_err(|_| format!("too many {what}"))
-}
-
-/// Logs `what` the first time a stubbed command is recorded.
-macro_rules! stub {
-    ($what:expr) => {{
-        static ONCE: AtomicBool = AtomicBool::new(false);
-        if !ONCE.swap(true, Ordering::Relaxed) {
-            crate::warn!("metal: {} is not implemented yet (ignored)", $what);
-        }
-    }};
 }
 
 /// Logs a message the first time it comes up.
@@ -406,6 +399,8 @@ fn null_value(slot: &shader::Slot) -> u64 {
 enum Enc {
     None,
     Compute(Mtl<dyn MTL4ComputeCommandEncoder>),
+    /// The encoder of the current render pass (`Rec::pass`).
+    Render(Mtl<dyn MTL4RenderCommandEncoder>),
 }
 
 #[derive(Default)]
@@ -425,6 +420,15 @@ struct Rec {
     table: Mtl<dyn MTL4ArgumentTable>,
     /// Internal render passes (blits): arguments, a texture, a sampler.
     rtable: Mtl<dyn MTL4ArgumentTable>,
+    /// Draws: the vertex or mesh stage's argument buffer, push constants, a rect-list draw's
+    /// description and index buffer.
+    vtable: Mtl<dyn MTL4ArgumentTable>,
+    /// Draws: the pixel stage's argument buffer and push constants.
+    ftable: Mtl<dyn MTL4ArgumentTable>,
+    /// The render pass begun (`begin_rendering`), with or without its encoder open.
+    pass: Option<render::Pass>,
+    /// Graphics bindings and dynamic state.
+    gfx: render::GfxState,
     enc: Enc,
     /// Stages every barrier so far in this command buffer waited on (each new encoder starts
     /// with a queue barrier after them).
@@ -456,8 +460,12 @@ impl Rec {
         Ok(Rec {
             cb,
             alloc,
-            table: table(3, 0, 0)?,
+            table: table(5, 0, 0)?,
             rtable: table(2, 1, 1)?,
+            vtable: table(4, 0, 0)?,
+            ftable: table(2, 0, 0)?,
+            pass: None,
+            gfx: render::GfxState::default(),
             enc: Enc::None,
             barred: MTLStages::empty(),
             recording: false,
@@ -479,11 +487,17 @@ impl Rec {
         self.views.clear();
         self.compute = Binds::default();
         self.barred = MTLStages::empty();
+        self.pass = None;
+        self.gfx = render::GfxState::default();
     }
 
+    /// Ends the open encoder. A render pass stays begun: its next draw opens a new encoder that
+    /// loads what this one stored.
     fn close(&mut self) {
-        if let Enc::Compute(e) = std::mem::replace(&mut self.enc, Enc::None) {
-            e.endEncoding();
+        match std::mem::replace(&mut self.enc, Enc::None) {
+            Enc::Compute(e) => e.endEncoding(),
+            Enc::Render(e) => e.endEncoding(),
+            Enc::None => {}
         }
     }
 
@@ -809,17 +823,31 @@ impl GpuBackend for Metal {
         if d.subgroup32 && compiled.simd != 32 {
             return Err(format!("32-lane subgroups needed, the GPU's SIMD groups are {}", compiled.simd));
         }
-        insert(&PIPELINES, PipelineData { compiled, push_size: layout.push_size }, "pipelines").map(Pipeline)
+        insert(&PIPELINES, PipelineData { compiled: Some(compiled), gfx: None, push_size: layout.push_size }, "pipelines").map(Pipeline)
     }
     fn create_graphics_pipeline(_d: &GfxDesc<PipelineLayout>) -> Result<Pipeline, String> {
-        Err("not yet".into())
+        // (The core builds graphics pipelines through `build_graphics`.)
+        Err("Metal graphics pipelines are made by build_graphics".into())
     }
     fn build_graphics(b: &GfxBuild) -> Result<Built<Pipeline, PipelineLayout, BindLayout>, String> {
-        // (Geometry and tessellation stages are Vulkan's routes; Metal's is the mesh stage.)
-        if let Some(s) = b.stages.iter().find(|s| matches!(s.kind, StageKind::Geometry | StageKind::TessControl | StageKind::TessEval)) {
-            return Err(format!("{:?} stage {}: not on Metal (the mesh route replaces it)", s.kind, s.name));
+        let gfx = render::compile(b).map_err(|e| format!("{e} ({})", (b.describe)()))?;
+        let set_layout = Self::create_bind_layout(b.bindings, b.push_mode)?;
+        let layout = match Self::create_pipeline_layout(Some(set_layout), b.push_constants) {
+            Ok(l) => l,
+            Err(e) => {
+                Self::destroy_bind_layout(set_layout);
+                return Err(e);
+            }
+        };
+        let push_size = unsafe { PIPELINE_LAYOUTS.object(layout.0) }.map_or(0, |l| l.push_size);
+        match insert(&PIPELINES, PipelineData { compiled: None, gfx: Some(gfx), push_size }, "pipelines") {
+            Ok(p) => Ok(Built { pipeline: Pipeline(p), layout, set_layout, push: b.push_mode }),
+            Err(e) => {
+                Self::destroy_pipeline_layout(layout);
+                Self::destroy_bind_layout(set_layout);
+                Err(e)
+            }
         }
-        Err("not yet".into())
     }
     fn build_compute(b: &ComputeBuild) -> Result<Built<Pipeline, PipelineLayout, BindLayout>, String> {
         // Every translated program may be dispatched with a base (as on Vulkan, where it is built
@@ -970,11 +998,12 @@ impl GpuBackend for Metal {
     }
     fn fence_status(f: Fence) -> Result<bool, String> {
         let d = unsafe { FENCES.object(f.0) }.ok_or("status of a null fence")?;
+        lost()?;
         Ok(d.event.signaledValue() >= d.target.load(Ordering::Acquire))
     }
     fn wait_fence(f: Fence, timeout_ns: u64) -> Result<bool, String> {
         let d = unsafe { FENCES.object(f.0) }.ok_or("wait on a null fence")?;
-        Ok(d.event.waitUntilSignaledValue_timeoutMS(d.target.load(Ordering::Acquire), timeout_ms(timeout_ns)))
+        wait_event(&d.event, d.target.load(Ordering::Acquire), timeout_ns)
     }
     fn create_timeline(initial: u64) -> Result<Timeline, String> {
         let event = device().dev.newSharedEvent().ok_or("no shared event")?;
@@ -993,7 +1022,7 @@ impl GpuBackend for Metal {
     }
     fn wait_timeline(t: Timeline, v: u64, timeout_ns: u64) -> Result<bool, String> {
         let d = unsafe { TIMELINES.object(t.0) }.ok_or("wait on a null timeline")?;
-        Ok(d.event.waitUntilSignaledValue_timeoutMS(v, timeout_ms(timeout_ns)))
+        wait_event(&d.event, v, timeout_ns)
     }
     fn submit(_queue: Queue, cmds: &[Cmd], waits: &[(Timeline, u64, Wait)], signals: &[(Timeline, u64)], fence: Option<Fence>) -> Result<(), String> {
         // (Copy and compute queues are the main queue: every submission is a main one.)
@@ -1091,13 +1120,25 @@ impl GpuBackend for Metal {
         let (Some(after), Some(before)) = (stages(src, true), stages(dst, false)) else { return };
         let mut r = rec(cmd);
         r.barred |= after;
-        if let Enc::Compute(e) = &r.enc {
-            let inner = after & COMPUTE_STAGES;
-            let b = if (before & COMPUTE_STAGES).is_empty() { COMPUTE_STAGES } else { before & COMPUTE_STAGES };
-            if !inner.is_empty() {
-                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, MTL4VisibilityOptions::Device);
+        match &r.enc {
+            Enc::Compute(e) => {
+                let inner = after & COMPUTE_STAGES;
+                let b = if (before & COMPUTE_STAGES).is_empty() { COMPUTE_STAGES } else { before & COMPUTE_STAGES };
+                if !inner.is_empty() {
+                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, MTL4VisibilityOptions::Device);
+                }
+                e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
             }
-            e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
+            Enc::Render(e) => {
+                // (Inside a render pass: Vulkan allows only self-dependencies there.)
+                let inner = after & RENDER_STAGES;
+                let b = if (before & RENDER_STAGES).is_empty() { RENDER_STAGES } else { before & RENDER_STAGES };
+                if !inner.is_empty() {
+                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, MTL4VisibilityOptions::Device);
+                }
+                e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
+            }
+            Enc::None => {}
         }
     }
     fn copy_buffer(cmd: Cmd, src: Buffer, dst: Buffer, regions: &[BufferCopy]) {
@@ -1338,37 +1379,50 @@ impl GpuBackend for Metal {
     }
 
     fn bind_pipeline(cmd: Cmd, at: BindPoint, p: Pipeline) {
-        if at == BindPoint::Graphics {
-            stub!("binding graphics pipelines");
-            return;
-        }
         let Some(d) = (unsafe { PIPELINES.object(p.0) }) else { return };
         let mut r = rec(cmd);
-        // A fresh pipeline starts a new pushed set (the core pushes it whole).
-        r.compute.pipeline = Some(d.compiled.clone());
-        r.compute.pushed.clear();
-        r.compute.pushed_layout = 0;
+        match at {
+            BindPoint::Compute => {
+                let Some(c) = &d.compiled else {
+                    once!("metal: a graphics pipeline bound for compute; ignored");
+                    return;
+                };
+                // A fresh pipeline starts a new pushed set (the core pushes it whole).
+                r.compute.pipeline = Some(c.clone());
+                r.compute.pushed.clear();
+                r.compute.pushed_layout = 0;
+            }
+            BindPoint::Graphics => {
+                let Some(g) = &d.gfx else {
+                    once!("metal: a compute pipeline bound for graphics; ignored");
+                    return;
+                };
+                r.gfx.bind(g.clone());
+            }
+        }
     }
     fn bind_set(cmd: Cmd, at: BindPoint, _layout: PipelineLayout, set: DescSet) {
-        if at == BindPoint::Compute {
-            rec(cmd).compute.set = set.0;
+        let mut r = rec(cmd);
+        match at {
+            BindPoint::Compute => r.compute.set = set.0,
+            BindPoint::Graphics => r.gfx.binds.set = set.0,
         }
     }
     fn push_bindings(cmd: Cmd, at: BindPoint, layout: PipelineLayout, buffers: &[(u32, DescKind, BufferRange)], images: &[(u32, DescKind, &[ImageBinding])]) {
-        if at != BindPoint::Compute {
-            return;
-        }
-        let mut r = rec(cmd);
-        r.compute.set = 0;
+        let mut g = rec(cmd);
+        let r = &mut *g;
+        let b = match at {
+            BindPoint::Compute => &mut r.compute,
+            BindPoint::Graphics => &mut r.gfx.binds,
+        };
+        b.set = 0;
         // Only the bindings that changed since the last push of this layout come: merged into
         // the kept ones (another layout starts a new set).
-        if r.compute.pushed_layout != layout.0 {
-            r.compute.pushed.clear();
-            r.compute.pushed_layout = layout.0;
+        if b.pushed_layout != layout.0 {
+            b.pushed.clear();
+            b.pushed_layout = layout.0;
         }
-        let mut v = std::mem::take(&mut r.compute.pushed);
-        write_values(&mut v, buffers, images);
-        r.compute.pushed = v;
+        write_values(&mut b.pushed, buffers, images);
     }
     fn push_constants(cmd: Cmd, _layout: PipelineLayout, _stages: ShaderStages, offset: u32, data: &[u8]) {
         let o = offset as usize;
@@ -1391,99 +1445,107 @@ impl GpuBackend for Metal {
         }
     }
 
-    fn begin_rendering(_cmd: Cmd, _d: &RenderingDesc<ImageView>) {
-        stub!("begin_rendering");
+    fn begin_rendering(cmd: Cmd, d: &RenderingDesc<ImageView>) {
+        render::begin(&mut rec(cmd), d);
     }
-    fn end_rendering(_cmd: Cmd) {
-        stub!("end_rendering");
+    fn end_rendering(cmd: Cmd) {
+        let mut r = rec(cmd);
+        r.close();
+        r.pass = None;
     }
-    fn clear_attachments(_cmd: Cmd, _clears: &[ClearAttachment], _rects: &[Rect]) {
-        stub!("clear_attachments");
+    fn clear_attachments(cmd: Cmd, clears: &[ClearAttachment], rects: &[Rect]) {
+        render::clear_attachments(&mut rec(cmd), clears, rects);
     }
-    fn set_viewport(_cmd: Cmd, _v: Viewport) {
-        stub!("set_viewport");
+    fn set_viewport(cmd: Cmd, v: Viewport) {
+        rec(cmd).gfx.set(|g| g.viewport = Some(v));
     }
-    fn set_scissor(_cmd: Cmd, _r: Rect) {
-        stub!("set_scissor");
+    fn set_scissor(cmd: Cmd, r: Rect) {
+        rec(cmd).gfx.set(|g| g.scissor = Some(r));
     }
-    fn set_cull_mode(_cmd: Cmd, _c: CullMode) {
-        stub!("set_cull_mode");
+    fn set_cull_mode(cmd: Cmd, c: CullMode) {
+        rec(cmd).gfx.set(|g| g.cull = c);
     }
-    fn set_front_face(_cmd: Cmd, _f: FrontFace) {
-        stub!("set_front_face");
+    fn set_front_face(cmd: Cmd, f: FrontFace) {
+        rec(cmd).gfx.set(|g| g.front = f);
     }
-    fn set_topology(_cmd: Cmd, _t: Topology) {
-        stub!("set_topology");
+    fn set_topology(cmd: Cmd, t: Topology) {
+        rec(cmd).gfx.topology = t;
     }
-    fn set_primitive_restart(_cmd: Cmd, _on: bool) {
-        stub!("set_primitive_restart");
+    fn set_primitive_restart(cmd: Cmd, on: bool) {
+        // (Metal restarts strips at the all-ones index always; lists ignore it, as on Vulkan.)
+        rec(cmd).gfx.restart = on;
     }
-    fn set_rasterizer_discard(_cmd: Cmd, _on: bool) {
-        stub!("set_rasterizer_discard");
+    fn set_rasterizer_discard(cmd: Cmd, on: bool) {
+        rec(cmd).gfx.discard = on;
     }
-    fn set_depth_test(_cmd: Cmd, _on: bool) {
-        stub!("set_depth_test");
+    fn set_depth_test(cmd: Cmd, on: bool) {
+        rec(cmd).gfx.set(|g| g.ds.test = on);
     }
-    fn set_depth_write(_cmd: Cmd, _on: bool) {
-        stub!("set_depth_write");
+    fn set_depth_write(cmd: Cmd, on: bool) {
+        rec(cmd).gfx.set(|g| g.ds.write = on);
     }
-    fn set_depth_compare(_cmd: Cmd, _op: CompareOp) {
-        stub!("set_depth_compare");
+    fn set_depth_compare(cmd: Cmd, op: CompareOp) {
+        rec(cmd).gfx.set(|g| g.ds.compare = op);
     }
-    fn set_depth_bias_enable(_cmd: Cmd, _on: bool) {
-        stub!("set_depth_bias_enable");
+    fn set_depth_bias_enable(cmd: Cmd, on: bool) {
+        rec(cmd).gfx.set(|g| g.bias_on = on);
     }
-    fn set_depth_bias(_cmd: Cmd, _constant: f32, _clamp: f32, _slope: f32) {
-        stub!("set_depth_bias");
+    fn set_depth_bias(cmd: Cmd, constant: f32, clamp: f32, slope: f32) {
+        rec(cmd).gfx.set(|g| g.bias = [constant, clamp, slope]);
     }
-    fn set_depth_bounds_enable(_cmd: Cmd, _on: bool) {
-        stub!("set_depth_bounds_enable");
+    fn set_depth_bounds_enable(cmd: Cmd, on: bool) {
+        rec(cmd).gfx.set(|g| g.bounds_on = on);
     }
-    fn set_depth_bounds(_cmd: Cmd, _min: f32, _max: f32) {
-        stub!("set_depth_bounds");
+    fn set_depth_bounds(cmd: Cmd, min: f32, max: f32) {
+        rec(cmd).gfx.set(|g| g.bounds = [min, max]);
     }
-    fn set_stencil_test(_cmd: Cmd, _on: bool) {
-        stub!("set_stencil_test");
+    fn set_stencil_test(cmd: Cmd, on: bool) {
+        rec(cmd).gfx.set(|g| g.ds.stencil = on);
     }
-    fn set_stencil_op(_cmd: Cmd, _face: StencilFace, _fail: StencilOp, _pass: StencilOp, _depth_fail: StencilOp, _compare: CompareOp) {
-        stub!("set_stencil_op");
+    fn set_stencil_op(cmd: Cmd, face: StencilFace, fail: StencilOp, pass: StencilOp, depth_fail: StencilOp, compare: CompareOp) {
+        rec(cmd).gfx.set(|g| {
+            let f = &mut g.ds.faces[face as usize];
+            (f.fail, f.pass, f.depth_fail, f.compare) = (fail, pass, depth_fail, compare);
+        });
     }
-    fn set_stencil_compare_mask(_cmd: Cmd, _face: StencilFace, _mask: u32) {
-        stub!("set_stencil_compare_mask");
+    fn set_stencil_compare_mask(cmd: Cmd, face: StencilFace, mask: u32) {
+        rec(cmd).gfx.set(|g| g.ds.faces[face as usize].read_mask = mask as u8);
     }
-    fn set_stencil_write_mask(_cmd: Cmd, _face: StencilFace, _mask: u32) {
-        stub!("set_stencil_write_mask");
+    fn set_stencil_write_mask(cmd: Cmd, face: StencilFace, mask: u32) {
+        rec(cmd).gfx.set(|g| g.ds.faces[face as usize].write_mask = mask as u8);
     }
-    fn set_stencil_reference(_cmd: Cmd, _face: StencilFace, _reference: u32) {
-        stub!("set_stencil_reference");
+    fn set_stencil_reference(cmd: Cmd, face: StencilFace, reference: u32) {
+        rec(cmd).gfx.set(|g| g.reference[face as usize] = reference);
     }
-    fn set_blend_constants(_cmd: Cmd, _c: [f32; 4]) {
-        stub!("set_blend_constants");
+    fn set_blend_constants(cmd: Cmd, c: [f32; 4]) {
+        rec(cmd).gfx.set(|g| g.blend = c);
     }
-    fn set_line_width(_cmd: Cmd, _w: f32) {
-        stub!("set_line_width");
+    fn set_line_width(_cmd: Cmd, w: f32) {
+        if w != 1.0 {
+            once!("metal: wide lines ({w}) are not supported; drawn 1 pixel wide");
+        }
     }
 
-    fn bind_index_buffer(_cmd: Cmd, _buf: Buffer, _offset: u64, _ty: IndexType) {
-        stub!("bind_index_buffer");
+    fn bind_index_buffer(cmd: Cmd, buf: Buffer, offset: u64, ty: IndexType) {
+        rec(cmd).gfx.index = Some((buf, offset, ty));
     }
-    fn draw(_cmd: Cmd, _vertices: u32, _instances: u32, _first_vertex: u32, _first_instance: u32) {
-        stub!("draw");
+    fn draw(cmd: Cmd, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+        render::draw(&mut rec(cmd), render::Call::Direct { count: vertices, instances, first: first_vertex, vertex_offset: 0, first_instance, indexed: false });
     }
-    fn draw_indexed(_cmd: Cmd, _indices: u32, _instances: u32, _first_index: u32, _vertex_offset: i32, _first_instance: u32) {
-        stub!("draw_indexed");
+    fn draw_indexed(cmd: Cmd, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
+        render::draw(&mut rec(cmd), render::Call::Direct { count: indices, instances, first: first_index, vertex_offset, first_instance, indexed: true });
     }
-    fn draw_indirect(_cmd: Cmd, _buf: Buffer, _offset: u64, _count: u32, _stride: u32) {
-        stub!("draw_indirect");
+    fn draw_indirect(cmd: Cmd, buf: Buffer, offset: u64, count: u32, stride: u32) {
+        render::draw(&mut rec(cmd), render::Call::Indirect { args: (buf, offset), stride, max: count, count: None, indexed: false });
     }
-    fn draw_indexed_indirect(_cmd: Cmd, _buf: Buffer, _offset: u64, _count: u32, _stride: u32) {
-        stub!("draw_indexed_indirect");
+    fn draw_indexed_indirect(cmd: Cmd, buf: Buffer, offset: u64, count: u32, stride: u32) {
+        render::draw(&mut rec(cmd), render::Call::Indirect { args: (buf, offset), stride, max: count, count: None, indexed: true });
     }
-    fn draw_indirect_count(_cmd: Cmd, _buf: Buffer, _offset: u64, _count_buf: Buffer, _count_offset: u64, _max: u32, _stride: u32) {
-        stub!("draw_indirect_count");
+    fn draw_indirect_count(cmd: Cmd, buf: Buffer, offset: u64, count_buf: Buffer, count_offset: u64, max: u32, stride: u32) {
+        render::draw(&mut rec(cmd), render::Call::Indirect { args: (buf, offset), stride, max, count: Some((count_buf, count_offset)), indexed: false });
     }
-    fn draw_indexed_indirect_count(_cmd: Cmd, _buf: Buffer, _offset: u64, _count_buf: Buffer, _count_offset: u64, _max: u32, _stride: u32) {
-        stub!("draw_indexed_indirect_count");
+    fn draw_indexed_indirect_count(cmd: Cmd, buf: Buffer, offset: u64, count_buf: Buffer, count_offset: u64, max: u32, stride: u32) {
+        render::draw(&mut rec(cmd), render::Call::Indirect { args: (buf, offset), stride, max, count: Some((count_buf, count_offset)), indexed: true });
     }
 
     fn write_timestamp(cmd: Cmd, pool: QueryPool, index: u32) {
@@ -1565,7 +1627,7 @@ impl GpuBackend for Metal {
         }
     }
     fn checkpoints_on() -> bool {
-        // (No GPU checkpoints on Metal: device loss is not detected yet either.)
+        // (No GPU checkpoints on Metal.)
         false
     }
     fn checkpoint(_cmd: Cmd, _kind: u64, _value: u64) {}
@@ -1586,12 +1648,46 @@ fn command_buffers(cmds: &[Cmd]) -> Result<Vec<Mtl<dyn MTL4CommandBuffer>>, Stri
         .collect()
 }
 
-fn commit(cbs: &[Mtl<dyn MTL4CommandBuffer>]) {
-    if !cbs.is_empty() {
-        let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
-        unsafe { device().queue.commit_count(NonNull::new(ptrs.as_ptr() as *mut _).unwrap(), ptrs.len()) };
+/// The first GPU error a commit's feedback reported (device loss for the contract: Metal 4 reports
+/// faults, timeouts and resets of a command buffer's work here).
+static LOST: Mutex<Option<String>> = Mutex::new(None);
+
+/// Err once the GPU reported an error.
+fn lost() -> Result<(), String> {
+    match &*LOST.lock().unwrap() {
+        Some(e) => Err(format!("GPU error: {e}")),
+        None => Ok(()),
     }
 }
+
+fn commit(cbs: &[Mtl<dyn MTL4CommandBuffer>]) {
+    if cbs.is_empty() {
+        return;
+    }
+    static OPTIONS: OnceLock<Feedback> = OnceLock::new();
+    let opts = OPTIONS.get_or_init(|| {
+        let o = objc2_metal::MTL4CommitOptions::new();
+        let handler = block2::RcBlock::new(|fb: NonNull<ProtocolObject<dyn objc2_metal::MTL4CommitFeedback>>| {
+            use objc2_metal::MTL4CommitFeedback;
+            // SAFETY: Metal passes a live feedback object.
+            let fb = unsafe { fb.as_ref() };
+            if let Some(e) = fb.error() {
+                let msg = format!("{} (code {})", e.localizedDescription(), e.code());
+                crate::warn!("metal: GPU error in a submission: {msg}");
+                LOST.lock().unwrap().get_or_insert(msg);
+            }
+        });
+        unsafe { o.addFeedbackHandler(block2::RcBlock::as_ptr(&handler)) };
+        Feedback(o, handler)
+    });
+    let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
+    unsafe { device().queue.commit_count_options(NonNull::new(ptrs.as_ptr() as *mut _).unwrap(), ptrs.len(), &opts.0) };
+}
+
+/// The commit options with the feedback handler (kept: Metal copies the block when it is added).
+struct Feedback(Retained<objc2_metal::MTL4CommitOptions>, block2::RcBlock<dyn Fn(NonNull<ProtocolObject<dyn objc2_metal::MTL4CommitFeedback>>)>);
+unsafe impl Send for Feedback {}
+unsafe impl Sync for Feedback {}
 
 fn timeline_event(t: Timeline) -> Result<&'static ProtocolObject<dyn objc2_metal::MTLEvent>, String> {
     // SAFETY: the core keeps timelines alive while it submits with them.
@@ -1627,6 +1723,25 @@ fn signal_fence(fence: Option<Fence>) -> Result<(), String> {
     Ok(())
 }
 
+/// Waits for `event` to reach `v`, in slices so that a GPU error ends a long wait: Ok(false) after
+/// `timeout_ns`, Err once the GPU reported an error.
+fn wait_event(event: &ProtocolObject<dyn MTLSharedEvent>, v: u64, timeout_ns: u64) -> Result<bool, String> {
+    const SLICE_MS: u64 = 100;
+    let mut left = timeout_ms(timeout_ns);
+    loop {
+        lost()?;
+        let t = left.min(SLICE_MS);
+        if event.waitUntilSignaledValue_timeoutMS(v, t) {
+            return Ok(true);
+        }
+        if left <= SLICE_MS {
+            lost()?;
+            return Ok(false);
+        }
+        left = left.saturating_sub(SLICE_MS);
+    }
+}
+
 fn timeout_ms(ns: u64) -> u64 {
     if ns == u64::MAX { u64::MAX } else { ns.div_ceil(1_000_000) }
 }
@@ -1659,6 +1774,38 @@ fn write_values(v: &mut Values, buffers: &[(u32, DescKind, BufferRange)], images
     }
 }
 
+/// A stage's argument buffer in the ring, in its layout (`shader::reflect`), from the bound set or
+/// the pushed values; `extra` overrides bindings (the mesh route's draw description); null or
+/// missing bindings get stand-ins. None for a stage with no bindings.
+fn write_args(ring: &mut Ring, layout: &shader::Layout, b: &Binds, extra: &[(u32, u64)]) -> Option<u64> {
+    if layout.size == 0 {
+        return None;
+    }
+    let a = ring.alloc(layout.size as u64, RING_ALIGN);
+    let words = a.ptr as *mut u64;
+    // SAFETY: the core keeps bound sets alive until the command buffer completes.
+    let set_values = if b.set != 0 { unsafe { DESC_SETS.object(b.set) }.map(|s| s.values.lock().unwrap()) } else { None };
+    let values: &Values = match &set_values {
+        Some(g) => g,
+        None => &b.pushed,
+    };
+    for slot in &layout.slots {
+        if let Some(&(_, v)) = extra.iter().find(|x| x.0 == slot.binding) {
+            unsafe { words.add(slot.offset as usize / 8).write(v) };
+            continue;
+        }
+        let vals = values.binary_search_by_key(&slot.binding, |e| e.0).ok().map(|i| &values[i].1[..]).unwrap_or(&[]);
+        for k in 0..slot.count as usize {
+            let v = match vals.get(k) {
+                Some(&v) if v != 0 => v,
+                _ => null_value(slot),
+            };
+            unsafe { words.add(slot.offset as usize / 8 + k).write(v) };
+        }
+    }
+    Some(a.gpu)
+}
+
 /// A dispatch of `count` workgroups from `base` (or indirect arguments at `indirect`).
 fn dispatch_at(cmd: Cmd, base: [u32; 3], count: [u32; 3], indirect: Option<u64>) {
     if indirect.is_none() && count.contains(&0) {
@@ -1671,28 +1818,9 @@ fn dispatch_at(cmd: Cmd, base: [u32; 3], count: [u32; 3], indirect: Option<u64>)
     };
     let e = r.compute();
     // The argument buffer, in the pipeline's layout.
-    if p.layout.size > 0 {
-        let a = r.ring.alloc(p.layout.size as u64, RING_ALIGN);
-        let words = a.ptr as *mut u64;
-        let set = r.compute.set;
-        // SAFETY: the core keeps bound sets alive until the command buffer completes.
-        let set_values = if set != 0 { unsafe { DESC_SETS.object(set) }.map(|s| s.values.lock().unwrap()) } else { None };
-        let values: &Values = match &set_values {
-            Some(g) => g,
-            None => &r.compute.pushed,
-        };
-        for slot in &p.layout.slots {
-            let vals = values.binary_search_by_key(&slot.binding, |e| e.0).ok().map(|i| &values[i].1[..]).unwrap_or(&[]);
-            for k in 0..slot.count as usize {
-                let v = match vals.get(k) {
-                    Some(&v) if v != 0 => v,
-                    _ => null_value(slot),
-                };
-                unsafe { words.add(slot.offset as usize / 8 + k).write(v) };
-            }
-        }
-        drop(set_values);
-        unsafe { r.table.setAddress_atIndex(a.gpu, shader::ARGUMENT_BUFFER_INDEX as usize) };
+    let r = &mut *r;
+    if let Some(a) = write_args(&mut r.ring, &p.layout, &r.compute, &[]) {
+        unsafe { r.table.setAddress_atIndex(a, shader::ARGUMENT_BUFFER_INDEX as usize) };
     }
     if p.push_constants {
         let push = r.push;
@@ -1715,6 +1843,8 @@ fn dispatch_at(cmd: Cmd, base: [u32; 3], count: [u32; 3], indirect: Option<u64>)
         None => e.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: count[0] as usize, height: count[1] as usize, depth: count[2] as usize }, p.local),
     }
 }
+
+mod render;
 
 #[cfg(test)]
 mod tests;
