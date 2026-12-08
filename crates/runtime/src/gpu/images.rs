@@ -6927,11 +6927,18 @@ impl Images {
                 let fresh = !map.contains_key(&(b, n));
                 let ph = map.entry((b, n)).or_insert_with(|| (0..npages).map(|p| page_hash(b, n, p)).collect());
                 if !fresh {
-                    for p in (s..npages).step_by(SLICES) {
-                        let h = page_hash(b, n, p);
-                        if h != ph[p] {
-                            ph[p] = h;
-                            changed_pages.push((b + 4096 * p as u64, 4096.min(b + n - (b + 4096 * p as u64))));
+                    // This frame's slice tells whether the texture changed; once it did, every page
+                    // is compared, so the upload covers all of the change (a movie frame rewrites
+                    // most pages: the slice alone left the rest of the frame stale, blocks of the
+                    // last frame over the new one).
+                    let sampled = (s..npages).step_by(SLICES).any(|p| page_hash(b, n, p) != ph[p]);
+                    if sampled {
+                        for p in 0..npages {
+                            let h = page_hash(b, n, p);
+                            if h != ph[p] {
+                                ph[p] = h;
+                                changed_pages.push((b + 4096 * p as u64, 4096.min(b + n - (b + 4096 * p as u64))));
+                            }
                         }
                     }
                 }
