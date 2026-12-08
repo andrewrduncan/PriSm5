@@ -2225,7 +2225,7 @@ impl Batched {
             }
             Err(e) => {
                 if super::exec::lose_device() {
-                    crate::error!("images: batched uploads' submit failed: {e}; GPU execution stops; checkpoints: {}", super::vk::checkpoint_report());
+                    crate::error!("images: batched uploads' submit failed: {e}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
                 }
                 free_batched(held);
                 hal::reset(cmd).ok();
@@ -3439,7 +3439,7 @@ fn upload_barrier(cmd: hal::CmdBuffer, image: hal::Image, first: bool) {
 /// barriers around it.
 fn record_upload(cmd: hal::CmdBuffer, image: hal::Image, first: bool, buf: hal::Buffer, regions: &[hal::BufferImageCopy], base: u64) {
     {
-        super::vk::checkpoint(cmd, super::vk::mark::UPLOAD, base);
+        hal::checkpoint(cmd, hal::mark::UPLOAD, base);
         upload_barrier(cmd, image, first);
         hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, hal::Layout::General, regions);
         let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
@@ -4248,7 +4248,7 @@ impl Images {
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("earlier texture uploads ({} in flight, {} MiB)", self.inflight.len(), bytes >> 20));
                 if let Err(e) = r {
                     if super::exec::lose_device() {
-                        crate::error!("images: upload failed: {e}; GPU execution stops; checkpoints: {}", super::vk::checkpoint_report());
+                        crate::error!("images: upload failed: {e}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
                     }
                 }
             }
@@ -4346,7 +4346,7 @@ impl Images {
                 Ok(()) => self.inflight.push_back((cmd, fence, qp, s)),
                 Err(e) => {
                     if super::exec::lose_device() {
-                        crate::error!("images: submit failed: {e}; GPU execution stops; checkpoints: {}", super::vk::checkpoint_report());
+                        crate::error!("images: submit failed: {e}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
                     }
                     hal::reset(cmd).ok();
                     self.spare_cmds.push((cmd, fence, qp));
@@ -4386,13 +4386,13 @@ impl Images {
                     }
                     if let Err(e) = r {
                         if super::exec::lose_device() {
-                            crate::error!("images: upload/transition failed: {e}; GPU execution stops; checkpoints: {}", super::vk::checkpoint_report());
+                            crate::error!("images: upload/transition failed: {e}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
                         }
                     }
                 }
                 Err(e) => {
                     if super::exec::lose_device() {
-                        crate::error!("images: submit failed: {e}; GPU execution stops; checkpoints: {}", super::vk::checkpoint_report());
+                        crate::error!("images: submit failed: {e}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
                     }
                 }
             }
@@ -4888,7 +4888,7 @@ impl Images {
             }
         };
         let record = |cmd: hal::CmdBuffer| unsafe {
-            super::vk::checkpoint(cmd, super::vk::mark::UPLOAD, base);
+            hal::checkpoint(cmd, hal::mark::UPLOAD, base);
             upload_barrier(cmd, image, first);
             if on_copy.is_none() {
                 record_copies(cmd);
@@ -5327,7 +5327,7 @@ impl Images {
             .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: key.layers });
         let base = t.base;
         self.one_shot(|cmd| {
-            super::vk::checkpoint(cmd, super::vk::mark::UPLOAD, base);
+            hal::checkpoint(cmd, hal::mark::UPLOAD, base);
             upload_barrier(cmd, image, first);
             hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, hal::Layout::General, &[region]);
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
@@ -5459,7 +5459,7 @@ impl Images {
             let base = t.base;
             let was_first = first;
             let record = |cmd: hal::CmdBuffer| unsafe {
-                super::vk::checkpoint(cmd, super::vk::mark::UPLOAD, base);
+                hal::checkpoint(cmd, hal::mark::UPLOAD, base);
                 upload_barrier(cmd, image, was_first);
                 if on_copy.is_none() {
                     record_copies(cmd);

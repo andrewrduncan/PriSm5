@@ -378,3 +378,37 @@ pub fn wait_timeline(t: Timeline, v: u64, timeout_ns: u64) -> Result<bool, Strin
 pub fn submit(queue: Queue, cmds: &[CmdBuffer], waits: &[(Timeline, u64, Wait)], signals: &[(Timeline, u64)], fence: Option<Fence>) -> Result<(), String> {
     G::submit(queue, cmds, waits, signals, fence)
 }
+
+// ---- diagnostics ----
+
+pub fn labels_on() -> bool {
+    G::labels_on()
+}
+pub fn label_begin(cmd: CmdBuffer, name: &str) {
+    G::label_begin(cmd, name)
+}
+pub fn label_end(cmd: CmdBuffer) {
+    G::label_end(cmd)
+}
+pub fn checkpoints_on() -> bool {
+    G::checkpoints_on()
+}
+/// A marker (`mark` kind, value) the GPU passes; read back after a device loss.
+pub fn checkpoint(cmd: CmdBuffer, kind: u64, value: u64) {
+    G::checkpoint(cmd, kind, value)
+}
+pub fn checkpoint_report() -> String {
+    G::checkpoint_report()
+}
+
+/// Checkpoint kinds (`checkpoint`).
+pub mod mark {
+    pub const DISPATCH: u64 = 1;
+    pub const DRAW: u64 = 2;
+    pub const SHADOW_IN: u64 = 3;
+    pub const SHADOW_OUT: u64 = 4;
+    pub const UPLOAD: u64 = 5;
+    pub const BATCH: u64 = 6;
+    /// A GPU-resolved draw run's multi-draw, by its number (`exec::draw`'s run log).
+    pub const RUN: u64 = 7;
+}

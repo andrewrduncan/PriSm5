@@ -553,6 +553,24 @@ impl GpuBackend for Vulkan {
     fn write_timestamp(cmd: vk::CommandBuffer, pool: vk::QueryPool, index: u32) {
         unsafe { ctx().device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, index) };
     }
+    fn labels_on() -> bool {
+        crate::gpu::vk::labels_on()
+    }
+    fn label_begin(cmd: vk::CommandBuffer, name: &str) {
+        crate::gpu::vk::label_begin(cmd, name)
+    }
+    fn label_end(cmd: vk::CommandBuffer) {
+        crate::gpu::vk::label_end(cmd)
+    }
+    fn checkpoints_on() -> bool {
+        crate::gpu::vk::checkpoints_on()
+    }
+    fn checkpoint(cmd: vk::CommandBuffer, kind: u64, value: u64) {
+        crate::gpu::vk::checkpoint(cmd, kind, value)
+    }
+    fn checkpoint_report() -> String {
+        crate::gpu::vk::checkpoint_report()
+    }
     fn reset_queries(cmd: vk::CommandBuffer, pool: vk::QueryPool, first: u32, n: u32) {
         unsafe { ctx().device.cmd_reset_query_pool(cmd, pool, first, n) };
     }

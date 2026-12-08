@@ -5644,7 +5644,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
     let _replay = replay_completion::enter(specs.iter().map(|s| s.0).max());
     let fail = |e: String, name: &str| {
         if lose_device() {
-            crate::error!("gpu[{name}]: {e}; GPU execution stops; checkpoints: {}", super::vk::checkpoint_report());
+            crate::error!("gpu[{name}]: {e}; GPU execution stops; checkpoints: {}", hal::checkpoint_report());
         }
     };
     let plain = |s: &SubmitSpec| s.xpre.is_none() && !s.on_c && s.cpu_wait == 0;
@@ -7726,7 +7726,7 @@ fn releaser_thread(q: usize) {
             FENCE_NS.fetch_add(tf.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if !ok && lose_device() {
                 let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
-                crate::error!("gpu[{}]: waiting for GPU work: {why}; GPU execution stops (batch #{}: shaders {}; {}); checkpoints: {}", r.name, r.seq, list.join(" "), ops_line(&r.ops), super::vk::checkpoint_report());
+                crate::error!("gpu[{}]: waiting for GPU work: {why}; GPU execution stops (batch #{}: shaders {}; {}); checkpoints: {}", r.name, r.seq, list.join(" "), ops_line(&r.ops), hal::checkpoint_report());
                 // (`DS_GPU_CHECKPOINTS=1`: the GPU-resolved runs the checkpoints' run numbers
                 // refer to.)
                 let runs = draw::run_log_report();
@@ -15533,8 +15533,8 @@ impl Exec {
             if bq != hal::QueryPool::default() {
                 hal::Cmd::raw(pre).write_timestamp(bq, BQ_PRE + 1);
             }
-            if super::vk::labels_on() {
-                super::vk::label_end(pre);
+            if hal::labels_on() {
+                hal::label_end(pre);
             }
             hal::end(pre).ok();
         }
@@ -17293,7 +17293,7 @@ impl Exec {
         if !self.recording {
             return Ok(false);
         }
-        if super::vk::labels_on() {
+        if hal::labels_on() {
             let l = format!("{} fill {len:#x}", self.name);
             self.label(&l);
         }
@@ -18410,8 +18410,8 @@ impl Exec {
                 }
             }
             // The whole prologue is one label range (`DS_GPU_LABELS`).
-            if super::vk::labels_on() {
-                super::vk::label_begin(pre, &format!("{} prologue", self.name));
+            if hal::labels_on() {
+                hal::label_begin(pre, &format!("{} prologue", self.name));
             }
             // After all earlier submitted work (`tune skip_barriers` 128:
             // left out, timing only). (Marked for merged prologues.)
@@ -18751,7 +18751,7 @@ impl Exec {
             return false;
         }
         self.gpu_writes_open = true;
-        if super::vk::labels_on() {
+        if hal::labels_on() {
             let l = format!("{} cp write", self.name);
             self.label(&l);
         }
@@ -18962,7 +18962,7 @@ impl Exec {
     /// or draw's program, or work of ours: merges, CP writes, timestamp
     /// stores, fills). Only while a batch is being recorded.
     pub(super) fn label(&mut self, name: &str) {
-        if !self.recording || !super::vk::labels_on() {
+        if !self.recording || !hal::labels_on() {
             return;
         }
         // (Not `cmd()`: a label is no recorded work, so a batched program's
@@ -18970,16 +18970,16 @@ impl Exec {
         // dispatch's time then shows under its first command's label.)
         let cmd = self.slots[self.cur].cmd;
         if self.label_open {
-            super::vk::label_end(cmd);
+            hal::label_end(cmd);
         }
-        super::vk::label_begin(cmd, name);
+        hal::label_begin(cmd, name);
         self.label_open = true;
     }
 
     /// Ends the open label before the batch's command buffer ends.
     fn label_close(&mut self) {
         if std::mem::take(&mut self.label_open) && self.recording {
-            super::vk::label_end(self.cmd());
+            hal::label_end(self.cmd());
         }
     }
 
@@ -19027,13 +19027,13 @@ impl Exec {
         let (flush, keep): (Vec<Shadow>, Vec<Shadow>) = std::mem::take(&mut self.resident).into_iter().partition(hit);
         self.resident = keep;
         let n = flush.len();
-        if super::vk::labels_on() {
+        if hal::labels_on() {
             let l = format!("{} merges ({n})", self.name);
             self.label(&l);
         }
         // The dispatches' writes to the working copies come first.
         self.end_rendering_then_barrier();
-        super::vk::checkpoint(self.cmd(), super::vk::mark::SHADOW_OUT, 0);
+        hal::checkpoint(self.cmd(), hal::mark::SHADOW_OUT, 0);
         let merge = if shadow_merge() { Some(merge_pipe()?) } else { None };
         // Diagnosis (`tune skip_copies 2`): the merges left out (timing only).
         // 16/32/64: only those of windows of at least 1 MiB / 256 KiB to 1 MiB
@@ -22739,7 +22739,7 @@ impl Exec {
         if self.stopped {
             return Err(STOPPED.into());
         }
-        if super::vk::labels_on() {
+        if hal::labels_on() {
             let l = format!("{} cs {:#x}{}", self.name, p.addr, if indirect.is_some() { " indirect" } else { "" });
             self.label(&l);
         }
@@ -22840,7 +22840,7 @@ impl Exec {
         self.ops[OP_SHADOWS_IN] += fresh.len() as u64;
         self.ops[OP_SHADOW_BYTES] += fresh.iter().map(|s| s.range).sum::<u64>();
         if !fresh.is_empty() && super::tune::skip_copies() & 1 == 0 {
-            super::vk::checkpoint(self.cmd(), super::vk::mark::SHADOW_IN, p.addr);
+            hal::checkpoint(self.cmd(), hal::mark::SHADOW_IN, p.addr);
             // Shadows get the guest data first (earlier writes are ordered by
             // the title's synchronization, or the barrier after every
             // dispatch without lazy barriers).
@@ -22955,8 +22955,8 @@ impl Exec {
         }
         stamp(1);
         lap.mark(11);
-        if super::vk::checkpoints_on() {
-            super::vk::checkpoint(self.cmd(), super::vk::mark::DISPATCH, p.addr);
+        if hal::checkpoints_on() {
+            hal::checkpoint(self.cmd(), hal::mark::DISPATCH, p.addr);
         }
         let start = [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)];
         let args = match indirect {

@@ -3258,7 +3258,7 @@ impl Exec {
         if self.stopped {
             return Err(super::STOPPED.into());
         }
-        if crate::gpu::vk::labels_on() {
+        if hal::labels_on() {
             let l = format!("{} draw ps {:#x}", self.name, ps.as_ref().map_or(0, |p| p.addr));
             self.label(&l);
         }
@@ -3521,7 +3521,7 @@ impl Exec {
         lap.mark(14);
         let c = ctx();
         let cmd = self.cmd();
-        crate::gpu::vk::checkpoint(cmd, crate::gpu::vk::mark::DRAW, ps_addr);
+        hal::checkpoint(cmd, hal::mark::DRAW, ps_addr);
         // Viewport 0 (PA_CL_VPORT_*): the hardware window transform maps
         // directly onto a Vulkan viewport (negative height for a flipped Y).
         let vte = reg(0x28818);
@@ -4278,9 +4278,9 @@ impl Exec {
         let appendable = appendable && max > 1 && at_base;
         // (`DS_GPU_CHECKPOINTS=1`: a GPU-resolved run gets a number, its checkpoint before its
         // multi-draw, and a record; a hang then names the run and what it held.)
-        let seq = if gpu.is_some() && crate::gpu::vk::checkpoints_on() {
+        let seq = if gpu.is_some() && hal::checkpoints_on() {
             let s = RUN_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-            crate::gpu::vk::checkpoint(cmd, crate::gpu::vk::mark::RUN, s);
+            hal::checkpoint(cmd, hal::mark::RUN, s);
             let mut g = RUN_LOG.lock();
             if g.len() >= RUN_LOG_MAX {
                 g.pop_front();
