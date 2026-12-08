@@ -192,14 +192,14 @@ impl GpuBackend for Vulkan {
     }
 
     // ---- command buffers ----
-    fn create_cmd_pool(queue: Queue) -> Result<vk::CommandPool, String> {
+    fn create_cmd_pool(queue: Queue, resettable: bool) -> Result<vk::CommandPool, String> {
         let c = ctx();
         let family = match queue {
             Queue::Main => c.queue_family,
             Queue::Copy => c.copy.as_ref().map_or(c.queue_family, |q| q.family),
             Queue::Compute => c.compute.as_ref().map_or(c.queue_family, |q| q.family),
         };
-        let ci = vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        let ci = vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(if resettable { vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER } else { vk::CommandPoolCreateFlags::empty() });
         unsafe { c.device.create_command_pool(&ci, None) }.map_err(|e| format!("command pool: {e}"))
     }
     fn destroy_cmd_pool(p: vk::CommandPool) {
@@ -234,8 +234,8 @@ impl GpuBackend for Vulkan {
     fn destroy_fence(f: vk::Fence) {
         unsafe { ctx().device.destroy_fence(f, None) };
     }
-    fn reset_fence(f: vk::Fence) {
-        unsafe { ctx().device.reset_fences(&[f]) }.ok();
+    fn reset_fence(f: vk::Fence) -> Result<(), String> {
+        unsafe { ctx().device.reset_fences(&[f]) }.map_err(|e| format!("fence reset: {e}"))
     }
     fn fence_done(f: vk::Fence) -> bool {
         unsafe { ctx().device.get_fence_status(f) }.unwrap_or(true)

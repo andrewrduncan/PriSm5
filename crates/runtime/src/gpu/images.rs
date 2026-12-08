@@ -2218,7 +2218,7 @@ impl Batched {
     fn submit_open(&mut self) {
         let Some((cmd, fence, held, bytes)) = self.open.take() else { return };
         let c = ctx();
-        unsafe { c.device.end_command_buffer(cmd).ok() };
+        hal::end(cmd).ok();
         match c.submit(cmd, &[], &[], fence) {
             Ok(()) => {
                 self.inflight.push_back((cmd, fence, held, bytes));
@@ -2229,7 +2229,7 @@ impl Batched {
                     crate::error!("images: batched uploads' submit failed: {e}; GPU execution stops; checkpoints: {}", super::vk::checkpoint_report());
                 }
                 free_batched(held);
-                unsafe { c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok() };
+                hal::reset(cmd).ok();
                 self.spare.push((cmd, fence));
                 BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -2254,9 +2254,9 @@ impl Batched {
             }
             let Some((cmd, fence, held, _)) = self.inflight.pop_front() else { break };
             free_batched(held);
-            unsafe {
-                c.device.reset_fences(&[fence]).ok();
-                c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
+            {
+                hal::reset_fence(fence).ok();
+                hal::reset(cmd).ok();
             }
             self.spare.push((cmd, fence));
             BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -2267,10 +2267,9 @@ impl Batched {
 /// Records an upload (`f`) into the shared open command buffer; its staging
 /// (buffer, memory) is freed once that completes.
 fn record_batched(staging: (hal::Buffer, hal::Memory), bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<(), String> {
-    let c = ctx();
     let mut g = BATCHED.lock();
     if g.is_none() {
-        let pool = unsafe { c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(|e| format!("batched uploads' pool: {e}"))?;
+        let pool = hal::create_cmd_pool(hal::Queue::Main, true).map_err(|e| format!("batched uploads' pool: {e}"))?;
         *g = Some(Batched { pool, open: None, inflight: Default::default(), spare: Vec::new() });
     }
     let Some(b) = g.as_mut() else { return Err("no batched uploads".into()) };
@@ -2278,12 +2277,12 @@ fn record_batched(staging: (hal::Buffer, hal::Memory), bytes: u64, f: &dyn Fn(ha
     if b.open.is_none() {
         let (cmd, fence) = match b.spare.pop() {
             Some(x) => x,
-            None => unsafe {
-                let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(b.pool).command_buffer_count(1)).map_err(|e| format!("batched uploads' command buffer: {e}"))?[0];
-                (cmd, c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("batched uploads' fence: {e}"))?)
+            None => {
+                let cmd = hal::allocate_cmds(b.pool, 1).map_err(|e| format!("batched uploads' command buffer: {e}"))?[0];
+                (cmd, hal::create_fence(false).map_err(|e| format!("batched uploads' fence: {e}"))?)
             },
         };
-        unsafe { c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok() };
+        hal::begin(cmd, true).ok();
         b.open = Some((cmd, fence, Vec::new(), 0));
         BATCHED_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -3971,8 +3970,8 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
                 .device
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
                 .expect("image pool");
-            let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("image cmd")[0];
-            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).expect("image fence");
+            let cmd = hal::allocate_cmds(pool, 1).expect("image cmd")[0];
+            let fence = hal::create_fence(false).expect("image fence");
             let qp = upload_stamps();
             *g = Some(Images::empty(pool, cmd, fence, qp));
         }
@@ -4160,7 +4159,7 @@ impl Images {
             if !tails.is_empty() {
                 info = info.image_opaque_binds(&ob);
             }
-            let fence = match c.device.create_fence(&vk::FenceCreateInfo::default(), None) {
+            let fence = match hal::create_fence(false) {
                 Ok(f) => f,
                 Err(e) => {
                     c.device.destroy_image(image, None);
@@ -4179,7 +4178,7 @@ impl Images {
             }
             .map_err(|e| format!("vkQueueBindSparse: {e}"))
             .and_then(|_| c.device.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| format!("its fence: {e}")));
-            c.device.destroy_fence(fence, None);
+            hal::destroy_fence(fence);
             if let Err(e) = bound {
                 c.device.destroy_image(image, None);
                 super::slab::free(mem);
@@ -4270,9 +4269,9 @@ impl Images {
             }
             let (cmd, fence, qp, held) = self.inflight.pop_front().unwrap();
             note_upload_span(qp, || format!(": texture upload detiled on the GPU ({} KiB of buffers)", held.dev.iter().map(|b| b.2).sum::<u64>() >> 10));
-            unsafe {
-                c.device.reset_fences(&[fence]).ok();
-                c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
+            {
+                hal::reset_fence(fence).ok();
+                hal::reset(cmd).ok();
             }
             self.spare_cmds.push((cmd, fence, qp));
             self.release_held(held);
@@ -4283,7 +4282,7 @@ impl Images {
     fn release_held(&mut self, held: Held) {
         self.release_detile(held.dev);
         if let Some(x) = held.copy_cmd {
-            unsafe { ctx().device.reset_command_buffer(x, vk::CommandBufferResetFlags::empty()).ok() };
+            hal::reset(x).ok();
             self.copy_spare.push(x);
         }
     }
@@ -4295,16 +4294,16 @@ impl Images {
         let c = ctx();
         let x = match self.copy_spare.pop() {
             Some(x) => x,
-            None => unsafe { c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).ok()?[0] },
+            None => hal::allocate_cmds(pool, 1).ok()?[0],
         };
-        let ok = unsafe {
-            c.device.begin_command_buffer(x, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+        let ok = {
+            hal::begin(x, true).ok();
             record(x);
-            c.device.end_command_buffer(x).ok();
+            hal::end(x).ok();
             c.submit_timeline(true, &[x], &[], &[(sem, self.copy_value + 1)], hal::Fence::default()).is_ok()
         };
         if !ok {
-            unsafe { c.device.reset_command_buffer(x, vk::CommandBufferResetFlags::empty()).ok() };
+            hal::reset(x).ok();
             self.copy_spare.push(x);
             return None;
         }
@@ -4322,7 +4321,7 @@ impl Images {
                 let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(q.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).ok()?;
                 let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
                 let Ok(sem) = c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None) else {
-                    c.device.destroy_command_pool(pool, None);
+                    hal::destroy_cmd_pool(pool);
                     return None;
                 };
                 self.copy_pool = pool;
@@ -4345,17 +4344,17 @@ impl Images {
         let c = ctx();
         let (cmd, fence, qp) = match self.spare_cmds.pop() {
             Some(x) => x,
-            None => unsafe {
-                let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)).expect("upload cmd")[0];
-                (cmd, c.device.create_fence(&vk::FenceCreateInfo::default(), None).expect("upload fence"), upload_stamps())
+            None => {
+                let cmd = hal::allocate_cmds(self.pool, 1).expect("upload cmd")[0];
+                (cmd, hal::create_fence(false).expect("upload fence"), upload_stamps())
             },
         };
         unsafe {
-            c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+            hal::begin(cmd, true).ok();
             stamp(cmd, qp, 0);
             f(cmd);
             stamp(cmd, qp, 1);
-            c.device.end_command_buffer(cmd).ok();
+            hal::end(cmd).ok();
             let r = match wait {
                 Some((sem, v)) => c.submit_timeline(false, &[cmd], &[(sem, v, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], fence),
                 None => c.submit(cmd, &[], &[], fence),
@@ -4366,7 +4365,7 @@ impl Images {
                     if super::exec::lose_device() {
                         crate::error!("images: submit failed: {e}; GPU execution stops; checkpoints: {}", super::vk::checkpoint_report());
                     }
-                    c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
+                    hal::reset(cmd).ok();
                     self.spare_cmds.push((cmd, fence, qp));
                     self.release_held(s);
                 }
@@ -4386,11 +4385,11 @@ impl Images {
         flush_uploads();
         let c = ctx();
         unsafe {
-            c.device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+            hal::begin(self.cmd, true).ok();
             stamp(self.cmd, self.qp, 0);
             f(self.cmd);
             stamp(self.cmd, self.qp, 1);
-            c.device.end_command_buffer(self.cmd).ok();
+            hal::end(self.cmd).ok();
             let r = match wait {
                 Some((sem, v)) => c.submit_timeline(false, &[self.cmd], &[(sem, v, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], self.fence),
                 None => c.submit(self.cmd, &[], &[], self.fence),
@@ -4415,8 +4414,8 @@ impl Images {
                     }
                 }
             }
-            c.device.reset_fences(&[self.fence]).ok();
-            c.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).ok();
+            hal::reset_fence(self.fence).ok();
+            hal::reset(self.cmd).ok();
         }
     }
 

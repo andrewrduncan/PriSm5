@@ -6128,25 +6128,25 @@ fn scatter_bench() -> Result<String, String> {
                 unsafe {
                     let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(q.family), None).map_err(|e| format!("copy pool: {e}"))?;
                     let r = (|| {
-                        let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("copy cmd: {e}"))?[0];
-                        c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+                        let cb = hal::allocate_cmds(pool, 1).map_err(|e| format!("copy cmd: {e}"))?[0];
+                        hal::begin(cb, true).map_err(|e| format!("begin: {e}"))?;
                         for _ in 0..BENCH_REPS {
                             hal::Cmd::raw(cb).copy_buffer(mirror, hb, &[hal::BufferCopy { src_offset: guest - MIRROR_BASE, dst_offset: 0, size: bytes }]);
                             let ww = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE | hal::Access::HOST_READ);
                             hal::Cmd::raw(cb).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER | hal::Stages::HOST, &[ww], &[]);
                         }
-                        c.device.end_command_buffer(cb).map_err(|e| format!("end: {e}"))?;
-                        let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
+                        hal::end(cb).map_err(|e| format!("end: {e}"))?;
+                        let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
                         let t0 = std::time::Instant::now();
                         let sent = c.submit_timeline(true, &[cb], &[], &[], fence);
                         let waited = sent.and_then(|_| c.device.wait_for_fences(&[fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}")));
                         let us = t0.elapsed().as_secs_f64() * 1e6 / BENCH_REPS as f64;
-                        c.device.destroy_fence(fence, None);
+                        hal::destroy_fence(fence);
                         waited?;
                         lines.push(format!("copied whole on the copy queue {us:.1} us ({:.1} GB/s, CPU-timed)", bytes as f64 / (us * 1000.0)));
                         Ok::<(), String>(())
                     })();
-                    c.device.destroy_command_pool(pool, None);
+                    hal::destroy_cmd_pool(pool);
                     r?;
                 }
             }

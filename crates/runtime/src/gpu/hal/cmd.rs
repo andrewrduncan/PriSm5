@@ -238,3 +238,92 @@ pub type Fence = <G as GpuBackend>::Fence;
 pub type Timeline = <G as GpuBackend>::Timeline;
 /// The backend's raw command buffer handle (`Cmd::raw` wraps it).
 pub type CmdBuffer = <G as GpuBackend>::Cmd;
+
+// ---- the selected backend's device operations ---------------------------------------------------
+
+pub fn create_cmd_pool(queue: Queue, resettable: bool) -> Result<CmdPool, String> {
+    G::create_cmd_pool(queue, resettable)
+}
+pub fn destroy_cmd_pool(p: CmdPool) {
+    G::destroy_cmd_pool(p)
+}
+pub fn reset_cmd_pool(p: CmdPool) {
+    G::reset_cmd_pool(p)
+}
+pub fn allocate_cmds(p: CmdPool, n: u32) -> Result<Vec<CmdBuffer>, String> {
+    G::allocate_cmds(p, n)
+}
+pub fn free_cmds(p: CmdPool, cmds: &[CmdBuffer]) {
+    G::free_cmds(p, cmds)
+}
+/// `once`: submitted once before it is reset.
+pub fn begin(cmd: CmdBuffer, once: bool) -> Result<(), String> {
+    G::begin(cmd, once)
+}
+pub fn end(cmd: CmdBuffer) -> Result<(), String> {
+    G::end(cmd)
+}
+pub fn reset(cmd: CmdBuffer) -> Result<(), String> {
+    G::reset(cmd)
+}
+pub fn create_fence(signalled: bool) -> Result<Fence, String> {
+    G::create_fence(signalled)
+}
+pub fn destroy_fence(f: Fence) {
+    G::destroy_fence(f)
+}
+pub fn reset_fence(f: Fence) -> Result<(), String> {
+    G::reset_fence(f)
+}
+pub fn fence_done(f: Fence) -> bool {
+    G::fence_done(f)
+}
+/// False after `timeout_ns`; Err on device loss.
+pub fn wait_fence(f: Fence, timeout_ns: u64) -> Result<bool, String> {
+    G::wait_fence(f, timeout_ns)
+}
+pub fn create_query_pool(n: u32) -> Result<QueryPool, String> {
+    G::create_query_pool(n)
+}
+pub fn destroy_query_pool(p: QueryPool) {
+    G::destroy_query_pool(p)
+}
+pub fn query_results(p: QueryPool, first: u32, n: u32) -> Vec<Option<u64>> {
+    G::query_results(p, first, n)
+}
+pub fn create_desc_pool(max_sets: u32, per_kind: &[(DescKind, u32)]) -> Result<DescPool, String> {
+    G::create_desc_pool(max_sets, per_kind)
+}
+pub fn destroy_desc_pool(p: DescPool) {
+    G::destroy_desc_pool(p)
+}
+pub fn reset_desc_pool(p: DescPool) {
+    G::reset_desc_pool(p)
+}
+pub fn allocate_set(p: DescPool, layout: BindLayout) -> Result<DescSet, String> {
+    G::allocate_set(p, layout)
+}
+pub fn write_set(set: DescSet, buffers: &[(u32, DescKind, BufferRange)], images: &[(u32, DescKind, &[ImageBinding])]) {
+    G::write_set(set, buffers, images)
+}
+pub fn create_bind_layout(bindings: &[BindingDesc], push: bool) -> Result<BindLayout, String> {
+    G::create_bind_layout(bindings, push)
+}
+pub fn destroy_bind_layout(l: BindLayout) {
+    G::destroy_bind_layout(l)
+}
+pub fn create_pipeline_layout(set: BindLayout, push_constants: &[PushRange]) -> Result<PipelineLayout, String> {
+    G::create_pipeline_layout(set, push_constants)
+}
+pub fn destroy_pipeline_layout(l: PipelineLayout) {
+    G::destroy_pipeline_layout(l)
+}
+pub fn create_compute_pipeline(d: &ComputeDesc<PipelineLayout>) -> Result<Pipeline, String> {
+    G::create_compute_pipeline(d)
+}
+pub fn destroy_pipeline(p: Pipeline) {
+    G::destroy_pipeline(p)
+}
+pub fn submit(queue: Queue, cmds: &[CmdBuffer], waits: &[(Timeline, u64, Wait)], signals: &[(Timeline, u64)], fence: Option<Fence>) -> Result<(), String> {
+    G::submit(queue, cmds, waits, signals, fence)
+}

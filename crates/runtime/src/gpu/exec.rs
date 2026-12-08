@@ -1834,22 +1834,22 @@ fn fixed() -> &'static Fixed {
         unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut p2) };
         // Zero-initialize the GDS and the dummy buffer once.
         unsafe {
-            let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).expect("pool");
-            let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cmd")[0];
-            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).expect("fence");
-            c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+            let pool = hal::create_cmd_pool(hal::Queue::Main, false).expect("pool");
+            let cmd = hal::allocate_cmds(pool, 1).expect("cmd")[0];
+            let fence = hal::create_fence(false).expect("fence");
+            hal::begin(cmd, true).ok();
             hal::Cmd::raw(cmd).fill_buffer(gds, 0, vk::WHOLE_SIZE, 0);
             hal::Cmd::raw(cmd).fill_buffer(dummy, 0, vk::WHOLE_SIZE, 0);
             hal::Cmd::raw(cmd).fill_buffer(zero, 0, vk::WHOLE_SIZE, 0);
             // Every bank: no mip sampled (15), count 0.
             hal::Cmd::raw(cmd).fill_buffer(lodstats, 0, super::lodstats::MIN_BYTES, 15);
             hal::Cmd::raw(cmd).fill_buffer(lodstats, super::lodstats::MIN_BYTES, super::lodstats::SLOT_BYTES - super::lodstats::MIN_BYTES, 0);
-            c.device.end_command_buffer(cmd).ok();
+            hal::end(cmd).ok();
             if c.submit(cmd, &[], &[], fence).is_ok() {
                 c.device.wait_for_fences(&[fence], true, u64::MAX).ok();
             }
-            c.device.destroy_fence(fence, None);
-            c.device.destroy_command_pool(pool, None);
+            hal::destroy_fence(fence);
+            hal::destroy_cmd_pool(pool);
         }
         Fixed { gds, debug, debug_ptr, watchdog, dummy, zero_va: c.buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, import_align: host.min_imported_host_pointer_alignment.max(4096) }
     })
@@ -4818,9 +4818,9 @@ pub fn pipeline_test(capture: &str) -> i32 {
     let c = ctx();
     let dummy = fixed().dummy;
     let (pool, cmd, fence, dpool) = unsafe {
-        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).unwrap();
-        let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
-        let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+        let pool = hal::create_cmd_pool(hal::Queue::Main, true).unwrap();
+        let cmd = hal::allocate_cmds(pool, 1).unwrap()[0];
+        let fence = hal::create_fence(false).unwrap();
         let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 256 }];
         let dpool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&sizes), None).unwrap();
         (pool, cmd, fence, dpool)
@@ -4889,11 +4889,11 @@ pub fn pipeline_test(capture: &str) -> i32 {
                     .map(|(b, i)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(i)))
                     .collect();
                 c.device.update_descriptor_sets(&writes, &[]);
-                c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+                hal::begin(cmd, true).ok();
                 hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, p.pipeline);
                 hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, p.layout, set);
                 hal::Cmd::raw(cmd).dispatch(1, 1, 1);
-                c.device.end_command_buffer(cmd).ok();
+                hal::end(cmd).ok();
                 let t1 = std::time::Instant::now();
                 if c.submit(cmd, &[], &[], fence).is_ok() {
                     if let Err(e) = c.device.wait_for_fences(&[fence], true, 30_000_000_000) {
@@ -4901,8 +4901,8 @@ pub fn pipeline_test(capture: &str) -> i32 {
                     }
                 }
                 tr = t1.elapsed().as_millis();
-                c.device.reset_fences(&[fence]).ok();
-                c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
+                hal::reset_fence(fence).ok();
+                hal::reset(cmd).ok();
                 c.device.reset_descriptor_pool(dpool, vk::DescriptorPoolResetFlags::empty()).ok();
             }
             run_ms += tr;
@@ -4918,9 +4918,9 @@ pub fn pipeline_test(capture: &str) -> i32 {
         }
     }
     unsafe {
-        c.device.destroy_fence(fence, None);
+        hal::destroy_fence(fence);
         c.device.destroy_descriptor_pool(dpool, None);
-        c.device.destroy_command_pool(pool, None);
+        hal::destroy_cmd_pool(pool);
     }
     times.sort_by(|a, b| b.cmp(a));
     for (total, run, addr, words) in times.iter().take(15) {
@@ -4976,8 +4976,8 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
     };
     const N: u32 = 20_000;
     let (pool, cmd, dpool, set) = unsafe {
-        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).unwrap();
-        let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+        let pool = hal::create_cmd_pool(hal::Queue::Main, true).unwrap();
+        let cmd = hal::allocate_cmds(pool, 1).unwrap()[0];
         let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 256 }];
         let dpool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&sizes), None).unwrap();
         let layouts = [set_pipe.set_layout];
@@ -4995,7 +4995,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
         let mut per = Vec::new();
         for _rep in 0..5 {
             unsafe {
-                c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+                hal::begin(cmd, true).ok();
                 let p = if variant == "set bound" { &set_pipe } else { &push };
                 hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, p.pipeline);
                 let all: Vec<hal::BufferRange> = (0..n as u32).map(info).collect();
@@ -5027,13 +5027,13 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
                 }
                 per.push(t0.elapsed().as_nanos() as f64 / N as f64);
                 let t1 = std::time::Instant::now();
-                c.device.end_command_buffer(cmd).ok();
+                hal::end(cmd).ok();
                 let t2 = std::time::Instant::now();
-                c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
+                hal::reset(cmd).ok();
                 let t3 = std::time::Instant::now();
-                c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
-                c.device.end_command_buffer(cmd).ok();
-                c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
+                hal::begin(cmd, true).ok();
+                hal::end(cmd).ok();
+                hal::reset(cmd).ok();
                 ends.push(((t2 - t1).as_nanos() as f64 / 1000.0, (t3 - t2).as_nanos() as f64 / 1000.0));
             }
         }
@@ -5051,7 +5051,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
     }
     unsafe {
         c.device.destroy_descriptor_pool(dpool, None);
-        c.device.destroy_command_pool(pool, None);
+        hal::destroy_cmd_pool(pool);
         for p in [&push, &set_pipe] {
             c.device.destroy_pipeline(p.pipeline, None);
             c.device.destroy_pipeline_layout(p.layout, None);
@@ -5396,8 +5396,7 @@ fn record_copies(cmd: hal::CmdBuffer, copies: &mut Vec<(hal::Buffer, hal::Buffer
 /// prologue's read as unavailable when it has none) and a barrier making
 /// shader writes to imported memory visible to the host.
 fn finish_main(cmd: hal::CmdBuffer, bq: hal::QueryPool, has_pre: bool) {
-    let c = ctx();
-    unsafe {
+    {
         if bq != hal::QueryPool::default() {
             hal::Cmd::raw(cmd).write_timestamp(bq, BQ_BATCH + 1);
             if !has_pre && gpu_qresets() {
@@ -5408,7 +5407,7 @@ fn finish_main(cmd: hal::CmdBuffer, bq: hal::QueryPool, has_pre: bool) {
         super::vk::defer::seam_mark(cmd, super::vk::defer::SEAM_TAIL, true);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::HOST, &[mb], &[]);
         super::vk::defer::seam_mark(cmd, super::vk::defer::SEAM_TAIL, false);
-        c.device.end_command_buffer(cmd).ok();
+        hal::end(cmd).ok();
     }
 }
 
@@ -7910,7 +7909,7 @@ fn releaser_thread(q: usize) {
             if !DEVICE_LOST.load(Ordering::Relaxed) && x.state.compare_exchange(r.seq, u64::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 let c = ctx();
                 unsafe {
-                    c.device.reset_fences(&[x.fence]).ok();
+                    hal::reset_fence(x.fence).ok();
                     for p in x.pools {
                         if p != hal::CmdPool::default() {
                             c.device.reset_command_pool(p, vk::CommandPoolResetFlags::empty()).ok();
@@ -9782,17 +9781,17 @@ impl Slot {
             None => hal::CmdPool::default(),
         };
         unsafe {
-            let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2)).map_err(|e| e.to_string())?;
+            let cmds = hal::allocate_cmds(pool, 2).map_err(|e| e.to_string())?;
             let (cmd, pre) = (cmds[0], cmds[1]);
             let xpre = if xpool == hal::CmdPool::default() {
                 hal::CmdBuffer::default()
             } else {
-                c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(xpool).command_buffer_count(1)).map_err(|e| e.to_string())?[0]
+                hal::allocate_cmds(xpool, 1).map_err(|e| e.to_string())?[0]
             };
             let (ccmd, cpre) = if cpool == hal::CmdPool::default() {
                 (hal::CmdBuffer::default(), hal::CmdBuffer::default())
             } else {
-                let v = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cpool).command_buffer_count(2)).map_err(|e| e.to_string())?;
+                let v = hal::allocate_cmds(cpool, 2).map_err(|e| e.to_string())?;
                 (v[0], v[1])
             };
             // SGPR data in system memory: a copy in video memory, read by
@@ -9805,7 +9804,7 @@ impl Slot {
                 gcmd: cmd,
                 ccmd,
                 on_c: false,
-                fence: c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?,
+                fence: hal::create_fence(false).map_err(|e| e.to_string())?,
                 desc_pool: c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(POOL_LIMITS[0]).pool_sizes(&sizes), None).map_err(|e| e.to_string())?,
                 seq: 0,
                 queries: if profiling() {
@@ -14777,9 +14776,9 @@ impl Exec {
                     }
                 }
                 unsafe {
-                    c.device.reset_fences(&[slot.fence]).ok();
-                    c.device.reset_command_buffer(slot.cmd, vk::CommandBufferResetFlags::empty()).ok();
-                    c.device.reset_command_buffer(slot.pre, vk::CommandBufferResetFlags::empty()).ok();
+                    hal::reset_fence(slot.fence).ok();
+                    hal::reset(slot.cmd).ok();
+                    hal::reset(slot.pre).ok();
                     c.device.reset_descriptor_pool(slot.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
                 }
                 host_qreset(slot.bq);
@@ -14826,8 +14825,8 @@ impl Exec {
         if self.batch_lists {
             super::vk::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
-        unsafe {
-            ctx().device.begin_command_buffer(self.cmd(), &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+        {
+            hal::begin(self.cmd(), true).ok();
             let qp = self.slots[self.cur].queries;
             if qp != hal::QueryPool::default() {
                 hal::Cmd::raw(self.cmd()).reset_queries(qp, 0, STAMPS * MAX_TIMED);
@@ -15331,7 +15330,7 @@ impl Exec {
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
         self.end_rendering();
-        unsafe { ctx().device.end_command_buffer(self.cmd()).ok() };
+        hal::end(self.cmd()).ok();
         self.actions.clear();
         self.gpu_writes_open = false;
         self.checks.clear();
@@ -15683,7 +15682,7 @@ impl Exec {
             global_barrier(pre);
             record_copies(pre, &mut self.pre_after);
         }
-        unsafe {
+        {
             if mark {
                 super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_TAIL, true);
             }
@@ -15697,7 +15696,7 @@ impl Exec {
             if super::vk::labels_on() {
                 super::vk::label_end(pre);
             }
-            ctx().device.end_command_buffer(pre).ok();
+            hal::end(pre).ok();
         }
         Some(pre)
     }
@@ -15708,10 +15707,10 @@ impl Exec {
             return None;
         }
         let x = self.slots[self.cur].xpre;
-        unsafe {
-            ctx().device.begin_command_buffer(x, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+        {
+            hal::begin(x, true).ok();
             record_copies(x, &mut self.xcopies);
-            ctx().device.end_command_buffer(x).ok();
+            hal::end(x).ok();
         }
         Some(x)
     }
@@ -18567,11 +18566,10 @@ impl Exec {
     /// The batch prologue (`Slot::pre`), begun if it was not yet: it runs
     /// after all earlier submitted work and before this batch's.
     fn open_pre(&mut self) -> hal::CmdBuffer {
-        let c = ctx();
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
         if !self.pre_open {
-            unsafe {
-                c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+            {
+                hal::begin(pre, true).ok();
                 if bq != hal::QueryPool::default() && gpu_qresets() {
                     hal::Cmd::raw(pre).reset_queries(bq, BQ_PRE, 2);
                 }
@@ -20123,8 +20121,8 @@ impl Exec {
             let c = ctx();
             let s = &mut self.slots[self.cur];
             unsafe {
-                c.device.reset_command_buffer(s.cmd, vk::CommandBufferResetFlags::empty()).ok();
-                c.device.reset_command_buffer(s.pre, vk::CommandBufferResetFlags::empty()).ok();
+                hal::reset(s.cmd).ok();
+                hal::reset(s.pre).ok();
                 c.device.reset_descriptor_pool(s.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
             }
             s.homes.clear();
@@ -20578,8 +20576,8 @@ impl Exec {
             super::resident::dropped(&b.res_pages);
             let s = &mut self.slots[b.slot];
             unsafe {
-                c.device.reset_command_buffer(s.cmd, vk::CommandBufferResetFlags::empty()).ok();
-                c.device.reset_command_buffer(s.pre, vk::CommandBufferResetFlags::empty()).ok();
+                hal::reset(s.cmd).ok();
+                hal::reset(s.pre).ok();
                 c.device.reset_descriptor_pool(s.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
             }
             s.homes.clear();
@@ -20607,8 +20605,8 @@ impl Exec {
             super::resident::dropped(&b.res_pages);
             let s = &mut self.slots[b.slot];
             unsafe {
-                c.device.reset_command_buffer(s.cmd, vk::CommandBufferResetFlags::empty()).ok();
-                c.device.reset_command_buffer(s.pre, vk::CommandBufferResetFlags::empty()).ok();
+                hal::reset(s.cmd).ok();
+                hal::reset(s.pre).ok();
                 c.device.reset_descriptor_pool(s.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
             }
             s.homes.clear();
@@ -23598,17 +23596,17 @@ impl Drop for Exec {
                     }
                     std::thread::yield_now();
                 }
-                c.device.destroy_fence(s.fence, None);
+                hal::destroy_fence(s.fence);
                 c.device.destroy_descriptor_pool(s.desc_pool, None);
                 for qp in [s.queries, s.bq] {
                     if qp != hal::QueryPool::default() {
                         c.device.destroy_query_pool(qp, None);
                     }
                 }
-                c.device.destroy_command_pool(s.cpool, None);
+                hal::destroy_cmd_pool(s.cpool);
                 for p in [s.xcpool, s.ccpool] {
                     if p != hal::CmdPool::default() {
-                        c.device.destroy_command_pool(p, None);
+                        hal::destroy_cmd_pool(p);
                     }
                 }
             }
