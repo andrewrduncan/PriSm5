@@ -1207,6 +1207,8 @@ pub fn prepare_kernel_write(base: u64, len: u64) {
 #[cfg(test)]
 mod tests {
     // Use a kernel-confirmed wake, not a scheduler-sensitive sleep before waking.
+    // (Linux: it counts the waiters FUTEX_WAKE reports.)
+    #[cfg(target_os = "linux")]
     fn wake_unchanged_word(return_on_wake: bool) -> i32 {
         use std::sync::{Arc, atomic::AtomicU64};
         let word = Arc::new(AtomicU64::new(7));
@@ -1225,6 +1227,7 @@ mod tests {
         waiter.join().unwrap()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn address_wake_returns_to_check_external_predicate() {
         // The old shim consumes the wake and eventually times out with unchanged memory.
@@ -1251,7 +1254,7 @@ mod tests {
         use std::os::unix::fs::FileExt;
         crate::hle::kernel::time::init();
         unsafe {
-            let fd = libc::memfd_create(c"regaliant-mixed-read-test".as_ptr(), libc::MFD_CLOEXEC);
+            let fd = crate::platform::sys::shared_memory_file(0);
             assert!(fd >= 0);
             let file = std::fs::File::from_raw_fd(fd);
             let bytes: Vec<u8> = (0..6 * PAGE + 73).map(|i| (i.wrapping_mul(37) ^ (i >> 9)) as u8).collect();
@@ -1348,6 +1351,8 @@ mod tests {
         }
     }
 
+    // (Linux: macOS has no fault-based write watch under Rosetta 2.)
+    #[cfg(target_os = "linux")]
     #[test]
     fn write_watch_recovers_and_kernel_io_marks_dirty() {
         unsafe {
