@@ -65,4 +65,22 @@ pub type B = backend::Vulkan;
 #[cfg(target_os = "macos")]
 pub mod metal;
 
-pub use backend::{BufferRange, Cmd, ImageBinding, image_binding, sampler_binding};
+mod cmd;
+pub use cmd::*;
+
+/// A range of a buffer bound to a shader (`buffer`, `offset`, `range`).
+pub type BufferRange = <B as GpuBackend>::BufferRange;
+/// An image view or a sampler bound to a shader.
+pub type ImageBinding = <B as GpuBackend>::ImageBinding;
+
+/// A sampled or storage image binding of `view`.
+#[inline]
+pub fn image_binding(view: ImageView) -> ImageBinding {
+    <B as GpuBackend>::image_binding(view)
+}
+
+/// A sampler binding.
+#[inline]
+pub fn sampler_binding(sampler: Sampler) -> ImageBinding {
+    <B as GpuBackend>::sampler_binding(sampler)
+}

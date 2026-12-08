@@ -4890,8 +4890,8 @@ pub fn pipeline_test(capture: &str) -> i32 {
                     .collect();
                 c.device.update_descriptor_sets(&writes, &[]);
                 c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
-                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, p.pipeline);
-                hal::Cmd::raw(cmd).bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[set], &[]);
+                hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, p.pipeline);
+                hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, p.layout, set);
                 hal::Cmd::raw(cmd).dispatch(1, 1, 1);
                 c.device.end_command_buffer(cmd).ok();
                 let t1 = std::time::Instant::now();
@@ -4997,7 +4997,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
             unsafe {
                 c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
                 let p = if variant == "set bound" { &set_pipe } else { &push };
-                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, p.pipeline);
+                hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, p.pipeline);
                 let all: Vec<hal::BufferRange> = (0..n as u32).map(info).collect();
                 if variant != "set bound" {
                     let w: Vec<vk::WriteDescriptorSet> = out.bindings.iter().zip(&all).map(|(b, i)| vk::WriteDescriptorSet::default().dst_binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(i))).collect();
@@ -5011,7 +5011,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
                 let t0 = std::time::Instant::now();
                 for i in 0..N {
                     match variant {
-                        "set bound" => hal::Cmd::raw(cmd).bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[set], &[]),
+                        "set bound" => hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, p.layout, set),
                         _ if k > 0 => {
                             let mut buf = [const { std::mem::MaybeUninit::<vk::WriteDescriptorSet>::uninit() }; 32];
                             let vals: [hal::BufferRange; 32] = std::array::from_fn(|j| info(i + j as u32));
@@ -5245,7 +5245,7 @@ fn bind_descriptors(cmd: vk::CommandBuffer, at: vk::PipelineBindPoint, layout: v
             note_vk(VK_DESCRIPTORS);
             state.layout = vk::PipelineLayout::null();
             state.descs.clear();
-            hal::Cmd::raw(cmd).bind_descriptor_sets(at, layout, 0, &[set], &[]);
+            hal::Cmd::raw(cmd).bind_set(if at == vk::PipelineBindPoint::COMPUTE { hal::BindPoint::Compute } else { hal::BindPoint::Graphics }, layout, set);
         }
         None => {
             note_pushed(0);
@@ -5396,9 +5396,9 @@ fn finish_main(cmd: vk::CommandBuffer, bq: vk::QueryPool, has_pre: bool) {
     let c = ctx();
     unsafe {
         if bq != vk::QueryPool::null() {
-            hal::Cmd::raw(cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH + 1);
+            hal::Cmd::raw(cmd).write_timestamp(bq, BQ_BATCH + 1);
             if !has_pre && gpu_qresets() {
-                hal::Cmd::raw(cmd).reset_query_pool(bq, BQ_PRE, 2);
+                hal::Cmd::raw(cmd).reset_queries(bq, BQ_PRE, 2);
             }
         }
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::HOST_READ);
@@ -6767,7 +6767,8 @@ fn push_sgpr_bases(cmd: vk::CommandBuffer, layout: vk::PipelineLayout, compute: 
     if !any {
         return;
     }
-    let (stages, n) = if compute { (vk::ShaderStageFlags::COMPUTE, 4) } else { (sgpr_pc_ranges(vk::ShaderStageFlags::VERTEX, true)[0].stage_flags, 8) };
+    // (The ranges of `sgpr_pc_ranges`: compute 4 bytes, the vertex and pixel stages 8.)
+    let (stages, n) = if compute { (hal::ShaderStages::COMPUTE, 4) } else { (hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, 8) };
     let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, n) };
     hal::Cmd::raw(cmd).push_constants(layout, stages, 0, bytes);
 }
@@ -9561,8 +9562,8 @@ fn pending_for(keys: &[super::images::ImageKey]) -> bool {
 /// Clear color of a DCC fast-clear code (gfx10: 00 -> 0000, 40 -> 0001,
 /// 80 -> 1110, C0 -> 1111, RGBA; 20 -> the CLEAR_WORD registers; FF:
 /// uncompressed, nothing to clear). Codes from Mesa radeonsi si_clear.c.
-fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Option<vk::ClearColorValue>, String> {
-    let f = |v: [f32; 4]| Some(vk::ClearColorValue { float32: v });
+fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Option<hal::ClearColor>, String> {
+    let f = |v: [f32; 4]| Some(hal::ClearColor::Float(v));
     match code {
         0x00 => Ok(f([0.0, 0.0, 0.0, 0.0])),
         0x40 => Ok(f([0.0, 0.0, 0.0, 1.0])),
@@ -14826,11 +14827,11 @@ impl Exec {
             ctx().device.begin_command_buffer(self.cmd(), &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
             let qp = self.slots[self.cur].queries;
             if qp != vk::QueryPool::null() {
-                hal::Cmd::raw(self.cmd()).reset_query_pool(qp, 0, STAMPS * MAX_TIMED);
+                hal::Cmd::raw(self.cmd()).reset_queries(qp, 0, STAMPS * MAX_TIMED);
             }
             let bq = self.slots[self.cur].bq;
             if bq != vk::QueryPool::null() && gpu_qresets() {
-                hal::Cmd::raw(self.cmd()).reset_query_pool(bq, BQ_BATCH, 2);
+                hal::Cmd::raw(self.cmd()).reset_queries(bq, BQ_BATCH, 2);
             }
             // Mirror mode: the batch's touched-page list starts empty (the
             // full barrier below orders it before the batch's work). (Front
@@ -14869,7 +14870,7 @@ impl Exec {
         self.dispatched = false;
         let bq = self.slots[self.cur].bq;
         if bq != vk::QueryPool::null() {
-            hal::Cmd::raw(self.cmd()).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH);
+            hal::Cmd::raw(self.cmd()).write_timestamp(bq, BQ_BATCH);
         }
         self.recording = true;
         self.dyncache = Default::default();
@@ -15579,9 +15580,9 @@ impl Exec {
             for &(image, format) in images {
                 let range = vk::ImageSubresourceRange { aspect_mask: super::images::aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
                 if super::images::is_depth(format) {
-                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[hal::vulkan::from_vk_subresources(range)]);
                 } else {
-                    hal::Cmd::raw(cmd).clear_color_image(image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[hal::vulkan::from_vk_subresources(range)]);
                 }
             }
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
@@ -15688,7 +15689,7 @@ impl Exec {
                 super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_TAIL, false);
             }
             if bq != vk::QueryPool::null() {
-                hal::Cmd::raw(pre).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_PRE + 1);
+                hal::Cmd::raw(pre).write_timestamp(bq, BQ_PRE + 1);
             }
             if super::vk::labels_on() {
                 super::vk::label_end(pre);
@@ -16773,7 +16774,6 @@ impl Exec {
     /// (`rec`'s second half, made visible to the host).
     fn wb_count_copy(&mut self, rec: usize) -> usize {
         let Some(counters) = super::fe2::counter_buffer() else { return 0 };
-        let c = ctx();
         let i = self.cur;
         if self.slots[i].wb_counts.is_none() {
             match hal::host_buffer(16 * WB_COUNTS as u64, hal::BufUsage::TRANSFER_DST) {
@@ -16917,7 +16917,7 @@ impl Exec {
         let c = ctx();
         let cmd = self.cmd();
         global_barrier(cmd);
-        hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+        hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
         self.dyncache.cs_pipeline = pipe.pipeline;
         let set = self.alloc_set(pipe.set_layout)?;
         let infos = [hal::BufferRange { buffer: marks, offset: 0, range: res::MARK_BYTES }, hal::BufferRange { buffer: obuf, offset: 0, range: vk::WHOLE_SIZE }];
@@ -16928,11 +16928,11 @@ impl Exec {
             .collect();
         let push = |v: [u32; 4]| {
             let pc: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            hal::Cmd::raw(cmd).push_constants(pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc);
         };
         unsafe {
             c.device.update_descriptor_sets(&writes, &[]);
-            hal::Cmd::raw(cmd).bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[set], &[]);
+            hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, pipe.layout, set);
         }
         // The touched-page list (its header is the dispatch's arguments).
         push([0, cap, 0, 1]);
@@ -17771,13 +17771,13 @@ impl Exec {
                     self.report(format!("images: HTILE value {v:#x} of {:#x} not interpreted (no clear)", k.base));
                     continue;
                 }
-                let value = vk::ClearDepthStencilValue { depth: f32::from_bits(c.clear[0]), stencil: c.clear[1] & 0xFF };
+                let (depth, stencil) = (f32::from_bits(c.clear[0]), c.clear[1] & 0xFF);
                 self.begin();
                 if !self.recording {
                     return;
                 }
-                hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, vk::ImageLayout::GENERAL, &value, &[full]);
-                format!("depth {} stencil {}", value.depth, value.stencil)
+                hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::vulkan::from_vk_subresources(full)]);
+                format!("depth {} stencil {}", depth, stencil)
             } else {
                 match dcc_clear_color(v & 0xFF, k.format, c.clear) {
                     Ok(Some(color)) => {
@@ -17785,7 +17785,7 @@ impl Exec {
                         if !self.recording {
                             return;
                         }
-                        hal::Cmd::raw(self.cmd()).clear_color_image(c.image, vk::ImageLayout::GENERAL, &color, &[full]);
+                        hal::Cmd::raw(self.cmd()).clear_color_image(c.image, hal::Layout::General, color, &[hal::vulkan::from_vk_subresources(full)]);
                         format!("DCC code {:#x}", v & 0xFF)
                     }
                     Ok(None) => continue,
@@ -18570,7 +18570,7 @@ impl Exec {
             unsafe {
                 c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
                 if bq != vk::QueryPool::null() && gpu_qresets() {
-                    hal::Cmd::raw(pre).reset_query_pool(bq, BQ_PRE, 2);
+                    hal::Cmd::raw(pre).reset_queries(bq, BQ_PRE, 2);
                 }
             }
             // The whole prologue is one label range (`DS_GPU_LABELS`).
@@ -18590,7 +18590,7 @@ impl Exec {
                 }
             }
             if bq != vk::QueryPool::null() {
-                hal::Cmd::raw(pre).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_PRE);
+                hal::Cmd::raw(pre).write_timestamp(bq, BQ_PRE);
             }
             self.pre_open = true;
         }
@@ -19259,9 +19259,9 @@ impl Exec {
                         unsafe {
                             let cmd = self.cmd();
                             c.device.update_descriptor_sets(&writes, &[]);
-                            hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, m.pipeline);
-                            hal::Cmd::raw(cmd).bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, m.layout, 0, &[set], &[]);
-                            hal::Cmd::raw(cmd).push_constants(m.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                            hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, m.pipeline);
+                            hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, m.layout, set);
+                            hal::Cmd::raw(cmd).push_constants(m.layout, hal::ShaderStages::COMPUTE, 0, &pc);
                             hal::Cmd::raw(cmd).dispatch(end.saturating_sub(first).div_ceil(rdna::kernels::MERGE_LOCAL_SIZE).max(1), 1, 1);
                         }
                     }
@@ -19552,7 +19552,7 @@ impl Exec {
             let qp = self.slots[self.cur].queries;
             let query = self.segs.len() as u32;
             if qp != vk::QueryPool::null() && query < STAMPS * MAX_TIMED {
-                hal::Cmd::raw(self.cmd()).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, query);
+                hal::Cmd::raw(self.cmd()).write_timestamp(qp, query);
                 self.segs.push(SegMark { query, cmds: self.batch_shaders.len() as u32, ops: self.ops, site: std::panic::Location::caller(), wb: std::mem::take(&mut self.seg_wb) });
             }
         }
@@ -22955,7 +22955,7 @@ impl Exec {
         let stamp_cmd = if qp != vk::QueryPool::null() && ti < MAX_TIMED && stamped { self.cmd() } else { self.slots[self.cur].cmd };
         let stamp = |k: u32| {
             if qp != vk::QueryPool::null() && ti < MAX_TIMED && stamped {
-                hal::Cmd::raw(stamp_cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, STAMPS * ti + k);
+                hal::Cmd::raw(stamp_cmd).write_timestamp(qp, STAMPS * ti + k);
             }
         };
         if !self.cpw_open.is_empty() && cpw_lazy_here() {
@@ -23268,7 +23268,7 @@ impl Exec {
                 let rebound = !super::tune::lean_cmd() || self.dyncache.cs_pipeline != pipeline;
                 if rebound {
                     note_vk(VK_CS_PIPELINES);
-                    hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
+                    hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipeline);
                     self.dyncache.cs_pipeline = pipeline;
                 }
                 bind_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, layout, set, std::slice::from_ref(&bound), &mut self.dyncache.pushed[1], rebound);
@@ -23285,7 +23285,7 @@ impl Exec {
                         args.add(1).write(1);
                         args.add(2).write(1);
                         let t = ((off + 16 - wbase) / 4) as u32;
-                        hal::Cmd::raw(cmd).push_constants(layout, vk::ShaderStageFlags::COMPUTE, 0, &t.to_le_bytes());
+                        hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::COMPUTE, 0, &t.to_le_bytes());
                         hal::Cmd::raw(cmd).dispatch_indirect(ring, off);
                         let gpu = if p.tr.spec.gpu_res != 0 {
                             super::gpures::decided(p.addr).map(|d| {
@@ -23349,7 +23349,7 @@ impl Exec {
                     _ => {
                         // On its own: the push constant names its SGPR data.
                         let pc = rdna::translate::BATCH_SINGLE | item;
-                        hal::Cmd::raw(cmd).push_constants(layout, vk::ShaderStageFlags::COMPUTE, 0, &pc.to_le_bytes());
+                        hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::COMPUTE, 0, &pc.to_le_bytes());
                         BATCHED[2].fetch_add(1, Ordering::Relaxed);
                         if let Some((buffer, offset)) = args {
                             let a = indirect.unwrap_or(0);
@@ -23375,7 +23375,7 @@ impl Exec {
             let rebound = !super::tune::lean_cmd() || self.dyncache.cs_pipeline != pipeline;
             if rebound {
                 note_vk(VK_CS_PIPELINES);
-                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
+                hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipeline);
                 self.dyncache.cs_pipeline = pipeline;
             }
             bind_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, layout, set, std::slice::from_ref(&bound), &mut self.dyncache.pushed[1], rebound);

@@ -4,7 +4,7 @@
 //! `vk::ctx().device`, whose command functions the deferred recorder may have replaced: recording
 //! through here is recorded and replayed exactly like the core's own calls.
 
-use super::vulkan::{Vulkan, access, aspects, blend_factor, blend_op, compare_op, cull_mode, descriptor_type, filter, format, front_face, image_barrier, layout, memory_barrier, stages, stencil_face, stencil_op, subresources, topology};
+use super::vulkan::{Vulkan, access, aspects, compare_op, cull_mode, descriptor_type, filter, front_face, image_barrier, layout, memory_barrier, stencil_face, stencil_op, subresources, topology};
 use super::*;
 use ash::vk;
 
@@ -375,9 +375,11 @@ impl GpuBackend for Vulkan {
                 .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: a.clear_depth, stencil: a.clear_stencil } })
         });
         let mut ri = vk::RenderingInfo::default().render_area(rect(d.area)).layer_count(1).color_attachments(&colors);
-        if let Some(da) = depth.as_ref() {
-            ri = ri.depth_attachment(da);
-            if d.depth.is_some_and(|a| a.stencil) {
+        if let (Some(da), Some(a)) = (depth.as_ref(), d.depth) {
+            if a.depth {
+                ri = ri.depth_attachment(da);
+            }
+            if a.stencil {
                 ri = ri.stencil_attachment(da);
             }
         }
@@ -429,21 +431,17 @@ impl GpuBackend for Vulkan {
     fn set_depth_compare(cmd: vk::CommandBuffer, op: CompareOp) {
         unsafe { ctx().device.cmd_set_depth_compare_op(cmd, compare_op(op)) };
     }
-    fn set_depth_bias(cmd: vk::CommandBuffer, on: bool, constant: f32, clamp: f32, slope: f32) {
-        unsafe {
-            ctx().device.cmd_set_depth_bias_enable(cmd, on);
-            if on {
-                ctx().device.cmd_set_depth_bias(cmd, constant, clamp, slope);
-            }
-        }
+    fn set_depth_bias_enable(cmd: vk::CommandBuffer, on: bool) {
+        unsafe { ctx().device.cmd_set_depth_bias_enable(cmd, on) };
     }
-    fn set_depth_bounds(cmd: vk::CommandBuffer, on: bool, min: f32, max: f32) {
-        unsafe {
-            ctx().device.cmd_set_depth_bounds_test_enable(cmd, on);
-            if on {
-                ctx().device.cmd_set_depth_bounds(cmd, min, max);
-            }
-        }
+    fn set_depth_bias(cmd: vk::CommandBuffer, constant: f32, clamp: f32, slope: f32) {
+        unsafe { ctx().device.cmd_set_depth_bias(cmd, constant, clamp, slope) };
+    }
+    fn set_depth_bounds_enable(cmd: vk::CommandBuffer, on: bool) {
+        unsafe { ctx().device.cmd_set_depth_bounds_test_enable(cmd, on) };
+    }
+    fn set_depth_bounds(cmd: vk::CommandBuffer, min: f32, max: f32) {
+        unsafe { ctx().device.cmd_set_depth_bounds(cmd, min, max) };
     }
     fn set_stencil_test(cmd: vk::CommandBuffer, on: bool) {
         unsafe { ctx().device.cmd_set_stencil_test_enable(cmd, on) };
@@ -451,13 +449,14 @@ impl GpuBackend for Vulkan {
     fn set_stencil_op(cmd: vk::CommandBuffer, face: StencilFace, fail: StencilOp, pass: StencilOp, depth_fail: StencilOp, compare: CompareOp) {
         unsafe { ctx().device.cmd_set_stencil_op(cmd, stencil_face(face), stencil_op(fail), stencil_op(pass), stencil_op(depth_fail), compare_op(compare)) };
     }
-    fn set_stencil_masks(cmd: vk::CommandBuffer, face: StencilFace, compare_mask: u32, write_mask: u32, reference: u32) {
-        let f = stencil_face(face);
-        unsafe {
-            ctx().device.cmd_set_stencil_compare_mask(cmd, f, compare_mask);
-            ctx().device.cmd_set_stencil_write_mask(cmd, f, write_mask);
-            ctx().device.cmd_set_stencil_reference(cmd, f, reference);
-        }
+    fn set_stencil_compare_mask(cmd: vk::CommandBuffer, face: StencilFace, mask: u32) {
+        unsafe { ctx().device.cmd_set_stencil_compare_mask(cmd, stencil_face(face), mask) };
+    }
+    fn set_stencil_write_mask(cmd: vk::CommandBuffer, face: StencilFace, mask: u32) {
+        unsafe { ctx().device.cmd_set_stencil_write_mask(cmd, stencil_face(face), mask) };
+    }
+    fn set_stencil_reference(cmd: vk::CommandBuffer, face: StencilFace, reference: u32) {
+        unsafe { ctx().device.cmd_set_stencil_reference(cmd, stencil_face(face), reference) };
     }
     fn set_blend_constants(cmd: vk::CommandBuffer, c: [f32; 4]) {
         unsafe { ctx().device.cmd_set_blend_constants(cmd, &c) };

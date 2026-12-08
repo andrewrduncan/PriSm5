@@ -209,7 +209,9 @@ pub struct DepthAttachment<V> {
     pub load: LoadOp,
     pub clear_depth: f32,
     pub clear_stencil: u32,
-    /// The view's format has a stencil plane that is rendered too.
+    /// The view's format has a depth plane (attached as the depth target).
+    pub depth: bool,
+    /// The view's format has a stencil plane (attached as the stencil target).
     pub stencil: bool,
 }
 
@@ -376,11 +378,16 @@ pub trait GpuBackend: super::Backend {
     fn set_depth_test(cmd: Self::Cmd, on: bool);
     fn set_depth_write(cmd: Self::Cmd, on: bool);
     fn set_depth_compare(cmd: Self::Cmd, op: CompareOp);
-    fn set_depth_bias(cmd: Self::Cmd, on: bool, constant: f32, clamp: f32, slope: f32);
-    fn set_depth_bounds(cmd: Self::Cmd, on: bool, min: f32, max: f32);
+    fn set_depth_bias_enable(cmd: Self::Cmd, on: bool);
+    fn set_depth_bias(cmd: Self::Cmd, constant: f32, clamp: f32, slope: f32);
+    /// (No hardware depth bounds below Apple10 on Metal: a backend may emulate or ignore it.)
+    fn set_depth_bounds_enable(cmd: Self::Cmd, on: bool);
+    fn set_depth_bounds(cmd: Self::Cmd, min: f32, max: f32);
     fn set_stencil_test(cmd: Self::Cmd, on: bool);
     fn set_stencil_op(cmd: Self::Cmd, face: StencilFace, fail: StencilOp, pass: StencilOp, depth_fail: StencilOp, compare: CompareOp);
-    fn set_stencil_masks(cmd: Self::Cmd, face: StencilFace, compare_mask: u32, write_mask: u32, reference: u32);
+    fn set_stencil_compare_mask(cmd: Self::Cmd, face: StencilFace, mask: u32);
+    fn set_stencil_write_mask(cmd: Self::Cmd, face: StencilFace, mask: u32);
+    fn set_stencil_reference(cmd: Self::Cmd, face: StencilFace, reference: u32);
     fn set_blend_constants(cmd: Self::Cmd, c: [f32; 4]);
     fn set_line_width(cmd: Self::Cmd, w: f32);
 

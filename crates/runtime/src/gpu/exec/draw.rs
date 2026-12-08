@@ -2076,7 +2076,7 @@ impl Exec {
     /// tiles enlarged to match (nearest: its pixel stage reads them at its position / 16). True when
     /// recorded: the descriptors and dynamic state bound are then ours.
     #[allow(clippy::too_many_arguments)]
-    fn composite_up(&mut self, plan: super::super::upcomp::Plan, bounds: &mut [super::Bound], layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: vk::Viewport, sc: (i32, i32, i32, i32)) -> bool {
+    fn composite_up(&mut self, plan: super::super::upcomp::Plan, bounds: &mut [super::Bound], layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: hal::Viewport, sc: (i32, i32, i32, i32)) -> bool {
         use super::super::upcomp;
         let (Some(t0), Some(ps)) = (colors[0], ps) else { return false };
         let r = (t0.width, t0.height);
@@ -2187,23 +2187,17 @@ impl Exec {
             hcmd.barrier(all, all, &[], &[bar(timg, hal::Layout::TransferDst, hal::Layout::General)]);
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, bounds, &mut super::PushedSet::default(), true);
             super::push_sgpr_bases(cmd, layout, false, bounds);
-            let att = [vk::RenderingAttachmentInfo::default()
-                .image_view(cview)
-                .image_layout(vk::ImageLayout::GENERAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })];
-            let ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: o.0, height: o.1 } }).layer_count(1).color_attachments(&att);
-            hal::Cmd::raw(cmd).begin_rendering(&ri);
+            let att = [Some(hal::ColorAttachment { view: cview, load: hal::LoadOp::Clear, clear: hal::ClearColor::Float([0.0; 4]) })];
+            hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: o.0, height: o.1 } });
             // (The title's viewport and scissor scaled to ours: its viewport is flipped, a negative
             // height from the bottom edge, as the port maps the title's.)
             let (fx, fy) = (o.0 as f32 / r.0 as f32, o.1 as f32 / r.1 as f32);
-            let svp = vk::Viewport { x: vp.x * fx, y: vp.y * fy, width: vp.width * fx, height: vp.height * fy, min_depth: vp.min_depth, max_depth: vp.max_depth };
-            hal::Cmd::raw(cmd).set_viewport(0, &[svp]);
+            let svp = hal::Viewport { x: vp.x * fx, y: vp.y * fy, width: vp.width * fx, height: vp.height * fy, min_depth: vp.min_depth, max_depth: vp.max_depth };
+            hal::Cmd::raw(cmd).set_viewport(svp);
             let sx = |v: i32| ((v as f32 * fx).round() as i32).clamp(0, o.0 as i32);
             let sy = |v: i32| ((v as f32 * fy).round() as i32).clamp(0, o.1 as i32);
             let (x0, y0, x1, y1) = (sx(sc.0), sy(sc.1), sx(sc.2), sy(sc.3));
-            hal::Cmd::raw(cmd).set_scissor(0, &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }]);
+            hal::Cmd::raw(cmd).set_scissor(hal::Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 });
             hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance);
             hal::Cmd::raw(cmd).end_rendering();
             hcmd.barrier(all, all, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE)], &[]);
@@ -2224,7 +2218,7 @@ impl Exec {
     /// Menu & HUD Size's copy of it), then the layer's alpha copied. True when recorded: the
     /// descriptors and dynamic state bound are then ours.
     #[allow(clippy::too_many_arguments)]
-    fn output_hudless(&mut self, bounds: &mut [super::Bound], layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: vk::Viewport, sc: (i32, i32, i32, i32)) -> bool {
+    fn output_hudless(&mut self, bounds: &mut [super::Bound], layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: hal::Viewport, sc: (i32, i32, i32, i32)) -> bool {
         use super::super::upscale::framegen;
         let (Some(t0), Some(ps)) = (colors[0], ps) else { return false };
         let Some(frame) = framegen::scene_frame() else { return false };
@@ -2275,17 +2269,11 @@ impl Exec {
         {
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, bounds, &mut super::PushedSet::default(), true);
             super::push_sgpr_bases(cmd, layout, false, bounds);
-            let att = [vk::RenderingAttachmentInfo::default()
-                .image_view(tg.hudless_view)
-                .image_layout(vk::ImageLayout::GENERAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })];
-            let ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: t0.width, height: t0.height } }).layer_count(1).color_attachments(&att);
-            hal::Cmd::raw(cmd).begin_rendering(&ri);
-            hal::Cmd::raw(cmd).set_viewport(0, &[vp]);
+            let att = [Some(hal::ColorAttachment { view: tg.hudless_view, load: hal::LoadOp::Clear, clear: hal::ClearColor::Float([0.0; 4]) })];
+            hal::Cmd::raw(cmd).begin_rendering(&hal::RenderingDesc { colors: &att, depth: None, area: hal::Rect { x: 0, y: 0, width: t0.width, height: t0.height } });
+            hal::Cmd::raw(cmd).set_viewport(vp);
             let (x0, y0, x1, y1) = sc;
-            hal::Cmd::raw(cmd).set_scissor(0, &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }]);
+            hal::Cmd::raw(cmd).set_scissor(hal::Rect { x: x0, y: y0, width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 });
             hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance);
             hal::Cmd::raw(cmd).end_rendering();
         }
@@ -2337,7 +2325,7 @@ impl Exec {
         let cmd = self.slots[self.cur].cmd;
         {
             if ih.1 != r.index_off {
-                let ty = if index.1 == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
+                let ty = if index.1 == 4 { hal::IndexType::U32 } else { hal::IndexType::U16 };
                 hal::Cmd::raw(cmd).bind_index_buffer(ih.0, ih.1, ty);
                 r.index_off = ih.1;
             }
@@ -2395,28 +2383,11 @@ impl Exec {
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
         self.since_draws = true;
         let n = colors.iter().rposition(Option::is_some).map(|i| i + 1).unwrap_or(0);
-        let color_infos: Vec<vk::RenderingAttachmentInfo> = colors[..n]
-            .iter()
-            .map(|t| match t {
-                Some(t) => vk::RenderingAttachmentInfo::default().image_view(t.view).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE),
-                None => vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null()),
-            })
-            .collect();
-        let depth_info = depth.map(|d| vk::RenderingAttachmentInfo::default().image_view(d.view).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
-        let mut ri = vk::RenderingInfo::default()
-            .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: area.0, height: area.1 } })
-            .layer_count(1)
-            .color_attachments(&color_infos);
-        if let (Some(d), Some(t)) = (&depth_info, &depth) {
-            if images::aspects(t.format).contains(vk::ImageAspectFlags::DEPTH) {
-                ri = ri.depth_attachment(d);
-            }
-            if images::has_stencil(t.format) {
-                ri = ri.stencil_attachment(d);
-            }
-        }
+        let color_atts: Vec<Option<hal::ColorAttachment<hal::ImageView>>> = colors[..n].iter().map(|t| t.as_ref().map(|t| hal::ColorAttachment { view: t.view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })).collect();
+        let depth_att = depth.as_ref().map(|t| hal::DepthAttachment { view: t.view, load: hal::LoadOp::Load, clear_depth: 0.0, clear_stencil: 0, depth: t.format.aspects().contains(hal::Aspects::DEPTH), stencil: images::has_stencil(t.format) });
+        let rd = hal::RenderingDesc { colors: &color_atts, depth: depth_att, area: hal::Rect { x: 0, y: 0, width: area.0, height: area.1 } };
         super::note_vk(super::VK_RENDER_PASSES);
-        hal::Cmd::raw(self.cmd()).begin_rendering(&ri);
+        hal::Cmd::raw(self.cmd()).begin_rendering(&rd);
         self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
     }
 
@@ -3674,10 +3645,10 @@ impl Exec {
         let vte = reg(0x28818);
         let (xs, xo, ys, yo, zs, zo) = (f32r(reg(0x2843C)), f32r(reg(0x28440)), f32r(reg(0x28444)), f32r(reg(0x28448)), f32r(reg(0x2844C)), f32r(reg(0x28450)));
         let vp = if vte & 0x3F == 0x3F && xs != 0.0 && ys != 0.0 {
-            vk::Viewport { x: xo - xs, y: yo - ys, width: 2.0 * xs, height: 2.0 * ys, min_depth: zo.clamp(0.0, 1.0), max_depth: (zo + zs).clamp(0.0, 1.0) }
+            hal::Viewport { x: xo - xs, y: yo - ys, width: 2.0 * xs, height: 2.0 * ys, min_depth: zo.clamp(0.0, 1.0), max_depth: (zo + zs).clamp(0.0, 1.0) }
         } else {
             self.report(format!("PA_CL_VTE_CNTL {vte:#x} (viewport transform disabled) approximated"));
-            vk::Viewport { x: 0.0, y: 0.0, width: area.0 as f32, height: area.1 as f32, min_depth: 0.0, max_depth: 1.0 }
+            hal::Viewport { x: 0.0, y: 0.0, width: area.0 as f32, height: area.1 as f32, min_depth: 0.0, max_depth: 1.0 }
         };
         if draw_traces() && (trace_ps_addrs().contains(&vs.addr) || trace_bin_match(vs.addr)) {
             crate::info!(
@@ -3698,7 +3669,7 @@ impl Exec {
             let rebound = dc.pipeline != pipeline;
             if rebound {
                 super::note_vk(super::VK_GFX_PIPELINES);
-                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline);
+                hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Graphics, pipeline);
                 dc.pipeline = pipeline;
             }
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, &bounds, &mut dc.pushed[0], rebound);
@@ -3706,35 +3677,30 @@ impl Exec {
             if delta.is_none() {
                 let vpw = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
                 if dc.viewport != Some(vpw) {
-                    hal::Cmd::raw(cmd).set_viewport(0, &[vp]);
+                    hal::Cmd::raw(cmd).set_viewport(vp);
                     dc.viewport = Some(vpw);
                 }
-                let mut sc = vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } };
+                let mut sc = hal::Rect { x: x0, y: y0, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
                 // Diagnosis (control `tiny <ps>`): those draws cover one pixel
                 // (their vertex work stays, pixel work goes).
                 if TINY_ANY.load(Ordering::Relaxed) && TINY_SCISSOR.lock().contains(&ps_addr) {
-                    sc.extent = vk::Extent2D { width: 1, height: 1 };
+                    sc.width = 1;
+                    sc.height = 1;
                 }
-                let scw = [sc.offset.x, sc.offset.y, sc.extent.width as i32, sc.extent.height as i32];
+                let scw = [sc.x, sc.y, sc.width as i32, sc.height as i32];
                 if dc.scissor != Some(scw) {
-                    hal::Cmd::raw(cmd).set_scissor(0, &[sc]);
+                    hal::Cmd::raw(cmd).set_scissor(sc);
                     dc.scissor = Some(scw);
                 }
                 // Depth/stencil clears requested through DB_RENDER_CONTROL.
                 if clear_z || clear_s {
-                    let mut aspect = vk::ImageAspectFlags::empty();
-                    if clear_z {
-                        aspect |= vk::ImageAspectFlags::DEPTH;
-                    }
-                    if clear_s {
-                        aspect |= vk::ImageAspectFlags::STENCIL;
-                    }
-                    let ca = vk::ClearAttachment {
-                        aspect_mask: aspect,
-                        color_attachment: 0,
-                        clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: f32r(reg(0x2802C)), stencil: reg(0x28028) & 0xFF } },
+                    let (depth, stencil) = (f32r(reg(0x2802C)), reg(0x28028) & 0xFF);
+                    let ca = match (clear_z, clear_s) {
+                        (true, true) => hal::ClearAttachment::DepthStencil(depth, stencil),
+                        (true, false) => hal::ClearAttachment::Depth(depth),
+                        _ => hal::ClearAttachment::Stencil(stencil),
                     };
-                    hal::Cmd::raw(cmd).clear_attachments(&[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
+                    hal::Cmd::raw(cmd).clear_attachments(&[ca], &[sc]);
                     if colors.iter().all(Option::is_none) {
                         return Ok(true);
                     }
@@ -3742,11 +3708,11 @@ impl Exec {
                 let mode = reg(0x28814);
                 let cull = hal::CullMode::new(mode & 1 != 0 && !rect, mode & 2 != 0 && !rect);
                 if dc.set(0, cull as u64) {
-                    hal::Cmd::raw(cmd).set_cull_mode(hal::vulkan::cull_mode(cull));
+                    hal::Cmd::raw(cmd).set_cull_mode(cull);
                 }
                 let front = if mode & 4 != 0 { hal::FrontFace::Clockwise } else { hal::FrontFace::CounterClockwise };
                 if dc.set(1, front as u64) {
-                    hal::Cmd::raw(cmd).set_front_face(hal::vulkan::front_face(front));
+                    hal::Cmd::raw(cmd).set_front_face(front);
                 }
                 // (A tessellation pipeline's draws are patches, `TESS_PIPELINES`.)
                 let tess = c.bary_tess && TESS_PIPELINES.lock().contains(&vk::Handle::as_raw(pipeline));
@@ -3760,19 +3726,19 @@ impl Exec {
                 let topology = if tess { hal::Topology::PatchList } else { topology };
                 let restart = restart && !tess;
                 if dc.set(2, topology as u64) {
-                    hal::Cmd::raw(cmd).set_primitive_topology(hal::vulkan::topology(topology));
+                    hal::Cmd::raw(cmd).set_topology(topology);
                 }
                 if dc.set(3, restart as u64) {
-                    hal::Cmd::raw(cmd).set_primitive_restart_enable(restart);
+                    hal::Cmd::raw(cmd).set_primitive_restart(restart);
                 }
                 if dc.set(4, 0) {
-                    hal::Cmd::raw(cmd).set_rasterizer_discard_enable(false);
+                    hal::Cmd::raw(cmd).set_rasterizer_discard(false);
                 }
                 if dc.set(5, z_test as u64) {
-                    hal::Cmd::raw(cmd).set_depth_test_enable(z_test);
+                    hal::Cmd::raw(cmd).set_depth_test(z_test);
                 }
                 if dc.set(6, z_write as u64) {
-                    hal::Cmd::raw(cmd).set_depth_write_enable(z_write);
+                    hal::Cmd::raw(cmd).set_depth_write(z_write);
                 }
                 // DS_DEPTH_EQUAL_BIAS=<units> (diagnosis): EQUAL tests without
                 // depth writes pass a little in front of the stored depth instead
@@ -3792,14 +3758,14 @@ impl Exec {
                     None => compare_op(dctl >> 4),
                 };
                 if dc.set(7, zop as u64) {
-                    hal::Cmd::raw(cmd).set_depth_compare_op(hal::vulkan::compare_op(zop));
+                    hal::Cmd::raw(cmd).set_depth_compare(zop);
                 }
                 let eq_bias = eq_bias.filter(|b| b.is_finite());
                 if dc.set(8, 0) {
-                    hal::Cmd::raw(cmd).set_depth_bounds_test_enable(false);
+                    hal::Cmd::raw(cmd).set_depth_bounds_enable(false);
                 }
                 if dc.set(9, s_test as u64) {
-                    hal::Cmd::raw(cmd).set_stencil_test_enable(s_test);
+                    hal::Cmd::raw(cmd).set_stencil_test(s_test);
                 }
                 let back = dctl & (1 << 7) != 0;
                 let ffunc = compare_op(dctl >> 8);
@@ -3808,33 +3774,33 @@ impl Exec {
                 let pack = |o: (hal::StencilOp, hal::StencilOp, hal::StencilOp, hal::CompareOp)| (o.0 as u64) | (o.1 as u64) << 16 | (o.2 as u64) << 32 | (o.3 as u64) << 48;
                 let fo = sop(sctl, ffunc);
                 if dc.set(10, pack(fo)) {
-                    hal::Cmd::raw(cmd).set_stencil_op(vk::StencilFaceFlags::FRONT, hal::vulkan::stencil_op(fo.0), hal::vulkan::stencil_op(fo.1), hal::vulkan::stencil_op(fo.2), hal::vulkan::compare_op(fo.3));
+                    hal::Cmd::raw(cmd).set_stencil_op(hal::StencilFace::Front, fo.0, fo.1, fo.2, fo.3);
                 }
                 let bs = if back { sctl >> 12 } else { sctl };
                 let bo = sop(bs, bfunc);
                 if dc.set(11, pack(bo)) {
-                    hal::Cmd::raw(cmd).set_stencil_op(vk::StencilFaceFlags::BACK, hal::vulkan::stencil_op(bo.0), hal::vulkan::stencil_op(bo.1), hal::vulkan::stencil_op(bo.2), hal::vulkan::compare_op(bo.3));
+                    hal::Cmd::raw(cmd).set_stencil_op(hal::StencilFace::Back, bo.0, bo.1, bo.2, bo.3);
                 }
                 let rb = if back { refm_bf } else { refm };
                 for (slot, face, v) in [
-                    (12, vk::StencilFaceFlags::FRONT, refm & 0xFF),
-                    (13, vk::StencilFaceFlags::BACK, rb & 0xFF),
+                    (12, hal::StencilFace::Front, refm & 0xFF),
+                    (13, hal::StencilFace::Back, rb & 0xFF),
                 ] {
                     if dc.set(slot, v as u64) {
                         hal::Cmd::raw(cmd).set_stencil_reference(face, v);
                     }
                 }
                 for (slot, face, v) in [
-                    (14, vk::StencilFaceFlags::FRONT, (refm >> 8) & 0xFF),
-                    (15, vk::StencilFaceFlags::BACK, (rb >> 8) & 0xFF),
+                    (14, hal::StencilFace::Front, (refm >> 8) & 0xFF),
+                    (15, hal::StencilFace::Back, (rb >> 8) & 0xFF),
                 ] {
                     if dc.set(slot, v as u64) {
                         hal::Cmd::raw(cmd).set_stencil_compare_mask(face, v);
                     }
                 }
                 for (slot, face, v) in [
-                    (16, vk::StencilFaceFlags::FRONT, (refm >> 16) & 0xFF),
-                    (17, vk::StencilFaceFlags::BACK, (rb >> 16) & 0xFF),
+                    (16, hal::StencilFace::Front, (refm >> 16) & 0xFF),
+                    (17, hal::StencilFace::Back, (rb >> 16) & 0xFF),
                 ] {
                     if dc.set(slot, v as u64) {
                         hal::Cmd::raw(cmd).set_stencil_write_mask(face, v);
@@ -3920,7 +3886,7 @@ impl Exec {
                 }
                 let bc = [reg(0x28414), reg(0x28418), reg(0x2841C), reg(0x28420)];
                 if dc.blend != Some(bc) {
-                    hal::Cmd::raw(cmd).set_blend_constants(&[f32r(bc[0]), f32r(bc[1]), f32r(bc[2]), f32r(bc[3])]);
+                    hal::Cmd::raw(cmd).set_blend_constants([f32r(bc[0]), f32r(bc[1]), f32r(bc[2]), f32r(bc[3])]);
                     dc.blend = Some(bc);
                 }
             }
@@ -3943,7 +3909,7 @@ impl Exec {
             untimed = !timed;
             if timed {
                 for k in 0..2 {
-                    hal::Cmd::raw(cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, super::STAMPS * ti + k);
+                    hal::Cmd::raw(cmd).write_timestamp(qp, super::STAMPS * ti + k);
                 }
             }
             // Index buffers: a copy in video memory (the input assembler
@@ -3998,7 +3964,7 @@ impl Exec {
                     let (sbuf, soff, sbias) = snap.unwrap();
                     super::INDEX_SNAPS.fetch_add(1, Ordering::Relaxed);
                     super::INDEX_SNAP_BYTES.fetch_add(a.count as u64 * size as u64, Ordering::Relaxed);
-                    let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
+                    let ty = if size == 4 { hal::IndexType::U32 } else { hal::IndexType::U16 };
                     hal::Cmd::raw(cmd).bind_index_buffer(sbuf, soff + sbias, ty);
                     hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance);
                 }
@@ -4008,7 +3974,7 @@ impl Exec {
                     let Some((buffer, start, _)) = span else {
                         return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                     };
-                    let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
+                    let ty = if size == 4 { hal::IndexType::U32 } else { hal::IndexType::U16 };
                     if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
                         self.submit_after = self.submit_after.max(s);
                     }
@@ -4020,7 +3986,7 @@ impl Exec {
             }
             if timed {
                 for k in 2..4 {
-                    hal::Cmd::raw(cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, super::STAMPS * ti + k);
+                    hal::Cmd::raw(cmd).write_timestamp(qp, super::STAMPS * ti + k);
                 }
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
             } else {
@@ -4474,10 +4440,10 @@ impl Exec {
             table.add(1).write((at[1] / 4) as u32);
             count.write(1);
             let t = (table_off / 4) as u32;
-            hal::Cmd::raw(cmd).push_constants(layout, super::sgpr_pc_ranges(vk::ShaderStageFlags::VERTEX, true)[0].stage_flags, 0, &t.to_le_bytes());
+            hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, 0, &t.to_le_bytes());
             match index {
                 Some((b, o, size)) => {
-                    let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
+                    let ty = if size == 4 { hal::IndexType::U32 } else { hal::IndexType::U16 };
                     hal::Cmd::raw(cmd).bind_index_buffer(b, o, ty);
                     hal::Cmd::raw(cmd).draw_indexed_indirect_count(ring, args_off, ring, off, max as u32, 20);
                 }

@@ -4967,7 +4967,6 @@ fn wb_recent(p: u64) -> bool {
 /// aux regions read back and cleared (a write-back racing it may lose its
 /// bit to the clear), `WB_RECENT` made of this period's and the last one's.
 fn hold_thread() {
-    let c = ctx();
     let words = HELD_MAP_WORDS as u64;
     let at = rdna::kernels::MARK_AUX_AT as u64 * 4;
     let recent = WB_RECENT.get_or_init(|| (0..HELD_MAP_WORDS).map(|_| AtomicU32::new(0)).collect());
@@ -5518,9 +5517,9 @@ pub fn record_scatter_at(cmd: vk::CommandBuffer, on_c: bool, site: u8) -> Option
             Some(&p) if SAME_SKIP_ON.load(Ordering::Acquire) => p,
             _ => pipeline,
         };
-        hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
-        hal::Cmd::raw(cmd).bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, s.layout, 0, &[set], &[]);
-        hal::Cmd::raw(cmd).push_constants(s.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+        hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipeline);
+        hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, s.layout, set);
+        hal::Cmd::raw(cmd).push_constants(s.layout, hal::ShaderStages::COMPUTE, 0, &pc);
         hal::Cmd::raw(cmd).dispatch_indirect(marks, rdna::kernels::MARK_LIST_AT as u64 * 4);
         if SCATTERS_RECORDED.fetch_add(1, Ordering::Relaxed) % COUNTER_COPY_EVERY == COUNTER_COPY_EVERY - 1 {
             record_counter_copy(s, cmd);
@@ -5541,10 +5540,10 @@ pub fn record_scatter_at(cmd: vk::CommandBuffer, on_c: bool, site: u8) -> Option
         if probe != 0 && want {
             if let Some(b) = ballast() {
                 hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::COMPUTE, &[all], &[]);
-                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, b.pipeline);
-                hal::Cmd::raw(cmd).bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, b.layout, 0, &[b.set], &[]);
+                hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, b.pipeline);
+                hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, b.layout, b.set);
                 let pcs: Vec<u8> = [probe.min(u32::MAX as u64) as u32, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
-                hal::Cmd::raw(cmd).push_constants(b.layout, vk::ShaderStageFlags::COMPUTE, 0, &pcs);
+                hal::Cmd::raw(cmd).push_constants(b.layout, hal::ShaderStages::COMPUTE, 0, &pcs);
                 hal::Cmd::raw(cmd).dispatch(1, 1, 1);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::ALL | hal::Stages::HOST, &[after], &[]);
                 PROBES.fetch_add(1, Ordering::Relaxed);
@@ -6071,7 +6070,7 @@ fn scatter_bench() -> Result<String, String> {
                 let list: Vec<u8> = [listed as u32, 1, 1, 0].into_iter().chain((0..listed).map(|i| (p0 + step * i) as u32)).flat_map(|x| x.to_le_bytes()).collect();
                 let bytes = bench_pages * PAGE;
                 super::resident::one_off_now(|cmd| {
-                    hal::Cmd::raw(cmd).reset_query_pool(qp, 0, n);
+                    hal::Cmd::raw(cmd).reset_queries(qp, 0, n);
                     update(cmd, table, p0 * 8, &entries);
                     for r in 0..BENCH_REPS as u32 {
                         update(cmd, marks, p0 * 128, &masks);
@@ -6079,7 +6078,7 @@ fn scatter_bench() -> Result<String, String> {
                         update(cmd, marks, rdna::kernels::MARK_LIST_AT as u64 * 4, &list);
                         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
-                        hal::Cmd::raw(cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 2 * r);
+                        hal::Cmd::raw(cmd).write_timestamp(qp, 2 * r);
                         if k < 6 || k >= 9 {
                             record_scatter(cmd, false);
                         } else {
@@ -6093,7 +6092,7 @@ fn scatter_bench() -> Result<String, String> {
                             let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
                             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL | hal::Stages::HOST, &[after], &[]);
                         }
-                        hal::Cmd::raw(cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, 2 * r + 1);
+                        hal::Cmd::raw(cmd).write_timestamp(qp, 2 * r + 1);
                         // (The next round's inputs after it.)
                         let next = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[next], &[]);
