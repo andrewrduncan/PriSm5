@@ -99,7 +99,7 @@ fn table() -> Option<&'static Table> {
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 hal::Cmd::raw(cmd).update_buffer(buf, PT_FEEDBACK, &fva.to_le_bytes());
                 hal::end(cmd).ok();
-                if c.submit(cmd, &[], &[], fence).is_ok() {
+                if hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() {
                     hal::wait_fence_done(fence, u64::MAX).ok();
                 }
                 hal::destroy_fence(fence);
@@ -267,8 +267,8 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
         hal::end(cmd).ok();
     }
     match &c.compute {
-        Some(q) if cwait > c.batch_value_c() => c.submit_timeline(false, &[cmd], &[(q.batches, cwait, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], fence)?,
-        _ => c.submit(cmd, &[], &[], fence)?,
+        Some(q) if cwait > hal::timeline_value(q.batches) => hal::submit(hal::Queue::Main, &[cmd], &[(q.batches, cwait, hal::Wait::All)], &[], Some(fence))?,
+        _ => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence))?,
     }
     up.flights.push(Flight { cmd, fence, staging, mem });
     STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -308,7 +308,7 @@ pub fn read_entry(guest: u64) -> Option<u64> {
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         hal::Cmd::raw(cmd).copy_buffer(t.buf, hb, &[hal::BufferCopy { src_offset: page * 8, dst_offset: 0, size: 8 }]);
         hal::end(cmd).ok();
-        let ok = c.submit(cmd, &[], &[], fence).is_ok() && hal::wait_fence_done(fence, 2_000_000_000).is_ok();
+        let ok = hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() && hal::wait_fence_done(fence, 2_000_000_000).is_ok();
         let v = std::ptr::read_volatile(hp as *const u64);
         hal::destroy_fence(fence);
         hal::destroy_cmd_pool(pool);

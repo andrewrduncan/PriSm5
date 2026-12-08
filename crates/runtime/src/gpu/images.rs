@@ -2217,9 +2217,8 @@ impl Batched {
     /// Submits the open command buffer, if any, to the main queue.
     fn submit_open(&mut self) {
         let Some((cmd, fence, held, bytes)) = self.open.take() else { return };
-        let c = ctx();
         hal::end(cmd).ok();
-        match c.submit(cmd, &[], &[], fence) {
+        match hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)) {
             Ok(()) => {
                 self.inflight.push_back((cmd, fence, held, bytes));
                 BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4289,7 +4288,6 @@ impl Images {
     /// buffers, submitted to signal the timeline's next value. Returns the
     /// command buffer and that value (None: nothing was submitted).
     fn submit_copy_part(&mut self, pool: hal::CmdPool, sem: vk::Semaphore, record: impl FnOnce(hal::CmdBuffer)) -> Option<(hal::CmdBuffer, u64)> {
-        let c = ctx();
         let x = match self.copy_spare.pop() {
             Some(x) => x,
             None => hal::allocate_cmds(pool, 1).ok()?[0],
@@ -4298,7 +4296,7 @@ impl Images {
             hal::begin(x, true).ok();
             record(x);
             hal::end(x).ok();
-            c.submit_timeline(true, &[x], &[], &[(sem, self.copy_value + 1)], hal::Fence::default()).is_ok()
+            hal::submit(hal::Queue::Copy, &[x], &[], &[(sem, self.copy_value + 1)], None).is_ok()
         };
         if !ok {
             hal::reset(x).ok();
@@ -4339,7 +4337,6 @@ impl Images {
         // (After the batched uploads recorded before it, `tune upload_batch`.)
         flush_uploads();
         self.reap(MAX_INFLIGHT - 1, max_bytes.saturating_sub(s.bytes()));
-        let c = ctx();
         let (cmd, fence, qp) = match self.spare_cmds.pop() {
             Some(x) => x,
             None => {
@@ -4354,8 +4351,8 @@ impl Images {
             stamp(cmd, qp, 1);
             hal::end(cmd).ok();
             let r = match wait {
-                Some((sem, v)) => c.submit_timeline(false, &[cmd], &[(sem, v, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], fence),
-                None => c.submit(cmd, &[], &[], fence),
+                Some((sem, v)) => hal::submit(hal::Queue::Main, &[cmd], &[(sem, v, hal::Wait::All)], &[], Some(fence)),
+                None => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)),
             };
             match r {
                 Ok(()) => self.inflight.push_back((cmd, fence, qp, s)),
@@ -4381,7 +4378,6 @@ impl Images {
         // (Its timestamps: `stamp`, `note_upload_span`. After the batched
         // uploads recorded before it, `tune upload_batch`.)
         flush_uploads();
-        let c = ctx();
         unsafe {
             hal::begin(self.cmd, true).ok();
             stamp(self.cmd, self.qp, 0);
@@ -4389,8 +4385,8 @@ impl Images {
             stamp(self.cmd, self.qp, 1);
             hal::end(self.cmd).ok();
             let r = match wait {
-                Some((sem, v)) => c.submit_timeline(false, &[self.cmd], &[(sem, v, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], self.fence),
-                None => c.submit(self.cmd, &[], &[], self.fence),
+                Some((sem, v)) => hal::submit(hal::Queue::Main, &[self.cmd], &[(sem, v, hal::Wait::All)], &[], Some(self.fence)),
+                None => hal::submit(hal::Queue::Main, &[self.cmd], &[], &[], Some(self.fence)),
             };
             match r {
                 Ok(()) => {

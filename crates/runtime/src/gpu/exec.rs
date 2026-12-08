@@ -1845,7 +1845,7 @@ fn fixed() -> &'static Fixed {
             hal::Cmd::raw(cmd).fill_buffer(lodstats, 0, super::lodstats::MIN_BYTES, 15);
             hal::Cmd::raw(cmd).fill_buffer(lodstats, super::lodstats::MIN_BYTES, super::lodstats::SLOT_BYTES - super::lodstats::MIN_BYTES, 0);
             hal::end(cmd).ok();
-            if c.submit(cmd, &[], &[], fence).is_ok() {
+            if hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() {
                 hal::wait_fence_done(fence, u64::MAX).ok();
             }
             hal::destroy_fence(fence);
@@ -4895,7 +4895,7 @@ pub fn pipeline_test(capture: &str) -> i32 {
                 hal::Cmd::raw(cmd).dispatch(1, 1, 1);
                 hal::end(cmd).ok();
                 let t1 = std::time::Instant::now();
-                if c.submit(cmd, &[], &[], fence).is_ok() {
+                if hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() {
                     if let Err(e) = hal::wait_fence_done(fence, 30_000_000_000) {
                         crate::error!("pipeline test: cs {:#x}: {e}", it.addr);
                     }
@@ -5421,49 +5421,50 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     super::pagetable::submit_pending(c, XQ_SUBMITTED.load(Ordering::Acquire))?;
     super::images::flush_uploads();
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
+    let tl = hal::timelines();
     let mut wait = wait;
     if let Some(x) = xpre {
-        let q = c.copy.as_ref().ok_or("no copy queue")?;
-        c.submit_timeline(true, &[x], &[], &[(q.copied, seq)], hal::Fence::default())?;
+        let copied = tl.copied.ok_or("no copy queue")?;
+        hal::submit(hal::Queue::Copy, &[x], &[], &[(copied, seq)], None)?;
         wait = seq;
     }
-    let all = vk::PipelineStageFlags2::ALL_COMMANDS;
-    let mut waits: Vec<(vk::Semaphore, u64, vk::PipelineStageFlags2)> = Vec::new();
-    if let (Some(q), true) = (&c.copy, wait > 0) {
-        waits.push((q.copied, wait, all));
+    let all = hal::Wait::All;
+    let mut waits: Vec<(hal::Timeline, u64, hal::Wait)> = Vec::new();
+    if let (Some(copied), true) = (tl.copied, wait > 0) {
+        waits.push((copied, wait, all));
     }
     // CP writes the CPU performs after batch `cpu_wait` (its deferred
     // effects) before this batch's GPU-performed ones (`Exec::order_after_cpu`).
     if cpu_wait > 0 {
-        waits.push((c.cpu_done, cpu_wait, all));
+        waits.push((tl.cpu_done, cpu_wait, all));
     }
     if on_c {
-        let cq = c.compute.as_ref().ok_or("no compute queue")?;
+        let cq = tl.compute.ok_or("no compute queue")?;
         // (Its prologue on the compute queue too, `pre_on_c`: after every earlier batch there,
         // whose writes its uploads would otherwise wait for on the main queue.)
         if pre_on_c {
-            waits.push((c.g_progress, c.g_progress_value(), all));
+            waits.push((tl.progress, hal::progress_value(), all));
             let cmds: Vec<hal::CmdBuffer> = pre.into_iter().chain([cmd]).collect();
-            c.submit_timeline_on(false, true, &cmds, &waits, &[(cq.batches, seq)], hal::Fence::default())?;
+            hal::submit(hal::Queue::Compute, &cmds, &waits, &[(cq, seq)], None)?;
             XQ_SUBMITTED.store(seq, Ordering::Release);
             return Ok(());
         }
         if let Some(p) = pre {
             let mut pw = waits.clone();
-            if xwait > c.batch_value_c() {
-                pw.push((cq.batches, xwait, all));
+            if xwait > hal::timeline_value(cq) {
+                pw.push((cq, xwait, all));
             }
-            c.submit_timeline_on(false, false, &[p], &pw, &[], hal::Fence::default())?;
+            hal::submit(hal::Queue::Main, &[p], &pw, &[], None)?;
         }
-        waits.push((c.g_progress, c.g_progress_value(), all));
+        waits.push((tl.progress, hal::progress_value(), all));
         // (Its timeline signal is what the completion thread waits for.)
-        c.submit_timeline_on(false, true, &[cmd], &waits, &[(cq.batches, seq)], hal::Fence::default())?;
+        hal::submit(hal::Queue::Compute, &[cmd], &waits, &[(cq, seq)], None)?;
         XQ_SUBMITTED.store(seq, Ordering::Release);
         return Ok(());
     }
-    if let (Some(cq), true) = (&c.compute, xwait > 0) {
-        if xwait > c.batch_value_c() {
-            waits.push((cq.batches, xwait, all));
+    if let (Some(cq), true) = (tl.compute, xwait > 0) {
+        if xwait > hal::timeline_value(cq) {
+            waits.push((cq, xwait, all));
         }
     }
     let both;
@@ -5476,7 +5477,7 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     };
     // On the main queue every batch signals the batch timeline with its
     // sequence (the completion thread waits for that value).
-    c.submit_timeline_on(false, false, cmds, &waits, &[(c.batches, seq)], hal::Fence::default())?;
+    hal::submit(hal::Queue::Main, cmds, &waits, &[(tl.batches, seq)], None)?;
     Ok(())
 }
 
@@ -5816,7 +5817,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 return;
             }
             super::images::flush_uploads();
-            let cdone = if c.compute.is_some() { c.batch_value_c() } else { 0 };
+            let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
             let cmds: Vec<hal::CmdBuffer> = match group_pre {
                 Some(p) => p.into_iter().chain([first_cmd]).collect(),
                 None => specs[i].1.pre.into_iter().chain([first_cmd]).collect(),
@@ -5826,7 +5827,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             let last = specs[j - 1].0;
             FUSED[0].fetch_add(1, Ordering::Relaxed);
             FUSED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
-            if let Err(e) = c.submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], hal::Fence::default()) {
+            if let Err(e) = hal::submit_batches(&[(cmds.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], None) {
                 fail(e, &specs[i].1.name);
                 return;
             }
@@ -5849,12 +5850,12 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         // has them: the batches may use those images.)
         super::images::flush_uploads();
         let cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
-        let cdone = if c.compute.is_some() { c.batch_value_c() } else { 0 };
+        let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
         let list: Vec<(&[hal::CmdBuffer], u64, u64, u64)> = specs[i..j].iter().zip(&cmds).map(|((seq, s), c)| (c.as_slice(), s.wait, *seq, if s.xwait > cdone { s.xwait } else { 0 })).collect();
         COALESCED[0].fetch_add(1, Ordering::Relaxed);
         COALESCED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
         // (No fence: these signal the batch timeline, `submit_batch`.)
-        if let Err(e) = c.submit_batches(&list, hal::Fence::default()) {
+        if let Err(e) = hal::submit_batches(&list, None) {
             fail(e, &specs[i].1.name);
             return;
         }
@@ -14713,7 +14714,6 @@ impl Exec {
                 }
                 note_queue_wait(&self.name, 1, t.elapsed());
             }
-            let c = ctx();
             // The releaser resets the slot right after the batch completed
             // (`slot_reset`): done, or taken back when it cannot come
             // (shutdown released the wait, device lost).
@@ -14750,12 +14750,10 @@ impl Exec {
             if !reset_done {
                 // (Shutdown released the wait: the command buffer may still
                 // execute, and resetting it would lose the device.)
-                if (if slot.on_c { c.batch_value_c() } else { c.batch_value() }) < slot.seq {
-                    if slot.on_c {
-                        c.wait_batch_c(slot.seq, 4_000_000_000);
-                    } else {
-                        c.wait_batch(slot.seq, 4_000_000_000);
-                    }
+                let tl = hal::timelines();
+                let line = if slot.on_c { tl.compute.unwrap_or(tl.batches) } else { tl.batches };
+                if hal::timeline_value(line) < slot.seq {
+                    let _ = hal::wait_timeline(line, slot.seq, 4_000_000_000);
                 }
                 {
                     hal::reset_fence(slot.fence).ok();
