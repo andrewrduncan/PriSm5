@@ -14446,20 +14446,18 @@ impl Exec {
     /// nothing of this batch recorded into it).
     fn free_slot_seg(&mut self, which: usize) {
         let s = &mut self.slots[self.cur];
-        unsafe {
-            if which == 0 && s.shadow != hal::Buffer::default() {
-                hal::note_gpu_freed(s.shadow);
-                hal::free_buffer(s.shadow, s.shadow_mem);
-                SLOT_MEM[1].fetch_sub(s.shadow_cap, Ordering::Relaxed);
-                (s.shadow, s.shadow_mem, s.shadow_cap) = (hal::Buffer::default(), hal::Memory::default(), 0);
-            }
-            if which == 1 {
-                if let Some(b) = s.pre_buf.take() {
-                    hal::note_gpu_freed(b);
-                    hal::free_buffer(b, s.pre_mem);
-                    SLOT_MEM[2].fetch_sub(s.pre_cap, Ordering::Relaxed);
-                    (s.pre_mem, s.pre_cap) = (hal::Memory::default(), 0);
-                }
+        if which == 0 && s.shadow != hal::Buffer::default() {
+            hal::note_gpu_freed(s.shadow);
+            hal::free_buffer(s.shadow, s.shadow_mem);
+            SLOT_MEM[1].fetch_sub(s.shadow_cap, Ordering::Relaxed);
+            (s.shadow, s.shadow_mem, s.shadow_cap) = (hal::Buffer::default(), hal::Memory::default(), 0);
+        }
+        if which == 1 {
+            if let Some(b) = s.pre_buf.take() {
+                hal::note_gpu_freed(b);
+                hal::free_buffer(b, s.pre_mem);
+                SLOT_MEM[2].fetch_sub(s.pre_cap, Ordering::Relaxed);
+                (s.pre_mem, s.pre_cap) = (hal::Memory::default(), 0);
             }
         }
     }

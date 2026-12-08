@@ -2929,16 +2929,12 @@ pub fn upload_now(at: u64, data: &[u8]) -> Result<(), String> {
     let m = MIRROR.get().ok_or("no mirror")?;
     let n = data.len() as u64;
     back(at, n)?;
-    let c = ctx();
     let (sbuf, smem, ptr) = hal::host_buffer(n.max(4), hal::BufUsage::TRANSFER_SRC)?;
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
     let r = one_off(|cmd| {
         hal::Cmd::raw(cmd).copy_buffer(sbuf, m.buf, &[hal::BufferCopy { src_offset: 0, dst_offset: at - MIRROR_BASE, size: n }]);
     });
-    unsafe {
-        c.device.destroy_buffer(sbuf, None);
-        c.device.free_tracked(smem, None);
-    }
+    hal::free_buffer(sbuf, smem);
     STATS[S_UPLOADS].fetch_add(1, Ordering::Relaxed);
     r
 }
@@ -2946,16 +2942,12 @@ pub fn upload_now(at: u64, data: &[u8]) -> Result<(), String> {
 /// Reads `n` bytes of the mirror at guest address `at` (backed).
 pub fn readback_now(at: u64, n: u64) -> Result<Vec<u8>, String> {
     let m = MIRROR.get().ok_or("no mirror")?;
-    let c = ctx();
     let (dbuf, dmem, ptr) = hal::host_buffer(n.max(4), hal::BufUsage::TRANSFER_DST)?;
     let r = one_off(|cmd| {
         hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &[hal::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: n }]);
     });
     let out = r.map(|_| unsafe { std::slice::from_raw_parts(ptr, n as usize) }.to_vec());
-    unsafe {
-        c.device.destroy_buffer(dbuf, None);
-        c.device.free_tracked(dmem, None);
-    }
+    hal::free_buffer(dbuf, dmem);
     STATS[S_READBACKS].fetch_add(1, Ordering::Relaxed);
     out
 }
@@ -3101,7 +3093,6 @@ fn mixed_test() -> Result<String, String> {
     use crate::platform::os::Win32::System::Memory::{GetWriteWatch, VirtualAlloc2, VirtualFree, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE};
     const MEM_WRITE_WATCH: u32 = 0x0020_0000;
     let m: usize = 4 << 20;
-    let c = ctx();
     unsafe {
         let base = VirtualAlloc2(std::ptr::null_mut(), std::ptr::null(), 2 * m, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
         if base.is_null() {
@@ -3166,8 +3157,7 @@ fn mixed_test() -> Result<String, String> {
                 out.push("CPU writes reported per allocation");
                 Ok(())
             })();
-            c.device.destroy_buffer(buf, None);
-            c.device.free_tracked(mem, None);
+            hal::free_buffer(buf, mem);
             r.map(|_| out.join("; "))
         })();
         VirtualFree(base, 0, MEM_RELEASE);
@@ -3184,7 +3174,6 @@ fn section_test() -> Result<String, String> {
     };
     use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let size: usize = 64 << 20;
-    let c = ctx();
     unsafe {
         let sec = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, size as u32, std::ptr::null());
         if sec.is_null() {
@@ -3236,8 +3225,7 @@ fn section_test() -> Result<String, String> {
                 out.push("16 GPU fills through view b while view a was read-only, no device loss");
                 Ok(())
             })();
-            c.device.destroy_buffer(buf, None);
-            c.device.free_tracked(mem, None);
+            hal::free_buffer(buf, mem);
             r.map(|_| out.join("; "))
         })();
         UnmapViewOfFile2(GetCurrentProcess(), a, MEM_PRESERVE_PLACEHOLDER);
@@ -3283,8 +3271,7 @@ fn section_test() -> Result<String, String> {
                         hal::Cmd::raw(cmd).fill_buffer(buf, i * piece as u64, piece as u64, 0xC0DE_0000 + i as u32);
                     }
                 });
-                c.device.destroy_buffer(buf, None);
-                c.device.free_tracked(mem, None);
+                hal::free_buffer(buf, mem);
                 r?;
                 if !(0..4usize).all(|i| std::ptr::read_volatile(((at + i * piece) + 4092) as *const u32) == 0xC0DE_0000 + i as u32) {
                     return Err("GPU fills across views landed wrong".into());
@@ -3341,7 +3328,6 @@ fn protect_test() -> Result<String, String> {
     const PARTS: usize = 64;
     const ROUNDS: u32 = 2000;
     let size = PART * PARTS;
-    let c = ctx();
     let base = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
     if base == 0 {
         return Err("VirtualAlloc failed".into());
@@ -3412,10 +3398,7 @@ fn protect_test() -> Result<String, String> {
         let out = match r {
             Ok((b, m, _)) => {
                 let f = one_off(|cmd| hal::Cmd::raw(cmd).fill_buffer(b, PART as u64, PART as u64, 0x77));
-                unsafe {
-                    c.device.destroy_buffer(b, None);
-                    c.device.free_tracked(m, None);
-                }
+                hal::free_buffer(b, m);
                 match f {
                     Ok(()) => "imported, GPU fill done".to_string(),
                     Err(e) => format!("imported, GPU fill failed: {e}"),
@@ -3445,8 +3428,7 @@ fn protect_test() -> Result<String, String> {
         ))
     });
     unsafe {
-        c.device.destroy_buffer(buf, None);
-        c.device.free_tracked(mem, None);
+        hal::free_buffer(buf, mem);
         VirtualFree(base as _, 0, MEM_RELEASE);
     }
     r
@@ -3728,13 +3710,9 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
         }
     }
     let x = g.as_mut().expect("eager context");
-    let c = ctx();
     let bytes = order.len() as u64 * PAGE;
     if x.stage.3 < bytes {
-        unsafe {
-            c.device.destroy_buffer(x.stage.0, None);
-            c.device.free_tracked(x.stage.1, None);
-        }
+        hal::free_buffer(x.stage.0, x.stage.1);
         let capb = bytes.next_power_of_two();
         match hal::host_buffer(capb, hal::BufUsage::TRANSFER_DST) {
             Ok((b, mm, ptr)) => x.stage = (b, mm, ptr, capb),

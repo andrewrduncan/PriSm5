@@ -15,7 +15,6 @@
 //! graveyard).
 
 use crate::gpu::hal;
-use crate::gpu::vk::FreeTracked as _;
 use super::vk::{ctx, Ctx};
 use parking_lot::Mutex;
 use rdna::translate::{PT_BASE, PT_END, PT_FEEDBACK, PT_PAGE_SHIFT};
@@ -222,8 +221,7 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
             unsafe {
                 hal::destroy_fence(f.fence);
                 c.device.free_command_buffers(up.pool, &[f.cmd]);
-                c.device.destroy_buffer(f.staging, None);
-                c.device.free_tracked(f.mem, None);
+                hal::free_buffer(f.staging, f.mem);
             }
         }
         !done
@@ -295,7 +293,6 @@ pub fn read_entry(guest: u64) -> Option<u64> {
     if !(PT_BASE..PT_END).contains(&guest) {
         return None;
     }
-    let c = ctx();
     let page = (guest - PT_BASE) >> PT_PAGE_SHIFT;
     unsafe {
         let (hb, hm, hp) = hal::host_buffer(8, hal::BufUsage::TRANSFER_DST).ok()?;
@@ -311,8 +308,7 @@ pub fn read_entry(guest: u64) -> Option<u64> {
         let v = std::ptr::read_volatile(hp as *const u64);
         hal::destroy_fence(fence);
         hal::destroy_cmd_pool(pool);
-        c.device.destroy_buffer(hb, None);
-        c.device.free_tracked(hm, None);
+        hal::free_buffer(hb, hm);
         ok.then_some(v)
     }
 }
