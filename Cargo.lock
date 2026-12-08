@@ -149,6 +149,7 @@ name = "dsport"
 version = "0.1.7"
 dependencies = [
  "ash",
+ "block2",
  "cc",
  "dsconfig",
  "fontdue",
