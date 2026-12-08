@@ -2564,6 +2564,8 @@ fn pm4_summary(w: &[u32]) -> String {
             0x37 => format!("wd[{:#x}]={:#x}", a64(1), p(3)),
             0x49 => format!("rel[{:#x}]={:#x}", a64(2), a64(4)),
             0x15 => format!("disp{}x{}x{}", p(0), p(1), p(2)),
+            // (COMPUTE_PGM_LO: the program's address, bits 8..40.)
+            0x76 if p(0) == 0x20c => format!("cs~{:#x}", (p(1) as u64) << 8),
             0x76 => format!("sh{:#x}+{}", p(0), n - 1),
             0x46 => format!("ev{:#x}", p(0) & 0x3F),
             0x58 => "acq".to_string(),
