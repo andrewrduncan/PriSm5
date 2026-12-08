@@ -310,7 +310,7 @@ pub fn record_store(cmd: vk::CommandBuffer, dst: u64, base: u64, len: u64) -> Op
         hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::ALL | hal::Stages::HOST, &[after], &[]);
         if STATS[0].fetch_add(1, Ordering::Relaxed) % COUNTER_COPY_EVERY == COUNTER_COPY_EVERY - 1 {
             let bytes = 4 * rdna::kernels::ZERO_STORE_COUNTERS as u64;
-            hal::Cmd::raw(cmd).copy_buffer(z.counters, z.readback, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+            hal::Cmd::raw(cmd).copy_buffer(z.counters, z.readback, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
         }

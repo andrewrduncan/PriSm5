@@ -2934,7 +2934,7 @@ pub fn upload_now(at: u64, data: &[u8]) -> Result<(), String> {
     let (sbuf, smem, ptr) = hal::host_buffer(n.max(4), hal::BufUsage::TRANSFER_SRC)?;
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
     let r = one_off(|cmd| {
-        hal::Cmd::raw(cmd).copy_buffer(sbuf, m.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: at - MIRROR_BASE, size: n }]);
+        hal::Cmd::raw(cmd).copy_buffer(sbuf, m.buf, &[hal::BufferCopy { src_offset: 0, dst_offset: at - MIRROR_BASE, size: n }]);
     });
     unsafe {
         c.device.destroy_buffer(sbuf, None);
@@ -2950,7 +2950,7 @@ pub fn readback_now(at: u64, n: u64) -> Result<Vec<u8>, String> {
     let c = ctx();
     let (dbuf, dmem, ptr) = hal::host_buffer(n.max(4), hal::BufUsage::TRANSFER_DST)?;
     let r = one_off(|cmd| {
-        hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &[vk::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: n }]);
+        hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &[hal::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: n }]);
     });
     let out = r.map(|_| unsafe { std::slice::from_raw_parts(ptr, n as usize) }.to_vec());
     unsafe {
@@ -2971,7 +2971,7 @@ pub fn readback_pages(pages: &[u64]) -> Result<Vec<u8>, String> {
     let c = ctx();
     let n = pages.len() as u64 * PAGE;
     let (dbuf, dmem, ptr) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST)?;
-    let regions: Vec<vk::BufferCopy> = pages.iter().enumerate().map(|(i, &p)| vk::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: i as u64 * PAGE, size: PAGE }).collect();
+    let regions: Vec<hal::BufferCopy> = pages.iter().enumerate().map(|(i, &p)| hal::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: i as u64 * PAGE, size: PAGE }).collect();
     let r = one_off(|cmd| {
         hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &regions);
     });
@@ -3389,7 +3389,7 @@ fn protect_test() -> Result<String, String> {
                 let k = round as usize % 16;
                 one_off(|cmd| {
                     hal::Cmd::raw(cmd).fill_buffer(buf, ((32 + 2 * k) * PART) as u64, PART as u64, round);
-                    let copy = vk::BufferCopy { src_offset: ((33 + 2 * k) * PART) as u64, dst_offset: (k * PART) as u64, size: PART as u64 };
+                    let copy = hal::BufferCopy { src_offset: ((33 + 2 * k) * PART) as u64, dst_offset: (k * PART) as u64, size: PART as u64 };
                     hal::Cmd::raw(cmd).copy_buffer(buf, buf, &[copy]);
                 })
                 .map_err(|e| format!("round {round}: {e}"))?;
@@ -3746,7 +3746,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
             }
         }
     }
-    let regions: Vec<vk::BufferCopy> = runs.iter().map(|&(a, k)| vk::BufferCopy { src_offset: order[a].0 as u64 * PAGE, dst_offset: a as u64 * PAGE, size: k as u64 * PAGE }).collect();
+    let regions: Vec<hal::BufferCopy> = runs.iter().map(|&(a, k)| hal::BufferCopy { src_offset: order[a].0 as u64 * PAGE, dst_offset: a as u64 * PAGE, size: k as u64 * PAGE }).collect();
     let copied = unsafe {
         (|| -> Result<(), String> {
             c.device.reset_command_buffer(x.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
@@ -4428,7 +4428,7 @@ fn release_dirty(page: u64, fault: bool) -> bool {
         (|| -> Result<(), String> {
             cx.device.reset_command_buffer(rb.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
             cx.device.begin_command_buffer(rb.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
-            hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[vk::BufferCopy { src_offset: a - MIRROR_BASE, dst_offset: 0, size: n }]);
+            hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: a - MIRROR_BASE, dst_offset: 0, size: n }]);
             cx.device.end_command_buffer(rb.cmd).map_err(|e| format!("end: {e}"))?;
             cx.device.reset_fences(&[rb.fence]).map_err(|e| format!("fence reset: {e}"))?;
             cx.submit_timeline(rb.copy, &[rb.cmd], &[], &[], rb.fence)?;
@@ -4839,7 +4839,7 @@ fn owned_self_test() -> Result<String, String> {
     let c = ctx();
     unsafe {
         c.device.begin_command_buffer(rb.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
-        hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[vk::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: PAGE }]);
+        hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: PAGE }]);
         c.device.end_command_buffer(rb.cmd).map_err(|e| format!("end: {e}"))?;
         c.submit_timeline(rb.copy, &[rb.cmd], &[], &[], rb.fence)?;
         c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;

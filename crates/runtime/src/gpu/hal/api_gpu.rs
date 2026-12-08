@@ -102,44 +102,83 @@ pub struct BufferCopy {
     pub size: u64,
 }
 
-/// Part of one level of an image and its place in a buffer (rows of `row_length` texels or
-/// blocks, `image_height` rows a layer; 0: tightly packed).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Offset3D {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Extent3D {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+/// Layers of one level of an image.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ImageLayers {
+    pub aspect_mask: Aspects,
+    pub mip_level: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+}
+
+/// Part of one level of an image and its place in a buffer (rows of `buffer_row_length` texels
+/// or blocks, `buffer_image_height` rows a layer; 0: tightly packed).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct BufferImageCopy {
     pub buffer_offset: u64,
-    pub row_length: u32,
-    pub image_height: u32,
-    pub aspects: Aspects,
-    pub level: u32,
-    pub base_layer: u32,
-    pub layers: u32,
-    pub offset: [i32; 3],
-    pub extent: [u32; 3],
+    pub buffer_row_length: u32,
+    pub buffer_image_height: u32,
+    pub image_subresource: ImageLayers,
+    pub image_offset: Offset3D,
+    pub image_extent: Extent3D,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+impl BufferImageCopy {
+    pub const fn buffer_offset(mut self, v: u64) -> Self {
+        self.buffer_offset = v;
+        self
+    }
+    pub const fn buffer_row_length(mut self, v: u32) -> Self {
+        self.buffer_row_length = v;
+        self
+    }
+    pub const fn buffer_image_height(mut self, v: u32) -> Self {
+        self.buffer_image_height = v;
+        self
+    }
+    pub const fn image_subresource(mut self, v: ImageLayers) -> Self {
+        self.image_subresource = v;
+        self
+    }
+    pub const fn image_offset(mut self, v: Offset3D) -> Self {
+        self.image_offset = v;
+        self
+    }
+    pub const fn image_extent(mut self, v: Extent3D) -> Self {
+        self.image_extent = v;
+        self
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct ImageCopy {
-    pub aspects: Aspects,
-    pub src_level: u32,
-    pub src_base_layer: u32,
-    pub dst_level: u32,
-    pub dst_base_layer: u32,
-    pub layers: u32,
-    pub src_offset: [i32; 3],
-    pub dst_offset: [i32; 3],
-    pub extent: [u32; 3],
+    pub src_subresource: ImageLayers,
+    pub src_offset: Offset3D,
+    pub dst_subresource: ImageLayers,
+    pub dst_offset: Offset3D,
+    pub extent: Extent3D,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct ImageBlit {
-    pub aspects: Aspects,
-    pub src_level: u32,
-    pub src_base_layer: u32,
-    pub dst_level: u32,
-    pub dst_base_layer: u32,
-    pub layers: u32,
-    pub src: [[i32; 3]; 2],
-    pub dst: [[i32; 3]; 2],
+    pub src_subresource: ImageLayers,
+    pub src_offsets: [Offset3D; 2],
+    pub dst_subresource: ImageLayers,
+    pub dst_offsets: [Offset3D; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

@@ -61,8 +61,8 @@ impl Cmd {
     // replaced; parameters are Vulkan's until their areas move onto `hal`) ----
 
     #[inline]
-    pub fn copy_buffer(self, src_buffer: vk::Buffer, dst_buffer: vk::Buffer, regions: &[vk::BufferCopy]) {
-        unsafe { dev().cmd_copy_buffer(self.0, src_buffer, dst_buffer, regions) }
+    pub fn copy_buffer(self, src_buffer: vk::Buffer, dst_buffer: vk::Buffer, regions: &[super::BufferCopy]) {
+        <Vulkan as super::GpuBackend>::copy_buffer(self.0, src_buffer, dst_buffer, regions)
     }
 
     #[inline]
@@ -76,8 +76,8 @@ impl Cmd {
     }
 
     #[inline]
-    pub fn copy_image_to_buffer(self, src_image: vk::Image, src_image_layout: vk::ImageLayout, dst_buffer: vk::Buffer, regions: &[vk::BufferImageCopy]) {
-        unsafe { dev().cmd_copy_image_to_buffer(self.0, src_image, src_image_layout, dst_buffer, regions) }
+    pub fn copy_image_to_buffer(self, src_image: vk::Image, src_image_layout: Layout, dst_buffer: vk::Buffer, regions: &[super::BufferImageCopy]) {
+        <Vulkan as super::GpuBackend>::copy_image_to_buffer(self.0, src_image, src_image_layout, dst_buffer, regions)
     }
 
     #[inline]
@@ -121,8 +121,8 @@ impl Cmd {
     }
 
     #[inline]
-    pub fn copy_buffer_to_image(self, src_buffer: vk::Buffer, dst_image: vk::Image, dst_image_layout: vk::ImageLayout, regions: &[vk::BufferImageCopy]) {
-        unsafe { dev().cmd_copy_buffer_to_image(self.0, src_buffer, dst_image, dst_image_layout, regions) }
+    pub fn copy_buffer_to_image(self, src_buffer: vk::Buffer, dst_image: vk::Image, dst_image_layout: Layout, regions: &[super::BufferImageCopy]) {
+        <Vulkan as super::GpuBackend>::copy_buffer_to_image(self.0, src_buffer, dst_image, dst_image_layout, regions)
     }
 
     #[inline]
@@ -161,8 +161,8 @@ impl Cmd {
     }
 
     #[inline]
-    pub fn copy_image(self, src_image: vk::Image, src_image_layout: vk::ImageLayout, dst_image: vk::Image, dst_image_layout: vk::ImageLayout, regions: &[vk::ImageCopy]) {
-        unsafe { dev().cmd_copy_image(self.0, src_image, src_image_layout, dst_image, dst_image_layout, regions) }
+    pub fn copy_image(self, src_image: vk::Image, src_image_layout: Layout, dst_image: vk::Image, dst_image_layout: Layout, regions: &[super::ImageCopy]) {
+        <Vulkan as super::GpuBackend>::copy_image(self.0, src_image, src_image_layout, dst_image, dst_image_layout, regions)
     }
 
     #[inline]
@@ -281,8 +281,8 @@ impl Cmd {
     }
 
     #[inline]
-    pub fn blit_image(self, src_image: vk::Image, src_image_layout: vk::ImageLayout, dst_image: vk::Image, dst_image_layout: vk::ImageLayout, regions: &[vk::ImageBlit], filter: vk::Filter) {
-        unsafe { dev().cmd_blit_image(self.0, src_image, src_image_layout, dst_image, dst_image_layout, regions, filter) }
+    pub fn blit_image(self, src_image: vk::Image, src_image_layout: Layout, dst_image: vk::Image, dst_image_layout: Layout, regions: &[super::ImageBlit], filter: super::Filter) {
+        <Vulkan as super::GpuBackend>::blit_image(self.0, src_image, src_image_layout, dst_image, dst_image_layout, regions, filter)
     }
 
     #[inline]

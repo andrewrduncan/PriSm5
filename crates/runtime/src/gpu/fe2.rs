@@ -4783,7 +4783,7 @@ pub fn hash_clear_all() {
 
 /// Uploads into the mirror were recorded into `cmd` (`exec::record_copies`):
 /// their pages' kept hashes cleared there too, after them.
-pub fn hash_clear_uploads(cmd: vk::CommandBuffer, copies: &[(vk::Buffer, vk::Buffer, vk::BufferCopy)]) {
+pub fn hash_clear_uploads(cmd: vk::CommandBuffer, copies: &[(vk::Buffer, vk::Buffer, hal::BufferCopy)]) {
     let Some(h) = HASHES.get() else { return };
     let Some((mbuf, _)) = super::resident::mirror_buffer() else { return };
     // (The uploads' pages as disjoint runs: several uploads may cover a page.)
@@ -4796,12 +4796,12 @@ pub fn hash_clear_uploads(cmd: vk::CommandBuffer, copies: &[(vk::Buffer, vk::Buf
             _ => merged.push((a, b)),
         }
     }
-    let mut regions: Vec<vk::BufferCopy> = Vec::new();
+    let mut regions: Vec<hal::BufferCopy> = Vec::new();
     for (p0, p1) in merged {
         let mut p = p0;
         while p < p1 {
             let n = (p1 - p).min(HASH_ZERO_BYTES / 8);
-            regions.push(vk::BufferCopy { src_offset: 0, dst_offset: p * 8, size: n * 8 });
+            regions.push(hal::BufferCopy { src_offset: 0, dst_offset: p * 8, size: n * 8 });
             p += n;
         }
     }
@@ -4981,7 +4981,7 @@ fn hold_thread() {
         let maps: Vec<vk::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
         let r = super::resident::one_off_now(|cmd| {
             for (k, &m) in maps.iter().enumerate() {
-                hal::Cmd::raw(cmd).copy_buffer(m, hbuf, &[vk::BufferCopy { src_offset: at, dst_offset: k as u64 * words * 4, size: words * 4 }]);
+                hal::Cmd::raw(cmd).copy_buffer(m, hbuf, &[hal::BufferCopy { src_offset: at, dst_offset: k as u64 * words * 4, size: words * 4 }]);
             }
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_READ, hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
@@ -5343,7 +5343,7 @@ pub fn wb_buckets_line() -> String {
             return "    write-back buckets (`DS_WB_BUCKETS`): no host buffer\n".into();
         };
         let r = super::resident::one_off_now(|cmd| {
-            hal::Cmd::raw(cmd).copy_buffer(marks, hbuf, &[vk::BufferCopy { src_offset: at, dst_offset: 0, size: words * 4 }]);
+            hal::Cmd::raw(cmd).copy_buffer(marks, hbuf, &[hal::BufferCopy { src_offset: at, dst_offset: 0, size: words * 4 }]);
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_READ, hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
             hal::Cmd::raw(cmd).fill_buffer(marks, at, words * 4, 0);
@@ -5632,7 +5632,7 @@ unsafe fn record_counter_copy(s: &Scatter, cmd: vk::CommandBuffer) {
     let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
     {
         hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::TRANSFER, &[to_copy], &[]);
-        hal::Cmd::raw(cmd).copy_buffer(d, s.host, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+        hal::Cmd::raw(cmd).copy_buffer(d, s.host, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[after], &[]);
     }
 }
@@ -5868,7 +5868,7 @@ fn protection_test() -> String {
             }
             let t = std::time::Instant::now();
             let r = super::resident::one_off_now(|cmd| {
-                hal::Cmd::raw(cmd).copy_buffer(hb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 }]);
+                hal::Cmd::raw(cmd).copy_buffer(hb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: 4096 }]);
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_READ, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 hal::Cmd::raw(cmd).fill_buffer(hb, 0, 2048, 0xDEAD_BEEF);
@@ -5943,7 +5943,7 @@ fn self_test() -> Result<String, String> {
                 record_counter_copy(s, cmd);
             }
             // What the kernel left in the map, then the table entry cleared.
-            hal::Cmd::raw(cmd).copy_buffer(marks, rb, &[vk::BufferCopy { src_offset: page * 128, dst_offset: 0, size: 128 }, vk::BufferCopy { src_offset: pbit_at, dst_offset: 128, size: 4 }, vk::BufferCopy { src_offset: rdna::kernels::MARK_LIST_AT as u64 * 4, dst_offset: 132, size: 4 }]);
+            hal::Cmd::raw(cmd).copy_buffer(marks, rb, &[hal::BufferCopy { src_offset: page * 128, dst_offset: 0, size: 128 }, hal::BufferCopy { src_offset: pbit_at, dst_offset: 128, size: 4 }, hal::BufferCopy { src_offset: rdna::kernels::MARK_LIST_AT as u64 * 4, dst_offset: 132, size: 4 }]);
             hal::Cmd::raw(cmd).update_buffer(table, page * 8, &0u64.to_le_bytes());
         });
         let after = counters();
@@ -6086,7 +6086,7 @@ fn scatter_bench() -> Result<String, String> {
                             let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[all], &[]);
                             if k == 6 {
-                                hal::Cmd::raw(cmd).copy_buffer(mirror, hb, &[vk::BufferCopy { src_offset: guest - MIRROR_BASE, dst_offset: 0, size: bytes }]);
+                                hal::Cmd::raw(cmd).copy_buffer(mirror, hb, &[hal::BufferCopy { src_offset: guest - MIRROR_BASE, dst_offset: 0, size: bytes }]);
                             } else {
                                 hal::Cmd::raw(cmd).fill_buffer(if k == 8 { drv } else { hb }, 0, bytes, 0);
                             }
@@ -6132,7 +6132,7 @@ fn scatter_bench() -> Result<String, String> {
                         let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("copy cmd: {e}"))?[0];
                         c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
                         for _ in 0..BENCH_REPS {
-                            hal::Cmd::raw(cb).copy_buffer(mirror, hb, &[vk::BufferCopy { src_offset: guest - MIRROR_BASE, dst_offset: 0, size: bytes }]);
+                            hal::Cmd::raw(cb).copy_buffer(mirror, hb, &[hal::BufferCopy { src_offset: guest - MIRROR_BASE, dst_offset: 0, size: bytes }]);
                             let ww = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE | hal::Access::HOST_READ);
                             hal::Cmd::raw(cb).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER | hal::Stages::HOST, &[ww], &[]);
                         }
@@ -7528,10 +7528,10 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         }
         // (Whole pages into their windows, a copy per window.)
-        let mut by_buf: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+        let mut by_buf: Vec<(vk::Buffer, Vec<hal::BufferCopy>)> = Vec::new();
         for (i, &p) in pages.iter().enumerate() {
             let Some((buf, off)) = wins[i] else { continue };
-            let region = vk::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: off, size: PAGE };
+            let region = hal::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: off, size: PAGE };
             match by_buf.iter_mut().find(|x| x.0 == buf) {
                 Some(x) => match x.1.last_mut() {
                     Some(l) if l.src_offset + l.size == region.src_offset && l.dst_offset + l.size == region.dst_offset => l.size += PAGE,
@@ -7548,7 +7548,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
             super::zk::clear(cmd, p, PAGE);
         }
         if let Some((sbuf, _, _)) = &staged {
-            let regions: Vec<vk::BufferCopy> = cpu.iter().enumerate().map(|(j, &i)| vk::BufferCopy { src_offset: pages[i] - MIRROR_BASE, dst_offset: j as u64 * PAGE, size: PAGE }).collect();
+            let regions: Vec<hal::BufferCopy> = cpu.iter().enumerate().map(|(j, &i)| hal::BufferCopy { src_offset: pages[i] - MIRROR_BASE, dst_offset: j as u64 * PAGE, size: PAGE }).collect();
             hal::Cmd::raw(cmd).copy_buffer(mbuf, *sbuf, &regions);
         }
         // (The pages' mask words cleared: their dwords are stored.)
@@ -7803,17 +7803,17 @@ pub fn record_fallback(cmd: vk::CommandBuffer, on_c: bool, ranges: &[(u64, u64, 
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         for (si, st) in stages.iter().enumerate() {
             let part = &pages[si * FB_PART..((si + 1) * FB_PART).min(pages.len())];
-            let (mut pr, mut mr): (Vec<vk::BufferCopy>, Vec<vk::BufferCopy>) = (Vec::new(), Vec::new());
+            let (mut pr, mut mr): (Vec<hal::BufferCopy>, Vec<hal::BufferCopy>) = (Vec::new(), Vec::new());
             for (j, &(p, _)) in part.iter().enumerate() {
                 let (src, dst) = (p - MIRROR_BASE, j as u64 * PAGE);
                 match pr.last_mut() {
                     Some(r) if r.src_offset + r.size == src && r.dst_offset + r.size == dst => r.size += PAGE,
-                    _ => pr.push(vk::BufferCopy { src_offset: src, dst_offset: dst, size: PAGE }),
+                    _ => pr.push(hal::BufferCopy { src_offset: src, dst_offset: dst, size: PAGE }),
                 }
                 let (src, dst) = ((p - MIRROR_BASE) / PAGE * 128, FB_PART as u64 * PAGE + j as u64 * 128);
                 match mr.last_mut() {
                     Some(r) if r.src_offset + r.size == src && r.dst_offset + r.size == dst => r.size += 128,
-                    _ => mr.push(vk::BufferCopy { src_offset: src, dst_offset: dst, size: 128 }),
+                    _ => mr.push(hal::BufferCopy { src_offset: src, dst_offset: dst, size: 128 }),
                 }
             }
             hal::Cmd::raw(cmd).copy_buffer(mbuf, st.buf, &pr);
