@@ -84,3 +84,17 @@ pub fn image_binding(view: ImageView) -> ImageBinding {
 pub fn sampler_binding(sampler: Sampler) -> ImageBinding {
     <B as GpuBackend>::sampler_binding(sampler)
 }
+
+/// A handle's raw value (logs, hashing, signatures).
+pub trait AsRaw {
+    fn as_raw(self) -> u64;
+}
+
+impl<T: ash::vk::Handle> AsRaw for T {
+    fn as_raw(self) -> u64 {
+        ash::vk::Handle::as_raw(self)
+    }
+}
+
+/// The size meaning "to the end of the buffer" (fills, buffer ranges).
+pub const WHOLE_SIZE: u64 = u64::MAX;

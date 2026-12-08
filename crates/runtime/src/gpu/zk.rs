@@ -25,7 +25,6 @@
 
 use crate::gpu::hal;
 use super::resident::{MIRROR_BASE, MIRROR_END};
-use ash::vk;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -98,8 +97,8 @@ fn make() -> Result<Zk, String> {
     let (readback, _rm, rptr) = hal::host_buffer(cbytes, hal::BufUsage::TRANSFER_DST)?;
     unsafe { std::ptr::write_bytes(rptr, 0, cbytes as usize) };
     super::resident::one_off_now(|cmd| {
-        hal::Cmd::raw(cmd).fill_buffer(bits, 0, vk::WHOLE_SIZE, 0);
-        hal::Cmd::raw(cmd).fill_buffer(counters, 0, vk::WHOLE_SIZE, 0);
+        hal::Cmd::raw(cmd).fill_buffer(bits, 0, hal::WHOLE_SIZE, 0);
+        hal::Cmd::raw(cmd).fill_buffer(counters, 0, hal::WHOLE_SIZE, 0);
     })?;
     let layout = hal::create_pipeline_layout(None, &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 40 }]).map_err(|e| format!("zero store {e}"))?;
     let code = rdna::kernels::zero_store();

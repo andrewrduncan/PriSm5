@@ -800,17 +800,16 @@ pub fn import_contents(guest: u64) -> String {
 
 pub fn import_diag(guest: u64) -> String {
     let page = guest & !(super::resident::PAGE - 1);
-    let c = ctx();
     let live: Vec<String> = spans_read()
         .iter()
         .filter(|s| s.start <= page && page < s.end)
-        .map(|s| format!("{:#x}..{:#x} valid {} born flip {} dev {:#x}", s.start, s.end, s.valid, s.born, c.buffer_address(s.buffer) + (page - s.start)))
+        .map(|s| format!("{:#x}..{:#x} valid {} born flip {} dev {:#x}", s.start, s.end, s.valid, s.born, hal::buffer_address(s.buffer) + (page - s.start)))
         .collect();
     let dead: Vec<String> = GRAVEYARD
         .lock()
         .iter()
         .filter(|d| d.span.start <= page && page < d.span.end)
-        .map(|d| format!("{:#x}..{:#x} born flip {} held {} dev {:#x}", d.span.start, d.span.end, d.span.born, d.held, c.buffer_address(d.span.buffer) + (page - d.span.start)))
+        .map(|d| format!("{:#x}..{:#x} born flip {} held {} dev {:#x}", d.span.start, d.span.end, d.span.born, d.held, hal::buffer_address(d.span.buffer) + (page - d.span.start)))
         .collect();
     let entry = super::pagetable::read_entry(page);
     format!(
@@ -1827,9 +1826,9 @@ fn fixed() -> &'static Fixed {
             let cmd = hal::allocate_cmds(pool, 1).expect("cmd")[0];
             let fence = hal::create_fence(false).expect("fence");
             hal::begin(cmd, true).ok();
-            hal::Cmd::raw(cmd).fill_buffer(gds, 0, vk::WHOLE_SIZE, 0);
-            hal::Cmd::raw(cmd).fill_buffer(dummy, 0, vk::WHOLE_SIZE, 0);
-            hal::Cmd::raw(cmd).fill_buffer(zero, 0, vk::WHOLE_SIZE, 0);
+            hal::Cmd::raw(cmd).fill_buffer(gds, 0, hal::WHOLE_SIZE, 0);
+            hal::Cmd::raw(cmd).fill_buffer(dummy, 0, hal::WHOLE_SIZE, 0);
+            hal::Cmd::raw(cmd).fill_buffer(zero, 0, hal::WHOLE_SIZE, 0);
             // Every bank: no mip sampled (15), count 0.
             hal::Cmd::raw(cmd).fill_buffer(lodstats, 0, super::lodstats::MIN_BYTES, 15);
             hal::Cmd::raw(cmd).fill_buffer(lodstats, super::lodstats::MIN_BYTES, super::lodstats::SLOT_BYTES - super::lodstats::MIN_BYTES, 0);
@@ -1840,7 +1839,7 @@ fn fixed() -> &'static Fixed {
             hal::destroy_fence(fence);
             hal::destroy_cmd_pool(pool);
         }
-        Fixed { gds, debug, debug_ptr, watchdog, dummy, zero_va: c.buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, import_align: host.min_imported_host_pointer_alignment.max(4096) }
+        Fixed { gds, debug, debug_ptr, watchdog, dummy, zero_va: hal::buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, import_align: host.min_imported_host_pointer_alignment.max(4096) }
     })
 }
 
@@ -1960,14 +1959,13 @@ pub(super) fn window_of(a: u64) -> Option<(u64, u64, u64)> {
 /// The valid import window over guest address `a`: (start, end, device
 /// address, buffer, the flip it was imported at), without importing.
 pub(super) fn window_buffer_of(a: u64) -> Option<(u64, u64, u64, hal::Buffer, u64)> {
-    spans_read().iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, ctx().buffer_address(s.buffer), s.buffer, s.born))
+    spans_read().iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, hal::buffer_address(s.buffer), s.buffer, s.born))
 }
 
 /// Maps every import window into the guest page table (when it is made).
 pub(super) fn map_imports_into_table() {
-    let c = ctx();
     for s in spans_read().iter().filter(|s| s.valid) {
-        super::pagetable::map(s.start, s.end - s.start, c.buffer_address(s.buffer));
+        super::pagetable::map(s.start, s.end - s.start, hal::buffer_address(s.buffer));
     }
 }
 
@@ -2029,7 +2027,7 @@ fn revalidate_spans() {
     for d in &dead {
         let mut c = Vec::new();
         for v in g.iter().filter(|v| v.valid && v.start < d.end && d.start < v.end) {
-            super::pagetable::map(v.start, v.end - v.start, ctx().buffer_address(v.buffer));
+            super::pagetable::map(v.start, v.end - v.start, hal::buffer_address(v.buffer));
             c.push((v.start, v.end));
         }
         covers.push(c);
@@ -2445,7 +2443,7 @@ fn audit_mirror(buf: hal::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) ->
             let map = crate::mem::MEM.try_lock().map_or_else(|| "busy".into(), |g| g.find(p).map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} '{}'", v.start, v.size, v.kind, v.name)));
             // Where the write-backs store this page (the guest page table's
             // entry as the GPU sees it) against the live imports over it.
-            let live: Vec<u64> = spans_read().iter().filter(|s| s.start <= p && p < s.end).map(|s| ctx().buffer_address(s.buffer) + (p - s.start)).collect();
+            let live: Vec<u64> = spans_read().iter().filter(|s| s.start <= p && p < s.end).map(|s| hal::buffer_address(s.buffer) + (p - s.start)).collect();
             let pt = match super::pagetable::read_entry(p) {
                 Some(e) if live.contains(&e) => format!("page table entry {e:#x}: a live import's"),
                 Some(0) => "page table entry 0 (nothing mapped)".to_string(),
@@ -2897,11 +2895,11 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
     {
         let gy = GRAVEYARD.lock();
         for d in gy.iter() {
-            let va = c.buffer_address(d.span.buffer);
+            let va = hal::buffer_address(d.span.buffer);
             wins.push((va, va + (d.span.end - d.span.start), d.span.start, false));
         }
         for s in spans_read().iter() {
-            let va = c.buffer_address(s.buffer);
+            let va = hal::buffer_address(s.buffer);
             wins.push((va, va + (s.end - s.start), s.start, s.valid));
         }
     }
@@ -3227,7 +3225,7 @@ fn evict_cold_imports() {
     for d in &dead {
         let mut c = Vec::new();
         for v in g.iter().filter(|v| v.valid && v.start < d.end && d.start < v.end) {
-            super::pagetable::map(v.start, v.end - v.start, ctx().buffer_address(v.buffer));
+            super::pagetable::map(v.start, v.end - v.start, hal::buffer_address(v.buffer));
             c.push((v.start, v.end));
         }
         covers.push(c);
@@ -5433,6 +5431,7 @@ pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: hal::CmdBuffer) -> Option<hal::CmdBuffer> {
     let light = true;
     use super::vk::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
+    // (The Vulkan backend's deferred recorder: raw command buffer handles.)
     use ash::vk::Handle;
     SEAMS[0].fetch_add(1, Ordering::Relaxed);
     let host = lists.iter().position(|l| l.pre_raw() != 0);
@@ -6279,7 +6278,7 @@ fn trace_cs_images(queue: &str, p: &Prepared, bound: &Bound) {
         // (Its code too, in the run's shaders/, for rdnadis.)
         super::capture::save_program(p.addr);
     }
-    use ash::vk::Handle;
+    use crate::gpu::hal::AsRaw;
     let res: Vec<String> = p.resources.iter().enumerate().filter_map(|(i, r)| match r {
         Resolved::Image(t) => Some(format!("{i}:{:#x} t{} {}x{}x{} f{} levels {}..{} of {} min_lod {}", t.base, t.ty, t.width, t.height, t.depth, t.format, t.base_level, t.last_level, t.max_mip + 1, t.min_lod)),
         Resolved::Sampler(s) => Some(format!("{i}:S# {:08x} {:08x} {:08x} {:08x}", s[0], s[1], s[2], s[3])),
@@ -13745,7 +13744,7 @@ pub(super) fn reset_batch_misses() {
 /// Whether a command's descriptors equal a run's (`desc_signature`), without
 /// building its own signature.
 fn same_descs(bound: &Bound, sig: &[u64]) -> bool {
-    use ash::vk::Handle;
+    use crate::gpu::hal::AsRaw;
     if sig.len() != 4 * (bound.bufs.len() + bound.imgs.len()) {
         return false;
     }
@@ -13769,7 +13768,7 @@ fn same_descs(bound: &Bound, sig: &[u64]) -> bool {
 /// commands whose descriptors equal the run's).
 fn desc_signature(bound: &Bound) -> Vec<u64> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Descriptors);
-    use ash::vk::Handle;
+    use crate::gpu::hal::AsRaw;
     let mut v = Vec::with_capacity(4 * (bound.bufs.len() + bound.imgs.len()));
     for (b, i) in &bound.bufs {
         v.extend([*b as u64, i.buffer.as_raw(), i.offset, i.range]);
@@ -16762,7 +16761,7 @@ impl Exec {
         hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
         self.dyncache.cs_pipeline = pipe.pipeline;
         let set = self.alloc_set(pipe.set_layout)?;
-        let infos = [hal::BufferRange { buffer: marks, offset: 0, range: res::MARK_BYTES }, hal::BufferRange { buffer: obuf, offset: 0, range: vk::WHOLE_SIZE }];
+        let infos = [hal::BufferRange { buffer: marks, offset: 0, range: res::MARK_BYTES }, hal::BufferRange { buffer: obuf, offset: 0, range: hal::WHOLE_SIZE }];
         let writes: Vec<(u32, hal::DescKind, hal::BufferRange)> = infos.iter().enumerate().map(|(k, info)| (k as u32, hal::DescKind::StorageBuffer, *info)).collect();
         let push = |v: [u32; 4]| {
             let pc: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -17310,7 +17309,7 @@ impl Exec {
         // queue: the bits it sets and the clears recorded on both queues then meet in the
         // title's own order, which the compute queue's batches keep with the main queue's.)
         let zk = v == 0 && super::zk::on() && !self.batch_c && super::zk::eligible(base, len);
-        let dst0 = if zk { ctx().buffer_address(buffer) } else { 0 };
+        let dst0 = if zk { hal::buffer_address(buffer) } else { 0 };
         let mut zk_pipe = None;
         let mut store = |x: u64, e: u64| {
             if dst0 != 0 {
@@ -18891,7 +18890,7 @@ impl Exec {
         }
         if let Some((v, n)) = label {
             super::cp::audit_label(a, || format!("{} recorded value {v:#x}/{n} local batch {} held {} buffer {buffer:?} offset {:#x} device page {:#x} mirror {}",
-                self.name, self.batch_count, self.held, a - start, ctx().buffer_address(buffer) + ((a - start) & !4095), fe2_mirror.is_some()));
+                self.name, self.batch_count, self.held, a - start, hal::buffer_address(buffer) + ((a - start) & !4095), fe2_mirror.is_some()));
             self.pending_promises.push((a, v, n));
             // (Past a run, a request ends the stretch: `Cp::run` settles it
             // and submits. A parallel worker's batch goes at its turn.)
@@ -20946,7 +20945,7 @@ impl Exec {
                         // exactly when o < size, whatever the bias.
                         if found.tr.spec.hw_bounds {
                             if info.buffer == fx.dummy {
-                                info = hal::BufferRange { buffer: hal::Buffer::default(), offset: 0, range: vk::WHOLE_SIZE };
+                                info = hal::BufferRange { buffer: hal::Buffer::default(), offset: 0, range: hal::WHOLE_SIZE };
                             } else if i < 64 && found.tr.out.unchecked_res & (1u64 << i) != 0 {
                                 let exact = (bias & !3) + bound_size.next_multiple_of(4);
                                 if exact < info.range {
@@ -20969,7 +20968,7 @@ impl Exec {
                         if matches!(b.kind, BindingKind::Address(_)) {
                             // The descriptor's range as an address and size (a null
                             // one: the zero page, nothing in range).
-                            let (va, range) = if info.buffer == hal::Buffer::default() { (fx.zero_va, 0) } else { (ctx().buffer_address(info.buffer) + info.offset, info.range) };
+                            let (va, range) = if info.buffer == hal::Buffer::default() { (fx.zero_va, 0) } else { (hal::buffer_address(info.buffer) + info.offset, info.range) };
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
                             p.sgpr_data[ai] = va as u32;
                             p.sgpr_data[ai + 1] = (va >> 32) as u32;
@@ -21563,7 +21562,7 @@ impl Exec {
     #[inline]
     fn buffer_va(&mut self, b: hal::Buffer) -> u64 {
         if self.va_memo.0 != self.batch_count || self.va_memo.1 != b {
-            self.va_memo = (self.batch_count, b, ctx().buffer_address(b));
+            self.va_memo = (self.batch_count, b, hal::buffer_address(b));
         }
         self.va_memo.2
     }
@@ -21782,7 +21781,7 @@ impl Exec {
             && bound.imgs.is_empty()
             && bound.img_arrays.is_empty()
             && bound.bufs.iter().all(|(bn, info)| {
-                use ash::vk::Handle;
+                use crate::gpu::hal::AsRaw;
                 let want = [*bn as u64, info.buffer.as_raw(), info.offset, info.range];
                 r.descs.chunks_exact(4).any(|c| c == want)
             });
@@ -21884,7 +21883,7 @@ impl Exec {
             && bound.imgs.is_empty()
             && bound.img_arrays.is_empty()
             && bound.bufs.iter().all(|(bn, info)| {
-                use ash::vk::Handle;
+                use crate::gpu::hal::AsRaw;
                 let want = [*bn as u64, info.buffer.as_raw(), info.offset, info.range];
                 r.descs.chunks_exact(4).any(|c| c == want)
             });
@@ -22275,7 +22274,7 @@ impl Exec {
                     let cpu: Vec<u8> = if super::cp::guest_readable(addr, len) { (0..len).map(|k| unsafe { std::ptr::read_volatile((addr + k) as *const u8) }).collect() } else { Vec::new() };
                     match span(addr, len) {
                         Some((buf, start, _)) => {
-                            use ash::vk::Handle;
+                            use crate::gpu::hal::AsRaw;
                             let gpu = super::images::with(|im| im.read_buffer(buf, addr - start, len)).unwrap_or_default();
                             let words = |b: &[u8]| b.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect::<Vec<_>>().join(" ");
                             crate::info!("atprobe mem {addr:#x} for flip {flip}: import {:x} from {start:#x}: {} gpu [{}]{}", buf.as_raw(), if gpu == cpu { "same" } else { "DIFFERS" }, words(&gpu), if gpu == cpu { String::new() } else { format!(" cpu [{}]", words(&cpu)) });
@@ -22309,7 +22308,7 @@ impl Exec {
                 // every listed import over it, against the CPU's view: `atprobe bound`.)
                 if std::env::var("DS_ATPROBE_BOUND").is_ok_and(|v| v == "1") {
                     if let Some((addr, len, bound, at)) = *PROBE_BIND.lock() {
-                        use ash::vk::Handle;
+                        use crate::gpu::hal::AsRaw;
                         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
                         let cpu: Vec<u8> = if super::cp::guest_readable(addr, len) { (0..len).map(|k| unsafe { std::ptr::read_volatile((addr + k) as *const u8) }).collect() } else { Vec::new() };
                         let over: Vec<(hal::Buffer, u64, u64, u64, bool)> = spans_read().iter().filter(|s| s.start <= addr && addr + len <= s.end).map(|s| (s.buffer, s.start, s.end, s.born, s.valid)).collect();

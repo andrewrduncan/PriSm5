@@ -17,7 +17,6 @@
 use crate::gpu::hal;
 use crate::gpu::vk::FreeTracked as _;
 use super::vk::{ctx, Ctx};
-use ash::vk;
 use parking_lot::Mutex;
 use rdna::translate::{PT_BASE, PT_END, PT_FEEDBACK, PT_PAGE_SHIFT};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,14 +86,14 @@ fn table() -> Option<&'static Table> {
                 }
             };
             unsafe { std::ptr::write_bytes(fptr, 0, 64) };
-            let fva = c.buffer_address(_fbuf);
+            let fva = hal::buffer_address(_fbuf);
             // Cleared once (no page mapped).
             {
                 let pool = hal::create_cmd_pool(hal::Queue::Main, false).ok()?;
                 let cmd = hal::allocate_cmds(pool, 1).ok()?[0];
                 let fence = hal::create_fence(false).ok()?;
                 hal::begin(cmd, true).ok();
-                hal::Cmd::raw(cmd).fill_buffer(buf, 0, vk::WHOLE_SIZE, 0);
+                hal::Cmd::raw(cmd).fill_buffer(buf, 0, hal::WHOLE_SIZE, 0);
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 hal::Cmd::raw(cmd).update_buffer(buf, PT_FEEDBACK, &fva.to_le_bytes());
