@@ -1065,13 +1065,10 @@ fn reap_dead_images() {
         out
     };
     for img in ready {
-        unsafe {
-            for &v in &img.views {
-                ctx().device.destroy_image_view(v, None);
-            }
-            ctx().device.destroy_image(img.image, None);
-            super::slab::free(img.mem);
+        for &v in &img.views {
+            <hal::B as hal::Backend>::destroy_view(v);
         }
+        <hal::B as hal::Backend>::destroy_image(img.image, img.mem);
     }
 }
 
@@ -1635,11 +1632,10 @@ fn reap_dead_pipes() {
         out
     };
     for p in &free {
-        unsafe {
-            let d = &ctx().device;
-            d.destroy_pipeline(p.pipeline, None);
-            d.destroy_pipeline_layout(p.layout, None);
-            d.destroy_descriptor_set_layout(p.set_layout, None);
+        {
+            hal::destroy_pipeline(p.pipeline);
+            hal::destroy_pipeline_layout(p.layout);
+            hal::destroy_bind_layout(p.set_layout);
         }
     }
     PIPE_EVICTS[1].fetch_add(free.len() as u64, Ordering::Relaxed);
@@ -4326,11 +4322,10 @@ fn keep_pipe_tagged(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe
     let mut g = map.lock();
     let m = g.get_or_insert_with(HashMap::new);
     if let Some(x) = m.get(&key) {
-        unsafe {
-            let d = &ctx().device;
-            d.destroy_pipeline(pipe.pipeline, None);
-            d.destroy_pipeline_layout(pipe.layout, None);
-            d.destroy_descriptor_set_layout(pipe.set_layout, None);
+        {
+            hal::destroy_pipeline(pipe.pipeline);
+            hal::destroy_pipeline_layout(pipe.layout);
+            hal::destroy_bind_layout(pipe.set_layout);
         }
         return x.pipe;
     }
@@ -4603,11 +4598,10 @@ pub(super) fn bench_compute_pipeline(tr: &super::shaders::Translated) -> Result<
     let pipe = compute_pipeline(&tr.out, push_fits_tr(tr), None, Some(tr.program_hash))?;
     let d = t.elapsed();
     super::pstats::report(pipe.pipeline, &format!("compile bench {:#018x}", tr.key));
-    unsafe {
-        let dev = &ctx().device;
-        dev.destroy_pipeline(pipe.pipeline, None);
-        dev.destroy_pipeline_layout(pipe.layout, None);
-        dev.destroy_descriptor_set_layout(pipe.set_layout, None);
+    {
+        hal::destroy_pipeline(pipe.pipeline);
+        hal::destroy_pipeline_layout(pipe.layout);
+        hal::destroy_bind_layout(pipe.set_layout);
     }
     Ok(d)
 }
@@ -4623,11 +4617,10 @@ pub(super) fn store_compute_pipeline_parts(tr: &super::shaders::Translated) -> R
 
 /// Destroys what `store_compute_pipeline_parts` made.
 pub(super) fn destroy_pipeline_parts(p: (hal::Pipeline, hal::PipelineLayout, hal::BindLayout)) {
-    unsafe {
-        let dev = &ctx().device;
-        dev.destroy_pipeline(p.0, None);
-        dev.destroy_pipeline_layout(p.1, None);
-        dev.destroy_descriptor_set_layout(p.2, None);
+    {
+        hal::destroy_pipeline(p.0);
+        hal::destroy_pipeline_layout(p.1);
+        hal::destroy_bind_layout(p.2);
     }
 }
 
@@ -4640,11 +4633,10 @@ pub(super) fn store_compute_pipeline(tr: &super::shaders::Translated) -> Result<
     let t = std::time::Instant::now();
     let pipe = compute_pipeline(&tr.out, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
     let d = t.elapsed();
-    unsafe {
-        let dev = &ctx().device;
-        dev.destroy_pipeline(pipe.pipeline, None);
-        dev.destroy_pipeline_layout(pipe.layout, None);
-        dev.destroy_descriptor_set_layout(pipe.set_layout, None);
+    {
+        hal::destroy_pipeline(pipe.pipeline);
+        hal::destroy_pipeline_layout(pipe.layout);
+        hal::destroy_bind_layout(pipe.set_layout);
     }
     Ok(d)
 }
@@ -4699,14 +4691,12 @@ pub fn pipeline_test(capture: &str) -> i32 {
             return 2;
         }
     };
-    let c = ctx();
     let dummy = fixed().dummy;
-    let (pool, cmd, fence, dpool) = unsafe {
+    let (pool, cmd, fence, dpool) = {
         let pool = hal::create_cmd_pool(hal::Queue::Main, true).unwrap();
         let cmd = hal::allocate_cmds(pool, 1).unwrap()[0];
         let fence = hal::create_fence(false).unwrap();
-        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 256 }];
-        let dpool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&sizes), None).unwrap();
+        let dpool = hal::create_desc_pool(4, &[(hal::DescKind::StorageBuffer, 256)]).unwrap();
         (pool, cmd, fence, dpool)
     };
     let (mut ok, mut failed, mut skipped) = (0, 0, 0);
@@ -4762,17 +4752,10 @@ pub fn pipeline_test(capture: &str) -> i32 {
         let buffers_only = descriptor_bindings(out).all(|b| descriptor_type(b.kind) == hal::DescKind::StorageBuffer);
         let mut tr = 0u128;
         if buffers_only {
-            unsafe {
-                let layouts = [p.set_layout];
-                let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&layouts)).unwrap()[0];
-                let infos: Vec<hal::BufferRange> = out.bindings.iter().map(|_| hal::BufferRange { buffer: dummy, offset: 0, range: DUMMY_BYTES }).collect();
-                let writes: Vec<vk::WriteDescriptorSet> = out
-                    .bindings
-                    .iter()
-                    .zip(&infos)
-                    .map(|(b, i)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(i)))
-                    .collect();
-                c.device.update_descriptor_sets(&writes, &[]);
+            {
+                let set = hal::allocate_set(dpool, p.set_layout).unwrap();
+                let writes: Vec<(u32, hal::DescKind, hal::BufferRange)> = out.bindings.iter().map(|b| (b.binding, hal::DescKind::StorageBuffer, hal::buffer_range(dummy, 0, DUMMY_BYTES))).collect();
+                hal::write_set(set, &writes, &[]);
                 hal::begin(cmd, true).ok();
                 hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, p.pipeline);
                 hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, p.layout, set);
@@ -4795,10 +4778,10 @@ pub fn pipeline_test(capture: &str) -> i32 {
         }
         ok += 1;
         times.push((tc + tr, tr, it.addr, out.spirv.len()));
-        unsafe {
-            c.device.destroy_pipeline(p.pipeline, None);
-            c.device.destroy_pipeline_layout(p.layout, None);
-            c.device.destroy_descriptor_set_layout(p.set_layout, None);
+        {
+            hal::destroy_pipeline(p.pipeline);
+            hal::destroy_pipeline_layout(p.layout);
+            hal::destroy_bind_layout(p.set_layout);
         }
     }
     {
@@ -4824,7 +4807,8 @@ pub fn pipeline_test(capture: &str) -> i32 {
 /// all its descriptors pushed, a third of them pushed, none (pushed once
 /// before), and one descriptor set bound; the dispatches are recorded, not
 /// executed. The shader: the given one, else the buffers-only compute
-/// shader with the most bindings.
+/// shader with the most bindings. (Vulkan only: push descriptors are what it measures.)
+#[cfg(gpu_vulkan)]
 pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
     if let Err(e) = super::vk::init() {
         crate::error!("record bench: Vulkan: {e}");
@@ -4933,13 +4917,13 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
     for l in &lines {
         crate::info!("record bench: cs {addr:#x} ({n} bindings), {N} dispatches recorded: {l}");
     }
-    unsafe {
+    {
         hal::destroy_desc_pool(dpool);
         hal::destroy_cmd_pool(pool);
         for p in [&push, &set_pipe] {
-            c.device.destroy_pipeline(p.pipeline, None);
-            c.device.destroy_pipeline_layout(p.layout, None);
-            c.device.destroy_descriptor_set_layout(p.set_layout, None);
+            hal::destroy_pipeline(p.pipeline);
+            hal::destroy_pipeline_layout(p.layout);
+            hal::destroy_bind_layout(p.set_layout);
         }
     }
     0
@@ -4970,7 +4954,7 @@ fn binding_count(k: BindingKind) -> u32 {
 #[derive(Clone, Copy)]
 enum PushedDesc {
     Buffer(hal::Buffer, u64, u64),
-    Image(hal::DescKind, hal::Sampler, hal::ImageView, vk::ImageLayout),
+    Image(hal::DescKind, [u64; 3]),
     /// Image arrays are pushed again every time.
     Array,
 }
@@ -4979,7 +4963,7 @@ impl PushedDesc {
     fn same(&self, o: &PushedDesc) -> bool {
         match (self, o) {
             (PushedDesc::Buffer(a, b, c), PushedDesc::Buffer(x, y, z)) => a == x && b == y && c == z,
-            (PushedDesc::Image(a, b, c, d), PushedDesc::Image(w, x, y, z)) => a == w && b == x && c == y && d == z,
+            (PushedDesc::Image(a, b), PushedDesc::Image(x, y)) => a == x && b == y,
             _ => false,
         }
     }
@@ -5165,7 +5149,7 @@ fn bind_descriptors(cmd: hal::CmdBuffer, at: hal::BindPoint, layout: hal::Pipeli
                     }
                 }
                 for (binding, ty, info) in &b.imgs {
-                    if !keep(*binding, PushedDesc::Image(*ty, info.sampler, info.image_view, info.image_layout)) {
+                    if !keep(*binding, PushedDesc::Image(*ty, hal::binding_key(info))) {
                         iw[ki] = (*binding, *ty, std::slice::from_ref(info));
                         ki += 1;
                     }
@@ -5271,9 +5255,9 @@ fn finish_main(cmd: hal::CmdBuffer, bq: hal::QueryPool, has_pre: bool) {
             }
         }
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::HOST_READ);
-        super::vk::defer::seam_mark(cmd, super::vk::defer::SEAM_TAIL, true);
+        super::defer::seam_mark(cmd, super::defer::SEAM_TAIL, true);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::HOST, &[mb], &[]);
-        super::vk::defer::seam_mark(cmd, super::vk::defer::SEAM_TAIL, false);
+        super::defer::seam_mark(cmd, super::defer::SEAM_TAIL, false);
         hal::end(cmd).ok();
     }
 }
@@ -5298,11 +5282,10 @@ fn note_copy_waits(own: bool, wait: u64) {
 /// (`push_batch`): the timelines' signals increase.
 #[allow(clippy::too_many_arguments)]
 fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuffer>, cmd: hal::CmdBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64) -> Result<(), String> {
-    let c = ctx();
     // Guest page table updates queued before this batch, ahead of it (after
     // the compute family's queue's batches, which read the old entries),
     // and texture uploads recorded batched (`tune upload_batch`).
-    super::pagetable::submit_pending(c, XQ_SUBMITTED.load(Ordering::Acquire))?;
+    super::pagetable::submit_pending(XQ_SUBMITTED.load(Ordering::Acquire))?;
     super::images::flush_uploads();
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let tl = hal::timelines();
@@ -5378,7 +5361,7 @@ pub(super) struct SubmitSpec {
     /// Deferred recording: the batch's lists, played by `submit_specs` just
     /// before it submits (into the batch's own buffers, or fused into an
     /// earlier batch's: `tune submit_fuse`).
-    lists: Option<super::vk::defer::Lists>,
+    lists: Option<super::defer::Lists>,
     wait: u64,
     on_c: bool,
     /// Its prologue (`pre`, a compute-family buffer) runs on the compute
@@ -5413,16 +5396,14 @@ pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// barrier cut (the last batch's covers the submission), and the later one's
 /// leading full barrier cut (`light`: an attachment-only barrier by region
 /// in its place). The group's prologue buffer returned (None: none).
-fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: hal::CmdBuffer) -> Option<hal::CmdBuffer> {
+fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer) -> Option<hal::CmdBuffer> {
     let light = true;
-    use super::vk::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
-    // (The Vulkan backend's deferred recorder: raw command buffer handles.)
-    use ash::vk::Handle;
+    use super::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
     SEAMS[0].fetch_add(1, Ordering::Relaxed);
     let host = lists.iter().position(|l| l.pre_raw() != 0);
     let mut pre_cb = None;
     if let Some(h) = host {
-        let hcb = hal::CmdBuffer::from_raw(lists[h].pre_raw());
+        let hcb = super::defer::cmd_from_raw(lists[h].pre_raw());
         // (Merged prologues: between consecutive prologues neither the
         // earlier one's trailing barrier nor the later one's leading one.)
         let pres: Vec<usize> = (h..lists.len()).filter(|&k| lists[k].pre_raw() != 0).collect();
@@ -5447,7 +5428,7 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: hal::CmdB
         pre_cb = Some(hcb);
     }
     let n = lists.len();
-    let seams: Vec<super::vk::defer::Seams> = lists.iter().map(|l| l.seams()).collect();
+    let seams: Vec<super::defer::Seams> = lists.iter().map(|l| l.seams()).collect();
     // (The group's first batch after its run's previous part handed over
     // earlier: `cross_seam`; not when a prologue, with its own leading
     // barrier, comes first.)
@@ -5543,8 +5524,8 @@ static LAST_RUN: Mutex<(u64, bool, bool)> = Mutex::new((0, false, false));
 /// pure and without a write-back (whose kernel would race this one's marks),
 /// and this one is pure with its leading barrier marked (call before
 /// `note_run_order` notes it).
-fn cross_seam(s: &super::vk::defer::Seams) -> bool {
-    use super::vk::defer::SEAM_LEAD;
+fn cross_seam(s: &super::defer::Seams) -> bool {
+    use super::defer::SEAM_LEAD;
     let g = LAST_RUN.lock();
     s.run != 0 && s.run == g.0 && g.1 && !g.2 && s.pure_run != 0 && s.has[SEAM_LEAD]
 }
@@ -5554,8 +5535,8 @@ fn cross_seam(s: &super::vk::defer::Seams) -> bool {
 /// barrier when it is a pure part without a write-back, its leading barrier
 /// (an attachment-only one by region in its place) when `cross_seam` and it
 /// has no prologue.
-fn replay_main(l: super::vk::defer::Lists, has_pre: bool) {
-    use super::vk::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB};
+fn replay_main(l: super::defer::Lists, has_pre: bool) {
+    use super::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB};
     let s = l.seams();
     let mut cuts: Vec<Cut> = Vec::new();
     if s.pure_run != 0 && !s.has[SEAM_WB] && s.has[SEAM_TAIL] {
@@ -5576,8 +5557,8 @@ fn replay_main(l: super::vk::defer::Lists, has_pre: bool) {
 
 /// Seamless chunks' census: main-queue batches as they are handed over in
 /// order, one submission's at a time (`seams`).
-fn note_run_order(seams: &[super::vk::defer::Seams]) {
-    use super::vk::defer::{SEAM_LEAD, SEAM_WB};
+fn note_run_order(seams: &[super::defer::Seams]) {
+    use super::defer::{SEAM_LEAD, SEAM_WB};
     let mut g = LAST_RUN.lock();
     for (k, s) in seams.iter().enumerate() {
         if s.run != 0 && s.run == g.0 {
@@ -5694,10 +5675,9 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             // (Seamless chunks: every prologue first, into the first one's
             // buffer, then the batches' commands with the seams between a
             // run's pure parts cut: `seamless_replay`.)
-            let lists: Vec<super::vk::defer::Lists> = (i..j).map(|k| specs[k].1.lists.take().expect("lists")).collect();
+            let lists: Vec<super::defer::Lists> = (i..j).map(|k| specs[k].1.lists.take().expect("lists")).collect();
             let group_pre: Option<Option<hal::CmdBuffer>> = Some(seamless_replay(lists, first_cmd));
-            let c = ctx();
-            if let Err(e) = super::pagetable::submit_pending(c, XQ_SUBMITTED.load(Ordering::Acquire)) {
+            if let Err(e) = super::pagetable::submit_pending(XQ_SUBMITTED.load(Ordering::Acquire)) {
                 fail(e, &specs[i].1.name);
                 return;
             }
@@ -5726,8 +5706,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 replay_main(l, has_pre);
             }
         }
-        let c = ctx();
-        if let Err(e) = super::pagetable::submit_pending(c, XQ_SUBMITTED.load(Ordering::Acquire)) {
+        if let Err(e) = super::pagetable::submit_pending(XQ_SUBMITTED.load(Ordering::Acquire)) {
             fail(e, &specs[i].1.name);
             return;
         }
@@ -7736,12 +7715,11 @@ fn releaser_thread(q: usize) {
         let tl = super::timeline::mark();
         if let Some(x) = r.reset.take() {
             if !DEVICE_LOST.load(Ordering::Relaxed) && x.state.compare_exchange(r.seq, u64::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                let c = ctx();
-                unsafe {
+                {
                     hal::reset_fence(x.fence).ok();
                     for p in x.pools {
                         if p != hal::CmdPool::default() {
-                            c.device.reset_command_pool(p, vk::CommandPoolResetFlags::empty()).ok();
+                            hal::reset_cmd_pool(p);
                         }
                     }
                     hal::reset_desc_pool(x.desc_pool);
@@ -9596,16 +9574,15 @@ fn slot_mem_line() -> String {
 }
 
 impl Slot {
-    fn new(family: u32, xfamily: Option<u32>, cfamily: Option<u32>) -> Result<Slot, String> {
-        let c = ctx();
+    fn new(xqueue: Option<hal::Queue>, cqueue: Option<hal::Queue>) -> Result<Slot, String> {
         let sizes: Vec<(hal::DescKind, u32)> = POOL_TYPES.iter().copied().zip(POOL_LIMITS[1..].iter().copied()).collect();
-        let make_pool = |f: u32| unsafe { c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(f).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| e.to_string()) };
-        let pool = make_pool(family)?;
-        let xpool = match xfamily {
+        let make_pool = |q: hal::Queue| hal::create_cmd_pool(q, true);
+        let pool = make_pool(hal::Queue::Main)?;
+        let xpool = match xqueue {
             Some(f) => make_pool(f)?,
             None => hal::CmdPool::default(),
         };
-        let cpool = match cfamily {
+        let cpool = match cqueue {
             Some(f) => make_pool(f)?,
             None => hal::CmdPool::default(),
         };
@@ -9687,9 +9664,8 @@ const BQ_PRE: u32 = 2;
 /// device has it): at the slot's creation and each release, after its
 /// timestamps were read.
 fn host_qreset(bq: hal::QueryPool) {
-    let c = ctx();
-    if c.host_query_reset && bq != hal::QueryPool::default() {
-        unsafe { c.device.reset_query_pool(bq, 0, 4) };
+    if hal::caps().host_query_reset && bq != hal::QueryPool::default() {
+        hal::host_reset_queries(bq, 0, 4);
     }
 }
 
@@ -9698,7 +9674,7 @@ fn host_qreset(bq: hal::QueryPool) {
 /// 2026-11-11: two GPU commands less a batch, the swamp x1.012 and
 /// Castlewall Front x1.005 in in-run A/Bs, FINDINGS.md).
 fn gpu_qresets() -> bool {
-    !ctx().host_query_reset
+    !hal::caps().host_query_reset
 }
 
 /// Timestamps at every batch's start and end and its prologue's (`Slot::bq`;
@@ -12143,10 +12119,9 @@ pub fn shader_profile() -> String {
 }
 
 pub struct Exec {
-    /// The queue families of the slots' command pools (`Slot::new`): this
-    /// queue's, the copy queue's (none without one).
-    family: u32,
-    xfamily: Option<u32>,
+    /// The queues of the slots' command pools besides the main one (`Slot::new`): the copy
+    /// queue (none without one).
+    xqueue: Option<hal::Queue>,
     slots: Vec<Slot>,
     cur: usize,
     /// Slots that could be created (a failed creation caps them).
@@ -12555,14 +12530,14 @@ pub struct Exec {
     alt_id: u64,
     /// Ordered async compute (`tune async_compute`): a compute queue's
     /// executor (its parallel workers' too: `gpu-acb*`), whose batches run
-    /// on the compute family's queue (`cfamily`, set up at boot) while the
+    /// on the compute queue (`cqueue`, set up at boot) while the
     /// switch is at 2; for batches on the main queue, the latest unfinished
     /// compute batch the one being recorded depends on and why (bits of
     /// XR_*); whether the batch being recorded holds image-cache work (fast
     /// clears, block and depth copies), and that the next batch goes to the
     /// main queue (it records such work).
     xq_c: bool,
-    cfamily: Option<u32>,
+    cqueue: Option<hal::Queue>,
     xq_dep: u64,
     xq_why: u32,
     xq_img: bool,
@@ -13741,7 +13716,8 @@ fn same_descs(bound: &Bound, sig: &[u64]) -> bool {
         k += 4;
     }
     for (b, t, i) in &bound.imgs {
-        if sig[k..k + 4] != [*b as u64 | (*t as u64) << 32, i.sampler.as_raw(), i.image_view.as_raw(), i.image_layout.as_raw() as u64] {
+        let [s, v, l] = hal::binding_key(i);
+        if sig[k..k + 4] != [*b as u64 | (*t as u64) << 32, s, v, l] {
             return false;
         }
         k += 4;
@@ -13759,7 +13735,8 @@ fn desc_signature(bound: &Bound) -> Vec<u64> {
         v.extend([*b as u64, i.buffer.as_raw(), i.offset, i.range]);
     }
     for (b, t, i) in &bound.imgs {
-        v.extend([*b as u64 | (*t as u64) << 32, i.sampler.as_raw(), i.image_view.as_raw(), i.image_layout.as_raw() as u64]);
+        let [s, view, l] = hal::binding_key(i);
+        v.extend([*b as u64 | (*t as u64) << 32, s, view, l]);
     }
     v
 }
@@ -13808,7 +13785,7 @@ struct Closed {
     fe2_spans: Vec<(u64, hal::Buffer)>,
     /// Its commands as lists (`vk::defer`, a worker's batch with `tune
     /// record_defer` 4 or 8): replayed when it is submitted.
-    lists: Option<super::vk::defer::Lists>,
+    lists: Option<super::defer::Lists>,
     /// Ordered async compute: what its recording found (`Exec::xq_dep`,
     /// `xq_why`, `xq_img`), and whether it runs on the compute family's
     /// queue (`Exec::batch_c`).
@@ -14104,22 +14081,21 @@ impl Exec {
     pub fn new(name: &str) -> Result<Exec, String> {
         let c = ctx();
         let alt_id = name.strip_prefix("gpu-acb").and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
-        let family = c.queue_family;
-        // A compute queue's executor records from pools of both families
-        // when the compute family's queue exists (ordered async compute).
-        let cfamily = if name.starts_with("gpu-acb") { c.compute.as_ref().map(|q| q.family) } else { None };
+        // A compute queue's executor records from pools of both queues when the compute queue
+        // exists (ordered async compute).
+        let tl = hal::timelines();
+        let cqueue = if name.starts_with("gpu-acb") { tl.compute.map(|_| hal::Queue::Compute) } else { None };
         {
-            let xfamily = c.copy.as_ref().map(|q| q.family);
-            let slots = vec![Slot::new(family, xfamily, cfamily)?, Slot::new(family, xfamily, cfamily)?];
+            let xqueue = tl.copied.map(|_| hal::Queue::Copy);
+            let slots = vec![Slot::new(xqueue, cqueue)?, Slot::new(xqueue, cqueue)?];
             Ok(Exec {
                 xq_c: name.starts_with("gpu-acb"),
-                cfamily,
+                cqueue,
                 xq_dep: 0,
                 xq_why: 0,
                 xq_img: false,
                 xq_main_once: false,
-                family,
-                xfamily,
+                xqueue,
                 slots,
                 cur: 0,
                 slot_limit: rotation_limit(name),
@@ -14508,7 +14484,7 @@ impl Exec {
                 match next(&free) {
                     Some(k) => self.cur = k,
                     None => {
-                        let made = if n < if self.held { HELD_SLOTS } else { DEFERRED_SLOTS } { Slot::new(self.family, self.xfamily, self.cfamily).ok() } else { None };
+                        let made = if n < if self.held { HELD_SLOTS } else { DEFERRED_SLOTS } { Slot::new(self.xqueue, self.cqueue).ok() } else { None };
                         match made {
                             Some(s) => {
                                 self.slots.push(s);
@@ -14618,7 +14594,7 @@ impl Exec {
         // of that family.
         // (Front end 2 only: the old one's shadows, homes and shared copies
         // assume one queue.)
-        let to_c = self.cfamily.is_some() && super::tune::async_compute() >= 2 && super::fe2::on();
+        let to_c = self.cqueue.is_some() && super::tune::async_compute() >= 2 && super::fe2::on();
         self.batch_c = to_c && !std::mem::take(&mut self.xq_main_once);
         {
             let s = &mut self.slots[self.cur];
@@ -14638,9 +14614,9 @@ impl Exec {
             (true, false) => 4,
             (true, true) => 8,
         };
-        self.batch_lists = !self.held && super::vk::defer::wanted(class);
+        self.batch_lists = !self.held && super::defer::wanted(class);
         if self.batch_lists {
-            super::vk::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
+            super::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
         {
             hal::begin(self.cmd(), true).ok();
@@ -14678,11 +14654,11 @@ impl Exec {
             // not when the touched list's fill above needs its order.)
             let mark = self.batch_lists && super::fe2::scatter_resets() && !seg_stamps();
             if mark {
-                super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_LEAD, true);
+                super::defer::seam_mark(self.cmd(), super::defer::SEAM_LEAD, true);
             }
             self.barrier();
             if mark {
-                super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_LEAD, false);
+                super::defer::seam_mark(self.cmd(), super::defer::SEAM_LEAD, false);
             }
         }
         self.barrier_wanted = false;
@@ -14739,7 +14715,7 @@ impl Exec {
     /// index buffers are kept by the slot their draw records into).
     fn ensure_slot(&mut self) {
         if self.cur == self.slots.len() {
-            match Slot::new(self.family, self.xfamily, self.cfamily) {
+            match Slot::new(self.xqueue, self.cqueue) {
                 Ok(slot) => self.slots.push(slot),
                 Err(e) => {
                     crate::warn!("gpu[{}]: no batch slot {} ({e}); using {}", self.name, self.cur + 1, self.cur);
@@ -14819,11 +14795,11 @@ impl Exec {
                 SCATTER_SITES[2].fetch_add(1, Ordering::Relaxed);
             }
             if self.batch_lists {
-                super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_WB, true);
+                super::defer::seam_mark(self.cmd(), super::defer::SEAM_WB, true);
             }
             self.fe2_scatter_at(1);
             if self.batch_lists {
-                super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_WB, false);
+                super::defer::seam_mark(self.cmd(), super::defer::SEAM_WB, false);
             }
         }
         // Written ranges whose import failed: their pages and mask words copied out after the
@@ -14831,12 +14807,12 @@ impl Exec {
         if !self.unimported.is_empty() {
             let ranges = std::mem::take(&mut self.unimported);
             if self.batch_lists {
-                super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_WB, true);
+                super::defer::seam_mark(self.cmd(), super::defer::SEAM_WB, true);
             }
             let cmd = self.cmd();
             self.fallback = super::fe2::record_fallback(cmd, self.batch_c, &ranges);
             if self.batch_lists {
-                super::vk::defer::seam_mark(self.cmd(), super::vk::defer::SEAM_WB, false);
+                super::defer::seam_mark(self.cmd(), super::defer::SEAM_WB, false);
             }
         }
         // Seamless chunks: a part of a parallel run with
@@ -14871,7 +14847,7 @@ impl Exec {
             if pure {
                 SEAM_BLOCK[14].fetch_add(1, Ordering::Relaxed);
             }
-            super::vk::defer::set_part(self.fe2_run.0, pure);
+            super::defer::set_part(self.fe2_run.0, pure);
         }
         // Mirror mode: pages deferred CP writes changed are copied into the
         // mirror again (those writes were waited for above), and the dwords
@@ -14949,7 +14925,7 @@ impl Exec {
             };
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
-            let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
+            let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
             self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
@@ -14988,7 +14964,7 @@ impl Exec {
             super::fe2::generations(&self.fe2_up, &mut gens);
             self.fe2_gens = gens;
         }
-        let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
+        let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
         // (Effects of a batch completed meanwhile need no wait. The value is
         // registered first, then the completed sequence read again: either the
         // completion thread sees the request and signals, or this sees that
@@ -15183,7 +15159,7 @@ impl Exec {
         self.snaps.clear();
         let _ = self.end_pre();
         if std::mem::take(&mut self.batch_lists) {
-            super::vk::defer::abandon();
+            super::defer::abandon();
         }
         self.xcopies.clear();
         self.copy_wait = 0;
@@ -15501,11 +15477,11 @@ impl Exec {
         }
         {
             if mark {
-                super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_TAIL, true);
+                super::defer::seam_mark(pre, super::defer::SEAM_TAIL, true);
             }
             global_barrier(pre);
             if mark {
-                super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_TAIL, false);
+                super::defer::seam_mark(pre, super::defer::SEAM_TAIL, false);
             }
             if bq != hal::QueryPool::default() {
                 hal::Cmd::raw(pre).write_timestamp(bq, BQ_PRE + 1);
@@ -18080,7 +18056,7 @@ impl Exec {
             XQ_STATS[XS_IMAGE_CLOSES].fetch_add(1, Ordering::Relaxed);
             self.xq_main_once = true;
             self.submit_for("image-cache work");
-        } else if !self.recording && self.cfamily.is_some() && super::tune::async_compute() >= 2 {
+        } else if !self.recording && self.cqueue.is_some() && super::tune::async_compute() >= 2 {
             self.xq_main_once = true;
         }
     }
@@ -18391,11 +18367,11 @@ impl Exec {
             if super::tune::skip_barriers() & 128 == 0 {
                 let mark = self.batch_lists && !seg_stamps();
                 if mark {
-                    super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_LEAD, true);
+                    super::defer::seam_mark(pre, super::defer::SEAM_LEAD, true);
                 }
                 global_barrier(pre);
                 if mark {
-                    super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_LEAD, false);
+                    super::defer::seam_mark(pre, super::defer::SEAM_LEAD, false);
                 }
             }
             if bq != hal::QueryPool::default() {
@@ -19646,7 +19622,7 @@ impl Exec {
     pub fn past_begin(&mut self) {
         // (A batch open here would be held: recorded through the driver.)
         if std::mem::take(&mut self.batch_lists) {
-            super::vk::defer::flush();
+            super::defer::flush();
         }
         self.deferred = true;
         self.held = true;
@@ -21366,7 +21342,7 @@ impl Exec {
                 | (p.sgpr_data.get(1).copied().unwrap_or(0) as u64 & 0xffff) << 32;
             let constants = super::framegen::read_constants(user, depth.size);
             super::framegen::note("TAA scheduled", format_args!("depth {:?} {:?}, MV {:?} {:?}", depth.size, depth.format, motion.size, motion.format));
-            super::vk::defer::external(self.cmd(), Box::new(move |cmd| {
+            super::defer::external(self.cmd(), Box::new(move |cmd| {
                 match constants {
                     Ok(c) => super::framegen::capture_taa(cmd, depth, motion, c),
                     Err(e) => super::framegen::reject_taa(&e),
@@ -21455,7 +21431,7 @@ impl Exec {
         let j = crate::jitter::for_flip(frame);
         let cmd = self.cmd();
         let target = output.image;
-        super::vk::defer::external(cmd, Box::new(move |cb| super::upmerge::begin(cb, target)));
+        super::defer::external(cmd, Box::new(move |cb| super::upmerge::begin(cb, target)));
         let inp = super::upscale::Inputs {
             color,
             depth,
@@ -21477,10 +21453,10 @@ impl Exec {
         if up.is_some() {
             // (The TAA's output stays the title's TAA's: the depth of field, bloom and the next
             // frame's TAA read it; the composite drawn again reads ours.)
-            super::vk::defer::external(cmd, Box::new(move |cb| super::upmerge::record_up(cb, src, uw, uh, view, w, h, exposure)));
+            super::defer::external(cmd, Box::new(move |cb| super::upmerge::record_up(cb, src, uw, uh, view, w, h, exposure)));
             super::upcomp::note_plan(super::upcomp::Plan { taa_base: to.base, r: (w, h), o: (uw, uh), up_view: src });
         } else {
-            super::vk::defer::external(cmd, Box::new(move |cb| super::upmerge::record(cb, src, uw, uh, view, w, h, exposure)));
+            super::defer::external(cmd, Box::new(move |cb| super::upmerge::record(cb, src, uw, uh, view, w, h, exposure)));
         }
         // (The upscaler and the merge bound pipelines and descriptors of their own.)
         self.dyncache = Default::default();
@@ -23605,7 +23581,7 @@ pub fn status() -> String {
         + &super::precache::status()
         + &super::precompile::status()
         + &super::lockstat::status()
-        + &super::vk::defer::status()
+        + &super::defer::status()
         + &super::pcache::status()
         + &super::trcache::status()
         + &super::images::scrub_status()

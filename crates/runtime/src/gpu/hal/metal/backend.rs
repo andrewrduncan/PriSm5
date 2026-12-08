@@ -210,7 +210,7 @@ impl<O: Owned> Table<O> {
 macro_rules! handle {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
         pub struct $name(u64);
         impl $name {
             pub const NULL: Self = Self(0);
@@ -475,7 +475,7 @@ impl Backend for Metal {
     fn caps() -> Caps {
         // Every buffer has a GPU address; mirror-clamp and border colours are native; views have
         // no minimum LOD; sparse resources come with the placement-heap work.
-        Caps { device_addresses: true, mirror_clamp: true, view_min_lod: false, sparse: false }
+        Caps { device_addresses: true, mirror_clamp: true, view_min_lod: false, sparse: false, host_query_reset: true }
     }
 
     fn format_caps(f: Format) -> FormatCaps {

@@ -247,6 +247,11 @@ pub fn create_cmd_pool(queue: Queue, resettable: bool) -> Result<CmdPool, String
 pub fn destroy_cmd_pool(p: CmdPool) {
     G::destroy_cmd_pool(p)
 }
+/// `GpuBackend::host_reset_queries`.
+pub fn host_reset_queries(p: QueryPool, first: u32, n: u32) {
+    G::host_reset_queries(p, first, n)
+}
+
 pub fn reset_cmd_pool(p: CmdPool) {
     G::reset_cmd_pool(p)
 }

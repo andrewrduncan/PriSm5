@@ -307,7 +307,7 @@ impl Cmd {
 
     /// Makes `memory` and `images` accesses of the `src` stages visible to the `dst` stages, and
     /// changes the images' layouts.
-    pub fn barrier(self, src: Stages, dst: Stages, memory: &[MemoryBarrier], images: &[ImageBarrier]) {
+    pub fn barrier(self, src: Stages, dst: Stages, memory: &[MemoryBarrier], images: &[ImageBarrier<vk::Image>]) {
         // Converted on the stack (no allocation per barrier) unless a call carries many images.
         const N: usize = 4;
         let mut mb = [vk::MemoryBarrier::default(); N];
@@ -341,7 +341,7 @@ pub fn memory_barrier(m: MemoryBarrier) -> vk::MemoryBarrier<'static> {
     vk::MemoryBarrier::default().src_access_mask(access(m.src)).dst_access_mask(access(m.dst))
 }
 
-pub fn image_barrier(b: ImageBarrier) -> vk::ImageMemoryBarrier<'static> {
+pub fn image_barrier(b: ImageBarrier<vk::Image>) -> vk::ImageMemoryBarrier<'static> {
     vk::ImageMemoryBarrier::default()
         .src_access_mask(access(b.src))
         .dst_access_mask(access(b.dst))
@@ -660,7 +660,7 @@ impl super::Backend for Vulkan {
 
     fn caps() -> super::Caps {
         let c = crate::gpu::vk::ctx();
-        super::Caps { device_addresses: c.device_addresses, mirror_clamp: crate::gpu::vk::mirror_clamp(), view_min_lod: c.view_min_lod, sparse: true }
+        super::Caps { device_addresses: c.device_addresses, mirror_clamp: crate::gpu::vk::mirror_clamp(), view_min_lod: c.view_min_lod, sparse: true, host_query_reset: c.host_query_reset }
     }
 
     fn format_caps(f: Format) -> super::FormatCaps {

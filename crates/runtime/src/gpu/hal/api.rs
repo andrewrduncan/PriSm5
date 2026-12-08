@@ -142,6 +142,8 @@ pub struct Caps {
     pub view_min_lod: bool,
     /// Sparse (partially resident) buffers and images.
     pub sparse: bool,
+    /// Timestamp queries reset from the host (`GpuBackend::host_reset_queries`).
+    pub host_query_reset: bool,
 }
 
 /// What a backend provides. Associated functions only: a backend's device is a process-wide
@@ -228,6 +230,12 @@ pub fn upload_buffer(size: u64, usage: BufUsage) -> Result<(Buffer, Memory, *mut
 pub fn import_guest(ptr: u64, size: u64, usage: BufUsage) -> Result<(Buffer, Memory, u64), String> {
     let b = super::B::import_guest(ptr, size, usage)?;
     Ok((b.buffer, b.memory, b.address))
+}
+
+/// What the device offers (`Backend::caps`).
+#[inline]
+pub fn caps() -> Caps {
+    super::B::caps()
 }
 
 /// Frees a buffer made by any of the above. A mapped buffer's mapping goes with it (Vulkan

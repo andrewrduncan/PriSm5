@@ -14,6 +14,11 @@ rust-version.workspace = true
 name = "dsport"
 path = "src/main.rs"
 
+[features]
+# macOS: the native Metal backend in place of Vulkan (MoltenVK). In bring-up: the core is still
+# being moved onto `gpu::hal`, so this builds the Metal backend under the same core.
+metal = []
+
 [dependencies]
 sce-elf = { path = "../sce-elf" }
 dsconfig = { path = "../dsconfig" }

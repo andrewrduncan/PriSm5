@@ -375,6 +375,13 @@ pub trait GpuBackend: super::Backend {
     fn buffer_range(buf: Self::Buffer, offset: u64, range: u64) -> Self::BufferRange;
     fn image_binding(view: Self::ImageView) -> Self::ImageBinding;
     fn sampler_binding(sampler: Self::Sampler) -> Self::ImageBinding;
+    /// The view an image binding holds (null for a sampler binding).
+    fn binding_view(b: &Self::ImageBinding) -> Self::ImageView;
+    /// Points an image binding at `view`, the rest kept. `shader_access`: also in the layout
+    /// shaders access images in (Vulkan's GENERAL; nothing elsewhere).
+    fn set_binding_view(b: &mut Self::ImageBinding, view: Self::ImageView, shader_access: bool);
+    /// The binding's identity as raw words (signatures and "same as last pushed" checks).
+    fn binding_key(b: &Self::ImageBinding) -> [u64; 3];
 
     // ---- pipelines ----
     /// `push`: the set is pushed with each command (else allocated from a `DescPool`).
@@ -534,4 +541,6 @@ pub trait GpuBackend: super::Backend {
     fn checkpoint(cmd: Self::Cmd, kind: u64, value: u64);
     fn checkpoint_report() -> String;
     fn reset_queries(cmd: Self::Cmd, pool: Self::QueryPool, first: u32, n: u32);
+    /// Resets queries from the host now (`Caps::host_query_reset`).
+    fn host_reset_queries(pool: Self::QueryPool, first: u32, n: u32);
 }

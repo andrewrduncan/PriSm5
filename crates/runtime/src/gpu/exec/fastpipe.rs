@@ -167,11 +167,10 @@ impl Job {
             }
         } else {
             // Never published or recorded.
-            unsafe {
-                let d = &ctx().device;
-                d.destroy_pipeline(optimized.pipeline, None);
-                d.destroy_pipeline_layout(optimized.layout, None);
-                d.destroy_descriptor_set_layout(optimized.set_layout, None);
+            {
+                hal::destroy_pipeline(optimized.pipeline);
+                hal::destroy_pipeline_layout(optimized.layout);
+                hal::destroy_bind_layout(optimized.set_layout);
             }
         }
         Ok(())

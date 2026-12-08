@@ -130,6 +130,6 @@ pub mod framegen {
         pub empty_view: vk::ImageView,
     }
     pub fn output_targets(_cmd: vk::CommandBuffer, _frame: u64, _format: vk::Format, _w: u32, _h: u32) -> Option<OutputTargets> { None }
-    pub fn capture_alpha(_cmd: vk::CommandBuffer, _t: &OutputTargets, _layer: vk::ImageView, _layout: vk::ImageLayout) {}
+    pub fn capture_alpha(_cmd: vk::CommandBuffer, _t: &OutputTargets, _layer: vk::ImageView, _bound: vk::DescriptorImageInfo) {}
     pub fn finish_shot(_fence: vk::Fence) {}
 }

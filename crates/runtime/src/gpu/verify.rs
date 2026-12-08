@@ -91,8 +91,8 @@ pub fn args_line() -> String {
 /// A readback buffer holding guest memory and the shared copy of a window
 /// (`Kind::Shared`), each `len` bytes; freed with the check.
 pub struct Staging {
-    buf: ash::vk::Buffer,
-    mem: ash::vk::DeviceMemory,
+    buf: crate::gpu::hal::Buffer,
+    mem: crate::gpu::hal::Memory,
     ptr: usize,
     len: u64,
     window: (u64, u64),
@@ -114,8 +114,8 @@ pub fn share_check_every() -> u64 {
 /// A check of a shared copy of `window` (`len` bytes): the caller records
 /// copies of guest memory to `buf` [0, len) and of the shared copy to [len,
 /// 2 len), then a barrier for the host's reads. None: no readback memory.
-pub fn shared_check(window: (u64, u64), len: u64) -> Option<(Check, ash::vk::Buffer)> {
-    let (buf, mem, ptr) = super::vk::ctx().host_buffer(2 * len, ash::vk::BufferUsageFlags::TRANSFER_DST).ok()?;
+pub fn shared_check(window: (u64, u64), len: u64) -> Option<(Check, crate::gpu::hal::Buffer)> {
+    let (buf, mem, ptr) = crate::gpu::hal::host_buffer(2 * len, crate::gpu::hal::BufUsage::TRANSFER_DST).ok()?;
     let staging = Staging { buf, mem, ptr: ptr as usize, len, window };
     Some((Check { kind: Kind::Shared, addr: window.0, threads: 0, user: Vec::new(), expected: None, writes_mark: 0, overwritten: false, staging: Some(staging) }, buf))
 }

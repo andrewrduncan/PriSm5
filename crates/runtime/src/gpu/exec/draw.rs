@@ -221,7 +221,7 @@ impl DrawDelta {
     /// Whether `b` binds stage `k`'s images and samplers (`tune buffer_delta 2`).
     fn bind_same(&self, k: usize, b: &Bound) -> bool {
         let s = &self.bind[k];
-        let info = |x: &(u32, hal::DescKind, hal::ImageBinding)| (x.0, x.1, x.2.sampler, x.2.image_view, x.2.image_layout);
+        let info = |x: &(u32, hal::DescKind, hal::ImageBinding)| (x.0, x.1, hal::binding_key(&x.2));
         s.imgs.iter().map(info).eq(b.imgs.iter().map(info)) && s.images == b.images && s.stencil_views == b.stencil_views
     }
 }
@@ -817,7 +817,7 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
     if !bufs.is_empty() {
         crate::info!("trace ps {:#x} buffers at flip {}: {}", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, bufs.join(" | "));
     }
-    let imgs: Vec<String> = b.imgs.iter().filter(|e| e.1 != hal::DescKind::Sampler).map(|e| format!("b{}={:x}", e.0, e.2.image_view.as_raw())).collect();
+    let imgs: Vec<String> = b.imgs.iter().filter(|e| e.1 != hal::DescKind::Sampler).map(|e| format!("b{}={:x}", e.0, hal::binding_view(&e.2).as_raw())).collect();
     let images: Vec<String> = b.images.iter().map(|i| format!("{:x}", i.as_raw())).collect();
     crate::info!(
         "trace ps {:#x} at flip {}: user {:x?} base inst {:?} images [{}] views [{}] vk images [{}] memo {:?} loads {}",
@@ -1015,11 +1015,10 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
         super::PRECOMPILE_LIVE[4].fetch_add(1, Ordering::Relaxed);
         return match graphics_pipeline(&key, hkey, vs, ps, push_mode) {
             Ok(p) => {
-                unsafe {
-                    let d = &ctx().device;
-                    d.destroy_pipeline(p.pipeline, None);
-                    d.destroy_pipeline_layout(p.layout, None);
-                    d.destroy_descriptor_set_layout(p.set_layout, None);
+                {
+                    hal::destroy_pipeline(p.pipeline);
+                    hal::destroy_pipeline_layout(p.layout);
+                    hal::destroy_bind_layout(p.set_layout);
                 }
                 Some(true)
             }
@@ -2006,9 +2005,9 @@ impl Exec {
         };
         // The pixel stage's views: ours in place of the TAA output and the tiles.
         let tile_views: Vec<hal::ImageView> = std::iter::once(tile_tex.view).chain(tile_st.as_ref().map(|s| s.view)).collect();
-        let mut swapped: Vec<(usize, hal::ImageView, vk::ImageLayout)> = Vec::new();
+        let mut swapped: Vec<(usize, hal::ImageBinding)> = Vec::new();
         for (i, e) in bounds[1].imgs.iter_mut().enumerate() {
-            let v = e.2.image_view;
+            let v = hal::binding_view(&e.2);
             let to = if v == taa_tex.view {
                 Some(up_view)
             } else if tile_views.contains(&v) {
@@ -2017,15 +2016,13 @@ impl Exec {
                 None
             };
             if let Some(to) = to {
-                swapped.push((i, v, e.2.image_layout));
-                e.2.image_view = to;
-                e.2.image_layout = vk::ImageLayout::GENERAL;
+                swapped.push((i, e.2));
+                hal::set_binding_view(&mut e.2, to, true);
             }
         }
-        let restore = |bounds: &mut [super::Bound], swapped: &[(usize, hal::ImageView, vk::ImageLayout)]| {
-            for &(i, v, l) in swapped {
-                bounds[1].imgs[i].2.image_view = v;
-                bounds[1].imgs[i].2.image_layout = l;
+        let restore = |bounds: &mut [super::Bound], swapped: &[(usize, hal::ImageBinding)]| {
+            for &(i, b) in swapped {
+                bounds[1].imgs[i].2 = b;
             }
         };
         if swapped.len() < 2 {
@@ -2122,24 +2119,22 @@ impl Exec {
         let Ok(tex) = super::super::images::with(|im| im.upscale_tex(t, false, fr)) else { return false };
         // (Menu & HUD Size binds its scaled copy in the layer's place.)
         let layer_view = self.ui_sub.map_or(tex.view, |(_, sub)| sub);
-        let Some(i) = bounds[1].imgs.iter().position(|e| e.2.image_view == layer_view) else {
+        let Some(i) = bounds[1].imgs.iter().position(|e| hal::binding_view(&e.2) == layer_view) else {
             once("the interface layer is not among the output pass's bindings");
             return false;
         };
         self.end_rendering();
         let cmd = self.cmd();
         let Some(tg) = framegen::output_targets(cmd, frame, hal::vulkan::format(t0.format), t0.width, t0.height) else { return false };
-        let (old_view, old_layout) = (bounds[1].imgs[i].2.image_view, bounds[1].imgs[i].2.image_layout);
-        bounds[1].imgs[i].2.image_view = tg.empty_view;
-        bounds[1].imgs[i].2.image_layout = vk::ImageLayout::GENERAL;
+        let old = bounds[1].imgs[i].2;
+        hal::set_binding_view(&mut bounds[1].imgs[i].2, tg.empty_view, true);
         let set = if push {
             None
         } else {
             match self.alloc_set(set_layout) {
                 Ok(s) => Some(s),
                 Err(e) => {
-                    bounds[1].imgs[i].2.image_view = old_view;
-                    bounds[1].imgs[i].2.image_layout = old_layout;
+                    bounds[1].imgs[i].2 = old;
                     once(&e);
                     return false;
                 }
@@ -2159,9 +2154,8 @@ impl Exec {
             hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance);
             hal::Cmd::raw(cmd).end_rendering();
         }
-        bounds[1].imgs[i].2.image_view = old_view;
-        bounds[1].imgs[i].2.image_layout = old_layout;
-        framegen::capture_alpha(cmd, &tg, layer_view, old_layout);
+        bounds[1].imgs[i].2 = old;
+        framegen::capture_alpha(cmd, &tg, layer_view, old);
         // (The pipeline stays bound; the descriptors and dynamic state are ours now.)
         self.dyncache = Default::default();
         static DRAWN: AtomicU64 = AtomicU64::new(0);
@@ -3324,16 +3318,15 @@ impl Exec {
             // Menu & HUD Size: the composite samples our scaled copy of the interface layer.
             if k == 1 {
                 if let Some((from, to)) = self.ui_sub {
-                    for e in b.imgs.iter_mut().filter(|e| e.2.image_view == from) {
-                        e.2.image_view = to;
+                    for e in b.imgs.iter_mut().filter(|e| hal::binding_view(&e.2) == from) {
+                        hal::set_binding_view(&mut e.2, to, false);
                     }
                 }
                 // Real upscaling's stage B: the output pass reads our composite and its size.
                 if let Some((from, to)) = self.out_sub {
                     let mut n = 0;
-                    for e in b.imgs.iter_mut().filter(|e| e.2.image_view == from) {
-                        e.2.image_view = to;
-                        e.2.image_layout = vk::ImageLayout::GENERAL;
+                    for e in b.imgs.iter_mut().filter(|e| hal::binding_view(&e.2) == from) {
+                        hal::set_binding_view(&mut e.2, to, true);
                         n += 1;
                     }
                     // (Its size constants only with its view swapped: else it reads the title's
@@ -3362,7 +3355,7 @@ impl Exec {
                         .ok_or("FG composite missing sampled UI resource 0")?.binding;
                     let image = b.imgs.iter_mut().find(|b| b.0 == binding)
                         .ok_or("FG composite UI descriptor was not bound")?;
-                    image.2.image_view = view;
+                    hal::set_binding_view(&mut image.2, view, false);
                 }
             }
             bounds.push(b);
@@ -3882,7 +3875,7 @@ impl Exec {
             self.end_rendering();
             if let Some(target) = colors[0] {
                 crate::gpu::framegen::note("HUDless scheduled", format_args!("ps {ps_addr:#x}, target {:#x}, {}x{} {:?}", target.key.base, target.width, target.height, target.format));
-                crate::gpu::vk::defer::external(self.cmd(), Box::new(move |cmd| crate::gpu::framegen::capture_hudless(cmd, target)));
+                crate::gpu::defer::external(self.cmd(), Box::new(move |cmd| crate::gpu::framegen::capture_hudless(cmd, target)));
             } else {
                 crate::gpu::framegen::note("HUDless draw skipped", "composite has no colour attachment 0");
             }
