@@ -2428,9 +2428,20 @@ pub fn ww_census_lines() -> String {
 "))
 }
 
+/// Whether CPU writes to section-backed memory may be caught by write faults (pages armed
+/// read-only). Not on macOS: under Rosetta 2 a write fault inside an AVX store cannot be
+/// restarted ("EmulateForward on a synchronous exception" ends the process), so there sections
+/// give shared memory only and writes are found by sampled hashes (`take_written`: None).
+pub fn write_faults_usable() -> bool {
+    !cfg!(target_os = "macos")
+}
+
 fn take_written_census(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
     use std::sync::atomic::Ordering::Relaxed;
     if crate::sections::on() {
+        if !write_faults_usable() {
+            return None;
+        }
         let inflight = InFlight::new();
         let t = crate::gpu::record_opts::Timer::start();
         let r = crate::gpu::resident::take_written(base, size, out);

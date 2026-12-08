@@ -3083,7 +3083,10 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
                 _ => written.push((p, 4096)),
             }
         }
-        ok
+        // Without write marks (macOS: no write faults, `mem::write_faults_usable`) the pages the
+        // sampled hashes found changed (`only`) still name the parts: uploading every part of
+        // the texture instead re-sent whole streamed arrays, ~98% of them zero, on each change.
+        ok || only.is_some_and(|o| !o.is_empty())
     };
     let take_ms = t_take.elapsed().as_secs_f64() * 1e3;
     // Pages checked and read under the guest-reader lock: the title may
