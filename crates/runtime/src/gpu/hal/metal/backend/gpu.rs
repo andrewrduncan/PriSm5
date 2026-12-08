@@ -439,6 +439,9 @@ struct Rec {
     views: Vec<Mtl<dyn MTLTexture>>,
     compute: Binds,
     push: [u8; 256],
+    /// The open command label (`DS_GPU_LABELS=1`): each encoder opened under it carries it, so
+    /// Instruments' Metal System Trace times the work by label.
+    label: Option<objc2::rc::Retained<NSString>>,
 }
 
 const COMPUTE_STAGES: MTLStages = MTLStages::Dispatch.union(MTLStages::Blit);
@@ -474,6 +477,7 @@ impl Rec {
             views: Vec::new(),
             compute: Binds::default(),
             push: [0; 256],
+            label: None,
         })
     }
 
@@ -512,6 +516,9 @@ impl Rec {
             e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
         }
         e.setArgumentTable(Some(&self.table));
+        if let Some(l) = &self.label {
+            e.setLabel(Some(l));
+        }
         self.enc = Enc::Compute(e.clone());
         e
     }
@@ -520,6 +527,9 @@ impl Rec {
     fn render(&mut self, rp: &MTL4RenderPassDescriptor) -> Mtl<dyn MTL4RenderCommandEncoder> {
         self.close();
         let e = self.cb.renderCommandEncoderWithDescriptor(rp).expect("Metal: render encoder");
+        if let Some(l) = &self.label {
+            e.setLabel(Some(l));
+        }
         if !self.barred.is_empty() {
             e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, RENDER_STAGES, MTL4VisibilityOptions::Device);
         }
@@ -1665,7 +1675,9 @@ impl GpuBackend for Metal {
             // Debug groups of the command buffer span encoders; they are pushed between them.
             let mut r = rec(cmd);
             r.close();
-            r.cb.pushDebugGroup(&NSString::from_str(name));
+            let l = NSString::from_str(name);
+            r.cb.pushDebugGroup(&l);
+            r.label = Some(l);
         }
     }
     fn label_end(cmd: Cmd) {
@@ -1673,6 +1685,7 @@ impl GpuBackend for Metal {
             let mut r = rec(cmd);
             r.close();
             r.cb.popDebugGroup();
+            r.label = None;
         }
     }
     fn checkpoints_on() -> bool {
