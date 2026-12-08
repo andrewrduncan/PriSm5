@@ -265,7 +265,6 @@ pub fn to_msl(words: &[u32]) -> Result<Msl, String> {
     to_msl_with(words, false)
 }
 
-/// `to_msl`; `dispatch_base`: a compute stage reads its base workgroup from `DISPATCH_BASE_INDEX`.
 /// `words` with each aliasing variable's binding replaced by its slot's `spirv_binding` (SPIRV-Cross
 /// maps resources by binding, so each variable needs its own).
 fn unalias(words: &[u32], layout: &Layout, vars: &[u32]) -> Result<Option<Vec<u32>>, String> {
@@ -288,10 +287,198 @@ fn unalias(words: &[u32], layout: &Layout, vars: &[u32]) -> Result<Option<Vec<u3
     Ok(Some(m.assemble()))
 }
 
+/// Image forms the translator emits that SPIR-V (and so SPIRV-Cross's MSL) does not allow, made
+/// valid before conversion (None: nothing to change):
+/// - Multisampled image types become single-sampled: the runtime makes every image single-sampled
+///   (`hal::ImageDesc`), so a multisampled declaration never matches the texture bound (in MSL a
+///   `texture2d_ms` over a `texture2d`), and depth-compare samples of one are invalid SPIR-V
+///   (Metal: no `spvDepthCast` for `texture2d_ms_array`). Fetches of sample N become fetches of
+///   level 0; size queries take level 0.
+/// - Explicit gradients with fewer components than the image has dimensions (a 2D or 2D-array
+///   instruction's two on a 3D image: invalid SPIR-V, no `gradient3d` from two components) are
+///   padded with zeros.
+pub fn fix_images(words: &[u32]) -> Result<Option<Vec<u32>>, String> {
+    use rspirv::dr::Instruction;
+    use rspirv::spirv::ImageOperands;
+    let mut m = rspirv::dr::load_words(words).map_err(|e| format!("spir-v: {e}"))?;
+    // Image types: id -> (dim, multisampled).
+    let mut images: std::collections::HashMap<u32, (Dim, bool)> = Default::default();
+    let mut changed = false;
+    for i in m.types_global_values.iter_mut().filter(|i| i.class.opcode == Op::TypeImage) {
+        let ms = i.operands[4].unwrap_literal_bit32() != 0;
+        images.insert(i.result_id.unwrap(), (i.operands[1].unwrap_dim(), ms));
+        if ms {
+            i.operands[4] = Operand::LiteralBit32(0);
+            changed = true;
+        }
+    }
+    let ms_any = changed;
+    // Every id's type (globals and function results), and sampled image types' images.
+    let mut ty_of: std::collections::HashMap<u32, u32> = Default::default();
+    let mut sampled_image: std::collections::HashMap<u32, u32> = Default::default();
+    let mut vec_of: std::collections::HashMap<u32, (u32, u32)> = Default::default();
+    let mut float32 = None;
+    let mut int32 = None;
+    for i in &m.types_global_values {
+        if let (Some(r), Some(t)) = (i.result_id, i.result_type) {
+            ty_of.insert(r, t);
+        }
+        match i.class.opcode {
+            Op::TypeSampledImage => {
+                sampled_image.insert(i.result_id.unwrap(), i.operands[0].unwrap_id_ref());
+            }
+            Op::TypeVector => {
+                vec_of.insert(i.result_id.unwrap(), (i.operands[0].unwrap_id_ref(), i.operands[1].unwrap_literal_bit32()));
+            }
+            Op::TypeFloat if i.operands[0].unwrap_literal_bit32() == 32 => float32 = float32.or(i.result_id),
+            Op::TypeInt if i.operands[0].unwrap_literal_bit32() == 32 && i.operands[1].unwrap_literal_bit32() == 1 => int32 = int32.or(i.result_id),
+            _ => {}
+        }
+    }
+    for f in &m.functions {
+        for b in &f.blocks {
+            for i in &b.instructions {
+                if let (Some(r), Some(t)) = (i.result_id, i.result_type) {
+                    ty_of.insert(r, t);
+                }
+            }
+        }
+    }
+    let image_of = |id: u32| -> Option<(Dim, bool)> {
+        let t = *ty_of.get(&id)?;
+        images.get(sampled_image.get(&t).unwrap_or(&t)).copied()
+    };
+    let mut bound = m.header.as_ref().map_or(1, |h| h.bound);
+    let mut new_globals: Vec<Instruction> = Vec::new();
+    let mut fresh = || {
+        bound += 1;
+        bound - 1
+    };
+    // Lazily made: an int 0, a float 0, float vectors of 2 and 3.
+    let (mut int_zero, mut float_zero, mut fvec): (Option<u32>, Option<u32>, [Option<u32>; 4]) = (None, None, [None; 4]);
+    for f in &mut m.functions {
+        for b in &mut f.blocks {
+            let mut out = Vec::with_capacity(b.instructions.len());
+            for mut i in std::mem::take(&mut b.instructions) {
+                let op = i.class.opcode;
+                let img = |i: &Instruction| i.operands.first().and_then(|o| if let Operand::IdRef(x) = o { image_of(*x) } else { None });
+                // (1) Multisampled images, now single-sampled.
+                if ms_any && op == Op::ImageFetch && img(&i).is_some_and(|d| d.1) {
+                    if let Some(at) = i.operands.iter().position(|o| matches!(o, Operand::ImageOperands(_))) {
+                        if let Operand::ImageOperands(mask) = i.operands[at] {
+                            if mask.contains(ImageOperands::SAMPLE) {
+                                // (The sample operand is the last: SAMPLE is the highest bit fetches use.)
+                                let z = *int_zero.get_or_insert_with(|| {
+                                    let t = int32.unwrap_or_else(|| {
+                                        let t = fresh();
+                                        new_globals.push(Instruction::new(Op::TypeInt, None, Some(t), vec![Operand::LiteralBit32(32), Operand::LiteralBit32(1)]));
+                                        int32 = Some(t);
+                                        t
+                                    });
+                                    let c = fresh();
+                                    new_globals.push(Instruction::new(Op::Constant, Some(t), Some(c), vec![Operand::LiteralBit32(0)]));
+                                    c
+                                });
+                                let rest = mask & !ImageOperands::SAMPLE;
+                                i.operands.pop();
+                                if rest.contains(ImageOperands::LOD) {
+                                    i.operands[at] = Operand::ImageOperands(rest);
+                                } else {
+                                    // (LOD is the lowest operand bit: its id goes first.)
+                                    i.operands[at] = Operand::ImageOperands(rest | ImageOperands::LOD);
+                                    i.operands.insert(at + 1, Operand::IdRef(z));
+                                }
+                            }
+                        }
+                    }
+                }
+                if ms_any && op == Op::ImageQuerySize && img(&i).is_some_and(|d| d.1) {
+                    let z = *int_zero.get_or_insert_with(|| {
+                        let t = int32.unwrap_or_else(|| {
+                            let t = fresh();
+                            new_globals.push(Instruction::new(Op::TypeInt, None, Some(t), vec![Operand::LiteralBit32(32), Operand::LiteralBit32(1)]));
+                            int32 = Some(t);
+                            t
+                        });
+                        let c = fresh();
+                        new_globals.push(Instruction::new(Op::Constant, Some(t), Some(c), vec![Operand::LiteralBit32(0)]));
+                        c
+                    });
+                    let mut ops = i.operands.clone();
+                    ops.push(Operand::IdRef(z));
+                    i = Instruction::new(Op::ImageQuerySizeLod, i.result_type, i.result_id, ops);
+                }
+                // (2) Gradients short of the image's dimensions.
+                if matches!(op, Op::ImageSampleExplicitLod | Op::ImageSampleDrefExplicitLod | Op::ImageSparseSampleExplicitLod | Op::ImageSparseSampleDrefExplicitLod) {
+                    let dims = match img(&i).map(|d| d.0) {
+                        Some(Dim::Dim1D) => 1,
+                        Some(Dim::Dim3D | Dim::DimCube) => 3,
+                        Some(_) => 2,
+                        None => 0,
+                    };
+                    let at = i.operands.iter().position(|o| matches!(o, Operand::ImageOperands(_)));
+                    if let Some(at) = at {
+                        if let Operand::ImageOperands(mask) = i.operands[at] {
+                            if mask.contains(ImageOperands::GRAD) {
+                                // Operands after the mask in bit order: Bias (no), Lod (no with Grad), Grad dx, dy.
+                                for k in [at + 1, at + 2] {
+                                    let g = i.operands[k].unwrap_id_ref();
+                                    let comps = ty_of.get(&g).and_then(|t| vec_of.get(t)).map_or(1, |v| v.1);
+                                    if comps >= dims {
+                                        continue;
+                                    }
+                                    let f32t = float32.ok_or("spir-v: gradients without a float type")?;
+                                    let zero = *float_zero.get_or_insert_with(|| {
+                                        let c = fresh();
+                                        new_globals.push(Instruction::new(Op::Constant, Some(f32t), Some(c), vec![Operand::LiteralBit32(0)]));
+                                        c
+                                    });
+                                    let vt = match fvec[dims as usize] {
+                                        Some(t) => t,
+                                        None => {
+                                            let t = vec_of.iter().find(|(_, v)| **v == (f32t, dims)).map(|(id, _)| *id).unwrap_or_else(|| {
+                                                let t = fresh();
+                                                new_globals.push(Instruction::new(Op::TypeVector, None, Some(t), vec![Operand::IdRef(f32t), Operand::LiteralBit32(dims)]));
+                                                t
+                                            });
+                                            fvec[dims as usize] = Some(t);
+                                            t
+                                        }
+                                    };
+                                    let padded = fresh();
+                                    let mut parts = vec![Operand::IdRef(g)];
+                                    parts.extend((comps..dims).map(|_| Operand::IdRef(zero)));
+                                    out.push(Instruction::new(Op::CompositeConstruct, Some(vt), Some(padded), parts));
+                                    i.operands[k] = Operand::IdRef(padded);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                out.push(i);
+            }
+            b.instructions = out;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    m.types_global_values.extend(new_globals);
+    if let Some(h) = m.header.as_mut() {
+        h.bound = bound;
+    }
+    use rspirv::binary::Assemble;
+    Ok(Some(m.assemble()))
+}
+
+/// `to_msl`; `dispatch_base`: a compute stage reads its base workgroup from `DISPATCH_BASE_INDEX`.
 pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     let (stage, layout, push_constants, vars) = reflect_vars(words)?;
     let unaliased = unalias(words, &layout, &vars)?;
     let words = unaliased.as_deref().unwrap_or(words);
+    let fixed = fix_images(words)?;
+    let words = fixed.as_deref().unwrap_or(words);
     let local_size = if stage == Stage::Compute { local_size(words)? } else { [1, 1, 1] };
     let model = match stage {
         Stage::Vertex => spirv_cross2::spirv::ExecutionModel::Vertex,
