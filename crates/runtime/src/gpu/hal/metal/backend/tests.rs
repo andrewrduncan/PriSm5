@@ -521,10 +521,10 @@ fn samplers_keep_their_shader_bias() {
     assert_eq!(sampler_shader_bias(s0), 0.0);
     assert_ne!(sampler_resource_id(s), 0);
     assert!(unsafe { sampler_object(s) }.is_some());
-    destroy_sampler(s);
+    Metal::destroy_sampler(s);
     assert_eq!(sampler_resource_id(s), 0);
     assert_eq!(sampler_shader_bias(s), 0.0);
-    destroy_sampler(s0);
+    Metal::destroy_sampler(s0);
     assert!(Metal::caps().mirror_clamp);
 }
 

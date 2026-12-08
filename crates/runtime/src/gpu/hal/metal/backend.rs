@@ -336,11 +336,6 @@ pub unsafe fn sampler_object(s: Sampler) -> Option<&'static ProtocolObject<dyn M
     unsafe { SAMPLERS.object(s.0) }
 }
 
-/// Frees a sampler (the contract has no `destroy_sampler` yet).
-pub fn destroy_sampler(s: Sampler) {
-    drop(SAMPLERS.remove(s.0));
-}
-
 /// Live objects: buffers, images, views, samplers.
 pub fn live_counts() -> [usize; 4] {
     [BUFFERS.len(), IMAGES.len(), VIEWS.len(), SAMPLERS.len()]
@@ -579,6 +574,10 @@ impl Backend for Metal {
         let (s, bias) = state::sampler(&device().dev, d)?;
         let rid = s.gpuResourceID().to_raw();
         SAMPLERS.insert(s, [rid, bias.to_bits() as u64]).map(Sampler).map_err(|_| "too many samplers".to_string())
+    }
+
+    fn destroy_sampler(s: Sampler) {
+        drop(SAMPLERS.remove(s.0));
     }
 }
 
