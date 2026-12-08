@@ -32,7 +32,7 @@ fn table(buffers: usize, textures: usize) -> Retained<ProtocolObject<dyn MTL4Arg
 /// compute encoder), submits it after committing the residency set, and waits.
 fn run(render: impl FnOnce(&ProtocolObject<dyn MTL4CommandBuffer>), compute: impl FnOnce(&Enc)) {
     let d = device();
-    commit_residency();
+    flush_new_images();
     let alloc = d.dev.newCommandAllocator().expect("allocator");
     let cb = d.dev.newCommandBuffer().expect("command buffer");
     cb.beginCommandBufferWithAllocator(&alloc);
@@ -95,7 +95,7 @@ fn buffers_of_every_placement() {
             Metal::destroy_buffer(b);
         }
     }
-    commit_residency();
+    flush_new_images();
 }
 
 /// An anonymous mapping of at least `len` bytes starting at a 16 KiB boundary (the hardware
@@ -155,7 +155,7 @@ fn round_trip(ptr: *mut u8, len: usize) {
     }
     Metal::destroy_buffer(b);
     assert!(!resident(obj.as_ref()));
-    commit_residency();
+    flush_new_images();
 }
 
 #[test]
@@ -365,7 +365,7 @@ fn images_and_views() {
     }
     assert!(Metal::create_image(&img(f, ImageDim::D2, 16, 16, 7, 1, s, true, false), false).is_err(), "cube with 7 layers");
     assert!(!Metal::caps().view_min_lod);
-    commit_residency();
+    flush_new_images();
     eprintln!("images and views: {} images, {n_views} views", cases.len());
 }
 
@@ -492,7 +492,7 @@ fn format_caps_hold() {
         Metal::destroy_buffer(readback);
         Metal::destroy_image(image, mem);
     }
-    commit_residency();
+    flush_new_images();
     eprintln!(
         "format caps: {n} formats made with their claimed uses; {stored} storage-written, {rendered} colour-cleared, {depth} depth/stencil-cleared, {filtered} filterable; 32-bit float filtering: {}",
         d.dev.supports32BitFloatFiltering()
@@ -580,6 +580,6 @@ fn residency_batches_and_commits() {
         Metal::destroy_buffer(b);
     }
     assert!(objs.iter().all(|o| !resident(o.as_ref())));
-    commit_residency();
+    flush_new_images();
 }
 

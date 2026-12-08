@@ -28,7 +28,7 @@
 //! drawables; its frames are counted and skipped (as on Vulkan, `DS_PRESENT_OCCLUDED=1` presents
 //! anyway).
 
-use super::backend::{commit_residency, device, image_object, resident_add, resident_remove, Image};
+use super::backend::{device, flush_new_images, image_object, resident_add, resident_remove, Image};
 use super::format::pixel_format;
 use crate::gpu::hal::Format;
 use objc2::rc::{Retained, autoreleasepool};
@@ -355,7 +355,8 @@ impl Presenter {
         s.cb.endCommandBuffer();
         r?;
         let d = device();
-        commit_residency();
+        // (New images' clears first: nothing reads one before it is zero.)
+        flush_new_images();
         d.queue.waitForDrawable(&drawable);
         let cbs = [NonNull::from(&*s.cb)];
         unsafe { d.queue.commit_count(NonNull::new(cbs.as_ptr() as *mut _).unwrap(), 1) };

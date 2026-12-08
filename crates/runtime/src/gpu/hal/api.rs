@@ -228,6 +228,8 @@ pub trait Backend: Sized + 'static {
     fn format_caps(f: Format) -> FormatCaps;
 
     // ---- buffers ----
+    /// A new buffer reads as zero until written, in every placement (as on the console; titles
+    /// rely on it for buffers they never clear).
     fn create_buffer(size: u64, usage: BufUsage, placement: Placement) -> Result<OwnedBuffer<Self>, String>;
     /// Guest memory [ptr, ptr+size) as a buffer in place (page aligned): the GPU uses the
     /// game's pages directly. Has a GPU address.
@@ -240,7 +242,10 @@ pub trait Backend: Sized + 'static {
 
     // ---- images ----
     /// `system_first`: the caller prefers host memory for it (a fallback the backend may ignore).
-    /// The image, its memory and the memory's size in bytes.
+    /// The image, its memory and the memory's size in bytes. A new image reads as zero in every
+    /// level, layer and plane until written (as on the console: titles read history and volume
+    /// images before their first write; GPU memory reused without clearing showed old contents,
+    /// e.g. half floats reading as infinity). The backend clears it before any work that can use it.
     fn create_image(d: &ImageDesc, system_first: bool) -> Result<(Self::Image, Self::ImageMemory, u64), String>;
     fn destroy_image(image: Self::Image, memory: Self::ImageMemory);
     /// Whether an image's memory is system memory the GPU reaches over the bus (a texture moved
