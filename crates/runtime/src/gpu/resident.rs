@@ -2154,16 +2154,16 @@ pub fn one_off_side(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
     unsafe {
         let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(q.family), None).map_err(|e| format!("pool: {e}"))?;
         let r = (|| {
-            let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("cmd: {e}"))?[0];
-            c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+            let cmd = hal::allocate_cmds(pool, 1).map_err(|e| format!("cmd: {e}"))?[0];
+            hal::begin(cmd, true).map_err(|e| format!("begin: {e}"))?;
             record(cmd);
-            c.device.end_command_buffer(cmd).map_err(|e| format!("end: {e}"))?;
-            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
+            hal::end(cmd).map_err(|e| format!("end: {e}"))?;
+            let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
             let r = c.submit_timeline(true, &[cmd], &[], &[], fence).and_then(|_| c.device.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| format!("wait: {e}")));
-            c.device.destroy_fence(fence, None);
+            hal::destroy_fence(fence);
             r
         })();
-        c.device.destroy_command_pool(pool, None);
+        hal::destroy_cmd_pool(pool);
         r
     }
 }
@@ -2470,7 +2470,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
                 }
             }
             let info = vk::BindSparseInfo::default().buffer_binds(&bufs);
-            let fence = unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("vkCreateFence: {e}"))?;
+            let fence = hal::create_fence(false).map_err(|e| format!("vkCreateFence: {e}"))?;
             let r = {
                 // (On the main family's second queue it cost the same:
                 // FINDINGS.md 2026-11-01; on the copy family's second queue
@@ -2486,7 +2486,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             };
             let tw = std::time::Instant::now();
             let r = r.map_err(|e| format!("vkQueueBindSparse: {e}")).and_then(|_| unsafe { c.device.wait_for_fences(&[fence], true, u64::MAX) }.map_err(|e| format!("bind fence: {e}")));
-            unsafe { c.device.destroy_fence(fence, None) };
+            hal::destroy_fence(fence);
             // (`DS_IMPORT_LOG=1`: each bind with its wait, beside the imports and submissions.)
             static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *LOG.get_or_init(|| std::env::var("DS_IMPORT_LOG").ok().as_deref() == Some("1")) {
@@ -2825,13 +2825,13 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
     let r = parking_lot::MutexGuard::unlocked(&mut g, || {
         let bufs = [vk::SparseBufferMemoryBindInfo::default().buffer(m.buf).binds(&unbinds)];
         let info = vk::BindSparseInfo::default().buffer_binds(&bufs);
-        let fence = unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("vkCreateFence: {e}"))?;
+        let fence = hal::create_fence(false).map_err(|e| format!("vkCreateFence: {e}"))?;
         let r = {
             let q = c.queue.lock();
             unsafe { c.device.queue_bind_sparse(*q, &[info], fence) }
         };
         let r = r.map_err(|e| format!("vkQueueBindSparse (unbinding): {e}")).and_then(|_| unsafe { c.device.wait_for_fences(&[fence], true, u64::MAX) }.map_err(|e| format!("unbind fence: {e}")));
-        unsafe { c.device.destroy_fence(fence, None) };
+        hal::destroy_fence(fence);
         r
     });
     let (mut pages, mut freed) = (0u64, 0u64);
@@ -2909,18 +2909,18 @@ pub fn marks_mib() -> u64 {
 fn one_off(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
     let c = ctx();
     unsafe {
-        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(|e| format!("pool: {e}"))?;
+        let pool = hal::create_cmd_pool(hal::Queue::Main, false).map_err(|e| format!("pool: {e}"))?;
         let r = (|| {
-            let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("cmd: {e}"))?[0];
-            c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+            let cmd = hal::allocate_cmds(pool, 1).map_err(|e| format!("cmd: {e}"))?[0];
+            hal::begin(cmd, true).map_err(|e| format!("begin: {e}"))?;
             record(cmd);
-            c.device.end_command_buffer(cmd).map_err(|e| format!("end: {e}"))?;
-            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
+            hal::end(cmd).map_err(|e| format!("end: {e}"))?;
+            let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
             let r = c.submit_cmds(&[cmd], &[], &[], fence).and_then(|_| c.device.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| format!("wait: {e}")));
-            c.device.destroy_fence(fence, None);
+            hal::destroy_fence(fence);
             r
         })();
-        c.device.destroy_command_pool(pool, None);
+        hal::destroy_cmd_pool(pool);
         r
     }
 }
@@ -3676,8 +3676,8 @@ fn eager_ctx() -> Result<EagerCtx, String> {
     };
     unsafe {
         let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("pool: {e}"))?;
-        let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("cmd: {e}"))?[0];
-        let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
+        let cmd = hal::allocate_cmds(pool, 1).map_err(|e| format!("cmd: {e}"))?[0];
+        let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
         let (b, m, ptr) = hal::host_buffer(16 << 20, hal::BufUsage::TRANSFER_DST)?;
         Ok(EagerCtx { _pool: pool, cmd, fence, copy, stage: (b, m, ptr, 16 << 20) })
     }
@@ -3749,11 +3749,11 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
     let regions: Vec<hal::BufferCopy> = runs.iter().map(|&(a, k)| hal::BufferCopy { src_offset: order[a].0 as u64 * PAGE, dst_offset: a as u64 * PAGE, size: k as u64 * PAGE }).collect();
     let copied = unsafe {
         (|| -> Result<(), String> {
-            c.device.reset_command_buffer(x.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
-            c.device.begin_command_buffer(x.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+            hal::reset(x.cmd).map_err(|e| format!("reset: {e}"))?;
+            hal::begin(x.cmd, true).map_err(|e| format!("begin: {e}"))?;
             hal::Cmd::raw(x.cmd).copy_buffer(m.buf, x.stage.0, &regions);
-            c.device.end_command_buffer(x.cmd).map_err(|e| format!("end: {e}"))?;
-            c.device.reset_fences(&[x.fence]).map_err(|e| format!("fence reset: {e}"))?;
+            hal::end(x.cmd).map_err(|e| format!("end: {e}"))?;
+            hal::reset_fence(x.fence).map_err(|e| format!("fence reset: {e}"))?;
             c.submit_timeline(x.copy, &[x.cmd], &[], &[], x.fence)?;
             c.device.wait_for_fences(&[x.fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))
         })()
@@ -4426,11 +4426,11 @@ fn release_dirty(page: u64, fault: bool) -> bool {
     let n = e - a;
     let copied = unsafe {
         (|| -> Result<(), String> {
-            cx.device.reset_command_buffer(rb.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
-            cx.device.begin_command_buffer(rb.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+            hal::reset(rb.cmd).map_err(|e| format!("reset: {e}"))?;
+            hal::begin(rb.cmd, true).map_err(|e| format!("begin: {e}"))?;
             hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: a - MIRROR_BASE, dst_offset: 0, size: n }]);
-            cx.device.end_command_buffer(rb.cmd).map_err(|e| format!("end: {e}"))?;
-            cx.device.reset_fences(&[rb.fence]).map_err(|e| format!("fence reset: {e}"))?;
+            hal::end(rb.cmd).map_err(|e| format!("end: {e}"))?;
+            hal::reset_fence(rb.fence).map_err(|e| format!("fence reset: {e}"))?;
             cx.submit_timeline(rb.copy, &[rb.cmd], &[], &[], rb.fence)?;
             cx.device.wait_for_fences(&[rb.fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))
         })()
@@ -4688,8 +4688,8 @@ fn readback_ctx() -> Result<Readback, String> {
     };
     unsafe {
         let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("pool: {e}"))?;
-        let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("cmd: {e}"))?[0];
-        let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
+        let cmd = hal::allocate_cmds(pool, 1).map_err(|e| format!("cmd: {e}"))?[0];
+        let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
         let (buf, _mem, ptr) = hal::host_buffer(READBACK_MAX, hal::BufUsage::TRANSFER_DST)?;
         Ok(Readback { _pool: pool, cmd, fence, buf, ptr, copy })
     }
@@ -4838,12 +4838,12 @@ fn owned_self_test() -> Result<String, String> {
     let rb = readback_ctx()?;
     let c = ctx();
     unsafe {
-        c.device.begin_command_buffer(rb.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+        hal::begin(rb.cmd, true).map_err(|e| format!("begin: {e}"))?;
         hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: PAGE }]);
-        c.device.end_command_buffer(rb.cmd).map_err(|e| format!("end: {e}"))?;
+        hal::end(rb.cmd).map_err(|e| format!("end: {e}"))?;
         c.submit_timeline(rb.copy, &[rb.cmd], &[], &[], rb.fence)?;
         c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
-        c.device.reset_fences(&[rb.fence]).map_err(|e| format!("fence reset: {e}"))?;
+        hal::reset_fence(rb.fence).map_err(|e| format!("fence reset: {e}"))?;
     }
     let back = unsafe { std::slice::from_raw_parts(rb.ptr, PAGE as usize) };
     if back != data.as_slice() {
@@ -4940,13 +4940,13 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     }
     let infos: Vec<vk::SparseBufferMemoryBindInfo> = bufs.iter().zip(&binds).map(|(&b, v)| vk::SparseBufferMemoryBindInfo::default().buffer(b).binds(v)).collect();
     let info = vk::BindSparseInfo::default().buffer_binds(&infos);
-    let fence = unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("vkCreateFence: {e}"))?;
+    let fence = hal::create_fence(false).map_err(|e| format!("vkCreateFence: {e}"))?;
     let r = {
         let q = c.queue.lock();
         unsafe { c.device.queue_bind_sparse(*q, &[info], fence) }
     };
     let r = r.map_err(|e| format!("vkQueueBindSparse: {e}")).and_then(|_| unsafe { c.device.wait_for_fences(&[fence], true, u64::MAX) }.map_err(|e| format!("bind fence: {e}")));
-    unsafe { c.device.destroy_fence(fence, None) };
+    hal::destroy_fence(fence);
     if let Err(e) = r {
         g.mark_claimed.clear();
         drop_all(&bufs);

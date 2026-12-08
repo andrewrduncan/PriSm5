@@ -90,20 +90,20 @@ fn table() -> Option<&'static Table> {
             let fva = c.buffer_address(_fbuf);
             // Cleared once (no page mapped).
             unsafe {
-                let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).ok()?;
-                let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).ok()?[0];
-                let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
-                c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+                let pool = hal::create_cmd_pool(hal::Queue::Main, false).ok()?;
+                let cmd = hal::allocate_cmds(pool, 1).ok()?[0];
+                let fence = hal::create_fence(false).ok()?;
+                hal::begin(cmd, true).ok();
                 hal::Cmd::raw(cmd).fill_buffer(buf, 0, vk::WHOLE_SIZE, 0);
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 hal::Cmd::raw(cmd).update_buffer(buf, PT_FEEDBACK, &fva.to_le_bytes());
-                c.device.end_command_buffer(cmd).ok();
+                hal::end(cmd).ok();
                 if c.submit(cmd, &[], &[], fence).is_ok() {
                     c.device.wait_for_fences(&[fence], true, u64::MAX).ok();
                 }
-                c.device.destroy_fence(fence, None);
-                c.device.destroy_command_pool(pool, None);
+                hal::destroy_fence(fence);
+                hal::destroy_cmd_pool(pool);
             }
             crate::info!("gpu: guest page table made ({} MiB for {:#x}..{:#x}, {} KiB pages)", BYTES >> 20, PT_BASE, PT_END, PAGE >> 10);
             Some(Table { buf, va, feedback: fptr as *mut u32 })
@@ -212,7 +212,7 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
     let up = match u.as_mut() {
         Some(x) => x,
         None => {
-            let pool = unsafe { c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(|e| format!("page table pool: {e}"))?;
+            let pool = hal::create_cmd_pool(hal::Queue::Main, true).map_err(|e| format!("page table pool: {e}"))?;
             u.insert(Updater { pool, flights: Vec::new() })
         }
     };
@@ -221,7 +221,7 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
         let done = unsafe { c.device.get_fence_status(f.fence) }.unwrap_or(false);
         if done {
             unsafe {
-                c.device.destroy_fence(f.fence, None);
+                hal::destroy_fence(f.fence);
                 c.device.free_command_buffers(up.pool, &[f.cmd]);
                 c.device.destroy_buffer(f.staging, None);
                 c.device.free_tracked(f.mem, None);
@@ -244,10 +244,10 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
             at += n;
         }
     }
-    let cmd = unsafe { c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(up.pool).command_buffer_count(1)) }.map_err(|e| format!("page table command buffer: {e}"))?[0];
-    let fence = unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("page table fence: {e}"))?;
-    unsafe {
-        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+    let cmd = hal::allocate_cmds(up.pool, 1).map_err(|e| format!("page table command buffer: {e}"))?[0];
+    let fence = hal::create_fence(false).map_err(|e| format!("page table fence: {e}"))?;
+    {
+        hal::begin(cmd, true).ok();
         // Later runs of the same pages win: copies in order, each behind
         // the last when they overlap (rare: a window dropped and imported
         // again before a batch).
@@ -264,7 +264,7 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
         }
         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
-        c.device.end_command_buffer(cmd).ok();
+        hal::end(cmd).ok();
     }
     match &c.compute {
         Some(q) if cwait > c.batch_value_c() => c.submit_timeline(false, &[cmd], &[(q.batches, cwait, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], fence)?,
@@ -300,18 +300,18 @@ pub fn read_entry(guest: u64) -> Option<u64> {
     let page = (guest - PT_BASE) >> PT_PAGE_SHIFT;
     unsafe {
         let (hb, hm, hp) = hal::host_buffer(8, hal::BufUsage::TRANSFER_DST).ok()?;
-        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).ok()?;
-        let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).ok()?[0];
-        let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
-        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+        let pool = hal::create_cmd_pool(hal::Queue::Main, false).ok()?;
+        let cmd = hal::allocate_cmds(pool, 1).ok()?[0];
+        let fence = hal::create_fence(false).ok()?;
+        hal::begin(cmd, true).ok();
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         hal::Cmd::raw(cmd).copy_buffer(t.buf, hb, &[hal::BufferCopy { src_offset: page * 8, dst_offset: 0, size: 8 }]);
-        c.device.end_command_buffer(cmd).ok();
+        hal::end(cmd).ok();
         let ok = c.submit(cmd, &[], &[], fence).is_ok() && c.device.wait_for_fences(&[fence], true, 2_000_000_000).is_ok();
         let v = std::ptr::read_volatile(hp as *const u64);
-        c.device.destroy_fence(fence, None);
-        c.device.destroy_command_pool(pool, None);
+        hal::destroy_fence(fence);
+        hal::destroy_cmd_pool(pool);
         c.device.destroy_buffer(hb, None);
         c.device.free_tracked(hm, None);
         ok.then_some(v)

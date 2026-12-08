@@ -309,7 +309,8 @@ pub trait GpuBackend: super::Backend {
     fn write_set(set: Self::DescSet, buffers: &[(u32, DescKind, Self::BufferRange)], images: &[(u32, DescKind, &[Self::ImageBinding])]);
 
     // ---- command buffers ----
-    fn create_cmd_pool(queue: Queue) -> Result<Self::CmdPool, String>;
+    /// `resettable`: its command buffers are reset one by one (else only with the pool).
+    fn create_cmd_pool(queue: Queue, resettable: bool) -> Result<Self::CmdPool, String>;
     fn destroy_cmd_pool(p: Self::CmdPool);
     fn reset_cmd_pool(p: Self::CmdPool);
     fn allocate_cmds(p: Self::CmdPool, n: u32) -> Result<Vec<Self::Cmd>, String>;
@@ -322,7 +323,7 @@ pub trait GpuBackend: super::Backend {
     // ---- synchronisation ----
     fn create_fence(signalled: bool) -> Result<Self::Fence, String>;
     fn destroy_fence(f: Self::Fence);
-    fn reset_fence(f: Self::Fence);
+    fn reset_fence(f: Self::Fence) -> Result<(), String>;
     fn fence_done(f: Self::Fence) -> bool;
     /// False after `timeout_ns`; Err on device loss.
     fn wait_fence(f: Self::Fence, timeout_ns: u64) -> Result<bool, String>;
