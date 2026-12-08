@@ -53,6 +53,60 @@ fn aliased_bindings() {
     }
 }
 
+/// The title run's compute stages that failed before `shader::fix_images` (from its
+/// `METAL_SPV_DUMP`): a depth-compare sample of an image declared multisampled (2), and explicit
+/// gradients of two components on a 3D image (4). Each builds and, where spirv-val is on PATH,
+/// the SPIR-V given to SPIRV-Cross validates.
+#[test]
+fn title_stages_with_invalid_image_forms() {
+    let stages: [(&str, &[u8]); 6] = [
+        ("7197884761ced1e2", include_bytes!("title/7197884761ced1e2.spv")),
+        ("15f5ef66855a080d", include_bytes!("title/15f5ef66855a080d.spv")),
+        ("cc3af1fe222ca16a", include_bytes!("title/cc3af1fe222ca16a.spv")),
+        ("51509a523fcfcb36", include_bytes!("title/51509a523fcfcb36.spv")),
+        ("3ce5ec519dadb829", include_bytes!("title/3ce5ec519dadb829.spv")),
+        ("202917c4e81b90b8", include_bytes!("title/202917c4e81b90b8.spv")),
+    ];
+    for (name, bytes) in stages {
+        let w = words(bytes);
+        let fixed = shader::fix_images(&w).unwrap().unwrap_or_else(|| panic!("{name}: nothing fixed"));
+        if let Some(e) = spirv_val(&fixed) {
+            panic!("{name}: fixed SPIR-V invalid: {e}");
+        }
+        let (_, layout, push) = shader::reflect(&w).unwrap();
+        let bindings: Vec<BindingDesc> = layout
+            .slots
+            .iter()
+            .map(|s| BindingDesc {
+                binding: s.binding,
+                kind: match s.kind {
+                    SlotKind::Buffer => DescKind::StorageBuffer,
+                    SlotKind::UniformBuffer => DescKind::UniformBuffer,
+                    SlotKind::Texture => DescKind::SampledImage,
+                    SlotKind::StorageTexture => DescKind::StorageImage,
+                    SlotKind::Sampler => DescKind::Sampler,
+                },
+                count: s.count,
+                stages: ShaderStages::COMPUTE,
+            })
+            .collect();
+        let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 128 }];
+        M::build_compute(&ComputeBuild { spirv: &w, bindings: &bindings, push_mode: true, push_constants: if push { &pc } else { &[] }, cache_key: None, program_hash: None, temporary: None }).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+/// spirv-val's complaint about `words` (Vulkan 1.2), if spirv-val is on PATH or in the SDK next to
+/// the captures.
+fn spirv_val(words: &[u32]) -> Option<String> {
+    use std::io::Write;
+    let sdk = format!("{}/Games/regaliant-mac/vksdk/1.4.363.1/macOS/bin/spirv-val", std::env::var("HOME").unwrap_or_default());
+    let exe = if std::path::Path::new(&sdk).exists() { sdk } else { "spirv-val".into() };
+    let mut child = std::process::Command::new(exe).args(["--target-env", "vulkan1.2", "-"]).stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
+    child.stdin.take()?.write_all(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    (!out.status.success()).then(|| String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("").to_string())
+}
+
 /// Every captured stage of the title (`METAL_SPV_IN`: a directory of `.spv`, e.g. a
 /// `METAL_SPV_DUMP` of a run; default ~/Games/regaliant-mac/spv-title) through `build_compute` and `build_graphics`: compute stages as
 /// translated programs; vertex stages with no pixel stage; pixel stages after a generated vertex
