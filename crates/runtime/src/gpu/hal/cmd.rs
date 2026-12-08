@@ -275,8 +275,16 @@ pub fn destroy_fence(f: Fence) {
 pub fn reset_fence(f: Fence) -> Result<(), String> {
     G::reset_fence(f)
 }
-pub fn fence_done(f: Fence) -> bool {
-    G::fence_done(f)
+/// Whether it is signalled; Err on device loss.
+pub fn fence_status(f: Fence) -> Result<bool, String> {
+    G::fence_status(f)
+}
+/// Waits until it is signalled: Err on a timeout (after `timeout_ns`) as on device loss.
+pub fn wait_fence_done(f: Fence, timeout_ns: u64) -> Result<(), String> {
+    match G::wait_fence(f, timeout_ns)? {
+        true => Ok(()),
+        false => Err("timeout".into()),
+    }
 }
 /// False after `timeout_ns`; Err on device loss.
 pub fn wait_fence(f: Fence, timeout_ns: u64) -> Result<bool, String> {

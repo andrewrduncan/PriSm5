@@ -6139,7 +6139,7 @@ fn scatter_bench() -> Result<String, String> {
                         let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
                         let t0 = std::time::Instant::now();
                         let sent = c.submit_timeline(true, &[cb], &[], &[], fence);
-                        let waited = sent.and_then(|_| c.device.wait_for_fences(&[fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}")));
+                        let waited = sent.and_then(|_| hal::wait_fence_done(fence, 10_000_000_000).map_err(|e| format!("wait: {e}")));
                         let us = t0.elapsed().as_secs_f64() * 1e6 / BENCH_REPS as f64;
                         hal::destroy_fence(fence);
                         waited?;

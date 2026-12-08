@@ -89,7 +89,7 @@ fn table() -> Option<&'static Table> {
             unsafe { std::ptr::write_bytes(fptr, 0, 64) };
             let fva = c.buffer_address(_fbuf);
             // Cleared once (no page mapped).
-            unsafe {
+            {
                 let pool = hal::create_cmd_pool(hal::Queue::Main, false).ok()?;
                 let cmd = hal::allocate_cmds(pool, 1).ok()?[0];
                 let fence = hal::create_fence(false).ok()?;
@@ -100,7 +100,7 @@ fn table() -> Option<&'static Table> {
                 hal::Cmd::raw(cmd).update_buffer(buf, PT_FEEDBACK, &fva.to_le_bytes());
                 hal::end(cmd).ok();
                 if c.submit(cmd, &[], &[], fence).is_ok() {
-                    c.device.wait_for_fences(&[fence], true, u64::MAX).ok();
+                    hal::wait_fence_done(fence, u64::MAX).ok();
                 }
                 hal::destroy_fence(fence);
                 hal::destroy_cmd_pool(pool);
@@ -218,7 +218,7 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
     };
     // Earlier updates that completed: freed.
     up.flights.retain(|f| {
-        let done = unsafe { c.device.get_fence_status(f.fence) }.unwrap_or(false);
+        let done = hal::fence_status(f.fence).unwrap_or(false);
         if done {
             unsafe {
                 hal::destroy_fence(f.fence);
@@ -308,7 +308,7 @@ pub fn read_entry(guest: u64) -> Option<u64> {
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         hal::Cmd::raw(cmd).copy_buffer(t.buf, hb, &[hal::BufferCopy { src_offset: page * 8, dst_offset: 0, size: 8 }]);
         hal::end(cmd).ok();
-        let ok = c.submit(cmd, &[], &[], fence).is_ok() && c.device.wait_for_fences(&[fence], true, 2_000_000_000).is_ok();
+        let ok = c.submit(cmd, &[], &[], fence).is_ok() && hal::wait_fence_done(fence, 2_000_000_000).is_ok();
         let v = std::ptr::read_volatile(hp as *const u64);
         hal::destroy_fence(fence);
         hal::destroy_cmd_pool(pool);

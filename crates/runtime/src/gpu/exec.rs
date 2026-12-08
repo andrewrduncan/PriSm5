@@ -1833,7 +1833,7 @@ fn fixed() -> &'static Fixed {
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
         unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut p2) };
         // Zero-initialize the GDS and the dummy buffer once.
-        unsafe {
+        {
             let pool = hal::create_cmd_pool(hal::Queue::Main, false).expect("pool");
             let cmd = hal::allocate_cmds(pool, 1).expect("cmd")[0];
             let fence = hal::create_fence(false).expect("fence");
@@ -1846,7 +1846,7 @@ fn fixed() -> &'static Fixed {
             hal::Cmd::raw(cmd).fill_buffer(lodstats, super::lodstats::MIN_BYTES, super::lodstats::SLOT_BYTES - super::lodstats::MIN_BYTES, 0);
             hal::end(cmd).ok();
             if c.submit(cmd, &[], &[], fence).is_ok() {
-                c.device.wait_for_fences(&[fence], true, u64::MAX).ok();
+                hal::wait_fence_done(fence, u64::MAX).ok();
             }
             hal::destroy_fence(fence);
             hal::destroy_cmd_pool(pool);
@@ -4896,7 +4896,7 @@ pub fn pipeline_test(capture: &str) -> i32 {
                 hal::end(cmd).ok();
                 let t1 = std::time::Instant::now();
                 if c.submit(cmd, &[], &[], fence).is_ok() {
-                    if let Err(e) = c.device.wait_for_fences(&[fence], true, 30_000_000_000) {
+                    if let Err(e) = hal::wait_fence_done(fence, 30_000_000_000) {
                         crate::error!("pipeline test: cs {:#x}: {e}", it.addr);
                     }
                 }

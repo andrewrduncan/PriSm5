@@ -2159,7 +2159,7 @@ pub fn one_off_side(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
             record(cmd);
             hal::end(cmd).map_err(|e| format!("end: {e}"))?;
             let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
-            let r = c.submit_timeline(true, &[cmd], &[], &[], fence).and_then(|_| c.device.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| format!("wait: {e}")));
+            let r = c.submit_timeline(true, &[cmd], &[], &[], fence).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("wait: {e}")));
             hal::destroy_fence(fence);
             r
         })();
@@ -2485,7 +2485,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
                 r
             };
             let tw = std::time::Instant::now();
-            let r = r.map_err(|e| format!("vkQueueBindSparse: {e}")).and_then(|_| unsafe { c.device.wait_for_fences(&[fence], true, u64::MAX) }.map_err(|e| format!("bind fence: {e}")));
+            let r = r.map_err(|e| format!("vkQueueBindSparse: {e}")).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("bind fence: {e}")));
             hal::destroy_fence(fence);
             // (`DS_IMPORT_LOG=1`: each bind with its wait, beside the imports and submissions.)
             static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2830,7 +2830,7 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
             let q = c.queue.lock();
             unsafe { c.device.queue_bind_sparse(*q, &[info], fence) }
         };
-        let r = r.map_err(|e| format!("vkQueueBindSparse (unbinding): {e}")).and_then(|_| unsafe { c.device.wait_for_fences(&[fence], true, u64::MAX) }.map_err(|e| format!("unbind fence: {e}")));
+        let r = r.map_err(|e| format!("vkQueueBindSparse (unbinding): {e}")).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("unbind fence: {e}")));
         hal::destroy_fence(fence);
         r
     });
@@ -2908,7 +2908,7 @@ pub fn marks_mib() -> u64 {
 /// Runs `record` in a one-off command buffer on the main queue and waits.
 fn one_off(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
     let c = ctx();
-    unsafe {
+    {
         let pool = hal::create_cmd_pool(hal::Queue::Main, false).map_err(|e| format!("pool: {e}"))?;
         let r = (|| {
             let cmd = hal::allocate_cmds(pool, 1).map_err(|e| format!("cmd: {e}"))?[0];
@@ -2916,7 +2916,7 @@ fn one_off(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
             record(cmd);
             hal::end(cmd).map_err(|e| format!("end: {e}"))?;
             let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
-            let r = c.submit_cmds(&[cmd], &[], &[], fence).and_then(|_| c.device.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| format!("wait: {e}")));
+            let r = c.submit_cmds(&[cmd], &[], &[], fence).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("wait: {e}")));
             hal::destroy_fence(fence);
             r
         })();
@@ -3747,7 +3747,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
         }
     }
     let regions: Vec<hal::BufferCopy> = runs.iter().map(|&(a, k)| hal::BufferCopy { src_offset: order[a].0 as u64 * PAGE, dst_offset: a as u64 * PAGE, size: k as u64 * PAGE }).collect();
-    let copied = unsafe {
+    let copied = {
         (|| -> Result<(), String> {
             hal::reset(x.cmd).map_err(|e| format!("reset: {e}"))?;
             hal::begin(x.cmd, true).map_err(|e| format!("begin: {e}"))?;
@@ -3755,7 +3755,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
             hal::end(x.cmd).map_err(|e| format!("end: {e}"))?;
             hal::reset_fence(x.fence).map_err(|e| format!("fence reset: {e}"))?;
             c.submit_timeline(x.copy, &[x.cmd], &[], &[], x.fence)?;
-            c.device.wait_for_fences(&[x.fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))
+            hal::wait_fence_done(x.fence, 10_000_000_000).map_err(|e| format!("wait: {e}"))
         })()
     };
     if let Err(err) = copied {
@@ -4424,7 +4424,7 @@ fn release_dirty(page: u64, fault: bool) -> bool {
     let Some(m) = MIRROR.get() else { return false };
     let cx = ctx();
     let n = e - a;
-    let copied = unsafe {
+    let copied = {
         (|| -> Result<(), String> {
             hal::reset(rb.cmd).map_err(|e| format!("reset: {e}"))?;
             hal::begin(rb.cmd, true).map_err(|e| format!("begin: {e}"))?;
@@ -4432,7 +4432,7 @@ fn release_dirty(page: u64, fault: bool) -> bool {
             hal::end(rb.cmd).map_err(|e| format!("end: {e}"))?;
             hal::reset_fence(rb.fence).map_err(|e| format!("fence reset: {e}"))?;
             cx.submit_timeline(rb.copy, &[rb.cmd], &[], &[], rb.fence)?;
-            cx.device.wait_for_fences(&[rb.fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))
+            hal::wait_fence_done(rb.fence, 10_000_000_000).map_err(|e| format!("wait: {e}"))
         })()
     };
     if let Err(err) = copied {
@@ -4837,12 +4837,12 @@ fn owned_self_test() -> Result<String, String> {
     upload_now(at, &data)?;
     let rb = readback_ctx()?;
     let c = ctx();
-    unsafe {
+    {
         hal::begin(rb.cmd, true).map_err(|e| format!("begin: {e}"))?;
         hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: PAGE }]);
         hal::end(rb.cmd).map_err(|e| format!("end: {e}"))?;
         c.submit_timeline(rb.copy, &[rb.cmd], &[], &[], rb.fence)?;
-        c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
+        hal::wait_fence_done(rb.fence, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
         hal::reset_fence(rb.fence).map_err(|e| format!("fence reset: {e}"))?;
     }
     let back = unsafe { std::slice::from_raw_parts(rb.ptr, PAGE as usize) };
@@ -4945,7 +4945,7 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
         let q = c.queue.lock();
         unsafe { c.device.queue_bind_sparse(*q, &[info], fence) }
     };
-    let r = r.map_err(|e| format!("vkQueueBindSparse: {e}")).and_then(|_| unsafe { c.device.wait_for_fences(&[fence], true, u64::MAX) }.map_err(|e| format!("bind fence: {e}")));
+    let r = r.map_err(|e| format!("vkQueueBindSparse: {e}")).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("bind fence: {e}")));
     hal::destroy_fence(fence);
     if let Err(e) = r {
         g.mark_claimed.clear();
