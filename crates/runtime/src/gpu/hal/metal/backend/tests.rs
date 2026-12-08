@@ -1,0 +1,585 @@
+//! The Metal backend's resources on the real GPU. Run them with `MTL_DEBUG_LAYER=1` too: API
+//! validation then aborts on any usage the format table claims and Metal does not allow.
+
+use super::*;
+use crate::gpu::hal::{AddressMode, BorderColor, CompareOp, Filter};
+use objc2::Message;
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandBuffer, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTL4RenderPassDescriptor, MTL4VisibilityOptions,
+    MTLClearColor, MTLCompileOptions, MTLComputePipelineState, MTLLanguageVersion, MTLLibrary, MTLLoadAction, MTLOrigin, MTLSize, MTLStages, MTLStoreAction,
+};
+
+type Enc = ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>;
+
+fn kernel(src: &str, name: &str) -> Retained<ProtocolObject<dyn MTLComputePipelineState>> {
+    let d = device();
+    let opts = MTLCompileOptions::new();
+    opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
+    let lib = d.dev.newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts)).expect("library");
+    let f = lib.newFunctionWithName(&NSString::from_str(name)).expect("function");
+    d.dev.newComputePipelineStateWithFunction_error(&f).expect("pipeline")
+}
+
+fn table(buffers: usize, textures: usize) -> Retained<ProtocolObject<dyn MTL4ArgumentTable>> {
+    let atd = MTL4ArgumentTableDescriptor::new();
+    atd.setMaxBufferBindCount(buffers);
+    atd.setMaxTextureBindCount(textures);
+    device().dev.newArgumentTableWithDescriptor_error(&atd).expect("argument table")
+}
+
+/// Records one command buffer (`record` may add render encoders; `compute` then encodes in a
+/// compute encoder), submits it after committing the residency set, and waits.
+fn run(render: impl FnOnce(&ProtocolObject<dyn MTL4CommandBuffer>), compute: impl FnOnce(&Enc)) {
+    let d = device();
+    commit_residency();
+    let alloc = d.dev.newCommandAllocator().expect("allocator");
+    let cb = d.dev.newCommandBuffer().expect("command buffer");
+    cb.beginCommandBufferWithAllocator(&alloc);
+    render(&cb);
+    let enc = cb.computeCommandEncoder().expect("encoder");
+    // Render passes before it are done before the copies.
+    enc.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::Fragment | MTLStages::Dispatch, MTLStages::Dispatch | MTLStages::Blit, MTL4VisibilityOptions::Device);
+    compute(&enc);
+    enc.endEncoding();
+    cb.endCommandBuffer();
+    let t = d.timeline().expect("timeline");
+    d.submit(&[&cb], &[], &[(&t, 1)]);
+    assert!(t.wait(1, 10_000), "GPU work did not finish");
+}
+
+/// Keeps a retained reference past the handle's destruction (to ask the residency set).
+fn alloc_of_buffer(b: Buffer) -> Retained<ProtocolObject<dyn MTLBuffer>> {
+    unsafe { buffer_object(b) }.expect("live buffer").retain()
+}
+
+fn alloc_of_image(i: Image) -> Retained<ProtocolObject<dyn MTLTexture>> {
+    unsafe { image_object(i) }.expect("live image").retain()
+}
+
+fn resident(a: &ProtocolObject<dyn MTLAllocation>) -> bool {
+    let _r = RESIDENCY.lock().unwrap();
+    device().residency.containsAllocation(a)
+}
+
+#[test]
+fn buffers_of_every_placement() {
+    let placements = [Placement::Device, Placement::DeviceAddressed, Placement::Host, Placement::Bar, Placement::Upload];
+    for p in placements {
+        for usage in [BufUsage::STORAGE, BufUsage::STORAGE | BufUsage::ADDRESS] {
+            let b = Metal::create_buffer(65536, usage, p).expect("buffer");
+            assert!(!b.buffer.is_null());
+            let shared = !matches!(p, Placement::Device | Placement::DeviceAddressed);
+            assert_eq!(!b.ptr.is_null(), shared, "{p:?} mapping");
+            let addressed = p == Placement::DeviceAddressed || usage.contains(BufUsage::ADDRESS);
+            assert_eq!(b.address != 0, addressed, "{p:?} {usage:?} address");
+            assert_eq!(Metal::buffer_address(b.buffer), b.address);
+            let obj = alloc_of_buffer(b.buffer);
+            assert_eq!(obj.length(), 65536);
+            assert_eq!(obj.storageMode(), if shared { MTLStorageMode::Shared } else { MTLStorageMode::Private });
+            if addressed {
+                assert_eq!(obj.gpuAddress(), b.address);
+            }
+            if shared {
+                // The mapping is the buffer's contents.
+                unsafe { b.ptr.write_bytes(0xa5, 65536) };
+                assert_eq!(obj.contents().as_ptr() as *mut u8, b.ptr);
+            }
+            assert!(resident(obj.as_ref()), "{p:?} joined the residency set");
+            // The core frees with only the handles kept.
+            Metal::destroy_buffer(OwnedBuffer { buffer: b.buffer, memory: NoMemory, ptr: null_mut(), address: 0, size: 0 });
+            assert!(!resident(obj.as_ref()), "{p:?} left the residency set");
+            assert_eq!(Metal::buffer_address(b.buffer), 0, "stale handle");
+            assert!(unsafe { buffer_object(b.buffer) }.is_none(), "stale handle");
+            // Destroying twice (a stale handle) does nothing.
+            Metal::destroy_buffer(b);
+        }
+    }
+    commit_residency();
+}
+
+/// An anonymous mapping of at least `len` bytes starting at a 16 KiB boundary (the hardware
+/// page), freed on drop.
+struct Guest {
+    base: *mut libc::c_void,
+    map_len: usize,
+    ptr: *mut u8,
+}
+
+impl Guest {
+    fn new(len: usize) -> Guest {
+        let map_len = len + 16384;
+        let base = unsafe { libc::mmap(null_mut(), map_len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0) };
+        assert_ne!(base, libc::MAP_FAILED);
+        let ptr = ((base as usize).next_multiple_of(16384)) as *mut u8;
+        Guest { base, map_len, ptr }
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.base, self.map_len) };
+    }
+}
+
+/// Imports [ptr, ptr+len) and has the GPU double its first half into its second half: the GPU
+/// reads guest bytes the CPU wrote after the import, and the CPU sees the GPU's writes in the
+/// guest's own pages.
+fn round_trip(ptr: *mut u8, len: usize) {
+    let half = len / 8; // u32s per half
+    let b = Metal::import_guest(ptr as u64, len as u64, BufUsage::STORAGE).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(b.ptr, ptr);
+    assert_ne!(b.address, 0);
+    assert_eq!(Metal::buffer_address(b.buffer), b.address);
+    let obj = alloc_of_buffer(b.buffer);
+    assert_eq!(obj.contents().as_ptr() as *mut u8, ptr, "no copy");
+    assert_eq!(obj.length(), len);
+    assert!(resident(obj.as_ref()));
+    let words = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u32, len / 4) };
+    for (i, w) in words.iter_mut().enumerate() {
+        *w = if i < half { i as u32 * 7 + 3 } else { 0 };
+    }
+    let ps = kernel("#include <metal_stdlib>\nusing namespace metal;\nkernel void k(device uint* g [[buffer(0)]], uint i [[thread_position_in_grid]], uint n [[threads_per_grid]]) { g[n + i] = g[i] * 2u + 1u; }", "k");
+    let t = table(1, 0);
+    unsafe { t.setAddress_atIndex(b.address, 0) };
+    run(
+        |_| {},
+        |enc| {
+            enc.setComputePipelineState(&ps);
+            enc.setArgumentTable(Some(&t));
+            enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: half, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+        },
+    );
+    for i in 0..half {
+        assert_eq!(words[half + i], (i as u32 * 7 + 3) * 2 + 1, "word {i} of {ptr:?}+{len:#x}");
+    }
+    Metal::destroy_buffer(b);
+    assert!(!resident(obj.as_ref()));
+    commit_residency();
+}
+
+#[test]
+fn import_guest_round_trip() {
+    let g = Guest::new(64 * 1024);
+    round_trip(g.ptr, 64 * 1024);
+    eprintln!("import round trip: 64 KiB at a 16 KiB boundary");
+}
+
+/// The alignment no-copy buffers need in this process. An x86_64 process under Rosetta 2 has
+/// 4 KiB pages, and Metal takes 4 KiB-aligned ranges there (on 16 KiB hardware pages): the round
+/// trip works at a 4 KiB offset with a 4 KiB-multiple length. `import_guest` refuses less than a page.
+#[test]
+fn import_alignment_is_the_process_page() {
+    let page = import_align() as usize;
+    eprintln!("import alignment: process page {page}");
+    let g = Guest::new(16 * 16384);
+    round_trip(unsafe { g.ptr.add(page) }, 5 * page);
+    if page < 16384 {
+        // Not on a hardware page boundary, nor a multiple of one, and still in place.
+        round_trip(unsafe { g.ptr.add(16384 + 3 * page) }, 3 * page);
+    }
+    assert!(Metal::import_guest(g.ptr as u64 + 1024, page as u64, BufUsage::STORAGE).is_err());
+    assert!(Metal::import_guest(g.ptr as u64, page as u64 + 1024, BufUsage::STORAGE).is_err());
+    // Below the documented rule: macOS 26 takes (and the GPU uses correctly) even 16-byte aligned
+    // ranges, API validation included (measured). The backend keeps to the documented page.
+    let opts = MTLResourceOptions::StorageModeShared;
+    let raw = unsafe { device().dev.newBufferWithBytesNoCopy_length_options_deallocator(NonNull::new(g.ptr.add(1024) as *mut c_void).unwrap(), page, opts, None) };
+    eprintln!("import alignment: Metal takes a 1 KiB-aligned range: {}", raw.is_some());
+}
+
+fn img(format: Format, dim: ImageDim, w: u32, h: u32, n: u32, levels: u32, usage: ImageUsage, cube: bool, mutable_format: bool) -> ImageDesc {
+    ImageDesc { format, dim, width: w, height: h, depth_or_layers: n, levels, usage, cube, mutable_format }
+}
+
+fn view(format: Format, dim: ViewDim, aspects: Aspects, levels: (u32, u32), layers: (u32, u32), usage: ViewUsage, swizzle: [Swizzle; 4]) -> ViewDesc {
+    ViewDesc { format, dim, swizzle, range: Subresources { aspects, base_level: levels.0, levels: levels.1, base_layer: layers.0, layers: layers.1 }, usage, min_lod: 1.5 }
+}
+
+const RGBA: [Swizzle; 4] = [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A];
+const BGR1: [Swizzle; 4] = [Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::One];
+const R: u32 = Subresources::REMAINING;
+
+#[test]
+fn images_and_views() {
+    let s = ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST;
+    let st = s | ImageUsage::STORAGE;
+    let ds = ImageUsage::SAMPLED | ImageUsage::DEPTH_TARGET;
+    let c = Aspects::COLOR;
+    let (dep, sten) = (Aspects::DEPTH, Aspects::STENCIL);
+    use MTLPixelFormat as P;
+    use MTLTextureType as T;
+    use ViewDim as V;
+    struct Case {
+        image: ImageDesc,
+        image_type: T,
+        /// view, then expected: type, format, base level, levels, base slice, array length, swizzle
+        views: Vec<(ViewDesc, T, P, usize, usize, usize, usize, [Swizzle; 4])>,
+    }
+    let f = Format::R8G8B8A8_UNORM;
+    let cases = vec![
+        Case {
+            image: img(f, ImageDim::D2, 64, 32, 1, 4, st, false, false),
+            image_type: T::Type2D,
+            views: vec![
+                (view(f, V::D2, c, (0, R), (0, R), ViewUsage::Sampled, BGR1), T::Type2D, P::RGBA8Unorm, 0, 4, 0, 1, BGR1),
+                (view(f, V::D2, c, (1, R), (0, 1), ViewUsage::Sampled, RGBA), T::Type2D, P::RGBA8Unorm, 1, 3, 0, 1, RGBA),
+                (view(f, V::D2Array, c, (2, 1), (0, R), ViewUsage::Storage, BGR1), T::Type2DArray, P::RGBA8Unorm, 2, 1, 0, 1, RGBA),
+            ],
+        },
+        Case {
+            image: img(f, ImageDim::D2, 32, 32, 8, 3, st, false, false),
+            image_type: T::Type2DArray,
+            views: vec![
+                (view(f, V::D2, c, (0, 1), (3, 1), ViewUsage::Sampled, BGR1), T::Type2D, P::RGBA8Unorm, 0, 1, 3, 1, BGR1),
+                (view(f, V::D2Array, c, (1, R), (2, R), ViewUsage::Sampled, RGBA), T::Type2DArray, P::RGBA8Unorm, 1, 2, 2, 6, RGBA),
+                (view(f, V::D2Array, c, (0, 1), (0, R), ViewUsage::Storage, BGR1), T::Type2DArray, P::RGBA8Unorm, 0, 1, 0, 8, RGBA),
+            ],
+        },
+        Case {
+            image: img(f, ImageDim::D2, 16, 16, 6, 5, st, true, false),
+            image_type: T::TypeCube,
+            views: vec![
+                (view(f, V::Cube, c, (0, R), (0, R), ViewUsage::Sampled, BGR1), T::TypeCube, P::RGBA8Unorm, 0, 5, 0, 1, BGR1),
+                (view(f, V::D2Array, c, (2, 1), (0, R), ViewUsage::Storage, RGBA), T::Type2DArray, P::RGBA8Unorm, 2, 1, 0, 6, RGBA),
+                (view(f, V::D2, c, (0, 1), (4, 1), ViewUsage::Sampled, RGBA), T::Type2D, P::RGBA8Unorm, 0, 1, 4, 1, RGBA),
+            ],
+        },
+        Case {
+            image: img(f, ImageDim::D2, 16, 16, 12, 1, s, true, false),
+            image_type: T::TypeCubeArray,
+            views: vec![
+                (view(f, V::CubeArray, c, (0, R), (0, R), ViewUsage::Sampled, RGBA), T::TypeCubeArray, P::RGBA8Unorm, 0, 1, 0, 2, RGBA),
+                (view(f, V::Cube, c, (0, R), (6, 6), ViewUsage::Sampled, BGR1), T::TypeCube, P::RGBA8Unorm, 0, 1, 6, 1, BGR1),
+                (view(f, V::D2Array, c, (0, R), (0, R), ViewUsage::Any, RGBA), T::Type2DArray, P::RGBA8Unorm, 0, 1, 0, 12, RGBA),
+            ],
+        },
+        Case {
+            image: img(f, ImageDim::D3, 16, 16, 8, 2, st, false, false),
+            image_type: T::Type3D,
+            views: vec![
+                (view(f, V::D3, c, (0, R), (0, R), ViewUsage::Sampled, BGR1), T::Type3D, P::RGBA8Unorm, 0, 2, 0, 1, BGR1),
+                (view(f, V::D3, c, (1, 1), (0, R), ViewUsage::Storage, BGR1), T::Type3D, P::RGBA8Unorm, 1, 1, 0, 1, RGBA),
+            ],
+        },
+        // Reinterpreted (mutable) colour: RGBA8 as R32_UINT storage and as sRGB.
+        Case {
+            image: img(f, ImageDim::D2, 16, 16, 1, 1, st, false, true),
+            image_type: T::Type2D,
+            views: vec![
+                (view(Format::R32_UINT, V::D2, c, (0, R), (0, R), ViewUsage::Storage, BGR1), T::Type2D, P::R32Uint, 0, 1, 0, 1, RGBA),
+                (view(Format::R8G8B8A8_SRGB, V::D2, c, (0, R), (0, R), ViewUsage::Sampled, BGR1), T::Type2D, P::RGBA8Unorm_sRGB, 0, 1, 0, 1, BGR1),
+            ],
+        },
+        // An sRGB image written through a UNORM storage view.
+        Case {
+            image: img(Format::R8G8B8A8_SRGB, ImageDim::D2, 16, 16, 1, 1, st, false, true),
+            image_type: T::Type2D,
+            views: vec![(view(f, V::D2, c, (0, R), (0, R), ViewUsage::Storage, RGBA), T::Type2D, P::RGBA8Unorm, 0, 1, 0, 1, RGBA)],
+        },
+        // BC1 without alpha: alpha reads as one through any swizzle that selects it.
+        Case {
+            image: img(Format::BC1_RGB_UNORM_BLOCK, ImageDim::D2, 64, 64, 1, 3, s, false, false),
+            image_type: T::Type2D,
+            views: vec![
+                (view(Format::BC1_RGB_UNORM_BLOCK, V::D2, c, (0, R), (0, R), ViewUsage::Sampled, RGBA), T::Type2D, P::BC1_RGBA, 0, 3, 0, 1, [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::One]),
+                (
+                    view(Format::BC1_RGB_UNORM_BLOCK, V::D2, c, (0, R), (0, R), ViewUsage::Sampled, [Swizzle::A, Swizzle::R, Swizzle::Zero, Swizzle::A]),
+                    T::Type2D,
+                    P::BC1_RGBA,
+                    0,
+                    3,
+                    0,
+                    1,
+                    [Swizzle::One, Swizzle::R, Swizzle::Zero, Swizzle::One],
+                ),
+                (view(Format::BC1_RGBA_UNORM_BLOCK, V::D2, c, (0, R), (0, R), ViewUsage::Sampled, RGBA), T::Type2D, P::BC1_RGBA, 0, 3, 0, 1, RGBA),
+            ],
+        },
+        // Depth and stencil planes.
+        Case {
+            image: img(Format::D32_SFLOAT_S8_UINT, ImageDim::D2, 32, 32, 1, 1, ds, false, false),
+            image_type: T::Type2D,
+            views: vec![
+                (view(Format::D32_SFLOAT_S8_UINT, V::D2, dep, (0, R), (0, R), ViewUsage::Sampled, RGBA), T::Type2D, P::Depth32Float_Stencil8, 0, 1, 0, 1, RGBA),
+                (view(Format::D32_SFLOAT_S8_UINT, V::D2, sten, (0, R), (0, R), ViewUsage::Sampled, RGBA), T::Type2D, P::X32_Stencil8, 0, 1, 0, 1, RGBA),
+                (view(Format::D32_SFLOAT_S8_UINT, V::D2, dep | sten, (0, R), (0, R), ViewUsage::Any, RGBA), T::Type2D, P::Depth32Float_Stencil8, 0, 1, 0, 1, RGBA),
+            ],
+        },
+        Case {
+            image: img(Format::D24_UNORM_S8_UINT, ImageDim::D2, 32, 32, 4, 1, ds, false, false),
+            image_type: T::Type2DArray,
+            views: vec![
+                (view(Format::D24_UNORM_S8_UINT, V::D2Array, dep, (0, R), (1, R), ViewUsage::Sampled, RGBA), T::Type2DArray, P::Depth32Float_Stencil8, 0, 1, 1, 3, RGBA),
+                (view(Format::D24_UNORM_S8_UINT, V::D2, sten, (0, R), (2, 1), ViewUsage::Sampled, RGBA), T::Type2D, P::X32_Stencil8, 0, 1, 2, 1, RGBA),
+            ],
+        },
+        Case {
+            image: img(Format::S8_UINT, ImageDim::D2, 32, 32, 1, 1, ds, false, false),
+            image_type: T::Type2D,
+            views: vec![(view(Format::S8_UINT, V::D2, sten, (0, R), (0, R), ViewUsage::Sampled, RGBA), T::Type2D, P::Stencil8, 0, 1, 0, 1, RGBA)],
+        },
+        Case {
+            image: img(Format::D32_SFLOAT, ImageDim::D2, 32, 32, 6, 1, ds, true, false),
+            image_type: T::TypeCube,
+            views: vec![
+                (view(Format::D32_SFLOAT, V::Cube, dep, (0, R), (0, R), ViewUsage::Sampled, RGBA), T::TypeCube, P::Depth32Float, 0, 1, 0, 1, RGBA),
+                (view(Format::D32_SFLOAT, V::D2, dep, (0, R), (5, 1), ViewUsage::Any, RGBA), T::Type2D, P::Depth32Float, 0, 1, 5, 1, RGBA),
+            ],
+        },
+    ];
+    let mut n_views = 0;
+    for case in &cases {
+        let (image, mem, bytes) = Metal::create_image(&case.image, false).unwrap_or_else(|e| panic!("{e}"));
+        assert!(bytes > 0);
+        let tex = alloc_of_image(image);
+        assert_eq!(tex.textureType(), case.image_type, "{:?}", case.image);
+        assert_eq!(tex.mipmapLevelCount(), case.image.levels as usize);
+        assert_eq!(tex.storageMode(), MTLStorageMode::Private);
+        assert_eq!(MTLResource::allocatedSize(&*tex) as u64, bytes);
+        assert_ne!(image_resource_id(image), 0);
+        assert!(resident(tex.as_ref()));
+        for (vd, ty, pf, base_level, levels, base_slice, array_len, sw) in &case.views {
+            let v = Metal::create_view(image, vd).unwrap_or_else(|e| panic!("{e}"));
+            let vt = unsafe { view_object(v) }.unwrap();
+            let what = format!("{vd:?} of {:?}", case.image);
+            assert_eq!(vt.textureType(), *ty, "{what}");
+            assert_eq!(vt.pixelFormat(), *pf, "{what}");
+            assert_eq!(vt.parentRelativeLevel(), *base_level, "{what}");
+            assert_eq!(vt.mipmapLevelCount(), *levels, "{what}");
+            assert_eq!(vt.parentRelativeSlice(), *base_slice, "{what}");
+            assert_eq!(vt.arrayLength(), *array_len, "{what}");
+            let got = vt.swizzle();
+            let want = [sw[0], sw[1], sw[2], sw[3]].map(state::swizzle);
+            assert_eq!([got.red, got.green, got.blue, got.alpha], want, "{what}");
+            assert_ne!(view_resource_id(v), 0);
+            Metal::destroy_view(v);
+            assert_eq!(view_resource_id(v), 0);
+            n_views += 1;
+        }
+        // Out of range: refused, not wrapped.
+        let bad = view(case.image.format, ViewDim::D2, Aspects::COLOR, (case.image.levels, 1), (0, 1), ViewUsage::Sampled, RGBA);
+        assert!(Metal::create_view(image, &bad).is_err());
+        Metal::destroy_image(image, mem);
+        assert!(!resident(tex.as_ref()));
+        assert!(Metal::create_view(image, &case.views[0].0).is_err(), "view of a destroyed image");
+    }
+    assert!(Metal::create_image(&img(f, ImageDim::D2, 16, 16, 7, 1, s, true, false), false).is_err(), "cube with 7 layers");
+    assert!(!Metal::caps().view_min_lod);
+    commit_residency();
+    eprintln!("images and views: {} images, {n_views} views", cases.len());
+}
+
+/// For every format: an image with exactly the uses `format_caps` claims is made (and passes API
+/// validation under MTL_DEBUG_LAYER=1); claimed storage is written by a kernel, claimed colour
+/// and depth targets are cleared by a render pass, and the written texels are read back.
+#[test]
+fn format_caps_hold() {
+    let d = device();
+    let src = "#include <metal_stdlib>\nusing namespace metal;\n\
+        kernel void wf(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(float4(1.0), p); }\n\
+        kernel void wu(texture2d<uint, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(uint4(1u), p); }\n\
+        kernel void wi(texture2d<int, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(int4(1), p); }\n";
+    let (wf, wu, wi) = (kernel(src, "wf"), kernel(src, "wu"), kernel(src, "wi"));
+    const W: usize = 16;
+    let (mut n, mut stored, mut rendered, mut depth, mut filtered) = (0, 0, 0, 0, 0);
+    for &f in Format::ALL {
+        let caps = Metal::format_caps(f);
+        if f == Format::UNDEFINED {
+            assert!(caps.is_empty());
+            continue;
+        }
+        assert!(caps.contains(FormatCaps::SAMPLED), "{f:?}");
+        let (pf, _) = pixel_format(f).unwrap();
+        assert!(!(caps.contains(FormatCaps::STORAGE) && is_depth_stencil(pf)));
+        let mut usage = ImageUsage::SAMPLED | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST;
+        for (c, u) in [(FormatCaps::STORAGE, ImageUsage::STORAGE), (FormatCaps::COLOR_TARGET, ImageUsage::COLOR_TARGET), (FormatCaps::DEPTH_TARGET, ImageUsage::DEPTH_TARGET)] {
+            if caps.contains(c) {
+                usage |= u;
+            }
+        }
+        let (image, mem, _) = Metal::create_image(&img(f, ImageDim::D2, W as u32, W as u32, 1, 1, usage, false, false), false).unwrap_or_else(|e| panic!("{f:?} {caps:?}: {e}"));
+        let tex = alloc_of_image(image);
+        n += 1;
+        if caps.contains(FormatCaps::FILTER_LINEAR) {
+            filtered += 1;
+        }
+        let name = f.name().unwrap();
+        let texel = f.texel_bytes() as usize;
+        let readback = Metal::create_buffer((W * W * texel.max(4)) as u64, BufUsage::TRANSFER_DST, Placement::Host).unwrap();
+        let rb = alloc_of_buffer(readback.buffer);
+        let check_written = |what: &str| {
+            let bytes = unsafe { std::slice::from_raw_parts(readback.ptr, W * W * texel) };
+            for (i, t) in bytes.chunks(texel).enumerate() {
+                assert!(t.iter().any(|b| *b != 0), "{f:?}: {what} left texel {i} unwritten");
+            }
+        };
+        let copy = |enc: &Enc| unsafe {
+            enc.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                &tex,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize { width: W, height: W, depth: 1 },
+                &rb,
+                0,
+                W * texel,
+                W * W * texel,
+            )
+        };
+        if caps.contains(FormatCaps::STORAGE) {
+            let v = Metal::create_view(image, &view(f, ViewDim::D2, Aspects::COLOR, (0, 1), (0, 1), ViewUsage::Storage, RGBA)).unwrap();
+            let t = table(0, 1);
+            unsafe { t.setTexture_atIndex(objc2_metal::MTLResourceID::from_raw(view_resource_id(v)), 0) };
+            let ps = if name.contains("UINT") { &wu } else if name.contains("SINT") { &wi } else { &wf };
+            unsafe { readback.ptr.write_bytes(0, W * W * texel) };
+            run(
+                |_| {},
+                |enc| {
+                    enc.setComputePipelineState(ps);
+                    enc.setArgumentTable(Some(&t));
+                    enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: W, height: W, depth: 1 }, MTLSize { width: 8, height: 8, depth: 1 });
+                    enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(MTLStages::Dispatch, MTLStages::Blit, MTL4VisibilityOptions::Device);
+                    copy(enc);
+                },
+            );
+            check_written("a storage write");
+            Metal::destroy_view(v);
+            stored += 1;
+        }
+        if caps.contains(FormatCaps::COLOR_TARGET) {
+            unsafe { readback.ptr.write_bytes(0, W * W * texel) };
+            run(
+                |cb| {
+                    let rp = MTL4RenderPassDescriptor::new();
+                    let a = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
+                    a.setTexture(Some(&tex));
+                    a.setLoadAction(MTLLoadAction::Clear);
+                    a.setStoreAction(MTLStoreAction::Store);
+                    a.setClearColor(MTLClearColor { red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0 });
+                    let enc = cb.renderCommandEncoderWithDescriptor(&rp).expect("render encoder");
+                    enc.endEncoding();
+                },
+                |enc| copy(enc),
+            );
+            check_written("a colour clear");
+            rendered += 1;
+        }
+        if caps.contains(FormatCaps::DEPTH_TARGET) {
+            // A clear of each plane the format has (validation checks the attachment).
+            run(
+                |cb| {
+                    let rp = MTL4RenderPassDescriptor::new();
+                    if pf != MTLPixelFormat::Stencil8 {
+                        let a = rp.depthAttachment();
+                        a.setTexture(Some(&tex));
+                        a.setLoadAction(MTLLoadAction::Clear);
+                        a.setStoreAction(MTLStoreAction::Store);
+                        a.setClearDepth(0.5);
+                    }
+                    if matches!(pf, MTLPixelFormat::Stencil8 | MTLPixelFormat::Depth32Float_Stencil8) {
+                        let a = rp.stencilAttachment();
+                        a.setTexture(Some(&tex));
+                        a.setLoadAction(MTLLoadAction::Clear);
+                        a.setStoreAction(MTLStoreAction::Store);
+                    }
+                    let enc = cb.renderCommandEncoderWithDescriptor(&rp).expect("render encoder");
+                    enc.endEncoding();
+                },
+                |_| {},
+            );
+            depth += 1;
+        }
+        Metal::destroy_buffer(readback);
+        Metal::destroy_image(image, mem);
+    }
+    commit_residency();
+    eprintln!(
+        "format caps: {n} formats made with their claimed uses; {stored} storage-written, {rendered} colour-cleared, {depth} depth/stencil-cleared, {filtered} filterable; 32-bit float filtering: {}",
+        d.dev.supports32BitFloatFiltering()
+    );
+}
+
+#[test]
+fn samplers_keep_their_shader_bias() {
+    let d = SamplerDesc {
+        mag: Filter::Linear,
+        min: Filter::Linear,
+        mip: Filter::Linear,
+        address: [AddressMode::MirrorClampToEdge, AddressMode::ClampToBorder, AddressMode::Repeat],
+        lod_bias: -0.75,
+        min_lod: 0.0,
+        max_lod: 8.0,
+        anisotropy: Some(4.0),
+        compare: Some(CompareOp::Less),
+        border: BorderColor::OpaqueWhite,
+    };
+    let s = Metal::create_sampler(&d).unwrap();
+    let s0 = Metal::create_sampler(&SamplerDesc { lod_bias: 0.0, compare: None, ..d }).unwrap();
+    assert_ne!(s, s0);
+    let apple10 = device().caps.sampler_lod_bias;
+    assert_eq!(sampler_shader_bias(s), if apple10 { 0.0 } else { -0.75 });
+    assert_eq!(sampler_shader_bias(s0), 0.0);
+    assert_ne!(sampler_resource_id(s), 0);
+    assert!(unsafe { sampler_object(s) }.is_some());
+    destroy_sampler(s);
+    assert_eq!(sampler_resource_id(s), 0);
+    assert_eq!(sampler_shader_bias(s), 0.0);
+    destroy_sampler(s0);
+    assert!(Metal::caps().mirror_clamp);
+}
+
+/// Handles: null is Default, slots are reused under a new generation, stale handles miss.
+#[test]
+fn handle_table_generations() {
+    static T: Table<dyn MTLBuffer> = Table::new();
+    let mk = || device().dev.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared).unwrap();
+    assert_eq!(Buffer::default(), Buffer::NULL);
+    assert!(T.meta(0).is_none());
+    let a = T.insert(mk(), [1, 2]).ok().unwrap();
+    let b = T.insert(mk(), [3, 4]).ok().unwrap();
+    assert_eq!((a as u32, b as u32), (1, 2));
+    assert_eq!(T.meta(a), Some([1, 2]));
+    assert!(T.remove(a).is_some());
+    assert!(T.remove(a).is_none());
+    let c = T.insert(mk(), [5, 6]).ok().unwrap();
+    assert_eq!(c as u32, a as u32, "slot reused");
+    assert_ne!(c, a, "new generation");
+    assert!(T.meta(a).is_none());
+    assert_eq!(T.meta(c), Some([5, 6]));
+    assert_eq!(T.len(), 2);
+    // Lookups from many threads while another creates and destroys.
+    std::thread::scope(|sc| {
+        for _ in 0..4 {
+            sc.spawn(|| {
+                for _ in 0..10_000 {
+                    assert_eq!(T.meta(b), Some([3, 4]));
+                }
+            });
+        }
+        sc.spawn(|| {
+            for i in 0..2_000 {
+                let x = T.insert(mk(), [i, i]).ok().unwrap();
+                assert_eq!(T.meta(x), Some([i, i]));
+                T.remove(x).unwrap();
+            }
+        });
+    });
+    T.remove(b);
+    T.remove(c);
+    assert_eq!(T.len(), 0);
+}
+
+#[test]
+fn residency_batches_and_commits() {
+    // More creations than one batch: the set is committed along the way, and every buffer is in
+    // it; all leave on destroy.
+    let bufs: Vec<_> = (0..COMMIT_EVERY + 10).map(|_| Metal::create_buffer(256, BufUsage::STORAGE, Placement::Device).unwrap()).collect();
+    let objs: Vec<_> = bufs.iter().map(|b| alloc_of_buffer(b.buffer)).collect();
+    assert!(objs.iter().all(|o| resident(o.as_ref())));
+    for b in bufs {
+        Metal::destroy_buffer(b);
+    }
+    assert!(objs.iter().all(|o| !resident(o.as_ref())));
+    commit_residency();
+}
+
