@@ -8081,8 +8081,11 @@ impl Cp {
                         e.submit_for("display buffer wait");
                     }
                     let what = format!("WaitUntilSafeForRendering: display buffer {index} is displayed or queued");
-                    return self.poll_until(at, &what, || !crate::hle::libs::videoout::buffer_busy(handle, index));
+                    let flow = self.poll_until(at, &what, || !crate::hle::libs::videoout::buffer_busy(handle, index));
+                    crate::hle::libs::videoout::latency::mark(0);
+                    return flow;
                 }
+                crate::hle::libs::videoout::latency::mark(0);
             }
             pop::LOD_STATS => {
                 // Hardware LOD statistics (texture streaming feedback): the
