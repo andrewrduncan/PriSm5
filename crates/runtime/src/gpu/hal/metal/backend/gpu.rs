@@ -1889,6 +1889,25 @@ fn command_buffers(cmds: &[Cmd]) -> Result<Vec<Mtl<dyn MTL4CommandBuffer>>, Stri
         .collect()
 }
 
+/// Whether each command buffer starts after the one committed before it has completed on the GPU
+/// (an event signalled after each commit, which the queue waits for before the next).
+///
+/// Metal 4 runs command buffers on a queue concurrently: each encoder orders itself only
+/// through its own barriers. Vulkan's ordering is kept without this (a `hal` barrier makes every
+/// later encoder of its command buffer wait for the earlier work it names, earlier command
+/// buffers included), but the drivers the core was made on also wait for earlier work at the
+/// start of every command buffer (AMD's), and the core may rely on that where it submits without
+/// a barrier between. On by default; `METAL_CB_ORDER=0` turns it off (Vulkan's ordering only),
+/// `METAL_SERIAL=1` forces it on. Cost (measured): about 10 us per command buffer.
+fn order_submissions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("METAL_SERIAL").ok().as_deref() == Some("1") || std::env::var("METAL_CB_ORDER").ok().as_deref() != Some("0"))
+}
+
+fn serial() -> bool {
+    order_submissions()
+}
+
 /// The first GPU error a commit's feedback reported (device loss for the contract: Metal 4 reports
 /// faults, timeouts and resets of a command buffer's work here).
 static LOST: Mutex<Option<String>> = Mutex::new(None);
@@ -1922,6 +1941,23 @@ fn commit(cbs: &[Mtl<dyn MTL4CommandBuffer>]) {
         Feedback(o, handler)
     });
     let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
+    if serial() {
+        // One at a time, each after the last completed.
+        static EV: OnceLock<Shared<(Mtl<dyn MTLSharedEvent>, AtomicU64)>> = OnceLock::new();
+        let ev = EV.get_or_init(|| Shared((device().dev.newSharedEvent().expect("Metal: shared event"), AtomicU64::new(0))));
+        let e: &ProtocolObject<dyn objc2_metal::MTLEvent> = ev.0 .0.as_ref();
+        let q = &device().queue;
+        for p in &ptrs {
+            let last = ev.0 .1.load(Ordering::Acquire);
+            if last > 0 {
+                q.waitForEvent_value(e, last);
+            }
+            unsafe { q.commit_count_options(NonNull::new(p as *const _ as *mut _).unwrap(), 1, &opts.0) };
+            q.signalEvent_value(e, last + 1);
+            ev.0 .1.store(last + 1, Ordering::Release);
+        }
+        return;
+    }
     unsafe { device().queue.commit_count_options(NonNull::new(ptrs.as_ptr() as *mut _).unwrap(), ptrs.len(), &opts.0) };
 }
 

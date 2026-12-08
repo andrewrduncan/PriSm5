@@ -1053,3 +1053,150 @@ fn new_images_and_buffers_read_zero() {
     assert!(bytes(&out).iter().all(|x| *x == 0), "a new device buffer reads zero");
     assert!(unsafe { std::slice::from_raw_parts(h.ptr, 1 << 20) }.iter().all(|x| *x == 0), "a new host buffer reads zero");
 }
+
+/// Command buffers submitted back to back: CB1 writes a 16 MiB buffer and a small vertex buffer
+/// with compute; CB2 reads the first with compute and the second in a render pass, with no
+/// barrier but the full one the core records at a batch's start. Every iteration's results come
+/// from that iteration's CB1. `METAL_ORDER_TEST_BARRIER=0` leaves CB2's barrier out (then only
+/// the command buffers' own order holds it: `METAL_CB_ORDER=0` too shows Metal overlapping
+/// them).
+#[test]
+fn submissions_are_ordered() {
+    const N: u64 = 1 << 22;
+    let with_barrier = std::env::var("METAL_ORDER_TEST_BARRIER").ok().as_deref() != Some("0");
+    let iters: u32 = std::env::var("METAL_ORDER_TEST_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    let spirv = words(CHAIN);
+    let bd = |binding| BindingDesc { binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE };
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 8 }];
+    let chain = M::build_compute(&ComputeBuild { spirv: &spirv, bindings: &[bd(0), bd(1)], push_mode: true, push_constants: &pc, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (vs, fs) = (words(include_bytes!("render/draw_vs.spv")), words(include_bytes!("render/draw_fs.spv")));
+    let vb = [BindingDesc { binding: 0, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::VERTEX }];
+    let vpc = [PushRange { stages: ShaderStages::VERTEX | ShaderStages::FRAGMENT, offset: 0, size: 16 }];
+    let st = [GfxStage { kind: StageKind::Vertex, spirv: &vs, name: "vs".into() }, GfxStage { kind: StageKind::Fragment, spirv: &fs, name: "fs".into() }];
+    let f32x4 = Format::R32G32B32A32_SFLOAT;
+    let blend = [crate::gpu::hal::BlendState { enable: false, src_color: crate::gpu::hal::BlendFactor::One, dst_color: crate::gpu::hal::BlendFactor::Zero, color_op: crate::gpu::hal::BlendOp::Add, src_alpha: crate::gpu::hal::BlendFactor::One, dst_alpha: crate::gpu::hal::BlendFactor::Zero, alpha_op: crate::gpu::hal::BlendOp::Add, write_mask: 0xf }];
+    let draw = M::build_graphics(&GfxBuild { stages: &st, bindings: &vb, push_mode: true, push_constants: &vpc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, colors: &[f32x4], blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).unwrap();
+    let target = M::create_image(&ImageDesc { format: f32x4, dim: ImageDim::D2, width: 8, height: 8, depth_or_layers: 1, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::TRANSFER_SRC, cube: false, mutable_format: false }, false).unwrap().0;
+    let tview = M::create_view(target, &ViewDesc { format: f32x4, dim: ViewDim::D2, swizzle: [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A], range: Subresources::COLOR, usage: ViewUsage::ColorTarget, min_lod: 0.0 }).unwrap();
+    let dev = |n| M::create_buffer(n, BufUsage::STORAGE | BufUsage::TRANSFER_SRC | BufUsage::TRANSFER_DST, Placement::Device).unwrap();
+    let a = host(N * 4);
+    for (i, w) in u32s(&a).iter_mut().enumerate() {
+        *w = i as u32;
+    }
+    let (b, c_) = (dev(N * 4), host(N * 4));
+    // The vertices' source: a full-screen triangle (position, colour 0.5) and the buffer CB1
+    // writes them to, each word plus the iteration (the colour's bits then name it).
+    let a2 = host(1024);
+    let tri: [[f32; 8]; 3] = [[-1.0, -1.0, 0.5, 1.0, 0.5, 0.5, 0.5, 0.5], [3.0, -1.0, 0.5, 1.0, 0.5, 0.5, 0.5, 0.5], [-1.0, 3.0, 0.5, 1.0, 0.5, 0.5, 0.5, 0.5]];
+    for (i, v) in tri.iter().flatten().enumerate() {
+        u32s(&a2)[i] = v.to_bits();
+    }
+    let v = dev(1024);
+    let readback = host(8 * 8 * 16);
+    let r = |buf: Buffer, n: u64| M::buffer_range(buf, 0, n);
+    let push2 = |c: Cmd, l: PipelineLayout, x: u32, y: u32| {
+        let mut p = [0u8; 8];
+        p[..4].copy_from_slice(&x.to_le_bytes());
+        p[4..].copy_from_slice(&y.to_le_bytes());
+        M::push_constants(c, l, ShaderStages::COMPUTE, 0, &p);
+    };
+    let pools = [M::create_cmd_pool(Queue::Main, true).unwrap(), M::create_cmd_pool(Queue::Main, true).unwrap()];
+    let cbs = [M::allocate_cmds(pools[0], 1).unwrap()[0], M::allocate_cmds(pools[1], 1).unwrap()[0]];
+    let fence = M::create_fence(false).unwrap();
+    let (mut bad_compute, mut bad_render) = (0, 0);
+    let t0 = std::time::Instant::now();
+    for k in 1..=iters {
+        let (c1, c2) = (cbs[0], cbs[1]);
+        M::begin(c1, true).unwrap();
+        M::bind_pipeline(c1, BindPoint::Compute, chain.pipeline);
+        M::push_bindings(c1, BindPoint::Compute, chain.layout, &[(0, DescKind::StorageBuffer, r(a.buffer, N * 4)), (1, DescKind::StorageBuffer, r(b.buffer, N * 4))], &[]);
+        push2(c1, chain.layout, k, 1);
+        M::dispatch(c1, (N / 256) as u32, 1, 1);
+        M::push_bindings(c1, BindPoint::Compute, chain.layout, &[(0, DescKind::StorageBuffer, r(a2.buffer, 1024)), (1, DescKind::StorageBuffer, r(v.buffer, 1024))], &[]);
+        push2(c1, chain.layout, 1, k);
+        M::dispatch(c1, 1, 1, 1);
+        M::end(c1).unwrap();
+        M::submit(Queue::Main, &[c1], &[], &[], None).unwrap();
+        M::begin(c2, true).unwrap();
+        if with_barrier {
+            M::barrier(c2, Stages::ALL, Stages::ALL, &[MemoryBarrier::new(crate::gpu::hal::Access::MEMORY_WRITE, crate::gpu::hal::Access::MEMORY_READ)], &[]);
+        }
+        M::bind_pipeline(c2, BindPoint::Compute, chain.pipeline);
+        M::push_bindings(c2, BindPoint::Compute, chain.layout, &[(0, DescKind::StorageBuffer, r(b.buffer, N * 4)), (1, DescKind::StorageBuffer, r(c_.buffer, N * 4))], &[]);
+        push2(c2, chain.layout, 2, 5);
+        M::dispatch(c2, (N / 256) as u32, 1, 1);
+        let colors = [Some(crate::gpu::hal::ColorAttachment { view: tview, load: crate::gpu::hal::LoadOp::Clear, clear: ClearColor::Float([0.0; 4]) })];
+        M::begin_rendering(c2, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: 8, height: 8 } });
+        M::bind_pipeline(c2, BindPoint::Graphics, draw.pipeline);
+        M::push_bindings(c2, BindPoint::Graphics, draw.layout, &[(0, DescKind::StorageBuffer, r(v.buffer, 1024))], &[]);
+        M::push_constants(c2, draw.layout, ShaderStages::VERTEX, 0, &[0u8; 16]);
+        M::set_viewport(c2, Viewport { x: 0.0, y: 8.0, width: 8.0, height: -8.0, min_depth: 0.0, max_depth: 1.0 });
+        M::set_scissor(c2, Rect { x: 0, y: 0, width: 8, height: 8 });
+        M::draw(c2, 3, 1, 0, 0);
+        M::end_rendering(c2);
+        // (Reading the results back is the test's, after a barrier of its own.)
+        M::barrier(c2, Stages::ALL, Stages::ALL, &[], &[]);
+        M::copy_image_to_buffer(c2, target, Layout::General, readback.buffer, &[region(Aspects::COLOR, 8, 8, 1, 1)]);
+        M::end(c2).unwrap();
+        M::reset_fence(fence).unwrap();
+        M::submit(Queue::Main, &[c2], &[], &[], Some(fence)).unwrap();
+        assert!(M::wait_fence(fence, 10 * SECOND).unwrap());
+        let out = u32s(&c_);
+        if (0..N as usize).step_by(4093).chain([N as usize - 1]).any(|i| out[i] != (i as u32 * k + 1) * 2 + 5) {
+            bad_compute += 1;
+        }
+        if u32s(&readback)[4 * (4 * 8 + 4)] != 0.5f32.to_bits() + k {
+            bad_render += 1;
+        }
+    }
+    eprintln!(
+        "ordering ({}, METAL_CB_ORDER {}): {iters} iterations in {:.2} s; stale reads: compute {bad_compute}, render pass {bad_render}",
+        if with_barrier { "CB2 begins with a barrier" } else { "no barrier" },
+        if order_submissions() { "on" } else { "off" },
+        t0.elapsed().as_secs_f64()
+    );
+    if with_barrier || order_submissions() {
+        assert_eq!((bad_compute, bad_render), (0, 0));
+    }
+    M::destroy_fence(fence);
+    for p in pools {
+        M::destroy_cmd_pool(p);
+    }
+}
+
+/// The cost of ordering command buffers: `METAL_ORDER_BENCH=1` submits 2000 small command
+/// buffers (one dispatch each) and prints the time; compare runs with `METAL_CB_ORDER=0`.
+#[test]
+fn ordering_cost() {
+    if std::env::var("METAL_ORDER_BENCH").ok().as_deref() != Some("1") {
+        return;
+    }
+    let spirv = words(CHAIN);
+    let bd = |binding| BindingDesc { binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE };
+    let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 8 }];
+    let chain = M::build_compute(&ComputeBuild { spirv: &spirv, bindings: &[bd(0), bd(1)], push_mode: true, push_constants: &pc, cache_key: None, program_hash: None, temporary: None }).unwrap();
+    let (a, b) = (host(1 << 20), host(1 << 20));
+    let pool = M::create_cmd_pool(Queue::Main, true).unwrap();
+    let cmds = M::allocate_cmds(pool, 2000).unwrap();
+    for (i, &c) in cmds.iter().enumerate() {
+        M::begin(c, true).unwrap();
+        M::bind_pipeline(c, BindPoint::Compute, chain.pipeline);
+        // Separate halves alternately: no data dependency between neighbours.
+        let (src, dst) = if i % 2 == 0 { (a.buffer, b.buffer) } else { (b.buffer, a.buffer) };
+        let _ = (src, dst);
+        M::push_bindings(c, BindPoint::Compute, chain.layout, &[(0, DescKind::StorageBuffer, M::buffer_range(a.buffer, (i as u64 % 2) * (1 << 19), 1 << 19)), (1, DescKind::StorageBuffer, M::buffer_range(b.buffer, (i as u64 % 2) * (1 << 19), 1 << 19))], &[]);
+        M::push_constants(c, chain.layout, ShaderStages::COMPUTE, 0, &[1, 0, 0, 0, 1, 0, 0, 0]);
+        M::dispatch(c, 512, 1, 1);
+        M::end(c).unwrap();
+    }
+    let fence = M::create_fence(false).unwrap();
+    let t0 = std::time::Instant::now();
+    for (i, &c) in cmds.iter().enumerate() {
+        M::submit(Queue::Main, &[c], &[], &[], if i + 1 == cmds.len() { Some(fence) } else { None }).unwrap();
+    }
+    assert!(M::wait_fence(fence, 30 * SECOND).unwrap());
+    let t = t0.elapsed().as_secs_f64();
+    eprintln!("ordering cost (METAL_CB_ORDER {}, METAL_SERIAL {}): 2000 command buffers of one 128k-thread dispatch in {:.1} ms ({:.1} us each)", if order_submissions() { "on" } else { "off" }, if serial() { "on" } else { "off" }, t * 1e3, t * 1e6 / 2000.0);
+    M::destroy_fence(fence);
+    M::destroy_cmd_pool(pool);
+}
