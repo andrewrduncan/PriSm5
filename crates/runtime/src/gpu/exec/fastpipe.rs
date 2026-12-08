@@ -5,18 +5,18 @@ use std::cell::Cell;
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-pub(super) fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_COMPUTE_FASTPIPE").as_deref() == Ok("1"))
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct FirstBuildTiming {
+pub(crate) struct FirstBuildTiming {
     probe: Duration,
     temporary: Duration,
 }
 
-pub(super) fn first_build<T>(
+pub(crate) fn first_build<T>(
     build: impl Fn(CreateMode) -> Result<T, String>,
     compile_required: &Cell<bool>,
     timing: &Cell<Option<FirstBuildTiming>>,

@@ -270,6 +270,31 @@ pub enum Wait {
 }
 
 
+/// A translated compute program's pipeline, built through the backend's pipeline store.
+pub struct ComputeBuild<'a> {
+    /// The translation's SPIR-V.
+    pub spirv: &'a [u32],
+    pub bindings: &'a [BindingDesc],
+    /// Push its bindings with each command where they fit (else allocated sets).
+    pub push_mode: bool,
+    pub push_constants: &'a [PushRange],
+    /// The pipeline store's key, and the program's hash (diagnostics).
+    pub cache_key: Option<u64>,
+    pub program_hash: Option<u64>,
+    /// A first build may be a quick temporary one (`exec::fastpipe`).
+    pub temporary: Option<&'a std::cell::Cell<Option<crate::gpu::exec::fastpipe::FirstBuildTiming>>>,
+}
+
+/// A built pipeline with its layouts.
+#[derive(Clone, Copy, Debug)]
+pub struct Built<P, L, S> {
+    pub pipeline: P,
+    pub layout: L,
+    pub set_layout: S,
+    /// The set is pushed with each command (else allocated, written and bound).
+    pub push: bool,
+}
+
 /// The runtime's timelines, made by the backend with its device (all start at 0).
 #[derive(Clone, Copy, Debug)]
 pub struct Timelines<T> {
@@ -314,6 +339,8 @@ pub trait GpuBackend: super::Backend {
     fn destroy_pipeline_layout(l: Self::PipelineLayout);
     fn create_compute_pipeline(d: &ComputeDesc<Self::PipelineLayout>) -> Result<Self::Pipeline, String>;
     fn create_graphics_pipeline(d: &GfxDesc<Self::PipelineLayout>) -> Result<Self::Pipeline, String>;
+    /// A translated compute program's pipeline and layouts, through the pipeline store.
+    fn build_compute(b: &ComputeBuild) -> Result<Built<Self::Pipeline, Self::PipelineLayout, Self::BindLayout>, String>;
     fn destroy_pipeline(p: Self::Pipeline);
 
     // ---- descriptor sets (layouts that are not pushed) ----
