@@ -303,8 +303,8 @@ pub fn record_store(cmd: vk::CommandBuffer, dst: u64, base: u64, len: u64) -> Op
     {
         let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::COMPUTE, &[before], &[]);
-        hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, z.pipeline);
-        hal::Cmd::raw(cmd).push_constants(z.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+        hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, z.pipeline);
+        hal::Cmd::raw(cmd).push_constants(z.layout, hal::ShaderStages::COMPUTE, 0, &pc);
         hal::Cmd::raw(cmd).dispatch(groups, 1, 1);
         let after = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
         hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::ALL | hal::Stages::HOST, &[after], &[]);

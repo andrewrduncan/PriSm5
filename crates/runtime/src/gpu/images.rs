@@ -2041,9 +2041,9 @@ unsafe fn stamp(cmd: vk::CommandBuffer, qp: vk::QueryPool, k: u32) {
     }
     {
         if k == 0 {
-            hal::Cmd::raw(cmd).reset_query_pool(qp, 0, 2);
+            hal::Cmd::raw(cmd).reset_queries(qp, 0, 2);
         }
-        hal::Cmd::raw(cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, k);
+        hal::Cmd::raw(cmd).write_timestamp(qp, k);
     }
 }
 
@@ -4540,11 +4540,11 @@ impl Images {
             }
             let layers = if k.ty3d { 1 } else { k.layers };
             let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: k.levels.max(1), base_array_layer: 0, layer_count: layers };
-            let color = vk::ClearColorValue { float32: [value; 4] };
+            let color = hal::ClearColor::Float([value; 4]);
             self.one_shot(|cmd| {
                 let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-                hal::Cmd::raw(cmd).clear_color_image(*image, vk::ImageLayout::GENERAL, &color, &[range]);
+                hal::Cmd::raw(cmd).clear_color_image(*image, hal::Layout::General, color, &[hal::vulkan::from_vk_subresources(range)]);
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
             });
@@ -4693,9 +4693,9 @@ impl Images {
                 let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
                 if is_depth(format) {
-                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[hal::vulkan::from_vk_subresources(range)]);
                 } else if !is_compressed(format) {
-                    hal::Cmd::raw(cmd).clear_color_image(image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[hal::vulkan::from_vk_subresources(range)]);
                 }
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
@@ -4712,9 +4712,9 @@ impl Images {
                 .access(hal::Access::empty(), hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TOP, hal::Stages::TRANSFER, &[], &[b]);
             if is_depth(format) {
-                hal::Cmd::raw(cmd).clear_depth_stencil_image(image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+                hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[hal::vulkan::from_vk_subresources(range)]);
             } else if !is_compressed(format) {
-                hal::Cmd::raw(cmd).clear_color_image(image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[hal::vulkan::from_vk_subresources(range)]);
             }
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
@@ -4917,7 +4917,7 @@ impl Images {
             }
             let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
-            hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+            hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
             let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: vk::WHOLE_SIZE }];
             let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: vk::WHOLE_SIZE }];
             let w = [
@@ -4926,7 +4926,7 @@ impl Images {
             ];
             c.push_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &w);
             for (pc, gx, gy) in &dispatches {
-                hal::Cmd::raw(cmd).push_constants(pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
+                hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, pc);
                 hal::Cmd::raw(cmd).dispatch(*gx, *gy, 1);
             }
             let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE | hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ);
@@ -5485,7 +5485,7 @@ impl Images {
                 }
                 let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
-                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
                 let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: vk::WHOLE_SIZE }];
                 let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: vk::WHOLE_SIZE }];
                 let w = [
@@ -5494,7 +5494,7 @@ impl Images {
                 ];
                 c.push_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &w);
                 for pc in &dispatches {
-                    hal::Cmd::raw(cmd).push_constants(pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
+                    hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, pc);
                     hal::Cmd::raw(cmd).dispatch(gx as u32, gy as u32, 1);
                 }
                 let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE | hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ);
@@ -6894,9 +6894,9 @@ impl Images {
                     let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
                     if is_depth(format) {
-                        hal::Cmd::raw(cmd).clear_depth_stencil_image(image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+                        hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[hal::vulkan::from_vk_subresources(range)]);
                     } else {
-                        hal::Cmd::raw(cmd).clear_color_image(image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
+                        hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[hal::vulkan::from_vk_subresources(range)]);
                     }
                     let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);

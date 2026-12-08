@@ -1,0 +1,234 @@
+//! `hal::Cmd`: a command buffer being recorded, on the selected backend. Every method forwards to
+//! the backend's `GpuBackend` operation (inlined: no cost over calling it directly).
+
+use super::*;
+
+type G = super::B;
+
+/// A command buffer being recorded.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(transparent)]
+pub struct Cmd(pub <G as GpuBackend>::Cmd);
+
+impl Cmd {
+    /// Wraps the backend's command buffer handle.
+    pub const fn raw(cb: <G as GpuBackend>::Cmd) -> Self {
+        Self(cb)
+    }
+    pub const fn handle(self) -> <G as GpuBackend>::Cmd {
+        self.0
+    }
+
+    #[inline]
+    pub fn barrier(self, src: Stages, dst: Stages, memory: &[MemoryBarrier], images: &[ImageBarrier]) {
+        G::barrier(self.0, src, dst, memory, images)
+    }
+    #[inline]
+    pub fn copy_buffer(self, src: Buffer, dst: Buffer, regions: &[BufferCopy]) {
+        G::copy_buffer(self.0, src, dst, regions)
+    }
+    #[inline]
+    pub fn fill_buffer(self, buf: Buffer, offset: u64, size: u64, value: u32) {
+        G::fill_buffer(self.0, buf, offset, size, value)
+    }
+    #[inline]
+    pub fn update_buffer(self, buf: Buffer, offset: u64, data: &[u8]) {
+        G::update_buffer(self.0, buf, offset, data)
+    }
+    #[inline]
+    pub fn copy_buffer_to_image(self, src: Buffer, dst: Image, layout: Layout, regions: &[BufferImageCopy]) {
+        G::copy_buffer_to_image(self.0, src, dst, layout, regions)
+    }
+    #[inline]
+    pub fn copy_image_to_buffer(self, src: Image, layout: Layout, dst: Buffer, regions: &[BufferImageCopy]) {
+        G::copy_image_to_buffer(self.0, src, layout, dst, regions)
+    }
+    #[inline]
+    pub fn copy_image(self, src: Image, src_layout: Layout, dst: Image, dst_layout: Layout, regions: &[ImageCopy]) {
+        G::copy_image(self.0, src, src_layout, dst, dst_layout, regions)
+    }
+    #[inline]
+    pub fn blit_image(self, src: Image, src_layout: Layout, dst: Image, dst_layout: Layout, regions: &[ImageBlit], filter: Filter) {
+        G::blit_image(self.0, src, src_layout, dst, dst_layout, regions, filter)
+    }
+    #[inline]
+    pub fn clear_color_image(self, image: Image, layout: Layout, value: ClearColor, ranges: &[Subresources]) {
+        G::clear_color_image(self.0, image, layout, value, ranges)
+    }
+    #[inline]
+    pub fn clear_depth_stencil_image(self, image: Image, layout: Layout, depth: f32, stencil: u32, ranges: &[Subresources]) {
+        G::clear_depth_stencil_image(self.0, image, layout, depth, stencil, ranges)
+    }
+
+    #[inline]
+    pub fn bind_pipeline(self, at: BindPoint, p: Pipeline) {
+        G::bind_pipeline(self.0, at, p)
+    }
+    #[inline]
+    pub fn bind_set(self, at: BindPoint, layout: PipelineLayout, set: DescSet) {
+        G::bind_set(self.0, at, layout, set)
+    }
+    #[inline]
+    pub fn push_constants(self, layout: PipelineLayout, stages: ShaderStages, offset: u32, data: &[u8]) {
+        G::push_constants(self.0, layout, stages, offset, data)
+    }
+
+    #[inline]
+    pub fn dispatch(self, x: u32, y: u32, z: u32) {
+        G::dispatch(self.0, x, y, z)
+    }
+    #[inline]
+    pub fn dispatch_base(self, bx: u32, by: u32, bz: u32, x: u32, y: u32, z: u32) {
+        G::dispatch_base(self.0, [bx, by, bz], [x, y, z])
+    }
+    #[inline]
+    pub fn dispatch_indirect(self, buf: Buffer, offset: u64) {
+        G::dispatch_indirect(self.0, buf, offset)
+    }
+
+    #[inline]
+    pub fn begin_rendering(self, d: &RenderingDesc<ImageView>) {
+        G::begin_rendering(self.0, d)
+    }
+    #[inline]
+    pub fn end_rendering(self) {
+        G::end_rendering(self.0)
+    }
+    #[inline]
+    pub fn clear_attachments(self, clears: &[ClearAttachment], rects: &[Rect]) {
+        G::clear_attachments(self.0, clears, rects)
+    }
+    #[inline]
+    pub fn set_viewport(self, v: Viewport) {
+        G::set_viewport(self.0, v)
+    }
+    #[inline]
+    pub fn set_scissor(self, r: Rect) {
+        G::set_scissor(self.0, r)
+    }
+    #[inline]
+    pub fn set_cull_mode(self, c: CullMode) {
+        G::set_cull_mode(self.0, c)
+    }
+    #[inline]
+    pub fn set_front_face(self, f: FrontFace) {
+        G::set_front_face(self.0, f)
+    }
+    #[inline]
+    pub fn set_topology(self, t: Topology) {
+        G::set_topology(self.0, t)
+    }
+    #[inline]
+    pub fn set_primitive_restart(self, on: bool) {
+        G::set_primitive_restart(self.0, on)
+    }
+    #[inline]
+    pub fn set_rasterizer_discard(self, on: bool) {
+        G::set_rasterizer_discard(self.0, on)
+    }
+    #[inline]
+    pub fn set_depth_test(self, on: bool) {
+        G::set_depth_test(self.0, on)
+    }
+    #[inline]
+    pub fn set_depth_write(self, on: bool) {
+        G::set_depth_write(self.0, on)
+    }
+    #[inline]
+    pub fn set_depth_compare(self, op: CompareOp) {
+        G::set_depth_compare(self.0, op)
+    }
+    #[inline]
+    pub fn set_depth_bias_enable(self, on: bool) {
+        G::set_depth_bias_enable(self.0, on)
+    }
+    #[inline]
+    pub fn set_depth_bias(self, constant: f32, clamp: f32, slope: f32) {
+        G::set_depth_bias(self.0, constant, clamp, slope)
+    }
+    #[inline]
+    pub fn set_depth_bounds_enable(self, on: bool) {
+        G::set_depth_bounds_enable(self.0, on)
+    }
+    #[inline]
+    pub fn set_depth_bounds(self, min: f32, max: f32) {
+        G::set_depth_bounds(self.0, min, max)
+    }
+    #[inline]
+    pub fn set_stencil_test(self, on: bool) {
+        G::set_stencil_test(self.0, on)
+    }
+    #[inline]
+    pub fn set_stencil_op(self, face: StencilFace, fail: StencilOp, pass: StencilOp, depth_fail: StencilOp, compare: CompareOp) {
+        G::set_stencil_op(self.0, face, fail, pass, depth_fail, compare)
+    }
+    #[inline]
+    pub fn set_stencil_compare_mask(self, face: StencilFace, mask: u32) {
+        G::set_stencil_compare_mask(self.0, face, mask)
+    }
+    #[inline]
+    pub fn set_stencil_write_mask(self, face: StencilFace, mask: u32) {
+        G::set_stencil_write_mask(self.0, face, mask)
+    }
+    #[inline]
+    pub fn set_stencil_reference(self, face: StencilFace, reference: u32) {
+        G::set_stencil_reference(self.0, face, reference)
+    }
+    #[inline]
+    pub fn set_blend_constants(self, c: [f32; 4]) {
+        G::set_blend_constants(self.0, c)
+    }
+    #[inline]
+    pub fn set_line_width(self, w: f32) {
+        G::set_line_width(self.0, w)
+    }
+
+    #[inline]
+    pub fn bind_index_buffer(self, buf: Buffer, offset: u64, ty: IndexType) {
+        G::bind_index_buffer(self.0, buf, offset, ty)
+    }
+    #[inline]
+    pub fn draw(self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+        G::draw(self.0, vertices, instances, first_vertex, first_instance)
+    }
+    #[inline]
+    pub fn draw_indexed(self, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
+        G::draw_indexed(self.0, indices, instances, first_index, vertex_offset, first_instance)
+    }
+    #[inline]
+    pub fn draw_indirect(self, buf: Buffer, offset: u64, count: u32, stride: u32) {
+        G::draw_indirect(self.0, buf, offset, count, stride)
+    }
+    #[inline]
+    pub fn draw_indexed_indirect(self, buf: Buffer, offset: u64, count: u32, stride: u32) {
+        G::draw_indexed_indirect(self.0, buf, offset, count, stride)
+    }
+    #[inline]
+    pub fn draw_indirect_count(self, buf: Buffer, offset: u64, count_buf: Buffer, count_offset: u64, max: u32, stride: u32) {
+        G::draw_indirect_count(self.0, buf, offset, count_buf, count_offset, max, stride)
+    }
+    #[inline]
+    pub fn draw_indexed_indirect_count(self, buf: Buffer, offset: u64, count_buf: Buffer, count_offset: u64, max: u32, stride: u32) {
+        G::draw_indexed_indirect_count(self.0, buf, offset, count_buf, count_offset, max, stride)
+    }
+
+    #[inline]
+    pub fn write_timestamp(self, pool: QueryPool, index: u32) {
+        G::write_timestamp(self.0, pool, index)
+    }
+    #[inline]
+    pub fn reset_queries(self, pool: QueryPool, first: u32, n: u32) {
+        G::reset_queries(self.0, pool, first, n)
+    }
+}
+
+// The selected backend's pipeline and submission handles.
+pub type Pipeline = <G as GpuBackend>::Pipeline;
+pub type PipelineLayout = <G as GpuBackend>::PipelineLayout;
+pub type BindLayout = <G as GpuBackend>::BindLayout;
+pub type DescSet = <G as GpuBackend>::DescSet;
+pub type DescPool = <G as GpuBackend>::DescPool;
+pub type QueryPool = <G as GpuBackend>::QueryPool;
+pub type CmdPool = <G as GpuBackend>::CmdPool;
+pub type Fence = <G as GpuBackend>::Fence;
+pub type Timeline = <G as GpuBackend>::Timeline;
