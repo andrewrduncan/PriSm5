@@ -281,6 +281,8 @@ fn install_inner() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // (Linux: fault-based tracking; Rosetta 2 cannot resume an emulated faulting store.)
+    #[cfg(target_os = "linux")]
     #[test]
     fn direct_resident_write_recovery() {
         if std::env::var_os("REGALIANT_DIRECT_TEST").is_none() {
@@ -437,6 +439,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn synchronous_fault_report() {
         if let Ok(kind) = std::env::var("REGALIANT_SIGNAL_TEST") {
