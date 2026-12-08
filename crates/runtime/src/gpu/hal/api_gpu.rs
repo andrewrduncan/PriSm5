@@ -302,7 +302,7 @@ pub trait GpuBackend: super::Backend {
     fn query_results(p: Self::QueryPool, first: u32, n: u32) -> Vec<Option<u64>>;
 
     // ---- recording (every command takes the command buffer first) ----
-    fn barrier(cmd: Self::Cmd, src: super::Stages, dst: super::Stages, memory: &[super::MemoryBarrier], images: &[Self::ImageBarrier]);
+    fn barrier(cmd: Self::Cmd, src: super::Stages, dst: super::Stages, memory: &[super::MemoryBarrier], images: &[super::ImageBarrier<Self::Image>]);
     fn copy_buffer(cmd: Self::Cmd, src: Self::Buffer, dst: Self::Buffer, regions: &[BufferCopy]);
     fn fill_buffer(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, size: u64, value: u32);
     /// At most 65536 bytes, a multiple of 4.

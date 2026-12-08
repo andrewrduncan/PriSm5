@@ -111,10 +111,10 @@ impl MemoryBarrier {
     }
 }
 
-/// A dependency on part of one image, with a layout change.
+/// A dependency on part of one image, with a layout change (`I`: the backend's image handle).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ImageBarrier {
-    pub image: Image,
+pub struct ImageBarrier<I = Image> {
+    pub image: I,
     pub range: Subresources,
     pub old: Layout,
     pub new: Layout,
@@ -122,9 +122,9 @@ pub struct ImageBarrier {
     pub dst: Access,
 }
 
-impl ImageBarrier {
+impl<I> ImageBarrier<I> {
     /// A layout change of `range`, with no accesses made visible (`src`/`dst` set them).
-    pub const fn new(image: Image, range: Subresources, old: Layout, new: Layout) -> Self {
+    pub const fn new(image: I, range: Subresources, old: Layout, new: Layout) -> Self {
         Self { image, range, old, new, src: Access::empty(), dst: Access::empty() }
     }
     pub const fn access(mut self, src: Access, dst: Access) -> Self {
