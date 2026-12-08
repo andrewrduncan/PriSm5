@@ -51,8 +51,6 @@
 
 use crate::gpu::hal;
 use super::resident::{MIRROR_BASE, MIRROR_END};
-use super::vk::ctx;
-use ash::vk;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -5954,7 +5952,6 @@ fn scatter_bench() -> Result<String, String> {
             hal::Cmd::raw(cmd).update_buffer(buf, at + 65536 * k as u64, part);
         }
     };
-    let c = ctx();
     let marks = super::resident::marks().ok_or("no written-bit map")?;
     let table = super::pagetable::buffer().ok_or("no page table")?;
     let guest = MIRROR_END - bench_pages * PAGE;
@@ -6074,10 +6071,10 @@ fn scatter_bench() -> Result<String, String> {
             }
             // The copy queue's engine storing the pages into the import:
             // BENCH_REPS copies in one submission, timed on the CPU.
-            if let Some(q) = c.copy.as_ref() {
+            if hal::timelines().copied.is_some() {
                 let bytes = bench_pages * PAGE;
-                unsafe {
-                    let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(q.family), None).map_err(|e| format!("copy pool: {e}"))?;
+                {
+                    let pool = hal::create_cmd_pool(hal::Queue::Copy, false).map_err(|e| format!("copy pool: {e}"))?;
                     let r = (|| {
                         let cb = hal::allocate_cmds(pool, 1).map_err(|e| format!("copy cmd: {e}"))?[0];
                         hal::begin(cb, true).map_err(|e| format!("begin: {e}"))?;

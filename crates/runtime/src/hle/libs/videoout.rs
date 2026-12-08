@@ -734,7 +734,7 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
 fn present_buffer(b: &DisplayBuffer) {
-    if crate::gpu::vk::try_ctx().is_none() {
+    if !crate::gpu::present::ready() {
         return;
     }
     if crate::gpu::exec::enabled() {
@@ -742,7 +742,7 @@ fn present_buffer(b: &DisplayBuffer) {
         if let Some((image, format, width, height)) = crate::gpu::images::with(|im| im.rendered_at(b.addr, size)) {
             // Diagnosis: the image each buffer presents, logged when it changes.
             static LAST: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-            let id = ash::vk::Handle::as_raw(image);
+            let id = crate::gpu::hal::AsRaw::as_raw(image);
             let changed = {
                 let mut last = LAST.lock();
                 match last.iter_mut().find(|(a, _)| *a == b.addr) {
@@ -764,7 +764,7 @@ fn present_buffer(b: &DisplayBuffer) {
             // HDR display buffers: the format's color space bits (0x0704: PQ-encoded BT.2020, what
             // the title registers while the output is reported as HDR; SDR has none).
             let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
-            crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format: crate::gpu::hal::vulkan::format(format), layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer: b.addr });
+            crate::gpu::present::image(image, format, width, height, hdr, b.addr);
             return;
         }
     }
@@ -775,7 +775,7 @@ fn present_buffer(b: &DisplayBuffer) {
         .map(|a| (a.width.clamp(1, 8192), a.height.clamp(1, 8192)))
         .unwrap_or((1920, 1080));
     let data = vec![0u8; (w * h * 4) as usize];
-    crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Pixels { data, width: w, height: h });
+    crate::gpu::present::pixels(data, w, h);
 }
 
 /// Screenshot requested through the control channel (file name stem).
@@ -922,7 +922,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         r
     };
     if let Some((_, u, v)) = probe {
-        if crate::gpu::vk::try_ctx().is_some() && crate::gpu::exec::enabled() {
+        if crate::gpu::present::ready() && crate::gpu::exec::enabled() {
             let lines = crate::gpu::images::with(|im| im.probe_used(u, v));
             crate::info!("probe flip {flip}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
         }
@@ -980,7 +980,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
     let read = || -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32, std::path::PathBuf), String> {
-        if crate::gpu::vk::try_ctx().is_none() || !crate::gpu::exec::enabled() {
+        if !crate::gpu::present::ready() || !crate::gpu::exec::enabled() {
             return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
         }
         let (raw, format, w, h) = crate::gpu::images::with(|im| -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32), String> {

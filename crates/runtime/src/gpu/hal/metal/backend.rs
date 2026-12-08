@@ -573,6 +573,10 @@ impl Backend for Metal {
         }
     }
 
+    fn in_system(_memory: &NoMemory) -> bool {
+        false
+    }
+
     fn destroy_image(image: Image, _memory: NoMemory) {
         if let Some(tex) = IMAGES.remove(image.0) {
             resident_remove(ProtocolObject::from_retained(tex));

@@ -1,5 +1,6 @@
 //! Optional vendor upscalers are disabled on Linux; the original TAA draw remains active.
 use ash::vk;
+use crate::gpu::hal;
 use std::ffi::CString;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -10,8 +11,8 @@ pub enum Kind {
 }
 
 pub struct Tex {
-    pub image: vk::Image,
-    pub view: vk::ImageView,
+    pub image: hal::Image,
+    pub view: hal::ImageView,
     pub range: vk::ImageSubresourceRange,
     pub format: vk::Format,
     /// The image's own size (the render size may be a part of it).
@@ -63,12 +64,14 @@ pub fn device_needs(_instance: &ash::Instance, _pdev: vk::PhysicalDevice) -> Dev
 pub fn apply_features(_f10: &mut vk::PhysicalDeviceFeatures, _f11: &mut vk::PhysicalDeviceVulkan11Features<'_>, _f12: &mut vk::PhysicalDeviceVulkan12Features<'_>, _f13: &mut vk::PhysicalDeviceVulkan13Features<'_>, _n: &DeviceNeeds) {}
 pub fn device_created(_instance: &ash::Instance, _pdev: vk::PhysicalDevice, _device: &ash::Device, _qf: u32, _queues: u32) {}
 pub fn present_hook() -> Option<vk::PFN_vkQueuePresentKHR> { None }
-pub fn record(_cmd: vk::CommandBuffer, _inp: &Inputs) -> bool { false }
+pub fn record(_cmd: hal::CmdBuffer, _inp: &Inputs) -> bool { false }
 pub fn set_jitter_scale(_x: f32, _y: f32) {}
 
 #[path = "../../gpu/upscale_view.rs"]
 mod view;
-pub use view::{main_view, SMALL_VIEWS};
+pub use view::main_view;
+#[cfg(gpu_vulkan)]
+pub use view::SMALL_VIEWS;
 
 // Streamline (DLSS upscaling and DLSS frame generation, `gpu::upscale` and
 // `gpu::upscale::framegen` on Windows) is not loaded on Linux yet: these are the same entry
@@ -92,6 +95,7 @@ pub fn streamline_trial_end() {}
 
 /// DLSS frame generation through Streamline: off on Linux (see above).
 pub mod framegen {
+    use crate::gpu::hal;
     use super::Tex;
     use ash::vk;
 
@@ -114,7 +118,7 @@ pub mod framegen {
     pub fn note_camera(_frame: u64, _vc: u64) {}
     pub fn set_player_choice(_n: u32) {}
     pub fn set_test_choice(_n: u32) {}
-    pub fn scene(_cmd: vk::CommandBuffer, _frame: u64, _depth: Tex, _mvec: Tex, _extent: (u32, u32), _jitter: (f32, f32)) {}
+    pub fn scene(_cmd: hal::CmdBuffer, _frame: u64, _depth: Tex, _mvec: Tex, _extent: (u32, u32), _jitter: (f32, f32)) {}
     pub fn scene_frame() -> Option<u64> { None }
     pub fn frame_of(_buffer: u64) -> Option<u64> { None }
     pub fn output(_buffer: u64) {}
@@ -125,11 +129,11 @@ pub mod framegen {
     pub fn shot(_name: &str) {}
     /// The output pass's targets (never made on Linux).
     pub struct OutputTargets {
-        pub hudless_image: vk::Image,
-        pub hudless_view: vk::ImageView,
-        pub empty_view: vk::ImageView,
+        pub hudless_image: hal::Image,
+        pub hudless_view: hal::ImageView,
+        pub empty_view: hal::ImageView,
     }
-    pub fn output_targets(_cmd: vk::CommandBuffer, _frame: u64, _format: vk::Format, _w: u32, _h: u32) -> Option<OutputTargets> { None }
-    pub fn capture_alpha(_cmd: vk::CommandBuffer, _t: &OutputTargets, _layer: vk::ImageView, _bound: vk::DescriptorImageInfo) {}
+    pub fn output_targets(_cmd: hal::CmdBuffer, _frame: u64, _format: vk::Format, _w: u32, _h: u32) -> Option<OutputTargets> { None }
+    pub fn capture_alpha(_cmd: hal::CmdBuffer, _t: &OutputTargets, _layer: hal::ImageView, _bound: hal::ImageBinding) {}
     pub fn finish_shot(_fence: vk::Fence) {}
 }

@@ -1921,7 +1921,7 @@ struct Backing {
     /// free offset `next`), the maps' bit pages from blocks of their own
     /// (`mark_cur`: block and next offset), so that a block of mirror pages
     /// can be freed whole (`unback_cold`; the maps' pages stay bound).
-    mems: Vec<hal::Memory>,
+    mems: Vec<PageMem>,
     cur: Option<usize>,
     next: u64,
     mark_cur: Option<(usize, u64)>,
@@ -1949,7 +1949,7 @@ struct Backing {
     draining: std::collections::HashMap<usize, (u64, u32, u32)>,
     /// A block allocated outside this lock (`refill_spare`), which `take_page` takes before
     /// allocating under it.
-    spare: Option<hal::Memory>,
+    spare: Option<PageMem>,
 }
 
 /// The spare block's state (`Backing::spare`): none there, one thread making one, and the
@@ -1971,7 +1971,7 @@ pub fn mirror_bytes() -> Option<u64> {
     let Some(m) = MIRROR.get() else { return Some(0) };
     // (Not waited for: the reaper asks, which must not stand behind a page's allocation.)
     let g = m.blocks.try_lock()?;
-    Some((g.mems.iter().filter(|&&x| x != hal::Memory::default()).count() as u64 + g.spare.is_some() as u64) * BLOCK)
+    Some((g.mems.iter().filter(|&&x| x != PageMem::default()).count() as u64 + g.spare.is_some() as u64) * BLOCK)
 }
 
 /// `take_page`'s answer while another thread makes the spare block under pressure: `back_in` then
@@ -2049,9 +2049,12 @@ static SPARSE_MARKS: std::sync::OnceLock<SparseMarks> = std::sync::OnceLock::new
 /// The maps' bit and tail pages bound (all maps together).
 static MARK_PAGES: AtomicU64 = AtomicU64::new(0);
 
+/// Device memory the mirror's pages are bound from (the Vulkan backend's sparse binding).
+type PageMem = vk::DeviceMemory;
+
 /// A page of device memory for a sparse bind: a mirror page (freed pages
 /// first) or, with `marks`, a bit page of the written-bit maps.
-fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Result<(hal::Memory, u64, usize), String> {
+fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Result<(PageMem, u64, usize), String> {
     if !marks {
         if let Some((b, off)) = g.free.pop() {
             g.block_used[b] += 1;
@@ -2149,10 +2152,11 @@ fn zero_mark_pages(sm: &SparseMarks, pages: &[u64]) -> Result<(), String> {
 /// queue; waited for. Nothing orders it with the other queues' work but
 /// the wait: for writes those queues' later batches may see late.
 pub fn one_off_side(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
-    let c = ctx();
-    let Some(q) = c.copy.as_ref() else { return one_off(record) };
-    unsafe {
-        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(q.family), None).map_err(|e| format!("pool: {e}"))?;
+    if hal::timelines().copied.is_none() {
+        return one_off(record);
+    }
+    {
+        let pool = hal::create_cmd_pool(hal::Queue::Copy, false).map_err(|e| format!("pool: {e}"))?;
         let r = (|| {
             let cmd = hal::allocate_cmds(pool, 1).map_err(|e| format!("cmd: {e}"))?[0];
             hal::begin(cmd, true).map_err(|e| format!("begin: {e}"))?;
@@ -2170,6 +2174,7 @@ pub fn one_off_side(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
 
 static MIRROR: std::sync::OnceLock<Mirror> = std::sync::OnceLock::new();
 
+#[cfg(gpu_vulkan)]
 fn make_mirror() -> Result<Mirror, String> {
     let c = ctx();
     if !c.sparse_buffers {
@@ -2205,6 +2210,11 @@ fn make_mirror() -> Result<Mirror, String> {
     let words = pages.div_ceil(64);
     let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None });
     Ok(Mirror { buf, page: req.alignment, mem_type, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
+}
+
+#[cfg(gpu_metal)]
+fn make_mirror() -> Result<Mirror, String> {
+    Err("the guest memory mirror is made of sparse buffers, which this backend has not got yet".into())
 }
 
 /// Binds device memory to the mirror's pages over guest [base, base+len)
@@ -2352,6 +2362,7 @@ pub fn back_ahead_line() -> String {
     format!("    mirror backings ahead of in-order growth ({} granules): {} ranges queued, {} backed by the helper, {} found backed already, {:.0} ms of the helper; room to spare in video memory: {}\n", BACK_AHEAD, v[0], v[1], v[2], v[3] as f64 / 1e6, ROOMY.load(Ordering::Relaxed))
 }
 
+#[cfg(gpu_vulkan)]
 fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), String> {
     if base < MIRROR_BASE || base + len > MIRROR_END {
         return Err(format!("{base:#x}+{len:#x} is outside the mirror"));
@@ -2561,6 +2572,11 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     Ok(())
 }
 
+#[cfg(gpu_metal)]
+fn back_in(_m: &Mirror, _base: u64, _len: u64, _count: &AtomicU64) -> Result<(), String> {
+    Err("no sparse binding on this backend".into())
+}
+
 /// The backing granule in pages (`tune fe2_back_granule`; 0, the default:
 /// 16 pages (1 MiB) with a device-local heap of 16 GiB or more, else 1: at
 /// Castlewall's arrival 1 MiB granules cut the backings' thread time 55%
@@ -2760,6 +2776,7 @@ pub fn maybe_unback() {
 /// holds its guest pages invalid (`fe2::invalidate`), so a later placement
 /// backs and uploads them again. No batch can read it then: every batch
 /// that placed it was recorded `flips` flips before.
+#[cfg(gpu_vulkan)]
 fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
     let m = MIRROR.get().ok_or("no mirror")?;
     let t0 = std::time::Instant::now();
@@ -2855,10 +2872,10 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
             // Blocks left with no page bound (not the one being filled;
             // the maps' blocks stay bound).
             for b in 0..g.mems.len() {
-                if Some(b) != g.cur && g.block_used[b] == 0 && g.mems[b] != hal::Memory::default() {
+                if Some(b) != g.cur && g.block_used[b] == 0 && g.mems[b] != PageMem::default() {
                     g.free.retain(|&(fb, _)| fb != b);
                     unsafe { c.device.free_tracked(g.mems[b], None) };
-                    g.mems[b] = hal::Memory::default();
+                    g.mems[b] = PageMem::default();
                     freed += 1;
                 }
             }
@@ -2880,6 +2897,11 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
         crate::info!("resident: {} cold words of the mirror unbound ({} MiB; {} blocks of {} MiB freed) in {} ms", words.len(), (pages * m.page) >> 20, freed, BLOCK >> 20, t0.elapsed().as_millis());
     }
     r
+}
+
+#[cfg(gpu_metal)]
+fn unback_cold(_flips: u32, _max_words: usize) -> Result<(), String> {
+    Ok(())
 }
 
 /// A placement reaching draining words (`unback_cold`) keeps them: their
@@ -2959,7 +2981,6 @@ pub fn readback_pages(pages: &[u64]) -> Result<Vec<u8>, String> {
     if pages.is_empty() {
         return Ok(Vec::new());
     }
-    let c = ctx();
     let n = pages.len() as u64 * PAGE;
     let (dbuf, dmem, ptr) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST)?;
     let regions: Vec<hal::BufferCopy> = pages.iter().enumerate().map(|(i, &p)| hal::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: i as u64 * PAGE, size: PAGE }).collect();
@@ -2967,10 +2988,7 @@ pub fn readback_pages(pages: &[u64]) -> Result<Vec<u8>, String> {
         hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &regions);
     });
     let out = r.map(|_| unsafe { std::slice::from_raw_parts(ptr, n as usize) }.to_vec());
-    unsafe {
-        c.device.destroy_buffer(dbuf, None);
-        c.device.free_memory(dmem, None);
-    }
+    hal::free_buffer(dbuf, dmem);
     STATS[S_READBACKS].fetch_add(1, Ordering::Relaxed);
     out
 }
@@ -3650,13 +3668,9 @@ unsafe impl Send for EagerCtx {}
 static EAGER: Mutex<Option<EagerCtx>> = Mutex::new(None);
 
 fn eager_ctx() -> Result<EagerCtx, String> {
-    let c = ctx();
-    let (family, copy) = match &c.copy {
-        Some(q) => (q.family, true),
-        None => (c.queue_family, false),
-    };
-    unsafe {
-        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("pool: {e}"))?;
+    let copy = hal::timelines().copied.is_some();
+    {
+        let pool = hal::create_cmd_pool(if copy { hal::Queue::Copy } else { hal::Queue::Main }, true).map_err(|e| format!("pool: {e}"))?;
         let cmd = hal::allocate_cmds(pool, 1).map_err(|e| format!("cmd: {e}"))?[0];
         let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
         let (b, m, ptr) = hal::host_buffer(16 << 20, hal::BufUsage::TRANSFER_DST)?;
@@ -4399,7 +4413,6 @@ fn release_dirty(page: u64, fault: bool) -> bool {
         e += PAGE;
     }
     let Some(m) = MIRROR.get() else { return false };
-    let cx = ctx();
     let n = e - a;
     let copied = {
         (|| -> Result<(), String> {
@@ -4408,7 +4421,7 @@ fn release_dirty(page: u64, fault: bool) -> bool {
             hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: a - MIRROR_BASE, dst_offset: 0, size: n }]);
             hal::end(rb.cmd).map_err(|e| format!("end: {e}"))?;
             hal::reset_fence(rb.fence).map_err(|e| format!("fence reset: {e}"))?;
-            cx.submit_timeline(rb.copy, &[rb.cmd], &[], &[], rb.fence)?;
+            hal::submit(if rb.copy { hal::Queue::Copy } else { hal::Queue::Main }, &[rb.cmd], &[], &[], Some(rb.fence))?;
             hal::wait_fence_done(rb.fence, 10_000_000_000).map_err(|e| format!("wait: {e}"))
         })()
     };
@@ -4658,13 +4671,9 @@ unsafe impl Send for Readback {}
 static READBACK: Mutex<Option<Readback>> = Mutex::new(None);
 
 fn readback_ctx() -> Result<Readback, String> {
-    let c = ctx();
-    let (family, copy) = match &c.copy {
-        Some(q) => (q.family, true),
-        None => (c.queue_family, false),
-    };
-    unsafe {
-        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("pool: {e}"))?;
+    let copy = hal::timelines().copied.is_some();
+    {
+        let pool = hal::create_cmd_pool(if copy { hal::Queue::Copy } else { hal::Queue::Main }, true).map_err(|e| format!("pool: {e}"))?;
         let cmd = hal::allocate_cmds(pool, 1).map_err(|e| format!("cmd: {e}"))?[0];
         let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
         let (buf, _mem, ptr) = hal::host_buffer(READBACK_MAX, hal::BufUsage::TRANSFER_DST)?;
@@ -4869,6 +4878,7 @@ fn make_marks() -> Result<(), String> {
 /// tails (page bits, touched-page lists) and the bit pages of the mirror's
 /// pages backed so far bound, zeroed, the lists' headers written; then
 /// published, under the mirror's backing lock (no bind meanwhile).
+#[cfg(gpu_vulkan)]
 fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     let c = ctx();
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDIRECT_BUFFER;
@@ -4954,6 +4964,11 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     drop(g);
     crate::info!("resident: written-bit maps sparse ({n} of {} MiB each, pages of {} KiB; {} MiB bound now)", MARK_BYTES >> 20, page >> 10, (list.len() as u64 * n as u64 * page) >> 20);
     Ok(())
+}
+
+#[cfg(gpu_metal)]
+fn make_sparse_marks(_m: &Mirror) -> Result<(), String> {
+    Err("no sparse binding on this backend".into())
 }
 
 /// The written-bit map's bytes of dword bits (`rdna::kernels::MARK_WORDS`):
