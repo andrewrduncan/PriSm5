@@ -2159,7 +2159,7 @@ pub fn one_off_side(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
             record(cmd);
             hal::end(cmd).map_err(|e| format!("end: {e}"))?;
             let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
-            let r = c.submit_timeline(true, &[cmd], &[], &[], fence).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("wait: {e}")));
+            let r = hal::submit(hal::Queue::Copy, &[cmd], &[], &[], Some(fence)).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("wait: {e}")));
             hal::destroy_fence(fence);
             r
         })();
@@ -2907,7 +2907,6 @@ pub fn marks_mib() -> u64 {
 
 /// Runs `record` in a one-off command buffer on the main queue and waits.
 fn one_off(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
-    let c = ctx();
     {
         let pool = hal::create_cmd_pool(hal::Queue::Main, false).map_err(|e| format!("pool: {e}"))?;
         let r = (|| {
@@ -2916,7 +2915,7 @@ fn one_off(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
             record(cmd);
             hal::end(cmd).map_err(|e| format!("end: {e}"))?;
             let fence = hal::create_fence(false).map_err(|e| format!("fence: {e}"))?;
-            let r = c.submit_cmds(&[cmd], &[], &[], fence).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("wait: {e}")));
+            let r = hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("wait: {e}")));
             hal::destroy_fence(fence);
             r
         })();
@@ -3754,7 +3753,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
             hal::Cmd::raw(x.cmd).copy_buffer(m.buf, x.stage.0, &regions);
             hal::end(x.cmd).map_err(|e| format!("end: {e}"))?;
             hal::reset_fence(x.fence).map_err(|e| format!("fence reset: {e}"))?;
-            c.submit_timeline(x.copy, &[x.cmd], &[], &[], x.fence)?;
+            hal::submit(if x.copy { hal::Queue::Copy } else { hal::Queue::Main }, &[x.cmd], &[], &[], Some(x.fence))?;
             hal::wait_fence_done(x.fence, 10_000_000_000).map_err(|e| format!("wait: {e}"))
         })()
     };
@@ -4836,12 +4835,11 @@ fn owned_self_test() -> Result<String, String> {
     let data: Vec<u8> = (0..PAGE).map(|i| (i * 13 + 5) as u8).collect();
     upload_now(at, &data)?;
     let rb = readback_ctx()?;
-    let c = ctx();
     {
         hal::begin(rb.cmd, true).map_err(|e| format!("begin: {e}"))?;
         hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: PAGE }]);
         hal::end(rb.cmd).map_err(|e| format!("end: {e}"))?;
-        c.submit_timeline(rb.copy, &[rb.cmd], &[], &[], rb.fence)?;
+        hal::submit(if rb.copy { hal::Queue::Copy } else { hal::Queue::Main }, &[rb.cmd], &[], &[], Some(rb.fence))?;
         hal::wait_fence_done(rb.fence, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
         hal::reset_fence(rb.fence).map_err(|e| format!("fence reset: {e}"))?;
     }

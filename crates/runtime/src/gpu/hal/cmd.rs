@@ -341,6 +341,27 @@ pub fn create_compute_pipeline(d: &ComputeDesc<PipelineLayout>) -> Result<Pipeli
 pub fn destroy_pipeline(p: Pipeline) {
     G::destroy_pipeline(p)
 }
+/// The runtime's timelines (the backend's).
+pub fn timelines() -> Timelines<Timeline> {
+    G::timelines()
+}
+/// The value the last main-queue submission signals on `Timelines::progress`.
+pub fn progress_value() -> u64 {
+    G::progress_value()
+}
+pub fn submit_batches(batches: &[(&[CmdBuffer], u64, u64, u64)], fence: Option<Fence>) -> Result<(), String> {
+    G::submit_batches(batches, fence)
+}
+pub fn timeline_value(t: Timeline) -> u64 {
+    G::timeline_value(t)
+}
+pub fn signal_timeline(t: Timeline, v: u64) -> Result<(), String> {
+    G::signal_timeline(t, v)
+}
+/// False after `timeout_ns`; Err on device loss.
+pub fn wait_timeline(t: Timeline, v: u64, timeout_ns: u64) -> Result<bool, String> {
+    G::wait_timeline(t, v, timeout_ns)
+}
 pub fn submit(queue: Queue, cmds: &[CmdBuffer], waits: &[(Timeline, u64, Wait)], signals: &[(Timeline, u64)], fence: Option<Fence>) -> Result<(), String> {
     G::submit(queue, cmds, waits, signals, fence)
 }

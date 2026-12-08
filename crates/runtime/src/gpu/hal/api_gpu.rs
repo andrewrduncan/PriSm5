@@ -270,6 +270,21 @@ pub enum Wait {
 }
 
 
+/// The runtime's timelines, made by the backend with its device (all start at 0).
+#[derive(Clone, Copy, Debug)]
+pub struct Timelines<T> {
+    /// The main queue's completed batch sequence.
+    pub batches: T,
+    /// Signalled by the host (the command processors' CPU-side work a batch waits for).
+    pub cpu_done: T,
+    /// The copy queue's completed copies (with a copy queue).
+    pub copied: Option<T>,
+    /// The compute queue's completed batch sequence (with a compute queue).
+    pub compute: Option<T>,
+    /// Signalled by every main-queue submission with the next value (`progress_value`).
+    pub progress: T,
+}
+
 /// Pipelines, commands and submission: what every backend provides beyond resources.
 pub trait GpuBackend: super::Backend {
     type BindLayout: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
@@ -337,6 +352,13 @@ pub trait GpuBackend: super::Backend {
     /// Runs `cmds` on `queue` after every wait value is reached (GPU-side), then signals every
     /// (timeline, value) and the fence.
     fn submit(queue: Queue, cmds: &[Self::Cmd], waits: &[(Self::Timeline, u64, Wait)], signals: &[(Self::Timeline, u64)], fence: Option<Self::Fence>) -> Result<(), String>;
+    /// The runtime's timelines.
+    fn timelines() -> Timelines<Self::Timeline>;
+    /// The value the last main-queue submission signals on `Timelines::progress`.
+    fn progress_value() -> u64;
+    /// Several main-queue batches in one submission, in order: each (cmds, copied value to wait
+    /// for or 0, batch sequence to signal on `batches`, compute batch to wait for or 0).
+    fn submit_batches(batches: &[(&[Self::Cmd], u64, u64, u64)], fence: Option<Self::Fence>) -> Result<(), String>;
 
     // ---- timestamps ----
     fn create_query_pool(n: u32) -> Result<Self::QueryPool, String>;

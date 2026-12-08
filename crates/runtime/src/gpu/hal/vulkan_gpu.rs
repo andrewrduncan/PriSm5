@@ -290,6 +290,17 @@ impl GpuBackend for Vulkan {
         c.submit_timeline_on(on_copy, on_compute, cmds, &w, signals, fence.unwrap_or_default())
     }
 
+    fn timelines() -> Timelines<vk::Semaphore> {
+        let c = ctx();
+        Timelines { batches: c.batches, cpu_done: c.cpu_done, copied: c.copy.as_ref().map(|q| q.copied), compute: c.compute.as_ref().map(|q| q.batches), progress: c.g_progress }
+    }
+    fn progress_value() -> u64 {
+        ctx().g_progress_value()
+    }
+    fn submit_batches(batches: &[(&[vk::CommandBuffer], u64, u64, u64)], fence: Option<vk::Fence>) -> Result<(), String> {
+        ctx().submit_batches(batches, fence.unwrap_or_default())
+    }
+
     // ---- timestamps ----
     fn create_query_pool(n: u32) -> Result<vk::QueryPool, String> {
         unsafe { ctx().device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(n), None) }.map_err(|e| format!("query pool: {e}"))
