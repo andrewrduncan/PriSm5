@@ -8537,12 +8537,12 @@ impl Images {
             return Ok((v, img.image, img.used));
         }
         let comp = |s: u8| match s {
-            0 => vk::ComponentSwizzle::ZERO,
-            1 => vk::ComponentSwizzle::ONE,
-            4 => vk::ComponentSwizzle::R,
-            5 => vk::ComponentSwizzle::G,
-            6 => vk::ComponentSwizzle::B,
-            _ => vk::ComponentSwizzle::A,
+            0 => hal::Swizzle::Zero,
+            1 => hal::Swizzle::One,
+            4 => hal::Swizzle::R,
+            5 => hal::Swizzle::G,
+            6 => hal::Swizzle::B,
+            _ => hal::Swizzle::A,
         };
         let levels_avail = img.key.levels;
         let base_level = t.base_level.min(levels_avail - 1);
@@ -8550,7 +8550,7 @@ impl Images {
             .image(img.image)
             .view_type(vt)
             .format(hal::vulkan::format(fmt))
-            .components(vk::ComponentMapping { r: comp(swz[0]), g: comp(swz[1]), b: comp(swz[2]), a: comp(swz[3]) })
+            .components(hal::vulkan::components(swz.map(comp)))
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: if stencil { vk::ImageAspectFlags::STENCIL } else if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR },
                 base_mip_level: base_level,
@@ -8595,23 +8595,23 @@ impl Images {
         }
         let b = |v: u32, lo: u32, n: u32| (v >> lo) & ((1 << n) - 1);
         // (Mirror once without the device feature: mirrored repeat, `vk::mirror_clamp`.)
-        let mirror_once = if super::vk::mirror_clamp() { vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE } else { vk::SamplerAddressMode::MIRRORED_REPEAT };
+        let mirror_once = if super::vk::mirror_clamp() { hal::AddressMode::MirrorClampToEdge } else { hal::AddressMode::MirroredRepeat };
         let addr = |m: u32| match m {
-            0 => vk::SamplerAddressMode::REPEAT,
-            1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
-            2 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            0 => hal::AddressMode::Repeat,
+            1 => hal::AddressMode::MirroredRepeat,
+            2 => hal::AddressMode::ClampToEdge,
             3 => mirror_once,
-            4 | 6 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+            4 | 6 => hal::AddressMode::ClampToBorder,
             _ => mirror_once,
         };
-        let filt = |m: u32| if m & 1 != 0 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+        let filt = |m: u32| if m & 1 != 0 { hal::Filter::Linear } else { hal::Filter::Nearest };
         let aniso = b(s[0], 9, 3);
         let compare = b(s[0], 12, 3);
         let mip = b(s[2], 26, 2);
         let border = match b(s[3], 30, 2) {
-            1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
-            2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
-            _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+            1 => hal::BorderColor::OpaqueBlack,
+            2 => hal::BorderColor::OpaqueWhite,
+            _ => hal::BorderColor::TransparentBlack,
         };
         let lod_bias = ((b(s[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0;
         let min_lod = b(s[1], 0, 12) as f32 / 256.0;
@@ -8626,34 +8626,30 @@ impl Images {
             note_title_bias(lod_bias);
         }
         let lod_bias = lod_bias + if surface { bias16 as f32 / 16.0 } else { 0.0 };
-        let ci = vk::SamplerCreateInfo::default()
-            .mag_filter(filt(b(s[2], 20, 2)))
-            .min_filter(filt(b(s[2], 22, 2)))
-            .mipmap_mode(if mip == 2 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
-            .address_mode_u(addr(b(s[0], 0, 3)))
-            .address_mode_v(addr(b(s[0], 3, 3)))
-            .address_mode_w(addr(b(s[0], 6, 3)))
-            .mip_lod_bias(lod_bias.clamp(-15.0, 15.0))
-            .anisotropy_enable((aniso > 0 && b(s[2], 22, 2) >= 2) || raise)
-            .max_anisotropy(((1u32 << aniso.min(4)) as f32).max(if raise { aniso_pc as f32 } else { 1.0 }))
-            .compare_enable(compare_use)
+        let desc = hal::SamplerDesc {
+            mag: filt(b(s[2], 20, 2)),
+            min: filt(b(s[2], 22, 2)),
+            mip: if mip == 2 { hal::Filter::Linear } else { hal::Filter::Nearest },
+            address: [addr(b(s[0], 0, 3)), addr(b(s[0], 3, 3)), addr(b(s[0], 6, 3))],
+            lod_bias: lod_bias.clamp(-15.0, 15.0),
+            anisotropy: ((aniso > 0 && b(s[2], 22, 2) >= 2) || raise).then(|| ((1u32 << aniso.min(4)) as f32).max(if raise { aniso_pc as f32 } else { 1.0 })),
             // (`DS_CMP_ALWAYS=1`, diagnosis: every comparison passes, so depth-compare samples
             // of depth views read 1: no shadow from any shadow map.)
-            .compare_op(match if cmp_always() { 7 } else { compare } {
-                1 => vk::CompareOp::LESS,
-                2 => vk::CompareOp::EQUAL,
-                3 => vk::CompareOp::LESS_OR_EQUAL,
-                4 => vk::CompareOp::GREATER,
-                5 => vk::CompareOp::NOT_EQUAL,
-                6 => vk::CompareOp::GREATER_OR_EQUAL,
-                7 => vk::CompareOp::ALWAYS,
-                _ => vk::CompareOp::NEVER,
-            })
-            .min_lod(min_lod)
-            .max_lod(if mip == 0 { min_lod + 0.25 } else { max_lod.max(min_lod) })
-            .border_color(border)
-            .unnormalized_coordinates(false);
-        let v = unsafe { ctx().device.create_sampler(&ci, None) }.map_err(|e| format!("sampler: {e}"))?;
+            compare: compare_use.then(|| match if cmp_always() { 7 } else { compare } {
+                1 => hal::CompareOp::Less,
+                2 => hal::CompareOp::Equal,
+                3 => hal::CompareOp::LessOrEqual,
+                4 => hal::CompareOp::Greater,
+                5 => hal::CompareOp::NotEqual,
+                6 => hal::CompareOp::GreaterOrEqual,
+                7 => hal::CompareOp::Always,
+                _ => hal::CompareOp::Never,
+            }),
+            min_lod,
+            max_lod: if mip == 0 { min_lod + 0.25 } else { max_lod.max(min_lod) },
+            border,
+        };
+        let v = hal::vulkan::create_sampler(&desc)?;
         self.samplers.insert(key, v);
         tls(|m| {
             m.samplers.insert(key, v);

@@ -4,7 +4,7 @@
 //! (`gpu::vk::defer`) may have replaced, so moving a call site onto `hal` changes nothing about how
 //! the command is recorded or replayed.
 
-use super::{Access, Aspects, Format, ImageBarrier, Layout, MemoryBarrier, Stages, Subresources};
+use super::{Access, AddressMode, Aspects, BlendFactor, BlendOp, BorderColor, CompareOp, CullMode, Filter, Format, FrontFace, ImageBarrier, Layout, MemoryBarrier, SamplerDesc, Stages, StencilFace, StencilOp, Subresources, Swizzle, Topology};
 use ash::vk;
 
 /// An image (a transparent `VkImage` until the image area moves onto `hal`).
@@ -171,6 +171,175 @@ pub fn layout(l: Layout) -> vk::ImageLayout {
         Layout::TransferDst => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         Layout::Present => vk::ImageLayout::PRESENT_SRC_KHR,
     }
+}
+
+// ---- fixed-function state ---------------------------------------------------------------------
+
+pub const fn topology(t: Topology) -> vk::PrimitiveTopology {
+    match t {
+        Topology::PointList => vk::PrimitiveTopology::POINT_LIST,
+        Topology::LineList => vk::PrimitiveTopology::LINE_LIST,
+        Topology::LineStrip => vk::PrimitiveTopology::LINE_STRIP,
+        Topology::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
+        Topology::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        Topology::TriangleFan => vk::PrimitiveTopology::TRIANGLE_FAN,
+        Topology::PatchList => vk::PrimitiveTopology::PATCH_LIST,
+    }
+}
+
+pub const fn blend_factor(f: BlendFactor) -> vk::BlendFactor {
+    use BlendFactor as B;
+    use vk::BlendFactor as V;
+    match f {
+        B::Zero => V::ZERO,
+        B::One => V::ONE,
+        B::SrcColor => V::SRC_COLOR,
+        B::OneMinusSrcColor => V::ONE_MINUS_SRC_COLOR,
+        B::SrcAlpha => V::SRC_ALPHA,
+        B::OneMinusSrcAlpha => V::ONE_MINUS_SRC_ALPHA,
+        B::DstAlpha => V::DST_ALPHA,
+        B::OneMinusDstAlpha => V::ONE_MINUS_DST_ALPHA,
+        B::DstColor => V::DST_COLOR,
+        B::OneMinusDstColor => V::ONE_MINUS_DST_COLOR,
+        B::SrcAlphaSaturate => V::SRC_ALPHA_SATURATE,
+        B::ConstantColor => V::CONSTANT_COLOR,
+        B::OneMinusConstantColor => V::ONE_MINUS_CONSTANT_COLOR,
+        B::Src1Color => V::SRC1_COLOR,
+        B::OneMinusSrc1Color => V::ONE_MINUS_SRC1_COLOR,
+        B::Src1Alpha => V::SRC1_ALPHA,
+        B::OneMinusSrc1Alpha => V::ONE_MINUS_SRC1_ALPHA,
+        B::ConstantAlpha => V::CONSTANT_ALPHA,
+        B::OneMinusConstantAlpha => V::ONE_MINUS_CONSTANT_ALPHA,
+    }
+}
+
+pub const fn blend_op(o: BlendOp) -> vk::BlendOp {
+    match o {
+        BlendOp::Add => vk::BlendOp::ADD,
+        BlendOp::Subtract => vk::BlendOp::SUBTRACT,
+        BlendOp::ReverseSubtract => vk::BlendOp::REVERSE_SUBTRACT,
+        BlendOp::Min => vk::BlendOp::MIN,
+        BlendOp::Max => vk::BlendOp::MAX,
+    }
+}
+
+pub const fn compare_op(o: CompareOp) -> vk::CompareOp {
+    match o {
+        CompareOp::Never => vk::CompareOp::NEVER,
+        CompareOp::Less => vk::CompareOp::LESS,
+        CompareOp::Equal => vk::CompareOp::EQUAL,
+        CompareOp::LessOrEqual => vk::CompareOp::LESS_OR_EQUAL,
+        CompareOp::Greater => vk::CompareOp::GREATER,
+        CompareOp::NotEqual => vk::CompareOp::NOT_EQUAL,
+        CompareOp::GreaterOrEqual => vk::CompareOp::GREATER_OR_EQUAL,
+        CompareOp::Always => vk::CompareOp::ALWAYS,
+    }
+}
+
+pub const fn stencil_op(o: StencilOp) -> vk::StencilOp {
+    match o {
+        StencilOp::Keep => vk::StencilOp::KEEP,
+        StencilOp::Zero => vk::StencilOp::ZERO,
+        StencilOp::Replace => vk::StencilOp::REPLACE,
+        StencilOp::IncrementClamp => vk::StencilOp::INCREMENT_AND_CLAMP,
+        StencilOp::DecrementClamp => vk::StencilOp::DECREMENT_AND_CLAMP,
+        StencilOp::Invert => vk::StencilOp::INVERT,
+        StencilOp::IncrementWrap => vk::StencilOp::INCREMENT_AND_WRAP,
+        StencilOp::DecrementWrap => vk::StencilOp::DECREMENT_AND_WRAP,
+    }
+}
+
+pub const fn stencil_face(f: StencilFace) -> vk::StencilFaceFlags {
+    match f {
+        StencilFace::Front => vk::StencilFaceFlags::FRONT,
+        StencilFace::Back => vk::StencilFaceFlags::BACK,
+    }
+}
+
+pub const fn cull_mode(c: CullMode) -> vk::CullModeFlags {
+    match c {
+        CullMode::None => vk::CullModeFlags::NONE,
+        CullMode::Front => vk::CullModeFlags::FRONT,
+        CullMode::Back => vk::CullModeFlags::BACK,
+        CullMode::FrontAndBack => vk::CullModeFlags::FRONT_AND_BACK,
+    }
+}
+
+pub const fn front_face(f: FrontFace) -> vk::FrontFace {
+    match f {
+        FrontFace::Clockwise => vk::FrontFace::CLOCKWISE,
+        FrontFace::CounterClockwise => vk::FrontFace::COUNTER_CLOCKWISE,
+    }
+}
+
+pub const fn swizzle(s: Swizzle) -> vk::ComponentSwizzle {
+    match s {
+        Swizzle::Zero => vk::ComponentSwizzle::ZERO,
+        Swizzle::One => vk::ComponentSwizzle::ONE,
+        Swizzle::R => vk::ComponentSwizzle::R,
+        Swizzle::G => vk::ComponentSwizzle::G,
+        Swizzle::B => vk::ComponentSwizzle::B,
+        Swizzle::A => vk::ComponentSwizzle::A,
+    }
+}
+
+pub const fn components(s: [Swizzle; 4]) -> vk::ComponentMapping {
+    vk::ComponentMapping { r: swizzle(s[0]), g: swizzle(s[1]), b: swizzle(s[2]), a: swizzle(s[3]) }
+}
+
+pub const fn address_mode(a: AddressMode) -> vk::SamplerAddressMode {
+    match a {
+        AddressMode::Repeat => vk::SamplerAddressMode::REPEAT,
+        AddressMode::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        AddressMode::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        AddressMode::MirrorClampToEdge => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        AddressMode::ClampToBorder => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+    }
+}
+
+pub const fn filter(f: Filter) -> vk::Filter {
+    match f {
+        Filter::Nearest => vk::Filter::NEAREST,
+        Filter::Linear => vk::Filter::LINEAR,
+    }
+}
+
+pub const fn mip_filter(f: Filter) -> vk::SamplerMipmapMode {
+    match f {
+        Filter::Nearest => vk::SamplerMipmapMode::NEAREST,
+        Filter::Linear => vk::SamplerMipmapMode::LINEAR,
+    }
+}
+
+pub const fn border_color(b: BorderColor) -> vk::BorderColor {
+    match b {
+        BorderColor::TransparentBlack => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        BorderColor::OpaqueBlack => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        BorderColor::OpaqueWhite => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+    }
+}
+
+/// A sampler (`vkCreateSampler`).
+pub type Sampler = vk::Sampler;
+
+pub fn create_sampler(d: &SamplerDesc) -> Result<Sampler, String> {
+    let ci = vk::SamplerCreateInfo::default()
+        .mag_filter(filter(d.mag))
+        .min_filter(filter(d.min))
+        .mipmap_mode(mip_filter(d.mip))
+        .address_mode_u(address_mode(d.address[0]))
+        .address_mode_v(address_mode(d.address[1]))
+        .address_mode_w(address_mode(d.address[2]))
+        .mip_lod_bias(d.lod_bias)
+        .anisotropy_enable(d.anisotropy.is_some())
+        .max_anisotropy(d.anisotropy.unwrap_or(1.0))
+        .compare_enable(d.compare.is_some())
+        .compare_op(compare_op(d.compare.unwrap_or(CompareOp::Never)))
+        .min_lod(d.min_lod)
+        .max_lod(d.max_lod)
+        .border_color(border_color(d.border))
+        .unnormalized_coordinates(false);
+    unsafe { crate::gpu::vk::ctx().device.create_sampler(&ci, None) }.map_err(|e| format!("sampler: {e}"))
 }
 
 #[cfg(test)]

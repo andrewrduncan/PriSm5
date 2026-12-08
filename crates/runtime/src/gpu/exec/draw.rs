@@ -441,68 +441,68 @@ fn f32r(v: u32) -> f32 {
 }
 
 /// CB_BLENDn_CONTROL blend factor.
-fn blend_factor(f: u32) -> vk::BlendFactor {
-    use vk::BlendFactor as B;
+fn blend_factor(f: u32) -> hal::BlendFactor {
+    use hal::BlendFactor as B;
     match f {
-        0 => B::ZERO,
-        1 => B::ONE,
-        2 => B::SRC_COLOR,
-        3 => B::ONE_MINUS_SRC_COLOR,
-        4 => B::SRC_ALPHA,
-        5 => B::ONE_MINUS_SRC_ALPHA,
-        6 => B::DST_ALPHA,
-        7 => B::ONE_MINUS_DST_ALPHA,
-        8 => B::DST_COLOR,
-        9 => B::ONE_MINUS_DST_COLOR,
-        10 => B::SRC_ALPHA_SATURATE,
-        13 => B::CONSTANT_COLOR,
-        14 => B::ONE_MINUS_CONSTANT_COLOR,
-        15 => B::SRC1_COLOR,
-        16 => B::ONE_MINUS_SRC1_COLOR,
-        17 => B::SRC1_ALPHA,
-        18 => B::ONE_MINUS_SRC1_ALPHA,
-        19 => B::CONSTANT_ALPHA,
-        20 => B::ONE_MINUS_CONSTANT_ALPHA,
-        _ => B::ONE,
+        0 => B::Zero,
+        1 => B::One,
+        2 => B::SrcColor,
+        3 => B::OneMinusSrcColor,
+        4 => B::SrcAlpha,
+        5 => B::OneMinusSrcAlpha,
+        6 => B::DstAlpha,
+        7 => B::OneMinusDstAlpha,
+        8 => B::DstColor,
+        9 => B::OneMinusDstColor,
+        10 => B::SrcAlphaSaturate,
+        13 => B::ConstantColor,
+        14 => B::OneMinusConstantColor,
+        15 => B::Src1Color,
+        16 => B::OneMinusSrc1Color,
+        17 => B::Src1Alpha,
+        18 => B::OneMinusSrc1Alpha,
+        19 => B::ConstantAlpha,
+        20 => B::OneMinusConstantAlpha,
+        _ => B::One,
     }
 }
 
 /// CB_BLENDn_CONTROL combine function.
-fn blend_op(f: u32) -> vk::BlendOp {
+fn blend_op(f: u32) -> hal::BlendOp {
     match f {
-        1 => vk::BlendOp::SUBTRACT,
-        2 => vk::BlendOp::MIN,
-        3 => vk::BlendOp::MAX,
-        4 => vk::BlendOp::REVERSE_SUBTRACT,
-        _ => vk::BlendOp::ADD,
+        1 => hal::BlendOp::Subtract,
+        2 => hal::BlendOp::Min,
+        3 => hal::BlendOp::Max,
+        4 => hal::BlendOp::ReverseSubtract,
+        _ => hal::BlendOp::Add,
     }
 }
 
 /// DB_DEPTH_CONTROL ZFUNC / STENCILFUNC.
-fn compare_op(f: u32) -> vk::CompareOp {
+fn compare_op(f: u32) -> hal::CompareOp {
     match f & 7 {
-        0 => vk::CompareOp::NEVER,
-        1 => vk::CompareOp::LESS,
-        2 => vk::CompareOp::EQUAL,
-        3 => vk::CompareOp::LESS_OR_EQUAL,
-        4 => vk::CompareOp::GREATER,
-        5 => vk::CompareOp::NOT_EQUAL,
-        6 => vk::CompareOp::GREATER_OR_EQUAL,
-        _ => vk::CompareOp::ALWAYS,
+        0 => hal::CompareOp::Never,
+        1 => hal::CompareOp::Less,
+        2 => hal::CompareOp::Equal,
+        3 => hal::CompareOp::LessOrEqual,
+        4 => hal::CompareOp::Greater,
+        5 => hal::CompareOp::NotEqual,
+        6 => hal::CompareOp::GreaterOrEqual,
+        _ => hal::CompareOp::Always,
     }
 }
 
 /// DB_STENCIL_CONTROL operation (ONES/logic ops approximated).
-fn stencil_op(op: u32) -> vk::StencilOp {
+fn stencil_op(op: u32) -> hal::StencilOp {
     match op & 0xF {
-        1 => vk::StencilOp::ZERO,
-        3 | 4 => vk::StencilOp::REPLACE,
-        5 => vk::StencilOp::INCREMENT_AND_CLAMP,
-        6 => vk::StencilOp::DECREMENT_AND_CLAMP,
-        7 => vk::StencilOp::INVERT,
-        8 => vk::StencilOp::INCREMENT_AND_WRAP,
-        9 => vk::StencilOp::DECREMENT_AND_WRAP,
-        _ => vk::StencilOp::KEEP,
+        1 => hal::StencilOp::Zero,
+        3 | 4 => hal::StencilOp::Replace,
+        5 => hal::StencilOp::IncrementClamp,
+        6 => hal::StencilOp::DecrementClamp,
+        7 => hal::StencilOp::Invert,
+        8 => hal::StencilOp::IncrementWrap,
+        9 => hal::StencilOp::DecrementWrap,
+        _ => hal::StencilOp::Keep,
     }
 }
 
@@ -1766,11 +1766,11 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
             .collect();
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
         let topo = match key.topology_class {
-            0 => vk::PrimitiveTopology::POINT_LIST,
-            1 => vk::PrimitiveTopology::LINE_LIST,
-            _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+            0 => hal::Topology::PointList,
+            1 => hal::Topology::LineList,
+            _ => hal::Topology::TriangleList,
         };
-        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(if tess { vk::PrimitiveTopology::PATCH_LIST } else { topo });
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(hal::vulkan::topology(if tess { hal::Topology::PatchList } else { topo }));
         let tsi = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
         let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(key.depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
@@ -1787,12 +1787,12 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
                 let (asrc, af, ad) = if sep { ((b >> 16) & 0x1F, (b >> 21) & 7, (b >> 24) & 0x1F) } else { (cs, cf, cd) };
                 vk::PipelineColorBlendAttachmentState::default()
                     .blend_enable(enable)
-                    .src_color_blend_factor(blend_factor(cs))
-                    .dst_color_blend_factor(blend_factor(cd))
-                    .color_blend_op(blend_op(cf))
-                    .src_alpha_blend_factor(blend_factor(asrc))
-                    .dst_alpha_blend_factor(blend_factor(ad))
-                    .alpha_blend_op(blend_op(af))
+                    .src_color_blend_factor(hal::vulkan::blend_factor(blend_factor(cs)))
+                    .dst_color_blend_factor(hal::vulkan::blend_factor(blend_factor(cd)))
+                    .color_blend_op(hal::vulkan::blend_op(blend_op(cf)))
+                    .src_alpha_blend_factor(hal::vulkan::blend_factor(blend_factor(asrc)))
+                    .dst_alpha_blend_factor(hal::vulkan::blend_factor(blend_factor(ad)))
+                    .alpha_blend_op(hal::vulkan::blend_op(blend_op(af)))
                     .color_write_mask(vk::ColorComponentFlags::from_raw(key.masks[i] as u32))
             })
             .collect();
@@ -2634,14 +2634,14 @@ impl Exec {
         }
         let prim = cp.reg(Space::Uc, 0x242) & 0x3F;
         let (topology, class, rect) = match prim {
-            1 => (vk::PrimitiveTopology::POINT_LIST, 0u8, false),
-            2 => (vk::PrimitiveTopology::LINE_LIST, 1, false),
-            3 => (vk::PrimitiveTopology::LINE_STRIP, 1, false),
-            4 => (vk::PrimitiveTopology::TRIANGLE_LIST, 2, false),
-            5 => (vk::PrimitiveTopology::TRIANGLE_FAN, 2, false),
-            6 => (vk::PrimitiveTopology::TRIANGLE_STRIP, 2, false),
+            1 => (hal::Topology::PointList, 0u8, false),
+            2 => (hal::Topology::LineList, 1, false),
+            3 => (hal::Topology::LineStrip, 1, false),
+            4 => (hal::Topology::TriangleList, 2, false),
+            5 => (hal::Topology::TriangleFan, 2, false),
+            6 => (hal::Topology::TriangleStrip, 2, false),
             // Agc rect list (7, see PROVENANCE) and the hardware RECTLIST.
-            7 | 0x11 => (vk::PrimitiveTopology::TRIANGLE_LIST, 2, true),
+            7 | 0x11 => (hal::Topology::TriangleList, 2, true),
             p => return Err(format!("primitive type {p:#x} not supported (draw skipped)")),
         };
         let aa = reg(0x28BE0);
@@ -3743,33 +3743,27 @@ impl Exec {
                     }
                 }
                 let mode = reg(0x28814);
-                let mut cull = vk::CullModeFlags::NONE;
-                if mode & 1 != 0 && !rect {
-                    cull |= vk::CullModeFlags::FRONT;
+                let cull = hal::CullMode::new(mode & 1 != 0 && !rect, mode & 2 != 0 && !rect);
+                if dc.set(0, cull as u64) {
+                    c.device.cmd_set_cull_mode(cmd, hal::vulkan::cull_mode(cull));
                 }
-                if mode & 2 != 0 && !rect {
-                    cull |= vk::CullModeFlags::BACK;
-                }
-                if dc.set(0, cull.as_raw() as u64) {
-                    c.device.cmd_set_cull_mode(cmd, cull);
-                }
-                let front = if mode & 4 != 0 { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE };
-                if dc.set(1, front.as_raw() as u64) {
-                    c.device.cmd_set_front_face(cmd, front);
+                let front = if mode & 4 != 0 { hal::FrontFace::Clockwise } else { hal::FrontFace::CounterClockwise };
+                if dc.set(1, front as u64) {
+                    c.device.cmd_set_front_face(cmd, hal::vulkan::front_face(front));
                 }
                 // (A tessellation pipeline's draws are patches, `TESS_PIPELINES`.)
                 let tess = c.bary_tess && TESS_PIPELINES.lock().contains(&vk::Handle::as_raw(pipeline));
                 let restart = reg(0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) && a.index.is_some();
-                if tess && (topology != vk::PrimitiveTopology::TRIANGLE_LIST || restart) {
+                if tess && (topology != hal::Topology::TriangleList || restart) {
                     let n = TESS_NON_LIST.fetch_add(1, Ordering::Relaxed);
                     if n.is_power_of_two() {
                         crate::warn!("draw: {} draws needing per-vertex values over {topology:?} (restart {restart}) drawn as patches", n + 1);
                     }
                 }
-                let topology = if tess { vk::PrimitiveTopology::PATCH_LIST } else { topology };
+                let topology = if tess { hal::Topology::PatchList } else { topology };
                 let restart = restart && !tess;
-                if dc.set(2, topology.as_raw() as u64) {
-                    c.device.cmd_set_primitive_topology(cmd, topology);
+                if dc.set(2, topology as u64) {
+                    c.device.cmd_set_primitive_topology(cmd, hal::vulkan::topology(topology));
                 }
                 if dc.set(3, restart as u64) {
                     c.device.cmd_set_primitive_restart_enable(cmd, restart);
@@ -3790,18 +3784,18 @@ impl Exec {
                 let eq_bias = equal_bias().filter(|_| z_test && !z_write && (dctl >> 4) & 7 == 2);
                 let reversed = f32r(reg(0x2802C)) == 0.0;
                 let zop = match eq_bias {
-                    Some(b) if b.is_infinite() => vk::CompareOp::ALWAYS,
+                    Some(b) if b.is_infinite() => hal::CompareOp::Always,
                     Some(_) => {
                         if reversed {
-                            vk::CompareOp::GREATER_OR_EQUAL
+                            hal::CompareOp::GreaterOrEqual
                         } else {
-                            vk::CompareOp::LESS_OR_EQUAL
+                            hal::CompareOp::LessOrEqual
                         }
                     }
                     None => compare_op(dctl >> 4),
                 };
-                if dc.set(7, zop.as_raw() as u64) {
-                    c.device.cmd_set_depth_compare_op(cmd, zop);
+                if dc.set(7, zop as u64) {
+                    c.device.cmd_set_depth_compare_op(cmd, hal::vulkan::compare_op(zop));
                 }
                 let eq_bias = eq_bias.filter(|b| b.is_finite());
                 if dc.set(8, 0) {
@@ -3813,16 +3807,16 @@ impl Exec {
                 let back = dctl & (1 << 7) != 0;
                 let ffunc = compare_op(dctl >> 8);
                 let bfunc = if back { compare_op(dctl >> 20) } else { ffunc };
-                let sop = |w: u32, f: vk::CompareOp| (stencil_op(w), stencil_op(w >> 4), stencil_op(w >> 8), f);
-                let pack = |o: (vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp)| (o.0.as_raw() as u64) | (o.1.as_raw() as u64) << 16 | (o.2.as_raw() as u64) << 32 | (o.3.as_raw() as u64) << 48;
+                let sop = |w: u32, f: hal::CompareOp| (stencil_op(w), stencil_op(w >> 4), stencil_op(w >> 8), f);
+                let pack = |o: (hal::StencilOp, hal::StencilOp, hal::StencilOp, hal::CompareOp)| (o.0 as u64) | (o.1 as u64) << 16 | (o.2 as u64) << 32 | (o.3 as u64) << 48;
                 let fo = sop(sctl, ffunc);
                 if dc.set(10, pack(fo)) {
-                    c.device.cmd_set_stencil_op(cmd, vk::StencilFaceFlags::FRONT, fo.0, fo.1, fo.2, fo.3);
+                    c.device.cmd_set_stencil_op(cmd, vk::StencilFaceFlags::FRONT, hal::vulkan::stencil_op(fo.0), hal::vulkan::stencil_op(fo.1), hal::vulkan::stencil_op(fo.2), hal::vulkan::compare_op(fo.3));
                 }
                 let bs = if back { sctl >> 12 } else { sctl };
                 let bo = sop(bs, bfunc);
                 if dc.set(11, pack(bo)) {
-                    c.device.cmd_set_stencil_op(cmd, vk::StencilFaceFlags::BACK, bo.0, bo.1, bo.2, bo.3);
+                    c.device.cmd_set_stencil_op(cmd, vk::StencilFaceFlags::BACK, hal::vulkan::stencil_op(bo.0), hal::vulkan::stencil_op(bo.1), hal::vulkan::stencil_op(bo.2), hal::vulkan::compare_op(bo.3));
                 }
                 let rb = if back { refm_bf } else { refm };
                 for (slot, face, v) in [
@@ -5234,3 +5228,4 @@ pub(super) fn draw_diff_line() -> String {
         v[0], v[1], v[2], v[3], v[4], c[0], c[1], c[2], c[3], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
     )
 }
+
