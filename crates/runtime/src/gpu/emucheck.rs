@@ -86,11 +86,17 @@ fn cs_addr(cp: &Cp) -> u64 {
     ((cp.reg(Space::Sh, 0x20C) as u64) | ((cp.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8
 }
 
+/// Dispatches checked per shader: `DS_EMU_CHECK_N` (default 3).
+fn checks_per_shader() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_EMU_CHECK_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
+}
+
 /// Whether this dispatch is to be checked.
 pub fn wanted(cp: &Cp) -> bool {
     let Some(c) = cfg() else { return false };
     let a = cs_addr(cp);
-    c.addrs.contains(&a) && DONE.lock().unwrap().get_or_insert_with(HashMap::new).get(&a).copied().unwrap_or(0) < 3
+    c.addrs.contains(&a) && DONE.lock().unwrap().get_or_insert_with(HashMap::new).get(&a).copied().unwrap_or(0) < checks_per_shader()
 }
 
 /// A CPU copy of an image (mip 0, layer 0) in its Vulkan format.
@@ -240,6 +246,28 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
                     if n > 0 && super::cp::guest_readable(v.base, n) {
                         let bytes = unsafe { std::slice::from_raw_parts(v.base as *const u8, n as usize) }.to_vec();
                         let _ = std::fs::write(dir.join(format!("emucheck_{addr:x}_{k}_res{slot}_{:x}.bin", v.base)), bytes);
+                    }
+                }
+            }
+        }
+    }
+    // `DS_EMU_IMG_HASH=1`: each image the dispatch binds, as the GPU holds it before the dispatch
+    // runs: a hash of mip 0 and its share of zero bytes.
+    if let Ok(p) = prepared.as_ref() {
+        if std::env::var("DS_EMU_IMG_HASH").ok().as_deref() == Some("1") {
+            for (slot, r) in p.resources.iter().enumerate() {
+                if let super::shaders::Resolved::Image(ts) = r {
+                    match super::images::with(|im| im.snapshot_raw_level(ts, 0)) {
+                        Ok((data, w, h, _)) => {
+                            let hash = data.chunks(8).fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+                                let mut x = [0u8; 8];
+                                x[..c.len()].copy_from_slice(c);
+                                (h ^ u64::from_le_bytes(x)).wrapping_mul(0x100_0000_01b3)
+                            });
+                            let zero = data.iter().filter(|&&b| b == 0).count() as f64 / data.len().max(1) as f64;
+                            crate::info!("emu image: cs {addr:#x} slot {slot} {:#x} {w}x{h} hash {:08x} zero {:.1}%", ts.base, hash as u32, 100.0 * zero);
+                        }
+                        Err(e) => crate::info!("emu image: cs {addr:#x} slot {slot} {:#x}: {e}", ts.base),
                     }
                 }
             }
@@ -553,6 +581,69 @@ pub fn race_watch(cp: &Cp, initiator: u32) {
             }
         }
     }
+}
+
+/// `DS_SYNC_BEFORE=<shader>[,...]`: whether this dispatch is of one of those shaders.
+pub fn sync_before(cp: &Cp) -> bool {
+    static CFG: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let want = CFG.get_or_init(|| {
+        std::env::var("DS_SYNC_BEFORE").ok().map(|v| v.split([',', ';']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default()
+    });
+    !want.is_empty() && want.contains(&cs_addr(cp))
+}
+
+/// `DS_SYNC_AFTER=<shader>[,...]`: whether this dispatch is of one of those shaders (the
+/// queue's GPU work completes after it, before the command processor goes on).
+pub fn sync_after(cp: &Cp) -> bool {
+    static CFG: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let want = CFG.get_or_init(|| {
+        std::env::var("DS_SYNC_AFTER").ok().map(|v| v.split([',', ';']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default()
+    });
+    !want.is_empty() && want.contains(&cs_addr(cp))
+}
+
+/// `DS_RES_HASH=<shader>[,<shader>...]`: every dispatch of those compute shaders logs a hash of
+/// each buffer it reads, as recorded (no wait, no sync: timing is kept). Runs compared frame by
+/// frame show where their inputs first differ. Diagnostic only.
+pub fn res_hash(cp: &Cp, initiator: u32) {
+    static CFG: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let want = CFG.get_or_init(|| {
+        std::env::var("DS_RES_HASH").ok().map(|v| v.split([',', ';']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default()
+    });
+    if want.is_empty() {
+        return;
+    }
+    let addr = cs_addr(cp);
+    if !want.contains(&addr) {
+        return;
+    }
+    static SEQ: std::sync::Mutex<Option<HashMap<u64, u64>>> = std::sync::Mutex::new(None);
+    let n = {
+        let mut g = SEQ.lock().unwrap();
+        let c = g.get_or_insert_with(HashMap::new).entry(addr).or_insert(0);
+        *c += 1;
+        *c
+    };
+    let Ok(p) = super::shaders::prepare_compute(cp, initiator & (1 << 15) == 0) else { return };
+    let mut parts = Vec::new();
+    for (i, r) in p.resources.iter().enumerate() {
+        if let super::shaders::Resolved::Buffer(v) = r {
+            if !p.tr.plan.resources[i].read {
+                continue;
+            }
+            let size = v.byte_size().unwrap_or(0).min(64 << 20);
+            if size > 0 && super::cp::guest_readable(v.base, size) {
+                let s = unsafe { std::slice::from_raw_parts(v.base as *const u8, size as usize) };
+                let h = s.chunks(8).fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+                    let mut w = [0u8; 8];
+                    w[..c.len()].copy_from_slice(c);
+                    (h ^ u64::from_le_bytes(w)).wrapping_mul(0x100_0000_01b3)
+                });
+                parts.push(format!("r{i}:{:08x}", h as u32));
+            }
+        }
+    }
+    crate::info!("res hash: cs {addr:#x} #{n} {}", parts.join(" "));
 }
 
 /// `DS_RACE_CHECK=<shader>`: when that compute shader is dispatched, hashes

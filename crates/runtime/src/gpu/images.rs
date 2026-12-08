@@ -4368,6 +4368,11 @@ impl Images {
         self.one_shot_after(None, f)
     }
 
+    /// An empty `one_shot` (diagnosis, `DS_SYNC_AFTER_WAIT=2`).
+    pub fn one_shot_empty(&mut self) {
+        self.one_shot(|_| {})
+    }
+
     /// `one_shot` after the copy queue's timeline reaches `wait` (semaphore,
     /// value) when given.
     fn one_shot_after(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
@@ -6957,6 +6962,7 @@ impl Images {
             if changed {
                 self.reuploads += 1;
                 self.report(format!("texture {:#x} {}x{} re-uploaded (CPU write)", t.base, t.width, t.height));
+                trace_reupload(t, "CPU write (hash)", frame, changed_pages.len(), !self.map[&key].gpu_parts.is_empty());
                 REUPLOAD_CAUSE.with(|c| c.set(4));
                 // (`DS_SKIP_REUPLOADS`: timing only, the image keeps its contents.)
                 let r = if pages_mode {
@@ -6973,6 +6979,7 @@ impl Images {
             // Re-armed first: writes during the upload mark it dirty again.
             super::track::rearm(region);
             self.reuploads += 1;
+            trace_reupload(t, &format!("dirty {why:?}"), frame, parts.as_ref().map_or(0, |p| p.len()), !self.map[&key].gpu_parts.is_empty());
             if self.reuploads <= 12 {
                 crate::info!(
                     "images: re-upload of {:#x} ({}x{}x{} format {} type {} sw_mode {} levels {} key {:?}): {why:?}",
@@ -8713,3 +8720,13 @@ mod refresh_completion_tests {
     }
 }
 
+
+/// `DS_TRACE_REUPLOADS=1` (diagnosis): every re-upload of a texture of at least 1920x1080, logged
+/// (the `report` warnings name each texture once).
+fn trace_reupload(t: &Tsharp, why: &str, frame: u64, parts: usize, gpu_parts: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_TRACE_REUPLOADS").ok().as_deref() == Some("1")) || t.width < 1920 {
+        return;
+    }
+    crate::info!("reupload trace: {:#x} {}x{} frame {frame}: {why}, {parts} part(s), gpu parts {gpu_parts}", t.base, t.width, t.height);
+}
