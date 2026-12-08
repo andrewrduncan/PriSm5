@@ -3626,6 +3626,60 @@ fn import_span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
     import_span_win(base, size, 0)
 }
 
+/// One import window per guest page (`DS_IMPORT_UNION`, on by default): an import over listed
+/// windows covers them all and replaces those it contains (`import_once`, `retire_contained`).
+fn import_union() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_IMPORT_UNION").ok().as_deref() != Some("0"))
+}
+
+/// Windows imported over the same pages before one (start..end, the last listed) that
+/// contains them: replaced by it, dropped as cold windows are (`drop_cold_imports`; their pages
+/// are mapped by the new window, which covers them: `reimport_dropped` buries them once no
+/// recorded work can use them). Takes the list's lock.
+fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, start: u64, end: u64) {
+    let last = g.len().saturating_sub(1);
+    let mut chosen: Vec<usize> = (0..last).filter(|&i| g[i].valid && start <= g[i].start && g[i].end <= end).collect();
+    if chosen.is_empty() {
+        return;
+    }
+    chosen.sort_unstable_by(|a, b| b.cmp(a));
+    let dead: Vec<Span> = chosen.into_iter().map(|i| g.swap_remove(i)).collect();
+    // The windows still listed over a dropped one's pages (the new one among them) map them.
+    let mut covers: Vec<Vec<(u64, u64)>> = Vec::with_capacity(dead.len());
+    for d in &dead {
+        let mut c = Vec::new();
+        for v in g.iter().filter(|v| v.valid && v.start < d.end && d.start < v.end) {
+            super::pagetable::map(v.start, v.end - v.start, hal::buffer_address(v.buffer));
+            c.push((v.start, v.end));
+        }
+        covers.push(c);
+    }
+    DROP_GEN.fetch_add(1, Ordering::AcqRel);
+    CACHE_GEN.fetch_add(1, Ordering::AcqRel);
+    drop(g);
+    UNION_RETIRED.fetch_add(dead.len() as u64, Ordering::Relaxed);
+    if import_log() {
+        for d in &dead {
+            crate::info!("gpu: import window {:#x}..{:#x} replaced by {start:#x}..{end:#x} (one window per page)", d.start, d.end);
+        }
+    }
+    let ranges_dead: Vec<Reimport> = dead.iter().zip(covers).map(|(d, covered)| Reimport { start: d.start, end: d.end, buffer: d.buffer, covered }).collect();
+    {
+        let mut gy = GRAVEYARD.lock();
+        gy.extend(dead.into_iter().map(|mut span| {
+            span.valid = false;
+            hal::note_gpu_dropped(span.buffer);
+            Dead { span, generation: u64::MAX, seq: None, held: true }
+        }));
+        GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
+    }
+    reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, false);
+}
+
+/// Import windows replaced by a window over them (`retire_contained`).
+static UNION_RETIRED: AtomicU64 = AtomicU64::new(0);
+
 /// `import_span` in windows of `window` bytes (0: the usual ones).
 #[track_caller]
 fn import_span_win(base: u64, size: u64, window: u64) -> Option<(hal::Buffer, u64, u64)> {
@@ -3690,7 +3744,22 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
     } else {
         window_bytes()
     };
-    let (lo, hi) = (base & !(window - 1), (base + size).next_multiple_of(window));
+    let (mut lo, mut hi) = (base & !(window - 1), (base + size).next_multiple_of(window));
+    // One window per guest page (`import_union`): the new window covers every listed window it
+    // overlaps, and replaces those it contains (below). Two windows over the same pages are two
+    // buffers to the GPU: a write through one and a read through the other in one command
+    // buffer were not ordered by the barriers between them (Bink's decode on Apple GPUs read
+    // stale block data, at random by which window each binding found first, 2026-12-08).
+    let union = import_union() && window == window_bytes();
+    if union {
+        loop {
+            let (l, h) = spans_read().iter().filter(|s| s.valid && s.start < hi && lo < s.end).fold((lo, hi), |(l, h), s| (l.min(s.start), h.max(s.end)));
+            if (l, h) == (lo, hi) {
+                break;
+            }
+            (lo, hi) = (l, h);
+        }
+    }
     let me = loop {
         if let Some(s) = spans_read().iter().find(|s| s.valid && s.start <= base && base + size <= s.end) {
             return Some(Some((s.buffer, s.start, s.end)));
@@ -3821,7 +3890,13 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
                 used_at: AtomicU64::new(u64::MAX),
             });
             super::pagetable::map(start, end - start, va);
-            drop(g);
+            // The windows it contains leave the list (`import_union`): later bindings find this
+            // one; work recorded with them keeps them until it completes (the graveyard).
+            if union {
+                retire_contained(g, start, end);
+            } else {
+                drop(g);
+            }
             if let Some(p) = super::fe2::traced(start, end) {
                 super::fe2::trace_event(p, &format!("an import window over it made: {start:#x}..{end:#x}"));
             }
