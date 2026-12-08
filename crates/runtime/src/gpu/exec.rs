@@ -17808,6 +17808,11 @@ impl Exec {
         self.barrier();
     }
 
+    /// Blocks until this queue's submitted batches completed (diagnosis).
+    pub fn wait_own(&self) {
+        wait_done(self.last_seq);
+    }
+
     /// Submits recorded work and waits for all of this queue's GPU work and
     /// deferred effects.
     #[track_caller]

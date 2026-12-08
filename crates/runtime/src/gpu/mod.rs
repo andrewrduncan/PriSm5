@@ -3315,6 +3315,12 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
             if bink && (w.len() != 277 || LISTED.load(Ordering::Relaxed) == 0) && LISTED.fetch_add(1, Ordering::Relaxed) < 10 {
                 crate::info!("submit trace: #{index} packets: {}", pm4_summary(w));
             }
+            // Every Bink decode: its waits and label writes (the frame order it is submitted in).
+            if bink {
+                let sum = pm4_summary(w);
+                let sync: Vec<&str> = sum.split(' ').filter(|p| p.contains("wait") || p.contains("wd[")).collect();
+                crate::info!("bink submit #{index} {} dw: {}", w.len(), sync.join(" "));
+            }
         }
     }
     if queue_id == GFX && snap_range().is_some() {

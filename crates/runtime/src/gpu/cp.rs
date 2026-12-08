@@ -7020,6 +7020,15 @@ impl Cp {
                         }
                     }
                     super::emucheck::race_check(self, p(3));
+                    super::emucheck::res_hash(self, p(3));
+                    // `DS_SYNC_BEFORE=<shader>[,...]` (diagnosis): this queue's earlier GPU work and
+                    // deferred effects complete before each dispatch of those shaders.
+                    if super::emucheck::sync_before(self) {
+                        self.sync();
+                        if std::env::var("DS_SYNC_AFTER_WAIT").ok().as_deref() == Some("2") {
+                            super::images::with(|im| im.one_shot_empty());
+                        }
+                    }
                     super::emucheck::race_watch(self, p(3));
                     // DS_EMU_CHECK: interpret a sample of the groups first.
                     let check = if super::exec::enabled() && super::emucheck::wanted(self) {
@@ -7028,7 +7037,22 @@ impl Cp {
                     } else {
                         None
                     };
+                    let after = super::emucheck::sync_after(self);
                     self.dispatch([p(0), p(1), p(2)], p(3));
+                    if after {
+                        self.sync();
+                        // (`DS_SYNC_AFTER_WAIT=1`: and waits for that work to complete.)
+                        match std::env::var("DS_SYNC_AFTER_WAIT").ok().as_deref() {
+                            Some("1") => {
+                                if let Some(e) = self.exec.as_ref() {
+                                    e.wait_own();
+                                }
+                            }
+                            // (2: an empty one-shot on the main queue, waited for under the cache's lock.)
+                            Some("2") => super::images::with(|im| im.one_shot_empty()),
+                            _ => {}
+                        }
+                    }
                     if let Some(c) = check {
                         self.sync();
                         super::emucheck::compare(c);

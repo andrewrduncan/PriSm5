@@ -2052,7 +2052,10 @@ impl<'a> T<'a> {
             self.warn(format!("{pc:#x}: LDS access in divergent code is not ordered across lanes"));
             return Ok(());
         }
-        let need = if write { self.lds_state != 0 } else { self.lds_state & 2 != 0 };
+        // `DS_LDS_BARRIERS=1` (diagnosis): a barrier before every LDS access, whatever came before.
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let all = *ALL.get_or_init(|| std::env::var("DS_LDS_BARRIERS").ok().as_deref() == Some("1"));
+        let need = all || if write { self.lds_state != 0 } else { self.lds_state & 2 != 0 };
         if need {
             self.workgroup_barrier()?;
         }
