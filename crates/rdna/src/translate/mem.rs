@@ -2511,8 +2511,9 @@ fn int_coord(tr: &mut T, idim: ImageDim, rdim: ImageDim, cs: Vec<Word>) -> R<Wor
 fn ms_fetch(tr: &mut T, image: Word, coord: Word, arrayed: bool, res_ty: Word) -> R<Word> {
     let (f, i) = (tr.t.f32, tr.t.i32);
     let sty = if arrayed { tr.t.v3i } else { tr.t.v2i };
-    let size = e(tr.b.image_query_size(sty, None, image))?;
     let (zero, one) = (tr.i(0), tr.i(1));
+    // (Declared single-sampled, `mod.rs`: level 0 stands for sample 0.)
+    let size = e(tr.b.image_query_size_lod(sty, None, image, zero))?;
     let mut parts = Vec::new();
     for k in 0..2 {
         let n = e(tr.b.composite_extract(i, None, size, [k]))?;
@@ -2530,7 +2531,7 @@ fn ms_fetch(tr: &mut T, image: Word, coord: Word, arrayed: bool, res_ty: Word) -
         parts.push(e(tr.b.convert_f_to_s(i, None, r))?);
     }
     let ic = e(tr.b.composite_construct(sty, None, parts))?;
-    e(tr.b.image_fetch(res_ty, None, image, ic, Some(ImageOperands::SAMPLE), [Operand::IdRef(zero)]))
+    e(tr.b.image_fetch(res_ty, None, image, ic, Some(ImageOperands::LOD), [Operand::IdRef(zero)]))
 }
 
 /// Cube coordinates (s+1.5, t+1.5, face) -> direction vector.
@@ -2711,8 +2712,9 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 };
                 e(tr.b.image_read(res_ty, None, img, coord, None, []))?
             } else if matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
-                let s = tr.i(0);
-                e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::SAMPLE), [Operand::IdRef(s)]))?
+                // (Single-sampled on the host: level 0 for sample 0.)
+                let l = tr.i(0);
+                e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::LOD), [Operand::IdRef(l)]))?
             } else {
                 let lod = if name == "image_load_mip" {
                     let v = ad.take_int(tr, a16)?;
@@ -2826,7 +2828,13 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 _ => (3, tr.t.v3i),
             };
             let ms = matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray);
-            let size = if storage || ms { e(tr.b.image_query_size(sty, None, image))? } else { e(tr.b.image_query_size_lod(sty, None, image, lod))? };
+            // (Multisampled resources are single-sampled host images: their level 0.)
+            let size = if storage {
+                e(tr.b.image_query_size(sty, None, image))?
+            } else {
+                let lod = if ms { tr.i(0) } else { lod };
+                e(tr.b.image_query_size_lod(sty, None, image, lod))?
+            };
             let levels = if storage || ms { tr.i(1) } else { e(tr.b.image_query_levels(tr.t.i32, None, image))? };
             // 1D images are 2D on the host: 1D arrays report (width, layers).
             let order: [u32; 3] = if rdim == ImageDim::D1Array { [0, 2, 1] } else { [0, 1, 2] };
@@ -3270,7 +3278,13 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     let mut mask = ImageOperands::NONE;
     let explicit;
     if let (Some((dx, dy)), false) = (&derivs, cube) {
-        let (vty, dx, dy) = if gdims == 1 {
+        let (vty, dx, dy) = if rdim == ImageDim::D3 && gdims < 3 {
+            // A 3D resource sampled by a 1D or 2D instruction (as its coordinates): the
+            // gradients the image's three axes take, zero along the ones the instruction lacks.
+            let z = tr.f(0.0);
+            let pad = |g: &Vec<Word>| g.iter().copied().chain(std::iter::repeat(z)).take(3).collect::<Vec<_>>();
+            (tr.t.v3f, pad(dx), pad(dy))
+        } else if gdims == 1 {
             // 1D images are 2D on the host: zero y gradient.
             let z = tr.f(0.0);
             (tr.t.v2f, vec![dx[0], z], vec![dy[0], z])

@@ -3066,8 +3066,11 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                     ImageDim::Cube => (spirv::Dim::DimCube, 0, 0),
                     ImageDim::CubeArray => (spirv::Dim::DimCube, 1, 0),
                     ImageDim::D1Array | ImageDim::D2Array => (spirv::Dim::Dim2D, 1, 0),
-                    ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0, 1),
-                    ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1, 1),
+                    // (Multisampled resources are single-sampled images on the host: the runtime
+                    // makes no multisampled image, and a multisampled declaration never matched
+                    // the image bound. Sample fetches read level 0, `mem::ms_fetch`.)
+                    ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0, 0),
+                    ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1, 0),
                 };
                 let storage = r.written;
                 let mips = storage && spec.mip_views && mip_res.contains(&i);
