@@ -1145,23 +1145,12 @@ struct Pipe {
     pipeline: hal::Pipeline,
     layout: hal::PipelineLayout,
     set_layout: hal::BindLayout,
-    /// The set layout is a push descriptor layout (`push_layout`): commands
+    /// The set layout is a push descriptor layout (the backend's `build_compute`/`build_graphics`): commands
     /// push their descriptors instead of allocating, writing and binding a
     /// set.
     push: bool,
 }
 
-/// Whether a set layout with these bindings is made a push descriptor
-/// layout (`tune::push_desc`, all its descriptors within the device's
-/// maxPushDescriptors; image tables alone are 64), and its create flags.
-fn push_layout(bindings: &[vk::DescriptorSetLayoutBinding], push_mode: bool) -> (bool, vk::DescriptorSetLayoutCreateFlags) {
-    let n: u32 = bindings.iter().map(|b| b.descriptor_count).sum();
-    if push_mode && n <= ctx().max_push {
-        (true, vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-    } else {
-        (false, vk::DescriptorSetLayoutCreateFlags::empty())
-    }
-}
 
 /// Whether a pipeline of these stages gets a push descriptor layout: the
 /// switch on and all their descriptors within maxPushDescriptors.
@@ -4682,7 +4671,7 @@ pub(super) fn store_compute_pipeline(tr: &super::shaders::Translated) -> Result<
 pub(crate) static EXTRA_PIPE_FLAGS: AtomicU64 = AtomicU64::new(0);
 
 /// Creates a compute pipeline (and its layouts) for a translated shader
-/// (`push_mode`: a push descriptor layout if it fits, `push_layout`; with
+/// (`push_mode`: a push descriptor layout if it fits, the backend's `build_compute`/`build_graphics`; with
 /// `cache_key`, through that key's pipeline cache file).
 fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: Option<u64>, program_hash: Option<u64>) -> Result<Pipe, String> {
     build_compute_pipeline(out, push_mode, cache_key, program_hash, None)
@@ -4690,7 +4679,7 @@ fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: O
 
 fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: Option<u64>, program_hash: Option<u64>, temporary: Option<&std::cell::Cell<Option<fastpipe::FirstBuildTiming>>>) -> Result<Pipe, String> {
     let bindings: Vec<hal::BindingDesc> = descriptor_bindings(out).map(|b| hal::BindingDesc { binding: b.binding, kind: descriptor_type(b.kind), count: binding_count(b.kind), stages: hal::ShaderStages::COMPUTE }).collect();
-    // (The SGPR data offset, 4 bytes, when the program reads it: `sgpr_pc_ranges`.)
+    // (The SGPR data offset, 4 bytes, when the program reads it: the push constant range passed to the backend.)
     let pc = [hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 }];
     let push_constants: &[hal::PushRange] = if out.sgpr_pc.is_some() { &pc } else { &[] };
     let b = hal::build_compute(&hal::ComputeBuild { spirv: &out.spirv, bindings: &bindings, push_mode, push_constants, cache_key, program_hash, temporary })?;
@@ -6638,21 +6627,9 @@ impl Bound {
     }
 }
 
-/// The push constant range of a pipeline layout whose stages read their
-/// SGPR data offset from it (`Spec::sgpr_pc`): one dword per stage (a
-/// draw's vertex and pixel stages, `sgpr_pc_offset`).
-fn sgpr_pc_ranges(stages: vk::ShaderStageFlags, used: bool) -> &'static [vk::PushConstantRange] {
-    const GFX: [vk::PushConstantRange; 1] = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw()), offset: 0, size: 8 }];
-    const CS: [vk::PushConstantRange; 1] = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 }];
-    match (used, stages == vk::ShaderStageFlags::COMPUTE) {
-        (false, _) => &[],
-        (true, true) => &CS,
-        (true, false) => &GFX,
-    }
-}
 
 /// Pushes the SGPR data offsets of a command's stages (`Spec::sgpr_pc`;
-/// `layout` has `sgpr_pc_ranges` when one of them reads it).
+/// `layout` has the SGPR push constant range when one of them reads it).
 fn push_sgpr_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, compute: bool, bounds: &[Bound]) {
     let mut v = [0u32; 2];
     let mut any = false;
@@ -6665,7 +6642,7 @@ fn push_sgpr_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, compute: bo
     if !any {
         return;
     }
-    // (The ranges of `sgpr_pc_ranges`: compute 4 bytes, the vertex and pixel stages 8.)
+    // (The SGPR push constant ranges: compute 4 bytes, the vertex and pixel stages 8.)
     let (stages, n) = if compute { (hal::ShaderStages::COMPUTE, 4) } else { (hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, 8) };
     let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, n) };
     hal::Cmd::raw(cmd).push_constants(layout, stages, 0, bytes);

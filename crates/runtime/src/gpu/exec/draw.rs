@@ -1597,18 +1597,9 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
     Ok(keep_gfx_pipe(hkey, p))
 }
 
-fn set_layout_bindings(stages: &[(&super::super::shaders::Translated, vk::ShaderStageFlags)]) -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
-    let mut v = Vec::new();
-    for (tr, flags) in stages {
-        for b in super::descriptor_bindings(&tr.out) {
-            v.push(vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(hal::vulkan::descriptor_type(descriptor_type(b.kind))).descriptor_count(super::binding_count(b.kind)).stage_flags(*flags));
-        }
-    }
-    v
-}
 
 /// Creates a graphics pipeline for dynamic rendering (`push_mode`: a push
-/// descriptor layout if it fits, `push_layout`), through the pipeline cache
+/// descriptor layout if it fits, the backend's `build_compute`/`build_graphics`), through the pipeline cache
 /// file of `hkey`.
 /// Shader pairs graphics pipelines were created for (`GFX_REPEAT_PAIRS`).
 static GFX_PAIRS: parking_lot::Mutex<std::collections::BTreeSet<(u64, u64, Option<u32>, bool)>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
@@ -1701,210 +1692,101 @@ fn link_missing_vertex_outputs() {
 
 fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool) -> Result<Pipe, String> {
     let c = ctx();
-    // (A pipeline whose compile crashed this driver: refused before its layouts and modules are
-    // made, which a refusal inside `pcache::create_with` made and leaked at every draw.)
-    if crate::gpu::pcache::crashed_skip('g', hkey) {
-        return Err(format!("g{hkey:016x} left out: its compile crashed this graphics driver before (crashed.txt)"));
-    }
     let batch = if vs.0.out.batched { 1u32 << rdna::translate::BATCH_VARYING } else { 0 };
     let missing = if key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_none() {
         ps.map_or(0, |p| p.0.out.in_mask & !vs.0.out.param_mask & !batch)
     } else { 0 };
     let linked_vs = link_vertex_outputs(&vs.0.out.spirv, missing)?;
-    unsafe {
-        let mut stages_p = vec![(vs.0, vk::ShaderStageFlags::VERTEX)];
-        if let Some(p) = ps {
-            stages_p.push((p.0, vk::ShaderStageFlags::FRAGMENT));
+    // The stage programs: the vertex stage, a generated geometry stage (rect lists, or per-vertex
+    // values through a geometry or tessellation stages), the pixel stage.
+    let mut generated: Vec<(hal::StageKind, Vec<u32>, String)> = Vec::new();
+    if let Some(mask) = key.rect_gs {
+        generated.push((hal::StageKind::Geometry, rdna::translate::gs::rect_list_gs(vs.0.out.param_mask, mask), format!("rect-list gs {mask:#x}")));
+    } else if let Some((io, batch)) = bary_gs_of(key, vs, ps) {
+        let p = ps.expect("a pixel stage");
+        let name = format!("barycentric gs for ps {:#x}", p.1);
+        if c.bary_tess {
+            // (Metal through MoltenVK: the same inputs from tessellation stages, `gs::bary_tess`.)
+            let (tcs, tes) = rdna::translate::gs::bary_tess(vs.0.out.param_mask, p.0.out.in_mask, io, batch, bary_tess_ccw());
+            generated.push((hal::StageKind::TessControl, tcs, name.clone()));
+            generated.push((hal::StageKind::TessEval, tes, name));
+        } else {
+            generated.push((hal::StageKind::Geometry, rdna::translate::gs::bary_gs(vs.0.out.param_mask, p.0.out.in_mask, io, batch), name));
         }
-        let bindings = set_layout_bindings(&stages_p);
-        let (push, flags) = super::push_layout(&bindings, push_mode);
-        let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(|e| format!("set layout: {e}"))?;
-        let layouts = [set_layout];
-        let ranges = super::sgpr_pc_ranges(vk::ShaderStageFlags::VERTEX, vs.0.out.sgpr_pc.is_some() || ps.is_some_and(|p| p.0.out.sgpr_pc.is_some()));
-        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(ranges), None).map_err(|e| format!("pipeline layout: {e}"))?;
-        let module = |code: &[u32]| {
-            let t = std::time::Instant::now();
-            let m = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&super::module_code(code)), None).map_err(|e| format!("shader module: {e}"));
-            crate::gpu::pcache::note_module(t.elapsed().as_nanos() as u64);
-            m
-        };
-        let g = super::super::vk::creating(|| format!("vs {:#x}", vs.1));
-        let mut modules = vec![(vk::ShaderStageFlags::VERTEX, module(&linked_vs)?)];
-        drop(g);
-        super::super::vk::name_object(modules[0].1, &format!("vs {:#x}", vs.1));
-        if let Some(mask) = key.rect_gs {
-            modules.push((vk::ShaderStageFlags::GEOMETRY, module(&rdna::translate::gs::rect_list_gs(vs.0.out.param_mask, mask))?));
-            super::super::vk::name_object(modules[modules.len() - 1].1, &format!("rect-list gs {mask:#x}"));
-        } else if let Some((io, batch)) = bary_gs_of(key, vs, ps) {
-            let p = ps.expect("a pixel stage");
-            if c.bary_tess {
-                // (Metal: the same inputs from tessellation stages, `gs::bary_tess`.)
-                let (tcs, tes) = rdna::translate::gs::bary_tess(vs.0.out.param_mask, p.0.out.in_mask, io, batch, bary_tess_ccw());
-                modules.push((vk::ShaderStageFlags::TESSELLATION_CONTROL, module(&tcs)?));
-                modules.push((vk::ShaderStageFlags::TESSELLATION_EVALUATION, module(&tes)?));
-            } else {
-                modules.push((vk::ShaderStageFlags::GEOMETRY, module(&rdna::translate::gs::bary_gs(vs.0.out.param_mask, p.0.out.in_mask, io, batch))?));
-            }
-            super::super::vk::name_object(modules[modules.len() - 1].1, &format!("barycentric gs for ps {:#x}", p.1));
-        }
-        let tess = c.bary_tess && key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_some();
-        if let Some(p) = ps {
-            let g = super::super::vk::creating(|| format!("ps {:#x}", p.1));
-            modules.push((vk::ShaderStageFlags::FRAGMENT, module(&p.0.out.spirv)?));
-            drop(g);
-            super::super::vk::name_object(modules[modules.len() - 1].1, &format!("ps {:#x}", p.1));
-        }
-        let c32 = ctx();
-        let mut req32: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = modules.iter().map(|_| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32)).collect();
-        let stages: Vec<vk::PipelineShaderStageCreateInfo> = modules
-            .iter()
-            .zip(req32.iter_mut())
-            .map(|((s, m), r)| {
-                let st = vk::PipelineShaderStageCreateInfo::default().stage(*s).module(*m).name(c"main");
-                if c32.wants_subgroup32(*s) { st.push_next(r) } else { st }
-            })
-            .collect();
-        let vi = vk::PipelineVertexInputStateCreateInfo::default();
-        let topo = match key.topology_class {
-            0 => hal::Topology::PointList,
-            1 => hal::Topology::LineList,
-            _ => hal::Topology::TriangleList,
-        };
-        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(hal::vulkan::topology(if tess { hal::Topology::PatchList } else { topo }));
-        let tsi = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
-        let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(key.depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let ds = vk::PipelineDepthStencilStateCreateInfo::default();
-        let n = key.colors.iter().rposition(|&f| f != hal::Format::UNDEFINED.as_raw()).map(|i| i + 1).unwrap_or(0);
-        let formats: Vec<hal::Format> = key.colors[..n].iter().map(|&f| hal::Format::from_raw(f)).collect();
-        let atts: Vec<vk::PipelineColorBlendAttachmentState> = (0..n)
-            .map(|i| {
-                let b = key.blend[i];
-                let enable = b & (1 << 30) != 0 && formats[i] != hal::Format::UNDEFINED;
-                let sep = b & (1 << 29) != 0;
-                let (cs, cf, cd) = (b & 0x1F, (b >> 5) & 7, (b >> 8) & 0x1F);
-                let (asrc, af, ad) = if sep { ((b >> 16) & 0x1F, (b >> 21) & 7, (b >> 24) & 0x1F) } else { (cs, cf, cd) };
-                vk::PipelineColorBlendAttachmentState::default()
-                    .blend_enable(enable)
-                    .src_color_blend_factor(hal::vulkan::blend_factor(blend_factor(cs)))
-                    .dst_color_blend_factor(hal::vulkan::blend_factor(blend_factor(cd)))
-                    .color_blend_op(hal::vulkan::blend_op(blend_op(cf)))
-                    .src_alpha_blend_factor(hal::vulkan::blend_factor(blend_factor(asrc)))
-                    .dst_alpha_blend_factor(hal::vulkan::blend_factor(blend_factor(ad)))
-                    .alpha_blend_op(hal::vulkan::blend_op(blend_op(af)))
-                    .color_write_mask(vk::ColorComponentFlags::from_raw(key.masks[i] as u32))
-            })
-            .collect();
-        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
-        let dyns = [
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::LINE_WIDTH,
-            vk::DynamicState::DEPTH_BIAS,
-            vk::DynamicState::BLEND_CONSTANTS,
-            vk::DynamicState::STENCIL_COMPARE_MASK,
-            vk::DynamicState::STENCIL_WRITE_MASK,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::CULL_MODE,
-            vk::DynamicState::FRONT_FACE,
-            vk::DynamicState::PRIMITIVE_TOPOLOGY,
-            vk::DynamicState::DEPTH_TEST_ENABLE,
-            vk::DynamicState::DEPTH_WRITE_ENABLE,
-            vk::DynamicState::DEPTH_COMPARE_OP,
-            vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
-            vk::DynamicState::STENCIL_TEST_ENABLE,
-            vk::DynamicState::STENCIL_OP,
-            vk::DynamicState::DEPTH_BIAS_ENABLE,
-            vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
-            vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
-        ];
-        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
-        let depth = hal::Format::from_raw(key.depth);
-        let vk_formats: Vec<vk::Format> = formats.iter().map(|&f| hal::vulkan::format(f)).collect();
-        let vk_depth = hal::vulkan::format(depth);
-        let mut rinfo = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&vk_formats).depth_attachment_format(vk_depth);
-        if images::has_stencil(depth) {
-            rinfo = rinfo.stencil_attachment_format(vk_depth);
-        }
-        let gpci = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vi)
-            .input_assembly_state(&ia)
-            .tessellation_state(&tsi)
-            .viewport_state(&vps)
-            .rasterization_state(&rs)
-            .multisample_state(&ms)
-            .depth_stencil_state(&ds)
-            .color_blend_state(&cb)
-            .dynamic_state(&dy)
-            .layout(layout)
-            .flags(crate::gpu::pstats::flags())
-            .push_next(&mut rinfo);
-        // (Through the pipeline store: its cache file, or its binaries,
-        // `pcache::create_with`.)
-        // (The code the binaries were made from: the stages' SPIR-V and what
-        // the rect-list geometry shader is made from.)
-        let fp = {
-            let gs = [key.rect_gs.unwrap_or(u32::MAX), vs.0.out.param_mask];
-            let ps_code: &[u32] = ps.map_or(&[], |p| p.0.out.spirv.as_slice());
-            // (The barycentric geometry shader's version and inputs: pipelines
-            // without one keep their fingerprints.)
-            match bary_gs_of(key, vs, ps) {
-                Some((_, batch)) => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code, &[BARY_GS_VERSION, batch as u32, if tess { 0x7e55_0001 | (bary_tess_ccw() as u32) << 8 } else { 0 }]]),
-                None => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code]),
-            }
-        };
-        let _crumb = crate::gpu::pcache::Crumb::set(
-            || format!("graphics pipeline g{hkey:016x}: vs {:#x} (translation {:016x}), ps {}, rect-list gs {:?}, barycentric gs {}", vs.1, vs.0.key, ps.map_or("none".to_string(), |p| format!("{:#x} (translation {:016x})", p.1, p.0.key)), key.rect_gs, bary_gs_of(key, vs, ps).is_some()),
-            || {
-                // (The modules as the driver gets them: `module_code`'s declaration included.)
-                let mut v = vec![("vs", super::module_code(&linked_vs).into_owned())];
-                if let Some(p) = ps {
-                    v.push(("ps", super::module_code(&p.0.out.spirv).into_owned()));
-                }
-                v
-            },
-        );
-        let r = crate::gpu::pcache::create_with('g', hkey, crate::gpu::pcache::creation_fingerprint(fp, &bindings, &ranges, flags, gpci.flags, c.subgroup32 & (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT)), |via| {
-            let mut gpci = gpci;
-            if via.fail_on_compile {
-                gpci = gpci.flags(gpci.flags | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
-            }
-            let mut f2 = crate::gpu::vk::pbin::creation_flags(gpci.flags, via.capture);
-            if via.capture || via.binaries.is_some() { gpci = gpci.push_next(&mut f2); }
-            let bi;
-            if let Some(b) = via.binaries {
-                bi = crate::gpu::vk::pbin::BinaryInfo { s_type: crate::gpu::vk::pbin::ST_BINARY_INFO, p_next: gpci.p_next, binary_count: b.len() as u32, p_binaries: b.as_ptr() };
-                gpci.p_next = &bi as *const crate::gpu::vk::pbin::BinaryInfo as *const std::ffi::c_void;
-            }
-            let _permit = crate::gpu::compile::driver_permit();
-            match c.device.create_graphics_pipelines(via.cache, &[gpci], None) {
-                Ok(v) => Ok(v[0]),
-                Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => Err(crate::gpu::pcache::COMPILE_REQUIRED.to_string()),
-                Err((_, e)) => Err(format!("graphics pipeline: {e}")),
-            }
-        });
-        for (_, m) in modules {
-            c.device.destroy_shader_module(m, None);
-        }
-        let pipeline = match r {
-            Ok(p) => p,
-            Err(e) => {
-                c.device.destroy_pipeline_layout(layout, None);
-                c.device.destroy_descriptor_set_layout(set_layout, None);
-                return Err(e);
-            }
-        };
-        if c.validation && missing != 0 {
-            crate::info!("vertex link: supplied mask {missing:#x} vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1));
-        }
-        crate::gpu::pstats::report(pipeline, &format!("vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1)));
-        if tess {
-            TESS_PIPELINES.lock().insert(vk::Handle::as_raw(pipeline));
-        }
-        Ok(Pipe { pipeline, layout, set_layout, push })
     }
+    let tess = c.bary_tess && key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_some();
+    let mut stages = vec![hal::GfxStage { kind: hal::StageKind::Vertex, spirv: &linked_vs, name: format!("vs {:#x}", vs.1) }];
+    stages.extend(generated.iter().map(|(k, code, name)| hal::GfxStage { kind: *k, spirv: code, name: name.clone() }));
+    if let Some(p) = ps {
+        stages.push(hal::GfxStage { kind: hal::StageKind::Fragment, spirv: &p.0.out.spirv, name: format!("ps {:#x}", p.1) });
+    }
+    let mut bindings: Vec<hal::BindingDesc> = Vec::new();
+    for (tr, st) in [(Some(vs.0), hal::ShaderStages::VERTEX), (ps.map(|p| p.0), hal::ShaderStages::FRAGMENT)] {
+        let Some(tr) = tr else { continue };
+        bindings.extend(super::descriptor_bindings(&tr.out).map(|b| hal::BindingDesc { binding: b.binding, kind: descriptor_type(b.kind), count: super::binding_count(b.kind), stages: st }));
+    }
+    // (The SGPR data offsets of both stages, 8 bytes, when either reads them: the push constant range passed to the backend.)
+    let pc = [hal::PushRange { stages: hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, offset: 0, size: 8 }];
+    let push_constants: &[hal::PushRange] = if vs.0.out.sgpr_pc.is_some() || ps.is_some_and(|p| p.0.out.sgpr_pc.is_some()) { &pc } else { &[] };
+    let n = key.colors.iter().rposition(|&f| f != hal::Format::UNDEFINED.as_raw()).map(|i| i + 1).unwrap_or(0);
+    let formats: Vec<hal::Format> = key.colors[..n].iter().map(|&f| hal::Format::from_raw(f)).collect();
+    let blend: Vec<hal::BlendState> = (0..n)
+        .map(|i| {
+            let b = key.blend[i];
+            let sep = b & (1 << 29) != 0;
+            let (cs, cf, cd) = (b & 0x1F, (b >> 5) & 7, (b >> 8) & 0x1F);
+            let (asrc, af, ad) = if sep { ((b >> 16) & 0x1F, (b >> 21) & 7, (b >> 24) & 0x1F) } else { (cs, cf, cd) };
+            hal::BlendState {
+                enable: b & (1 << 30) != 0 && formats[i] != hal::Format::UNDEFINED,
+                src_color: blend_factor(cs),
+                dst_color: blend_factor(cd),
+                color_op: blend_op(cf),
+                src_alpha: blend_factor(asrc),
+                dst_alpha: blend_factor(ad),
+                alpha_op: blend_op(af),
+                write_mask: key.masks[i],
+            }
+        })
+        .collect();
+    let topology_class = match key.topology_class {
+        0 => hal::Topology::PointList,
+        1 => hal::Topology::LineList,
+        _ => hal::Topology::TriangleList,
+    };
+    // (The code the stored pipeline is made from: the stages' SPIR-V and what the rect-list
+    // geometry stage is made from; with a barycentric stage, its version and inputs, so that
+    // pipelines without one keep their fingerprints.)
+    let code_fingerprint = {
+        let gs = [key.rect_gs.unwrap_or(u32::MAX), vs.0.out.param_mask];
+        let ps_code: &[u32] = ps.map_or(&[], |p| p.0.out.spirv.as_slice());
+        match bary_gs_of(key, vs, ps) {
+            Some((_, batch)) => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code, &[BARY_GS_VERSION, batch as u32, if tess { 0x7e55_0001 | (bary_tess_ccw() as u32) << 8 } else { 0 }]]),
+            None => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code]),
+        }
+    };
+    let describe = || format!("graphics pipeline g{hkey:016x}: vs {:#x} (translation {:016x}), ps {}, rect-list gs {:?}, barycentric gs {}", vs.1, vs.0.key, ps.map_or("none".to_string(), |p| format!("{:#x} (translation {:016x})", p.1, p.0.key)), key.rect_gs, bary_gs_of(key, vs, ps).is_some());
+    let b = hal::build_graphics(&hal::GfxBuild {
+        stages: &stages,
+        bindings: &bindings,
+        push_mode,
+        push_constants,
+        topology_class,
+        patches: tess,
+        depth_clamp: key.depth_clamp,
+        colors: &formats,
+        blend: &blend,
+        depth: hal::Format::from_raw(key.depth),
+        cache_key: hkey,
+        code_fingerprint,
+        describe: &describe,
+    })?;
+    if c.validation && missing != 0 {
+        crate::info!("vertex link: supplied mask {missing:#x} vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1));
+    }
+    if tess {
+        TESS_PIPELINES.lock().insert(vk::Handle::as_raw(b.pipeline));
+    }
+    Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push })
 }
 
 /// Pixel shaders whose draws are limited to one pixel (control `tiny`), and

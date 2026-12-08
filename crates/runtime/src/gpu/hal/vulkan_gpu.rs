@@ -170,6 +170,9 @@ impl GpuBackend for Vulkan {
     fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout>, String> {
         build_compute(b)
     }
+    fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout>, String> {
+        build_graphics(b)
+    }
     fn destroy_pipeline(p: vk::Pipeline) {
         unsafe { ctx().device.destroy_pipeline(p, None) };
     }
@@ -645,5 +648,187 @@ fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLay
                 Err(e)
             }
         }
+    }
+}
+
+const fn stage_flag(k: StageKind) -> vk::ShaderStageFlags {
+    match k {
+        StageKind::Vertex => vk::ShaderStageFlags::VERTEX,
+        StageKind::Mesh => vk::ShaderStageFlags::MESH_EXT,
+        StageKind::Geometry => vk::ShaderStageFlags::GEOMETRY,
+        StageKind::TessControl => vk::ShaderStageFlags::TESSELLATION_CONTROL,
+        StageKind::TessEval => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+        StageKind::Fragment => vk::ShaderStageFlags::FRAGMENT,
+    }
+}
+
+/// A translated draw's graphics pipeline for dynamic rendering through the pipeline store
+/// (`pcache`), as exec/draw.rs built it before the contract: the same Vulkan structures, so stored
+/// pipelines keep their fingerprints.
+fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout>, String> {
+    let c = ctx();
+    let hkey = b.cache_key;
+    // (A pipeline whose compile crashed this driver: refused before its layouts and modules are
+    // made, which a refusal inside `pcache::create_with` made and leaked at every draw.)
+    if crate::gpu::pcache::crashed_skip('g', hkey) {
+        return Err(format!("g{hkey:016x} left out: its compile crashed this graphics driver before (crashed.txt)"));
+    }
+    unsafe {
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = b.bindings.iter().map(|x| vk::DescriptorSetLayoutBinding::default().binding(x.binding).descriptor_type(descriptor_type(x.kind)).descriptor_count(x.count).stage_flags(shader_stages(x.stages))).collect();
+        let n: u32 = bindings.iter().map(|x| x.descriptor_count).sum();
+        let (push, flags) = if b.push_mode && n <= c.max_push { (true, vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR) } else { (false, vk::DescriptorSetLayoutCreateFlags::empty()) };
+        let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(|e| format!("set layout: {e}"))?;
+        let layouts = [set_layout];
+        let ranges: Vec<vk::PushConstantRange> = b.push_constants.iter().map(|r| vk::PushConstantRange { stage_flags: shader_stages(r.stages), offset: r.offset, size: r.size }).collect();
+        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("pipeline layout: {e}"))?;
+        let module = |code: &[u32]| {
+            let t = std::time::Instant::now();
+            let m = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&crate::gpu::exec::module_code(code)), None).map_err(|e| format!("shader module: {e}"));
+            crate::gpu::pcache::note_module(t.elapsed().as_nanos() as u64);
+            m
+        };
+        let mut modules: Vec<(vk::ShaderStageFlags, vk::ShaderModule)> = Vec::new();
+        for st in b.stages {
+            // (The translated stages under a "creating" note: a driver crash names them.)
+            let g = matches!(st.kind, StageKind::Vertex | StageKind::Fragment).then(|| crate::gpu::vk::creating(|| st.name.clone()));
+            let m = match module(st.spirv) {
+                Ok(m) => m,
+                Err(e) => {
+                    for (_, m) in modules {
+                        c.device.destroy_shader_module(m, None);
+                    }
+                    c.device.destroy_pipeline_layout(layout, None);
+                    c.device.destroy_descriptor_set_layout(set_layout, None);
+                    return Err(e);
+                }
+            };
+            drop(g);
+            crate::gpu::vk::name_object(m, &st.name);
+            modules.push((stage_flag(st.kind), m));
+        }
+        let mut req32: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = modules.iter().map(|_| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32)).collect();
+        let stages: Vec<vk::PipelineShaderStageCreateInfo> = modules
+            .iter()
+            .zip(req32.iter_mut())
+            .map(|((s, m), r)| {
+                let st = vk::PipelineShaderStageCreateInfo::default().stage(*s).module(*m).name(c"main");
+                if c.wants_subgroup32(*s) { st.push_next(r) } else { st }
+            })
+            .collect();
+        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology(if b.patches { Topology::PatchList } else { b.topology_class }));
+        let tsi = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
+        let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(b.depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let ds = vk::PipelineDepthStencilStateCreateInfo::default();
+        let atts: Vec<vk::PipelineColorBlendAttachmentState> = b
+            .blend
+            .iter()
+            .map(|x| {
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(x.enable)
+                    .src_color_blend_factor(super::vulkan::blend_factor(x.src_color))
+                    .dst_color_blend_factor(super::vulkan::blend_factor(x.dst_color))
+                    .color_blend_op(super::vulkan::blend_op(x.color_op))
+                    .src_alpha_blend_factor(super::vulkan::blend_factor(x.src_alpha))
+                    .dst_alpha_blend_factor(super::vulkan::blend_factor(x.dst_alpha))
+                    .alpha_blend_op(super::vulkan::blend_op(x.alpha_op))
+                    .color_write_mask(vk::ColorComponentFlags::from_raw(x.write_mask as u32))
+            })
+            .collect();
+        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
+        let dyns = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::LINE_WIDTH,
+            vk::DynamicState::DEPTH_BIAS,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::STENCIL_COMPARE_MASK,
+            vk::DynamicState::STENCIL_WRITE_MASK,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::CULL_MODE,
+            vk::DynamicState::FRONT_FACE,
+            vk::DynamicState::PRIMITIVE_TOPOLOGY,
+            vk::DynamicState::DEPTH_TEST_ENABLE,
+            vk::DynamicState::DEPTH_WRITE_ENABLE,
+            vk::DynamicState::DEPTH_COMPARE_OP,
+            vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
+            vk::DynamicState::STENCIL_TEST_ENABLE,
+            vk::DynamicState::STENCIL_OP,
+            vk::DynamicState::DEPTH_BIAS_ENABLE,
+            vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+            vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
+        ];
+        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+        let vk_formats: Vec<vk::Format> = b.colors.iter().map(|&f| super::vulkan::format(f)).collect();
+        let vk_depth = super::vulkan::format(b.depth);
+        let mut rinfo = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&vk_formats).depth_attachment_format(vk_depth);
+        if b.depth.has_stencil() {
+            rinfo = rinfo.stencil_attachment_format(vk_depth);
+        }
+        let gpci = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .tessellation_state(&tsi)
+            .viewport_state(&vps)
+            .rasterization_state(&rs)
+            .multisample_state(&ms)
+            .depth_stencil_state(&ds)
+            .color_blend_state(&cb)
+            .dynamic_state(&dy)
+            .layout(layout)
+            .flags(crate::gpu::pstats::flags())
+            .push_next(&mut rinfo);
+        // (Through the pipeline store: its cache file, or its binaries, `pcache::create_with`.)
+        let _crumb = crate::gpu::pcache::Crumb::set(b.describe, || {
+            // (The modules as the driver gets them: `module_code`'s declaration included.)
+            let mut v = Vec::new();
+            for st in b.stages {
+                match st.kind {
+                    StageKind::Vertex => v.push(("vs", crate::gpu::exec::module_code(st.spirv).into_owned())),
+                    StageKind::Fragment => v.push(("ps", crate::gpu::exec::module_code(st.spirv).into_owned())),
+                    _ => {}
+                }
+            }
+            v
+        });
+        let fp = crate::gpu::pcache::creation_fingerprint(b.code_fingerprint, &bindings, &ranges, flags, gpci.flags, c.subgroup32 & (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT));
+        let r = crate::gpu::pcache::create_with('g', hkey, fp, |via| {
+            let mut gpci = gpci;
+            if via.fail_on_compile {
+                gpci = gpci.flags(gpci.flags | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
+            }
+            let mut f2 = crate::gpu::vk::pbin::creation_flags(gpci.flags, via.capture);
+            if via.capture || via.binaries.is_some() {
+                gpci = gpci.push_next(&mut f2);
+            }
+            let bi;
+            if let Some(bs) = via.binaries {
+                bi = crate::gpu::vk::pbin::BinaryInfo { s_type: crate::gpu::vk::pbin::ST_BINARY_INFO, p_next: gpci.p_next, binary_count: bs.len() as u32, p_binaries: bs.as_ptr() };
+                gpci.p_next = &bi as *const crate::gpu::vk::pbin::BinaryInfo as *const std::ffi::c_void;
+            }
+            let _permit = crate::gpu::compile::driver_permit();
+            match c.device.create_graphics_pipelines(via.cache, &[gpci], None) {
+                Ok(v) => Ok(v[0]),
+                Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => Err(crate::gpu::pcache::COMPILE_REQUIRED.to_string()),
+                Err((_, e)) => Err(format!("graphics pipeline: {e}")),
+            }
+        });
+        for (_, m) in modules {
+            c.device.destroy_shader_module(m, None);
+        }
+        let pipeline = match r {
+            Ok(p) => p,
+            Err(e) => {
+                c.device.destroy_pipeline_layout(layout, None);
+                c.device.destroy_descriptor_set_layout(set_layout, None);
+                return Err(e);
+            }
+        };
+        let names = |k: StageKind| b.stages.iter().find(|s| s.kind == k).map(|s| s.name.clone());
+        crate::gpu::pstats::report(pipeline, &format!("{} {}", names(StageKind::Vertex).unwrap_or_default(), names(StageKind::Fragment).unwrap_or_else(|| "ps 0x0".into())));
+        Ok(Built { pipeline, layout, set_layout, push })
     }
 }
