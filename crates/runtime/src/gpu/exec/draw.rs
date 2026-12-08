@@ -995,7 +995,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
         depth_clamp: state.depth_clamp,
     };
     let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| super::binding_count(b.kind)).sum();
-    let push_mode = super::super::tune::push_desc() && bindings <= ctx().max_push;
+    let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
     if gfx_known(hkey) {
         return Some(false);
@@ -1690,7 +1690,7 @@ fn link_missing_vertex_outputs() {
 }
 
 fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool) -> Result<Pipe, String> {
-    let c = ctx();
+    let c = hal::caps();
     let batch = if vs.0.out.batched { 1u32 << rdna::translate::BATCH_VARYING } else { 0 };
     let missing = if key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_none() {
         ps.map_or(0, |p| p.0.out.in_mask & !vs.0.out.param_mask & !batch)
@@ -2528,7 +2528,7 @@ impl Exec {
         // chains the shaders resolve runs batched, its draws after a run's
         // first appended with their user data alone (no preparation).
         let direct = !fg_composite && ps_addr != 0 && !rect && self.recording && !sync_mode();
-        let mut gpu_pair = if direct && matches!(super::super::tune::gpu_chains(), 1 | 3) && ctx().draw_indirect_count && ctx().device_addresses { super::super::gpures::draw_decided(vs_addr, ps_addr) } else { None };
+        let mut gpu_pair = if direct && matches!(super::super::tune::gpu_chains(), 1 | 3) && hal::caps().draw_indirect_count && hal::caps().device_addresses { super::super::gpures::draw_decided(vs_addr, ps_addr) } else { None };
         if gpu_pair.is_some() && self.draw_same {
             if let Some(drawn) = self.draw_gpu_append(cp, a, vs_addr, ps_addr)? {
                 return Ok(drawn);
@@ -3512,7 +3512,7 @@ impl Exec {
             touches = self.rendering.as_ref().is_none_or(|r| r.colors.iter().flatten().chain(r.depth.iter()).any(|t| sampled_now(t.image) || stored_now(t.image)));
         }
         lap.mark(14);
-        let c = ctx();
+        let c = hal::caps();
         let cmd = self.cmd();
         hal::checkpoint(cmd, hal::mark::DRAW, ps_addr);
         // Viewport 0 (PA_CL_VPORT_*): the hardware window transform maps

@@ -1222,6 +1222,8 @@ fn run_code(h: u64) {
             // bench.)
             #[cfg(gpu_vulkan)]
             let _g = super::vk::creating(|| format!("cs {h:#018x} learned spec {n}"));
+            #[cfg(gpu_metal)]
+            let _ = n;
             let r = super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm(&tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string()));
             match r {
                 Ok(true) => {

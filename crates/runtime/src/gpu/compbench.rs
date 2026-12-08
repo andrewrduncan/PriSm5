@@ -376,7 +376,7 @@ pub(crate) const PREPARATION_RULES: u32 = 9;
 /// the launcher asks for another preparation (`prepared.txt`'s `translation`).
 pub fn translation_fingerprint(src: &dsconfig::zar::Source) -> Result<String, String> {
     // (Specs depend on the device's features.)
-    crate::gpu::hal::init().map_err(|e| format!("Vulkan: {e}"))?;
+    crate::gpu::hal::init().map_err(|e| format!("GPU device: {e}"))?;
     let progs = bundle_compute_sampled(src, FINGERPRINT_SAMPLE);
     if progs.is_empty() {
         return Err("no compute programs found in the game's shader files".into());
@@ -439,9 +439,9 @@ fn shader_bundle_files(src: &dsconfig::zar::Source) -> Vec<(String, dsconfig::za
 /// cold file cache can stretch past the check's 60 s watch, leaving the store untrusted at every
 /// launcher start (the review of 2026-11-21 night); listing the files takes a fraction of that.
 pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&std::path::Path>, build: &str) -> Result<String, String> {
-    crate::gpu::hal::init().map_err(|e| format!("Vulkan: {e}"))?;
-    let c = super::vk::ctx();
-    let driver = unsafe { c.instance.get_physical_device_properties(c.pdev) }.driver_version;
+    crate::gpu::hal::init().map_err(|e| format!("GPU device: {e}"))?;
+    let id = crate::gpu::hal::identity();
+    let driver = id.driver;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut mix = |b: &[u8]| {
         for &x in b {
@@ -459,7 +459,7 @@ pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&
     // when it is on, the keys without it as they were.)
     let mr = if crate::gpu::hal::translation().max_reconvergence { " mr" } else { "" };
     let np = if crate::gpu::hal::translation().nan_preserve() { " np" } else { "" };
-    let key = format!("{build} {} {driver} r{PREPARATION_RULES} {h:016x}{mr}{np}", c.device_name);
+    let key = format!("{build} {} {driver} r{PREPARATION_RULES} {h:016x}{mr}{np}", id.name);
     let file = dir.map(|d| d.join("fingerprint.txt"));
     if let Some(t) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
         let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
@@ -803,9 +803,8 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
 /// The prepared shaders' marker (`prepared.txt`, the launcher's "prepared": the date, the
 /// counts, the device and its driver, the translation, for which the pipelines hold).
 pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usize, all: usize, failed: usize, seconds: f64) {
-    let c = super::vk::ctx();
-    let props = unsafe { c.instance.get_physical_device_properties(c.pdev) };
-    let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
+    let id = crate::gpu::hal::identity();
+    let uuid: String = id.cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
     // (What the pipelines were translated as: another build that translates differently
     // makes them stale, `translation_fingerprint`.)
     let translation = translation_fingerprint(src).unwrap_or_else(|e| {
@@ -816,8 +815,8 @@ pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usiz
     let t = format!(
         "# The game's shaders prepared ahead (dsport --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
         crate::utc_stamp(),
-        c.device_name,
-        props.driver_version,
+        id.name,
+        id.driver,
     );
     // (Written beside, flushed to the drive, then put in place: a power loss while it was
     // written would leave an empty marker, read as nothing prepared.)
@@ -1182,7 +1181,7 @@ fn memtest(n: usize) -> i32 {
     }
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     // (And the device-local heap's use: the video memory a live pipeline holds, issue #27.)
-    let vram = || super::vk::ctx().device_budget().map_or(0, |(u, _)| u);
+    let vram = || crate::gpu::hal::device_budget().map_or(0, |(u, _)| u);
     let c0 = private_bytes();
     let v0 = vram();
     crate::info!("memtest: {} translations ready; committed {:.3} GiB, video memory {:.3} GiB", trs.len(), gib(c0), gib(v0));

@@ -54,7 +54,9 @@
 //! joined, not taken for read-only to the guest (`host_mark`).
 
 use crate::gpu::hal;
+#[cfg(gpu_vulkan)]
 use crate::gpu::vk::FreeTracked as _;
+#[cfg(gpu_vulkan)]
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -1997,6 +1999,7 @@ pub fn spare_line() -> String {
 /// vkAllocateMemory with the lock held while video memory ran out, every recording thread and the
 /// graphics CP waiting behind it until the hang watch ended the session (the other PC's 12 GB
 /// card, 2026-11-21). An allocation that fails leaves `take_page` to try under the lock as before.
+#[cfg(gpu_vulkan)]
 fn refill_spare(m: &Mirror) {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
     if !SPARE_EMPTY.load(Acquire) || SPARE_FILLING.swap(true, AcqRel) {
@@ -2033,6 +2036,9 @@ fn refill_spare(m: &Mirror) {
     SPARE_FILLING.store(false, Release);
 }
 
+#[cfg(gpu_metal)]
+fn refill_spare(_m: &Mirror) {}
+
 /// The written-bit maps as sparse buffers (`make_marks`): the bit words of
 /// mirror pages are bound when those pages are (`back_in`, in the same
 /// bind) and zeroed before the pages count as backed; the page bits and
@@ -2054,6 +2060,7 @@ type PageMem = vk::DeviceMemory;
 
 /// A page of device memory for a sparse bind: a mirror page (freed pages
 /// first) or, with `marks`, a bit page of the written-bit maps.
+#[cfg(gpu_vulkan)]
 fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Result<(PageMem, u64, usize), String> {
     if !marks {
         if let Some((b, off)) = g.free.pop() {
@@ -2115,8 +2122,14 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
     Ok((g.mems[b], off, b))
 }
 
+#[cfg(gpu_metal)]
+fn take_page(_g: &mut Backing, _m: &Mirror, _alloc_ns: &mut u64, _marks: bool) -> Result<(PageMem, u64, usize), String> {
+    Err("no sparse binding on this backend".into())
+}
+
 /// Claims the written-bit maps' bit page covering mirror page `p` (in
 /// every map) for the next bind, when it has none yet.
+#[cfg(gpu_vulkan)]
 fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> Result<(), String> {
     let Some(sm) = SPARSE_MARKS.get() else { return Ok(()) };
     // (A dword's bit: a page's bits are page / 32 bytes at page_index * page / 32.)
@@ -2131,6 +2144,11 @@ fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> R
     }
     g.mark_claimed[w] |= bit;
     g.mark_new.push(k);
+    Ok(())
+}
+
+#[cfg(gpu_metal)]
+fn claim_mark_page(_g: &mut Backing, _m: &Mirror, _p: u64, _alloc_ns: &mut u64) -> Result<(), String> {
     Ok(())
 }
 
@@ -2587,7 +2605,7 @@ fn back_granule() -> u64 {
             static AUTO: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             // (The card's size as `vk::card_size` sees it: under `DS_SIM_VRAM_MIB` the smaller
             // card's single pages, as on a real one.)
-            *AUTO.get_or_init(|| if super::vk::card_size() >= 16 << 30 { 16 } else { 1 })
+            *AUTO.get_or_init(|| if super::hal::card_size() >= 16 << 30 { 16 } else { 1 })
         }
         g => g.clamp(1, 4096).next_power_of_two(),
     }
@@ -2743,7 +2761,7 @@ pub fn maybe_unback() {
                 // words stay bound unless `DS_MIRROR_COLD` asks otherwise: each one unbound and
                 // bound again later cost a 13-50 ms bind on a recording thread, 4.9 GB of them in a
                 // 13-minute session on a 96 GB card, 2026-12-01; `roomy`.)
-                let roomy = super::vk::try_ctx().and_then(|c| c.device_budget()).is_some_and(|(used, budget)| budget.saturating_sub(used) >= ROOMY_BYTES);
+                let roomy = super::hal::ready() && super::hal::device_budget().is_some_and(|(used, budget)| budget.saturating_sub(used) >= ROOMY_BYTES);
                 ROOMY.store(roomy, Ordering::Relaxed);
                 let cold = super::tune::mirror_cold().min(u32::MAX as u64) as u32;
                 if cold == 0 || (roomy && !pressure && std::env::var_os("DS_MIRROR_COLD").is_none()) {
@@ -4847,8 +4865,7 @@ fn make_marks() -> Result<(), String> {
     if MARKS.get().is_some() {
         return Ok(());
     }
-    let c = ctx();
-    if let (true, Some(m)) = (c.sparse_buffers, MIRROR.get()) {
+    if let (true, Some(m)) = (hal::caps().sparse, MIRROR.get()) {
         match make_sparse_marks(m) {
             Ok(()) => return Ok(()),
             Err(e) => crate::warn!("resident: sparse written-bit maps: {e}; dense ones of {} MiB each instead", MARK_BYTES >> 20),
@@ -4868,7 +4885,7 @@ fn make_marks() -> Result<(), String> {
         Ok(buf)
     };
     let _ = MARKS.set(make()?);
-    if c.compute.is_some() {
+    if hal::timelines().compute.is_some() {
         let _ = MARKS_C.set(make()?);
     }
     Ok(())

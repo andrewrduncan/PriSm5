@@ -32,10 +32,10 @@ pub fn transparent_ui(_cmd: hal::CmdBuffer) -> Result<hal::ImageView, String> {
     Err("frame generation is not available on this backend".into())
 }
 pub fn apply_features(_supported: &ash::vk::PhysicalDeviceFeatures, _enabled: &mut ash::vk::PhysicalDeviceFeatures) {}
-pub fn adaptive_present(_src: &crate::gpu::vk::present::Source) -> Option<bool> {
+pub fn adaptive_present<S>(_src: &S) -> Option<bool> {
     None
 }
-pub fn present_pair(_src: &crate::gpu::vk::present::Source) -> bool {
+pub fn present_pair<S>(_src: &S) -> bool {
     false
 }
 /// (generated, age, compute) of the frame presented now.

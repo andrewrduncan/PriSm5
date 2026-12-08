@@ -140,7 +140,7 @@ pub struct Caps {
     pub mirror_clamp: bool,
     /// Per-view minimum LOD (`ViewDesc::min_lod`).
     pub view_min_lod: bool,
-    /// Sparse (partially resident) buffers and images.
+    /// Sparse (partially resident) buffers: the residency mirror (`gpu::resident`).
     pub sparse: bool,
     /// Timestamp queries reset from the host (`GpuBackend::host_reset_queries`).
     pub host_query_reset: bool,
@@ -168,6 +168,10 @@ pub struct Caps {
     pub pipeline_binaries: bool,
     /// Guest memory imports start and end on multiples of this, bytes.
     pub import_align: u64,
+    /// Uniform buffer binding offsets are multiples of this, bytes.
+    pub min_uniform_align: u64,
+    /// The API's validation is on (its messages name what was being made, `vk::creating`).
+    pub validation: bool,
 }
 
 /// How shaders are translated for the device (chosen when it opened; readable before that, as

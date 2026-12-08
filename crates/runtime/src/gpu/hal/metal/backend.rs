@@ -531,6 +531,8 @@ impl Backend for Metal {
             draw_indirect_count: false,
             min_storage_align: 64,
             pipeline_binaries: false,
+            min_uniform_align: 256,
+            validation: std::env::var_os("MTL_DEBUG_LAYER").is_some(),
             import_align: import_align(),
         }
     }
