@@ -668,9 +668,34 @@ impl super::Backend for Vulkan {
     type ImageView = vk::ImageView;
     type Sampler = vk::Sampler;
 
-    fn caps() -> super::Caps {
+    fn init() -> Result<(), String> {
+        crate::gpu::vk::init()
+    }
+
+    fn ready() -> bool {
+        crate::gpu::vk::try_ctx().is_some()
+    }
+
+    fn identity() -> super::Identity {
         let c = crate::gpu::vk::ctx();
-        super::Caps { device_addresses: c.device_addresses, mirror_clamp: crate::gpu::vk::mirror_clamp(), view_min_lod: c.view_min_lod, sparse: true, host_query_reset: c.host_query_reset }
+        let p = unsafe { c.instance.get_physical_device_properties(c.pdev) };
+        super::Identity { name: c.device_name.clone(), driver: p.driver_version as u64, cache_uuid: p.pipeline_cache_uuid }
+    }
+
+    fn caps() -> super::Caps {
+        use crate::gpu::vk;
+        let c = vk::ctx();
+        super::Caps {
+            device_addresses: c.device_addresses,
+            mirror_clamp: vk::mirror_clamp(),
+            view_min_lod: c.view_min_lod,
+            sparse: true,
+            host_query_reset: c.host_query_reset,
+            max_reconvergence: vk::max_reconvergence(),
+            nan_preserve_widths: vk::nan_preserve_widths(),
+            subgroup_partitioned: vk::subgroup_partitioned(),
+            subgroup_modes_checked: vk::subgroup_modes_checked(),
+        }
     }
 
     fn format_caps(f: Format) -> super::FormatCaps {

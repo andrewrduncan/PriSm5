@@ -59,11 +59,17 @@ pub struct Metal;
 /// The process-wide device. Panics when there is no usable Metal 4 GPU: the backend is chosen at
 /// compile time, so without one nothing can render.
 pub fn device() -> &'static Device {
-    static DEVICE: OnceLock<Result<Device, String>> = OnceLock::new();
-    match DEVICE.get_or_init(Device::new) {
+    match try_device() {
         Ok(d) => d,
         Err(e) => panic!("Metal backend: {e}"),
     }
+}
+
+static DEVICE: OnceLock<Result<Device, String>> = OnceLock::new();
+
+/// The process-wide device, opened on first use.
+pub fn try_device() -> Result<&'static Device, String> {
+    DEVICE.get_or_init(Device::new).as_ref().map_err(|e| e.clone())
 }
 
 /// Pointer and length alignment `import_guest` needs: the process's page size (module docs).
@@ -472,10 +478,34 @@ impl Backend for Metal {
     type ImageView = ImageView;
     type Sampler = Sampler;
 
+    fn init() -> Result<(), String> {
+        try_device().map(|_| ())
+    }
+
+    fn ready() -> bool {
+        DEVICE.get().is_some_and(|d| d.is_ok())
+    }
+
+    fn identity() -> crate::gpu::hal::Identity {
+        let d = device();
+        // (No driver version on Metal: the OS build names the shader compiler.)
+        let os = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersionString().to_string();
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in d.name.bytes().chain(os.bytes()) {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        let mut uuid = [0u8; 16];
+        uuid[..8].copy_from_slice(&h.to_le_bytes());
+        uuid[8..].copy_from_slice(&h.rotate_left(29).to_le_bytes());
+        crate::gpu::hal::Identity { name: d.name.clone(), driver: h, cache_uuid: uuid }
+    }
+
     fn caps() -> Caps {
         // Every buffer has a GPU address; mirror-clamp and border colours are native; views have
-        // no minimum LOD; sparse resources come with the placement-heap work.
-        Caps { device_addresses: true, mirror_clamp: true, view_min_lod: false, sparse: false, host_query_reset: true }
+        // no minimum LOD; sparse resources come with the placement-heap work. Translations declare
+        // neither maximal reconvergence nor NaN preservation (SPIR-V decorations SPIRV-Cross does
+        // not carry into MSL; the libraries compile without fast math instead).
+        Caps { device_addresses: true, mirror_clamp: true, view_min_lod: false, sparse: false, host_query_reset: true, max_reconvergence: false, nan_preserve_widths: 0, subgroup_partitioned: false, subgroup_modes_checked: false }
     }
 
     fn format_caps(f: Format) -> FormatCaps {
