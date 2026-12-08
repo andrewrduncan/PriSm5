@@ -1,0 +1,459 @@
+//! Presenting frames in the window's `CAMetalLayer` (`gpu::present_metal` is the core's door).
+//!
+//! **Layer.** Set up on the first frame: the backend's device, three drawables at most, display
+//! sync on, frame-buffer-only drawables, and the layer's residency set added to the queue (Metal 4
+//! makes drawables resident through it). The drawable size follows the layer's pixel size
+//! (bounds x contentsScale), checked every frame (window resizes).
+//!
+//! **Formats.** SDR frames go to a BGRA8Unorm drawable in the sRGB colour space, their values
+//! unchanged: display buffers hold display-encoded values, as the Vulkan swapchain (UNORM) shows
+//! them. An sRGB-format source is sampled with the hardware's decode and re-encoded in the shader,
+//! so its stored values come out as they are. HDR frames (PQ-encoded BT.2020) go to an
+//! extended-dynamic-range layer: RGB10A2Unorm in the ITU-R 2100 PQ colour space, values as they
+//! are. The layer switches when the title switches.
+//!
+//! **Fit.** The frame keeps its aspect, centred, black bars only where the window's aspect differs
+//! by 1% or more (`fit`, as the Vulkan presenter). One draw scales it: bilinear up to 2:1 down,
+//! beyond that `ceil(ratio)` x `ceil(ratio)` bilinear taps over each pixel's footprint (a box
+//! filter: no texels skipped, where one bilinear tap would alias).
+//!
+//! **Ordering and pacing.** The present command buffer goes on the backend's queue after the
+//! batches that rendered the frame, and starts with a queue barrier after all their stages; the
+//! queue waits for the drawable and signals it, then the drawable is presented. Up to three
+//! frames are in flight (an event counts them); a frame waits at most a second for a free slot,
+//! and `nextDrawable` times out after a second (the layer's default): either drops the frame
+//! (counted) rather than blocking the flip thread for good.
+//!
+//! **No layer** (no window, or a hidden one): frames are counted. A window out of view gets no
+//! drawables; its frames are counted and skipped (as on Vulkan, `DS_PRESENT_OCCLUDED=1` presents
+//! anyway).
+
+use super::backend::{commit_residency, device, image_object, resident_add, resident_remove, Image};
+use super::format::pixel_format;
+use crate::gpu::hal::Format;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{Encode, Encoding, msg_send, sel};
+use objc2_foundation::{NSRect, NSSize, NSString};
+use objc2_metal::{
+    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandEncoder, MTL4CommandQueue, MTL4RenderCommandEncoder, MTL4RenderPassDescriptor,
+    MTL4VisibilityOptions, MTLBuffer, MTLClearColor, MTLCompileOptions, MTLDevice, MTLDrawable, MTLEvent, MTLLanguageVersion, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLRegion, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLRenderStages, MTLResidencySet, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
+    MTLSamplerState, MTLSharedEvent, MTLStages, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+type Mtl<P> = Retained<ProtocolObject<P>>;
+
+/// Frames presented, dropped (no free slot or drawable in time), shown nowhere (no layer), and
+/// skipped while the window was out of view.
+pub static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const PRESENTED: usize = 0;
+const DROPPED: usize = 1;
+const HEADLESS: usize = 2;
+const OCCLUDED: usize = 3;
+
+/// Frames in flight (and drawables at most).
+const SLOTS: usize = 3;
+const WAIT_MS: u64 = 1000;
+
+/// Where a `sw`x`sh` frame goes in a `dw`x`dh` drawable (x, y, width, height): as large as fits
+/// with its aspect kept, centred; the whole drawable when the aspects differ by under 1% (the
+/// Vulkan presenter's `fit`).
+pub fn fit(sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32, u32, u32) {
+    let (a, b) = (sw as u64 * dh as u64, dw as u64 * sh as u64);
+    if sw == 0 || sh == 0 || a.abs_diff(b) * 100 < a.max(b) {
+        return (0, 0, dw, dh);
+    }
+    if a > b {
+        let h = ((dw as u64 * sh as u64 + sw as u64 / 2) / sw as u64).clamp(1, dh as u64) as u32;
+        (0, (dh - h) / 2, dw, h)
+    } else {
+        let w = ((dh as u64 * sw as u64 + sh as u64 / 2) / sh as u64).clamp(1, dw as u64) as u32;
+        ((dw - w) / 2, 0, w, dh)
+    }
+}
+
+// ---- CoreGraphics colour spaces -----------------------------------------------------------------
+
+#[repr(C)]
+struct CGColorSpaceOpaque {
+    _p: [u8; 0],
+}
+
+/// A `CGColorSpaceRef` (its Objective-C encoding, for the layer's setter).
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct ColorSpace(*mut CGColorSpaceOpaque);
+unsafe impl Encode for ColorSpace {
+    const ENCODING: Encoding = Encoding::Pointer(&Encoding::Struct("CGColorSpace", &[]));
+}
+unsafe impl Send for ColorSpace {}
+unsafe impl Sync for ColorSpace {}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut CGColorSpaceOpaque;
+    static kCGColorSpaceSRGB: *const c_void;
+    static kCGColorSpaceITUR_2100_PQ: *const c_void;
+}
+
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {}
+
+fn colorspace(hdr: bool) -> ColorSpace {
+    static CS: std::sync::OnceLock<[ColorSpace; 2]> = std::sync::OnceLock::new();
+    let cs = CS.get_or_init(|| unsafe { [ColorSpace(CGColorSpaceCreateWithName(kCGColorSpaceSRGB)), ColorSpace(CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ))] });
+    cs[hdr as usize]
+}
+
+// ---- the scaling draw ------------------------------------------------------------------------------
+
+/// The draw's arguments (fragment and vertex buffer 1).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Args {
+    /// Source texels per destination pixel (x, y).
+    footprint: [f32; 2],
+    /// Bilinear taps per pixel and axis.
+    taps: [u32; 2],
+    /// Re-encode to sRGB (an sRGB source sampled with decode).
+    srgb: u32,
+    pad: [u32; 3],
+}
+
+const SHADERS: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
+struct Args { float2 footprint; uint2 taps; uint srgb; };\n\
+struct VOut { float4 pos [[position]]; float2 uv; };\n\
+vertex VOut present_vs(uint vid [[vertex_id]]) {\n\
+    float2 p = float2((vid << 1) & 2, vid & 2);\n\
+    VOut o; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0); o.uv = p; return o;\n\
+}\n\
+static float3 encode_srgb(float3 c) {\n\
+    c = saturate(c);\n\
+    return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);\n\
+}\n\
+fragment float4 present_fs(VOut i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Args& a [[buffer(1)]]) {\n\
+    float4 c;\n\
+    if (a.taps.x <= 1u && a.taps.y <= 1u) {\n\
+        c = t.sample(s, i.uv);\n\
+    } else {\n\
+        // A box over the pixel's footprint: taps x taps bilinear samples at even spacing.\n\
+        float2 size = float2(t.get_width(), t.get_height());\n\
+        float2 step = a.footprint / float2(a.taps) / size;\n\
+        float2 start = i.uv - a.footprint / size * 0.5 + step * 0.5;\n\
+        c = float4(0.0);\n\
+        for (uint y = 0; y < a.taps.y; y++)\n\
+            for (uint x = 0; x < a.taps.x; x++)\n\
+                c += t.sample(s, start + step * float2(x, y));\n\
+        c /= float(a.taps.x * a.taps.y);\n\
+    }\n\
+    if (a.srgb != 0u) c.rgb = encode_srgb(c.rgb);\n\
+    return c;\n\
+}\n";
+
+struct Shared<T>(T);
+unsafe impl<T> Send for Shared<T> {}
+unsafe impl<T> Sync for Shared<T> {}
+
+/// The scaling pipeline drawing into `pf`.
+fn pipeline(pf: MTLPixelFormat) -> Result<Mtl<dyn MTLRenderPipelineState>, String> {
+    static LIB: std::sync::OnceLock<Result<Shared<Mtl<dyn MTLLibrary>>, String>> = std::sync::OnceLock::new();
+    static P: Mutex<Option<HashMap<usize, Shared<Mtl<dyn MTLRenderPipelineState>>>>> = Mutex::new(None);
+    if let Some(p) = P.lock().unwrap().get_or_insert_with(HashMap::new).get(&pf.0) {
+        return Ok(p.0.clone());
+    }
+    let dev = &device().dev;
+    let lib = LIB
+        .get_or_init(|| {
+            let o = MTLCompileOptions::new();
+            o.setLanguageVersion(MTLLanguageVersion::Version3_1);
+            dev.newLibraryWithSource_options_error(&NSString::from_str(SHADERS), Some(&o)).map(Shared).map_err(|e| format!("present shaders: {}", e.localizedDescription()))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())?;
+    let f = |n: &str| lib.0.newFunctionWithName(&NSString::from_str(n)).ok_or(format!("present shaders: no {n}"));
+    let d = MTLRenderPipelineDescriptor::new();
+    d.setVertexFunction(Some(&*f("present_vs")?));
+    d.setFragmentFunction(Some(&*f("present_fs")?));
+    unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(pf);
+    let p = dev.newRenderPipelineStateWithDescriptor_error(&d).map_err(|e| format!("present pipeline: {}", e.localizedDescription()))?;
+    P.lock().unwrap().get_or_insert_with(HashMap::new).insert(pf.0, Shared(p.clone()));
+    Ok(p)
+}
+
+fn linear_sampler() -> &'static Mtl<dyn MTLSamplerState> {
+    static S: std::sync::OnceLock<Shared<Mtl<dyn MTLSamplerState>>> = std::sync::OnceLock::new();
+    &S.get_or_init(|| {
+        let d = MTLSamplerDescriptor::new();
+        d.setMinFilter(MTLSamplerMinMagFilter::Linear);
+        d.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        d.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        d.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        d.setSupportArgumentBuffers(true);
+        Shared(device().dev.newSamplerStateWithDescriptor(&d).expect("Metal: present sampler"))
+    })
+    .0
+}
+
+/// The arguments drawing a `sw`x`sh` source into a `w`x`h` rectangle.
+fn args(sw: u32, sh: u32, w: u32, h: u32, srgb: bool) -> Args {
+    let fp = [sw as f32 / w.max(1) as f32, sh as f32 / h.max(1) as f32];
+    // Bilinear up to 2:1 down; beyond, enough taps that none is more than a texel apart.
+    let taps = fp.map(|r| if r <= 2.0 { 1 } else { (r.ceil() as u32).min(16) });
+    Args { footprint: fp, taps, srgb: srgb as u32, pad: [0; 3] }
+}
+
+/// Records, in `cb`, `src` scaled into `dst` at `rect` (x, y, w, h) with black around it, after
+/// all work earlier on the queue. `args_at`: 32 bytes of shared memory for the arguments, `table`
+/// the argument table to bind them with.
+fn encode(cb: &ProtocolObject<dyn MTL4CommandBuffer>, table: &ProtocolObject<dyn MTL4ArgumentTable>, args_at: (&ProtocolObject<dyn MTLBuffer>, usize), src: &ProtocolObject<dyn MTLTexture>, srgb: bool, dst: &ProtocolObject<dyn MTLTexture>, rect: (u32, u32, u32, u32)) -> Result<(), String> {
+    let p = pipeline(dst.pixelFormat())?;
+    let a = args(src.width() as u32, src.height() as u32, rect.2, rect.3, srgb);
+    unsafe { args_at.0.contents().as_ptr().cast::<u8>().add(args_at.1).cast::<Args>().write_unaligned(a) };
+    let rp = MTL4RenderPassDescriptor::new();
+    let att = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
+    att.setTexture(Some(dst));
+    att.setLoadAction(MTLLoadAction::Clear);
+    att.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 });
+    att.setStoreAction(MTLStoreAction::Store);
+    let e = cb.renderCommandEncoderWithDescriptor(&rp).ok_or("Metal: present render encoder")?;
+    // (The frame was rendered by batches committed before: wait for all their stages.)
+    let all = MTLStages::Vertex | MTLStages::Fragment | MTLStages::Object | MTLStages::Mesh | MTLStages::Dispatch | MTLStages::Blit;
+    e.barrierAfterQueueStages_beforeStages_visibilityOptions(all, MTLStages::Vertex | MTLStages::Fragment, MTL4VisibilityOptions::Device);
+    unsafe {
+        table.setTexture_atIndex(src.gpuResourceID(), 0);
+        table.setSamplerState_atIndex(linear_sampler().gpuResourceID(), 0);
+        table.setAddress_atIndex(args_at.0.gpuAddress() + args_at.1 as u64, 1);
+    }
+    e.setRenderPipelineState(&p);
+    e.setArgumentTable_atStages(table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+    e.setViewport(MTLViewport { originX: rect.0 as f64, originY: rect.1 as f64, width: rect.2 as f64, height: rect.3 as f64, znear: 0.0, zfar: 1.0 });
+    unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+    e.endEncoding();
+    Ok(())
+}
+
+// ---- the presenter -------------------------------------------------------------------------------
+
+struct Slot {
+    alloc: Mtl<dyn MTL4CommandAllocator>,
+    cb: Mtl<dyn MTL4CommandBuffer>,
+    /// An uploaded frame (`pixels`), kept until the slot's frame is done.
+    upload: Option<Mtl<dyn MTLTexture>>,
+}
+
+struct Presenter {
+    layer: usize,
+    slots: Vec<Slot>,
+    table: Mtl<dyn MTL4ArgumentTable>,
+    args: Mtl<dyn MTLBuffer>,
+    /// Signalled with each frame's number when its work is done.
+    done: Mtl<dyn MTLSharedEvent>,
+    frame: u64,
+    hdr: Option<bool>,
+    size: (f64, f64),
+}
+unsafe impl Send for Presenter {}
+
+static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
+
+impl Presenter {
+    fn new(layer: *mut c_void) -> Result<Presenter, String> {
+        let d = device();
+        let l = unsafe { &*(layer as *const AnyObject) };
+        unsafe {
+            let _: () = msg_send![l, setDevice: &*d.dev];
+            let _: () = msg_send![l, setFramebufferOnly: true];
+            let _: () = msg_send![l, setMaximumDrawableCount: SLOTS];
+            let _: () = msg_send![l, setDisplaySyncEnabled: true];
+            let responds: bool = msg_send![l, respondsToSelector: sel!(residencySet)];
+            if responds {
+                let rs: Option<Mtl<dyn MTLResidencySet>> = msg_send![l, residencySet];
+                if let Some(rs) = rs {
+                    d.queue.addResidencySet(&rs);
+                }
+            }
+        }
+        let mut slots = Vec::new();
+        for _ in 0..SLOTS {
+            slots.push(Slot { alloc: d.dev.newCommandAllocator().ok_or("no command allocator")?, cb: d.dev.newCommandBuffer().ok_or("no command buffer")?, upload: None });
+        }
+        let atd = MTL4ArgumentTableDescriptor::new();
+        atd.setMaxBufferBindCount(2);
+        atd.setMaxTextureBindCount(1);
+        atd.setMaxSamplerStateBindCount(1);
+        let table = d.dev.newArgumentTableWithDescriptor_error(&atd).map_err(|e| format!("argument table: {}", e.localizedDescription()))?;
+        let args = d.dev.newBufferWithLength_options(SLOTS * 256, MTLResourceOptions::StorageModeShared).ok_or("present arguments buffer")?;
+        resident_add(args.as_ref());
+        let done = d.dev.newSharedEvent().ok_or("no shared event")?;
+        Ok(Presenter { layer: layer as usize, slots, table, args, done, frame: 0, hdr: None, size: (0.0, 0.0) })
+    }
+
+    fn layer(&self) -> &'static AnyObject {
+        unsafe { &*(self.layer as *const AnyObject) }
+    }
+
+    /// The layer in the format for SDR or HDR frames.
+    fn set_hdr(&mut self, hdr: bool) {
+        if self.hdr == Some(hdr) {
+            return;
+        }
+        self.hdr = Some(hdr);
+        let l = self.layer();
+        let pf = if hdr { MTLPixelFormat::RGB10A2Unorm } else { MTLPixelFormat::BGRA8Unorm };
+        unsafe {
+            let _: () = msg_send![l, setPixelFormat: pf];
+            let _: () = msg_send![l, setColorspace: colorspace(hdr)];
+            let _: () = msg_send![l, setWantsExtendedDynamicRangeContent: hdr];
+        }
+        crate::info!("present: the title's frames are {}", if hdr { "HDR (PQ BT.2020, EDR layer)" } else { "SDR" });
+    }
+
+    /// The drawable size: the layer's pixel size (bounds x contentsScale).
+    fn track_size(&mut self) -> (u32, u32) {
+        let l = self.layer();
+        let (b, scale): (NSRect, f64) = unsafe { (msg_send![l, bounds], msg_send![l, contentsScale]) };
+        let size = ((b.size.width * scale).round().max(1.0), (b.size.height * scale).round().max(1.0));
+        if size != self.size {
+            self.size = size;
+            unsafe {
+                let _: () = msg_send![l, setDrawableSize: NSSize::new(size.0, size.1)];
+            }
+        }
+        (size.0 as u32, size.1 as u32)
+    }
+
+    /// Shows `src` (already rendered on the queue): one frame, or none when no slot or drawable
+    /// comes in time.
+    fn present(&mut self, src: &ProtocolObject<dyn MTLTexture>, srgb: bool, hdr: bool, upload: Option<Mtl<dyn MTLTexture>>) -> Result<bool, String> {
+        self.set_hdr(hdr);
+        let (dw, dh) = self.track_size();
+        let n = self.frame + 1;
+        // The slot's previous frame done (at most a second).
+        if n > SLOTS as u64 && !self.done.waitUntilSignaledValue_timeoutMS(n - SLOTS as u64, WAIT_MS) {
+            return Ok(false);
+        }
+        let l = self.layer();
+        let drawable: Option<Mtl<dyn MTLDrawable>> = unsafe { msg_send![l, nextDrawable] };
+        let Some(drawable) = drawable else { return Ok(false) };
+        let target: Mtl<dyn MTLTexture> = unsafe { msg_send![&*drawable, texture] };
+        self.frame = n;
+        let i = (n % SLOTS as u64) as usize;
+        let s = &mut self.slots[i];
+        if let Some(old) = std::mem::replace(&mut s.upload, upload) {
+            resident_remove(ProtocolObject::from_retained(old));
+        }
+        s.alloc.reset();
+        s.cb.beginCommandBufferWithAllocator(&s.alloc);
+        let rect = fit(src.width() as u32, src.height() as u32, dw.min(target.width() as u32), dh.min(target.height() as u32));
+        let r = encode(&s.cb, &self.table, (&self.args, i * 256), src, srgb, &target, rect);
+        s.cb.endCommandBuffer();
+        r?;
+        let d = device();
+        commit_residency();
+        d.queue.waitForDrawable(&drawable);
+        let cbs = [NonNull::from(&*s.cb)];
+        unsafe { d.queue.commit_count(NonNull::new(cbs.as_ptr() as *mut _).unwrap(), 1) };
+        d.queue.signalDrawable(&drawable);
+        drawable.present();
+        d.queue.signalEvent_value(self.done.as_ref() as &ProtocolObject<dyn MTLEvent>, n);
+        Ok(true)
+    }
+}
+
+/// Presents `src` in `layer` (made the presenter's on first use).
+fn show(layer: *mut c_void, src: &ProtocolObject<dyn MTLTexture>, srgb: bool, hdr: bool, upload: Option<Mtl<dyn MTLTexture>>) {
+    autoreleasepool(|_| {
+        let mut g = PRESENTER.lock().unwrap();
+        if g.as_ref().is_some_and(|p| p.layer != layer as usize) {
+            *g = None;
+        }
+        if g.is_none() {
+            match Presenter::new(layer) {
+                Ok(p) => *g = Some(p),
+                Err(e) => {
+                    crate::error!("present: {e}");
+                    STATS[DROPPED].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+        match g.as_mut().unwrap().present(src, srgb, hdr, upload) {
+            Ok(true) => STATS[PRESENTED].fetch_add(1, Ordering::Relaxed),
+            Ok(false) => STATS[DROPPED].fetch_add(1, Ordering::Relaxed),
+            Err(e) => {
+                crate::error!("present: {e}");
+                STATS[DROPPED].fetch_add(1, Ordering::Relaxed)
+            }
+        };
+    });
+}
+
+/// The layer to present in, or None (counted) without one or while the window is out of view.
+fn target() -> Option<*mut c_void> {
+    #[cfg(gpu_metal)]
+    let layer = crate::gpu::window::metal_layer_now();
+    // (The Vulkan build on macOS has no Metal view on its window.)
+    #[cfg(not(gpu_metal))]
+    let layer: Option<*mut c_void> = None;
+    let Some(layer) = layer else {
+        STATS[HEADLESS].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if crate::gpu::window::OCCLUDED.load(Ordering::Acquire) && std::env::var("DS_PRESENT_OCCLUDED").ok().as_deref() != Some("1") {
+        STATS[OCCLUDED].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(layer)
+}
+
+fn is_srgb(f: Format) -> bool {
+    f.name().is_some_and(|n| n.contains("SRGB"))
+}
+
+/// Shows `image` (rendered by batches already submitted); `hdr`: PQ-encoded BT.2020.
+pub fn image(image: Image, format: Format, _width: u32, _height: u32, hdr: bool) {
+    let Some(layer) = target() else { return };
+    // SAFETY: the core keeps the display buffer's image alive while it is shown.
+    let Some(tex) = (unsafe { image_object(image) }) else {
+        STATS[DROPPED].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let srgb = is_srgb(format) && pixel_format(format).is_some();
+    show(layer, tex, srgb, hdr, None);
+}
+
+/// Shows RGBA8 `data` (`width`x`height`).
+pub fn pixels(data: &[u8], width: u32, height: u32) {
+    let Some(layer) = target() else { return };
+    let Some(tex) = upload(data, width, height) else {
+        STATS[DROPPED].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    show(layer, &tex.clone(), false, false, Some(tex));
+}
+
+/// RGBA8 pixels as a shared texture.
+fn upload(data: &[u8], width: u32, height: u32) -> Option<Mtl<dyn MTLTexture>> {
+    if width == 0 || height == 0 || data.len() < (width * height * 4) as usize {
+        return None;
+    }
+    let td = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::RGBA8Unorm, width as usize, height as usize, false) };
+    td.setUsage(MTLTextureUsage::ShaderRead);
+    td.setStorageMode(MTLStorageMode::Shared);
+    let d = device();
+    let tex = d.dev.newTextureWithDescriptor(&td)?;
+    let region = MTLRegion { origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 }, size: objc2_metal::MTLSize { width: width as usize, height: height as usize, depth: 1 } };
+    unsafe { tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(data.as_ptr() as *mut c_void).unwrap(), width as usize * 4) };
+    // (Resident while its frame is in flight: out of the set when its slot is reused.)
+    resident_add(tex.as_ref());
+    Some(tex)
+}
+
+#[cfg(test)]
+mod tests;

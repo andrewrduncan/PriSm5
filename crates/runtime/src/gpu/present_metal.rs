@@ -1,22 +1,22 @@
-//! The Metal backend's presenter: frames into a `CAMetalLayer` on the SDL window.
-//!
-//! In bring-up: no layer yet, so frames are counted and dropped.
+//! The Metal backend's presenter, as `gpu::present` calls it: frames into the window's
+//! `CAMetalLayer` (`hal::metal::present` does the work and documents it).
 
 use super::hal;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-static FRAMES: AtomicU64 = AtomicU64::new(0);
-
+/// The Metal device is open (frames can be presented, images exist).
 pub fn ready() -> bool {
-    false
+    <hal::B as hal::Backend>::ready()
 }
 
-pub fn image(_image: hal::Image, _format: hal::Format, _width: u32, _height: u32, _hdr: bool, _buffer: u64) {
-    FRAMES.fetch_add(1, Relaxed);
+/// Shows `image` (`format`, `width`x`height`), the display buffer at guest `_buffer`; `hdr`:
+/// PQ-encoded BT.2020.
+pub fn image(image: hal::Image, format: hal::Format, width: u32, height: u32, hdr: bool, _buffer: u64) {
+    hal::metal::present::image(image, format, width, height, hdr);
 }
 
-pub fn pixels(_data: Vec<u8>, _width: u32, _height: u32) {
-    FRAMES.fetch_add(1, Relaxed);
+/// Shows RGBA8 `data` (`width`x`height`).
+pub fn pixels(data: Vec<u8>, width: u32, height: u32) {
+    hal::metal::present::pixels(&data, width, height);
 }
 
 static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

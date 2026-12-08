@@ -307,7 +307,7 @@ fn commit_locked(r: &mut Residency) {
     r.dropped.clear();
 }
 
-fn resident_add(a: &ProtocolObject<dyn MTLAllocation>) {
+pub(crate) fn resident_add(a: &ProtocolObject<dyn MTLAllocation>) {
     let mut r = RESIDENCY.lock().unwrap();
     device().residency.addAllocation(a);
     r.changes += 1;
@@ -316,7 +316,7 @@ fn resident_add(a: &ProtocolObject<dyn MTLAllocation>) {
     }
 }
 
-fn resident_remove(a: Retained<ProtocolObject<dyn MTLAllocation>>) {
+pub(crate) fn resident_remove(a: Retained<ProtocolObject<dyn MTLAllocation>>) {
     let mut r = RESIDENCY.lock().unwrap();
     device().residency.removeAllocation(&a);
     r.dropped.push(Dropped(a));

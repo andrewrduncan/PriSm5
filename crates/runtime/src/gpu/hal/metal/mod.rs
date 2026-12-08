@@ -4,5 +4,6 @@
 pub mod backend;
 pub mod device;
 pub mod format;
+pub mod present;
 pub mod shader;
 pub mod state;
