@@ -90,7 +90,7 @@ pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "bindinput", "pointer", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "mousemove", "mouse", "wheel", "capture", "watch",
-    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vslist", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "vslist", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
@@ -642,6 +642,19 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let secs = parts.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0).clamp(0.05, 60.0);
                 gpu::exec::start_vs_list(secs);
                 Ok(())
+            }
+            "vsdump" => {
+                // Diagnosis: `vsdump <hex vs>[,<hex vs>...] [n]`: the next n (default 1) draws of
+                // each of those vertex shaders log their buffers, user data and loads.
+                let addrs: Vec<u64> = parts.next().unwrap_or("").split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect();
+                let n = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1u32).clamp(1, 64);
+                if addrs.is_empty() {
+                    Err("usage: vsdump <hex vs>[,<hex vs>...] [n]".into())
+                } else {
+                    gpu::exec::request_vs_dump(&addrs, n);
+                    info!("control: vsdump {} shader(s), {n} draw(s) each", addrs.len());
+                    Ok(())
+                }
             }
             "skipvs" => {
                 // Diagnosis: `skipvs <hex vertex shader address>` toggles

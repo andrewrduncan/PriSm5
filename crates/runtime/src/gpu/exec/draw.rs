@@ -639,6 +639,44 @@ static SKIP_VS: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = par
 static SKIP_VS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Adds or removes a vertex shader address; returns whether it is listed now.
+/// `vsdump <hex vs>[,<hex vs>...] [n]` (control, diagnosis): the next n draws of each of
+/// those vertex shaders log their buffer resources (base, first words, bound buffer), user
+/// data and loads (`trace_ps_binding`'s lines, "trace ps <vs>").
+static VS_DUMP: parking_lot::Mutex<Vec<(u64, u32)>> = parking_lot::Mutex::new(Vec::new());
+static VS_DUMP_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_vs_dump(addrs: &[u64], n: u32) {
+    let mut g = VS_DUMP.lock();
+    g.retain(|(a, _)| !addrs.contains(a));
+    g.extend(addrs.iter().map(|&a| (a, n)));
+    VS_DUMP_ANY.store(!g.is_empty(), Ordering::Relaxed);
+}
+
+/// Whether a `vsdump` is waiting (bindings then note their placements for its lines).
+pub(super) fn vs_dump_pending() -> bool {
+    VS_DUMP_ANY.load(Ordering::Relaxed)
+}
+
+fn vs_dump_take(addr: u64) -> bool {
+    if !VS_DUMP_ANY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut g = VS_DUMP.lock();
+    let Some(i) = g.iter().position(|(a, _)| *a == addr) else { return false };
+    g[i].1 -= 1;
+    if g[i].1 == 0 {
+        g.remove(i);
+    }
+    VS_DUMP_ANY.store(!g.is_empty(), Ordering::Relaxed);
+    true
+}
+
+/// Whether `skipvs`, `vslist` or `vsdump` is on: the repeat and GPU-append fast paths are then left
+/// out, so every draw reaches `draw_inner`'s check (`skipvs` missed most draws without it).
+fn diag_full_path() -> bool {
+    SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed)
+}
+
 pub fn toggle_skip_vs(addr: u64) -> bool {
     let mut g = SKIP_VS.lock();
     let s = g.get_or_insert_with(Default::default);
@@ -842,7 +880,8 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
         _ => None,
     }).collect();
     if !bufs.is_empty() {
-        crate::info!("trace ps {:#x} buffers at flip {}: {}", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, bufs.join(" | "));
+        let places: Vec<String> = b.placements.iter().map(|(pl, n, w)| format!("{pl:?}/{n}{}", if *w { "w" } else { "" })).collect();
+        crate::info!("trace ps {:#x} buffers at flip {}: {} places [{}]", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, bufs.join(" | "), places.join(" "));
     }
     let imgs: Vec<String> = b.imgs.iter().filter(|e| e.1 != hal::DescKind::Sampler).map(|e| format!("b{}={:x}", e.0, hal::binding_view(&e.2).as_raw())).collect();
     let images: Vec<String> = b.images.iter().map(|i| format!("{:x}", i.as_raw())).collect();
@@ -2199,6 +2238,10 @@ impl Exec {
     pub fn draw_repeat_cpu(&mut self, index: (u64, u32), count: u32, instances: u32, base_vertex: i32, first_instance: u32) -> bool {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         let _detail = crate::gpu::timeline::detail("record: repeat draw");
+        // (`skipvs` / `vslist`: every draw through the full path, which checks and counts them.)
+        if diag_full_path() {
+            return false;
+        }
         let Some(mut r) = self.repeat.take() else { return false };
         if DEVICE_LOST.load(Ordering::Relaxed) || !self.recording || self.stopped || self.batch_count != r.batch || self.cmd_uses.get() != r.uses || self.rendering.is_none() || index.1 != r.index.1 || sync_mode() {
             return false;
@@ -3338,6 +3381,11 @@ impl Exec {
             notes[k] = self.bind_note.take();
             if draw_traces() {
                 trace_ps_binding(p, &b, notes[k], a);
+            } else if k == 0 && vs_dump_take(p.addr) {
+                // (`vsdump`: this draw's vertex stage bindings, as `DS_TRACE_PS` logs them.)
+                TRACE_DRAW.with(|c| c.set(true));
+                trace_ps_binding(p, &b, notes[k], a);
+                TRACE_DRAW.with(|c| c.set(false));
             }
             // (`DS_DECAL_CHECK=<hex image base>`: the read-only buffers of draws whose pixel stage
             // stores to that image, as the CPU holds them now and where they are bound, for
@@ -4393,6 +4441,9 @@ impl Exec {
     pub(super) fn draw_gpu_append(&mut self, cp: &Cp, a: &DrawArgs, vs_addr: u64, ps_addr: u64) -> Result<Option<bool>, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         let _detail = crate::gpu::timeline::detail("record: GPU draw append");
+        if diag_full_path() {
+            return Ok(None);
+        }
         let Some(mut run) = self.draw_run.take() else { return Ok(None) };
         let r = self.draw_gpu_append_to(&mut run, cp, a, vs_addr, ps_addr);
         self.draw_run = Some(run);

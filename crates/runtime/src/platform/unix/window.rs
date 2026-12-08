@@ -46,6 +46,10 @@ struct State {
     _video: sdl3::VideoSubsystem,
     _sdl: sdl3::Sdl,
     pub input: Input,
+    /// The title as made, and the last frame-rate sample (time, flips): the title shows the
+    /// game's frames per second, once a second.
+    title: String,
+    fps_at: (std::time::Instant, u64),
 }
 
 impl State {
@@ -102,6 +106,8 @@ impl State {
             _video: video,
             _sdl: sdl,
             input: Input::default(),
+            title: title.to_string(),
+            fps_at: (std::time::Instant::now(), crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed)),
         })
     }
 
@@ -116,6 +122,13 @@ impl State {
         }
         self.input.relative = (0.0, 0.0);
         self.input.wheel = (0.0, 0.0);
+        let dt = self.fps_at.0.elapsed().as_secs_f64();
+        if dt >= 1.0 {
+            let flips = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed);
+            let fps = flips.saturating_sub(self.fps_at.1) as f64 / dt;
+            self.fps_at = (std::time::Instant::now(), flips);
+            let _ = self.window.set_title(&format!("{} — {fps:.1} fps", self.title));
+        }
         for event in self.events.poll_iter() {
             match event {
                 Event::Quit { .. }
