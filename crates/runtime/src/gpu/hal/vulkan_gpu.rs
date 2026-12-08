@@ -187,8 +187,22 @@ impl GpuBackend for Vulkan {
         unsafe { ctx().device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(p).set_layouts(&layouts)) }.map(|v| v[0]).map_err(|e| format!("descriptor set: {e}"))
     }
     fn write_set(set: vk::DescriptorSet, buffers: &[(u32, DescKind, vk::DescriptorBufferInfo)], images: &[(u32, DescKind, &[vk::DescriptorImageInfo])]) {
-        let w = write(set, buffers, images);
-        unsafe { ctx().device.update_descriptor_sets(&w, &[]) };
+        // (From the stack for up to 32 writes: no allocation per set.)
+        const STACK: usize = 32;
+        let n = buffers.len() + images.len();
+        if n > STACK {
+            let w = write(set, buffers, images);
+            unsafe { ctx().device.update_descriptor_sets(&w, &[]) };
+            return;
+        }
+        let mut w = [vk::WriteDescriptorSet::default(); STACK];
+        for (d, (b, k, info)) in w.iter_mut().zip(buffers) {
+            *d = vk::WriteDescriptorSet { dst_set: set, dst_binding: *b, descriptor_count: 1, descriptor_type: descriptor_type(*k), p_buffer_info: info, ..Default::default() };
+        }
+        for (d, (b, k, infos)) in w[buffers.len()..].iter_mut().zip(images) {
+            *d = vk::WriteDescriptorSet { dst_set: set, dst_binding: *b, descriptor_count: infos.len() as u32, descriptor_type: descriptor_type(*k), p_image_info: infos.as_ptr(), ..Default::default() };
+        }
+        unsafe { ctx().device.update_descriptor_sets(&w[..n], &[]) };
     }
 
     // ---- command buffers ----

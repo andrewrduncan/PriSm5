@@ -4903,7 +4903,7 @@ pub fn pipeline_test(capture: &str) -> i32 {
                 tr = t1.elapsed().as_millis();
                 hal::reset_fence(fence).ok();
                 hal::reset(cmd).ok();
-                c.device.reset_descriptor_pool(dpool, vk::DescriptorPoolResetFlags::empty()).ok();
+                hal::reset_desc_pool(dpool);
             }
             run_ms += tr;
         } else {
@@ -4917,9 +4917,9 @@ pub fn pipeline_test(capture: &str) -> i32 {
             c.device.destroy_descriptor_set_layout(p.set_layout, None);
         }
     }
-    unsafe {
+    {
         hal::destroy_fence(fence);
-        c.device.destroy_descriptor_pool(dpool, None);
+        hal::destroy_desc_pool(dpool);
         hal::destroy_cmd_pool(pool);
     }
     times.sort_by(|a, b| b.cmp(a));
@@ -5050,7 +5050,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
         crate::info!("record bench: cs {addr:#x} ({n} bindings), {N} dispatches recorded: {l}");
     }
     unsafe {
-        c.device.destroy_descriptor_pool(dpool, None);
+        hal::destroy_desc_pool(dpool);
         hal::destroy_cmd_pool(pool);
         for p in [&push, &set_pipe] {
             c.device.destroy_pipeline(p.pipeline, None);
@@ -5081,23 +5081,6 @@ fn binding_count(k: BindingKind) -> u32 {
     }
 }
 
-/// The descriptor writes of a command's stages (`set`: ignored when pushed).
-fn descriptor_writes(set: hal::DescSet, bounds: &[Bound]) -> Vec<vk::WriteDescriptorSet<'_>> {
-        let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Descriptors);
-    let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(bounds.iter().map(|b| b.bufs.len() + b.imgs.len() + b.img_arrays.len()).sum());
-    for b in bounds {
-        for (binding, info) in &b.bufs {
-            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(b.buffer_type(*binding))).buffer_info(std::slice::from_ref(info)));
-        }
-        for (binding, ty, info) in &b.imgs {
-            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(*ty)).image_info(std::slice::from_ref(info)));
-        }
-        for (binding, ty, infos) in &b.img_arrays {
-            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(*ty)).image_info(infos));
-        }
-    }
-    writes
-}
 
 /// A pushed descriptor's value (`PushedSet`).
 #[derive(Clone, Copy)]
@@ -5911,7 +5894,7 @@ fn ring_seg(which: usize) -> u64 {
 }
 /// Descriptor pool of a slot: sets, then descriptors of each POOL_TYPES type.
 const POOL_LIMITS: [u32; 6] = [4096, 32768, 8192, 2048, 8192, 4096];
-const POOL_TYPES: [vk::DescriptorType; 5] = [vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::SAMPLER, vk::DescriptorType::UNIFORM_BUFFER];
+const POOL_TYPES: [hal::DescKind; 5] = [hal::DescKind::StorageBuffer, hal::DescKind::SampledImage, hal::DescKind::StorageImage, hal::DescKind::Sampler, hal::DescKind::UniformBuffer];
 
 /// `DS_TRACE_CS=<hex address>[,...]`: logs those compute shaders' scalar-load
 /// values and resources whenever the loads change (diagnosing data-dependent
@@ -7915,7 +7898,7 @@ fn releaser_thread(q: usize) {
                             c.device.reset_command_pool(p, vk::CommandPoolResetFlags::empty()).ok();
                         }
                     }
-                    c.device.reset_descriptor_pool(x.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
+                    hal::reset_desc_pool(x.desc_pool);
                 }
                 host_qreset(x.bq);
                 x.state.store(0, Ordering::Release);
@@ -9769,7 +9752,7 @@ fn slot_mem_line() -> String {
 impl Slot {
     fn new(family: u32, xfamily: Option<u32>, cfamily: Option<u32>) -> Result<Slot, String> {
         let c = ctx();
-        let sizes: Vec<vk::DescriptorPoolSize> = POOL_TYPES.iter().zip(&POOL_LIMITS[1..]).map(|(&ty, &n)| vk::DescriptorPoolSize { ty, descriptor_count: n }).collect();
+        let sizes: Vec<(hal::DescKind, u32)> = POOL_TYPES.iter().copied().zip(POOL_LIMITS[1..].iter().copied()).collect();
         let make_pool = |f: u32| unsafe { c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(f).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| e.to_string()) };
         let pool = make_pool(family)?;
         let xpool = match xfamily {
@@ -9780,7 +9763,7 @@ impl Slot {
             Some(f) => make_pool(f)?,
             None => hal::CmdPool::default(),
         };
-        unsafe {
+        {
             let cmds = hal::allocate_cmds(pool, 2).map_err(|e| e.to_string())?;
             let (cmd, pre) = (cmds[0], cmds[1]);
             let xpre = if xpool == hal::CmdPool::default() {
@@ -9805,7 +9788,7 @@ impl Slot {
                 ccmd,
                 on_c: false,
                 fence: hal::create_fence(false).map_err(|e| e.to_string())?,
-                desc_pool: c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(POOL_LIMITS[0]).pool_sizes(&sizes), None).map_err(|e| e.to_string())?,
+                desc_pool: hal::create_desc_pool(POOL_LIMITS[0], &sizes)?,
                 seq: 0,
                 queries: if profiling() {
                     hal::create_query_pool(STAMPS * MAX_TIMED).map_err(|e| e.to_string())?
@@ -14774,11 +14757,11 @@ impl Exec {
                         c.wait_batch(slot.seq, 4_000_000_000);
                     }
                 }
-                unsafe {
+                {
                     hal::reset_fence(slot.fence).ok();
                     hal::reset(slot.cmd).ok();
                     hal::reset(slot.pre).ok();
-                    c.device.reset_descriptor_pool(slot.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
+                    hal::reset_desc_pool(slot.desc_pool);
                 }
                 host_qreset(slot.bq);
             }
@@ -16915,24 +16898,19 @@ impl Exec {
             std::ptr::write_volatile((optr as *mut u32).add(1), 0);
         }
         let pipe = gather_pipe()?;
-        let c = ctx();
         let cmd = self.cmd();
         global_barrier(cmd);
         hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
         self.dyncache.cs_pipeline = pipe.pipeline;
         let set = self.alloc_set(pipe.set_layout)?;
         let infos = [hal::BufferRange { buffer: marks, offset: 0, range: res::MARK_BYTES }, hal::BufferRange { buffer: obuf, offset: 0, range: vk::WHOLE_SIZE }];
-        let writes: Vec<vk::WriteDescriptorSet> = infos
-            .iter()
-            .enumerate()
-            .map(|(k, info)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(k as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(info)))
-            .collect();
+        let writes: Vec<(u32, hal::DescKind, hal::BufferRange)> = infos.iter().enumerate().map(|(k, info)| (k as u32, hal::DescKind::StorageBuffer, *info)).collect();
         let push = |v: [u32; 4]| {
             let pc: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
             hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc);
         };
-        unsafe {
-            c.device.update_descriptor_sets(&writes, &[]);
+        {
+            hal::write_set(set, &writes, &[]);
             hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, pipe.layout, set);
         }
         // The touched-page list (its header is the dispatch's arguments).
@@ -19195,7 +19173,6 @@ impl Exec {
             let l = format!("{} merges ({n})", self.name);
             self.label(&l);
         }
-        let c = ctx();
         // The dispatches' writes to the working copies come first.
         self.end_rendering_then_barrier();
         super::vk::checkpoint(self.cmd(), super::vk::mark::SHADOW_OUT, 0);
@@ -19248,17 +19225,13 @@ impl Exec {
                             hal::BufferRange { buffer: self.shadow(), offset: sh.pristine_off, range: sh.range },
                             hal::BufferRange { buffer: dst.0, offset: dst.1, range: sh.range },
                         ];
-                        let writes: Vec<vk::WriteDescriptorSet> = infos
-                            .iter()
-                            .enumerate()
-                            .map(|(k, info)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(k as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(info)))
-                            .collect();
+                        let writes: Vec<(u32, hal::DescKind, hal::BufferRange)> = infos.iter().enumerate().map(|(k, info)| (k as u32, hal::DescKind::StorageBuffer, *info)).collect();
                         let first = (sh.bias / 4) as u32;
                         let end = ((sh.bias + own).div_ceil(4)).min(sh.range / 4) as u32;
                         let pc: Vec<u8> = [first, end].iter().flat_map(|x| x.to_le_bytes()).collect();
-                        unsafe {
+                        {
                             let cmd = self.cmd();
-                            c.device.update_descriptor_sets(&writes, &[]);
+                            hal::write_set(set, &writes, &[]);
                             hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, m.pipeline);
                             hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, m.layout, set);
                             hal::Cmd::raw(cmd).push_constants(m.layout, hal::ShaderStages::COMPUTE, 0, &pc);
@@ -19490,7 +19463,7 @@ impl Exec {
                 continue;
             }
             for b in descriptor_bindings(&p.tr.out) {
-                let ty = hal::vulkan::descriptor_type(descriptor_type(b.kind));
+                let ty = descriptor_type(b.kind);
                 if let Some(k) = POOL_TYPES.iter().position(|&t| t == ty) {
                     need[1 + k] += binding_count(b.kind);
                 }
@@ -20117,12 +20090,11 @@ impl Exec {
         self.discard_closed();
         if self.recording {
             self.discard();
-            let c = ctx();
             let s = &mut self.slots[self.cur];
-            unsafe {
+            {
                 hal::reset(s.cmd).ok();
                 hal::reset(s.pre).ok();
-                c.device.reset_descriptor_pool(s.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
+                hal::reset_desc_pool(s.desc_pool);
             }
             s.homes.clear();
             s.keep.clear();
@@ -20568,16 +20540,15 @@ impl Exec {
             return;
         }
         let tail = self.closed.split_off(keep.min(self.closed.len()));
-        let c = ctx();
         for b in tail {
             super::forward::drop_checks(&b.forward_ids);
             super::forward::drop_entries(&b.forward_ids);
             super::resident::dropped(&b.res_pages);
             let s = &mut self.slots[b.slot];
-            unsafe {
+            {
                 hal::reset(s.cmd).ok();
                 hal::reset(s.pre).ok();
-                c.device.reset_descriptor_pool(s.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
+                hal::reset_desc_pool(s.desc_pool);
             }
             s.homes.clear();
             s.keep.clear();
@@ -20594,7 +20565,6 @@ impl Exec {
     /// Drops the batches this deferred executor closed (never submitted):
     /// their slots are reset for reuse.
     pub fn discard_closed(&mut self) {
-        let c = ctx();
         if super::tune::race_checks() {
             self.clear_open_writes(None);
         }
@@ -20603,10 +20573,10 @@ impl Exec {
             super::forward::drop_entries(&b.forward_ids);
             super::resident::dropped(&b.res_pages);
             let s = &mut self.slots[b.slot];
-            unsafe {
+            {
                 hal::reset(s.cmd).ok();
                 hal::reset(s.pre).ok();
-                c.device.reset_descriptor_pool(s.desc_pool, vk::DescriptorPoolResetFlags::empty()).ok();
+                hal::reset_desc_pool(s.desc_pool);
             }
             s.homes.clear();
             s.keep.clear();
@@ -21443,14 +21413,31 @@ impl Exec {
     }
 
     fn alloc_set(&mut self, layout: hal::BindLayout) -> Result<hal::DescSet, String> {
-        let layouts = [layout];
-        let ai = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.slots[self.cur].desc_pool).set_layouts(&layouts);
-        unsafe { ctx().device.allocate_descriptor_sets(&ai) }.map(|v| v[0]).map_err(|e| format!("descriptor set: {e}"))
+        hal::allocate_set(self.slots[self.cur].desc_pool, layout)
     }
 
     fn write_set(&self, set: hal::DescSet, bounds: &[Bound]) {
-        let writes = descriptor_writes(set, bounds);
-        unsafe { ctx().device.update_descriptor_sets(&writes, &[]) };
+        // (From the stack for the usual few bindings: no allocation per set.)
+        const STACK: usize = 32;
+        let nb: usize = bounds.iter().map(|b| b.bufs.len()).sum();
+        let ni: usize = bounds.iter().map(|b| b.imgs.len() + b.img_arrays.len()).sum();
+        let bufs = bounds.iter().flat_map(|b| b.bufs.iter().map(move |(binding, info)| (*binding, b.buffer_type(*binding), *info)));
+        let imgs = bounds.iter().flat_map(|b| b.imgs.iter().map(|(binding, ty, info)| (*binding, *ty, std::slice::from_ref(info))).chain(b.img_arrays.iter().map(|(binding, ty, infos)| (*binding, *ty, infos.as_slice()))));
+        if nb <= STACK && ni <= STACK {
+            let mut bw = [(0u32, hal::DescKind::StorageBuffer, hal::BufferRange::default()); STACK];
+            let mut iw: [(u32, hal::DescKind, &[hal::ImageBinding]); STACK] = [(0, hal::DescKind::Sampler, &[]); STACK];
+            for (d, s) in bw.iter_mut().zip(bufs) {
+                *d = s;
+            }
+            for (d, s) in iw.iter_mut().zip(imgs) {
+                *d = s;
+            }
+            hal::write_set(set, &bw[..nb], &iw[..ni]);
+        } else {
+            let bw: Vec<_> = bufs.collect();
+            let iw: Vec<_> = imgs.collect();
+            hal::write_set(set, &bw, &iw);
+        }
     }
 
     /// Executes a dispatch of `groups` thread groups with the compute state of `cp`.
@@ -23584,8 +23571,7 @@ impl Exec {
 impl Drop for Exec {
     fn drop(&mut self) {
         self.flush();
-        let c = ctx();
-        unsafe {
+        {
             for s in &self.slots {
                 // The completion thread must not reset what is destroyed.
                 loop {
@@ -23596,7 +23582,7 @@ impl Drop for Exec {
                     std::thread::yield_now();
                 }
                 hal::destroy_fence(s.fence);
-                c.device.destroy_descriptor_pool(s.desc_pool, None);
+                hal::destroy_desc_pool(s.desc_pool);
                 for qp in [s.queries, s.bq] {
                     if qp != hal::QueryPool::default() {
                         hal::destroy_query_pool(qp);
