@@ -7,6 +7,9 @@
 //! on the console. Dispatches run on Vulkan with `DS_GPU=1` (`exec`); draws
 //! are decoded but not rendered yet (docs/STATUS.md).
 
+// (Metal bring-up: the Vulkan-only features' helpers go unused there.)
+#![cfg_attr(gpu_metal, allow(dead_code))]
+
 pub mod cpu_profile;
 pub mod record_opts;
 pub mod capture;

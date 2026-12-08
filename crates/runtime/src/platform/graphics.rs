@@ -8,5 +8,5 @@ pub use crate::gpu::{submit, GFX};
 pub fn sparse_buffer_binds(input: &[ash::vk::SparseMemoryBind]) -> std::borrow::Cow<'_, [ash::vk::SparseMemoryBind]> {
     std::borrow::Cow::Borrowed(input)
 }
-#[cfg(unix)]
+#[cfg(all(unix, gpu_vulkan))]
 pub use super::sparse::binds as sparse_buffer_binds;

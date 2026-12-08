@@ -15,6 +15,7 @@ pub static VIEW_MIN_LOD_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 use super::tiling;
 #[cfg(gpu_vulkan)]
 use super::vk::ctx;
+#[cfg(gpu_vulkan)]
 use ash::vk;
 use parking_lot::Mutex;
 use super::fx::Map as HashMap;

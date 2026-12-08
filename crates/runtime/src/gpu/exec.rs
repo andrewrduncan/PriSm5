@@ -1144,7 +1144,7 @@ struct Pipe {
 /// Whether a pipeline of these stages gets a push descriptor layout: the
 /// switch on and all their descriptors within maxPushDescriptors.
 fn push_fits(stages: &[&Prepared]) -> bool {
-    super::tune::push_desc() && stages.iter().flat_map(|p| descriptor_bindings(&p.tr.out)).map(|b| binding_count(b.kind)).sum::<u32>() <= ctx().max_push
+    super::tune::push_desc() && stages.iter().flat_map(|p| descriptor_bindings(&p.tr.out)).map(|b| binding_count(b.kind)).sum::<u32>() <= hal::caps().max_push_bindings
 }
 
 /// Pipelines with push descriptor layouts are cached under keys of their
@@ -1435,7 +1435,7 @@ fn pipe_budget() -> usize {
         st.dwLength = std::mem::size_of::<crate::platform::os::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
         if unsafe { crate::platform::os::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut st) } != 0 { st.ullTotalPhys } else { 16 << 30 }
     });
-    let each: u64 = if ctx().pbin.is_some() {
+    let each: u64 = if hal::caps().pipeline_binaries {
         let (cheap, bins) = super::pcache::made_mix();
         if cheap + bins == 0 { 2_780_000 } else { (cheap * 900_000 + bins * 2_780_000) / (cheap + bins) }
     } else {
@@ -1792,7 +1792,6 @@ pub(super) fn descriptor_bindings(out: &rdna::translate::Output) -> impl Iterato
 
 fn fixed() -> &'static Fixed {
     FIXED.get_or_init(|| {
-        let c = ctx();
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
         let (gds, _) = hal::device_buffer(rdna::translate::GDS_BYTES as u64, usage).expect("GDS buffer");
         let (dummy, _) = hal::device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
@@ -1806,9 +1805,6 @@ fn fixed() -> &'static Fixed {
         let (watchdog, _, watchdog_ptr) = hal::host_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4, usage).expect("watchdog buffer");
         unsafe { std::ptr::write_bytes(watchdog_ptr, 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
         WATCHDOG_PTR.store(watchdog_ptr as *mut u32, Ordering::SeqCst);
-        let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
-        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut p2) };
         // Zero-initialize the GDS and the dummy buffer once.
         {
             let pool = hal::create_cmd_pool(hal::Queue::Main, false).expect("pool");
@@ -1828,7 +1824,7 @@ fn fixed() -> &'static Fixed {
             hal::destroy_fence(fence);
             hal::destroy_cmd_pool(pool);
         }
-        Fixed { gds, debug, debug_ptr, watchdog, dummy, zero_va: hal::buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, import_align: host.min_imported_host_pointer_alignment.max(4096) }
+        Fixed { gds, debug, debug_ptr, watchdog, dummy, zero_va: hal::buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, import_align: hal::caps().import_align }
     })
 }
 
@@ -3159,7 +3155,7 @@ fn evict_cold_imports() {
     if !evict_cold_on() || !super::pagetable::made() || DEVICE_LOST.load(Ordering::Relaxed) {
         return;
     }
-    let Some((heap_used, budget)) = ctx().host_budget() else { return };
+    let Some((heap_used, budget)) = hal::host_budget() else { return };
     super::fe2::fallback_reserve(budget);
     // (Dropped imports waiting to be freed leave the heap soon on their own.)
     let pending: u64 = GRAVEYARD.lock().iter().map(|d| d.span.end - d.span.start).sum();
@@ -4186,7 +4182,7 @@ pub(crate) fn precompile_or_warm(tr: &std::sync::Arc<super::shaders::Translated>
 /// Whether a compute pipeline of this translation gets a push descriptor
 /// layout (`push_fits` of its stage).
 fn push_fits_tr(tr: &super::shaders::Translated) -> bool {
-    super::tune::push_desc() && descriptor_bindings(&tr.out).map(|b| binding_count(b.kind)).sum::<u32>() <= ctx().max_push
+    super::tune::push_desc() && descriptor_bindings(&tr.out).map(|b| binding_count(b.kind)).sum::<u32>() <= hal::caps().max_push_bindings
 }
 
 /// Creates the compute pipeline of a translation made from a shader object
@@ -5651,7 +5647,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         }
         // (`submit_fuse` 2: the main queue idle, the group's first batch
         // goes alone now: the GPU need not wait for the others' replay.)
-        if super::tune::submit_fuse_mode() == 2 && ctx().batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
+        if super::tune::submit_fuse_mode() == 2 && batch_value() >= LAST_MAIN_SUBMITTED.load(Ordering::Relaxed) {
             if let Some(l) = specs[i].1.lists.take() {
                 replay_main(l, specs[i].1.pre.is_some());
             }
@@ -5672,9 +5668,9 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         // (Only when no later batch of the group waits for compute work not
         // done yet: that work may wait for an earlier batch of the group,
         // and the group starts as one.)
-        let cdone_now = if ctx().compute.is_some() { ctx().batch_value_c() } else { 0 };
+        let cdone_now = if hal::timelines().compute.is_some() { batch_value_c() } else { 0 };
         // (Copy-queue waits of later batches likewise: done already.)
-        let copied_now = ctx().copy.as_ref().map_or(u64::MAX, |q| unsafe { ctx().device.get_semaphore_counter_value(q.copied) }.unwrap_or(0));
+        let copied_now = hal::timelines().copied.map_or(u64::MAX, hal::timeline_value);
         if super::tune::submit_fuse() && specs[i..j].iter().all(|(_, s)| s.lists.as_ref().is_some_and(|l| l.has_main())) && specs[i + 1..j].iter().all(|(_, s)| s.xwait <= cdone_now && s.wait <= copied_now) {
             let first_cmd = specs[i].1.cmd;
             // (Seamless chunks: every prologue first, into the first one's
@@ -7331,9 +7327,8 @@ static BAR_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// only when neither can be had.
 fn snap_segment(name: &str) -> Option<(hal::Buffer, *mut u8)> {
     let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDEX;
-    let c = ctx();
     let before = BAR_SNAP_BYTES.fetch_add(SNAP_SEG, Ordering::Relaxed);
-    if before + SNAP_SEG <= BAR_SNAP_CAP && c.bar_room().is_none_or(|r| r >= SNAP_SEG + BAR_RESERVE) {
+    if before + SNAP_SEG <= BAR_SNAP_CAP && hal::bar_room().is_none_or(|r| r >= SNAP_SEG + BAR_RESERVE) {
         if let Ok((b, _m, p)) = hal::bar_buffer(SNAP_SEG, usage) {
             SLOT_MEM[3].fetch_add(SNAP_SEG, Ordering::Relaxed);
             return Some((b, p));
@@ -7378,7 +7373,7 @@ pub(super) fn pre_window_line() -> String {
     let b = PRE_BYTES.load(Ordering::Relaxed).saturating_sub(PRE_SNAP[1].load(Ordering::Relaxed));
     let k = PRE_CALLS.load(Ordering::Relaxed).saturating_sub(PRE_SNAP[2].load(Ordering::Relaxed));
     let x: Vec<u64> = XCOPY.iter().zip(&XCOPY_SNAP).map(|(v, s)| v.load(Ordering::Relaxed).saturating_sub(s.load(Ordering::Relaxed))).collect();
-    let xq = if ctx().copy.is_some() {
+    let xq = if hal::timelines().copied.is_some() {
         format!(
             "    on the copy queue: {} copies ({} MiB) in {} batches; {} batches waited only for shared copies made there\n",
             x[0],
@@ -7626,24 +7621,38 @@ static RELEASED_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 /// stops only on an error (a real fault comes back as device lost, the
 /// driver's own reset included), on 10 s without a completion on either
 /// queue, or after WAIT_CAP_S in all.
+/// The main queue's completed batch sequence now.
+fn batch_value() -> u64 {
+    hal::timeline_value(hal::timelines().batches)
+}
+
+/// The compute queue's completed batch sequence now (0 without one).
+fn batch_value_c() -> u64 {
+    hal::timelines().compute.map_or(0, hal::timeline_value)
+}
+
 fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
     const WINDOW_NS: u64 = 10_000_000_000;
     const WAIT_CAP_S: u64 = 120;
-    let progress = || (ctx().batch_value(), ctx().batch_value_c());
+    let progress = || (batch_value(), batch_value_c());
     let t0 = std::time::Instant::now();
+    let tl = hal::timelines();
     loop {
         let before = progress();
-        let res = if q == 1 { ctx().wait_batch_c_result(r.seq, WINDOW_NS) } else { ctx().wait_batch_result(r.seq, WINDOW_NS) };
+        let res = match if q == 1 { tl.compute } else { Some(tl.batches) } {
+            Some(t) => hal::wait_timeline(t, r.seq, WINDOW_NS),
+            None => Err("no compute queue".to_string()),
+        };
         match res {
-            Ok(()) => return (true, String::new()),
-            Err(vk::Result::TIMEOUT) => {
+            Ok(true) => return (true, String::new()),
+            Ok(false) => {
                 let waited = t0.elapsed().as_secs();
                 let after = progress();
                 if after == before {
-                    return (false, format!("{} (no GPU work completed on either queue in 10 s)", vk::Result::TIMEOUT));
+                    return (false, "TIMEOUT (no GPU work completed on either queue in 10 s)".to_string());
                 }
                 if waited >= WAIT_CAP_S {
-                    return (false, format!("{} (after {waited} s while other GPU work completed)", vk::Result::TIMEOUT));
+                    return (false, format!("TIMEOUT (after {waited} s while other GPU work completed)"));
                 }
                 WAIT_EXTENDED.fetch_add(1, Ordering::Relaxed);
                 let list: Vec<String> = r.shaders.iter().take(8).map(|a| format!("{a:#x}")).collect();
@@ -8410,7 +8419,7 @@ static XC_UPLOADS_SPAN: SpanMarks = SpanMarks::new();
 /// compute family's queue set up (its batches may still run after the
 /// switch went to 0).
 fn xq_tracking() -> bool {
-    super::tune::async_compute() != 0 || ctx().compute.is_some()
+    super::tune::async_compute() != 0 || hal::timelines().compute.is_some()
 }
 
 /// The compute queue id in an executor's name (`gpu-acb<id>`, a parallel
@@ -9273,8 +9282,7 @@ fn completion_thread() {
         // for a value not signalled yet, every completion signals its
         // sequence (its effects ran above).
         if CPU_WAIT_REQ.load(Ordering::SeqCst) > CPU_SIGNALED.load(Ordering::Relaxed) && b.seq > CPU_SIGNALED.load(Ordering::Relaxed) && !DEVICE_LOST.load(Ordering::Relaxed) {
-            let c = ctx();
-            match unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(c.cpu_done).value(b.seq)) } {
+            match hal::signal_timeline(hal::timelines().cpu_done, b.seq) {
                 Ok(()) => CPU_SIGNALED.store(b.seq, Ordering::Relaxed),
                 Err(e) => crate::error!("gpu: signalling the effects timeline at {}: {e}", b.seq),
             }
@@ -9569,7 +9577,7 @@ fn slot_mem_line() -> String {
         RING_FALLBACK.load(Ordering::Relaxed),
         v[5] >> 20,
         v[6] >> 20,
-        ctx().bar_room().map(|r| format!("{} MiB", r >> 20)).unwrap_or_else(|| "unknown".into()),
+        hal::bar_room().map(|r| format!("{} MiB", r >> 20)).unwrap_or_else(|| "unknown".into()),
         m.join(", "),
         WAIT_NS[3].load(Ordering::Relaxed),
         WAIT_NS[2].load(Ordering::Relaxed) as f64 / 1e6,
@@ -14084,7 +14092,6 @@ fn taa_probe(p: &Prepared) {
 
 impl Exec {
     pub fn new(name: &str) -> Result<Exec, String> {
-        let c = ctx();
         let alt_id = name.strip_prefix("gpu-acb").and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
         // A compute queue's executor records from pools of both queues when the compute queue
         // exists (ordered async compute).
@@ -14146,8 +14153,8 @@ impl Exec {
                 pre_copies: Vec::new(),
                 xcopies: Vec::new(),
                 copy_wait: 0,
-                ring_align: c.limits.min_storage_buffer_offset_alignment.max(16),
-                ubo_align: c.limits.min_uniform_buffer_offset_alignment.max(c.limits.min_storage_buffer_offset_alignment).max(16),
+                ring_align: hal::caps().min_storage_align.max(16),
+                ubo_align: hal::caps().min_uniform_align.max(hal::caps().min_storage_align).max(16),
                 recording: false,
                 begun_at: std::time::Instant::now(),
                 begun_mark: None,
@@ -14518,7 +14525,7 @@ impl Exec {
                 let t = std::time::Instant::now();
                 // (Whether the GPU had completed the batch already: the wait
                 // is then the releaser's bookkeeping, `SLOT_LAG`.)
-                let gpu_done = (if slot.on_c { ctx().batch_value_c() } else { ctx().batch_value() }) >= slot.seq;
+                let gpu_done = (if slot.on_c { batch_value_c() } else { batch_value() }) >= slot.seq;
                 let state = if gpu_done { "release" } else if super::timeline::on() && *SUBMITTED.lock() < slot.seq { "submit" } else { "gpu" };
                 let tw = super::timeline::wait_start();
                 if !wait_released(slot, Some(std::time::Duration::from_secs(3))) && !super::shutting_down() && !DEVICE_LOST.load(Ordering::Relaxed) {
@@ -20715,7 +20722,7 @@ impl Exec {
                         if let Some((hbuf, hoff, avail)) = home {
                             placement = if from_mirror.is_some() { Placement::Mirrored } else { Placement::Home };
                             // Mirror placements start at a mark word (`Spec::write_marks`).
-                            let align = if from_mirror.is_some() { 128 } else { ctx().limits.min_storage_buffer_offset_alignment.max(4) };
+                            let align = if from_mirror.is_some() { 128 } else { hal::caps().min_storage_align.max(4) };
                             let off = hoff & !(align - 1);
                             bias = hoff - off;
                             info = hal::BufferRange { buffer: hbuf, offset: off, range: (bias + size).next_multiple_of(4).min(bias + avail) };
@@ -20743,7 +20750,7 @@ impl Exec {
                             bound_size = size;
                         } else if let Some((mbuf, moff, avail)) = mirrored {
                             placement = if resident.is_some() { Placement::Resident } else { Placement::Mirror };
-                            let align = ctx().limits.min_storage_buffer_offset_alignment.max(4);
+                            let align = hal::caps().min_storage_align.max(4);
                             let off = moff & !(align - 1);
                             bias = moff - off;
                             let range = (bias + size).next_multiple_of(4).min(bias + avail);
@@ -20765,7 +20772,7 @@ impl Exec {
                                         note_in_place(found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), size, p.addr);
                                     }
                                     let rel = base - start;
-                                    let align = ctx().limits.min_storage_buffer_offset_alignment.max(4);
+                                    let align = hal::caps().min_storage_align.max(4);
                                     let off = rel & !(align - 1);
                                     bias = rel - off;
                                     let range = (bias + size).next_multiple_of(4).min(end - start - off);
@@ -21144,7 +21151,7 @@ impl Exec {
             // slots keep their system-memory rings.)
             let class = self.compute_cp as usize;
             let before = BAR_RING_BYTES[class].fetch_add(RING_VRAM_SEG, Ordering::Relaxed);
-            let room = before + RING_VRAM_SEG <= BAR_RING_CAP[class] && ctx().bar_room().is_none_or(|r| r >= RING_VRAM_SEG + BAR_RESERVE);
+            let room = before + RING_VRAM_SEG <= BAR_RING_CAP[class] && hal::bar_room().is_none_or(|r| r >= RING_VRAM_SEG + BAR_RESERVE);
             match room.then(|| hal::bar_buffer(RING_VRAM_SEG, hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT)) {
                 Some(Ok((b, _m, p))) => {
                     SLOT_MEM[4].fetch_add(RING_VRAM_SEG, Ordering::Relaxed);

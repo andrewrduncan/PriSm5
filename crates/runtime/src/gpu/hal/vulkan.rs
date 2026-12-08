@@ -689,7 +689,7 @@ impl super::Backend for Vulkan {
             device_addresses: c.device_addresses,
             mirror_clamp: vk::mirror_clamp(),
             view_min_lod: c.view_min_lod,
-            sparse: true,
+            sparse: c.sparse_buffers,
             host_query_reset: c.host_query_reset,
             draw_parameters: c.draw_parameters,
             max_uniform_range: c.limits.max_uniform_buffer_range as u64,
@@ -701,6 +701,8 @@ impl super::Backend for Vulkan {
             draw_indirect_count: c.draw_indirect_count,
             min_storage_align: c.limits.min_storage_buffer_offset_alignment,
             pipeline_binaries: c.pbin.is_some(),
+            min_uniform_align: c.limits.min_uniform_buffer_offset_alignment,
+            validation: c.validation,
             import_align: {
                 let mut host = ash::vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                 let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut host);
