@@ -2144,8 +2144,9 @@ struct StagingPool {
     free: [Vec<(hal::Buffer, hal::Memory, usize)>; STAGING_CLASSES],
     /// Bytes on the free lists (at most `STAGING_POOL_MAX`).
     bytes: u64,
-    /// The pool's allocations, free or in use, by memory: class, pointer.
-    owned: HashMap<hal::Memory, (usize, usize)>,
+    /// The pool's allocations, free or in use, by buffer: class, pointer. (By buffer: a
+    /// backend's memory token need not tell buffers apart; Metal's is empty.)
+    owned: HashMap<hal::Buffer, (usize, usize)>,
 }
 
 const STAGING_CLASSES: usize = 11;
@@ -2186,7 +2187,7 @@ fn staging_take(size: u64) -> Result<Staging, String> {
     STAGING_STATS[1].fetch_add(1, Relaxed);
     let (buf, mem, ptr) = hal::host_buffer(64 << 10 << k, hal::BufUsage::TRANSFER_SRC)?;
     if let Some(p) = STAGING_POOL.lock().as_mut() {
-        p.owned.insert(mem, (k, ptr as usize));
+        p.owned.insert(buf, (k, ptr as usize));
     }
     Ok(Staging { buf, mem, ptr, cap: 64 << 10 << k })
 }
@@ -2197,14 +2198,14 @@ fn staging_free(buf: hal::Buffer, mem: hal::Memory) {
     {
         let mut g = STAGING_POOL.lock();
         if let Some(p) = g.as_mut() {
-            if let Some(&(k, ptr)) = p.owned.get(&mem) {
+            if let Some(&(k, ptr)) = p.owned.get(&buf) {
                 let n = 64u64 << 10 << k;
                 if p.bytes + n <= STAGING_POOL_MAX {
                     p.free[k].push((buf, mem, ptr));
                     p.bytes += n;
                     return;
                 }
-                p.owned.remove(&mem);
+                p.owned.remove(&buf);
             }
         }
     }

@@ -209,6 +209,8 @@ pub struct Identity {
 /// singleton opened at start-up.
 pub trait Backend: Sized + 'static {
     type Buffer: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
+    /// A buffer's memory, freed with it. Not an identity: on Metal it is empty (resources own
+    /// their memory), so the core keys anything per buffer by the `Buffer`.
     type Memory: Copy + Default + std::fmt::Debug + Send + Sync;
     type Image: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
     type ImageMemory: std::fmt::Debug + Send + Sync;
