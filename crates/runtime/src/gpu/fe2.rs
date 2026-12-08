@@ -6019,7 +6019,7 @@ fn scatter_bench() -> Result<String, String> {
         let (hb, hm, hva) = hal::import_guest(h, bench_pages * PAGE, usage)?;
         let entries: Vec<u8> = (0..bench_pages).flat_map(|i| (hva + i * PAGE).to_le_bytes()).collect();
         let n = 2 * BENCH_REPS as u32;
-        let qp = match unsafe { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(n), None) } {
+        let qp = match hal::create_query_pool(n) {
             Ok(q) => q,
             Err(e) => {
                 unsafe {
@@ -6029,7 +6029,7 @@ fn scatter_bench() -> Result<String, String> {
                 return Err(format!("query pool: {e}"));
             }
         };
-        let period = c.limits.timestamp_period as f64;
+        let period = hal::timestamp_period() as f64;
         let bits_at = 4 * (rdna::kernels::MARK_PAGE_BITS_AT as u64 + p0 / 32);
         let names = ["an empty list", "pages without marks", "1 dword a page", "32 consecutive dwords a page", "32 dwords a page one in 32", "every dword", "copied whole", "filled", "driver memory filled", "2 of every 3 dwords", "every other dword", "2 of every 3 dwords, one page in 4", "31 of every 32 dwords", "two runs of 15 a line"];
         // (Host memory the driver allocated, for case 8.)
@@ -6099,7 +6099,7 @@ fn scatter_bench() -> Result<String, String> {
                     }
                 })?;
                 let mut t = vec![0u64; n as usize];
-                unsafe { c.device.get_query_pool_results(qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.map_err(|e| format!("query: {e}"))?;
+                hal::query_ticks(qp, 0, &mut t, true)?;
                 let mut us: Vec<f64> = (0..BENCH_REPS).map(|r| t[2 * r + 1].wrapping_sub(t[2 * r]) as f64 * period / 1000.0).collect();
                 us.sort_by(|a, b| a.total_cmp(b));
                 let m = us[BENCH_REPS / 2];
@@ -6167,7 +6167,7 @@ fn scatter_bench() -> Result<String, String> {
             hal::Cmd::raw(cmd).update_buffer(marks, rdna::kernels::MARK_LIST_AT as u64 * 4, &[0u8; 4]);
         });
         unsafe {
-            c.device.destroy_query_pool(qp, None);
+            hal::destroy_query_pool(qp);
             c.device.destroy_buffer(hb, None);
             c.device.free_tracked(hm, None);
         }

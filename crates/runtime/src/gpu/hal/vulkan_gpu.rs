@@ -283,12 +283,22 @@ impl GpuBackend for Vulkan {
     fn destroy_query_pool(p: vk::QueryPool) {
         unsafe { ctx().device.destroy_query_pool(p, None) };
     }
-    fn query_results(p: vk::QueryPool, first: u32, n: u32) -> Vec<Option<u64>> {
-        let c = ctx();
-        let mut raw = vec![[0u64; 2]; n as usize];
-        let ok = unsafe { c.device.get_query_pool_results(p, first, &mut raw, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) };
-        let ns = c.limits.timestamp_period as f64;
-        raw.iter().map(|&[t, avail]| (ok.is_ok() && avail != 0).then(|| (t as f64 * ns) as u64)).collect()
+    fn query_ticks(p: vk::QueryPool, first: u32, out: &mut [u64], wait: bool) -> Result<bool, String> {
+        let flags = if wait { vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT } else { vk::QueryResultFlags::TYPE_64 };
+        match unsafe { ctx().device.get_query_pool_results(p, first, out, flags) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::NOT_READY) => Ok(false),
+            Err(e) => Err(format!("query: {e}")),
+        }
+    }
+    fn query_ticks_available(p: vk::QueryPool, first: u32, out: &mut [[u64; 2]]) -> Result<(), String> {
+        match unsafe { ctx().device.get_query_pool_results(p, first, out, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) } {
+            Ok(()) | Err(vk::Result::NOT_READY) => Ok(()),
+            Err(e) => Err(format!("query: {e}")),
+        }
+    }
+    fn timestamp_period() -> f32 {
+        ctx().limits.timestamp_period
     }
 
     // ---- recording ----

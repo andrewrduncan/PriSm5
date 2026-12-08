@@ -9808,12 +9808,12 @@ impl Slot {
                 desc_pool: c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(POOL_LIMITS[0]).pool_sizes(&sizes), None).map_err(|e| e.to_string())?,
                 seq: 0,
                 queries: if profiling() {
-                    c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(STAMPS * MAX_TIMED), None).map_err(|e| e.to_string())?
+                    hal::create_query_pool(STAMPS * MAX_TIMED).map_err(|e| e.to_string())?
                 } else {
                     hal::QueryPool::default()
                 },
                 bq: if batch_stamps() {
-                    let q = c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(4), None).map_err(|e| e.to_string())?;
+                    let q = hal::create_query_pool(4).map_err(|e| e.to_string())?;
                     host_qreset(q);
                     q
                 } else {
@@ -10088,12 +10088,11 @@ fn seg_kind(a: &[u64; OPS], b: &[u64; OPS]) -> &'static str {
 
 /// Splits a completed batch's time among its barrier segments (`seg_stamps`).
 fn collect_segments(pool: hal::QueryPool, shaders: &[u64], segs: &[SegMark], ops_end: &[u64; OPS], be: [u64; 2], queue: &str, pre_ns: u64) {
-    let c = ctx();
     let mut t = vec![0u64; segs.len()];
-    if !segs.is_empty() && unsafe { c.device.get_query_pool_results(pool, 0, &mut t, vk::QueryResultFlags::TYPE_64) }.is_err() {
+    if !segs.is_empty() && hal::query_ticks(pool, 0, &mut t, false) != Ok(true) {
         return;
     }
-    let period = c.limits.timestamp_period as f64;
+    let period = hal::timestamp_period() as f64;
     // Boundaries in recording order: the batch's start, each mark, its end
     // (kept monotonic: the start stamp follows the leading barrier's).
     let start: (&'static str, u32) = ("batch start", 0);
@@ -11980,11 +11979,10 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
     if bq == hal::QueryPool::default() {
         return;
     }
-    let c = ctx();
     let mut be = [0u64; 2];
     let mut pre = [0u64; 2];
-    let got_be = unsafe { c.device.get_query_pool_results(bq, BQ_BATCH, &mut be, vk::QueryResultFlags::TYPE_64) }.is_ok();
-    let got_pre = unsafe { c.device.get_query_pool_results(bq, BQ_PRE, &mut pre, vk::QueryResultFlags::TYPE_64) }.is_ok();
+    let got_be = hal::query_ticks(bq, BQ_BATCH, &mut be, false) == Ok(true);
+    let got_pre = hal::query_ticks(bq, BQ_PRE, &mut pre, false) == Ok(true);
     if got_be {
         let start = if got_pre && pre[0] != 0 && pre[0] < be[0] { pre[0] } else { be[0] };
         super::hitch::gpu_batch(queue, seq, start, be[1], shaders.len() as u32, batch_key(shaders), || {
@@ -12006,7 +12004,7 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
         return;
     }
     if got_be {
-        let period = c.limits.timestamp_period as f64;
+        let period = hal::timestamp_period() as f64;
         let batch_ns = (be[1].saturating_sub(be[0]) as f64 * period) as u64;
         BATCH_NS.fetch_add(batch_ns, Ordering::Relaxed);
         if !command_stamps() {
@@ -12031,7 +12029,7 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
         }
     }
     if got_pre {
-        PRE_NS.fetch_add((pre[1].saturating_sub(pre[0]) as f64 * c.limits.timestamp_period as f64) as u64, Ordering::Relaxed);
+        PRE_NS.fetch_add((pre[1].saturating_sub(pre[0]) as f64 * hal::timestamp_period() as f64) as u64, Ordering::Relaxed);
     }
     let n = (shaders.len() as u32).min(MAX_TIMED);
     if n == 0 || !command_stamps() {
@@ -12043,20 +12041,21 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
     // per query), the commands without stamps skipped.
     let some = stamp_mode() == 2;
     let mut data = vec![[0u64; 2]; (STAMPS * n) as usize];
-    let r = if some {
-        unsafe { c.device.get_query_pool_results(pool, 0, &mut data, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) }
+    // (Ok: the results are usable: all written, or with availability whichever are.)
+    let r: Result<(), String> = if some {
+        hal::query_ticks_available(pool, 0, &mut data)
     } else {
         let mut plain = vec![0u64; (STAMPS * n) as usize];
-        let r = unsafe { c.device.get_query_pool_results(pool, 0, &mut plain, vk::QueryResultFlags::TYPE_64) };
+        let r = hal::query_ticks(pool, 0, &mut plain, false).and_then(|all| if all { Ok(()) } else { Err("not ready".into()) });
         for (d, v) in data.iter_mut().zip(plain) {
             *d = [v, 1];
         }
         r
     };
-    if r.is_err() && !(some && r == Err(vk::Result::NOT_READY)) {
+    if r.is_err() {
         return;
     }
-    let period = c.limits.timestamp_period as f64;
+    let period = hal::timestamp_period() as f64;
     let ns = |a: u64, b: u64| (b.saturating_sub(a) as f64 * period) as u64;
     let stamp = |i: usize, k: usize| -> Option<u64> {
         let [v, available] = data[STAMPS as usize * i + k];
@@ -23600,7 +23599,7 @@ impl Drop for Exec {
                 c.device.destroy_descriptor_pool(s.desc_pool, None);
                 for qp in [s.queries, s.bq] {
                     if qp != hal::QueryPool::default() {
-                        c.device.destroy_query_pool(qp, None);
+                        hal::destroy_query_pool(qp);
                     }
                 }
                 hal::destroy_cmd_pool(s.cpool);

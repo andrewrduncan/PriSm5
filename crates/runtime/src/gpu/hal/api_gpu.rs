@@ -341,8 +341,13 @@ pub trait GpuBackend: super::Backend {
     // ---- timestamps ----
     fn create_query_pool(n: u32) -> Result<Self::QueryPool, String>;
     fn destroy_query_pool(p: Self::QueryPool);
-    /// The timestamps [first, first+n) in nanoseconds, None where not written yet.
-    fn query_results(p: Self::QueryPool, first: u32, n: u32) -> Vec<Option<u64>>;
+    /// Raw timestamps [first, first+out.len()) in ticks (`timestamp_period`). Ok(true): all
+    /// written; Ok(false): some not ready yet (without `wait`); Err: device lost.
+    fn query_ticks(p: Self::QueryPool, first: u32, out: &mut [u64], wait: bool) -> Result<bool, String>;
+    /// Raw timestamps with availability ([ticks, available]), whichever are ready.
+    fn query_ticks_available(p: Self::QueryPool, first: u32, out: &mut [[u64; 2]]) -> Result<(), String>;
+    /// Nanoseconds per timestamp tick.
+    fn timestamp_period() -> f32;
 
     // ---- recording (every command takes the command buffer first) ----
     fn barrier(cmd: Self::Cmd, src: super::Stages, dst: super::Stages, memory: &[super::MemoryBarrier], images: &[super::ImageBarrier<Self::Image>]);
