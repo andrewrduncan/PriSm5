@@ -6,8 +6,8 @@ pub mod framewatch;
 pub mod pbin;
 pub mod present;
 pub mod sharpen;
-#[cfg_attr(unix, path = "../../platform/unix/window.rs")]
-pub mod window;
+/// (The window is the backend's neutral `gpu::window`; Vulkan code still names it here.)
+pub use super::window;
 
 // Preserve the existing presence switch, but an explicit zero disables validation.
 fn validation_requested(value: Option<&std::ffi::OsStr>) -> bool {

@@ -1010,7 +1010,7 @@ mod tests {
 pub fn instance_extensions() -> Result<Vec<std::ffi::CString>, String> {
     Ok(vec![ash::khr::surface::NAME.into(), ash::khr::win32_surface::NAME.into()])
 }
-pub unsafe fn surface(c: &super::Ctx, hwnd: isize, hinstance: isize) -> Result<ash::vk::SurfaceKHR, String> {
+pub unsafe fn surface(c: &crate::gpu::vk::Ctx, hwnd: isize, hinstance: isize) -> Result<ash::vk::SurfaceKHR, String> {
     let sci = ash::vk::Win32SurfaceCreateInfoKHR::default().hinstance(hinstance).hwnd(hwnd);
     unsafe { c.win32_i.create_win32_surface(&sci, None) }.map_err(|e| format!("create surface: {e}"))
 }

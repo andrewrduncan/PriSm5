@@ -52,7 +52,7 @@ pub fn dynamic_range() -> u32 {
     let at = CHECKED_MS.load(Ordering::Relaxed);
     if at == 0 || now.saturating_sub(at) >= 2000 {
         CHECKED_MS.store(now.max(1), Ordering::Relaxed);
-        let monitor = crate::gpu::vk::window::current_monitor();
+        let monitor = crate::gpu::window::current_monitor();
         let hdr = crate::pcsettings::hdr_allowed() && monitor.as_ref().and_then(|(_, dev)| crate::display::hdr_now(dev)).is_some();
         let v = if hdr { RANGE_HDR } else { RANGE_SDR };
         // The monitor's signal as Windows drives it, logged when it changes (a washed-out

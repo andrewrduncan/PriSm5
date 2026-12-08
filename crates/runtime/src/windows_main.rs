@@ -705,7 +705,7 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}\n{summary}"));
     crate::log::try_flush();
     // The player is told (the game's window out of the way of the message).
-    if let Some(w) = gpu::vk::window::get() {
+    if let Some(w) = gpu::window::get() {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(w.hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE) };
     }
     player_error(&fatal_text(code, reason));
@@ -803,7 +803,7 @@ fn main() {
     // swapchain, made on the vblank thread, took the surface's size as Windows scales it for an
     // unaware thread).
     let aware = unsafe { windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } != 0;
-    gpu::vk::window::PROCESS_DPI_AWARE.store(aware, std::sync::atomic::Ordering::Relaxed);
+    gpu::window::PROCESS_DPI_AWARE.store(aware, std::sync::atomic::Ordering::Relaxed);
     // A run without a window (the launcher's preparation and checks, the drivers' runs) known
     // from the command line before anything can fail: no message box (`player_error`) and none
     // of Windows' own error popups, which a hidden run would leave waiting for a click (the
@@ -1292,7 +1292,7 @@ This happens when other software takes that range. Restart the PC and try again.
         if let Some((path, offset)) = control.as_mut() {
             control::poll_file(path, offset);
         }
-        if gpu::vk::window::CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
+        if gpu::window::CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
             info!("window closed by user");
             quit::wait_for_saves();
             shutdown(0);

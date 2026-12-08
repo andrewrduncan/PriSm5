@@ -1126,7 +1126,7 @@ pub fn inject_hold(name: &str, dur: Duration) -> Result<(), String> {
 /// Diagnosis (control channel `mouse`, `wheel`): mouse motion in counts and
 /// wheel notches (up positive), as if reported by the window.
 pub fn inject_motion(dx: i64, dy: i64, wheel: i32) {
-    use crate::gpu::vk::window::{MOUSE_DX, MOUSE_DY, MOUSE_WHEEL};
+    use crate::gpu::window::{MOUSE_DX, MOUSE_DY, MOUSE_WHEEL};
     note_device(DEVICE_KBM);
     MOUSE_DX.fetch_add(dx, Relaxed);
     MOUSE_DY.fetch_add(dy, Relaxed);
@@ -1145,7 +1145,7 @@ pub fn inject_motion_for(dx_per_s: f64, dy_per_s: f64, dur: Duration) {
 
 /// The vblank thread's tick: the steady motion's counts since the last tick.
 pub fn motion_tick() {
-    use crate::gpu::vk::window::{MOUSE_DX, MOUSE_DY};
+    use crate::gpu::window::{MOUSE_DX, MOUSE_DY};
     let mut g = MOTION.lock();
     let Some((vx, vy, until, last, fx, fy)) = *g else { return };
     let now = Instant::now().min(until);
@@ -1163,7 +1163,7 @@ pub fn motion_tick() {
 /// Whether `src` is held: in the window or by the control channel (a sided
 /// modifier held there also holds the common one).
 fn held(src: Src) -> bool {
-    use crate::gpu::vk::window::{MOUSE_BUTTONS, MOUSE_SWALLOW, key_down};
+    use crate::gpu::window::{MOUSE_BUTTONS, MOUSE_SWALLOW, key_down};
     let window = match src {
         Src::Key(k) => key_down(k),
         // (A click the save list took is not the game's until released.)
@@ -1283,7 +1283,7 @@ pub fn bindable_keys() -> Vec<u8> {
 static TAPS: Mutex<(VecDeque<u32>, Option<(u32, bool, u32, u64)>)> = Mutex::new((VecDeque::new(), None));
 
 fn wheel_taps(st: &mut PadState, l: &Layout, held: u8) {
-    use crate::gpu::vk::window::MOUSE_WHEEL;
+    use crate::gpu::window::MOUSE_WHEEL;
     let mut g = TAPS.lock();
     let w = MOUSE_WHEEL.load(Relaxed);
     let notches = w / 120;
@@ -1348,20 +1348,20 @@ pub fn layout_gen() -> u32 {
 
 /// Raw mouse look with the mouse captured.
 fn raw_active() -> bool {
-    use crate::gpu::vk::window::{CAPTURED, CAPTURE_TEST};
+    use crate::gpu::window::{CAPTURED, CAPTURE_TEST};
     raw_mouse_look() && (CAPTURED.load(Relaxed) || CAPTURE_TEST.load(Relaxed))
 }
 
 /// Mouse motion waits for the gameplay camera (`camhook`).
 pub fn camera_motion_pending() -> bool {
-    use crate::gpu::vk::window::{MOUSE_DX, MOUSE_DY};
+    use crate::gpu::window::{MOUSE_DX, MOUSE_DY};
     raw_active() && (MOUSE_DX.load(Relaxed) != 0 || MOUSE_DY.load(Relaxed) != 0)
 }
 
 /// Mouse motion for the gameplay camera (`camhook`), taken: None when raw
 /// mouse look is off or the mouse is not captured (then nothing is taken).
 pub fn take_camera_motion() -> Option<(i64, i64)> {
-    use crate::gpu::vk::window::{MOUSE_DX, MOUSE_DY};
+    use crate::gpu::window::{MOUSE_DX, MOUSE_DY};
     if !raw_active() {
         return None;
     }
@@ -1407,7 +1407,7 @@ const RAW_YAW_SIGN: f32 = 1.0;
 const RAW_PITCH_SIGN: f32 = 1.0;
 
 fn mouse_look(st: &mut PadState, l: &Layout) {
-    use crate::gpu::vk::window::{CAPTURED, CAPTURE_TEST, MOUSE_DX, MOUSE_DY};
+    use crate::gpu::window::{CAPTURED, CAPTURE_TEST, MOUSE_DX, MOUSE_DY};
     let mut g = LOOK.lock();
     // Raw mouse look while the gameplay camera runs: the hook takes the
     // motion (`take_camera_motion`), the stick stays.

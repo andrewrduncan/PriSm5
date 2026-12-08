@@ -1,5 +1,5 @@
 //! Monitors and display modes: the PC tab's Monitor, Resolution and Refresh Rate, exclusive
-//! fullscreen's mode changes (`gpu::vk::window`, `gpu::vk::present`) and each monitor's HDR
+//! fullscreen's mode changes (`gpu::window`, `gpu::vk::present`) and each monitor's HDR
 //! state (Windows' advanced color).
 //!
 //! The choices are kept in display.txt beside pcsettings.txt: `monitor=<GDI device name>`
@@ -245,7 +245,7 @@ pub fn set_monitor_index(i: u32) {
     }
     save();
     crate::info!("display: monitor {} ({})", m.name, m.device);
-    crate::gpu::vk::window::reapply_mode();
+    crate::gpu::window::reapply_mode();
 }
 
 pub fn set_resolution_index(i: u32) {
@@ -254,7 +254,7 @@ pub fn set_resolution_index(i: u32) {
         c.res = res;
     }
     save();
-    crate::gpu::vk::window::reapply_mode();
+    crate::gpu::window::reapply_mode();
 }
 
 pub fn set_refresh_index(i: u32) {
@@ -263,7 +263,7 @@ pub fn set_refresh_index(i: u32) {
         c.hz = hz;
     }
     save();
-    crate::gpu::vk::window::reapply_mode();
+    crate::gpu::window::reapply_mode();
 }
 
 #[cfg(test)]

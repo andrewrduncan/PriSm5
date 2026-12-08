@@ -202,7 +202,7 @@ fn run() {
     // fullscreen has no vblanks to wait for: tried again every two seconds, said once).
     let mut wait_failures = 0u32;
     loop {
-        let want = crate::gpu::vk::window::current_monitor().map(|(_, d)| d);
+        let want = crate::gpu::window::current_monitor().map(|(_, d)| d);
         let Some(device) = want else {
             std::thread::sleep(Duration::from_millis(500));
             continue;

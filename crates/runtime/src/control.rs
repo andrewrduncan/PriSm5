@@ -365,19 +365,19 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // `window size <w>x<h>`: the windowed window's client size.
                 let size = |v: &str| v.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))).filter(|&(w, h)| (160..=16384).contains(&w) && (90..=16384).contains(&h));
                 match (parts.next(), parts.next()) {
-                    (Some("fullscreen"), _) => Ok(gpu::vk::window::set_fullscreen(Some(true))),
-                    (Some("windowed"), _) => Ok(gpu::vk::window::set_fullscreen(Some(false))),
-                    (Some("toggle"), _) => Ok(gpu::vk::window::set_fullscreen(None)),
-                    (Some("exclusive"), _) => Ok(gpu::vk::window::set_window_mode(2)),
+                    (Some("fullscreen"), _) => Ok(gpu::window::set_fullscreen(Some(true))),
+                    (Some("windowed"), _) => Ok(gpu::window::set_fullscreen(Some(false))),
+                    (Some("toggle"), _) => Ok(gpu::window::set_fullscreen(None)),
+                    (Some("exclusive"), _) => Ok(gpu::window::set_window_mode(2)),
                     // `window background` / `window foreground`: what Alt+Tab away and back does
                     // (the window's own activation messages).
-                    (Some("background"), _) => Ok(gpu::vk::window::simulate_activation(false)),
-                    (Some("foreground"), _) => Ok(gpu::vk::window::simulate_activation(true)),
+                    (Some("background"), _) => Ok(gpu::window::simulate_activation(false)),
+                    (Some("foreground"), _) => Ok(gpu::window::simulate_activation(true)),
                     // `window displaychange`: what a monitor's mode change sends the window.
-                    (Some("displaychange"), _) => Ok(gpu::vk::window::simulate_display_change()),
+                    (Some("displaychange"), _) => Ok(gpu::window::simulate_display_change()),
                     (Some("size"), Some(v)) if size(v).is_some() => {
                         let (w, h) = size(v).unwrap();
-                        gpu::vk::window::set_client_size(w, h);
+                        gpu::window::set_client_size(w, h);
                         Ok(())
                     }
                     _ => Err("usage: window fullscreen|exclusive|windowed|toggle|background|foreground | window size <w>x<h>".into()),
@@ -535,7 +535,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // window had captured the cursor (headless runs). Any other
                 // `capture` is a frame capture (below).
                 let on = parts.next() == Some("on");
-                gpu::vk::window::CAPTURE_TEST.store(on, std::sync::atomic::Ordering::Relaxed);
+                gpu::window::CAPTURE_TEST.store(on, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             #[cfg(not(windows))]

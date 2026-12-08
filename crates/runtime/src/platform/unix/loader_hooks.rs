@@ -47,7 +47,7 @@ pub fn acm_reverb() -> bool {
 
 pub fn desktop_size() -> (i32, i32) {
     (
-        crate::gpu::vk::window::CLIENT_W.load(std::sync::atomic::Ordering::Relaxed) as i32,
-        crate::gpu::vk::window::CLIENT_H.load(std::sync::atomic::Ordering::Relaxed) as i32,
+        crate::gpu::window::CLIENT_W.load(std::sync::atomic::Ordering::Relaxed) as i32,
+        crate::gpu::window::CLIENT_H.load(std::sync::atomic::Ordering::Relaxed) as i32,
     )
 }
