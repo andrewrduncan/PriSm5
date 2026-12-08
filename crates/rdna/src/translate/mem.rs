@@ -1058,9 +1058,18 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
             Some(&v) => v,
             None => {
                 let mut v = [0; 3];
+                // (Per primitive when a mesh stage writes them, `bary_mesh`.)
+                let per_primitive = super::bary_mesh();
+                if per_primitive && tr.per_vertex_gs.is_empty() {
+                    tr.b.capability(spirv::Capability::MeshShadingEXT);
+                    tr.b.extension("SPV_EXT_mesh_shader");
+                }
                 for (k, at) in [loc, more[0], more[1]].into_iter().enumerate() {
                     v[k] = tr.input(tr.t.v4f, None, Some(at));
                     tr.b.decorate(v[k], Decoration::Flat, []);
+                    if per_primitive {
+                        tr.b.decorate(v[k], Decoration::PerPrimitiveEXT, []);
+                    }
                 }
                 tr.per_vertex_gs.insert(loc, v);
                 v

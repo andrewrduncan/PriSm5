@@ -585,10 +585,33 @@ pub fn pv_derivatives() -> bool {
     PV_DERIVATIVES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Pixel stages translated with `Spec::bary_gs` read the other vertices' values as per-primitive
+/// inputs (`PerPrimitiveEXT`) written by a mesh stage (`mesh::vertex_to_mesh`) instead of flat
+/// inputs a geometry shader writes: the Metal backend on GPUs without per-vertex fragment inputs
+/// or geometry shaders (Apple7-9). Part of every spec's hash.
+pub static BARY_MESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn bary_mesh() -> bool {
+    #[cfg(test)]
+    if let Some(v) = BARY_MESH_HERE.with(|c| c.get()) {
+        return v;
+    }
+    BARY_MESH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `BARY_MESH` for one test's thread (tests run in parallel).
+    pub(crate) static BARY_MESH_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 impl std::hash::Hash for Spec {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         if soft_bounds() {
             0x5b0f_7b0e_u32.hash(state);
+        }
+        if bary_mesh() {
+            0x3e54_b4a1_u32.hash(state);
         }
         if no_per_vertex() {
             if pv_derivatives() { 0x9e7b_0a12_u32 } else { 0x9e7b_0a14_u32 }.hash(state);
@@ -3413,7 +3436,13 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         Stage::Fragment => ExecutionModel::Fragment,
         Stage::Compute => ExecutionModel::GLCompute,
     };
-    let iface = tr.interface.clone();
+    let mut iface = tr.interface.clone();
+    // Per-primitive inputs (`bary_mesh`) need SPIR-V 1.4, whose entry points list every global
+    // variable the stage uses.
+    if bary_mesh() && !tr.per_vertex_gs.is_empty() {
+        tr.b.set_version(1, 4);
+        iface = tr.b.module_ref().types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.operands.first() != Some(&Operand::StorageClass(StorageClass::Function))).filter_map(|i| i.result_id).collect();
+    }
     tr.b.entry_point(model, func, "main", iface);
     // Hardware rounds every float multiply and add (v_mad_f32 / v_mac_f32
     // are not fused): keep the driver from contracting them into FMAs, which
@@ -5700,6 +5729,45 @@ mod tests {
         if let Some(dir) = std::env::var_os("RDNA_GS_DUMP") {
             let dir = std::path::PathBuf::from(dir);
             for (name, w) in [("bary_ps.spv", &out.spirv), ("bary_ps_gs.spv", &g)] {
+                std::fs::write(dir.join(name), w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).expect("written");
+            }
+        }
+    }
+
+    /// The same program for a mesh stage (`BARY_MESH`, Metal on Apple7-9): the six flat inputs
+    /// are per-primitive, the module is SPIR-V 1.4 with every global in its interface, and the
+    /// mesh stage made from a vertex stage writes what it reads.
+    #[test]
+    fn per_vertex_from_mesh_shader() {
+        let words = [
+            0xc8160702, 0xc8220700, 0xc82e0701, 0xc85a0802, 0xc8280200, 0xc8290201, 0xc8260c02, 0xc8320c00, 0xf800180f, 0x160b0805, 0xbf810000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let mut spec = ps_spec(&[(0, false), (1, true), (1, true), (2, true)]);
+        spec.barycentric = false;
+        spec.bary_gs = true;
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        BARY_MESH_HERE.with(|c| c.set(Some(true)));
+        let out = translate(&code, &plan, &spec);
+        BARY_MESH_HERE.with(|c| c.set(None));
+        let out = out.unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let io = out.bary_gs.clone().expect("mesh stage inputs");
+        assert_eq!(io, gs::BaryIo { per_vertex: vec![(1, [3, 4]), (2, [5, 6])], bary: [7, 8] });
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        assert_eq!(m.header.as_ref().unwrap().version(), (1, 4));
+        let per_prim: Vec<u32> = m.annotations.iter().filter(|a| a.operands.get(1) == Some(&Operand::Decoration(Decoration::PerPrimitiveEXT))).map(|a| a.operands[0].unwrap_id_ref()).collect();
+        assert_eq!(per_prim.len(), 6);
+        let globals = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.operands[0] != Operand::StorageClass(StorageClass::Function)).count();
+        assert_eq!(m.entry_points[0].operands.len() - 3, globals);
+        // The mesh stage for it, from a vertex stage writing locations 0..=2.
+        let vs = include_bytes!("../../tests/data/mesh_test_vs.spv");
+        let vs: Vec<u32> = vs.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mesh = mesh::vertex_to_mesh(&vs, &mesh::MeshSpec { io: &io, ps_in_mask: out.in_mask, batch: false, draw_binding: 30 }).unwrap();
+        // `RDNA_GS_DUMP=<dir>`: both stages written there (spirv-val, spirv-cross, Metal linking).
+        if let Some(dir) = std::env::var_os("RDNA_GS_DUMP") {
+            let dir = std::path::PathBuf::from(dir);
+            for (name, w) in [("bary_ps_mesh.spv", &out.spirv), ("bary_mesh.spv", &mesh)] {
                 std::fs::write(dir.join(name), w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).expect("written");
             }
         }
