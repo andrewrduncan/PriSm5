@@ -21,6 +21,7 @@ Thumbs.db
 __pycache__/
 /target-win
 /target-mac
+/target-mac-metal
 /target-mac-next
 /target-bisect
 /target-linuxcheck
