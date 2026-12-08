@@ -285,6 +285,49 @@ pub struct ComputeBuild<'a> {
     pub temporary: Option<&'a std::cell::Cell<Option<crate::gpu::exec::fastpipe::FirstBuildTiming>>>,
 }
 
+/// A graphics pipeline's stage program.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum StageKind {
+    Vertex,
+    /// A vertex stage converted to a mesh stage (`rdna::translate::mesh`).
+    Mesh,
+    /// A generated geometry stage (rect lists, per-vertex values; Vulkan devices).
+    Geometry,
+    TessControl,
+    TessEval,
+    Fragment,
+}
+
+/// A graphics stage: its SPIR-V and a name for diagnostics.
+pub struct GfxStage<'a> {
+    pub kind: StageKind,
+    pub spirv: &'a [u32],
+    pub name: String,
+}
+
+/// A translated draw's graphics pipeline, built through the backend's pipeline store. Everything
+/// else (viewport, scissor, cull, depth/stencil state, topology within the class ...) is dynamic.
+pub struct GfxBuild<'a> {
+    pub stages: &'a [GfxStage<'a>],
+    pub bindings: &'a [BindingDesc],
+    pub push_mode: bool,
+    pub push_constants: &'a [PushRange],
+    /// Point, line or triangle class.
+    pub topology_class: Topology,
+    /// Three-control-point patches (tessellation stages).
+    pub patches: bool,
+    pub depth_clamp: bool,
+    pub colors: &'a [Format],
+    pub blend: &'a [BlendState],
+    /// `Format::UNDEFINED`: none.
+    pub depth: Format,
+    /// The pipeline store's key and the fingerprint of the code the stages were made from.
+    pub cache_key: u64,
+    pub code_fingerprint: u64,
+    /// A description for crash reports, and the stages as the driver gets them.
+    pub describe: &'a dyn Fn() -> String,
+}
+
 /// A built pipeline with its layouts.
 #[derive(Clone, Copy, Debug)]
 pub struct Built<P, L, S> {
@@ -339,6 +382,8 @@ pub trait GpuBackend: super::Backend {
     fn destroy_pipeline_layout(l: Self::PipelineLayout);
     fn create_compute_pipeline(d: &ComputeDesc<Self::PipelineLayout>) -> Result<Self::Pipeline, String>;
     fn create_graphics_pipeline(d: &GfxDesc<Self::PipelineLayout>) -> Result<Self::Pipeline, String>;
+    /// A translated draw's graphics pipeline and layouts, through the pipeline store.
+    fn build_graphics(b: &GfxBuild) -> Result<Built<Self::Pipeline, Self::PipelineLayout, Self::BindLayout>, String>;
     /// A translated compute program's pipeline and layouts, through the pipeline store.
     fn build_compute(b: &ComputeBuild) -> Result<Built<Self::Pipeline, Self::PipelineLayout, Self::BindLayout>, String>;
     fn destroy_pipeline(p: Self::Pipeline);

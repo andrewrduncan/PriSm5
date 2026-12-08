@@ -335,6 +335,10 @@ pub fn create_pipeline_layout(set: BindLayout, push_constants: &[PushRange]) -> 
 pub fn destroy_pipeline_layout(l: PipelineLayout) {
     G::destroy_pipeline_layout(l)
 }
+/// A translated draw's graphics pipeline and layouts, through the pipeline store.
+pub fn build_graphics(b: &GfxBuild) -> Result<Built<Pipeline, PipelineLayout, BindLayout>, String> {
+    G::build_graphics(b)
+}
 /// A translated compute program's pipeline and layouts, through the pipeline store.
 pub fn build_compute(b: &ComputeBuild) -> Result<Built<Pipeline, PipelineLayout, BindLayout>, String> {
     G::build_compute(b)
