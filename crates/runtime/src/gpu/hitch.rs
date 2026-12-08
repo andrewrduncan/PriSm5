@@ -166,8 +166,7 @@ fn gpu_clock() -> Option<(u64, u64, f64)> {
             return Some((t, us, p));
         }
     }
-    let c = super::vk::try_ctx()?;
-    let (t, q) = c.calibrate()?;
+    let (t, q) = super::hal::calibrate()?;
     let (mut q_now, mut f) = (0i64, 0i64);
     unsafe {
         crate::platform::os::Win32::System::Performance::QueryPerformanceCounter(&mut q_now);
@@ -175,7 +174,7 @@ fn gpu_clock() -> Option<(u64, u64, f64)> {
     }
     let us_now = now_us();
     let us = us_now.saturating_sub(((q_now - q).max(0) as u128 * 1_000_000 / f.max(1) as u128) as u64);
-    let p = c.limits.timestamp_period as f64;
+    let p = super::hal::timestamp_period() as f64;
     *g = Some((std::time::Instant::now(), t, us, p));
     Some((t, us, p))
 }

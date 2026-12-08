@@ -236,7 +236,7 @@ fn run(job: Job) {
             Ok(json!({"lines": &lines[skip..], "cursor": cursor}))
         }
         "shot" => {
-            if gpu::vk::try_ctx().is_none() || !gpu::exec::enabled() {
+            if !crate::gpu::hal::ready() || !gpu::exec::enabled() {
                 Err((COMMAND_FAILED, "no GPU execution in this run (headless): no screenshots".into(), Value::Null))
             } else if let Some(dir) = crate::run_dir() {
                 let n = { let mut st = STATE.lock(); st.shots += 1; st.shots };

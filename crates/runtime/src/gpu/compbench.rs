@@ -48,7 +48,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
     use rdna::translate::ResSpec;
     use std::collections::HashMap;
     // (Specs depend on the device's features.)
-    if let Err(e) = super::vk::init() {
+    if let Err(e) = crate::gpu::hal::init() {
         crate::error!("guess report: Vulkan: {e}");
         return 2;
     }
@@ -376,7 +376,7 @@ pub(crate) const PREPARATION_RULES: u32 = 9;
 /// the launcher asks for another preparation (`prepared.txt`'s `translation`).
 pub fn translation_fingerprint(src: &dsconfig::zar::Source) -> Result<String, String> {
     // (Specs depend on the device's features.)
-    super::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
+    crate::gpu::hal::init().map_err(|e| format!("Vulkan: {e}"))?;
     let progs = bundle_compute_sampled(src, FINGERPRINT_SAMPLE);
     if progs.is_empty() {
         return Err("no compute programs found in the game's shader files".into());
@@ -400,9 +400,9 @@ pub fn translation_fingerprint(src: &dsconfig::zar::Source) -> Result<String, St
     let fp = items.iter().fold(0xcbf2_9ce4_8422_2325u64, |a, &(h, s)| ((a ^ h).wrapping_mul(0x100_0000_01b3) ^ s).wrapping_mul(0x100_0000_01b3));
     // (Modules declaring maximal reconvergence, `vk::max_reconvergence`, are other code: a store
     // prepared without it is prepared again. Devices without it keep their fingerprints.)
-    let fp = if super::vk::max_reconvergence() { (fp ^ 0x4d52_4331).wrapping_mul(0x100_0000_01b3) } else { fp };
+    let fp = if crate::gpu::hal::translation().max_reconvergence { (fp ^ 0x4d52_4331).wrapping_mul(0x100_0000_01b3) } else { fp };
     // (So are modules declaring NaN, infinity and signed-zero preservation, `vk::nan_preserve`.)
-    let fp = if super::vk::nan_preserve() { (fp ^ 0x4e50_5631 ^ super::vk::nan_preserve_widths() as u64).wrapping_mul(0x100_0000_01b3) } else { fp };
+    let fp = if crate::gpu::hal::translation().nan_preserve() { (fp ^ 0x4e50_5631 ^ crate::gpu::hal::translation().nan_preserve_widths as u64).wrapping_mul(0x100_0000_01b3) } else { fp };
     Ok(format!("{fp:016x}-{}-r{PREPARATION_RULES}", items.len()))
 }
 
@@ -439,7 +439,7 @@ fn shader_bundle_files(src: &dsconfig::zar::Source) -> Vec<(String, dsconfig::za
 /// cold file cache can stretch past the check's 60 s watch, leaving the store untrusted at every
 /// launcher start (the review of 2026-11-21 night); listing the files takes a fraction of that.
 pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&std::path::Path>, build: &str) -> Result<String, String> {
-    super::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
+    crate::gpu::hal::init().map_err(|e| format!("Vulkan: {e}"))?;
     let c = super::vk::ctx();
     let driver = unsafe { c.instance.get_physical_device_properties(c.pdev) }.driver_version;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -457,8 +457,8 @@ pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&
     }
     // (Maximal reconvergence changes the fingerprint, `translation_fingerprint`: a key of its own
     // when it is on, the keys without it as they were.)
-    let mr = if super::vk::max_reconvergence() { " mr" } else { "" };
-    let np = if super::vk::nan_preserve() { " np" } else { "" };
+    let mr = if crate::gpu::hal::translation().max_reconvergence { " mr" } else { "" };
+    let np = if crate::gpu::hal::translation().nan_preserve() { " np" } else { "" };
     let key = format!("{build} {} {driver} r{PREPARATION_RULES} {h:016x}{mr}{np}", c.device_name);
     let file = dir.map(|d| d.join("fingerprint.txt"));
     if let Some(t) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
@@ -573,7 +573,7 @@ fn spec_hash(s: &rdna::translate::Spec) -> u64 {
 /// date, the counts, the device and its driver, for which the pipelines hold).
 pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Option<&std::path::Path>, marker: Option<&std::path::Path>) -> i32 {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-    if let Err(e) = super::vk::init() {
+    if let Err(e) = crate::gpu::hal::init() {
         crate::error!("precompile all: Vulkan: {e}");
         return 2;
     }
@@ -899,7 +899,7 @@ pub fn background(src: dsconfig::zar::Source, threads: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let r = std::thread::Builder::new().name("gpu-prep-list".into()).spawn(move || {
         crate::log::set_thread_name("gpu-prep-list");
-        while super::vk::try_ctx().is_none() {
+        while !crate::gpu::hal::ready() {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let t0 = Instant::now();
@@ -1163,7 +1163,7 @@ fn private_bytes() -> u64 {
 /// keys them) made and kept, all destroyed, then made and destroyed one at
 /// a time; the process's committed bytes after each phase.
 fn memtest(n: usize) -> i32 {
-    if let Err(e) = super::vk::init() {
+    if let Err(e) = crate::gpu::hal::init() {
         crate::error!("memtest: Vulkan: {e}");
         return 2;
     }
@@ -1394,7 +1394,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
     // (DS_CB_NONCE=0: modules as translated, which the driver's shader
     // cache may serve.)
     super::exec::FORCE_NONCE.store(std::env::var("DS_CB_NONCE").ok().as_deref() != Some("0"), std::sync::atomic::Ordering::Relaxed);
-    if let Err(e) = super::vk::init() {
+    if let Err(e) = crate::gpu::hal::init() {
         crate::error!("compile bench: Vulkan: {e}");
         return 2;
     }

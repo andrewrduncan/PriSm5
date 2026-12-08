@@ -13,6 +13,7 @@ use super::desc::Tsharp;
 pub static VIEW_MIN_LOD_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 use super::tiling;
+#[cfg(gpu_vulkan)]
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -1044,8 +1045,8 @@ pub fn has_stencil(f: hal::Format) -> bool {
 }
 
 /// All aspects of a format.
-pub fn aspects(f: hal::Format) -> vk::ImageAspectFlags {
-    hal::vulkan::aspects(f.aspects())
+pub fn aspects(f: hal::Format) -> hal::Aspects {
+    f.aspects()
 }
 
 fn is_compressed(f: hal::Format) -> bool {
@@ -1825,7 +1826,7 @@ pub fn under_pressure() -> bool {
 /// test with 7 GB of room ended a session at 12.6 GB used, every counted allocation refused past
 /// the room, and nothing said what had grown.
 pub fn over_budget_line(used: u64, budget: u64) -> String {
-    let (img, mirror, slots) = (super::slab::held_bytes(), super::resident::mirror_bytes(), super::exec::slot_device_bytes());
+    let (img, mirror, slots) = (hal::image_bytes(), super::resident::mirror_bytes(), super::exec::slot_device_bytes());
     let mib = |b: Option<u64>| b.map_or("? (busy)".to_string(), |b| format!("{}", b >> 20));
     let rest = match (img, mirror) {
         (Some(i), Some(m)) => Some(used.saturating_sub(i + m + slots)),
@@ -1840,8 +1841,8 @@ pub fn over_budget_line(used: u64, budget: u64) -> String {
         mib(mirror),
         slots >> 20,
         mib(rest),
-        super::vk::GATE_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
-        super::vk::GATE_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
+        hal::memory_stats().failed,
+        hal::memory_stats().refused,
         hal::memory_status_lines()[3],
     )
 }
@@ -1891,9 +1892,9 @@ pub fn maybe_evict() {
     LAST.store(ms, Relaxed);
     let frame = super::FRAMES.load(Relaxed);
     free_left_targets(frame);
-    let Some((raw_used, budget)) = ctx().device_budget() else { return };
+    let Some((raw_used, budget)) = hal::device_budget() else { return };
     // (Slab memory no image uses is free for new images.)
-    let used = raw_used.saturating_sub(super::slab::idle_bytes());
+    let used = raw_used.saturating_sub(hal::idle_image_bytes());
     if budget > 0 {
         let pm = used.saturating_mul(1000) / budget;
         if pm > VRAM_PEAK[0].load(Relaxed) {
@@ -1945,7 +1946,7 @@ pub fn maybe_evict() {
     // (Room again under the low mark, no pressure: textures in system memory move back, as many
     // as fit under it, `PROMOTE_MAX` a check at most: evicted, they come back to video memory at
     // their next use.)
-    if budget > 0 && used < low && !under_pressure() && super::vk::SYSTEM_STATS[0].load(Relaxed) > 0 {
+    if budget > 0 && used < low && !under_pressure() && hal::memory_stats().system_bytes > 0 {
         let requested = super::timeline::mark();
         if let Some(mut g) = IMAGES.try_lock() {
             let timing = CacheTiming::acquired(requested);
@@ -1955,7 +1956,7 @@ pub fn maybe_evict() {
                 drop(g);
                 if let Some(publish) = publish { publish(); }
                 if !out.is_empty() {
-                    super::vk::SYSTEM_STATS[3].fetch_add(out.len() as u64, Relaxed);
+                    hal::note_promoted(out.len() as u64);
                     super::exec::bury_images(out);
                 }
             }
@@ -1988,7 +1989,7 @@ pub fn maybe_evict() {
             cold >> 20,
             tex >> 20,
             top >> 20,
-            super::vk::SYSTEM_STATS[0].load(Relaxed) >> 20,
+            hal::memory_stats().system_bytes >> 20,
             vgw >> 20,
             vtex >> 20
         );
@@ -4509,12 +4510,12 @@ impl Images {
                 continue;
             }
             let layers = if k.ty3d { 1 } else { k.layers };
-            let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: k.levels.max(1), base_array_layer: 0, layer_count: layers };
+            let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: k.levels.max(1), base_layer: 0, layers: layers };
             let color = hal::ClearColor::Float([value; 4]);
             self.one_shot(|cmd| {
                 let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-                hal::Cmd::raw(cmd).clear_color_image(*image, hal::Layout::General, color, &[hal::vulkan::from_vk_subresources(range)]);
+                hal::Cmd::raw(cmd).clear_color_image(*image, hal::Layout::General, color, &[range]);
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
             });
@@ -4659,13 +4660,13 @@ impl Images {
         let images: Vec<(hal::Image, hal::Format)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key.format)).collect();
         for &(image, format) in &images {
             self.one_shot(|cmd| {
-                let range = vk::ImageSubresourceRange { aspect_mask: aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
+                let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
                 let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
                 if is_depth(format) {
-                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[hal::vulkan::from_vk_subresources(range)]);
+                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[range]);
                 } else if !is_compressed(format) {
-                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[hal::vulkan::from_vk_subresources(range)]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[range]);
                 }
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
@@ -4677,14 +4678,14 @@ impl Images {
     /// Moves a new image to GENERAL and zero-fills it (depth: 0, stencil: 0).
     fn to_general(&mut self, image: hal::Image, format: hal::Format) {
         self.one_shot(|cmd| {
-            let range = vk::ImageSubresourceRange { aspect_mask: aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
-            let b = hal::ImageBarrier::new(image, hal::vulkan::from_vk_subresources(range), hal::Layout::Undefined, hal::Layout::General)
+            let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
+            let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General)
                 .access(hal::Access::empty(), hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TOP, hal::Stages::TRANSFER, &[], &[b]);
             if is_depth(format) {
-                hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[hal::vulkan::from_vk_subresources(range)]);
+                hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[range]);
             } else if !is_compressed(format) {
-                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[hal::vulkan::from_vk_subresources(range)]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[range]);
             }
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
@@ -5604,7 +5605,7 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let regions: Vec<hal::ImageCopy> = (0..old.levels)
                 .map(|m| {
-                    let sub = hal::ImageLayers { aspect_mask: hal::vulkan::from_vk_aspects(aspect), mip_level: m, base_array_layer: 0, layer_count: old.layers };
+                    let sub = hal::ImageLayers { aspect_mask: aspect, mip_level: m, base_array_layer: 0, layer_count: old.layers };
                     hal::ImageCopy { src_subresource: sub, src_offset: hal::Offset3D::default(), dst_subresource: sub, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: (old.width >> m).max(1), height: (old.height >> m).max(1), depth: 1 } }
                 })
                 .collect();
@@ -6832,13 +6833,13 @@ impl Images {
             let how = if zero {
                 let format = k.format;
                 self.one_shot(|cmd| {
-                    let range = vk::ImageSubresourceRange { aspect_mask: aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
+                    let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
                     let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
                     if is_depth(format) {
-                        hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[hal::vulkan::from_vk_subresources(range)]);
+                        hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[range]);
                     } else {
-                        hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[hal::vulkan::from_vk_subresources(range)]);
+                        hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[range]);
                     }
                     let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
@@ -7379,14 +7380,14 @@ impl Images {
         let per_layer = row_bytes * rows.len() as u64;
         let size = per_layer * layers as u64;
         let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else { return "no staging buffer".into() };
-        let aspect = if is_depth(k.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        let aspect = if is_depth(k.format) { hal::Aspects::DEPTH } else { hal::Aspects::COLOR };
         let mut regions = Vec::with_capacity(rows.len() * layers as usize);
         for l in 0..layers {
             for (r, &y) in rows.iter().enumerate() {
                 regions.push(
                     hal::BufferImageCopy::default()
                         .buffer_offset(l as u64 * per_layer + r as u64 * row_bytes)
-                        .image_subresource(hal::ImageLayers { aspect_mask: hal::vulkan::from_vk_aspects(aspect), mip_level: 0, base_array_layer: l, layer_count: 1 })
+                        .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: l, layer_count: 1 })
                         .image_offset(hal::Offset3D { x: 0, y: y as i32, z: 0 })
                         .image_extent(hal::Extent3D { width: k.width, height: 1, depth: 1 }),
                 );
@@ -7517,10 +7518,10 @@ impl Images {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             for p in &picks {
-                let aspect = if is_depth(p.0.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+                let aspect = if is_depth(p.0.format) { hal::Aspects::DEPTH } else { hal::Aspects::COLOR };
                 let region = hal::BufferImageCopy::default()
                     .buffer_offset(p.6)
-                    .image_subresource(hal::ImageLayers { aspect_mask: hal::vulkan::from_vk_aspects(aspect), mip_level: 0, base_array_layer: p.8, layer_count: 1 })
+                    .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: p.8, layer_count: 1 })
                     .image_offset(hal::Offset3D { x: p.2 as i32, y: p.3 as i32, z: 0 })
                     .image_extent(hal::Extent3D { width: p.4, height: p.5, depth: 1 });
                 hal::Cmd::raw(cmd).copy_image_to_buffer(p.1, hal::Layout::General, buf, &[region]);
@@ -7589,15 +7590,15 @@ impl Images {
         if texel_bytes(format) == 0 || is_compressed(format) || is_depth(format) {
             return Err(format!("read back of {format:?} unsupported"));
         }
-        self.read_back_aspect(image, format, vk::ImageAspectFlags::COLOR, width, height)
+        self.read_back_aspect(image, format, hal::Aspects::COLOR, width, height)
     }
 
     /// One texel at (x, y) of mip 0 / layer 0 of one aspect, in the layout
     /// of `read_back_aspect` (pixel watches of frame captures).
-    pub fn read_back_texel(&mut self, image: hal::Image, format: hal::Format, aspect: vk::ImageAspectFlags, x: u32, y: u32) -> Result<Vec<u8>, String> {
-        let bpp = if aspect == vk::ImageAspectFlags::STENCIL {
+    pub fn read_back_texel(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, x: u32, y: u32) -> Result<Vec<u8>, String> {
+        let bpp = if aspect == hal::Aspects::STENCIL {
             1
-        } else if aspect == vk::ImageAspectFlags::DEPTH {
+        } else if aspect == hal::Aspects::DEPTH {
             if matches!(format, hal::Format::D16_UNORM | hal::Format::D16_UNORM_S8_UINT) { 2 } else { 4 }
         } else {
             texel_bytes(format) as u64
@@ -7610,7 +7611,7 @@ impl Images {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = hal::BufferImageCopy::default()
-                .image_subresource(hal::ImageLayers { aspect_mask: hal::vulkan::from_vk_aspects(aspect), mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 })
                 .image_offset(hal::Offset3D { x: x as i32, y: y as i32, z: 0 })
                 .image_extent(hal::Extent3D { width: 1, height: 1, depth: 1 });
             hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, buf, &[region]);
@@ -7624,21 +7625,21 @@ impl Images {
 
     /// Reads mip 0 / layer 0 of one aspect back: color texels, depth as 32-bit
     /// float (D32 formats) or 16-bit unorm (D16), stencil as bytes.
-    pub fn read_back_aspect(&mut self, image: hal::Image, format: hal::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    pub fn read_back_aspect(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, width: u32, height: u32) -> Result<Vec<u8>, String> {
         self.read_back_level(image, format, aspect, width, height, 0)
     }
 
     /// `read_back_aspect` of one mip level (`width`, `height`: that level's size).
-    pub fn read_back_level(&mut self, image: hal::Image, format: hal::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, level: u32) -> Result<Vec<u8>, String> {
+    pub fn read_back_level(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, width: u32, height: u32, level: u32) -> Result<Vec<u8>, String> {
         self.read_back_slice(image, format, aspect, width, height, level, 0, 1, 1)
     }
 
     /// Readback of consecutive array layers, or a whole 3D mip (depth > 1).
     #[allow(clippy::too_many_arguments)]
-    fn read_back_slice(&mut self, image: hal::Image, format: hal::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32) -> Result<Vec<u8>, String> {
-        let bpp = if aspect == vk::ImageAspectFlags::STENCIL {
+    fn read_back_slice(&mut self, image: hal::Image, format: hal::Format, aspect: hal::Aspects, width: u32, height: u32, level: u32, layer: u32, depth: u32, layers: u32) -> Result<Vec<u8>, String> {
+        let bpp = if aspect == hal::Aspects::STENCIL {
             1
-        } else if aspect == vk::ImageAspectFlags::DEPTH {
+        } else if aspect == hal::Aspects::DEPTH {
             if matches!(format, hal::Format::D16_UNORM | hal::Format::D16_UNORM_S8_UINT) { 2 } else { 4 }
         } else {
             texel_bytes(format) as u64
@@ -7649,7 +7650,7 @@ impl Images {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = hal::BufferImageCopy::default()
-                .image_subresource(hal::ImageLayers { aspect_mask: hal::vulkan::from_vk_aspects(aspect), mip_level: level, base_array_layer: layer, layer_count: layers })
+                .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: level, base_array_layer: layer, layer_count: layers })
                 .image_extent(hal::Extent3D { width, height, depth });
             hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, buf, &[region]);
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
@@ -7671,7 +7672,7 @@ impl Images {
         let depth = if key.ty3d { (key.layers >> level).max(1) } else { 1 };
         // Sampled/storage array views can read/write every layer, not only layer zero.
         let layers = if !attachment && !key.ty3d { key.layers - slice } else { 1 };
-        let aspect = if is_depth(key.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        let aspect = if is_depth(key.format) { hal::Aspects::DEPTH } else { hal::Aspects::COLOR };
         if is_compressed(key.format) || texel_bytes(key.format) == 0 { return Err("compressed/unknown-format diagnostic read skipped".into()); }
         if w as u64 * h as u64 * depth as u64 * layers as u64 * texel_bytes(key.format) as u64 > 64 << 20 { return Err("diagnostic image exceeds 64 MiB limit".into()); }
         let raw = self.read_back_slice(self.map[&key].image, key.format, aspect, w, h, level, if key.ty3d { 0 } else { slice }, depth, layers)?;
@@ -7875,6 +7876,7 @@ impl Images {
 
     /// An upscaler's view of a resource (`gpu::upscale`): the image behind `t` as a binding
     /// finds it (GENERAL layout), with its format, size, usage and the aspect its view shows.
+    #[cfg(gpu_vulkan)]
     pub fn upscale_tex(&mut self, t: &Tsharp, storage: bool, frame: u64) -> Result<super::upscale::Tex, String> {
         let (view, image) = self.view(t, storage, frame)?;
         let key = self.map.values().find(|i| i.image == image).map(|i| i.key).ok_or("its image is not in the cache")?;
@@ -7901,11 +7903,17 @@ impl Images {
             image,
             view,
             range: vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
-            format: hal::vulkan::format(key.format),
+            format: vk::Format::from_raw(key.format.as_raw()),
             size: (key.width, key.height),
             usage,
             layout: vk::ImageLayout::GENERAL,
         })
+    }
+
+    /// (The upscalers are the Vulkan backend's.)
+    #[cfg(gpu_metal)]
+    pub fn upscale_tex(&mut self, _t: &Tsharp, _storage: bool, _frame: u64) -> Result<super::upscale::Tex, String> {
+        Err("no upscalers on this backend".into())
     }
 
     /// Diagnosis (`imgpng <address> <name>`): the largest GPU-written color image at `base`
@@ -7918,7 +7926,7 @@ impl Images {
             let only_depth = self.map.values().all(|i| i.key.base != base || is_depth(i.key.format));
             if only_depth || self.map[&k].gpu_written && self.map.values().all(|i| i.key.base != base || is_depth(i.key.format) || !i.gpu_written) {
                 let image = self.map[&k].image;
-                let raw = self.read_back_aspect(image, k.format, vk::ImageAspectFlags::DEPTH, k.width, k.height)?;
+                let raw = self.read_back_aspect(image, k.format, hal::Aspects::DEPTH, k.width, k.height)?;
                 let mut out = Vec::with_capacity(raw.len() + 8);
                 out.extend_from_slice(&k.width.to_le_bytes());
                 out.extend_from_slice(&k.height.to_le_bytes());
@@ -7944,7 +7952,7 @@ impl Images {
             if k.format == hal::Format::R32_SFLOAT && !k.ty3d && k.layers == 1 {
                 for level in 1..k.levels {
                     let (w, h) = ((k.width >> level).max(1), (k.height >> level).max(1));
-                    let raw = self.read_back_level(image, k.format, vk::ImageAspectFlags::COLOR, w, h, level)?;
+                    let raw = self.read_back_level(image, k.format, hal::Aspects::COLOR, w, h, level)?;
                     let mut out = Vec::with_capacity(raw.len() + 8);
                     out.extend_from_slice(&w.to_le_bytes());
                     out.extend_from_slice(&h.to_le_bytes());
@@ -8012,8 +8020,8 @@ impl Images {
             let name = if bases.is_some() {
                 format!("{:010x}_{}x{}_{:?}_levels{}_layers{}_3d{}_cube{}", k.base, k.width, k.height, k.format, k.levels, k.layers, k.ty3d, k.cube)
             } else { format!("{:010x}_{}x{}_{:?}", k.base, k.width, k.height, k.format) };
-            if aspects(k.format).contains(vk::ImageAspectFlags::DEPTH) {
-                if let Ok(raw) = self.read_back_aspect(image, k.format, vk::ImageAspectFlags::DEPTH, k.width, k.height) {
+            if aspects(k.format).contains(hal::Aspects::DEPTH) {
+                if let Ok(raw) = self.read_back_aspect(image, k.format, hal::Aspects::DEPTH, k.width, k.height) {
                     if bases.is_some() {
                         let mut bytes = Vec::with_capacity(8 + raw.len());
                         bytes.extend_from_slice(&k.width.to_le_bytes());
@@ -8037,7 +8045,7 @@ impl Images {
                 }
             }
             if has_stencil(k.format) {
-                if let Ok(raw) = self.read_back_aspect(image, k.format, vk::ImageAspectFlags::STENCIL, k.width, k.height) {
+                if let Ok(raw) = self.read_back_aspect(image, k.format, hal::Aspects::STENCIL, k.width, k.height) {
                     let mut hist = [0u64; 256];
                     for &v in &raw {
                         hist[v as usize] += 1;
@@ -8084,12 +8092,12 @@ impl Images {
                 return Err(format!("level {level} of {:?} ({} levels) not read", key.format, key.levels));
             }
             let (w, h) = ((key.width >> level).max(1), (key.height >> level).max(1));
-            let raw = self.read_back_level(image, key.format, vk::ImageAspectFlags::COLOR, w, h, level)?;
+            let raw = self.read_back_level(image, key.format, hal::Aspects::COLOR, w, h, level)?;
             return Ok((raw, w, h, texel_bytes(key.format)));
         }
         if is_depth(key.format) {
             // Rendered depth or stencil read as a texture (R32F / R16 / R8 uint).
-            let aspect = if want.format == hal::Format::R8_UINT { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+            let aspect = if want.format == hal::Format::R8_UINT { hal::Aspects::STENCIL } else { hal::Aspects::DEPTH };
             let raw = self.read_back_aspect(image, key.format, aspect, key.width, key.height)?;
             let texel = (raw.len() as u64 / (key.width as u64 * key.height as u64).max(1)) as u32;
             return Ok((raw, key.width, key.height, texel));
@@ -8110,11 +8118,11 @@ impl Images {
         let image = self.map[&key].image;
         let (x, y) = (x.min(key.width.saturating_sub(1)), y.min(key.height.saturating_sub(1)));
         let aspect = if !is_depth(key.format) {
-            vk::ImageAspectFlags::COLOR
+            hal::Aspects::COLOR
         } else if want.format == hal::Format::R8_UINT {
-            vk::ImageAspectFlags::STENCIL
+            hal::Aspects::STENCIL
         } else {
-            vk::ImageAspectFlags::DEPTH
+            hal::Aspects::DEPTH
         };
         Ok((self.read_back_texel(image, key.format, aspect, x, y)?, key.width, key.height, key.format))
     }
@@ -8335,7 +8343,7 @@ impl Images {
         // (The T#'s MIN_LOD, 4.8 fixed point in the resource's mips: where its streaming stops
         // the sampling, `vk::Ctx::view_min_lod`. Part of the view key: the same image is bound
         // with other clamps as its mips stream in.)
-        let min_lod = if storage || !ctx().view_min_lod { 0 } else { t.min_lod };
+        let min_lod = if storage || !hal::caps().view_min_lod { 0 } else { t.min_lod };
         let vkey = (fmt, vt, t.base_level, levels.saturating_sub(t.base_level).max(1), base_layer, layer_count, swz, (storage as u32) | (stencil as u32) << 1 | (min_lod << 8));
         if storage {
             self.write_seq += 1;
@@ -8431,7 +8439,7 @@ impl Images {
         }
         let b = |v: u32, lo: u32, n: u32| (v >> lo) & ((1 << n) - 1);
         // (Mirror once without the device feature: mirrored repeat, `vk::mirror_clamp`.)
-        let mirror_once = if super::vk::mirror_clamp() { hal::AddressMode::MirrorClampToEdge } else { hal::AddressMode::MirroredRepeat };
+        let mirror_once = if hal::caps().mirror_clamp { hal::AddressMode::MirrorClampToEdge } else { hal::AddressMode::MirroredRepeat };
         let addr = |m: u32| match m {
             0 => hal::AddressMode::Repeat,
             1 => hal::AddressMode::MirroredRepeat,
@@ -8587,7 +8595,7 @@ impl Images {
             ZERO_FILL_CLEARS.load(std::sync::atomic::Ordering::Relaxed),
             self.overwrite_uploads,
             remaps.join(", "),
-            super::slab::status()
+            hal::image_memory_status()
         ) + &zero_census_line()
     }
 }

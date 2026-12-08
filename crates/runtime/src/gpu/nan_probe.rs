@@ -174,10 +174,10 @@ pub fn before(cp: &Cp, dispatch: bool, packet: u64, opcode: u32, index: (u64, u6
     }
     let mut seen = HashSet::new();
     for target in outputs {
-        if fields(crate::gpu::hal::vulkan::format(target.key.format)).is_none() || !seen.insert((target.key, target.level, target.slice)) { continue; }
+        if fields(ash::vk::Format::from_raw(target.key.format.as_raw())).is_none() || !seen.insert((target.key, target.level, target.slice)) { continue; }
         let before = target.read().and_then(|(key, raw)| {
             let mut mask = Vec::new();
-            scan(crate::gpu::hal::vulkan::format(target.key.format), &raw, Some(&mut mask)).map(|c| (key, c, mask)).ok_or("requested view format is not float".into())
+            scan(ash::vk::Format::from_raw(target.key.format.as_raw()), &raw, Some(&mut mask)).map(|c| (key, c, mask)).ok_or("requested view format is not float".into())
         });
         probe.targets.push(Sample { target, before });
     }
@@ -239,7 +239,7 @@ pub fn after(cp: &Cp, probe: Probe) {
         match result {
             Ok((actual, raw)) => {
                 let mut mask = Vec::new();
-                let now = scan(crate::gpu::hal::vulkan::format(sample.target.key.format), &raw, Some(&mut mask));
+                let now = scan(ash::vk::Format::from_raw(sample.target.key.format.as_raw()), &raw, Some(&mut mask));
                 let delta = sample.before.as_ref().ok().filter(|(key, _, before)| *key == actual && before.len() == mask.len())
                     .map(|(_, _, before)| nan_changes(before, &mask));
                 let onset = delta.is_some_and(|(new, _, _)| new > 0);
@@ -335,7 +335,7 @@ fn save_inputs(dir: &std::path::Path, probe: &Probe, when: &str) {
                     image_bytes += raw.len();
                     let name = format!("input-{:x}-{}x{}-{:?}-m{}-slice{}.raw", t.base, key.width, key.height, key.format, r.level, r.slice);
                     let _ = std::fs::write(dir.join(&name), &raw);
-                    report += &format!("{name}: requested {:?}; selected {key:?}; {} bytes; {:?}; {desc}\n", r.key, raw.len(), count(crate::gpu::hal::vulkan::format(r.key.format), &raw));
+                    report += &format!("{name}: requested {:?}; selected {key:?}; {} bytes; {:?}; {desc}\n", r.key, raw.len(), count(ash::vk::Format::from_raw(r.key.format.as_raw()), &raw));
                 }
                 Err(e) => report += &format!("image {:#x}: {e}; {desc}\n", t.base),
             }

@@ -2342,7 +2342,7 @@ pub(crate) fn plain_modes() -> bool {
         Some("0") => Some(false),
         _ => None,
     });
-    forced.unwrap_or_else(|| !super::vk::subgroup_modes_checked())
+    forced.unwrap_or_else(|| !crate::gpu::hal::translation().subgroup_modes_checked)
 }
 
 /// Program hashes found in SG_WAVE_PROGRAMS.
@@ -2539,7 +2539,7 @@ fn marks_wanted() -> bool {
 /// lasting pages by store path).
 fn marks_part_wanted() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    marks_wanted() && super::vk::subgroup_partitioned() && !*OFF.get_or_init(|| std::env::var("DS_MARKS_PART").ok().as_deref() == Some("0"))
+    marks_wanted() && crate::gpu::hal::translation().subgroup_partitioned && !*OFF.get_or_init(|| std::env::var("DS_MARKS_PART").ok().as_deref() == Some("0"))
 }
 
 /// C5: stores into pages front end 4 holds set no marks (`Spec::marks_held`,
@@ -2804,8 +2804,8 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         code_base: addr,
         wave64: (in_control >> 15) & 1 == 0,
         ps_input_addr: ctx(SPI_PS_INPUT_ADDR),
-        barycentric: super::vk::ctx().barycentric,
-        bary_gs: super::vk::ctx().bary_gs,
+        barycentric: super::hal::caps().barycentric,
+        bary_gs: super::hal::caps().bary_gs,
         ps_inputs,
         mrt,
         cs_local_size: [1, 1, 1],
@@ -4355,8 +4355,8 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         wave64,
         ps_input_addr,
         ps_inputs,
-        barycentric: super::vk::ctx().barycentric,
-        bary_gs: super::vk::ctx().bary_gs,
+        barycentric: super::hal::caps().barycentric,
+        bary_gs: super::hal::caps().bary_gs,
         mrt,
         cs_local_size: [1, 1, 1],
         cs_rsrc2: 0,

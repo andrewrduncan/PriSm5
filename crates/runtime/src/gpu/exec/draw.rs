@@ -1164,7 +1164,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         _ => None,
     };
     let (has_z, has_s) = match dformat {
-        Some(f) => (images::aspects(f).contains(vk::ImageAspectFlags::DEPTH) && g.zinfo & 3 != 0, images::has_stencil(f)),
+        Some(f) => (images::aspects(f).contains(hal::Aspects::DEPTH) && g.zinfo & 3 != 0, images::has_stencil(f)),
         None => (false, false),
     };
     let z_test = has_z && g.dctl & 2 != 0;
@@ -1989,7 +1989,7 @@ impl Exec {
         let texes = super::super::images::with(|im| -> Result<_, String> { Ok((im.upscale_tex(&taa, false, frame)?, im.upscale_tex(&tile, false, frame)?, im.upscale_tex(&tile, true, frame).ok())) });
         let Ok((taa_tex, tile_tex, tile_st)) = texes else { return false };
         let (otw, oth) = (o.0.div_ceil(16), o.1.div_ceil(16));
-        let (cimg, cview) = match upcomp::composite_image(hal::vulkan::format(t0.format), o.0, o.1) {
+        let (cimg, cview) = match upcomp::composite_image(ash::vk::Format::from_raw(t0.format.as_raw()), o.0, o.1) {
             Ok(v) => v,
             Err(e) => {
                 upcomp::fail(&e);
@@ -2125,7 +2125,7 @@ impl Exec {
         };
         self.end_rendering();
         let cmd = self.cmd();
-        let Some(tg) = framegen::output_targets(cmd, frame, hal::vulkan::format(t0.format), t0.width, t0.height) else { return false };
+        let Some(tg) = framegen::output_targets(cmd, frame, ash::vk::Format::from_raw(t0.format.as_raw()), t0.width, t0.height) else { return false };
         let old = bounds[1].imgs[i].2;
         hal::set_binding_view(&mut bounds[1].imgs[i].2, tg.empty_view, true);
         let set = if push {
@@ -2983,7 +2983,7 @@ impl Exec {
                 let db_render = reg(0x28000);
                 let dsurf = depth_surface(cp);
                 let (has_z, has_s) = match &dsurf {
-                    Some(s) => (images::aspects(s.format).contains(vk::ImageAspectFlags::DEPTH) && reg(0x28040) & 3 != 0, images::has_stencil(s.format)),
+                    Some(s) => (images::aspects(s.format).contains(hal::Aspects::DEPTH) && reg(0x28040) & 3 != 0, images::has_stencil(s.format)),
                     None => (false, false),
                 };
                 let z_test = has_z && dctl & 2 != 0;

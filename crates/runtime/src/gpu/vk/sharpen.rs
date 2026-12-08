@@ -6,10 +6,10 @@
 use crate::gpu::vk::FreeTracked as _;
 use super::ctx;
 use ash::vk;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 
 /// The amount (f32 bits; 0: off).
-pub static AMOUNT: AtomicU32 = AtomicU32::new(0);
+pub use crate::gpu::present::SHARPEN as AMOUNT;
 
 pub fn amount() -> f32 {
     let v = f32::from_bits(AMOUNT.load(Ordering::Relaxed));

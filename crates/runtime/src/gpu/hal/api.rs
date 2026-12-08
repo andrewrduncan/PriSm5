@@ -144,6 +144,36 @@ pub struct Caps {
     pub sparse: bool,
     /// Timestamp queries reset from the host (`GpuBackend::host_reset_queries`).
     pub host_query_reset: bool,
+    /// Draw parameters in shaders (base vertex and instance, draw index).
+    pub draw_parameters: bool,
+    /// The largest uniform buffer range a shader binds, bytes.
+    pub max_uniform_range: u64,
+    /// Out-of-bounds buffer loads read zero and null descriptors are allowed (robustness2):
+    /// translations may leave their own bounds checks out.
+    pub robust_null: bool,
+    /// Fragment shaders read per-vertex values (barycentrics) natively.
+    pub barycentric: bool,
+    /// Without native barycentrics, a generated stage passes the three vertices' values (a
+    /// geometry stage on Vulkan, a mesh stage on Metal).
+    pub bary_gs: bool,
+    /// ... through tessellation stages instead (MoltenVK, which has no geometry stages).
+    pub bary_tess: bool,
+    /// The most bindings a pushed set holds (larger sets are allocated and written).
+    pub max_push_bindings: u32,
+    /// Indirect draws with a GPU-written count.
+    pub draw_indirect_count: bool,
+    /// Storage buffer binding offsets are multiples of this, bytes.
+    pub min_storage_align: u64,
+    /// Pipelines come back from stored binaries (VK_KHR_pipeline_binary).
+    pub pipeline_binaries: bool,
+    /// Guest memory imports start and end on multiples of this, bytes.
+    pub import_align: u64,
+}
+
+/// How shaders are translated for the device (chosen when it opened; readable before that, as
+/// the defaults).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Translation {
     /// Translations declare maximal reconvergence (the device honours it).
     pub max_reconvergence: bool,
     /// Float widths whose NaN, infinity and signed zero translations declare preserved (bit 0:
@@ -155,7 +185,7 @@ pub struct Caps {
     pub subgroup_modes_checked: bool,
 }
 
-impl Caps {
+impl Translation {
     /// NaN, infinity and signed-zero preservation is declared (32-bit floats).
     pub fn nan_preserve(&self) -> bool {
         self.nan_preserve_widths & 2 != 0
@@ -187,6 +217,8 @@ pub trait Backend: Sized + 'static {
     fn ready() -> bool;
     fn identity() -> Identity;
     fn caps() -> Caps;
+    /// The translation choices (no device needed: before it opens, the defaults).
+    fn translation() -> Translation;
     fn format_caps(f: Format) -> FormatCaps;
 
     // ---- buffers ----
@@ -265,10 +297,15 @@ pub fn import_guest(ptr: u64, size: u64, usage: BufUsage) -> Result<(Buffer, Mem
     Ok((b.buffer, b.memory, b.address))
 }
 
-/// What the device offers (`Backend::caps`).
+/// What the device offers (`Backend::caps`), fixed once the device is open (cached then).
 #[inline]
 pub fn caps() -> Caps {
-    super::B::caps()
+    static CAPS: std::sync::OnceLock<Caps> = std::sync::OnceLock::new();
+    match CAPS.get() {
+        Some(c) => *c,
+        None if super::B::ready() => *CAPS.get_or_init(super::B::caps),
+        None => super::B::caps(),
+    }
 }
 
 /// Opens the GPU device (`Backend::init`).
@@ -283,6 +320,11 @@ pub fn ready() -> bool {
 
 pub fn identity() -> Identity {
     super::B::identity()
+}
+
+#[inline]
+pub fn translation() -> Translation {
+    super::B::translation()
 }
 
 /// Frees a buffer made by any of the above. A mapped buffer's mapping goes with it (Vulkan

@@ -127,10 +127,10 @@ fn import(i: u64) -> Result<u64, String> {
     audit_start();
     fill_start();
     let t = std::time::Instant::now();
-    let usage = ash::vk::BufferUsageFlags::STORAGE_BUFFER | ash::vk::BufferUsageFlags::TRANSFER_SRC | ash::vk::BufferUsageFlags::TRANSFER_DST;
+    let usage = super::hal::BufUsage::STORAGE | super::hal::BufUsage::TRANSFER_SRC | super::hal::BufUsage::TRANSFER_DST;
     let at = crate::sections::dmem_view()? + i * CHUNK;
-    let (buffer, _mem, va) = super::vk::ctx().import_host(at, CHUNK, usage)?;
-    super::vk::note_gpu_range(buffer, va, CHUNK, || format!("direct memory {:#x}+{CHUNK:#x}", i * CHUNK));
+    let (buffer, _mem, va) = super::hal::import_guest(at, CHUNK, usage)?;
+    super::hal::note_gpu_range(buffer, va, CHUNK, || format!("direct memory {:#x}+{CHUNK:#x}", i * CHUNK));
     if va == 0 {
         return Err("no device address".into());
     }
@@ -218,7 +218,7 @@ fn fill_start() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    if !super::vk::ctx().host_budget().is_some_and(|(used, budget)| budget.saturating_sub(used) >= 2 * crate::mem::DMEM_SIZE) {
+    if !super::hal::host_budget().is_some_and(|(used, budget)| budget.saturating_sub(used) >= 2 * crate::mem::DMEM_SIZE) {
         return;
     }
     let _ = std::thread::Builder::new().name("dmem-fill".into()).spawn(|| {

@@ -340,6 +340,20 @@ pub struct Built<P, L, S> {
     pub push: bool,
 }
 
+/// Allocation health (status and health lines).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemoryStats {
+    /// Requests the allocation gate refused without a driver call.
+    pub refused: u64,
+    /// Allocation failures noted (the driver's or simulated ones).
+    pub failed: u64,
+    /// Simulated failures (`DS_SIM_VRAM_MIB`).
+    pub sim_failed: u64,
+    /// Bytes of images in system memory now (the host fallback; 0 without one), and the most.
+    pub system_bytes: u64,
+    pub system_peak: u64,
+}
+
 /// The runtime's timelines, made by the backend with its device (all start at 0).
 #[derive(Clone, Copy, Debug)]
 pub struct Timelines<T> {
@@ -531,6 +545,24 @@ pub trait GpuBackend: super::Backend {
     fn note_gpu_range(buf: Self::Buffer, va: u64, size: u64, what: &dyn Fn() -> String);
     fn note_gpu_dropped(buf: Self::Buffer);
     fn note_gpu_freed(buf: Self::Buffer);
+    /// (used, budget) of this process's video memory, when the platform reports it.
+    fn device_budget() -> Option<(u64, u64)>;
+    /// Bytes held for images (None: not known right now).
+    fn image_bytes() -> Option<u64>;
+    /// Bytes held for images but used by none (free for new ones).
+    fn idle_image_bytes() -> u64;
+    /// `n` textures moved back from system memory (statistics).
+    fn note_promoted(n: u64);
+    /// Allocation health counters.
+    fn memory_stats() -> MemoryStats;
+    /// Room left in host-visible video memory (resizable BAR), when known.
+    fn bar_room() -> Option<u64>;
+    /// (used, budget) of host memory the GPU reaches, when the platform reports it.
+    fn host_budget() -> Option<(u64, u64)>;
+    /// A GPU timestamp and the host's performance counter taken together (calibrated timestamps).
+    fn calibrate() -> Option<(u64, i64)>;
+    /// The image memory allocator's status line part.
+    fn image_memory_status() -> String;
 
     // ---- diagnostics: named ranges of the recorded work, GPU checkpoints read after a loss ----
     fn labels_on() -> bool;

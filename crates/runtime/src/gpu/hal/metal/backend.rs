@@ -479,7 +479,11 @@ impl Backend for Metal {
     type Sampler = Sampler;
 
     fn init() -> Result<(), String> {
-        try_device().map(|_| ())
+        try_device()?;
+        // Per-vertex pixel inputs through the generated mesh stage (`build_graphics`): pixel
+        // stages read the three vertices' values as per-primitive inputs.
+        rdna::translate::BARY_MESH.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     fn ready() -> bool {
@@ -505,7 +509,34 @@ impl Backend for Metal {
         // no minimum LOD; sparse resources come with the placement-heap work. Translations declare
         // neither maximal reconvergence nor NaN preservation (SPIR-V decorations SPIRV-Cross does
         // not carry into MSL; the libraries compile without fast math instead).
-        Caps { device_addresses: true, mirror_clamp: true, view_min_lod: false, sparse: false, host_query_reset: true, max_reconvergence: false, nan_preserve_widths: 0, subgroup_partitioned: false, subgroup_modes_checked: false }
+        // No draw parameters for the core's CPU-side argument tricks; uniform buffers are plain
+        // device pointers (no range limit worth the name); out-of-bounds loads are undefined, so
+        // translations keep their own checks; per-vertex values through the generated mesh stage.
+        Caps {
+            device_addresses: true,
+            mirror_clamp: true,
+            view_min_lod: false,
+            sparse: false,
+            host_query_reset: true,
+            draw_parameters: false,
+            max_uniform_range: 1 << 27,
+            robust_null: false,
+            barycentric: false,
+            bary_gs: true,
+            bary_tess: false,
+            // (Pushed bindings are merged per command buffer, any number.)
+            max_push_bindings: 1024,
+            // (The backend emulates the count with a kernel; left off while bring-up runs the
+            // plain paths.)
+            draw_indirect_count: false,
+            min_storage_align: 64,
+            pipeline_binaries: false,
+            import_align: import_align(),
+        }
+    }
+
+    fn translation() -> crate::gpu::hal::Translation {
+        crate::gpu::hal::Translation::default()
     }
 
     fn format_caps(f: Format) -> FormatCaps {

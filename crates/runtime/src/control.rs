@@ -246,7 +246,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "framewatch" => {
                 // `framewatch 1|0`: the presenter's one-frame flash watch (`gpu::vk::framewatch`).
                 let on = parts.next() != Some("0");
-                gpu::vk::framewatch::ON.store(on, std::sync::atomic::Ordering::Relaxed);
+                gpu::present::watch(on);
                 info!("control: frame watch {}", if on { "on" } else { "off" });
                 Ok(())
             }
@@ -357,7 +357,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "wshot" => {
                 // The next presented frame as the window shows it
                 // (`window-<n>.png` in the run directory).
-                gpu::vk::present::shot_next();
+                gpu::present::shot_next();
                 Ok(())
             }
             "window" => {
@@ -1432,14 +1432,14 @@ pub fn thread_summary_ex(with_stacks: bool) -> String {
     }
     // (Not before the Vulkan device exists: its sections read it. A preparation stopped 10 s in,
     // before the device, panicked here: "Vulkan not initialized", the other PC, 2026-11-21.)
-    if gpu::vk::try_ctx().is_some() {
+    if crate::gpu::hal::ready() {
         s.push_str(&gpu::status_ex(with_stacks));
     } else {
         s.push_str("    gpu: no Vulkan device yet\n");
     }
     s.push_str(&displayclock::status_line());
-    if gpu::vk::try_ctx().is_some() {
-        s.push_str(&gpu::vk::present::stats_line());
+    if crate::gpu::hal::ready() {
+        s.push_str(&gpu::present::stats_line());
     }
     s.push_str(&audio::status());
     s.push_str(&hle::libs::audio2::status());

@@ -16,6 +16,7 @@ use crate::gpu::hal;
 use super::cp::{Cp, Space};
 use super::shaders::{self, Prepared, Resolved};
 use super::verify;
+#[cfg(gpu_vulkan)]
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -690,7 +691,7 @@ pub fn enabled() -> bool {
         if !wanted_on() {
             return false;
         }
-        match super::vk::init() {
+        match crate::gpu::hal::init() {
             Ok(()) => {
                 crate::info!("gpu: executing the GPU work on Vulkan");
                 super::reconv::check();
@@ -3127,7 +3128,11 @@ fn import_cap() -> usize {
     let fixed = *CAP.get_or_init(|| std::env::var("DS_IMPORT_MAX").ok().and_then(|v| v.trim().parse().ok()));
     // (Windows sharing dma-buf chunks share their memory objects: the count of windows is no
     // longer the count of buffers in each submission, `dmabuf::chunk_bytes`.)
+    #[cfg(gpu_vulkan)]
     let default = super::vk::hostmem::default_import_cap();
+    // (Metal imports guest memory as no-copy buffers a submission does not list: no cap.)
+    #[cfg(gpu_metal)]
+    let default = 0;
     fixed.unwrap_or(default)
 }
 
@@ -4338,12 +4343,12 @@ fn keep_pipe_tagged(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe
 /// to this session, so the driver's shader cache serves nothing it compiled
 /// in an earlier one.
 pub(crate) fn module_code(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
-    let mut code = match super::vk::max_reconvergence().then(|| declare_max_reconvergence(spirv)).flatten() {
+    let mut code = match crate::gpu::hal::translation().max_reconvergence.then(|| declare_max_reconvergence(spirv)).flatten() {
         Some(v) => std::borrow::Cow::Owned(v),
         None => std::borrow::Cow::Borrowed(spirv),
     };
-    if super::vk::nan_preserve() {
-        if let Some(v) = declare_float_modes(&code, NAN_PRESERVE_MODES, super::vk::nan_preserve_widths()) {
+    if crate::gpu::hal::translation().nan_preserve() {
+        if let Some(v) = declare_float_modes(&code, NAN_PRESERVE_MODES, crate::gpu::hal::translation().nan_preserve_widths) {
             code = std::borrow::Cow::Owned(v);
         }
     }
@@ -4680,7 +4685,7 @@ pub fn pipeline_test(capture: &str) -> i32 {
         EXTRA_PIPE_FLAGS.store(vk::PipelineCreateFlags::DISABLE_OPTIMIZATION.as_raw() as u64, Ordering::Relaxed);
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-    if let Err(e) = super::vk::init() {
+    if let Err(e) = crate::gpu::hal::init() {
         crate::error!("pipeline test: Vulkan: {e}");
         return 2;
     }
@@ -4810,7 +4815,7 @@ pub fn pipeline_test(capture: &str) -> i32 {
 /// shader with the most bindings. (Vulkan only: push descriptors are what it measures.)
 #[cfg(gpu_vulkan)]
 pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
-    if let Err(e) = super::vk::init() {
+    if let Err(e) = crate::gpu::hal::init() {
         crate::error!("record bench: Vulkan: {e}");
         return 2;
     }
@@ -15373,11 +15378,11 @@ impl Exec {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             for &(image, format) in images {
-                let range = vk::ImageSubresourceRange { aspect_mask: super::images::aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
+                let range = hal::Subresources { aspects: super::images::aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
                 if super::images::is_depth(format) {
-                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[hal::vulkan::from_vk_subresources(range)]);
+                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[range]);
                 } else {
-                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[hal::vulkan::from_vk_subresources(range)]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[range]);
                 }
             }
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
@@ -17543,11 +17548,11 @@ impl Exec {
             if super::images::trace_clears() {
                 crate::info!("trace clears: {:#x} ({:?} {}x{}) applied, metadata {:#x} = {v:#x}{} clear words {:08x?} layers {:#x} (for flip {}, [{}] before programs {:#x}/{:#x}; held {}, via {})", k.base, k.format, k.width, k.height, c.meta, if c.known.is_some() { " (from the fill)" } else { " (read)" }, c.clear, c.layers, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, self.sync_readers[0], self.sync_readers[1], self.held, CLEAR_VIA.with(|v| v.get()));
             }
-            let (first, count) = run.unwrap_or((0, vk::REMAINING_ARRAY_LAYERS));
+            let (first, count) = run.unwrap_or((0, hal::Subresources::REMAINING));
             if run.is_some() {
                 FAST_CLEARS_LAYERED.fetch_add(1, Ordering::Relaxed);
             }
-            let full = vk::ImageSubresourceRange { aspect_mask: super::images::aspects(k.format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: first, layer_count: count };
+            let full = hal::Subresources { aspects: super::images::aspects(k.format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: first, layers: count };
             let what = if super::images::is_depth(k.format) {
                 // HTILE: 0 = depth and stencil cleared; all ones = expanded.
                 if v == u32::MAX {
@@ -17562,7 +17567,7 @@ impl Exec {
                 if !self.recording {
                     return;
                 }
-                hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::vulkan::from_vk_subresources(full)]);
+                hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[full]);
                 format!("depth {} stencil {}", depth, stencil)
             } else {
                 match dcc_clear_color(v & 0xFF, k.format, c.clear) {
@@ -17571,7 +17576,7 @@ impl Exec {
                         if !self.recording {
                             return;
                         }
-                        hal::Cmd::raw(self.cmd()).clear_color_image(c.image, hal::Layout::General, color, &[hal::vulkan::from_vk_subresources(full)]);
+                        hal::Cmd::raw(self.cmd()).clear_color_image(c.image, hal::Layout::General, color, &[full]);
                         format!("DCC code {:#x}", v & 0xFF)
                     }
                     Ok(None) => continue,
