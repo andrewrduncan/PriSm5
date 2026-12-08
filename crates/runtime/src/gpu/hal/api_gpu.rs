@@ -504,5 +504,14 @@ pub trait GpuBackend: super::Backend {
     fn draw_indexed_indirect_count(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, count_buf: Self::Buffer, count_offset: u64, max: u32, stride: u32);
 
     fn write_timestamp(cmd: Self::Cmd, pool: Self::QueryPool, index: u32);
+
+    // ---- diagnostics: named ranges of the recorded work, GPU checkpoints read after a loss ----
+    fn labels_on() -> bool;
+    fn label_begin(cmd: Self::Cmd, name: &str);
+    fn label_end(cmd: Self::Cmd);
+    fn checkpoints_on() -> bool;
+    /// A marker (`hal::mark` kind, value) the GPU passes; read back after a device loss.
+    fn checkpoint(cmd: Self::Cmd, kind: u64, value: u64);
+    fn checkpoint_report() -> String;
     fn reset_queries(cmd: Self::Cmd, pool: Self::QueryPool, first: u32, n: u32);
 }
