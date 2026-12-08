@@ -180,8 +180,8 @@ pub(super) struct DrawDelta {
 #[derive(Default)]
 struct BoundImages {
     imgs: Vec<(u32, hal::DescKind, hal::ImageBinding)>,
-    images: Vec<vk::Image>,
-    stencil_views: Vec<vk::Image>,
+    images: Vec<hal::Image>,
+    stencil_views: Vec<hal::Image>,
 }
 
 /// Candidates between additions of an executor's counts to the shared ones.
@@ -309,7 +309,7 @@ pub(crate) struct Repeat {
     batch: u64,
     uses: u64,
     index: (u64, u32, u64),
-    index_buf: vk::Buffer,
+    index_buf: hal::Buffer,
     index_off: u64,
 }
 
@@ -326,9 +326,9 @@ const MAX_RT: usize = 8;
 #[derive(Default)]
 pub(crate) struct DynCache {
     words: [u64; DYN_SLOTS],
-    pipeline: vk::Pipeline,
+    pipeline: hal::Pipeline,
     /// The compute pipeline bound last in this command buffer.
-    pub(crate) cs_pipeline: vk::Pipeline,
+    pub(crate) cs_pipeline: hal::Pipeline,
     /// The push descriptors in this command buffer, per bind point
     /// (graphics, compute; `bind_descriptors`).
     pub(crate) pushed: [super::PushedSet; 2],
@@ -342,7 +342,7 @@ const DYN_SLOTS: usize = 22;
 
 impl DynCache {
     /// What it holds apart from the push descriptors (`tune buffer_delta 2`).
-    fn sig(&self) -> ([u64; DYN_SLOTS], vk::Pipeline, Option<[u32; 6]>, Option<[i32; 4]>, Option<[u32; 3]>, Option<[u32; 4]>) {
+    fn sig(&self) -> ([u64; DYN_SLOTS], hal::Pipeline, Option<[u32; 6]>, Option<[i32; 4]>, Option<[u32; 3]>, Option<[u32; 4]>) {
         (self.words, self.pipeline, self.viewport, self.scissor, self.bias, self.blend)
     }
 
@@ -365,8 +365,8 @@ pub(super) struct Rendering {
     /// attachment's depth and stencil aspects written and sampled (one
     /// instance never does both to one aspect of an attachment: `tune
     /// feedback_exact`).
-    pub written: Vec<vk::Image>,
-    pub sampled: Vec<vk::Image>,
+    pub written: Vec<hal::Image>,
+    pub sampled: Vec<hal::Image>,
     pub ds_written: [bool; 2],
     pub ds_sampled: [bool; 2],
 }
@@ -592,7 +592,7 @@ pub fn decal_check() -> u64 {
 /// The read-only buffers bound for draws whose pixel stage stores to `decal_check`'s image:
 /// (flip, program, guest base, the bytes as recorded (at most 256), buffer, offset of the base in
 /// it), compared at the next `atprobe` with what that buffer holds then (`decal check` lines).
-pub static DECAL_BUFS: parking_lot::Mutex<Vec<(u64, u64, u64, Vec<u8>, vk::Buffer, u64)>> = parking_lot::Mutex::new(Vec::new());
+pub static DECAL_BUFS: parking_lot::Mutex<Vec<(u64, u64, u64, Vec<u8>, hal::Buffer, u64)>> = parking_lot::Mutex::new(Vec::new());
 
 fn note_decal_bufs(p: &Prepared, b: &Bound) {
     let img = decal_check();
@@ -2076,7 +2076,7 @@ impl Exec {
     /// tiles enlarged to match (nearest: its pixel stage reads them at its position / 16). True when
     /// recorded: the descriptors and dynamic state bound are then ours.
     #[allow(clippy::too_many_arguments)]
-    fn composite_up(&mut self, plan: super::super::upcomp::Plan, bounds: &mut [super::Bound], layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: hal::Viewport, sc: (i32, i32, i32, i32)) -> bool {
+    fn composite_up(&mut self, plan: super::super::upcomp::Plan, bounds: &mut [super::Bound], layout: hal::PipelineLayout, set_layout: hal::BindLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: hal::Viewport, sc: (i32, i32, i32, i32)) -> bool {
         use super::super::upcomp;
         let (Some(t0), Some(ps)) = (colors[0], ps) else { return false };
         let r = (t0.width, t0.height);
@@ -2123,8 +2123,8 @@ impl Exec {
             }
         };
         // The pixel stage's views: ours in place of the TAA output and the tiles.
-        let tile_views: Vec<vk::ImageView> = std::iter::once(tile_tex.view).chain(tile_st.as_ref().map(|s| s.view)).collect();
-        let mut swapped: Vec<(usize, vk::ImageView, vk::ImageLayout)> = Vec::new();
+        let tile_views: Vec<hal::ImageView> = std::iter::once(tile_tex.view).chain(tile_st.as_ref().map(|s| s.view)).collect();
+        let mut swapped: Vec<(usize, hal::ImageView, vk::ImageLayout)> = Vec::new();
         for (i, e) in bounds[1].imgs.iter_mut().enumerate() {
             let v = e.2.image_view;
             let to = if v == taa_tex.view {
@@ -2140,7 +2140,7 @@ impl Exec {
                 e.2.image_layout = vk::ImageLayout::GENERAL;
             }
         }
-        let restore = |bounds: &mut [super::Bound], swapped: &[(usize, vk::ImageView, vk::ImageLayout)]| {
+        let restore = |bounds: &mut [super::Bound], swapped: &[(usize, hal::ImageView, vk::ImageLayout)]| {
             for &(i, v, l) in swapped {
                 bounds[1].imgs[i].2.image_view = v;
                 bounds[1].imgs[i].2.image_layout = l;
@@ -2169,7 +2169,7 @@ impl Exec {
         self.end_rendering();
         let cmd = self.cmd();
         let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
-        let bar = |img: vk::Image, old: hal::Layout, new: hal::Layout| {
+        let bar = |img: hal::Image, old: hal::Layout, new: hal::Layout| {
             hal::ImageBarrier::new(img, range, old, new).access(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE)
         };
         let all = hal::Stages::ALL;
@@ -2218,7 +2218,7 @@ impl Exec {
     /// Menu & HUD Size's copy of it), then the layer's alpha copied. True when recorded: the
     /// descriptors and dynamic state bound are then ours.
     #[allow(clippy::too_many_arguments)]
-    fn output_hudless(&mut self, bounds: &mut [super::Bound], layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: hal::Viewport, sc: (i32, i32, i32, i32)) -> bool {
+    fn output_hudless(&mut self, bounds: &mut [super::Bound], layout: hal::PipelineLayout, set_layout: hal::BindLayout, push: bool, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>, a: &DrawArgs, base_vertex: i32, ps: Option<&Prepared>, vp: hal::Viewport, sc: (i32, i32, i32, i32)) -> bool {
         use super::super::upscale::framegen;
         let (Some(t0), Some(ps)) = (colors[0], ps) else { return false };
         let Some(frame) = framegen::scene_frame() else { return false };
@@ -3407,7 +3407,7 @@ impl Exec {
         let mut sgpr_at = [0u64; 2];
         // Each stage's SGPR data ring (the one it binds: a stage's data goes to the system ring
         // when the video-memory ring is full, so the two can differ).
-        let mut sgpr_rings = [vk::Buffer::null(); 2];
+        let mut sgpr_rings = [hal::Buffer::default(); 2];
         let mut notes: [Option<([u64; 3], bool)>; 2] = [None; 2];
         // A buffer-delta draw's images and samplers are the last draw's
         // while their memos' generations and the frame hold.
@@ -3525,12 +3525,12 @@ impl Exec {
             let writes_ds = z_write || s_write || clear_z || clear_s;
             // This draw's writes of the depth attachment's [depth, stencil].
             let ds_writes = [z_write || clear_z, s_write || clear_s];
-            let draw_writes = |img: vk::Image| colors.iter().flatten().any(|t| t.image == img) || (writes_ds && depth.as_ref().is_some_and(|d| d.image == img));
-            let sampled_now = |img: vk::Image| bounds.iter().any(|b| b.images.contains(&img));
-            let stored_now = |img: vk::Image| bounds.iter().any(|b| b.stored.contains(&img));
+            let draw_writes = |img: hal::Image| colors.iter().flatten().any(|t| t.image == img) || (writes_ds && depth.as_ref().is_some_and(|d| d.image == img));
+            let sampled_now = |img: hal::Image| bounds.iter().any(|b| b.images.contains(&img));
+            let stored_now = |img: hal::Image| bounds.iter().any(|b| b.stored.contains(&img));
             // Its sampling of the depth attachment's [depth, stencil] (any view
             // that is not R8_UINT reads depth).
-            let ds_sampled_now = |img: vk::Image| [bounds.iter().any(|b| b.images.contains(&img) && !b.stencil_views.contains(&img)), bounds.iter().any(|b| b.stencil_views.contains(&img))];
+            let ds_sampled_now = |img: hal::Image| [bounds.iter().any(|b| b.images.contains(&img) && !b.stencil_views.contains(&img)), bounds.iter().any(|b| b.stencil_views.contains(&img))];
             let exact = super::super::tune::feedback_exact();
             let mut samples_attachment = false;
             let feedback = self.rendering.as_ref().is_some_and(|r| {
@@ -3905,7 +3905,7 @@ impl Exec {
             } else {
                 a.count as u64 * a.instances as u64
             };
-            let timed = qp != vk::QueryPool::null() && ti < super::MAX_TIMED && super::stamp_worth(Some(work), 16384);
+            let timed = qp != hal::QueryPool::default() && ti < super::MAX_TIMED && super::stamp_worth(Some(work), 16384);
             untimed = !timed;
             if timed {
                 for k in 0..2 {
@@ -3956,7 +3956,7 @@ impl Exec {
                 // A GPU-resolved pair's run: its later draws are appended from
                 // this draw's bound SGPR data.
                 let gpu_run = gpu_pair.as_ref().map(|d| Box::new(GpuDrawRun::new((vs_addr, ps_addr), d, &vs, ps.as_ref().unwrap(), [cp.reg(Space::Sh, 0x8B), cp.reg(Space::Sh, 0x0B)], base_slot, self.fe2_run_want())));
-                let ps_ring = if sgpr_rings[1] == vk::Buffer::null() { sgpr_rings[0] } else { sgpr_rings[1] };
+                let ps_ring = if sgpr_rings[1] == hal::Buffer::default() { sgpr_rings[0] } else { sgpr_rings[1] };
                 self.draw_run_open(cmd, layout, a, base_vertex, index, [sgpr_rings[0], ps_ring], sgpr_at, appendable, gpu_run)?;
             } else {
             match a.index {
@@ -4175,8 +4175,8 @@ pub(crate) struct DrawRun {
     /// The vertex stage's SGPR data ring (its count, arguments and table are there: the vertex
     /// stage reads its table entry through its own binding of that ring) and the pixel stage's
     /// (the ring its data is in, which it binds).
-    ring: vk::Buffer,
-    ps_ring: vk::Buffer,
+    ring: hal::Buffer,
+    ps_ring: hal::Buffer,
     count: *mut u32,
     args: *mut u32,
     table: *mut u32,
@@ -4184,7 +4184,7 @@ pub(crate) struct DrawRun {
     max: u32,
     /// Its index buffer, index size and the offset the buffer is bound at
     /// (`draw_run_open`); None: not indexed.
-    index: Option<(vk::Buffer, u32, u64)>,
+    index: Option<(hal::Buffer, u32, u64)>,
     appendable: bool,
     /// A GPU-resolved pair's run (`draw_gpu_append`).
     gpu: Option<Box<GpuDrawRun>>,
@@ -4317,7 +4317,7 @@ const INDEX_BASE_ALIGN: u64 = 1 << 30;
 /// The first index of a draw whose indices are at byte `o` of buffer `b`
 /// (`size` bytes each, `count` of them) in a run whose index binding is
 /// `run` (`DrawRun::index`); None: it cannot join the run.
-fn run_first_index(run: Option<(vk::Buffer, u32, u64)>, b: vk::Buffer, o: u64, size: u32, count: u32) -> Option<u32> {
+fn run_first_index(run: Option<(hal::Buffer, u32, u64)>, b: hal::Buffer, o: u64, size: u32, count: u32) -> Option<u32> {
     let (rb, rsize, base) = run?;
     if rb != b || rsize != size || o < base || (o - base) % size as u64 != 0 {
         return None;
@@ -4356,7 +4356,7 @@ impl Exec {
     /// each draw's first index its byte offset from there / size (at its own
     /// offset and not appendable if not a multiple), one indirect-count draw.
     #[allow(clippy::too_many_arguments)]
-    fn draw_run_open(&mut self, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, a: &DrawArgs, base_vertex: i32, index: Option<(vk::Buffer, u64, u32)>, rings: [vk::Buffer; 2], at: [u64; 2], appendable: bool, gpu: Option<Box<GpuDrawRun>>) -> Result<(), String> {
+    fn draw_run_open(&mut self, cmd: hal::CmdBuffer, layout: hal::PipelineLayout, a: &DrawArgs, base_vertex: i32, index: Option<(hal::Buffer, u64, u32)>, rings: [hal::Buffer; 2], at: [u64; 2], appendable: bool, gpu: Option<Box<GpuDrawRun>>) -> Result<(), String> {
         // (The table in the vertex stage's ring: before 2026-12-01 it went to the pixel stage's,
         // the ring its data happened to land in; when the 512 KiB video-memory ring filled
         // between the two stages, the vertex stage read its table entry from the other ring and

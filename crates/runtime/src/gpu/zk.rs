@@ -39,14 +39,14 @@ const BITMAP_BYTES: u64 = WORDS * 4;
 const COUNTER_COPY_EVERY: u64 = 64;
 
 struct Zk {
-    bits: vk::Buffer,
+    bits: hal::Buffer,
     bits_addr: u64,
-    counters: vk::Buffer,
+    counters: hal::Buffer,
     counters_addr: u64,
-    readback: vk::Buffer,
+    readback: hal::Buffer,
     readback_ptr: usize,
-    pipeline: vk::Pipeline,
-    layout: vk::PipelineLayout,
+    pipeline: hal::Pipeline,
+    layout: hal::PipelineLayout,
 }
 
 static ZK: OnceLock<Option<Zk>> = OnceLock::new();
@@ -184,7 +184,7 @@ fn tracked(w0: u64, w1: u64) -> bool {
 
 /// Records into `cmd` the bitmap words over pages [p0, p1) cleared (whole words: a page beside
 /// them is stored again at its next fill), then a barrier before compute work reads them.
-fn record_clear_pages(cmd: vk::CommandBuffer, z: &Zk, p0: u64, p1: u64) {
+fn record_clear_pages(cmd: hal::CmdBuffer, z: &Zk, p0: u64, p1: u64) {
     let (w0, w1) = (p0 / 32, p1.div_ceil(32));
     {
         hal::Cmd::raw(cmd).fill_buffer(z.bits, w0 * 4, (w1 - w0) * 4, 0);
@@ -196,7 +196,7 @@ fn record_clear_pages(cmd: vk::CommandBuffer, z: &Zk, p0: u64, p1: u64) {
 /// Another writer stores into guest [base, base + len) at this point of `cmd` (an in-place
 /// fill, a CP write, a home's write-back, a held page's release): the pages' bits cleared in
 /// GPU order where a zero store may have set them.
-pub fn clear(cmd: vk::CommandBuffer, base: u64, len: u64) {
+pub fn clear(cmd: hal::CmdBuffer, base: u64, len: u64) {
     let Some(z) = get() else { return };
     if len == 0 || base >= MIRROR_END || base.saturating_add(len) <= MIRROR_BASE {
         return;
@@ -255,7 +255,7 @@ pub fn cpu_dirty_range(base: u64, len: u64) {
 /// meanwhile cleared first, then `rdna::kernels::zero_store` between barriers. Returns the
 /// pipeline it bound (the caller's bound compute state is gone); None: not recorded (the caller
 /// stores the fill itself).
-pub fn record_store(cmd: vk::CommandBuffer, dst: u64, base: u64, len: u64) -> Option<vk::Pipeline> {
+pub fn record_store(cmd: hal::CmdBuffer, dst: u64, base: u64, len: u64) -> Option<hal::Pipeline> {
     let z = get()?;
     if dst == 0 || base % 4 != 0 || len % 4 != 0 || len == 0 || len > 1 << 30 {
         return None;

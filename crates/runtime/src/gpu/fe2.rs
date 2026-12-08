@@ -4550,18 +4550,18 @@ pub fn invalidate(base: u64, len: u64) {
 /// adds to in video memory (copied into the host-visible ones every
 /// COUNTER_COPY_EVERY write-backs).
 struct Scatter {
-    pipeline: vk::Pipeline,
-    layout: vk::PipelineLayout,
+    pipeline: hal::Pipeline,
+    layout: hal::PipelineLayout,
     /// Its descriptor sets: the main queue's written-bit map, the compute
     /// family's queue's (null without it).
-    set: vk::DescriptorSet,
-    set_c: vk::DescriptorSet,
+    set: hal::DescSet,
+    set_c: hal::DescSet,
     counters: *mut u32,
-    host: vk::Buffer,
+    host: hal::Buffer,
     /// The counters in video memory (two host-memory atomics a page written
     /// back cost ~2.3 ms of GPU a vista frame), copied into `host` now and
     /// then.
-    dev: vk::Buffer,
+    dev: hal::Buffer,
 }
 
 /// Write-backs between copies of the video-memory counters into the
@@ -4575,7 +4575,7 @@ unsafe impl Sync for Scatter {}
 
 static SCATTER: std::sync::OnceLock<Scatter> = std::sync::OnceLock::new();
 
-fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatter, String> {
+fn make_scatter(marks: hal::Buffer, marks_c: Option<hal::Buffer>) -> Result<Scatter, String> {
     let c = ctx();
     unsafe {
         let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..2)
@@ -4630,7 +4630,7 @@ fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatte
                 rdna::kernels::mirror_scatter_split()
             }
         };
-        let make = |code: &[u32], key: u64| -> Result<vk::Pipeline, String> {
+        let make = |code: &[u32], key: u64| -> Result<hal::Pipeline, String> {
             let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None).map_err(|e| format!("scatter module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
@@ -4650,7 +4650,7 @@ fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatte
                 tables.push((b, a));
             }
             let (zeros, _zm) = hal::device_buffer(HASH_ZERO_BYTES, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST)?;
-            let tb: Vec<vk::Buffer> = tables.iter().map(|t| t.0).collect();
+            let tb: Vec<hal::Buffer> = tables.iter().map(|t| t.0).collect();
             super::resident::one_off_now(|cmd| {
                 for &t in &tb {
                     hal::Cmd::raw(cmd).fill_buffer(t, 0, vk::WHOLE_SIZE, 0);
@@ -4668,7 +4668,7 @@ fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatte
         let (dev, _dmem) = hal::device_buffer(bytes, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST)?;
         super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).fill_buffer(dev, 0, bytes, 0))?;
         // One set per map; the counters are shared (atomics).
-        let make_set = |m: vk::Buffer| -> Result<vk::DescriptorSet, String> {
+        let make_set = |m: hal::Buffer| -> Result<hal::DescSet, String> {
             let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)).map_err(|e| format!("scatter set: {e}"))?[0];
             let infos = [vk::DescriptorBufferInfo { buffer: m, offset: 0, range: super::resident::MARK_BYTES }, vk::DescriptorBufferInfo { buffer: dev, offset: 0, range: bytes }];
             let writes: Vec<vk::WriteDescriptorSet> = infos
@@ -4682,7 +4682,7 @@ fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatte
         let set = make_set(marks)?;
         let set_c = match marks_c {
             Some(m) => make_set(m)?,
-            None => vk::DescriptorSet::null(),
+            None => hal::DescSet::default(),
         };
         Ok(Scatter { pipeline, layout, set, set_c, counters: cptr as *mut u32, host: cbuf, dev })
     }
@@ -4731,15 +4731,15 @@ pub fn wb_same_mode() -> u8 {
 
 /// `DS_WB_SAME=2`: the skipping write-back's pipeline, and whether it is used
 /// (`wbs on|off`).
-static SAME_SKIP: std::sync::OnceLock<vk::Pipeline> = std::sync::OnceLock::new();
+static SAME_SKIP: std::sync::OnceLock<hal::Pipeline> = std::sync::OnceLock::new();
 static SAME_SKIP_ON: AtomicBool = AtomicBool::new(true);
 
 /// `DS_WB_SAME=2`: the pages' hashes at their last store, a table per
 /// written-bit map (device-local, 8 bytes a page of the span: buffer,
 /// address), and a buffer of zeros the uploads' clears copy from.
 struct HashTables {
-    tables: Vec<(vk::Buffer, u64)>,
-    zeros: vk::Buffer,
+    tables: Vec<(hal::Buffer, u64)>,
+    zeros: hal::Buffer,
 }
 
 static HASHES: std::sync::OnceLock<HashTables> = std::sync::OnceLock::new();
@@ -4783,7 +4783,7 @@ pub fn hash_clear_all() {
 
 /// Uploads into the mirror were recorded into `cmd` (`exec::record_copies`):
 /// their pages' kept hashes cleared there too, after them.
-pub fn hash_clear_uploads(cmd: vk::CommandBuffer, copies: &[(vk::Buffer, vk::Buffer, hal::BufferCopy)]) {
+pub fn hash_clear_uploads(cmd: hal::CmdBuffer, copies: &[(hal::Buffer, hal::Buffer, hal::BufferCopy)]) {
     let Some(h) = HASHES.get() else { return };
     let Some((mbuf, _)) = super::resident::mirror_buffer() else { return };
     // (The uploads' pages as disjoint runs: several uploads may cover a page.)
@@ -4881,7 +4881,7 @@ pub fn hold_census() -> bool {
 /// The hold census's bitmap: a bit per page of the span (bit i of word i /
 /// 32), in host memory the write-back reads at `addr`.
 struct HeldMap {
-    _buf: vk::Buffer,
+    _buf: hal::Buffer,
     words: usize,
     addr: u64,
 }
@@ -4977,7 +4977,7 @@ fn hold_thread() {
     let mut prev = vec![0u32; HELD_MAP_WORDS];
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let maps: Vec<vk::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
+        let maps: Vec<hal::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
         let r = super::resident::one_off_now(|cmd| {
             for (k, &m) in maps.iter().enumerate() {
                 hal::Cmd::raw(cmd).copy_buffer(m, hbuf, &[hal::BufferCopy { src_offset: at, dst_offset: k as u64 * words * 4, size: words * 4 }]);
@@ -5461,14 +5461,14 @@ pub fn wb_buckets_line() -> String {
 /// a batch on the compute family's queue, with its written-bit map (ordered
 /// async compute). Returns the pipeline it bound (the caller's bound
 /// compute state is gone).
-pub fn record_scatter(cmd: vk::CommandBuffer, on_c: bool) -> Option<vk::Pipeline> {
+pub fn record_scatter(cmd: hal::CmdBuffer, on_c: bool) -> Option<hal::Pipeline> {
     record_scatter_at(cmd, on_c, 0)
 }
 
 /// `record_scatter` at site `site` (`tune wb_probe_site`: 1 a batch's
 /// close, 2 before a CP write the GPU performs, 3 a workers' chunk batch's
 /// close; 0 elsewhere).
-pub fn record_scatter_at(cmd: vk::CommandBuffer, on_c: bool, site: u8) -> Option<vk::Pipeline> {
+pub fn record_scatter_at(cmd: hal::CmdBuffer, on_c: bool, site: u8) -> Option<hal::Pipeline> {
     let s = SCATTER.get()?;
     let marks = super::resident::marks_for(on_c)?;
     let set = if on_c { s.set_c } else { s.set };
@@ -5562,9 +5562,9 @@ static PROBES: AtomicU64 = AtomicU64::new(0);
 /// `tune wb_probe`'s ballast: `rdna::kernels::latency_test` storing into a
 /// buffer of its own (one workgroup's dwords), made at first use.
 struct Ballast {
-    pipeline: vk::Pipeline,
-    layout: vk::PipelineLayout,
-    set: vk::DescriptorSet,
+    pipeline: hal::Pipeline,
+    layout: hal::PipelineLayout,
+    set: hal::DescSet,
 }
 
 // SAFETY: Vulkan handles, used from recording threads under the API's
@@ -5624,7 +5624,7 @@ pub fn wb_probe_line() -> String {
 /// Records a copy of the write-back's video-memory counters into the
 /// host-visible ones (after the write-backs before it; the barrier after
 /// the write-back that follows makes it visible to the host).
-unsafe fn record_counter_copy(s: &Scatter, cmd: vk::CommandBuffer) {
+unsafe fn record_counter_copy(s: &Scatter, cmd: hal::CmdBuffer) {
     let d = s.dev;
     let to_copy = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::TRANSFER_READ);
     let bytes = 4 * rdna::kernels::SCATTER_COUNTERS as u64;
@@ -5638,7 +5638,7 @@ unsafe fn record_counter_copy(s: &Scatter, cmd: vk::CommandBuffer) {
 
 /// The buffer the write-back kernel counts into (its pages and dwords
 /// first: `rdna::kernels::SCATTER_COUNTERS`), in video memory.
-pub fn counter_buffer() -> Option<vk::Buffer> {
+pub fn counter_buffer() -> Option<hal::Buffer> {
     SCATTER.get().map(|s| s.dev)
 }
 
@@ -5995,7 +5995,7 @@ fn scatter_bench() -> Result<String, String> {
     let bench_pages: u64 = if want <= 1 { 64 } else { want.clamp(64, 16384).next_multiple_of(32) };
     const BENCH_REPS: usize = 15;
     // (`cmd_update_buffer` takes at most 64 KiB.)
-    let update = |cmd: vk::CommandBuffer, buf: vk::Buffer, at: u64, data: &[u8]| {
+    let update = |cmd: hal::CmdBuffer, buf: hal::Buffer, at: u64, data: &[u8]| {
         for (k, part) in data.chunks(65536).enumerate() {
             hal::Cmd::raw(cmd).update_buffer(buf, at + 65536 * k as u64, part);
         }
@@ -6535,13 +6535,13 @@ static C5_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// (all of them with `pages` None) into both written-bit maps' held region
 /// (`rdna::kernels::MARK_HELD_AT`), zeros while `c5 off`. Caller holds
 /// C5_LOCK and records the barriers around it.
-fn c5_record(cmd: vk::CommandBuffer, pages: Option<&[u64]>) -> u64 {
+fn c5_record(cmd: hal::CmdBuffer, pages: Option<&[u64]>) -> u64 {
     c5_record_clearing(cmd, pages, false)
 }
 
 /// `c5_record`; with `clear`, the bits of `pages` written clear whatever
 /// the host map says (a release, before it clears them there).
-fn c5_record_clearing(cmd: vk::CommandBuffer, pages: Option<&[u64]>, clear: bool) -> u64 {
+fn c5_record_clearing(cmd: hal::CmdBuffer, pages: Option<&[u64]>, clear: bool) -> u64 {
     let Some(m) = HELD_MAP.get() else { return 0 };
     let cleared: std::collections::HashMap<usize, u32> = match (clear, pages) {
         (true, Some(pages)) => {
@@ -6554,7 +6554,7 @@ fn c5_record_clearing(cmd: vk::CommandBuffer, pages: Option<&[u64]>, clear: bool
         }
         _ => std::collections::HashMap::new(),
     };
-    let maps: Vec<vk::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
+    let maps: Vec<hal::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
     // The words, as runs [first, end).
     let mut runs: Vec<(usize, usize)> = Vec::new();
     match pages {
@@ -7028,7 +7028,7 @@ pub fn c4_drop_sync(base: u64, len: u64) {
     if pages.is_empty() {
         return;
     }
-    let maps: Vec<vk::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
+    let maps: Vec<hal::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
     let _c5 = C5_LOCK.lock();
     let r = super::resident::one_off_now(|cmd| {
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
@@ -7084,7 +7084,7 @@ pub fn c4_forgotten(base: u64, len: u64) {
     }
     C4X[X_DROPPED].fetch_add(pages.len() as u64, Ordering::Relaxed);
     C4X[X_NOW].fetch_sub(pages.len() as u64, Ordering::Relaxed);
-    let maps: Vec<vk::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
+    let maps: Vec<hal::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
     let _c5 = C5_LOCK.lock();
     let r = super::resident::one_off_now(|cmd| {
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
@@ -7510,9 +7510,9 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     let c5_guard = c5_wanted().then(|| C5_LOCK.lock());
     // (The windows stay listed, none freed, until the release ends.)
     let spans = super::exec::spans_guard();
-    let wins: Vec<Option<(vk::Buffer, u64)>> = pages.iter().map(|&p| spans.window(p)).collect();
+    let wins: Vec<Option<(hal::Buffer, u64)>> = pages.iter().map(|&p| spans.window(p)).collect();
     let cpu: Vec<usize> = (0..pages.len()).filter(|&i| wins[i].is_none()).collect();
-    let maps: Vec<vk::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
+    let maps: Vec<hal::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
     let (mbuf, _) = super::resident::mirror_buffer().ok_or("no mirror")?;
     let staged = if cpu.is_empty() { None } else { Some(hal::host_buffer(cpu.len() as u64 * PAGE, hal::BufUsage::TRANSFER_DST)?) };
     let r = super::resident::one_off_now(|cmd| {
@@ -7527,7 +7527,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         }
         // (Whole pages into their windows, a copy per window.)
-        let mut by_buf: Vec<(vk::Buffer, Vec<hal::BufferCopy>)> = Vec::new();
+        let mut by_buf: Vec<(hal::Buffer, Vec<hal::BufferCopy>)> = Vec::new();
         for (i, &p) in pages.iter().enumerate() {
             let Some((buf, off)) = wins[i] else { continue };
             let region = hal::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: off, size: PAGE };
@@ -7657,8 +7657,8 @@ pub fn unimported_line() -> String {
 const FB_PART: usize = 1024;
 const FB_STAGES_MAX: u64 = 16;
 struct Stage {
-    buf: vk::Buffer,
-    _mem: vk::DeviceMemory,
+    buf: hal::Buffer,
+    _mem: hal::Memory,
     ptr: *mut u8,
 }
 unsafe impl Send for Stage {}
@@ -7764,7 +7764,7 @@ impl Drop for Fallback {
 /// made these copies itself after the batch: it waited 50 ms for the batch it was completing,
 /// could deadlock with the note gate or a batch waiting for its CPU effects, and stored after
 /// the batch's labels: the review of 626d6cc7.)
-pub fn record_fallback(cmd: vk::CommandBuffer, on_c: bool, ranges: &[(u64, u64, u64)]) -> Option<Fallback> {
+pub fn record_fallback(cmd: hal::CmdBuffer, on_c: bool, ranges: &[(u64, u64, u64)]) -> Option<Fallback> {
     let mut pages: Vec<(u64, u64)> = Vec::new();
     for &(lo, hi, since) in ranges {
         let mut p = lo.max(MIRROR_BASE) & !(PAGE - 1);
