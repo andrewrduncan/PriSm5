@@ -237,8 +237,8 @@ impl GpuBackend for Vulkan {
     fn reset_fence(f: vk::Fence) -> Result<(), String> {
         unsafe { ctx().device.reset_fences(&[f]) }.map_err(|e| format!("fence reset: {e}"))
     }
-    fn fence_done(f: vk::Fence) -> bool {
-        unsafe { ctx().device.get_fence_status(f) }.unwrap_or(true)
+    fn fence_status(f: vk::Fence) -> Result<bool, String> {
+        unsafe { ctx().device.get_fence_status(f) }.map_err(|e| format!("fence status: {e}"))
     }
     fn wait_fence(f: vk::Fence, timeout_ns: u64) -> Result<bool, String> {
         match unsafe { ctx().device.wait_for_fences(&[f], true, timeout_ns) } {

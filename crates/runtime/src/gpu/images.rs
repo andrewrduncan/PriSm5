@@ -2239,9 +2239,8 @@ impl Batched {
     /// Frees what completed command buffers held, waiting for the oldest
     /// while more than `max_bytes` are recorded or in flight.
     fn reap(&mut self, max_bytes: u64) {
-        let c = ctx();
         while let Some(&(_, fence, _, _)) = self.inflight.front() {
-            let done = unsafe { c.device.get_fence_status(fence) }.unwrap_or(true);
+            let done = hal::fence_status(fence).unwrap_or(true);
             if !done {
                 let bytes: u64 = self.inflight.iter().map(|x| x.3).sum::<u64>() + self.open.as_ref().map_or(0, |o| o.3);
                 if bytes <= max_bytes {
@@ -2249,7 +2248,7 @@ impl Batched {
                 }
                 BATCHED_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let t0 = std::time::Instant::now();
-                unsafe { c.device.wait_for_fences(&[fence], true, 10_000_000_000).ok() };
+                hal::wait_fence_done(fence, 10_000_000_000).ok();
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("batched texture uploads in flight ({} MiB)", bytes >> 20));
             }
             let Some((cmd, fence, held, _)) = self.inflight.pop_front() else { break };
@@ -4177,7 +4176,7 @@ impl Images {
                 c.device.queue_bind_sparse(*q, &[info], fence)
             }
             .map_err(|e| format!("vkQueueBindSparse: {e}"))
-            .and_then(|_| c.device.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| format!("its fence: {e}")));
+            .and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("its fence: {e}")));
             hal::destroy_fence(fence);
             if let Err(e) = bound {
                 c.device.destroy_image(image, None);
@@ -4249,9 +4248,8 @@ impl Images {
     /// more than `max` in flight or more than `max_bytes` of their staging
     /// buffers, waits for the oldest.
     fn reap(&mut self, max: usize, max_bytes: u64) {
-        let c = ctx();
         while let Some(&(_, fence, _, _)) = self.inflight.front() {
-            let done = unsafe { c.device.get_fence_status(fence) }.unwrap_or(true);
+            let done = hal::fence_status(fence).unwrap_or(true);
             if !done {
                 let bytes: u64 = self.inflight.iter().map(|x| x.3.bytes()).sum();
                 if self.inflight.len() <= max && bytes <= max_bytes {
@@ -4259,7 +4257,7 @@ impl Images {
                 }
                 UPLOAD_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let t0 = std::time::Instant::now();
-                let r = unsafe { c.device.wait_for_fences(&[fence], true, 10_000_000_000) };
+                let r = hal::wait_fence_done(fence, 10_000_000_000);
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("earlier texture uploads ({} in flight, {} MiB)", self.inflight.len(), bytes >> 20));
                 if let Err(e) = r {
                     if super::exec::lose_device() {
@@ -4397,7 +4395,7 @@ impl Images {
             match r {
                 Ok(()) => {
                     let t0 = std::time::Instant::now();
-                    let r = c.device.wait_for_fences(&[self.fence], true, 10_000_000_000);
+                    let r = hal::wait_fence_done(self.fence, 10_000_000_000);
                     super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || "a texture cache one-shot (upload or transition)".to_string());
                     if r.is_ok() {
                         note_upload_span(self.qp, || ": texture cache one-shot (upload or transition)".to_string());

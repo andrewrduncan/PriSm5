@@ -324,7 +324,8 @@ pub trait GpuBackend: super::Backend {
     fn create_fence(signalled: bool) -> Result<Self::Fence, String>;
     fn destroy_fence(f: Self::Fence);
     fn reset_fence(f: Self::Fence) -> Result<(), String>;
-    fn fence_done(f: Self::Fence) -> bool;
+    /// Whether it is signalled; Err on device loss.
+    fn fence_status(f: Self::Fence) -> Result<bool, String>;
     /// False after `timeout_ns`; Err on device loss.
     fn wait_fence(f: Self::Fence, timeout_ns: u64) -> Result<bool, String>;
     fn create_timeline(initial: u64) -> Result<Self::Timeline, String>;
