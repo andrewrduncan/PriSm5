@@ -88,3 +88,8 @@ sdl3 = { version = "0.22", features = ["ash", "use-pkg-config"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sdl3 = { version = "0.22", features = ["ash", "build-from-source-static"] }
+# The Metal backend (gpu::hal::metal): Metal through objc2, SPIR-V to MSL through SPIRV-Cross.
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+spirv-cross2 = { version = "0.7", default-features = false, features = ["msl"] }

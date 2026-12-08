@@ -18,3 +18,11 @@ depends on (docs/gpu-backends.md). Build and run with the Xcode command line too
   mesh stage for lists, strips, fans, 16/32-bit indices, first-index/vertex offsets and instancing.
   On an M4 Max: identical coverage in all 9 cases, per-vertex values within 1.1e-5 (relative) of
   the hardware's interpolation, the passed-through parameter bit-identical.
+- `argument_buffer_layout.swift`: where argument buffer members live when the CPU writes the buffer
+  directly (GPU addresses, `gpuResourceID`s). On an M4 Max: in declaration order, packed 8 bytes
+  per descriptor; the `[[id(n)]]` values do not set offsets.
+- `layout/run.sh <dir of .spv>`: every stage through `gpu::hal::metal::shader` and Metal's
+  compiler in process, then each stage's computed argument buffer layout against Metal's
+  reflection (`MTLLibrary.reflection(functionName:)`, macOS 26). Title-screen capture plus its
+  generated mesh stages: 675 of 676 compile (the other is the Vulkan-only rect-list geometry
+  shader), 675 layouts match.
