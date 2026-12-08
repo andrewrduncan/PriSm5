@@ -412,3 +412,43 @@ pub mod mark {
     /// A GPU-resolved draw run's multi-draw, by its number (`exec::draw`'s run log).
     pub const RUN: u64 = 7;
 }
+
+// ---- memory ----
+
+/// Bytes of GPU memory the game may use.
+pub fn card_size() -> u64 {
+    G::card_size()
+}
+/// Of that, what is free now.
+pub fn card_room() -> u64 {
+    G::card_room()
+}
+pub fn budget_share(div: u64, max: u64) -> u64 {
+    G::budget_share(div, max)
+}
+pub fn system_fallback() -> bool {
+    G::system_fallback()
+}
+pub fn system_can_take(size: u64) -> bool {
+    G::system_can_take(size)
+}
+pub fn sparse_images() -> bool {
+    G::sparse_images()
+}
+/// Memory heaps (status).
+pub fn heaps_line() -> String {
+    G::memory_lines()[0].clone()
+}
+/// Allocation gate, host fallback and owners (status).
+pub fn memory_status_lines() -> [String; 4] {
+    G::memory_lines()
+}
+pub fn note_gpu_range(buf: Buffer, va: u64, size: u64, what: impl Fn() -> String) {
+    G::note_gpu_range(buf, va, size, &what)
+}
+pub fn note_gpu_dropped(buf: Buffer) {
+    G::note_gpu_dropped(buf)
+}
+pub fn note_gpu_freed(buf: Buffer) {
+    G::note_gpu_freed(buf)
+}

@@ -838,7 +838,7 @@ static BACKLOG_SEEN: Mutex<(u64, Option<std::time::Instant>, Option<std::time::I
 
 /// Dropped imports not freed yet, and the memory heaps' use (the self-play's level log).
 pub fn import_backlog() -> String {
-    format!("{} dropped imports waiting; memory: {}", GRAVEYARD_LEN.load(Ordering::Relaxed), super::vk::ctx_heaps())
+    format!("{} dropped imports waiting; memory: {}", GRAVEYARD_LEN.load(Ordering::Relaxed), hal::heaps_line())
 }
 
 /// Tells (once a minute) which executor's open batch holds dropped imports from being freed,
@@ -865,7 +865,7 @@ fn backlog_watch(oldest_open: u64) {
         "gpu: {waiting} dropped imports wait to be freed: the oldest open batch began at generation {oldest_open} (now {}), {held_for:.0} s ago, on {}; memory: {}",
         SPAN_GEN.load(Ordering::Relaxed),
         holders.join(", "),
-        super::vk::ctx_heaps()
+        hal::heaps_line()
     );
 }
 
@@ -915,7 +915,7 @@ fn backlog_census(oldest_open: u64, waiting: u64, now: std::time::Instant) {
         if oldest_open == u64::MAX { "none".to_string() } else { oldest_open.to_string() },
         if holders.is_empty() { "-".to_string() } else { holders.join(", ") },
         SPAN_GEN.load(Ordering::Relaxed),
-        super::vk::ctx_heaps()
+        hal::heaps_line()
     );
 }
 
@@ -1121,7 +1121,7 @@ fn reap_dead_spans() {
         return;
     }
     for span in &free {
-        super::vk::note_gpu_freed(span.buffer);
+        hal::note_gpu_freed(span.buffer);
         let t = std::time::Instant::now();
         unsafe {
             ctx().device.destroy_buffer(span.buffer, None);
@@ -1456,7 +1456,7 @@ fn pipe_budget() -> usize {
     // next creations once a pipeline goes; at most a tenth of the card for it. Issue #27's 6 GB
     // card held ~1.4 GB of pipelines' code beside the scene, went 1.7 GB past its budget and lost
     // its device; a 24 GB card is not limited by it (~14,000).
-    let card = super::vk::card_room();
+    let card = hal::card_room();
     let by_vram = if card > 0 { (card / 10 / PIPE_VRAM_EACH) as usize } else { usize::MAX };
     ((phys / 4 / each.max(1)) as usize).min(by_vram).clamp(1500, 20_000)
 }
@@ -2043,7 +2043,7 @@ fn revalidate_spans() {
         let mut gy = GRAVEYARD.lock();
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
-            super::vk::note_gpu_dropped(span.buffer);
+            hal::note_gpu_dropped(span.buffer);
             Dead { span, generation: u64::MAX, seq: None, held: true }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
@@ -3249,7 +3249,7 @@ fn evict_cold_imports() {
         let mut gy = GRAVEYARD.lock();
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
-            super::vk::note_gpu_dropped(span.buffer);
+            hal::note_gpu_dropped(span.buffer);
             Dead { span, generation: u64::MAX, seq: None, held: true }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
@@ -3811,7 +3811,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
                 }
                 return None;
             }
-            super::vk::note_gpu_range(buffer, va, end - start, || format!("guest import {start:#x}..{end:#x}"));
+            hal::note_gpu_range(buffer, va, end - start, || format!("guest import {start:#x}..{end:#x}"));
             let ms = ns / 1_000_000;
             if import_log() {
                 crate::info!("gpu: imported {start:#x}..{end:#x} ({} MiB) in {} us", (end - start) >> 20, ns / 1000);
@@ -3856,7 +3856,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
         Err(e) => {
             static REPORTED: AtomicU64 = AtomicU64::new(0);
             let k = REPORTED.fetch_add(1, Ordering::Relaxed);
-            let heaps = if k < 4 { format!(" (memory: {}; {} imports dropped after remapping not freed yet)", super::vk::ctx_heaps(), GRAVEYARD_LEN.load(Ordering::Relaxed)) } else { String::new() };
+            let heaps = if k < 4 { format!(" (memory: {}; {} imports dropped after remapping not freed yet)", hal::heaps_line(), GRAVEYARD_LEN.load(Ordering::Relaxed)) } else { String::new() };
             // What the operating system holds there (the first failure of
             // each of the first 64 windows: uncommitted or protected pages
             // fail an import; a boot's early failures repeat in a few windows
@@ -14464,7 +14464,7 @@ impl Exec {
         let s = &mut self.slots[self.cur];
         unsafe {
             if which == 0 && s.shadow != hal::Buffer::default() {
-                super::vk::note_gpu_freed(s.shadow);
+                hal::note_gpu_freed(s.shadow);
                 c.device.destroy_buffer(s.shadow, None);
                 c.device.free_tracked(s.shadow_mem, None);
                 SLOT_MEM[1].fetch_sub(s.shadow_cap, Ordering::Relaxed);
@@ -14472,7 +14472,7 @@ impl Exec {
             }
             if which == 1 {
                 if let Some(b) = s.pre_buf.take() {
-                    super::vk::note_gpu_freed(b);
+                    hal::note_gpu_freed(b);
                     c.device.destroy_buffer(b, None);
                     c.device.free_tracked(s.pre_mem, None);
                     SLOT_MEM[2].fetch_sub(s.pre_cap, Ordering::Relaxed);
@@ -23534,9 +23534,9 @@ pub fn status() -> String {
         + &super::images::pressure_line()
         + &super::upmerge::status_line()
         + &super::upcomp::status_line()
-        + &super::vk::gate_line()
+        + &hal::memory_status_lines()[1]
         + &super::fe2::unimported_line()
-        + &super::vk::system_line()
+        + &hal::memory_status_lines()[2]
         + &super::resident::spare_line()
         + &fill_partial_line()
         + &super::track::status()
@@ -23680,7 +23680,7 @@ pub fn status() -> String {
             SPANS_FREED[0].load(Ordering::Relaxed),
             SPANS_FREED[1].load(Ordering::Relaxed) >> 20,
             GRAVEYARD_LEN.load(Ordering::Relaxed),
-            super::vk::ctx_heaps()
+            hal::heaps_line()
         )
         + &remaps_over_imports_line()
         + &wb_census_line()
