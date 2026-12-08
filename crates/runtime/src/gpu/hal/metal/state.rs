@@ -146,7 +146,7 @@ pub fn sampler(dev: &ProtocolObject<dyn MTLDevice>, d: &SamplerDesc) -> Result<(
     s.setBorderColor(border(d.border));
     s.setLodMinClamp(d.min_lod);
     s.setLodMaxClamp(d.max_lod);
-    unsafe { s.setMaxAnisotropy(d.anisotropy.map_or(1, |a| a.clamp(1.0, 16.0) as usize)) };
+    s.setMaxAnisotropy(d.anisotropy.map_or(1, |a| a.clamp(1.0, 16.0) as usize));
     if let Some(c) = d.compare {
         s.setCompareFunction(compare(c));
     }
