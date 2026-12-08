@@ -25,3 +25,4 @@ __pycache__/
 /target-bisect
 /target-linuxcheck
 /target-mac-prev
+/.claude/
