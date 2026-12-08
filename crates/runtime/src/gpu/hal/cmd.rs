@@ -329,7 +329,12 @@ pub fn create_bind_layout(bindings: &[BindingDesc], push: bool) -> Result<BindLa
 pub fn destroy_bind_layout(l: BindLayout) {
     G::destroy_bind_layout(l)
 }
-pub fn create_pipeline_layout(set: BindLayout, push_constants: &[PushRange]) -> Result<PipelineLayout, String> {
+/// `n` storage buffers at bindings 0.. for a compute kernel (the runtime's own kernels).
+pub fn kernel_storage_bindings(n: u32) -> Vec<BindingDesc> {
+    (0..n).map(|b| BindingDesc { binding: b, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect()
+}
+/// `set`: None for programs that bind nothing (push constants only).
+pub fn create_pipeline_layout(set: Option<BindLayout>, push_constants: &[PushRange]) -> Result<PipelineLayout, String> {
     G::create_pipeline_layout(set, push_constants)
 }
 pub fn destroy_pipeline_layout(l: PipelineLayout) {

@@ -79,6 +79,8 @@ pub struct ComputeDesc<'a, L> {
     pub subgroup32: bool,
     /// Dispatches may give a base workgroup (`Cmd::dispatch_base`).
     pub dispatch_base: bool,
+    /// The runtime's own kernels: their id in the backend's store of internal pipelines.
+    pub store: Option<u64>,
 }
 
 // ---- command parameters ------------------------------------------------------------------------
@@ -378,7 +380,8 @@ pub trait GpuBackend: super::Backend {
     /// `push`: the set is pushed with each command (else allocated from a `DescPool`).
     fn create_bind_layout(bindings: &[BindingDesc], push: bool) -> Result<Self::BindLayout, String>;
     fn destroy_bind_layout(l: Self::BindLayout);
-    fn create_pipeline_layout(set: Self::BindLayout, push_constants: &[PushRange]) -> Result<Self::PipelineLayout, String>;
+    /// `set`: None for programs that bind nothing (push constants only).
+    fn create_pipeline_layout(set: Option<Self::BindLayout>, push_constants: &[PushRange]) -> Result<Self::PipelineLayout, String>;
     fn destroy_pipeline_layout(l: Self::PipelineLayout);
     fn create_compute_pipeline(d: &ComputeDesc<Self::PipelineLayout>) -> Result<Self::Pipeline, String>;
     fn create_graphics_pipeline(d: &GfxDesc<Self::PipelineLayout>) -> Result<Self::Pipeline, String>;

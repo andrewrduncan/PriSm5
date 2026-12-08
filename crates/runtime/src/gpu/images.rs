@@ -2441,24 +2441,12 @@ struct DetilePipe {
 /// descriptors: binding 0 the tiled bytes, 1 the packed rows).
 fn detile_pipe() -> Result<&'static DetilePipe, String> {
     static PIPE: std::sync::OnceLock<Result<DetilePipe, String>> = std::sync::OnceLock::new();
-    PIPE.get_or_init(|| unsafe {
-        let c = ctx();
-        let d = &c.device;
-        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..2)
-            .map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
-            .collect();
-        let set_layout = d
-            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings), None)
-            .map_err(|e| format!("detile set layout: {e}"))?;
-        let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::DETILE_PC_WORDS as u32 }];
-        let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&ranges), None).map_err(|e| format!("detile layout: {e}"))?;
+    PIPE.get_or_init(|| {
+        let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(2), true).map_err(|e| format!("detile {e}"))?;
+        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 * rdna::kernels::DETILE_PC_WORDS as u32 }]).map_err(|e| format!("detile {e}"))?;
         let code = rdna::kernels::detile();
-        let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("detile module: {e}"))?;
-        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-        let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| format!("detile pipeline: {e}"));
-        d.destroy_shader_module(module, None);
-        Ok(DetilePipe { pipeline: pipeline?[0], layout })
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).map_err(|e| format!("detile {e}"))?;
+        Ok(DetilePipe { pipeline, layout })
     })
     .as_ref()
     .map_err(|e| e.clone())
