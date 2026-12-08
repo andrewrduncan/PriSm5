@@ -627,6 +627,8 @@ impl Backend for Metal {
         let info = ImageInfo { format: d.format, ty, levels: d.levels.max(1), layers };
         let rid = tex.gpuResourceID().to_raw();
         resident_add(tex.as_ref());
+        // (Reads as zero until written: cleared before the next submission, `gpu::zero_later`.)
+        gpu::zero_later(&tex, d.format, layers);
         match IMAGES.insert(tex, [rid, info.pack()]) {
             Ok(id) => Ok((Image(id), NoMemory, bytes)),
             Err(tex) => {
@@ -713,6 +715,7 @@ fn insert_buffer(buf: Mtl<dyn MTLBuffer>, addressed: bool, ptr: *mut u8, size: u
 }
 
 mod gpu;
+pub use gpu::flush_new_images;
 
 #[cfg(test)]
 mod tests;

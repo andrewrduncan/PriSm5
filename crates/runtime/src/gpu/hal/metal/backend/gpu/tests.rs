@@ -924,3 +924,132 @@ fn refusals_and_draws_outside_passes() {
     });
     let _ = (BorderColor::OpaqueBlack, Swizzle::R);
 }
+
+/// New images and buffers read as zero, after many of the same kinds were filled with a pattern
+/// (infinities for half floats) and freed: a 3D RGBA16F volume with two levels, an R32F array,
+/// BC7 with three levels, D32S8 (both planes) and a cube; device and host buffers.
+/// `METAL_NO_ZEROING=1` (the clears off) shows what new images hold without them.
+#[test]
+fn new_images_and_buffers_read_zero() {
+    struct Kind {
+        format: Format,
+        dim: ImageDim,
+        size: [u32; 3],
+        levels: u32,
+        cube: bool,
+        /// (aspect, bytes per texel or 4x4 block, block size)
+        planes: &'static [(Aspects, u32, u32)],
+    }
+    let kinds = [
+        Kind { format: Format::R16G16B16A16_SFLOAT, dim: ImageDim::D3, size: [64, 64, 16], levels: 2, cube: false, planes: &[(Aspects::COLOR, 8, 1)] },
+        Kind { format: Format::R32_SFLOAT, dim: ImageDim::D2, size: [256, 256, 2], levels: 1, cube: false, planes: &[(Aspects::COLOR, 4, 1)] },
+        Kind { format: Format::BC7_UNORM_BLOCK, dim: ImageDim::D2, size: [128, 128, 1], levels: 3, cube: false, planes: &[(Aspects::COLOR, 16, 4)] },
+        Kind { format: Format::D32_SFLOAT_S8_UINT, dim: ImageDim::D2, size: [128, 128, 1], levels: 1, cube: false, planes: &[(Aspects::DEPTH, 4, 1), (Aspects::STENCIL, 1, 1)] },
+        Kind { format: Format::R8G8B8A8_UNORM, dim: ImageDim::D2, size: [32, 32, 6], levels: 2, cube: true, planes: &[(Aspects::COLOR, 4, 1)] },
+    ];
+    let make = |k: &Kind| {
+        let usage = if k.format.is_depth() { ImageUsage::DEPTH_TARGET } else { ImageUsage::SAMPLED };
+        let d = ImageDesc { format: k.format, dim: k.dim, width: k.size[0], height: k.size[1], depth_or_layers: k.size[2], levels: k.levels, usage: usage | ImageUsage::TRANSFER_SRC | ImageUsage::TRANSFER_DST, cube: k.cube, mutable_format: false };
+        M::create_image(&d, false).unwrap().0
+    };
+    // Every (level, plane) region of an image, and its bytes.
+    let regions = |k: &Kind| -> Vec<(BufferImageCopy, u64)> {
+        let mut v = Vec::new();
+        let mut off = 0;
+        for &(aspect, texel, block) in k.planes {
+            for level in 0..k.levels {
+                let (w, h) = ((k.size[0] >> level).max(1), (k.size[1] >> level).max(1));
+                let (d, n) = if k.dim == ImageDim::D3 { ((k.size[2] >> level).max(1), 1) } else { (1, k.size[2]) };
+                let bytes = (w.div_ceil(block) * h.div_ceil(block) * texel * d * n) as u64;
+                let r = BufferImageCopy { buffer_offset: off, image_subresource: layers(aspect, level, 0, n), image_extent: Extent3D { width: w, height: h, depth: d }, ..Default::default() };
+                v.push((r, bytes));
+                off += bytes.next_multiple_of(16);
+            }
+        }
+        v
+    };
+    let total = |k: &Kind| regions(k).iter().map(|r| r.1.next_multiple_of(16)).sum::<u64>();
+    // Filled with a pattern (0x7c: +inf in the high byte of each half), then freed, many times.
+    for _ in 0..6 {
+        let mut made = Vec::new();
+        for k in &kinds {
+            let img = make(k);
+            let src = host(total(k));
+            for (i, b) in bytes(&src).iter_mut().enumerate() {
+                *b = if k.format.is_depth() { [0x00, 0x00, 0x80, 0x3f][i % 4] } else { 0x7c };
+            }
+            made.push((img, src));
+        }
+        one_shot(|c| {
+            for (k, (img, src)) in kinds.iter().zip(&made) {
+                let r: Vec<BufferImageCopy> = regions(k).into_iter().map(|r| r.0).collect();
+                M::copy_buffer_to_image(c, src.buffer, *img, Layout::General, &r);
+            }
+        });
+        for (img, src) in made {
+            M::destroy_image(img, NoMemory);
+            M::destroy_buffer(src);
+        }
+    }
+    let off = std::env::var("METAL_NO_ZEROING").is_ok_and(|v| v == "1");
+    let t0 = std::time::Instant::now();
+    let fresh: Vec<Image> = kinds.iter().map(make).collect();
+    let made_in = t0.elapsed();
+    if off {
+        ZEROING.lock().unwrap().clear();
+    }
+    let outs: Vec<OwnedBuffer<Metal>> = kinds.iter().map(|k| host(total(k))).collect();
+    for o in &outs {
+        bytes(o).fill(0xee);
+    }
+    let t1 = std::time::Instant::now();
+    one_shot(|c| {
+        for ((k, img), out) in kinds.iter().zip(&fresh).zip(&outs) {
+            let r: Vec<BufferImageCopy> = regions(k).into_iter().map(|r| r.0).collect();
+            M::copy_image_to_buffer(c, *img, Layout::General, out.buffer, &r);
+        }
+    });
+    let read_in = t1.elapsed();
+    let mut nonzero = 0;
+    for ((k, out), img) in kinds.iter().zip(&outs).zip(fresh) {
+        for (r, n) in regions(k) {
+            let b = &bytes(out)[r.buffer_offset as usize..][..n as usize];
+            let bad = b.iter().filter(|x| **x != 0).count();
+            nonzero += bad;
+            if !off {
+                assert_eq!(bad, 0, "{:?} level {} {:?}: {bad} of {n} bytes not zero", k.format, r.image_subresource.mip_level, r.image_subresource.aspect_mask);
+            }
+        }
+        M::destroy_image(img, NoMemory);
+    }
+    eprintln!("new images: {} made in {made_in:?}, cleared and read back in {read_in:?}; {nonzero} bytes not zero{}", kinds.len(), if off { " (clears off)" } else { "" });
+    // The cost: a 3840x2160 RGBA16F target and a 256^3 RGBA16F volume (190 MB), cleared by the
+    // next submission (an empty one here).
+    let big = [
+        ImageDesc { format: Format::R16G16B16A16_SFLOAT, dim: ImageDim::D2, width: 3840, height: 2160, depth_or_layers: 1, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::SAMPLED, cube: false, mutable_format: false },
+        ImageDesc { format: Format::R16G16B16A16_SFLOAT, dim: ImageDim::D3, width: 256, height: 256, depth_or_layers: 256, levels: 1, usage: ImageUsage::STORAGE | ImageUsage::SAMPLED, cube: false, mutable_format: false },
+    ];
+    let imgs: Vec<Image> = big.iter().map(|d| M::create_image(d, false).unwrap().0).collect();
+    let t2 = std::time::Instant::now();
+    one_shot(|_| {});
+    eprintln!("clearing 190 MB of new images: {:?} (submission to completion)", t2.elapsed());
+    for i in imgs {
+        M::destroy_image(i, NoMemory);
+    }
+    // Buffers: device-local ones filled on the GPU and host ones by the CPU, freed, made again.
+    for _ in 0..6 {
+        let d = M::create_buffer(1 << 20, BufUsage::STORAGE | BufUsage::TRANSFER_DST, Placement::Device).unwrap();
+        let h = M::create_buffer(1 << 20, BufUsage::STORAGE, Placement::Host).unwrap();
+        unsafe { h.ptr.write_bytes(0xab, 1 << 20) };
+        one_shot(|c| M::fill_buffer(c, d.buffer, 0, 1 << 20, 0xabab_abab));
+        M::destroy_buffer(d);
+        M::destroy_buffer(h);
+    }
+    let d = M::create_buffer(1 << 20, BufUsage::STORAGE | BufUsage::TRANSFER_SRC, Placement::Device).unwrap();
+    let h = M::create_buffer(1 << 20, BufUsage::STORAGE, Placement::Host).unwrap();
+    let out = host(1 << 20);
+    bytes(&out).fill(0xee);
+    one_shot(|c| M::copy_buffer(c, d.buffer, out.buffer, &[BufferCopy { src_offset: 0, dst_offset: 0, size: 1 << 20 }]));
+    assert!(bytes(&out).iter().all(|x| *x == 0), "a new device buffer reads zero");
+    assert!(unsafe { std::slice::from_raw_parts(h.ptr, 1 << 20) }.iter().all(|x| *x == 0), "a new host buffer reads zero");
+}

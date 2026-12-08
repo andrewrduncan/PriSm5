@@ -1045,6 +1045,7 @@ impl GpuBackend for Metal {
         let cbs = command_buffers(cmds)?;
         let _q = SUBMIT.lock().unwrap();
         commit_residency();
+        flush_zeroing();
         let q = &device().queue;
         for &(t, v, _) in waits {
             q.waitForEvent_value(timeline_event(t)?, v);
@@ -1069,6 +1070,7 @@ impl GpuBackend for Metal {
         let batches_event = timeline_event(tl.batches)?;
         let _q = SUBMIT.lock().unwrap();
         commit_residency();
+        flush_zeroing();
         let q = &device().queue;
         for (b, cbs) in batches.iter().zip(&cbs) {
             commit(cbs);
@@ -1743,6 +1745,135 @@ fn dump_failure<'a>(kind: char, stages: impl Iterator<Item = &'a [u32]>, e: &str
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join("failures.txt")) {
         let _ = writeln!(f, "{kind} {}: {}", ids.join(","), e.lines().next().unwrap_or(""));
+    }
+}
+
+// ---- new images read as zero ----------------------------------------------------------------------
+
+/// Images made since the last submission, to clear before it (`zero_later`): the texture, its
+/// format and its slices.
+static ZEROING: Mutex<Vec<(Shared<Mtl<dyn MTLTexture>>, Format, u32)>> = Mutex::new(Vec::new());
+
+struct Shared<T>(T);
+unsafe impl<T> Send for Shared<T> {}
+unsafe impl<T> Sync for Shared<T> {}
+
+/// Bytes of zeros the clears copy from (rows of an image level at a time).
+const ZEROS: usize = 4 << 20;
+
+/// A new image is cleared to zero before the next submission's work (Metal does not clear new
+/// private textures: recycled memory keeps old contents, e.g. half floats reading as infinity).
+/// Every format the same way, by copies from a buffer of zeros (compressed formats in blocks,
+/// both planes of depth-stencil ones): no image usage is needed and the values are exact.
+pub(super) fn zero_later(tex: &ProtocolObject<dyn MTLTexture>, format: Format, slices: u32) {
+    use objc2::Message;
+    ZEROING.lock().unwrap().push((Shared(tex.retain()), format, slices));
+}
+
+/// The clears `zero_later` queued, in a command buffer committed now; the queue waits for them
+/// before anything committed after (the submission that follows), so nothing reads an image
+/// before it is zero. Called under `SUBMIT`.
+fn flush_zeroing() {
+    let pending = std::mem::take(&mut *ZEROING.lock().unwrap());
+    if pending.is_empty() {
+        return;
+    }
+    struct Zeroer {
+        zeros: Mtl<dyn MTLBuffer>,
+        done: Mtl<dyn MTLSharedEvent>,
+        n: u64,
+        /// Command buffers in flight with what they clear (kept until done).
+        flights: Vec<(u64, Mtl<dyn MTL4CommandAllocator>, Mtl<dyn MTL4CommandBuffer>, Vec<Shared<Mtl<dyn MTLTexture>>>)>,
+    }
+    static Z: Mutex<Option<Shared<Zeroer>>> = Mutex::new(None);
+    let d = device();
+    let mut g = Z.lock().unwrap();
+    let z = &mut g
+        .get_or_insert_with(|| {
+            let zeros = d.dev.newBufferWithLength_options(ZEROS, objc2_metal::MTLResourceOptions::StorageModeShared).expect("Metal: zero buffer");
+            unsafe { zeros.contents().as_ptr().cast::<u8>().write_bytes(0, ZEROS) };
+            resident_add(zeros.as_ref());
+            commit_residency();
+            Shared(Zeroer { zeros, done: d.dev.newSharedEvent().expect("Metal: shared event"), n: 0, flights: Vec::new() })
+        })
+        .0;
+    let reached = z.done.signaledValue();
+    z.flights.retain(|f| f.0 > reached);
+    let alloc = d.dev.newCommandAllocator().expect("Metal: command allocator");
+    let cb = d.dev.newCommandBuffer().expect("Metal: command buffer");
+    cb.beginCommandBufferWithAllocator(&alloc);
+    let e = cb.computeCommandEncoder().expect("Metal: compute encoder");
+    for (t, f, slices) in &pending {
+        zero_texture(&e, &z.zeros, &t.0, *f, *slices);
+    }
+    e.endEncoding();
+    cb.endCommandBuffer();
+    z.n += 1;
+    let n = z.n;
+    commit(std::slice::from_ref(&cb));
+    let ev: &ProtocolObject<dyn objc2_metal::MTLEvent> = z.done.as_ref();
+    d.queue.signalEvent_value(ev, n);
+    d.queue.waitForEvent_value(ev, n);
+    ZEROED.fetch_add(pending.len() as u64, Ordering::Relaxed);
+    z.flights.push((n, alloc, cb, pending.into_iter().map(|p| p.0).collect()));
+}
+
+/// Clears of new images queued so far, committed now (for work committed outside `submit`: the
+/// presenter, tests' own command buffers): later commits read them as zero.
+pub fn flush_new_images() {
+    let _q = SUBMIT.lock().unwrap();
+    commit_residency();
+    flush_zeroing();
+}
+
+/// Images cleared by `flush_zeroing`.
+pub static ZEROED: AtomicU64 = AtomicU64::new(0);
+
+/// Copies zeros into every level and slice of `t` (each plane of a depth-stencil format).
+fn zero_texture(e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, zeros: &ProtocolObject<dyn MTLBuffer>, t: &ProtocolObject<dyn MTLTexture>, f: Format, slices: u32) {
+    let pf = t.pixelFormat();
+    let planes: &[(u32, MTLBlitOption)] = match pf {
+        MTLPixelFormat::Depth32Float_Stencil8 => &[(4, MTLBlitOption::DepthFromDepthStencil), (1, MTLBlitOption::StencilFromDepthStencil)],
+        MTLPixelFormat::Depth32Float => &[(4, MTLBlitOption::None)],
+        MTLPixelFormat::Depth16Unorm => &[(2, MTLBlitOption::None)],
+        MTLPixelFormat::Stencil8 => &[(1, MTLBlitOption::None)],
+        _ => &[(0, MTLBlitOption::None)],
+    };
+    let block = if f.is_compressed() { 4 } else { 1 };
+    let texel = match f.texel_bytes() {
+        0 if f.is_compressed() => 8,
+        n => n as usize,
+    };
+    let is3d = t.textureType() == MTLTextureType::Type3D;
+    for &(plane_texel, opts) in planes {
+        let texel = if plane_texel != 0 { plane_texel as usize } else { texel };
+        if texel == 0 {
+            continue;
+        }
+        for level in 0..t.mipmapLevelCount() {
+            let (w, h) = ((t.width() >> level).max(1), (t.height() >> level).max(1));
+            let depth = if is3d { (t.depth() >> level).max(1) } else { 1 };
+            let bpr = w.div_ceil(block) * texel;
+            // Rows of blocks per copy, as many as the zeros hold.
+            let rows = (ZEROS / bpr).max(1) * block;
+            for slice in 0..(if is3d { depth } else { slices.max(1) as usize }) {
+                let mut y = 0;
+                while y < h {
+                    let hh = rows.min(h - y);
+                    let origin = MTLOrigin { x: 0, y, z: if is3d { slice } else { 0 } };
+                    let size = MTLSize { width: w, height: hh, depth: 1 };
+                    let (s, per_image) = if is3d { (0, bpr * hh.div_ceil(block)) } else { (slice, 0) };
+                    unsafe {
+                        if opts == MTLBlitOption::None {
+                            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(zeros, 0, bpr, per_image, size, t, s, level, origin);
+                        } else {
+                            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(zeros, 0, bpr, per_image, size, t, s, level, origin, opts);
+                        }
+                    }
+                    y += hh;
+                }
+            }
+        }
     }
 }
 

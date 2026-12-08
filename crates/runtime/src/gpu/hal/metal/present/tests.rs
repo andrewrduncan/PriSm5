@@ -57,7 +57,7 @@ fn draw(src: &ProtocolObject<dyn MTLTexture>, srgb: bool, dst: &ProtocolObject<d
     let rect = fit(src.width() as u32, src.height() as u32, dst.width() as u32, dst.height() as u32);
     encode(&cb, &table, (&args, 0), src, srgb, dst, rect).unwrap();
     cb.endCommandBuffer();
-    commit_residency();
+    flush_new_images();
     let done = d.dev.newSharedEvent().unwrap();
     let cbs = [NonNull::from(&*cb)];
     unsafe { d.queue.commit_count(NonNull::new(cbs.as_ptr() as *mut _).unwrap(), 1) };

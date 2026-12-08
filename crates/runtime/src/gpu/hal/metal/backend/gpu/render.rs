@@ -38,7 +38,7 @@
 use super::*;
 use crate::gpu::hal::{BlendState, LoadOp};
 use objc2_metal::{
-    MTLColorWriteMask, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLIndexType, MTLMeshRenderPipelineDescriptor, MTLPipelineOption,
+    MTLColorWriteMask, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLIndexType, MTLMeshRenderPipelineDescriptor,
     MTLPrimitiveTopologyClass, MTLScissorRect, MTLStencilDescriptor,
 };
 use objc2::Message;
