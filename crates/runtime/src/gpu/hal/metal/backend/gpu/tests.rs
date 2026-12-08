@@ -494,6 +494,36 @@ fn fences_and_timelines() {
     M::destroy_timeline(gpu_t);
 }
 
+/// `calibrate`: a GPU timestamp written between two host counter readings maps (through the
+/// calibration and `timestamp_period`) to a host time between them; two calibrations a while
+/// apart agree on the tick rate.
+#[test]
+fn calibrated_timestamps() {
+    let (g0, h0, err) = calibrate_with_error().expect("calibration");
+    eprintln!("calibration: gpu {g0}, host {h0} ns, window {err} ns");
+    assert!(err < 1_000_000, "{err} ns between the host readings");
+    let period = M::timestamp_period() as f64;
+    let q = M::create_query_pool(1).unwrap();
+    let before = host_counter();
+    one_shot(|c| {
+        M::reset_queries(c, q, 0, 1);
+        M::write_timestamp(c, q, 0);
+    });
+    let after = host_counter();
+    let mut t = [0u64; 1];
+    assert!(M::query_ticks(q, 0, &mut t, true).unwrap());
+    let at = h0 as f64 + (t[0] as f64 - g0 as f64) * period;
+    eprintln!("timestamp at host {:.0} ns: {:.0} ns after the submission began, {:.0} ns before its wait ended", at, at - before as f64, after as f64 - at);
+    // (Half a millisecond either side: the calibration's window and the clocks' granularity.)
+    assert!(at > before as f64 - 500_000.0 && at < after as f64 + 500_000.0, "the GPU timestamp maps outside the submission");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let (g1, h1, _) = calibrate_with_error().unwrap();
+    let rate = (h1 - h0) as f64 / (g1 - g0) as f64;
+    eprintln!("calibration: {rate:.4} ns per tick over 200 ms, timestamp_period {period:.4}");
+    assert!((rate / period - 1.0).abs() < 0.001, "the ticks' rate {rate} against timestamp_period {period}");
+    M::destroy_query_pool(q);
+}
+
 #[test]
 fn timestamps() {
     let q = M::create_query_pool(4).unwrap();

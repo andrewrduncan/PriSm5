@@ -576,14 +576,15 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
     if let Some(c) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return Ok(c.clone());
     }
-    let msl = shader::to_msl_with(spirv, dispatch_base)?;
+    let store = super::super::store::global();
+    let msl = store.to_msl(spirv, dispatch_base)?;
     if msl.stage != shader::Stage::Compute {
         return Err(format!("compute pipeline from a {:?} stage", msl.stage));
     }
     let dev = &device().dev;
     let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&compile_options())).map_err(|e| format!("Metal compile: {}", e.localizedDescription()))?;
     let f = lib.newFunctionWithName(&NSString::from_str(&msl.entry)).ok_or("Metal: no entry point")?;
-    let state = dev.newComputePipelineStateWithFunction_error(&f).map_err(|e| format!("compute pipeline: {}", e.localizedDescription()))?;
+    let state = store.compute_pipeline(&f)?;
     let [x, y, z] = msl.local_size;
     let threads = (x * y * z) as usize;
     if threads > state.maxTotalThreadsPerThreadgroup() {
@@ -592,7 +593,7 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
     let c = Arc::new(Compiled {
         simd: state.threadExecutionWidth(),
         state,
-        layout: msl.layout,
+        layout: msl.layout.clone(),
         local: MTLSize { width: x as usize, height: y as usize, depth: z as usize },
         push_constants: msl.push_constants,
         dispatch_base,
@@ -841,7 +842,10 @@ impl GpuBackend for Metal {
         };
         let push_size = unsafe { PIPELINE_LAYOUTS.object(layout.0) }.map_or(0, |l| l.push_size);
         match insert(&PIPELINES, PipelineData { compiled: None, gfx: Some(gfx), push_size }, "pipelines") {
-            Ok(p) => Ok(Built { pipeline: Pipeline(p), layout, set_layout, push: b.push_mode }),
+            Ok(p) => {
+                super::super::store::global().note('g', b.cache_key);
+                Ok(Built { pipeline: Pipeline(p), layout, set_layout, push: b.push_mode })
+            }
             Err(e) => {
                 Self::destroy_pipeline_layout(layout);
                 Self::destroy_bind_layout(set_layout);
@@ -863,7 +867,12 @@ impl GpuBackend for Metal {
             }
         };
         match Self::create_compute_pipeline(&ComputeDesc { spirv: b.spirv, layout, subgroup32: true, dispatch_base: true, store: None }) {
-            Ok(pipeline) => Ok(Built { pipeline, layout, set_layout, push: b.push_mode }),
+            Ok(pipeline) => {
+                if let Some(k) = b.cache_key {
+                    super::super::store::global().note('c', k);
+                }
+                Ok(Built { pipeline, layout, set_layout, push: b.push_mode })
+            }
             Err(e) => {
                 Self::destroy_pipeline_layout(layout);
                 Self::destroy_bind_layout(set_layout);
@@ -1627,9 +1636,10 @@ impl GpuBackend for Metal {
         Self::device_budget()
     }
     fn calibrate() -> Option<(u64, i64)> {
-        // (`sampleTimestamps` pairs a GPU tick with mach time, not the platform counter the
-        // timeline uses: left out until that conversion exists.)
-        None
+        // A GPU tick and the platform counter (`QueryPerformanceCounter`: CLOCK_MONOTONIC in
+        // nanoseconds on Unix) taken together: the counter read on both sides of the GPU sample,
+        // its midpoint paired with the tick (`calibrate_with_error` checks the window).
+        calibrate_with_error().map(|(gpu, host, _)| (gpu, host))
     }
     fn image_memory_status() -> String {
         String::new()
@@ -1664,6 +1674,36 @@ impl GpuBackend for Metal {
     fn checkpoint_report() -> String {
         String::new()
     }
+}
+
+/// The platform counter (`crate::platform::os::QueryPerformanceCounter`'s domain: CLOCK_MONOTONIC
+/// nanoseconds).
+fn host_counter() -> i64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+}
+
+/// A GPU timestamp tick (the counter heaps' domain, `timestamp_period` ns each) and the platform
+/// counter at the same moment, with the uncertainty (ns): the counter is read before and after
+/// the GPU sample, the narrowest of a few tries kept. (`sampleTimestamps` gives the GPU's time in
+/// nanoseconds; the counter heaps count ticks of `queryTimestampFrequency`: measured on an M4 Max,
+/// 24 MHz. The sample is converted to ticks.)
+pub(crate) fn calibrate_with_error() -> Option<(u64, i64, i64)> {
+    let dev = &device().dev;
+    let freq = dev.queryTimestampFrequency().max(1) as u128;
+    let mut best: Option<(u64, i64, i64)> = None;
+    for _ in 0..5 {
+        let (mut cpu, mut gpu) = (0u64, 0u64);
+        let before = host_counter();
+        unsafe { dev.sampleTimestamps_gpuTimestamp(NonNull::from(&mut cpu), NonNull::from(&mut gpu)) };
+        let after = host_counter();
+        let window = after - before;
+        if gpu != 0 && best.is_none_or(|b| window < b.2) {
+            best = Some(((gpu as u128 * freq / 1_000_000_000) as u64, before + window / 2, window));
+        }
+    }
+    best
 }
 
 /// Submissions to the queue, one at a time (waits, commits and signals stay together).

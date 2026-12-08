@@ -1,7 +1,7 @@
 //! The pipeline store (`gpu::pcache`: Vulkan pipeline caches and binaries kept across runs)
-//! without the Vulkan backend. The Metal backend keeps its compiled pipelines itself (in memory
-//! for now; `MTLBinaryArchive` later), so here nothing is stored, nothing counts as stored, and
-//! the crash bookkeeping around driver compiles has nothing to track.
+//! without the Vulkan backend: the Metal backend's store (`hal::metal::store`: MSL, an
+//! `MTLBinaryArchive` of GPU binaries and the keys built) answers the directory, what is stored
+//! and the status line; the crash bookkeeping around driver compiles has nothing to track.
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 
@@ -33,8 +33,12 @@ pub fn translated_fingerprint(parts: &[&[u32]]) -> u64 {
     fingerprint(parts)
 }
 
-pub fn set_dir(_dir: PathBuf) {}
-pub fn set_read_only() {}
+pub fn set_dir(dir: PathBuf) {
+    crate::gpu::hal::metal::store::set_dir(dir);
+}
+pub fn set_read_only() {
+    crate::gpu::hal::metal::store::set_read_only();
+}
 pub fn store_unwritable() -> bool {
     false
 }
@@ -44,11 +48,11 @@ pub fn store_free_bytes() -> Option<u64> {
 pub fn store_full() -> bool {
     false
 }
-pub fn stored_cheap(_kind: char, _key: u64) -> bool {
-    false
+pub fn stored_cheap(kind: char, key: u64) -> bool {
+    crate::gpu::hal::metal::store::stored(kind, key)
 }
-pub(crate) fn stored_for_precompile(_kind: char, _key: u64) -> bool {
-    false
+pub(crate) fn stored_for_precompile(kind: char, key: u64) -> bool {
+    crate::gpu::hal::metal::store::stored(kind, key)
 }
 pub fn binary_counts() -> (u64, u64) {
     (0, 0)
@@ -63,7 +67,7 @@ pub fn made_mix() -> (u64, u64) {
     (0, 0)
 }
 pub fn status() -> String {
-    String::new()
+    crate::gpu::hal::metal::store::status()
 }
 pub fn background_process() {}
 pub fn pb_check(_phase: &str) -> i32 {

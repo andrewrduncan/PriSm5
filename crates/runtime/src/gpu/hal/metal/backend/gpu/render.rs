@@ -78,6 +78,11 @@ pub(super) struct Gfx {
 unsafe impl Send for Gfx {}
 unsafe impl Sync for Gfx {}
 
+/// A stage's MSL through the pipeline store (converted once, kept across runs).
+fn msl(words: &[u32]) -> Result<shader::Msl, String> {
+    Ok((*super::super::super::store::global().to_msl(words, false)?).clone())
+}
+
 fn lib(source: &str, what: &str) -> Result<Mtl<dyn MTLLibrary>, String> {
     device().dev.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&compile_options())).map_err(|e| format!("Metal compile of the {what}: {}", e.localizedDescription()))
 }
@@ -295,9 +300,9 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     let route_gs = find(StageKind::Geometry);
     // The vertex (or mesh) function.
     let (route, vmsl) = match route_gs {
-        None => (Route::Vertex, shader::to_msl(vs.spirv)?),
+        None => (Route::Vertex, msl(vs.spirv)?),
         Some(gs) if is_rect_list(gs.spirv)? => {
-            let mut m = shader::to_msl(vs.spirv)?;
+            let mut m = msl(vs.spirv)?;
             let zeros = locations(gs.spirv, StorageClass::Output)? & !locations(vs.spirv, StorageClass::Output)?;
             m.source = rect_list_msl(&m.source, zeros)?;
             (Route::Rect, m)
@@ -313,10 +318,10 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
             let draw_binding = vl.slots.last().map_or(0, |s| s.binding + 1);
             let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask, batch, draw_binding };
             let mesh = rdna::translate::mesh::vertex_to_mesh(vs.spirv, &spec).map_err(|e| format!("{}: {e}", vs.name))?;
-            (Route::Mesh { draw_binding }, shader::to_msl(&mesh)?)
+            (Route::Mesh { draw_binding }, msl(&mesh)?)
         }
     };
-    let fmsl = fs.map(|f| shader::to_msl(f.spirv)).transpose()?;
+    let fmsl = fs.map(|f| msl(f.spirv)).transpose()?;
     let vlib = lib(&vmsl.source, &vs.name)?;
     let vf = function(&vlib, &vmsl.entry)?;
     let ff = match (&fmsl, fs) {
@@ -350,8 +355,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
             }
         }
     };
-    let dev = &device().dev;
-    let err = |e: Retained<objc2_foundation::NSError>| format!("render pipeline: {}", e.localizedDescription());
+    let store = super::super::super::store::global();
     let state = match route {
         Route::Mesh { .. } => {
             let d = MTLMeshRenderPipelineDescriptor::new();
@@ -361,7 +365,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
             d.setDepthAttachmentPixelFormat(dpf);
             d.setStencilAttachmentPixelFormat(spf);
             d.setMaxTotalThreadsPerMeshThreadgroup(MESH_THREADS);
-            dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&d, MTLPipelineOption::None, None).map_err(err)?
+            store.mesh_pipeline(&d)?
         }
         _ => {
             let d = MTLRenderPipelineDescriptor::new();
@@ -376,7 +380,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
                 _ => MTLPrimitiveTopologyClass::Triangle,
             };
             unsafe { d.setInputPrimitiveTopology(class) };
-            dev.newRenderPipelineStateWithDescriptor_error(&d).map_err(err)?
+            store.render_pipeline(&d)?
         }
     };
     let (flayout, fpush) = fmsl.map_or((shader::Layout::default(), false), |m| (m.layout, m.push_constants));
