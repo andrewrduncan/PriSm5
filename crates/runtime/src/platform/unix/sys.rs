@@ -226,6 +226,17 @@ pub fn physical_memory() -> Option<(u64, u64, u64, u64)> {
     }
 }
 
+/// An empty unlinked scratch file for tests (no seals: tests grow and shrink it). -1 on failure.
+#[cfg(test)]
+pub fn scratch_file() -> i32 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!("regaliant-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path) else { return -1 };
+    let _ = std::fs::remove_file(&path);
+    std::os::fd::IntoRawFd::into_raw_fd(f)
+}
+
 /// A new anonymous shared-memory file of `len` bytes (Linux: a sealable memfd that cannot
 /// shrink, which udmabuf requires; macOS: an unlinked POSIX shared-memory object). -1 on
 /// failure.

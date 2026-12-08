@@ -1248,13 +1248,15 @@ mod tests {
 
     use super::*;
 
+    // (Linux: it re-arms the fault-based write watch between the calls.)
+    #[cfg(target_os = "linux")]
     #[test]
     fn positional_file_read_completes_after_short_copy_and_efault() {
         use std::os::fd::{FromRawFd, AsRawFd};
         use std::os::unix::fs::FileExt;
         crate::hle::kernel::time::init();
         unsafe {
-            let fd = crate::platform::sys::shared_memory_file(0);
+            let fd = crate::platform::sys::scratch_file();
             assert!(fd >= 0);
             let file = std::fs::File::from_raw_fd(fd);
             let bytes: Vec<u8> = (0..6 * PAGE + 73).map(|i| (i.wrapping_mul(37) ^ (i >> 9)) as u8).collect();

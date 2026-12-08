@@ -1100,7 +1100,7 @@ mod io_tests {
     fn apr_completion_follows_full_read_and_is_not_emitted_after_eof() {
         crate::hle::kernel::time::init();
         unsafe {
-            let fd = crate::platform::sys::shared_memory_file(0);
+            let fd = crate::platform::sys::scratch_file();
             assert!(fd >= 0);
             let file = Arc::new(File::from_raw_fd(fd));
             let bytes: Vec<u8> = (0..16384 + 19).map(|i| (i * 73 + (i >> 8)) as u8).collect();
