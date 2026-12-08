@@ -831,7 +831,12 @@ impl GpuBackend for Metal {
         Err("Metal graphics pipelines are made by build_graphics".into())
     }
     fn build_graphics(b: &GfxBuild) -> Result<Built<Pipeline, PipelineLayout, BindLayout>, String> {
-        let gfx = render::compile(b).map_err(|e| format!("{e} ({})", (b.describe)()))?;
+        dump_stages(b.stages.iter().map(|s| s.spirv));
+        let gfx = render::compile(b).map_err(|e| {
+            let e = format!("{e} ({})", (b.describe)());
+            dump_failure('g', b.stages.iter().map(|s| s.spirv), &e);
+            e
+        })?;
         let set_layout = Self::create_bind_layout(b.bindings, b.push_mode)?;
         let layout = match Self::create_pipeline_layout(Some(set_layout), b.push_constants) {
             Ok(l) => l,
@@ -866,6 +871,7 @@ impl GpuBackend for Metal {
                 return Err(e);
             }
         };
+        dump_stages(std::iter::once(b.spirv));
         match Self::create_compute_pipeline(&ComputeDesc { spirv: b.spirv, layout, subgroup32: true, dispatch_base: true, store: None }) {
             Ok(pipeline) => {
                 if let Some(k) = b.cache_key {
@@ -874,6 +880,7 @@ impl GpuBackend for Metal {
                 Ok(Built { pipeline, layout, set_layout, push: b.push_mode })
             }
             Err(e) => {
+                dump_failure('c', std::iter::once(b.spirv), &e);
                 Self::destroy_pipeline_layout(layout);
                 Self::destroy_bind_layout(set_layout);
                 Err(match b.program_hash {
@@ -1704,6 +1711,39 @@ pub(crate) fn calibrate_with_error() -> Option<(u64, i64, i64)> {
         }
     }
     best
+}
+
+/// `METAL_SPV_DUMP=<dir>`: every stage built is written there once (by its hash, as `.spv`), and
+/// each failed build appends `kind stage-hashes: error` to `failures.txt` (the captured stages
+/// the backend's tests build again).
+fn dump_dir() -> Option<&'static std::path::Path> {
+    static D: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    D.get_or_init(|| {
+        let d = std::path::PathBuf::from(std::env::var_os("METAL_SPV_DUMP")?);
+        std::fs::create_dir_all(&d).ok()?;
+        Some(d)
+    })
+    .as_deref()
+}
+
+fn dump_stages<'a>(stages: impl Iterator<Item = &'a [u32]>) {
+    let Some(d) = dump_dir() else { return };
+    for w in stages {
+        let path = d.join(format!("{:016x}.spv", super::super::store::hash(&[w])));
+        if !path.exists() {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+}
+
+fn dump_failure<'a>(kind: char, stages: impl Iterator<Item = &'a [u32]>, e: &str) {
+    let Some(d) = dump_dir() else { return };
+    let ids: Vec<String> = stages.map(|w| format!("{:016x}", super::super::store::hash(&[w]))).collect();
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join("failures.txt")) {
+        let _ = writeln!(f, "{kind} {}: {}", ids.join(","), e.lines().next().unwrap_or(""));
+    }
 }
 
 /// Submissions to the queue, one at a time (waits, commits and signals stay together).

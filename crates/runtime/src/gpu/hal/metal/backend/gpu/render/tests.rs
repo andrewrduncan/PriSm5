@@ -507,6 +507,9 @@ fn per_vertex_mesh_route() {
     put(&idx32, 0, &idx_data);
     let idx16 = host(1024);
     put(&idx16, 0, &idx_data.iter().map(|x| *x as u16).collect::<Vec<_>>());
+    // Strips with primitive restart: every 9th index the all-ones value.
+    let idx16r = host(1024);
+    put(&idx16r, 0, &idx_data.iter().enumerate().map(|(i, x)| if i % 9 == 8 { 0xffff } else { *x as u16 }).collect::<Vec<_>>());
     let ind = host(256);
     put(&ind, 0, &[30u32, 1, 3, 0]); // 10 triangles from vertex 3
     put(&ind, 64, &[60u32, 2, 4, 5, 1]); // indexed: 60 indices from 4, vertex offset 5, 2 instances from 1
@@ -518,6 +521,7 @@ fn per_vertex_mesh_route() {
         Indexed(Topology, IndexType, u32, u32, i32, u32),
         Indirect,
         IndexedIndirectCount,
+        StripRestart(u32),
     }
     let cases = [
         ("list", D::Draw(Topology::TriangleList, 27, 1, 0, 0)),
@@ -531,6 +535,7 @@ fn per_vertex_mesh_route() {
         ("list 70 tris", D::Indexed(Topology::TriangleList, IndexType::U32, 210 - 15, 1, 0, 0)),
         ("indirect", D::Indirect),
         ("indexed indirect count", D::IndexedIndirectCount),
+        ("strip u16 restart", D::StripRestart(60)),
     ];
     let draw = |c: Cmd, d: D| match d {
         D::Draw(t, n, inst, first, finst) => {
@@ -546,6 +551,12 @@ fn per_vertex_mesh_route() {
         D::Indirect => {
             M::set_topology(c, Topology::TriangleList);
             M::draw_indirect(c, ind.buffer, 0, 1, 16);
+        }
+        D::StripRestart(n) => {
+            M::set_topology(c, Topology::TriangleStrip);
+            M::set_primitive_restart(c, true);
+            M::bind_index_buffer(c, idx16r.buffer, 0, IndexType::U16);
+            M::draw_indexed(c, n, 1, 1, 3, 0);
         }
         D::IndexedIndirectCount => {
             M::set_topology(c, Topology::TriangleList);

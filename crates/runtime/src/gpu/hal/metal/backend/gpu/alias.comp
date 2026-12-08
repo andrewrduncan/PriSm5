@@ -1,0 +1,16 @@
+#version 450
+// The Metal backend's aliased-binding test: one storage buffer (binding 0) seen through two
+// block types, read and written through both; a result buffer at binding 1.
+// (glslangValidator -V --target-env vulkan1.2 -o alias.spv alias.comp)
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Words { uint w[]; } words;
+layout(set = 0, binding = 0) buffer Pairs { uvec2 p[]; } pairs;
+layout(set = 0, binding = 1) buffer Out { uint o[]; } outb;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    // Word 2i and 2i+1 of the shared buffer are pair i.
+    outb.o[i] = words.w[2u * i] * 1000u + pairs.p[i].y;
+    // Writes through each view: pair 64+i through `pairs`, word 256+i through `words`.
+    pairs.p[64u + i] = uvec2(i, i + 7u);
+    words.w[256u + i] = i * 3u;
+}

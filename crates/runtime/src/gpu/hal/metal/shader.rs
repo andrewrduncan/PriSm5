@@ -24,6 +24,9 @@ use spirv_cross2::{Compiler, Module};
 pub const ARGUMENT_BUFFER_INDEX: u32 = 0;
 /// Buffer index of the push constants.
 pub const PUSH_CONSTANT_INDEX: u32 = 1;
+/// Where the bindings given to the second and later variables of an aliased binding start.
+pub const ALIAS_BASE: u32 = 0x1_0000;
+
 /// Buffer index of the base workgroup (`to_msl_with(.., dispatch_base: true)`).
 pub const DISPATCH_BASE_INDEX: u32 = 2;
 /// MSL 3.1: mesh shaders, argument buffers tier 2 with direct writes; every Apple7+ GPU on macOS 14+.
@@ -80,6 +83,10 @@ pub enum SampleKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Slot {
     pub binding: u32,
+    /// The binding SPIRV-Cross is given for this variable: `binding`, or for the second and later
+    /// variables of an aliased binding (several variables on one binding, as Vulkan allows) a
+    /// binding of its own from `ALIAS_BASE` (each variable is its own argument buffer member).
+    pub spirv_binding: u32,
     pub kind: SlotKind,
     /// Textures: their type.
     pub image: Option<ImageShape>,
@@ -119,6 +126,11 @@ pub struct Msl {
 
 /// The stage and set-0 argument buffer layout of a SPIR-V module.
 pub fn reflect(words: &[u32]) -> Result<(Stage, Layout, bool), String> {
+    reflect_vars(words).map(|(s, l, p, _)| (s, l, p))
+}
+
+/// `reflect`, with each slot's variable id (in slot order).
+fn reflect_vars(words: &[u32]) -> Result<(Stage, Layout, bool, Vec<u32>), String> {
     let m = rspirv::dr::load_words(words).map_err(|e| format!("spir-v: {e}"))?;
     let stage = match m.entry_points.first().map(|e| &e.operands[0]) {
         Some(Operand::ExecutionModel(ExecutionModel::Vertex)) => Stage::Vertex,
@@ -131,7 +143,7 @@ pub fn reflect(words: &[u32]) -> Result<(Stage, Layout, bool), String> {
     let deco = |id: u32, d: Decoration| {
         m.annotations.iter().find(|a| a.class.opcode == Op::Decorate && a.operands[0] == Operand::IdRef(id) && a.operands[1] == Operand::Decoration(d)).and_then(|a| a.operands.get(2)).map(|o| o.unwrap_literal_bit32())
     };
-    let mut slots: Vec<Slot> = Vec::new();
+    let mut slots: Vec<(Slot, u32)> = Vec::new();
     let mut push_constants = false;
     for v in m.types_global_values.iter().filter(|i| i.class.opcode == Op::Variable) {
         let sc = v.operands[0].unwrap_storage_class();
@@ -194,18 +206,34 @@ pub fn reflect(words: &[u32]) -> Result<(Stage, Layout, bool), String> {
             }
             (_, op) => return Err(format!("spir-v: binding {binding}: {op:?} not supported")),
         };
-        slots.push(Slot { binding, kind, image, count, offset: 0 });
+        slots.push((Slot { binding, spirv_binding: binding, kind, image, count, offset: 0 }, id));
     }
-    slots.sort_by_key(|s| s.binding);
-    if let Some(w) = slots.windows(2).find(|w| w[0].binding == w[1].binding) {
-        return Err(format!("spir-v: binding {} declared twice", w[0].binding));
+    // By binding, aliases of one binding in declaration order (a stable sort).
+    slots.sort_by_key(|s| s.0.binding);
+    let class = |k: SlotKind| match k {
+        SlotKind::Buffer | SlotKind::UniformBuffer => "a buffer",
+        SlotKind::Texture | SlotKind::StorageTexture => "an image",
+        SlotKind::Sampler => "a sampler",
+    };
+    let mut alias = ALIAS_BASE;
+    for i in 1..slots.len() {
+        let (prev, cur) = (slots[i - 1].0, slots[i].0);
+        if prev.binding == cur.binding {
+            // (One descriptor fills every variable of a binding: they must take the same kind of value.)
+            if class(prev.kind) != class(cur.kind) {
+                return Err(format!("spir-v: binding {} aliased as {} and {}", cur.binding, class(prev.kind), class(cur.kind)));
+            }
+            slots[i].0.spirv_binding = alias;
+            alias += 1;
+        }
     }
     let mut at = 0;
-    for s in &mut slots {
+    for (s, _) in &mut slots {
         s.offset = at;
         at += 8 * s.count;
     }
-    Ok((stage, Layout { slots, size: at }, push_constants))
+    let vars = slots.iter().map(|s| s.1).collect();
+    Ok((stage, Layout { slots: slots.into_iter().map(|s| s.0).collect(), size: at }, push_constants, vars))
 }
 
 /// Threads per workgroup of a compute stage: its LocalSize execution mode, or the WorkgroupSize
@@ -238,8 +266,32 @@ pub fn to_msl(words: &[u32]) -> Result<Msl, String> {
 }
 
 /// `to_msl`; `dispatch_base`: a compute stage reads its base workgroup from `DISPATCH_BASE_INDEX`.
+/// `words` with each aliasing variable's binding replaced by its slot's `spirv_binding` (SPIRV-Cross
+/// maps resources by binding, so each variable needs its own).
+fn unalias(words: &[u32], layout: &Layout, vars: &[u32]) -> Result<Option<Vec<u32>>, String> {
+    if layout.slots.iter().all(|s| s.spirv_binding == s.binding) {
+        return Ok(None);
+    }
+    let mut m = rspirv::dr::load_words(words).map_err(|e| format!("spir-v: {e}"))?;
+    for (s, &var) in layout.slots.iter().zip(vars) {
+        if s.spirv_binding == s.binding {
+            continue;
+        }
+        let a = m
+            .annotations
+            .iter_mut()
+            .find(|a| a.class.opcode == Op::Decorate && a.operands[0] == Operand::IdRef(var) && a.operands[1] == Operand::Decoration(Decoration::Binding))
+            .ok_or_else(|| format!("spir-v: %{var}'s binding"))?;
+        a.operands[2] = Operand::LiteralBit32(s.spirv_binding);
+    }
+    use rspirv::binary::Assemble;
+    Ok(Some(m.assemble()))
+}
+
 pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
-    let (stage, layout, push_constants) = reflect(words)?;
+    let (stage, layout, push_constants, vars) = reflect_vars(words)?;
+    let unaliased = unalias(words, &layout, &vars)?;
+    let words = unaliased.as_deref().unwrap_or(words);
     let local_size = if stage == Stage::Compute { local_size(words)? } else { [1, 1, 1] };
     let model = match stage {
         Stage::Vertex => spirv_cross2::spirv::ExecutionModel::Vertex,
@@ -253,7 +305,7 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     let mut id = 0;
     for s in &layout.slots {
         let t = BindTarget { buffer: id, texture: id, sampler: id, count: std::num::NonZeroU32::new(s.count) };
-        c.add_resource_binding(model, ResourceBinding::Qualified { set: 0, binding: s.binding }, &t).map_err(err)?;
+        c.add_resource_binding(model, ResourceBinding::Qualified { set: 0, binding: s.spirv_binding }, &t).map_err(err)?;
         id += s.count;
     }
     let ab = BindTarget { buffer: ARGUMENT_BUFFER_INDEX, texture: 0, sampler: 0, count: None };

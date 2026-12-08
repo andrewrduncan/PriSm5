@@ -864,8 +864,8 @@ pub(super) enum Call {
 }
 
 /// The kernels draws run first (module documentation).
-fn draw_kernels() -> Result<&'static [Compiled; 3], String> {
-    static K: OnceLock<Result<[Compiled; 3], String>> = OnceLock::new();
+fn draw_kernels() -> Result<&'static [Compiled; 4], String> {
+    static K: OnceLock<Result<[Compiled; 4], String>> = OnceLock::new();
     K.get_or_init(|| {
         let src = "#include <metal_stdlib>\nusing namespace metal;\n\
             // Indirect draw arguments up to a count: a.x stride (words), a.y draws, a.z words per draw.\n\
@@ -895,6 +895,33 @@ fn draw_kernels() -> Result<&'static [Compiled; 3], String> {
             static inline uint fan_index(device const uint* idx, uint size, uint n) {\n\
                 return size == 1u ? (idx[n >> 1] >> ((n & 1u) * 16u)) & 0xffffu : idx[n];\n\
             }\n\
+            // An indexed strip or fan with primitive restart as a triangle list (32-bit indices): a.x\n\
+            // first index, a.y indices, a.z index size, a.w 1 strip, 2 fan. One thread walks the indices\n\
+            // (a restart starts a new strip or fan, its winding from its own first triangle); the list\n\
+            // has a triangle per strip position, those past the last made degenerate.\n\
+            kernel void restart_list(device const uint* idx [[buffer(0)]], device uint* dst [[buffer(2)]], constant uint4& a [[buffer(3)]], uint t [[thread_position_in_grid]]) {\n\
+                if (t != 0u) return;\n\
+                uint restart = a.z == 1u ? 0xffffu : 0xffffffffu;\n\
+                uint out = 0u, run = 0u, v0 = 0u, v1 = 0u, center = 0u;\n\
+                for (uint i = 0u; i < a.y; i++) {\n\
+                    uint v = fan_index(idx, a.z, a.x + i);\n\
+                    if (v == restart) { run = 0u; continue; }\n\
+                    if (a.w == 2u) {\n\
+                        if (run == 0u) center = v;\n\
+                        else if (run >= 2u) { dst[out * 3u] = v1; dst[out * 3u + 1u] = v; dst[out * 3u + 2u] = center; out++; }\n\
+                        v1 = v;\n\
+                    } else {\n\
+                        if (run >= 2u) {\n\
+                            bool odd = ((run - 2u) & 1u) != 0u;\n\
+                            dst[out * 3u] = odd ? v1 : v0; dst[out * 3u + 1u] = odd ? v0 : v1; dst[out * 3u + 2u] = v; out++;\n\
+                        }\n\
+                        v0 = v1; v1 = v;\n\
+                    }\n\
+                    run++;\n\
+                }\n\
+                uint total = a.y >= 2u ? a.y - 2u : 0u;\n\
+                for (; out < total; out++) { dst[out * 3u] = 0u; dst[out * 3u + 1u] = 0u; dst[out * 3u + 2u] = 0u; }\n\
+            }\n\
             kernel void fan_list(device const uint* idx [[buffer(0)]], device uint* dst [[buffer(2)]], constant uint4& a [[buffer(3)]], uint t [[thread_position_in_grid]]) {\n\
                 if (t >= a.y) return;\n\
                 dst[t * 3u] = fan_index(idx, a.z, a.x + t + 1u);\n\
@@ -906,7 +933,7 @@ fn draw_kernels() -> Result<&'static [Compiled; 3], String> {
             let state = device().dev.newComputePipelineStateWithFunction_error(&*function(&l, name)?).map_err(|e| format!("{name}: {}", e.localizedDescription()))?;
             Ok(Compiled { simd: 32, state, layout: Default::default(), local: MTLSize { width: 64, height: 1, depth: 1 }, push_constants: false, dispatch_base: false })
         };
-        Ok([k("count_args")?, k("mesh_args")?, k("fan_list")?])
+        Ok([k("count_args")?, k("mesh_args")?, k("fan_list")?, k("restart_list")?])
     })
     .as_ref()
     .map_err(|e| e.clone())
@@ -1112,6 +1139,31 @@ fn bind_args(r: &mut Rec, g: &Gfx, extra: &[(u32, u64)]) {
     }
 }
 
+/// An indexed strip or fan with primitive restart on a mesh pipeline: a kernel makes the triangle
+/// list (`restart_list`), drawn as an indexed list.
+fn mesh_restart_draw(r: &mut Rec, g: &Gfx, draw_binding: u32, topo: u32, [count, instances, first, first_instance]: [u32; 4], vertex_offset: i32) {
+    let prims = count.saturating_sub(2);
+    if prims == 0 || instances == 0 {
+        return;
+    }
+    let (Ok(k), Some((words, skip, size))) = (draw_kernels(), index_words(&r.gfx)) else { return };
+    let list = r.ring.alloc(prims as u64 * 12, RING_ALIGN);
+    let a = r.ring.write(&words4([first + skip, count, size, topo]));
+    prepass(r, &k[3], 1, [words, 0, list.gpu, a.gpu, 0]);
+    let mut desc = [0u8; 32];
+    // (A list of 32-bit indices: flags 2.)
+    for (i, v) in [prims, 0, vertex_offset as u32, 2, first_instance].iter().enumerate() {
+        desc[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let d = r.ring.write(&desc);
+    let Some(e) = open(r) else { return };
+    apply(r, &e, g);
+    bind_args(r, g, &[(draw_binding, d.gpu), (draw_binding + 1, list.gpu)]);
+    let groups = prims.div_ceil(rdna::translate::mesh::TRIS_PER_GROUP);
+    let one = MTLSize { width: 1, height: 1, depth: 1 };
+    e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(MTLSize { width: groups as usize, height: instances as usize, depth: 1 }, one, MTLSize { width: MESH_THREADS, height: 1, depth: 1 });
+}
+
 /// A draw of a mesh pipeline: mesh threadgroups of 32 triangles, one instance per Y.
 fn mesh_draw(r: &mut Rec, g: &Gfx, call: Call, topology: Topology, draw_binding: u32) {
     let topo = match topology {
@@ -1123,12 +1175,16 @@ fn mesh_draw(r: &mut Rec, g: &Gfx, call: Call, topology: Topology, draw_binding:
             return;
         }
     };
-    if topo == 1 && r.gfx.restart {
-        once!("metal: primitive restart in strips drawn through the mesh route is not resolved yet");
-    }
     let indexed = match call {
         Call::Direct { indexed, .. } | Call::Indirect { indexed, .. } => indexed,
     };
+    // Primitive restart in an indexed strip or fan: resolved into a triangle list first.
+    if topo != 0 && indexed && r.gfx.restart {
+        match call {
+            Call::Direct { count, instances, first, vertex_offset, first_instance, .. } => return mesh_restart_draw(r, g, draw_binding, topo, [count, instances, first, first_instance], vertex_offset),
+            Call::Indirect { .. } => once!("metal: primitive restart in indirect strips through the mesh route is not resolved; drawn without it"),
+        }
+    }
     let (words, skip, flags) = if indexed {
         match index_words(&r.gfx) {
             Some((w, skip, size)) => (w, skip, size | (topo << 2)),

@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 type Mtl<P> = Retained<ProtocolObject<P>>;
 
 /// The store's format and the MSL conversion's: a change makes older stores unread.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 /// Counters: MSL from memory, from its file, converted; pipelines from the archive, compiled
 /// (and added); files written, write failures; unreadable files ignored.
@@ -86,6 +86,7 @@ fn encode_msl(m: &Msl) -> Vec<u8> {
     u(&mut b, m.layout.slots.len() as u32);
     for s in &m.layout.slots {
         u(&mut b, s.binding);
+        u(&mut b, s.spirv_binding);
         u(&mut b, s.kind as u32);
         u(&mut b, s.count);
         u(&mut b, s.offset);
@@ -133,6 +134,7 @@ fn decode_msl(b: &[u8]) -> Option<Msl> {
     let mut slots = Vec::with_capacity(n.min(4096) as usize);
     for _ in 0..n {
         let binding = u()?;
+        let spirv_binding = u()?;
         let kind = match u()? {
             0 => SlotKind::Buffer,
             1 => SlotKind::UniformBuffer,
@@ -164,7 +166,7 @@ fn decode_msl(b: &[u8]) -> Option<Msl> {
             };
             Some(ImageShape { dim, sample })
         };
-        slots.push(Slot { binding, kind, image, count, offset });
+        slots.push(Slot { binding, spirv_binding, kind, image, count, offset });
     }
     let elen = u()? as usize;
     let entry_at = at;
