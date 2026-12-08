@@ -44,11 +44,13 @@ macro_rules! flag_set {
 }
 
 mod api;
+mod api_gpu;
 mod bind;
 mod format;
 mod state;
 mod sync;
 pub use api::*;
+pub use api_gpu::*;
 pub use bind::DescKind;
 pub use format::Format;
 pub use state::*;
