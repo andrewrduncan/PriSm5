@@ -7,37 +7,6 @@
 
 use super::backend::Image;
 
-macro_rules! flag_set {
-    ($(#[$doc:meta])* $name:ident { $($(#[$fdoc:meta])* $flag:ident = $bit:expr,)* }) => {
-        $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-        pub struct $name(u32);
-        impl $name {
-            $($(#[$fdoc])* pub const $flag: Self = Self(1 << $bit);)*
-            pub const fn empty() -> Self { Self(0) }
-            pub const fn bits(self) -> u32 { self.0 }
-            pub const fn is_empty(self) -> bool { self.0 == 0 }
-            pub const fn contains(self, other: Self) -> bool { self.0 & other.0 == other.0 }
-            pub const fn intersects(self, other: Self) -> bool { self.0 & other.0 != 0 }
-            pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
-            /// Every flag with its name, for backends' tables and for `Debug`.
-            pub const ALL_FLAGS: &[(&str, Self)] = &[$((stringify!($flag), Self::$flag),)*];
-        }
-        impl std::ops::BitOr for $name {
-            type Output = Self;
-            fn bitor(self, o: Self) -> Self { Self(self.0 | o.0) }
-        }
-        impl std::ops::BitOrAssign for $name {
-            fn bitor_assign(&mut self, o: Self) { self.0 |= o.0 }
-        }
-        impl std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                let names: Vec<&str> = Self::ALL_FLAGS.iter().filter(|(_, v)| self.contains(*v)).map(|(n, _)| *n).collect();
-                write!(f, "{}({})", stringify!($name), if names.is_empty() { "empty".to_string() } else { names.join(" | ") })
-            }
-        }
-    };
-}
 
 flag_set! {
     /// Where in the GPU's work a dependency starts or ends.
