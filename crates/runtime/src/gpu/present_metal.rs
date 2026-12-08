@@ -2,6 +2,7 @@
 //! `CAMetalLayer` (`hal::metal::present` does the work and documents it).
 
 use super::hal;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// The Metal device is open (frames can be presented, images exist).
 pub fn ready() -> bool {
@@ -33,7 +34,8 @@ pub fn active() -> bool {
 }
 
 pub fn stats_line() -> String {
-    format!("    presenter (Metal): {} frames\n", FRAMES.load(Relaxed))
+    let s = &hal::metal::present::STATS;
+    format!("    presenter (Metal): {} presented, {} dropped, {} without a layer, {} out of view\n", s[0].load(Relaxed), s[1].load(Relaxed), s[2].load(Relaxed), s[3].load(Relaxed))
 }
 
 pub fn reset_stats() {}
