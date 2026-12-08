@@ -1,4 +1,6 @@
 //! The Metal backend of `gpu::hal` (macOS; docs/gpu-backends.md). Being built: the shader path
 //! first (`shader`), then devices, resources, command recording and presentation.
 
+pub mod format;
 pub mod shader;
+pub mod state;
