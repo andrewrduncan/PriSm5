@@ -2176,14 +2176,14 @@ impl Exec {
         let hcmd = hal::Cmd::raw(cmd);
         {
             hcmd.barrier(all, all, &[], &[bar(timg, hal::Layout::Undefined, hal::Layout::TransferDst), bar(cimg, hal::Layout::Undefined, hal::Layout::General)]);
-            let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
-            let region = vk::ImageBlit {
+            let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let region = hal::ImageBlit {
                 src_subresource: sub,
-                src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: tw as i32, y: th as i32, z: 1 }],
+                src_offsets: [hal::Offset3D::default(), hal::Offset3D { x: tw as i32, y: th as i32, z: 1 }],
                 dst_subresource: sub,
-                dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: otw as i32, y: oth as i32, z: 1 }],
+                dst_offsets: [hal::Offset3D::default(), hal::Offset3D { x: otw as i32, y: oth as i32, z: 1 }],
             };
-            hal::Cmd::raw(cmd).blit_image(tile_tex.image, vk::ImageLayout::GENERAL, timg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::NEAREST);
+            hal::Cmd::raw(cmd).blit_image(tile_tex.image, hal::Layout::General, timg, hal::Layout::TransferDst, &[region], hal::Filter::Nearest);
             hcmd.barrier(all, all, &[], &[bar(timg, hal::Layout::TransferDst, hal::Layout::General)]);
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, bounds, &mut super::PushedSet::default(), true);
             super::push_sgpr_bases(cmd, layout, false, bounds);

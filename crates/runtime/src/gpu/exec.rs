@@ -772,7 +772,7 @@ pub fn import_contents(guest: u64) -> String {
     for (start, end, born, buf) in spans {
         let Ok((hb, hm, hp)) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST) else { continue };
         let r = super::resident::one_off_now(|cmd| {
-            hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[vk::BufferCopy { src_offset: page - start, dst_offset: 0, size: n }]);
+            hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: page - start, dst_offset: 0, size: n }]);
         });
         let text = match r {
             Ok(()) => {
@@ -2323,7 +2323,7 @@ fn audit_round(buf: vk::Buffer, ptr: *mut u8, next: usize) -> usize {
     };
     let read = |which: &[usize], half: usize| -> bool {
         let r = super::resident::one_off_now(|cmd| {
-            let regions: Vec<vk::BufferCopy> = which.iter().enumerate().map(|(j, &i)| vk::BufferCopy { src_offset: picks[i].3 - picks[i].0, dst_offset: ((half * AUDIT_SPANS + j) * 4096) as u64, size: 4096 }).collect();
+            let regions: Vec<hal::BufferCopy> = which.iter().enumerate().map(|(j, &i)| hal::BufferCopy { src_offset: picks[i].3 - picks[i].0, dst_offset: ((half * AUDIT_SPANS + j) * 4096) as u64, size: 4096 }).collect();
             for (j, &i) in which.iter().enumerate() {
                 hal::Cmd::raw(cmd).copy_buffer(picks[i].2, buf, &regions[j..j + 1]);
             }
@@ -2401,7 +2401,7 @@ fn audit_mirror(buf: vk::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> 
     let base = super::resident::MIRROR_BASE;
     let read = |pages: &[u64]| -> bool {
         super::resident::one_off_now(|cmd| {
-            let regions: Vec<vk::BufferCopy> = pages.iter().enumerate().map(|(j, &p)| vk::BufferCopy { src_offset: p - base, dst_offset: (j * 4096) as u64, size: 4096 }).collect();
+            let regions: Vec<hal::BufferCopy> = pages.iter().enumerate().map(|(j, &p)| hal::BufferCopy { src_offset: p - base, dst_offset: (j * 4096) as u64, size: 4096 }).collect();
             hal::Cmd::raw(cmd).copy_buffer(mbuf, buf, &regions);
         })
         .is_ok()
@@ -2472,7 +2472,7 @@ fn audit_mirror(buf: vk::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> 
             let spans: Vec<(u64, u64, u64, vk::Buffer)> = spans_read().iter().filter(|s| s.start <= p && p < s.end).map(|s| (s.start, s.end, s.born, s.buffer)).take(AUDIT_SPANS).collect();
             let via: Vec<String> = if super::resident::one_off_now(|cmd| {
                 for (j, sp) in spans.iter().enumerate() {
-                    let r = [vk::BufferCopy { src_offset: p - sp.0, dst_offset: ((AUDIT_SPANS + j) * 4096) as u64, size: 4096 }];
+                    let r = [hal::BufferCopy { src_offset: p - sp.0, dst_offset: ((AUDIT_SPANS + j) * 4096) as u64, size: 4096 }];
                     hal::Cmd::raw(cmd).copy_buffer(sp.3, buf, &r);
                 }
             })
@@ -2519,7 +2519,7 @@ fn audit_mirror(buf: vk::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> 
                 let ok = super::resident::one_off_now(|cmd| {
                     for (k, (_, mb)) in fams.iter().enumerate() {
                         if let Some(mb) = mb {
-                            hal::Cmd::raw(cmd).copy_buffer(*mb, buf, &[vk::BufferCopy { src_offset: dword_at, dst_offset: slot(k), size: 128 }, vk::BufferCopy { src_offset: page_word_at, dst_offset: slot(k) + 128, size: 4 }]);
+                            hal::Cmd::raw(cmd).copy_buffer(*mb, buf, &[hal::BufferCopy { src_offset: dword_at, dst_offset: slot(k), size: 128 }, hal::BufferCopy { src_offset: page_word_at, dst_offset: slot(k) + 128, size: 4 }]);
                         }
                     }
                 })
@@ -2916,7 +2916,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
             wins.push((va, va + (s.end - s.start), s.start, s.valid));
         }
     }
-    let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(tbuf, hb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]));
+    let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(tbuf, hb, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]));
     let out = match r {
         Err(e) => format!("readback failed: {e}"),
         Ok(()) => {
@@ -5360,7 +5360,7 @@ fn lazy_barriers() -> bool {
 }
 
 /// Records prologue copies grouped by (source, destination) buffer.
-fn record_copies(cmd: vk::CommandBuffer, copies: &mut Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)>) {
+fn record_copies(cmd: vk::CommandBuffer, copies: &mut Vec<(vk::Buffer, vk::Buffer, hal::BufferCopy)>) {
     if copies.is_empty() {
         return;
     }
@@ -5372,7 +5372,7 @@ fn record_copies(cmd: vk::CommandBuffer, copies: &mut Vec<(vk::Buffer, vk::Buffe
     // The copies' destinations are distinct ranges of video memory and their
     // sources guest memory: any order is the same.
     copies.sort_unstable_by_key(|&(s, d, r)| (s, d, r.src_offset));
-    let mut regions: Vec<vk::BufferCopy> = Vec::with_capacity(copies.len());
+    let mut regions: Vec<hal::BufferCopy> = Vec::with_capacity(copies.len());
     let mut i = 0;
     while i < copies.len() {
         let (src, dst, _) = copies[i];
@@ -6079,7 +6079,7 @@ impl Exec {
                         cpu.extend([0xfeed_0000 | (nz * 1000 / w.len()) as u32, last, nz as u32]);
                     }
                     self.barrier();
-                    hal::Cmd::raw(cmd).copy_buffer(info.buffer, t.buf, &[vk::BufferCopy { src_offset: info.offset, dst_offset: slot * TAP_SLOT, size: n }]);
+                    hal::Cmd::raw(cmd).copy_buffer(info.buffer, t.buf, &[hal::BufferCopy { src_offset: info.offset, dst_offset: slot * TAP_SLOT, size: n }]);
                     self.barrier();
                     (n, cpu, 0u8)
                 }
@@ -6091,16 +6091,16 @@ impl Exec {
                     let y = (ti.height / 6) as i32;
                     // `DS_TAP_GRID=1`: a 4x4 grid over the image instead (rows top to bottom).
                     let grid = std::env::var("DS_TAP_GRID").is_ok_and(|v| v == "1");
-                    let regions: Vec<vk::BufferImageCopy> = (0..16u32).map(|k| vk::BufferImageCopy {
+                    let regions: Vec<hal::BufferImageCopy> = (0..16u32).map(|k| hal::BufferImageCopy {
                         buffer_offset: slot * TAP_SLOT + texel * k as u64,
                         buffer_row_length: 0,
                         buffer_image_height: 0,
-                        image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
-                        image_offset: if grid { vk::Offset3D { x: ((ti.width / 8) * (2 * (k % 4) + 1)) as i32, y: ((ti.height / 8) * (2 * (k / 4) + 1)) as i32, z: 0 } } else { vk::Offset3D { x: ((ti.width / 16) * k + ti.width / 32) as i32, y, z: 0 } },
-                        image_extent: vk::Extent3D { width: 1, height: 1, depth: 1 },
+                        image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                        image_offset: if grid { hal::Offset3D { x: ((ti.width / 8) * (2 * (k % 4) + 1)) as i32, y: ((ti.height / 8) * (2 * (k / 4) + 1)) as i32, z: 0 } } else { hal::Offset3D { x: ((ti.width / 16) * k + ti.width / 32) as i32, y, z: 0 } },
+                        image_extent: hal::Extent3D { width: 1, height: 1, depth: 1 },
                     }).collect();
                     self.barrier();
-                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, vk::ImageLayout::GENERAL, t.buf, &regions);
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, t.buf, &regions);
                     self.barrier();
                     (128, vec![ti.width, ti.height], if ti.format == 22 { 2u8 } else { 1u8 })
                 }
@@ -6110,19 +6110,19 @@ impl Exec {
                     let frame = super::FRAMES.load(Ordering::Relaxed);
                     let Ok((_, image)) = super::images::with(|im| im.view(ti, false, frame)) else { continue };
                     let d = ti.depth.max(1);
-                    let regions: Vec<vk::BufferImageCopy> = (0..16u32).map(|k| {
+                    let regions: Vec<hal::BufferImageCopy> = (0..16u32).map(|k| {
                         let z = (k * (d - 1)) / 15;
-                        vk::BufferImageCopy {
+                        hal::BufferImageCopy {
                             buffer_offset: slot * TAP_SLOT + 8 * k as u64,
                             buffer_row_length: 0,
                             buffer_image_height: 0,
-                            image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: if ti.ty == 13 { z } else { 0 }, layer_count: 1 },
-                            image_offset: vk::Offset3D { x: (ti.width / 2) as i32, y: (ti.height / 6) as i32, z: if ti.ty == 10 { z as i32 } else { 0 } },
-                            image_extent: vk::Extent3D { width: 1, height: 1, depth: 1 },
+                            image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: if ti.ty == 13 { z } else { 0 }, layer_count: 1 },
+                            image_offset: hal::Offset3D { x: (ti.width / 2) as i32, y: (ti.height / 6) as i32, z: if ti.ty == 10 { z as i32 } else { 0 } },
+                            image_extent: hal::Extent3D { width: 1, height: 1, depth: 1 },
                         }
                     }).collect();
                     self.barrier();
-                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, vk::ImageLayout::GENERAL, t.buf, &regions);
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, t.buf, &regions);
                     self.barrier();
                     (128, vec![ti.width, ti.height, (ti.base >> 16) as u32, (ti.base >> 48) as u32], 3u8)
                 }
@@ -6244,7 +6244,7 @@ impl Exec {
         t.next += 1;
         let cmd = self.cmd();
         self.barrier();
-        hal::Cmd::raw(cmd).copy_buffer(info.buffer, t.buf, &[vk::BufferCopy { src_offset: info.offset, dst_offset: slot * HIST_SLOT, size: n }]);
+        hal::Cmd::raw(cmd).copy_buffer(info.buffer, t.buf, &[hal::BufferCopy { src_offset: info.offset, dst_offset: slot * HIST_SLOT, size: n }]);
         self.barrier();
         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
         t.pending.push_back((slot, addr, flip, n));
@@ -6294,7 +6294,7 @@ impl Exec {
         t.next += 1;
         let cmd = self.cmd();
         self.barrier();
-        hal::Cmd::raw(cmd).copy_buffer(info.buffer, t.buf, &[vk::BufferCopy { src_offset: info.offset, dst_offset: slot * RECS_SLOT, size: n }]);
+        hal::Cmd::raw(cmd).copy_buffer(info.buffer, t.buf, &[hal::BufferCopy { src_offset: info.offset, dst_offset: slot * RECS_SLOT, size: n }]);
         self.barrier();
         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
         t.pending.push_back((slot, addr, flip, n));
@@ -6350,7 +6350,7 @@ impl Exec {
         t.next += 1;
         let cmd = self.cmd();
         self.barrier();
-        hal::Cmd::raw(cmd).copy_buffer(buf, t.buf, &[vk::BufferCopy { src_offset: off, dst_offset: slot * 16, size: 12 }]);
+        hal::Cmd::raw(cmd).copy_buffer(buf, t.buf, &[hal::BufferCopy { src_offset: off, dst_offset: slot * 16, size: 12 }]);
         self.barrier();
         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
         t.pending.push_back((slot, addr, flip));
@@ -12409,11 +12409,11 @@ pub struct Exec {
     fe2_min_want: u32,
     /// Prologue copies not recorded yet (`tune pre_merge`): (source,
     /// destination, region), recorded grouped by buffers by `end_pre`.
-    pre_copies: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)>,
+    pre_copies: Vec<(vk::Buffer, vk::Buffer, hal::BufferCopy)>,
     /// The batch's copies for the copy queue (`Slot::xpre`, recorded by
     /// `end_xpre`), and the copy queue's timeline value the batch waits for
     /// besides its own (shared copies earlier batches made there).
-    xcopies: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)>,
+    xcopies: Vec<(vk::Buffer, vk::Buffer, hal::BufferCopy)>,
     copy_wait: u64,
     ring_align: u64,
     /// Offset alignment of SGPR data bound as a uniform buffer.
@@ -12815,7 +12815,7 @@ pub struct Exec {
     /// Copies recorded into the prologue after its other copies (behind a
     /// barrier): mirror mode's copies of written ranges from the batch's
     /// start (`record_mirror_writeback`).
-    pre_after: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)>,
+    pre_after: Vec<(vk::Buffer, vk::Buffer, hal::BufferCopy)>,
     /// Mirror mode: placements (page ranges) that deferred CP writes not yet
     /// performed write into: the batch is submitted after them, and their
     /// pages those writes changed are copied into the mirror at its close.
@@ -15491,7 +15491,7 @@ impl Exec {
             let cmd = self.cmd();
             for &(a, n, off) in &b.copy_in {
                 for (src, src_off, ga, len) in guest_pieces(a, n) {
-                    hal::Cmd::raw(cmd).copy_buffer(src, b.buf, &[vk::BufferCopy { src_offset: src_off, dst_offset: off + (ga - a), size: len }]);
+                    hal::Cmd::raw(cmd).copy_buffer(src, b.buf, &[hal::BufferCopy { src_offset: src_off, dst_offset: off + (ga - a), size: len }]);
                     super::homes::COPIED_IN.fetch_add(len, Ordering::Relaxed);
                 }
             }
@@ -15549,7 +15549,7 @@ impl Exec {
         let cmd = self.cmd();
         for (a, n, hb, off) in parts {
             for (dst, dst_off, ga, len) in guest_pieces(a, n) {
-                hal::Cmd::raw(cmd).copy_buffer(hb.buf, dst, &[vk::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]);
+                hal::Cmd::raw(cmd).copy_buffer(hb.buf, dst, &[hal::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]);
                 super::zk::clear(cmd, ga, len);
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
@@ -15610,7 +15610,7 @@ impl Exec {
         let mut written = Vec::with_capacity(parts.len());
         for (a, n, hb, off) in parts {
             for (dst, dst_off, ga, len) in guest_pieces(a, n) {
-                hal::Cmd::raw(cmd).copy_buffer(hb.buf, dst, &[vk::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]);
+                hal::Cmd::raw(cmd).copy_buffer(hb.buf, dst, &[hal::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]);
                 super::zk::clear(cmd, ga, len);
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
@@ -15650,7 +15650,7 @@ impl Exec {
         }
         for (a, n, hb, off) in parts {
             for (dst, dst_off, ga, len) in guest_pieces(a, n) {
-                hal::Cmd::raw(cmd).copy_buffer(hb.buf, dst, &[vk::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]);
+                hal::Cmd::raw(cmd).copy_buffer(hb.buf, dst, &[hal::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]);
                 super::zk::clear(cmd, ga, len);
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
@@ -16622,7 +16622,7 @@ impl Exec {
                         super::fe2::trace_event(p, &format!("{}: an upload of {x:#x}..{e:#x} {}", self.name, if here { "copies it in this batch's prologue" } else { "leaves it out (another part's copy or held)" }));
                     }
                     for &(cx, ce) in &runs {
-                        self.pre_copies.push((buf, mbuf, vk::BufferCopy { src_offset: cx - start, dst_offset: cx - MIRROR_BASE, size: ce - cx }));
+                        self.pre_copies.push((buf, mbuf, hal::BufferCopy { src_offset: cx - start, dst_offset: cx - MIRROR_BASE, size: ce - cx }));
                         super::fe2::stamp_upload(cx, ce);
                         super::fe2::upload_census(cx, ce);
                         crate::engine::note_upload_prog(cx, ce - cx, self.sync_readers[0], self.sync_readers[1]);
@@ -16794,7 +16794,7 @@ impl Exec {
         };
         let cmd = self.cmd();
         {
-            hal::Cmd::raw(cmd).copy_buffer(counters, buf, &[vk::BufferCopy { src_offset: 0, dst_offset: at, size: 8 }]);
+            hal::Cmd::raw(cmd).copy_buffer(counters, buf, &[hal::BufferCopy { src_offset: 0, dst_offset: at, size: 8 }]);
             if rec != 0 {
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
@@ -17105,7 +17105,7 @@ impl Exec {
         for &(d, n) in runs {
             let len = 4 * n as u64;
             unsafe { std::ptr::copy_nonoverlapping((pg + 4 * d as u64) as *const u8, sptr.add(at as usize), len as usize) };
-            self.pre_copies.push((sbuf, mbuf, vk::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE + 4 * d as u64, size: len }));
+            self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE + 4 * d as u64, size: len }));
             at += len;
         }
         true
@@ -17120,7 +17120,7 @@ impl Exec {
             let (sbuf, sptr) = self.stage_buffer()?;
             let at = self.stage_used;
             unsafe { std::ptr::copy_nonoverlapping(pg as *const u8, sptr.add(at as usize), res::PAGE as usize) };
-            self.pre_copies.push((sbuf, mbuf, vk::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE, size: res::PAGE }));
+            self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE, size: res::PAGE }));
             self.stage_used += res::PAGE;
             return Some(unsafe { sptr.add(at as usize) } as *const u8);
         }
@@ -17139,7 +17139,7 @@ impl Exec {
         let (sbuf, _, sptr) = *self.slots[self.cur].stage_extra.last().expect("extra staging");
         let at = self.extra_used;
         unsafe { std::ptr::copy_nonoverlapping(pg as *const u8, sptr.add(at as usize), res::PAGE as usize) };
-        self.pre_copies.push((sbuf, mbuf, vk::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE, size: res::PAGE }));
+        self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE, size: res::PAGE }));
         self.extra_used += res::PAGE;
         Some(unsafe { sptr.add(at as usize) } as *const u8)
     }
@@ -17175,7 +17175,7 @@ impl Exec {
         for &pg in &need[..claimed] {
             let at = self.stage_used;
             unsafe { std::ptr::copy_nonoverlapping(pg as *const u8, sptr.add(at as usize), res::PAGE as usize) };
-            self.pre_copies.push((sbuf, mbuf, vk::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE, size: res::PAGE }));
+            self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE, size: res::PAGE }));
             self.stage_used += res::PAGE;
             self.res_pages.push(pg);
             self.res_mine.insert(pg);
@@ -17274,7 +17274,7 @@ impl Exec {
             Some((chunk, at, _)) => (chunk.buf, *at),
             None => (self.slots[self.cur].pre_buf?, off),
         };
-        let region = vk::BufferCopy { src_offset: al - start, dst_offset: off, size: n };
+        let region = hal::BufferCopy { src_offset: al - start, dst_offset: off, size: n };
         // On the copy queue when no submitted batch writes the range: it
         // waits for none, and the batch waits for it (`submit_batch`). Else
         // in the prologue on the main queue, after all earlier work. (Not in
@@ -17889,29 +17889,29 @@ impl Exec {
         let cmd = self.cmd();
         for b in &copies {
             if !b.mips.is_empty() {
-                let regions: Vec<vk::ImageCopy> = b
+                let regions: Vec<hal::ImageCopy> = b
                     .mips
                     .iter()
                     .map(|&l| {
-                        let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: l, base_array_layer: 0, layer_count: b.layers };
+                        let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: l, base_array_layer: 0, layer_count: b.layers };
                         // Extent in texels of the (uncompressed) source.
-                        vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: (b.width >> l).max(1), height: (b.height >> l).max(1), depth: 1 } }
+                        hal::ImageCopy { src_subresource: sub, src_offset: hal::Offset3D::default(), dst_subresource: sub, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: (b.width >> l).max(1), height: (b.height >> l).max(1), depth: 1 } }
                     })
                     .collect();
-                hal::Cmd::raw(cmd).copy_image(b.src, vk::ImageLayout::GENERAL, b.dst, vk::ImageLayout::GENERAL, &regions);
+                hal::Cmd::raw(cmd).copy_image(b.src, hal::Layout::General, b.dst, hal::Layout::General, &regions);
             }
             // The mip tail from the view of the tail block: each tail mip
             // from where it sits inside that block.
             if let Some((tsrc, regs)) = &b.tail {
-                let regions: Vec<vk::ImageCopy> = regs
+                let regions: Vec<hal::ImageCopy> = regs
                     .iter()
                     .map(|&(mip, x, y, w, h)| {
-                        let src_sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
-                        let dst_sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip, base_array_layer: 0, layer_count: 1 };
-                        vk::ImageCopy { src_subresource: src_sub, src_offset: vk::Offset3D { x: x as i32, y: y as i32, z: 0 }, dst_subresource: dst_sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: w, height: h, depth: 1 } }
+                        let src_sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                        let dst_sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: mip, base_array_layer: 0, layer_count: 1 };
+                        hal::ImageCopy { src_subresource: src_sub, src_offset: hal::Offset3D { x: x as i32, y: y as i32, z: 0 }, dst_subresource: dst_sub, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: w, height: h, depth: 1 } }
                     })
                     .collect();
-                hal::Cmd::raw(cmd).copy_image(*tsrc, vk::ImageLayout::GENERAL, b.dst, vk::ImageLayout::GENERAL, &regions);
+                hal::Cmd::raw(cmd).copy_image(*tsrc, hal::Layout::General, b.dst, hal::Layout::General, &regions);
                 BLOCK_TAIL_COPIES.fetch_add(1, Ordering::Relaxed);
             }
             BLOCK_COPIES.fetch_add(1, Ordering::Relaxed);
@@ -17978,18 +17978,18 @@ impl Exec {
                         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
                     }
                     first = false;
-                    let region = |aspect| vk::BufferImageCopy {
+                    let region = |aspect| hal::BufferImageCopy {
                         buffer_offset: 0,
                         buffer_row_length: 0,
                         buffer_image_height: 0,
-                        image_subresource: vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: layer, layer_count: 1 },
-                        image_offset: vk::Offset3D { x: 0, y: y as i32, z: 0 },
-                        image_extent: vk::Extent3D { width: d.width, height: h, depth: 1 },
+                        image_subresource: hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: layer, layer_count: 1 },
+                        image_offset: hal::Offset3D { x: 0, y: y as i32, z: 0 },
+                        image_extent: hal::Extent3D { width: d.width, height: h, depth: 1 },
                     };
                     {
-                        hal::Cmd::raw(cmd).copy_image_to_buffer(d.src, vk::ImageLayout::GENERAL, buf, &[region(vk::ImageAspectFlags::COLOR)]);
+                        hal::Cmd::raw(cmd).copy_image_to_buffer(d.src, hal::Layout::General, buf, &[region(hal::Aspects::COLOR)]);
                         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
-                        hal::Cmd::raw(cmd).copy_buffer_to_image(buf, d.dst, vk::ImageLayout::GENERAL, &[region(vk::ImageAspectFlags::DEPTH)]);
+                        hal::Cmd::raw(cmd).copy_buffer_to_image(buf, d.dst, hal::Layout::General, &[region(hal::Aspects::DEPTH)]);
                     }
                     y += h;
                 }
@@ -18075,7 +18075,7 @@ impl Exec {
         let cmd = self.cmd();
         let bytes = super::lodstats::SLOT_BYTES;
         {
-            hal::Cmd::raw(cmd).copy_buffer(fx.lodstats, fx.lod_readback, &[vk::BufferCopy { src_offset: 0, dst_offset: slot as u64 * bytes, size: bytes }]);
+            hal::Cmd::raw(cmd).copy_buffer(fx.lodstats, fx.lod_readback, &[hal::BufferCopy { src_offset: 0, dst_offset: slot as u64 * bytes, size: bytes }]);
             if reset {
                 // (The copy reads the counters before the fills start them again: without this
                 // execution dependency a fill may overtake the copy and the title reads "nothing
@@ -19266,7 +19266,7 @@ impl Exec {
                         }
                     }
                     None => {
-                        let r = vk::BufferCopy { src_offset: sh.shadow_off + sh.bias, dst_offset: sh.host_off + sh.bias, size: own };
+                        let r = hal::BufferCopy { src_offset: sh.shadow_off + sh.bias, dst_offset: sh.host_off + sh.bias, size: own };
                         hal::Cmd::raw(self.cmd()).copy_buffer(self.shadow(), sh.host, &[r]);
                     },
                 }
@@ -19325,7 +19325,7 @@ impl Exec {
                 continue;
             };
             // Reads the working copy, as the merge does (no hazard between them).
-            let r = vk::BufferCopy { src_offset: sh.shadow_off, dst_offset: at, size: sh.range };
+            let r = hal::BufferCopy { src_offset: sh.shadow_off, dst_offset: at, size: sh.range };
             hal::Cmd::raw(self.cmd()).copy_buffer(self.shadow(), chunk.buf, &[r]);
             self.slots[self.cur].keep.push(chunk);
             self.shared_pending.push((sh.guest, sh.range, id, false));
@@ -23059,8 +23059,8 @@ impl Exec {
                 let _ = self.open_pre();
                 let shadow = self.shadow();
                 for sh in &fresh {
-                    self.pre_copies.push((sh.host, shadow, vk::BufferCopy { src_offset: sh.host_off, dst_offset: sh.pristine_off, size: sh.range }));
-                    self.pre_after.push((shadow, shadow, vk::BufferCopy { src_offset: sh.pristine_off, dst_offset: sh.shadow_off, size: sh.range }));
+                    self.pre_copies.push((sh.host, shadow, hal::BufferCopy { src_offset: sh.host_off, dst_offset: sh.pristine_off, size: sh.range }));
+                    self.pre_after.push((shadow, shadow, hal::BufferCopy { src_offset: sh.pristine_off, dst_offset: sh.shadow_off, size: sh.range }));
                 }
             }
             if !to_pre { {
@@ -23071,15 +23071,15 @@ impl Exec {
                     for (sh, k) in fresh.iter().zip(&kept) {
                         match *k {
                             Some((buf, at)) => {
-                                let r = vk::BufferCopy { src_offset: at, dst_offset: sh.pristine_off, size: sh.range };
+                                let r = hal::BufferCopy { src_offset: at, dst_offset: sh.pristine_off, size: sh.range };
                                 hal::Cmd::raw(self.cmd()).copy_buffer(buf, self.shadow(), &[r]);
                                 // DS_SHADOW_SHARE_CHECK: guest memory and the
                                 // shared copy, both as of this point.
                                 let every = verify::share_check_every();
                                 if every > 0 && SHARE_CHECKED.fetch_add(1, Ordering::Relaxed) % every == 0 {
                                     if let Some((check, rb)) = verify::shared_check((sh.guest, sh.range), sh.range) {
-                                        hal::Cmd::raw(self.cmd()).copy_buffer(sh.host, rb, &[vk::BufferCopy { src_offset: sh.host_off, dst_offset: 0, size: sh.range }]);
-                                        hal::Cmd::raw(self.cmd()).copy_buffer(buf, rb, &[vk::BufferCopy { src_offset: at, dst_offset: sh.range, size: sh.range }]);
+                                        hal::Cmd::raw(self.cmd()).copy_buffer(sh.host, rb, &[hal::BufferCopy { src_offset: sh.host_off, dst_offset: 0, size: sh.range }]);
+                                        hal::Cmd::raw(self.cmd()).copy_buffer(buf, rb, &[hal::BufferCopy { src_offset: at, dst_offset: sh.range, size: sh.range }]);
                                         let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
                                         hal::Cmd::raw(self.cmd()).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
                                         self.checks.push(check);
@@ -23087,7 +23087,7 @@ impl Exec {
                                 }
                             }
                             None => {
-                                let r = vk::BufferCopy { src_offset: sh.host_off, dst_offset: sh.pristine_off, size: sh.range };
+                                let r = hal::BufferCopy { src_offset: sh.host_off, dst_offset: sh.pristine_off, size: sh.range };
                                 hal::Cmd::raw(self.cmd()).copy_buffer(sh.host, self.shadow(), &[r]);
                             }
                         }
@@ -23095,12 +23095,12 @@ impl Exec {
                     let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ);
                     hal::Cmd::raw(self.cmd()).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                     for sh in &fresh {
-                        let r = vk::BufferCopy { src_offset: sh.pristine_off, dst_offset: sh.shadow_off, size: sh.range };
+                        let r = hal::BufferCopy { src_offset: sh.pristine_off, dst_offset: sh.shadow_off, size: sh.range };
                         hal::Cmd::raw(self.cmd()).copy_buffer(self.shadow(), self.shadow(), &[r]);
                     }
                 } else {
                     for sh in &fresh {
-                        let r = vk::BufferCopy { src_offset: sh.host_off, dst_offset: sh.shadow_off, size: sh.range };
+                        let r = hal::BufferCopy { src_offset: sh.host_off, dst_offset: sh.shadow_off, size: sh.range };
                         hal::Cmd::raw(self.cmd()).copy_buffer(sh.host, self.shadow(), &[r]);
                     }
                 }

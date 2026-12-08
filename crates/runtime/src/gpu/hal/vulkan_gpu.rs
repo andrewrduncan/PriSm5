@@ -56,26 +56,26 @@ pub fn rect(r: Rect) -> vk::Rect2D {
     vk::Rect2D { offset: vk::Offset2D { x: r.x, y: r.y }, extent: vk::Extent2D { width: r.width, height: r.height } }
 }
 
-fn offset3(o: [i32; 3]) -> vk::Offset3D {
-    vk::Offset3D { x: o[0], y: o[1], z: o[2] }
+pub const fn offset3(o: Offset3D) -> vk::Offset3D {
+    vk::Offset3D { x: o.x, y: o.y, z: o.z }
 }
 
-fn extent3(e: [u32; 3]) -> vk::Extent3D {
-    vk::Extent3D { width: e[0], height: e[1], depth: e[2] }
+pub const fn extent3(e: Extent3D) -> vk::Extent3D {
+    vk::Extent3D { width: e.width, height: e.height, depth: e.depth }
 }
 
-fn layers(a: Aspects, level: u32, base: u32, n: u32) -> vk::ImageSubresourceLayers {
-    vk::ImageSubresourceLayers { aspect_mask: aspects(a), mip_level: level, base_array_layer: base, layer_count: n }
+pub fn layers(l: ImageLayers) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers { aspect_mask: aspects(l.aspect_mask), mip_level: l.mip_level, base_array_layer: l.base_array_layer, layer_count: l.layer_count }
 }
 
 pub fn buffer_image_copy(r: &BufferImageCopy) -> vk::BufferImageCopy {
     vk::BufferImageCopy {
         buffer_offset: r.buffer_offset,
-        buffer_row_length: r.row_length,
-        buffer_image_height: r.image_height,
-        image_subresource: layers(r.aspects, r.level, r.base_layer, r.layers),
-        image_offset: offset3(r.offset),
-        image_extent: extent3(r.extent),
+        buffer_row_length: r.buffer_row_length,
+        buffer_image_height: r.buffer_image_height,
+        image_subresource: layers(r.image_subresource),
+        image_offset: offset3(r.image_offset),
+        image_extent: extent3(r.image_extent),
     }
 }
 
@@ -312,22 +312,11 @@ impl GpuBackend for Vulkan {
         small(regions, buffer_image_copy, |v| unsafe { ctx().device.cmd_copy_image_to_buffer(cmd, src, layout(l), dst, v) });
     }
     fn copy_image(cmd: vk::CommandBuffer, src: vk::Image, sl: Layout, dst: vk::Image, dl: Layout, regions: &[ImageCopy]) {
-        let f = |r: &ImageCopy| vk::ImageCopy {
-            src_subresource: layers(r.aspects, r.src_level, r.src_base_layer, r.layers),
-            src_offset: offset3(r.src_offset),
-            dst_subresource: layers(r.aspects, r.dst_level, r.dst_base_layer, r.layers),
-            dst_offset: offset3(r.dst_offset),
-            extent: extent3(r.extent),
-        };
+        let f = |r: &ImageCopy| vk::ImageCopy { src_subresource: layers(r.src_subresource), src_offset: offset3(r.src_offset), dst_subresource: layers(r.dst_subresource), dst_offset: offset3(r.dst_offset), extent: extent3(r.extent) };
         small(regions, f, |v| unsafe { ctx().device.cmd_copy_image(cmd, src, layout(sl), dst, layout(dl), v) });
     }
     fn blit_image(cmd: vk::CommandBuffer, src: vk::Image, sl: Layout, dst: vk::Image, dl: Layout, regions: &[ImageBlit], f: Filter) {
-        let conv = |r: &ImageBlit| vk::ImageBlit {
-            src_subresource: layers(r.aspects, r.src_level, r.src_base_layer, r.layers),
-            src_offsets: [offset3(r.src[0]), offset3(r.src[1])],
-            dst_subresource: layers(r.aspects, r.dst_level, r.dst_base_layer, r.layers),
-            dst_offsets: [offset3(r.dst[0]), offset3(r.dst[1])],
-        };
+        let conv = |r: &ImageBlit| vk::ImageBlit { src_subresource: layers(r.src_subresource), src_offsets: [offset3(r.src_offsets[0]), offset3(r.src_offsets[1])], dst_subresource: layers(r.dst_subresource), dst_offsets: [offset3(r.dst_offsets[0]), offset3(r.dst_offsets[1])] };
         small(regions, conv, |v| unsafe { ctx().device.cmd_blit_image(cmd, src, layout(sl), dst, layout(dl), v, filter(f)) });
     }
     fn clear_color_image(cmd: vk::CommandBuffer, image: vk::Image, l: Layout, value: ClearColor, ranges: &[Subresources]) {
