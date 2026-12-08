@@ -90,7 +90,7 @@ pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "bindinput", "pointer", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "mousemove", "mouse", "wheel", "capture", "watch",
-    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vslist", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
@@ -618,6 +618,30 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     }
                     None => Err("usage: skipcs <hex address>".into()),
                 }
+            }
+            "gpucapture" => {
+                // Diagnosis (Metal): `gpucapture [ms]`: the GPU work of the next ms (default
+                // 150) to capture-<flip>.gputrace in the run directory, for Xcode's Metal
+                // debugger. Needs the game started with MTL_CAPTURE_ENABLED=1.
+                #[cfg(gpu_metal)]
+                {
+                    let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(150).clamp(10, 5000);
+                    match crate::run_dir() {
+                        Some(d) => gpu::hal::metal::capture::capture_for(d.join(format!("capture-{flip}.gputrace")), ms),
+                        None => Err("no run directory".into()),
+                    }
+                }
+                #[cfg(not(gpu_metal))]
+                {
+                    Err("gpucapture is Metal-only".into())
+                }
+            }
+            "vslist" => {
+                // Diagnosis: `vslist [seconds]`: the vertex shaders drawn over the next seconds
+                // (default 1), logged with their draws and vertices.
+                let secs = parts.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0).clamp(0.05, 60.0);
+                gpu::exec::start_vs_list(secs);
+                Ok(())
             }
             "skipvs" => {
                 // Diagnosis: `skipvs <hex vertex shader address>` toggles

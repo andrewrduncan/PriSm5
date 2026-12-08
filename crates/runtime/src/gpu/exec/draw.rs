@@ -652,6 +652,33 @@ pub fn toggle_skip_vs(addr: u64) -> bool {
     listed
 }
 
+/// `vslist <seconds>` (diagnosis): the vertex shaders drawn over the next seconds, with
+/// their draws and vertices (times instances), logged by vertices when the time is up; with
+/// `skipvs`, to find the draws behind a broken frame.
+static VS_LIST: parking_lot::Mutex<Option<(std::time::Instant, std::collections::HashMap<u64, (u64, u64)>)>> = parking_lot::Mutex::new(None);
+static VS_LIST_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn start_vs_list(seconds: f64) {
+    *VS_LIST.lock() = Some((std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds), Default::default()));
+    VS_LIST_ON.store(true, Ordering::Relaxed);
+}
+
+fn note_vs(addr: u64, vertices: u64) {
+    let mut g = VS_LIST.lock();
+    let Some((end, m)) = g.as_mut() else { return };
+    let e = m.entry(addr).or_default();
+    e.0 += 1;
+    e.1 += vertices;
+    if std::time::Instant::now() >= *end {
+        let mut v: Vec<_> = m.iter().map(|(a, (d, n))| (*n, *d, *a)).collect();
+        v.sort_unstable_by(|x, y| y.cmp(x));
+        let lines: Vec<String> = v.iter().map(|(n, d, a)| format!("  vs {a:#x}: {d} draws, {n} vertices")).collect();
+        crate::info!("vslist: {} vertex shaders\n{}", v.len(), lines.join("\n"));
+        *g = None;
+        VS_LIST_ON.store(false, Ordering::Relaxed);
+    }
+}
+
 /// `DS_TRACE_PS=<hex>[,<hex>...]` (diagnosis): each draw of those pixel programs logs, at the
 /// flip it is recorded in, its image resources (T# base, type, size) and what they were bound
 /// to (view and image handles, null views of a 2D/3D binding left unused), and whether the
@@ -2472,6 +2499,9 @@ impl Exec {
             #[cfg(unix)]
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: rasterization disabled", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
             return Ok(false); // DX_RASTERIZATION_KILL
+        }
+        if VS_LIST_ON.load(Ordering::Relaxed) {
+            note_vs(super::super::shaders::ngg_addr(cp), a.count as u64 * (a.instances as u64).max(1));
         }
         if SKIP_VS_ANY.load(Ordering::Relaxed) && SKIP_VS.lock().as_ref().is_some_and(|s| s.contains(&super::super::shaders::ngg_addr(cp))) {
             return Err("vertex shader on the skip list (diagnosis)".into());
