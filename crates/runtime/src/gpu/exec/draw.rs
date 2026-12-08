@@ -179,7 +179,7 @@ pub(super) struct DrawDelta {
 /// A stage's bound images and samplers (`Bound`'s).
 #[derive(Default)]
 struct BoundImages {
-    imgs: Vec<(u32, vk::DescriptorType, vk::DescriptorImageInfo)>,
+    imgs: Vec<(u32, hal::DescKind, hal::ImageBinding)>,
     images: Vec<vk::Image>,
     stencil_views: Vec<vk::Image>,
 }
@@ -221,7 +221,7 @@ impl DrawDelta {
     /// Whether `b` binds stage `k`'s images and samplers (`tune buffer_delta 2`).
     fn bind_same(&self, k: usize, b: &Bound) -> bool {
         let s = &self.bind[k];
-        let info = |x: &(u32, vk::DescriptorType, vk::DescriptorImageInfo)| (x.0, x.1, x.2.sampler, x.2.image_view, x.2.image_layout);
+        let info = |x: &(u32, hal::DescKind, hal::ImageBinding)| (x.0, x.1, x.2.sampler, x.2.image_view, x.2.image_layout);
         s.imgs.iter().map(info).eq(b.imgs.iter().map(info)) && s.images == b.images && s.stencil_views == b.stencil_views
     }
 }
@@ -817,7 +817,7 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
     if !bufs.is_empty() {
         crate::info!("trace ps {:#x} buffers at flip {}: {}", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, bufs.join(" | "));
     }
-    let imgs: Vec<String> = b.imgs.iter().filter(|e| e.1 != vk::DescriptorType::SAMPLER).map(|e| format!("b{}={:x}", e.0, e.2.image_view.as_raw())).collect();
+    let imgs: Vec<String> = b.imgs.iter().filter(|e| e.1 != hal::DescKind::Sampler).map(|e| format!("b{}={:x}", e.0, e.2.image_view.as_raw())).collect();
     let images: Vec<String> = b.images.iter().map(|i| format!("{:x}", i.as_raw())).collect();
     crate::info!(
         "trace ps {:#x} at flip {}: user {:x?} base inst {:?} images [{}] views [{}] vk images [{}] memo {:?} loads {}",
@@ -1601,7 +1601,7 @@ fn set_layout_bindings(stages: &[(&super::super::shaders::Translated, vk::Shader
     let mut v = Vec::new();
     for (tr, flags) in stages {
         for b in super::descriptor_bindings(&tr.out) {
-            v.push(vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(descriptor_type(b.kind)).descriptor_count(super::binding_count(b.kind)).stage_flags(*flags));
+            v.push(vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(hal::vulkan::descriptor_type(descriptor_type(b.kind))).descriptor_count(super::binding_count(b.kind)).stage_flags(*flags));
         }
     }
     v

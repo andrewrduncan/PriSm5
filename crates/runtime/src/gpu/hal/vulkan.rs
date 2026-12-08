@@ -4,11 +4,36 @@
 //! (`gpu::vk::defer`) may have replaced, so moving a call site onto `hal` changes nothing about how
 //! the command is recorded or replayed.
 
-use super::{Access, AddressMode, Aspects, BlendFactor, BlendOp, BorderColor, CompareOp, CullMode, Filter, Format, FrontFace, ImageBarrier, Layout, MemoryBarrier, SamplerDesc, Stages, StencilFace, StencilOp, Subresources, Swizzle, Topology};
+use super::{Access, AddressMode, DescKind, Aspects, BlendFactor, BlendOp, BorderColor, CompareOp, CullMode, Filter, Format, FrontFace, ImageBarrier, Layout, MemoryBarrier, SamplerDesc, Stages, StencilFace, StencilOp, Subresources, Swizzle, Topology};
 use ash::vk;
 
 /// An image (a transparent `VkImage` until the image area moves onto `hal`).
 pub type Image = vk::Image;
+
+/// A range of a buffer bound to a shader (`buffer`, `offset`, `range`).
+pub type BufferRange = vk::DescriptorBufferInfo;
+/// An image view or a sampler bound to a shader.
+pub type ImageBinding = vk::DescriptorImageInfo;
+
+/// A sampled or storage image binding of `view` (images stay in the general layout).
+pub fn image_binding(view: vk::ImageView) -> ImageBinding {
+    vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }
+}
+
+/// A sampler binding.
+pub fn sampler_binding(sampler: vk::Sampler) -> ImageBinding {
+    vk::DescriptorImageInfo { sampler, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }
+}
+
+pub const fn descriptor_type(k: DescKind) -> vk::DescriptorType {
+    match k {
+        DescKind::StorageBuffer => vk::DescriptorType::STORAGE_BUFFER,
+        DescKind::UniformBuffer => vk::DescriptorType::UNIFORM_BUFFER,
+        DescKind::SampledImage => vk::DescriptorType::SAMPLED_IMAGE,
+        DescKind::StorageImage => vk::DescriptorType::STORAGE_IMAGE,
+        DescKind::Sampler => vk::DescriptorType::SAMPLER,
+    }
+}
 
 /// A command buffer being recorded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
