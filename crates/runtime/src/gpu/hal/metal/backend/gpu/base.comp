@@ -1,0 +1,8 @@
+#version 450
+// The Metal backend's dispatch-base test: each invocation writes its workgroup id.
+// (glslangValidator -V --target-env vulkan1.2 -o base.spv base.comp)
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { uint v[]; } o;
+void main() {
+    o.v[gl_GlobalInvocationID.x] = gl_WorkGroupID.x + 1000u;
+}

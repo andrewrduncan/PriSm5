@@ -531,7 +531,7 @@ fn samplers_keep_their_shader_bias() {
 /// Handles: null is Default, slots are reused under a new generation, stale handles miss.
 #[test]
 fn handle_table_generations() {
-    static T: Table<dyn MTLBuffer> = Table::new();
+    static T: Table<Mtl<dyn MTLBuffer>> = Table::new();
     let mk = || device().dev.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared).unwrap();
     assert_eq!(Buffer::default(), Buffer::NULL);
     assert!(T.meta(0).is_none());
