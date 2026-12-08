@@ -222,6 +222,14 @@ macro_rules! handle {
                 self.0
             }
         }
+        impl crate::gpu::hal::AsRaw for $name {
+            fn as_raw(self) -> u64 {
+                self.0
+            }
+            fn from_raw(raw: u64) -> Self {
+                Self(raw)
+            }
+        }
     };
 }
 

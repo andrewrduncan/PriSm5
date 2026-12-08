@@ -8674,11 +8674,10 @@ mod refresh_completion_tests {
     #[test]
     fn old_completion_preserves_replacement_first_wait() {
         let (mut im, job) = pending(0x7653_0000);
-        use crate::gpu::hal::AsRaw;
         im.drop_image(&job.key).unwrap();
         let (mut other, new_job) = pending(job.key.base);
         let mut new_image = other.map.remove(&job.key).unwrap();
-        new_image.image = hal::Image::from_raw(2);
+        new_image.image = <hal::Image as hal::AsRaw>::from_raw(2);
         im.map.insert(job.key, new_image);
         let replacement = Arc::new(RefreshWait::default());
         im.refreshing.insert(job.key, replacement.clone());

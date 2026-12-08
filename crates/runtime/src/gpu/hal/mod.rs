@@ -85,14 +85,19 @@ pub fn sampler_binding(sampler: Sampler) -> ImageBinding {
     <B as GpuBackend>::sampler_binding(sampler)
 }
 
-/// A handle's raw value (logs, hashing, signatures).
-pub trait AsRaw {
+/// A handle's raw value (logs, hashing, signatures), and back (tests that need distinct
+/// handles without objects behind them).
+pub trait AsRaw: Sized {
     fn as_raw(self) -> u64;
+    fn from_raw(raw: u64) -> Self;
 }
 
 impl<T: ash::vk::Handle> AsRaw for T {
     fn as_raw(self) -> u64 {
         ash::vk::Handle::as_raw(self)
+    }
+    fn from_raw(raw: u64) -> Self {
+        <T as ash::vk::Handle>::from_raw(raw)
     }
 }
 
