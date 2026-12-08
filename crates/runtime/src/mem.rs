@@ -2433,7 +2433,7 @@ pub fn ww_census_lines() -> String {
 /// restarted ("EmulateForward on a synchronous exception" ends the process), so there sections
 /// give shared memory only and writes are found by sampled hashes (`take_written`: None).
 pub fn write_faults_usable() -> bool {
-    !cfg!(target_os = "macos")
+    !cfg!(target_os = "macos") && !crate::gpu::images::forced_hash_tracking()
 }
 
 fn take_written_census(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
