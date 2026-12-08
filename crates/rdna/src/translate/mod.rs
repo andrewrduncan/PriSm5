@@ -66,6 +66,7 @@
 mod active;
 mod alu;
 pub mod gs;
+pub mod mesh;
 mod mem;
 pub mod native;
 

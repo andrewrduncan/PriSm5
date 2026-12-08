@@ -13,3 +13,8 @@ depends on (docs/gpu-backends.md). Build and run with the Xcode command line too
 - `mesh_per_vertex.swift`: the Apple7+ route. A mesh shader emits each triangle with its three
   vertices' values as per-primitive data. On an M4 Max: worst absolute difference 1.1e-5 over
   38,928 pixels (exact up to float rounding; vertex order and barycentric weights agree).
+- `mesh-vertex/run.sh`: rdna's vertex-to-mesh conversion (`rdna::translate::mesh`, the per-vertex
+  route for Apple7-9). Draws a vertex stage through Metal's vertex pipeline and as the generated
+  mesh stage for lists, strips, fans, 16/32-bit indices, first-index/vertex offsets and instancing.
+  On an M4 Max: identical coverage in all 9 cases, per-vertex values within 1.1e-5 (relative) of
+  the hardware's interpolation, the passed-through parameter bit-identical.
