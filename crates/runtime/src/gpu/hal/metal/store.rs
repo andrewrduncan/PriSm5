@@ -28,7 +28,7 @@ use super::shader::{self, ImageDimKind, ImageShape, Msl, SampleKind, Slot, SlotK
 use crate::gpu::hal::Backend;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSCopying, NSString, NSURL};
 use objc2_metal::{
     MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLFunction, MTLMeshRenderPipelineDescriptor, MTLPipelineOption,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState,
@@ -179,17 +179,73 @@ fn decode_msl(b: &[u8]) -> Option<Msl> {
 
 // ---- the store -----------------------------------------------------------------------------------
 
-struct Archive(Mtl<dyn MTLBinaryArchive>);
-unsafe impl Send for Archive {}
-unsafe impl Sync for Archive {}
+/// The archive files (segments): `pipelines.archive`, then `pipelines.<n>.archive`. Pipelines
+/// are looked up in all of them. Each is written once, from a new archive, and never again: an
+/// archive serialized, added to and serialized again fails to write more often than not ("missing
+/// 'vertex' stage" / "expecting 'fragment' stage in pipeline no. N", 2026-12-08, with pipelines
+/// that write fine on their own and together in a new archive), and while it did, nothing compiled
+/// was kept: 1,254 pipelines compiled in one play session, first-visit freezes of up to 22 s,
+/// every run.
+struct Segments {
+    list: Vec<(PathBuf, Mtl<dyn MTLBinaryArchive>)>,
+    next: u32,
+}
+unsafe impl Send for Segments {}
+
+fn segment_path(dir: &Path, n: u32) -> PathBuf {
+    if n == 0 { dir.join("pipelines.archive") } else { dir.join(format!("pipelines.{n}.archive")) }
+}
+
+/// The segment number of an archive file's name.
+fn segment_number(name: &str) -> Option<u32> {
+    if name == "pipelines.archive" {
+        return Some(0);
+    }
+    name.strip_prefix("pipelines.")?.strip_suffix(".archive")?.parse().ok().filter(|&n| n > 0)
+}
+
+/// A pipeline added to the archive since it was last written (a copy of its descriptor), kept
+/// so a failed write can find the pipelines the archiver cannot pack and leave them out.
+enum Added {
+    Compute(Retained<MTLComputePipelineDescriptor>),
+    Render(Retained<MTLRenderPipelineDescriptor>),
+    Mesh(Retained<MTLMeshRenderPipelineDescriptor>),
+}
+unsafe impl Send for Added {}
+
+impl Added {
+    fn add_to(&self, a: &ProtocolObject<dyn MTLBinaryArchive>) -> bool {
+        match self {
+            Added::Compute(d) => a.addComputePipelineFunctionsWithDescriptor_error(d).is_ok(),
+            Added::Render(d) => a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
+            Added::Mesh(d) => a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
+        }
+    }
+
+    /// Its functions' names (for the log).
+    fn names(&self) -> String {
+        let n = |f: Option<Mtl<dyn MTLFunction>>| f.map_or("-".to_string(), |f| f.name().to_string());
+        match self {
+            Added::Compute(d) => format!("compute {}", n(d.computeFunction())),
+            Added::Render(d) => format!("render vs {} fs {}", n(d.vertexFunction()), n(d.fragmentFunction())),
+            Added::Mesh(d) => format!("mesh os {} ms {} fs {}", n(d.objectFunction()), n(d.meshFunction()), n(d.fragmentFunction())),
+        }
+    }
+}
 
 /// A pipeline store in a directory (one per process in the backend: `global`).
 pub struct Store {
     dir: Option<PathBuf>,
     read_only: bool,
-    archive: Archive,
-    /// Serializations of the archive, one at a time, and additions against them.
-    archive_lock: Mutex<()>,
+    /// The archive segments.
+    archive: Mutex<Segments>,
+    /// The pipelines added since the archive was last written. Held while adding; a write holds
+    /// it only to take them and to swap archives.
+    added: Mutex<Vec<Added>>,
+    /// Writes, one at a time.
+    write_lock: Mutex<()>,
+    /// When the oldest pipeline not yet written was added.
+    first_added: Mutex<Option<std::time::Instant>>,
     archive_dirty: AtomicBool,
     msl: Mutex<HashMap<u64, Arc<Msl>>>,
     /// MSL files to write: (key, file contents).
@@ -232,29 +288,30 @@ impl Store {
             r.join(name)
         });
         let mut bad = 0u64;
-        let dev = &device().dev;
-        let new_archive = |from: Option<&Path>| {
-            let d = MTLBinaryArchiveDescriptor::new();
-            if let Some(p) = from {
-                d.setUrl(Some(&url(p)));
-            }
-            dev.newBinaryArchiveWithDescriptor_error(&d)
-        };
-        let path = dir.as_ref().map(|d| d.join("pipelines.archive"));
-        let archive = match path.as_deref().filter(|p| p.exists()) {
-            Some(p) => match new_archive(Some(p)) {
-                Ok(a) => a,
-                Err(e) => {
-                    crate::warn!("metal pipeline store: {} unreadable ({}); starting a new one", p.display(), e.localizedDescription());
-                    bad += 1;
-                    if !read_only {
-                        let _ = std::fs::remove_file(p);
+        let mut list = Vec::new();
+        let mut next = 0;
+        if let Some(d) = &dir {
+            let mut found: Vec<(u32, PathBuf)> = std::fs::read_dir(d)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| Some((segment_number(&e.file_name().to_string_lossy())?, e.path())))
+                .collect();
+            found.sort();
+            next = found.last().map_or(0, |f| f.0 + 1);
+            for (_, p) in found {
+                match Self::new_archive(Some(&p)) {
+                    Ok(a) => list.push((p, a)),
+                    Err(e) => {
+                        crate::warn!("metal pipeline store: {} unreadable ({e}); ignored", p.display());
+                        bad += 1;
+                        if !read_only {
+                            let _ = std::fs::remove_file(&p);
+                        }
                     }
-                    new_archive(None).expect("Metal: binary archive")
                 }
-            },
-            None => new_archive(None).expect("Metal: binary archive"),
-        };
+            }
+        }
         let mut keys = HashSet::new();
         if let Some(d) = &dir {
             if let Ok(b) = std::fs::read(d.join("keys")) {
@@ -271,8 +328,10 @@ impl Store {
         Store {
             dir,
             read_only,
-            archive: Archive(archive),
-            archive_lock: Mutex::new(()),
+            archive: Mutex::new(Segments { list, next }),
+            first_added: Mutex::new(None),
+            added: Mutex::new(Vec::new()),
+            write_lock: Mutex::new(()),
             archive_dirty: AtomicBool::new(false),
             msl: Mutex::new(HashMap::new()),
             msl_pending: Mutex::new(Vec::new()),
@@ -329,23 +388,41 @@ impl Store {
     }
 
     fn archives(&self) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
-        NSArray::from_retained_slice(&[self.archive.0.clone()])
+        let segs = self.archive.lock().unwrap();
+        NSArray::from_retained_slice(&segs.list.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>())
+    }
+
+    fn new_archive(from: Option<&Path>) -> Result<Mtl<dyn MTLBinaryArchive>, String> {
+        let d = MTLBinaryArchiveDescriptor::new();
+        if let Some(p) = from {
+            d.setUrl(Some(&url(p)));
+        }
+        device().dev.newBinaryArchiveWithDescriptor_error(&d).map_err(|e| e.localizedDescription().to_string())
+    }
+
+    fn serialize(a: &ProtocolObject<dyn MTLBinaryArchive>, to: &Path) -> Result<(), String> {
+        a.serializeToURL_error(&url(to)).map_err(|e| e.localizedDescription().to_string())
     }
 
     /// A pipeline from the archive (`lookup` with `FailOnBinaryArchiveMiss`), else compiled
     /// (`make`) and its binaries added (`add`).
-    fn pipeline<T>(&self, lookup: impl Fn(MTLPipelineOption) -> Result<T, String>, add: impl Fn(&ProtocolObject<dyn MTLBinaryArchive>) -> bool) -> Result<T, String> {
+    fn pipeline<T>(&self, lookup: impl Fn(MTLPipelineOption) -> Result<T, String>, added: impl Fn() -> Added) -> Result<T, String> {
+        // DS_METAL_ARCHIVE=0: neither looked up nor added (every pipeline compiled).
+        static OFF: OnceLock<bool> = OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("DS_METAL_ARCHIVE").is_ok_and(|v| v == "0")) {
+            self.count(ARCHIVE_MISS, 1);
+            return lookup(MTLPipelineOption::None);
+        }
         if let Ok(p) = lookup(MTLPipelineOption::FailOnBinaryArchiveMiss) {
             self.count(ARCHIVE_HIT, 1);
             return Ok(p);
         }
         let p = lookup(MTLPipelineOption::None)?;
         self.count(ARCHIVE_MISS, 1);
-        if !self.read_only {
-            let _g = self.archive_lock.lock().unwrap();
-            if add(&self.archive.0) {
-                self.archive_dirty.store(true, Ordering::Release);
-            }
+        if !self.read_only && self.dir.is_some() {
+            self.added.lock().unwrap().push(added());
+            self.first_added.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+            self.archive_dirty.store(true, Ordering::Release);
         }
         Ok(p)
     }
@@ -356,7 +433,7 @@ impl Store {
         d.setBinaryArchives(Some(&self.archives()));
         self.pipeline(
             |o| device().dev.newComputePipelineStateWithDescriptor_options_reflection_error(&d, o, None).map_err(|e| format!("compute pipeline: {}", e.localizedDescription())),
-            |a| a.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok(),
+            || Added::Compute(d.copy()),
         )
     }
 
@@ -364,12 +441,7 @@ impl Store {
         d.setBinaryArchives(Some(&self.archives()));
         self.pipeline(
             |o| device().dev.newRenderPipelineStateWithDescriptor_options_reflection_error(d, o, None).map_err(|e| format!("render pipeline: {}", e.localizedDescription())),
-            // (Not a pipeline without a fragment function (depth-only passes): the archiver
-            // cannot write one ("expecting 'fragment' stage in pipeline no. N"), and once one is
-            // in the archive every later write of it fails, so nothing compiled after it was
-            // kept: 1,254 pipelines compiled in a 2026-12-08 play session, freezes of up to 22 s
-            // on first visits each run. These compile every run instead.)
-            |a| d.fragmentFunction().is_some() && a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
+            || Added::Render(d.copy()),
         )
     }
 
@@ -377,7 +449,7 @@ impl Store {
         d.setBinaryArchives(Some(&self.archives()));
         self.pipeline(
             |o| device().dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(d, o, None).map_err(|e| format!("render pipeline: {}", e.localizedDescription())),
-            |a| d.fragmentFunction().is_some() && a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
+            || Added::Mesh(d.copy()),
         )
     }
 
@@ -392,8 +464,14 @@ impl Store {
         self.keys.lock().unwrap().contains(&(kind as u8, key))
     }
 
-    /// Writes what changed: new MSL files, the keys, the archive.
+    /// Writes what changed: new MSL files, the keys, the pipelines compiled.
     pub fn flush(&self) {
+        self.flush_when(true);
+    }
+
+    /// The writer thread's: pipelines are written as a segment once there are enough of them or
+    /// the oldest has waited long enough (each write is a new file, `Segments`).
+    fn flush_when(&self, force: bool) {
         let Some(dir) = self.dir.as_deref().filter(|_| !self.read_only) else { return };
         let fail = |what: &str, e: std::io::Error| {
             if self.count(WRITE_FAILS, 1) < 4 {
@@ -421,20 +499,56 @@ impl Store {
                 fail("the keys", e);
             }
         }
-        if self.archive_dirty.swap(false, Ordering::AcqRel) {
-            let _g = self.archive_lock.lock().unwrap();
-            let (path, tmp) = (dir.join("pipelines.archive"), dir.join("pipelines.archive.tmp"));
-            let r = self.archive.0.serializeToURL_error(&url(&tmp)).map_err(|e| std::io::Error::other(e.localizedDescription().to_string())).and_then(|_| std::fs::rename(&tmp, &path));
-            match r {
-                Ok(()) => {
+        let due = force || self.added.lock().unwrap().len() >= 128 || self.first_added.lock().unwrap().is_some_and(|t| t.elapsed().as_secs() >= 30);
+        if due && self.archive_dirty.swap(false, Ordering::AcqRel) {
+            if let Err(e) = self.write_archive(dir) {
+                self.archive_dirty.store(true, Ordering::Release);
+                fail("the pipeline archive", e);
+            }
+        }
+    }
+
+    /// Writes the pipelines added since the last write as new segments: all together in one if
+    /// it writes, else split in halves until each part does; one that cannot be written even
+    /// alone is left out (and compiled again next run).
+    fn write_archive(&self, dir: &Path) -> std::io::Result<()> {
+        let _w = self.write_lock.lock().unwrap();
+        let tried: Vec<Added> = {
+            let mut list = self.added.lock().unwrap();
+            *self.first_added.lock().unwrap() = None;
+            std::mem::take(&mut *list)
+        };
+        let tmp = dir.join("pipelines.tmp");
+        let mut left_out = 0;
+        let mut groups: Vec<&[Added]> = vec![&tried];
+        while let Some(g) = groups.pop() {
+            if g.is_empty() {
+                continue;
+            }
+            let written = Self::new_archive(None).ok().filter(|a| g.iter().all(|x| x.add_to(a)) && Self::serialize(a, &tmp).is_ok());
+            match written {
+                Some(a) => {
+                    let mut segs = self.archive.lock().unwrap();
+                    let p = segment_path(dir, segs.next);
+                    std::fs::rename(&tmp, &p)?;
+                    segs.next += 1;
+                    segs.list.push((p, a));
                     self.count(WRITTEN, 1);
                 }
-                Err(e) => {
-                    self.archive_dirty.store(true, Ordering::Release);
-                    fail("the pipeline archive", e);
+                None if g.len() == 1 => {
+                    left_out += 1;
+                    crate::warn!("metal pipeline store: leaving out a pipeline the archiver cannot write ({})", g[0].names());
+                }
+                None => {
+                    let (a, b) = g.split_at(g.len() / 2);
+                    groups.push(b);
+                    groups.push(a);
                 }
             }
         }
+        let segs = self.archive.lock().unwrap().list.len();
+        crate::info!("metal pipeline store: {} pipelines written, {left_out} left out; {segs} archive segments", tried.len() - left_out);
+        Ok(())
     }
 }
 
@@ -472,7 +586,7 @@ pub fn global() -> &'static Store {
             let _ = std::thread::Builder::new().name("metal-store".into()).spawn(move || {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(2));
-                    w.flush();
+                    w.flush_when(false);
                 }
             });
         }
