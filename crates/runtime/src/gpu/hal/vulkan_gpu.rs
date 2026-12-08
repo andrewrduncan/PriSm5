@@ -138,9 +138,9 @@ impl GpuBackend for Vulkan {
     fn destroy_bind_layout(l: vk::DescriptorSetLayout) {
         unsafe { ctx().device.destroy_descriptor_set_layout(l, None) };
     }
-    fn create_pipeline_layout(set: vk::DescriptorSetLayout, push_constants: &[PushRange]) -> Result<vk::PipelineLayout, String> {
+    fn create_pipeline_layout(set: Option<vk::DescriptorSetLayout>, push_constants: &[PushRange]) -> Result<vk::PipelineLayout, String> {
         let ranges: Vec<vk::PushConstantRange> = push_constants.iter().map(|r| vk::PushConstantRange { stage_flags: shader_stages(r.stages), offset: r.offset, size: r.size }).collect();
-        let sets = [set];
+        let sets: Vec<vk::DescriptorSetLayout> = set.into_iter().collect();
         unsafe { ctx().device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None) }.map_err(|e| format!("pipeline layout: {e}"))
     }
     fn destroy_pipeline_layout(l: vk::PipelineLayout) {
@@ -157,7 +157,11 @@ impl GpuBackend for Vulkan {
             }
             let flags = if d.dispatch_base { vk::PipelineCreateFlags::DISPATCH_BASE } else { vk::PipelineCreateFlags::empty() };
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(d.layout).flags(flags);
-            let r = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
+            // (The runtime's own kernels through the internal pipeline store, `pcache::with_cache`.)
+            let r = match d.store {
+                Some(id) => crate::gpu::pcache::with_cache('i', id, |cache| c.device.create_compute_pipelines(cache, &[ci], None)),
+                None => c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None),
+            };
             c.device.destroy_shader_module(module, None);
             r.map(|p| p[0]).map_err(|(_, e)| format!("compute pipeline: {e}"))
         }

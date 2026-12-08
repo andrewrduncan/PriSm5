@@ -89,7 +89,6 @@ pub fn init() {
 }
 
 fn make() -> Result<Zk, String> {
-    let c = ctx();
     let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
     let (bits, _m, bits_addr) = hal::device_buffer_addressed(BITMAP_BYTES, usage)?;
     let cbytes = 4 * rdna::kernels::ZERO_STORE_COUNTERS as u64;
@@ -103,17 +102,10 @@ fn make() -> Result<Zk, String> {
         hal::Cmd::raw(cmd).fill_buffer(bits, 0, vk::WHOLE_SIZE, 0);
         hal::Cmd::raw(cmd).fill_buffer(counters, 0, vk::WHOLE_SIZE, 0);
     })?;
-    unsafe {
-        let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 40 }];
-        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(|e| format!("zero store layout: {e}"))?;
-        let code = rdna::kernels::zero_store();
-        let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("zero store module: {e}"))?;
-        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-        let pipeline = super::pcache::with_cache('i', 47, |cache| c.device.create_compute_pipelines(cache, &[ci], None)).map_err(|(_, e)| format!("zero store pipeline: {e}"));
-        c.device.destroy_shader_module(module, None);
-        Ok(Zk { bits, bits_addr, counters, counters_addr, readback, readback_ptr: rptr as usize, pipeline: pipeline?[0], layout })
-    }
+    let layout = hal::create_pipeline_layout(None, &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 40 }]).map_err(|e| format!("zero store {e}"))?;
+    let code = rdna::kernels::zero_store();
+    let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: Some(47) }).map_err(|e| format!("zero store {e}"))?;
+    Ok(Zk { bits, bits_addr, counters, counters_addr, readback, readback_ptr: rptr as usize, pipeline, layout })
 }
 
 fn get() -> Option<&'static Zk> {

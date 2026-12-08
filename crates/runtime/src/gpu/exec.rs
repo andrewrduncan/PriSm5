@@ -7465,23 +7465,11 @@ struct MergePipe {
 fn merge_pipe() -> Result<&'static MergePipe, String> {
     static PIPE: std::sync::OnceLock<Result<MergePipe, String>> = std::sync::OnceLock::new();
     PIPE.get_or_init(|| {
-        let c = ctx();
-        unsafe {
-            let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..3)
-                .map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
-                .collect();
-            let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(|e| format!("merge set layout: {e}"))?;
-            let layouts = [set_layout];
-            let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 8 }];
-            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("merge layout: {e}"))?;
-            let code = rdna::kernels::shadow_merge();
-            let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("merge module: {e}"))?;
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let pipeline = super::pcache::with_cache('i', 1, |cache| c.device.create_compute_pipelines(cache, &[ci], None)).map_err(|(_, e)| format!("merge pipeline: {e}"));
-            c.device.destroy_shader_module(module, None);
-            Ok(MergePipe { pipeline: pipeline?[0], layout, set_layout })
-        }
+        let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(3), false).map_err(|e| format!("merge {e}"))?;
+        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 8 }]).map_err(|e| format!("merge {e}"))?;
+        let code = rdna::kernels::shadow_merge();
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: Some(1) }).map_err(|e| format!("merge {e}"))?;
+        Ok(MergePipe { pipeline, layout, set_layout })
     })
     .as_ref()
     .map_err(|e| e.clone())
@@ -7491,27 +7479,11 @@ fn merge_pipe() -> Result<&'static MergePipe, String> {
 fn gather_pipe() -> Result<&'static MergePipe, String> {
     static PIPE: std::sync::OnceLock<Result<MergePipe, String>> = std::sync::OnceLock::new();
     PIPE.get_or_init(|| {
-        let c = ctx();
-        unsafe {
-            let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..2)
-                .map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
-                .collect();
-            let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(|e| format!("gather set layout: {e}"))?;
-            let layouts = [set_layout];
-            let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 16 }];
-            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("gather layout: {e}"))?;
-            let code = rdna::kernels::mirror_gather();
-            let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("gather module: {e}"))?;
-            let mut req32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
-            let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-            if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
-                stage = stage.push_next(&mut req32);
-            }
-            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let pipeline = super::pcache::with_cache('i', 6, |cache| c.device.create_compute_pipelines(cache, &[ci], None)).map_err(|(_, e)| format!("gather pipeline: {e}"));
-            c.device.destroy_shader_module(module, None);
-            Ok(MergePipe { pipeline: pipeline?[0], layout, set_layout })
-        }
+        let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(2), false).map_err(|e| format!("gather {e}"))?;
+        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 16 }]).map_err(|e| format!("gather {e}"))?;
+        let code = rdna::kernels::mirror_gather();
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: true, dispatch_base: false, store: Some(6) }).map_err(|e| format!("gather {e}"))?;
+        Ok(MergePipe { pipeline, layout, set_layout })
     })
     .as_ref()
     .map_err(|e| e.clone())

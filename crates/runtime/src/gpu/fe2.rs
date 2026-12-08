@@ -4578,15 +4578,10 @@ static SCATTER: std::sync::OnceLock<Scatter> = std::sync::OnceLock::new();
 fn make_scatter(marks: hal::Buffer, marks_c: Option<hal::Buffer>) -> Result<Scatter, String> {
     let c = ctx();
     unsafe {
-        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..2)
-            .map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
-            .collect();
-        let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(|e| format!("scatter set layout: {e}"))?;
-        let layouts = [set_layout];
+        let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(2), false).map_err(|e| format!("scatter {e}"))?;
         // (40 bytes: the mirror's and the table's addresses, the variants'
         // own, the zero-known bitmap's at 32.)
-        let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 40 }];
-        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("scatter layout: {e}"))?;
+        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 40 }]).map_err(|e| format!("scatter {e}"))?;
         // (The kernel empties the touched-page list itself; `DS_WB_BUCKETS`
         // also counts by bucket.)
         // (`DS_FE2_HOLD`: the hold census's kernel with its map in host
@@ -4631,12 +4626,7 @@ fn make_scatter(marks: hal::Buffer, marks_c: Option<hal::Buffer>) -> Result<Scat
             }
         };
         let make = |code: &[u32], key: u64| -> Result<hal::Pipeline, String> {
-            let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None).map_err(|e| format!("scatter module: {e}"))?;
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let pipeline = super::pcache::with_cache('i', key, |cache| c.device.create_compute_pipelines(cache, &[ci], None)).map_err(|(_, e)| format!("scatter pipeline: {e}"));
-            c.device.destroy_shader_module(module, None);
-            Ok(pipeline?[0])
+            hal::create_compute_pipeline(&hal::ComputeDesc { spirv: code, layout, subgroup32: false, dispatch_base: false, store: Some(key) }).map_err(|e| format!("scatter {e}"))
         };
         let pipeline = make(&code, if split_census { 0xfe210001 } else if wb_buckets() { 27 } else if wb_same_mode() == 1 { 34 } else if c4_wanted() && HELD_MAP.get().is_some() { 44 } else if HELD_MAP.get().is_some() { 28 } else if std::env::var("DS_WB_OLD").ok().as_deref() == Some("1") { 20 } else { 42 })?;
         if wb_same_mode() == 2 && SAME_SKIP.get().is_none() {
@@ -5577,24 +5567,16 @@ fn ballast() -> Option<&'static Ballast> {
     B.get_or_init(|| {
         let r = (|| -> Result<Ballast, String> {
             let c = ctx();
-            let d = &c.device;
             let (buf, mem) = hal::device_buffer(4 * rdna::kernels::LATENCY_LOCAL_SIZE as u64, hal::BufUsage::STORAGE)?;
             std::mem::forget(mem);
-            unsafe {
-                let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
-                let set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None).map_err(|e| format!("set layout: {e}"))?;
-                let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(8)];
-                let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&range), None).map_err(|e| format!("layout: {e}"))?;
+            {
+                let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(1), false)?;
+                let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 8 }])?;
                 let code = rdna::kernels::latency_test(0xba11);
-                let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("module: {e}"))?;
-                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-                let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("pipeline: {e}"))?[0];
-                d.destroy_shader_module(module, None);
-                let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 }];
-                let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| format!("pool: {e}"))?;
-                let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout])).map_err(|e| format!("set: {e}"))?[0];
-                let bi = [vk::DescriptorBufferInfo::default().buffer(buf).offset(0).range(vk::WHOLE_SIZE)];
-                d.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi)], &[]);
+                let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None })?;
+                let pool = hal::create_desc_pool(1, &[(hal::DescKind::StorageBuffer, 1)])?;
+                let set = hal::allocate_set(pool, set_layout)?;
+                hal::write_set(set, &[(0, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: buf, offset: 0, range: vk::WHOLE_SIZE })], &[]);
                 Ok(Ballast { pipeline, layout, set })
             }
         })();
