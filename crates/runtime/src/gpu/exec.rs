@@ -13,7 +13,6 @@
 //! Enabled with `DS_GPU=1` (dispatches are otherwise only decoded).
 
 use crate::gpu::hal;
-use crate::gpu::vk::FreeTracked as _;
 use super::cp::{Cp, Space};
 use super::shaders::{self, Prepared, Resolved};
 use super::verify;
@@ -767,7 +766,6 @@ pub fn import_contents(guest: u64) -> String {
     let page = guest & !(super::resident::PAGE - 1);
     let n = super::resident::PAGE;
     let spans: Vec<(u64, u64, u64, hal::Buffer)> = spans_read().iter().filter(|s| s.start <= page && page < s.end).map(|s| (s.start, s.end, s.born, s.buffer)).collect();
-    let c = ctx();
     let mut out = Vec::new();
     for (start, end, born, buf) in spans {
         let Ok((hb, hm, hp)) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST) else { continue };
@@ -789,10 +787,7 @@ pub fn import_contents(guest: u64) -> String {
             }
             Err(e) => format!("not read: {e}"),
         };
-        unsafe {
-            c.device.destroy_buffer(hb, None);
-            c.device.free_memory(hm, None);
-        }
+        hal::free_buffer(hb, hm);
         out.push(format!("import {start:#x}..{end:#x} (born flip {born}): {text}"));
     }
     out.join("; ")
@@ -1123,10 +1118,7 @@ fn reap_dead_spans() {
     for span in &free {
         hal::note_gpu_freed(span.buffer);
         let t = std::time::Instant::now();
-        unsafe {
-            ctx().device.destroy_buffer(span.buffer, None);
-            ctx().device.free_tracked(span.mem, None);
-        }
+        hal::free_buffer(span.buffer, span.mem);
         if import_log() {
             crate::info!("gpu: freed import {:#x}..{:#x} ({} MiB) in {} us", span.start, span.end, (span.end - span.start) >> 20, t.elapsed().as_micros());
         }
@@ -2882,7 +2874,6 @@ pub fn pt_audit() -> String {
 /// One scan (`pt_audit`); its mismatches (guest page, kind) go to `bad`.
 fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> String {
     let Some(tbuf) = super::pagetable::buffer() else { return "no guest page table".into() };
-    let c = ctx();
     let entries = (rdna::translate::PT_END - rdna::translate::PT_BASE) >> rdna::translate::PT_PAGE_SHIFT;
     let bytes = entries * 8;
     let (hb, hmem, hptr) = match hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST) {
@@ -2975,10 +2966,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
             format!("{n} entries over {} windows: {stale} in no live window (first: {}), {other} at another guest page than theirs, {dead} in dropped windows not freed yet; {pooled} in direct memory imported once, {pool_other} of them at another page than mapped, {pool_unmapped} unmapped since; {missing} pages of live windows with no entry (first: {})", wins.len(), first.join(", "), missing_first.join(", "))
         }
     };
-    unsafe {
-        c.device.destroy_buffer(hb, None);
-        c.device.free_tracked(hmem, None);
-    }
+    hal::free_buffer(hb, hmem);
     out
 }
 
@@ -3805,10 +3793,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
                 // No batch saw it: freed now.
                 drop(g);
                 IMPORTS_RACED.fetch_add(1, Ordering::Relaxed);
-                unsafe {
-                    ctx().device.destroy_buffer(buffer, None);
-                    ctx().device.free_tracked(mem, None);
-                }
+                hal::free_buffer(buffer, mem);
                 return None;
             }
             hal::note_gpu_range(buffer, va, end - start, || format!("guest import {start:#x}..{end:#x}"));
@@ -14460,21 +14445,18 @@ impl Exec {
     /// only while no batch can use it (the slot's last batch completed,
     /// nothing of this batch recorded into it).
     fn free_slot_seg(&mut self, which: usize) {
-        let c = ctx();
         let s = &mut self.slots[self.cur];
         unsafe {
             if which == 0 && s.shadow != hal::Buffer::default() {
                 hal::note_gpu_freed(s.shadow);
-                c.device.destroy_buffer(s.shadow, None);
-                c.device.free_tracked(s.shadow_mem, None);
+                hal::free_buffer(s.shadow, s.shadow_mem);
                 SLOT_MEM[1].fetch_sub(s.shadow_cap, Ordering::Relaxed);
                 (s.shadow, s.shadow_mem, s.shadow_cap) = (hal::Buffer::default(), hal::Memory::default(), 0);
             }
             if which == 1 {
                 if let Some(b) = s.pre_buf.take() {
                     hal::note_gpu_freed(b);
-                    c.device.destroy_buffer(b, None);
-                    c.device.free_tracked(s.pre_mem, None);
+                    hal::free_buffer(b, s.pre_mem);
                     SLOT_MEM[2].fetch_sub(s.pre_cap, Ordering::Relaxed);
                     (s.pre_mem, s.pre_cap) = (hal::Memory::default(), 0);
                 }
@@ -14628,10 +14610,7 @@ impl Exec {
             self.slots[self.cur].homes.clear();
             self.slots[self.cur].keep.clear();
             for (b, m, _) in std::mem::take(&mut self.slots[self.cur].stage_extra) {
-                unsafe {
-                    ctx().device.destroy_buffer(b, None);
-                    ctx().device.free_tracked(m, None);
-                }
+                hal::free_buffer(b, m);
             }
         }
         self.extra_used = 0;
@@ -16821,15 +16800,11 @@ impl Exec {
     /// (buffer, its mapping, records it holds of `record` bytes after the
     /// header).
     fn mm_buffers(&mut self, k: usize, bytes: u64, record: u64) -> Result<(hal::Buffer, *mut u8, u64), String> {
-        let c = ctx();
         let s = &mut self.slots[self.cur];
         let o = &mut s.mm_out[k];
         if o.3 < bytes {
-            unsafe {
-                if o.0 != hal::Buffer::default() {
-                    c.device.destroy_buffer(o.0, None);
-                    c.device.free_tracked(o.1, None);
-                }
+            if o.0 != hal::Buffer::default() {
+                hal::free_buffer(o.0, o.1);
             }
             let cap = bytes.max(1 << 20).next_power_of_two();
             let (b, m, ptr) = hal::host_buffer(cap, hal::BufUsage::STORAGE)?;
