@@ -364,7 +364,12 @@ impl Store {
         d.setBinaryArchives(Some(&self.archives()));
         self.pipeline(
             |o| device().dev.newRenderPipelineStateWithDescriptor_options_reflection_error(d, o, None).map_err(|e| format!("render pipeline: {}", e.localizedDescription())),
-            |a| a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
+            // (Not a pipeline without a fragment function (depth-only passes): the archiver
+            // cannot write one ("expecting 'fragment' stage in pipeline no. N"), and once one is
+            // in the archive every later write of it fails, so nothing compiled after it was
+            // kept: 1,254 pipelines compiled in a 2026-12-08 play session, freezes of up to 22 s
+            // on first visits each run. These compile every run instead.)
+            |a| d.fragmentFunction().is_some() && a.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
         )
     }
 
@@ -372,7 +377,7 @@ impl Store {
         d.setBinaryArchives(Some(&self.archives()));
         self.pipeline(
             |o| device().dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(d, o, None).map_err(|e| format!("render pipeline: {}", e.localizedDescription())),
-            |a| a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
+            |a| d.fragmentFunction().is_some() && a.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok(),
         )
     }
 
