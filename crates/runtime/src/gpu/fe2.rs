@@ -4650,8 +4650,7 @@ fn make_scatter(marks: hal::Buffer, marks_c: Option<hal::Buffer>) -> Result<Scat
             let _ = HASHES.set(HashTables { tables, zeros });
             let _ = SAME_SKIP.set(make(&rdna::kernels::mirror_scatter_same_skip(), 36)?);
         }
-        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 4 }];
-        let pool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None).map_err(|e| format!("scatter pool: {e}"))?;
+        let pool = hal::create_desc_pool(2, &[(hal::DescKind::StorageBuffer, 4)]).map_err(|e| format!("scatter {e}"))?;
         let bytes = 4 * rdna::kernels::SCATTER_COUNTERS as u64;
         let (cbuf, _cmem, cptr) = hal::host_buffer(bytes, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST)?;
         std::ptr::write_bytes(cptr, 0, bytes as usize);
@@ -4659,14 +4658,9 @@ fn make_scatter(marks: hal::Buffer, marks_c: Option<hal::Buffer>) -> Result<Scat
         super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).fill_buffer(dev, 0, bytes, 0))?;
         // One set per map; the counters are shared (atomics).
         let make_set = |m: hal::Buffer| -> Result<hal::DescSet, String> {
-            let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)).map_err(|e| format!("scatter set: {e}"))?[0];
-            let infos = [vk::DescriptorBufferInfo { buffer: m, offset: 0, range: super::resident::MARK_BYTES }, vk::DescriptorBufferInfo { buffer: dev, offset: 0, range: bytes }];
-            let writes: Vec<vk::WriteDescriptorSet> = infos
-                .iter()
-                .enumerate()
-                .map(|(k, info)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(k as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(info)))
-                .collect();
-            c.device.update_descriptor_sets(&writes, &[]);
+            let set = hal::allocate_set(pool, set_layout).map_err(|e| format!("scatter {e}"))?;
+            let sb = hal::DescKind::StorageBuffer;
+            hal::write_set(set, &[(0, sb, hal::BufferRange { buffer: m, offset: 0, range: super::resident::MARK_BYTES }), (1, sb, hal::BufferRange { buffer: dev, offset: 0, range: bytes })], &[]);
             Ok(set)
         };
         let set = make_set(marks)?;
@@ -5566,7 +5560,6 @@ fn ballast() -> Option<&'static Ballast> {
     static B: std::sync::OnceLock<Option<Ballast>> = std::sync::OnceLock::new();
     B.get_or_init(|| {
         let r = (|| -> Result<Ballast, String> {
-            let c = ctx();
             let (buf, mem) = hal::device_buffer(4 * rdna::kernels::LATENCY_LOCAL_SIZE as u64, hal::BufUsage::STORAGE)?;
             std::mem::forget(mem);
             {
