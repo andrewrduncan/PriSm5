@@ -2039,12 +2039,11 @@ unsafe fn stamp(cmd: vk::CommandBuffer, qp: vk::QueryPool, k: u32) {
     if qp == vk::QueryPool::null() {
         return;
     }
-    let d = &ctx().device;
-    unsafe {
+    {
         if k == 0 {
-            d.cmd_reset_query_pool(cmd, qp, 0, 2);
+            hal::Cmd::raw(cmd).reset_query_pool(qp, 0, 2);
         }
-        d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, k);
+        hal::Cmd::raw(cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, k);
     }
 }
 
@@ -3454,11 +3453,10 @@ fn upload_barrier(cmd: vk::CommandBuffer, image: vk::Image, first: bool) {
 /// Records an upload's copy of `buf` into `image` (`regions`), with the
 /// barriers around it.
 fn record_upload(cmd: vk::CommandBuffer, image: vk::Image, first: bool, buf: vk::Buffer, regions: &[vk::BufferImageCopy], base: u64) {
-    let c = ctx();
-    unsafe {
+    {
         super::vk::checkpoint(cmd, super::vk::mark::UPLOAD, base);
         upload_barrier(cmd, image, first);
-        c.device.cmd_copy_buffer_to_image(cmd, buf, image, vk::ImageLayout::GENERAL, regions);
+        hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, vk::ImageLayout::GENERAL, regions);
         let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
     }
@@ -4507,13 +4505,13 @@ impl Images {
                 out.push(format!("{base:#x}: no staging buffer"));
                 continue;
             };
-            self.one_shot(|cmd| unsafe {
+            self.one_shot(|cmd| {
                 let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
                 let region = vk::BufferImageCopy::default()
                     .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: layers })
                     .image_extent(vk::Extent3D { width: k.width, height: k.height, depth });
-                c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &[region]);
+                hal::Cmd::raw(cmd).copy_image_to_buffer(image, vk::ImageLayout::GENERAL, buf, &[region]);
                 let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
             });
@@ -4595,7 +4593,6 @@ impl Images {
     /// GPU-written inputs). Returns how many images.
     pub fn fill_at(&mut self, base: u64, value: f32) -> usize {
         let imgs: Vec<(vk::Image, ImageKey)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key)).collect();
-        let c = ctx();
         for (image, k) in &imgs {
             if is_depth(k.format) {
                 continue;
@@ -4603,10 +4600,10 @@ impl Images {
             let layers = if k.ty3d { 1 } else { k.layers };
             let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: k.levels.max(1), base_array_layer: 0, layer_count: layers };
             let color = vk::ClearColorValue { float32: [value; 4] };
-            self.one_shot(|cmd| unsafe {
+            self.one_shot(|cmd| {
                 let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-                c.device.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &color, &[range]);
+                hal::Cmd::raw(cmd).clear_color_image(*image, vk::ImageLayout::GENERAL, &color, &[range]);
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
             });
@@ -4750,15 +4747,14 @@ impl Images {
     pub fn clear_at(&mut self, base: u64) -> usize {
         let images: Vec<(vk::Image, hal::Format)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key.format)).collect();
         for &(image, format) in &images {
-            self.one_shot(|cmd| unsafe {
+            self.one_shot(|cmd| {
                 let range = vk::ImageSubresourceRange { aspect_mask: aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
-                let d = &ctx().device;
                 let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
                 if is_depth(format) {
-                    d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
                 } else if !is_compressed(format) {
-                    d.cmd_clear_color_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
                 }
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
@@ -4769,16 +4765,15 @@ impl Images {
 
     /// Moves a new image to GENERAL and zero-fills it (depth: 0, stencil: 0).
     fn to_general(&mut self, image: vk::Image, format: hal::Format) {
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             let range = vk::ImageSubresourceRange { aspect_mask: aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
             let b = hal::ImageBarrier::new(image, hal::vulkan::from_vk_subresources(range), hal::Layout::Undefined, hal::Layout::General)
                 .access(hal::Access::empty(), hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TOP, hal::Stages::TRANSFER, &[], &[b]);
-            let d = &ctx().device;
             if is_depth(format) {
-                d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+                hal::Cmd::raw(cmd).clear_depth_stencil_image(image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
             } else if !is_compressed(format) {
-                d.cmd_clear_color_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
+                hal::Cmd::raw(cmd).clear_color_image(image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
             }
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
@@ -4958,7 +4953,7 @@ impl Images {
         // it is done (checked runs wait for that part); all on the main queue
         // without a copy queue.
         let on_copy = self.copy_parts();
-        let record_copies = |cmd: vk::CommandBuffer| unsafe {
+        let record_copies = |cmd: vk::CommandBuffer| {
             let mut k = 0;
             while k < copies.len() {
                 let src = copies[k].0;
@@ -4967,7 +4962,7 @@ impl Images {
                     regs.push(copies[k].1);
                     k += 1;
                 }
-                c.device.cmd_copy_buffer(cmd, src, tb, &regs);
+                hal::Cmd::raw(cmd).copy_buffer(src, tb, &regs);
             }
         };
         let record = |cmd: vk::CommandBuffer| unsafe {
@@ -4977,11 +4972,11 @@ impl Images {
                 record_copies(cmd);
             }
             if zero_len > 0 {
-                c.device.cmd_fill_buffer(cmd, lb, zero_at, zero_len, 0);
+                hal::Cmd::raw(cmd).fill_buffer(lb, zero_at, zero_len, 0);
             }
             let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
-            c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+            hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
             let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: vk::WHOLE_SIZE }];
             let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: vk::WHOLE_SIZE }];
             let w = [
@@ -4990,18 +4985,18 @@ impl Images {
             ];
             c.push_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &w);
             for (pc, gx, gy) in &dispatches {
-                c.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
-                c.device.cmd_dispatch(cmd, *gx, *gy, 1);
+                hal::Cmd::raw(cmd).push_constants(pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
+                hal::Cmd::raw(cmd).dispatch(*gx, *gy, 1);
             }
             let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE | hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE | hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[m], &[]);
             if let Some(rb) = rb {
-                c.device.cmd_copy_buffer(cmd, lb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: l_total.max(16) }]);
-                c.device.cmd_copy_buffer(cmd, tb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: rows_bytes, size: t_total.max(256) }]);
+                hal::Cmd::raw(cmd).copy_buffer(lb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: l_total.max(16) }]);
+                hal::Cmd::raw(cmd).copy_buffer(tb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: rows_bytes, size: t_total.max(256) }]);
                 let h = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[h], &[]);
             }
-            c.device.cmd_copy_buffer_to_image(cmd, lb, image, vk::ImageLayout::GENERAL, &regions);
+            hal::Cmd::raw(cmd).copy_buffer_to_image(lb, image, vk::ImageLayout::GENERAL, &regions);
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
         };
@@ -5409,10 +5404,10 @@ impl Images {
             .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
             .image_extent(vk::Extent3D { width: key.width, height: key.height, depth: key.layers });
         let base = t.base;
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             super::vk::checkpoint(cmd, super::vk::mark::UPLOAD, base);
             upload_barrier(cmd, image, first);
-            c.device.cmd_copy_buffer_to_image(cmd, buf, image, vk::ImageLayout::GENERAL, &[region]);
+            hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, vk::ImageLayout::GENERAL, &[region]);
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
         });
@@ -5527,7 +5522,7 @@ impl Images {
             let rb = readback.as_ref().map(|r| r.0);
             let rows_bytes = l_total.max(16);
             let on_copy = self.copy_parts();
-            let record_copies = |cmd: vk::CommandBuffer| unsafe {
+            let record_copies = |cmd: vk::CommandBuffer| {
                 let mut k = 0;
                 while k < copies.len() {
                     let src = copies[k].0;
@@ -5536,7 +5531,7 @@ impl Images {
                         regs.push(copies[k].1);
                         k += 1;
                     }
-                    c.device.cmd_copy_buffer(cmd, src, tb, &regs);
+                    hal::Cmd::raw(cmd).copy_buffer(src, tb, &regs);
                 }
             };
             let base = t.base;
@@ -5549,7 +5544,7 @@ impl Images {
                 }
                 let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
-                c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
                 let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: vk::WHOLE_SIZE }];
                 let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: vk::WHOLE_SIZE }];
                 let w = [
@@ -5558,18 +5553,18 @@ impl Images {
                 ];
                 c.push_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &w);
                 for pc in &dispatches {
-                    c.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
-                    c.device.cmd_dispatch(cmd, gx as u32, gy as u32, 1);
+                    hal::Cmd::raw(cmd).push_constants(pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
+                    hal::Cmd::raw(cmd).dispatch(gx as u32, gy as u32, 1);
                 }
                 let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE | hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE | hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[m], &[]);
                 if let Some(rb) = rb {
-                    c.device.cmd_copy_buffer(cmd, lb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: l_total.max(16) }]);
-                    c.device.cmd_copy_buffer(cmd, tb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: rows_bytes, size: t_total.max(256) }]);
+                    hal::Cmd::raw(cmd).copy_buffer(lb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: l_total.max(16) }]);
+                    hal::Cmd::raw(cmd).copy_buffer(tb, rb, &[vk::BufferCopy { src_offset: 0, dst_offset: rows_bytes, size: t_total.max(256) }]);
                     let h = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[h], &[]);
                 }
-                c.device.cmd_copy_buffer_to_image(cmd, lb, image, vk::ImageLayout::GENERAL, &regions);
+                hal::Cmd::raw(cmd).copy_buffer_to_image(lb, image, vk::ImageLayout::GENERAL, &regions);
                 let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
             };
@@ -5717,8 +5712,7 @@ impl Images {
         self.to_general(image, new_key.format);
         let Some(prev) = self.map_remove(&old) else { return Err("grow_depth: image gone".into()) };
         let aspect = aspects(old.format);
-        self.one_shot(|cmd| unsafe {
-            let d = &ctx().device;
+        self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let regions: Vec<vk::ImageCopy> = (0..old.levels)
@@ -5727,7 +5721,7 @@ impl Images {
                     vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: (old.width >> m).max(1), height: (old.height >> m).max(1), depth: 1 } }
                 })
                 .collect();
-            d.cmd_copy_image(cmd, prev.image, vk::ImageLayout::GENERAL, image, vk::ImageLayout::GENERAL, &regions);
+            hal::Cmd::raw(cmd).copy_image(prev.image, vk::ImageLayout::GENERAL, image, vk::ImageLayout::GENERAL, &regions);
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         });
@@ -6950,15 +6944,14 @@ impl Images {
             let zero = bytes.chunks(4096).all(|c| c.iter().fold(0u8, |a, &x| a | x) == 0);
             let how = if zero {
                 let format = k.format;
-                self.one_shot(|cmd| unsafe {
-                    let d = &ctx().device;
+                self.one_shot(|cmd| {
                     let range = vk::ImageSubresourceRange { aspect_mask: aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
                     let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
                     if is_depth(format) {
-                        d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+                        hal::Cmd::raw(cmd).clear_depth_stencil_image(image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
                     } else {
-                        d.cmd_clear_color_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
+                        hal::Cmd::raw(cmd).clear_color_image(image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
                     }
                     let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
@@ -7511,10 +7504,10 @@ impl Images {
                 );
             }
         }
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &regions);
+            hal::Cmd::raw(cmd).copy_image_to_buffer(image, vk::ImageLayout::GENERAL, buf, &regions);
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
@@ -7549,10 +7542,10 @@ impl Images {
     pub fn read_buffer(&mut self, buf: vk::Buffer, off: u64, len: u64) -> Option<Vec<u8>> {
         let c = ctx();
         let (hb, mem, ptr) = c.host_buffer(len, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-            c.device.cmd_copy_buffer(cmd, buf, hb, &[vk::BufferCopy { src_offset: off, dst_offset: 0, size: len }]);
+            hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[vk::BufferCopy { src_offset: off, dst_offset: 0, size: len }]);
             let hm = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hm], &[]);
         });
@@ -7582,14 +7575,14 @@ impl Images {
         let size = 4 * w as u64 * h as u64;
         let c = ctx();
         let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: layer, layer_count: 1 })
                 .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
                 .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-            c.device.cmd_copy_image_to_buffer(cmd, img, vk::ImageLayout::GENERAL, buf, &[region]);
+            hal::Cmd::raw(cmd).copy_image_to_buffer(img, vk::ImageLayout::GENERAL, buf, &[region]);
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
@@ -7647,7 +7640,7 @@ impl Images {
         }
         let c = ctx();
         let Ok((buf, mem, ptr)) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST) else { return vec!["no staging buffer".into()] };
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             for p in &picks {
@@ -7657,7 +7650,7 @@ impl Images {
                     .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: p.8, layer_count: 1 })
                     .image_offset(vk::Offset3D { x: p.2 as i32, y: p.3 as i32, z: 0 })
                     .image_extent(vk::Extent3D { width: p.4, height: p.5, depth: 1 });
-                c.device.cmd_copy_image_to_buffer(cmd, p.1, vk::ImageLayout::GENERAL, buf, &[region]);
+                hal::Cmd::raw(cmd).copy_image_to_buffer(p.1, vk::ImageLayout::GENERAL, buf, &[region]);
             }
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
@@ -7745,14 +7738,14 @@ impl Images {
         }
         let c = ctx();
         let (buf, mem, ptr) = c.host_buffer(bpp.max(4), vk::BufferUsageFlags::TRANSFER_DST)?;
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 })
                 .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
                 .image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 });
-            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &[region]);
+            hal::Cmd::raw(cmd).copy_image_to_buffer(image, vk::ImageLayout::GENERAL, buf, &[region]);
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
@@ -7789,13 +7782,13 @@ impl Images {
         let size = bpp * width as u64 * height as u64 * depth as u64 * layers as u64;
         let c = ctx();
         let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: layer, layer_count: layers })
                 .image_extent(vk::Extent3D { width, height, depth });
-            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &[region]);
+            hal::Cmd::raw(cmd).copy_image_to_buffer(image, vk::ImageLayout::GENERAL, buf, &[region]);
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
@@ -7844,13 +7837,13 @@ impl Images {
         }
         let c = ctx();
         let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip, base_array_layer: 0, layer_count: 1 })
                 .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &[region]);
+            hal::Cmd::raw(cmd).copy_image_to_buffer(image, vk::ImageLayout::GENERAL, buf, &[region]);
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
@@ -7950,13 +7943,13 @@ impl Images {
         }
         let c = ctx();
         let Ok((buf, mem, ptr)) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST) else { return String::new() };
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
                 .image_extent(vk::Extent3D { width: vw, height: vh, depth: 1 });
-            c.device.cmd_copy_image_to_buffer(cmd, view.0, vk::ImageLayout::GENERAL, buf, &[region]);
+            hal::Cmd::raw(cmd).copy_image_to_buffer(view.0, vk::ImageLayout::GENERAL, buf, &[region]);
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
@@ -8012,13 +8005,13 @@ impl Images {
         }
         let c = ctx();
         let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
-        self.one_shot(|cmd| unsafe {
+        self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip, base_array_layer: 0, layer_count: 1 })
                 .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &[region]);
+            hal::Cmd::raw(cmd).copy_image_to_buffer(image, vk::ImageLayout::GENERAL, buf, &[region]);
             let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });

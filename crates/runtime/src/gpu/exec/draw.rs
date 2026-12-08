@@ -2168,14 +2168,13 @@ impl Exec {
         }
         self.end_rendering();
         let cmd = self.cmd();
-        let c = ctx();
         let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
         let bar = |img: vk::Image, old: hal::Layout, new: hal::Layout| {
             hal::ImageBarrier::new(img, range, old, new).access(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE)
         };
         let all = hal::Stages::ALL;
         let hcmd = hal::Cmd::raw(cmd);
-        unsafe {
+        {
             hcmd.barrier(all, all, &[], &[bar(timg, hal::Layout::Undefined, hal::Layout::TransferDst), bar(cimg, hal::Layout::Undefined, hal::Layout::General)]);
             let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
             let region = vk::ImageBlit {
@@ -2184,7 +2183,7 @@ impl Exec {
                 dst_subresource: sub,
                 dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: otw as i32, y: oth as i32, z: 1 }],
             };
-            c.device.cmd_blit_image(cmd, tile_tex.image, vk::ImageLayout::GENERAL, timg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::NEAREST);
+            hal::Cmd::raw(cmd).blit_image(tile_tex.image, vk::ImageLayout::GENERAL, timg, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::NEAREST);
             hcmd.barrier(all, all, &[], &[bar(timg, hal::Layout::TransferDst, hal::Layout::General)]);
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, bounds, &mut super::PushedSet::default(), true);
             super::push_sgpr_bases(cmd, layout, false, bounds);
@@ -2195,18 +2194,18 @@ impl Exec {
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })];
             let ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: o.0, height: o.1 } }).layer_count(1).color_attachments(&att);
-            c.device.cmd_begin_rendering(cmd, &ri);
+            hal::Cmd::raw(cmd).begin_rendering(&ri);
             // (The title's viewport and scissor scaled to ours: its viewport is flipped, a negative
             // height from the bottom edge, as the port maps the title's.)
             let (fx, fy) = (o.0 as f32 / r.0 as f32, o.1 as f32 / r.1 as f32);
             let svp = vk::Viewport { x: vp.x * fx, y: vp.y * fy, width: vp.width * fx, height: vp.height * fy, min_depth: vp.min_depth, max_depth: vp.max_depth };
-            c.device.cmd_set_viewport(cmd, 0, &[svp]);
+            hal::Cmd::raw(cmd).set_viewport(0, &[svp]);
             let sx = |v: i32| ((v as f32 * fx).round() as i32).clamp(0, o.0 as i32);
             let sy = |v: i32| ((v as f32 * fy).round() as i32).clamp(0, o.1 as i32);
             let (x0, y0, x1, y1) = (sx(sc.0), sy(sc.1), sx(sc.2), sy(sc.3));
-            c.device.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }]);
-            c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance);
-            c.device.cmd_end_rendering(cmd);
+            hal::Cmd::raw(cmd).set_scissor(0, &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }]);
+            hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance);
+            hal::Cmd::raw(cmd).end_rendering();
             hcmd.barrier(all, all, &[hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE)], &[]);
         }
         restore(bounds, &swapped);
@@ -2273,8 +2272,7 @@ impl Exec {
         if let Some(s) = set {
             self.write_set(s, bounds);
         }
-        let c = ctx();
-        unsafe {
+        {
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, bounds, &mut super::PushedSet::default(), true);
             super::push_sgpr_bases(cmd, layout, false, bounds);
             let att = [vk::RenderingAttachmentInfo::default()
@@ -2284,12 +2282,12 @@ impl Exec {
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })];
             let ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: t0.width, height: t0.height } }).layer_count(1).color_attachments(&att);
-            c.device.cmd_begin_rendering(cmd, &ri);
-            c.device.cmd_set_viewport(cmd, 0, &[vp]);
+            hal::Cmd::raw(cmd).begin_rendering(&ri);
+            hal::Cmd::raw(cmd).set_viewport(0, &[vp]);
             let (x0, y0, x1, y1) = sc;
-            c.device.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }]);
-            c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance);
-            c.device.cmd_end_rendering(cmd);
+            hal::Cmd::raw(cmd).set_scissor(0, &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }]);
+            hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance);
+            hal::Cmd::raw(cmd).end_rendering();
         }
         bounds[1].imgs[i].2.image_view = old_view;
         bounds[1].imgs[i].2.image_layout = old_layout;
@@ -2337,14 +2335,13 @@ impl Exec {
             return false;
         }
         let cmd = self.slots[self.cur].cmd;
-        let c = ctx();
-        unsafe {
+        {
             if ih.1 != r.index_off {
                 let ty = if index.1 == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
-                c.device.cmd_bind_index_buffer(cmd, ih.0, ih.1, ty);
+                hal::Cmd::raw(cmd).bind_index_buffer(ih.0, ih.1, ty);
                 r.index_off = ih.1;
             }
-            c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
+            hal::Cmd::raw(cmd).draw_indexed(count, instances, 0, base_vertex, first_instance);
         }
         REPEAT_DRAWS.fetch_add(1, Ordering::Relaxed);
         DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -2363,7 +2360,7 @@ impl Exec {
     pub(super) fn end_rendering(&mut self) {
         if self.rendering.take().is_some() {
             self.pair_ring_n = 0;
-            unsafe { ctx().device.cmd_end_rendering(self.cmd()) };
+            hal::Cmd::raw(self.cmd()).end_rendering();
             self.ops[super::OP_PASS_ENDS] += 1;
             if super::super::tune::skip_barriers() & 1 == 0 {
                 self.barrier();
@@ -2382,7 +2379,7 @@ impl Exec {
         if !super::super::tune::merge_barriers() {
             self.end_rendering();
         } else if self.rendering.take().is_some() {
-            unsafe { ctx().device.cmd_end_rendering(self.cmd()) };
+            hal::Cmd::raw(self.cmd()).end_rendering();
             self.ops[super::OP_PASS_ENDS] += 1;
             MERGED_PASS_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2419,7 +2416,7 @@ impl Exec {
             }
         }
         super::note_vk(super::VK_RENDER_PASSES);
-        unsafe { ctx().device.cmd_begin_rendering(self.cmd(), &ri) };
+        hal::Cmd::raw(self.cmd()).begin_rendering(&ri);
         self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
     }
 
@@ -3697,11 +3694,11 @@ impl Exec {
         let dyn_before = expect.map(|_| self.dyncache.sig());
         let dc = &mut self.dyncache;
         let untimed;
-        unsafe {
+        {
             let rebound = dc.pipeline != pipeline;
             if rebound {
                 super::note_vk(super::VK_GFX_PIPELINES);
-                c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline);
                 dc.pipeline = pipeline;
             }
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, &bounds, &mut dc.pushed[0], rebound);
@@ -3709,7 +3706,7 @@ impl Exec {
             if delta.is_none() {
                 let vpw = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
                 if dc.viewport != Some(vpw) {
-                    c.device.cmd_set_viewport(cmd, 0, &[vp]);
+                    hal::Cmd::raw(cmd).set_viewport(0, &[vp]);
                     dc.viewport = Some(vpw);
                 }
                 let mut sc = vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } };
@@ -3720,7 +3717,7 @@ impl Exec {
                 }
                 let scw = [sc.offset.x, sc.offset.y, sc.extent.width as i32, sc.extent.height as i32];
                 if dc.scissor != Some(scw) {
-                    c.device.cmd_set_scissor(cmd, 0, &[sc]);
+                    hal::Cmd::raw(cmd).set_scissor(0, &[sc]);
                     dc.scissor = Some(scw);
                 }
                 // Depth/stencil clears requested through DB_RENDER_CONTROL.
@@ -3737,7 +3734,7 @@ impl Exec {
                         color_attachment: 0,
                         clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: f32r(reg(0x2802C)), stencil: reg(0x28028) & 0xFF } },
                     };
-                    c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
+                    hal::Cmd::raw(cmd).clear_attachments(&[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
                     if colors.iter().all(Option::is_none) {
                         return Ok(true);
                     }
@@ -3745,11 +3742,11 @@ impl Exec {
                 let mode = reg(0x28814);
                 let cull = hal::CullMode::new(mode & 1 != 0 && !rect, mode & 2 != 0 && !rect);
                 if dc.set(0, cull as u64) {
-                    c.device.cmd_set_cull_mode(cmd, hal::vulkan::cull_mode(cull));
+                    hal::Cmd::raw(cmd).set_cull_mode(hal::vulkan::cull_mode(cull));
                 }
                 let front = if mode & 4 != 0 { hal::FrontFace::Clockwise } else { hal::FrontFace::CounterClockwise };
                 if dc.set(1, front as u64) {
-                    c.device.cmd_set_front_face(cmd, hal::vulkan::front_face(front));
+                    hal::Cmd::raw(cmd).set_front_face(hal::vulkan::front_face(front));
                 }
                 // (A tessellation pipeline's draws are patches, `TESS_PIPELINES`.)
                 let tess = c.bary_tess && TESS_PIPELINES.lock().contains(&vk::Handle::as_raw(pipeline));
@@ -3763,19 +3760,19 @@ impl Exec {
                 let topology = if tess { hal::Topology::PatchList } else { topology };
                 let restart = restart && !tess;
                 if dc.set(2, topology as u64) {
-                    c.device.cmd_set_primitive_topology(cmd, hal::vulkan::topology(topology));
+                    hal::Cmd::raw(cmd).set_primitive_topology(hal::vulkan::topology(topology));
                 }
                 if dc.set(3, restart as u64) {
-                    c.device.cmd_set_primitive_restart_enable(cmd, restart);
+                    hal::Cmd::raw(cmd).set_primitive_restart_enable(restart);
                 }
                 if dc.set(4, 0) {
-                    c.device.cmd_set_rasterizer_discard_enable(cmd, false);
+                    hal::Cmd::raw(cmd).set_rasterizer_discard_enable(false);
                 }
                 if dc.set(5, z_test as u64) {
-                    c.device.cmd_set_depth_test_enable(cmd, z_test);
+                    hal::Cmd::raw(cmd).set_depth_test_enable(z_test);
                 }
                 if dc.set(6, z_write as u64) {
-                    c.device.cmd_set_depth_write_enable(cmd, z_write);
+                    hal::Cmd::raw(cmd).set_depth_write_enable(z_write);
                 }
                 // DS_DEPTH_EQUAL_BIAS=<units> (diagnosis): EQUAL tests without
                 // depth writes pass a little in front of the stored depth instead
@@ -3795,14 +3792,14 @@ impl Exec {
                     None => compare_op(dctl >> 4),
                 };
                 if dc.set(7, zop as u64) {
-                    c.device.cmd_set_depth_compare_op(cmd, hal::vulkan::compare_op(zop));
+                    hal::Cmd::raw(cmd).set_depth_compare_op(hal::vulkan::compare_op(zop));
                 }
                 let eq_bias = eq_bias.filter(|b| b.is_finite());
                 if dc.set(8, 0) {
-                    c.device.cmd_set_depth_bounds_test_enable(cmd, false);
+                    hal::Cmd::raw(cmd).set_depth_bounds_test_enable(false);
                 }
                 if dc.set(9, s_test as u64) {
-                    c.device.cmd_set_stencil_test_enable(cmd, s_test);
+                    hal::Cmd::raw(cmd).set_stencil_test_enable(s_test);
                 }
                 let back = dctl & (1 << 7) != 0;
                 let ffunc = compare_op(dctl >> 8);
@@ -3811,12 +3808,12 @@ impl Exec {
                 let pack = |o: (hal::StencilOp, hal::StencilOp, hal::StencilOp, hal::CompareOp)| (o.0 as u64) | (o.1 as u64) << 16 | (o.2 as u64) << 32 | (o.3 as u64) << 48;
                 let fo = sop(sctl, ffunc);
                 if dc.set(10, pack(fo)) {
-                    c.device.cmd_set_stencil_op(cmd, vk::StencilFaceFlags::FRONT, hal::vulkan::stencil_op(fo.0), hal::vulkan::stencil_op(fo.1), hal::vulkan::stencil_op(fo.2), hal::vulkan::compare_op(fo.3));
+                    hal::Cmd::raw(cmd).set_stencil_op(vk::StencilFaceFlags::FRONT, hal::vulkan::stencil_op(fo.0), hal::vulkan::stencil_op(fo.1), hal::vulkan::stencil_op(fo.2), hal::vulkan::compare_op(fo.3));
                 }
                 let bs = if back { sctl >> 12 } else { sctl };
                 let bo = sop(bs, bfunc);
                 if dc.set(11, pack(bo)) {
-                    c.device.cmd_set_stencil_op(cmd, vk::StencilFaceFlags::BACK, hal::vulkan::stencil_op(bo.0), hal::vulkan::stencil_op(bo.1), hal::vulkan::stencil_op(bo.2), hal::vulkan::compare_op(bo.3));
+                    hal::Cmd::raw(cmd).set_stencil_op(vk::StencilFaceFlags::BACK, hal::vulkan::stencil_op(bo.0), hal::vulkan::stencil_op(bo.1), hal::vulkan::stencil_op(bo.2), hal::vulkan::compare_op(bo.3));
                 }
                 let rb = if back { refm_bf } else { refm };
                 for (slot, face, v) in [
@@ -3824,7 +3821,7 @@ impl Exec {
                     (13, vk::StencilFaceFlags::BACK, rb & 0xFF),
                 ] {
                     if dc.set(slot, v as u64) {
-                        c.device.cmd_set_stencil_reference(cmd, face, v);
+                        hal::Cmd::raw(cmd).set_stencil_reference(face, v);
                     }
                 }
                 for (slot, face, v) in [
@@ -3832,7 +3829,7 @@ impl Exec {
                     (15, vk::StencilFaceFlags::BACK, (rb >> 8) & 0xFF),
                 ] {
                     if dc.set(slot, v as u64) {
-                        c.device.cmd_set_stencil_compare_mask(cmd, face, v);
+                        hal::Cmd::raw(cmd).set_stencil_compare_mask(face, v);
                     }
                 }
                 for (slot, face, v) in [
@@ -3840,7 +3837,7 @@ impl Exec {
                     (17, vk::StencilFaceFlags::BACK, (rb >> 16) & 0xFF),
                 ] {
                     if dc.set(slot, v as u64) {
-                        c.device.cmd_set_stencil_write_mask(cmd, face, v);
+                        hal::Cmd::raw(cmd).set_stencil_write_mask(face, v);
                     }
                 }
                 // PA_SU_SC_MODE_CNTL.POLY_OFFSET_FRONT/BACK_ENABLE with
@@ -3848,7 +3845,7 @@ impl Exec {
                 let poly_offset = mode & (3 << 11) != 0;
                 let bias_on = poly_offset || eq_bias.is_some();
                 if dc.set(18, bias_on as u64) {
-                    c.device.cmd_set_depth_bias_enable(cmd, bias_on);
+                    hal::Cmd::raw(cmd).set_depth_bias_enable(bias_on);
                 }
                 let bias = if let (Some(units), false) = (eq_bias, poly_offset) {
                     Some((if reversed { units } else { -units }, 0.0, 0.0))
@@ -3861,7 +3858,7 @@ impl Exec {
                 if let Some((k, clamp, slope)) = bias {
                     let bw = [k.to_bits(), clamp.to_bits(), slope.to_bits()];
                     if dc.bias != Some(bw) {
-                        c.device.cmd_set_depth_bias(cmd, k, clamp, slope);
+                        hal::Cmd::raw(cmd).set_depth_bias(k, clamp, slope);
                         dc.bias = Some(bw);
                     }
                 }
@@ -3919,11 +3916,11 @@ impl Exec {
                     }
                 }
                 if dc.set(20, 1) {
-                    c.device.cmd_set_line_width(cmd, 1.0);
+                    hal::Cmd::raw(cmd).set_line_width(1.0);
                 }
                 let bc = [reg(0x28414), reg(0x28418), reg(0x2841C), reg(0x28420)];
                 if dc.blend != Some(bc) {
-                    c.device.cmd_set_blend_constants(cmd, &[f32r(bc[0]), f32r(bc[1]), f32r(bc[2]), f32r(bc[3])]);
+                    hal::Cmd::raw(cmd).set_blend_constants(&[f32r(bc[0]), f32r(bc[1]), f32r(bc[2]), f32r(bc[3])]);
                     dc.blend = Some(bc);
                 }
             }
@@ -3946,7 +3943,7 @@ impl Exec {
             untimed = !timed;
             if timed {
                 for k in 0..2 {
-                    c.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, super::STAMPS * ti + k);
+                    hal::Cmd::raw(cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, super::STAMPS * ti + k);
                 }
             }
             // Index buffers: a copy in video memory (the input assembler
@@ -4002,8 +3999,8 @@ impl Exec {
                     super::INDEX_SNAPS.fetch_add(1, Ordering::Relaxed);
                     super::INDEX_SNAP_BYTES.fetch_add(a.count as u64 * size as u64, Ordering::Relaxed);
                     let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
-                    c.device.cmd_bind_index_buffer(cmd, sbuf, soff + sbias, ty);
-                    c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
+                    hal::Cmd::raw(cmd).bind_index_buffer(sbuf, soff + sbias, ty);
+                    hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance);
                 }
                 Some((addr, size)) => {
                     let bytes = a.count as u64 * size as u64;
@@ -4015,15 +4012,15 @@ impl Exec {
                     if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
                         self.submit_after = self.submit_after.max(s);
                     }
-                    c.device.cmd_bind_index_buffer(cmd, buffer, addr - start, ty);
-                    c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
+                    hal::Cmd::raw(cmd).bind_index_buffer(buffer, addr - start, ty);
+                    hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance);
                 }
-                None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
+                None => hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance),
             }
             }
             if timed {
                 for k in 2..4 {
-                    c.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, super::STAMPS * ti + k);
+                    hal::Cmd::raw(cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, super::STAMPS * ti + k);
                 }
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
             } else {
@@ -4476,16 +4473,15 @@ impl Exec {
             table.write((at[0] / 4) as u32);
             table.add(1).write((at[1] / 4) as u32);
             count.write(1);
-            let c = ctx();
             let t = (table_off / 4) as u32;
-            c.device.cmd_push_constants(cmd, layout, super::sgpr_pc_ranges(vk::ShaderStageFlags::VERTEX, true)[0].stage_flags, 0, &t.to_le_bytes());
+            hal::Cmd::raw(cmd).push_constants(layout, super::sgpr_pc_ranges(vk::ShaderStageFlags::VERTEX, true)[0].stage_flags, 0, &t.to_le_bytes());
             match index {
                 Some((b, o, size)) => {
                     let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
-                    c.device.cmd_bind_index_buffer(cmd, b, o, ty);
-                    c.device.cmd_draw_indexed_indirect_count(cmd, ring, args_off, ring, off, max as u32, 20);
+                    hal::Cmd::raw(cmd).bind_index_buffer(b, o, ty);
+                    hal::Cmd::raw(cmd).draw_indexed_indirect_count(ring, args_off, ring, off, max as u32, 20);
                 }
-                None => c.device.cmd_draw_indirect_count(cmd, ring, args_off, ring, off, max as u32, 16),
+                None => hal::Cmd::raw(cmd).draw_indirect_count(ring, args_off, ring, off, max as u32, 16),
             }
             if index.is_some() {
                 // The index binding moved off the draw before's.

@@ -94,10 +94,10 @@ fn table() -> Option<&'static Table> {
                 let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).ok()?[0];
                 let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;
                 c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
-                c.device.cmd_fill_buffer(cmd, buf, 0, vk::WHOLE_SIZE, 0);
+                hal::Cmd::raw(cmd).fill_buffer(buf, 0, vk::WHOLE_SIZE, 0);
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
-                c.device.cmd_update_buffer(cmd, buf, PT_FEEDBACK, &fva.to_le_bytes());
+                hal::Cmd::raw(cmd).update_buffer(buf, PT_FEEDBACK, &fva.to_le_bytes());
                 c.device.end_command_buffer(cmd).ok();
                 if c.submit(cmd, &[], &[], fence).is_ok() {
                     c.device.wait_for_fences(&[fence], true, u64::MAX).ok();
@@ -259,7 +259,7 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 done.clear();
             }
-            c.device.cmd_copy_buffer(cmd, staging, t.buf, std::slice::from_ref(r));
+            hal::Cmd::raw(cmd).copy_buffer(staging, t.buf, std::slice::from_ref(r));
             done.push((a, b));
         }
         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ);
@@ -306,7 +306,7 @@ pub fn read_entry(guest: u64) -> Option<u64> {
         c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-        c.device.cmd_copy_buffer(cmd, t.buf, hb, &[vk::BufferCopy { src_offset: page * 8, dst_offset: 0, size: 8 }]);
+        hal::Cmd::raw(cmd).copy_buffer(t.buf, hb, &[vk::BufferCopy { src_offset: page * 8, dst_offset: 0, size: 8 }]);
         c.device.end_command_buffer(cmd).ok();
         let ok = c.submit(cmd, &[], &[], fence).is_ok() && c.device.wait_for_fences(&[fence], true, 2_000_000_000).is_ok();
         let v = std::ptr::read_volatile(hp as *const u64);
