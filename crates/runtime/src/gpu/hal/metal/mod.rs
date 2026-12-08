@@ -2,6 +2,7 @@
 //! first (`shader`), then devices, resources, command recording and presentation.
 
 pub mod backend;
+pub mod capture;
 pub mod device;
 pub mod format;
 pub mod present;
