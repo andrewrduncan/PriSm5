@@ -2325,7 +2325,7 @@ fn page_hash(base: u64, size: u64, page: usize) -> u64 {
 
 /// The platform tracks no CPU writes to guest memory (macOS: no userfaultfd, and Rosetta 2
 /// cannot recover from the faults mprotect-based tracking raises in AVX stores).
-fn no_write_tracking() -> bool {
+pub(super) fn no_write_tracking() -> bool {
     (cfg!(target_os = "macos") || forced_hash_tracking()) && std::env::var("DS_TEX_SLICE_CHECK").ok().as_deref() != Some("1")
 }
 
