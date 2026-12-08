@@ -159,12 +159,23 @@ static VBLANK_CV: Condvar = Condvar::new();
 /// headers.
 const MOVIE_FPS: u64 = 30;
 
-/// `tune frame_cap`, except while a movie plays: then the movie's own rate whatever the frame
-/// rate limit (uncapped is left the same way, `period_now`), so on the display's grid each movie
-/// frame stays a whole number of refreshes (two at 60 Hz) instead of one or two as frames
-/// landed (the attract movie at ~44 uncapped, the logo at ~85).
+/// Flips the title makes for each movie frame: it flips at every vblank (`sceVideoOutSetFlipRate(0)`)
+/// and Bink, timing playback by the clock, shows each 30 fps frame twice (burst shots of the
+/// attract movie: every frame on two flips in a row, whatever the flip rate).
+const MOVIE_FLIPS_PER_FRAME: u64 = 2;
+
+/// `tune frame_cap`, except while a movie plays: then two flips a movie frame (60 a second)
+/// whatever the frame rate limit (uncapped is left the same way, `period_now`), so on the
+/// display's grid each movie frame stays a whole number of refreshes instead of one or two as
+/// frames landed (the attract movie at ~44 uncapped, the logo at ~85). (The cap was the movie's
+/// own 30 until 2026-12-08: with each frame on two flips the movies played at half speed, their
+/// sound running ahead; the time of a flip's work was 3 ms of the 33 it waited.)
 fn movie_cap() -> u64 {
-    if crate::thread::movie_playing() { MOVIE_FPS } else { crate::gpu::tune::frame_cap() }
+    // `DS_MOVIE_CAP=<flips a second>` (diagnosis): another cap while a movie plays; 0 = none
+    // (the frame rate limit applies).
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let cap = OVERRIDE.get_or_init(|| std::env::var("DS_MOVIE_CAP").ok().and_then(|v| v.parse().ok())).unwrap_or(MOVIE_FPS * MOVIE_FLIPS_PER_FRAME);
+    if cap > 0 && crate::thread::movie_playing() { cap } else { crate::gpu::tune::frame_cap() }
 }
 
 fn vblank_thread() {
@@ -424,6 +435,7 @@ fn vblank_thread() {
                 }
                 crate::gpu::FRAMES.store(p.count, std::sync::atomic::Ordering::Relaxed);
                 crate::gpu::pacing::note_flip(p.count as u64, p.process_time);
+                latency::shown();
                 flipped = Some(p.count);
                 FLIP_CV.notify_all();
             }
@@ -513,6 +525,7 @@ pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
 
 /// The GPU work before a reserved flip completed: it may be shown.
 pub fn commit_flip(ticket: u64) {
+    latency::mark(1);
     let mut g = PORT.lock();
     if let Some(p) = g.as_mut() {
         if let Some(f) = p.pending.iter_mut().find(|f| f.ticket == ticket) {
@@ -1042,5 +1055,52 @@ mod load_shot_tests {
         assert_eq!(super::load_offset(2400, 2700, &[300, 600]), Some(300));
         assert_eq!(super::load_offset(2400, 300, &[300, 600]), None);
         assert_eq!(super::load_offset(2400, 2701, &[300, 600]), None);
+    }
+}
+
+/// `DS_FLIP_LATENCY=1` (diagnosis): where a frame's time goes with two display buffers: the
+/// graphics queue's wait for a buffer to leave the screen passing (`mark(0)`), the frame's flip
+/// committed (its GPU work done, `mark(1)`) and shown at a vblank (`shown`); every 120 flips the
+/// spans' medians and 90th percentiles are logged.
+pub mod latency {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static AT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static SPANS: parking_lot::Mutex<[Vec<u64>; 3]> = parking_lot::Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_FLIP_LATENCY").ok().as_deref() == Some("1"))
+    }
+    pub fn mark(k: usize) {
+        if on() {
+            AT[k].store(crate::hle::kernel::time::process_time_us(), Relaxed);
+        }
+    }
+    pub fn shown() {
+        if !on() {
+            return;
+        }
+        let now = crate::hle::kernel::time::process_time_us();
+        let (safe, ready, last_shown) = (AT[0].load(Relaxed), AT[1].load(Relaxed), AT[2].swap(now, Relaxed));
+        let mut g = SPANS.lock();
+        // shown -> safe pass (the queue resuming), safe pass -> committed, committed -> shown.
+        if last_shown > 0 && safe >= last_shown {
+            g[0].push(safe - last_shown);
+        }
+        if ready >= safe && safe > 0 {
+            g[1].push(ready - safe);
+        }
+        if now >= ready && ready > 0 {
+            g[2].push(now - ready);
+        }
+        if g[2].len() >= 120 {
+            let f = |v: &mut Vec<u64>| {
+                v.sort_unstable();
+                let r = if v.is_empty() { "-".into() } else { format!("p50 {:.1} p90 {:.1} ms (n {})", v[v.len() / 2] as f64 / 1e3, v[v.len() * 9 / 10] as f64 / 1e3, v.len()) };
+                v.clear();
+                r
+            };
+            let [a, b, c] = &mut *g;
+            crate::info!("flip latency: shown->buffer free wait passed {}; ->frame committed {}; ->shown {}", f(a), f(b), f(c));
+        }
     }
 }
