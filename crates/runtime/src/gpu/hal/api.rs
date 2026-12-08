@@ -144,6 +144,31 @@ pub struct Caps {
     pub sparse: bool,
     /// Timestamp queries reset from the host (`GpuBackend::host_reset_queries`).
     pub host_query_reset: bool,
+    /// Translations declare maximal reconvergence (the device honours it).
+    pub max_reconvergence: bool,
+    /// Float widths whose NaN, infinity and signed zero translations declare preserved (bit 0:
+    /// 16, bit 1: 32, bit 2: 64; only with bit 1 is preservation on).
+    pub nan_preserve_widths: u32,
+    /// Partitioned subgroup operations (NV_shader_subgroup_partitioned).
+    pub subgroup_partitioned: bool,
+    /// The subgroup modes were checked on this device (`vk::subgroup_modes_checked`).
+    pub subgroup_modes_checked: bool,
+}
+
+impl Caps {
+    /// NaN, infinity and signed-zero preservation is declared (32-bit floats).
+    pub fn nan_preserve(&self) -> bool {
+        self.nan_preserve_widths & 2 != 0
+    }
+}
+
+/// Which device and driver: what compiled pipelines and prepared stores are valid for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Identity {
+    pub name: String,
+    pub driver: u64,
+    /// The driver's pipeline-cache identity (stores of another are stale).
+    pub cache_uuid: [u8; 16],
 }
 
 /// What a backend provides. Associated functions only: a backend's device is a process-wide
@@ -156,6 +181,11 @@ pub trait Backend: Sized + 'static {
     type ImageView: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
     type Sampler: Copy + Eq + std::hash::Hash + Default + std::fmt::Debug + Send + Sync;
 
+    /// Opens the device (idempotent): before anything else is made.
+    fn init() -> Result<(), String>;
+    /// Whether the device is open.
+    fn ready() -> bool;
+    fn identity() -> Identity;
     fn caps() -> Caps;
     fn format_caps(f: Format) -> FormatCaps;
 
@@ -239,6 +269,20 @@ pub fn import_guest(ptr: u64, size: u64, usage: BufUsage) -> Result<(Buffer, Mem
 #[inline]
 pub fn caps() -> Caps {
     super::B::caps()
+}
+
+/// Opens the GPU device (`Backend::init`).
+pub fn init() -> Result<(), String> {
+    super::B::init()
+}
+
+/// Whether the GPU device is open.
+pub fn ready() -> bool {
+    super::B::ready()
+}
+
+pub fn identity() -> Identity {
+    super::B::identity()
 }
 
 /// Frees a buffer made by any of the above. A mapped buffer's mapping goes with it (Vulkan
