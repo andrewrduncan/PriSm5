@@ -60,7 +60,7 @@ pub struct HomeBuf {
 
 impl Drop for HomeBuf {
     fn drop(&mut self) {
-        super::vk::note_gpu_freed(self.buf);
+        hal::note_gpu_freed(self.buf);
         unsafe {
             ctx().device.destroy_buffer(self.buf, None);
             ctx().device.free_tracked(self.mem, None);
@@ -794,7 +794,7 @@ pub fn create(base: u64, size: u64) -> bool {
 fn create_with(b: u64, n: u64, watched: bool, args: bool, what: &str) -> bool {
     let e = b + n;
     // An eighth of the device's budget at most (BUDGET on a 24 GB GPU).
-    if n > MAX || USED.load(Ordering::Relaxed) + n > super::vk::budget_share(8, BUDGET) {
+    if n > MAX || USED.load(Ordering::Relaxed) + n > hal::budget_share(8, BUDGET) {
         return false;
     }
     let mut g = super::lockstat::HOMES.lock(&HOMES);
@@ -804,7 +804,7 @@ fn create_with(b: u64, n: u64, watched: bool, args: bool, what: &str) -> bool {
     let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDEX | hal::BufUsage::INDIRECT | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
     let (buf, mem) = match hal::device_buffer_addressed(n, usage) {
         Ok((buf, mem, va)) => {
-            super::vk::note_gpu_range(buf, va, n, || format!("home {b:#x}+{n:#x}"));
+            hal::note_gpu_range(buf, va, n, || format!("home {b:#x}+{n:#x}"));
             (buf, mem)
         }
         Err(e) => {

@@ -505,6 +505,26 @@ pub trait GpuBackend: super::Backend {
 
     fn write_timestamp(cmd: Self::Cmd, pool: Self::QueryPool, index: u32);
 
+    // ---- memory: the budget the core's caches and fallbacks plan by, and fault-report names ----
+    /// Bytes of GPU memory the game may use (video memory, or the working set on unified memory).
+    fn card_size() -> u64;
+    /// Of that, what is free now.
+    fn card_room() -> u64;
+    /// 1/div of the budget, at most `max`.
+    fn budget_share(div: u64, max: u64) -> u64;
+    /// Images may go to host memory when GPU memory is full (discrete GPUs).
+    fn system_fallback() -> bool;
+    /// Host memory can take `size` more bytes of such images.
+    fn system_can_take(size: u64) -> bool;
+    /// Partially resident images are available.
+    fn sparse_images() -> bool;
+    /// One line each: memory heaps, allocation gate, host fallback, owners (status reports).
+    fn memory_lines() -> [String; 4];
+    /// GPU address ranges named in fault reports.
+    fn note_gpu_range(buf: Self::Buffer, va: u64, size: u64, what: &dyn Fn() -> String);
+    fn note_gpu_dropped(buf: Self::Buffer);
+    fn note_gpu_freed(buf: Self::Buffer);
+
     // ---- diagnostics: named ranges of the recorded work, GPU checkpoints read after a loss ----
     fn labels_on() -> bool;
     fn label_begin(cmd: Self::Cmd, name: &str);

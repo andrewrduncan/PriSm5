@@ -553,6 +553,36 @@ impl GpuBackend for Vulkan {
     fn write_timestamp(cmd: vk::CommandBuffer, pool: vk::QueryPool, index: u32) {
         unsafe { ctx().device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, index) };
     }
+    fn card_size() -> u64 {
+        crate::gpu::vk::card_size()
+    }
+    fn card_room() -> u64 {
+        crate::gpu::vk::card_room()
+    }
+    fn budget_share(div: u64, max: u64) -> u64 {
+        crate::gpu::vk::budget_share(div, max)
+    }
+    fn system_fallback() -> bool {
+        crate::gpu::vk::system_fallback()
+    }
+    fn system_can_take(size: u64) -> bool {
+        crate::gpu::vk::system_can_take(size)
+    }
+    fn sparse_images() -> bool {
+        crate::gpu::vk::sparse_images()
+    }
+    fn memory_lines() -> [String; 4] {
+        [crate::gpu::vk::ctx_heaps(), crate::gpu::vk::gate_line(), crate::gpu::vk::system_line(), crate::gpu::vk::mem_owners_line()]
+    }
+    fn note_gpu_range(buf: vk::Buffer, va: u64, size: u64, what: &dyn Fn() -> String) {
+        crate::gpu::vk::note_gpu_range(buf, va, size, what)
+    }
+    fn note_gpu_dropped(buf: vk::Buffer) {
+        crate::gpu::vk::note_gpu_dropped(buf)
+    }
+    fn note_gpu_freed(buf: vk::Buffer) {
+        crate::gpu::vk::note_gpu_freed(buf)
+    }
     fn labels_on() -> bool {
         crate::gpu::vk::labels_on()
     }

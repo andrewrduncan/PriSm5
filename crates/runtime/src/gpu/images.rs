@@ -1643,12 +1643,12 @@ const BIG_IMAGE_TINY: u64 = 8 << 20;
 
 /// Whether `key` is such an image on such a card (`SMALL_CARD`, with the fallback on).
 fn big_on_small_card(key: &ImageKey) -> bool {
-    if !super::vk::system_fallback() {
+    if !hal::system_fallback() {
         return false;
     }
     // (The room the process has, not the heap's size alone: a 6 GB card's heap is past the line,
     // its room is not; issue #27.)
-    let card = super::vk::card_room();
+    let card = hal::card_room();
     let line = if card < TINY_CARD { BIG_IMAGE_TINY } else if card < SMALL_CARD { BIG_IMAGE } else { return false };
     // (Block-compressed formats: `texel_bytes` is a 4x4 block's; until the pre-release review of
     // 2026-11-22 afternoon a texel was counted as a block, every BC texture 16 times its size.)
@@ -1699,7 +1699,7 @@ impl Drop for TextureAlloc {
 /// in 0.1.9 rather than slowing every frame from system memory for its lifetime (the review of
 /// 2026-12-02); textures there have their own fallbacks and the mirror its imports.
 pub fn past_budget_to_system() -> bool {
-    TEXTURE_ALLOC.with(|t| t.get()) || super::vk::card_room() < SMALL_CARD
+    TEXTURE_ALLOC.with(|t| t.get()) || hal::card_room() < SMALL_CARD
 }
 
 /// Whether the cached image of `key` was made without its top level (`TOP_OUT`).
@@ -1724,10 +1724,10 @@ fn top_out_wanted(key: &ImageKey) -> bool {
         Some("1") => Some(true),
         _ => None,
     });
-    if mode == Some(false) || !super::vk::sparse_images() || !super::vk::system_fallback() {
+    if mode == Some(false) || !hal::sparse_images() || !hal::system_fallback() {
         return false;
     }
-    if mode != Some(true) && super::vk::card_room() >= SMALL_CARD {
+    if mode != Some(true) && hal::card_room() >= SMALL_CARD {
         return false;
     }
     is_compressed(key.format) && !key.ty3d && key.levels >= 2 && key.width.max(key.height) >= TOP_OUT_MIN && !KEEP_WHOLE.lock().as_ref().is_some_and(|s| s.contains(key))
@@ -1841,7 +1841,7 @@ pub fn over_budget_line(used: u64, budget: u64) -> String {
         mib(rest),
         super::vk::GATE_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
         super::vk::GATE_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
-        super::vk::mem_owners_line(),
+        hal::memory_status_lines()[3],
     )
 }
 
@@ -1916,7 +1916,7 @@ pub fn maybe_evict() {
     if margin != 0 {
         if let Some(others) = crate::hostload::others_vram() {
             // (The card as the choices made by its size see it: `DS_SIM_VRAM_MIB`'s smaller one.)
-            let heap = super::vk::card_size();
+            let heap = hal::card_size();
             let floor = budget / 100 * OTHERS_FLOOR_PCT;
             let taken = others_taken(others, used, heap, margin, floor);
             // (Each change of whether the count is taken, at most every 10 s.)
@@ -4119,7 +4119,7 @@ impl Images {
                 c.device.destroy_image(image, None);
                 return Ok(None);
             }
-            let big = at >= if super::vk::card_room() < TINY_CARD { BIG_IMAGE_TINY } else { BIG_IMAGE };
+            let big = at >= if hal::card_room() < TINY_CARD { BIG_IMAGE_TINY } else { BIG_IMAGE };
             let mreq = vk::MemoryRequirements { size: at, alignment: block, memory_type_bits: req.memory_type_bits };
             let mem = match super::slab::alloc(mreq, true, true, pressure || big) {
                 Ok(m) => m,
@@ -4174,7 +4174,7 @@ impl Images {
             if TOP_OUT_STATS[0].fetch_add(1, Relaxed) == 0 {
                 crate::info!(
                     "images: this card's room ({} MiB) is small: block-compressed textures of {TOP_OUT_MIN} texels or more a side are made without their top level, drawn from their second (issue #27; the first: {}x{}x{} {:?}, {} of {} KiB)",
-                    super::vk::card_room() >> 20,
+                    hal::card_room() >> 20,
                     key.width,
                     key.height,
                     layers,
@@ -6712,7 +6712,7 @@ impl Images {
         // memory never holds those, so a re-upload after eviction would lose them, as evicting the
         // images the GPU wrote lost 4-2's architecture, 2026-10-19. Added 2026-11-22 small hours;
         // the 7 GB tours could not measure it either way: TRIED.md.)
-        let demote = under_pressure() && super::vk::system_can_take(1 << 20);
+        let demote = under_pressure() && hal::system_can_take(1 << 20);
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
