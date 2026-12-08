@@ -2337,6 +2337,9 @@ pub fn shutting_down() -> bool {
 /// Stops command-processor waits (process shutdown).
 pub fn shutdown() {
     SHUTDOWN.store(true, Ordering::SeqCst);
+    // (The Metal pipeline store's last pipelines, written now rather than lost.)
+    #[cfg(gpu_metal)]
+    hal::metal::store::flush_if_open();
 }
 
 /// Queue id of the graphics (DCB) queue; compute queues use their Agc ids.

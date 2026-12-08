@@ -447,6 +447,14 @@ pub fn set_read_only() {
     READ_ONLY.store(true, Ordering::Relaxed);
 }
 
+/// Writes what the store holds now, if it was opened (process exit: the writer thread's last
+/// two seconds would otherwise wait for the next run).
+pub fn flush_if_open() {
+    if let Some(s) = GLOBAL.get() {
+        s.flush();
+    }
+}
+
 /// The process's store (in memory only before `set_dir`), and its writer thread.
 pub fn global() -> &'static Store {
     GLOBAL.get_or_init(|| {
