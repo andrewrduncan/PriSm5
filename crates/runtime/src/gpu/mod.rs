@@ -57,7 +57,11 @@ pub mod tune {
         Tunable { name: "pre_max", env: "DS_PRE_MAX", default: 8 << 20, value: AtomicU64::new(UNSET) },
         Tunable { name: "scratch_writes", env: "DS_SCRATCH_WRITES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "trace_sync", env: "DS_TRACE_SYNC_N", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "homes", env: "DS_HOMES", default: 1, value: AtomicU64::new(UNSET) },
+        // (Off on Metal: the CPU and GPU share one memory there, so a home's video-memory copy
+        // only costs; without write watching each check compared whole homes with their
+        // snapshots: ~40 GiB in 70 s of the attract movie on the graphics queue's thread, its
+        // flips at 18 ms, 60 Hz missed and the movie slower than its sound. Off: 3 ms a flip.)
+        Tunable { name: "homes", env: "DS_HOMES", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "reg_vars", env: "DS_REG_VARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "map_ranges", env: "DS_MAP_RANGES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "pre_cs", env: "DS_PRE_CS", default: 1, value: AtomicU64::new(UNSET) },
