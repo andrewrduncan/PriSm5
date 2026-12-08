@@ -20,4 +20,7 @@ pub use sync::*;
 pub mod vulkan;
 pub use vulkan as backend;
 
+#[cfg(target_os = "macos")]
+pub mod metal;
+
 pub use backend::Cmd;

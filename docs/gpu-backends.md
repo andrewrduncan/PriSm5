@@ -161,8 +161,13 @@ meaningful to Vulkan and a no-op on Metal.
 - **Recording:** `hal::CmdList` (today's `defer::Op` made neutral) is replayed into encoders at submit
   time. Seeing the whole list first lets the backend place encoder boundaries and barriers exactly,
   and avoids encoding on the game's threads.
-- **Bindings:** the translator's flat binding numbers map to argument-table slots. Buffers bind by
-  GPU address, textures by `MTLResourceID`. Push constants become a small inline buffer.
+- **Bindings:** one argument buffer per stage per draw (`gpu::hal::metal::shader`), written
+  directly by the CPU: buffers as GPU addresses, textures and samplers as `gpuResourceID`s, 8
+  bytes per descriptor. Written that way the members sit in declaration order, not at their
+  `[[id]]` (measured), so the layout is the stage's set-0 bindings in binding order, given to
+  SPIRV-Cross as ids in that order with every declared resource kept. A vertex/mesh stage and a
+  pixel stage declare different resources, hence one buffer each. Push constants go in
+  `[[buffer(1)]]` (`setBytes`). Checked against Metal's reflection for every captured stage.
 - **Memory:** guest memory is imported as no-copy shared `MTLBuffer`s (unified memory: the GPU uses
   the game's pages in place). Device-local, host and BAR kinds are all shared or private
   `MTLBuffer`s, since Apple silicon has one memory pool.
