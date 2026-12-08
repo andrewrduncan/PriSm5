@@ -57,6 +57,7 @@ pub use state::*;
 pub use sync::*;
 
 pub mod vulkan;
+mod vulkan_gpu;
 pub use vulkan as backend;
 /// The selected backend (`Backend` implementation).
 pub type B = backend::Vulkan;

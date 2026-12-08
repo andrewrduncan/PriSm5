@@ -1,0 +1,508 @@
+//! The Vulkan backend's pipelines, commands and submission (`hal::GpuBackend`).
+//!
+//! Each operation converts its neutral parameters one for one and calls through
+//! `vk::ctx().device`, whose command functions the deferred recorder may have replaced: recording
+//! through here is recorded and replayed exactly like the core's own calls.
+
+use super::vulkan::{Vulkan, access, aspects, blend_factor, blend_op, compare_op, cull_mode, descriptor_type, filter, format, front_face, image_barrier, layout, memory_barrier, stages, stencil_face, stencil_op, subresources, topology};
+use super::*;
+use ash::vk;
+
+fn ctx() -> &'static crate::gpu::vk::Ctx {
+    crate::gpu::vk::ctx()
+}
+
+pub fn shader_stages(s: ShaderStages) -> vk::ShaderStageFlags {
+    let mut f = vk::ShaderStageFlags::empty();
+    if s.contains(ShaderStages::VERTEX) {
+        f |= vk::ShaderStageFlags::VERTEX;
+    }
+    if s.contains(ShaderStages::FRAGMENT) {
+        f |= vk::ShaderStageFlags::FRAGMENT;
+    }
+    if s.contains(ShaderStages::COMPUTE) {
+        f |= vk::ShaderStageFlags::COMPUTE;
+    }
+    if s.contains(ShaderStages::MESH) {
+        f |= vk::ShaderStageFlags::MESH_EXT;
+    }
+    f
+}
+
+pub const fn bind_point(b: BindPoint) -> vk::PipelineBindPoint {
+    match b {
+        BindPoint::Graphics => vk::PipelineBindPoint::GRAPHICS,
+        BindPoint::Compute => vk::PipelineBindPoint::COMPUTE,
+    }
+}
+
+pub fn clear_color(c: ClearColor) -> vk::ClearColorValue {
+    match c {
+        ClearColor::Float(f) => vk::ClearColorValue { float32: f },
+        ClearColor::Uint(u) => vk::ClearColorValue { uint32: u },
+        ClearColor::Sint(i) => vk::ClearColorValue { int32: i },
+    }
+}
+
+const fn load_op(l: LoadOp) -> vk::AttachmentLoadOp {
+    match l {
+        LoadOp::Load => vk::AttachmentLoadOp::LOAD,
+        LoadOp::Clear => vk::AttachmentLoadOp::CLEAR,
+        LoadOp::DontCare => vk::AttachmentLoadOp::DONT_CARE,
+    }
+}
+
+pub fn rect(r: Rect) -> vk::Rect2D {
+    vk::Rect2D { offset: vk::Offset2D { x: r.x, y: r.y }, extent: vk::Extent2D { width: r.width, height: r.height } }
+}
+
+fn offset3(o: [i32; 3]) -> vk::Offset3D {
+    vk::Offset3D { x: o[0], y: o[1], z: o[2] }
+}
+
+fn extent3(e: [u32; 3]) -> vk::Extent3D {
+    vk::Extent3D { width: e[0], height: e[1], depth: e[2] }
+}
+
+fn layers(a: Aspects, level: u32, base: u32, n: u32) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers { aspect_mask: aspects(a), mip_level: level, base_array_layer: base, layer_count: n }
+}
+
+pub fn buffer_image_copy(r: &BufferImageCopy) -> vk::BufferImageCopy {
+    vk::BufferImageCopy {
+        buffer_offset: r.buffer_offset,
+        buffer_row_length: r.row_length,
+        buffer_image_height: r.image_height,
+        image_subresource: layers(r.aspects, r.level, r.base_layer, r.layers),
+        image_offset: offset3(r.offset),
+        image_extent: extent3(r.extent),
+    }
+}
+
+/// Up to 16 items converted on the stack (no allocation for the usual few regions).
+fn small<T: Copy, U: Copy + Default>(items: &[T], f: impl Fn(&T) -> U, use_: impl FnOnce(&[U])) {
+    const N: usize = 16;
+    if items.len() <= N {
+        let mut a = [U::default(); N];
+        for (d, s) in a.iter_mut().zip(items) {
+            *d = f(s);
+        }
+        use_(&a[..items.len()]);
+    } else {
+        let v: Vec<U> = items.iter().map(f).collect();
+        use_(&v);
+    }
+}
+
+fn write(set: vk::DescriptorSet, buffers: &[(u32, DescKind, vk::DescriptorBufferInfo)], images: &[(u32, DescKind, &[vk::DescriptorImageInfo])]) -> Vec<vk::WriteDescriptorSet<'static>> {
+    let mut w = Vec::with_capacity(buffers.len() + images.len());
+    for (b, k, info) in buffers {
+        w.push(vk::WriteDescriptorSet { dst_set: set, dst_binding: *b, descriptor_count: 1, descriptor_type: descriptor_type(*k), p_buffer_info: info, ..Default::default() });
+    }
+    for (b, k, infos) in images {
+        w.push(vk::WriteDescriptorSet { dst_set: set, dst_binding: *b, descriptor_count: infos.len() as u32, descriptor_type: descriptor_type(*k), p_image_info: infos.as_ptr(), ..Default::default() });
+    }
+    w
+}
+
+impl GpuBackend for Vulkan {
+    type BindLayout = vk::DescriptorSetLayout;
+    type PipelineLayout = vk::PipelineLayout;
+    type Pipeline = vk::Pipeline;
+    type Cmd = vk::CommandBuffer;
+    type CmdPool = vk::CommandPool;
+    type Fence = vk::Fence;
+    type Timeline = vk::Semaphore;
+    type QueryPool = vk::QueryPool;
+    type DescPool = vk::DescriptorPool;
+    type DescSet = vk::DescriptorSet;
+    type BufferRange = vk::DescriptorBufferInfo;
+    type ImageBinding = vk::DescriptorImageInfo;
+
+    fn buffer_range(buf: vk::Buffer, offset: u64, range: u64) -> vk::DescriptorBufferInfo {
+        vk::DescriptorBufferInfo { buffer: buf, offset, range }
+    }
+    fn image_binding(view: vk::ImageView) -> vk::DescriptorImageInfo {
+        super::vulkan::image_binding(view)
+    }
+    fn sampler_binding(sampler: vk::Sampler) -> vk::DescriptorImageInfo {
+        super::vulkan::sampler_binding(sampler)
+    }
+
+    // ---- pipelines ----
+    fn create_bind_layout(bindings: &[BindingDesc], push: bool) -> Result<vk::DescriptorSetLayout, String> {
+        let b: Vec<vk::DescriptorSetLayoutBinding> = bindings.iter().map(|b| vk::DescriptorSetLayoutBinding::default().binding(b.binding).descriptor_type(descriptor_type(b.kind)).descriptor_count(b.count).stage_flags(shader_stages(b.stages))).collect();
+        let flags = if push { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR } else { vk::DescriptorSetLayoutCreateFlags::empty() };
+        unsafe { ctx().device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&b), None) }.map_err(|e| format!("set layout: {e}"))
+    }
+    fn destroy_bind_layout(l: vk::DescriptorSetLayout) {
+        unsafe { ctx().device.destroy_descriptor_set_layout(l, None) };
+    }
+    fn create_pipeline_layout(set: vk::DescriptorSetLayout, push_constants: &[PushRange]) -> Result<vk::PipelineLayout, String> {
+        let ranges: Vec<vk::PushConstantRange> = push_constants.iter().map(|r| vk::PushConstantRange { stage_flags: shader_stages(r.stages), offset: r.offset, size: r.size }).collect();
+        let sets = [set];
+        unsafe { ctx().device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None) }.map_err(|e| format!("pipeline layout: {e}"))
+    }
+    fn destroy_pipeline_layout(l: vk::PipelineLayout) {
+        unsafe { ctx().device.destroy_pipeline_layout(l, None) };
+    }
+    fn create_compute_pipeline(d: &ComputeDesc<vk::PipelineLayout>) -> Result<vk::Pipeline, String> {
+        let c = ctx();
+        unsafe {
+            let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(d.spirv), None).map_err(|e| format!("shader module: {e}"))?;
+            let mut req32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+            let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            if d.subgroup32 && c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
+                stage = stage.push_next(&mut req32);
+            }
+            let flags = if d.dispatch_base { vk::PipelineCreateFlags::DISPATCH_BASE } else { vk::PipelineCreateFlags::empty() };
+            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(d.layout).flags(flags);
+            let r = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
+            c.device.destroy_shader_module(module, None);
+            r.map(|p| p[0]).map_err(|(_, e)| format!("compute pipeline: {e}"))
+        }
+    }
+    fn create_graphics_pipeline(_d: &GfxDesc<vk::PipelineLayout>) -> Result<vk::Pipeline, String> {
+        // The core builds graphics pipelines itself (exec/draw.rs `graphics_pipeline`, with its
+        // pipeline cache); that path moves here with step 8 of docs/gpu-backends.md.
+        Err("Vulkan graphics pipelines are built by exec/draw.rs until step 8".into())
+    }
+    fn destroy_pipeline(p: vk::Pipeline) {
+        unsafe { ctx().device.destroy_pipeline(p, None) };
+    }
+
+    // ---- descriptor sets ----
+    fn create_desc_pool(max_sets: u32, per_kind: &[(DescKind, u32)]) -> Result<vk::DescriptorPool, String> {
+        let sizes: Vec<vk::DescriptorPoolSize> = per_kind.iter().map(|&(k, n)| vk::DescriptorPoolSize { ty: descriptor_type(k), descriptor_count: n }).collect();
+        unsafe { ctx().device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(max_sets).pool_sizes(&sizes), None) }.map_err(|e| format!("descriptor pool: {e}"))
+    }
+    fn destroy_desc_pool(p: vk::DescriptorPool) {
+        unsafe { ctx().device.destroy_descriptor_pool(p, None) };
+    }
+    fn reset_desc_pool(p: vk::DescriptorPool) {
+        unsafe { ctx().device.reset_descriptor_pool(p, vk::DescriptorPoolResetFlags::empty()) }.ok();
+    }
+    fn allocate_set(p: vk::DescriptorPool, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet, String> {
+        let layouts = [layout];
+        unsafe { ctx().device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(p).set_layouts(&layouts)) }.map(|v| v[0]).map_err(|e| format!("descriptor set: {e}"))
+    }
+    fn write_set(set: vk::DescriptorSet, buffers: &[(u32, DescKind, vk::DescriptorBufferInfo)], images: &[(u32, DescKind, &[vk::DescriptorImageInfo])]) {
+        let w = write(set, buffers, images);
+        unsafe { ctx().device.update_descriptor_sets(&w, &[]) };
+    }
+
+    // ---- command buffers ----
+    fn create_cmd_pool(queue: Queue) -> Result<vk::CommandPool, String> {
+        let c = ctx();
+        let family = match queue {
+            Queue::Main => c.queue_family,
+            Queue::Copy => c.copy.as_ref().map_or(c.queue_family, |q| q.family),
+            Queue::Compute => c.compute.as_ref().map_or(c.queue_family, |q| q.family),
+        };
+        let ci = vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        unsafe { c.device.create_command_pool(&ci, None) }.map_err(|e| format!("command pool: {e}"))
+    }
+    fn destroy_cmd_pool(p: vk::CommandPool) {
+        unsafe { ctx().device.destroy_command_pool(p, None) };
+    }
+    fn reset_cmd_pool(p: vk::CommandPool) {
+        unsafe { ctx().device.reset_command_pool(p, vk::CommandPoolResetFlags::empty()) }.ok();
+    }
+    fn allocate_cmds(p: vk::CommandPool, n: u32) -> Result<Vec<vk::CommandBuffer>, String> {
+        let ai = vk::CommandBufferAllocateInfo::default().command_pool(p).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(n);
+        unsafe { ctx().device.allocate_command_buffers(&ai) }.map_err(|e| format!("command buffers: {e}"))
+    }
+    fn free_cmds(p: vk::CommandPool, cmds: &[vk::CommandBuffer]) {
+        unsafe { ctx().device.free_command_buffers(p, cmds) };
+    }
+    fn begin(cmd: vk::CommandBuffer, once: bool) -> Result<(), String> {
+        let flags = if once { vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT } else { vk::CommandBufferUsageFlags::empty() };
+        unsafe { ctx().device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(flags)) }.map_err(|e| format!("begin: {e}"))
+    }
+    fn end(cmd: vk::CommandBuffer) -> Result<(), String> {
+        unsafe { ctx().device.end_command_buffer(cmd) }.map_err(|e| format!("end: {e}"))
+    }
+    fn reset(cmd: vk::CommandBuffer) -> Result<(), String> {
+        unsafe { ctx().device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()) }.map_err(|e| format!("reset: {e}"))
+    }
+
+    // ---- synchronisation ----
+    fn create_fence(signalled: bool) -> Result<vk::Fence, String> {
+        let flags = if signalled { vk::FenceCreateFlags::SIGNALED } else { vk::FenceCreateFlags::empty() };
+        unsafe { ctx().device.create_fence(&vk::FenceCreateInfo::default().flags(flags), None) }.map_err(|e| format!("fence: {e}"))
+    }
+    fn destroy_fence(f: vk::Fence) {
+        unsafe { ctx().device.destroy_fence(f, None) };
+    }
+    fn reset_fence(f: vk::Fence) {
+        unsafe { ctx().device.reset_fences(&[f]) }.ok();
+    }
+    fn fence_done(f: vk::Fence) -> bool {
+        unsafe { ctx().device.get_fence_status(f) }.unwrap_or(true)
+    }
+    fn wait_fence(f: vk::Fence, timeout_ns: u64) -> Result<bool, String> {
+        match unsafe { ctx().device.wait_for_fences(&[f], true, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(e) => Err(format!("fence wait: {e}")),
+        }
+    }
+    fn create_timeline(initial: u64) -> Result<vk::Semaphore, String> {
+        let mut ti = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(initial);
+        unsafe { ctx().device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ti), None) }.map_err(|e| format!("timeline: {e}"))
+    }
+    fn destroy_timeline(t: vk::Semaphore) {
+        unsafe { ctx().device.destroy_semaphore(t, None) };
+    }
+    fn timeline_value(t: vk::Semaphore) -> u64 {
+        unsafe { ctx().device.get_semaphore_counter_value(t) }.unwrap_or(0)
+    }
+    fn signal_timeline(t: vk::Semaphore, v: u64) -> Result<(), String> {
+        unsafe { ctx().device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(t).value(v)) }.map_err(|e| format!("signal: {e}"))
+    }
+    fn wait_timeline(t: vk::Semaphore, v: u64, timeout_ns: u64) -> Result<bool, String> {
+        let s = [t];
+        let vs = [v];
+        match unsafe { ctx().device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&vs), timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(e) => Err(format!("timeline wait: {e}")),
+        }
+    }
+    fn submit(queue: Queue, cmds: &[vk::CommandBuffer], waits: &[(vk::Semaphore, u64, Wait)], signals: &[(vk::Semaphore, u64)], fence: Option<vk::Fence>) -> Result<(), String> {
+        let c = ctx();
+        let w: Vec<(vk::Semaphore, u64, vk::PipelineStageFlags2)> = waits.iter().map(|&(s, v, k)| (s, v, if k == Wait::Transfer { vk::PipelineStageFlags2::TRANSFER } else { vk::PipelineStageFlags2::ALL_COMMANDS })).collect();
+        let (on_copy, on_compute) = (queue == Queue::Copy && c.copy.is_some(), queue == Queue::Compute && c.compute.is_some());
+        c.submit_timeline_on(on_copy, on_compute, cmds, &w, signals, fence.unwrap_or_default())
+    }
+
+    // ---- timestamps ----
+    fn create_query_pool(n: u32) -> Result<vk::QueryPool, String> {
+        unsafe { ctx().device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(n), None) }.map_err(|e| format!("query pool: {e}"))
+    }
+    fn destroy_query_pool(p: vk::QueryPool) {
+        unsafe { ctx().device.destroy_query_pool(p, None) };
+    }
+    fn query_results(p: vk::QueryPool, first: u32, n: u32) -> Vec<Option<u64>> {
+        let c = ctx();
+        let mut raw = vec![[0u64; 2]; n as usize];
+        let ok = unsafe { c.device.get_query_pool_results(p, first, &mut raw, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) };
+        let ns = c.limits.timestamp_period as f64;
+        raw.iter().map(|&[t, avail]| (ok.is_ok() && avail != 0).then(|| (t as f64 * ns) as u64)).collect()
+    }
+
+    // ---- recording ----
+    fn barrier(cmd: vk::CommandBuffer, src: Stages, dst: Stages, memory: &[MemoryBarrier], images: &[ImageBarrier<vk::Image>]) {
+        let _ = (memory_barrier, image_barrier, access, layout);
+        super::vulkan::Cmd::raw(cmd).barrier(src, dst, memory, images);
+    }
+    fn copy_buffer(cmd: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, regions: &[BufferCopy]) {
+        small(regions, |r| vk::BufferCopy { src_offset: r.src_offset, dst_offset: r.dst_offset, size: r.size }, |v| unsafe { ctx().device.cmd_copy_buffer(cmd, src, dst, v) });
+    }
+    fn fill_buffer(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64, size: u64, value: u32) {
+        unsafe { ctx().device.cmd_fill_buffer(cmd, buf, offset, size, value) };
+    }
+    fn update_buffer(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64, data: &[u8]) {
+        unsafe { ctx().device.cmd_update_buffer(cmd, buf, offset, data) };
+    }
+    fn copy_buffer_to_image(cmd: vk::CommandBuffer, src: vk::Buffer, dst: vk::Image, l: Layout, regions: &[BufferImageCopy]) {
+        small(regions, buffer_image_copy, |v| unsafe { ctx().device.cmd_copy_buffer_to_image(cmd, src, dst, layout(l), v) });
+    }
+    fn copy_image_to_buffer(cmd: vk::CommandBuffer, src: vk::Image, l: Layout, dst: vk::Buffer, regions: &[BufferImageCopy]) {
+        small(regions, buffer_image_copy, |v| unsafe { ctx().device.cmd_copy_image_to_buffer(cmd, src, layout(l), dst, v) });
+    }
+    fn copy_image(cmd: vk::CommandBuffer, src: vk::Image, sl: Layout, dst: vk::Image, dl: Layout, regions: &[ImageCopy]) {
+        let f = |r: &ImageCopy| vk::ImageCopy {
+            src_subresource: layers(r.aspects, r.src_level, r.src_base_layer, r.layers),
+            src_offset: offset3(r.src_offset),
+            dst_subresource: layers(r.aspects, r.dst_level, r.dst_base_layer, r.layers),
+            dst_offset: offset3(r.dst_offset),
+            extent: extent3(r.extent),
+        };
+        small(regions, f, |v| unsafe { ctx().device.cmd_copy_image(cmd, src, layout(sl), dst, layout(dl), v) });
+    }
+    fn blit_image(cmd: vk::CommandBuffer, src: vk::Image, sl: Layout, dst: vk::Image, dl: Layout, regions: &[ImageBlit], f: Filter) {
+        let conv = |r: &ImageBlit| vk::ImageBlit {
+            src_subresource: layers(r.aspects, r.src_level, r.src_base_layer, r.layers),
+            src_offsets: [offset3(r.src[0]), offset3(r.src[1])],
+            dst_subresource: layers(r.aspects, r.dst_level, r.dst_base_layer, r.layers),
+            dst_offsets: [offset3(r.dst[0]), offset3(r.dst[1])],
+        };
+        small(regions, conv, |v| unsafe { ctx().device.cmd_blit_image(cmd, src, layout(sl), dst, layout(dl), v, filter(f)) });
+    }
+    fn clear_color_image(cmd: vk::CommandBuffer, image: vk::Image, l: Layout, value: ClearColor, ranges: &[Subresources]) {
+        let v = clear_color(value);
+        small(ranges, |r| subresources(*r), |rs| unsafe { ctx().device.cmd_clear_color_image(cmd, image, layout(l), &v, rs) });
+    }
+    fn clear_depth_stencil_image(cmd: vk::CommandBuffer, image: vk::Image, l: Layout, depth: f32, stencil: u32, ranges: &[Subresources]) {
+        let v = vk::ClearDepthStencilValue { depth, stencil };
+        small(ranges, |r| subresources(*r), |rs| unsafe { ctx().device.cmd_clear_depth_stencil_image(cmd, image, layout(l), &v, rs) });
+    }
+
+    fn bind_pipeline(cmd: vk::CommandBuffer, at: BindPoint, p: vk::Pipeline) {
+        unsafe { ctx().device.cmd_bind_pipeline(cmd, bind_point(at), p) };
+    }
+    fn bind_set(cmd: vk::CommandBuffer, at: BindPoint, l: vk::PipelineLayout, set: vk::DescriptorSet) {
+        unsafe { ctx().device.cmd_bind_descriptor_sets(cmd, bind_point(at), l, 0, &[set], &[]) };
+    }
+    fn push_bindings(cmd: vk::CommandBuffer, at: BindPoint, l: vk::PipelineLayout, buffers: &[(u32, DescKind, vk::DescriptorBufferInfo)], images: &[(u32, DescKind, &[vk::DescriptorImageInfo])]) {
+        let w = write(vk::DescriptorSet::null(), buffers, images);
+        unsafe { ctx().push_descriptors(cmd, bind_point(at), l, 0, &w) };
+    }
+    fn push_constants(cmd: vk::CommandBuffer, l: vk::PipelineLayout, s: ShaderStages, offset: u32, data: &[u8]) {
+        unsafe { ctx().device.cmd_push_constants(cmd, l, shader_stages(s), offset, data) };
+    }
+
+    fn dispatch(cmd: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+        unsafe { ctx().device.cmd_dispatch(cmd, x, y, z) };
+    }
+    fn dispatch_base(cmd: vk::CommandBuffer, base: [u32; 3], count: [u32; 3]) {
+        unsafe { ctx().device.cmd_dispatch_base(cmd, base[0], base[1], base[2], count[0], count[1], count[2]) };
+    }
+    fn dispatch_indirect(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64) {
+        unsafe { ctx().device.cmd_dispatch_indirect(cmd, buf, offset) };
+    }
+
+    fn begin_rendering(cmd: vk::CommandBuffer, d: &RenderingDesc<vk::ImageView>) {
+        let colors: Vec<vk::RenderingAttachmentInfo> = d
+            .colors
+            .iter()
+            .map(|a| match a {
+                Some(a) => vk::RenderingAttachmentInfo::default()
+                    .image_view(a.view)
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .load_op(load_op(a.load))
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue { color: clear_color(a.clear) }),
+                None => vk::RenderingAttachmentInfo::default(),
+            })
+            .collect();
+        let depth = d.depth.map(|a| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(a.view)
+                .image_layout(vk::ImageLayout::GENERAL)
+                .load_op(load_op(a.load))
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: a.clear_depth, stencil: a.clear_stencil } })
+        });
+        let mut ri = vk::RenderingInfo::default().render_area(rect(d.area)).layer_count(1).color_attachments(&colors);
+        if let Some(da) = depth.as_ref() {
+            ri = ri.depth_attachment(da);
+            if d.depth.is_some_and(|a| a.stencil) {
+                ri = ri.stencil_attachment(da);
+            }
+        }
+        unsafe { ctx().device.cmd_begin_rendering(cmd, &ri) };
+    }
+    fn end_rendering(cmd: vk::CommandBuffer) {
+        unsafe { ctx().device.cmd_end_rendering(cmd) };
+    }
+    fn clear_attachments(cmd: vk::CommandBuffer, clears: &[ClearAttachment], rects: &[Rect]) {
+        let a: Vec<vk::ClearAttachment> = clears
+            .iter()
+            .map(|c| match *c {
+                ClearAttachment::Color { index, value } => vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: index, clear_value: vk::ClearValue { color: clear_color(value) } },
+                ClearAttachment::Depth(d) => vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::DEPTH, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: d, stencil: 0 } } },
+                ClearAttachment::Stencil(s) => vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::STENCIL, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: s } } },
+                ClearAttachment::DepthStencil(d, s) => vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL, color_attachment: 0, clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: d, stencil: s } } },
+            })
+            .collect();
+        let r: Vec<vk::ClearRect> = rects.iter().map(|&x| vk::ClearRect { rect: rect(x), base_array_layer: 0, layer_count: 1 }).collect();
+        unsafe { ctx().device.cmd_clear_attachments(cmd, &a, &r) };
+    }
+    fn set_viewport(cmd: vk::CommandBuffer, v: Viewport) {
+        unsafe { ctx().device.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: v.x, y: v.y, width: v.width, height: v.height, min_depth: v.min_depth, max_depth: v.max_depth }]) };
+    }
+    fn set_scissor(cmd: vk::CommandBuffer, r: Rect) {
+        unsafe { ctx().device.cmd_set_scissor(cmd, 0, &[rect(r)]) };
+    }
+    fn set_cull_mode(cmd: vk::CommandBuffer, c: CullMode) {
+        unsafe { ctx().device.cmd_set_cull_mode(cmd, cull_mode(c)) };
+    }
+    fn set_front_face(cmd: vk::CommandBuffer, f: FrontFace) {
+        unsafe { ctx().device.cmd_set_front_face(cmd, front_face(f)) };
+    }
+    fn set_topology(cmd: vk::CommandBuffer, t: Topology) {
+        unsafe { ctx().device.cmd_set_primitive_topology(cmd, topology(t)) };
+    }
+    fn set_primitive_restart(cmd: vk::CommandBuffer, on: bool) {
+        unsafe { ctx().device.cmd_set_primitive_restart_enable(cmd, on) };
+    }
+    fn set_rasterizer_discard(cmd: vk::CommandBuffer, on: bool) {
+        unsafe { ctx().device.cmd_set_rasterizer_discard_enable(cmd, on) };
+    }
+    fn set_depth_test(cmd: vk::CommandBuffer, on: bool) {
+        unsafe { ctx().device.cmd_set_depth_test_enable(cmd, on) };
+    }
+    fn set_depth_write(cmd: vk::CommandBuffer, on: bool) {
+        unsafe { ctx().device.cmd_set_depth_write_enable(cmd, on) };
+    }
+    fn set_depth_compare(cmd: vk::CommandBuffer, op: CompareOp) {
+        unsafe { ctx().device.cmd_set_depth_compare_op(cmd, compare_op(op)) };
+    }
+    fn set_depth_bias(cmd: vk::CommandBuffer, on: bool, constant: f32, clamp: f32, slope: f32) {
+        unsafe {
+            ctx().device.cmd_set_depth_bias_enable(cmd, on);
+            if on {
+                ctx().device.cmd_set_depth_bias(cmd, constant, clamp, slope);
+            }
+        }
+    }
+    fn set_depth_bounds(cmd: vk::CommandBuffer, on: bool, min: f32, max: f32) {
+        unsafe {
+            ctx().device.cmd_set_depth_bounds_test_enable(cmd, on);
+            if on {
+                ctx().device.cmd_set_depth_bounds(cmd, min, max);
+            }
+        }
+    }
+    fn set_stencil_test(cmd: vk::CommandBuffer, on: bool) {
+        unsafe { ctx().device.cmd_set_stencil_test_enable(cmd, on) };
+    }
+    fn set_stencil_op(cmd: vk::CommandBuffer, face: StencilFace, fail: StencilOp, pass: StencilOp, depth_fail: StencilOp, compare: CompareOp) {
+        unsafe { ctx().device.cmd_set_stencil_op(cmd, stencil_face(face), stencil_op(fail), stencil_op(pass), stencil_op(depth_fail), compare_op(compare)) };
+    }
+    fn set_stencil_masks(cmd: vk::CommandBuffer, face: StencilFace, compare_mask: u32, write_mask: u32, reference: u32) {
+        let f = stencil_face(face);
+        unsafe {
+            ctx().device.cmd_set_stencil_compare_mask(cmd, f, compare_mask);
+            ctx().device.cmd_set_stencil_write_mask(cmd, f, write_mask);
+            ctx().device.cmd_set_stencil_reference(cmd, f, reference);
+        }
+    }
+    fn set_blend_constants(cmd: vk::CommandBuffer, c: [f32; 4]) {
+        unsafe { ctx().device.cmd_set_blend_constants(cmd, &c) };
+    }
+    fn set_line_width(cmd: vk::CommandBuffer, w: f32) {
+        unsafe { ctx().device.cmd_set_line_width(cmd, w) };
+    }
+
+    fn bind_index_buffer(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64, ty: IndexType) {
+        unsafe { ctx().device.cmd_bind_index_buffer(cmd, buf, offset, if ty == IndexType::U16 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 }) };
+    }
+    fn draw(cmd: vk::CommandBuffer, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+        unsafe { ctx().device.cmd_draw(cmd, vertices, instances, first_vertex, first_instance) };
+    }
+    fn draw_indexed(cmd: vk::CommandBuffer, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
+        unsafe { ctx().device.cmd_draw_indexed(cmd, indices, instances, first_index, vertex_offset, first_instance) };
+    }
+    fn draw_indirect(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count: u32, stride: u32) {
+        unsafe { ctx().device.cmd_draw_indirect(cmd, buf, offset, count, stride) };
+    }
+    fn draw_indexed_indirect(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count: u32, stride: u32) {
+        unsafe { ctx().device.cmd_draw_indexed_indirect(cmd, buf, offset, count, stride) };
+    }
+    fn draw_indirect_count(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count_buf: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
+        unsafe { ctx().device.cmd_draw_indirect_count(cmd, buf, offset, count_buf, count_offset, max, stride) };
+    }
+    fn draw_indexed_indirect_count(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count_buf: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
+        unsafe { ctx().device.cmd_draw_indexed_indirect_count(cmd, buf, offset, count_buf, count_offset, max, stride) };
+    }
+
+    fn write_timestamp(cmd: vk::CommandBuffer, pool: vk::QueryPool, index: u32) {
+        unsafe { ctx().device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, index) };
+    }
+    fn reset_queries(cmd: vk::CommandBuffer, pool: vk::QueryPool, first: u32, n: u32) {
+        unsafe { ctx().device.cmd_reset_query_pool(cmd, pool, first, n) };
+    }
+}
