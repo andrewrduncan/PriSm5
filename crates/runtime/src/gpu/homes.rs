@@ -37,6 +37,7 @@
 //! CPU rewrites those records at level loads (4-2 drew without boulders when
 //! partly covered pages were left out).
 
+use crate::gpu::hal;
 use crate::gpu::vk::FreeTracked as _;
 use super::ranges::Ranges;
 use super::vk::ctx;
@@ -800,8 +801,8 @@ fn create_with(b: u64, n: u64, watched: bool, args: bool, what: &str) -> bool {
     if g.iter().any(|h| h.base < e && b < h.base + h.size) {
         return false;
     }
-    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-    let (buf, mem) = match ctx().device_buffer_addressed(n, usage) {
+    let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDEX | hal::BufUsage::INDIRECT | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+    let (buf, mem) = match hal::device_buffer_addressed(n, usage) {
         Ok((buf, mem, va)) => {
             super::vk::note_gpu_range(buf, va, n, || format!("home {b:#x}+{n:#x}"));
             (buf, mem)

@@ -1330,7 +1330,7 @@ pub struct Image {
     /// Views by (format, type, base mip, mips, base layer, layers, swizzle,
     /// usage: 0 sampled, 1 storage, 2 attachment). Usage is part of the key:
     /// a view created for one usage is not valid for another.
-    views: HashMap<(hal::Format, vk::ImageViewType, u32, u32, u32, u32, [u8; 4], u32), vk::ImageView>,
+    views: HashMap<(hal::Format, hal::ViewDim, u32, u32, u32, u32, [u8; 4], u32), vk::ImageView>,
     /// Written by the GPU: guest memory is no longer its source.
     pub gpu_written: bool,
     /// Write-tracking region of the guest bytes the upload came from.
@@ -2164,7 +2164,7 @@ fn staging_take(size: u64) -> Result<Staging, String> {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(k) = staging_class(size) else {
         STAGING_STATS[2].fetch_add(1, Relaxed);
-        let (buf, mem, ptr) = ctx().host_buffer(size.max(4), vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let (buf, mem, ptr) = hal::host_buffer(size.max(4), hal::BufUsage::TRANSFER_SRC)?;
         return Ok(Staging { buf, mem, ptr, cap: size.max(4) });
     };
     let hit = {
@@ -2181,7 +2181,7 @@ fn staging_take(size: u64) -> Result<Staging, String> {
         return Ok(Staging { buf, mem, ptr: ptr as *mut u8, cap: 64 << 10 << k });
     }
     STAGING_STATS[1].fetch_add(1, Relaxed);
-    let (buf, mem, ptr) = ctx().host_buffer(64 << 10 << k, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    let (buf, mem, ptr) = hal::host_buffer(64 << 10 << k, hal::BufUsage::TRANSFER_SRC)?;
     if let Some(p) = STAGING_POOL.lock().as_mut() {
         p.owned.insert(mem, (k, ptr as usize));
     }
@@ -2620,7 +2620,7 @@ pub struct Images {
     /// Images reported for buffer writes covering only part of them.
     partial_seen: super::fx::Set<u64>,
     /// Zero images for unused image table entries, by view type.
-    dummies: HashMap<vk::ImageViewType, vk::ImageView>,
+    dummies: HashMap<hal::ViewDim, vk::ImageView>,
     /// Depth images grown (status line).
     pub depth_grows: u64,
     /// Bases of R32 float / R16 unorm images bound as storage: compute
@@ -4216,93 +4216,34 @@ impl Images {
     }
 
     fn create_inner(&mut self, key: ImageKey, system_first: bool) -> Result<(vk::Image, super::slab::Mem, u64), String> {
-        let c = ctx();
-        let props = unsafe { c.instance.get_physical_device_format_properties(c.pdev, hal::vulkan::format(key.format)) };
-        let f = props.optimal_tiling_features;
-        let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
-        if f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-            usage |= vk::ImageUsageFlags::SAMPLED;
+        use hal::Backend;
+        // Every use the format supports, for whatever binds the image later.
+        let caps = hal::B::format_caps(key.format);
+        let mut usage = hal::ImageUsage::TRANSFER_DST | hal::ImageUsage::TRANSFER_SRC;
+        if caps.contains(hal::FormatCaps::SAMPLED) {
+            usage |= hal::ImageUsage::SAMPLED;
         }
-        if !is_depth(key.format) {
-            let sprops = unsafe { c.instance.get_physical_device_format_properties(c.pdev, hal::vulkan::format(storage_format(key.format))) };
-            if sprops.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
-                usage |= vk::ImageUsageFlags::STORAGE;
-            }
+        if !is_depth(key.format) && hal::B::format_caps(storage_format(key.format)).contains(hal::FormatCaps::STORAGE) {
+            usage |= hal::ImageUsage::STORAGE;
         }
-        if f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        if caps.contains(hal::FormatCaps::COLOR_TARGET) {
+            usage |= hal::ImageUsage::COLOR_TARGET;
         }
-        if f.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
-            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        if caps.contains(hal::FormatCaps::DEPTH_TARGET) {
+            usage |= hal::ImageUsage::DEPTH_TARGET;
         }
-        let mut flags = if is_depth(key.format) { vk::ImageCreateFlags::empty() } else { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE };
-        if key.cube && key.layers % 6 == 0 {
-            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
-        }
-        let (ty, extent, layers) = if key.ty3d {
-            (vk::ImageType::TYPE_3D, vk::Extent3D { width: key.width, height: key.height, depth: key.layers }, 1)
-        } else {
-            (vk::ImageType::TYPE_2D, vk::Extent3D { width: key.width, height: key.height, depth: 1 }, key.layers)
+        let d = hal::ImageDesc {
+            format: key.format,
+            dim: if key.ty3d { hal::ImageDim::D3 } else { hal::ImageDim::D2 },
+            width: key.width,
+            height: key.height,
+            depth_or_layers: key.layers,
+            levels: key.levels,
+            usage,
+            cube: key.cube && key.layers % 6 == 0,
+            mutable_format: !is_depth(key.format),
         };
-        let ci = vk::ImageCreateInfo::default()
-            .flags(flags)
-            .image_type(ty)
-            .format(hal::vulkan::format(key.format))
-            .extent(extent)
-            .mip_levels(key.levels)
-            .array_layers(layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        // Shared with the compute family's queue when it exists (ordered
-        // async compute: its batches sample and store images in GENERAL
-        // layout as the main queue's do).
-        let fams = [c.queue_family, c.compute.as_ref().map_or(c.queue_family, |q| q.family)];
-        let ci = if c.compute.is_some() { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&fams) } else { ci };
-        // (Inside the refusal window after a failed allocation, `vk::gate_refuses`, an image whose
-        // smallest possible size (half a byte a texel, one level) would be refused is not made:
-        // while memory was out every draw sampling a texture not made yet tried again.)
-        // (With the system-memory fallback such an image is made there, unless the fallback
-        // refused moments ago too: `vk::system_refusing`.)
-        let least = (key.width as u64 * key.height as u64 * key.layers.max(1) as u64) / 2;
-        if least >= 64 << 10 && (super::vk::system_refusing(least) || super::vk::images_lack_system_type()) && super::vk::gate_refuses(least) {
-            return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", key.width, key.height, key.layers, key.format));
-        }
-        unsafe {
-            let t0 = std::time::Instant::now();
-            let image = c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage {key:?}: {e}"))?;
-            // (Whether the driver requires or prefers the image in an allocation of its own.)
-            let mut ded = vk::MemoryDedicatedRequirements::default();
-            let mut req2 = vk::MemoryRequirements2::default().push_next(&mut ded);
-            c.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut req2);
-            let req = req2.memory_requirements;
-            c.note_image_bits(req.memory_type_bits);
-            let (requires, prefers) = (ded.requires_dedicated_allocation != 0, ded.prefers_dedicated_allocation != 0);
-            let t1 = std::time::Instant::now();
-            // (The image destroyed when its memory fails: until 2026-11-21 night each failure left
-            // its VkImage behind, and while memory was out every draw sampling a texture not made
-            // yet failed again.)
-            let mem = match super::slab::alloc(req, requires, prefers, system_first) {
-                Ok(m) => m,
-                Err(e) => {
-                    c.device.destroy_image(image, None);
-                    return Err(e);
-                }
-            };
-            let t2 = std::time::Instant::now();
-            if let Err(e) = c.device.bind_image_memory(image, mem.memory, mem.offset) {
-                c.device.destroy_image(image, None);
-                super::slab::free(mem);
-                return Err(format!("bind image: {e}"));
-            }
-            // (Its parts: the image, the memory's allocation, the bind.)
-            super::hitch::note_since(super::hitch::Kind::Upload, t0, || {
-                let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-                format!("image creation {}x{} ({} MiB; create {:.1}, allocate {:.1}, bind {:.1} ms)", key.width, key.height, req.size >> 20, ms(t1 - t0), ms(t2 - t1), ms(t2.elapsed()))
-            });
-            Ok((image, mem, req.size))
-        }
+        hal::B::create_image(&d, system_first).map_err(|e| format!("{e} ({key:?})"))
     }
 
     /// Recycles the uploads the GPU completed (in submission order); with
@@ -4501,7 +4442,7 @@ impl Images {
             let slice = if bc1 { bpp * k.width.div_ceil(4) as u64 * k.height.div_ceil(4) as u64 } else { bpp * k.width as u64 * k.height as u64 };
             let size = slice * (layers * depth) as u64;
             let c = ctx();
-            let Ok((buf, mem, ptr)) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST) else {
+            let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else {
                 out.push(format!("{base:#x}: no staging buffer"));
                 continue;
             };
@@ -4788,10 +4729,10 @@ impl Images {
         if let Some(i) = self.detile_free.iter().enumerate().filter(|(_, b)| b.2 >= size).min_by_key(|(_, b)| b.2).map(|(i, _)| i) {
             return Ok(self.detile_free.swap_remove(i));
         }
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
         let cap = if size > DETILE_KEEP { size } else { size.next_power_of_two().clamp(1 << 20, DETILE_KEEP) };
         let t0 = std::time::Instant::now();
-        let (b, m) = ctx().device_buffer(cap, usage)?;
+        let (b, m) = hal::device_buffer(cap, usage)?;
         super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("a new GPU detiling buffer of {} MiB", cap >> 20));
         GPU_DETILE[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok((b, m, cap))
@@ -4935,7 +4876,7 @@ impl Images {
         let (tb, lb) = (tbuf.0, lbuf.0);
         // (Rows, then the tiled bytes.)
         let readback = if gpu_detile_check() {
-            match c.host_buffer(l_total.max(16) + t_total.max(256), vk::BufferUsageFlags::TRANSFER_DST) {
+            match hal::host_buffer(l_total.max(16) + t_total.max(256), hal::BufUsage::TRANSFER_DST) {
                 Ok(r) => Some(r),
                 Err(e) => {
                     self.release_detile(vec![tbuf, lbuf]);
@@ -5397,7 +5338,7 @@ impl Images {
         // Detiled straight into the staging buffer (no intermediate copy).
         let c = ctx();
         let len = lay.width as usize * lay.height as usize * lay.depth as usize * (1usize << el);
-        let (buf, mem, ptr) = c.host_buffer(len.max(4) as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let (buf, mem, ptr) = hal::host_buffer(len.max(4) as u64, hal::BufUsage::TRANSFER_SRC)?;
         lay.detile_into(src, unsafe { std::slice::from_raw_parts_mut(ptr, len) });
         drop(readers);
         let region = vk::BufferImageCopy::default()
@@ -5509,7 +5450,7 @@ impl Images {
             let (tb, lb) = (tbuf.0, lbuf.0);
             // (`DS_GPU_DETILE_CHECK=1`: the rows, then the tiled bytes, read back.)
             let readback = if check {
-                match c.host_buffer(l_total.max(16) + t_total.max(256), vk::BufferUsageFlags::TRANSFER_DST) {
+                match hal::host_buffer(l_total.max(16) + t_total.max(256), hal::BufUsage::TRANSFER_DST) {
                     Ok(r) => Some(r),
                     Err(e) => {
                         self.release_detile(vec![tbuf, lbuf]);
@@ -5636,11 +5577,11 @@ impl Images {
     pub fn dummy_view(&mut self, dim: rdna::translate::ImageDim) -> Result<vk::ImageView, String> {
         use rdna::translate::ImageDim as D;
         let (vt, layers, ty3d) = match dim {
-            D::D1 | D::D2 | D::D2Msaa => (vk::ImageViewType::TYPE_2D, 1, false),
-            D::D1Array | D::D2Array | D::D2MsaaArray => (vk::ImageViewType::TYPE_2D_ARRAY, 1, false),
-            D::Cube => (vk::ImageViewType::CUBE, 6, false),
-            D::CubeArray => (vk::ImageViewType::CUBE_ARRAY, 6, false),
-            D::D3 | D::D3OrD2 => (vk::ImageViewType::TYPE_3D, 1, true),
+            D::D1 | D::D2 | D::D2Msaa => (hal::ViewDim::D2, 1, false),
+            D::D1Array | D::D2Array | D::D2MsaaArray => (hal::ViewDim::D2Array, 1, false),
+            D::Cube => (hal::ViewDim::Cube, 6, false),
+            D::CubeArray => (hal::ViewDim::CubeArray, 6, false),
+            D::D3 | D::D3OrD2 => (hal::ViewDim::D3, 1, true),
         };
         if let Some(&v) = self.dummies.get(&vt) {
             return Ok(v);
@@ -5648,12 +5589,16 @@ impl Images {
         let key = ImageKey { base: 0, format: hal::Format::R8G8B8A8_UNORM, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
         let (image, _, _) = self.create(key)?;
         self.to_general(image, key.format);
-        let ci = vk::ImageViewCreateInfo::default()
-            .image(image)
-            .view_type(vt)
-            .format(hal::vulkan::format(key.format))
-            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: if ty3d { 1 } else { layers } });
-        let v = unsafe { ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("dummy view {vt:?}: {e}"))?;
+        use hal::Backend;
+        let d = hal::ViewDesc {
+            format: key.format,
+            dim: vt,
+            swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+            range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: if ty3d { 1 } else { layers } },
+            usage: hal::ViewUsage::Any,
+            min_lod: 0.0,
+        };
+        let v = hal::B::create_view(image, &d).map_err(|e| format!("dummy view {vt:?}: {e}"))?;
         self.dummies.insert(vt, v);
         Ok(v)
     }
@@ -7409,19 +7354,21 @@ impl Images {
         img.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         let mip = s.mip.min(img.key.levels - 1);
         let layer = if img.key.ty3d { 0 } else { s.slice.min(img.key.layers - 1) };
-        let vkey = (s.format, vk::ImageViewType::TYPE_2D, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u32);
+        let vkey = (s.format, hal::ViewDim::D2, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u32);
         let view = match img.views.get(&vkey) {
             Some(&v) => v,
             None => {
+                use hal::Backend;
                 let depth = is_depth(s.format);
-                let ci = vk::ImageViewCreateInfo::default()
-                    .image(img.image)
-                    .view_type(if img.key.ty3d { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D })
-                    .format(hal::vulkan::format(s.format))
-                    .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspects(s.format), base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: 1 });
-                let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if depth { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT });
-                let ci = if depth { ci } else { ci.push_next(&mut usage) };
-                let v = unsafe { ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("attachment view {vkey:?}: {e}"))?;
+                let d = hal::ViewDesc {
+                    format: s.format,
+                    dim: if img.key.ty3d { hal::ViewDim::D2Array } else { hal::ViewDim::D2 },
+                    swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+                    range: hal::Subresources { aspects: s.format.aspects(), base_level: mip, levels: 1, base_layer: layer, layers: 1 },
+                    usage: if depth { hal::ViewUsage::Any } else { hal::ViewUsage::ColorTarget },
+                    min_lod: 0.0,
+                };
+                let v = hal::B::create_view(img.image, &d).map_err(|e| format!("attachment view {vkey:?}: {e}"))?;
                 img.views.insert(vkey, v);
                 v
             }
@@ -7490,7 +7437,7 @@ impl Images {
         let per_layer = row_bytes * rows.len() as u64;
         let size = per_layer * layers as u64;
         let c = ctx();
-        let Ok((buf, mem, ptr)) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST) else { return "no staging buffer".into() };
+        let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else { return "no staging buffer".into() };
         let aspect = if is_depth(k.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         let mut regions = Vec::with_capacity(rows.len() * layers as usize);
         for l in 0..layers {
@@ -7541,7 +7488,7 @@ impl Images {
     /// after the work submitted before.
     pub fn read_buffer(&mut self, buf: vk::Buffer, off: u64, len: u64) -> Option<Vec<u8>> {
         let c = ctx();
-        let (hb, mem, ptr) = c.host_buffer(len, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
+        let (hb, mem, ptr) = hal::host_buffer(len, hal::BufUsage::TRANSFER_DST).ok()?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
@@ -7574,7 +7521,7 @@ impl Images {
         let y = ((v.clamp(0.0, 1.0) * k.height as f32) as u32).saturating_sub(h / 2).min(k.height - h);
         let size = 4 * w as u64 * h as u64;
         let c = ctx();
-        let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
+        let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST).ok()?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
@@ -7639,7 +7586,7 @@ impl Images {
             return Vec::new();
         }
         let c = ctx();
-        let Ok((buf, mem, ptr)) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST) else { return vec!["no staging buffer".into()] };
+        let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else { return vec!["no staging buffer".into()] };
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
@@ -7737,7 +7684,7 @@ impl Images {
             return Err(format!("texel read back of {format:?} unsupported"));
         }
         let c = ctx();
-        let (buf, mem, ptr) = c.host_buffer(bpp.max(4), vk::BufferUsageFlags::TRANSFER_DST)?;
+        let (buf, mem, ptr) = hal::host_buffer(bpp.max(4), hal::BufUsage::TRANSFER_DST)?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
@@ -7781,7 +7728,7 @@ impl Images {
         };
         let size = bpp * width as u64 * height as u64 * depth as u64 * layers as u64;
         let c = ctx();
-        let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST)?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
@@ -7836,7 +7783,7 @@ impl Images {
             return None;
         }
         let c = ctx();
-        let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
+        let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST).ok()?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
@@ -7942,7 +7889,7 @@ impl Images {
             return "; tail view: guest block not readable".into();
         }
         let c = ctx();
-        let Ok((buf, mem, ptr)) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST) else { return String::new() };
+        let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else { return String::new() };
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
@@ -8004,7 +7951,7 @@ impl Images {
             return None;
         }
         let c = ctx();
-        let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
+        let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST).ok()?;
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
@@ -8363,10 +8310,10 @@ impl Images {
     /// `view` as `want` where the binding's translation keys the image by its instructions'
     /// dimension (`shaders::d2_resources`): a 2D texture as a 1-layer 2D-array view, a 2D
     /// array's base slice as a 2D view (what the hardware reads for such addresses).
-    pub fn view_as(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<vk::ImageViewType>) -> Result<(vk::ImageView, vk::Image), String> {
+    pub fn view_as(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>) -> Result<(vk::ImageView, vk::Image), String> {
         // (A view of another type than the T#'s: the full lookup, no memo (keyed by the T#).)
         if want.is_some() {
-            KEYED_VIEWS[(want == Some(vk::ImageViewType::TYPE_2D)) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            KEYED_VIEWS[(want == Some(hal::ViewDim::D2)) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if storage || want.is_some() {
             return self.view_full(t, storage, frame, want).map(|r| (r.0, r.1));
@@ -8425,7 +8372,7 @@ impl Images {
         !self.refreshing.is_empty() && self.refreshing.keys().any(|k| self.map.get(k).is_some_and(|m| m.image == image))
     }
 
-    fn view_full(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<vk::ImageViewType>) -> Result<(vk::ImageView, vk::Image, UseStamp), String> {
+    fn view_full(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>) -> Result<(vk::ImageView, vk::Image, UseStamp), String> {
         if storage {
             // DS_TRACE_IMAGE_WRITERS=<hex base> or <w>x<h>x<depth>: each
             // shader that binds such an image for writing, once.
@@ -8468,22 +8415,22 @@ impl Images {
         let levels = (t.last_level + 1).max(1);
         let _ = levels;
         let (vt, base_layer, layer_count) = if key.ty3d {
-            (vk::ImageViewType::TYPE_3D, 0, 1)
-        } else if t.ty == 11 && want == Some(vk::ImageViewType::TYPE_2D_ARRAY) {
+            (hal::ViewDim::D3, 0, 1)
+        } else if t.ty == 11 && want == Some(hal::ViewDim::D2Array) {
             // Exact cube texel loads: the same image, format, mip range and swizzle, with
             // one array layer per face. Integer coordinates are relative to BASE_ARRAY.
-            (vk::ImageViewType::TYPE_2D_ARRAY, t.base_array, t.depth.saturating_sub(t.base_array).max(1))
-        } else if t.ty == 9 && want == Some(vk::ImageViewType::TYPE_2D_ARRAY) {
-            (vk::ImageViewType::TYPE_2D_ARRAY, 0, 1)
-        } else if t.ty == 13 && want == Some(vk::ImageViewType::TYPE_2D) {
-            (vk::ImageViewType::TYPE_2D, t.base_array, 1)
+            (hal::ViewDim::D2Array, t.base_array, t.depth.saturating_sub(t.base_array).max(1))
+        } else if t.ty == 9 && want == Some(hal::ViewDim::D2Array) {
+            (hal::ViewDim::D2Array, 0, 1)
+        } else if t.ty == 13 && want == Some(hal::ViewDim::D2) {
+            (hal::ViewDim::D2, t.base_array, 1)
         } else {
             match t.ty {
-                11 if t.depth > 6 && !storage => (vk::ImageViewType::CUBE_ARRAY, 0, t.depth / 6 * 6),
-                11 if !storage => (vk::ImageViewType::CUBE, 0, 6),
-                11 => (vk::ImageViewType::TYPE_2D_ARRAY, 0, t.depth),
-                12 | 13 | 15 => (vk::ImageViewType::TYPE_2D_ARRAY, t.base_array, t.depth.saturating_sub(t.base_array).max(1)),
-                _ => (vk::ImageViewType::TYPE_2D, 0, 1),
+                11 if t.depth > 6 && !storage => (hal::ViewDim::CubeArray, 0, t.depth / 6 * 6),
+                11 if !storage => (hal::ViewDim::Cube, 0, 6),
+                11 => (hal::ViewDim::D2Array, 0, t.depth),
+                12 | 13 | 15 => (hal::ViewDim::D2Array, t.base_array, t.depth.saturating_sub(t.base_array).max(1)),
+                _ => (hal::ViewDim::D2, 0, 1),
             }
         };
         let sel = |s: u16| -> u8 { (s & 7) as u8 };
@@ -8539,34 +8486,33 @@ impl Images {
         };
         let levels_avail = img.key.levels;
         let base_level = t.base_level.min(levels_avail - 1);
-        let ci = vk::ImageViewCreateInfo::default()
-            .image(img.image)
-            .view_type(vt)
-            .format(hal::vulkan::format(fmt))
-            .components(hal::vulkan::components(swz.map(comp)))
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: if stencil { vk::ImageAspectFlags::STENCIL } else if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR },
-                base_mip_level: base_level,
-                level_count: if storage { 1 } else { (levels.saturating_sub(base_level)).clamp(1, levels_avail - base_level) },
-                base_array_layer: base_layer,
-                layer_count,
-            });
-        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
-        let ci = ci.push_next(&mut usage);
         // (Clamped within the view's levels: a MIN_LOD past its last level would leave nothing.)
         // (A texture without its top level, `TOP_OUT`: sampled from the second level on, its
         // sizes and coordinates the title's: at least 1.0.)
         let no_top = !storage && base_level == 0 && levels.saturating_sub(base_level) >= 2 && top_out(&img.key);
         let lod = (min_lod as f32 / 256.0).min((levels_avail - 1) as f32);
         let lod = if no_top { lod.max(1.0) } else { lod };
-        let mut ml = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(lod);
-        let ci = if min_lod != 0 || no_top {
-            if min_lod != 0 {
-                VIEW_MIN_LOD_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            ci.push_next(&mut ml)
-        } else { ci };
-        let v = unsafe { ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("image view {vkey:?}: {e}"))?;
+        if min_lod != 0 {
+            VIEW_MIN_LOD_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let d = hal::ViewDesc {
+            format: fmt,
+            dim: vt,
+            swizzle: swz.map(comp),
+            range: hal::Subresources {
+                aspects: if stencil { hal::Aspects::STENCIL } else if depth { hal::Aspects::DEPTH } else { hal::Aspects::COLOR },
+                base_level,
+                levels: if storage { 1 } else { (levels.saturating_sub(base_level)).clamp(1, levels_avail - base_level) },
+                base_layer,
+                layers: layer_count,
+            },
+            usage: if storage { hal::ViewUsage::Storage } else { hal::ViewUsage::Sampled },
+            min_lod: if min_lod != 0 || no_top { lod } else { 0.0 },
+        };
+        let v = {
+            use hal::Backend;
+            hal::B::create_view(img.image, &d).map_err(|e| format!("{e} ({vkey:?})"))?
+        };
         img.views.insert(vkey, v);
         Ok((v, img.image, img.used))
     }

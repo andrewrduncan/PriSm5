@@ -71,15 +71,15 @@ fn table() -> Option<&'static Table> {
                 crate::warn!("gpu: guest page table: no device addresses");
                 return None;
             }
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-            let (buf, _mem, va) = match c.device_buffer_addressed(BYTES, usage) {
+            let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST;
+            let (buf, _mem, va) = match hal::device_buffer_addressed(BYTES, usage) {
                 Ok(x) => x,
                 Err(e) => {
                     crate::warn!("gpu: guest page table ({} MiB): {e}", BYTES >> 20);
                     return None;
                 }
             };
-            let (_fbuf, _fmem, fptr) = match c.host_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER) {
+            let (_fbuf, _fmem, fptr) = match hal::host_buffer(64, hal::BufUsage::STORAGE) {
                 Ok(x) => x,
                 Err(e) => {
                     crate::warn!("gpu: guest page table feedback: {e}");
@@ -231,7 +231,7 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
     });
     let total: u64 = runs.iter().map(|r| r.1).sum();
     let bytes = (total * 8).max(8);
-    let (staging, mem, ptr) = c.host_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    let (staging, mem, ptr) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_SRC)?;
     let mut regions = Vec::with_capacity(runs.len());
     let mut at = 0u64;
     unsafe {
@@ -299,7 +299,7 @@ pub fn read_entry(guest: u64) -> Option<u64> {
     let c = ctx();
     let page = (guest - PT_BASE) >> PT_PAGE_SHIFT;
     unsafe {
-        let (hb, hm, hp) = c.host_buffer(8, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
+        let (hb, hm, hp) = hal::host_buffer(8, hal::BufUsage::TRANSFER_DST).ok()?;
         let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).ok()?;
         let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).ok()?[0];
         let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).ok()?;

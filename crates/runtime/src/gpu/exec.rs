@@ -770,7 +770,7 @@ pub fn import_contents(guest: u64) -> String {
     let c = ctx();
     let mut out = Vec::new();
     for (start, end, born, buf) in spans {
-        let Ok((hb, hm, hp)) = c.host_buffer(n, vk::BufferUsageFlags::TRANSFER_DST) else { continue };
+        let Ok((hb, hm, hp)) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST) else { continue };
         let r = super::resident::one_off_now(|cmd| {
             hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[vk::BufferCopy { src_offset: page - start, dst_offset: 0, size: n }]);
         });
@@ -1816,17 +1816,17 @@ pub(super) fn descriptor_bindings(out: &rdna::translate::Output) -> impl Iterato
 fn fixed() -> &'static Fixed {
     FIXED.get_or_init(|| {
         let c = ctx();
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
-        let (gds, _) = c.device_buffer(rdna::translate::GDS_BYTES as u64, usage).expect("GDS buffer");
-        let (dummy, _) = c.device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
-        let (zero, _) = c.device_buffer(ZERO_PAGE_BYTES, usage).expect("zero page");
-        let (debug, _, debug_ptr) = c.host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
+        let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
+        let (gds, _) = hal::device_buffer(rdna::translate::GDS_BYTES as u64, usage).expect("GDS buffer");
+        let (dummy, _) = hal::device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
+        let (zero, _) = hal::device_buffer(ZERO_PAGE_BYTES, usage).expect("zero page");
+        let (debug, _, debug_ptr) = hal::host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
         if super::shaders::vs_outlier().is_some() {
             unsafe { std::ptr::write_bytes(debug_ptr, 0, rdna::translate::DUMP_DWORDS as usize * 4) };
         }
-        let (lodstats, _) = c.device_buffer(super::lodstats::SLOT_BYTES, usage).expect("LOD statistics buffer");
-        let (lod_readback, _, lod_readback_ptr) = c.host_buffer(super::lodstats::SLOT_BYTES * super::lodstats::RING as u64, usage).expect("LOD statistics readback");
-        let (watchdog, _, watchdog_ptr) = c.host_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4, usage).expect("watchdog buffer");
+        let (lodstats, _) = hal::device_buffer(super::lodstats::SLOT_BYTES, usage).expect("LOD statistics buffer");
+        let (lod_readback, _, lod_readback_ptr) = hal::host_buffer(super::lodstats::SLOT_BYTES * super::lodstats::RING as u64, usage).expect("LOD statistics readback");
+        let (watchdog, _, watchdog_ptr) = hal::host_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4, usage).expect("watchdog buffer");
         unsafe { std::ptr::write_bytes(watchdog_ptr, 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
         WATCHDOG_PTR.store(watchdog_ptr as *mut u32, Ordering::SeqCst);
         let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
@@ -2275,7 +2275,7 @@ fn audit_start() {
             Box::new(move || {
                 crate::log::set_thread_name(name);
                 crate::exception::arm_watch_current_thread(false);
-                let Ok((buf, _mem, ptr)) = ctx().host_buffer(2 * AUDIT_SPANS as u64 * 4096, vk::BufferUsageFlags::TRANSFER_DST) else {
+                let Ok((buf, _mem, ptr)) = hal::host_buffer(2 * AUDIT_SPANS as u64 * 4096, hal::BufUsage::TRANSFER_DST) else {
                     crate::warn!("gpu: import audit: no read-back buffer");
                     return;
                 };
@@ -2898,7 +2898,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
     let c = ctx();
     let entries = (rdna::translate::PT_END - rdna::translate::PT_BASE) >> rdna::translate::PT_PAGE_SHIFT;
     let bytes = entries * 8;
-    let (hb, hmem, hptr) = match c.host_buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST) {
+    let (hb, hmem, hptr) = match hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST) {
         Ok(x) => x,
         Err(e) => return format!("no readback buffer: {e}"),
     };
@@ -3788,7 +3788,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
         REFUSED_FAST.fetch_add(1, Ordering::Relaxed);
         return Some(None);
     }
-    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+    let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDEX | hal::BufUsage::INDIRECT;
     // The driver pins the pages for writing: write-tracked (read-only)
     // pages must be writable while importing (their regions turn dirty
     // and are re-armed on their next use).
@@ -3804,7 +3804,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
     super::fe2::c4_release_sync(start, end - start, false);
     crate::hosted::disarm_if_armed(start, end - start);
     let t0 = std::time::Instant::now();
-    let imported = ctx().import_host(start + alias, end - start, usage);
+    let imported = hal::import_guest(start + alias, end - start, usage);
     super::hitch::note_since(super::hitch::Kind::Mirror, tw, || {
         // (Who asked: the code whose lookup missed.)
         let by = IMPORT_SITE.with(|c| c.get()).map_or(String::new(), |l| format!(", for {}:{}", l.file().rsplit(['/', '\\']).next().unwrap_or(l.file()), l.line()));
@@ -6026,7 +6026,7 @@ impl Exec {
             }
             let mut g = TAP.lock();
             if g.is_none() {
-                match ctx().host_buffer(TAP_SLOTS * TAP_SLOT, vk::BufferUsageFlags::TRANSFER_DST) {
+                match hal::host_buffer(TAP_SLOTS * TAP_SLOT, hal::BufUsage::TRANSFER_DST) {
                     Ok((buf, _mem, ptr)) => *g = Some(Tap { buf, ptr, next: 0, pending: Default::default() }),
                     Err(e) => {
                         crate::warn!("tap cs: no host buffer ({e})");
@@ -6231,7 +6231,7 @@ impl Exec {
         let n = info.range.min(HIST_SLOT);
         let mut g = HIST_TAP.lock();
         if g.is_none() {
-            match ctx().host_buffer(HIST_SLOT * HIST_SLOTS, vk::BufferUsageFlags::TRANSFER_DST) {
+            match hal::host_buffer(HIST_SLOT * HIST_SLOTS, hal::BufUsage::TRANSFER_DST) {
                 Ok((b, _mem, ptr)) => *g = Some(HistTap { buf: b, ptr, next: 0, pending: Default::default() }),
                 Err(e) => {
                     crate::warn!("tap hist: no host buffer ({e})");
@@ -6281,7 +6281,7 @@ impl Exec {
         let n = info.range.min(RECS_SLOT);
         let mut g = RECS_TAP.lock();
         if g.is_none() {
-            match ctx().host_buffer(RECS_SLOT * RECS_SLOTS, vk::BufferUsageFlags::TRANSFER_DST) {
+            match hal::host_buffer(RECS_SLOT * RECS_SLOTS, hal::BufUsage::TRANSFER_DST) {
                 Ok((b, _mem, ptr)) => *g = Some(RecsTap { buf: b, ptr, next: 0, pending: Default::default() }),
                 Err(e) => {
                     crate::warn!("tap recs: no host buffer ({e})");
@@ -6337,7 +6337,7 @@ impl Exec {
     fn tap_args(&mut self, addr: u64, buf: vk::Buffer, off: u64) {
         let mut g = ARGS_TAP.lock();
         if g.is_none() {
-            match ctx().host_buffer(ARGS_TAP_SLOTS * 16, vk::BufferUsageFlags::TRANSFER_DST) {
+            match hal::host_buffer(ARGS_TAP_SLOTS * 16, hal::BufUsage::TRANSFER_DST) {
                 Ok((b, _mem, ptr)) => *g = Some(ArgsTap { buf: b, ptr, next: 0, pending: Default::default() }),
                 Err(e) => {
                     crate::warn!("tap args: no host buffer ({e})");
@@ -6857,13 +6857,13 @@ static DEPTH_COPY_BUF: std::sync::OnceLock<Option<vk::Buffer>> = std::sync::Once
 /// The graphics command processor's buffer for depth-plane copies (only it
 /// records them: parallel workers stop for them).
 fn depth_copy_buffer() -> Option<vk::Buffer> {
-    *DEPTH_COPY_BUF.get_or_init(|| ctx().device_buffer(DEPTH_COPY_BYTES, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST).ok().map(|(b, _)| b))
+    *DEPTH_COPY_BUF.get_or_init(|| hal::device_buffer(DEPTH_COPY_BYTES, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).ok().map(|(b, _)| b))
 }
 
 /// Host memory nothing reads, for `tune skip_copies` 2048 (diagnosis).
 fn host_scratch() -> Option<vk::Buffer> {
     static B: std::sync::OnceLock<Option<vk::Buffer>> = std::sync::OnceLock::new();
-    *B.get_or_init(|| ctx().host_buffer(1 << 20, vk::BufferUsageFlags::STORAGE_BUFFER).ok().map(|(b, _, _)| b))
+    *B.get_or_init(|| hal::host_buffer(1 << 20, hal::BufUsage::STORAGE).ok().map(|(b, _, _)| b))
 }
 
 /// Our own write-watched memory imported as guest memory is, nothing else
@@ -6877,7 +6877,7 @@ fn imported_scratch() -> Option<vk::Buffer> {
         if p == 0 {
             return None;
         }
-        ctx().import_host(p, 1 << 20, vk::BufferUsageFlags::STORAGE_BUFFER).ok().map(|(b, _, _)| b)
+        hal::import_guest(p, 1 << 20, hal::BufUsage::STORAGE).ok().map(|(b, _, _)| b)
     })
 }
 
@@ -6893,14 +6893,14 @@ fn imported_spread() -> Option<vk::Buffer> {
         if p == 0 {
             return None;
         }
-        ctx().import_host(p, SPREAD_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER).ok().map(|(b, _, _)| b)
+        hal::import_guest(p, SPREAD_BYTES, hal::BufUsage::STORAGE).ok().map(|(b, _, _)| b)
     })
 }
 
 const SPREAD_BYTES: u64 = 64 << 20;
 
 fn scratch_buffer() -> Option<vk::Buffer> {
-    *SCRATCH.get_or_init(|| ctx().device_buffer(SCRATCH_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER).ok().map(|(b, _)| b))
+    *SCRATCH.get_or_init(|| hal::device_buffer(SCRATCH_BYTES, hal::BufUsage::STORAGE).ok().map(|(b, _)| b))
 }
 
 /// `DS_TRACE_BINDS=<hex address>[-<hex end>]`: each buffer binding over the
@@ -7486,17 +7486,17 @@ static BAR_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// BAR_RESERVE free, else system memory the GPU reads across PCIe. None
 /// only when neither can be had.
 fn snap_segment(name: &str) -> Option<(vk::Buffer, *mut u8)> {
-    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
+    let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDEX;
     let c = ctx();
     let before = BAR_SNAP_BYTES.fetch_add(SNAP_SEG, Ordering::Relaxed);
     if before + SNAP_SEG <= BAR_SNAP_CAP && c.bar_room().is_none_or(|r| r >= SNAP_SEG + BAR_RESERVE) {
-        if let Ok((b, _m, p)) = c.bar_buffer(SNAP_SEG, usage) {
+        if let Ok((b, _m, p)) = hal::bar_buffer(SNAP_SEG, usage) {
             SLOT_MEM[3].fetch_add(SNAP_SEG, Ordering::Relaxed);
             return Some((b, p));
         }
     }
     BAR_SNAP_BYTES.fetch_sub(SNAP_SEG, Ordering::Relaxed);
-    match c.upload_buffer(SNAP_SEG, usage) {
+    match hal::upload_buffer(SNAP_SEG, usage) {
         Ok((b, _m, p)) => {
             SLOT_MEM[6].fetch_add(SNAP_SEG, Ordering::Relaxed);
             Some((b, p))
@@ -9793,7 +9793,7 @@ impl Slot {
             };
             // SGPR data in system memory: a copy in video memory, read by
             // every invocation, made no measurable difference (`tune ring_vram`).
-            let (ring, _mem, ring_ptr) = c.host_buffer(RING_SEG, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+            let (ring, _mem, ring_ptr) = hal::host_buffer(RING_SEG, hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT)?;
             SLOT_MEM[0].fetch_add(1, Ordering::Relaxed);
             SLOT_MEM[5].fetch_add(RING_SEG, Ordering::Relaxed);
             Ok(Slot {
@@ -14557,7 +14557,7 @@ impl Exec {
         // and when video memory refused the new one the slot was left with none while the command
         // being recorded still counted on the old capacity: its next shadowed binding recorded a
         // copy into a destroyed buffer and NVIDIA's driver faulted in it (the 4 GB tour, -113852).)
-        match ctx().device_buffer(cap, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER) {
+        match hal::device_buffer(cap, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT) {
             Ok((b, m)) => {
                 self.free_slot_seg(0);
                 let s = &mut self.slots[self.cur];
@@ -14592,7 +14592,7 @@ impl Exec {
         }
         let cap = if self.seg_full { PRE_SEG } else { self.seg_want[1] };
         // (As `shadow_room`: the old buffer freed only once the new one is made.)
-        match ctx().device_buffer(cap, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER) {
+        match hal::device_buffer(cap, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDEX) {
             Ok((b, m)) => {
                 self.free_slot_seg(1);
                 let s = &mut self.slots[self.cur];
@@ -16776,7 +16776,7 @@ impl Exec {
         let c = ctx();
         let i = self.cur;
         if self.slots[i].wb_counts.is_none() {
-            match c.host_buffer(16 * WB_COUNTS as u64, vk::BufferUsageFlags::TRANSFER_DST) {
+            match hal::host_buffer(16 * WB_COUNTS as u64, hal::BufUsage::TRANSFER_DST) {
                 Ok((b, _, p)) => self.slots[i].wb_counts = Some((b, p)),
                 Err(_) => return 0,
             }
@@ -16995,7 +16995,7 @@ impl Exec {
                 }
             }
             let cap = bytes.max(1 << 20).next_power_of_two();
-            let (b, m, ptr) = c.host_buffer(cap, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let (b, m, ptr) = hal::host_buffer(cap, hal::BufUsage::STORAGE)?;
             *o = (b, m, ptr, cap);
         }
         let header = 4 * rdna::kernels::GATHER_HEADER_DWORDS as u64;
@@ -17086,7 +17086,7 @@ impl Exec {
             (sbuf, sptr, at)
         } else {
             if self.slots[self.cur].stage_extra.is_empty() || self.extra_used + bytes > EXTRA_SEG {
-                match ctx().host_buffer(EXTRA_SEG, vk::BufferUsageFlags::TRANSFER_SRC) {
+                match hal::host_buffer(EXTRA_SEG, hal::BufUsage::TRANSFER_SRC) {
                     Ok(x) => {
                         self.slots[self.cur].stage_extra.push(x);
                         self.extra_used = 0;
@@ -17125,7 +17125,7 @@ impl Exec {
             return Some(unsafe { sptr.add(at as usize) } as *const u8);
         }
         if self.slots[self.cur].stage_extra.is_empty() || self.extra_used + res::PAGE > EXTRA_SEG {
-            match ctx().host_buffer(EXTRA_SEG, vk::BufferUsageFlags::TRANSFER_SRC) {
+            match hal::host_buffer(EXTRA_SEG, hal::BufUsage::TRANSFER_SRC) {
                 Ok(x) => {
                     self.slots[self.cur].stage_extra.push(x);
                     self.extra_used = 0;
@@ -17193,7 +17193,7 @@ impl Exec {
     fn stage_buffer(&mut self) -> Option<(vk::Buffer, *mut u8)> {
         let s = &mut self.slots[self.cur];
         if s.stage.is_none() {
-            match ctx().host_buffer(STAGE_SEG, vk::BufferUsageFlags::TRANSFER_SRC) {
+            match hal::host_buffer(STAGE_SEG, hal::BufUsage::TRANSFER_SRC) {
                 Ok((b, _m, ptr)) => {
                     SLOT_MEM[5].fetch_add(STAGE_SEG, Ordering::Relaxed);
                     s.stage = Some((b, ptr))
@@ -21249,9 +21249,9 @@ impl Exec {
                         let storage = matches!(b.kind, BindingKind::StorageImage(_));
                         // (A translation keyed by its instructions' dimension, `shaders::d2_resources`:
                         // the view its variable takes.)
-                        let want = if matches!(b.kind, BindingKind::CubeFaces(_)) { Some(vk::ImageViewType::TYPE_2D_ARRAY) } else { match b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)) {
-                            Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2Array, .. }) if t.ty == 9 => Some(vk::ImageViewType::TYPE_2D_ARRAY),
-                            Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2, .. }) if t.ty == 13 => Some(vk::ImageViewType::TYPE_2D),
+                        let want = if matches!(b.kind, BindingKind::CubeFaces(_)) { Some(hal::ViewDim::D2Array) } else { match b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)) {
+                            Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2Array, .. }) if t.ty == 9 => Some(hal::ViewDim::D2Array),
+                            Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2, .. }) if t.ty == 13 => Some(hal::ViewDim::D2),
                             _ => None,
                         } };
                         let (view, image) = im.view_as(t, storage, frame, want)?;
@@ -21363,7 +21363,7 @@ impl Exec {
             let class = self.compute_cp as usize;
             let before = BAR_RING_BYTES[class].fetch_add(RING_VRAM_SEG, Ordering::Relaxed);
             let room = before + RING_VRAM_SEG <= BAR_RING_CAP[class] && ctx().bar_room().is_none_or(|r| r >= RING_VRAM_SEG + BAR_RESERVE);
-            match room.then(|| ctx().bar_buffer(RING_VRAM_SEG, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER)) {
+            match room.then(|| hal::bar_buffer(RING_VRAM_SEG, hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT)) {
                 Some(Ok((b, _m, p))) => {
                     SLOT_MEM[4].fetch_add(RING_VRAM_SEG, Ordering::Relaxed);
                     self.slots[self.cur].rings[1] = Some((b, p))

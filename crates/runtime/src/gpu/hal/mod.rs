@@ -56,6 +56,8 @@ pub use sync::*;
 
 pub mod vulkan;
 pub use vulkan as backend;
+/// The selected backend (`Backend` implementation).
+pub type B = backend::Vulkan;
 
 #[cfg(target_os = "macos")]
 pub mod metal;
