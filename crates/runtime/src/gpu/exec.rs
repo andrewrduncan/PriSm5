@@ -1055,7 +1055,7 @@ fn reap_dead_images() {
             }
             if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < REAP_IMAGE_BYTES {
                 let d = g.swap_remove(i);
-                bytes += d.img.mem.bytes();
+                bytes += d.img.bytes;
                 out.push(d.img);
             } else {
                 i += 1;

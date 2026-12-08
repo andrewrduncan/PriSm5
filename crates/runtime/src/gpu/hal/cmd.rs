@@ -370,6 +370,14 @@ pub fn progress_value() -> u64 {
 pub fn submit_batches(batches: &[(&[CmdBuffer], u64, u64, u64)], fence: Option<Fence>) -> Result<(), String> {
     G::submit_batches(batches, fence)
 }
+pub fn create_timeline(initial: u64) -> Result<Timeline, String> {
+    G::create_timeline(initial)
+}
+
+pub fn destroy_timeline(t: Timeline) {
+    G::destroy_timeline(t)
+}
+
 pub fn timeline_value(t: Timeline) -> u64 {
     G::timeline_value(t)
 }

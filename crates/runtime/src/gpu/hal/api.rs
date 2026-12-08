@@ -175,6 +175,9 @@ pub trait Backend: Sized + 'static {
     /// The image, its memory and the memory's size in bytes.
     fn create_image(d: &ImageDesc, system_first: bool) -> Result<(Self::Image, Self::ImageMemory, u64), String>;
     fn destroy_image(image: Self::Image, memory: Self::ImageMemory);
+    /// Whether an image's memory is system memory the GPU reaches over the bus (a texture moved
+    /// out of video memory under pressure); false where there is one pool.
+    fn in_system(memory: &Self::ImageMemory) -> bool;
     fn create_view(image: Self::Image, d: &ViewDesc) -> Result<Self::ImageView, String>;
     fn destroy_view(v: Self::ImageView);
     fn create_sampler(d: &SamplerDesc) -> Result<Self::Sampler, String>;

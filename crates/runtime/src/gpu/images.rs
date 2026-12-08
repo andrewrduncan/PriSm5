@@ -1366,7 +1366,7 @@ pub struct Image {
     /// Its tracked region's generation (`track::gen_of`; with `source`).
     source_gen: Option<&'static std::sync::atomic::AtomicU32>,
     /// Its device memory and bytes, and the frame of its last use.
-    mem: super::slab::Mem,
+    mem: hal::ImageMemory,
     bytes: u64,
     used: UseStamp,
 }
@@ -1450,8 +1450,10 @@ impl std::fmt::Debug for UseStamp {
 /// once no batch can use it any more (`exec::bury_images`).
 pub struct Evicted {
     pub image: hal::Image,
-    pub mem: super::slab::Mem,
+    pub mem: hal::ImageMemory,
     pub views: Vec<hal::ImageView>,
+    /// Its memory's size (`create_image`'s), bytes.
+    pub bytes: u64,
 }
 
 /// Video memory of the cached images, bytes.
@@ -2567,7 +2569,7 @@ pub struct Images {
     /// signal with `copy_value` (the main queue's part waits on it).
     copy_pool: hal::CmdPool,
     copy_spare: Vec<hal::CmdBuffer>,
-    copy_timeline: vk::Semaphore,
+    copy_timeline: hal::Timeline,
     copy_value: u64,
     reported: HashMap<String, u64>,
     pub uploads: u64,
@@ -3944,12 +3946,8 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         }
     }
     if g.is_none() {
-        let c = ctx();
-        unsafe {
-            let pool = c
-                .device
-                .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
-                .expect("image pool");
+        {
+            let pool = hal::create_cmd_pool(hal::Queue::Main, true).expect("image pool");
             let cmd = hal::allocate_cmds(pool, 1).expect("image cmd")[0];
             let fence = hal::create_fence(false).expect("image fence");
             let qp = upload_stamps();
@@ -3993,7 +3991,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: vk::Semaphore::null(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), refreshing: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), refreshing: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -4006,7 +4004,7 @@ impl Images {
 
     /// Creates the VkImage for `key` (GENERAL layout, contents undefined); a failure counted with
     /// its key (`IMAGE_FAILS`, `LAST_IMAGE_FAIL`: the census beside the over-budget warning).
-    fn create(&mut self, key: ImageKey) -> Result<(hal::Image, super::slab::Mem, u64), String> {
+    fn create(&mut self, key: ImageKey) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         self.create_in(key, false)
     }
 
@@ -4017,7 +4015,7 @@ impl Images {
     /// back once video memory has room (`maybe_evict`). Not for a storage binding (`storage`):
     /// the GPU writes such an image, which then never leaves its memory (the review of
     /// 2026-11-22 morning).
-    fn create_texture(&mut self, key: ImageKey, storage: bool) -> Result<(hal::Image, super::slab::Mem, u64), String> {
+    fn create_texture(&mut self, key: ImageKey, storage: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let _texture = TextureAlloc::new();
         let pressure = !storage && (under_pressure() || OVER_HIGH.load(std::sync::atomic::Ordering::Relaxed));
         // Without its top level on a small card (`TOP_OUT`); whole when that cannot be made.
@@ -4044,7 +4042,8 @@ impl Images {
     /// the line of big images on what they take); bound on the main queue and waited for. None
     /// when the format takes no sparse images or every level sits in the mip tail (nothing to
     /// leave out).
-    fn create_top_out(&mut self, key: ImageKey, pressure: bool) -> Result<Option<(hal::Image, super::slab::Mem, u64)>, String> {
+    #[cfg(gpu_vulkan)]
+    fn create_top_out(&mut self, key: ImageKey, pressure: bool) -> Result<Option<(hal::Image, hal::ImageMemory, u64)>, String> {
         let c = ctx();
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED;
         unsafe {
@@ -4185,7 +4184,12 @@ impl Images {
         }
     }
 
-    fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, super::slab::Mem, u64), String> {
+    #[cfg(gpu_metal)]
+    fn create_top_out(&mut self, _key: ImageKey, _pressure: bool) -> Result<Option<(hal::Image, hal::ImageMemory, u64)>, String> {
+        Ok(None)
+    }
+
+    fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let r = self.create_inner(key, system_first);
         if r.is_err() {
             IMAGE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4194,7 +4198,7 @@ impl Images {
         r
     }
 
-    fn create_inner(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, super::slab::Mem, u64), String> {
+    fn create_inner(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         use hal::Backend;
         // Every use the format supports, for whatever binds the image later.
         let caps = hal::B::format_caps(key.format);
@@ -4269,7 +4273,7 @@ impl Images {
     /// The copy queue's part of an upload: `record` on one of its command
     /// buffers, submitted to signal the timeline's next value. Returns the
     /// command buffer and that value (None: nothing was submitted).
-    fn submit_copy_part(&mut self, pool: hal::CmdPool, sem: vk::Semaphore, record: impl FnOnce(hal::CmdBuffer)) -> Option<(hal::CmdBuffer, u64)> {
+    fn submit_copy_part(&mut self, pool: hal::CmdPool, sem: hal::Timeline, record: impl FnOnce(hal::CmdBuffer)) -> Option<(hal::CmdBuffer, u64)> {
         let x = match self.copy_spare.pop() {
             Some(x) => x,
             None => hal::allocate_cmds(pool, 1).ok()?[0],
@@ -4291,20 +4295,16 @@ impl Images {
 
     /// The copy queue's part of GPU detiling: its command pool and timeline,
     /// made on first use (None: no copy queue, or `tune copy_queue` 0).
-    fn copy_parts(&mut self) -> Option<(hal::CmdPool, vk::Semaphore)> {
-        let c = ctx();
-        let q = c.copy.as_ref().filter(|_| super::tune::copy_queue())?;
+    fn copy_parts(&mut self) -> Option<(hal::CmdPool, hal::Timeline)> {
+        hal::timelines().copied.filter(|_| super::tune::copy_queue())?;
         if self.copy_pool == hal::CmdPool::default() {
-            unsafe {
-                let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(q.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).ok()?;
-                let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-                let Ok(sem) = c.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None) else {
-                    hal::destroy_cmd_pool(pool);
-                    return None;
-                };
-                self.copy_pool = pool;
-                self.copy_timeline = sem;
-            }
+            let pool = hal::create_cmd_pool(hal::Queue::Copy, true).ok()?;
+            let Ok(sem) = hal::create_timeline(0) else {
+                hal::destroy_cmd_pool(pool);
+                return None;
+            };
+            self.copy_pool = pool;
+            self.copy_timeline = sem;
         }
         Some((self.copy_pool, self.copy_timeline))
     }
@@ -4315,7 +4315,7 @@ impl Images {
     /// the image's other uses; `reap` recycles it), with up to `max_bytes` of
     /// such buffers in flight, after the copy queue's timeline reaches `wait`
     /// (semaphore, value) when given.
-    fn submit_held(&mut self, s: Held, max_bytes: u64, wait: Option<(vk::Semaphore, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
+    fn submit_held(&mut self, s: Held, max_bytes: u64, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
         // (After the batched uploads recorded before it, `tune upload_batch`.)
         flush_uploads();
         self.reap(MAX_INFLIGHT - 1, max_bytes.saturating_sub(s.bytes()));
@@ -4356,7 +4356,7 @@ impl Images {
 
     /// `one_shot` after the copy queue's timeline reaches `wait` (semaphore,
     /// value) when given.
-    fn one_shot_after(&mut self, wait: Option<(vk::Semaphore, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
+    fn one_shot_after(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
         // (Its timestamps: `stamp`, `note_upload_span`. After the batched
         // uploads recorded before it, `tune upload_batch`.)
         flush_uploads();
@@ -4831,7 +4831,6 @@ impl Images {
             dispatches.push((pc.iter().flat_map(|w| w.to_le_bytes()).collect(), gx as u32, gy as u32));
             detiled += len as u64;
         }
-        let c = ctx();
         let tbuf = self.detile_take(t_total.max(256))?;
         let lbuf = match self.detile_take(l_total.max(16)) {
             Ok(b) => b,
@@ -4873,7 +4872,7 @@ impl Images {
                 hal::Cmd::raw(cmd).copy_buffer(src, tb, &regs);
             }
         };
-        let record = |cmd: hal::CmdBuffer| unsafe {
+        let record = |cmd: hal::CmdBuffer| {
             hal::checkpoint(cmd, hal::mark::UPLOAD, base);
             upload_barrier(cmd, image, first);
             if on_copy.is_none() {
@@ -4885,13 +4884,8 @@ impl Images {
             let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
             hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
-            let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: hal::WHOLE_SIZE }];
-            let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: hal::WHOLE_SIZE }];
-            let w = [
-                vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ti),
-                vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&li),
-            ];
-            c.push_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &w);
+            let bufs = [(0, hal::DescKind::StorageBuffer, hal::buffer_range(tb, 0, hal::WHOLE_SIZE)), (1, hal::DescKind::StorageBuffer, hal::buffer_range(lb, 0, hal::WHOLE_SIZE))];
+            hal::Cmd::raw(cmd).push_bindings(hal::BindPoint::Compute, pipe.layout, &bufs, &[]);
             for (pc, gx, gy) in &dispatches {
                 hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, pc);
                 hal::Cmd::raw(cmd).dispatch(*gx, *gy, 1);
@@ -5350,7 +5344,6 @@ impl Images {
         let groups = count.div_ceil(DETILE_LOCAL_SIZE as u64).max(1);
         let gx = groups.min(65535);
         let gy = groups.div_ceil(gx);
-        let c = ctx();
         let check = gpu_detile_check();
         let mut k0 = 0u32;
         let mut first = first;
@@ -5435,7 +5428,7 @@ impl Images {
             };
             let base = t.base;
             let was_first = first;
-            let record = |cmd: hal::CmdBuffer| unsafe {
+            let record = |cmd: hal::CmdBuffer| {
                 hal::checkpoint(cmd, hal::mark::UPLOAD, base);
                 upload_barrier(cmd, image, was_first);
                 if on_copy.is_none() {
@@ -5444,13 +5437,8 @@ impl Images {
                 let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
                 hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
-                let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: hal::WHOLE_SIZE }];
-                let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: hal::WHOLE_SIZE }];
-                let w = [
-                    vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ti),
-                    vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&li),
-                ];
-                c.push_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &w);
+                let bufs = [(0, hal::DescKind::StorageBuffer, hal::buffer_range(tb, 0, hal::WHOLE_SIZE)), (1, hal::DescKind::StorageBuffer, hal::buffer_range(lb, 0, hal::WHOLE_SIZE))];
+                hal::Cmd::raw(cmd).push_bindings(hal::BindPoint::Compute, pipe.layout, &bufs, &[]);
                 for pc in &dispatches {
                     hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, pc);
                     hal::Cmd::raw(cmd).dispatch(gx as u32, gy as u32, 1);
@@ -5645,7 +5633,7 @@ impl Images {
         self.note_gen += 1;
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         // Destroyed once the batches that may name it are done.
-        super::exec::bury_images(vec![Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect() }]);
+        super::exec::bury_images(vec![Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes }]);
         self.depth_grows += 1;
         if self.depth_grows <= 16 {
             crate::info!("images: depth image {:#x} {}x{} {:?} grown from {} to {} layers", old.base, old.width, old.height, old.format, old.layers, layers);
@@ -6621,7 +6609,7 @@ impl Images {
         let (mut gw, mut tex) = (0u64, 0u64);
         let mut v: Vec<(&ImageKey, &Image)> = Vec::new();
         for (k, i) in self.map.iter() {
-            if i.mem.in_system() {
+            if <hal::B as hal::Backend>::in_system(&i.mem) {
                 continue;
             }
             if i.gpu_written { gw += i.bytes } else { tex += i.bytes }
@@ -6663,7 +6651,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey, u64)> = self
             .map
             .iter()
-            .filter(|(k, i)| i.mem.in_system() && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= PROMOTE_AGE && !big_on_small_card(k))
+            .filter(|(k, i)| <hal::B as hal::Backend>::in_system(&i.mem) && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= PROMOTE_AGE && !big_on_small_card(k))
             .map(|(k, i)| (i.used.get(), *k, i.bytes))
             .collect();
         cands.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
@@ -6689,7 +6677,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !i.mem.in_system() && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE })
+            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !<hal::B as hal::Backend>::in_system(&i.mem) && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE })
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         cands.sort_unstable_by_key(|c| c.0);
@@ -6700,7 +6688,7 @@ impl Images {
             }
             if let Some((e, bytes, _)) = self.drop_image(&k) {
                 // (An image in system memory frees none of the video memory wanted.)
-                if !e.mem.in_system() {
+                if !<hal::B as hal::Backend>::in_system(&e.mem) {
                     freed += bytes;
                 }
                 out.push(e);
@@ -6752,7 +6740,7 @@ impl Images {
         self.note_gen += 1;
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         let views = img.views.values().copied().collect();
-        Some((Evicted { image: img.image, mem: img.mem, views }, img.bytes, img.gpu_written))
+        Some((Evicted { image: img.image, mem: img.mem, views, bytes: img.bytes }, img.bytes, img.gpu_written))
     }
 
     /// Whether [base, base+len) is wholly the memory of GPU-written images
@@ -7184,7 +7172,7 @@ impl Images {
             Some(old) => {
                 // Replaced: destroyed once no batch can name it.
                 IMAGE_BYTES.fetch_sub(old.bytes, std::sync::atomic::Ordering::Relaxed);
-                super::exec::bury_images(vec![Evicted { image: old.image, mem: old.mem, views: old.views.values().copied().collect() }]);
+                super::exec::bury_images(vec![Evicted { image: old.image, mem: old.mem, views: old.views.values().copied().collect(), bytes: old.bytes }]);
             }
         }
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -8497,7 +8485,7 @@ impl Images {
             max_lod: if mip == 0 { min_lod + 0.25 } else { max_lod.max(min_lod) },
             border,
         };
-        let v = hal::vulkan::create_sampler(&desc)?;
+        let v = <hal::B as hal::Backend>::create_sampler(&desc)?;
         self.samplers.insert(key, v);
         tls(|m| {
             m.samplers.insert(key, v);

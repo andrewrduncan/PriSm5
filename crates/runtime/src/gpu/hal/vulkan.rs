@@ -341,6 +341,16 @@ pub fn memory_barrier(m: MemoryBarrier) -> vk::MemoryBarrier<'static> {
     vk::MemoryBarrier::default().src_access_mask(access(m.src)).dst_access_mask(access(m.dst))
 }
 
+/// Frees a buffer and its memory (the Vulkan presenter's own; the core uses `hal::free_buffer`).
+pub fn free_buffer(buffer: vk::Buffer, memory: vk::DeviceMemory) {
+    use crate::gpu::vk::FreeTracked;
+    let c = crate::gpu::vk::ctx();
+    unsafe {
+        c.device.destroy_buffer(buffer, None);
+        c.device.free_tracked(memory, None);
+    }
+}
+
 pub fn image_barrier(b: ImageBarrier<vk::Image>) -> vk::ImageMemoryBarrier<'static> {
     vk::ImageMemoryBarrier::default()
         .src_access_mask(access(b.src))
@@ -709,12 +719,7 @@ impl super::Backend for Vulkan {
     }
 
     fn destroy_buffer(b: super::OwnedBuffer<Self>) {
-        use crate::gpu::vk::FreeTracked;
-        let c = crate::gpu::vk::ctx();
-        unsafe {
-            c.device.destroy_buffer(b.buffer, None);
-            c.device.free_tracked(b.memory, None);
-        }
+        free_buffer(b.buffer, b.memory)
     }
 
     fn buffer_address(b: vk::Buffer) -> u64 {
@@ -723,6 +728,10 @@ impl super::Backend for Vulkan {
 
     fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, crate::gpu::slab::Mem, u64), String> {
         create_image(d, system_first)
+    }
+
+    fn in_system(memory: &crate::gpu::slab::Mem) -> bool {
+        memory.in_system()
     }
 
     fn destroy_image(image: vk::Image, memory: crate::gpu::slab::Mem) {

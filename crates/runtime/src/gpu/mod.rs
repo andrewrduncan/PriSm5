@@ -2162,6 +2162,9 @@ pub mod compile;
 pub mod pacing;
 pub mod pagetable;
 pub mod defer;
+pub mod present;
+#[cfg(gpu_metal)]
+mod present_metal;
 pub(crate) mod dmempool;
 pub(crate) mod markers;
 pub mod gpures;
@@ -2287,9 +2290,12 @@ pub mod swizzle_tables;
 pub mod tiling;
 #[cfg_attr(unix, path = "../platform/unix/upscale.rs")]
 pub mod upscale;
+#[cfg_attr(gpu_metal, path = "off/upmerge.rs")]
 pub mod upmerge;
+#[cfg_attr(gpu_metal, path = "off/upcomp.rs")]
 pub mod upcomp;
 pub mod passmap;
+#[cfg_attr(gpu_metal, path = "off/uiscale.rs")]
 pub mod uiscale;
 pub mod verify;
 #[cfg(unix)]
@@ -3839,6 +3845,9 @@ pub fn status_ex(with_stacks: bool) -> String {
     s
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, gpu_vulkan))]
 #[path = "../platform/unix/framegen.rs"]
+pub mod framegen;
+#[cfg(gpu_metal)]
+#[path = "off/framegen.rs"]
 pub mod framegen;
