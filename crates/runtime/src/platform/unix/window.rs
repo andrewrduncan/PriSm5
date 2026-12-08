@@ -471,6 +471,13 @@ pub fn create_hidden() -> Result<(isize, isize), String> {
 #[cfg(gpu_metal)]
 static METAL_LAYER: std::sync::atomic::AtomicPtr<std::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
+/// The window's `CAMetalLayer` if the window exists (any thread; never makes the window).
+#[cfg(gpu_metal)]
+pub fn metal_layer_now() -> Option<*mut std::ffi::c_void> {
+    let l = METAL_LAYER.load(Ordering::Acquire);
+    (!l.is_null()).then_some(l)
+}
+
 /// The window's `CAMetalLayer`, the window made first when it is not yet (main thread).
 #[cfg(gpu_metal)]
 pub fn metal_layer() -> Result<*mut std::ffi::c_void, String> {
