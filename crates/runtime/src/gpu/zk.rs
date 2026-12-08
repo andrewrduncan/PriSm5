@@ -25,7 +25,6 @@
 
 use crate::gpu::hal;
 use super::resident::{MIRROR_BASE, MIRROR_END};
-use super::vk::ctx;
 use ash::vk;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
