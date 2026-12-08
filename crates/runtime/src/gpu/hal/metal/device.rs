@@ -8,7 +8,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTL4CommandBuffer, MTL4CommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLEvent, MTLGPUFamily, MTLResidencySet, MTLResidencySetDescriptor, MTLSharedEvent,
+    MTL4CommandBuffer, MTL4CommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLResidencySet, MTLResidencySetDescriptor, MTLSharedEvent,
 };
 use std::ptr::NonNull;
 
@@ -112,7 +112,7 @@ mod tests {
     use super::*;
     use objc2_foundation::NSString;
     use objc2_metal::{
-        MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTLBuffer, MTLCompileOptions, MTLLanguageVersion, MTLLibrary, MTLResourceOptions, MTLSize,
+        MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTLBuffer, MTLCompileOptions, MTLLanguageVersion, MTLLibrary, MTLResourceOptions, MTLSize,
     };
 
     /// A Metal 4 round trip: a kernel writes through a buffer bound in an argument table, the
