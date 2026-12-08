@@ -670,7 +670,7 @@ fn trace_depth_attachment(vs: u64, ps: u64, depth: &Option<Target>, z_write: boo
     static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let base = *BASE.get_or_init(|| std::env::var("DS_TRACE_DEPTH").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0));
     let Some(d) = depth.as_ref().filter(|d| base != 0 && d.key.base == base) else { return };
-    use ash::vk::Handle;
+    use crate::gpu::hal::AsRaw;
     static SEEN: parking_lot::Mutex<(u64, Vec<(u64, u32, u32, bool, u64, u64, u32)>)> = parking_lot::Mutex::new((0, Vec::new()));
     let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
     let mut g = SEEN.lock();
@@ -694,7 +694,7 @@ fn trace_ps_targets(ps: u64, colors: &[Option<Target>; MAX_RT], depth: &Option<T
     if addrs.is_empty() || !addrs.contains(&ps) {
         return;
     }
-    use ash::vk::Handle;
+    use crate::gpu::hal::AsRaw;
     let t: Vec<String> = colors.iter().enumerate().filter_map(|(i, c)| c.map(|c| format!("c{i}:{:#x}={:x}", c.key.base, c.image.as_raw()))).chain(depth.iter().map(|d| format!("z:{:#x}={:x}", d.key.base, d.image.as_raw()))).collect();
     crate::info!("trace ps {ps:#x} targets at flip {}: {}", crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, t.join(" "));
 }
@@ -781,7 +781,7 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
                 *super::PROBE_BIND.lock() = Some((v.base, (v.stride.max(16) as u64 * v.num_records.max(1) as u64).min(4096), inf.buffer, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1));
             }
         }
-        use ash::vk::Handle;
+        use crate::gpu::hal::AsRaw;
         let places: Vec<String> = b.placements.iter().map(|(pl, n, w)| format!("{pl:?}/{n}{}", if *w { "w" } else { "" })).collect();
         let bound: Vec<String> = b.bufs.iter().map(|(bn, inf)| format!("b{bn}={:x}+{:#x}/{:#x}", inf.buffer.as_raw(), inf.offset, inf.range)).collect();
         crate::info!(
@@ -799,7 +799,7 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
         );
         return;
     }
-    use ash::vk::Handle;
+    use crate::gpu::hal::AsRaw;
     let res: Vec<String> = p.found.resources.iter().enumerate().filter_map(|(i, r)| match r {
         Resolved::Image(t) => Some(format!("{i}:{:#x} t{} {}x{}x{} f{}", t.base, t.ty, t.width, t.height, t.depth, t.format)),
         _ => None,
@@ -1784,7 +1784,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         crate::info!("vertex link: supplied mask {missing:#x} vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1));
     }
     if tess {
-        TESS_PIPELINES.lock().insert(vk::Handle::as_raw(b.pipeline));
+        TESS_PIPELINES.lock().insert(hal::AsRaw::as_raw(b.pipeline));
     }
     Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push })
 }
@@ -3597,7 +3597,7 @@ impl Exec {
                     hal::Cmd::raw(cmd).set_front_face(front);
                 }
                 // (A tessellation pipeline's draws are patches, `TESS_PIPELINES`.)
-                let tess = c.bary_tess && TESS_PIPELINES.lock().contains(&vk::Handle::as_raw(pipeline));
+                let tess = c.bary_tess && TESS_PIPELINES.lock().contains(&hal::AsRaw::as_raw(pipeline));
                 let restart = reg(0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) && a.index.is_some();
                 if tess && (topology != hal::Topology::TriangleList || restart) {
                     let n = TESS_NON_LIST.fetch_add(1, Ordering::Relaxed);

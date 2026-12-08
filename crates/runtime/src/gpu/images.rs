@@ -4899,8 +4899,8 @@ impl Images {
             let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
             hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
-            let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: vk::WHOLE_SIZE }];
-            let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: vk::WHOLE_SIZE }];
+            let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: hal::WHOLE_SIZE }];
+            let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: hal::WHOLE_SIZE }];
             let w = [
                 vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ti),
                 vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&li),
@@ -5467,8 +5467,8 @@ impl Images {
                 let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
                 hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
-                let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: vk::WHOLE_SIZE }];
-                let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: vk::WHOLE_SIZE }];
+                let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: hal::WHOLE_SIZE }];
+                let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: hal::WHOLE_SIZE }];
                 let w = [
                     vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ti),
                     vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&li),
@@ -8746,7 +8746,7 @@ mod refresh_completion_tests {
     #[test]
     fn old_completion_preserves_replacement_first_wait() {
         let (mut im, job) = pending(0x7653_0000);
-        use ash::vk::Handle;
+        use crate::gpu::hal::AsRaw;
         im.drop_image(&job.key).unwrap();
         let (mut other, new_job) = pending(job.key.base);
         let mut new_image = other.map.remove(&job.key).unwrap();

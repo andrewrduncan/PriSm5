@@ -4576,7 +4576,6 @@ unsafe impl Sync for Scatter {}
 static SCATTER: std::sync::OnceLock<Scatter> = std::sync::OnceLock::new();
 
 fn make_scatter(marks: hal::Buffer, marks_c: Option<hal::Buffer>) -> Result<Scatter, String> {
-    let c = ctx();
     unsafe {
         let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(2), false).map_err(|e| format!("scatter {e}"))?;
         // (40 bytes: the mirror's and the table's addresses, the variants'
@@ -4591,7 +4590,7 @@ fn make_scatter(marks: hal::Buffer, marks_c: Option<hal::Buffer>) -> Result<Scat
             match hal::host_buffer(bytes, hal::BufUsage::STORAGE) {
                 Ok((buf, _mem, ptr)) => {
                     std::ptr::write_bytes(ptr, 0, bytes as usize);
-                    let addr = c.buffer_address(buf);
+                    let addr = hal::buffer_address(buf);
                     if addr != 0 {
                         let _ = HELD_MAP.set(HeldMap { _buf: buf, words: ptr as usize, addr });
                     } else {
@@ -4643,9 +4642,9 @@ fn make_scatter(marks: hal::Buffer, marks_c: Option<hal::Buffer>) -> Result<Scat
             let tb: Vec<hal::Buffer> = tables.iter().map(|t| t.0).collect();
             super::resident::one_off_now(|cmd| {
                 for &t in &tb {
-                    hal::Cmd::raw(cmd).fill_buffer(t, 0, vk::WHOLE_SIZE, 0);
+                    hal::Cmd::raw(cmd).fill_buffer(t, 0, hal::WHOLE_SIZE, 0);
                 }
-                hal::Cmd::raw(cmd).fill_buffer(zeros, 0, vk::WHOLE_SIZE, 0);
+                hal::Cmd::raw(cmd).fill_buffer(zeros, 0, hal::WHOLE_SIZE, 0);
             })?;
             let _ = HASHES.set(HashTables { tables, zeros });
             let _ = SAME_SKIP.set(make(&rdna::kernels::mirror_scatter_same_skip(), 36)?);
@@ -5457,8 +5456,7 @@ pub fn record_scatter_at(cmd: hal::CmdBuffer, on_c: bool, site: u8) -> Option<ha
     let marks = super::resident::marks_for(on_c)?;
     let set = if on_c { s.set_c } else { s.set };
     let (mbuf, _) = super::resident::mirror_buffer()?;
-    let c = ctx();
-    let m = c.buffer_address(mbuf);
+    let m = hal::buffer_address(mbuf);
     let t = super::pagetable::address();
     let mut h = HELD_MAP.get().map_or(0, |m| m.addr);
     // (The other family's hash table, whose entries of the pages this
@@ -5477,7 +5475,7 @@ pub fn record_scatter_at(cmd: hal::CmdBuffer, on_c: bool, site: u8) -> Option<ha
         if all || !ranges.is_empty() {
             {
                 if all {
-                    hal::Cmd::raw(cmd).fill_buffer(ht.tables[k].0, 0, vk::WHOLE_SIZE, 0);
+                    hal::Cmd::raw(cmd).fill_buffer(ht.tables[k].0, 0, hal::WHOLE_SIZE, 0);
                 } else {
                     for (lo, hi) in ranges {
                         hal::Cmd::raw(cmd).fill_buffer(ht.tables[k].0, (lo - MIRROR_BASE) / PAGE * 8, (hi - lo) / PAGE * 8, 0);
@@ -5569,7 +5567,7 @@ fn ballast() -> Option<&'static Ballast> {
                 let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None })?;
                 let pool = hal::create_desc_pool(1, &[(hal::DescKind::StorageBuffer, 1)])?;
                 let set = hal::allocate_set(pool, set_layout)?;
-                hal::write_set(set, &[(0, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: buf, offset: 0, range: vk::WHOLE_SIZE })], &[]);
+                hal::write_set(set, &[(0, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: buf, offset: 0, range: hal::WHOLE_SIZE })], &[]);
                 Ok(Ballast { pipeline, layout, set })
             }
         })();

@@ -1731,7 +1731,7 @@ pub fn mirror_buffer() -> Option<(hal::Buffer, u64)> {
 pub fn mirror_address() -> u64 {
     static VA: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     match MIRROR.get() {
-        Some(m) => *VA.get_or_init(|| ctx().buffer_address(m.buf)),
+        Some(m) => *VA.get_or_init(|| hal::buffer_address(m.buf)),
         None => 0,
     }
 }
@@ -2194,7 +2194,7 @@ fn make_mirror() -> Result<Mirror, String> {
     let pages = (size / req.alignment) as usize;
     // (Its device address too, when buffers have them: device faults name device addresses,
     // `vk::describe_address`.)
-    let va = if c.device_addresses { c.buffer_address(buf) } else { 0 };
+    let va = if c.device_addresses { hal::buffer_address(buf) } else { 0 };
     crate::info!(
         "resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, sparse pages of {} KiB, memory type {mem_type} of type bits {:#x}; device sparse address space {} GiB; device address {va:#x})",
         size >> 30,
@@ -4873,7 +4873,7 @@ fn make_marks() -> Result<(), String> {
         // gather's indirect dispatch.
         let header: Vec<u8> = [0u32, 1, 1, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
         one_off(|cmd| {
-            hal::Cmd::raw(cmd).fill_buffer(buf, 0, vk::WHOLE_SIZE, 0);
+            hal::Cmd::raw(cmd).fill_buffer(buf, 0, hal::WHOLE_SIZE, 0);
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
             hal::Cmd::raw(cmd).update_buffer(buf, rdna::kernels::MARK_LIST_AT as u64 * 4, &header);
