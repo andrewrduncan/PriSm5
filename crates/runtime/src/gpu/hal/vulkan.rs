@@ -753,6 +753,10 @@ impl super::Backend for Vulkan {
     fn create_sampler(d: &SamplerDesc) -> Result<vk::Sampler, String> {
         create_sampler(d)
     }
+
+    fn destroy_sampler(s: vk::Sampler) {
+        unsafe { crate::gpu::vk::ctx().device.destroy_sampler(s, None) };
+    }
 }
 
 /// An image and its memory (from a slab, or an allocation of its own), within the budget gates.

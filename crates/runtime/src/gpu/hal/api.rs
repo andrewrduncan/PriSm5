@@ -176,6 +176,7 @@ pub trait Backend: Sized + 'static {
     fn create_view(image: Self::Image, d: &ViewDesc) -> Result<Self::ImageView, String>;
     fn destroy_view(v: Self::ImageView);
     fn create_sampler(d: &SamplerDesc) -> Result<Self::Sampler, String>;
+    fn destroy_sampler(s: Self::Sampler);
 }
 
 // ---- the selected backend's handles and resource calls, in the shapes the core uses ----------
