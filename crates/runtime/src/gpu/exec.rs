@@ -771,8 +771,8 @@ pub fn import_contents(guest: u64) -> String {
     let mut out = Vec::new();
     for (start, end, born, buf) in spans {
         let Ok((hb, hm, hp)) = c.host_buffer(n, vk::BufferUsageFlags::TRANSFER_DST) else { continue };
-        let r = super::resident::one_off_now(|cmd| unsafe {
-            c.device.cmd_copy_buffer(cmd, buf, hb, &[vk::BufferCopy { src_offset: page - start, dst_offset: 0, size: n }]);
+        let r = super::resident::one_off_now(|cmd| {
+            hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[vk::BufferCopy { src_offset: page - start, dst_offset: 0, size: n }]);
         });
         let text = match r {
             Ok(()) => {
@@ -1838,12 +1838,12 @@ fn fixed() -> &'static Fixed {
             let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cmd")[0];
             let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).expect("fence");
             c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
-            c.device.cmd_fill_buffer(cmd, gds, 0, vk::WHOLE_SIZE, 0);
-            c.device.cmd_fill_buffer(cmd, dummy, 0, vk::WHOLE_SIZE, 0);
-            c.device.cmd_fill_buffer(cmd, zero, 0, vk::WHOLE_SIZE, 0);
+            hal::Cmd::raw(cmd).fill_buffer(gds, 0, vk::WHOLE_SIZE, 0);
+            hal::Cmd::raw(cmd).fill_buffer(dummy, 0, vk::WHOLE_SIZE, 0);
+            hal::Cmd::raw(cmd).fill_buffer(zero, 0, vk::WHOLE_SIZE, 0);
             // Every bank: no mip sampled (15), count 0.
-            c.device.cmd_fill_buffer(cmd, lodstats, 0, super::lodstats::MIN_BYTES, 15);
-            c.device.cmd_fill_buffer(cmd, lodstats, super::lodstats::MIN_BYTES, super::lodstats::SLOT_BYTES - super::lodstats::MIN_BYTES, 0);
+            hal::Cmd::raw(cmd).fill_buffer(lodstats, 0, super::lodstats::MIN_BYTES, 15);
+            hal::Cmd::raw(cmd).fill_buffer(lodstats, super::lodstats::MIN_BYTES, super::lodstats::SLOT_BYTES - super::lodstats::MIN_BYTES, 0);
             c.device.end_command_buffer(cmd).ok();
             if c.submit(cmd, &[], &[], fence).is_ok() {
                 c.device.wait_for_fences(&[fence], true, u64::MAX).ok();
@@ -2322,10 +2322,10 @@ fn audit_round(buf: vk::Buffer, ptr: *mut u8, next: usize) -> usize {
             .collect()
     };
     let read = |which: &[usize], half: usize| -> bool {
-        let r = super::resident::one_off_now(|cmd| unsafe {
+        let r = super::resident::one_off_now(|cmd| {
             let regions: Vec<vk::BufferCopy> = which.iter().enumerate().map(|(j, &i)| vk::BufferCopy { src_offset: picks[i].3 - picks[i].0, dst_offset: ((half * AUDIT_SPANS + j) * 4096) as u64, size: 4096 }).collect();
             for (j, &i) in which.iter().enumerate() {
-                ctx().device.cmd_copy_buffer(cmd, picks[i].2, buf, &regions[j..j + 1]);
+                hal::Cmd::raw(cmd).copy_buffer(picks[i].2, buf, &regions[j..j + 1]);
             }
         });
         r.is_ok()
@@ -2400,9 +2400,9 @@ fn audit_mirror(buf: vk::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> 
     let Some((mbuf, _)) = super::resident::mirror_buffer() else { return };
     let base = super::resident::MIRROR_BASE;
     let read = |pages: &[u64]| -> bool {
-        super::resident::one_off_now(|cmd| unsafe {
+        super::resident::one_off_now(|cmd| {
             let regions: Vec<vk::BufferCopy> = pages.iter().enumerate().map(|(j, &p)| vk::BufferCopy { src_offset: p - base, dst_offset: (j * 4096) as u64, size: 4096 }).collect();
-            ctx().device.cmd_copy_buffer(cmd, mbuf, buf, &regions);
+            hal::Cmd::raw(cmd).copy_buffer(mbuf, buf, &regions);
         })
         .is_ok()
     };
@@ -2470,10 +2470,10 @@ fn audit_mirror(buf: vk::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> 
             // are no longer the guest's (write-backs through it are lost).
             let m_copy = m.to_vec();
             let spans: Vec<(u64, u64, u64, vk::Buffer)> = spans_read().iter().filter(|s| s.start <= p && p < s.end).map(|s| (s.start, s.end, s.born, s.buffer)).take(AUDIT_SPANS).collect();
-            let via: Vec<String> = if super::resident::one_off_now(|cmd| unsafe {
+            let via: Vec<String> = if super::resident::one_off_now(|cmd| {
                 for (j, sp) in spans.iter().enumerate() {
                     let r = [vk::BufferCopy { src_offset: p - sp.0, dst_offset: ((AUDIT_SPANS + j) * 4096) as u64, size: 4096 }];
-                    ctx().device.cmd_copy_buffer(cmd, sp.3, buf, &r);
+                    hal::Cmd::raw(cmd).copy_buffer(sp.3, buf, &r);
                 }
             })
             .is_ok()
@@ -2516,10 +2516,10 @@ fn audit_mirror(buf: vk::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> 
                 let page_word_at = (rdna::kernels::MARK_PAGE_BITS_AT as u64 + page / 32) * 4;
                 let fams: Vec<(&str, Option<vk::Buffer>)> = vec![("main", super::resident::marks_for(false)), ("compute", super::resident::marks_for(true))];
                 let slot = |k: usize| ((2 * AUDIT_SPANS - 4 + k) * 4096) as u64;
-                let ok = super::resident::one_off_now(|cmd| unsafe {
+                let ok = super::resident::one_off_now(|cmd| {
                     for (k, (_, mb)) in fams.iter().enumerate() {
                         if let Some(mb) = mb {
-                            ctx().device.cmd_copy_buffer(cmd, *mb, buf, &[vk::BufferCopy { src_offset: dword_at, dst_offset: slot(k), size: 128 }, vk::BufferCopy { src_offset: page_word_at, dst_offset: slot(k) + 128, size: 4 }]);
+                            hal::Cmd::raw(cmd).copy_buffer(*mb, buf, &[vk::BufferCopy { src_offset: dword_at, dst_offset: slot(k), size: 128 }, vk::BufferCopy { src_offset: page_word_at, dst_offset: slot(k) + 128, size: 4 }]);
                         }
                     }
                 })
@@ -2916,7 +2916,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
             wins.push((va, va + (s.end - s.start), s.start, s.valid));
         }
     }
-    let r = super::resident::one_off_now(|cmd| unsafe { c.device.cmd_copy_buffer(cmd, tbuf, hb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]) });
+    let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(tbuf, hb, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]));
     let out = match r {
         Err(e) => format!("readback failed: {e}"),
         Ok(()) => {
@@ -4890,9 +4890,9 @@ pub fn pipeline_test(capture: &str) -> i32 {
                     .collect();
                 c.device.update_descriptor_sets(&writes, &[]);
                 c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
-                c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.pipeline);
-                c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[set], &[]);
-                c.device.cmd_dispatch(cmd, 1, 1, 1);
+                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, p.pipeline);
+                hal::Cmd::raw(cmd).bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[set], &[]);
+                hal::Cmd::raw(cmd).dispatch(1, 1, 1);
                 c.device.end_command_buffer(cmd).ok();
                 let t1 = std::time::Instant::now();
                 if c.submit(cmd, &[], &[], fence).is_ok() {
@@ -4997,7 +4997,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
             unsafe {
                 c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
                 let p = if variant == "set bound" { &set_pipe } else { &push };
-                c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.pipeline);
+                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, p.pipeline);
                 let all: Vec<hal::BufferRange> = (0..n as u32).map(info).collect();
                 if variant != "set bound" {
                     let w: Vec<vk::WriteDescriptorSet> = out.bindings.iter().zip(&all).map(|(b, i)| vk::WriteDescriptorSet::default().dst_binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(i))).collect();
@@ -5011,7 +5011,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
                 let t0 = std::time::Instant::now();
                 for i in 0..N {
                     match variant {
-                        "set bound" => c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[set], &[]),
+                        "set bound" => hal::Cmd::raw(cmd).bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[set], &[]),
                         _ if k > 0 => {
                             let mut buf = [const { std::mem::MaybeUninit::<vk::WriteDescriptorSet>::uninit() }; 32];
                             let vals: [hal::BufferRange; 32] = std::array::from_fn(|j| info(i + j as u32));
@@ -5023,7 +5023,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
                         }
                         _ => {}
                     }
-                    c.device.cmd_dispatch(cmd, 1, 1, 1);
+                    hal::Cmd::raw(cmd).dispatch(1, 1, 1);
                 }
                 per.push(t0.elapsed().as_nanos() as f64 / N as f64);
                 let t1 = std::time::Instant::now();
@@ -5245,7 +5245,7 @@ fn bind_descriptors(cmd: vk::CommandBuffer, at: vk::PipelineBindPoint, layout: v
             note_vk(VK_DESCRIPTORS);
             state.layout = vk::PipelineLayout::null();
             state.descs.clear();
-            unsafe { c.device.cmd_bind_descriptor_sets(cmd, at, layout, 0, &[set], &[]) };
+            hal::Cmd::raw(cmd).bind_descriptor_sets(at, layout, 0, &[set], &[]);
         }
         None => {
             note_pushed(0);
@@ -5382,7 +5382,7 @@ fn record_copies(cmd: vk::CommandBuffer, copies: &mut Vec<(vk::Buffer, vk::Buffe
             i += 1;
         }
         PRE_CALLS.fetch_add(1, Ordering::Relaxed);
-        unsafe { ctx().device.cmd_copy_buffer(cmd, src, dst, &regions) };
+        hal::Cmd::raw(cmd).copy_buffer(src, dst, &regions);
     }
     // (`DS_WB_SAME=2`: the uploaded pages' kept hashes cleared.)
     super::fe2::hash_clear_uploads(cmd, copies);
@@ -5396,9 +5396,9 @@ fn finish_main(cmd: vk::CommandBuffer, bq: vk::QueryPool, has_pre: bool) {
     let c = ctx();
     unsafe {
         if bq != vk::QueryPool::null() {
-            c.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH + 1);
+            hal::Cmd::raw(cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH + 1);
             if !has_pre && gpu_qresets() {
-                c.device.cmd_reset_query_pool(cmd, bq, BQ_PRE, 2);
+                hal::Cmd::raw(cmd).reset_query_pool(bq, BQ_PRE, 2);
             }
         }
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::HOST_READ);
@@ -6079,7 +6079,7 @@ impl Exec {
                         cpu.extend([0xfeed_0000 | (nz * 1000 / w.len()) as u32, last, nz as u32]);
                     }
                     self.barrier();
-                    unsafe { ctx().device.cmd_copy_buffer(cmd, info.buffer, t.buf, &[vk::BufferCopy { src_offset: info.offset, dst_offset: slot * TAP_SLOT, size: n }]) };
+                    hal::Cmd::raw(cmd).copy_buffer(info.buffer, t.buf, &[vk::BufferCopy { src_offset: info.offset, dst_offset: slot * TAP_SLOT, size: n }]);
                     self.barrier();
                     (n, cpu, 0u8)
                 }
@@ -6100,7 +6100,7 @@ impl Exec {
                         image_extent: vk::Extent3D { width: 1, height: 1, depth: 1 },
                     }).collect();
                     self.barrier();
-                    unsafe { ctx().device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, t.buf, &regions) };
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, vk::ImageLayout::GENERAL, t.buf, &regions);
                     self.barrier();
                     (128, vec![ti.width, ti.height], if ti.format == 22 { 2u8 } else { 1u8 })
                 }
@@ -6122,7 +6122,7 @@ impl Exec {
                         }
                     }).collect();
                     self.barrier();
-                    unsafe { ctx().device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, t.buf, &regions) };
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(image, vk::ImageLayout::GENERAL, t.buf, &regions);
                     self.barrier();
                     (128, vec![ti.width, ti.height, (ti.base >> 16) as u32, (ti.base >> 48) as u32], 3u8)
                 }
@@ -6244,7 +6244,7 @@ impl Exec {
         t.next += 1;
         let cmd = self.cmd();
         self.barrier();
-        unsafe { ctx().device.cmd_copy_buffer(cmd, info.buffer, t.buf, &[vk::BufferCopy { src_offset: info.offset, dst_offset: slot * HIST_SLOT, size: n }]) };
+        hal::Cmd::raw(cmd).copy_buffer(info.buffer, t.buf, &[vk::BufferCopy { src_offset: info.offset, dst_offset: slot * HIST_SLOT, size: n }]);
         self.barrier();
         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
         t.pending.push_back((slot, addr, flip, n));
@@ -6294,7 +6294,7 @@ impl Exec {
         t.next += 1;
         let cmd = self.cmd();
         self.barrier();
-        unsafe { ctx().device.cmd_copy_buffer(cmd, info.buffer, t.buf, &[vk::BufferCopy { src_offset: info.offset, dst_offset: slot * RECS_SLOT, size: n }]) };
+        hal::Cmd::raw(cmd).copy_buffer(info.buffer, t.buf, &[vk::BufferCopy { src_offset: info.offset, dst_offset: slot * RECS_SLOT, size: n }]);
         self.barrier();
         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
         t.pending.push_back((slot, addr, flip, n));
@@ -6350,7 +6350,7 @@ impl Exec {
         t.next += 1;
         let cmd = self.cmd();
         self.barrier();
-        unsafe { ctx().device.cmd_copy_buffer(cmd, buf, t.buf, &[vk::BufferCopy { src_offset: off, dst_offset: slot * 16, size: 12 }]) };
+        hal::Cmd::raw(cmd).copy_buffer(buf, t.buf, &[vk::BufferCopy { src_offset: off, dst_offset: slot * 16, size: 12 }]);
         self.barrier();
         let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
         t.pending.push_back((slot, addr, flip));
@@ -6769,7 +6769,7 @@ fn push_sgpr_bases(cmd: vk::CommandBuffer, layout: vk::PipelineLayout, compute: 
     }
     let (stages, n) = if compute { (vk::ShaderStageFlags::COMPUTE, 4) } else { (sgpr_pc_ranges(vk::ShaderStageFlags::VERTEX, true)[0].stage_flags, 8) };
     let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, n) };
-    unsafe { ctx().device.cmd_push_constants(cmd, layout, stages, 0, bytes) };
+    hal::Cmd::raw(cmd).push_constants(layout, stages, 0, bytes);
 }
 
 /// Commands about to be recorded with an in-place buffer binding that GPU
@@ -14826,11 +14826,11 @@ impl Exec {
             ctx().device.begin_command_buffer(self.cmd(), &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
             let qp = self.slots[self.cur].queries;
             if qp != vk::QueryPool::null() {
-                ctx().device.cmd_reset_query_pool(self.cmd(), qp, 0, STAMPS * MAX_TIMED);
+                hal::Cmd::raw(self.cmd()).reset_query_pool(qp, 0, STAMPS * MAX_TIMED);
             }
             let bq = self.slots[self.cur].bq;
             if bq != vk::QueryPool::null() && gpu_qresets() {
-                ctx().device.cmd_reset_query_pool(self.cmd(), bq, BQ_BATCH, 2);
+                hal::Cmd::raw(self.cmd()).reset_query_pool(bq, BQ_BATCH, 2);
             }
             // Mirror mode: the batch's touched-page list starts empty (the
             // full barrier below orders it before the batch's work). (Front
@@ -14838,7 +14838,7 @@ impl Exec {
             // batch whose work marks ends with one, and all batches run in
             // order; entries left over would only be written back again.)
             if let Some(m) = super::resident::marks().filter(|_| !super::fe2::scatter_resets()) {
-                ctx().device.cmd_fill_buffer(self.cmd(), m, rdna::kernels::MARK_LIST_AT as u64 * 4, 4, 0);
+                hal::Cmd::raw(self.cmd()).fill_buffer(m, rdna::kernels::MARK_LIST_AT as u64 * 4, 4, 0);
             }
         }
         self.fe2_marked = false;
@@ -14869,7 +14869,7 @@ impl Exec {
         self.dispatched = false;
         let bq = self.slots[self.cur].bq;
         if bq != vk::QueryPool::null() {
-            unsafe { ctx().device.cmd_write_timestamp(self.cmd(), vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH) };
+            hal::Cmd::raw(self.cmd()).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH);
         }
         self.recording = true;
         self.dyncache = Default::default();
@@ -15488,11 +15488,10 @@ impl Exec {
         if !b.copy_in.is_empty() {
             self.begin();
             self.end_rendering_then_barrier();
-            let c = ctx();
             let cmd = self.cmd();
             for &(a, n, off) in &b.copy_in {
                 for (src, src_off, ga, len) in guest_pieces(a, n) {
-                    unsafe { c.device.cmd_copy_buffer(cmd, src, b.buf, &[vk::BufferCopy { src_offset: src_off, dst_offset: off + (ga - a), size: len }]) };
+                    hal::Cmd::raw(cmd).copy_buffer(src, b.buf, &[vk::BufferCopy { src_offset: src_off, dst_offset: off + (ga - a), size: len }]);
                     super::homes::COPIED_IN.fetch_add(len, Ordering::Relaxed);
                 }
             }
@@ -15547,11 +15546,10 @@ impl Exec {
         }
         self.begin();
         self.end_rendering_then_barrier();
-        let c = ctx();
         let cmd = self.cmd();
         for (a, n, hb, off) in parts {
             for (dst, dst_off, ga, len) in guest_pieces(a, n) {
-                unsafe { c.device.cmd_copy_buffer(cmd, hb.buf, dst, &[vk::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]) };
+                hal::Cmd::raw(cmd).copy_buffer(hb.buf, dst, &[vk::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]);
                 super::zk::clear(cmd, ga, len);
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
@@ -15574,17 +15572,16 @@ impl Exec {
         if seg_stamps() {
             self.barrier();
         }
-        let d = &ctx().device;
         let cmd = self.cmd();
-        unsafe {
+        {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             for &(image, format) in images {
                 let range = vk::ImageSubresourceRange { aspect_mask: super::images::aspects(format), base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
                 if super::images::is_depth(format) {
-                    d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
                 } else {
-                    d.cmd_clear_color_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
+                    hal::Cmd::raw(cmd).clear_color_image(image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
                 }
             }
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
@@ -15609,12 +15606,11 @@ impl Exec {
         }
         self.begin();
         self.end_rendering_then_barrier();
-        let c = ctx();
         let cmd = self.cmd();
         let mut written = Vec::with_capacity(parts.len());
         for (a, n, hb, off) in parts {
             for (dst, dst_off, ga, len) in guest_pieces(a, n) {
-                unsafe { c.device.cmd_copy_buffer(cmd, hb.buf, dst, &[vk::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]) };
+                hal::Cmd::raw(cmd).copy_buffer(hb.buf, dst, &[vk::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]);
                 super::zk::clear(cmd, ga, len);
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
@@ -15645,7 +15641,6 @@ impl Exec {
         }
         self.begin();
         self.end_rendering_then_barrier();
-        let c = ctx();
         let cmd = self.cmd();
         let total: u64 = parts.iter().map(|p| p.1).sum();
         self.ops[OP_WRITE_BACK_BYTES] += total;
@@ -15655,7 +15650,7 @@ impl Exec {
         }
         for (a, n, hb, off) in parts {
             for (dst, dst_off, ga, len) in guest_pieces(a, n) {
-                unsafe { c.device.cmd_copy_buffer(cmd, hb.buf, dst, &[vk::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]) };
+                hal::Cmd::raw(cmd).copy_buffer(hb.buf, dst, &[vk::BufferCopy { src_offset: off + (ga - a), dst_offset: dst_off, size: len }]);
                 super::zk::clear(cmd, ga, len);
                 super::homes::WRITE_BACK_BYTES.fetch_add(len, Ordering::Relaxed);
             }
@@ -15693,7 +15688,7 @@ impl Exec {
                 super::vk::defer::seam_mark(pre, super::vk::defer::SEAM_TAIL, false);
             }
             if bq != vk::QueryPool::null() {
-                ctx().device.cmd_write_timestamp(pre, vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_PRE + 1);
+                hal::Cmd::raw(pre).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_PRE + 1);
             }
             if super::vk::labels_on() {
                 super::vk::label_end(pre);
@@ -16798,8 +16793,8 @@ impl Exec {
             (rec as u64 - ptr as u64 + 8, rec)
         };
         let cmd = self.cmd();
-        unsafe {
-            c.device.cmd_copy_buffer(cmd, counters, buf, &[vk::BufferCopy { src_offset: 0, dst_offset: at, size: 8 }]);
+        {
+            hal::Cmd::raw(cmd).copy_buffer(counters, buf, &[vk::BufferCopy { src_offset: 0, dst_offset: at, size: 8 }]);
             if rec != 0 {
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
@@ -16922,7 +16917,7 @@ impl Exec {
         let c = ctx();
         let cmd = self.cmd();
         global_barrier(cmd);
-        unsafe { c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline) };
+        hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
         self.dyncache.cs_pipeline = pipe.pipeline;
         let set = self.alloc_set(pipe.set_layout)?;
         let infos = [hal::BufferRange { buffer: marks, offset: 0, range: res::MARK_BYTES }, hal::BufferRange { buffer: obuf, offset: 0, range: vk::WHOLE_SIZE }];
@@ -16931,17 +16926,17 @@ impl Exec {
             .enumerate()
             .map(|(k, info)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(k as u32).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(info)))
             .collect();
-        let push = |c: &super::vk::Ctx, v: [u32; 4]| {
+        let push = |v: [u32; 4]| {
             let pc: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            unsafe { c.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc) };
+            hal::Cmd::raw(cmd).push_constants(pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
         };
         unsafe {
             c.device.update_descriptor_sets(&writes, &[]);
-            c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[set], &[]);
+            hal::Cmd::raw(cmd).bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[set], &[]);
         }
         // The touched-page list (its header is the dispatch's arguments).
-        push(c, [0, cap, 0, 1]);
-        unsafe { c.device.cmd_dispatch_indirect(cmd, marks, rdna::kernels::MARK_LIST_AT as u64 * 4) };
+        push([0, cap, 0, 1]);
+        hal::Cmd::raw(cmd).dispatch_indirect(marks, rdna::kernels::MARK_LIST_AT as u64 * 4);
         // Ranges an earlier gather left marks in, by range (after the list:
         // its pages' records come first).
         if !regather.is_empty() {
@@ -16954,8 +16949,8 @@ impl Exec {
                 while at < n_all {
                     let n = (n_all - at).min(PART);
                     let first = (a - res::MIRROR_BASE) / res::PAGE + at;
-                    push(c, [n as u32, cap, first as u32, 0]);
-                    unsafe { c.device.cmd_dispatch(cmd, n as u32, 1, 1) };
+                    push([n as u32, cap, first as u32, 0]);
+                    hal::Cmd::raw(cmd).dispatch(n as u32, 1, 1);
                     at += n;
                 }
             }
@@ -17390,7 +17385,7 @@ impl Exec {
             self.barrier_wanted = false;
             self.dispatched = false;
         }
-        unsafe { ctx().device.cmd_fill_buffer(cmd, m, base - super::resident::MIRROR_BASE, len, v) };
+        hal::Cmd::raw(cmd).fill_buffer(m, base - super::resident::MIRROR_BASE, len, v);
         if audit_ms() != 0 {
             note_mirror_only(base, len);
         }
@@ -17486,7 +17481,7 @@ impl Exec {
                     return;
                 }
             }
-            unsafe { ctx().device.cmd_fill_buffer(cmd, buffer, x - start, e - x, v) };
+            hal::Cmd::raw(cmd).fill_buffer(buffer, x - start, e - x, v);
             super::zk::clear(cmd, x, e - x);
         };
         match guest {
@@ -17516,7 +17511,7 @@ impl Exec {
         // before the fill copies the filled values).
         if super::fe2::on() && super::fe2::in_span(base, len) {
             if let (Some((m, _)), Ok(())) = (super::resident::mirror_buffer(), super::resident::back(base & !4095, (base + len).next_multiple_of(4096) - (base & !4095))) {
-                unsafe { ctx().device.cmd_fill_buffer(self.cmd(), m, base - super::resident::MIRROR_BASE, len, v) };
+                hal::Cmd::raw(self.cmd()).fill_buffer(m, base - super::resident::MIRROR_BASE, len, v);
             }
             if seg_stamps() {
                 self.barrier();
@@ -17781,7 +17776,7 @@ impl Exec {
                 if !self.recording {
                     return;
                 }
-                unsafe { ctx().device.cmd_clear_depth_stencil_image(self.cmd(), c.image, vk::ImageLayout::GENERAL, &value, &[full]) };
+                hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, vk::ImageLayout::GENERAL, &value, &[full]);
                 format!("depth {} stencil {}", value.depth, value.stencil)
             } else {
                 match dcc_clear_color(v & 0xFF, k.format, c.clear) {
@@ -17790,7 +17785,7 @@ impl Exec {
                         if !self.recording {
                             return;
                         }
-                        unsafe { ctx().device.cmd_clear_color_image(self.cmd(), c.image, vk::ImageLayout::GENERAL, &color, &[full]) };
+                        hal::Cmd::raw(self.cmd()).clear_color_image(c.image, vk::ImageLayout::GENERAL, &color, &[full]);
                         format!("DCC code {:#x}", v & 0xFF)
                     }
                     Ok(None) => continue,
@@ -17891,7 +17886,6 @@ impl Exec {
         }
         self.begin();
         self.end_rendering_then_barrier();
-        let c = ctx();
         let cmd = self.cmd();
         for b in &copies {
             if !b.mips.is_empty() {
@@ -17904,7 +17898,7 @@ impl Exec {
                         vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: (b.width >> l).max(1), height: (b.height >> l).max(1), depth: 1 } }
                     })
                     .collect();
-                unsafe { c.device.cmd_copy_image(cmd, b.src, vk::ImageLayout::GENERAL, b.dst, vk::ImageLayout::GENERAL, &regions) };
+                hal::Cmd::raw(cmd).copy_image(b.src, vk::ImageLayout::GENERAL, b.dst, vk::ImageLayout::GENERAL, &regions);
             }
             // The mip tail from the view of the tail block: each tail mip
             // from where it sits inside that block.
@@ -17917,7 +17911,7 @@ impl Exec {
                         vk::ImageCopy { src_subresource: src_sub, src_offset: vk::Offset3D { x: x as i32, y: y as i32, z: 0 }, dst_subresource: dst_sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: w, height: h, depth: 1 } }
                     })
                     .collect();
-                unsafe { c.device.cmd_copy_image(cmd, *tsrc, vk::ImageLayout::GENERAL, b.dst, vk::ImageLayout::GENERAL, &regions) };
+                hal::Cmd::raw(cmd).copy_image(*tsrc, vk::ImageLayout::GENERAL, b.dst, vk::ImageLayout::GENERAL, &regions);
                 BLOCK_TAIL_COPIES.fetch_add(1, Ordering::Relaxed);
             }
             BLOCK_COPIES.fetch_add(1, Ordering::Relaxed);
@@ -17969,7 +17963,6 @@ impl Exec {
         };
         self.begin();
         self.end_rendering_then_barrier();
-        let c = ctx();
         let cmd = self.cmd();
         let transfer = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE | hal::Access::TRANSFER_READ, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
         let mut first = true;
@@ -17993,10 +17986,10 @@ impl Exec {
                         image_offset: vk::Offset3D { x: 0, y: y as i32, z: 0 },
                         image_extent: vk::Extent3D { width: d.width, height: h, depth: 1 },
                     };
-                    unsafe {
-                        c.device.cmd_copy_image_to_buffer(cmd, d.src, vk::ImageLayout::GENERAL, buf, &[region(vk::ImageAspectFlags::COLOR)]);
+                    {
+                        hal::Cmd::raw(cmd).copy_image_to_buffer(d.src, vk::ImageLayout::GENERAL, buf, &[region(vk::ImageAspectFlags::COLOR)]);
                         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
-                        c.device.cmd_copy_buffer_to_image(cmd, buf, d.dst, vk::ImageLayout::GENERAL, &[region(vk::ImageAspectFlags::DEPTH)]);
+                        hal::Cmd::raw(cmd).copy_buffer_to_image(buf, d.dst, vk::ImageLayout::GENERAL, &[region(vk::ImageAspectFlags::DEPTH)]);
                     }
                     y += h;
                 }
@@ -18080,10 +18073,9 @@ impl Exec {
         self.end_rendering_then_barrier();
         let fx = fixed();
         let cmd = self.cmd();
-        let d = &ctx().device;
         let bytes = super::lodstats::SLOT_BYTES;
-        unsafe {
-            d.cmd_copy_buffer(cmd, fx.lodstats, fx.lod_readback, &[vk::BufferCopy { src_offset: 0, dst_offset: slot as u64 * bytes, size: bytes }]);
+        {
+            hal::Cmd::raw(cmd).copy_buffer(fx.lodstats, fx.lod_readback, &[vk::BufferCopy { src_offset: 0, dst_offset: slot as u64 * bytes, size: bytes }]);
             if reset {
                 // (The copy reads the counters before the fills start them again: without this
                 // execution dependency a fill may overtake the copy and the title reads "nothing
@@ -18091,8 +18083,8 @@ impl Exec {
                 // it every frame, 2026-11-24.)
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[], &[]);
                 let m = super::lodstats::MIN_BYTES;
-                d.cmd_fill_buffer(cmd, fx.lodstats, 0, m, 15);
-                d.cmd_fill_buffer(cmd, fx.lodstats, m, bytes - m, 0);
+                hal::Cmd::raw(cmd).fill_buffer(fx.lodstats, 0, m, 15);
+                hal::Cmd::raw(cmd).fill_buffer(fx.lodstats, m, bytes - m, 0);
             }
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
@@ -18578,7 +18570,7 @@ impl Exec {
             unsafe {
                 c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
                 if bq != vk::QueryPool::null() && gpu_qresets() {
-                    c.device.cmd_reset_query_pool(pre, bq, BQ_PRE, 2);
+                    hal::Cmd::raw(pre).reset_query_pool(bq, BQ_PRE, 2);
                 }
             }
             // The whole prologue is one label range (`DS_GPU_LABELS`).
@@ -18598,7 +18590,7 @@ impl Exec {
                 }
             }
             if bq != vk::QueryPool::null() {
-                unsafe { c.device.cmd_write_timestamp(pre, vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_PRE) };
+                hal::Cmd::raw(pre).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_PRE);
             }
             self.pre_open = true;
         }
@@ -18984,7 +18976,7 @@ impl Exec {
         self.effect_writes.insert(a, bytes);
         let to_mirror = |cmd: vk::CommandBuffer| {
             if let Some((m, off)) = fe2_mirror {
-                unsafe { ctx().device.cmd_update_buffer(cmd, m, off, &raw) };
+                hal::Cmd::raw(cmd).update_buffer(m, off, &raw);
             }
             // (Guest memory's copy written: its zero-known bits cleared where set.)
             super::zk::clear(cmd, a, bytes);
@@ -18998,7 +18990,7 @@ impl Exec {
             // later transfers wait for it. A wait on it in this batch orders
             // the work after it (`order_after_open_writes`).
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
-            unsafe {
+            {
                 // (Right after front end 2's write-back none: its last
                 // barrier holds all later work, its first all earlier work.)
                 if super::tune::skip_barriers() & 256 == 0 && !after_scatter {
@@ -19006,13 +18998,13 @@ impl Exec {
                 } else if after_scatter {
                     EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
                 }
-                ctx().device.cmd_update_buffer(cmd, buffer, a - start, &raw);
+                hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
                 to_mirror(cmd);
                 // Diagnosis (`tune skip_copies` 1024, timing only): written
                 // twice, with a barrier between (what one more costs).
                 if super::tune::skip_copies() & 1024 != 0 {
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-                    ctx().device.cmd_update_buffer(cmd, buffer, a - start, &raw);
+                    hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
                 }
             }
             self.eop_unordered = true;
@@ -19020,7 +19012,7 @@ impl Exec {
         } else if super::tune::skip_barriers() & 4 != 0 {
             self.ops[OP_CP_WRITES] += 1;
             self.ops[OP_CP_WRITES_WAITED] += waited as u64;
-            unsafe { ctx().device.cmd_update_buffer(cmd, buffer, a - start, &raw) };
+            hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
             to_mirror(cmd);
         } else {
             // (`tune cpw_lazy`: the barrier before it only for the title's
@@ -19041,7 +19033,7 @@ impl Exec {
             // by it).
             self.ops[OP_CP_WRITES] += 1;
             self.ops[OP_CP_WRITES_WAITED] += waited as u64;
-            unsafe { ctx().device.cmd_update_buffer(cmd, buffer, a - start, &raw) };
+            hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
             to_mirror(cmd);
             if lazy {
                 self.cpw_open.push((a, bytes));
@@ -19267,15 +19259,15 @@ impl Exec {
                         unsafe {
                             let cmd = self.cmd();
                             c.device.update_descriptor_sets(&writes, &[]);
-                            c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, m.pipeline);
-                            c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, m.layout, 0, &[set], &[]);
-                            c.device.cmd_push_constants(cmd, m.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-                            c.device.cmd_dispatch(cmd, end.saturating_sub(first).div_ceil(rdna::kernels::MERGE_LOCAL_SIZE).max(1), 1, 1);
+                            hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, m.pipeline);
+                            hal::Cmd::raw(cmd).bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, m.layout, 0, &[set], &[]);
+                            hal::Cmd::raw(cmd).push_constants(m.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                            hal::Cmd::raw(cmd).dispatch(end.saturating_sub(first).div_ceil(rdna::kernels::MERGE_LOCAL_SIZE).max(1), 1, 1);
                         }
                     }
-                    None => unsafe {
+                    None => {
                         let r = vk::BufferCopy { src_offset: sh.shadow_off + sh.bias, dst_offset: sh.host_off + sh.bias, size: own };
-                        c.device.cmd_copy_buffer(self.cmd(), self.shadow(), sh.host, &[r]);
+                        hal::Cmd::raw(self.cmd()).copy_buffer(self.shadow(), sh.host, &[r]);
                     },
                 }
             }
@@ -19318,7 +19310,6 @@ impl Exec {
     /// windows (`precache`; `tune shadow_share`), spared by this batch's own
     /// submission-time invalidation.
     fn share_shadows(&mut self, flush: &[Shadow]) {
-        let c = ctx();
         for sh in flush {
             let Some(since) = sh.since else { continue };
             if sh.tainted {
@@ -19335,7 +19326,7 @@ impl Exec {
             };
             // Reads the working copy, as the merge does (no hazard between them).
             let r = vk::BufferCopy { src_offset: sh.shadow_off, dst_offset: at, size: sh.range };
-            unsafe { c.device.cmd_copy_buffer(self.cmd(), self.shadow(), chunk.buf, &[r]) };
+            hal::Cmd::raw(self.cmd()).copy_buffer(self.shadow(), chunk.buf, &[r]);
             self.slots[self.cur].keep.push(chunk);
             self.shared_pending.push((sh.guest, sh.range, id, false));
             self.shared_kept.push(id);
@@ -19561,7 +19552,7 @@ impl Exec {
             let qp = self.slots[self.cur].queries;
             let query = self.segs.len() as u32;
             if qp != vk::QueryPool::null() && query < STAMPS * MAX_TIMED {
-                unsafe { ctx().device.cmd_write_timestamp(self.cmd(), vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, query) };
+                hal::Cmd::raw(self.cmd()).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, query);
                 self.segs.push(SegMark { query, cmds: self.batch_shaders.len() as u32, ops: self.ops, site: std::panic::Location::caller(), wb: std::mem::take(&mut self.seg_wb) });
             }
         }
@@ -22955,7 +22946,6 @@ impl Exec {
         }
         lap.mark(10);
         self.end_rendering();
-        let c = ctx();
         let qp = self.slots[self.cur].queries;
         let ti = self.batch_shaders.len() as u32;
         let batched = p.tr.out.batched;
@@ -22965,7 +22955,7 @@ impl Exec {
         let stamp_cmd = if qp != vk::QueryPool::null() && ti < MAX_TIMED && stamped { self.cmd() } else { self.slots[self.cur].cmd };
         let stamp = |k: u32| {
             if qp != vk::QueryPool::null() && ti < MAX_TIMED && stamped {
-                unsafe { ctx().device.cmd_write_timestamp(stamp_cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, STAMPS * ti + k) };
+                hal::Cmd::raw(stamp_cmd).write_timestamp(vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, STAMPS * ti + k);
             }
         };
         if !self.cpw_open.is_empty() && cpw_lazy_here() {
@@ -23073,7 +23063,7 @@ impl Exec {
                     self.pre_after.push((shadow, shadow, vk::BufferCopy { src_offset: sh.pristine_off, dst_offset: sh.shadow_off, size: sh.range }));
                 }
             }
-            if !to_pre { unsafe {
+            if !to_pre { {
                 if shadow_merge() {
                     // One read of guest memory (the pristine copy), then the
                     // working copy from it: two reads could see different CPU
@@ -23082,14 +23072,14 @@ impl Exec {
                         match *k {
                             Some((buf, at)) => {
                                 let r = vk::BufferCopy { src_offset: at, dst_offset: sh.pristine_off, size: sh.range };
-                                c.device.cmd_copy_buffer(self.cmd(), buf, self.shadow(), &[r]);
+                                hal::Cmd::raw(self.cmd()).copy_buffer(buf, self.shadow(), &[r]);
                                 // DS_SHADOW_SHARE_CHECK: guest memory and the
                                 // shared copy, both as of this point.
                                 let every = verify::share_check_every();
                                 if every > 0 && SHARE_CHECKED.fetch_add(1, Ordering::Relaxed) % every == 0 {
                                     if let Some((check, rb)) = verify::shared_check((sh.guest, sh.range), sh.range) {
-                                        c.device.cmd_copy_buffer(self.cmd(), sh.host, rb, &[vk::BufferCopy { src_offset: sh.host_off, dst_offset: 0, size: sh.range }]);
-                                        c.device.cmd_copy_buffer(self.cmd(), buf, rb, &[vk::BufferCopy { src_offset: at, dst_offset: sh.range, size: sh.range }]);
+                                        hal::Cmd::raw(self.cmd()).copy_buffer(sh.host, rb, &[vk::BufferCopy { src_offset: sh.host_off, dst_offset: 0, size: sh.range }]);
+                                        hal::Cmd::raw(self.cmd()).copy_buffer(buf, rb, &[vk::BufferCopy { src_offset: at, dst_offset: sh.range, size: sh.range }]);
                                         let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
                                         hal::Cmd::raw(self.cmd()).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
                                         self.checks.push(check);
@@ -23098,7 +23088,7 @@ impl Exec {
                             }
                             None => {
                                 let r = vk::BufferCopy { src_offset: sh.host_off, dst_offset: sh.pristine_off, size: sh.range };
-                                c.device.cmd_copy_buffer(self.cmd(), sh.host, self.shadow(), &[r]);
+                                hal::Cmd::raw(self.cmd()).copy_buffer(sh.host, self.shadow(), &[r]);
                             }
                         }
                     }
@@ -23106,12 +23096,12 @@ impl Exec {
                     hal::Cmd::raw(self.cmd()).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                     for sh in &fresh {
                         let r = vk::BufferCopy { src_offset: sh.pristine_off, dst_offset: sh.shadow_off, size: sh.range };
-                        c.device.cmd_copy_buffer(self.cmd(), self.shadow(), self.shadow(), &[r]);
+                        hal::Cmd::raw(self.cmd()).copy_buffer(self.shadow(), self.shadow(), &[r]);
                     }
                 } else {
                     for sh in &fresh {
                         let r = vk::BufferCopy { src_offset: sh.host_off, dst_offset: sh.shadow_off, size: sh.range };
-                        c.device.cmd_copy_buffer(self.cmd(), sh.host, self.shadow(), &[r]);
+                        hal::Cmd::raw(self.cmd()).copy_buffer(sh.host, self.shadow(), &[r]);
                     }
                 }
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
@@ -23278,7 +23268,7 @@ impl Exec {
                 let rebound = !super::tune::lean_cmd() || self.dyncache.cs_pipeline != pipeline;
                 if rebound {
                     note_vk(VK_CS_PIPELINES);
-                    c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
                     self.dyncache.cs_pipeline = pipeline;
                 }
                 bind_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, layout, set, std::slice::from_ref(&bound), &mut self.dyncache.pushed[1], rebound);
@@ -23295,8 +23285,8 @@ impl Exec {
                         args.add(1).write(1);
                         args.add(2).write(1);
                         let t = ((off + 16 - wbase) / 4) as u32;
-                        c.device.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &t.to_le_bytes());
-                        c.device.cmd_dispatch_indirect(cmd, ring, off);
+                        hal::Cmd::raw(cmd).push_constants(layout, vk::ShaderStageFlags::COMPUTE, 0, &t.to_le_bytes());
+                        hal::Cmd::raw(cmd).dispatch_indirect(ring, off);
                         let gpu = if p.tr.spec.gpu_res != 0 {
                             super::gpures::decided(p.addr).map(|d| {
                                 let user = &p.sgpr_data[..p.tr.spec.user_sgprs as usize];
@@ -23359,7 +23349,7 @@ impl Exec {
                     _ => {
                         // On its own: the push constant names its SGPR data.
                         let pc = rdna::translate::BATCH_SINGLE | item;
-                        c.device.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc.to_le_bytes());
+                        hal::Cmd::raw(cmd).push_constants(layout, vk::ShaderStageFlags::COMPUTE, 0, &pc.to_le_bytes());
                         BATCHED[2].fetch_add(1, Ordering::Relaxed);
                         if let Some((buffer, offset)) = args {
                             let a = indirect.unwrap_or(0);
@@ -23369,23 +23359,23 @@ impl Exec {
                             } else {
                                 INDIRECT_BARRIERS[1].fetch_add(1, Ordering::Relaxed);
                             }
-                            c.device.cmd_dispatch_indirect(self.cmd(), buffer, offset);
+                            hal::Cmd::raw(self.cmd()).dispatch_indirect(buffer, offset);
                         } else if start != [0, 0, 0] {
-                            c.device.cmd_dispatch_base(cmd, start[0], start[1], start[2], groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2]));
+                            hal::Cmd::raw(cmd).dispatch_base(start[0], start[1], start[2], groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2]));
                         } else {
-                            c.device.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+                            hal::Cmd::raw(cmd).dispatch(groups[0], groups[1], groups[2]);
                         }
                     }
                 }
             }
         }
         if !batched {
-        unsafe {
+        {
             let cmd = self.cmd();
             let rebound = !super::tune::lean_cmd() || self.dyncache.cs_pipeline != pipeline;
             if rebound {
                 note_vk(VK_CS_PIPELINES);
-                c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
                 self.dyncache.cs_pipeline = pipeline;
             }
             bind_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, layout, set, std::slice::from_ref(&bound), &mut self.dyncache.pushed[1], rebound);
@@ -23403,11 +23393,11 @@ impl Exec {
                     INDIRECT_BARRIERS[1].fetch_add(1, Ordering::Relaxed);
                 }
                 lap.mark(18);
-                c.device.cmd_dispatch_indirect(cmd, buffer, offset);
+                hal::Cmd::raw(cmd).dispatch_indirect(buffer, offset);
             } else if start != [0, 0, 0] {
-                c.device.cmd_dispatch_base(cmd, start[0], start[1], start[2], groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2]));
+                hal::Cmd::raw(cmd).dispatch_base(start[0], start[1], start[2], groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2]));
             } else {
-                c.device.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+                hal::Cmd::raw(cmd).dispatch(groups[0], groups[1], groups[2]);
             }
         }
         }

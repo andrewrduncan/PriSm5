@@ -99,9 +99,9 @@ fn make() -> Result<Zk, String> {
     }
     let (readback, _rm, rptr) = c.host_buffer(cbytes, vk::BufferUsageFlags::TRANSFER_DST)?;
     unsafe { std::ptr::write_bytes(rptr, 0, cbytes as usize) };
-    super::resident::one_off_now(|cmd| unsafe {
-        c.device.cmd_fill_buffer(cmd, bits, 0, vk::WHOLE_SIZE, 0);
-        c.device.cmd_fill_buffer(cmd, counters, 0, vk::WHOLE_SIZE, 0);
+    super::resident::one_off_now(|cmd| {
+        hal::Cmd::raw(cmd).fill_buffer(bits, 0, vk::WHOLE_SIZE, 0);
+        hal::Cmd::raw(cmd).fill_buffer(counters, 0, vk::WHOLE_SIZE, 0);
     })?;
     unsafe {
         let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 40 }];
@@ -186,8 +186,8 @@ fn tracked(w0: u64, w1: u64) -> bool {
 /// them is stored again at its next fill), then a barrier before compute work reads them.
 fn record_clear_pages(cmd: vk::CommandBuffer, z: &Zk, p0: u64, p1: u64) {
     let (w0, w1) = (p0 / 32, p1.div_ceil(32));
-    unsafe {
-        ctx().device.cmd_fill_buffer(cmd, z.bits, w0 * 4, (w1 - w0) * 4, 0);
+    {
+        hal::Cmd::raw(cmd).fill_buffer(z.bits, w0 * 4, (w1 - w0) * 4, 0);
         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[mb], &[]);
     }
@@ -300,18 +300,17 @@ pub fn record_store(cmd: vk::CommandBuffer, dst: u64, base: u64, len: u64) -> Op
         .iter()
         .flat_map(|x| x.to_le_bytes())
         .collect();
-    let c = ctx();
-    unsafe {
+    {
         let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::COMPUTE, &[before], &[]);
-        c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, z.pipeline);
-        c.device.cmd_push_constants(cmd, z.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-        c.device.cmd_dispatch(cmd, groups, 1, 1);
+        hal::Cmd::raw(cmd).bind_pipeline(vk::PipelineBindPoint::COMPUTE, z.pipeline);
+        hal::Cmd::raw(cmd).push_constants(z.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+        hal::Cmd::raw(cmd).dispatch(groups, 1, 1);
         let after = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
         hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::ALL | hal::Stages::HOST, &[after], &[]);
         if STATS[0].fetch_add(1, Ordering::Relaxed) % COUNTER_COPY_EVERY == COUNTER_COPY_EVERY - 1 {
             let bytes = 4 * rdna::kernels::ZERO_STORE_COUNTERS as u64;
-            c.device.cmd_copy_buffer(cmd, z.counters, z.readback, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+            hal::Cmd::raw(cmd).copy_buffer(z.counters, z.readback, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
         }

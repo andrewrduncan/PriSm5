@@ -35,6 +35,12 @@ pub const fn descriptor_type(k: DescKind) -> vk::DescriptorType {
     }
 }
 
+/// The device commands record through.
+#[inline]
+fn dev() -> &'static ash::Device {
+    &crate::gpu::vk::ctx().device
+}
+
 /// A command buffer being recorded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
@@ -49,6 +55,254 @@ impl Cmd {
 
     pub const fn vk(self) -> vk::CommandBuffer {
         self.0
+    }
+
+    // ---- commands (each forwards to `vk::ctx().device`, which the deferred recorder may have
+    // replaced; parameters are Vulkan's until their areas move onto `hal`) ----
+
+    #[inline]
+    pub fn copy_buffer(self, src_buffer: vk::Buffer, dst_buffer: vk::Buffer, regions: &[vk::BufferCopy]) {
+        unsafe { dev().cmd_copy_buffer(self.0, src_buffer, dst_buffer, regions) }
+    }
+
+    #[inline]
+    pub fn fill_buffer(self, buffer: vk::Buffer, offset: vk::DeviceSize, size: vk::DeviceSize, data: u32) {
+        unsafe { dev().cmd_fill_buffer(self.0, buffer, offset, size, data) }
+    }
+
+    #[inline]
+    pub fn update_buffer(self, buffer: vk::Buffer, offset: vk::DeviceSize, data: &[u8]) {
+        unsafe { dev().cmd_update_buffer(self.0, buffer, offset, data) }
+    }
+
+    #[inline]
+    pub fn copy_image_to_buffer(self, src_image: vk::Image, src_image_layout: vk::ImageLayout, dst_buffer: vk::Buffer, regions: &[vk::BufferImageCopy]) {
+        unsafe { dev().cmd_copy_image_to_buffer(self.0, src_image, src_image_layout, dst_buffer, regions) }
+    }
+
+    #[inline]
+    pub fn bind_pipeline(self, pipeline_bind_point: vk::PipelineBindPoint, pipeline: vk::Pipeline) {
+        unsafe { dev().cmd_bind_pipeline(self.0, pipeline_bind_point, pipeline) }
+    }
+
+    #[inline]
+    pub fn write_timestamp(self, pipeline_stage: vk::PipelineStageFlags, query_pool: vk::QueryPool, query: u32) {
+        unsafe { dev().cmd_write_timestamp(self.0, pipeline_stage, query_pool, query) }
+    }
+
+    #[inline]
+    pub fn push_constants(self, layout: vk::PipelineLayout, stage_flags: vk::ShaderStageFlags, offset: u32, constants: &[u8]) {
+        unsafe { dev().cmd_push_constants(self.0, layout, stage_flags, offset, constants) }
+    }
+
+    #[inline]
+    pub fn dispatch(self, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
+        unsafe { dev().cmd_dispatch(self.0, group_count_x, group_count_y, group_count_z) }
+    }
+
+    #[inline]
+    pub fn bind_descriptor_sets(self, pipeline_bind_point: vk::PipelineBindPoint, layout: vk::PipelineLayout, first_set: u32, descriptor_sets: &[vk::DescriptorSet], dynamic_offsets: &[u32]) {
+        unsafe { dev().cmd_bind_descriptor_sets(self.0, pipeline_bind_point, layout, first_set, descriptor_sets, dynamic_offsets) }
+    }
+
+    #[inline]
+    pub fn reset_query_pool(self, pool: vk::QueryPool, first_query: u32, query_count: u32) {
+        unsafe { dev().cmd_reset_query_pool(self.0, pool, first_query, query_count) }
+    }
+
+    #[inline]
+    pub fn clear_color_image(self, image: vk::Image, image_layout: vk::ImageLayout, clear_color_value: &vk::ClearColorValue, ranges: &[vk::ImageSubresourceRange]) {
+        unsafe { dev().cmd_clear_color_image(self.0, image, image_layout, clear_color_value, ranges) }
+    }
+
+    #[inline]
+    pub fn dispatch_indirect(self, buffer: vk::Buffer, offset: vk::DeviceSize) {
+        unsafe { dev().cmd_dispatch_indirect(self.0, buffer, offset) }
+    }
+
+    #[inline]
+    pub fn copy_buffer_to_image(self, src_buffer: vk::Buffer, dst_image: vk::Image, dst_image_layout: vk::ImageLayout, regions: &[vk::BufferImageCopy]) {
+        unsafe { dev().cmd_copy_buffer_to_image(self.0, src_buffer, dst_image, dst_image_layout, regions) }
+    }
+
+    #[inline]
+    pub fn clear_depth_stencil_image(self, image: vk::Image, image_layout: vk::ImageLayout, clear_depth_stencil_value: &vk::ClearDepthStencilValue, ranges: &[vk::ImageSubresourceRange]) {
+        unsafe { dev().cmd_clear_depth_stencil_image(self.0, image, image_layout, clear_depth_stencil_value, ranges) }
+    }
+
+    #[inline]
+    pub fn end_rendering(self) {
+        unsafe { dev().cmd_end_rendering(self.0) }
+    }
+
+    #[inline]
+    pub fn bind_index_buffer(self, buffer: vk::Buffer, offset: vk::DeviceSize, index_type: vk::IndexType) {
+        unsafe { dev().cmd_bind_index_buffer(self.0, buffer, offset, index_type) }
+    }
+
+    #[inline]
+    pub fn set_viewport(self, first_viewport: u32, viewports: &[vk::Viewport]) {
+        unsafe { dev().cmd_set_viewport(self.0, first_viewport, viewports) }
+    }
+
+    #[inline]
+    pub fn set_scissor(self, first_scissor: u32, scissors: &[vk::Rect2D]) {
+        unsafe { dev().cmd_set_scissor(self.0, first_scissor, scissors) }
+    }
+
+    #[inline]
+    pub fn draw(self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+        unsafe { dev().cmd_draw(self.0, vertex_count, instance_count, first_vertex, first_instance) }
+    }
+
+    #[inline]
+    pub fn draw_indexed(self, index_count: u32, instance_count: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
+        unsafe { dev().cmd_draw_indexed(self.0, index_count, instance_count, first_index, vertex_offset, first_instance) }
+    }
+
+    #[inline]
+    pub fn copy_image(self, src_image: vk::Image, src_image_layout: vk::ImageLayout, dst_image: vk::Image, dst_image_layout: vk::ImageLayout, regions: &[vk::ImageCopy]) {
+        unsafe { dev().cmd_copy_image(self.0, src_image, src_image_layout, dst_image, dst_image_layout, regions) }
+    }
+
+    #[inline]
+    pub fn begin_rendering(self, rendering_info: &vk::RenderingInfo<'_>) {
+        unsafe { dev().cmd_begin_rendering(self.0, rendering_info) }
+    }
+
+    #[inline]
+    pub fn set_stencil_op(self, face_mask: vk::StencilFaceFlags, fail_op: vk::StencilOp, pass_op: vk::StencilOp, depth_fail_op: vk::StencilOp, compare_op: vk::CompareOp) {
+        unsafe { dev().cmd_set_stencil_op(self.0, face_mask, fail_op, pass_op, depth_fail_op, compare_op) }
+    }
+
+    #[inline]
+    pub fn dispatch_base(self, base_group_x: u32, base_group_y: u32, base_group_z: u32, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
+        unsafe { dev().cmd_dispatch_base(self.0, base_group_x, base_group_y, base_group_z, group_count_x, group_count_y, group_count_z) }
+    }
+
+    #[inline]
+    pub fn set_stencil_write_mask(self, face_mask: vk::StencilFaceFlags, write_mask: u32) {
+        unsafe { dev().cmd_set_stencil_write_mask(self.0, face_mask, write_mask) }
+    }
+
+    #[inline]
+    pub fn set_stencil_test_enable(self, stencil_test_enable: bool) {
+        unsafe { dev().cmd_set_stencil_test_enable(self.0, stencil_test_enable) }
+    }
+
+    #[inline]
+    pub fn set_stencil_reference(self, face_mask: vk::StencilFaceFlags, reference: u32) {
+        unsafe { dev().cmd_set_stencil_reference(self.0, face_mask, reference) }
+    }
+
+    #[inline]
+    pub fn set_stencil_compare_mask(self, face_mask: vk::StencilFaceFlags, compare_mask: u32) {
+        unsafe { dev().cmd_set_stencil_compare_mask(self.0, face_mask, compare_mask) }
+    }
+
+    #[inline]
+    pub fn set_rasterizer_discard_enable(self, rasterizer_discard_enable: bool) {
+        unsafe { dev().cmd_set_rasterizer_discard_enable(self.0, rasterizer_discard_enable) }
+    }
+
+    #[inline]
+    pub fn set_primitive_topology(self, primitive_topology: vk::PrimitiveTopology) {
+        unsafe { dev().cmd_set_primitive_topology(self.0, primitive_topology) }
+    }
+
+    #[inline]
+    pub fn set_primitive_restart_enable(self, primitive_restart_enable: bool) {
+        unsafe { dev().cmd_set_primitive_restart_enable(self.0, primitive_restart_enable) }
+    }
+
+    #[inline]
+    pub fn set_line_width(self, line_width: f32) {
+        unsafe { dev().cmd_set_line_width(self.0, line_width) }
+    }
+
+    #[inline]
+    pub fn set_front_face(self, front_face: vk::FrontFace) {
+        unsafe { dev().cmd_set_front_face(self.0, front_face) }
+    }
+
+    #[inline]
+    pub fn set_depth_write_enable(self, depth_write_enable: bool) {
+        unsafe { dev().cmd_set_depth_write_enable(self.0, depth_write_enable) }
+    }
+
+    #[inline]
+    pub fn set_depth_test_enable(self, depth_test_enable: bool) {
+        unsafe { dev().cmd_set_depth_test_enable(self.0, depth_test_enable) }
+    }
+
+    #[inline]
+    pub fn set_depth_compare_op(self, depth_compare_op: vk::CompareOp) {
+        unsafe { dev().cmd_set_depth_compare_op(self.0, depth_compare_op) }
+    }
+
+    #[inline]
+    pub fn set_depth_bounds_test_enable(self, depth_bounds_test_enable: bool) {
+        unsafe { dev().cmd_set_depth_bounds_test_enable(self.0, depth_bounds_test_enable) }
+    }
+
+    #[inline]
+    pub fn set_depth_bias(self, constant_factor: f32, clamp: f32, slope_factor: f32) {
+        unsafe { dev().cmd_set_depth_bias(self.0, constant_factor, clamp, slope_factor) }
+    }
+
+    #[inline]
+    pub fn set_depth_bias_enable(self, depth_bias_enable: bool) {
+        unsafe { dev().cmd_set_depth_bias_enable(self.0, depth_bias_enable) }
+    }
+
+    #[inline]
+    pub fn set_cull_mode(self, cull_mode: vk::CullModeFlags) {
+        unsafe { dev().cmd_set_cull_mode(self.0, cull_mode) }
+    }
+
+    #[inline]
+    pub fn set_blend_constants(self, blend_constants: &[f32; 4]) {
+        unsafe { dev().cmd_set_blend_constants(self.0, blend_constants) }
+    }
+
+    #[inline]
+    pub fn draw_indirect_count(self, buffer: vk::Buffer, offset: vk::DeviceSize, count_buffer: vk::Buffer, count_buffer_offset: vk::DeviceSize, max_draw_count: u32, stride: u32) {
+        unsafe { dev().cmd_draw_indirect_count(self.0, buffer, offset, count_buffer, count_buffer_offset, max_draw_count, stride) }
+    }
+
+    #[inline]
+    pub fn draw_indexed_indirect_count(self, buffer: vk::Buffer, offset: vk::DeviceSize, count_buffer: vk::Buffer, count_buffer_offset: vk::DeviceSize, max_draw_count: u32, stride: u32) {
+        unsafe { dev().cmd_draw_indexed_indirect_count(self.0, buffer, offset, count_buffer, count_buffer_offset, max_draw_count, stride) }
+    }
+
+    #[inline]
+    pub fn clear_attachments(self, attachments: &[vk::ClearAttachment], rects: &[vk::ClearRect]) {
+        unsafe { dev().cmd_clear_attachments(self.0, attachments, rects) }
+    }
+
+    #[inline]
+    pub fn blit_image(self, src_image: vk::Image, src_image_layout: vk::ImageLayout, dst_image: vk::Image, dst_image_layout: vk::ImageLayout, regions: &[vk::ImageBlit], filter: vk::Filter) {
+        unsafe { dev().cmd_blit_image(self.0, src_image, src_image_layout, dst_image, dst_image_layout, regions, filter) }
+    }
+
+    #[inline]
+    pub fn draw_indirect(self, buffer: vk::Buffer, offset: vk::DeviceSize, draw_count: u32, stride: u32) {
+        unsafe { dev().cmd_draw_indirect(self.0, buffer, offset, draw_count, stride) }
+    }
+
+    #[inline]
+    pub fn draw_indexed_indirect(self, buffer: vk::Buffer, offset: vk::DeviceSize, draw_count: u32, stride: u32) {
+        unsafe { dev().cmd_draw_indexed_indirect(self.0, buffer, offset, draw_count, stride) }
+    }
+
+    #[inline]
+    pub fn set_depth_bounds(self, min_depth_bounds: f32, max_depth_bounds: f32) {
+        unsafe { dev().cmd_set_depth_bounds(self.0, min_depth_bounds, max_depth_bounds) }
+    }
+
+    #[inline]
+    pub fn bind_vertex_buffers(self, first_binding: u32, buffers: &[vk::Buffer], offsets: &[vk::DeviceSize]) {
+        unsafe { dev().cmd_bind_vertex_buffers(self.0, first_binding, buffers, offsets) }
     }
 
     /// Makes `memory` and `images` accesses of the `src` stages visible to the `dst` stages, and

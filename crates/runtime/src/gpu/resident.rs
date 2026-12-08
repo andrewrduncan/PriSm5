@@ -2135,10 +2135,10 @@ fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> R
 /// there is one (the main queue would wait for the batches queued there),
 /// and waits.
 fn zero_mark_pages(sm: &SparseMarks, pages: &[u64]) -> Result<(), String> {
-    one_off_side(|cmd: vk::CommandBuffer| unsafe {
+    one_off_side(|cmd: vk::CommandBuffer| {
         for &b in &sm.bufs {
             for &k in pages {
-                ctx().device.cmd_fill_buffer(cmd, b, k * sm.page, sm.page.min(MARK_BYTES - k * sm.page), 0);
+                hal::Cmd::raw(cmd).fill_buffer(b, k * sm.page, sm.page.min(MARK_BYTES - k * sm.page), 0);
             }
         }
     })
@@ -2933,8 +2933,8 @@ pub fn upload_now(at: u64, data: &[u8]) -> Result<(), String> {
     let c = ctx();
     let (sbuf, smem, ptr) = c.host_buffer(n.max(4), vk::BufferUsageFlags::TRANSFER_SRC)?;
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
-    let r = one_off(|cmd| unsafe {
-        c.device.cmd_copy_buffer(cmd, sbuf, m.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: at - MIRROR_BASE, size: n }]);
+    let r = one_off(|cmd| {
+        hal::Cmd::raw(cmd).copy_buffer(sbuf, m.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: at - MIRROR_BASE, size: n }]);
     });
     unsafe {
         c.device.destroy_buffer(sbuf, None);
@@ -2949,8 +2949,8 @@ pub fn readback_now(at: u64, n: u64) -> Result<Vec<u8>, String> {
     let m = MIRROR.get().ok_or("no mirror")?;
     let c = ctx();
     let (dbuf, dmem, ptr) = c.host_buffer(n.max(4), vk::BufferUsageFlags::TRANSFER_DST)?;
-    let r = one_off(|cmd| unsafe {
-        c.device.cmd_copy_buffer(cmd, m.buf, dbuf, &[vk::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: n }]);
+    let r = one_off(|cmd| {
+        hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &[vk::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: n }]);
     });
     let out = r.map(|_| unsafe { std::slice::from_raw_parts(ptr, n as usize) }.to_vec());
     unsafe {
@@ -2972,8 +2972,8 @@ pub fn readback_pages(pages: &[u64]) -> Result<Vec<u8>, String> {
     let n = pages.len() as u64 * PAGE;
     let (dbuf, dmem, ptr) = c.host_buffer(n, vk::BufferUsageFlags::TRANSFER_DST)?;
     let regions: Vec<vk::BufferCopy> = pages.iter().enumerate().map(|(i, &p)| vk::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: i as u64 * PAGE, size: PAGE }).collect();
-    let r = one_off(|cmd| unsafe {
-        c.device.cmd_copy_buffer(cmd, m.buf, dbuf, &regions);
+    let r = one_off(|cmd| {
+        hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &regions);
     });
     let out = r.map(|_| unsafe { std::slice::from_raw_parts(ptr, n as usize) }.to_vec());
     unsafe {
@@ -3140,7 +3140,7 @@ fn mixed_test() -> Result<String, String> {
             out.push(&at_import);
             let r = (|| -> Result<(), String> {
                 // GPU fills across the boundary.
-                one_off(|cmd| c.device.cmd_fill_buffer(cmd, buf, m as u64 - (1 << 20), 2 << 20, 0x5A5A_5A5A))?;
+                one_off(|cmd| hal::Cmd::raw(cmd).fill_buffer(buf, m as u64 - (1 << 20), 2 << 20, 0x5A5A_5A5A))?;
                 let p = b0 as *const u32;
                 let seen = (0..(1 << 19)).step_by(997).all(|i| std::ptr::read_volatile(p.add((m - (1 << 20)) / 4 + i)) == 0x5A5A_5A5A);
                 if !seen {
@@ -3150,7 +3150,7 @@ fn mixed_test() -> Result<String, String> {
                 let (g0, g1) = (take(b0)?, take(b0 + m as u64)?);
                 // Once more, the import resident since the first fill: what
                 // the GPU's writes alone leave in the marks.
-                one_off(|cmd| c.device.cmd_fill_buffer(cmd, buf, m as u64 - (1 << 20), 2 << 20, 0x6B6B_6B6B))?;
+                one_off(|cmd| hal::Cmd::raw(cmd).fill_buffer(buf, m as u64 - (1 << 20), 2 << 20, 0x6B6B_6B6B))?;
                 let (h0, h1) = (take(b0)?, take(b0 + m as u64)?);
                 if !h0.is_empty() || !h1.is_empty() {
                     return Err(format!("write watching reported the GPU's writes: after the first fill (the import's first use) {} and {} pages, after the second {} and {} (of 1024 each; the import itself left {i0} and {i1})", g0.len(), g1.len(), h0.len(), h1.len()));
@@ -3213,7 +3213,7 @@ fn section_test() -> Result<String, String> {
             }
             // The GPU imports view b and fills parts of it.
             let (buf, mem, _) = c.import_host(pb as u64, size as u64, vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER)?;
-            let fill = |off: u64, v: u32| one_off(|cmd| c.device.cmd_fill_buffer(cmd, buf, off, 1 << 20, v));
+            let fill = |off: u64, v: u32| one_off(|cmd| hal::Cmd::raw(cmd).fill_buffer(buf, off, 1 << 20, v));
             let check = |off: u64, v: u32| (0..(1 << 18)).step_by(997).all(|i| std::ptr::read_volatile(pa.add(off as usize / 4 + i)) == v);
             let mut out = Vec::new();
             let r = (|| -> Result<(), String> {
@@ -3281,7 +3281,7 @@ fn section_test() -> Result<String, String> {
                 let (buf, mem, _) = c.import_host(at as u64, 4 * piece as u64, vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| format!("importing across views: {e}"))?;
                 let r = one_off(|cmd| {
                     for i in 0..4u64 {
-                        c.device.cmd_fill_buffer(cmd, buf, i * piece as u64, piece as u64, 0xC0DE_0000 + i as u32);
+                        hal::Cmd::raw(cmd).fill_buffer(buf, i * piece as u64, piece as u64, 0xC0DE_0000 + i as u32);
                     }
                 });
                 c.device.destroy_buffer(buf, None);
@@ -3387,10 +3387,10 @@ fn protect_test() -> Result<String, String> {
         let r = (|| -> Result<(), String> {
             for round in 0..ROUNDS {
                 let k = round as usize % 16;
-                one_off(|cmd| unsafe {
-                    c.device.cmd_fill_buffer(cmd, buf, ((32 + 2 * k) * PART) as u64, PART as u64, round);
+                one_off(|cmd| {
+                    hal::Cmd::raw(cmd).fill_buffer(buf, ((32 + 2 * k) * PART) as u64, PART as u64, round);
                     let copy = vk::BufferCopy { src_offset: ((33 + 2 * k) * PART) as u64, dst_offset: (k * PART) as u64, size: PART as u64 };
-                    c.device.cmd_copy_buffer(cmd, buf, buf, &[copy]);
+                    hal::Cmd::raw(cmd).copy_buffer(buf, buf, &[copy]);
                 })
                 .map_err(|e| format!("round {round}: {e}"))?;
             }
@@ -3412,7 +3412,7 @@ fn protect_test() -> Result<String, String> {
         let r = c.import_host((base + p * PART) as u64, 2 * PART as u64, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER);
         let out = match r {
             Ok((b, m, _)) => {
-                let f = one_off(|cmd| unsafe { c.device.cmd_fill_buffer(cmd, b, PART as u64, PART as u64, 0x77) });
+                let f = one_off(|cmd| hal::Cmd::raw(cmd).fill_buffer(b, PART as u64, PART as u64, 0x77));
                 unsafe {
                     c.device.destroy_buffer(b, None);
                     c.device.free_tracked(m, None);
@@ -3751,7 +3751,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
         (|| -> Result<(), String> {
             c.device.reset_command_buffer(x.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
             c.device.begin_command_buffer(x.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
-            c.device.cmd_copy_buffer(x.cmd, m.buf, x.stage.0, &regions);
+            hal::Cmd::raw(x.cmd).copy_buffer(m.buf, x.stage.0, &regions);
             c.device.end_command_buffer(x.cmd).map_err(|e| format!("end: {e}"))?;
             c.device.reset_fences(&[x.fence]).map_err(|e| format!("fence reset: {e}"))?;
             c.submit_timeline(x.copy, &[x.cmd], &[], &[], x.fence)?;
@@ -4428,7 +4428,7 @@ fn release_dirty(page: u64, fault: bool) -> bool {
         (|| -> Result<(), String> {
             cx.device.reset_command_buffer(rb.cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset: {e}"))?;
             cx.device.begin_command_buffer(rb.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
-            cx.device.cmd_copy_buffer(rb.cmd, m.buf, rb.buf, &[vk::BufferCopy { src_offset: a - MIRROR_BASE, dst_offset: 0, size: n }]);
+            hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[vk::BufferCopy { src_offset: a - MIRROR_BASE, dst_offset: 0, size: n }]);
             cx.device.end_command_buffer(rb.cmd).map_err(|e| format!("end: {e}"))?;
             cx.device.reset_fences(&[rb.fence]).map_err(|e| format!("fence reset: {e}"))?;
             cx.submit_timeline(rb.copy, &[rb.cmd], &[], &[], rb.fence)?;
@@ -4839,7 +4839,7 @@ fn owned_self_test() -> Result<String, String> {
     let c = ctx();
     unsafe {
         c.device.begin_command_buffer(rb.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
-        c.device.cmd_copy_buffer(rb.cmd, m.buf, rb.buf, &[vk::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: PAGE }]);
+        hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[vk::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: PAGE }]);
         c.device.end_command_buffer(rb.cmd).map_err(|e| format!("end: {e}"))?;
         c.submit_timeline(rb.copy, &[rb.cmd], &[], &[], rb.fence)?;
         c.device.wait_for_fences(&[rb.fence], true, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
@@ -4874,11 +4874,11 @@ fn make_marks() -> Result<(), String> {
         // Zeroed; the touched-page list's header [count, 1, 1, 0] is the list
         // gather's indirect dispatch.
         let header: Vec<u8> = [0u32, 1, 1, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
-        one_off(|cmd| unsafe {
-            c.device.cmd_fill_buffer(cmd, buf, 0, vk::WHOLE_SIZE, 0);
+        one_off(|cmd| {
+            hal::Cmd::raw(cmd).fill_buffer(buf, 0, vk::WHOLE_SIZE, 0);
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
-            c.device.cmd_update_buffer(cmd, buf, rdna::kernels::MARK_LIST_AT as u64 * 4, &header);
+            hal::Cmd::raw(cmd).update_buffer(buf, rdna::kernels::MARK_LIST_AT as u64 * 4, &header);
         })?;
         Ok(buf)
     };
@@ -4955,18 +4955,18 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     // Zeroed; the touched-page list's header [count, 1, 1, 0] is the list
     // gather's indirect dispatch.
     let header: Vec<u8> = [0u32, 1, 1, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
-    one_off(|cmd| unsafe {
+    one_off(|cmd| {
         // (The last page reaches past the map's end: MARK_BYTES is not a
         // whole number of pages.)
         for &b in &bufs {
             for &k in &list {
-                c.device.cmd_fill_buffer(cmd, b, k * page, page.min(MARK_BYTES - k * page), 0);
+                hal::Cmd::raw(cmd).fill_buffer(b, k * page, page.min(MARK_BYTES - k * page), 0);
             }
         }
         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         for &b in &bufs {
-            c.device.cmd_update_buffer(cmd, b, rdna::kernels::MARK_LIST_AT as u64 * 4, &header);
+            hal::Cmd::raw(cmd).update_buffer(b, rdna::kernels::MARK_LIST_AT as u64 * 4, &header);
         }
     })?;
     MARK_PAGES.fetch_add((list.len() * n) as u64, Ordering::Relaxed);
