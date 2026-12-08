@@ -3567,7 +3567,8 @@ impl MemState {
             if view_window(addr) && addr & (mixed_window() - 1) != 0 {
                 mixed_view_privatize(addr & !(mixed_window() - 1), v.prot);
             }
-            if crate::sections::on() && v.kind != VmaKind::Reserved {
+            // (Mappings kept in private memory have no views to split: `private_host`.)
+            if crate::sections::on() && v.kind != VmaKind::Reserved && !private_host(v.kind) {
                 section_split(&v, addr, why);
             }
             let mut lo = v.clone();

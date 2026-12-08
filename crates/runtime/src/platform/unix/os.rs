@@ -379,20 +379,15 @@ pub unsafe fn VirtualProtect(
     maps.split(a);
     maps.split(e);
     for (&s, r) in maps.regions.range_mut(a..e) {
-        if unsafe {
-            libc::mprotect(
-                s as *mut _,
-                r.end - s,
-                prot(protection) & if r.watch { !libc::PROT_WRITE } else { -1 },
-            )
-        } != 0
-        {
+        let want = prot(protection) & if r.watch { !libc::PROT_WRITE } else { -1 };
+        if unsafe { libc::mprotect(s as *mut _, r.end - s, want) } != 0 {
             return 0;
         }
         r.protection = protection;
     }
     1
 }
+
 pub unsafe fn VirtualQuery(
     address: *const c_void,
     out: *mut MEMORY_BASIC_INFORMATION,
@@ -537,6 +532,12 @@ pub unsafe fn MapViewOfFile3(
         )
     };
     if p == libc::MAP_FAILED {
+        return MEMORY_MAPPED_VIEW_ADDRESS { Value: failure() };
+    }
+    // Here or nowhere: macOS has no MAP_FIXED_NOREPLACE, so the address was only a hint and the
+    // view may have landed elsewhere (a guest range left unmapped behind it).
+    if a != 0 && p as usize != a {
+        unsafe { libc::munmap(p, size) };
         return MEMORY_MAPPED_VIEW_ADDRESS { Value: failure() };
     }
     let s = p as usize;
