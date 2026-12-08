@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
 pub(crate) mod fastpipe;
-pub(crate) use draw::{color_surface, depth_surface, pass_key, set_equal_bias, start_vs_list, toggle_skip_vs};
+pub(crate) use draw::{color_surface, depth_surface, pass_key, request_vs_dump, set_equal_bias, start_vs_list, toggle_skip_vs};
 
 /// Dispatches of compute shaders on this list are skipped (`skipcs` control
 /// command; diagnosis).
@@ -8434,6 +8434,46 @@ pub fn write_logs_line() -> String {
 /// promise (`Cp::wait`) runs ahead of the batch writing the label and must
 /// not read on the CPU what such batches write.
 static INFLIGHT: RangeLog = RangeLog::new(&INFLIGHT_SPAN);
+/// Batch-start copies refused because another queue's unfinished batch writes their range
+/// (`Exec::pre_copy`).
+pub static PRE_INFLIGHT_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Batch-start copies refused because GPU work writes their pages (`GPU_PAGES`).
+pub static PRE_GPU_PAGES_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// The 4 KiB pages of [GPU_PAGES_LO, GPU_PAGES_HI) any queue's GPU work writes, marked when the
+/// write is recorded (`Exec::note_write`), so before its batch is submitted: batch-start copies
+/// (`Exec::pre_copy`) leave them to be read in place, where the GPU's ordering holds. Never
+/// cleared (the title's GPU-written buffers are written again each frame).
+struct GpuPages([AtomicU64; GPU_PAGES_WORDS]);
+const GPU_PAGES_LO: u64 = 0x70_0000_0000;
+const GPU_PAGES_HI: u64 = 0x74_0000_0000;
+const GPU_PAGES_WORDS: usize = ((GPU_PAGES_HI - GPU_PAGES_LO) >> 12 >> 6) as usize;
+static GPU_PAGES: GpuPages = GpuPages([const { AtomicU64::new(0) }; GPU_PAGES_WORDS]);
+
+impl GpuPages {
+    /// The page range of [a, a+n) inside the map (None: outside it, or empty).
+    fn pages(a: u64, n: u64) -> Option<(u64, u64)> {
+        let lo = a.max(GPU_PAGES_LO);
+        let hi = a.saturating_add(n).min(GPU_PAGES_HI);
+        (n != 0 && lo < hi).then(|| ((lo - GPU_PAGES_LO) >> 12, (hi - 1 - GPU_PAGES_LO) >> 12))
+    }
+
+    fn mark(&self, a: u64, n: u64) {
+        let Some((p0, p1)) = Self::pages(a, n) else { return };
+        for p in p0..=p1 {
+            let bit = 1u64 << (p & 63);
+            let w = &self.0[(p >> 6) as usize];
+            if w.load(Ordering::Relaxed) & bit == 0 {
+                w.fetch_or(bit, Ordering::Release);
+            }
+        }
+    }
+
+    fn any(&self, a: u64, n: u64) -> bool {
+        let Some((p0, p1)) = Self::pages(a, n) else { return false };
+        (p0..=p1).any(|p| self.0[(p >> 6) as usize].load(Ordering::Acquire) & (1u64 << (p & 63)) != 0)
+    }
+}
 static INFLIGHT_SPAN: SpanMarks = SpanMarks::new();
 /// Deferred CP writes that later GPU work may read (performed by the
 /// completion thread once their batch finished): a batch binding such a
@@ -17096,6 +17136,29 @@ impl Exec {
         if pending || CP_WRITES.latest(&r).is_some() {
             return None;
         }
+        // And while another queue's submitted batch that writes it is unfinished: the copy is
+        // made when this batch starts, which can be before that work completes (the title's
+        // character deformers run on a compute queue and the graphics queue's copies of their
+        // output then held the frame before's or no positions: the character's triangles
+        // stretched across the screen and covered the camera in the opening tunnel,
+        // 2026-12-08; `tune pre_max 0` cleared it at once).
+        if INFLIGHT.latest(&r).is_some() {
+            let k = PRE_INFLIGHT_REFUSED.fetch_add(1, Ordering::Relaxed);
+            if k < 8 {
+                crate::info!("gpu[{}]: batch-start copy of {base:#x}+{size:#x} refused: another queue's unfinished batch writes it", self.name);
+            }
+            return None;
+        }
+        // Nor memory any queue's GPU work writes, recorded or not yet submitted (`GpuPages`):
+        // its batch may not be submitted when this one starts (the deformers' output was still
+        // copied stale for a few seconds after a load with only the check above).
+        if GPU_PAGES.any(base, size) {
+            let k = PRE_GPU_PAGES_REFUSED.fetch_add(1, Ordering::Relaxed);
+            if k < 8 {
+                crate::info!("gpu[{}]: batch-start copy of {base:#x}+{size:#x} refused: GPU work writes it", self.name);
+            }
+            return None;
+        }
         let al = base & !15;
         let bias = base - al;
         if let Some(&(buf, at)) = self.pres.get(&(base, size)) {
@@ -18710,6 +18773,7 @@ impl Exec {
         }
         super::precache::invalidate_gpu(a, n);
         super::forward::written(a, n);
+        GPU_PAGES.mark(a, n);
         crate::engine::note(crate::engine::C_GPU_WRITE, a, n);
         if super::tune::race_checks() {
             self.note_open_write(a, n);
@@ -20955,7 +21019,7 @@ impl Exec {
                                 }
                             }
                         }
-                        if profiling() {
+                        if profiling() || draw::vs_dump_pending() {
                             bound.placements.push((placement, bound_size, found.tr.plan.resources[i].written));
                         }
                         trace_bind(&self.name, p.addr, base, size, found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), placement);
@@ -21997,6 +22061,7 @@ impl Exec {
             self.clean_evict(j.writes.iter().copied());
             for &(b, n) in &j.writes {
                 super::forward::written(b, n);
+                GPU_PAGES.mark(b, n);
                 self.pending.insert(b, n);
                 self.note_since(b, n);
             }
@@ -23359,6 +23424,7 @@ impl Exec {
                 if super::tune::race_checks() {
                     self.note_open_write(b, n);
                 }
+                GPU_PAGES.mark(b, n);
                 self.pending.insert(b, n);
                 self.note_since(b, n);
                 if verify::enabled() {
