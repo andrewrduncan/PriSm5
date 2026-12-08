@@ -4702,7 +4702,7 @@ fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_
                 .map(|b| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(b.binding)
-                        .descriptor_type(descriptor_type(b.kind))
+                        .descriptor_type(hal::vulkan::descriptor_type(descriptor_type(b.kind)))
                         .descriptor_count(binding_count(b.kind))
                         .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 })
@@ -4875,13 +4875,13 @@ pub fn pipeline_test(capture: &str) -> i32 {
         };
         let tc = t0.elapsed().as_millis();
         create_ms += tc;
-        let buffers_only = descriptor_bindings(out).all(|b| descriptor_type(b.kind) == vk::DescriptorType::STORAGE_BUFFER);
+        let buffers_only = descriptor_bindings(out).all(|b| descriptor_type(b.kind) == hal::DescKind::StorageBuffer);
         let mut tr = 0u128;
         if buffers_only {
             unsafe {
                 let layouts = [p.set_layout];
                 let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&layouts)).unwrap()[0];
-                let infos: Vec<vk::DescriptorBufferInfo> = out.bindings.iter().map(|_| vk::DescriptorBufferInfo { buffer: dummy, offset: 0, range: DUMMY_BYTES }).collect();
+                let infos: Vec<hal::BufferRange> = out.bindings.iter().map(|_| hal::BufferRange { buffer: dummy, offset: 0, range: DUMMY_BYTES }).collect();
                 let writes: Vec<vk::WriteDescriptorSet> = out
                     .bindings
                     .iter()
@@ -4953,7 +4953,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
             return 2;
         }
     };
-    let buffers_only = |o: &rdna::translate::Output| o.bindings.iter().all(|b| descriptor_type(b.kind) == vk::DescriptorType::STORAGE_BUFFER);
+    let buffers_only = |o: &rdna::translate::Output| o.bindings.iter().all(|b| descriptor_type(b.kind) == hal::DescKind::StorageBuffer);
     let pick = items
         .iter()
         .filter(|it| it.stage == rdna::translate::Stage::Compute)
@@ -4982,13 +4982,13 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
         let dpool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&sizes), None).unwrap();
         let layouts = [set_pipe.set_layout];
         let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&layouts)).unwrap()[0];
-        let infos: Vec<vk::DescriptorBufferInfo> = out.bindings.iter().map(|_| vk::DescriptorBufferInfo { buffer: dummy, offset: 0, range: DUMMY_BYTES }).collect();
+        let infos: Vec<hal::BufferRange> = out.bindings.iter().map(|_| hal::BufferRange { buffer: dummy, offset: 0, range: DUMMY_BYTES }).collect();
         let writes: Vec<vk::WriteDescriptorSet> = out.bindings.iter().zip(&infos).map(|(b, i)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(i))).collect();
         c.device.update_descriptor_sets(&writes, &[]);
         (pool, cmd, dpool, set)
     };
     // The pushed values change every dispatch (ranges vary), as a command's do.
-    let info = |i: u32| vk::DescriptorBufferInfo { buffer: dummy, offset: 0, range: DUMMY_BYTES - 16 * (i % 8) as u64 };
+    let info = |i: u32| hal::BufferRange { buffer: dummy, offset: 0, range: DUMMY_BYTES - 16 * (i % 8) as u64 };
     let mut lines = Vec::new();
     let mut ends: Vec<(f64, f64)> = Vec::new();
     for variant in ["all pushed", "a third pushed", "none pushed", "set bound"] {
@@ -4998,7 +4998,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
                 c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
                 let p = if variant == "set bound" { &set_pipe } else { &push };
                 c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.pipeline);
-                let all: Vec<vk::DescriptorBufferInfo> = (0..n as u32).map(info).collect();
+                let all: Vec<hal::BufferRange> = (0..n as u32).map(info).collect();
                 if variant != "set bound" {
                     let w: Vec<vk::WriteDescriptorSet> = out.bindings.iter().zip(&all).map(|(b, i)| vk::WriteDescriptorSet::default().dst_binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(i))).collect();
                     c.push_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, p.layout, 0, &w);
@@ -5014,7 +5014,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
                         "set bound" => c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[set], &[]),
                         _ if k > 0 => {
                             let mut buf = [const { std::mem::MaybeUninit::<vk::WriteDescriptorSet>::uninit() }; 32];
-                            let vals: [vk::DescriptorBufferInfo; 32] = std::array::from_fn(|j| info(i + j as u32));
+                            let vals: [hal::BufferRange; 32] = std::array::from_fn(|j| info(i + j as u32));
                             for (j, b) in out.bindings.iter().take(k.min(32)).enumerate() {
                                 buf[j].write(vk::WriteDescriptorSet::default().dst_binding(b.binding).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&vals[j])));
                             }
@@ -5061,13 +5061,13 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
     0
 }
 
-fn descriptor_type(k: BindingKind) -> vk::DescriptorType {
+fn descriptor_type(k: BindingKind) -> hal::DescKind {
     match k {
-        BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Address(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => vk::DescriptorType::STORAGE_BUFFER,
-        BindingKind::SgprUniform => vk::DescriptorType::UNIFORM_BUFFER,
-        BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::ImageArray(_) => vk::DescriptorType::SAMPLED_IMAGE,
-        BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) => vk::DescriptorType::STORAGE_IMAGE,
-        BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => vk::DescriptorType::SAMPLER,
+        BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Address(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => hal::DescKind::StorageBuffer,
+        BindingKind::SgprUniform => hal::DescKind::UniformBuffer,
+        BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::ImageArray(_) => hal::DescKind::SampledImage,
+        BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) => hal::DescKind::StorageImage,
+        BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => hal::DescKind::Sampler,
     }
 }
 
@@ -5087,13 +5087,13 @@ fn descriptor_writes(set: vk::DescriptorSet, bounds: &[Bound]) -> Vec<vk::WriteD
     let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(bounds.iter().map(|b| b.bufs.len() + b.imgs.len() + b.img_arrays.len()).sum());
     for b in bounds {
         for (binding, info) in &b.bufs {
-            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(b.buffer_type(*binding)).buffer_info(std::slice::from_ref(info)));
+            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(b.buffer_type(*binding))).buffer_info(std::slice::from_ref(info)));
         }
         for (binding, ty, info) in &b.imgs {
-            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(*ty).image_info(std::slice::from_ref(info)));
+            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(*ty)).image_info(std::slice::from_ref(info)));
         }
         for (binding, ty, infos) in &b.img_arrays {
-            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(*ty).image_info(infos));
+            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(*ty)).image_info(infos));
         }
     }
     writes
@@ -5103,7 +5103,7 @@ fn descriptor_writes(set: vk::DescriptorSet, bounds: &[Bound]) -> Vec<vk::WriteD
 #[derive(Clone, Copy)]
 enum PushedDesc {
     Buffer(vk::Buffer, u64, u64),
-    Image(vk::DescriptorType, vk::Sampler, vk::ImageView, vk::ImageLayout),
+    Image(hal::DescKind, vk::Sampler, vk::ImageView, vk::ImageLayout),
     /// Image arrays are pushed again every time.
     Array,
 }
@@ -5289,19 +5289,19 @@ fn bind_descriptors(cmd: vk::CommandBuffer, at: vk::PipelineBindPoint, layout: v
             for b in bounds {
                 for (binding, info) in &b.bufs {
                     if !keep(*binding, PushedDesc::Buffer(info.buffer, info.offset, info.range)) {
-                        buf[k].write(vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(b.buffer_type(*binding)).buffer_info(std::slice::from_ref(info)));
+                        buf[k].write(vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(b.buffer_type(*binding))).buffer_info(std::slice::from_ref(info)));
                         k += 1;
                     }
                 }
                 for (binding, ty, info) in &b.imgs {
                     if !keep(*binding, PushedDesc::Image(*ty, info.sampler, info.image_view, info.image_layout)) {
-                        buf[k].write(vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(*ty).image_info(std::slice::from_ref(info)));
+                        buf[k].write(vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(*ty)).image_info(std::slice::from_ref(info)));
                         k += 1;
                     }
                 }
                 for (binding, ty, infos) in &b.img_arrays {
                     keep(*binding, PushedDesc::Array);
-                    buf[k].write(vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(*ty).image_info(infos));
+                    buf[k].write(vk::WriteDescriptorSet::default().dst_binding(*binding).descriptor_type(hal::vulkan::descriptor_type(*ty)).image_info(infos));
                     k += 1;
                 }
             }
@@ -6689,11 +6689,11 @@ fn cull_census(p: &Prepared) {
 /// Descriptor writes of one shader stage.
 #[derive(Default)]
 struct Bound {
-    bufs: Vec<(u32, vk::DescriptorBufferInfo)>,
-    imgs: Vec<(u32, vk::DescriptorType, vk::DescriptorImageInfo)>,
+    bufs: Vec<(u32, hal::BufferRange)>,
+    imgs: Vec<(u32, hal::DescKind, hal::ImageBinding)>,
     /// Image arrays: image tables (sampled), storage images bound per mip
     /// level.
-    img_arrays: Vec<(u32, vk::DescriptorType, Vec<vk::DescriptorImageInfo>)>,
+    img_arrays: Vec<(u32, hal::DescKind, Vec<hal::ImageBinding>)>,
     /// Guest ranges the stage writes.
     writes: Vec<(u64, u64)>,
     /// Guest ranges its buffer bindings only read (unbounded pointers to
@@ -6731,11 +6731,11 @@ struct Bound {
 
 impl Bound {
     /// The descriptor type of buffer binding `binding`.
-    fn buffer_type(&self, binding: u32) -> vk::DescriptorType {
+    fn buffer_type(&self, binding: u32) -> hal::DescKind {
         if self.ubo == Some(binding) {
-            vk::DescriptorType::UNIFORM_BUFFER
+            hal::DescKind::UniformBuffer
         } else {
-            vk::DescriptorType::STORAGE_BUFFER
+            hal::DescKind::StorageBuffer
         }
     }
 }
@@ -13910,7 +13910,7 @@ fn same_descs(bound: &Bound, sig: &[u64]) -> bool {
         k += 4;
     }
     for (b, t, i) in &bound.imgs {
-        if sig[k..k + 4] != [*b as u64 | (t.as_raw() as u64) << 32, i.sampler.as_raw(), i.image_view.as_raw(), i.image_layout.as_raw() as u64] {
+        if sig[k..k + 4] != [*b as u64 | (*t as u64) << 32, i.sampler.as_raw(), i.image_view.as_raw(), i.image_layout.as_raw() as u64] {
             return false;
         }
         k += 4;
@@ -13928,7 +13928,7 @@ fn desc_signature(bound: &Bound) -> Vec<u64> {
         v.extend([*b as u64, i.buffer.as_raw(), i.offset, i.range]);
     }
     for (b, t, i) in &bound.imgs {
-        v.extend([*b as u64 | (t.as_raw() as u64) << 32, i.sampler.as_raw(), i.image_view.as_raw(), i.image_layout.as_raw() as u64]);
+        v.extend([*b as u64 | (*t as u64) << 32, i.sampler.as_raw(), i.image_view.as_raw(), i.image_layout.as_raw() as u64]);
     }
     v
 }
@@ -16925,7 +16925,7 @@ impl Exec {
         unsafe { c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline) };
         self.dyncache.cs_pipeline = pipe.pipeline;
         let set = self.alloc_set(pipe.set_layout)?;
-        let infos = [vk::DescriptorBufferInfo { buffer: marks, offset: 0, range: res::MARK_BYTES }, vk::DescriptorBufferInfo { buffer: obuf, offset: 0, range: vk::WHOLE_SIZE }];
+        let infos = [hal::BufferRange { buffer: marks, offset: 0, range: res::MARK_BYTES }, hal::BufferRange { buffer: obuf, offset: 0, range: vk::WHOLE_SIZE }];
         let writes: Vec<vk::WriteDescriptorSet> = infos
             .iter()
             .enumerate()
@@ -19252,9 +19252,9 @@ impl Exec {
                     Some(m) => {
                         let set = self.alloc_set(m.set_layout)?;
                         let infos = [
-                            vk::DescriptorBufferInfo { buffer: self.shadow(), offset: sh.shadow_off, range: sh.range },
-                            vk::DescriptorBufferInfo { buffer: self.shadow(), offset: sh.pristine_off, range: sh.range },
-                            vk::DescriptorBufferInfo { buffer: dst.0, offset: dst.1, range: sh.range },
+                            hal::BufferRange { buffer: self.shadow(), offset: sh.shadow_off, range: sh.range },
+                            hal::BufferRange { buffer: self.shadow(), offset: sh.pristine_off, range: sh.range },
+                            hal::BufferRange { buffer: dst.0, offset: dst.1, range: sh.range },
                         ];
                         let writes: Vec<vk::WriteDescriptorSet> = infos
                             .iter()
@@ -19499,7 +19499,7 @@ impl Exec {
                 continue;
             }
             for b in descriptor_bindings(&p.tr.out) {
-                let ty = descriptor_type(b.kind);
+                let ty = hal::vulkan::descriptor_type(descriptor_type(b.kind));
                 if let Some(k) = POOL_TYPES.iter().position(|&t| t == ty) {
                     need[1 + k] += binding_count(b.kind);
                 }
@@ -20744,7 +20744,7 @@ impl Exec {
                         if size > 0 && !found.tr.plan.resources[i].written {
                             bound.reads.push((base, size));
                         }
-                        let mut info = vk::DescriptorBufferInfo { buffer: fx.dummy, offset: 0, range: DUMMY_BYTES };
+                        let mut info = hal::BufferRange { buffer: fx.dummy, offset: 0, range: DUMMY_BYTES };
                         let mut bias = 0u64;
                         let mut bound_size = 0u64;
                         let mut placement = Placement::None;
@@ -20945,7 +20945,7 @@ impl Exec {
                             let align = if from_mirror.is_some() { 128 } else { ctx().limits.min_storage_buffer_offset_alignment.max(4) };
                             let off = hoff & !(align - 1);
                             bias = hoff - off;
-                            info = vk::DescriptorBufferInfo { buffer: hbuf, offset: off, range: (bias + size).next_multiple_of(4).min(bias + avail) };
+                            info = hal::BufferRange { buffer: hbuf, offset: off, range: (bias + size).next_multiple_of(4).min(bias + avail) };
                             bound_size = size;
                             if found.tr.plan.resources[i].written {
                                 trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
@@ -20966,7 +20966,7 @@ impl Exec {
                                 placement = Placement::Snapshot;
                             }
                             bias = sbias;
-                            info = vk::DescriptorBufferInfo { buffer: sbuf, offset: soff, range: (sbias + size).next_multiple_of(4) };
+                            info = hal::BufferRange { buffer: sbuf, offset: soff, range: (sbias + size).next_multiple_of(4) };
                             bound_size = size;
                         } else if let Some((mbuf, moff, avail)) = mirrored {
                             placement = if resident.is_some() { Placement::Resident } else { Placement::Mirror };
@@ -20974,7 +20974,7 @@ impl Exec {
                             let off = moff & !(align - 1);
                             bias = moff - off;
                             let range = (bias + size).next_multiple_of(4).min(bias + avail);
-                            info = vk::DescriptorBufferInfo { buffer: mbuf, offset: off, range };
+                            info = hal::BufferRange { buffer: mbuf, offset: off, range };
                             bound_size = size;
                             if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
                                 self.submit_after = self.submit_after.max(s);
@@ -20996,7 +20996,7 @@ impl Exec {
                                     let off = rel & !(align - 1);
                                     bias = rel - off;
                                     let range = (bias + size).next_multiple_of(4).min(end - start - off);
-                                    info = vk::DescriptorBufferInfo { buffer, offset: off, range };
+                                    info = hal::BufferRange { buffer, offset: off, range };
                                     bound_size = size;
                                     // A pending CP write into this buffer is
                                     // performed before the batch is submitted.
@@ -21046,7 +21046,7 @@ impl Exec {
                                         let r = *r;
                                         bound.shadows.push(Shadow { reused: true, ..r });
                                         placement = Placement::ShadowReused;
-                                        info = vk::DescriptorBufferInfo { buffer: self.shadow(), offset: r.shadow_off, range };
+                                        info = hal::BufferRange { buffer: self.shadow(), offset: r.shadow_off, range };
                                         SHADOWS_REUSED.fetch_add(1, Ordering::Relaxed);
                                     } else if want && s_off + 2 * span <= seg {
                                         // DS_TRACE_SHADOW=1: each shadowed range once per shader.
@@ -21061,12 +21061,12 @@ impl Exec {
                                         self.shadow_used = s_off + 2 * span;
                                         bound.shadows.push(Shadow { host: buffer, guest: base - bias, reused: false, host_off: off, range, shadow_off: s_off, pristine_off: s_off + span, bias, size, since: None, tainted: false, writer: p.addr });
                                         placement = Placement::Shadow;
-                                        info = vk::DescriptorBufferInfo { buffer: self.shadow(), offset: s_off, range };
+                                        info = hal::BufferRange { buffer: self.shadow(), offset: s_off, range };
                                         SHADOWED.fetch_add(1, Ordering::Relaxed);
                                     } else if all_scratch || (res.written && range > super::tune::shadow_max() && range <= SCRATCH_BYTES && super::tune::scratch_writes()) {
                                         if let Some(sb) = scratch_buffer() {
                                             placement = Placement::Scratch;
-                                            info = vk::DescriptorBufferInfo { buffer: sb, offset: 0, range };
+                                            info = hal::BufferRange { buffer: sb, offset: 0, range };
                                         }
                                     }
                                     BindClock::mark(&mut clk, 8);
@@ -21081,7 +21081,7 @@ impl Exec {
                                         Some((sbuf, soff, sbias)) => {
                                             placement = Placement::Snapshot;
                                             bias = sbias;
-                                            info = vk::DescriptorBufferInfo { buffer: sbuf, offset: soff, range: (sbias + size).next_multiple_of(4) };
+                                            info = hal::BufferRange { buffer: sbuf, offset: soff, range: (sbias + size).next_multiple_of(4) };
                                             bound_size = size;
                                             UNIMPORTABLE_SNAPS.fetch_add(1, Ordering::Relaxed);
                                         }
@@ -21126,7 +21126,7 @@ impl Exec {
                         // exactly when o < size, whatever the bias.
                         if found.tr.spec.hw_bounds {
                             if info.buffer == fx.dummy {
-                                info = vk::DescriptorBufferInfo { buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE };
+                                info = hal::BufferRange { buffer: vk::Buffer::null(), offset: 0, range: vk::WHOLE_SIZE };
                             } else if i < 64 && found.tr.out.unchecked_res & (1u64 << i) != 0 {
                                 let exact = (bias & !3) + bound_size.next_multiple_of(4);
                                 if exact < info.range {
@@ -21163,16 +21163,16 @@ impl Exec {
                     }
                     BindingKind::Gds => {
                         bound.gds = true;
-                        bound.bufs.push((b.binding, vk::DescriptorBufferInfo { buffer: fx.gds, offset: 0, range: rdna::translate::GDS_BYTES as u64 }))
+                        bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.gds, offset: 0, range: rdna::translate::GDS_BYTES as u64 }))
                     }
-                    BindingKind::Debug => bound.bufs.push((b.binding, vk::DescriptorBufferInfo { buffer: fx.debug, offset: 0, range: rdna::translate::DUMP_DWORDS as u64 * 4 })),
-                    BindingKind::Watchdog => bound.bufs.push((b.binding, vk::DescriptorBufferInfo { buffer: fx.watchdog, offset: 0, range: rdna::translate::WATCHDOG_DWORDS as u64 * 4 })),
-                    BindingKind::LodStats => bound.bufs.push((b.binding, vk::DescriptorBufferInfo { buffer: fx.lodstats, offset: 0, range: super::lodstats::SLOT_BYTES })),
+                    BindingKind::Debug => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.debug, offset: 0, range: rdna::translate::DUMP_DWORDS as u64 * 4 })),
+                    BindingKind::Watchdog => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.watchdog, offset: 0, range: rdna::translate::WATCHDOG_DWORDS as u64 * 4 })),
+                    BindingKind::LodStats => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.lodstats, offset: 0, range: super::lodstats::SLOT_BYTES })),
                     BindingKind::Marks => bound.bufs.push((
                         b.binding,
                         match super::resident::marks_for(self.batch_c) {
-                            Some(m) => vk::DescriptorBufferInfo { buffer: m, offset: 0, range: super::resident::MARK_BYTES },
-                            None => vk::DescriptorBufferInfo { buffer: fx.dummy, offset: 0, range: DUMMY_BYTES },
+                            Some(m) => hal::BufferRange { buffer: m, offset: 0, range: super::resident::MARK_BYTES },
+                            None => hal::BufferRange { buffer: fx.dummy, offset: 0, range: DUMMY_BYTES },
                         },
                     )),
                     _ => {}
@@ -21199,11 +21199,11 @@ impl Exec {
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
-                        bound.imgs.push((b.binding, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::GENERAL }));
+                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(vk::ImageView::null())));
                     }
                     (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) => match super::images::view_hit(t, frame) {
                         Some((view, image)) => {
-                            bound.imgs.push((b.binding, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }));
+                            bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(view)));
                             bound.images.push(image);
                             if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
                                 bound.stencil_views.push(image);
@@ -21215,7 +21215,7 @@ impl Exec {
                         }
                     },
                     (BindingKind::Sampler(_) | BindingKind::CompareSampler(_), Some(Resolved::Sampler(sm))) => match super::images::sampler_hit(*sm, matches!(b.kind, BindingKind::CompareSampler(_))) {
-                        Some(smp) => bound.imgs.push((b.binding, vk::DescriptorType::SAMPLER, vk::DescriptorImageInfo { sampler: smp, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED })),
+                        Some(smp) => bound.imgs.push((b.binding, hal::DescKind::Sampler, hal::sampler_binding(smp))),
                         None => {
                             all = false;
                             break;
@@ -21252,7 +21252,7 @@ impl Exec {
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
-                        bound.imgs.push((b.binding, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::GENERAL }));
+                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(vk::ImageView::null())));
                     }
                     (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_), Some(Resolved::Image(t))) => {
                         let storage = matches!(b.kind, BindingKind::StorageImage(_));
@@ -21264,8 +21264,8 @@ impl Exec {
                             _ => None,
                         } };
                         let (view, image) = im.view_as(t, storage, frame, want)?;
-                        let ty = if storage { vk::DescriptorType::STORAGE_IMAGE } else { vk::DescriptorType::SAMPLED_IMAGE };
-                        bound.imgs.push((b.binding, ty, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }));
+                        let ty = if storage { hal::DescKind::StorageImage } else { hal::DescKind::SampledImage };
+                        bound.imgs.push((b.binding, ty, hal::image_binding(view)));
                         bound.images.push(image);
                         if storage {
                             bound.stored.push(image);
@@ -21276,7 +21276,7 @@ impl Exec {
                     (BindingKind::Sampler(_) | BindingKind::CompareSampler(_), Some(Resolved::Sampler(sm))) => {
                         let compare = matches!(b.kind, BindingKind::CompareSampler(_));
                         let smp = im.sampler(*sm, compare)?;
-                        bound.imgs.push((b.binding, vk::DescriptorType::SAMPLER, vk::DescriptorImageInfo { sampler: smp, image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::UNDEFINED }));
+                        bound.imgs.push((b.binding, hal::DescKind::Sampler, hal::sampler_binding(smp)));
                     }
                     (BindingKind::ImageArray(_), Some(Resolved::ImageTable(entries))) => {
                         let dim = entries.iter().flatten().find_map(|t| rdna::translate::ImageDim::from_type(t.ty, t.depth)).ok_or("image table without entries")?;
@@ -21299,9 +21299,9 @@ impl Exec {
                                 Some(v) => v,
                                 None => im.dummy_view(dim)?,
                             };
-                            infos.push(vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL });
+                            infos.push(hal::image_binding(view));
                         }
-                        bound.img_arrays.push((b.binding, vk::DescriptorType::SAMPLED_IMAGE, infos));
+                        bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos));
                     }
                     (BindingKind::StorageImageMips(_), Some(Resolved::Image(t))) => {
                         // One view per mip level from the T#'s base level;
@@ -21315,7 +21315,7 @@ impl Exec {
                             tk.raw[3] = (tk.raw[3] & !(0xf << 12)) | (tk.base_level << 12);
                             let (view, img) = im.view(&tk, true, frame)?;
                             image = img;
-                            infos.push(vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL });
+                            infos.push(hal::image_binding(view));
                         }
                         while infos.len() < rdna::translate::MIP_VIEWS as usize {
                             infos.push(infos[infos.len() - 1]);
@@ -21330,7 +21330,7 @@ impl Exec {
                         }
                         bound.images.push(image);
                         bound.stored.push(image);
-                        bound.img_arrays.push((b.binding, vk::DescriptorType::STORAGE_IMAGE, infos));
+                        bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, infos));
                     }
                     (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_), _) => return Err("binding/resource mismatch".into()),
                     _ => {}
@@ -21418,10 +21418,10 @@ impl Exec {
         };
         for b in &p.tr.out.bindings {
             if b.kind == BindingKind::SgprData {
-                bound.bufs.push((b.binding, vk::DescriptorBufferInfo { buffer: ring, offset: at, range }));
+                bound.bufs.push((b.binding, hal::BufferRange { buffer: ring, offset: at, range }));
             } else if b.kind == BindingKind::SgprUniform {
                 let (o, r) = if window { (wb, SGPR_WINDOW_BYTES) } else { (off, range.next_multiple_of(16)) };
-                bound.bufs.push((b.binding, vk::DescriptorBufferInfo { buffer: ring, offset: o, range: r }));
+                bound.bufs.push((b.binding, hal::BufferRange { buffer: ring, offset: o, range: r }));
                 bound.ubo = Some(b.binding);
             }
         }

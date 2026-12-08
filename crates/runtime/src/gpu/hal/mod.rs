@@ -10,9 +10,11 @@
 //! of the interface have no users yet.
 #![allow(dead_code)]
 
+mod bind;
 mod format;
 mod state;
 mod sync;
+pub use bind::DescKind;
 pub use format::Format;
 pub use state::*;
 pub use sync::*;
@@ -23,4 +25,4 @@ pub use vulkan as backend;
 #[cfg(target_os = "macos")]
 pub mod metal;
 
-pub use backend::Cmd;
+pub use backend::{BufferRange, Cmd, ImageBinding, image_binding, sampler_binding};
