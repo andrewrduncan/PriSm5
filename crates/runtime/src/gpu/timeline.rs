@@ -243,8 +243,10 @@ pub(super) fn interval_min(t0: i64, t1: i64, min_us: i64, name: impl FnOnce() ->
 
 /// Starts recording for the next `flips` flips.
 pub fn start(flips: u32) -> Result<(), String> {
-    let c = super::vk::try_ctx().ok_or("no Vulkan device")?;
-    let cal = super::exec::batch_stamps().then(|| c.calibrate()).flatten();
+    if !super::hal::ready() {
+        return Err("no GPU device".into());
+    }
+    let cal = super::exec::batch_stamps().then(super::hal::calibrate).flatten();
     if super::exec::batch_stamps() && cal.is_none() {
         crate::warn!("timeline: no calibrated timestamps (VK_EXT_calibrated_timestamps): GPU spans are left out");
     }
@@ -272,7 +274,7 @@ fn gpu_on(track: &str, begin: u64, end: u64, name: impl FnOnce() -> String) {
     if !on() || end < begin {
         return;
     }
-    let period = super::vk::ctx().limits.timestamp_period as f64;
+    let period = super::hal::timestamp_period() as f64;
     let f = freq() as f64;
     let mut g = STATE.lock();
     let Some(s) = g.as_mut() else { return };
@@ -290,7 +292,7 @@ pub fn flipped(n: u64) {
         return;
     }
     let t = now();
-    let cal = super::exec::batch_stamps().then(|| super::vk::try_ctx().and_then(|c| c.calibrate())).flatten();
+    let cal = super::exec::batch_stamps().then(|| super::hal::calibrate()).flatten();
     if let Some(s) = STATE.lock().as_mut() {
         s.spans.push(Span { track: "flips".to_string(), name: format!("flip {n}"), t0: t, t1: t });
         if cal.is_some() {

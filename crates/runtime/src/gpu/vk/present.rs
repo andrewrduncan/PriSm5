@@ -1522,35 +1522,7 @@ pub fn active() -> bool {
     ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The window's area the title's frame fills (its output's shape; pixels; None without a window).
-pub fn area() -> Option<(u32, u32)> {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !ACTIVE.load(Relaxed) {
-        return None;
-    }
-    let (w, h) = (window::CLIENT_W.load(Relaxed), window::CLIENT_H.load(Relaxed));
-    if w < 64 || h < 64 {
-        return None;
-    }
-    let (ow, oh) = crate::dispmode::output_size();
-    let (_, _, fw, fh) = fit(ow, oh, w, h);
-    Some((fw, fh))
-}
-
-pub fn fit(sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32, u32, u32) {
-    let (a, b) = (sw as u64 * dh as u64, dw as u64 * sh as u64);
-    if sw == 0 || sh == 0 || a.abs_diff(b) * 100 < a.max(b) {
-        return (0, 0, dw, dh);
-    }
-    if a > b {
-        // Wider than the window: bars above and below.
-        let h = ((dw as u64 * sh as u64 + sw as u64 / 2) / sw as u64).clamp(1, dh as u64) as u32;
-        (0, (dh - h) / 2, dw, h)
-    } else {
-        let w = ((dh as u64 * sw as u64 + sh as u64 / 2) / sh as u64).clamp(1, dw as u64) as u32;
-        ((dw - w) / 2, 0, w, dh)
-    }
-}
+pub use crate::gpu::present::fit;
 
 /// A linear blit of rectangle `s` (x, y, width, height) of `src` to rectangle
 /// `d` of `dst` (in TRANSFER_DST_OPTIMAL).

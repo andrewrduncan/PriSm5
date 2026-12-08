@@ -158,7 +158,13 @@ fn run() -> Result<(), String> {
             let game = dsconfig::game::check(app).map_err(|e| e.to_string())?;
             platform::files::protect_game(&game.app).map_err(|e| e.to_string())?;
         }
+        #[cfg(gpu_vulkan)]
         gpu::scatter_check::run(&input, &output)?;
+        #[cfg(gpu_metal)]
+        let _ = (input, output);
+        #[cfg(gpu_metal)]
+        return Err("--scatter-check is a Vulkan driver test".into());
+        #[cfg(gpu_vulkan)]
         return Ok(());
     }
     if platform_check {
@@ -270,10 +276,12 @@ fn run() -> Result<(), String> {
         // SDL instance extensions and surfaces must be obtained on this thread, before HLE
         // workers can initialize Vulkan. Offscreen flips use the same GPU image readback as
         // Windows captures; they never acquire a hidden Wayland swapchain image.
-        gpu::vk::init()?;
+        crate::gpu::hal::init()?;
         start_freeze_watch();
-        if !offscreen { gpu::vk::present::init("Regaliant - Demon's Souls")?; }
+        if !offscreen { gpu::present::init("Regaliant - Demon's Souls")?; }
         else {
+            #[cfg(gpu_vulkan)]
+            {
             let c = gpu::vk::ctx();
             // Exercise the real SDL surface without creating/acquiring a swapchain. Hidden
             // Wayland windows may never receive the configure event required for acquisition.
@@ -282,6 +290,7 @@ fn run() -> Result<(), String> {
                 let supported = c.surface_i.get_physical_device_surface_support(c.pdev, c.queue_family, surface);
                 c.surface_i.destroy_surface(surface, None);
                 info!("offscreen SDL surface: selected queue presentation support {supported:?}");
+            }
             }
             info!("offscreen rendering: swapchain disabled; DS_SCREENSHOT captures guest flips");
         }
@@ -336,7 +345,7 @@ fn run() -> Result<(), String> {
             log::set_thread_name("linux-gpu-diagnostics");
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(15));
-                info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), gpu::resident::status(), gpu::fe2::status(), gpu::vk::present::stats_line());
+                info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), gpu::resident::status(), gpu::fe2::status(), gpu::present::stats_line());
                 info!("{}", gpu::resident::linux_fault_timing());
                 if hosted::on() { info!("{}", hosted::status()); }
                 info!("{}", platform::write_watch::status());

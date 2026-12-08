@@ -691,6 +691,28 @@ impl super::Backend for Vulkan {
             view_min_lod: c.view_min_lod,
             sparse: true,
             host_query_reset: c.host_query_reset,
+            draw_parameters: c.draw_parameters,
+            max_uniform_range: c.limits.max_uniform_buffer_range as u64,
+            robust_null: c.robust2_null,
+            barycentric: c.barycentric,
+            bary_gs: c.bary_gs,
+            bary_tess: c.bary_tess,
+            max_push_bindings: c.max_push,
+            draw_indirect_count: c.draw_indirect_count,
+            min_storage_align: c.limits.min_storage_buffer_offset_alignment,
+            pipeline_binaries: c.pbin.is_some(),
+            import_align: {
+                let mut host = ash::vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+                let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut host);
+                unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut p2) };
+                host.min_imported_host_pointer_alignment.max(4096)
+            },
+        }
+    }
+
+    fn translation() -> super::Translation {
+        use crate::gpu::vk;
+        super::Translation {
             max_reconvergence: vk::max_reconvergence(),
             nan_preserve_widths: vk::nan_preserve_widths(),
             subgroup_partitioned: vk::subgroup_partitioned(),

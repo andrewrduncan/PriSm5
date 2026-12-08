@@ -445,10 +445,10 @@ fn vblank_thread() {
             }
             maybe_screenshot(&b, n);
             #[cfg(windows)]
-            crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
+            crate::gpu::present::shown_flip(n as u64);
             #[cfg(unix)]
             if !crate::gpu::framegen::adaptive_mode() {
-                crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
+                crate::gpu::present::shown_flip(n as u64);
             }
             crate::displayclock::note_present();
             present_buffer(&b);

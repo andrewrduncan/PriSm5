@@ -462,6 +462,34 @@ pub fn note_gpu_range(buf: Buffer, va: u64, size: u64, what: impl Fn() -> String
 pub fn note_gpu_dropped(buf: Buffer) {
     G::note_gpu_dropped(buf)
 }
+pub fn device_budget() -> Option<(u64, u64)> {
+    G::device_budget()
+}
+pub fn image_bytes() -> Option<u64> {
+    G::image_bytes()
+}
+pub fn idle_image_bytes() -> u64 {
+    G::idle_image_bytes()
+}
+pub fn note_promoted(n: u64) {
+    G::note_promoted(n)
+}
+pub fn memory_stats() -> MemoryStats {
+    G::memory_stats()
+}
+pub fn bar_room() -> Option<u64> {
+    G::bar_room()
+}
+pub fn host_budget() -> Option<(u64, u64)> {
+    G::host_budget()
+}
+pub fn calibrate() -> Option<(u64, i64)> {
+    G::calibrate()
+}
+pub fn image_memory_status() -> String {
+    G::image_memory_status()
+}
+
 pub fn note_gpu_freed(buf: Buffer) {
     G::note_gpu_freed(buf)
 }

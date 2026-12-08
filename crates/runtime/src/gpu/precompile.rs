@@ -797,7 +797,7 @@ fn ensure_workers() {
 
 fn worker() {
     // The title creates its first shader objects before the device exists.
-    while super::vk::try_ctx().is_none() {
+    while !crate::gpu::hal::ready() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     static EARLY_ONCE: std::sync::Once = std::sync::Once::new();
@@ -1220,6 +1220,7 @@ fn run_code(h: u64) {
             // (Under the validation layer its messages name the program and
             // its learned spec: `DS_CB_HASHES` / `DS_CB_SPEC` of the compile
             // bench.)
+            #[cfg(gpu_vulkan)]
             let _g = super::vk::creating(|| format!("cs {h:#018x} learned spec {n}"));
             let r = super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm(&tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string()));
             match r {

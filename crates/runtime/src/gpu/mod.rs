@@ -1200,7 +1200,7 @@ pub mod tune {
     /// buffers).
     #[inline]
     pub fn batch_cs() -> bool {
-        get(98) != 0 && super::vk::ctx().device_addresses
+        get(98) != 0 && super::hal::caps().device_addresses
     }
 
     /// The title's job workers without work (`jobidle`): microseconds a
@@ -1237,7 +1237,7 @@ pub mod tune {
     #[inline]
     pub fn sgpr_ubo() -> u8 {
         let v = get(102).min(3) as u8;
-        if v == 3 && super::vk::ctx().limits.max_uniform_buffer_range < 4 * rdna::translate::SGPR_WINDOW_DWORDS {
+        if v == 3 && super::hal::caps().max_uniform_range < 4 * rdna::translate::SGPR_WINDOW_DWORDS as u64 {
             1
         } else {
             v
@@ -1586,7 +1586,7 @@ pub mod tune {
     /// night; FINDINGS.md).
     #[inline]
     pub fn hw_bounds_on() -> bool {
-        super::vk::ctx().robust2_null
+        super::hal::caps().robust_null
     }
 
     /// The title's convolution reverb computed (`hle::libs::acm_conv`,
@@ -2157,6 +2157,7 @@ pub mod tune {
 
 pub mod ahead;
 pub mod compbench;
+#[cfg(gpu_vulkan)]
 pub mod dispbench;
 pub mod compile;
 pub mod pacing;
@@ -2189,15 +2190,19 @@ pub mod exec;
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     exec::imports_may_cover(base, len)
 }
+#[cfg_attr(gpu_metal, path = "off/pcache.rs")]
 pub mod pcache;
+#[cfg_attr(gpu_metal, path = "off/reconv.rs")]
 pub mod reconv;
 pub mod trcache;
 pub mod pool;
 pub mod lodstats;
+#[cfg_attr(gpu_metal, path = "off/pstats.rs")]
 pub mod pstats;
 pub mod ranges;
 pub mod homes;
 pub mod resident;
+#[cfg(gpu_vulkan)]
 pub mod slab;
 pub mod timeline;
 pub mod replay;
@@ -2298,7 +2303,7 @@ pub mod passmap;
 #[cfg_attr(gpu_metal, path = "off/uiscale.rs")]
 pub mod uiscale;
 pub mod verify;
-#[cfg(unix)]
+#[cfg(all(unix, gpu_vulkan))]
 pub mod scatter_check;
 pub mod hal;
 #[cfg(gpu_vulkan)]
@@ -3530,7 +3535,7 @@ pub fn start_profiler() {
 /// Clears the samples and dispatch timings (`profile reset` control command).
 pub fn reset_profile() {
     crate::displayclock::reset_cadence();
-    vk::present::reset_stats();
+    present::reset_stats();
     slotcensus::reset();
     cp::reset_classes();
     exec::wb_census_reset();
@@ -3648,11 +3653,11 @@ pub fn profile_report() -> String {
     }
     s.push_str(&exec::async_line());
     s.push_str(&shaders::fmt_line());
-    s.push_str(&vk::framewatch::line());
+    s.push_str(&present::watch_line());
     s.push_str(&exec::worker_progs_line());
     s.push_str(&crate::pcsettings::pointer::direct_line());
     s.push_str(&crate::displayclock::status_line());
-    s.push_str(&vk::present::stats_line());
+    s.push_str(&present::stats_line());
     s.push_str(&exec::import_window_line());
     s.push_str(&crate::mem::host_calls_line());
     s.push_str(&xwait::status());
@@ -3787,7 +3792,7 @@ pub fn status_ex(with_stacks: bool) -> String {
             }
         }
     }
-    let hidden = vk::present::hidden_line();
+    let hidden = present::hidden_line();
     if !hidden.is_empty() {
         s.push_str(&format!("    {hidden}
 "));

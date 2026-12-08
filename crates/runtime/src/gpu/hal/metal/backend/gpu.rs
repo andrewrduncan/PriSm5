@@ -1604,6 +1604,36 @@ impl GpuBackend for Metal {
     fn note_gpu_range(_buf: Buffer, _va: u64, _size: u64, _what: &dyn Fn() -> String) {}
     fn note_gpu_dropped(_buf: Buffer) {}
     fn note_gpu_freed(_buf: Buffer) {}
+    fn device_budget() -> Option<(u64, u64)> {
+        let d = &device().dev;
+        Some((d.currentAllocatedSize() as u64, d.recommendedMaxWorkingSetSize()))
+    }
+    fn image_bytes() -> Option<u64> {
+        None
+    }
+    fn idle_image_bytes() -> u64 {
+        0
+    }
+    fn note_promoted(_n: u64) {}
+    fn memory_stats() -> crate::gpu::hal::MemoryStats {
+        crate::gpu::hal::MemoryStats::default()
+    }
+    fn bar_room() -> Option<u64> {
+        // (Unified memory: no separate host-visible pool.)
+        None
+    }
+    fn host_budget() -> Option<(u64, u64)> {
+        // (Unified memory: the device's budget is the host's.)
+        Self::device_budget()
+    }
+    fn calibrate() -> Option<(u64, i64)> {
+        // (`sampleTimestamps` pairs a GPU tick with mach time, not the platform counter the
+        // timeline uses: left out until that conversion exists.)
+        None
+    }
+    fn image_memory_status() -> String {
+        String::new()
+    }
 
     // ---- diagnostics ----
     fn labels_on() -> bool {

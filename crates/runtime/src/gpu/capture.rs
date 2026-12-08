@@ -573,18 +573,18 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
         if x < s.width && y < s.height {
             if let Ok((raw, fmt)) = super::images::with(|im| -> Result<(Vec<u8>, hal::Format), String> {
                 let t = im.target(&s)?;
-                Ok((im.read_back_texel(t.image, t.key.format, ash::vk::ImageAspectFlags::COLOR, x, y)?, t.key.format))
+                Ok((im.read_back_texel(t.image, t.key.format, super::hal::Aspects::COLOR, x, y)?, t.key.format))
             }) {
                 note((s.base, false), raw, format!("cb0 {:#x} {}x{} {fmt:?} px({x},{y})", s.base, s.width, s.height));
             }
         }
     }
-    if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::aspects(d.format).contains(ash::vk::ImageAspectFlags::DEPTH)) {
+    if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::aspects(d.format).contains(super::hal::Aspects::DEPTH)) {
         let (x, y) = scaled(x, y, d.width, d.height);
         if x < d.width && y < d.height {
             if let Ok(raw) = super::images::with(|im| -> Result<Vec<u8>, String> {
                 let t = im.target(&d)?;
-                im.read_back_texel(t.image, t.key.format, ash::vk::ImageAspectFlags::DEPTH, x, y)
+                im.read_back_texel(t.image, t.key.format, super::hal::Aspects::DEPTH, x, y)
             }) {
                 let z = (raw.len() == 4).then(|| f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
                 note((d.base, true), raw, format!("depth {:#x} z({x},{y}){}", d.base, z.map(|z| format!(" = {z}")).unwrap_or_default()));
@@ -653,10 +653,10 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
             Err(e) => out.push(format!("cb0 dump failed: {e}")),
         }
     }
-    if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::aspects(d.format).contains(ash::vk::ImageAspectFlags::DEPTH)) {
+    if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::aspects(d.format).contains(super::hal::Aspects::DEPTH)) {
         let r = super::images::with(|im| -> Result<Vec<u8>, String> {
             let t = im.target(&d)?;
-            im.read_back_aspect(t.image, t.key.format, ash::vk::ImageAspectFlags::DEPTH, t.key.width, t.key.height)
+            im.read_back_aspect(t.image, t.key.format, super::hal::Aspects::DEPTH, t.key.width, t.key.height)
         });
         match r {
             Ok(raw) => {
@@ -682,7 +682,7 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
     if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::has_stencil(d.format)) {
         let r = super::images::with(|im| -> Result<Vec<u8>, String> {
             let t = im.target(&d)?;
-            im.read_back_aspect(t.image, t.key.format, ash::vk::ImageAspectFlags::STENCIL, t.key.width, t.key.height)
+            im.read_back_aspect(t.image, t.key.format, super::hal::Aspects::STENCIL, t.key.width, t.key.height)
         });
         match r {
             Ok(raw) => {

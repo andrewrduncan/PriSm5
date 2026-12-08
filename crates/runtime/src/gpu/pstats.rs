@@ -8,7 +8,6 @@
 
 use super::vk::ctx;
 use ash::vk;
-#[cfg(gpu_vulkan)]
 use std::ffi::CStr;
 
 /// Whether statistics are captured (extension enabled at device creation).
@@ -26,11 +25,6 @@ pub fn flags() -> vk::PipelineCreateFlags {
 }
 
 /// Logs the statistics of each executable of `pipeline`.
-/// (Pipeline statistics are a Vulkan extension's; nothing to report elsewhere.)
-#[cfg(gpu_metal)]
-pub fn report<P>(_pipeline: P, _label: &str) {}
-
-#[cfg(gpu_vulkan)]
 pub fn report(pipeline: vk::Pipeline, label: &str) {
     let Some(ep) = ctx().exec_props.as_ref() else { return };
     let info = vk::PipelineInfoKHR::default().pipeline(pipeline);

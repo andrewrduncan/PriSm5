@@ -286,7 +286,7 @@ static LEVELS_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// The store marked prepared (`compbench::write_marker`, with `levels_cut` when levels were
 /// left), once the device exists (none: nothing written, the launcher marks it).
 fn mark_prepared(store: &Path, seconds: f64) {
-    if crate::gpu::vk::try_ctx().is_none() {
+    if !crate::gpu::hal::ready() {
         crate::warn!("prepare-play: no graphics device: the store is not marked here");
         return;
     }
@@ -506,7 +506,7 @@ pub fn start() {
         let _ = std::thread::Builder::new().name("prepare-play".into()).spawn(move || {
             crate::log::set_thread_name("prepare-play");
             let t = Instant::now();
-            while crate::gpu::vk::try_ctx().is_none() && t.elapsed() < Duration::from_secs(120) {
+            while !crate::gpu::hal::ready() && t.elapsed() < Duration::from_secs(120) {
                 std::thread::sleep(Duration::from_millis(100));
             }
             crate::info!("prepare-play: the preparation's time was up before this part of the levels: the store is marked prepared");
@@ -650,13 +650,13 @@ pub fn health_line(stage: &str, code: i32) -> String {
         FROZEN_TOTAL_MS.load(Relaxed) as f64 / 1000.0,
         crate::gpu::images::VRAM_PEAK[0].load(Relaxed) / 10,
         crate::gpu::images::VRAM_PEAK[1].load(Relaxed),
-        crate::gpu::vk::GATE_STATS[1].load(Relaxed),
-        crate::gpu::vk::SIM_VRAM_FAILS.load(Relaxed),
-        crate::gpu::vk::GATE_STATS[0].load(Relaxed),
+        crate::gpu::hal::memory_stats().failed,
+        crate::gpu::hal::memory_stats().sim_failed,
+        crate::gpu::hal::memory_stats().refused,
         crate::gpu::images::PRESSURE_SPELLS.load(Relaxed),
         crate::gpu::images::ZERO_PLACEMENTS.load(Relaxed),
         crate::gpu::images::IMAGE_FAILS.load(Relaxed),
-        crate::gpu::vk::SYSTEM_PEAK.load(Relaxed) >> 20,
+        crate::gpu::hal::memory_stats().system_peak >> 20,
         crate::gpu::pcache::CRASH_SKIPS.load(Relaxed),
         crate::gpu::compbench::BACKGROUND[1].load(Relaxed),
         crate::gpu::compbench::BACKGROUND[0].load(Relaxed),

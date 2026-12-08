@@ -599,6 +599,41 @@ impl GpuBackend for Vulkan {
     fn note_gpu_freed(buf: vk::Buffer) {
         crate::gpu::vk::note_gpu_freed(buf)
     }
+    fn device_budget() -> Option<(u64, u64)> {
+        ctx().device_budget()
+    }
+    fn image_bytes() -> Option<u64> {
+        crate::gpu::slab::held_bytes()
+    }
+    fn idle_image_bytes() -> u64 {
+        crate::gpu::slab::idle_bytes()
+    }
+    fn note_promoted(n: u64) {
+        crate::gpu::vk::SYSTEM_STATS[3].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn memory_stats() -> MemoryStats {
+        use crate::gpu::vk;
+        use std::sync::atomic::Ordering::Relaxed;
+        MemoryStats {
+            refused: vk::GATE_STATS[0].load(Relaxed),
+            failed: vk::GATE_STATS[1].load(Relaxed),
+            sim_failed: vk::SIM_VRAM_FAILS.load(Relaxed),
+            system_bytes: vk::SYSTEM_STATS[0].load(Relaxed),
+            system_peak: vk::SYSTEM_PEAK.load(Relaxed),
+        }
+    }
+    fn host_budget() -> Option<(u64, u64)> {
+        ctx().host_budget()
+    }
+    fn bar_room() -> Option<u64> {
+        ctx().bar_room()
+    }
+    fn calibrate() -> Option<(u64, i64)> {
+        crate::gpu::vk::try_ctx()?.calibrate()
+    }
+    fn image_memory_status() -> String {
+        crate::gpu::slab::status()
+    }
     fn labels_on() -> bool {
         crate::gpu::vk::labels_on()
     }

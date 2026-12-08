@@ -135,7 +135,7 @@ fn upscaling_sizes(area: Option<(u32, u32)>) -> ((u32, u32), (u32, u32)) {
 
 /// `rsize <w>x<h>` (0x0: the title's own size again; no window only).
 pub fn set_headless_size(w: u32, h: u32) -> Result<(), String> {
-    if crate::gpu::vk::present::area().is_some() {
+    if crate::gpu::present::area().is_some() {
         return Err("rsize: a window's size follows the Render Scale".into());
     }
     if (w, h) != (0, 0) && !((320..=3840).contains(&w) && (180..=2160).contains(&h)) {
@@ -251,7 +251,7 @@ fn start_aspect() {
                 Some("0") => false,
                 _ => crate::pcsettings::window_mode().is_some_and(|m| m != 0),
             };
-            if !crate::gpu::vk::present::active() || !fullscreen {
+            if !crate::gpu::present::active() || !fullscreen {
                 return;
             }
             let (w, h) = crate::platform::loader_hooks::desktop_size();
@@ -268,7 +268,7 @@ fn start_aspect() {
     let ow = (2160.0 * a / 8.0).round() as u32 * 8;
     OUTPUT.store((ow as u64) << 32 | 2160, Ordering::Relaxed);
     ASPECT.store((ow as f32 / 2160.0).to_bits(), Ordering::Relaxed);
-    if !RENDER_FROM_ENV.load(Ordering::Relaxed) && !crate::gpu::vk::present::active() {
+    if !RENDER_FROM_ENV.load(Ordering::Relaxed) && !crate::gpu::present::active() {
         RENDER.store(headless_render(), Ordering::Relaxed);
     }
     crate::info!("aspect ratio {a:.3} (Aspect Ratio option {choice}): output {ow}x2160, the cameras' view widened, the UI centred where it is 16:9");
@@ -425,11 +425,11 @@ pub fn tick() {
         crate::gpu::images::note_left_size((last >> 32) as u32, last as u32);
     }
     let pct = SCALE_PCT.load(Ordering::Relaxed);
-    let area = crate::gpu::vk::present::area().or_else(test_screen);
+    let area = crate::gpu::present::area().or_else(test_screen);
     let headless_want = HEADLESS_WANT.load(Ordering::Relaxed);
     // An upscaler in the TAA's place: its Upscaling mode's size below the screen's, its output
     // at the screen's (`rsize` decides in a run without a window, for comparisons).
-    let upscaling = crate::gpu::upscale::active() && !(crate::gpu::vk::present::area().is_none() && headless_want != 0);
+    let upscaling = crate::gpu::upscale::active() && !(crate::gpu::present::area().is_none() && headless_want != 0);
     let want = if upscaling {
         let ((rw, rh), (uw, uh)) = upscaling_sizes(area);
         let (ow, oh) = output_size();
@@ -458,7 +458,7 @@ pub fn tick() {
     } else {
         UPSCALE_OUT.store(0, Ordering::Relaxed);
         match area {
-            Some((w, h)) if pct != 0 && crate::gpu::vk::present::area().is_some() => {
+            Some((w, h)) if pct != 0 && crate::gpu::present::area().is_some() => {
                 let (rw, rh) = scaled_size(w, h, pct);
                 (rw as u64) << 32 | rh as u64
             }
@@ -507,7 +507,7 @@ pub fn tick() {
         if want == 0 {
             crate::info!("render size: the title's own again (mode {title})");
         } else {
-            crate::info!("render size {}x{} ({pct}% of the window's {:?}): applied by a mode pulse ({title} -> {} -> {title})", want >> 32, want as u32, crate::gpu::vk::present::area(), PULSE_MODE.load(Ordering::Relaxed));
+            crate::info!("render size {}x{} ({pct}% of the window's {:?}): applied by a mode pulse ({title} -> {} -> {title})", want >> 32, want as u32, crate::gpu::present::area(), PULSE_MODE.load(Ordering::Relaxed));
         }
     }
 }

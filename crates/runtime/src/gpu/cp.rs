@@ -5340,7 +5340,7 @@ impl Cp {
                         let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(1) >> 16);
                         let ngg = super::shaders::ngg_addr_of(&ScanRegs { sh: &sh, ctx: &ctx });
                         let inst_loc = if inst_loc != 0 { inst_loc } else { crate::hle::libs::agc::instance_offset_slot(ngg).map_or(0, |s| 0x8C + s) };
-                        if want_gfx && opcode == op::DRAW_INDEX_INDIRECT && vtx_loc == 0 && (0x8C..0x8C + 32).contains(&inst_loc) && super::tune::cpu_args_base() && super::vk::try_ctx().is_some_and(|c| c.draw_parameters) && !super::shaders::cpu_args_program(ngg) {
+                        if want_gfx && opcode == op::DRAW_INDEX_INDIRECT && vtx_loc == 0 && (0x8C..0x8C + 32).contains(&inst_loc) && super::tune::cpu_args_base() && (super::hal::ready() && super::hal::caps().draw_parameters) && !super::shaders::cpu_args_program(ngg) {
                             base_inst = Some((inst_loc - 0x8C) as u16);
                         }
                         if vtx_loc != 0 {
@@ -5922,7 +5922,7 @@ impl Cp {
             && !self.exec_failed
             && !super::capture::capturing()
             && super::exec::enabled()
-            && super::vk::try_ctx().is_some_and(|c| c.draw_parameters)
+            && (super::hal::ready() && super::hal::caps().draw_parameters)
             && !super::shaders::cpu_args_program(super::shaders::ngg_addr(self))
     }
 

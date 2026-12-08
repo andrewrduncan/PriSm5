@@ -59,7 +59,7 @@ pub fn test_screen(u: f32, v: f32) -> Result<(), String> {
     let cw = crate::gpu::window::CLIENT_W.load(Relaxed);
     let ch = crate::gpu::window::CLIENT_H.load(Relaxed);
     let (ow, oh) = crate::dispmode::output_size();
-    let (rx, ry, rw, rh) = crate::gpu::vk::present::fit(ow, oh, cw, ch);
+    let (rx, ry, rw, rh) = crate::gpu::present::fit(ow, oh, cw, ch);
     if rw == 0 || rh == 0 {
         return Err("no picture in the window".into());
     }
@@ -391,7 +391,7 @@ fn canvas_pos() -> Option<(f32, f32)> {
     // The frame as the presenter fits it; the canvas 1080 units high, as wide as the output's
     // shape (wider than 1920 with another Aspect Ratio).
     let (ow, oh) = crate::dispmode::output_size();
-    let (rx, ry, rw, rh) = crate::gpu::vk::present::fit(ow, oh, cw, ch);
+    let (rx, ry, rw, rh) = crate::gpu::present::fit(ow, oh, cw, ch);
     if rw == 0 || rh == 0 {
         return None;
     }
