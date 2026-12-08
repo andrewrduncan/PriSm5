@@ -278,7 +278,7 @@ fn run() -> Result<(), String> {
             // Exercise the real SDL surface without creating/acquiring a swapchain. Hidden
             // Wayland windows may never receive the configure event required for acquisition.
             unsafe {
-                let surface = gpu::vk::window::surface(c, 0, 0)?;
+                let surface = gpu::window::surface(c, 0, 0)?;
                 let supported = c.surface_i.get_physical_device_surface_support(c.pdev, c.queue_family, surface);
                 c.surface_i.destroy_surface(surface, None);
                 info!("offscreen SDL surface: selected queue presentation support {supported:?}");
@@ -459,7 +459,7 @@ fn run() -> Result<(), String> {
                 if result == 0 && close_via_window {
                     if !close_requested {
                         info!("relay requesting SDL window-close event after successful gameplay");
-                        gpu::vk::window::request_close()?;
+                        gpu::window::request_close()?;
                         close_requested = true;
                     }
                 } else { shutdown(result); }
@@ -476,7 +476,7 @@ fn run() -> Result<(), String> {
             hle::libs::videoout::wait_shots();
             shutdown(0);
         }
-        if !headless && !gpu::vk::window::poll() { info!("SDL window-close received; flushing completed saves"); quit::wait_for_saves(); shutdown(0); }
+        if !headless && !gpu::window::poll() { info!("SDL window-close received; flushing completed saves"); quit::wait_for_saves(); shutdown(0); }
         if quit::REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
             info!("quit: the session ends (the player's Exit Game)");
             quit::wait_for_saves();

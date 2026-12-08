@@ -304,7 +304,7 @@ pub(super) fn device_ready(s: &SlLib, instance: vk::Instance, device: vk::Device
     READY.store(true, Relaxed);
     // (A swapchain made before this was made without Streamline's proxies.)
     if wanted() > 1 {
-        crate::gpu::vk::window::RESIZED.store(true, SeqCst);
+        crate::gpu::window::RESIZED.store(true, SeqCst);
     }
 }
 
@@ -326,7 +326,7 @@ pub fn set_player_choice(n: u32) {
             _ if n > max_multiplier() => format!(" (this card runs {}x at most)", max_multiplier()),
             _ => String::new(),
         });
-        crate::gpu::vk::window::RESIZED.store(true, SeqCst);
+        crate::gpu::window::RESIZED.store(true, SeqCst);
     }
 }
 /// `DS_FRAMEGEN_ONLY_GENERATED=1` (diagnosis): Streamline shows only the generated frames, so a
@@ -349,7 +349,7 @@ pub fn set_test_choice(n: u32) {
     }
     TEST_CHOICE.store(n.clamp(1, 4), Relaxed);
     crate::info!("upscaler: frame generation {}x chosen (control)", n.clamp(1, 4));
-    crate::gpu::vk::window::RESIZED.store(true, SeqCst);
+    crate::gpu::window::RESIZED.store(true, SeqCst);
 }
 
 fn only_generated() -> bool {

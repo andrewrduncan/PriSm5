@@ -450,8 +450,8 @@ pub fn apply() {
         // (In exclusive fullscreen at the Automatic refresh rate the mode follows the limit:
         // a whole multiple of 60 Hz while limited, the highest rate uncapped: `display`.)
         let uncapped_changed = if was == u32::MAX { limit == 2 } else { (was == 2) != (limit == 2) };
-        if uncapped_changed && crate::gpu::vk::window::window_mode() == 2 {
-            crate::gpu::vk::window::reapply_mode();
+        if uncapped_changed && crate::gpu::window::window_mode() == 2 {
+            crate::gpu::window::reapply_mode();
         }
     }
     UI_SIZE.store(UI_SIZES.get(get("UiSize").unwrap_or(0) as usize).copied().unwrap_or(100), std::sync::atomic::Ordering::Relaxed);
@@ -477,7 +477,7 @@ pub fn apply() {
     let forced = std::env::var("DS_FULLSCREEN").ok().and_then(|v| v.trim().parse::<u32>().ok());
     if let Some(m) = forced.or_else(|| get("WindowMode")) {
         if WINDOW_MODE.swap(m, std::sync::atomic::Ordering::Relaxed) != m {
-            crate::gpu::vk::window::set_window_mode(m.min(2));
+            crate::gpu::window::set_window_mode(m.min(2));
         }
     }
 }
@@ -609,7 +609,7 @@ pub fn state_report() {
     let f = |id: &str| store::value(&format!("Setting_PC_{id}")).map_or("-".to_string(), |x| format!("{:.2}", f32::from_bits(x)));
     let up = crate::gpu::upscale::choice();
     let lines = [
-        format!("WindowMode {} (window in mode {})", v("WindowMode"), crate::gpu::vk::window::window_mode()),
+        format!("WindowMode {} (window in mode {})", v("WindowMode"), crate::gpu::window::window_mode()),
         format!("HdrOutput {} (HDR allowed {}, output range {})", v("HdrOutput"), hdr_allowed(), crate::hle::libs::videoout::dynamic_range()),
         format!("AspectRatio {} (output {:?})", v("AspectRatio"), crate::dispmode::output_size()),
         format!("RenderScale {} (scale {}%)", v("RenderScale"), crate::dispmode::SCALE_PCT.load(Relaxed)),

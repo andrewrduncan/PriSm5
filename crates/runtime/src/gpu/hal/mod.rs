@@ -56,7 +56,9 @@ pub use format::Format;
 pub use state::*;
 pub use sync::*;
 
+#[cfg(gpu_vulkan)]
 pub mod vulkan;
+#[cfg(gpu_vulkan)]
 mod vulkan_gpu;
 #[cfg(target_os = "macos")]
 pub mod metal;

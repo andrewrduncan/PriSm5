@@ -704,7 +704,7 @@ const LIST_CLICK_GRACE: std::time::Duration = std::time::Duration::from_millis(5
 /// The wheel's turn short of a notch (touchpads scroll in small steps), carried to the next.
 static WHEEL_REST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// The game's window became active (`gpu::vk::window`'s WM_ACTIVATE).
+/// The game's window became active (`gpu::window`'s WM_ACTIVATE).
 pub fn note_activation() {
     *ACTIVATED.lock() = Some(std::time::Instant::now());
 }
@@ -790,7 +790,7 @@ fn list_finish(g: &mut Option<SaveList>, chosen: Option<usize>) {
     LIST_EDITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // (The wheel turned over the list is not the game's: its menus would scroll by it.)
     WHEEL_REST.store(0, std::sync::atomic::Ordering::Relaxed);
-    crate::gpu::vk::window::MOUSE_WHEEL.store(0, std::sync::atomic::Ordering::Relaxed);
+    crate::gpu::window::MOUSE_WHEEL.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The pad's buttons held (bit i: `input::PAD_BUTTONS[i]`) and its left stick (XInput's range,

@@ -307,7 +307,7 @@ fn finish(input: Option<(PromptInput, u8)>) {
 }
 
 fn held_mods() -> u8 {
-    use crate::gpu::vk::window::key_down;
+    use crate::gpu::window::key_down;
     (if key_down(0x10) { input::PROMPT_SHIFT } else { 0 }) | (if key_down(0x11) { input::PROMPT_CTRL } else { 0 }) | (if key_down(0x12) { input::PROMPT_ALT } else { 0 })
 }
 

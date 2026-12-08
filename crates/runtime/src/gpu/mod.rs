@@ -2301,7 +2301,12 @@ pub mod verify;
 #[cfg(unix)]
 pub mod scatter_check;
 pub mod hal;
+#[cfg(gpu_vulkan)]
 pub mod vk;
+/// The game window and its input (SDL on Unix, Win32 on Windows).
+#[cfg_attr(unix, path = "../platform/unix/window.rs")]
+#[cfg_attr(windows, path = "vk/window.rs")]
+pub mod window;
 pub mod xwait;
 pub mod census;
 
