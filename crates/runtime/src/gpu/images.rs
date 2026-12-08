@@ -2326,7 +2326,15 @@ fn page_hash(base: u64, size: u64, page: usize) -> u64 {
 /// The platform tracks no CPU writes to guest memory (macOS: no userfaultfd, and Rosetta 2
 /// cannot recover from the faults mprotect-based tracking raises in AVX stores).
 fn no_write_tracking() -> bool {
-    cfg!(target_os = "macos") && std::env::var("DS_TEX_SLICE_CHECK").ok().as_deref() != Some("1")
+    (cfg!(target_os = "macos") || forced_hash_tracking()) && std::env::var("DS_TEX_SLICE_CHECK").ok().as_deref() != Some("1")
+}
+
+/// `DS_HASH_TRACKING=1` (diagnosis): elsewhere too, CPU writes found as macOS finds them, by
+/// sampled page hashes with no write faults (`mem::write_faults_usable`), so the Mac's path can be
+/// compared with exact tracking on the same machine.
+pub fn forced_hash_tracking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HASH_TRACKING").ok().as_deref() == Some("1"))
 }
 
 /// Re-uploads after mapping changes (diagnostics), by kind of change
