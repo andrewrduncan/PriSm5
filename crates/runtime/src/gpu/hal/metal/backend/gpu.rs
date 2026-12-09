@@ -1089,12 +1089,27 @@ impl GpuBackend for Metal {
         let d = unsafe { TIMELINES.object(t.0) }.ok_or("wait on a null timeline")?;
         wait_event(&d.event, v, timeout_ns)
     }
-    fn submit(_queue: Queue, cmds: &[Cmd], waits: &[(Timeline, u64, Wait)], signals: &[(Timeline, u64)], fence: Option<Fence>) -> Result<(), String> {
-        // (Copy and compute queues are the main queue: every submission is a main one.)
+    fn submit(queue: Queue, cmds: &[Cmd], waits: &[(Timeline, u64, Wait)], signals: &[(Timeline, u64)], fence: Option<Fence>) -> Result<(), String> {
+        // (The copy queue is the main queue; the compute queue exists with ordered async compute,
+        // `Device::compute_queue`.)
         let cbs = command_buffers(cmds)?;
         let _q = SUBMIT.lock().unwrap();
         commit_residency();
-        flush_zeroing();
+        let zeroed = flush_zeroing();
+        if let (Queue::Compute, Some(cq)) = (queue, &device().compute_queue) {
+            // (The zeroing just committed on the main queue: waited for here too.)
+            if let Some((ev, n)) = &zeroed {
+                cq.waitForEvent_value(ev.as_ref(), *n);
+            }
+            for &(t, v, _) in waits {
+                cq.waitForEvent_value(timeline_event(t)?, v);
+            }
+            commit_on(cq, &cbs, 0, " compute");
+            for &(t, v) in signals {
+                cq.signalEvent_value(timeline_event(t)?, v);
+            }
+            return signal_fence_on(cq, fence);
+        }
         let q = &device().queue;
         for &(t, v, _) in waits {
             q.waitForEvent_value(timeline_event(t)?, v);
@@ -1128,7 +1143,12 @@ impl GpuBackend for Metal {
         commit_residency();
         flush_zeroing();
         let q = &device().queue;
+        let cq_event = tl.compute.map(timeline_event).transpose()?;
         for (b, cbs) in batches.iter().zip(&cbs) {
+            // (Ordered async compute: the compute queue's batch this one depends on.)
+            if let (Some(e), true) = (cq_event, b.3 > 0) {
+                q.waitForEvent_value(e, b.3);
+            }
             commit(cbs, b.2, "");
             q.signalEvent_value(batches_event, b.2);
         }
@@ -1875,10 +1895,10 @@ pub(super) fn zero_later(tex: &ProtocolObject<dyn MTLTexture>, format: Format, s
 /// The clears `zero_later` queued, in a command buffer committed now; the queue waits for them
 /// before anything committed after (the submission that follows), so nothing reads an image
 /// before it is zero. Called under `SUBMIT`.
-fn flush_zeroing() {
+fn flush_zeroing() -> Option<(Mtl<dyn MTLSharedEvent>, u64)> {
     let pending = std::mem::take(&mut *ZEROING.lock().unwrap());
     if pending.is_empty() {
-        return;
+        return None;
     }
     struct Zeroer {
         zeros: Mtl<dyn MTLBuffer>,
@@ -1918,6 +1938,7 @@ fn flush_zeroing() {
     d.queue.waitForEvent_value(ev, n);
     ZEROED.fetch_add(pending.len() as u64, Ordering::Relaxed);
     z.flights.push((n, alloc, cb, pending.into_iter().map(|p| p.0).collect()));
+    Some((z.done.clone(), n))
 }
 
 /// Clears of new images queued so far, committed now (for work committed outside `submit`: the
@@ -2059,29 +2080,17 @@ fn timed_options(seq: u64, note: String) -> Feedback {
     Feedback(o, handler)
 }
 
-pub fn commit(cbs: &[Mtl<dyn MTL4CommandBuffer>], seq: u64, note: &str) {
-    if cbs.is_empty() {
-        return;
-    }
-    // (Metal copies the block when it is added: timed options may go after the commit.)
-    static ORDER: AtomicU64 = AtomicU64::new(0);
-    let k = ORDER.fetch_add(1, Ordering::Relaxed);
-    // Under Xcode's capture layer (MTL_CAPTURE_ENABLED) commit feedback handlers crash it (it
-    // over-releases the feedback object on Metal's completion queue): commit without them there.
+/// Under Xcode's capture layer (MTL_CAPTURE_ENABLED) commit feedback handlers crash it: commits go
+/// without them there.
+fn capture_on() -> bool {
     static CAPTURE: OnceLock<bool> = OnceLock::new();
-    if *CAPTURE.get_or_init(|| std::env::var_os("MTL_CAPTURE_ENABLED").is_some_and(|v| v != "0")) {
-        let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
-        unsafe { device().queue.commit_count(NonNull::new(ptrs.as_ptr() as *mut _).unwrap(), ptrs.len()) };
-        return;
-    }
-    let timed = crate::gpu::timeline::on().then(|| timed_options(seq, format!("{note} c{k}")));
-    if let (Some(t), false) = (&timed, serial()) {
-        let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
-        unsafe { device().queue.commit_count_options(NonNull::new(ptrs.as_ptr() as *mut _).unwrap(), ptrs.len(), &t.0) };
-        return;
-    }
+    *CAPTURE.get_or_init(|| std::env::var_os("MTL_CAPTURE_ENABLED").is_some_and(|v| v != "0"))
+}
+
+/// The commit options with the error feedback handler (one for every commit).
+fn feedback_options() -> &'static Feedback {
     static OPTIONS: OnceLock<Feedback> = OnceLock::new();
-    let opts = OPTIONS.get_or_init(|| {
+    OPTIONS.get_or_init(|| {
         let o = objc2_metal::MTL4CommitOptions::new();
         let handler = block2::RcBlock::new(|fb: NonNull<ProtocolObject<dyn objc2_metal::MTL4CommitFeedback>>| {
             use objc2_metal::MTL4CommitFeedback;
@@ -2095,7 +2104,46 @@ pub fn commit(cbs: &[Mtl<dyn MTL4CommandBuffer>], seq: u64, note: &str) {
         });
         unsafe { o.addFeedbackHandler(block2::RcBlock::as_ptr(&handler)) };
         Feedback(o, handler)
-    });
+    })
+}
+
+/// Commits `cbs` on `q` (a queue other than the main one: no serial chain), with the error
+/// feedback, or timed while the timeline records.
+fn commit_on(q: &ProtocolObject<dyn MTL4CommandQueue>, cbs: &[Mtl<dyn MTL4CommandBuffer>], seq: u64, note: &str) {
+    if cbs.is_empty() {
+        return;
+    }
+    let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
+    let p = NonNull::new(ptrs.as_ptr() as *mut _).unwrap();
+    if capture_on() {
+        unsafe { q.commit_count(p, ptrs.len()) };
+        return;
+    }
+    let timed = crate::gpu::timeline::on().then(|| timed_options(seq, note.to_string()));
+    unsafe { q.commit_count_options(p, ptrs.len(), &timed.as_ref().unwrap_or(feedback_options()).0) };
+}
+
+pub fn commit(cbs: &[Mtl<dyn MTL4CommandBuffer>], seq: u64, note: &str) {
+    if cbs.is_empty() {
+        return;
+    }
+    // (Metal copies the block when it is added: timed options may go after the commit.)
+    static ORDER: AtomicU64 = AtomicU64::new(0);
+    let k = ORDER.fetch_add(1, Ordering::Relaxed);
+    // Under Xcode's capture layer (MTL_CAPTURE_ENABLED) commit feedback handlers crash it (it
+    // over-releases the feedback object on Metal's completion queue): commit without them there.
+    if capture_on() {
+        let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
+        unsafe { device().queue.commit_count(NonNull::new(ptrs.as_ptr() as *mut _).unwrap(), ptrs.len()) };
+        return;
+    }
+    let timed = crate::gpu::timeline::on().then(|| timed_options(seq, format!("{note} c{k}")));
+    if let (Some(t), false) = (&timed, serial()) {
+        let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
+        unsafe { device().queue.commit_count_options(NonNull::new(ptrs.as_ptr() as *mut _).unwrap(), ptrs.len(), &t.0) };
+        return;
+    }
+    let opts = feedback_options();
     let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
     if serial() {
         // One at a time, each after the last completed.
@@ -2132,7 +2180,8 @@ fn runtime_timelines() -> &'static (Timelines<Timeline>, AtomicU64) {
     static T: OnceLock<(Timelines<Timeline>, AtomicU64)> = OnceLock::new();
     T.get_or_init(|| {
         let t = || Metal::create_timeline(0).expect("Metal: runtime timeline");
-        (Timelines { batches: t(), cpu_done: t(), copied: None, compute: None, progress: t() }, AtomicU64::new(0))
+        let compute = device().compute_queue.is_some().then(t);
+        (Timelines { batches: t(), cpu_done: t(), copied: None, compute, progress: t() }, AtomicU64::new(0))
     })
 }
 
@@ -2146,13 +2195,17 @@ fn signal_progress() {
 }
 
 fn signal_fence(fence: Option<Fence>) -> Result<(), String> {
+    signal_fence_on(&device().queue, fence)
+}
+
+fn signal_fence_on(q: &ProtocolObject<dyn MTL4CommandQueue>, fence: Option<Fence>) -> Result<(), String> {
     let Some(f) = fence else { return Ok(()) };
     let d = unsafe { FENCES.object(f.0) }.ok_or("submit with a null fence")?;
     let cur = d.event.signaledValue();
     let t = d.target.load(Ordering::Acquire);
     let v = if t > cur { t } else { cur + 1 };
     d.target.store(v, Ordering::Release);
-    device().queue.signalEvent_value(d.event.as_ref(), v);
+    q.signalEvent_value(d.event.as_ref(), v);
     Ok(())
 }
 
