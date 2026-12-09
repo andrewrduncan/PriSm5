@@ -1133,6 +1133,9 @@ pub(crate) struct T<'a> {
     pub xchg: Option<Word>,
     /// Workgroup array for wave64 first-lane reads: values, then flags.
     pub xchg_first: Option<Word>,
+    /// Which of the two slots of `xchg` / `xchg_first` the next wave64 exchange uses (0 or 1,
+    /// toggled by every exchange; wave64 compute programs).
+    pub xchg_ctr: Option<Word>,
     /// Blocks every invocation of the workgroup executes alike (barriers allowed).
     pub uniformity: crate::uniform::Uniformity,
     /// Lockstep mode (see the module documentation).
@@ -1881,8 +1884,8 @@ impl<'a> T<'a> {
         let xchg = match self.xchg {
             Some(x) => x,
             None => {
-                let n = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>().max(64);
-                let len = self.u(n);
+                // Two slots (`xchg_slot`).
+                let len = self.u(2 * self.xchg_len());
                 let arr = self.b.type_array(u, len);
                 let pt = self.b.type_pointer(None, StorageClass::Workgroup, arr);
                 let x = self.global_var(pt, StorageClass::Workgroup);
@@ -1893,8 +1896,17 @@ impl<'a> T<'a> {
         let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
         let wg = self.u(spirv::Scope::Workgroup as u32);
         let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
-        ok(self.b.control_barrier(wg, wg, sem))?;
-        let mine = e(self.b.access_chain(p_wg, None, xchg, [li]))?;
+        let n = self.xchg_len();
+        let off = self.xchg_slot(n)?;
+        if off.is_none() {
+            ok(self.b.control_barrier(wg, wg, sem))?;
+        }
+        let off = match off {
+            Some(o) => o,
+            None => self.u(0),
+        };
+        let at = e(self.b.i_add(u, None, off, li))?;
+        let mine = e(self.b.access_chain(p_wg, None, xchg, [at]))?;
         ok(self.b.store(mine, v, None, []))?;
         ok(self.b.control_barrier(wg, wg, sem))?;
         let m = self.u(!63);
@@ -1902,8 +1914,34 @@ impl<'a> T<'a> {
         let k63 = self.u(63);
         let l = e(self.b.bitwise_and(u, None, lane, k63))?;
         let idx = e(self.b.i_add(u, None, base, l))?;
+        let idx = e(self.b.i_add(u, None, off, idx))?;
         let src = e(self.b.access_chain(p_wg, None, xchg, [idx]))?;
         e(self.b.load(u, None, src, None, []))
+    }
+
+    /// Entries of one slot of `xchg`: the workgroup's invocations, at least a wave.
+    fn xchg_len(&self) -> u32 {
+        self.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>().max(64)
+    }
+
+    /// The offset (`len` entries a slot) of the slot this wave64 exchange uses, toggling the
+    /// counter; None without a counter (the exchange then keeps its leading barrier). Two slots
+    /// make the barrier before an exchange's stores unnecessary: a slot is written again two
+    /// exchanges later, after the next exchange's barrier, which every invocation reaches only
+    /// once it has read this one (exchanges are in uniform blocks: every invocation runs the
+    /// same ones in the same order).
+    fn xchg_slot(&mut self, len: u32) -> R<Option<Word>> {
+        let Some(ctr) = self.xchg_ctr else { return Ok(None) };
+        if std::env::var("DS_XCHG_SLOTS").ok().as_deref() == Some("0") {
+            return Ok(None);
+        }
+        let u = self.t.u32;
+        let k = e(self.b.load(u, None, ctr, None, []))?;
+        let one = self.u(1);
+        let kn = e(self.b.bitwise_xor(u, None, k, one))?;
+        ok(self.b.store(ctr, kn, None, []))?;
+        let l = self.u(len);
+        Ok(Some(e(self.b.i_mul(u, None, k, l))?))
     }
 
     /// v_readfirstlane: the value of `v` in the first active lane of this
@@ -1951,7 +1989,8 @@ impl<'a> T<'a> {
         let xf = match self.xchg_first {
             Some(x) => x,
             None => {
-                let len = self.u(2 * n);
+                // Two slots of 2n (`xchg_slot`).
+                let len = self.u(4 * n);
                 let arr = self.b.type_array(u, len);
                 let pt = self.b.type_pointer(None, StorageClass::Workgroup, arr);
                 let x = self.global_var(pt, StorageClass::Workgroup);
@@ -1963,7 +2002,12 @@ impl<'a> T<'a> {
         let wg = self.u(spirv::Scope::Workgroup as u32);
         let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
         let kn = self.u(n);
-        ok(self.b.control_barrier(wg, wg, sem))?;
+        let off = self.xchg_slot(2 * n)?;
+        if off.is_none() {
+            ok(self.b.control_barrier(wg, wg, sem))?;
+        }
+        let off = off.unwrap_or(z);
+        let li = e(self.b.i_add(u, None, off, li))?;
         let p = e(self.b.access_chain(p_wg, None, xf, [li]))?;
         ok(self.b.store(p, val, None, []))?;
         let anyu = e(self.b.select(u, None, any, one, z))?;
@@ -1972,9 +2016,14 @@ impl<'a> T<'a> {
         ok(self.b.store(p, anyu, None, []))?;
         ok(self.b.control_barrier(wg, wg, sem))?;
         let m = self.u(!63);
-        let base = e(self.b.bitwise_and(u, None, li, m))?;
+        let li0 = self.local_index.unwrap();
+        let base = e(self.b.bitwise_and(u, None, li0, m))?;
         let k32 = self.u(32);
         let upper = e(self.b.i_add(u, None, base, k32))?;
+        // (Lanes past the end of a partial last wave: tested on the unshifted index below.)
+        let upper_raw = upper;
+        let base = e(self.b.i_add(u, None, off, base))?;
+        let upper = e(self.b.i_add(u, None, off, upper))?;
         let load = |tr: &mut Self, idx: Word| -> R<Word> {
             let p = e(tr.b.access_chain(p_wg, None, xf, [idx]))?;
             e(tr.b.load(u, None, p, None, []))
@@ -1987,7 +2036,7 @@ impl<'a> T<'a> {
         let upper_any = load(self, i)?;
         // Lanes past the end of a partial last wave do not exist.
         let kt = self.u(threads);
-        let exists = e(self.b.u_less_than(bt, None, upper, kt))?;
+        let exists = e(self.b.u_less_than(bt, None, upper_raw, kt))?;
         let lower_none = e(self.b.i_equal(bt, None, lower_any, z))?;
         let upper_some = e(self.b.i_not_equal(bt, None, upper_any, z))?;
         let use_upper = e(self.b.logical_and(bt, None, lower_none, upper_some))?;
@@ -2145,7 +2194,16 @@ impl<'a> T<'a> {
         ok(self.b.store(ctr, kn, None, []))?;
         let idx = e(self.b.i_mul(u, None, k, two))?;
         let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
-        self.guarded(c, &mut |tr| {
+        // One atomic a subgroup, as `wave_ballot`: the subgroup's vote first, then its elected
+        // invocation adds it (an atomic from every invocation with `c` contended for the one
+        // word: up to 64 serialized atomics a vote).
+        self.b.capability(Capability::GroupNonUniform);
+        self.b.capability(Capability::GroupNonUniformVote);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let any = e(self.b.group_non_uniform_any(self.t.bool_, None, sg, c))?;
+        let elected = e(self.b.group_non_uniform_elect(self.t.bool_, None, sg))?;
+        let add = e(self.b.logical_and(self.t.bool_, None, any, elected))?;
+        self.guarded(add, &mut |tr| {
             let p = e(tr.b.access_chain(p_wg, None, vote, [idx]))?;
             let scope = tr.u(spirv::Scope::Workgroup as u32);
             let sem = tr.u(0);
@@ -2894,6 +2952,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         local_index: None,
         xchg: None,
         xchg_first: None,
+        xchg_ctr: None,
         uniformity: crate::uniform::analyze(code),
         lockstep: false,
         fmt_table: None,
@@ -3184,6 +3243,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     tr.lockstep = lockstep;
     if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
         tr.known_active = active::known_active(code, spec.wave64, &tr.sg);
+    }
+    if spec.wave64 && spec.stage == Stage::Compute && !tr.sg_waves {
+        let z = tr.u(0);
+        tr.xchg_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
     }
     if tr.lockstep {
         // (Subgroup waves vote nowhere: no workgroup memory.)

@@ -177,6 +177,22 @@ settings, three 10 s windows, `measure.sh`).
 - Verdict: shader code quality is the first lever (stage 4, and cheaper steps toward it: wave
   modes checked on Apple GPUs, fewer lockstep programs); queue concurrency (stage 3) second.
 
+**Stage 0, second round (2026-12-09 evening).**
+- Lockstep is not the big cost. `DS_LOCKSTEP=0` reached 18.5 fps, but its lighting came out
+  black and the frame then did far less work (about 1.8k draws a frame instead of 5.6k). With a
+  correct image, freeing 100 non-wave-mask lockstep programs (`DS_LOCKSTEP_FREE=<code hashes>`)
+  gained about 0.6 fps and still changed the wet ground. Cheaper lockstep primitives (one atomic
+  per subgroup a vote, two-slot wave64 exchanges with one barrier) changed nothing measurable.
+- Encoder queue barriers are not the cost: applying the accumulated queue barrier only to the
+  first encoder after a barrier (`METAL_STICKY_BARRIER=0`) changed nothing. Barrier-only segments
+  cost about 7 us each, under 10 ms a frame.
+- The title renders at 2560x1440 (output 3840x2160: the PS5's performance mode, 60 fps there).
+  GPU time a frame: about 78 ms at 1440p, 49 ms at 720p, whose frame takes about 80 ms. So about
+  49 ms of GPU work does not scale with resolution, and at 720p the GPU idles about 30 ms a
+  frame (the CPU and synchronisation chain).
+- A speed-up has to be checked against the work done per frame (draws and dispatches) and the
+  image, not fps alone.
+
 **Stage 1: GPU-side buffer descriptors.**
 - Extend `gpu_res` from batched compute to every compute dispatch, then to draws: shaders load
   their V#s from guest memory through the page table; the CPU still resolves images.

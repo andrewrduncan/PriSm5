@@ -2249,6 +2249,12 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         outlier: None,
     };
     apply_modes(&mut spec, code_hash);
+    if lockstep_hashes_log() {
+        static SEEN: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(Default::default).insert((code_hash, addr)) {
+            crate::info!("lockstep hashes: program {code_hash:016x} at {addr:#x}");
+        }
+    }
     // LOD statistics in rotation (`tune lod_cs` >= 2): a dispatch measures
     // only when prepared within `with_lod_stats` (`lodstats::rotate`);
     // batched dispatches keep them (their textures are not all known to the
@@ -2364,6 +2370,10 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
         spec.lane_votes = spec.per_lane && votes;
     }
     spec.lockstep_off = no_lockstep_program(code_hash) && !plain_modes();
+    if lockstep_free().is_some_and(|f| f.contains(&code_hash)) {
+        // (Diagnosis: the listed programs without lockstep.)
+        spec.lockstep_off = true;
+    }
     spec.sg_waves = sg_wave_program(code_hash) && !plain_modes();
     spec.sg_appends = append_program(code_hash) && !plain_modes();
 }
@@ -2394,6 +2404,25 @@ static SG_WAVE_HASHES: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::a
 
 fn sg_wave_program(code_hash: u64) -> bool {
     code_hash != 0 && SG_WAVE_HASHES.iter().any(|h| h.load(std::sync::atomic::Ordering::Relaxed) == code_hash)
+}
+
+/// Diagnosis: `DS_LOCKSTEP_FREE=<hex program hash>[,;...]`: the listed compute programs
+/// translated without lockstep mode (`Spec::lockstep_off`, part of the translation's key), to find
+/// which can do without it. Programs are named by code hash: some load at other addresses in
+/// other runs.
+fn lockstep_free() -> Option<&'static std::collections::HashSet<u64>> {
+    static FREE: std::sync::OnceLock<Option<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
+    FREE.get_or_init(|| {
+        let v = std::env::var("DS_LOCKSTEP_FREE").ok()?;
+        Some(v.split([',', ';']).filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()).collect())
+    })
+    .as_ref()
+}
+
+/// `DS_LOCKSTEP_HASHES=1`: logs each compute program's code hash and address once.
+fn lockstep_hashes_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LOCKSTEP_HASHES").is_ok_and(|v| v == "1"))
 }
 
 /// Program hashes found in NO_LOCKSTEP_PROGRAMS.
