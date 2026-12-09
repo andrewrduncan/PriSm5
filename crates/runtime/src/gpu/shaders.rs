@@ -2287,6 +2287,16 @@ const PER_LANE_PROGRAMS: &[(u64, &str, bool)] = &[
     // swamp x1.011, GPU busy 12.7 -> 11.7 ms a frame (FINDINGS.md).
     (0x61c6_38df_4c69_edb5, "tiled pass cs 0x1008a08e00", false),
     (0xa91a_ab21_188b_3a2a, "tiled pass cs 0x1008a0f200", false),
+    // The tiled passes of the deferred lighting batch at the Outpost Passage
+    // (cs 0x70088e0900 and 0x70088eec00 from runtimelight; ~6 ms a frame each
+    // on Metal, 2026-12-08): the same per-cluster light masks, OR-reduced
+    // (row DPP, v_permlanex16, v_readlane of lanes 31 and 63, masked-off
+    // lanes zeroed by v_cndmask on the saved EXEC) and walked with s_ff1;
+    // their v_writelane / v_readlane pairs are SGPR spills (constant lanes,
+    // `lane_slots`), and 0x70088eec00's LDS is per-lane slots
+    // (ds_write/read_addtid).
+    (0xc079_054f_73db_58b5, "tiled pass cs 0x70088e0900", false),
+    (0x8925_dcd0_d51f_cd2d, "tiled pass cs 0x70088eec00", false),
 ];
 
 
