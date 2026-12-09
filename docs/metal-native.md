@@ -1,0 +1,231 @@
+# AGC → Metal, natively
+
+Status: design draft (2026-12-09), branch `metal`. Nothing here is implemented yet.
+Companion to `gpu-backends.md`, which describes the current layering (a neutral `gpu::hal` with
+Vulkan and Metal behind it). This document asks whether that layering is the right one for Apple
+GPUs, and lays out a staged path to a Metal-native GPU front end.
+
+## Why this document
+
+Gameplay at the Outpost Passage runs at ~12.5 fps on an M4 Max at the title's default settings.
+A night of measurement (2026-12-08) found:
+
+- **The GPU is occupied but not worked hard.** Activity Monitor and `ioreg` report ~94-97% GPU
+  utilisation; xctrace reports the GPU's channels busy ~73% of the time at its maximum performance
+  state. Yet skipping the two heaviest lighting dispatches (~12 ms a frame by the labelled trace)
+  changed nothing, and removing whole classes of barriers changed nothing. Rendering at 1280x720
+  instead of 2560x1440 gave +45% (16.6 fps). The GPU spends its time mostly *in* work, at low
+  throughput, plus waiting on serialised dependencies.
+- **The frame is a chain of CPU↔GPU round trips.** The CPU-side command processors stop to read
+  values the GPU wrote earlier in the same frame (descriptors above all), the compute queues wait
+  on the CPU for labels the graphics queue's GPU work writes, and every command buffer starts only
+  after the one before it completed.
+- **The Linux build of the same core reaches 58-60 fps on AMD** with every batch on one queue as
+  well. What differs on the Mac is how each piece maps onto the hardware, not the core's overall
+  structure.
+
+Fixes made along the way (forwarded copies for the compute queues, a larger forward table, a
+present queue of its own) were worth a few percent. The remaining costs come from the shape of the
+path itself:
+
+```
+PS5 PM4/AGC packets ─► command processors (cp.rs, exec.rs) ─► gpu::hal (Vulkan's model) ─► Metal 4
+RDNA2 machine code  ─► rdna::translate ─► SPIR-V ─► SPIRV-Cross ─► MSL ─► Metal compiler
+```
+
+Both rows take a detour through Vulkan's model. The PS5 and Apple GPUs share much that Vulkan
+abstracts away: unified memory, GPU-visible resource descriptors, bindless access, a single coherent
+address space. The detour makes us re-create, on the CPU and in emulation, what both ends do
+natively.
+
+## Where the Vulkan shape costs us
+
+### 1. Descriptors resolved on the CPU
+
+On the PS5, a shader receives pointers in user SGPRs and loads its V#/T#/S# (buffer, image and
+sampler descriptors) from memory with scalar loads, at run time, on the GPU. Vulkan needs bindings
+written into descriptor sets on the CPU, so the runtime analyses each program (`rdna::analysis`),
+reads every descriptor from guest memory **when the command is recorded**, and binds what it
+found.
+
+When the GPU wrote a descriptor earlier in the same frame, the recording thread must wait for that
+GPU work first. At the Outpost Passage, every large wait was this:
+
+| Reader | What it read | Written by | Wait per frame |
+|---|---|---|---|
+| gfx, cs 0x70089ba800 | buffer V# at table +0x60 | own copy kernel | ~11 ms (fixed: forwarding) |
+| acb0x38 / acb0x30 | V#s in the same table | gfx copy kernel | ~70 ms (fixed: forwarding) |
+| gfx, cs 0x700d1c6b00 | image T# at table +0x110 | acb0x20 copy kernel (a parallel worker's) | ~6 ms (open) |
+| gfx CP | 20 bytes at 0x700934d2a0 | another queue | ~3 ms (open) |
+
+Forwarding (`gpu::forward`) predicts what copy kernels write. It helps where it applies, but it
+is a patch over the model: the hardware never needs the CPU to know these values.
+
+**Metal 4 can do it the PS5's way.** Every buffer has a GPU address, every texture and sampler a
+`gpuResourceID` that can be stored in memory, and argument tables or plain buffers of IDs make
+everything bindless. A shader can fetch its descriptors itself.
+
+The hard part: a T# describes an image in guest memory (address, format, size, tiling). A Metal
+shader cannot create a texture object on the GPU. It can only use one the CPU made. A native
+design therefore needs:
+
+- an **image table** the CPU keeps (guest image key → `gpuResourceID`, plus whatever the shader
+  needs to address it), filled by the image cache;
+- shaders that **decode the T# themselves** and look it up in that table;
+- a **miss path**: a T# the table does not know yet, which the CPU learns afterwards. The GPU
+  records the miss; the CPU makes the image, and the command re-runs or the frame uses a fallback.
+  Descriptors at the Outpost Passage are identical frame to frame, so misses should be rare after
+  the first frames.
+
+Buffers are simpler: a V# holds an address, and guest memory is GPU-addressable (imported with
+`newBufferWithBytesNoCopy`, page table in `gpu::pagetable`). The runtime already has a partial
+form of this for batched compute (`Spec::gpu_res`, `gpu_loads`).
+
+### 2. Synchronisation imitated bluntly
+
+| PS5 | Vulkan model (what the core assumes) | Metal backend today |
+|---|---|---|
+| One GFX ring, several ACB rings, all on one GPU | queues + timeline semaphores | **one** `MTL4CommandQueue` for everything |
+| WAIT_REG_MEM / RELEASE_MEM labels in memory, waited on by the GPU's command processor | CPU waits for labels, or semaphores | label waits done by CPU threads; GPU-written labels seen through completion processing |
+| Cache flushes / partial flushes | pipeline barriers per stage | every barrier also becomes a queue barrier; `barred` stages accumulate for the rest of the command buffer |
+| Command buffers run in order | in order per queue | each command buffer waits on an event the previous one signals (`METAL_CB_ORDER`, default on) |
+
+Measured: ordering off gives +1 fps. The cross-queue label round trips are where the frame's time
+goes: the compute queues' CPU threads wait 12-24 ms at a time for labels the graphics queue's
+GPU work writes, and the graphics thread waits ~30-40% of its time for batch slots.
+
+**Native shape:** the PS5's queues map to Metal queues, and labels map to `MTLSharedEvent` values
+signalled by the writing queue and waited on by the reading queue, on the GPU, with no CPU in
+between. The CPU threads keep recording past waits; they don't sit in them. Ordering within a queue
+comes from barriers that name the stages actually involved, not from a completion chain.
+
+### 3. Shaders through two hops
+
+`rdna::translate` emits SPIR-V. SPIRV-Cross turns it into MSL, which Metal compiles. Measured on the
+Outpost Passage's lighting pass (cs 0x70088e0900): 1,521 RDNA instructions → 74,147 SPIR-V words →
+5,059 lines of MSL with 38 threadgroup barriers.
+
+- **Wave64 on 32-wide SIMD groups.** Each cross-lane instruction (`v_readlane`, DPP, ballots,
+  `s_ff1` over EXEC) is emulated by itself: a 32-lane op, a store to threadgroup memory, a barrier,
+  a combine with the other half. That is correct for arbitrary code, but costly. Per-lane and
+  no-lockstep modes avoid it per program, after inspection (`PER_LANE_PROGRAMS`).
+- **SPIRV-Cross output is generic.** Opaque temporaries, helper functions for subgroup operations,
+  conservative casts and `precise` clamps everywhere. The Metal compiler has to see through all of
+  it.
+- **No Apple-specific choices.** For example: `simd_or` / `simd_ballot` / `quad_*` mapped to RDNA's
+  DPP row operations directly, threadgroup sizes chosen for 32-wide execution, register pressure
+  shaped for Apple's register file.
+
+**Native shape:** an `rdna` → MSL emitter (the backend selects it; Vulkan keeps SPIR-V) that
+recognises the wave patterns the title's compiler produces (OR-reduce then walk with `s_ff1`, the
+light-mask loops, quad derivatives) and emits them as a single SIMD-group operation plus at most one
+pair-combine, instead of a barrier sandwich per instruction.
+
+### 4. Memory
+
+The PS5 and Apple silicon both have unified memory. The runtime still runs a Vulkan-style image
+cache (uploads, write-backs, "homes", stale-page tracking) to keep guest memory and GPU-owned
+copies consistent. Much of that is needed for detiling and formats in any design. But where a
+guest surface is linear and its format is native, Metal can make a texture **over the guest's own
+buffer** (`newTextureWithDescriptor:offset:bytesPerRow:` on an imported buffer), with no copy and
+no coherence bookkeeping.
+
+## What does not change
+
+- **The command processors' parsing** of PM4 packets, labels, EOP/interrupts and the title's
+  submission model. They are the PS5's semantics, not Vulkan's.
+- **Linux/Windows.** They keep the Vulkan path unchanged; the native front end is a second
+  implementation selected at compile time on macOS. Shared pieces stay shared: the program
+  analysis, `rdna` decoding, the image cache's detiling, the guest memory model.
+- **Wave64 on 32-wide hardware** remains a translation problem in any design; the native emitter
+  makes it cheaper, it does not remove it.
+- **Rosetta.** The runtime is x86_64; the CPU-side recording runs translated. Not the limit today
+  (the graphics recording thread is ~50% busy), but a native arm64 build would help every CPU
+  path. It is a separate project.
+
+## Staged plan
+
+Each stage keeps the game running and is measured before the next starts (Outpost Passage, default
+settings, three 10 s windows, `measure.sh`).
+
+**Stage 0: measure the GPU properly.**
+- One frame captured in Xcode's Metal debugger, or an Instruments Metal System Trace with the
+  shader timeline: GPU time per pass and per shader, occupancy, register spills, stall reasons.
+- Decides the order of stages 2-4: stalls and serialisation point to stage 3; slow shaders point
+  to stage 4.
+- (The commit-feedback GPU times turned out to be unreliable, and xctrace's busy figure counts
+  stalls; both need the shader-level view.)
+
+**Stage 0 results (2026-12-09).**
+- Xcode frame capture does not work on this build: commit feedback handlers crash the capture
+  layer (the backend now commits without them under `MTL_CAPTURE_ENABLED`), mesh shaders with
+  binary archives are refused (`DS_METAL_ARCHIVE=0`), and then GPUToolsCapture itself segfaults
+  (`GTResourceTrackerProcessFunction`). Instruments' Metal System Trace times encoders but does
+  not see Metal 4 encoder labels.
+- The in-app profiler is safe now (query pools carved from at most 8 shared counter heaps):
+  `DS_PROFILE_GPU=1 DS_PROFILE_GPU_STAMPS=seg`, `profile reset` / `profile report`.
+- Outpost Passage, 120 frames: GPU batches 78 ms a frame of a ~100 ms frame, commands 69 ms,
+  barrier/CP-write segments ~5 ms. The GPU is mostly busy, serially (one queue, ordered commits).
+- No single hot spot: the top programs are 0.6-2.9 ms a frame each (cs 0x70089c1c00 2.9,
+  0x7008946900 2.7, 0x700893aa00 2.3, 0x7008a05b00 1.9, ...; one 7.6 ms dispatch of
+  0x70088ab600 a frame).
+- Nearly all of them are wave64 programs in lockstep mode (votes through workgroup memory and
+  barriers per lane-dependent branch, LDS barriers), 40-55 SPIR-V words per RDNA instruction.
+  Metal reports `subgroup_modes_checked` false, so every program takes the portable mode;
+  `DS_PLAIN_MODES=0` (the listed per-lane / no-lockstep programs) is image-correct on the M4 Max
+  but changes nothing, none of the hot programs being listed.
+- Verdict: shader code quality is the first lever (stage 4, and cheaper steps toward it: wave
+  modes checked on Apple GPUs, fewer lockstep programs); queue concurrency (stage 3) second.
+
+**Stage 1: GPU-side buffer descriptors.**
+- Extend `gpu_res` from batched compute to every compute dispatch, then to draws: shaders load
+  their V#s from guest memory through the page table; the CPU still resolves images.
+- Removes the remaining buffer-descriptor waits without depending on forwarding.
+- Exit: no "dispatch shader read" waits for buffer descriptors at the Outpost Passage; fps measured.
+
+**Stage 2: GPU-side image descriptors.**
+- Image table plus in-shader T# decode plus a miss path, as above. Starting with compute, which has
+  no render-pass constraints.
+- Exit: no record-time waits for T#s; misses counted and rare in steady state.
+
+**Stage 3: native synchronisation.**
+- One `MTL4CommandQueue` per PS5 ring that matters (GFX, and the ACB rings that carry work).
+  `MTLSharedEvent` per label address, signalled by the writing queue's GPU work, waited on by the
+  reading queue's.
+- CPU command processors record past waits instead of sleeping in them (generalising the graphics
+  CP's "past the wait").
+- Command-buffer ordering by stage barriers within a queue instead of the completion chain.
+- Exit: compute-queue label waits on the CPU gone; GPU idle gaps between dependent batches gone in
+  the trace.
+
+**Stage 4: direct RDNA → MSL.**
+- A second back end of `rdna::translate` emitting MSL, starting with compute programs. The heavy
+  ones are compute: lighting, froxel fog, GI.
+- Pattern-level wave operations. A/B per program against the SPIR-V path, both for speed and for
+  identical output in shots.
+- Exit: the top ten compute programs by GPU time on the MSL path, each faster and pixel-identical.
+
+**Stage 5: zero-copy surfaces.**
+- Linear, natively formatted guest surfaces as textures over the guest buffer.
+- Exit: fewer uploads and write-backs; no visual change.
+
+## Risks
+
+- **Correctness regressions are easy.** Every stage changes what the GPU sees. Screenshots at fixed
+  places (`shot.sh`) and the existing pixel checks stay the gate for each one.
+- **Miss handling for GPU-resolved images** is the least certain design point. If misses are
+  frequent (streaming, new areas), the fallback has to be invisible.
+- **Two shader back ends** double the translation surface. Mitigation: the MSL emitter shares the
+  decoder, the analysis and the lane-model decisions; only the final emission differs, and the
+  SPIR-V path stays available per program on Metal for A/B.
+- **Metal 4 driver behaviour** under many queues and events is less exercised than single-queue use.
+
+## Open questions
+
+- Prior art: comments in `rdna::translate::native` mention a "native renderer" line of work
+  (branch `native`, NATIVE-FINDINGS.md) with its own binding model. It is not in this repository or
+  on its remote. If it exists in another checkout, its findings should feed stages 1-2.
+- How many distinct T#s does a frame use, and how stable are they across frames and areas? This
+  sets the size of the image table and the miss rate.
+- Can every ACB ring map to its own Metal queue, or should they be multiplexed onto two (graphics
+  and compute)?
