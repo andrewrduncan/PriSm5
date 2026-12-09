@@ -863,6 +863,39 @@ pub(super) enum Call {
     Indirect { args: (Buffer, u64), stride: u32, max: u32, count: Option<(Buffer, u64)>, indexed: bool },
 }
 
+/// Draws and vertices per route (`DS_METAL_ROUTE_STATS=1`): logged every 5 s.
+fn route_stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_METAL_ROUTE_STATS").is_ok_and(|v| v == "1"))
+}
+
+fn note_route(route: &Route, call: &Call) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // Per route (vertex, rect, mesh): direct draws, vertices × instances, indirect draws.
+    static S: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let k = match route { Route::Vertex => 0, Route::Rect => 3, Route::Mesh { .. } => 6 };
+    match *call {
+        Call::Direct { count, instances, .. } => {
+            S[k].fetch_add(1, Relaxed);
+            S[k + 1].fetch_add(count as u64 * instances.max(1) as u64, Relaxed);
+        }
+        Call::Indirect { max, .. } => {
+            S[k + 2].fetch_add(max as u64, Relaxed);
+        }
+    }
+    let now = T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let last = LAST.load(Relaxed);
+    if now >= last + 5 && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        let v: Vec<u64> = S.iter().map(|a| a.swap(0, Relaxed)).collect();
+        crate::warn!(
+            "metal routes (5 s): vertex {} draws {} verts {} indirect; rect {} {} {}; mesh {} draws {} verts {} indirect",
+            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]
+        );
+    }
+}
+
 /// The kernels draws run first (module documentation).
 fn draw_kernels() -> Result<&'static [Compiled; 4], String> {
     static K: OnceLock<Result<[Compiled; 4], String>> = OnceLock::new();
@@ -987,6 +1020,9 @@ pub(super) fn draw(r: &mut Rec, call: Call) {
         once!("metal: draw without a graphics pipeline; skipped");
         return;
     };
+    if route_stats_on() {
+        note_route(&g.route, &call);
+    }
     if r.pass.is_none() {
         once!("metal: draw outside a render pass; skipped");
         return;

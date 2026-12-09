@@ -4205,8 +4205,10 @@ impl Images {
 
     fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let r = self.create_inner(key, system_first);
-        if r.is_err() {
-            IMAGE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = &r {
+            if IMAGE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::warn!("images: creating an image failed: {e}");
+            }
             *LAST_IMAGE_FAIL.lock() = Some(key);
         }
         r

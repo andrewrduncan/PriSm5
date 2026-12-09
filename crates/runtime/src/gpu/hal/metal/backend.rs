@@ -468,6 +468,13 @@ fn range(base: u32, count: u32, total: u32, what: &str) -> Result<NSRange, Strin
     Ok(NSRange::new(base as usize, count as usize))
 }
 
+/// Per-vertex pixel inputs through a generated mesh stage (default), or none
+/// (`DS_METAL_PER_VERTEX=0`).
+fn per_vertex_mesh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_METAL_PER_VERTEX").ok().as_deref() != Some("0"))
+}
+
 // ---- the backend -----------------------------------------------------------------------------
 
 impl Backend for Metal {
@@ -482,7 +489,11 @@ impl Backend for Metal {
         try_device()?;
         // Per-vertex pixel inputs through the generated mesh stage (`build_graphics`): pixel
         // stages read the three vertices' values as per-primitive inputs.
-        rdna::translate::BARY_MESH.store(true, std::sync::atomic::Ordering::Relaxed);
+        // `DS_METAL_PER_VERTEX=0`: no per-vertex inputs at all (`rdna::translate::NO_PER_VERTEX`,
+        // as on MoltenVK): every pipeline a vertex pipeline.
+        let mesh = per_vertex_mesh();
+        rdna::translate::BARY_MESH.store(mesh, std::sync::atomic::Ordering::Relaxed);
+        rdna::translate::NO_PER_VERTEX.store(!mesh, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -522,7 +533,7 @@ impl Backend for Metal {
             max_uniform_range: 1 << 27,
             robust_null: false,
             barycentric: false,
-            bary_gs: true,
+            bary_gs: per_vertex_mesh(),
             bary_tess: false,
             // (Pushed bindings are merged per command buffer, any number.)
             max_push_bindings: 1024,
@@ -604,6 +615,18 @@ impl Backend for Metal {
             ImageDim::D2 if n > 1 => (MTLTextureType::Type2DArray, n, 1, n),
             ImageDim::D2 => (MTLTextureType::Type2D, 1, 1, 1),
         };
+        // Metal aborts the process on an invalid descriptor (MTLReportFailure), so the limits it
+        // validates are checked here and refused as an error the caller logs and survives.
+        let (w, h) = (d.width.max(1), d.height.max(1));
+        let extent = w.max(h).max(if ty == MTLTextureType::Type3D { depth } else { 1 });
+        let max_levels = 32 - extent.leading_zeros();
+        let max_dim = if ty == MTLTextureType::Type3D { 2048 } else { 16384 };
+        if w > max_dim || h > max_dim || depth > 2048 || array_len > 2048 || d.levels.max(1) > max_levels {
+            return Err(format!("Metal limits refuse the image {d:?} (at most {max_levels} levels, {max_dim} texels a side, 2048 layers)"));
+        }
+        if d.usage.contains(ImageUsage::STORAGE) && (is_depth_stencil(pf) || d.format.is_compressed()) {
+            return Err(format!("Metal has no shader writes to the format of {d:?}"));
+        }
         let td = MTLTextureDescriptor::new();
         td.setTextureType(ty);
         td.setPixelFormat(pf);
