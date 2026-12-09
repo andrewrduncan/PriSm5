@@ -9741,13 +9741,16 @@ impl Slot {
                 fence: hal::create_fence(false).map_err(|e| e.to_string())?,
                 desc_pool: hal::create_desc_pool(POOL_LIMITS[0], &sizes)?,
                 seq: 0,
+                // (Timestamps are diagnostics: a slot the backend has no pool for goes untimed,
+                // its executor still runs. Metal's counter heaps are few, process- and
+                // system-wide: one a slot hung a Mac, 2026-12-08.)
                 queries: if profiling() {
-                    hal::create_query_pool(STAMPS * MAX_TIMED).map_err(|e| e.to_string())?
+                    stamp_pool(STAMPS * max_timed())
                 } else {
                     hal::QueryPool::default()
                 },
                 bq: if batch_stamps() {
-                    let q = hal::create_query_pool(4).map_err(|e| e.to_string())?;
+                    let q = stamp_pool(4);
                     host_qreset(q);
                     q
                 } else {
@@ -9782,7 +9785,28 @@ impl Slot {
     }
 }
 
-const MAX_TIMED: u32 = 4096;
+/// The most commands a batch times (DS_PROFILE_GPU): 4096, or fewer where the backend's
+/// query pools hold fewer than `STAMPS` stamps for each (Metal: 1024; a larger pool failed
+/// every executor's creation, so profiled boots ran no GPU work, 2026-12-09).
+/// A timestamp pool of `n`, or none (`QueryPool::default()`: untimed) when the backend has no
+/// room left; the first refusals are logged.
+fn stamp_pool(n: u32) -> hal::QueryPool {
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+    match hal::create_query_pool(n) {
+        Ok(q) => q,
+        Err(e) => {
+            if REFUSED.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("gpu: a batch slot goes untimed: {e}");
+            }
+            hal::QueryPool::default()
+        }
+    }
+}
+
+fn max_timed() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| (hal::caps().max_queries / STAMPS).min(4096))
+}
 /// The batch timestamps' queries in `Slot::bq`: the batch's start and end,
 /// its prologue's start and end.
 const BQ_BATCH: u32 = 0;
@@ -11964,7 +11988,7 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
     if got_pre {
         PRE_NS.fetch_add((pre[1].saturating_sub(pre[0]) as f64 * hal::timestamp_period() as f64) as u64, Ordering::Relaxed);
     }
-    let n = (shaders.len() as u32).min(MAX_TIMED);
+    let n = (shaders.len() as u32).min(max_timed());
     if n == 0 || !command_stamps() {
         return;
     }
@@ -14749,7 +14773,7 @@ impl Exec {
             hal::begin(self.cmd(), true).ok();
             let qp = self.slots[self.cur].queries;
             if qp != hal::QueryPool::default() {
-                hal::Cmd::raw(self.cmd()).reset_queries(qp, 0, STAMPS * MAX_TIMED);
+                hal::Cmd::raw(self.cmd()).reset_queries(qp, 0, STAMPS * max_timed());
             }
             let bq = self.slots[self.cur].bq;
             if bq != hal::QueryPool::default() && gpu_qresets() {
@@ -19487,7 +19511,7 @@ impl Exec {
         if seg_stamps() {
             let qp = self.slots[self.cur].queries;
             let query = self.segs.len() as u32;
-            if qp != hal::QueryPool::default() && query < STAMPS * MAX_TIMED {
+            if qp != hal::QueryPool::default() && query < STAMPS * max_timed() {
                 hal::Cmd::raw(self.cmd()).write_timestamp(qp, query);
                 self.segs.push(SegMark { query, cmds: self.batch_shaders.len() as u32, ops: self.ops, site: std::panic::Location::caller(), wb: std::mem::take(&mut self.seg_wb) });
             }
@@ -22903,9 +22927,9 @@ impl Exec {
         let stamped = !batched && stamp_worth(indirect.map_or(Some(groups[0] as u64 * groups[1] as u64 * groups[2] as u64), |_| None), 256);
         // Counted as a use only when stamps are recorded (an open batched
         // dispatch takes more commands while nothing was recorded since).
-        let stamp_cmd = if qp != hal::QueryPool::default() && ti < MAX_TIMED && stamped { self.cmd() } else { self.slots[self.cur].cmd };
+        let stamp_cmd = if qp != hal::QueryPool::default() && ti < max_timed() && stamped { self.cmd() } else { self.slots[self.cur].cmd };
         let stamp = |k: u32| {
-            if qp != hal::QueryPool::default() && ti < MAX_TIMED && stamped {
+            if qp != hal::QueryPool::default() && ti < max_timed() && stamped {
                 hal::Cmd::raw(stamp_cmd).write_timestamp(qp, STAMPS * ti + k);
             }
         };

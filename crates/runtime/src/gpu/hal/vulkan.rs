@@ -703,6 +703,7 @@ impl super::Backend for Vulkan {
             pipeline_binaries: c.pbin.is_some(),
             min_uniform_align: c.limits.min_uniform_buffer_offset_alignment,
             validation: c.validation,
+            max_queries: u32::MAX,
             import_align: {
                 let mut host = ash::vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                 let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut host);

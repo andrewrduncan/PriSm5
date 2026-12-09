@@ -172,6 +172,9 @@ pub struct Caps {
     pub min_uniform_align: u64,
     /// The API's validation is on (its messages name what was being made, `vk::creating`).
     pub validation: bool,
+    /// The most timestamps one query pool holds (Metal's counter heaps: 4096; Vulkan: no
+    /// limit of its own).
+    pub max_queries: u32,
 }
 
 /// How shaders are translated for the device (chosen when it opened; readable before that, as
