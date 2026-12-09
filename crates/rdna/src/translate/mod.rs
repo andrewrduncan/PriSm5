@@ -488,8 +488,15 @@ pub struct Spec {
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
 /// `gpu_res`): per 4 KiB page of [PT_BASE, PT_END) a u64, the device address
 /// where the page's contents are for the GPU (0: none).
+#[cfg(not(target_os = "macos"))]
 pub const PT_BASE: u64 = 0x10_0000_0000;
+#[cfg(not(target_os = "macos"))]
 pub const PT_END: u64 = 0x18_0000_0000;
+/// (macOS: the guest's mappings land from 0x70_0000_0000, `gpu::resident::MIRROR_BASE`.)
+#[cfg(target_os = "macos")]
+pub const PT_BASE: u64 = 0x70_0000_0000;
+#[cfg(target_os = "macos")]
+pub const PT_END: u64 = 0x78_0000_0000;
 pub const PT_PAGE_SHIFT: u32 = 12;
 /// Byte offset, from the table's address, of the u64 device address of
 /// its feedback words (u32: reads through unmapped pages, then the last

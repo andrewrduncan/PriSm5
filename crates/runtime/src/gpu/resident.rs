@@ -68,8 +68,16 @@ const CHUNK_SHIFT: u32 = 26;
 const CHUNK_PAGES: usize = 1 << (CHUNK_SHIFT - 12);
 /// Guest span the mirror covers (the title's direct memory and the GPU
 /// buffers seen at the courtyard lie in [0x10_0000_0000, 0x15_0000_0000)).
+#[cfg(not(target_os = "macos"))]
 pub const MIRROR_BASE: u64 = 0x10_0000_0000;
+#[cfg(not(target_os = "macos"))]
 pub const MIRROR_END: u64 = 0x18_0000_0000;
+/// (On macOS the guest's mappings land from 0x70_0000_0000: the lower range is the host's there;
+/// the direct mappings seen at the Outpost lie in [0x70_0030_0000, 0x74_99a0_0000).)
+#[cfg(target_os = "macos")]
+pub const MIRROR_BASE: u64 = 0x70_0000_0000;
+#[cfg(target_os = "macos")]
+pub const MIRROR_END: u64 = 0x78_0000_0000;
 /// Device memory blocks the mirror's pages are bound from.
 const BLOCK: u64 = 64 << 20;
 
@@ -2036,8 +2044,30 @@ fn refill_spare(m: &Mirror) {
     SPARE_FILLING.store(false, Release);
 }
 
+/// The spare block, made outside the backing's lock (as on Vulkan, without its budget checks: a
+/// placement heap the device refuses leaves `take_page` to try under the lock).
 #[cfg(gpu_metal)]
-fn refill_spare(_m: &Mirror) {}
+fn refill_spare(m: &Mirror) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+    if !SPARE_EMPTY.load(Acquire) || SPARE_FILLING.swap(true, AcqRel) {
+        return;
+    }
+    SPARE_ALLOCATING.store(true, Release);
+    let r = alloc_block_now(m);
+    SPARE_ALLOCATING.store(false, Release);
+    if let Ok(mem) = r {
+        let mut g = m.blocks.lock();
+        if g.spare.is_none() {
+            g.spare = Some(mem);
+            SPARE_EMPTY.store(false, Release);
+            SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            drop(g);
+            free_block_now(mem);
+        }
+    }
+    SPARE_FILLING.store(false, Release);
+}
 
 /// The written-bit maps as sparse buffers (`make_marks`): the bit words of
 /// mirror pages are bound when those pages are (`back_in`, in the same
@@ -2060,7 +2090,6 @@ type PageMem = vk::DeviceMemory;
 
 /// A page of device memory for a sparse bind: a mirror page (freed pages
 /// first) or, with `marks`, a bit page of the written-bit maps.
-#[cfg(gpu_vulkan)]
 fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Result<(PageMem, u64, usize), String> {
     if !marks {
         if let Some((b, off)) = g.free.pop() {
@@ -2085,25 +2114,8 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
                 // Without pressure a refill takes milliseconds, and the allocation below is safe.)
                 return Err(SPARE_BUSY.into());
             } else {
-                let c = ctx();
-                let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-                let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(m.mem_type);
-                let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
                 let ta = std::time::Instant::now();
-                // (The refusal window after a failure and `DS_SIM_VRAM_MIB`: `Ctx::refuse_alloc`.)
-                if c.refuse_alloc(m.mem_type, BLOCK) {
-                    return Err(format!("vkAllocateMemory (mirror block): {} (refused: video memory ran out moments ago, or DS_SIM_VRAM_MIB)", super::vk::SIM_OOM));
-                }
-                // (Past this process's budget: refused rather than overcommitting the card, issue #27.)
-                if c.past_budget(m.mem_type, BLOCK) {
-                    return Err(format!("vkAllocateMemory (mirror block): {} (refused: past this process's video memory budget)", super::vk::SIM_OOM));
-                }
-                let mem = unsafe { c.device.allocate_memory(&ai, None) }.map_err(|e| {
-                    c.note_alloc_fail(m.mem_type, BLOCK);
-                    format!("vkAllocateMemory (mirror block): {e}")
-                })?;
-                super::vk::note_alloc("a mirror block", BLOCK, ta);
-                super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
+                let mem = alloc_block_now(m)?;
                 *alloc_ns += ta.elapsed().as_nanos() as u64;
                 mem
             };
@@ -2122,14 +2134,101 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
     Ok((g.mems[b], off, b))
 }
 
+/// A block of device memory for the mirror's pages (BLOCK bytes), under the backing's lock.
+#[cfg(gpu_vulkan)]
+#[track_caller]
+fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
+    let c = ctx();
+    let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(m.mem_type);
+    let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
+    let ta = std::time::Instant::now();
+    // (The refusal window after a failure and `DS_SIM_VRAM_MIB`: `Ctx::refuse_alloc`.)
+    if c.refuse_alloc(m.mem_type, BLOCK) {
+        return Err(format!("vkAllocateMemory (mirror block): {} (refused: video memory ran out moments ago, or DS_SIM_VRAM_MIB)", super::vk::SIM_OOM));
+    }
+    // (Past this process's budget: refused rather than overcommitting the card, issue #27.)
+    if c.past_budget(m.mem_type, BLOCK) {
+        return Err(format!("vkAllocateMemory (mirror block): {} (refused: past this process's video memory budget)", super::vk::SIM_OOM));
+    }
+    let mem = unsafe { c.device.allocate_memory(&ai, None) }.map_err(|e| {
+        c.note_alloc_fail(m.mem_type, BLOCK);
+        format!("vkAllocateMemory (mirror block): {e}")
+    })?;
+    super::vk::note_alloc("a mirror block", BLOCK, ta);
+    super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
+    Ok(mem)
+}
+
+/// A placement heap of BLOCK bytes (its id as the page memory's handle).
 #[cfg(gpu_metal)]
-fn take_page(_g: &mut Backing, _m: &Mirror, _alloc_ns: &mut u64, _marks: bool) -> Result<(PageMem, u64, usize), String> {
-    Err("no sparse binding on this backend".into())
+fn alloc_block_now(_m: &Mirror) -> Result<PageMem, String> {
+    use ash::vk::Handle as _;
+    hal::metal::backend::sparse_block(BLOCK).map(PageMem::from_raw)
+}
+
+/// Frees a block of the mirror's pages (none bound any more).
+#[cfg(gpu_vulkan)]
+fn free_block_now(mem: PageMem) {
+    unsafe { ctx().device.free_tracked(mem, None) };
+}
+
+#[cfg(gpu_metal)]
+fn free_block_now(mem: PageMem) {
+    use ash::vk::Handle as _;
+    hal::metal::backend::sparse_free_block(mem.as_raw());
+}
+
+/// Binds (or, with a null memory, unbinds) pages of the mirror and of the written-bit maps
+/// (`maps`: per map its binds), waited for.
+#[cfg(gpu_vulkan)]
+fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buffer, Vec<vk::SparseMemoryBind>)], what: &str) -> Result<(), String> {
+    let c = ctx();
+    let driver_binds = crate::platform::graphics::sparse_buffer_binds(binds);
+    let driver_maps: Vec<_> = maps.iter().map(|(b, v)| (*b, crate::platform::graphics::sparse_buffer_binds(v))).collect();
+    let mut bufs = Vec::new();
+    if !driver_binds.is_empty() {
+        bufs.push(vk::SparseBufferMemoryBindInfo::default().buffer(m.buf).binds(&driver_binds));
+    }
+    for (b, v) in driver_maps.iter().filter(|(_, v)| !v.is_empty()) {
+        bufs.push(vk::SparseBufferMemoryBindInfo::default().buffer(*b).binds(v));
+    }
+    let info = vk::BindSparseInfo::default().buffer_binds(&bufs);
+    let fence = hal::create_fence(false).map_err(|e| format!("vkCreateFence: {e}"))?;
+    let r = {
+        // (On the main family's second queue it cost the same:
+        // FINDINGS.md 2026-11-01; on the copy family's second queue
+        // too, the call's cost being the paging operation: TRIED.md
+        // `bind_queue`, 2026-11-16.)
+        let t0 = std::time::Instant::now();
+        let q = c.queue.lock();
+        let t1 = std::time::Instant::now();
+        let r = unsafe { c.device.queue_bind_sparse(*q, &[info], fence) };
+        drop(q);
+        super::vk::note_submit("vkQueueBindSparse", t0, t1);
+        r
+    };
+    let r = r.map_err(|e| format!("vkQueueBindSparse{what}: {e}")).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("bind fence: {e}")));
+    hal::destroy_fence(fence);
+    r
+}
+
+/// The mapping updates of the binds (memory: a placement heap's id; null: unmapped).
+#[cfg(gpu_metal)]
+fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buffer, Vec<vk::SparseMemoryBind>)], what: &str) -> Result<(), String> {
+    use ash::vk::Handle as _;
+    let ops = |v: &[vk::SparseMemoryBind]| -> Vec<hal::metal::backend::SparseOp> {
+        v.iter().map(|b| hal::metal::backend::SparseOp { offset: b.resource_offset, size: b.size, block: b.memory.as_raw(), block_offset: b.memory_offset }).collect()
+    };
+    hal::metal::backend::sparse_update(m.buf, &ops(binds)).map_err(|e| format!("sparse update{what}: {e}"))?;
+    for (b, v) in maps.iter().filter(|(_, v)| !v.is_empty()) {
+        hal::metal::backend::sparse_update(*b, &ops(v)).map_err(|e| format!("sparse update{what} (written-bit map): {e}"))?;
+    }
+    Ok(())
 }
 
 /// Claims the written-bit maps' bit page covering mirror page `p` (in
 /// every map) for the next bind, when it has none yet.
-#[cfg(gpu_vulkan)]
 fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> Result<(), String> {
     let Some(sm) = SPARSE_MARKS.get() else { return Ok(()) };
     // (A dword's bit: a page's bits are page / 32 bytes at page_index * page / 32.)
@@ -2147,10 +2246,6 @@ fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> R
     Ok(())
 }
 
-#[cfg(gpu_metal)]
-fn claim_mark_page(_g: &mut Backing, _m: &Mirror, _p: u64, _alloc_ns: &mut u64) -> Result<(), String> {
-    Ok(())
-}
 
 /// Zeroes the maps' bit pages `pages` (just bound), on the copy queue when
 /// there is one (the main queue would wait for the batches queued there),
@@ -2230,9 +2325,19 @@ fn make_mirror() -> Result<Mirror, String> {
     Ok(Mirror { buf, page: req.alignment, mem_type, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
 }
 
+/// The mirror as a Metal placement-sparse buffer (pages of `SPARSE_PAGE`), its pages mapped to
+/// placement heaps of BLOCK bytes (`alloc_block_now`).
 #[cfg(gpu_metal)]
 fn make_mirror() -> Result<Mirror, String> {
-    Err("the guest memory mirror is made of sparse buffers, which this backend has not got yet".into())
+    let size = MIRROR_END - MIRROR_BASE;
+    let page = hal::metal::backend::SPARSE_PAGE;
+    let buf = hal::metal::backend::sparse_buffer(size)?;
+    let pages = (size / page) as usize;
+    let va = hal::buffer_address(buf);
+    crate::info!("resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, a placement-sparse buffer, pages of {} KiB; device address {va:#x})", size >> 30, page >> 10);
+    let words = pages.div_ceil(64);
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None });
+    Ok(Mirror { buf, page, mem_type: 0, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
 }
 
 /// Binds device memory to the mirror's pages over guest [base, base+len)
@@ -2380,12 +2485,10 @@ pub fn back_ahead_line() -> String {
     format!("    mirror backings ahead of in-order growth ({} granules): {} ranges queued, {} backed by the helper, {} found backed already, {:.0} ms of the helper; room to spare in video memory: {}\n", BACK_AHEAD, v[0], v[1], v[2], v[3] as f64 / 1e6, ROOMY.load(Ordering::Relaxed))
 }
 
-#[cfg(gpu_vulkan)]
 fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), String> {
     if base < MIRROR_BASE || base + len > MIRROR_END {
         return Err(format!("{base:#x}+{len:#x} is outside the mirror"));
     }
-    let c = ctx();
     let first = (base - MIRROR_BASE) / m.page;
     let last = (base + len - 1 - MIRROR_BASE) / m.page;
     // (The flip each word was last placed in: stored only when it moves, so
@@ -2489,33 +2592,9 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         let tb = std::time::Instant::now();
         let r = parking_lot::MutexGuard::unlocked(&mut g, || {
             let sm = SPARSE_MARKS.get();
-            let per_map: Vec<Vec<vk::SparseMemoryBind>> = (0..sm.map_or(0, |s| s.bufs.len())).map(|i| mbinds.iter().filter(|b| b.0 == i).map(|b| b.1).collect()).collect();
-            let driver_binds = crate::platform::graphics::sparse_buffer_binds(&binds);
-            let driver_maps: Vec<_> = per_map.iter().map(|v| crate::platform::graphics::sparse_buffer_binds(v)).collect();
-            let mut bufs = vec![vk::SparseBufferMemoryBindInfo::default().buffer(m.buf).binds(&driver_binds)];
-            if let Some(sm) = sm {
-                for (i, v) in driver_maps.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
-                    bufs.push(vk::SparseBufferMemoryBindInfo::default().buffer(sm.bufs[i]).binds(v));
-                }
-            }
-            let info = vk::BindSparseInfo::default().buffer_binds(&bufs);
-            let fence = hal::create_fence(false).map_err(|e| format!("vkCreateFence: {e}"))?;
-            let r = {
-                // (On the main family's second queue it cost the same:
-                // FINDINGS.md 2026-11-01; on the copy family's second queue
-                // too, the call's cost being the paging operation: TRIED.md
-                // `bind_queue`, 2026-11-16.)
-                let t0 = std::time::Instant::now();
-                let q = c.queue.lock();
-                let t1 = std::time::Instant::now();
-                let r = unsafe { c.device.queue_bind_sparse(*q, &[info], fence) };
-                drop(q);
-                super::vk::note_submit("vkQueueBindSparse", t0, t1);
-                r
-            };
+            let maps: Vec<(hal::Buffer, Vec<vk::SparseMemoryBind>)> = sm.map_or(Vec::new(), |s| s.bufs.iter().enumerate().map(|(i, &b)| (b, mbinds.iter().filter(|x| x.0 == i).map(|x| x.1).collect())).collect());
             let tw = std::time::Instant::now();
-            let r = r.map_err(|e| format!("vkQueueBindSparse: {e}")).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("bind fence: {e}")));
-            hal::destroy_fence(fence);
+            let r = bind_pages_now(m, &binds, &maps, "");
             // (`DS_IMPORT_LOG=1`: each bind with its wait, beside the imports and submissions.)
             static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *LOG.get_or_init(|| std::env::var("DS_IMPORT_LOG").ok().as_deref() == Some("1")) {
@@ -2590,10 +2669,6 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     Ok(())
 }
 
-#[cfg(gpu_metal)]
-fn back_in(_m: &Mirror, _base: u64, _len: u64, _count: &AtomicU64) -> Result<(), String> {
-    Err("no sparse binding on this backend".into())
-}
 
 /// The backing granule in pages (`tune fe2_back_granule`; 0, the default:
 /// 16 pages (1 MiB) with a device-local heap of 16 GiB or more, else 1: at
@@ -2794,7 +2869,6 @@ pub fn maybe_unback() {
 /// holds its guest pages invalid (`fe2::invalidate`), so a later placement
 /// backs and uploads them again. No batch can read it then: every batch
 /// that placed it was recorded `flips` flips before.
-#[cfg(gpu_vulkan)]
 fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
     let m = MIRROR.get().ok_or("no mirror")?;
     let t0 = std::time::Instant::now();
@@ -2856,19 +2930,7 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
     // Other threads' binds go on meanwhile (`binding` stays as it is): the
     // words' pages stay claimed until the unbind is done, so a placement
     // reaching them waits for it (`bound`) and binds them again after.
-    let c = ctx();
-    let r = parking_lot::MutexGuard::unlocked(&mut g, || {
-        let bufs = [vk::SparseBufferMemoryBindInfo::default().buffer(m.buf).binds(&unbinds)];
-        let info = vk::BindSparseInfo::default().buffer_binds(&bufs);
-        let fence = hal::create_fence(false).map_err(|e| format!("vkCreateFence: {e}"))?;
-        let r = {
-            let q = c.queue.lock();
-            unsafe { c.device.queue_bind_sparse(*q, &[info], fence) }
-        };
-        let r = r.map_err(|e| format!("vkQueueBindSparse (unbinding): {e}")).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("unbind fence: {e}")));
-        hal::destroy_fence(fence);
-        r
-    });
+    let r = parking_lot::MutexGuard::unlocked(&mut g, || bind_pages_now(m, &unbinds, &[], " (unbinding)"));
     let (mut pages, mut freed) = (0u64, 0u64);
     match &r {
         Ok(()) => {
@@ -2892,7 +2954,7 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
             for b in 0..g.mems.len() {
                 if Some(b) != g.cur && g.block_used[b] == 0 && g.mems[b] != PageMem::default() {
                     g.free.retain(|&(fb, _)| fb != b);
-                    unsafe { c.device.free_tracked(g.mems[b], None) };
+                    free_block_now(g.mems[b]);
                     g.mems[b] = PageMem::default();
                     freed += 1;
                 }
@@ -2917,10 +2979,6 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
     r
 }
 
-#[cfg(gpu_metal)]
-fn unback_cold(_flips: u32, _max_words: usize) -> Result<(), String> {
-    Ok(())
-}
 
 /// A placement reaching draining words (`unback_cold`) keeps them: their
 /// backed bits set again (under the backing's lock).

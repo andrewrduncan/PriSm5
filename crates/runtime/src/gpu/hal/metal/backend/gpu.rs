@@ -2358,3 +2358,107 @@ mod render;
 
 #[cfg(test)]
 mod tests;
+
+// ---- placement-sparse buffers (the guest memory mirror, `gpu::resident`) ----
+
+/// The sparse page size: the mirror's pages and the heaps' tiles (64 KiB, as Vulkan drivers' sparse
+/// buffer alignment).
+pub const SPARSE_PAGE: u64 = 64 << 10;
+
+/// Placement heaps backing sparse buffers, by id (`sparse_block`; 0 is no heap).
+static SPARSE_HEAPS: Mutex<(u64, Vec<(u64, Shared<Mtl<dyn objc2_metal::MTLHeap>>)>)> = Mutex::new((0, Vec::new()));
+
+/// A placement-sparse buffer of `size` bytes, no page mapped (private storage, untracked).
+pub fn sparse_buffer(size: u64) -> Result<Buffer, String> {
+    let opts = MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeUntracked;
+    let buf = unsafe { device().dev.newBufferWithLength_options_placementSparsePageSize(size as usize, opts, objc2_metal::MTLSparsePageSize::Size64) }
+        .ok_or_else(|| format!("Metal refused a placement-sparse buffer of {} GiB", size >> 30))?;
+    Ok(super::insert_buffer_pub(buf, size)?)
+}
+
+/// A placement heap of `size` bytes for sparse pages (resident); its id.
+pub fn sparse_block(size: u64) -> Result<u64, String> {
+    let hd = objc2_metal::MTLHeapDescriptor::new();
+    hd.setType(objc2_metal::MTLHeapType::Placement);
+    hd.setSize(size as usize);
+    hd.setStorageMode(objc2_metal::MTLStorageMode::Private);
+    hd.setHazardTrackingMode(objc2_metal::MTLHazardTrackingMode::Untracked);
+    hd.setMaxCompatiblePlacementSparsePageSize(objc2_metal::MTLSparsePageSize::Size64);
+    let heap = device().dev.newHeapWithDescriptor(&hd).ok_or_else(|| format!("Metal refused a placement heap of {} MiB", size >> 20))?;
+    super::resident_add(heap.as_ref());
+    let mut g = SPARSE_HEAPS.lock().unwrap();
+    g.0 += 1;
+    let id = g.0;
+    g.1.push((id, Shared(heap)));
+    Ok(id)
+}
+
+/// Frees heap `id` (none of its pages mapped any more).
+pub fn sparse_free_block(id: u64) {
+    let mut g = SPARSE_HEAPS.lock().unwrap();
+    if let Some(i) = g.1.iter().position(|h| h.0 == id) {
+        let (_, h) = g.1.swap_remove(i);
+        drop(g);
+        super::resident_remove(ProtocolObject::from_retained(h.0));
+    }
+}
+
+/// A mapping change of a sparse buffer: `size` bytes at `offset` mapped to heap `block` at
+/// `block_offset` (0: unmapped). Offsets and sizes are whole sparse pages.
+#[derive(Clone, Copy, Debug)]
+pub struct SparseOp {
+    pub offset: u64,
+    pub size: u64,
+    pub block: u64,
+    pub block_offset: u64,
+}
+
+/// Applies `ops` to sparse buffer `b` on the main queue, ordered with the work committed around
+/// them, and waits until the GPU has made them (as a sparse bind waited for on Vulkan).
+pub fn sparse_update(b: Buffer, ops: &[SparseOp]) -> Result<(), String> {
+    use objc2_metal::{MTL4UpdateSparseBufferMappingOperation as Op, MTLSparseTextureMappingMode as Mode};
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let buf = buffer_obj(b).ok_or("sparse update of a null buffer")?;
+    // (Grouped by heap, in their order: one call a heap.)
+    let mut groups: Vec<(u64, Vec<Op>)> = Vec::new();
+    for o in ops {
+        if o.offset % SPARSE_PAGE != 0 || o.size % SPARSE_PAGE != 0 || o.block_offset % SPARSE_PAGE != 0 {
+            return Err(format!("sparse update not in whole pages: {o:?}"));
+        }
+        let op = Op {
+            mode: if o.block == 0 { Mode::Unmap } else { Mode::Map },
+            bufferRange: NSRange::new((o.offset / SPARSE_PAGE) as usize, (o.size / SPARSE_PAGE) as usize),
+            heapOffset: (o.block_offset / SPARSE_PAGE) as usize,
+        };
+        match groups.last_mut() {
+            Some((h, v)) if *h == o.block => v.push(op),
+            _ => groups.push((o.block, vec![op])),
+        }
+    }
+    static EV: OnceLock<Shared<(Mtl<dyn MTLSharedEvent>, AtomicU64)>> = OnceLock::new();
+    let ev = EV.get_or_init(|| Shared((device().dev.newSharedEvent().expect("Metal: shared event"), AtomicU64::new(0))));
+    let v = {
+        let _q = SUBMIT.lock().unwrap();
+        commit_residency();
+        let heaps = SPARSE_HEAPS.lock().unwrap();
+        let q = &device().queue;
+        for (h, v) in &groups {
+            let heap = if *h == 0 {
+                None
+            } else {
+                Some(heaps.1.iter().find(|x| x.0 == *h).map(|x| &*x.1 .0).ok_or_else(|| format!("sparse update with no heap {h}"))?)
+            };
+            unsafe { q.updateBufferMappings_heap_operations_count(buf, heap, NonNull::new(v.as_ptr() as *mut Op).unwrap(), v.len()) };
+        }
+        let v = ev.0 .1.fetch_add(1, Ordering::AcqRel) + 1;
+        let e: &ProtocolObject<dyn objc2_metal::MTLEvent> = ev.0 .0.as_ref();
+        q.signalEvent_value(e, v);
+        v
+    };
+    match wait_event(&ev.0 .0, v, 10_000_000_000)? {
+        true => Ok(()),
+        false => Err("sparse mapping update not done after 10 s".into()),
+    }
+}

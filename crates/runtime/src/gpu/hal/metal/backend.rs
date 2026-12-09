@@ -747,8 +747,14 @@ fn insert_buffer(buf: Mtl<dyn MTLBuffer>, addressed: bool, ptr: *mut u8, size: u
     }
 }
 
+/// `insert_buffer` for a buffer made elsewhere in the backend (sparse buffers): GPU-addressed, no
+/// CPU mapping.
+pub(crate) fn insert_buffer_pub(buf: Mtl<dyn MTLBuffer>, size: u64) -> Result<Buffer, String> {
+    insert_buffer(buf, true, std::ptr::null_mut(), size).map(|o| o.buffer)
+}
+
 mod gpu;
-pub use gpu::{commit, flush_new_images};
+pub use gpu::{commit, flush_new_images, sparse_block, sparse_buffer, sparse_free_block, sparse_update, SparseOp, SPARSE_PAGE};
 
 #[cfg(test)]
 mod tests;
