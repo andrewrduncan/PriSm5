@@ -12807,6 +12807,21 @@ const BATCH_MAX_GROUPS: u32 = 4096;
 /// A batched dispatch's arguments and table in the ring.
 const BATCH_TABLE_BYTES: u64 = 16 + 4 * (rdna::translate::BATCH_ENTRY_DWORDS * BATCH_MAX_GROUPS) as u64;
 
+/// `DS_BATCH_NO_APPEND=1` (diagnosis): batched dispatches are never left open for later
+/// commands: each holds its first command alone, its group count and table final when
+/// recorded.
+fn batch_no_append() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_BATCH_NO_APPEND").ok().as_deref() == Some("1"))
+}
+
+/// `DS_BATCH_SINGLE=1` (diagnosis): batched programs' commands all run on their own (a direct
+/// dispatch, the push constant naming the SGPR data: no table, no indirect arguments).
+fn batch_force_single() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_BATCH_SINGLE").ok().as_deref() == Some("1"))
+}
+
 /// A batched dispatch open for more commands of its program (`Spec::batched`):
 /// recorded as an indirect dispatch whose group count, in the SGPR ring,
 /// grows with every command appended while nothing else is recorded.
@@ -23221,7 +23236,7 @@ impl Exec {
             // A new batched dispatch: its arguments and table in the ring.
             let which = if self.slots[self.cur].rings[1].is_some_and(|r| r.0 == ring) { 1 } else { 0 };
             let table_bytes = BATCH_TABLE_BYTES;
-            let mut run_at = if simple { self.ring_alloc(which, table_bytes) } else { None };
+            let mut run_at = if simple && !batch_force_single() { self.ring_alloc(which, table_bytes) } else { None };
             // The table inside the uniform window: else the window moves to
             // this command's data (the table follows it), or the dispatch
             // runs on its own.
@@ -23318,7 +23333,7 @@ impl Exec {
                         }
                         let first = join_census_on().then(|| p.found.clone());
                         let first_user = if join_census_on() { p.sgpr_data.to_vec() } else { Vec::new() };
-                        self.cs_run = Some(CsRun { batch: self.batch_count, uses: self.cmd_uses.get(), pipeline, descs: desc_signature(&bound), args, table, groups: groups[0], ring, window: wbase, gpu, join, first, first_user });
+                        self.cs_run = (!batch_no_append()).then_some(CsRun { batch: self.batch_count, uses: self.cmd_uses.get(), pipeline, descs: desc_signature(&bound), args, table, groups: groups[0], ring, window: wbase, gpu, join, first, first_user });
                         BATCHED[1].fetch_add(1, Ordering::Relaxed);
                     }
                     _ => {
