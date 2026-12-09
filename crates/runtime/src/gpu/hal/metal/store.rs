@@ -299,7 +299,7 @@ impl Store {
                 .collect();
             found.sort();
             next = found.last().map_or(0, |f| f.0 + 1);
-            for (_, p) in found {
+            for (_, p) in found.into_iter().filter(|_| !archive_off()) {
                 match Self::new_archive(Some(&p)) {
                     Ok(a) => list.push((p, a)),
                     Err(e) => {
@@ -388,6 +388,11 @@ impl Store {
     }
 
     fn archives(&self) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
+        // (DS_METAL_ARCHIVE=0: none attached either. Metal's shader validation,
+        // MTL_SHADER_VALIDATION=1, crashes loading an archive's blocks.)
+        if archive_off() {
+            return NSArray::from_retained_slice(&[]);
+        }
         let segs = self.archive.lock().unwrap();
         NSArray::from_retained_slice(&segs.list.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>())
     }
@@ -408,8 +413,7 @@ impl Store {
     /// (`make`) and its binaries added (`add`).
     fn pipeline<T>(&self, lookup: impl Fn(MTLPipelineOption) -> Result<T, String>, added: impl Fn() -> Added) -> Result<T, String> {
         // DS_METAL_ARCHIVE=0: neither looked up nor added (every pipeline compiled).
-        static OFF: OnceLock<bool> = OnceLock::new();
-        if *OFF.get_or_init(|| std::env::var("DS_METAL_ARCHIVE").is_ok_and(|v| v == "0")) {
+        if archive_off() {
             self.count(ARCHIVE_MISS, 1);
             return lookup(MTLPipelineOption::None);
         }
@@ -610,3 +614,10 @@ pub fn status() -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// `DS_METAL_ARCHIVE=0`: no binary archive looked up, added to or attached (every pipeline
+/// compiled from its MSL).
+fn archive_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("DS_METAL_ARCHIVE").is_ok_and(|v| v == "0"))
+}

@@ -555,8 +555,15 @@ impl Backend for Metal {
             | if shared { MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeDefaultCache } else { MTLResourceOptions::StorageModePrivate };
         let buf = device().dev.newBufferWithLength_options(size.max(1) as usize, opts).ok_or_else(|| format!("Metal refused a {size}-byte {placement:?} buffer"))?;
         let ptr = if shared { buf.contents().as_ptr() as *mut u8 } else { null_mut() };
-        let addressed = placement == Placement::DeviceAddressed || usage.contains(BufUsage::ADDRESS);
-        insert_buffer(buf, addressed, ptr, size)
+        // Every buffer reports its GPU address, as on Vulkan, whose backend gives every buffer
+        // SHADER_DEVICE_ADDRESS while device addresses are on (`vk::Device::buffer_usage`): the
+        // core takes `buffer_address` of any buffer it binds by address (batch-start copies,
+        // snapshots, rings, the zero page). Reporting it only for `ADDRESS` / `DeviceAddressed`
+        // gave the batched translations (`tune batch_cs`) 0 for those: their reads 0, their
+        // writes lost (the copy kernel's self-check failed 49k times, the image washed out,
+        // 2026-12-08). Every MTLBuffer has a GPU address; reporting it costs nothing.
+        let _ = (placement, usage);
+        insert_buffer(buf, true, ptr, size)
     }
 
     fn import_guest(ptr: u64, size: u64, usage: BufUsage) -> Result<OwnedBuffer<Self>, String> {
