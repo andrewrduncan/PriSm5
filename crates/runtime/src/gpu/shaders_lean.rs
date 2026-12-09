@@ -410,7 +410,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             tp = t;
         }
     };
-    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56;
+    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
     let lp = plan_for(plan_key, insts, stage)?;
     if !lp.ok {
         STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -792,7 +792,7 @@ pub(in crate::gpu) fn join_content() -> u64 {
 /// another format): the full preparation runs.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], user_sgprs: u16, user_base: u16, first: &Found, jf: &mut JoinFirst, block: &mut [u32], items: &mut Vec<(usize, Resolved)>, reads: &mut Vec<(u64, u64)>) -> Option<u64> {
-    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56;
+    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
     let lp = plan_for(plan_key, &first.insts, Stage::Compute)?;
     if !lp.ok {
         return None;
@@ -935,7 +935,7 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
     if tkey == 0 || p.tr.spec.resources != spec.resources {
         return;
     }
-    let plan_key = p.code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56;
+    let plan_key = p.code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
     let s = slot(plan_key);
     let Some(lp) = PLANS.with(|t| t.borrow().get(s).and_then(|e| e.as_ref().filter(|q| q.key == plan_key).cloned())) else { return };
     if !lp.ok {

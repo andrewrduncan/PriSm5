@@ -355,7 +355,7 @@ pub(crate) fn note_compute_pipeline(addr: u64, tr: &super::shaders::Translated) 
     }
     load();
     let sh = spec_hash_of(&tr.spec);
-    let plan_key = tr.key ^ sh.rotate_left(1);
+    let plan_key = tr.key ^ sh.rotate_left(1) ^ crate::gpu::shaders::plan_mode();
     let h = plan_key ^ (tr.spec.user_sgprs as u64) << 48 ^ (tr.spec.user_base as u64) << 56;
     {
         let mut g = EXACT.lock();
@@ -1170,7 +1170,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
             Some(k) => k,
             None => {
-                plans.push((user_sgprs, rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false)));
+                plans.push((user_sgprs, rdna::analysis::analyze_opts(&insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads())));
                 plans.len() - 1
             }
         };
@@ -1205,7 +1205,7 @@ fn run_code(h: u64) {
             let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
                 Some(k) => k,
                 None => {
-                    plans.push((user_sgprs, rdna::analysis::analyze_opts(insts, user_sgprs, 0, false)));
+                    plans.push((user_sgprs, rdna::analysis::analyze_opts(insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads())));
                     plans.len() - 1
                 }
             };

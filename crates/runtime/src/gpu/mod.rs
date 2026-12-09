@@ -2878,6 +2878,9 @@ fn worker(q: &'static Queue, name: &str) {
     if q.id == GFX {
         forward::enable_here();
         prio::set_main();
+    } else if forward::compute_reads() {
+        // (Reads only: the graphics queue alone makes entries.)
+        forward::enable_here();
     }
     shaders::set_compute_queue(q.id != GFX);
     if q.id != GFX {

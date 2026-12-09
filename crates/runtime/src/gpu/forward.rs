@@ -86,8 +86,14 @@ fn note_span(g: &[Entry]) {
     SPAN[0].store(lo, Ordering::Release);
     SPAN[1].store(hi, Ordering::Release);
 }
-/// At most this many entries live (the oldest goes first).
-const MAX_ENTRIES: usize = 64;
+/// At most this many entries live (the oldest goes first): `DS_FORWARD_MAX`, default 256 (64 lost the
+/// Outpost Passage's per-view tables: more copies than that between a table's copy and its
+/// read, ~11 ms of graphics waits a frame, 2026-12-08). (An
+/// evicted entry only costs its readers the wait it spared them.)
+fn max_entries() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_FORWARD_MAX").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n >= 1).unwrap_or(256))
+}
 
 /// [copies forwarded, entries ended by a later write, entries retired after
 /// their batch, words served, stage reads that needed no wait thanks to
@@ -256,7 +262,7 @@ fn publish(held: Held) {
     for e in held.entries {
         let end = e.base + 4 * e.words.len() as u64;
         g.retain(|x| !(x.base < end && e.base < x.base + 4 * x.words.len() as u64));
-        if g.len() >= MAX_ENTRIES {
+        if g.len() >= max_entries() {
             g.remove(0);
         }
         g.push(e);
@@ -280,6 +286,25 @@ pub static HELD_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The calling thread records for the graphics queue (its command processor
 /// or one of its parallel workers): its reads may take forwarded words.
+/// `DS_FORWARD_COMPUTE` (default 1; 0 turns it off): the compute queues' command processors and workers read forwarded
+/// words too (entries are global and every queue's GPU writes end them; a forwarded word is
+/// what memory holds once the copy's batch completed, which they otherwise waited for: the
+/// per-view tables at the Outpost Passage, ~70 ms of compute-queue waits a frame, 2026-12-08).
+pub fn compute_reads() -> bool {
+    compute_level() >= 1
+}
+
+/// `DS_FORWARD_COMPUTE=2`: the compute queues' command processors also forward their own copy
+/// kernels' results (entries made there; every queue's writes end them alike).
+pub fn compute_makes() -> bool {
+    compute_level() >= 2
+}
+
+fn compute_level() -> u8 {
+    static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *L.get_or_init(|| std::env::var("DS_FORWARD_COMPUTE").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
 pub fn enable_here() {
     HERE.with(|h| h.set(true));
 }
@@ -861,7 +886,7 @@ pub fn add(base: u64, words: Vec<u32>, program: u64, hash: u64, from: Inputs, ho
         _ => Arc::from(Vec::new()),
     };
     g.retain(|e| !(e.base < end && base < e.base + 4 * e.words.len() as u64));
-    if g.len() >= MAX_ENTRIES {
+    if g.len() >= max_entries() {
         g.remove(0);
     }
     if trace_on(base, 4 * n) {
@@ -907,7 +932,7 @@ fn add_held(id: u64, base: u64, words: Vec<u32>, program: u64, hash: u64, from: 
             }
         };
         x.entries.retain(|e| !(e.base < end && base < e.base + 4 * e.words.len() as u64));
-        if x.entries.len() >= MAX_ENTRIES {
+        if x.entries.len() >= max_entries() {
             x.entries.remove(0);
         }
         if trace_on(base, 4 * n) {

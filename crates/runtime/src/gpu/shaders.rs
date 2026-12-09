@@ -285,6 +285,20 @@ pub struct Translated {
     pub spec: Spec,
 }
 
+/// `DS_GPU_DATA_LOADS=1`: data-only scalar loads read by the shader on the GPU instead of
+/// resolved on the CPU when the command is recorded (`rdna::analysis::analyze_opts`): GPU work
+/// writing per-view constants just before then costs the recording thread no wait for it.
+pub(crate) fn gpu_data_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GPU_DATA_LOADS").is_ok_and(|v| v == "1"))
+}
+
+/// Salt of plan keys (and so of the translation cache) for `gpu_data_loads`: the two kinds of
+/// plan translate to different programs.
+pub(crate) fn plan_mode() -> u64 {
+    if gpu_data_loads() { 0x9e37_79b9_7f4a_7c15 } else { 0 }
+}
+
 pub(crate) fn hash_words(w: &[u32]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     w.hash(&mut h);
@@ -3886,9 +3900,9 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
-    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56;
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
     let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, false));
+    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, crate::gpu::shaders::gpu_data_loads()));
     if !plan.errors.is_empty() {
         return Err(plan.errors.join("; "));
     }
@@ -3923,7 +3937,7 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
-    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56;
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     // (Decoded only when needed: the plan is cached, the program here.)
     let mut insts = None;
@@ -3931,7 +3945,7 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
         Some(p) => p,
         None => {
             let i = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-            let p = Arc::new(rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, false));
+            let p = Arc::new(rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, crate::gpu::shaders::gpu_data_loads()));
             PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
             insts = Some(i);
             p
@@ -3978,12 +3992,12 @@ pub(crate) fn program_hash_uncached(addr: u64) -> Result<u64, String> {
 /// data loads).
 pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(Arc<Local<Vec<rdna::Inst>>>, Arc<Plan>, u64), String> {
     let (insts, code_hash) = program_local(addr)?;
-    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56;
+    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     let plan = match cached {
         Some(p) => p,
         None => {
-            let p = Arc::new(rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, false));
+            let p = Arc::new(rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, crate::gpu::shaders::gpu_data_loads()));
             PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
             p
         }
@@ -3999,7 +4013,7 @@ pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(
 /// kept where `prepare` looks for it.
 pub(crate) fn translate_for_spec(addr: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
     let (insts, plan, code_hash) = stage_plan(addr, key_spec.user_sgprs, key_spec.user_base)?;
-    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56;
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
     let spec_hash = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key_spec.hash(&mut h);
@@ -4023,7 +4037,7 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
     let wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
     let fmt = format_resources(insts, plan);
     let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
-    let plan_key = code_hash ^ (user_sgprs as u64) << 48;
+    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ crate::gpu::shaders::plan_mode();
     let cmp = super::tune::cmp_emulate().then(|| compare_images(plan_key, insts, plan)).unwrap_or(0);
     let resources = plan
         .resources
@@ -4617,7 +4631,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     });
     // The plan depends only on the program and the user-data layout (data
     // loads read by the CPU).
-    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56;
+    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
     // R2: this plan's per-thread record (`PlanRec`), put back on return.
     let mut rec = PlanRecGuard::take(super::tune::r2(), plan_key);
     let cached = rec.get().and_then(|r| r.plan.clone()).or_else(|| LOCAL_PLANS.with(|c| c.borrow().get(&plan_key).cloned())).or_else(|| {
@@ -4629,7 +4643,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         Some(p) => p,
         None => {
             let t0 = std::time::Instant::now();
-            let p = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false));
+            let p = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, crate::gpu::shaders::gpu_data_loads()));
             let ms = t0.elapsed().as_millis();
             if ms >= 100 {
                 crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());
