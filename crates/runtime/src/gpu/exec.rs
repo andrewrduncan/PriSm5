@@ -10001,6 +10001,51 @@ struct SegMark {
 /// commands by what they recorded [ns, segments]; [ns in segments with
 /// commands, without, segments].
 static SEG_TIME: Mutex<Option<HashMap<u64, [u64; 2]>>> = Mutex::new(None);
+/// `DS_PROFILE_BY_RING=1`: the segment time per (ring, program), the workers folded into their
+/// ring (`seg_ring_lines`).
+static SEG_RING: Mutex<Option<HashMap<(String, u64), [u64; 2]>>> = Mutex::new(None);
+
+fn by_ring() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PROFILE_BY_RING").ok().as_deref() == Some("1"))
+}
+
+/// A queue's ring: parallel workers (`gpu-gfx-par3`) count as their ring's.
+fn ring_name(queue: &str) -> String {
+    match queue.find("-par") {
+        Some(i) => queue[..i].to_string(),
+        None => queue.to_string(),
+    }
+}
+
+/// Per ring (`DS_PROFILE_BY_RING=1`): its segment time and its costliest programs.
+fn seg_ring_lines() -> String {
+    let g = SEG_RING.lock();
+    let Some(m) = g.as_ref() else { return String::new() };
+    let frames = super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed)).max(1) as f64;
+    let mut rings: HashMap<&str, (u64, Vec<(u64, [u64; 2])>)> = HashMap::new();
+    for ((r, k), x) in m {
+        let e = rings.entry(r.as_str()).or_default();
+        e.0 += x[0];
+        e.1.push((*k, *x));
+    }
+    let mut rv: Vec<_> = rings.into_iter().collect();
+    rv.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    let mut s = format!("    segment time by ring ({frames:.0} frames):\n");
+    for (r, (tot, mut v)) in rv {
+        v.sort_by(|a, b| b.1[0].cmp(&a.1[0]));
+        let list: Vec<String> = v
+            .iter()
+            .take(12)
+            .map(|(k, x)| {
+                let what = if *k & DRAW_KEY != 0 { format!("draws {:#x}", *k & !DRAW_KEY) } else { format!("cs {:#x}", *k) };
+                format!("{what} {:.2} ms/f ({:.1}/f, {:.0} us)", x[0] as f64 / 1e6 / frames, x[1] as f64 / frames, x[0] as f64 / x[1].max(1) as f64 / 1000.0)
+            })
+            .collect();
+        s.push_str(&format!("      {r}: {:.1} ms/f; {}\n", tot as f64 / 1e6 / frames, list.join(", ")));
+    }
+    s
+}
 static SEG_EMPTY: Mutex<Option<HashMap<&'static str, [u64; 2]>>> = Mutex::new(None);
 static SEG_TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Segments between two barriers with nothing recorded between them, by the
@@ -10158,6 +10203,12 @@ fn collect_segments(pool: hal::QueryPool, shaders: &[u64], segs: &[SegMark], ops
                 let e = m.entry(k).or_insert([0; 2]);
                 e[0] += each;
                 e[1] += 1;
+                if by_ring() {
+                    let mut gr = SEG_RING.lock();
+                    let e = gr.get_or_insert_with(HashMap::new).entry((ring_name(queue), k)).or_insert([0; 2]);
+                    e[0] += each;
+                    e[1] += 1;
+                }
             }
             let e = mq.entry((queue.to_string(), w[1].3 .0, w[1].3 .1)).or_insert([0; 3]);
             e[0] += d;
@@ -12057,6 +12108,7 @@ pub fn reset_shader_profile() {
     *SHADER_PLACEMENTS.lock() = None;
     *PS_TESTS.lock() = None;
     *SEG_TIME.lock() = None;
+    *SEG_RING.lock() = None;
     *MERGE_BY.lock() = None;
     *FILL_BY.lock() = None;
     *ZF_CENSUS.lock() = None;
@@ -12158,6 +12210,7 @@ pub fn shader_profile() -> String {
     );
     if seg_stamps() {
         s.push_str(&seg_lines());
+        s.push_str(&seg_ring_lines());
         s.push_str(&batch_seg_lines());
     }
     s.push_str(&merge_by_lines(super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed))));

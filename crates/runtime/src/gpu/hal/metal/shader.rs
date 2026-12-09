@@ -473,6 +473,21 @@ pub fn fix_images(words: &[u32]) -> Result<Option<Vec<u32>>, String> {
 }
 
 /// `to_msl`; `dispatch_base`: a compute stage reads its base workgroup from `DISPATCH_BASE_INDEX`.
+/// SPIRV-Cross's precise float helpers (NoContraction) without `[[clang::optnone]]`, under
+/// `#pragma METAL fp contract(off)`: inlined, rounding as before (bit-identical over 16.7 M random
+/// multiply-add chains on an M4 Max), Outpost Passage 11.1 -> 18.1 fps with the same work per
+/// frame (2026-12-09). `DS_MSL_INLINE_PRECISE=0`: the out-of-line helpers, as before.
+pub fn inline_precise() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MSL_INLINE_PRECISE").ok().as_deref() != Some("0"))
+}
+
+/// What besides the SPIR-V shapes the MSL (the MSL store's key): 2 with the inlined helpers and
+/// the contraction pragma.
+pub fn msl_variant() -> u32 {
+    if inline_precise() { 2 } else { 0 }
+}
+
 pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     let (stage, layout, push_constants, vars) = reflect_vars(words)?;
     let unaliased = unalias(words, &layout, &vars)?;
@@ -509,6 +524,14 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
         o.indirect_params_buffer_index = DISPATCH_BASE_INDEX;
     }
     let mut source = c.compile(&o).map_err(err)?.to_string();
+    if inline_precise() {
+        // SPIRV-Cross's helpers for NoContraction (spvFMul: fma(l, r, 0); spvFAdd: fma(1, l, r))
+        // are `[[clang::optnone]]`, which also keeps them out of line: a call per float multiply
+        // and add. The fma bodies alone round exactly as the hardware does (an fma with a zero
+        // addend cannot be folded into a fused multiply-add: its -0 differs), so they may inline.
+        // (And no contraction anywhere in the shader, as a second guarantee.)
+        source = format!("#pragma METAL fp contract(off)\n{}", source.replace("[[clang::optnone]] ", ""));
+    }
     if o.dispatch_base {
         // SPIRV-Cross reads the base from `[[grid_origin]]`, which only a stage-in region sets
         // (no Metal 4 compute encoder has one): read it from a buffer instead.
