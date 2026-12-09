@@ -38,6 +38,9 @@ impl Caps {
 pub struct Device {
     pub dev: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
+    /// Ordered async compute (`DS_ASYNC_COMPUTE` 2 or more at boot, as on Vulkan): a second queue
+    /// the compute rings' batches run on beside the main queue (`Queue::Compute`).
+    pub compute_queue: Option<Retained<ProtocolObject<dyn MTL4CommandQueue>>>,
     /// Every buffer and texture the backend makes joins it; it is attached to the queue.
     pub residency: Retained<ProtocolObject<dyn MTLResidencySet>>,
     pub caps: Caps,
@@ -57,7 +60,15 @@ impl Device {
         let rd = MTLResidencySetDescriptor::new();
         let residency = dev.newResidencySetWithDescriptor_error(&rd).map_err(|e| format!("residency set: {}", e.localizedDescription()))?;
         queue.addResidencySet(&residency);
-        Ok(Device { dev, queue, residency, caps, name })
+        let compute_queue = if crate::gpu::tune::async_compute() >= 2 {
+            let q = dev.newMTL4CommandQueue().ok_or("no Metal 4 command queue for async compute")?;
+            q.addResidencySet(&residency);
+            crate::info!("metal: ordered async compute: the compute rings' batches on a second queue");
+            Some(q)
+        } else {
+            None
+        };
+        Ok(Device { dev, queue, compute_queue, residency, caps, name })
     }
 
     /// A new timeline at value 0.
