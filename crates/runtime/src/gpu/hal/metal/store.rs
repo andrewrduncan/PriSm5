@@ -358,7 +358,7 @@ impl Store {
 
     /// The MSL of a SPIR-V stage (`shader::to_msl_with`), from memory, its file, or converted.
     pub fn to_msl(&self, words: &[u32], dispatch_base: bool) -> Result<Arc<Msl>, String> {
-        let key = hash(&[words, &[dispatch_base as u32, shader::MSL_VERSION.0, shader::MSL_VERSION.1]]);
+        let key = hash(&[words, &[dispatch_base as u32, shader::MSL_VERSION.0, shader::MSL_VERSION.1, shader::msl_variant()]]);
         if let Some(m) = self.msl.lock().unwrap().get(&key) {
             self.count(MSL_MEM, 1);
             return Ok(m.clone());
