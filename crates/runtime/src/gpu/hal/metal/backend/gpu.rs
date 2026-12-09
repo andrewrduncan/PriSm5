@@ -1023,6 +1023,10 @@ impl GpuBackend for Metal {
         r.recycle();
         r.alloc.reset();
         r.cb.beginCommandBufferWithAllocator(&r.alloc);
+        // Its first encoder starts after all earlier work on the queue (`start_barrier`).
+        if start_barrier() {
+            r.barred = ALL_STAGES;
+        }
         r.recording = true;
         Ok(())
     }
@@ -2013,18 +2017,26 @@ fn command_buffers(cmds: &[Cmd]) -> Result<Vec<Mtl<dyn MTL4CommandBuffer>>, Stri
 }
 
 /// Whether each command buffer starts after the one committed before it has completed on the GPU
-/// (an event signalled after each commit, which the queue waits for before the next).
-///
-/// Metal 4 runs command buffers on a queue concurrently: each encoder orders itself only
-/// through its own barriers. Vulkan's ordering is kept without this (a `hal` barrier makes every
-/// later encoder of its command buffer wait for the earlier work it names, earlier command
-/// buffers included), but the drivers the core was made on also wait for earlier work at the
-/// start of every command buffer (AMD's), and the core may rely on that where it submits without
-/// a barrier between. On by default; `METAL_CB_ORDER=0` turns it off (Vulkan's ordering only),
-/// `METAL_SERIAL=1` forces it on. Cost (measured): about 10 us per command buffer.
+/// (an event signalled after each commit, which the queue waits for before the next):
+/// `METAL_SERIAL=1` or `METAL_CB_ORDER=1`. Off by default since 2026-12-09: `start_barrier` keeps
+/// the same order on the GPU without the event chain's latency (18.0 -> 20.9 fps at the Outpost).
 fn order_submissions() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("METAL_SERIAL").ok().as_deref() == Some("1") || std::env::var("METAL_CB_ORDER").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| std::env::var("METAL_SERIAL").ok().as_deref() == Some("1") || std::env::var("METAL_CB_ORDER").ok().as_deref() == Some("1"))
+}
+
+/// Whether every command buffer's first encoder starts with a queue barrier after all stages of
+/// all earlier work on the queue. Metal 4 runs command buffers on a queue concurrently, each
+/// encoder ordering itself only through its own barriers; Vulkan's ordering is kept without
+/// this (a `hal` barrier makes every later encoder of its command buffer wait for the earlier
+/// work it names, earlier command buffers included), but the drivers the core was made on also
+/// wait for earlier work at the start of every command buffer (AMD's), and the core may rely on
+/// that where it submits without a barrier between. This keeps it on the GPU (the barred stages
+/// stay for the command buffer's later encoders too, as after any barrier). On by default;
+/// `METAL_CB_START_BARRIER=0` turns it off.
+fn start_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("METAL_CB_START_BARRIER").ok().as_deref() != Some("0"))
 }
 
 /// `METAL_DISPATCH_BARRIER=1` (diagnostic): a full encoder barrier before every dispatch, so no
