@@ -83,9 +83,28 @@ fn msl(words: &[u32]) -> Result<shader::Msl, String> {
     Ok((*super::super::super::store::global().to_msl(words, false)?).clone())
 }
 
+/// A stage's library, compiled once per MSL source in this process: pipelines are cached per
+/// stage combination and state (`compile`), and every new combination compiled its stages again
+/// (newLibraryWithSource on the recording thread: ~10% of the graphics command processor's time in
+/// steady play at the Outpost, 2026-12-09).
 fn lib(source: &str, what: &str) -> Result<Mtl<dyn MTLLibrary>, String> {
-    device().dev.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&compile_options())).map_err(|e| format!("Metal compile of the {what}: {}", e.localizedDescription()))
+    static LIBS: Mutex<Option<HashMap<u64, Shared<Mtl<dyn MTLLibrary>>>>> = Mutex::new(None);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut h);
+    let key = h.finish();
+    if let Some(l) = LIBS.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+        LIB_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(l.0.clone());
+    }
+    let l = device().dev.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&compile_options())).map_err(|e| format!("Metal compile of the {what}: {}", e.localizedDescription()))?;
+    LIB_MISSES.fetch_add(1, Ordering::Relaxed);
+    LIBS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Shared(l.clone()));
+    Ok(l)
 }
+
+/// Stage libraries taken from `lib`'s cache / compiled.
+pub static LIB_HITS: AtomicU64 = AtomicU64::new(0);
+pub static LIB_MISSES: AtomicU64 = AtomicU64::new(0);
 
 fn function(l: &ProtocolObject<dyn MTLLibrary>, name: &str) -> Result<Mtl<dyn objc2_metal::MTLFunction>, String> {
     l.newFunctionWithName(&NSString::from_str(name)).ok_or_else(|| format!("Metal: no function {name}"))
