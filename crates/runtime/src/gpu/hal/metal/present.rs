@@ -36,7 +36,7 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{Encode, Encoding, msg_send, sel};
 use objc2_foundation::{NSRect, NSSize, NSString};
 use objc2_metal::{
-    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandEncoder, MTL4CommandQueue, MTL4RenderCommandEncoder, MTL4RenderPassDescriptor,
+    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandEncoder, MTL4CommandQueue, MTL4ComputeCommandEncoder, MTL4RenderCommandEncoder, MTL4RenderPassDescriptor,
     MTL4VisibilityOptions, MTLBuffer, MTLClearColor, MTLCompileOptions, MTLDevice, MTLDrawable, MTLEvent, MTLLanguageVersion, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
     MTLRegion, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLRenderStages, MTLResidencySet, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
     MTLSamplerState, MTLSharedEvent, MTLStages, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
@@ -59,6 +59,15 @@ const OCCLUDED: usize = 3;
 
 /// Frames in flight (and drawables at most).
 const SLOTS: usize = 3;
+
+/// Frames presented from a queue of their own (`DS_PRESENT_QUEUE`, default on; 0: on the main
+/// queue): its wait for a drawable (until the display lets go of one, up to a refresh) then holds
+/// up only the present, not the next frame's work behind it on the main queue (2026-12-08: a
+/// ~16 ms stall of the main queue every frame at ~12.5 fps).
+fn present_queue() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PRESENT_QUEUE").ok().as_deref() != Some("0"))
+}
 const WAIT_MS: u64 = 1000;
 
 /// Where a `sw`x`sh` frame goes in a `dw`x`dh` drawable (x, y, width, height): as large as fits
@@ -243,6 +252,11 @@ fn encode(cb: &ProtocolObject<dyn MTL4CommandBuffer>, table: &ProtocolObject<dyn
 struct Slot {
     alloc: Mtl<dyn MTL4CommandAllocator>,
     cb: Mtl<dyn MTL4CommandBuffer>,
+    /// The frame's copy for the present queue (`present_queue`), and the main queue's command
+    /// buffer making it.
+    copy: Option<Mtl<dyn MTLTexture>>,
+    calloc: Mtl<dyn MTL4CommandAllocator>,
+    ccb: Mtl<dyn MTL4CommandBuffer>,
     /// An uploaded frame (`pixels`), kept until the slot's frame is done.
     upload: Option<Mtl<dyn MTLTexture>>,
 }
@@ -254,6 +268,10 @@ struct Presenter {
     args: Mtl<dyn MTLBuffer>,
     /// Signalled with each frame's number when its work is done.
     done: Mtl<dyn MTLSharedEvent>,
+    /// The present queue (`present_queue`) and the event the main queue signals with each
+    /// frame's number once its copy is made.
+    pq: Option<Mtl<dyn MTL4CommandQueue>>,
+    ready: Mtl<dyn MTLSharedEvent>,
     frame: u64,
     hdr: Option<bool>,
     size: (f64, f64),
@@ -266,22 +284,31 @@ impl Presenter {
     fn new(layer: *mut c_void) -> Result<Presenter, String> {
         let d = device();
         let l = unsafe { &*(layer as *const AnyObject) };
+        let mut layer_rs: Option<Mtl<dyn MTLResidencySet>> = None;
         unsafe {
             let _: () = msg_send![l, setDevice: &*d.dev];
             let _: () = msg_send![l, setFramebufferOnly: true];
             let _: () = msg_send![l, setMaximumDrawableCount: SLOTS];
-            let _: () = msg_send![l, setDisplaySyncEnabled: true];
+            let _: () = msg_send![l, setDisplaySyncEnabled: std::env::var("DS_DISPLAY_SYNC").ok().as_deref() != Some("0")];
             let responds: bool = msg_send![l, respondsToSelector: sel!(residencySet)];
             if responds {
                 let rs: Option<Mtl<dyn MTLResidencySet>> = msg_send![l, residencySet];
                 if let Some(rs) = rs {
                     d.queue.addResidencySet(&rs);
+                    layer_rs = Some(rs);
                 }
             }
         }
         let mut slots = Vec::new();
         for _ in 0..SLOTS {
-            slots.push(Slot { alloc: d.dev.newCommandAllocator().ok_or("no command allocator")?, cb: d.dev.newCommandBuffer().ok_or("no command buffer")?, upload: None });
+            slots.push(Slot {
+                alloc: d.dev.newCommandAllocator().ok_or("no command allocator")?,
+                cb: d.dev.newCommandBuffer().ok_or("no command buffer")?,
+                upload: None,
+                copy: None,
+                calloc: d.dev.newCommandAllocator().ok_or("no command allocator")?,
+                ccb: d.dev.newCommandBuffer().ok_or("no command buffer")?,
+            });
         }
         let atd = MTL4ArgumentTableDescriptor::new();
         atd.setMaxBufferBindCount(2);
@@ -291,7 +318,19 @@ impl Presenter {
         let args = d.dev.newBufferWithLength_options(SLOTS * 256, MTLResourceOptions::StorageModeShared).ok_or("present arguments buffer")?;
         resident_add(args.as_ref());
         let done = d.dev.newSharedEvent().ok_or("no shared event")?;
-        Ok(Presenter { layer: layer as usize, slots, table, args, done, frame: 0, hdr: None, size: (0.0, 0.0) })
+        let ready = d.dev.newSharedEvent().ok_or("no shared event")?;
+        let pq = if present_queue() {
+            let q = d.dev.newMTL4CommandQueue().ok_or("no Metal 4 command queue for presenting")?;
+            q.addResidencySet(&d.residency);
+            if let Some(rs) = &layer_rs {
+                q.addResidencySet(rs);
+            }
+            crate::info!("present: frames presented from a queue of their own (a copy made on the main queue)");
+            Some(q)
+        } else {
+            None
+        };
+        Ok(Presenter { layer: layer as usize, slots, table, args, done, pq, ready, frame: 0, hdr: None, size: (0.0, 0.0) })
     }
 
     fn layer(&self) -> &'static AnyObject {
@@ -348,13 +387,58 @@ impl Presenter {
         if let Some(old) = std::mem::replace(&mut s.upload, upload) {
             resident_remove(ProtocolObject::from_retained(old));
         }
+        let d = device();
+        // With a present queue: the frame copied on the main queue (after the batches that
+        // rendered it) into the slot's own texture, which the present queue then reads; the
+        // title may render into its display buffer again before the present runs.
+        let src: &ProtocolObject<dyn MTLTexture> = match &self.pq {
+            Some(_) => {
+                let fits = s.copy.as_ref().is_some_and(|c| c.width() == src.width() && c.height() == src.height() && c.pixelFormat() == src.pixelFormat());
+                if !fits {
+                    if let Some(old) = s.copy.take() {
+                        resident_remove(ProtocolObject::from_retained(old));
+                    }
+                    let td = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(src.pixelFormat(), src.width(), src.height(), false) };
+                    td.setStorageMode(MTLStorageMode::Private);
+                    td.setUsage(MTLTextureUsage::ShaderRead);
+                    let c = d.dev.newTextureWithDescriptor(&td).ok_or("present: the frame's copy")?;
+                    resident_add(c.as_ref());
+                    super::backend::commit_residency();
+                    s.copy = Some(c);
+                }
+                let copy = s.copy.as_ref().unwrap();
+                s.calloc.reset();
+                s.ccb.beginCommandBufferWithAllocator(&s.calloc);
+                let e = s.ccb.computeCommandEncoder().ok_or("Metal: present copy encoder")?;
+                let all = MTLStages::Vertex | MTLStages::Fragment | MTLStages::Object | MTLStages::Mesh | MTLStages::Dispatch | MTLStages::Blit;
+                e.barrierAfterQueueStages_beforeStages_visibilityOptions(all, MTLStages::Blit, MTL4VisibilityOptions::Device);
+                unsafe { e.copyFromTexture_toTexture(src, copy) };
+                e.endEncoding();
+                s.ccb.endCommandBuffer();
+                flush_new_images();
+                // (In the main queue's order with the batches; timed with them on the timeline.)
+                super::backend::commit(std::slice::from_ref(&s.ccb), 0, " present copy");
+                d.queue.signalEvent_value(self.ready.as_ref() as &ProtocolObject<dyn MTLEvent>, n);
+                copy
+            }
+            None => src,
+        };
         s.alloc.reset();
         s.cb.beginCommandBufferWithAllocator(&s.alloc);
         let rect = fit(src.width() as u32, src.height() as u32, dw.min(target.width() as u32), dh.min(target.height() as u32));
         let r = encode(&s.cb, &self.table, (&self.args, i * 256), src, srgb, &target, rect);
         s.cb.endCommandBuffer();
         r?;
-        let d = device();
+        if let Some(pq) = &self.pq {
+            pq.waitForEvent_value(self.ready.as_ref() as &ProtocolObject<dyn MTLEvent>, n);
+            pq.waitForDrawable(&drawable);
+            let cbs = [NonNull::from(&*s.cb)];
+            unsafe { pq.commit_count(NonNull::new(cbs.as_ptr() as *mut _).unwrap(), 1) };
+            pq.signalDrawable(&drawable);
+            drawable.present();
+            pq.signalEvent_value(self.done.as_ref() as &ProtocolObject<dyn MTLEvent>, n);
+            return Ok(true);
+        }
         // (New images' clears first: nothing reads one before it is zero.)
         flush_new_images();
         d.queue.waitForDrawable(&drawable);

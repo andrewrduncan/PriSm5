@@ -748,7 +748,7 @@ fn insert_buffer(buf: Mtl<dyn MTLBuffer>, addressed: bool, ptr: *mut u8, size: u
 }
 
 mod gpu;
-pub use gpu::flush_new_images;
+pub use gpu::{commit, flush_new_images};
 
 #[cfg(test)]
 mod tests;
