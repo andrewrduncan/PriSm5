@@ -3858,7 +3858,7 @@ impl Exec {
             } else {
                 a.count as u64 * a.instances as u64
             };
-            let timed = qp != hal::QueryPool::default() && ti < super::MAX_TIMED && super::stamp_worth(Some(work), 16384);
+            let timed = qp != hal::QueryPool::default() && ti < super::max_timed() && super::stamp_worth(Some(work), 16384);
             untimed = !timed;
             if timed {
                 for k in 0..2 {

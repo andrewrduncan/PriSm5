@@ -71,7 +71,7 @@ use objc2_metal::{
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::AtomicBool;
 
 // ---- handles and what they hold ----------------------------------------------------------------
@@ -191,10 +191,36 @@ struct TimelineData {
     event: Mtl<dyn MTLSharedEvent>,
 }
 
+/// A query pool: `n` entries from `base` of a shared counter heap (`COUNTER_HEAPS`).
 struct QueryPoolData {
     heap: Mtl<dyn MTL4CounterHeap>,
+    slab: usize,
+    base: u32,
     n: u32,
 }
+
+/// Entries in one timestamp counter heap (Metal refuses more: "Requested Heap size is too
+/// large (requested 16384 max is 4096)", M4 Max).
+const COUNTER_HEAP_ENTRIES: u32 = 4096;
+/// The most counter heaps this process makes. Metal's are scarce across the whole system:
+/// one a pool (two per batch slot with DS_PROFILE_GPU) ran out and hung the Mac until its
+/// watchdog reset it, 2026-12-08. Pools past these are refused (their slots go untimed).
+const COUNTER_HEAP_LIMIT: usize = 8;
+
+/// The timestamp counter heaps the query pools are carved from. Metal allows a process few
+/// counter heaps: one heap a pool (two per batch slot of every executor with the profiler on)
+/// ran out, "Cannot create heap; there are too many heaps already allocated in this process",
+/// and the executors it failed never started (2026-12-09).
+struct CounterSlab {
+    heap: Mtl<dyn MTL4CounterHeap>,
+    /// Entries handed out from the start (never taken back but through `free`).
+    used: u32,
+    /// Ranges of destroyed pools, (base, n).
+    free: Vec<(u32, u32)>,
+}
+// (Metal's counter heaps are safe to use from any thread, as its other resources.)
+unsafe impl Send for CounterSlab {}
+static COUNTER_HEAPS: StdMutex<Vec<CounterSlab>> = StdMutex::new(Vec::new());
 
 struct CmdState {
     pool: u64,
@@ -1092,15 +1118,58 @@ impl GpuBackend for Metal {
 
     // ---- timestamps ----
     fn create_query_pool(n: u32) -> Result<QueryPool, String> {
-        let hd = MTL4CounterHeapDescriptor::new();
-        hd.setType(MTL4CounterHeapType::Timestamp);
-        unsafe { hd.setCount(n.max(1) as usize) };
-        let heap = device().dev.newCounterHeapWithDescriptor_error(&hd).map_err(|e| format!("counter heap: {}", e.localizedDescription()))?;
-        unsafe { heap.invalidateCounterRange(NSRange::new(0, n.max(1) as usize)) };
-        insert(&QUERY_POOLS, QueryPoolData { heap, n }, "query pools").map(QueryPool)
+        let n = n.max(1);
+        if n > COUNTER_HEAP_ENTRIES {
+            return Err(format!("counter heap: {n} timestamps asked of one pool, at most {COUNTER_HEAP_ENTRIES}"));
+        }
+        let mut slabs = COUNTER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        // A destroyed pool's range that fits (the rest of it stays free), else room at a heap's
+        // end, else a new heap.
+        let mut at = None;
+        'find: for (k, sl) in slabs.iter_mut().enumerate() {
+            if let Some(i) = sl.free.iter().position(|&(_, m)| m >= n) {
+                let (b, m) = sl.free[i];
+                if m == n {
+                    sl.free.swap_remove(i);
+                } else {
+                    sl.free[i] = (b + n, m - n);
+                }
+                at = Some((k, b));
+                break 'find;
+            }
+        }
+        if at.is_none() {
+            if let Some(k) = slabs.iter().position(|sl| COUNTER_HEAP_ENTRIES - sl.used >= n) {
+                at = Some((k, slabs[k].used));
+                slabs[k].used += n;
+            }
+        }
+        let (slab, base) = match at {
+            Some(x) => x,
+            None if slabs.len() >= COUNTER_HEAP_LIMIT => {
+                return Err(format!("counter heap: all {COUNTER_HEAP_LIMIT} shared heaps in use"));
+            }
+            None => {
+                let hd = MTL4CounterHeapDescriptor::new();
+                hd.setType(MTL4CounterHeapType::Timestamp);
+                unsafe { hd.setCount(COUNTER_HEAP_ENTRIES as usize) };
+                let heap = device().dev.newCounterHeapWithDescriptor_error(&hd).map_err(|e| format!("counter heap: {}", e.localizedDescription()))?;
+                slabs.push(CounterSlab { heap, used: n, free: Vec::new() });
+                (slabs.len() - 1, 0)
+            }
+        };
+        let heap = slabs[slab].heap.clone();
+        drop(slabs);
+        unsafe { heap.invalidateCounterRange(NSRange::new(base as usize, n as usize)) };
+        insert(&QUERY_POOLS, QueryPoolData { heap, slab, base, n }, "query pools").map(QueryPool)
     }
     fn destroy_query_pool(p: QueryPool) {
-        drop(QUERY_POOLS.remove(p.0));
+        if let Some(d) = QUERY_POOLS.remove(p.0) {
+            let mut slabs = COUNTER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sl) = slabs.get_mut(d.slab) {
+                sl.free.push((d.base, d.n));
+            }
+        }
     }
     fn query_ticks(p: QueryPool, first: u32, out: &mut [u64], wait: bool) -> Result<bool, String> {
         // Metal cannot wait on a counter heap: `wait` polls until every entry is written, for at
@@ -1131,7 +1200,7 @@ impl GpuBackend for Metal {
         if n == 0 {
             return Ok(());
         }
-        let data = unsafe { d.heap.resolveCounterRange(NSRange::new(first as usize, n as usize)) }.ok_or("counter heap: no data")?;
+        let data = unsafe { d.heap.resolveCounterRange(NSRange::new((d.base + first) as usize, n as usize)) }.ok_or("counter heap: no data")?;
         // (Unwritten and invalidated entries resolve to 0.)
         for (o, b) in out.iter_mut().zip(data.to_vec().chunks_exact(8)) {
             let t = u64::from_le_bytes(b.try_into().unwrap());
@@ -1585,7 +1654,7 @@ impl GpuBackend for Metal {
         // after it (an encoder's own relaxed timestamps may be taken at its start).
         let mut r = rec(cmd);
         r.close();
-        unsafe { r.cb.writeTimestampIntoHeap_atIndex(&d.heap, index as usize) };
+        unsafe { r.cb.writeTimestampIntoHeap_atIndex(&d.heap, (d.base + index) as usize) };
     }
     fn host_reset_queries(pool: QueryPool, first: u32, n: u32) {
         Self::reset_queries(Cmd::NULL, pool, first, n)
@@ -1594,7 +1663,7 @@ impl GpuBackend for Metal {
         let Some(d) = (unsafe { QUERY_POOLS.object(pool.0) }) else { return };
         let n = n.min(d.n.saturating_sub(first));
         if n > 0 {
-            unsafe { d.heap.invalidateCounterRange(NSRange::new(first as usize, n as usize)) };
+            unsafe { d.heap.invalidateCounterRange(NSRange::new((d.base + first) as usize, n as usize)) };
         }
     }
 

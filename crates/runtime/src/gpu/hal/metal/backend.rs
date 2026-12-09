@@ -533,6 +533,9 @@ impl Backend for Metal {
             pipeline_binaries: false,
             min_uniform_align: 256,
             validation: std::env::var_os("MTL_DEBUG_LAYER").is_some(),
+            // (Pools are ranges of a few shared 4096-entry counter heaps, `COUNTER_HEAP_LIMIT`:
+            // 256 a pool puts 16 in a heap; the profiler then times 64 commands a batch.)
+            max_queries: 256,
             import_align: import_align(),
         }
     }
