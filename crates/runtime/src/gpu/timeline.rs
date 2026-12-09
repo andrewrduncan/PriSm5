@@ -259,6 +259,19 @@ pub fn start(flips: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// A span on `track` between two readings of the timeline's own clock (`now`): GPU work whose
+/// times the backend reports on the host's clock (Metal's commit feedback).
+pub fn host_span(track: &str, t0: i64, t1: i64, name: String) {
+    if !on() || t1 < t0 {
+        return;
+    }
+    let mut g = STATE.lock();
+    let Some(s) = g.as_mut() else { return };
+    if s.spans.len() < MAX_SPANS {
+        s.spans.push(Span { track: track.to_string(), name, t0, t1 });
+    }
+}
+
 /// A batch's execution on the GPU between its timestamps `begin` and `end`.
 pub fn gpu(queue: &str, seq: u64, begin: u64, end: u64, what: &str) {
     gpu_on("GPU", begin, end, || format!("{queue} #{seq}{what}"));

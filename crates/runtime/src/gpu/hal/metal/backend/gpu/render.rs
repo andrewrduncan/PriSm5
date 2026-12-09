@@ -696,6 +696,9 @@ fn open(r: &mut Rec) -> Option<Mtl<dyn MTL4RenderCommandEncoder>> {
     rp.setRenderTargetWidth(p.width);
     rp.setRenderTargetHeight(p.height);
     unsafe { rp.setDefaultRasterSampleCount(1) };
+    if route_stats_on() {
+        note_pass(first, p.width * p.height * (p.colors.iter().flatten().count() + p.depth.is_some() as usize));
+    }
     p.started = true;
     let clears = std::mem::take(&mut p.area_clears);
     let area = p.area;
@@ -867,6 +870,25 @@ pub(super) enum Call {
 fn route_stats_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_METAL_ROUTE_STATS").is_ok_and(|v| v == "1"))
+}
+
+/// Render encoders opened (`DS_METAL_ROUTE_STATS=1`): a pass's first, and reopened ones (after
+/// compute work inside the pass), each reopening loading and storing its attachments again.
+fn note_pass(first: bool, pixels: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static P: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    P[first as usize].fetch_add(1, Relaxed);
+    if !first {
+        P[2].fetch_add(pixels as u64, Relaxed);
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let last = LAST.load(Relaxed);
+    if now >= last + 5 && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        let v: Vec<u64> = P.iter().map(|a| a.swap(0, Relaxed)).collect();
+        crate::warn!("metal passes (5 s): {} begun, {} reopened ({} Mpixel-attachments reloaded)", v[1], v[0], v[2] >> 20);
+    }
 }
 
 fn note_route(route: &Route, call: &Call) {

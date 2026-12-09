@@ -1086,7 +1086,14 @@ impl GpuBackend for Metal {
         for &(t, v, _) in waits {
             q.waitForEvent_value(timeline_event(t)?, v);
         }
-        commit(&cbs);
+        let note = if crate::gpu::timeline::on() {
+            let tl = runtime_timelines().0;
+            waits.iter().map(|&(t, v, _)| if t == tl.cpu_done { format!(" cpu{v}") } else if t == tl.batches { format!(" b{v}") } else { format!(" t{v}") }).collect::<String>()
+        } else {
+            String::new()
+        };
+        let tl = runtime_timelines().0;
+        commit(&cbs, signals.iter().find(|s| s.0 == tl.batches).map_or(0, |s| s.1), &note);
         for &(t, v) in signals {
             q.signalEvent_value(timeline_event(t)?, v);
         }
@@ -1109,7 +1116,7 @@ impl GpuBackend for Metal {
         flush_zeroing();
         let q = &device().queue;
         for (b, cbs) in batches.iter().zip(&cbs) {
-            commit(cbs);
+            commit(cbs, b.2, "");
             q.signalEvent_value(batches_event, b.2);
         }
         signal_progress();
@@ -1892,7 +1899,7 @@ fn flush_zeroing() {
     cb.endCommandBuffer();
     z.n += 1;
     let n = z.n;
-    commit(std::slice::from_ref(&cb));
+    commit(std::slice::from_ref(&cb), 0, " zeroing");
     let ev: &ProtocolObject<dyn objc2_metal::MTLEvent> = z.done.as_ref();
     d.queue.signalEvent_value(ev, n);
     d.queue.waitForEvent_value(ev, n);
@@ -2009,8 +2016,55 @@ fn lost() -> Result<(), String> {
     }
 }
 
-fn commit(cbs: &[Mtl<dyn MTL4CommandBuffer>]) {
+/// While the timeline records (`gpu::timeline`): each commit's span on the GPU, from its commit
+/// feedback's GPU start and end times, as `#<batch sequence>` on the "GPU (Metal)" track.
+fn timed_options(seq: u64, note: String) -> Feedback {
+    let o = objc2_metal::MTL4CommitOptions::new();
+    let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn objc2_metal::MTL4CommitFeedback>>| {
+        use objc2_metal::MTL4CommitFeedback;
+        // SAFETY: Metal passes a live feedback object.
+        let fb = unsafe { fb.as_ref() };
+        if let Some(e) = fb.error() {
+            let msg = format!("{} (code {})", e.localizedDescription(), e.code());
+            crate::warn!("metal: GPU error in a submission: {msg}");
+            LOST.lock().unwrap().get_or_insert(msg);
+        }
+        let (t0, t1) = (fb.GPUStartTime(), fb.GPUEndTime());
+        if t1 > 0.0 && t1 >= t0 {
+            // Metal's times are seconds of the host's absolute time (CLOCK_UPTIME_RAW); the
+            // timeline's clock is CLOCK_MONOTONIC (which also counts sleep): the offset now.
+            let ns = |c| {
+                let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+                unsafe { libc::clock_gettime(c, &mut ts) };
+                ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+            };
+            let off = ns(libc::CLOCK_MONOTONIC) - ns(libc::CLOCK_UPTIME_RAW);
+            crate::gpu::timeline::host_span("GPU (Metal)", (t0 * 1e9) as i64 + off, (t1 * 1e9) as i64 + off, format!("#{seq}{note}"));
+        }
+    });
+    unsafe { o.addFeedbackHandler(block2::RcBlock::as_ptr(&handler)) };
+    Feedback(o, handler)
+}
+
+pub fn commit(cbs: &[Mtl<dyn MTL4CommandBuffer>], seq: u64, note: &str) {
     if cbs.is_empty() {
+        return;
+    }
+    // (Metal copies the block when it is added: timed options may go after the commit.)
+    static ORDER: AtomicU64 = AtomicU64::new(0);
+    let k = ORDER.fetch_add(1, Ordering::Relaxed);
+    // Under Xcode's capture layer (MTL_CAPTURE_ENABLED) commit feedback handlers crash it (it
+    // over-releases the feedback object on Metal's completion queue): commit without them there.
+    static CAPTURE: OnceLock<bool> = OnceLock::new();
+    if *CAPTURE.get_or_init(|| std::env::var_os("MTL_CAPTURE_ENABLED").is_some_and(|v| v != "0")) {
+        let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
+        unsafe { device().queue.commit_count(NonNull::new(ptrs.as_ptr() as *mut _).unwrap(), ptrs.len()) };
+        return;
+    }
+    let timed = crate::gpu::timeline::on().then(|| timed_options(seq, format!("{note} c{k}")));
+    if let (Some(t), false) = (&timed, serial()) {
+        let ptrs: Vec<NonNull<ProtocolObject<dyn MTL4CommandBuffer>>> = cbs.iter().map(|c| NonNull::from(&**c)).collect();
+        unsafe { device().queue.commit_count_options(NonNull::new(ptrs.as_ptr() as *mut _).unwrap(), ptrs.len(), &t.0) };
         return;
     }
     static OPTIONS: OnceLock<Feedback> = OnceLock::new();
@@ -2041,7 +2095,7 @@ fn commit(cbs: &[Mtl<dyn MTL4CommandBuffer>]) {
             if last > 0 {
                 q.waitForEvent_value(e, last);
             }
-            unsafe { q.commit_count_options(NonNull::new(p as *const _ as *mut _).unwrap(), 1, &opts.0) };
+            unsafe { q.commit_count_options(NonNull::new(p as *const _ as *mut _).unwrap(), 1, &timed.as_ref().unwrap_or(opts).0) };
             q.signalEvent_value(e, last + 1);
             ev.0 .1.store(last + 1, Ordering::Release);
         }
@@ -2092,6 +2146,22 @@ fn signal_fence(fence: Option<Fence>) -> Result<(), String> {
 /// Waits for `event` to reach `v`, in slices so that a GPU error ends a long wait: Ok(false) after
 /// `timeout_ns`, Err once the GPU reported an error.
 fn wait_event(event: &ProtocolObject<dyn MTLSharedEvent>, v: u64, timeout_ns: u64) -> Result<bool, String> {
+    // `DS_METAL_POLL_US=<us>` (diagnosis): the value polled at that interval instead of the
+    // blocking wait (whose wake-up came a refresh late, ~16 ms, once a frame: 2026-12-08).
+    let poll = poll_us();
+    if poll != 0 {
+        let t0 = std::time::Instant::now();
+        loop {
+            if event.signaledValue() >= v {
+                return Ok(true);
+            }
+            lost()?;
+            if timeout_ns != u64::MAX && t0.elapsed().as_nanos() as u64 >= timeout_ns {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_micros(poll));
+        }
+    }
     const SLICE_MS: u64 = 100;
     let mut left = timeout_ms(timeout_ns);
     loop {
@@ -2106,6 +2176,11 @@ fn wait_event(event: &ProtocolObject<dyn MTLSharedEvent>, v: u64, timeout_ns: u6
         }
         left = left.saturating_sub(SLICE_MS);
     }
+}
+
+fn poll_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| std::env::var("DS_METAL_POLL_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 fn timeout_ms(ns: u64) -> u64 {
