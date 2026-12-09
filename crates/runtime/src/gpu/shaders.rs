@@ -1135,6 +1135,16 @@ fn tess_morph_batching_is_selective_and_opt_in() {
 /// is to hand its stage to `compile::submit_batched` (once per program).
 /// (Before 2026-11-08 a program first dispatched in a run went batched at
 /// once and compiled that form at its dispatch: the suite's 284 ms frame.)
+/// `DS_BATCH_CS_SKIP` and `DS_BATCH_CS_ONLY` (diagnosis): code hashes (hex, comma-separated)
+/// never batched / the only ones batched.
+fn batch_hash_lists() -> &'static (Vec<u64>, Option<Vec<u64>>) {
+    static L: std::sync::OnceLock<(Vec<u64>, Option<Vec<u64>>)> = std::sync::OnceLock::new();
+    L.get_or_init(|| {
+        let parse = |v: String| v.split([',', ';', ' ']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect::<Vec<u64>>();
+        (std::env::var("DS_BATCH_CS_SKIP").map(parse).unwrap_or_default(), std::env::var("DS_BATCH_CS_ONLY").ok().map(parse))
+    })
+}
+
 pub fn mark_batchable(addr: u64) -> bool {
     use std::sync::atomic::Ordering;
     if batch_marked(addr) {
@@ -1145,6 +1155,16 @@ pub fn mark_batchable(addr: u64) -> bool {
         LOG.call_once(|| crate::info!("gpu: tessellation-morph-interior at {addr:#x} kept unbatched"));
         return false;
     }
+    // (Diagnosis: `DS_BATCH_CS_SKIP` / `DS_BATCH_CS_ONLY`, lists of code hashes, which stay the
+    // same across boots where addresses do not: bisecting which batched program misrenders.)
+    let hash = program_hash(addr).ok();
+    if let Some(h) = hash {
+        let (skip, only) = batch_hash_lists();
+        if skip.contains(&h) || only.as_ref().is_some_and(|o| !o.contains(&h)) {
+            crate::info!("gpu: cs {addr:#x} (hash {h:#x}) kept unbatched (DS_BATCH_CS_SKIP/ONLY)");
+            return false;
+        }
+    }
     // (Every program since 2026-11-18, not only those with a pipeline or unbatched learned
     // specs: a new player's prepared store holds the unbatched forms, and batching a program at
     // once compiled its batched form where the dispatch stood (the follicle update 1.4 s, index
@@ -1153,7 +1173,7 @@ pub fn mark_batchable(addr: u64) -> bool {
     if super::compile::enabled() {
         for a in &PENDING_BATCHED {
             if a.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                crate::info!("gpu: cs {addr:#x} batched once its batched pipeline is made (runs of consecutive dispatches)");
+                crate::info!("gpu: cs {addr:#x} (hash {:#x}) batched once its batched pipeline is made (runs of consecutive dispatches)", hash.unwrap_or(0));
                 return true;
             }
             if a.load(Ordering::Acquire) == addr {
