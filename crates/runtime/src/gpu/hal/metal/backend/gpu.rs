@@ -470,6 +470,13 @@ struct Rec {
     label: Option<objc2::rc::Retained<NSString>>,
 }
 
+/// `METAL_STICKY_BARRIER=0` (diagnosis, under-orders): only the first encoder after a barrier
+/// starts with the queue barrier, to measure what the later encoders' queue barriers cost.
+fn sticky_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("METAL_STICKY_BARRIER").ok().as_deref() != Some("0"))
+}
+
 const COMPUTE_STAGES: MTLStages = MTLStages::Dispatch.union(MTLStages::Blit);
 const RENDER_STAGES: MTLStages = MTLStages::Vertex.union(MTLStages::Fragment).union(MTLStages::Object).union(MTLStages::Mesh);
 const ALL_STAGES: MTLStages = COMPUTE_STAGES.union(RENDER_STAGES);
@@ -540,6 +547,9 @@ impl Rec {
         let e = self.cb.computeCommandEncoder().expect("Metal: compute encoder");
         if !self.barred.is_empty() {
             e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
+            if !sticky_barrier() {
+                self.barred = MTLStages::empty();
+            }
         }
         e.setArgumentTable(Some(&self.table));
         if let Some(l) = &self.label {
@@ -558,6 +568,9 @@ impl Rec {
         }
         if !self.barred.is_empty() {
             e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, RENDER_STAGES, MTL4VisibilityOptions::Device);
+            if !sticky_barrier() {
+                self.barred = MTLStages::empty();
+            }
         }
         e
     }

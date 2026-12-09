@@ -705,6 +705,9 @@ fn open(r: &mut Rec) -> Option<Mtl<dyn MTL4RenderCommandEncoder>> {
     let e = r.cb.renderCommandEncoderWithDescriptor(&rp).expect("Metal: render encoder");
     if !r.barred.is_empty() {
         e.barrierAfterQueueStages_beforeStages_visibilityOptions(r.barred, RENDER_STAGES, MTL4VisibilityOptions::Device);
+        if !super::sticky_barrier() {
+            r.barred = MTLStages::empty();
+        }
     }
     e.setArgumentTable_atStages(&r.vtable, MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh);
     e.setArgumentTable_atStages(&r.ftable, MTLRenderStages::Fragment);
