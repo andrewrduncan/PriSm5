@@ -15,8 +15,9 @@ pub fn active() -> bool {
 
 // Title 01.007.000 depth pyramid -> reduced/dilated fog depth -> scatter/raymarch.
 // Start at first dispatch, not one flip later: a next-frame trigger loses the producer.
-const EARLY_CS: &[u64] = &[0x100893f100, 0x1008940e00, 0x1008941300, 0x100893e100,
-    0x100893e700, 0x100893ec00, 0x100892a100, 0x100892b200, 0x1008935200, 0x1008936600];
+const EARLY_CS: &[u64] = &[t(0x100893f100), t(0x1008940e00), t(0x1008941300), t(0x100893e100),
+    t(0x100893e700), t(0x100893ec00), t(0x100892a100), t(0x100892b200), t(0x1008935200), t(0x1008936600)];
+const fn t(a: u64) -> u64 { super::title_va(a) }
 static PHASE: AtomicU64 = AtomicU64::new(0);
 pub(super) fn early_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -46,7 +47,7 @@ pub fn early(cp: &Cp, dispatch: bool) -> bool {
     if !early_on() { return false; }
     let lo = if dispatch { 0x20c } else { 0x008 };
     let addr = ((cp.reg(Space::Sh, lo) as u64) << 8) | ((cp.reg(Space::Sh, lo+1) as u64 & 255) << 40);
-    if if dispatch { !EARLY_CS.contains(&addr) } else { addr != 0x1008937e00 } { return false; }
+    if if dispatch { !EARLY_CS.contains(&addr) } else { addr != t(0x1008937e00) } { return false; }
     // Resolve only the descriptors here. Readbacks and input snapshots happen after the
     // caller flushes the queue. No queue flush for a program/layout whose budget is spent.
     let Ok(p) = (if dispatch { super::shaders::prepare_compute(cp, true) } else { super::shaders::prepare_ps(cp) }) else { return false; };

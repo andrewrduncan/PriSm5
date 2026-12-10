@@ -3878,9 +3878,17 @@ pub fn status_ex(with_stacks: bool) -> String {
     s
 }
 
+/// A title program's address as the port's notes record it (Linux and Windows, where the
+/// guest's mappings start at `mem::MMAP_BASE`, 0x10_0000_0000) at this host's: on macOS they
+/// land from 0x70_0000_0000 (the lower range is the host's; `resident::MIRROR_BASE`). Every
+/// address-keyed title fix and hook goes through this.
+pub const fn title_va(noted: u64) -> u64 {
+    if cfg!(target_os = "macos") { noted - 0x10_0000_0000 + 0x70_0000_0000 } else { noted }
+}
+
 #[cfg(all(unix, gpu_vulkan))]
 #[path = "../platform/unix/framegen.rs"]
 pub mod framegen;
 #[cfg(gpu_metal)]
-#[path = "off/framegen.rs"]
+#[path = "hal/metal/framegen.rs"]
 pub mod framegen;
