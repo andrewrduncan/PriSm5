@@ -2,21 +2,27 @@
 
 <h1 align="center">PriSm5</h1>
 
-**One build system, every platform.** PriSm5 runs PS5 games natively on PC and Mac from a single codebase. A prism takes in white light and splits it into its spectrum; PriSm5 takes a game's own PS5 program and builds it out for each platform: Linux and Windows on Vulkan, macOS on Metal. There is no CPU emulation: the game's x86-64 code runs directly, and the PS5's system libraries are reimplemented once, for all of them. Each platform gets the same core and differs only in its graphics backend, window and system layer.
+**One build system, every platform.** PriSm5 runs PS5 games natively on PC and Mac from a single codebase: any game, not one port per title. A prism takes in white light and splits it into its spectrum; PriSm5 takes a game's own PS5 program and builds it out for each platform: Linux and Windows on Vulkan, macOS on Metal. There is no CPU emulation: the game's x86-64 code runs directly, and the PS5's system libraries are reimplemented once, for all of them. Each platform gets the same core and differs only in its graphics backend, window and system layer.
 
-PriSm5 adds nothing to a game's content ([content policy](docs/content-policy.md)). What it controls is how the game runs on your machine: resolution, upscaling, frame rate, window and the like, set in the setup app and in the game window's Advanced Settings.
+PriSm5 is not tied to one game. The PS5 system layer, the graphics translation and the platform backends are shared by every title; what a game needs beyond them (fixes for its own quirks) lives in a small per-game profile. PriSm5 adds nothing to a game's content ([content policy](docs/content-policy.md)). What it controls is how the game runs on your machine: resolution, upscaling, frame rate, window and the like, set in the setup app and in the game window's Advanced Settings.
 
-The first title is Demon's Souls (PS5).
+**You need your own games.** PriSm5 contains no game data, no game code and no keys, and it decrypts nothing. You supply a dump of a game you own, with its executable and libraries decrypted. See the [install guide](docs/install.md).
+
+## Games
+
+| Game | Title IDs | Version | Status |
+|---|---|---|---|
+| Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable: the first title, on all three platforms |
+
+More games are added as they are dumped and tested. For now the setup checks a game folder against this list and turns other games away: opening it to any game, with the per-game fixes split out into profiles, is in progress (see the [roadmap](#roadmap)).
 
 PriSm5 began as a fork of [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and the Regaliant contributors, a Windows port of Demon's Souls, and builds on their work under the same license.
 
-**You need your own copy of the game.** PriSm5 contains no game data, no game code and no keys, and it decrypts nothing. It needs Demon's Souls for PS5 (PPSA01341, or the US release PPSA01342) at version 01.007.000, with its executable and two libraries decrypted. See the [install guide](docs/install.md).
-
-PriSm5 is not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
+PriSm5 is not affiliated with, endorsed or sponsored by Sony Interactive Entertainment or any game's developer, publisher or other rights holder. Game names are trademarks of their owners.
 
 ## Platform status
 
-PriSm5 is early. The platforms, from furthest along:
+PriSm5 is early. The platforms, from furthest along (with Demon's Souls):
 
 | Platform | Graphics | Status |
 |---|---|---|
@@ -102,7 +108,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 - macOS: playable frame rates on Apple silicon, then the setup app as the Mac's installer.
 - Windows: PriSm5's changes tested on Windows hardware, and signed PriSm5 releases.
 - The Advanced Settings panel in the game's window on every platform.
-- More games: the shared core and its per-game fixes separated, so a new title is a profile, not a fork.
+- Any game: the shared core and its per-game fixes separated, so a new title is a profile, not a fork, and the setup accepts any PS5 game you own.
 - Mod support: a mods folder whose files the game loads in place of its own, so mods never change your game files.
 - Online play: messages, bloodstains, co-op and invasions through a community server. This is the biggest goal and the furthest off.
 
