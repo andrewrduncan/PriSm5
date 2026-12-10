@@ -19,6 +19,8 @@ pub struct Config {
     pub source: dsconfig::zar::Source,
     /// The decrypted executable's folder in `source` ("" or "decrypted").
     pub code_dir: String,
+    /// The libraries to load from `sce_module` (`dsconfig::game::Game::modules`).
+    pub modules: Vec<String>,
     pub run_dir: PathBuf,
     pub seconds: Option<u64>,
     /// Development control channel (see `control::poll_file`).
@@ -276,14 +278,17 @@ fn parse_args() -> Config {
     // checked as the launcher checks it (`dsconfig::game`).
     // (`DS_GAME=<folder or .zar>`: another copy for a development run, the archive A/Bs' arm.)
     let chosen = app.or_else(|| std::env::var_os("DS_GAME").filter(|v| !v.is_empty()).map(PathBuf::from)).or_else(|| paths.chosen_game());
-    let (app, code, source, code_dir, game_problem) = match chosen.as_deref().map(dsconfig::game::check) {
-        Some(Ok(g)) => (g.app, g.code, g.source, g.code_dir, None),
+    let (app, code, source, code_dir, modules, game_problem) = match chosen.as_deref().map(dsconfig::game::check) {
+        Some(Ok(g)) => {
+            crate::game::set_profile(g.profile);
+            (g.app, g.code, g.source, g.code_dir, g.modules, None)
+        }
         Some(Err(e)) => {
             let dir = chosen.clone().unwrap_or_default();
             let what = if dsconfig::zar::is_archive_path(&dir) { "The game archive" } else { "The game folder" };
-            (dir.clone(), dir.join("decrypted"), dsconfig::zar::Source::Dir(dir.clone()), "decrypted".to_string(), Some(format!("{e}\n\n{what}: {}\nStart {} to choose another.", dir.display(), dsconfig::paths::LAUNCHER_EXE)))
+            (dir.clone(), dir.join("decrypted"), dsconfig::zar::Source::Dir(dir.clone()), "decrypted".to_string(), Vec::new(), Some(format!("{e}\n\n{what}: {}\nStart {} to choose another.", dir.display(), dsconfig::paths::LAUNCHER_EXE)))
         }
-        None => (PathBuf::new(), PathBuf::new(), dsconfig::zar::Source::Dir(PathBuf::new()), String::new(), Some(format!("The game folder is not set. Start {} and choose it.", dsconfig::paths::LAUNCHER_EXE))),
+        None => (PathBuf::new(), PathBuf::new(), dsconfig::zar::Source::Dir(PathBuf::new()), String::new(), Vec::new(), Some(format!("The game folder is not set. Start {} and choose it.", dsconfig::paths::LAUNCHER_EXE))),
     };
     let game_unset = chosen.is_none();
     // (The launcher's quick checks log apart from the game's sessions: `Paths::check_logs`.)
@@ -293,6 +298,7 @@ fn parse_args() -> Config {
         app,
         source,
         code_dir,
+        modules,
         run_dir,
         paths,
         game_problem,
@@ -1142,7 +1148,7 @@ This happens when other software takes that range. Restart the PC and try again.
         fatal_exit(EXIT_START, "load failure");
     });
     let mut libs: Vec<Arc<loader::LoadedModule>> = Vec::new();
-    for name in ["libc.prx", "libSceNpCppWebApi.prx"] {
+    for name in &cfg.modules {
         if !game::source().is_file(&game::join(&cfg.code_dir, &format!("sce_module/{name}"))) {
             error!("{name} not found in {}", game::source().display());
             fatal_exit(EXIT_START, "missing title module");

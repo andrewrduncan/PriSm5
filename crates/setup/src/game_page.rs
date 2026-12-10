@@ -85,9 +85,9 @@ impl GamePage {
             d = d.set_directory(s);
         }
         let picked = if archive {
-            d.set_title("The Demon's Souls game as a .zar archive (PPSA01341 or PPSA01342, 01.007.000)").add_filter(".zar archives", &["zar"]).pick_file()
+            d.set_title("A PS5 game as a .zar archive").add_filter(".zar archives", &["zar"]).pick_file()
         } else {
-            d.set_title("The Demon's Souls game folder (PPSA01341 or PPSA01342, 01.007.000)").pick_folder()
+            d.set_title("A PS5 game's folder (it holds eboot.bin and sce_sys)").pick_folder()
         };
         if let Some(p) = picked {
             self.field = p.display().to_string();

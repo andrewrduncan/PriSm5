@@ -190,6 +190,8 @@ fn run() -> Result<(), String> {
     let game = dsconfig::game::check(&app).map_err(|e| e.to_string())?;
     platform::files::protect_game(&game.app).map_err(|e| e.to_string())?;
     game::set(game.source.clone());
+    info!("game: {} {} {}", game.id, game.version, game.name.as_deref().unwrap_or("(no name in param.json)"));
+    game::set_profile(game.profile);
     if let Some(n) = std::env::var("DS_ZAR_THREADS").ok().and_then(|v| v.parse().ok()) { dsconfig::zar::set_threads(n); }
     let paths = PATHS.get_or_init(dsconfig::paths::Paths::current);
     let cache = platform::files::output_path(&paths.cache, &[&game.app]).map_err(|e| e.to_string())?;
@@ -241,7 +243,7 @@ fn run() -> Result<(), String> {
     }));
     if !diagnostics.is_empty() { info!("diagnostics.txt: {}", diagnostics.join(", ")); }
     let hash = dsconfig::game::executable_hash(&game).map_err(|e| e.to_string())?;
-    info!("decrypted eboot SHA-256 {hash}; tested fingerprint match {}", hash == dsconfig::game::TESTED_EBOOT);
+    info!("decrypted eboot SHA-256 {hash}; tested fingerprint match {}", game.profile.is_some_and(|p| hash == p.tested_eboot));
     cpucheck::check();
     mem::reserve_guest_range()?;
     // (Spans of the guest range the host refused, macOS's own reservation: entered as taken.)
@@ -315,7 +317,7 @@ fn run() -> Result<(), String> {
     };
     let eboot = load("eboot.bin", true)?;
     let mut libs = Vec::new();
-    for name in dsconfig::game::MODULES {
+    for name in &game.modules {
         libs.push(load(&format!("sce_module/{name}"), false)?);
     }
     platform::signals::modules(loader::MODULES.read().iter().map(|m| (m.base, m.base + m.size, m.name.clone())).collect());

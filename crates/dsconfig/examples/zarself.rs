@@ -33,7 +33,7 @@ fn main() {
     let source = dsconfig::zar::Source::Dir(app.clone());
     std::fs::write(dir.join("sce_sys").join("param.json"), source.read("sce_sys/param.json").unwrap()).unwrap();
     let mut files = vec!["eboot.bin".to_string()];
-    files.extend(game::MODULES.iter().map(|m| format!("sce_module/{m}")));
+    files.extend(game::DEMONS_SOULS.modules.iter().map(|m| format!("sce_module/{m}")));
     for f in &files {
         let head = source.read(f).unwrap();
         println!("{f}: {} bytes, a SELF container: {}", head.len(), dsconfig::self_file::is_self(&head));

@@ -14,7 +14,7 @@ PriSm5 is not tied to one game. The PS5 system layer, the graphics translation a
 |---|---|---|---|
 | Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable: the first title, on all three platforms |
 
-More games are added as they are dumped and tested. For now the setup checks a game folder against this list and turns other games away: opening it to any game, with the per-game fixes split out into profiles, is in progress (see the [roadmap](#roadmap)).
+Any other PS5 game can be chosen too: it runs on the shared layer alone, with no fixes of its own, and the setup says it is untested. A game joins this table once it has been dumped, played and given a profile (its title ids, its tested version and any fixes it needs).
 
 PriSm5 began as a fork of [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and the Regaliant contributors, a Windows port of Demon's Souls, and builds on their work under the same license.
 
@@ -108,7 +108,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 - macOS: playable frame rates on Apple silicon, then the setup app as the Mac's installer.
 - Windows: PriSm5's changes tested on Windows hardware, and signed PriSm5 releases.
 - The Advanced Settings panel in the game's window on every platform.
-- Any game: the shared core and its per-game fixes separated, so a new title is a profile, not a fork, and the setup accepts any PS5 game you own.
+- More games: each new dump played, its problems fixed in the shared layer where possible, and given a profile.
 - Mod support: a mods folder whose files the game loads in place of its own, so mods never change your game files.
 - Online play: messages, bloodstains, co-op and invasions through a community server. This is the biggest goal and the furthest off.
 

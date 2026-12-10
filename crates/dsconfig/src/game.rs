@@ -1,7 +1,10 @@
-//! The game folder's checks: Demon's Souls (PS5, PPSA01341 or PPSA01342) at version 01.007.000, with its
-//! executable and its two libraries decrypted, and its data folders. The runtime checks the
-//! same at start and the launcher when a folder is chosen; both show `Problem`'s text. The game
-//! can also be a `.zar` archive of that folder (`zar`, since 2026-11-23), read in place.
+//! The game folder's checks. Any PS5 game is taken whose executable and libraries are decrypted
+//! (its `sce_module` libraries are the ones loaded). A game with a profile (`PROFILES`: its title
+//! ids, the version its fixes were made for, the libraries and data folders a complete copy
+//! holds) is held to it: Demon's Souls (PPSA01341 or PPSA01342) at version 01.007.000 is the
+//! first. The runtime checks the same at start and the setup app and launcher when a folder is
+//! chosen; all show `Problem`'s text. The game can also be a `.zar` archive of that folder
+//! (`zar`, since 2026-11-23), read in place.
 
 use crate::zar::Source;
 use std::path::{Path, PathBuf};
@@ -39,10 +42,56 @@ pub const MODULES: [&str; 2] = ["libc.prx", "libSceNpCppWebApi.prx"];
 /// Data folders every complete copy holds.
 const DATA_DIRS: [&str; 8] = ["cp11demonssouls", "levels", "sound", "text", "textures", "ui", "movies", "characters"];
 
+/// What PriSm5 knows of a game it was tested with: the game-specific fixes (`titlefix` in the
+/// runtime) were made for this version's executable, and a complete copy holds these files.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Profile {
+    /// A short name for logs and settings ("demons-souls").
+    pub key: &'static str,
+    pub name: &'static str,
+    /// The releases (title id, region).
+    pub releases: &'static [(&'static str, &'static str)],
+    /// The version the profile was made for.
+    pub version: &'static str,
+    /// The executable it was tested with (SHA-256 of the decrypted ELF).
+    pub tested_eboot: &'static str,
+    /// The libraries in `sce_module` a complete copy holds.
+    pub modules: &'static [&'static str],
+    pub data_dirs: &'static [&'static str],
+}
+
+pub const DEMONS_SOULS: Profile = Profile {
+    key: "demons-souls",
+    name: "Demon's Souls",
+    releases: &RELEASES,
+    version: VERSION,
+    tested_eboot: TESTED_EBOOT,
+    modules: &MODULES,
+    data_dirs: &DATA_DIRS,
+};
+
+/// The games with a profile.
+pub const PROFILES: &[&Profile] = &[&DEMONS_SOULS];
+
+/// The profile of a title id: a release of a profiled game, or another region's release of it
+/// (Demon's Souls' PPSA0134x, `is_demons_souls`).
+pub fn profile_for(id: &str) -> Option<&'static Profile> {
+    if is_demons_souls(id) {
+        return Some(&DEMONS_SOULS);
+    }
+    PROFILES.iter().copied().find(|p| p.releases.iter().any(|(r, _)| *r == id))
+}
+
 #[derive(Clone, Debug)]
 pub struct Game {
-    /// The title id (`TITLE_ID`, or another region's release).
+    /// The title id (from `sce_sys/param.json`).
     pub id: String,
+    /// The title's name from `param.json`, when it has one.
+    pub name: Option<String>,
+    /// The game's profile (None: a game PriSm5 has no fixes or checks of its own for).
+    pub profile: Option<&'static Profile>,
+    /// The libraries to load, in `sce_module` (a profile's, or every one the copy holds).
+    pub modules: Vec<String>,
     /// The application folder (data and `sce_sys`), mounted read-only; an archive's own file.
     pub app: PathBuf,
     /// The folder holding the decrypted `eboot.bin` and `sce_module`; an archive's own file.
@@ -67,8 +116,8 @@ pub enum Problem {
     NotFoundInArchive,
     /// An archive that could not be opened (its reason).
     Archive(String),
-    OtherGame(String),
-    Version(String),
+    /// A profiled game at another version: (this copy's, the profile's).
+    Version(String, String),
     Param(String),
     NoExecutable,
     Encrypted,
@@ -83,11 +132,10 @@ pub enum Problem {
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Problem::NotFound => write!(f, "No Demon's Souls game files were found in this folder. Choose the folder that holds eboot.bin and sce_sys."),
-            Problem::NotFoundInArchive => write!(f, "No Demon's Souls game files were found in this .zar archive. It must hold the folder with eboot.bin and sce_sys."),
+            Problem::NotFound => write!(f, "No PS5 game files were found in this folder. Choose the folder that holds eboot.bin and sce_sys."),
+            Problem::NotFoundInArchive => write!(f, "No PS5 game files were found in this .zar archive. It must hold the folder with eboot.bin and sce_sys."),
             Problem::Archive(e) => write!(f, "This .zar archive could not be read ({e})."),
-            Problem::OtherGame(id) => write!(f, "This folder holds another game ({id}). This port runs the PS5 game Demon's Souls (PPSA01341 or PPSA01342)."),
-            Problem::Version(v) => write!(f, "This is version {v} of the game. This port needs version {VERSION}."),
+            Problem::Version(v, want) => write!(f, "This is version {v} of the game. PriSm5's fixes for it were made for version {want}."),
             Problem::Param(e) => write!(f, "The game's sce_sys\\param.json could not be read ({e})."),
             Problem::NoExecutable => write!(f, "The game's eboot.bin is missing."),
             Problem::Encrypted => write!(f, "The game's eboot.bin is encrypted. The port needs the decrypted eboot.bin (a plain ELF, or a SELF with decrypted segments), in the game folder or in its decrypted folder."),
@@ -190,11 +238,11 @@ pub fn check(dir: &Path) -> Result<Game, Problem> {
         Source::Dir(locate(dir).ok_or(Problem::NotFound)?)
     };
     let (id, version) = param_from(&source)?;
-    if !is_demons_souls(&id) {
-        return Err(Problem::OtherGame(id));
-    }
-    if version != VERSION {
-        return Err(Problem::Version(version));
+    let profile = profile_for(&id);
+    if let Some(p) = profile
+        && version != p.version
+    {
+        return Err(Problem::Version(version, p.version.to_string()));
     }
     // The decrypted executable: in `decrypted\` (as dumps keep it beside the encrypted one) or
     // the application folder's own.
@@ -212,23 +260,39 @@ pub fn check(dir: &Path) -> Result<Game, Problem> {
         }
     };
     let under = |rel: &str| if code_dir.is_empty() { rel.to_string() } else { format!("{code_dir}/{rel}") };
-    for m in MODULES {
+    // The libraries: the profile's, or each `.prx`/`.sprx` the copy holds (none is fine).
+    let modules: Vec<String> = match profile {
+        Some(p) => p.modules.iter().map(|m| m.to_string()).collect(),
+        None => {
+            let mut v: Vec<String> = source
+                .list(&under("sce_module"))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| !e.dir && (e.name.to_ascii_lowercase().ends_with(".prx") || e.name.to_ascii_lowercase().ends_with(".sprx")))
+                .map(|e| e.name)
+                .collect();
+            v.sort();
+            v
+        }
+    };
+    for m in &modules {
         let rel = under(&format!("sce_module/{m}"));
         match exe_state(&source, &rel) {
             Exe::Usable => {}
-            Exe::Encrypted => return Err(Problem::EncryptedModule(m.into())),
+            Exe::Encrypted => return Err(Problem::EncryptedModule(m.clone())),
             Exe::Unusable(why) => return Err(Problem::Unusable(rel.replace('/', "\\"), why)),
-            Exe::Missing => return Err(Problem::NoModule(m.into())),
+            Exe::Missing => return Err(Problem::NoModule(m.clone())),
         }
     }
-    if let Some(d) = DATA_DIRS.iter().find(|d| !source.is_dir(d)) {
+    if let Some(d) = profile.and_then(|p| p.data_dirs.iter().find(|d| !source.is_dir(d))) {
         return Err(Problem::MissingData(d.to_string()));
     }
     let (app, code) = match &source {
         Source::Dir(a) => (a.clone(), if code_dir.is_empty() { a.clone() } else { a.join(code_dir) }),
         Source::Zar { archive, .. } => (archive.path().to_path_buf(), archive.path().to_path_buf()),
     };
-    Ok(Game { id, app, code, source, code_dir: code_dir.to_string(), version })
+    let name = title_name(&source);
+    Ok(Game { id, name, profile, modules, app, code, source, code_dir: code_dir.to_string(), version })
 }
 
 /// SHA-256 of the executable the loader will run (including rebuilt decrypted SELF files).
@@ -257,9 +321,21 @@ pub fn executable_hash(g: &Game) -> std::io::Result<String> {
     Ok(crate::sha::hex(&sha.finish()?))
 }
 
-/// Whether the executable matches the tested release.
+/// Whether the executable matches the one its profile was tested with (false without a profile).
 pub fn tested_executable(g: &Game) -> std::io::Result<bool> {
-    Ok(executable_hash(g)? == TESTED_EBOOT)
+    let Some(p) = g.profile else { return Ok(false) };
+    Ok(executable_hash(g)? == p.tested_eboot)
+}
+
+/// The title's name in `param.json` (`localizedParameters`: the default language's, else the
+/// first with one).
+fn title_name(src: &Source) -> Option<String> {
+    let t = src.read("sce_sys/param.json").ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&t).ok()?;
+    let lp = v.get("localizedParameters")?;
+    let name_in = |l: &serde_json::Value| l.get("titleName").and_then(|n| n.as_str()).map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let default = lp.get("defaultLanguage").and_then(|d| d.as_str()).and_then(|d| lp.get(d)).and_then(name_in);
+    default.or_else(|| lp.as_object()?.values().find_map(name_in))
 }
 
 #[cfg(test)]
@@ -353,7 +429,7 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
 
         let app = fake(&tmp, "01.006.000", false);
-        assert_eq!(check(&tmp).unwrap_err(), Problem::Version("01.006.000".into()));
+        assert_eq!(check(&tmp).unwrap_err(), Problem::Version("01.006.000".into(), VERSION.into()));
         std::fs::remove_dir_all(&tmp).unwrap();
         let app2 = fake(&tmp, VERSION, false);
         assert_eq!(app, app2);
@@ -363,6 +439,35 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
         assert_eq!(check(&tmp).unwrap_err(), Problem::NotFound);
         assert!(!Problem::Encrypted.to_string().contains(';'));
+    }
+
+    #[test]
+    fn any_game() {
+        // (A game without a profile: taken with its executable and every library decrypted, at
+        // any version, no data folders asked for; its name read from param.json.)
+        let tmp = std::env::temp_dir().join(format!("dsconfig-game-any-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let app = tmp.join("PPSA09999-app0");
+        std::fs::create_dir_all(app.join("sce_sys")).unwrap();
+        std::fs::write(
+            app.join("sce_sys").join("param.json"),
+            r#"{"titleId": "PPSA09999", "contentVersion": "01.002.000", "localizedParameters": {"defaultLanguage": "en-US", "en-US": {"titleName": "Another Game"}}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(app.join("sce_module")).unwrap();
+        std::fs::write(app.join("eboot.bin"), b"\x7fELF....").unwrap();
+        std::fs::write(app.join("sce_module").join("libfoo.prx"), b"\x7fELF....").unwrap();
+        std::fs::write(app.join("sce_module").join("notes.txt"), b"x").unwrap();
+        let g = check(&tmp).unwrap();
+        assert_eq!((g.id.as_str(), g.profile, g.name.as_deref()), ("PPSA09999", None, Some("Another Game")));
+        assert_eq!(g.modules, vec!["libfoo.prx".to_string()]);
+        assert!(!tested_executable(&g).unwrap());
+        // (An encrypted library is named.)
+        std::fs::write(app.join("sce_module").join("libbar.sprx"), crate::self_file::tests::encrypted_sample()).unwrap();
+        assert_eq!(check(&tmp).unwrap_err(), Problem::EncryptedModule("libbar.sprx".into()));
+        // (Demon's Souls keeps its profile.)
+        assert_eq!(profile_for("PPSA01342").map(|p| p.key), Some("demons-souls"));
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
