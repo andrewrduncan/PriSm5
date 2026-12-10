@@ -30,7 +30,7 @@ using namespace metal;
 
 // The pixel at `p` moved away from its four neighbours' mean by `amount` times the difference,
 // kept within its 3x3 neighbourhood's range (no halos): MetalFX does not sharpen, the title's TAA
-// does (and the PC tab's Sharpness adds to it).
+// does.
 template <typename T>
 float3 sharpened(T t, int2 p, float amount) {
     int2 m = int2(t.get_width(), t.get_height()) - 1;
@@ -225,8 +225,8 @@ pub fn current_view(w: u32, h: u32) -> Option<hal::ImageView> {
 /// (Metal has no layouts; the upscaler's encoding orders itself after the TAA.)
 pub fn begin(_cb: hal::CmdBuffer, _image: hal::Image) {}
 
-/// MetalFX's sharpening: `DS_MFX_SHARPEN` / `mfxsharpen`, else 0.4 (at the native size the title's TAA's sharpness, measured), plus the PC tab's
-/// Sharpness (the presenter's amount: Metal's presenter has no pass of its own).
+/// MetalFX's sharpening: `DS_MFX_SHARPEN` / `mfxsharpen`, else 0.4 (at the native size the title's TAA's sharpness, measured) (the PC tab's
+/// Sharpness is the presenter's, `hal/metal/present.rs`).
 pub static SHARPEN: AtomicU64 = AtomicU64::new(u64::MAX);
 fn sharpen_amount() -> f32 {
     let mut v = SHARPEN.load(Relaxed);
@@ -234,8 +234,7 @@ fn sharpen_amount() -> f32 {
         v = std::env::var("DS_MFX_SHARPEN").ok().and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.4).to_bits() as u64;
         SHARPEN.store(v, Relaxed);
     }
-    let pc = f32::from_bits(crate::gpu::present::SHARPEN.load(Relaxed));
-    (f32::from_bits(v as u32) + if pc.is_finite() { pc } else { 0.0 }).clamp(0.0, 4.0)
+    f32::from_bits(v as u32).clamp(0.0, 4.0)
 }
 
 /// The merge kernels over `grid`: the upscaler's output `t0`, the TAA's output `t1`, the

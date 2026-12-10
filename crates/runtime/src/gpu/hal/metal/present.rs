@@ -132,11 +132,13 @@ struct Args {
     taps: [u32; 2],
     /// Re-encode to sRGB (an sRGB source sampled with decode).
     srgb: u32,
-    pad: [u32; 3],
+    /// The PC tab's Sharpness (`present::SHARPEN`; 0: off), at the size shown.
+    sharpen: f32,
+    pad: [u32; 2],
 }
 
 const SHADERS: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
-struct Args { float2 footprint; uint2 taps; uint srgb; };\n\
+struct Args { float2 footprint; uint2 taps; uint srgb; float sharpen; };\n\
 struct VOut { float4 pos [[position]]; float2 uv; };\n\
 vertex VOut present_vs(uint vid [[vertex_id]]) {\n\
     float2 p = float2((vid << 1) & 2, vid & 2);\n\
@@ -160,6 +162,20 @@ fragment float4 present_fs(VOut i [[stage_in]], texture2d<float> t [[texture(0)]
             for (uint x = 0; x < a.taps.x; x++)\n\
                 c += t.sample(s, start + step * float2(x, y));\n\
         c /= float(a.taps.x * a.taps.y);\n\
+    }\n\
+    if (a.sharpen > 0.0 && a.taps.x <= 1u && a.taps.y <= 1u) {\n\
+        // The PC tab's Sharpness at the size shown (as the Vulkan presenter's pass): the pixel\n\
+        // moved from its four neighbours' mean, within its 3x3 neighbourhood's range.\n\
+        float2 d = a.footprint / float2(t.get_width(), t.get_height());\n\
+        float3 lo = c.rgb, hi = c.rgb, sum = 0.0;\n\
+        for (int y = -1; y <= 1; y++)\n\
+            for (int x = -1; x <= 1; x++) {\n\
+                if (x == 0 && y == 0) continue;\n\
+                float3 v = t.sample(s, i.uv + d * float2(x, y)).rgb;\n\
+                lo = min(lo, v); hi = max(hi, v);\n\
+                if (x == 0 || y == 0) sum += v;\n\
+            }\n\
+        c.rgb = clamp(c.rgb + a.sharpen * (c.rgb - sum * 0.25), lo, hi);\n\
     }\n\
     if (a.srgb != 0u) c.rgb = encode_srgb(c.rgb);\n\
     return c;\n\
@@ -214,7 +230,9 @@ fn args(sw: u32, sh: u32, w: u32, h: u32, srgb: bool) -> Args {
     let fp = [sw as f32 / w.max(1) as f32, sh as f32 / h.max(1) as f32];
     // Bilinear up to 2:1 down; beyond, enough taps that none is more than a texel apart.
     let taps = fp.map(|r| if r <= 2.0 { 1 } else { (r.ceil() as u32).min(16) });
-    Args { footprint: fp, taps, srgb: srgb as u32, pad: [0; 3] }
+    let sharpen = f32::from_bits(crate::gpu::present::SHARPEN.load(std::sync::atomic::Ordering::Relaxed));
+    let sharpen = if sharpen.is_finite() { sharpen.clamp(0.0, 4.0) } else { 0.0 };
+    Args { footprint: fp, taps, srgb: srgb as u32, sharpen, pad: [0; 2] }
 }
 
 /// Records, in `cb`, `src` scaled into `dst` at `rect` (x, y, w, h) with black around it, after
