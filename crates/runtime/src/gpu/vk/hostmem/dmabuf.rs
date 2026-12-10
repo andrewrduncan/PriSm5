@@ -116,11 +116,13 @@ fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
 
 /// Chunk size (`DS_DMABUF_CHUNK_MIB`, a power of two of 4-1024 MiB; 0: one dma-buf per window).
 /// Every page of a chunk with a window in it is pinned, so larger chunks mean fewer buffers in
-/// each submission and more pinned memory.
+/// each submission and more pinned memory. 256 since 2026-12-10: against 64 the list went from
+/// 260 to 188 buffers, the kernel's time a submission from 57 to 41 us and the driver's submit
+/// thread from 49% to 35% of a core, at the same fps and RSS (RX 9070 XT, 4K uncapped).
 pub fn chunk_bytes() -> u64 {
     static C: OnceLock<u64> = OnceLock::new();
     *C.get_or_init(|| {
-        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64);
+        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
         if mib == 0 || !mib.is_power_of_two() || !(4..=1024).contains(&mib) {
             if mib != 0 {
                 crate::warn!("gpu: DS_DMABUF_CHUNK_MIB={mib} is not a power of two of 4-1024: one dma-buf per import window");
