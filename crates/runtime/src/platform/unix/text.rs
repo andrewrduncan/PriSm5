@@ -15,18 +15,31 @@ fn font() -> Option<&'static fontdue::Font> {
                     .success()
                     .then(|| std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
             })
+            .or_else(|| {
+                // Common sans fonts where `fc-match` is missing (macOS has no fontconfig).
+                [
+                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                    "/System/Library/Fonts/Supplemental/Arial.ttf",
+                    "/System/Library/Fonts/Supplemental/Verdana.ttf",
+                ]
+                .iter()
+                .map(std::path::PathBuf::from)
+                .find(|p| p.is_file())
+            })
             .unwrap_or_else(|| "/usr/share/fonts/TTF/DejaVuSans.ttf".into());
         match std::fs::read(&path)
             .ok()
             .and_then(|data| fontdue::Font::from_bytes(data, fontdue::FontSettings::default()).ok())
         {
             Some(f) => {
-                crate::info!("Linux overlay font: {}", path.display());
+                crate::info!("overlay font: {}", path.display());
                 Some(f)
             }
             None => {
                 crate::warn!(
-                    "Linux overlay font unavailable: {}; set DS_LINUX_FONT to a TTF/OTF file",
+                    "overlay font unavailable: {}; set DS_LINUX_FONT to a TTF/OTF file",
                     path.display()
                 );
                 None

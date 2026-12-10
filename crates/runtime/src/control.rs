@@ -88,7 +88,7 @@ pub fn run_line(line: &str) -> Result<Vec<String>, (String, Vec<String>)> {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "pointer", "uinodes", "uistack",
-    "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "eqbias", "find", "fmat", "note", "camdump",
+    "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "mousemove", "mouse", "wheel", "capture", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "vslist", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
@@ -286,6 +286,13 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // Text for a pending system IME dialog (e.g. the character name).
                 let text = line.trim_start().strip_prefix("ime").unwrap_or("").trim().to_string();
                 *hle::libs::ime_dialog::CONTROL_TEXT.lock() = Some(text);
+                Ok(())
+            }
+            "overlay" => {
+                // Tests: `overlay test on|off` shows a sample system-dialog box over the picture.
+                let on = line.split_whitespace().nth(2) != Some("off");
+                crate::overlay::TEST.store(on, std::sync::atomic::Ordering::Relaxed);
+                info!("overlay test: the sample box {}", if on { "shown" } else { "hidden" });
                 Ok(())
             }
             "eqbias" => {
