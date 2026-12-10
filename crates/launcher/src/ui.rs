@@ -253,12 +253,5 @@ pub fn open_url(u: &str) {
 
 /// A path for one line of a page (its middle left out when long).
 pub fn short(p: &std::path::Path, max: usize) -> String {
-    let s = p.display().to_string();
-    let c: Vec<char> = s.chars().collect();
-    if c.len() <= max {
-        return s;
-    }
-    let head = max / 3;
-    let tail = max - head - 3;
-    format!("{}...{}", c[..head].iter().collect::<String>(), c[c.len() - tail..].iter().collect::<String>())
+    setup_core::short(p, max)
 }

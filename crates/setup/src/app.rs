@@ -1,0 +1,190 @@
+//! The window: the pages on the left, the chosen page, and the bar with Open logs and Play.
+
+use crate::game_page::GamePage;
+use dsconfig::paths::Paths;
+use eframe::egui;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Game,
+    Settings,
+    Shaders,
+    Saves,
+}
+
+impl Page {
+    const ALL: [Page; 4] = [Page::Game, Page::Settings, Page::Shaders, Page::Saves];
+
+    fn name(self) -> &'static str {
+        match self {
+            Page::Game => "Game",
+            Page::Settings => "Settings",
+            Page::Shaders => "Shaders",
+            Page::Saves => "Saves",
+        }
+    }
+}
+
+/// The game started from here: its exit code once it has ended.
+struct Running {
+    exit: Arc<Mutex<Option<i32>>>,
+}
+
+pub struct App {
+    pub paths: Paths,
+    page: Page,
+    pub game: GamePage,
+    pub pc: setup_core::pc::Pc,
+    /// One line under the page: what just happened.
+    pub status: String,
+    running: Option<Running>,
+    /// `--shot <file>`: the window written there after a few frames, then closed.
+    shot: Option<PathBuf>,
+    frames: u32,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> App {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let paths = Paths::current();
+        let pc = setup_core::pc::read();
+        let game = GamePage::new(&paths, &cc.egui_ctx);
+        App { paths, page: Page::Game, game, pc, status: String::new(), running: None, shot, frames: 0 }
+    }
+
+    fn play(&mut self) {
+        let Some(app_dir) = self.game.checked().and_then(|c| c.app()) else { return };
+        let exe = setup_core::launch::game_program(&self.paths);
+        if !exe.is_file() {
+            self.status = format!("{} was not found next to the setup app.", dsconfig::paths::GAME_EXE);
+            return;
+        }
+        setup_core::launch::raise_open_files();
+        let safe = self.game.safe_mode;
+        match setup_core::launch::command(&self.paths, &app_dir, safe).spawn() {
+            Ok(mut child) => {
+                let exit = Arc::new(Mutex::new(None));
+                let (e2, ctx) = (exit.clone(), self.game.ctx.clone());
+                std::thread::spawn(move || {
+                    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+                    *e2.lock().unwrap() = Some(code);
+                    ctx.request_repaint();
+                });
+                self.running = Some(Running { exit });
+                if safe {
+                    self.game.safe_mode = false;
+                }
+                self.status = if safe { "The game runs in safe mode.".into() } else { "The game runs.".into() };
+            }
+            Err(e) => self.status = format!("Could not start {}: {e}", exe.display()),
+        }
+    }
+
+    /// The game's end: what its log's last errors say when it stopped with one.
+    fn poll_game(&mut self) {
+        let Some(code) = self.running.as_ref().and_then(|r| *r.exit.lock().unwrap()) else { return };
+        self.running = None;
+        let _ = std::fs::remove_file(self.paths.running_marker());
+        self.status = if code == 0 {
+            String::new()
+        } else {
+            let errs = setup_core::logs::newest(&self.paths).map(|d| setup_core::logs::last_errors(&d)).unwrap_or_default();
+            if errs.is_empty() { format!("The game stopped with an error ({code}). Open logs shows its log.") } else { format!("The game stopped: {}", errs.join(" / ")) }
+        };
+    }
+
+    fn open_logs(&mut self) {
+        let r = match setup_core::logs::newest(&self.paths) {
+            Some(d) => setup_core::open::reveal(&d),
+            None => {
+                let _ = std::fs::create_dir_all(self.paths.logs());
+                setup_core::open::open(self.paths.logs())
+            }
+        };
+        if let Err(e) = r {
+            self.status = format!("Could not open the logs ({e}).");
+        }
+    }
+
+    fn take_shot(&mut self, ctx: &egui::Context) {
+        // (A few frames after the game's check: the first ones lay the page out.)
+        if self.game.busy() {
+            return;
+        }
+        self.frames += 1;
+        if self.frames != 5 {
+            return;
+        }
+        let Some(file) = self.shot.clone() else { return };
+        let ctx2 = ctx.clone();
+        ctx.request_screenshot(move |img| {
+            let [w, h] = img.resolution();
+            let rgb: Vec<u8> = img.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
+            if let Err(e) = std::fs::write(&file, setup_core::png::rgb(w as u32, h as u32, &rgb)) {
+                eprintln!("{}: {e}", file.display());
+            }
+            ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if let Some(s) = self.game.poll() {
+            self.status = s;
+        }
+        self.poll_game();
+        if self.shot.is_some() {
+            self.take_shot(&ctx);
+            ctx.request_repaint();
+        }
+
+        egui::Panel::left("pages").resizable(false).exact_size(140.0).show(ui, |ui| {
+            ui.add_space(12.0);
+            ui.heading("Regaliant");
+            ui.label(egui::RichText::new(format!("version {}", crate::VERSION)).small().weak());
+            ui.add_space(16.0);
+            for p in Page::ALL {
+                // (The Game page marked while no game passed its check.)
+                let mark = if p == Page::Game && !self.game.ok() && !self.game.busy() { "  (to do)" } else { "" };
+                if ui.selectable_label(self.page == p, format!("{}{mark}", p.name())).clicked() {
+                    self.page = p;
+                }
+            }
+        });
+
+        egui::Panel::bottom("bar").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let playing = self.running.is_some();
+                // (The game's program ships beside this app: missing in a build of the app alone.)
+                let program = setup_core::launch::game_program(&self.paths).is_file();
+                let can_play = program && self.game.ok() && !self.game.busy() && !playing;
+                let mut play = ui.add_enabled(can_play, egui::Button::new(egui::RichText::new(if playing { "Playing..." } else { "Play" }).strong()).min_size(egui::vec2(96.0, 30.0)));
+                if !program {
+                    play = play.on_disabled_hover_text(format!("The game's program ({}) is not beside the setup app.", dsconfig::paths::GAME_EXE));
+                }
+                if play.clicked() {
+                    self.play();
+                }
+                if ui.button("Open logs").clicked() {
+                    self.open_logs();
+                }
+                ui.label(&self.status);
+            });
+            ui.add_space(6.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| match self.page {
+                Page::Game => crate::game_page::show(self, ui),
+                Page::Settings => crate::pages::settings(self, ui),
+                Page::Shaders => crate::pages::shaders(self, ui),
+                Page::Saves => crate::pages::saves(self, ui),
+            });
+        });
+    }
+}

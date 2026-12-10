@@ -88,7 +88,7 @@ pub fn build(app: &mut App) {
         crate::shaders::log(app, &format!("this PC: {}", pc.replace('\n', " | ")));
     }
     if dir.is_empty() {
-        unsafe { ui::set_text(h(app.game.status), "Choose the game's folder or its .zar archive: the PS5 game Demon's Souls (PPSA01341 or PPSA01342), version 01.007.000, with its executable decrypted.") };
+        unsafe { ui::set_text(h(app.game.status), setup_core::game::PROMPT) };
         app.game.ok = false;
     } else {
         check(app, Path::new(&dir), false);
@@ -127,57 +127,32 @@ fn pc_text() -> String {
         }
         Err(e) => lines.push(e),
     }
-    let mem = sys::memory();
-    lines.push(format!("Memory: {}. Processor: {} threads.", sys::gb(mem), sys::threads()));
-    // (The card reads the game's memory through Windows' graphics share of it, about half the
-    // installed memory. A 16 GB PC simulated on the tested one: on 2026-11-22 afternoon the game
-    // froze at the first level load and lost its graphics device; since that night's eviction
-    // and write-back fallback it played every tested level, a first session as fast as with
-    // room.)
-    if mem < 15 << 30 {
-        lines.push("The game needs 16 GB of memory. It may stop when memory runs out.".into());
-    } else if mem < 24 << 30 {
-        lines.push("16 GB of memory has not been tested on a real PC. 32 GB is recommended.".into());
-        lines.push("Keep Windows' page file on automatic and about 30 GB free on the system drive.".into());
-    } else if mem < 30 << 30 {
-        lines.push("Keep Windows' page file on automatic and about 30 GB free on the system drive.".into());
-    }
-    if sys::threads() < 8 {
-        lines.push("The game was tested with at least 6 processor cores. It may run slowly here.".into());
-    }
+    let pc = setup_core::pc::read();
+    lines.push(format!("Memory: {}. Processor: {} threads.", sys::gb(pc.memory), pc.threads));
+    // (The thresholds' measurements: the card reads the game's memory through Windows' graphics
+    // share of it, about half the installed memory. A 16 GB PC simulated on the tested one: on
+    // 2026-11-22 afternoon the game froze at the first level load and lost its graphics device;
+    // since that night's eviction and write-back fallback it played every tested level, a first
+    // session as fast as with room. The lines themselves: `setup_core::pc::advice`, shared with
+    // the setup app.)
+    lines.extend(setup_core::pc::advice(&pc));
     lines.join("\n")
 }
 
 /// Checks the folder or archive; once it passes (and `keep`), game.txt takes it.
 pub fn check(app: &mut App, dir: &Path, keep: bool) {
-    let (ok, text) = match dsconfig::game::check(dir) {
-        Ok(g) => {
-            if keep {
-                if let Err(e) = app.paths.set_game(&g.app) {
-                    app.set_status(&format!("Could not save the game folder: {e}"));
-                }
+    // (The check and its words: `setup_core::game`, shared with the setup app.)
+    let c = setup_core::game::check(dir);
+    if keep {
+        if let Ok(g) = &c.game {
+            if let Err(e) = app.paths.set_game(&g.app) {
+                app.set_status(&format!("Could not save the game folder: {e}"));
             }
-            let what = if g.source.is_archive() { "Found in the archive" } else { "Found in" };
-            let mut t = format!("Demon's Souls {} is ready.\n{what} {}.", g.version, ui::short(&g.app, 90));
-            match dsconfig::game::release_region(&g.id) {
-                Some(region) => t.push_str(&format!("\nThe release for {region} ({}).", g.id)),
-                None => t.push_str(&format!("\nThis is the {} release. The port was made for PPSA01341 and PPSA01342.", g.id)),
-            }
-            match dsconfig::game::tested_executable(&g) {
-                Ok(true) => {}
-                Ok(false) => t.push_str("\nIts executable differs from the one this port was tested with. It may not work."),
-                Err(e) => t.push_str(&format!("\nIts executable could not be read ({e}).")),
-            }
-            app.game.folder = (!g.source.is_archive()).then(|| g.app.clone());
-            app.game.id = Some(g.id.clone());
-            (true, t)
         }
-        Err(e) => {
-            app.game.folder = None;
-            app.game.id = None;
-            (false, e.to_string())
-        }
-    };
+    }
+    app.game.folder = c.folder().map(Path::to_path_buf);
+    app.game.id = c.id().map(str::to_string);
+    let (ok, text) = (c.ok(), c.text);
     app.game.ok = ok;
     app.game.text = text.clone();
     unsafe { ui::set_text(h(app.game.status), &text) };

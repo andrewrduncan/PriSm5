@@ -20,6 +20,8 @@ ed25519-compact = { version = "2.6", default-features = false, features = ["std"
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
+# The launcher's logic shared with the setup app (only the Windows launcher is more than a stub).
+setup-core = { path = "../setup-core" }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Com",

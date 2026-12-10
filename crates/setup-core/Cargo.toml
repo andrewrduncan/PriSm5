@@ -1,0 +1,20 @@
+[package]
+name = "setup-core"
+version.workspace = true
+description = "Regaliant's setup logic without a user interface: the game folder's check and its summary, what this computer brings, the logs, the game's start. Shared by the setup app (crates/setup) and the Windows launcher"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "setup_core"
+
+[dependencies]
+dsconfig = { path = "../dsconfig" }
+miniz_oxide = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
