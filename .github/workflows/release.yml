@@ -37,7 +37,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Rust (stable)
@@ -55,7 +55,7 @@ jobs:
           cargo build --locked --profile dist --target x86_64-pc-windows-msvc -p setup
           ver=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           cp target/x86_64-pc-windows-msvc/dist/regaliant-setup.exe "dist/regaliant-setup-$ver-windows-preview.exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: |
@@ -67,7 +67,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Rust (stable)
@@ -78,7 +78,7 @@ jobs:
         run: |
           if [ "$IS_TAG" = true ]; then scripts/package-unix.sh linux --profile dist
           else scripts/package-unix.sh linux --lenient-notices; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: dist/Regaliant-*-linux-x86_64.tar.gz
@@ -97,7 +97,7 @@ jobs:
       # (The Mac mini is shared with development: fewer parallel compiles, less memory.)
       CARGO_BUILD_JOBS: '6'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           clean: true
@@ -109,7 +109,7 @@ jobs:
         run: |
           if [ "$IS_TAG" = true ]; then scripts/package-unix.sh macos --profile dist
           else scripts/package-unix.sh macos --lenient-notices; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: dist/Regaliant-*-macos.dmg
@@ -126,7 +126,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: packages
           merge-multiple: true
