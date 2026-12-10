@@ -185,7 +185,7 @@ fn path() -> std::path::PathBuf {
                 .unwrap()
                 .parent()
                 .unwrap()
-                .join("upscalers/libregaliant_fsrfg.so")
+                .join("upscalers/libprism5_fsrfg.so")
         })
 }
 #[repr(C)]
@@ -261,15 +261,15 @@ fn api() -> Result<&'static Api, String> {
                 Ok(p)
             }
         };
-        let abi: unsafe extern "C" fn() -> u32 = std::mem::transmute(sym(c"regaliant_fsrfg_abi")?);
+        let abi: unsafe extern "C" fn() -> u32 = std::mem::transmute(sym(c"prism5_fsrfg_abi")?);
         if abi() != 2 {
             return Err("FSR3 bridge ABI mismatch".into());
         }
         crate::info!("FSR3 native bridge loaded: {}", path().display());
         Ok(Api {
-            create: std::mem::transmute(sym(c"regaliant_fsrfg_create")?),
-            dispatch: std::mem::transmute(sym(c"regaliant_fsrfg_dispatch")?),
-            destroy: std::mem::transmute(sym(c"regaliant_fsrfg_destroy")?),
+            create: std::mem::transmute(sym(c"prism5_fsrfg_create")?),
+            dispatch: std::mem::transmute(sym(c"prism5_fsrfg_dispatch")?),
+            destroy: std::mem::transmute(sym(c"prism5_fsrfg_destroy")?),
         })
     })
     .as_ref()

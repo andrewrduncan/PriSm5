@@ -183,7 +183,7 @@ fn run() -> Result<(), String> {
     if relay {
         if run_seconds.is_none() { return Err("--relay-newgame/--relay-continue requires --run-seconds".into()); }
         // Before any worker starts. Reuse the Windows self-play's title text and name hook.
-        unsafe { std::env::set_var("DS_TEXT_HOOK", "86d2ee:r13+8*:r13+10*"); std::env::set_var("DS_IME_TEXT", "Regaliant"); }
+        unsafe { std::env::set_var("DS_TEXT_HOOK", "86d2ee:r13+8*:r13+10*"); std::env::set_var("DS_IME_TEXT", "PriSm5"); }
         input::SYSTEM_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let app = app.ok_or("--app <game-folder> is required")?;
@@ -230,8 +230,9 @@ fn run() -> Result<(), String> {
     RUN_DIR.set(run_dir.clone()).ok();
     std::fs::write(cache.join("active-pid"), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
     log::set_thread_name("linux-bootstrap");
-    info!("Regaliant Linux native bootstrap; game {} {}; read-only {}", game.id, game.version, game.app.display());
+    info!("PriSm5 Linux native bootstrap; game {} {}; read-only {}", game.id, game.version, game.app.display());
     info!("output: {}; user data: {}", run_dir.display(), user.display());
+    for note in dsconfig::paths::migrations() { info!("data folder: {note}"); }
     info!("Linux shared renderer: offscreen={offscreen} headless={headless} load_only={load_only}");
     std::panic::set_hook(Box::new(|p| {
         eprintln!("FATAL Linux runtime panic: {p}\n{}", std::backtrace::Backtrace::force_capture());
@@ -282,7 +283,7 @@ fn run() -> Result<(), String> {
         // Windows captures; they never acquire a hidden Wayland swapchain image.
         crate::gpu::hal::init()?;
         start_freeze_watch();
-        if !offscreen { gpu::present::init("Regaliant - Demon's Souls")?; }
+        if !offscreen { gpu::present::init("PriSm5 - Demon's Souls")?; }
         else {
             #[cfg(gpu_vulkan)]
             {
@@ -600,7 +601,7 @@ pub fn hung(why:&str,code:i32)->!{
 mod linux_shutdown_tests {
     #[test]
     fn process_lifetime_workers_skip_dso_teardown() {
-        if std::env::var_os("REGALIANT_SHUTDOWN_TEST").is_some() {
+        if std::env::var_os("PRISM5_SHUTDOWN_TEST").is_some() {
             extern "C" fn unsafe_teardown() { unsafe { libc::_exit(99) } }
             assert_eq!(unsafe { libc::atexit(unsafe_teardown) }, 0);
             std::thread::spawn(|| loop { std::thread::park(); });
@@ -608,7 +609,7 @@ mod linux_shutdown_tests {
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "linux_shutdown_tests::process_lifetime_workers_skip_dso_teardown", "--nocapture"])
-            .env("REGALIANT_SHUTDOWN_TEST", "1").output().unwrap();
+            .env("PRISM5_SHUTDOWN_TEST", "1").output().unwrap();
         assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     }
 }

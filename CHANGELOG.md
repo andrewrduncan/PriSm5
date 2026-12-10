@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- The project is renamed PriSm5 (it began as a fork of Regaliant). Settings, saves and prepared
+  shaders move from the Regaliant folders to the PriSm5 ones on the first start.
+- The port no longer adds content to the game: the PC tab in the game's SETTINGS screen, the
+  trophy pop-up and the added menu items are gone (docs/content-policy.md). Wide screens show
+  16:9 with bars.
+- Fullscreen also toggles with ⌘F (macOS) and Ctrl+F.
+- The launcher's update check is off until PriSm5's releases have a signing key of their own.
+
 ## 0.1.10
 
 - The US release (PPSA01342, version 1.07) is supported.

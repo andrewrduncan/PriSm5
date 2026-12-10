@@ -52,7 +52,7 @@ impl Frontend {
         let video = sdl.video().map_err(|e| e.to_string())?;
         // SDL's default selects the available compositor backend; SDL_VIDEO_DRIVER can force
         // wayland or x11. No protocol code, mouse grab or focus request lives in this backend.
-        let mut builder = video.window("Regaliant — Linux bootstrap", 1280, 720);
+        let mut builder = video.window("PriSm5 — Linux bootstrap", 1280, 720);
         builder.vulkan().resizable().high_pixel_density();
         if hidden { builder.hidden(); }
         let window = builder.build().map_err(|e| e.to_string())?;
@@ -60,7 +60,7 @@ impl Frontend {
             .map(|s| std::ffi::CString::new(s.as_str()).unwrap()).collect();
         let names: Vec<_> = extensions.iter().map(|s| s.as_ptr()).collect();
         let entry = unsafe { ash::Entry::load() }.map_err(|e| e.to_string())?;
-        let app = vk::ApplicationInfo::default().application_name(c"Regaliant").api_version(vk::API_VERSION_1_3);
+        let app = vk::ApplicationInfo::default().application_name(c"PriSm5").api_version(vk::API_VERSION_1_3);
         let info = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&names);
         let instance = unsafe { entry.create_instance(&info, None) }.map_err(|e| format!("Vulkan instance: {e:?}"))?;
         let surface = match unsafe { window.vulkan_create_surface(instance.handle()) } {

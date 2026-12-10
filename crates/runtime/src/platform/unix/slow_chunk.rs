@@ -308,10 +308,10 @@ mod tests {
     #[test]
     fn slow_chunk_samples_live_wait_once_and_discards_late_signal() {
         const TEST: &str = "platform::hang::slow_chunk::tests::slow_chunk_samples_live_wait_once_and_discards_late_signal";
-        if std::env::var_os("REGALIANT_CHUNK_TEST").is_none() {
+        if std::env::var_os("PRISM5_CHUNK_TEST").is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
-                .env("REGALIANT_CHUNK_TEST", "1")
+                .env("PRISM5_CHUNK_TEST", "1")
                 .env("DS_SLOW_CHUNK_MS", "15")
                 .output()
                 .unwrap();

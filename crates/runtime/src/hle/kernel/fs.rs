@@ -1041,7 +1041,7 @@ mod linux_tests {
     use super::*;
     #[test]
     fn read_only_mount_blocks_all_mutations_and_resolves_case() {
-        let dir = std::env::temp_dir().join(format!("regaliant-vfs-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("prism5-vfs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Asset.BIN"), b"untouched").unwrap();
         mount("/test-read-only", vec![dir.clone()], false);
@@ -1067,17 +1067,17 @@ mod archive_tests {
     #[test]
     fn mounted_archive_reads_and_refuses_writes() {
         // The VFS and tracking tables are process-wide; exercise them in an isolated test child.
-        if std::env::var_os("REGALIANT_ARCHIVE_VFS_TEST").is_none() {
+        if std::env::var_os("PRISM5_ARCHIVE_VFS_TEST").is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "hle::kernel::fs::archive_tests::mounted_archive_reads_and_refuses_writes", "--nocapture"])
-                .env("REGALIANT_ARCHIVE_VFS_TEST", "1").output().unwrap();
+                .env("PRISM5_ARCHIVE_VFS_TEST", "1").output().unwrap();
             assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
         }
         use super::*;
         const O_RDONLY: i32 = 0;
         crate::hle::kernel::time::init();
-        let root = std::env::temp_dir().join(format!("regaliant-vfs-zar-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-vfs-zar-{}", std::process::id()));
         let source = root.join("source");
         std::fs::create_dir_all(source.join("Textures")).unwrap();
         let bytes: Vec<u8> = (0..160_000).map(|i| (i * 31) as u8).collect();

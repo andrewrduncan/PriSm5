@@ -452,7 +452,7 @@ pub fn player_error(text: &str) {
     }
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
     let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (t, m) = (w("Regaliant"), w(text));
+    let (t, m) = (w("PriSm5"), w(text));
     unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) };
 }
 
@@ -625,7 +625,7 @@ fn single_instance(cfg: &Config) {
 fn instance_name(cfg: &Config) -> Vec<u16> {
     let user = prepplay::player_user().unwrap_or(&cfg.paths.user);
     let key: String = user.display().to_string().chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
-    format!("Local\\Regaliant_{key}").encode_utf16().chain(std::iter::once(0)).collect()
+    format!("Local\\PriSm5_{key}").encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// A shader preparation step seems to run (its progress file written in the last 2 minutes): its
@@ -879,7 +879,8 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     log::TRACE_HLE.store(cfg.trace, std::sync::atomic::Ordering::Relaxed);
     hle::LENIENT_IMPORTS.store(cfg.lenient, std::sync::atomic::Ordering::Relaxed);
-    info!("Regaliant {} (build {}) | run dir {} | TLS slot {} | host heap: {} | guest write watch: {}", env!("REGALIANT_VERSION"), build_id(), cfg.run_dir.display(), slot, heap::name(), mem::write_watch_state());
+    info!("PriSm5 {} (build {}) | run dir {} | TLS slot {} | host heap: {} | guest write watch: {}", env!("PRISM5_VERSION"), build_id(), cfg.run_dir.display(), slot, heap::name(), mem::write_watch_state());
+    for note in dsconfig::paths::migrations() { info!("data folder: {note}"); }
     info!("start: {}", system_line());
     // (Windows of the guest range other memory of the process held at its reservation, issue #15.)
     mem::note_host_holes();
@@ -955,7 +956,7 @@ This happens when other software takes that range. Restart the PC and try again.
         // (This program's version first: the launcher compares it with its own, a new version's
         // files unpacked over a game still running would leave the old game beside the new
         // launcher.)
-        println!("version = {}", std::env::var("DS_SIM_VERSION").unwrap_or_else(|_| env!("REGALIANT_VERSION").to_string()));
+        println!("version = {}", std::env::var("DS_SIM_VERSION").unwrap_or_else(|_| env!("PRISM5_VERSION").to_string()));
         // (`DS_SIM_CHECK_DELAY_S=<s>`, a test of a slow PC's check: the answer that many seconds
         // later, the process and its session lock held meanwhile, as the other PC's 50 s check
         // held them. Under the 60 s watch above.)
@@ -1028,7 +1029,7 @@ This happens when other software takes that range. Restart the PC and try again.
         (None, None) => gpu::pcache::set_dir(cache_root.join("pipelines")),
     }
     if !cfg.headless {
-        if let Err(e) = gpu::vk::present::init("Regaliant - Demon's Souls") {
+        if let Err(e) = gpu::vk::present::init("PriSm5 - Demon's Souls") {
             warn!("no presentation window: {e}");
         }
     }

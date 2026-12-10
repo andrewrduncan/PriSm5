@@ -21,7 +21,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: Regaliant version
+      label: PriSm5 version
       description: Shown in the launcher's title bar.
       placeholder: "0.1.0"
     validations:

@@ -9,26 +9,64 @@
 //! - Portable (`portable.txt` beside the executable, or `DSPORT_HOME=<folder>`): everything in
 //!   `<exe folder>\user` (or that folder).
 //! - Installed (anything else): settings, key bindings, saves and their backups in
-//!   `%APPDATA%\Regaliant`; logs, prepared shaders and the game's own runtime folders in
-//!   `%LOCALAPPDATA%\Regaliant`, or in `<folder>\Regaliant` when `cache-folder.txt` in the
+//!   `%APPDATA%\PriSm5`; logs, prepared shaders and the game's own runtime folders in
+//!   `%LOCALAPPDATA%\PriSm5`, or in `<folder>\PriSm5` when `cache-folder.txt` in the
 //!   settings folder names another folder (the launcher's Move, issue #41: `folder = <path>`).
 //!   The launcher hands the folder it resolved to the processes it starts (`DSPORT_CACHE`); a
 //!   named folder that is not there is reported (`cache_problem`), never replaced in silence.
 
 use std::path::{Path, PathBuf};
 
-/// The folder name under `%APPDATA%` and `%LOCALAPPDATA%`.
-pub const APP_FOLDER: &str = "Regaliant";
+/// The folder name under `%APPDATA%` and `%LOCALAPPDATA%` (and the XDG folders).
+pub const APP_FOLDER: &str = "PriSm5";
+/// The folder's name before the project was renamed PriSm5 (2026-12-10): `app_dir` moves it.
+pub const LEGACY_APP_FOLDER: &str = "Regaliant";
+
+static MIGRATIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// What `app_dir` moved or could not move this run, for the program's log.
+pub fn migrations() -> Vec<String> {
+    MIGRATIONS.lock().map(|m| m.clone()).unwrap_or_default()
+}
+
+/// `base`'s PriSm5 folder. When it is not there and the folder of the project's former name
+/// (`LEGACY_APP_FOLDER`: settings, saves, prepared shaders, logs) is, that folder is renamed to it
+/// first, in one step on the same drive, so no file is left half-copied; if the rename fails the
+/// former folder is used as it is.
+pub fn app_dir(base: &Path) -> PathBuf {
+    let new = base.join(APP_FOLDER);
+    let old = base.join(LEGACY_APP_FOLDER);
+    if new.exists() || !old.is_dir() {
+        return new;
+    }
+    // (Tests move only folders of their own under the temp folder, never a real one: the tests'
+    // resolution of the real HOME's folders moved them on 2026-12-10.)
+    if cfg!(test) && !base.starts_with(std::env::temp_dir()) {
+        return new;
+    }
+    let note = match std::fs::rename(&old, &new) {
+        Ok(()) => format!("moved {} to {} (the project's new name)", old.display(), new.display()),
+        // (Another of our programs moved it a moment before.)
+        Err(_) if new.is_dir() => return new,
+        Err(e) => {
+            let note = format!("could not move {} to {} ({e}); using it where it is", old.display(), new.display());
+            if let Ok(mut m) = MIGRATIONS.lock() { m.push(note); }
+            return old;
+        }
+    };
+    if let Ok(mut m) = MIGRATIONS.lock() { m.push(note); }
+    new
+}
 pub const PORTABLE_MARKER: &str = "portable.txt";
 /// The file in the installed layout's settings folder naming another folder for prepared shaders,
 /// logs and the game's runtime folders (issue #41): a line `folder = <absolute path>`, `#` lines
-/// comments; Regaliant keeps its files in its own `Regaliant` folder there.
+/// comments; PriSm5 keeps its files in its own `PriSm5` folder there.
 pub const CACHE_POINTER: &str = "cache-folder.txt";
 /// The folder the launcher resolved for prepared shaders and logs, handed to the processes it
 /// starts (one answer for all of them, read before `CACHE_POINTER`).
 pub const CACHE_ENV: &str = "DSPORT_CACHE";
 
-/// The folder `CACHE_POINTER` in `user` names, with Regaliant's own folder in it: Ok(None) without
+/// The folder `CACHE_POINTER` in `user` names, with PriSm5's own folder in it: Ok(None) without
 /// the file, Err(why) when the file names no usable folder (no `folder =` line, a relative path).
 pub fn read_cache_pointer(user: &Path) -> Result<Option<PathBuf>, String> {
     let file = user.join(CACHE_POINTER);
@@ -51,17 +89,17 @@ pub fn read_cache_pointer(user: &Path) -> Result<Option<PathBuf>, String> {
         if value.is_empty() || !p.is_absolute() {
             return Err(format!("{} names the folder \"{value}\", which is not a full path such as D:\\Games.", file.display()));
         }
-        return Ok(Some(p.join(APP_FOLDER)));
+        return Ok(Some(app_dir(&p)));
     }
     Err(format!("{} names no folder. It needs a line such as \"folder = D:\\Games\".", file.display()))
 }
 
-/// Records `folder` (the chosen one, Regaliant's own folder inside it) as the folder for prepared
+/// Records `folder` (the chosen one, PriSm5's own folder inside it) as the folder for prepared
 /// shaders and logs.
 pub fn write_cache_pointer(user: &Path, folder: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(user)?;
     let text = format!(
-        "# Where Regaliant keeps its prepared shaders, logs and the game's runtime folders\r\n# (the launcher's Move on the Shaders page; its files are in a Regaliant folder there).\r\nfolder = {}\r\n",
+        "# Where PriSm5 keeps its prepared shaders, logs and the game's runtime folders\r\n# (the launcher's Move on the Shaders page; its files are in a PriSm5 folder there).\r\nfolder = {}\r\n",
         folder.display()
     );
     std::fs::write(user.join(CACHE_POINTER), text)
@@ -77,17 +115,17 @@ pub fn clear_cache_pointer(user: &Path) -> std::io::Result<()> {
 /// The runtime's and the launcher's file names as shipped (the package names the development
 /// build's runtime, `GAME_EXE_DEV`, `GAME_EXE`).
 #[cfg(windows)]
-pub const GAME_EXE: &str = "regaliant.exe";
+pub const GAME_EXE: &str = "prism5.exe";
 #[cfg(unix)]
-pub const GAME_EXE: &str = "regaliant";
+pub const GAME_EXE: &str = "prism5";
 #[cfg(windows)]
 pub const GAME_EXE_DEV: &str = "dsport.exe";
 #[cfg(unix)]
 pub const GAME_EXE_DEV: &str = "dsport";
 #[cfg(windows)]
-pub const LAUNCHER_EXE: &str = "regaliant-launcher.exe";
+pub const LAUNCHER_EXE: &str = "prism5-launcher.exe";
 #[cfg(unix)]
-pub const LAUNCHER_EXE: &str = "regaliant-launcher";
+pub const LAUNCHER_EXE: &str = "prism5-launcher";
 
 /// The runtime in the folder `dir` (the launcher's): `GAME_EXE`, or in a development build's
 /// output folder `GAME_EXE_DEV`.
@@ -159,7 +197,7 @@ impl Paths {
     #[cfg(windows)]
     pub fn installed(exe_dir: &Path) -> Paths {
         let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_else(|| exe_dir.to_path_buf());
-        let user = env_dir("APPDATA").join(APP_FOLDER);
+        let user = app_dir(&env_dir("APPDATA"));
         let cache = match std::env::var_os(CACHE_ENV).filter(|v| !v.is_empty()) {
             Some(d) => PathBuf::from(d),
             None => match read_cache_pointer(&user) {
@@ -173,14 +211,14 @@ impl Paths {
     /// The installed layout's default cache folder.
     #[cfg(windows)]
     pub fn default_cache() -> PathBuf {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join(APP_FOLDER)
+        app_dir(&std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default())
     }
 
     /// The installed layout's default cache folder (XDG).
     #[cfg(unix)]
     pub fn default_cache() -> PathBuf {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".cache")).join(APP_FOLDER)
+        app_dir(&std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".cache")))
     }
 
     /// Why the folder `CACHE_POINTER` names cannot be used (installed layout, not handed over by the
@@ -204,10 +242,10 @@ impl Paths {
         Paths {
             layout: Layout::Installed,
             exe_dir: exe_dir.to_path_buf(),
-            user: xdg("XDG_DATA_HOME", ".local/share").join(APP_FOLDER),
+            user: app_dir(&xdg("XDG_DATA_HOME", ".local/share")),
             // A cache folder the launcher handed over (`CACHE_ENV`), as on Windows.
             cache: std::env::var_os(CACHE_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
-                .unwrap_or_else(|| xdg("XDG_CACHE_HOME", ".cache").join(APP_FOLDER)),
+                .unwrap_or_else(|| app_dir(&xdg("XDG_CACHE_HOME", ".cache"))),
             root: None,
         }
     }
@@ -385,6 +423,23 @@ impl Launch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn app_dir_moves_the_former_folder_once() {
+        let base = std::env::temp_dir().join(format!("prism5-appdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(super::LEGACY_APP_FOLDER).join("saves")).unwrap();
+        std::fs::write(base.join(super::LEGACY_APP_FOLDER).join("pcsettings.txt"), "x").unwrap();
+        let d = super::app_dir(&base);
+        assert_eq!(d, base.join(super::APP_FOLDER));
+        assert_eq!(std::fs::read_to_string(d.join("pcsettings.txt")).unwrap(), "x");
+        assert!(d.join("saves").is_dir() && !base.join(super::LEGACY_APP_FOLDER).exists());
+        // A former folder made again later is left alone: the new one wins.
+        std::fs::create_dir_all(base.join(super::LEGACY_APP_FOLDER)).unwrap();
+        assert_eq!(super::app_dir(&base), base.join(super::APP_FOLDER));
+        assert!(base.join(super::LEGACY_APP_FOLDER).is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use super::*;
 
     #[test]
@@ -410,12 +465,12 @@ mod tests {
             let p = Paths::for_exe(&bin.join(GAME_EXE_DEV));
             assert_eq!(p.layout, Layout::Dev);
             // (A package in the checkout's dist\: an install, not the development layout.)
-            let pkg = dev.join("dist").join("Regaliant-0.1.0");
+            let pkg = dev.join("dist").join("PriSm5-0.1.0");
             std::fs::create_dir_all(&pkg).unwrap();
             let p = Paths::for_exe(&pkg.join(GAME_EXE));
             assert_eq!(p.layout, Layout::Installed);
 
-            let rel = tmp.join("Games").join("Regaliant");
+            let rel = tmp.join("Games").join("PriSm5");
             std::fs::create_dir_all(&rel).unwrap();
             // (A stray local-data folder above a player's folder.)
             std::fs::create_dir_all(tmp.join("local-data")).unwrap();
@@ -455,7 +510,7 @@ mod tests {
         // runs without the launcher's hand-over.)
         if std::env::var_os(CACHE_ENV).is_none() {
             let p = Paths { layout: Layout::Installed, exe_dir: tmp.clone(), user: tmp.clone(), cache: Paths::default_cache(), root: None };
-            assert!(p.cache_problem().is_some_and(|w| w.contains("E:\\Data\\Regaliant") && w.ends_with('.')));
+            assert!(p.cache_problem().is_some_and(|w| w.contains("E:\\Data\\PriSm5") && w.ends_with('.')));
             write_cache_pointer(&tmp, &tmp).unwrap();
             assert_eq!(p.cache_problem(), Some(format!("The folder for prepared shaders and logs, {}, is not there. Its drive may be unplugged or renamed.", tmp.join(APP_FOLDER).display())));
             std::fs::create_dir_all(tmp.join(APP_FOLDER)).unwrap();

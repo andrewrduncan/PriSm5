@@ -1092,7 +1092,7 @@ impl Play {
         // that press found no save.)
         let created_from = self.w.mark();
         self.sleep(3.0)?;
-        let name = if self.relay { "Regaliant" } else { NAME };
+        let name = if self.relay { "PriSm5" } else { NAME };
         let name_event = format!("ime dialog: entered '{name}'");
         if (self.relay || cfg!(unix)) && !self.w.found(&name_event, 0) {
             let m = self.w.mark();

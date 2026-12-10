@@ -80,4 +80,4 @@ include!("windows_main.rs");
 #[cfg(unix)]
 include!("linux_main.rs");
 #[cfg(not(any(windows, unix)))]
-compile_error!("Regaliant supports Windows and Linux x86-64");
+compile_error!("PriSm5 supports Windows and Linux x86-64");

@@ -2,7 +2,7 @@
 //!
 //! The SPIR-V stages here are compiled from the `.comp` files next to them (each names its
 //! glslangValidator command). `translated_compute_stages` takes the runtime's own translated
-//! stages from `METAL_SPV_IN` (default: ~/Games/regaliant-mac/spv-title) when they are there.
+//! stages from `METAL_SPV_IN` (default: ~/Games/prism5-mac/spv-title) when they are there.
 
 use super::*;
 use crate::gpu::hal::{AddressMode, BorderColor, GfxStage, ImageDesc, ImageDim, ImageLayers, ImageUsage, Offset3D, ViewDesc, ViewDim, ViewUsage};
@@ -99,7 +99,7 @@ fn title_stages_with_invalid_image_forms() {
 /// the captures.
 fn spirv_val(words: &[u32]) -> Option<String> {
     use std::io::Write;
-    let sdk = format!("{}/Games/regaliant-mac/vksdk/1.4.363.1/macOS/bin/spirv-val", std::env::var("HOME").unwrap_or_default());
+    let sdk = format!("{}/Games/prism5-mac/vksdk/1.4.363.1/macOS/bin/spirv-val", std::env::var("HOME").unwrap_or_default());
     let exe = if std::path::Path::new(&sdk).exists() { sdk } else { "spirv-val".into() };
     let mut child = std::process::Command::new(exe).args(["--target-env", "vulkan1.2", "-"]).stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
     child.stdin.take()?.write_all(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).ok()?;
@@ -108,7 +108,7 @@ fn spirv_val(words: &[u32]) -> Option<String> {
 }
 
 /// Every captured stage of the title (`METAL_SPV_IN`: a directory of `.spv`, e.g. a
-/// `METAL_SPV_DUMP` of a run; default ~/Games/regaliant-mac/spv-title) through `build_compute` and `build_graphics`: compute stages as
+/// `METAL_SPV_DUMP` of a run; default ~/Games/prism5-mac/spv-title) through `build_compute` and `build_graphics`: compute stages as
 /// translated programs; vertex stages with no pixel stage; pixel stages after a generated vertex
 /// stage writing what they read, into targets of their outputs' types. Prints each failure
 /// reason with its count.
@@ -117,7 +117,7 @@ fn captured_stages_build() {
     let home = std::env::var("HOME").unwrap_or_default();
     let dirs: Vec<String> = match std::env::var("METAL_SPV_IN") {
         Ok(d) => vec![d],
-        Err(_) => vec![format!("{home}/Games/regaliant-mac/spv-title")],
+        Err(_) => vec![format!("{home}/Games/prism5-mac/spv-title")],
     };
     let mut total_failures = 0;
     for dir in dirs {
@@ -831,7 +831,7 @@ fn timestamps() {
 /// to a zeroed buffer of its own, images and samplers left null (stand-ins).
 #[test]
 fn translated_compute_stages() {
-    let dir = std::env::var("METAL_SPV_IN").unwrap_or_else(|_| format!("{}/Games/regaliant-mac/spv-title", std::env::var("HOME").unwrap_or_default()));
+    let dir = std::env::var("METAL_SPV_IN").unwrap_or_else(|_| format!("{}/Games/prism5-mac/spv-title", std::env::var("HOME").unwrap_or_default()));
     let Ok(rd) = std::fs::read_dir(&dir) else {
         eprintln!("translated stages: {dir} not there; skipped");
         return;

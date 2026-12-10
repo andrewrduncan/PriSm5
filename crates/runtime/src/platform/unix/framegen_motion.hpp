@@ -2,7 +2,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <array>
-#include "framegen_motion.h" // glslangValidator --vn regaliant_motion_spv
+#include "framegen_motion.h" // glslangValidator --vn prism5_motion_spv
 
 struct MotionPrepare {
     VkDevice device{};
@@ -32,7 +32,7 @@ struct MotionPrepare {
         li.setLayoutCount=1;li.pSetLayouts=&descriptors;li.pushConstantRangeCount=1;li.pPushConstantRanges=&pc;
         e=vkCreatePipelineLayout(d,&li,nullptr,&layout);if(e) return e;
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mi.codeSize=sizeof(regaliant_motion_spv);mi.pCode=regaliant_motion_spv;
+        mi.codeSize=sizeof(prism5_motion_spv);mi.pCode=prism5_motion_spv;
         VkShaderModule module{};e=vkCreateShaderModule(d,&mi,nullptr,&module);if(e) return e;
         VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pi.layout=layout;pi.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};

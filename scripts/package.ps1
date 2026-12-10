@@ -1,7 +1,7 @@
 # Builds the player package:
-#   dist\Regaliant-<version>\     regaliant.exe, regaliant-launcher.exe, README.txt, upscalers\
-#   dist\Regaliant-<version>.zip  (the same files, no top folder)
-# (regaliant.exe is the runtime the build names dsport.exe.)
+#   dist\PriSm5-<version>\     prism5.exe, prism5-launcher.exe, README.txt, upscalers\
+#   dist\PriSm5-<version>.zip  (the same files, no top folder)
+# (prism5.exe is the runtime the build names dsport.exe.)
 # README.txt is the player README (with the port's copyright and license notice), then the
 # third-party notices of the two programs (THIRD_PARTY_NOTICES.txt, made by scripts\notices.py
 # from what was just built), then the text of the port's license, the GNU GPL version 3.
@@ -69,7 +69,7 @@ if (-not $NoBuild) {
   if ($LASTEXITCODE -ne 0) { Write-Host "notices failed"; exit 1 }
 }
 $bin = Join-Path $root "target\$target\dist"
-$name = "Regaliant-$ver"
+$name = "PriSm5-$ver"
 $dist = Join-Path $root 'dist'
 $final = Join-Path $dist $name
 # (Built in a fresh staging folder, then swapped in: a launcher still running from the previous
@@ -78,7 +78,7 @@ $out = Join-Path $dist ".stage-$name"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out -ErrorAction Stop }
 New-Item -ItemType Directory -Force $out | Out-Null
 # Shipped name = built name.
-$programs = [ordered]@{ 'regaliant.exe' = 'dsport.exe'; 'regaliant-launcher.exe' = 'regaliant-launcher.exe' }
+$programs = [ordered]@{ 'prism5.exe' = 'dsport.exe'; 'prism5-launcher.exe' = 'prism5-launcher.exe' }
 foreach ($f in $programs.Keys) {
   $src = Join-Path $bin $programs[$f]
   if (-not (Test-Path $src)) { Write-Host "missing $src"; exit 1 }
@@ -196,7 +196,7 @@ function Get-BuildId([string]$path) {
 $buildId = Get-BuildId (Join-Path $bin 'dsport.exe')
 $symDir = Join-Path $dist "symbols\$name-$buildId"
 New-Item -ItemType Directory -Force $symDir | Out-Null
-foreach ($f in 'dsport.exe', 'dsport.pdb', 'regaliant-launcher.exe', 'regaliant_launcher.pdb') {
+foreach ($f in 'dsport.exe', 'dsport.pdb', 'prism5-launcher.exe', 'prism5_launcher.pdb') {
   $src = Join-Path $bin $f
   if (Test-Path $src) { Copy-Item $src $symDir -Force } else { Write-Host "no $f to keep in $symDir (a player's stacks then cannot be read)" }
 }
@@ -205,7 +205,7 @@ if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip
 $size = (Get-ChildItem -Recurse -File $out | Measure-Object Length -Sum).Sum
 $count = (Get-ChildItem -Recurse -File $out).Count
-# The staged files become dist\Regaliant-<version> unless the earlier folder is in use.
+# The staged files become dist\PriSm5-<version> unless the earlier folder is in use.
 if (Test-Path $final) {
   if (Test-Path "$final.old") { Remove-Item -Recurse -Force "$final.old" -ErrorAction SilentlyContinue }
   try { Rename-Item $final "$name.old" -ErrorAction Stop } catch { }

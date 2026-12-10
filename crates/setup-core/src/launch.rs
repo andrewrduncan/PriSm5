@@ -1,8 +1,8 @@
 //! The game's start: the program beside this one and its command line on each system.
 //!
-//! - Windows: `regaliant.exe` reads the chosen game from game.txt (`Paths::set_game`);
+//! - Windows: `prism5.exe` reads the chosen game from game.txt (`Paths::set_game`);
 //!   `--safe-mode` for one start in safe mode.
-//! - Linux and macOS: `regaliant --app <game folder or .zar>` (the runtime's `linux_main`); it has
+//! - Linux and macOS: `prism5 --app <game folder or .zar>` (the runtime's `linux_main`); it has
 //!   no safe mode yet. The open-files limit is raised to the hard limit for it first (Linux: the
 //!   game opens many files at once).
 //!

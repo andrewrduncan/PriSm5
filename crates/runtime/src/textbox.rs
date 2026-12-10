@@ -378,7 +378,7 @@ mod linux_tests {
             assert_eq!(pixels.len(), (w * h * 4) as usize);
             assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
             if height == 1080 {
-                if let Some(path) = std::env::var_os("REGALIANT_SAVE_LIST_PNG") {
+                if let Some(path) = std::env::var_os("PRISM5_SAVE_LIST_PNG") {
                     std::fs::write(path, crate::gpu::png::encode(w,h,&pixels.chunks_exact(4).flat_map(|p| [p[2],p[1],p[0],p[3]]).collect::<Vec<_>>())).unwrap();
                 }
                 c.list.as_mut().unwrap().selected = 3;
@@ -390,7 +390,7 @@ mod linux_tests {
     #[test]
     fn ime_overlay_has_text_and_keys() {
         let c = super::Content {
-            title: "Enter your player's name".into(), text: "Regaliant".into(), placeholder: "Name".into(), max_len: 16, caret: true,
+            title: "Enter your player's name".into(), text: "PriSm5".into(), placeholder: "Name".into(), max_len: 16, caret: true,
             hint: "Enter: Confirm    Esc: Cancel\nKeyboard or controller".into(),
             list: None,
             keys: Some(super::Keys { rows: vec![vec![("A".into(), 2, false), ("B".into(), 2, false), ("Space".into(), 4, false), ("OK".into(), 2, true)]], selected: (0,0) }),
@@ -398,7 +398,7 @@ mod linux_tests {
         let (pixels,w,h) = super::render(&c, 1080);
         assert_eq!(w,820);
         assert!(pixels.chunks_exact(4).filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200).count() > 100);
-        if let Some(path) = std::env::var_os("REGALIANT_IME_PNG") {
+        if let Some(path) = std::env::var_os("PRISM5_IME_PNG") {
             std::fs::write(path, crate::gpu::png::encode(w,h,&pixels.chunks_exact(4).flat_map(|p| [p[2],p[1],p[0],p[3]]).collect::<Vec<_>>())).unwrap();
         }
     }

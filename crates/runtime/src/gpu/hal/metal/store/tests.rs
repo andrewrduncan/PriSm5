@@ -17,9 +17,9 @@ fn temp_dir(name: &str) -> PathBuf {
     d
 }
 
-/// The title capture's compute stages (`METAL_SPV_IN`, default ~/Games/regaliant-mac/spv-title).
+/// The title capture's compute stages (`METAL_SPV_IN`, default ~/Games/prism5-mac/spv-title).
 fn title_compute_stages() -> Option<Vec<Vec<u32>>> {
-    let dir = std::env::var("METAL_SPV_IN").unwrap_or_else(|_| format!("{}/Games/regaliant-mac/spv-title", std::env::var("HOME").unwrap_or_default()));
+    let dir = std::env::var("METAL_SPV_IN").unwrap_or_else(|_| format!("{}/Games/prism5-mac/spv-title", std::env::var("HOME").unwrap_or_default()));
     let mut paths: Vec<_> = std::fs::read_dir(&dir).ok()?.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "spv")).collect();
     paths.sort();
     Some(paths.iter().map(|p| words(&std::fs::read(p).unwrap())).filter(|w| shader::reflect(w).is_ok_and(|r| r.0 == Stage::Compute)).collect())

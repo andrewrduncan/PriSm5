@@ -37,7 +37,7 @@ can make, so this is done by hand, once.
    commands, then its `config.sh` command, adding the labels and a name:
 
    ```sh
-   ./config.sh --url https://github.com/andrewrduncan/Regaliant-X --token <the page's token> \
+   ./config.sh --url https://github.com/andrewrduncan/PriSm5 --token <the page's token> \
      --name mac-mini --labels macOS,ARM64 --work _work
    ```
 
@@ -52,7 +52,7 @@ can make, so this is done by hand, once.
 
 4. Check: Settings > Actions > Runners shows `mac-mini` as Idle. Then Actions > Release packages
    > **Run workflow** on `main`: the `macos` job should run on it and leave
-   `Regaliant-<version>-macos.dmg` as an artifact.
+   `PriSm5-<version>-macos.dmg` as an artifact.
 
 ## Choices
 

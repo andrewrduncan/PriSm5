@@ -1,4 +1,4 @@
-"""The MCP server against a fake game socket: python3 -m unittest tools/regaliant-mcp/test_regaliant_mcp.py"""
+"""The MCP server against a fake game socket: python3 -m unittest tools/prism5-mcp/test_prism5_mcp.py"""
 
 import json
 import os
@@ -49,11 +49,11 @@ class McpTest(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "press", "arguments": {"buttons": "bogus"}}},
                 {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "wait_flips", "arguments": {"n": 3}}},
             ]
-            out = subprocess.run([sys.executable, os.path.join(HERE, "regaliant_mcp.py")], input="".join(json.dumps(r) + "\n" for r in reqs),
-                                 capture_output=True, text=True, env={**os.environ, "REGALIANT_RPC": path}, timeout=20).stdout
+            out = subprocess.run([sys.executable, os.path.join(HERE, "prism5_mcp.py")], input="".join(json.dumps(r) + "\n" for r in reqs),
+                                 capture_output=True, text=True, env={**os.environ, "PRISM5_RPC": path}, timeout=20).stdout
             srv.close()
         resp = {m["id"]: m for m in map(json.loads, out.splitlines())}
-        self.assertEqual(resp[1]["result"]["serverInfo"]["name"], "regaliant")
+        self.assertEqual(resp[1]["result"]["serverInfo"]["name"], "prism5")
         names = {t["name"] for t in resp[2]["result"]["tools"]}
         self.assertTrue({"status", "press", "shot", "quit", "wait_flips", "pipeline_misses", "command"} <= names)
         self.assertFalse(resp[3]["result"]["isError"])

@@ -145,11 +145,11 @@ def main():
         window='visible fullscreen native4K; null audio; scripted save resume and walking; no input grab',
         timeout_s=630,diagnostic_route_s=10,steady_route_s=90,
         read_only='game and seeds; every run uses private save/shader/driver copies',
-        requires='source-built target/release/upscalers/libregaliant_fsrfg.so and matching backend; Vulkan validation layer for diagnostic')
+        requires='source-built target/release/upscalers/libprism5_fsrfg.so and matching backend; Vulkan validation layer for diagnostic')
     if args.dry_run: print(json.dumps(plan,indent=2));return 0
     try: import numpy  # fail before a game session, not while reporting its captures
     except ImportError: parser.error('offline FG comparison requires numpy')
-    if not (repo/'target/release/upscalers/libregaliant_fsrfg.so').is_file(): parser.error('run python3 scripts/linux-build-framegen.py first')
+    if not (repo/'target/release/upscalers/libprism5_fsrfg.so').is_file(): parser.error('run python3 scripts/linux-build-framegen.py first')
     # A merge changes the adapter ABI as well as Rust. Refresh just the small bridge
     # and input shader with the existing SDK/backend before taking the session lock.
     spec=importlib.util.spec_from_file_location('fg_build',repo/'scripts/linux-build-framegen.py')

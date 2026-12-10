@@ -681,10 +681,10 @@ mod tests {
     #[test]
     fn concurrent_guest_writes_rearm_and_masked_alias_writeback() {
         const NAME: &str = "platform::write_watch::tests::concurrent_guest_writes_rearm_and_masked_alias_writeback";
-        let Ok(mode) = std::env::var("REGALIANT_WATCH_STRESS") else {
+        let Ok(mode) = std::env::var("PRISM5_WATCH_STRESS") else {
             for mode in ["mprotect", "uffd"] {
                 let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"])
-                    .env("REGALIANT_WATCH_STRESS", mode).env("DS_LINUX_WRITE_WATCH", mode)
+                    .env("PRISM5_WATCH_STRESS", mode).env("DS_LINUX_WRITE_WATCH", mode)
                     .env("DS_SECTIONS", "1").env("DS_RESIDENT", "0").env("DS_LINUX_VOLATILE_BACKOFF", "0")
                     .env("DS_LINUX_DIRECT_FAULT", "1").output().unwrap();
                 assert!(out.status.success(), "{mode}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn integrated_tracking_backends() {
-        if let Ok(mode) = std::env::var("REGALIANT_WATCH_CHECK") {
+        if let Ok(mode) = std::env::var("PRISM5_WATCH_CHECK") {
             // An unavailable optional kernel mechanism is covered by the low-level test;
             // the external relay separately fails instead of silently substituting modes.
             if mode == "uffd" && Watch::new().is_err() { return; }
@@ -780,7 +780,7 @@ mod tests {
         for mode in ["mprotect", "uffd"] {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "platform::write_watch::tests::integrated_tracking_backends", "--nocapture"])
-                .env("REGALIANT_WATCH_CHECK", mode).env("DS_LINUX_WRITE_WATCH", mode)
+                .env("PRISM5_WATCH_CHECK", mode).env("DS_LINUX_WRITE_WATCH", mode)
                 .env("DS_LINUX_VOLATILE_BACKOFF", "0").env("DS_LINUX_DIRECT_FAULT", "1")
                 .output().unwrap();
             assert!(out.status.success(), "{mode}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

@@ -1,21 +1,18 @@
-<p align="center"><img src="assets/regaliant-logo.png" alt="Regaliant" width="560"></p>
+<p align="center"><img src="assets/prism5-logo.png" alt="PriSm5" width="560"></p>
 
-> **This is a Linux-focused fork of [SulphurS16/Regaliant](https://github.com/SulphurS16/Regaliant).**
-> It adds a native Linux build. The work happens on the `linux-support` branch, which is this fork's default.
-> Windows support still comes from the original project, and this fork follows it. For Windows builds, releases and the Discord, see the original repository.
-> Please report Linux problems in this fork's issues, not upstream.
+PriSm5 runs PS5 games natively on PC and Mac. A prism takes in white light and splits it into its spectrum; PriSm5 takes a game's own PS5 program and builds it out for each platform: Windows and Linux on Vulkan, macOS on Metal. There is no CPU emulation: the game's x86-64 code runs directly, and the PS5's system libraries are reimplemented. The first title is Demon's Souls (PS5). The port adds nothing to a game's content ([content policy](docs/content-policy.md)): what it controls is how the game runs on your machine.
 
-Regaliant is an unofficial PC port of Demon's Souls (PS5). It runs the game's own PS5 program from your copy of the game, with no CPU emulation. The PS5's system libraries are reimplemented for the PC, and the game's graphics run on Vulkan. The original project targets Windows. This fork adds a native Linux build.
+PriSm5 began as a fork of [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and the Regaliant contributors, a Windows port of Demon's Souls, and builds on their work under the same license.
 
-**You need your own copy of the game.** Regaliant contains no game data, no game code and no keys, and it decrypts nothing. It needs Demon's Souls for PS5 (PPSA01341, or the US release PPSA01342) at version 01.007.000, with its executable and two libraries decrypted. See the [install guide](docs/install.md).
+**You need your own copy of the game.** PriSm5 contains no game data, no game code and no keys, and it decrypts nothing. It needs Demon's Souls for PS5 (PPSA01341, or the US release PPSA01342) at version 01.007.000, with its executable and two libraries decrypted. See the [install guide](docs/install.md).
 
-Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
+PriSm5 is not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
 
 This is an early version.
 
 ## Linux
 
-The Linux build is experimental. It runs the game natively on x86-64 Linux, with Vulkan graphics and SDL3 windowing, input and audio. No Wine or Proton is involved. Regaliant builds from source: see the [Linux guide](docs/linux.md) for the build and play commands.
+The Linux build is experimental. It runs the game natively on x86-64 Linux, with Vulkan graphics and SDL3 windowing, input and audio. No Wine or Proton is involved. PriSm5 builds from source: see the [Linux guide](docs/linux.md) for the build and play commands.
 
 What works:
 
@@ -51,7 +48,7 @@ Testing so far has been on one NVIDIA PC. The Features, Performance and Known is
 - Xbox and PlayStation controllers with their own button prompts. A DualSense works directly over USB or Bluetooth, without Steam Input.
 - 5.1 and 7.1 sound, and headphone output of the game's 3D sound, also through Windows Sonic or Dolby Atmos for Headphones.
 - Trophies as achievements with a pop-up and a list.
-- A launcher that checks your game files, sets the display before the game starts, prepares the shaders ahead (the game plays itself in the background, hidden and silent, once: about an hour on a fast PC, longer on others), backs up, restores and imports saves, offers a safe mode, and updates Regaliant when you choose.
+- A launcher that checks your game files, sets the display before the game starts, prepares the shaders ahead (the game plays itself in the background, hidden and silent, once: about an hour on a fast PC, longer on others), backs up, restores and imports saves, offers a safe mode, and updates PriSm5 when you choose.
 - The game can also be one .zar archive, about two thirds of the folder's size and read in place. The launcher makes one from your game folder ([what you trade](docs/install.md#save-disk-space-with-a-zar-archive)).
 
 ## Performance
@@ -90,6 +87,6 @@ Goals, roughly in order. They are aims, not promises or dates.
 - [Building from source](docs/building.md)
 - [License](docs/license.md)
 
-Regaliant is free software under the GNU General Public License version 3 or later, with an additional permission for DLSS and XeSS. See [License](docs/license.md).
+PriSm5 is free software under the GNU General Public License version 3 or later, with an additional permission for DLSS and XeSS. See [License](docs/license.md).
 
 Please don't share game files, keys, decrypted files or download links in this project's issues or on the Discord.

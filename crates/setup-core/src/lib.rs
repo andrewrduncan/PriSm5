@@ -1,4 +1,4 @@
-//! Regaliant's setup logic without a user interface, for every desktop system the port runs on
+//! PriSm5's setup logic without a user interface, for every desktop system the port runs on
 //! (Windows, Linux, macOS): the game folder's check and what to tell the player about it
 //! (`game`), what this computer brings (`pc`), the game's logs (`logs`), the game's start
 //! (`launch`) and the file manager (`open`).

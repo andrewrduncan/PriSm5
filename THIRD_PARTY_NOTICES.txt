@@ -1,7 +1,7 @@
-Third-party notices: regaliant.exe and regaliant-launcher.exe
+Third-party notices: prism5.exe and prism5-launcher.exe
 -------------------------------------------------------------
 
-Regaliant, an unofficial PC port of Demon's Souls, is free software under the GNU General Public
+PriSm5, an unofficial PC port of Demon's Souls, is free software under the GNU General Public
 License, version 3 or (at your option) any later version (LICENSE). Besides its own code,
 the two programs contain the third-party code below, used under the licenses shown, all of
 which allow it in a program under the GPL version 3. Where a component offers a choice of

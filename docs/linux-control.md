@@ -7,7 +7,7 @@ press buttons, walk, take screenshots, read counters. All of it is off unless as
 | --- | --- | --- |
 | Control file | `--control <file>` | Text lines appended to a file, as on Windows |
 | JSON-RPC 2.0 | `--rpc <socket>` or `DS_LINUX_RPC=<socket>` | The same commands as methods with results, plus queries |
-| MCP server | `tools/regaliant-mcp/regaliant_mcp.py` | The socket's methods as MCP tools (stdio) |
+| MCP server | `tools/prism5-mcp/prism5_mcp.py` | The socket's methods as MCP tools (stdio) |
 
 The commands live in `crates/runtime/src/control.rs`, shared by Windows (`windows_main.rs`)
 and Linux (`linux_main.rs`). Both run them on the supervising thread's loop, the place the
@@ -50,7 +50,7 @@ Windows-only on Linux (they answer with an error): `watch` (DR0-3 hardware watch
 ## 2. JSON-RPC 2.0 on a Unix socket
 
 ```sh
-DS_READONLY_ROOTS=/path/to/game-root target/release/dsport --app /path/to/PPSA01341-app0 --rpc "$XDG_RUNTIME_DIR/regaliant.sock"
+DS_READONLY_ROOTS=/path/to/game-root target/release/dsport --app /path/to/PPSA01341-app0 --rpc "$XDG_RUNTIME_DIR/prism5.sock"
 ```
 
 The socket (mode 0600) replaces a stale socket at the same path and is removed at shutdown.
@@ -83,39 +83,39 @@ params, `-32000` command failed, `-32001` timed out.
 A quick check without MCP:
 
 ```sh
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"status"}' | socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/regaliant.sock"
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"status"}' | socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/prism5.sock"
 ```
 
 ## 3. MCP server
 
-`tools/regaliant-mcp/regaliant_mcp.py` is a stdio MCP server that uses only the Python 3.9+
-standard library. It connects to the socket at `REGALIANT_RPC`, which defaults to
-`$XDG_RUNTIME_DIR/regaliant.sock`. It connects on the first tool call and reconnects after a
+`tools/prism5-mcp/prism5_mcp.py` is a stdio MCP server that uses only the Python 3.9+
+standard library. It connects to the socket at `PRISM5_RPC`, which defaults to
+`$XDG_RUNTIME_DIR/prism5.sock`. It connects on the first tool call and reconnects after a
 failure, so it can start before the game.
 
 Its tools are `status`, `pipeline_misses`, `shot`, `wait_flips`, `press`, `stick`, `key`,
 `mouse`, `note`, `log`, `command` (any control line), `methods` and `quit`. To also get every
-control command as its own tool, which is about 100 more, set `REGALIANT_MCP_ALL_COMMANDS=1`
+control command as its own tool, which is about 100 more, set `PRISM5_MCP_ALL_COMMANDS=1`
 while the game runs.
 
 Register it with Claude Code:
 
 ```sh
-claude mcp add regaliant --env REGALIANT_RPC="$XDG_RUNTIME_DIR/regaliant.sock" -- python3 "$PWD/tools/regaliant-mcp/regaliant_mcp.py"
+claude mcp add prism5 --env PRISM5_RPC="$XDG_RUNTIME_DIR/prism5.sock" -- python3 "$PWD/tools/prism5-mcp/prism5_mcp.py"
 ```
 
 Or with any client's `mcpServers` configuration:
 
 ```json
-{"mcpServers": {"regaliant": {"command": "python3", "args": ["/path/to/Regaliant/tools/regaliant-mcp/regaliant_mcp.py"],
-  "env": {"REGALIANT_RPC": "/run/user/1000/regaliant.sock"}}}}
+{"mcpServers": {"prism5": {"command": "python3", "args": ["/path/to/PriSm5/tools/prism5-mcp/prism5_mcp.py"],
+  "env": {"PRISM5_RPC": "/run/user/1000/prism5.sock"}}}}
 ```
 
 A typical loop: `status` until `fps` is steady, then `press`/`stick`, `wait_flips` for the
 input to take effect, and `shot` to look. Screenshots are 4K PNGs of about 18 MB in the run
-directory (`~/.cache/Regaliant/linux-runs/<stamp>-<pid>/`); delete the run directories after
+directory (`~/.cache/PriSm5/linux-runs/<stamp>-<pid>/`); delete the run directories after
 use.
 
 Tests: `cargo test -p dsport control::rpc` covers the request parsing and parameters;
-`python3 -m unittest tools/regaliant-mcp/test_regaliant_mcp.py` tests the MCP server
+`python3 -m unittest tools/prism5-mcp/test_prism5_mcp.py` tests the MCP server
 against a fake socket.

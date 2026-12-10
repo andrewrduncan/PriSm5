@@ -197,7 +197,7 @@ fn set(hash: u32, bits: u32) -> bool {
     if let Some(p) = &s.path {
         let mut names: Vec<(&String, Kind, u32)> = s.values.iter().filter_map(|(h, v)| s.defs.get(h).map(|d| (&d.name, d.kind, *v))).collect();
         names.sort();
-        let text: String = std::iter::once("# Regaliant settings (the window's Settings and the setup app); written by the port\n".to_string())
+        let text: String = std::iter::once("# PriSm5 settings (the window's Settings and the setup app); written by the port\n".to_string())
             .chain(names.iter().map(|(n, k, v)| format!("{n} = {}\n", fmt(*k, *v))))
             .collect();
         if let Err(e) = std::fs::write(p, text) {

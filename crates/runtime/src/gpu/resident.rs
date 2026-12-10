@@ -5066,11 +5066,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn linux_exact_tracking_across_epochs() {
-        let Ok(policy) = std::env::var("REGALIANT_TRACKING_TEST") else {
+        let Ok(policy) = std::env::var("PRISM5_TRACKING_TEST") else {
             for policy in ["0", "1"] {
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "gpu::resident::tests::linux_exact_tracking_across_epochs", "--nocapture"])
-                    .env("REGALIANT_TRACKING_TEST", policy).env("DS_LINUX_VOLATILE_BACKOFF", policy).env("DS_LINUX_WRITE_WATCH", "mprotect")
+                    .env("PRISM5_TRACKING_TEST", policy).env("DS_LINUX_VOLATILE_BACKOFF", policy).env("DS_LINUX_WRITE_WATCH", "mprotect")
                     .env("DS_SECTIONS", "1").env("DS_RESIDENT", "0").env("DS_LINUX_DIRECT_FAULT", "1")
                     .output().unwrap();
                 assert!(out.status.success(), "policy {policy}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

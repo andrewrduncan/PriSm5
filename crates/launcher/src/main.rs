@@ -1,4 +1,4 @@
-//! regaliant-launcher: sets up and starts Regaliant, the Demon's Souls PC port, for players.
+//! prism5-launcher: sets up and starts PriSm5, the Demon's Souls PC port, for players.
 //!
 //! - Game: the game folder, checked when chosen (title, version 01.007.000, the decrypted
 //!   executable and libraries, the data folders); what this PC brings; safe mode for one start.
@@ -19,4 +19,4 @@ include!("windows_main.rs");
 #[cfg(unix)]
 include!("linux_main.rs");
 #[cfg(not(any(windows, unix)))]
-compile_error!("Regaliant supports Windows and Linux x86-64");
+compile_error!("PriSm5 supports Windows and Linux x86-64");

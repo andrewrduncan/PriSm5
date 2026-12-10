@@ -38,18 +38,23 @@ pub const ID_UPDATE: i32 = 908;
 pub const ID_CHECK_UPDATES: i32 = 909;
 
 /// The newest release's document on GitHub.
-const LATEST: &str = "https://api.github.com/repos/SulphurS16/Regaliant/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/andrewrduncan/PriSm5/releases/latest";
+/// Whether release updates are checked: off until PriSm5's releases are signed with a key of its
+/// own. `update-public-key.pem` is still Regaliant's (SulphurS16's), so the launcher would take
+/// that project's releases for its own (2026-12-10). With a new key pair (its private half as the
+/// CI secret, its public half in `update-public-key.pem`), set this to true.
+const UPDATES_READY: bool = false;
 /// The public half of the key the release zips are signed with.
 const PUBLIC_KEY_PEM: &str = include_str!("../update-public-key.pem");
 /// The largest zip taken (a package is ~100 MB).
 const MAX_ZIP: u64 = 1 << 30;
 /// The update's folders in the install; each holds `MARKER`, and only such folders are removed.
-const STAGE_PREFIX: &str = ".regaliant-update-";
-const BACKUP_PREFIX: &str = ".regaliant-backup-";
-const ROLLED_PREFIX: &str = ".regaliant-rolled-back-";
-const MARKER: &str = ".regaliant-folder";
+const STAGE_PREFIX: &str = ".prism5-update-";
+const BACKUP_PREFIX: &str = ".prism5-backup-";
+const ROLLED_PREFIX: &str = ".prism5-rolled-back-";
+const MARKER: &str = ".prism5-folder";
 /// The swap's journal in the install: written before its first move, gone after its last.
-const JOURNAL: &str = ".regaliant-update-journal.txt";
+const JOURNAL: &str = ".prism5-update-journal.txt";
 /// How long the old launcher waits for the new one to come up before putting itself back.
 const START_WAIT_MS: u32 = 60_000;
 
@@ -157,7 +162,7 @@ fn make_ours(dir: &Path) -> Result<(), String> {
         std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    std::fs::write(dir.join(MARKER), "Made by the Regaliant launcher's update. It removes this folder itself.\r\n").map_err(|e| format!("{}: {e}", dir.display()))
+    std::fs::write(dir.join(MARKER), "Made by the PriSm5 launcher's update. It removes this folder itself.\r\n").map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// The update's folders in `install` (Uninstall removes them) and its journal, when there.
@@ -204,7 +209,7 @@ fn valid_name(n: &str) -> Option<String> {
     }
     let lower = n.to_ascii_lowercase();
     // (NVIDIA's files are the player's own: an update never writes them.)
-    if lower == PORTABLE_MARKER || lower.starts_with("user\\") || lower == "upscalers\\nvngx_dlss.dll" || lower == "upscalers\\nvngx_dlssg.dll" || lower.starts_with(".regaliant-") {
+    if lower == PORTABLE_MARKER || lower.starts_with("user\\") || lower == "upscalers\\nvngx_dlss.dll" || lower == "upscalers\\nvngx_dlssg.dll" || lower.starts_with(".prism5-") {
         return None;
     }
     Some(n)
@@ -220,7 +225,7 @@ pub fn build(app: &mut App) {
         app.update.button = app.put(usize::MAX, btn, r) as usize;
         ui::show(btn, false);
         let r = (16, 408, 748, 24);
-        let c = b.check("Check for a new version of Regaliant at every start", r, ID_CHECK_UPDATES);
+        let c = b.check("Check for a new version of PriSm5 at every start", r, ID_CHECK_UPDATES);
         app.update.check = app.put(0, c, r) as usize;
         ui::set_check(c, app.launch.check_updates);
     }
@@ -288,6 +293,10 @@ pub fn start_check(app: &App) {
     if !app.launch.check_updates || (test.is_none() && app.paths.layout == Layout::Dev) {
         return;
     }
+    if !UPDATES_READY && test.is_none() {
+        log(app, "update check off: PriSm5's releases have no signing key of their own yet");
+        return;
+    }
     let url = test.unwrap_or_else(|| LATEST.to_string());
     let hwnd = app.hwnd as usize;
     std::thread::spawn(move || {
@@ -327,7 +336,7 @@ fn offer_from(v: &serde_json::Value, current: &str) -> Result<Option<Offer>, Str
     let version = format!("{}.{}.{}", new.0, new.1, new.2);
     let assets = v["assets"].as_array().ok_or("the release has no files")?;
     let find = |name: &str| assets.iter().find(|a| a["name"].as_str() == Some(name));
-    let zip_name = format!("Regaliant-{version}.zip");
+    let zip_name = format!("PriSm5-{version}.zip");
     let (Some(zip), Some(sig)) = (find(&zip_name), find(&format!("{zip_name}.sig"))) else {
         return Err(format!("{version} is out without a signed {zip_name}"));
     };
@@ -385,7 +394,7 @@ fn checked(app: &mut App) {
         Ok(Some(o)) => {
             log(app, &format!("{} is out (this is {VERSION})", o.version));
             if unsafe { ui::get_text(app.status) }.is_empty() {
-                app.set_status(&format!("Regaliant {} is out. Update downloads it and restarts the launcher.", o.version));
+                app.set_status(&format!("PriSm5 {} is out. Update downloads it and restarts the launcher.", o.version));
             }
             app.update.offer = Some(o);
         }
@@ -450,7 +459,7 @@ fn update(app: &mut App) {
         return;
     }
     let t = format!(
-        "Download Regaliant {} ({} MB) and update?\n\nThe launcher restarts when it is done. Saves, settings and prepared shaders are kept.",
+        "Download PriSm5 {} ({} MB) and update?\n\nThe launcher restarts when it is done. Saves, settings and prepared shaders are kept.",
         o.version,
         (o.zip_size + (1 << 19)) >> 20
     );
@@ -461,7 +470,7 @@ fn update(app: &mut App) {
     let (done, step, result) = (job.done.clone(), job.step.clone(), job.result.clone());
     let (dir, staging) = (download_dir(app), staging_dir(&app.paths.exe_dir, &o.version));
     log(app, &format!("downloading {}", o.version));
-    let status = format!("Downloading Regaliant {}.", o.version);
+    let status = format!("Downloading PriSm5 {}.", o.version);
     std::thread::spawn(move || {
         let r = fetch(&o, &dir, &staging, &done, &step);
         *result.lock().unwrap() = Some(r);
@@ -481,9 +490,9 @@ pub fn tick(app: &mut App) {
     let r = job.result.lock().unwrap().take();
     let Some(r) = r else {
         let status = match job.step.load(Relaxed) {
-            0 => format!("Downloading Regaliant {}: {} of {} MB.", job.version, job.done.load(Relaxed) >> 20, (job.total + (1 << 19)) >> 20),
-            1 => format!("Checking the download of Regaliant {}.", job.version),
-            _ => format!("Unpacking Regaliant {}.", job.version),
+            0 => format!("Downloading PriSm5 {}: {} of {} MB.", job.version, job.done.load(Relaxed) >> 20, (job.total + (1 << 19)) >> 20),
+            1 => format!("Checking the download of PriSm5 {}.", job.version),
+            _ => format!("Unpacking PriSm5 {}.", job.version),
         };
         app.set_status(&status);
         return;
@@ -498,7 +507,7 @@ pub fn tick(app: &mut App) {
         }
         Err(e) => {
             log(app, &format!("{} not installed: {e}", job.version));
-            app.set_status(&format!("The update did not complete: {e}. Regaliant {VERSION} stays."));
+            app.set_status(&format!("The update did not complete: {e}. PriSm5 {VERSION} stays."));
         }
     }
     refresh(app);
@@ -508,7 +517,7 @@ pub fn tick(app: &mut App) {
 /// signature checked, the files unpacked into `staging` and checked to be the offered version.
 fn fetch(o: &Offer, dir: &Path, staging: &Path, done: &AtomicU64, step: &AtomicU64) -> Result<(PathBuf, Vec<String>), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("the download folder: {e}"))?;
-    let zip = dir.join(format!("Regaliant-{}.zip", o.version));
+    let zip = dir.join(format!("PriSm5-{}.zip", o.version));
     let part = zip.with_extension("zip.part");
     // (Earlier versions' leftovers go.)
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -538,7 +547,7 @@ fn fetch(o: &Offer, dir: &Path, staging: &Path, done: &AtomicU64, step: &AtomicU
         let want = parse_version(&o.version);
         match readme_version(staging) {
             Some(v) if Some(v) == want && v > parse_version(VERSION).unwrap_or((0, 0, 0)) => Ok(names),
-            Some(v) => Err(format!("the download holds Regaliant {}.{}.{}, not {}", v.0, v.1, v.2, o.version)),
+            Some(v) => Err(format!("the download holds PriSm5 {}.{}.{}, not {}", v.0, v.1, v.2, o.version)),
             None => Err("the download does not name its version".into()),
         }
     });
@@ -548,11 +557,11 @@ fn fetch(o: &Offer, dir: &Path, staging: &Path, done: &AtomicU64, step: &AtomicU
     .map(|n| (staging.to_path_buf(), n))
 }
 
-/// The version a package's README names on its first line ("Regaliant X.Y.Z - ...").
+/// The version a package's README names on its first line ("PriSm5 X.Y.Z - ...").
 fn readme_version(dir: &Path) -> Option<(u32, u32, u32)> {
     let t = std::fs::read_to_string(dir.join("README.txt")).ok()?;
     let first = t.trim_start_matches('\u{feff}').lines().next()?;
-    parse_version(first.strip_prefix("Regaliant ")?.split_whitespace().next()?)
+    parse_version(first.strip_prefix("PriSm5 ")?.split_whitespace().next()?)
 }
 
 /// Downloads `url` (`size` bytes) into `part`, going on from what an earlier try left there when
@@ -650,7 +659,7 @@ fn verify(data: &[u8], sig: &[u8]) -> Result<(), String> {
 fn verify_with(key: &[u8; 32], data: &[u8], sig: &[u8]) -> Result<(), String> {
     let pk = ed25519_compact::PublicKey::from_slice(key).map_err(|_| "the built-in key".to_string())?;
     let sig = ed25519_compact::Signature::from_slice(sig).map_err(|_| "the signature is not one".to_string())?;
-    pk.verify(data, &sig).map_err(|_| "the download's signature does not match: it is not a Regaliant release".to_string())
+    pk.verify(data, &sig).map_err(|_| "the download's signature does not match: it is not a PriSm5 release".to_string())
 }
 
 /// The zip's files into `staging` (made anew as a folder of the update's own), each written to
@@ -723,7 +732,7 @@ fn swap(install: &Path, incoming: &Path, in_names: &[String], out_names: &[Strin
     let ins: Vec<&String> = in_names.iter().filter(is_l).chain(in_names.iter().filter(|n| !is_l(n))).collect();
     make_ours(backup)?;
     let file = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut j = format!("regaliant update journal\nincoming = {}\nbackup = {}\n", file(incoming), file(backup));
+    let mut j = format!("prism5 update journal\nincoming = {}\nbackup = {}\n", file(incoming), file(backup));
     for n in &ins {
         j += &format!("in = {n}\n");
     }
@@ -802,7 +811,7 @@ fn recover_at(paths: &dsconfig::paths::Paths) -> Option<String> {
             _ => {}
         }
     }
-    let dir = |v: Option<String>| v.filter(|n| n.starts_with(".regaliant-") && !n.contains(['\\', '/', ':'])).map(|n| install.join(n));
+    let dir = |v: Option<String>| v.filter(|n| n.starts_with(".prism5-") && !n.contains(['\\', '/', ':'])).map(|n| install.join(n));
     let (Some(incoming), Some(backup)) = (dir(incoming), dir(backup)) else {
         let _ = std::fs::remove_file(&journal);
         return None;
@@ -855,7 +864,7 @@ fn files_under(dir: &Path) -> Vec<String> {
     out
 }
 
-/// The unpacked version goes in: the installed package files into `.regaliant-backup-<this
+/// The unpacked version goes in: the installed package files into `.prism5-backup-<this
 /// version>`, the new ones in their place, the new launcher started.
 fn install(app: &mut App, s: &Staged) {
     // (The launcher's own check of the game first: it runs the game's program for a moment.)
@@ -875,7 +884,7 @@ fn install(app: &mut App, s: &Staged) {
     let backup = backup_dir(&install, VERSION);
     if let Err(e) = swap(&install, &s.dir, &s.names, &out, &backup) {
         log(app, &format!("{} not installed: {e}", s.version));
-        app.set_status(&format!("The update could not be installed: {e}. Regaliant {VERSION} stays."));
+        app.set_status(&format!("The update could not be installed: {e}. PriSm5 {VERSION} stays."));
         return;
     }
     app.update.staged = None;
@@ -943,7 +952,7 @@ fn spawn_quiet(cmd: &mut std::process::Command) -> std::io::Result<std::process:
 }
 
 fn ready_event_name(pid: u32) -> String {
-    format!("Local\\RegaliantUpdateReady-{pid}")
+    format!("Local\\PriSm5UpdateReady-{pid}")
 }
 
 /// A launcher started by an update (`--after-update <pid>`), its window shown: tells the one that
@@ -989,11 +998,11 @@ fn started(app: &mut App, ok: bool) {
         Ok(()) => {
             let _ = std::fs::remove_dir_all(&from);
             log(app, &format!("{} did not come up: {} put back", h.to, h.from));
-            format!("Regaliant {} did not start, so Regaliant {} is back. Please report this.", h.to, h.from)
+            format!("PriSm5 {} did not start, so PriSm5 {} is back. Please report this.", h.to, h.from)
         }
         Err(e) => {
             log(app, &format!("{} did not come up, and {} could not be put back: {e}", h.to, h.from));
-            format!("Regaliant {} did not start, and Regaliant {} could not be put back: {e}", h.to, h.from)
+            format!("PriSm5 {} did not start, and PriSm5 {} could not be put back: {e}", h.to, h.from)
         }
     };
     app.update.backup = find_backup(app);
@@ -1003,7 +1012,7 @@ fn started(app: &mut App, ok: bool) {
 }
 
 /// Roll back: the backup's version goes back in, the current one into
-/// `.regaliant-rolled-back-<version>` (removed at the next start). The earlier launcher may have no
+/// `.prism5-rolled-back-<version>` (removed at the next start). The earlier launcher may have no
 /// update code of its own, so this one's window goes before it starts (one launcher at a time).
 fn roll_back(app: &mut App) {
     let Some(old) = app.update.backup.clone() else { return };
@@ -1011,7 +1020,7 @@ fn roll_back(app: &mut App) {
         app.set_status(why);
         return;
     }
-    let t = format!("Go back to Regaliant {old}?\n\nThe launcher restarts. Saves, settings and prepared shaders are kept.");
+    let t = format!("Go back to PriSm5 {old}?\n\nThe launcher restarts. Saves, settings and prepared shaders are kept.");
     if unsafe { ui::message(app.hwnd, &t, TITLE, MB_ICONQUESTION | MB_YESNO) } != IDYES {
         return;
     }
@@ -1020,7 +1029,7 @@ fn roll_back(app: &mut App) {
     let names = files_under(&from);
     let valid = names.iter().all(|n| valid_name(n).as_deref() == Some(n.as_str()));
     if !valid || !names.iter().any(|n| n.eq_ignore_ascii_case(LAUNCHER_EXE)) || !names.iter().any(|n| n.eq_ignore_ascii_case(GAME_EXE)) {
-        app.set_status(&format!("The backup of Regaliant {old} is not complete. It cannot be put back."));
+        app.set_status(&format!("The backup of PriSm5 {old} is not complete. It cannot be put back."));
         return;
     }
     let mut out = package_names();
@@ -1031,7 +1040,7 @@ fn roll_back(app: &mut App) {
     }
     if let Err(e) = swap(&install, &from, &names, &out, &rolled_dir(&install, VERSION)) {
         log(app, &format!("roll back to {old} failed: {e}"));
-        app.set_status(&format!("Regaliant {old} could not be put back: {e}."));
+        app.set_status(&format!("PriSm5 {old} could not be put back: {e}."));
         return;
     }
     let _ = std::fs::remove_dir_all(&from);
@@ -1039,7 +1048,7 @@ fn roll_back(app: &mut App) {
     let exe = install.join(LAUNCHER_EXE);
     unsafe { DestroyWindow(app.hwnd) };
     if spawn_quiet(std::process::Command::new(&exe).current_dir(&install)).is_err() {
-        let w = ui::wide(&format!("Regaliant {old} is back. Start the launcher again."));
+        let w = ui::wide(&format!("PriSm5 {old} is back. Start the launcher again."));
         let t = ui::wide(TITLE);
         unsafe { MessageBoxW(std::ptr::null_mut(), w.as_ptr(), t.as_ptr(), MB_ICONINFORMATION | MB_OK) };
     }
@@ -1055,10 +1064,10 @@ pub fn after_start(app: &mut App) {
         return;
     }
     log(app, &format!("now {VERSION}"));
-    app.set_status(&format!("Updated to Regaliant {VERSION}."));
+    app.set_status(&format!("Updated to PriSm5 {VERSION}."));
     let changes = changes_text(changes);
     if !changes.is_empty() {
-        let text = format!("Regaliant {VERSION} is installed.\n\nWhat changed:\n{changes}");
+        let text = format!("PriSm5 {VERSION} is installed.\n\nWhat changed:\n{changes}");
         unsafe { ui::message(app.hwnd, &text, TITLE, MB_ICONINFORMATION | MB_OK) };
     }
 }
@@ -1158,7 +1167,7 @@ mod http {
         object.push(0);
         let host_w = wide(&host_s);
         unsafe {
-            let agent = wide(&format!("Regaliant-launcher/{}", crate::VERSION));
+            let agent = wide(&format!("PriSm5-launcher/{}", crate::VERSION));
             let s = H(WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0));
             if s.0.is_null() {
                 return Err(failed("WinHttpOpen"));
@@ -1334,9 +1343,9 @@ mod tests {
 
     fn release(tag: &str, with_sig: bool) -> serde_json::Value {
         let v = tag.trim_start_matches('v');
-        let mut assets = vec![serde_json::json!({"name": format!("Regaliant-{v}.zip"), "size": 104_000_000u64, "browser_download_url": format!("https://github.com/x/releases/download/{tag}/Regaliant-{v}.zip")})];
+        let mut assets = vec![serde_json::json!({"name": format!("PriSm5-{v}.zip"), "size": 104_000_000u64, "browser_download_url": format!("https://github.com/x/releases/download/{tag}/PriSm5-{v}.zip")})];
         if with_sig {
-            assets.push(serde_json::json!({"name": format!("Regaliant-{v}.zip.sig"), "size": 64, "browser_download_url": format!("https://github.com/x/releases/download/{tag}/Regaliant-{v}.zip.sig")}));
+            assets.push(serde_json::json!({"name": format!("PriSm5-{v}.zip.sig"), "size": 64, "browser_download_url": format!("https://github.com/x/releases/download/{tag}/PriSm5-{v}.zip.sig")}));
         }
         serde_json::json!({"tag_name": tag, "draft": false, "prerelease": false, "assets": assets,
             "body": "Intro line.\n\n## Changes\n\n- Fixed one thing.\n- Added another.\n\n## Known issues\n\n- Something."})
@@ -1360,7 +1369,7 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(valid_name("upscalers/libxess.dll").as_deref(), Some("upscalers\\libxess.dll"));
-        assert_eq!(valid_name("regaliant.exe").as_deref(), Some("regaliant.exe"));
+        assert_eq!(valid_name("prism5.exe").as_deref(), Some("prism5.exe"));
         assert_eq!(valid_name("README.txt").as_deref(), Some("README.txt"));
         for bad in [
             "../x.exe",
@@ -1384,7 +1393,7 @@ mod tests {
             "con.txt",
             "upscalers/COM1.dll",
             "CONIN$",
-            ".regaliant-backup-0.1.8/x",
+            ".prism5-backup-0.1.8/x",
             "a//b",
             "a/b/c/d/e",
             "",
@@ -1423,9 +1432,9 @@ mod tests {
     fn openssl_signature() {
         let key: [u8; 32] = hex("6d2327e6470c99054f21e2ef537aaa78f48a0b6a0e5e42f99c158bc401f6c740").try_into().unwrap();
         let sig = hex("9a657027e67bb616351ea4ca7e8b511c537c8552cb1ad7f236598a3dcd4203e76e876e75c302e125bc8cd98984ddb080e6a79ec77833ae70fea31f0e61216d00");
-        let msg = b"Regaliant update test vector";
+        let msg = b"PriSm5 update test vector";
         assert!(verify_with(&key, msg, &sig).is_ok());
-        assert!(verify_with(&key, b"Regaliant update test vectoR", &sig).is_err());
+        assert!(verify_with(&key, b"PriSm5 update test vectoR", &sig).is_err());
         let mut bad = sig.clone();
         bad[10] ^= 1;
         assert!(verify_with(&key, msg, &bad).is_err());
@@ -1483,7 +1492,7 @@ mod tests {
     }
 
     fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("regaliant-update-test-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("prism5-update-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -1492,12 +1501,12 @@ mod tests {
     #[test]
     fn unpacks_and_refuses() {
         let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        let z = make_zip(&[("regaliant.exe", &big, true), ("regaliant-launcher.exe", b"STORED BYTES", false), ("upscalers/libxess.dll", b"xess", true), ("README.txt", "\u{feff}Regaliant 0.2.0 - a test\r\n".as_bytes(), false)]);
+        let z = make_zip(&[("prism5.exe", &big, true), ("prism5-launcher.exe", b"STORED BYTES", false), ("upscalers/libxess.dll", b"xess", true), ("README.txt", "\u{feff}PriSm5 0.2.0 - a test\r\n".as_bytes(), false)]);
         let d = temp("unpack");
         let stage = d.join(format!("{STAGE_PREFIX}0.2.0"));
         let names = unpack(&z, &stage).unwrap();
-        assert_eq!(names, vec!["regaliant.exe", "regaliant-launcher.exe", "upscalers\\libxess.dll", "README.txt"]);
-        assert_eq!(std::fs::read(stage.join("regaliant.exe")).unwrap(), big);
+        assert_eq!(names, vec!["prism5.exe", "prism5-launcher.exe", "upscalers\\libxess.dll", "README.txt"]);
+        assert_eq!(std::fs::read(stage.join("prism5.exe")).unwrap(), big);
         assert!(ours(&stage));
         assert_eq!(readme_version(&stage), Some((0, 2, 0)));
         // A changed byte in a stored file: its CRC-32 no longer matches.
@@ -1506,8 +1515,8 @@ mod tests {
         bad[at] ^= 1;
         assert!(unpack(&bad, &d.join(format!("{STAGE_PREFIX}bad"))).is_err());
         // A name outside the package's places, and a package without the game.
-        assert!(unpack(&make_zip(&[("../evil.exe", b"x", false), ("regaliant.exe", b"g", false), ("regaliant-launcher.exe", b"l", false)]), &d.join(format!("{STAGE_PREFIX}evil"))).is_err());
-        assert!(unpack(&make_zip(&[("regaliant-launcher.exe", b"l", false)]), &d.join(format!("{STAGE_PREFIX}nogame"))).is_err());
+        assert!(unpack(&make_zip(&[("../evil.exe", b"x", false), ("prism5.exe", b"g", false), ("prism5-launcher.exe", b"l", false)]), &d.join(format!("{STAGE_PREFIX}evil"))).is_err());
+        assert!(unpack(&make_zip(&[("prism5-launcher.exe", b"l", false)]), &d.join(format!("{STAGE_PREFIX}nogame"))).is_err());
         assert!(unpack(b"not a zip", &d.join(format!("{STAGE_PREFIX}junk"))).is_err());
         // A folder of the same name that is not the update's own is not replaced.
         let theirs = d.join(format!("{STAGE_PREFIX}theirs"));
@@ -1523,7 +1532,7 @@ mod tests {
     #[test]
     fn reads_a_release_zip() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("dist");
-        let Some(zip) = std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("Regaliant-") && n.to_string_lossy().ends_with(".zip"))).max() else {
+        let Some(zip) = std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("PriSm5-") && n.to_string_lossy().ends_with(".zip"))).max() else {
             return;
         };
         let z = std::fs::read(&zip).unwrap();
@@ -1551,16 +1560,16 @@ mod tests {
     fn swaps_and_puts_back() {
         let d = temp("swap");
         let (inst, inc) = (d.join("inst"), d.join(format!("{STAGE_PREFIX}1")));
-        put(&inst, &[("regaliant.exe", "old"), ("regaliant-launcher.exe", "old"), ("upscalers\\libxess.dll", "old"), ("upscalers\\nvngx_dlss.dll", "mine")]);
+        put(&inst, &[("prism5.exe", "old"), ("prism5-launcher.exe", "old"), ("upscalers\\libxess.dll", "old"), ("upscalers\\nvngx_dlss.dll", "mine")]);
         make_ours(&inc).unwrap();
-        put(&inc, &[("regaliant.exe", "new"), ("regaliant-launcher.exe", "new"), ("upscalers\\libxess.dll", "new")]);
-        let names: Vec<String> = vec!["regaliant.exe".into(), "upscalers\\libxess.dll".into(), "regaliant-launcher.exe".into()];
+        put(&inc, &[("prism5.exe", "new"), ("prism5-launcher.exe", "new"), ("upscalers\\libxess.dll", "new")]);
+        let names: Vec<String> = vec!["prism5.exe".into(), "upscalers\\libxess.dll".into(), "prism5-launcher.exe".into()];
         let mut out = names.clone();
         out.push("README.txt".into());
         let bak = backup_dir(&inst, "1");
         swap(&inst, &inc, &names, &out, &bak).unwrap();
-        assert_eq!(read(&inst, "regaliant.exe"), "new");
-        assert_eq!(read(&inst, "regaliant-launcher.exe"), "new");
+        assert_eq!(read(&inst, "prism5.exe"), "new");
+        assert_eq!(read(&inst, "prism5-launcher.exe"), "new");
         assert_eq!(read(&bak, "upscalers\\libxess.dll"), "old");
         assert!(ours(&bak));
         // The player's own file beside the package's stays where it is; no journal is left.
@@ -1570,13 +1579,13 @@ mod tests {
         // swap's backup folder gone, no journal.
         let inc2 = d.join(format!("{STAGE_PREFIX}2"));
         make_ours(&inc2).unwrap();
-        put(&inc2, &[("regaliant-launcher.exe", "newer")]);
+        put(&inc2, &[("prism5-launcher.exe", "newer")]);
         let bak2 = backup_dir(&inst, "2");
         assert!(swap(&inst, &inc2, &names, &out, &bak2).is_err());
-        assert_eq!(read(&inst, "regaliant.exe"), "new");
-        assert_eq!(read(&inst, "regaliant-launcher.exe"), "new");
+        assert_eq!(read(&inst, "prism5.exe"), "new");
+        assert_eq!(read(&inst, "prism5-launcher.exe"), "new");
         assert_eq!(read(&inst, "upscalers\\libxess.dll"), "new");
-        assert_eq!(read(&inc2, "regaliant-launcher.exe"), "newer");
+        assert_eq!(read(&inc2, "prism5-launcher.exe"), "newer");
         assert!(!bak2.exists());
         assert!(!inst.join(JOURNAL).exists());
         let _ = std::fs::remove_dir_all(&d);
@@ -1588,28 +1597,28 @@ mod tests {
     fn interrupted_swap_undone() {
         let d = temp("recover");
         let inst = d.join("inst");
-        put(&inst, &[("regaliant.exe", "old"), ("regaliant-launcher.exe", "old"), ("README.txt", "old")]);
+        put(&inst, &[("prism5.exe", "old"), ("prism5-launcher.exe", "old"), ("README.txt", "old")]);
         // (In the install, as a real swap keeps it: the journal names folders there.)
         let inc = inst.join(format!("{STAGE_PREFIX}9.9.9"));
         make_ours(&inc).unwrap();
-        put(&inc, &[("regaliant.exe", "new"), ("regaliant-launcher.exe", "new"), ("README.txt", "new")]);
+        put(&inc, &[("prism5.exe", "new"), ("prism5-launcher.exe", "new"), ("README.txt", "new")]);
         let bak = backup_dir(&inst, "0.0.1");
         make_ours(&bak).unwrap();
         // As a swap leaves it after moving all out and the launcher in: the journal first.
         let j = format!(
-            "regaliant update journal\nincoming = {}\nbackup = {}\nin = regaliant-launcher.exe\nin = regaliant.exe\nin = README.txt\nout = regaliant.exe\nout = README.txt\nout = regaliant-launcher.exe\n",
+            "prism5 update journal\nincoming = {}\nbackup = {}\nin = prism5-launcher.exe\nin = prism5.exe\nin = README.txt\nout = prism5.exe\nout = README.txt\nout = prism5-launcher.exe\n",
             inc.file_name().unwrap().to_string_lossy(),
             bak.file_name().unwrap().to_string_lossy()
         );
         std::fs::write(inst.join(JOURNAL), j).unwrap();
-        for n in ["regaliant.exe", "README.txt", "regaliant-launcher.exe"] {
+        for n in ["prism5.exe", "README.txt", "prism5-launcher.exe"] {
             std::fs::rename(inst.join(n), bak.join(n)).unwrap();
         }
-        std::fs::rename(inc.join("regaliant-launcher.exe"), inst.join("regaliant-launcher.exe")).unwrap();
+        std::fs::rename(inc.join("prism5-launcher.exe"), inst.join("prism5-launcher.exe")).unwrap();
         let paths = dsconfig::paths::Paths { layout: Layout::Portable, exe_dir: inst.clone(), user: d.join("user"), cache: d.join("user"), root: None };
         let note = recover_at(&paths).unwrap();
         assert!(note.contains("undone"), "{note}");
-        for n in ["regaliant.exe", "regaliant-launcher.exe", "README.txt"] {
+        for n in ["prism5.exe", "prism5-launcher.exe", "README.txt"] {
             assert_eq!(read(&inst, n), "old", "{n}");
             assert_eq!(read(&inc, n), "new", "{n}");
         }
@@ -1629,7 +1638,7 @@ mod tests {
     #[test]
     fn changes_section() {
         assert_eq!(changes_of("## Changes\n- A\n- B\n## Next\n- C"), "- A\n- B");
-        assert_eq!(changes_of("# Regaliant 0.1.9\n\n## Changes\n\n- A\n\n# Other"), "- A");
+        assert_eq!(changes_of("# PriSm5 0.1.9\n\n## Changes\n\n- A\n\n# Other"), "- A");
         assert_eq!(changes_of("No section"), "");
     }
 }

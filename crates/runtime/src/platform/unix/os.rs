@@ -1400,7 +1400,7 @@ mod tests {
             assert!(take().is_empty());
             std::ptr::write_volatile((address + 3 * PAGE) as *mut u32, 99);
             assert_eq!(take(), vec![3 * PAGE]);
-            let fd = libc::memfd_create(c"regaliant-io-test".as_ptr(), libc::MFD_CLOEXEC);
+            let fd = libc::memfd_create(c"prism5-io-test".as_ptr(), libc::MFD_CLOEXEC);
             assert!(fd >= 0);
             let bytes = [1u8, 2, 3, 4];
             assert_eq!(libc::write(fd, bytes.as_ptr().cast(), 4), 4);

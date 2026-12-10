@@ -144,8 +144,10 @@ impl eframe::App for App {
 
         egui::Panel::left("pages").resizable(false).exact_size(140.0).show(ui, |ui| {
             ui.add_space(12.0);
-            ui.heading("Regaliant");
+            ui.heading("PriSm5");
             ui.label(egui::RichText::new(format!("version {}", crate::VERSION)).small().weak());
+            ui.label(egui::RichText::new("Not affiliated with Sony Interactive Entertainment.").small().weak())
+                .on_hover_text("PriSm5 is not affiliated with, endorsed or sponsored by Sony Interactive Entertainment or any game's rights holders. It contains no game data: you supply your own copy.");
             ui.add_space(16.0);
             for p in Page::ALL {
                 // (The Game page marked while no game passed its check.)

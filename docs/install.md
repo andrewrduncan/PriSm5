@@ -14,9 +14,9 @@ See [System requirements](requirements.md) for what was tested.
 
 ## Install
 
-1. Download `Regaliant-<version>.zip` from the [latest release](https://github.com/SulphurS16/Regaliant/releases/latest).
-2. Right click the zip, choose **Extract All...**, and pick a folder, for example 'C:\Games\Regaliant'.
-3. Start 'regaliant-launcher.exe'. If Windows says "Windows protected your PC" (the programs are not code-signed), click **More info**, then **Run anyway**.
+1. Download `PriSm5-<version>.zip` from the [latest release](https://github.com/andrewrduncan/PriSm5/releases/latest).
+2. Right click the zip, choose **Extract All...**, and pick a folder, for example 'C:\Games\PriSm5'.
+3. Start 'prism5-launcher.exe'. If Windows says "Windows protected your PC" (the programs are not code-signed), click **More info**, then **Run anyway**.
 4. On **Game**, choose the game folder with **Folder...**, or a .zar archive of it with **.zar file...**. The launcher checks it and says what is missing.
 5. Click **Play**. The first time, the launcher prepares the game's shaders before the game starts: the game plays a new game and its levels by itself in the background, hidden and silent, to learn them. This takes about an hour once on a fast PC and longer on others, and the launcher says how long. It can be stopped and continued later, and turned off on the **Shaders** page. On battery, Play starts the game without preparing: plug in the PC, then press **Play** or **Prepare now**.
 
@@ -46,10 +46,10 @@ The processor decompresses the archive while the game reads it. From the drive i
 
 ## Update
 
-Unzip the new release over the old one or into a new folder, and start its 'regaliant-launcher.exe'. Settings, key bindings and saves are in '%APPDATA%\Regaliant', which every version uses. Prepared shaders in '%LOCALAPPDATA%\Regaliant' carry on too.
+Unzip the new release over the old one or into a new folder, and start its 'prism5-launcher.exe'. Settings, key bindings and saves are in '%APPDATA%\PriSm5', which every version uses. Prepared shaders in '%LOCALAPPDATA%\PriSm5' carry on too.
 
 ## Uninstall
 
-Delete the folder. Settings and saves are in '%APPDATA%\Regaliant', logs and prepared shaders in '%LOCALAPPDATA%\Regaliant'.
+Delete the folder. Settings and saves are in '%APPDATA%\PriSm5', logs and prepared shaders in '%LOCALAPPDATA%\PriSm5'.
 
-To keep everything in one place instead, put an empty file named 'portable.txt' next to 'regaliant.exe'. Settings, saves, logs and prepared shaders then go to a 'user' folder beside it, and deleting the game's folder removes them all. To keep your saves and settings, first copy what '%APPDATA%\Regaliant' holds into that 'user' folder.
+To keep everything in one place instead, put an empty file named 'portable.txt' next to 'prism5.exe'. Settings, saves, logs and prepared shaders then go to a 'user' folder beside it, and deleting the game's folder removes them all. To keep your saves and settings, first copy what '%APPDATA%\PriSm5' holds into that 'user' folder.

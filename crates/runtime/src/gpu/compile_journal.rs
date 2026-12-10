@@ -57,7 +57,7 @@ impl Pending {
 mod tests {
     #[test]
     fn failed_or_interrupted_call_is_skipped_but_new_code_and_driver_can_retry() {
-        let root = std::env::temp_dir().join(format!("regaliant-compile-journal-{}",std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-compile-journal-{}",std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let first = super::Pending::begin(&root,"driver/source",'c',123,456).unwrap();
         drop(first); // No unwinding cleanup; a terminated compiler leaves exactly this state.
@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn compiles_interrupted_in_other_processes_retry_twice_then_quarantine() {
-        let root = std::env::temp_dir().join(format!("regaliant-compile-journal-retry-{}",std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-compile-journal-retry-{}",std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let first = super::Pending::begin(&root,"driver/source",'g',7,8).unwrap();
         let path = first.0.clone();

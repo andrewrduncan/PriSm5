@@ -82,7 +82,7 @@ pub fn describe(g: &Game) -> (String, bool) {
 mod tests {
     #[test]
     fn missing_folder_says_so() {
-        let c = super::check(std::path::Path::new("/nonexistent/regaliant-test"));
+        let c = super::check(std::path::Path::new("/nonexistent/prism5-test"));
         assert!(!c.ok());
         assert!(c.text.contains("No Demon's Souls game files"), "{}", c.text);
     }

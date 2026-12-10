@@ -2,7 +2,7 @@
 
 [Back to the main page](../README.md)
 
-Regaliant is not rebuilt from the game's source code. It runs the game's own PS5 program from your copy of the game's files.
+PriSm5 is not rebuilt from the game's source code. It runs the game's own PS5 program from your copy of the game's files.
 
 The PS5 has an x86-64 processor like a PC, so the game's program can run on a PC processor. The port loads that program (eboot.bin and the two libraries in sce_module) from your files and links it to its own implementation of the PS5's system libraries: memory, threads, files, saves, audio, movies, video output and controllers. While loading, it adjusts a few kinds of instructions. Thread-local storage goes through Windows, and the AMD-only SSE4A instructions are rewritten on processors that lack them.
 

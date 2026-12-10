@@ -165,7 +165,7 @@ mod tests {
     }
     #[test]
     fn attributed_compiler_fault_persists_only_its_note() {
-        const CHILD: &str = "REGALIANT_COMPILER_FAULT_TEST";
+        const CHILD: &str = "PRISM5_COMPILER_FAULT_TEST";
         if let Some(path) = std::env::var_os(CHILD) {
             use std::os::fd::AsRawFd;
             let root = std::path::PathBuf::from(path);
@@ -184,7 +184,7 @@ mod tests {
                 std::mem::transmute::<*mut libc::c_void, extern "C" fn()>(code)();
             }
         } else {
-            let root = std::env::temp_dir().join(format!("regaliant-compiler-fault-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("prism5-compiler-fault-{}", std::process::id()));
             std::fs::create_dir(&root).unwrap();
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "platform::signals::report::tests::attributed_compiler_fault_persists_only_its_note", "--nocapture"])
@@ -197,7 +197,7 @@ mod tests {
     }
     #[test]
     fn fatal_ud2_reports_mapping_bytes_and_current_compile() {
-        const CHILD: &str = "REGALIANT_SIGILL_TEST";
+        const CHILD: &str = "PRISM5_SIGILL_TEST";
         if std::env::var_os(CHILD).is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "platform::signals::report::tests::fatal_ud2_reports_mapping_bytes_and_current_compile", "--nocapture"])

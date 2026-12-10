@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the optional MIT FSR3 Vulkan backend and Regaliant bridge from pinned source."""
+"""Build the optional MIT FSR3 Vulkan backend and PriSm5 bridge from pinned source."""
 import argparse
 import ctypes
 import hashlib
@@ -36,7 +36,7 @@ def main():
     prepare.protect_output(repo/'target/release/upscalers',game,os.environ)
     root.mkdir(parents=True,exist_ok=True)
     source=root/'source'
-    if args.bridge_only and not (source/'.regaliant-source-pin').is_file():
+    if args.bridge_only and not (source/'.prism5-source-pin').is_file():
         raise ValueError('--bridge-only requires the existing pinned SDK source')
     archive=args.archive or root/'sdk.tar.gz'
     if not args.bridge_only and not archive.exists():
@@ -63,9 +63,9 @@ def main():
         text=compiler.read_text();old='min(os.cpu_count() or 1, max(1, len(to_compile)))'
         if old not in text: raise ValueError('pinned shader compiler no longer matches worker patch')
         compiler.write_text(text.replace(old,'min(int(os.environ.get("DS_COMPILE_WORKERS", "2")), max(1, len(to_compile)))'))
-        (source/'.regaliant-source-pin').write_text(PIN+'\n'+SHA256+'\n')
+        (source/'.prism5-source-pin').write_text(PIN+'\n'+SHA256+'\n')
         source.rename(final_source);source=final_source
-    if (source/'.regaliant-source-pin').read_text()!=PIN+'\n'+SHA256+'\n':
+    if (source/'.prism5-source-pin').read_text()!=PIN+'\n'+SHA256+'\n':
         raise ValueError('existing source does not match pinned backend; use a fresh source directory')
     build=root/'build';out=repo/'target/release/upscalers';out.mkdir(parents=True,exist_ok=True)
     env=os.environ.copy();env.update(CARGO_HOME=str(repo/'.cargo-home'))
@@ -86,22 +86,22 @@ def main():
             shutil.copy2(backend,out/(backend.name+'.tmp'))
             (out/(backend.name+'.tmp')).replace(out/backend.name)
         # The small input adapter is our shader; the SDK shaders remain unmodified.
-        cmd=['glslangValidator','-V','--target-env','vulkan1.1','--vn','regaliant_motion_spv',str(repo/'crates/runtime/src/platform/linux/framegen_motion.comp'),'-o',str(root/'framegen_motion.h')]
+        cmd=['glslangValidator','-V','--target-env','vulkan1.1','--vn','prism5_motion_spv',str(repo/'crates/runtime/src/platform/linux/framegen_motion.comp'),'-o',str(root/'framegen_motion.h')]
         with (root/'motion-build.log').open('w') as log:
             code=linux_guard.run(['timeout','120s',*cmd],root/'motion-build',env=env,stdout=log,stderr=log)
         if code: raise ValueError('motion adapter compile failed; see motion-build.log')
-        cmd=['c++','-std=c++20','-O2','-fPIC','-shared','-Wl,-z,defs','-I'+str(source/'sdk/include'),'-I'+str(root),str(repo/'crates/runtime/src/platform/linux/framegen_bridge.cpp'),'-L'+str(out),'-lffx_backend_vk_x64','-lvulkan','-Wl,-rpath,$ORIGIN','-o',str(out/'libregaliant_fsrfg.so.tmp')]
+        cmd=['c++','-std=c++20','-O2','-fPIC','-shared','-Wl,-z,defs','-I'+str(source/'sdk/include'),'-I'+str(root),str(repo/'crates/runtime/src/platform/linux/framegen_bridge.cpp'),'-L'+str(out),'-lffx_backend_vk_x64','-lvulkan','-Wl,-rpath,$ORIGIN','-o',str(out/'libprism5_fsrfg.so.tmp')]
         with (root/'bridge-build.log').open('w') as log:
             code=linux_guard.run(['timeout','120s',*cmd],root/'bridge-build',env=env,stdout=log,stderr=log)
         if code: raise ValueError(f'FSR bridge build failed ({code}); see {root}/bridge-build.log')
         # Linkers permit unresolved references in dependencies. Exercise RTLD_NOW too,
         # without creating an instance/device, before publishing a loadable bridge.
-        lib=ctypes.CDLL(str(out/'libregaliant_fsrfg.so.tmp'))
-        if lib.regaliant_fsrfg_abi()!=2: raise ValueError('native FSR bridge ABI check failed')
-        (out/'libregaliant_fsrfg.so.tmp').replace(out/'libregaliant_fsrfg.so')
+        lib=ctypes.CDLL(str(out/'libprism5_fsrfg.so.tmp'))
+        if lib.prism5_fsrfg_abi()!=2: raise ValueError('native FSR bridge ABI check failed')
+        (out/'libprism5_fsrfg.so.tmp').replace(out/'libprism5_fsrfg.so')
         (out/'fsr-framegen-adapter.sha256').write_text(adapter_digest(repo)+'\n')
     shutil.copy2(source/'docs/license.md',out/'fsr-framegen-LICENSE.md')
     (out/'fsr-framegen-source.txt').write_text(f'{URL}\nsha256 {SHA256}\nNative build; worker cap patch only. No downloaded binary used.\n')
-    print(out/'libregaliant_fsrfg.so')
+    print(out/'libprism5_fsrfg.so')
 
 if __name__=='__main__': main()

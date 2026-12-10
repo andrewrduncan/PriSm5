@@ -1,10 +1,10 @@
-//! Uninstall: removes what Regaliant added to this PC, asking first, and the saves only when the
+//! Uninstall: removes what PriSm5 added to this PC, asking first, and the saves only when the
 //! player says so (issue #19 and the user's request of 2026-11-25).
 //!
 //! - Removed: the program files the package holds, by name only (`PACKAGE_FILES`: a player may
 //!   have put the package in a folder with other files, even the game's), the prepared shaders,
 //!   logs and the game's runtime folders (the cache folder), and the settings (the user folder).
-//! - Kept always: the game's folder and its .zar archive (Regaliant only reads them), add-on
+//! - Kept always: the game's folder and its .zar archive (PriSm5 only reads them), add-on
 //!   packages ("Add-ons" folders: the player's own), the player's own `nvngx_dlss.dll` and
 //!   `nvngx_dlssg.dll`.
 //! - Saves (each Save Folder's saves, the save backups, the PS5 Saves import folder, the trophy
@@ -23,7 +23,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 /// The files a package holds besides the launcher itself (`scripts\package.ps1`'s allowlist), and
 /// the portable layout's marker.
 pub(crate) const PACKAGE_FILES: &[&str] = &[
+    "prism5.exe",
+    // (The program and launcher before the project was renamed PriSm5.)
     "regaliant.exe",
+    "regaliant-launcher.exe",
     "README.txt",
     "portable.txt",
     "upscalers\\libxess.dll",
@@ -111,7 +114,7 @@ fn kept_name(name: &str, keep: &[&str]) -> bool {
 }
 
 /// Whether `p` must stay whatever folder it is in: a game archive (.zar), or the game folder the
-/// launcher uses or a folder holding it (a player may have put the game inside Regaliant's own
+/// launcher uses or a folder holding it (a player may have put the game inside PriSm5's own
 /// folders; the review of 2026-11-25 night).
 fn protected(p: &Path, game: Option<&Path>) -> bool {
     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zar")) {
@@ -215,7 +218,7 @@ pub fn run(app: &mut App) {
         return;
     }
     let data = human(size_of(&paths.cache) + if paths.user != paths.cache { size_of(&paths.user) } else { 0 });
-    let text = format!("Uninstall Regaliant from this PC?\n\nThis removes its program files, its prepared shaders, logs and settings ({data}).\n\nYour game files and add-ons are not touched.");
+    let text = format!("Uninstall PriSm5 from this PC?\n\nThis removes its program files, its prepared shaders, logs and settings ({data}).\n\nYour game files and add-ons are not touched.");
     if unsafe { crate::ui::message(app.hwnd, &text, TITLE, MB_ICONWARNING | MB_OKCANCEL | MB_DEFBUTTON2) } != IDOK {
         return;
     }
@@ -230,7 +233,7 @@ pub fn run(app: &mut App) {
         }
     }
     let (failed, kept) = perform(&paths, &others, delete_saves);
-    let mut text = if failed.is_empty() { "Regaliant was removed.".to_string() } else { format!("Some files could not be removed:\n{}", failed.join("\n")) };
+    let mut text = if failed.is_empty() { "PriSm5 was removed.".to_string() } else { format!("Some files could not be removed:\n{}", failed.join("\n")) };
     text.push_str(&format!("\n\nTo finish, delete the folder it ran from once this window has closed:\n{}\nThe launcher cannot delete its own file while it runs.", paths.exe_dir.display()));
     if !kept.is_empty() {
         text.push_str("\n\n");
@@ -314,19 +317,19 @@ fn show_folder(exe_dir: &Path) {
 mod tests {
     use super::*;
 
-    /// A portable install in a temporary folder: everything Regaliant adds goes, the saves only
+    /// A portable install in a temporary folder: everything PriSm5 adds goes, the saves only
     /// when asked, while add-ons, the player's DLSS file, a game folder, an archive and another
     /// file beside the programs stay.
     #[test]
     fn removes_only_its_own() {
-        let root = std::env::temp_dir().join(format!("regaliant-uninstall-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-uninstall-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let put = |p: &str| {
             let f = root.join(p);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, b"x").unwrap();
         };
-        let programs = ["regaliant.exe", "regaliant-launcher.exe", "README.txt", "portable.txt", "upscalers/libxess.dll", "upscalers/nvngx_dlss.dll", "upscalers/sl.dlss.dll"];
+        let programs = ["prism5.exe", "prism5-launcher.exe", "README.txt", "portable.txt", "upscalers/libxess.dll", "upscalers/nvngx_dlss.dll", "upscalers/sl.dlss.dll"];
         // (Inside the settings folder too: the renamed PS5 import folder, an archive and the game
         // folder the launcher uses, which a player may have put there.)
         let data = [
@@ -345,7 +348,7 @@ mod tests {
             put(f);
         }
         std::fs::write(root.join("user/game.txt"), root.join("user/games/PPSA01341-app0").to_string_lossy().as_bytes()).unwrap();
-        let paths = Paths::for_exe(&root.join("regaliant-launcher.exe"));
+        let paths = Paths::for_exe(&root.join("prism5-launcher.exe"));
         assert_eq!(paths.layout, Layout::Portable);
         // (A Save Folder choice stands in for Documents' inside the test's own folder: the PC's own
         // folders are never touched by a test. Its backups beside it go with it.)
@@ -355,10 +358,10 @@ mod tests {
         assert!(saves_found(&save_places(&paths, &others)));
         let (failed, kept) = perform(&paths, &others, false);
         assert!(failed.is_empty(), "{failed:?}");
-        for gone in ["regaliant.exe", "README.txt", "portable.txt", "upscalers/libxess.dll", "upscalers/sl.dlss.dll", "user/pcsettings.txt", "user/shaders", "user/logs", "user/game.txt"] {
+        for gone in ["prism5.exe", "README.txt", "portable.txt", "upscalers/libxess.dll", "upscalers/sl.dlss.dll", "user/pcsettings.txt", "user/shaders", "user/logs", "user/game.txt"] {
             assert!(!root.join(gone).exists(), "{gone} left");
         }
-        let always = ["upscalers/nvngx_dlss.dll", "user/Add-ons/pkg", "user/mygame.zar", "user/games/PPSA01341-app0/eboot.bin", "PPSA01341-app0/eboot.bin", "game.zar", "notes.txt", "regaliant-launcher.exe"];
+        let always = ["upscalers/nvngx_dlss.dll", "user/Add-ons/pkg", "user/mygame.zar", "user/games/PPSA01341-app0/eboot.bin", "PPSA01341-app0/eboot.bin", "game.zar", "notes.txt", "prism5-launcher.exe"];
         for stays in always.iter().chain(&["user/saves/u/SAVEDATA0PlayerProfile0/USR-DATA", "user/save-backups/b", "user/PS5 Saves (imported 20261125-120000)/SAVEDATA0PlayerProfile0/USR-DATA"]) {
             assert!(root.join(stays).exists(), "{stays} removed");
         }

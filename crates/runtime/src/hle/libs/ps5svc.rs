@@ -82,8 +82,8 @@ const ADDON_READS: usize = 32;
 const ADDON_READ_BYTES: u64 = 1 << 20;
 
 /// Where the player's add-on packages are looked for: a folder named "Add-ons" in the settings
-/// folder (%APPDATA%\Regaliant, under AppData\Roaming), in the data folder (%LOCALAPPDATA%\
-/// Regaliant, under AppData\Local) and beside the program. (A player put the packages under Local
+/// folder (%APPDATA%\PriSm5, under AppData\Roaming), in the data folder (%LOCALAPPDATA%\
+/// PriSm5, under AppData\Local) and beside the program. (A player put the packages under Local
 /// as well as Roaming on 2026-11-24, unsure which the notes meant; a checkout's or a portable
 /// install's one folder holds the first two.)
 fn addon_dirs() -> Vec<std::path::PathBuf> {
