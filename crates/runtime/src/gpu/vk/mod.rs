@@ -976,11 +976,9 @@ fn init_inner() -> Result<(), String> {
             let sp = instance.get_physical_device_properties(pdev).sparse_properties;
             f.sparse_residency_image2_d != 0 && sp.residency_non_resident_strict != 0
         };
-        if sparse_images {
-            dexts.push(ash::ext::image_view_min_lod::NAME.as_ptr());
-        }
+        // (The extension and its feature are enabled once, below, for these and for the views'
+        // MIN_LOD clamp alike.)
         SPARSE_IMAGES.store(sparse_images, std::sync::atomic::Ordering::Relaxed);
-        let mut min_lod_f = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
         // Storage images bound one view per mip level are indexed per
         // invocation (image_store_mip / image_load_mip).
         let core = instance.get_physical_device_features(pdev);
@@ -1171,8 +1169,13 @@ fn init_inner() -> Result<(), String> {
                 instance.get_physical_device_features2(pdev, &mut f2);
                 f.min_lod != 0
             };
+        // VK_EXT_image_view_min_lod and its minLod feature, once for both users (sparse images
+        // and the views' clamp): each adding its own gave the device a duplicate extension name
+        // and a duplicate feature structure (the validation layer's VUID-VkDeviceCreateInfo-
+        // sType-unique, 2026-12-10).
+        let min_lod_on = view_min_lod || sparse_images;
         let mut vml = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
-        if view_min_lod {
+        if min_lod_on {
             dexts.push(ash::ext::image_view_min_lod::NAME.as_ptr());
         }
         crate::info!("Vulkan image views clamped to the T# MIN_LOD: {view_min_lod}");
@@ -1226,7 +1229,7 @@ fn init_inner() -> Result<(), String> {
         if has_fault {
             dci = dci.push_next(&mut fault_f);
         }
-        if view_min_lod {
+        if min_lod_on {
             dci = dci.push_next(&mut vml);
         }
         if eds {
@@ -1234,9 +1237,6 @@ fn init_inner() -> Result<(), String> {
         }
         if has_stats {
             dci = dci.push_next(&mut stats_f);
-        }
-        if sparse_images {
-            dci = dci.push_next(&mut min_lod_f);
         }
         if pbins {
             dci = dci.push_next(&mut m5);
