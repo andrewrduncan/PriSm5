@@ -23,8 +23,8 @@ pub struct Page {
     list: usize,
     restore: usize,
     import: usize,
-    /// The listed backups (save directory under the save folder, backup folder).
-    rows: Vec<(PathBuf, PathBuf)>,
+    /// The listed backups.
+    rows: Vec<setup_core::saves::Backup>,
 }
 
 fn h(v: usize) -> HWND {
@@ -33,30 +33,20 @@ fn h(v: usize) -> HWND {
 
 /// The save folder in use (the one the game last recorded, else the port's own).
 pub fn save_folder(app: &App) -> PathBuf {
-    std::fs::read_to_string(app.paths.save_folder_record()).ok().map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| app.paths.saves())
+    setup_core::saves::save_folder(&app.paths)
 }
 
 fn backups_root(saves: &Path) -> PathBuf {
-    saves.parent().unwrap_or(saves).join("save-backups")
+    setup_core::saves::backups_root(saves)
 }
 
 /// The folder a PS5 save is imported from.
 fn import_dir(app: &App) -> PathBuf {
-    app.paths.root.as_ref().unwrap_or(&app.paths.user).join("PS5 Saves")
+    setup_core::saves::import_dir(&app.paths)
 }
 
 fn label(save: &str) -> String {
-    match save {
-        "SAVEDATA0PlayerProfile0" => "Characters".into(),
-        "SAVEDATA0OptionsProfile0" => "Options".into(),
-        s => s.to_string(),
-    }
-}
-
-fn subdirs(p: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
-    v.sort();
-    v
+    setup_core::saves::label(save)
 }
 
 pub fn build(app: &mut App) {
@@ -96,32 +86,11 @@ pub fn refresh(app: &mut App) {
         ui::set_text(h(app.saves.folder), &saves.display().to_string());
         ui::lv_clear(h(app.saves.list));
     }
-    let mut rows: Vec<(String, PathBuf, PathBuf)> = Vec::new();
-    let root = backups_root(&saves);
-    for user in subdirs(&root) {
-        for title in subdirs(&user) {
-            for save in subdirs(&title) {
-                for b in subdirs(&save) {
-                    let (Some(u), Some(t), Some(s), Some(name)) = (user.file_name(), title.file_name(), save.file_name(), b.file_name()) else { continue };
-                    let dir = saves.join(u).join(t).join(s);
-                    rows.push((name.to_string_lossy().into_owned(), dir, b.clone()));
-                }
-            }
-        }
-    }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
     app.saves.rows.clear();
-    for (name, dir, b) in rows {
-        let why = if name.ends_with("-before-import") {
-            "Before saves were imported"
-        } else if name.ends_with("-before-restore") {
-            "Before a backup was restored"
-        } else {
-            "Before a session changed it"
-        };
-        let save = dir.file_name().map(|s| label(&s.to_string_lossy())).unwrap_or_default();
-        unsafe { ui::lv_add(h(app.saves.list), &[save, dsconfig::stamp_text(&name), why.to_string()]) };
-        app.saves.rows.push((dir, b));
+    for b in setup_core::saves::backups(&saves) {
+        let row = [label(&b.save), dsconfig::stamp_text(&b.name), setup_core::saves::why(&b.name).to_string()];
+        unsafe { ui::lv_add(h(app.saves.list), &row) };
+        app.saves.rows.push(b);
     }
     update(app);
 }
@@ -170,45 +139,20 @@ fn import(app: &mut App) {
     refresh(app);
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
-    std::fs::create_dir_all(to)?;
-    let mut n = 0;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let target = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            n += copy_dir(&e.path(), &target)?;
-        } else {
-            std::fs::copy(e.path(), &target)?;
-            n += 1;
-        }
-    }
-    Ok(n)
-}
-
 /// Restores the selected backup over its save (the save as it is now kept as a backup first).
 fn restore(app: &mut App) {
     if app.running.is_some() {
         return;
     }
     let Some(i) = (unsafe { ui::lv_selected(h(app.saves.list)) }) else { return };
-    let Some((dir, backup)) = app.saves.rows.get(i).cloned() else { return };
-    let name = dir.file_name().map(|s| label(&s.to_string_lossy())).unwrap_or_default();
-    let when = backup.file_name().map(|s| dsconfig::stamp_text(&s.to_string_lossy())).unwrap_or_default();
+    let Some(b) = app.saves.rows.get(i).cloned() else { return };
+    let name = label(&b.save);
+    let when = dsconfig::stamp_text(&b.name);
     let text = format!("Restore the {name} save from {when}?\n\nThe save as it is now is kept as a backup first.");
     if unsafe { ui::message(app.hwnd, &text, crate::TITLE, MB_ICONQUESTION | MB_OKCANCEL) } != IDOK {
         return;
     }
-    let result = (|| -> std::io::Result<()> {
-        if dir.is_dir() {
-            let keep = backup.parent().unwrap_or(&backup).join(format!("{}-before-restore", dsconfig::utc_stamp()));
-            copy_dir(&dir, &keep)?;
-            // (The save replaced whole: no file of the later state stays beside the restored ones.)
-            std::fs::remove_dir_all(&dir)?;
-        }
-        copy_dir(&backup, &dir)?;
-        Ok(())
-    })();
+    let result = setup_core::saves::restore(&b, &dsconfig::utc_stamp());
     match result {
         Ok(()) => {
             unsafe { ui::message(app.hwnd, &format!("The {name} save from {when} is restored."), crate::TITLE, MB_ICONINFORMATION | MB_OK) };

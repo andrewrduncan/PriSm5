@@ -1,5 +1,5 @@
-//! The Shaders and Saves pages. For now each shows where its files are, with a button
-//! that opens the folder; their controls move here from the Windows launcher next
+//! The Shaders page. For now it shows where its files are, with a button
+//! that opens the folder; its controls move here from the Windows launcher next
 //! (docs/setup-app.md, "Order of work").
 
 use crate::app::App;
@@ -32,13 +32,4 @@ pub fn shaders(app: &mut App, ui: &mut egui::Ui) {
     let dir = app.paths.shaders();
     folder_row(app, ui, "Prepared shaders", &dir);
     coming(ui, "Preparing them from here, with its progress, comes next.");
-}
-
-pub fn saves(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Saves");
-    ui.add_space(6.0);
-    let (saves, backups) = (app.paths.saves(), app.paths.save_backups());
-    folder_row(app, ui, "Saves", &saves);
-    folder_row(app, ui, "Backups", &backups);
-    coming(ui, "Restoring a backup and importing saves come here next.");
 }

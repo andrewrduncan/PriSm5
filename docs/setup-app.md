@@ -42,8 +42,8 @@ line). The pages are the Win32 launcher's pages, kept so that players and docs c
    manager). When the game stops with an error, its log's last error lines are shown.
    Next: **Update** beside Play (below).
 
-Today the Game page, Settings, Play and Open logs work; Shaders and Saves show their folders
-with an Open button. **Settings** (`setup_core::settings`) sets the game's defaults for the
+Today the Game page, Settings, Saves, Play and Open logs work; Shaders shows its folder with
+an Open button. **Settings** (`setup_core::settings`) sets the game's defaults for the
 next start, written to `pcsettings.txt` and `display.txt` as soon as a choice changes (the
 runtime's keys: `Setting_PC_WindowMode`, `RenderScale`, `AntiAliasing`, `UpscaleMode`,
 `FrameRateLimit`; display.txt's `resolution` and `refresh`): window mode, output resolution
@@ -54,7 +54,11 @@ it gives on this display), the frame rate cap (30, 60, Uncapped, Automatic: Auto
 as 3, which the runtime reads as Uncapped until it learns it), suggestions for this computer
 with **Use suggested**, and **Reset settings** (the files set aside as `.bak`, as the
 launcher's). The settings are global, one set for every game. While the game runs the page
-waits; it reads the files again when the game ends.
+waits; it reads the files again when the game ends. **Saves** (`setup_core::saves`, the
+Win32 launcher's Saves page calls it too) lists the save folder in use and its saves by game,
+the backups with why each was made, restores one (the save as it is kept as a backup first),
+imports saves made elsewhere for the checked game (`dsconfig::saves::import`), and opens the
+save, backups and PS5 Saves folders; restore and import wait while the game runs.
 
 ## Code: a new app, the launcher's logic shared
 
