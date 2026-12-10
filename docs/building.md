@@ -9,3 +9,5 @@ For the experimental Linux native bootstrap, see [Linux build and limitations](l
 3. Run `scripts\package.ps1`. It builds both programs with the release settings and writes `dist\Regaliant-<version>.zip`. `-NoUpscalers` leaves the upscalers out.
 
 `scripts\cargo.ps1 build --release` builds the programs without packaging them. The game itself is never part of the build. The programs read it from the folder you choose in the launcher.
+
+The cross-platform setup app (`crates/setup`, `regaliant-setup`) and the macOS and Linux packages (`scripts/package-unix.sh`): see [The setup app](setup-app.md).

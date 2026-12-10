@@ -1,0 +1,62 @@
+# Checks on every push and pull request, on GitHub's own runners only (never the self-hosted
+# Mac: see release.yml and docs/setup-app.md). The setup app and its shared logic build and
+# their tests pass on Windows, Linux and macOS; the Windows launcher builds.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  setup-app:
+    name: setup app (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (stable)
+        shell: bash
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ci-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ci-${{ runner.os }}-
+      - name: Build the setup app
+        shell: bash
+        run: cargo build --locked -p setup -p setup-core
+      - name: Build the Windows launcher
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo build --locked -p launcher
+      - name: Tests (setup-core, dsconfig)
+        shell: bash
+        run: cargo test --locked -p setup-core -p dsconfig
+      - name: Smoke test (no window)
+        shell: bash
+        run: |
+          exe=target/debug/regaliant-setup
+          [ -f "$exe.exe" ] && exe="$exe.exe"
+          "$exe" --version
+          # A folder without the game must fail its check with the player's message.
+          if "$exe" --check "$RUNNER_TEMP" > check.txt; then echo "the check passed on an empty folder"; exit 1; fi
+          cat check.txt
+          grep -q "No Demon's Souls game files" check.txt
