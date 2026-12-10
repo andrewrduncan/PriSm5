@@ -2863,8 +2863,11 @@ impl Ctx {
         let q = self.queue.lock();
         let t1 = std::time::Instant::now();
         ss.extend(self.progress_signal());
+        let (px, psig) = self.probe_parts();
+        ss.extend(psig);
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
-        let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
+        let infos: Vec<vk::SubmitInfo2> = px.iter().map(|(c, s)| vk::SubmitInfo2::default().command_buffer_infos(std::slice::from_ref(c)).signal_semaphore_infos(std::slice::from_ref(s))).chain([si]).collect();
+        let r = unsafe { self.device.queue_submit2(*q, &infos, fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
         drop(q);
         note_submit("vkQueueSubmit2", t0, t1);
         if log && t0.elapsed().as_micros() >= 2000 {
@@ -2925,7 +2928,16 @@ impl Ctx {
                 v
             })
             .collect();
-        let infos: Vec<vk::SubmitInfo2> = (0..batches.len()).map(|k| vk::SubmitInfo2::default().command_buffer_infos(&cbs[k]).wait_semaphore_infos(&ws[k]).signal_semaphore_infos(&ss[k])).collect();
+        let (px, psig) = self.probe_parts();
+        let mut ss = ss;
+        if let Some(l) = ss.last_mut() {
+            l.extend(psig);
+        }
+        let infos: Vec<vk::SubmitInfo2> = px
+            .iter()
+            .map(|(c, s)| vk::SubmitInfo2::default().command_buffer_infos(std::slice::from_ref(c)).signal_semaphore_infos(std::slice::from_ref(s)))
+            .chain((0..batches.len()).map(|k| vk::SubmitInfo2::default().command_buffer_infos(&cbs[k]).wait_semaphore_infos(&ws[k]).signal_semaphore_infos(&ss[k])))
+            .collect();
         let r = unsafe { self.device.queue_submit2(*q, &infos, fence) }.map_err(|e| format!("vkQueueSubmit2 ({} batches): {e}", batches.len()));
         drop(q);
         note_submit("vkQueueSubmit2 (batches)", t0, t1);
@@ -2979,6 +2991,79 @@ impl Ctx {
         ss.extend(self.progress_signal());
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
         unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"))
+    }
+}
+
+/// Diagnosis (`DS_VK_PROBE=kind,k`; off by default): extra work at each
+/// main-queue submission, to measure what a batch boundary costs on the GPU
+/// and in the driver. kind 1: k extra submissions of an empty command buffer
+/// signalling a timeline of their own; 2: the same with a full memory barrier
+/// in it; 3: k extra timeline signals on the real submission (no extra
+/// submission).
+struct Probe {
+    kind: u32,
+    k: u32,
+    sems: Vec<vk::Semaphore>,
+    n: AtomicU64,
+    cmd: vk::CommandBuffer,
+}
+
+static PROBE: OnceLock<Option<Probe>> = OnceLock::new();
+
+impl Ctx {
+    fn probe(&self) -> Option<&'static Probe> {
+        PROBE
+            .get_or_init(|| {
+                let v = std::env::var("DS_VK_PROBE").ok()?;
+                let mut it = v.split(',').map(|x| x.trim().parse::<u32>().ok());
+                let kind = it.next().flatten()?;
+                let k = it.next().flatten().unwrap_or(1).clamp(1, 8);
+                if !(1..=3).contains(&kind) {
+                    return None;
+                }
+                let d = &self.device;
+                let nsem = if kind == 3 { k } else { 1 };
+                let mut sems = Vec::new();
+                for _ in 0..nsem {
+                    let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+                    sems.push(unsafe { d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None) }.ok()?);
+                }
+                let pool = unsafe { d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.queue_family), None) }.ok()?;
+                let cmd = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.ok()?[0];
+                unsafe {
+                    d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE)).ok()?;
+                    if kind == 2 {
+                        let mb = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+                        d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
+                    }
+                    d.end_command_buffer(cmd).ok()?;
+                }
+                crate::info!("gpu: DS_VK_PROBE kind {kind}, {k} a main-queue submission (diagnosis)");
+                Some(Probe { kind, k, sems, n: AtomicU64::new(0), cmd })
+            })
+            .as_ref()
+    }
+
+    /// The probe's extra submissions (kinds 1, 2) or signals (kind 3) for
+    /// one main-queue submission; called with the queue's lock held (the
+    /// timeline values in submission order).
+    fn probe_parts(&self) -> (Vec<(vk::CommandBufferSubmitInfo<'static>, vk::SemaphoreSubmitInfo<'static>)>, Vec<vk::SemaphoreSubmitInfo<'static>>) {
+        let Some(p) = self.probe() else { return (Vec::new(), Vec::new()) };
+        if p.kind == 3 {
+            let v = p.n.fetch_add(1, Ordering::Relaxed) + 1;
+            return (Vec::new(), p.sems.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect());
+        }
+        let extra = (0..p.k)
+            .map(|_| {
+                let v = p.n.fetch_add(1, Ordering::Relaxed) + 1;
+                (vk::CommandBufferSubmitInfo::default().command_buffer(p.cmd), vk::SemaphoreSubmitInfo::default().semaphore(p.sems[0]).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS))
+            })
+            .collect();
+        (extra, Vec::new())
     }
 }
 
