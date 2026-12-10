@@ -433,6 +433,7 @@ pub fn apply() {
         AA_DLSS => "dlss",
         AA_FSR => "fsr",
         AA_XESS => "xess",
+        AA_METALFX => "metalfx",
         _ => "off",
     }); }
     convar::want("r_bloomEnable", (get("Bloom") == Some(0)).then_some(0));
@@ -531,6 +532,8 @@ pub const AA_OFF: u32 = 1;
 pub const AA_DLSS: u32 = 2;
 pub const AA_FSR: u32 = 3;
 pub const AA_XESS: u32 = 4;
+/// MetalFX's temporal upscaler (Macs; `gpu::upscale` on Metal).
+pub const AA_METALFX: u32 = 5;
 
 /// The Anti-Aliasing list of this session: TAA, Off, then each upscaler ready when the menu is
 /// first made (codes and labels).
@@ -538,7 +541,7 @@ pub fn aa_list() -> &'static [(u32, &'static str)] {
     static L: std::sync::OnceLock<Vec<(u32, &'static str)>> = std::sync::OnceLock::new();
     L.get_or_init(|| {
         let mut v = vec![(AA_TAA, "TAA"), (AA_OFF, "Off")];
-        for (code, name, label) in [(AA_DLSS, "dlss", "DLSS"), (AA_FSR, "fsr", "FSR"), (AA_XESS, "xess", "XeSS")] {
+        for (code, name, label) in [(AA_DLSS, "dlss", "DLSS"), (AA_FSR, "fsr", "FSR"), (AA_XESS, "xess", "XeSS"), (AA_METALFX, "metalfx", "MetalFX")] {
             if crate::gpu::upscale::offered(name) {
                 v.push((code, label));
             }
