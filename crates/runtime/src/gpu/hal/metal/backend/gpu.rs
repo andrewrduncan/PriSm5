@@ -514,6 +514,19 @@ impl Rec {
         })
     }
 
+    /// Resets the allocator for the next recording. The command buffer is replaced first: a
+    /// reused one hands its old storage back at its next begin, to the allocator's previous
+    /// generation, and that path in IOGPU (`returnCommandBufferStorage:
+    /// commandAllocatorGeneration:`) crashed on a null pointer after ~10 minutes of play.
+    /// Dropping the old command buffer before the reset returns its storage while the
+    /// generation still matches. (The GPU is done with both: the slot was released.)
+    fn reset_storage(&mut self) {
+        if let Some(cb) = device().dev.newCommandBuffer() {
+            self.cb = cb;
+        }
+        self.alloc.reset();
+    }
+
     /// Gives back what the last recording used (the GPU is done with it).
     fn recycle(&mut self) {
         self.close();
@@ -989,7 +1002,7 @@ impl GpuBackend for Metal {
         for &c in pool.cmds.lock().unwrap().iter() {
             let mut r = rec(Cmd(c));
             r.recycle();
-            r.alloc.reset();
+            r.reset_storage();
             r.recording = false;
         }
     }
@@ -1021,7 +1034,7 @@ impl GpuBackend for Metal {
             return Err("begin: already recording".into());
         }
         r.recycle();
-        r.alloc.reset();
+        r.reset_storage();
         r.cb.beginCommandBufferWithAllocator(&r.alloc);
         // Its first encoder starts after all earlier work on the queue (`start_barrier`).
         if start_barrier() {
@@ -1048,7 +1061,7 @@ impl GpuBackend for Metal {
             r.recording = false;
         }
         r.recycle();
-        r.alloc.reset();
+        r.reset_storage();
         Ok(())
     }
 
