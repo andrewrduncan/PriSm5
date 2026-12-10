@@ -216,7 +216,19 @@ pub fn physical_memory() -> Option<(u64, u64, u64, u64)> {
         #[allow(deprecated)]
         let host = unsafe { libc::mach_host_self() };
         let free = if unsafe { libc::host_statistics64(host, libc::HOST_VM_INFO64, (&mut stats as *mut libc::vm_statistics64).cast(), &mut count) } == 0 {
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+            // (The kernel's page, not the process's: under Rosetta the x86_64 process sees
+            // 4 KiB pages while the counts are of the hardware's 16 KiB ones, and this read a
+            // quarter of the free memory until 2026-12-10.)
+            let mut page = 0u64;
+            let mut plen = std::mem::size_of::<u64>();
+            if unsafe { libc::sysctlbyname(c"vm.pagesize".as_ptr(), (&mut page as *mut u64).cast(), &mut plen, std::ptr::null_mut(), 0) } != 0 || page == 0 {
+                page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+            }
+            // (Whatever the sysctl says, the counts must add up to about the memory.)
+            let pages = stats.free_count as u64 + stats.active_count as u64 + stats.inactive_count as u64 + stats.wire_count as u64 + stats.compressor_page_count as u64 + stats.speculative_count as u64;
+            if pages * page < total / 2 {
+                page = 16384;
+            }
             (stats.free_count as u64 + stats.inactive_count as u64 + stats.purgeable_count as u64 + stats.speculative_count as u64) * page
         } else {
             total / 2

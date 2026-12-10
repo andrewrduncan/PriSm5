@@ -745,23 +745,79 @@ impl Backend for Metal {
 static IMPORTED: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 pub(crate) static IMPORTED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The memory the GPU side may hold beyond the title's own (textures, our buffers) before the
-/// caches evict: a quarter of the Mac's memory. Metal's `recommendedMaxWorkingSetSize` (~80% of
-/// it) is what one process could give the GPU, but the same memory holds the title's own (~12
-/// GB at the Boletarian Palace), Rosetta and the rest of the system: with it as the budget the
-/// texture cache never evicted, and a session moving through new areas took the 36 GB Mac to
-/// 32 GB and swapping (2026-12-09). `DS_METAL_BUDGET_MIB` sets it.
+/// The most the GPU side may hold beyond the title's own memory (textures, our buffers): a
+/// quarter of the Mac's memory. Metal's `recommendedMaxWorkingSetSize` (~80% of it) is what one
+/// process could give the GPU, but the same memory holds the title's own (~10 GB in game),
+/// Rosetta, our heaps and every other app: with it as the budget the texture cache never evicted
+/// and a session took a 36 GB Mac to swap (2026-12-09). `DS_METAL_BUDGET_MIB` sets a fixed one.
 pub(crate) fn unified_budget() -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        if let Some(m) = std::env::var("DS_METAL_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-            return m << 20;
+        if let Some(m) = fixed_budget() {
+            return m;
         }
         let total = crate::platform::sys::physical_memory().map_or(16 << 30, |m| m.0);
         let b = (total / 4).max(3 << 30).min(device().dev.recommendedMaxWorkingSetSize());
-        crate::info!("metal: GPU-side memory budget {} MiB (a quarter of {} MiB; DS_METAL_BUDGET_MIB)", b >> 20, total >> 20);
+        crate::info!("metal: GPU-side memory budget at most {} MiB (a quarter of {} MiB; DS_METAL_BUDGET_MIB), less while the Mac is short of memory", b >> 20, total >> 20);
         b
     })
+}
+
+fn fixed_budget() -> Option<u64> {
+    static F: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_METAL_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|m| m << 20))
+}
+
+/// The memory left free for the rest of the Mac: the larger of 4 GiB and an eighth of it.
+fn reserve() -> u64 {
+    static R: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *R.get_or_init(|| (crate::platform::sys::physical_memory().map_or(16 << 30, |m| m.0) / 8).max(4 << 30))
+}
+
+/// macOS's memory pressure: 1 normal, 2 warning, 4 critical (0: unknown).
+fn pressure_level() -> u32 {
+    let mut v: u32 = 0;
+    let mut len = std::mem::size_of::<u32>();
+    let r = unsafe { libc::sysctlbyname(c"kern.memorystatus_vm_pressure_level".as_ptr(), (&mut v as *mut u32).cast(), &mut len, std::ptr::null_mut(), 0) };
+    if r == 0 { v } else { 0 }
+}
+
+/// What the GPU side may hold now, `used` held: the most (`unified_budget`) while the Mac has more
+/// than `reserve` free besides, else what is held less the shortfall (the caches evict until the
+/// reserve is free again; other apps were paused by macOS when a session took the last of it,
+/// 2026-12-10), and at most 70% of it while macOS reports memory pressure. Never under 1.5 GiB.
+pub(crate) fn pressure_budget(used: u64) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let max = unified_budget();
+    if fixed_budget().is_some() {
+        return max;
+    }
+    let free = crate::platform::sys::physical_memory().map_or(u64::MAX / 2, |m| m.1);
+    let want = reserve();
+    let mut b = if free >= want { max.min(used.saturating_add(free - want)) } else { used.saturating_sub(want - free) };
+    let level = pressure_level();
+    if level >= 2 {
+        b = b.min(used / 10 * 7);
+    }
+    let b = b.max(3 << 29);
+    // (Each state change logged, at most every 10 s.)
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static LAST_STATE: AtomicU64 = AtomicU64::new(0);
+    let state = if level >= 2 { 3 } else if b < max { 2 } else { 1 };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if LAST_STATE.load(Relaxed) != state && now >= LAST.load(Relaxed) + 10 {
+        LAST.store(now, Relaxed);
+        LAST_STATE.store(state, Relaxed);
+        crate::info!(
+            "metal: GPU-side budget {} MiB ({} MiB held, {} MiB free on the Mac, {} MiB kept free for other apps{})",
+            b >> 20,
+            used >> 20,
+            free >> 20,
+            want >> 20,
+            if level >= 2 { "; macOS reports memory pressure" } else { "" }
+        );
+    }
+    b
 }
 
 fn insert_buffer(buf: Mtl<dyn MTLBuffer>, addressed: bool, ptr: *mut u8, size: u64) -> Result<OwnedBuffer<Metal>, String> {
