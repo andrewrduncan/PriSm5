@@ -10,6 +10,7 @@ mod boot;
 include!("diagnostics.rs");
 #[macro_use]
 mod log;
+mod runs;
 mod ehframe;
 mod control;
 mod achievements;

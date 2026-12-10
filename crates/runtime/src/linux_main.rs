@@ -207,6 +207,9 @@ fn run() -> Result<(), String> {
     if prepare_stage.is_some() {
         platform::prepare::validate_child(prepare_root.as_deref().ok_or("missing --prepare-root")?, paths)?;
     }
+    // (Older runs pruned first: their count, and their interval screenshots' size.)
+    crate::runs::prune(&cache.join("linux-runs"), paths.logs_kept());
+    crate::runs::prune_shots(&cache.join("linux-runs"), crate::runs::shot_budget());
     let run_dir = cache.join("linux-runs").join(format!("{}-{}", dsconfig::utc_stamp(), std::process::id()));
     let run_dir = platform::files::output_path(&run_dir, &[&game.app]).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
@@ -461,6 +464,10 @@ fn run() -> Result<(), String> {
             if !headless && seconds % every == 0 && std::env::var("DS_LINUX_INTERVAL_SHOTS").ok().as_deref() != Some("0") {
                 let mut shot = hle::libs::videoout::SHOT_REQUEST.lock();
                 if shot.is_none() { *shot = Some(format!("elapsed-{seconds:04}s")); }
+                // (This run's own shots: the newest `SHOTS_PER_RUN`.)
+                if let (Some(dir), Some(old)) = (crate::run_dir(), seconds.checked_sub(every * crate::runs::SHOTS_PER_RUN)) {
+                    let _ = std::fs::remove_file(dir.join(format!("elapsed-{old:04}s.png")));
+                }
             }
         }
         if relay {
