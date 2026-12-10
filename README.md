@@ -2,7 +2,11 @@
 
 <h1 align="center">PriSm5</h1>
 
-PriSm5 runs PS5 games natively on PC and Mac. A prism takes in white light and splits it into its spectrum; PriSm5 takes a game's own PS5 program and builds it out for each platform: Windows and Linux on Vulkan, macOS on Metal. There is no CPU emulation: the game's x86-64 code runs directly, and the PS5's system libraries are reimplemented. The first title is Demon's Souls (PS5). The port adds nothing to a game's content ([content policy](docs/content-policy.md)): what it controls is how the game runs on your machine.
+**One build system, every platform.** PriSm5 runs PS5 games natively on PC and Mac from a single codebase. A prism takes in white light and splits it into its spectrum; PriSm5 takes a game's own PS5 program and builds it out for each platform: Linux and Windows on Vulkan, macOS on Metal. There is no CPU emulation: the game's x86-64 code runs directly, and the PS5's system libraries are reimplemented once, for all of them. Each platform gets the same core and differs only in its graphics backend, window and system layer.
+
+PriSm5 adds nothing to a game's content ([content policy](docs/content-policy.md)). What it controls is how the game runs on your machine: resolution, upscaling, frame rate, window and the like, set in the setup app and in the game window's Advanced Settings.
+
+The first title is Demon's Souls (PS5).
 
 PriSm5 began as a fork of [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and the Regaliant contributors, a Windows port of Demon's Souls, and builds on their work under the same license.
 
@@ -10,28 +14,42 @@ PriSm5 began as a fork of [Regaliant](https://github.com/SulphurS16/Regaliant) b
 
 PriSm5 is not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
 
-This is an early version.
+## Platform status
 
-## Linux
+PriSm5 is early. The platforms, from furthest along:
 
-The Linux build is experimental. It runs the game natively on x86-64 Linux, with Vulkan graphics and SDL3 windowing, input and audio. No Wine or Proton is involved. PriSm5 builds from source: see the [Linux guide](docs/linux.md) for the build and play commands.
+| Platform | Graphics | Status |
+|---|---|---|
+| Linux (x86-64) | Vulkan | Furthest along: plays through, the main platform of PriSm5's own work |
+| Windows (x86-64) | Vulkan | Inherited from Regaliant and built by CI; PriSm5's changes are not yet tested on Windows hardware |
+| macOS (Apple silicon) | Metal | Earliest: plays, at low frame rates |
 
-What works:
+### Linux (Vulkan)
+
+Runs natively on x86-64 Linux with Vulkan graphics and SDL3 windowing, input and audio. No Wine or Proton is involved. It builds from source: see the [Linux guide](docs/linux.md).
+
+Works:
 
 - Gameplay and resuming saves.
-- Fullscreen on fractional-scale displays.
+- Fullscreen, including on fractional-scale displays.
 - The full shader-preparation tour.
 - Intro movies at their own 30 fps on any refresh rate.
 - Optional [FSR3 frame generation](docs/linux-frame-generation.md).
 
-Still in progress:
+In progress:
 
-- Frame rate in busy areas.
+- Frame rate in busy areas. Uncapped at 4K on a Ryzen 7 9800X3D with a Radeon RX 9070 XT (RADV), it runs at about 80 fps. Up to half of each frame goes on handing the GPU its work in many small submissions; fewer, larger submissions are the next step.
 - Stutter.
 - Graphical glitches: oversized glows, stray geometry, some black textures.
 - Audio dropouts in long sessions.
 
-Testing so far has been on one NVIDIA PC. The Features, Performance and Known issues sections below describe the Windows build. Not everything there applies to Linux yet.
+### Windows (Vulkan)
+
+The Windows build comes from Regaliant's mature Windows port: a launcher, NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change, but PriSm5's own changes (the shared core, the renamed folders, the removed in-game PC tab) have not been tested on a Windows PC yet. The launcher's update check is off until PriSm5's releases are signed with a key of their own.
+
+### macOS (Metal)
+
+A native Metal backend: the game's x86-64 code runs under Rosetta 2, and its graphics go straight to Metal, with no MoltenVK. It renders the game correctly, with MetalFX upscaling and frame generation, and builds into an app with the setup app. On an Apple M4 Max it plays at about 25 fps at 2560x1440. The limit is latency between the GPU's queues, not raw GPU work, and that is the focus of the Mac work.
 
 ## Features
 
@@ -40,32 +58,37 @@ Testing so far has been on one NVIDIA PC. The Features, Performance and Known is
 - Windowed, borderless or exclusive fullscreen with a choice of monitor, resolution and refresh rate.
 - 16:9 and 16:10 without stretching. A wider screen shows 16:9 with bars at the sides.
 - HDR output through the game's own HDR mode.
-- NVIDIA DLSS, AMD FSR and Intel XeSS, fed the game's own motion vectors and jitter: upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which the launcher can download for you.
+- Upscalers fed the game's own motion vectors and jitter: NVIDIA DLSS, AMD FSR and Intel XeSS on Windows and MetalFX on macOS (Linux has none yet; it has FSR3 frame generation): upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which the launcher can download for you.
 - Every language of the game's releases, Thai, Korean and Chinese included.
 - Render scale, sharpening, geometry detail, shadow distance, texture filtering, bloom and vignette.
 - A frame rate limit of 30, 60 or uncapped. The game keeps its normal speed at any frame rate.
-- A performance overlay with the frame rate, its 1% and 0.1% lows, and the CPU, GPU and memory use.
+- On Windows, a performance overlay with the frame rate, its 1% and 0.1% lows, and the CPU, GPU and memory use (Linux and macOS: to come).
 - Even frame pacing at any refresh rate, with G-SYNC and FreeSync.
-- Keyboard and mouse with raw mouse look, a mouse pointer in menus and prompts for the keys you bound. Every key can be changed in the game.
-- Xbox and PlayStation controllers with their own button prompts. A DualSense works directly over USB or Bluetooth, without Steam Input.
-- 5.1 and 7.1 sound, and headphone output of the game's 3D sound, also through Windows Sonic or Dolby Atmos for Headphones.
-- Trophies as achievements with a pop-up and a list.
-- A launcher that checks your game files, sets the display before the game starts, prepares the shaders ahead (the game plays itself in the background, hidden and silent, once: about an hour on a fast PC, longer on others), backs up, restores and imports saves, offers a safe mode, and updates PriSm5 when you choose.
+- Keyboard and mouse with raw mouse look and a mouse pointer in menus; keys are set in `controls.txt`.
+- Xbox and PlayStation controllers. The game shows its own PlayStation button prompts. On Windows a DualSense works directly over USB or Bluetooth, without Steam Input.
+- 5.1 and 7.1 sound, and headphone output of the game's 3D sound (on Windows also through Windows Sonic or Dolby Atmos for Headphones).
+- Trophies recorded as achievements.
+- On Windows, a launcher that checks your game files, sets the display before the game starts, prepares the shaders ahead (the game plays itself in the background, hidden and silent, once: about an hour on a fast PC, longer on others), backs up, restores and imports saves, offers a safe mode, and (once PriSm5's releases are signed) updates PriSm5 when you choose. A cross-platform setup app is taking its place.
 - The game can also be one .zar archive, about two thirds of the folder's size and read in place. The launcher makes one from your game folder ([what you trade](docs/install.md#save-disk-space-with-a-zar-archive)).
 
 ## Performance
 
-The game runs at 60 fps or close to it in many places, and lower in the busiest ones: about 40 to 55 fps there on the main test PC (Ryzen 9 5900X, RTX 4090). The processor's single-core speed matters most.
+Each platform's current figures are in [Platform status](#platform-status). On Windows (Regaliant's figures), the game runs at 60 fps or close to it in many places, and lower in the busiest ones: about 40 to 55 fps there on the main test PC (Ryzen 9 5900X, RTX 4090). The processor's single-core speed matters most.
 
 Shader preparation happens once. The first time you press Play, the game plays itself in the background, hidden and silent, to prepare its shaders: about an hour on a fast PC, longer on others. After that the game starts right away. After a graphics driver or port update, the launcher only compiles them again, without the self-play.
 
 ## Known issues
 
-- In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](docs/settings.md#frame-rate-and-refresh-rate)).
-- Shaders the preparation did not meet (rare effects, spells) still compile on first sight, and a level's first arrival can pause briefly.
+On all platforms:
+
 - A full playthrough has not been tested.
-- AMD and Intel graphics cards, HDR screens and 16 GB of memory have not been tested.
 - Online features are not available. The game plays offline.
+- Shaders the preparation did not meet (rare effects, spells) still compile on first sight, and a level's first arrival can pause briefly.
+
+On Windows (from Regaliant's testing):
+
+- In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](docs/settings.md#frame-rate-and-refresh-rate)).
+- AMD and Intel graphics cards, HDR screens and 16 GB of memory have not been tested.
 
 See [all known issues](docs/known-issues.md). Found a bug? Here is [how to report a bug](docs/report-a-bug.md).
 
@@ -75,7 +98,11 @@ Goals, roughly in order. They are aims, not promises or dates.
 
 - A steady 60 fps everywhere, the busiest places included, then higher frame rates for high-refresh screens.
 - Shorter shader preparation, then none. Shaders get compiled in the background while you play, without stutter.
-- Linux (this fork): a steady frame rate in the busiest places, no graphical glitches, and testing on AMD and Intel graphics.
+- Linux: a steady frame rate in the busiest places, no graphical glitches, and testing on more graphics cards.
+- macOS: playable frame rates on Apple silicon, then the setup app as the Mac's installer.
+- Windows: PriSm5's changes tested on Windows hardware, and signed PriSm5 releases.
+- The Advanced Settings panel in the game's window on every platform.
+- More games: the shared core and its per-game fixes separated, so a new title is a profile, not a fork.
 - Mod support: a mods folder whose files the game loads in place of its own, so mods never change your game files.
 - Online play: messages, bloodstains, co-op and invasions through a community server. This is the biggest goal and the furthest off.
 

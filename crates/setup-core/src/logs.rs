@@ -15,7 +15,7 @@ pub fn newest(paths: &Paths) -> Option<PathBuf> {
 /// The last error lines of a session's log, the time stamps left out (at most 5, 300 characters
 /// each).
 pub fn last_errors(dir: &Path) -> Vec<String> {
-    let Ok(b) = std::fs::read(dir.join("dsport.log")) else { return Vec::new() };
+    let Ok(b) = std::fs::read(dir.join("prism5.log")) else { return Vec::new() };
     let t = String::from_utf8_lossy(&b);
     let errs: Vec<String> = t.lines().filter_map(|l| l.split_once("] E: ").map(|(_, m)| m.chars().take(300).collect())).collect();
     errs[errs.len().saturating_sub(5)..].to_vec()

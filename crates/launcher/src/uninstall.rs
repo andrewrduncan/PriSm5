@@ -335,7 +335,7 @@ mod tests {
         let data = [
             "user/pcsettings.txt",
             "user/shaders/a.bin",
-            "user/logs/x/dsport.log",
+            "user/logs/x/prism5.log",
             "user/saves/u/SAVEDATA0PlayerProfile0/USR-DATA",
             "user/save-backups/b",
             "user/Add-ons/pkg",

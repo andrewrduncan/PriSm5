@@ -2,9 +2,9 @@
 include!("../icon_res.rs");
 
 fn main() {
-    // A profile-instrumented build for PGO passes `--cfg dsport_pgo_gen` with
+    // A profile-instrumented build for PGO passes `--cfg prism5_pgo_gen` with
     // `-Cprofile-generate` (docs/WORKFLOW.md).
-    println!("cargo::rustc-check-cfg=cfg(dsport_pgo_gen)");
+    println!("cargo::rustc-check-cfg=cfg(prism5_pgo_gen)");
     // The GPU backend (`gpu::hal::B`): `gpu_metal` on macOS with the `metal` feature, else
     // `gpu_vulkan`. Code that only the Vulkan backend has is `#[cfg(gpu_vulkan)]`.
     println!("cargo::rustc-check-cfg=cfg(gpu_vulkan)");

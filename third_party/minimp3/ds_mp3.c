@@ -1,4 +1,4 @@
-/* Thin wrapper over minimp3 (CC0) for dsport: float output, heap decoder state. */
+/* Thin wrapper over minimp3 (CC0) for prism5: float output, heap decoder state. */
 #define MINIMP3_IMPLEMENTATION
 #define MINIMP3_FLOAT_OUTPUT
 #include "minimp3.h"

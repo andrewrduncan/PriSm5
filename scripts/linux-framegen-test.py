@@ -43,7 +43,7 @@ def input_pairs(run):
 
 def diagnostics(run):
     lines=[]
-    for path in [*(run/'user').rglob('dsport.log'), run/'console.log']:
+    for path in [*(run/'user').rglob('prism5.log'), run/'console.log']:
         if path.is_file():
             lines.extend(line for line in path.read_text(errors='replace').splitlines()
                 if 'FG ' in line or 'FSR3' in line or 'Linux frame generation:' in line)
@@ -57,7 +57,7 @@ def diagnostics(run):
 
 def review(run, metrics, on, diagnostic):
     result=steady.report(run,metrics,diagnostic)
-    text='\n'.join(p.read_text(errors='replace') for p in (run/'user').rglob('dsport.log'))
+    text='\n'.join(p.read_text(errors='replace') for p in (run/'user').rglob('prism5.log'))
     reasons=result['invalid_reasons']
     if on:
         result['framegen_diagnostics']=diagnostics(run)
@@ -173,7 +173,7 @@ def main():
             build_env.setdefault('CARGO_HOME',str(cache))
             build_env['CARGO_TARGET_DIR']=str(repo/'target')
             with (output/'runtime-build.log').open('w') as log:
-                code=linux_guard.run(['timeout','-k','5s','900s','cargo','build','--release','-p','dsport','-j4'],
+                code=linux_guard.run(['timeout','-k','5s','900s','cargo','build','--release','-p','prism5','-j4'],
                     output/'runtime-build',env=build_env,cwd=repo,stdout=log,stderr=log)
             if code: raise ValueError('matching runtime build failed; see runtime-build.log')
             snapshot=output/'seed';snapshot.mkdir()

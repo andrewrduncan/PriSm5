@@ -1,4 +1,4 @@
-//! dsport: runs the PS5 Demon's Souls executable (PPSA01341 01.007.000) natively
+//! prism5: runs the PS5 Demon's Souls executable (PPSA01341 01.007.000) natively
 //! on Windows x86-64 with high-level emulation of the PS5 system libraries.
 
 // No console window: players start it from the launcher or Explorer (redirected output still

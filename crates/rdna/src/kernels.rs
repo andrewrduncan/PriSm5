@@ -2096,7 +2096,7 @@ fn build_detile() -> Result<Vec<u32>, rspirv::dr::Error> {
 /// Workgroup size of `latency_test`.
 pub const LATENCY_LOCAL_SIZE: u32 = 64;
 
-/// A test kernel (`dsport --dispatch-bench`): each invocation runs `iters`
+/// A test kernel (`prism5 --dispatch-bench`): each invocation runs `iters`
 /// (push constant 0) steps of a dependent integer chain seeded by its index
 /// and stores the result at dword `base + index` of binding 0 (push constant
 /// 1). `salt` is baked into the code: kernels with different salts are

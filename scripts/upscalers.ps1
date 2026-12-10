@@ -9,7 +9,7 @@
 # versions and SHA-256 hashes. The archives are kept in
 # local-data\downloads\<name>\ and reused when present; every DLL must carry a
 # valid Authenticode signature. The package script ships the folder as
-# `upscalers` beside dsport.exe (gpu::upscale loads them from there).
+# `upscalers` beside prism5.exe (gpu::upscale loads them from there).
 #   .\scripts\upscalers.ps1 [-Offline]
 param([switch]$Offline)
 $root = Split-Path -Parent $PSScriptRoot
@@ -79,7 +79,7 @@ foreach ($s in $sdks) {
       try {
         [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dst, $true)
       } catch {
-        Write-Host "cannot write ${dst} (in use by a running dsport.exe?): $($_.Exception.Message)"
+        Write-Host "cannot write ${dst} (in use by a running prism5.exe?): $($_.Exception.Message)"
         exit 1
       }
       if ($dst.EndsWith('.dll')) {

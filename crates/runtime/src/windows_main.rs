@@ -697,10 +697,10 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
 }
 
 /// A profile-instrumented build (`-Cprofile-generate` with `--cfg
-/// dsport_pgo_gen`) writes its counters here: TerminateProcess skips the
+/// prism5_pgo_gen`) writes its counters here: TerminateProcess skips the
 /// profile runtime's exit hook.
 fn pgo_write() {
-    #[cfg(dsport_pgo_gen)]
+    #[cfg(prism5_pgo_gen)]
     unsafe {
         unsafe extern "C" {
             fn __llvm_profile_write_file() -> i32;
@@ -812,7 +812,7 @@ fn main() {
     // the hosted game inherits them).
     let diagnostics = apply_diagnostics();
     // Under front end 2 (the default) and with `--host` this process only
-    // hosts dsport (its debugger; `hosted::wants_host`).
+    // hosts prism5 (its debugger; `hosted::wants_host`).
     if hosted::wants_host() {
         hosted::run_host();
     }
@@ -858,7 +858,7 @@ This happens when other software takes that range. Restart the PC and try again.
     let runs = cfg.run_dir.parent().map_or_else(|| cfg.paths.logs(), |p| p.to_path_buf());
     crate::runs::prune(&runs, cfg.paths.logs_kept());
     crate::runs::prune_shots(&runs, crate::runs::shot_budget());
-    if let Err(e) = std::fs::create_dir_all(&cfg.run_dir).and_then(|_| log::init(&cfg.run_dir.join("dsport.log"))) {
+    if let Err(e) = std::fs::create_dir_all(&cfg.run_dir).and_then(|_| log::init(&cfg.run_dir.join("prism5.log"))) {
         player_error(&format!("The game could not write its log in {}.\n\n{e}", cfg.run_dir.display()));
         std::process::exit(1);
     }

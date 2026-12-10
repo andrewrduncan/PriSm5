@@ -2,9 +2,9 @@ r"""Writes THIRD_PARTY_NOTICES.txt: the license notices of the third-party code 
 prism5.exe and prism5-launcher.exe (this project's own code: LICENSE).
 
     python -I scripts\notices.py
-    python3 -I scripts/notices.py --target aarch64-apple-darwin --programs setup,dsport --out <file>
+    python3 -I scripts/notices.py --target aarch64-apple-darwin --programs setup,prism5 --out <file>
 
-Without options: the Windows package's programs (dsport, launcher) for x86_64-pc-windows-msvc
+Without options: the Windows package's programs (prism5, launcher) for x86_64-pc-windows-msvc
 into THIRD_PARTY_NOTICES.txt. The macOS and Linux packages (scripts/package-unix.sh) name their
 own target and programs (the setup app's crates; with it the fonts egui compiles in, and SDL3
 where the package carries it) and write beside the package.
@@ -29,10 +29,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / 'THIRD_PARTY_NOTICES.txt'
 TARGET = 'x86_64-pc-windows-msvc'
-PROGRAMS = ('dsport', 'launcher')
+PROGRAMS = ('prism5', 'launcher')
 # The programs' shipped names in the notices' title.
-SHIPPED = {'dsport': 'prism5', 'launcher': 'prism5-launcher', 'setup': 'prism5-setup'}
-# The game's (third_party) C code and derived code are in these notices only with dsport.
+SHIPPED = {'prism5': 'prism5', 'launcher': 'prism5-launcher', 'setup': 'prism5-setup'}
+# The game's (third_party) C code and derived code are in these notices only with prism5.
 EXTRA = []
 # Where a crate offers several licenses, the first of these it offers is used.
 PREFERENCE = ('MIT', 'ISC', 'Zlib', '0BSD', 'Apache-2.0', 'BSD-3-Clause')
@@ -185,7 +185,7 @@ def crates_section(crates):
 
 
 def mimalloc_notice(meta):
-    """The mimalloc C library libmimalloc-sys builds into dsport.exe (its own MIT notice)."""
+    """The mimalloc C library libmimalloc-sys builds into prism5.exe (its own MIT notice)."""
     p = next((p for p in meta['packages'] if p['name'] == 'libmimalloc-sys'), None)
     if p is None:
         fail('libmimalloc-sys not in the dependency graph')
@@ -341,10 +341,10 @@ def main():
     if fonts:
         sections.append(('The fonts compiled into the setup app (from epaint_default_fonts)', fonts))
     # (The game's SDL3; the setup app has none.)
-    sdl = sdl_notice(meta, a.sdl_license) if 'dsport' in PROGRAMS or a.sdl_license else None
+    sdl = sdl_notice(meta, a.sdl_license) if 'prism5' in PROGRAMS or a.sdl_license else None
     if sdl:
         sections.append(('SDL3: the window, input and sound of the game', sdl))
-    if 'dsport' not in PROGRAMS:
+    if 'prism5' not in PROGRAMS:
         sections += [('zstd (built by zstd-sys): the game read from and written to a .zar archive', zstd_notice(meta)),
                      ('The Rust standard library', rust_std_section())]
         write(intro, sections)

@@ -1,5 +1,5 @@
-//! Hosted mode: dsport under a host process that takes the write faults on
-//! guest pages dsport armed (by default under front end 2, the default front
+//! Hosted mode: prism5 under a host process that takes the write faults on
+//! guest pages prism5 armed (by default under front end 2, the default front
 //! end since 2026-10-30, and with `--host`: `wants_host`; RENDERER.md
 //! "Resident front end", stage H1).
 //!
@@ -11,11 +11,11 @@
 //! one stops the whole process for 15-50 us, so this is for writes that are
 //! rare.
 //!
-//! The host (`dsport <args>` where `wants_host`) starts dsport again with the
+//! The host (`prism5 <args>` where `wants_host`) starts prism5 again with the
 //! same arguments as its debuggee and shares a mapping with it (named in
 //! `DS_HOSTED`, which keeps the debuggee from hosting again): a bitmap of
 //! armed guest pages (two levels: an index of 128 MiB leaves over the guest
-//! range, leaves allocated by dsport) and a ring of the pages the host made
+//! range, leaves allocated by prism5) and a ring of the pages the host made
 //! accessible again. A fault on an armed page (read-only or no-access) is
 //! answered in the host: the page made read-write, its bit cleared, the page
 //! with the access and the faulting instruction put in the ring, the access
@@ -23,8 +23,8 @@
 //! host sees it raced one the host answered for another thread (or a
 //! disarm): the access is retried, as is one inside a range a view split
 //! has unmapped for the moment (section-backed memory: `splitting`).
-//! Every other exception goes to dsport's own handlers (first chance not
-//! handled; the first PASSED_LOG are recorded for the status line). dsport arms a page by setting its bit before
+//! Every other exception goes to prism5's own handlers (first chance not
+//! handled; the first PASSED_LOG are recorded for the status line). prism5 arms a page by setting its bit before
 //! protecting it, so an armed page's fault never reaches its own handlers,
 //! and disarms by unprotecting before clearing the bit, one arm or disarm
 //! at a time (`arm_lock`); after a mapping change the bits are only cleared
@@ -34,7 +34,7 @@
 //! a held bit besides, their newest words elsewhere. A fault on one is not
 //! answered: the host suspends the faulting thread and posts a request
 //! (page, access, instruction, thread) in a second ring, signalling an event;
-//! dsport puts the page's words back, makes it accessible (`release`) and
+//! prism5 puts the page's words back, makes it accessible (`release`) and
 //! resumes the thread (`resume_waiter`), which runs the access again. Word
 //! answers leave held pages alone; a disarm or mapping change clears their
 //! held bits too (counted: their words were not put back).
@@ -57,7 +57,7 @@ const RING: usize = 1 << 16;
 /// Exceptions passed on that are recorded (`Shared::passed_log`).
 const PASSED_LOG: usize = 16;
 /// Held-page requests in flight at most (each one's thread is suspended
-/// until dsport takes it: no more than the threads that exist).
+/// until prism5 takes it: no more than the threads that exist).
 const HELD_RING: usize = 4096;
 /// Runs one hold request carries (`hold_by_host`).
 pub const HOLD_RUNS: usize = 1024;
@@ -82,7 +82,7 @@ struct Shared {
     event_ns: [AtomicU64; 10],
     /// Ring entries written (by the host).
     head: AtomicU64,
-    /// Ring entries dsport took.
+    /// Ring entries prism5 took.
     tail: AtomicU64,
     leaves_used: AtomicU32,
     /// WORD_MODE: a fault makes its 64-page word's armed pages read-write.
@@ -118,16 +118,16 @@ struct Shared {
     held_full: AtomicU64,
     /// Faults on held pages answered as on armed pages (`HELD_ANSWERED`).
     held_answered: AtomicU64,
-    /// Requests written (by the host) and taken (by dsport).
+    /// Requests written (by the host) and taken (by prism5).
     held_head: AtomicU64,
     held_tail: AtomicU64,
     /// (page | 1 for a write | 2 when its thread was not suspended, the
     /// faulting instruction, thread id, QueryPerformanceCounter at the fault).
     held_ring: [[AtomicU64; 4]; HELD_RING],
     /// Holds the host makes in its event loop, in order with its answers
-    /// (`hold_by_host`): requests written (dsport) and served (the host),
+    /// (`hold_by_host`): requests written (prism5) and served (the host),
     /// their runs [lo, hi), and per run 1 held, 2 refused (a page no longer
-    /// armed or already held: a fault was answered since dsport looked), 3
+    /// armed or already held: a fault was answered since prism5 looked), 3
     /// failed (protection).
     hold_req: AtomicU64,
     hold_done: AtomicU64,
@@ -138,13 +138,13 @@ struct Shared {
     leaves: [[AtomicU64; (LEAF_PAGES / 64) as usize]; MAX_LEAVES],
     /// Held bits, by leaf as `leaves` (a held page's armed bit is set too).
     held: [[AtomicU64; (LEAF_PAGES / 64) as usize]; MAX_LEAVES],
-    /// The game's log file (UTF-16, `log_path_len` units, written once by dsport at start-up):
+    /// The game's log file (UTF-16, `log_path_len` units, written once by prism5 at start-up):
     /// the host adds a line there when the game ends at an exception nothing handled.
     log_path_len: AtomicU32,
     log_path: [std::sync::atomic::AtomicU16; 520],
 }
 
-/// dsport's view of the mapping (hosted), or null.
+/// prism5's view of the mapping (hosted), or null.
 static SHARED: std::sync::atomic::AtomicPtr<Shared> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 fn wide(s: &str) -> Vec<u16> {
@@ -221,7 +221,7 @@ unsafe fn hide_debugger() -> bool {
     }
 }
 
-/// Whether dsport runs under its host.
+/// Whether prism5 runs under its host.
 pub fn on() -> bool {
     !SHARED.load(Ordering::Acquire).is_null()
 }
@@ -313,7 +313,7 @@ pub fn splitting(lo: u64, hi: u64) {
 /// `Shared::flags`: a fault on an armed page makes every armed page of its
 /// 64-page word read-write and clears their bits (the title writes runs of
 /// pages: several pages of a word faulted within the millisecond before
-/// dsport could disarm the rest, FINDINGS.md 2026-10-28). Not for pages
+/// prism5 could disarm the rest, FINDINGS.md 2026-10-28). Not for pages
 /// armed against reads (`arm_noaccess`): set by front end 2 only.
 const WORD_MODE: u32 = 1;
 
@@ -348,7 +348,7 @@ pub fn set_word_mode() {
 
 /// Arming and disarming one at a time: a disarm between an arm's bits and
 /// its protection would leave read-only pages without bits (a write there
-/// would reach dsport's own handlers). Callers that check something before
+/// would reach prism5's own handlers). Callers that check something before
 /// arming (`gpu::fe2`) hold it across the check too.
 static ARM_LOCK: parking_lot::ReentrantMutex<()> = parking_lot::ReentrantMutex::new(());
 
@@ -504,7 +504,7 @@ static DISARM_FAILED: AtomicU64 = AtomicU64::new(0);
 /// their bits cleared, run by run within the host's regions. One
 /// VirtualProtect cannot span separately allocated or uncommitted regions,
 /// and clearing the bits after such a failed call left read-only pages
-/// without bits, whose writes reach dsport's own handlers (a title crash
+/// without bits, whose writes reach prism5's own handlers (a title crash
 /// on a page of a writable mapping: FINDINGS.md 2026-10-27 night); pages
 /// not armed keep their protection.
 #[track_caller]
@@ -614,7 +614,7 @@ pub fn forget(base: u64, len: u64) {
 /// `arm_lock` that they are readable and writable and not armed, and keeps
 /// their newest words elsewhere): their armed and held bits set, then
 /// no-access. A CPU access to one waits, its thread suspended by the host,
-/// until dsport has put the page's words back and released it (`take_held`,
+/// until prism5 has put the page's words back and released it (`take_held`,
 /// `release`, `resume_waiter`).
 pub fn hold(base: u64, len: u64) -> Result<(), String> {
     // (A held page's thread waits for a release: never without a service,
@@ -626,7 +626,7 @@ pub fn hold(base: u64, len: u64) -> Result<(), String> {
     arm_as(base, len, PAGE_NOACCESS, true)
 }
 
-/// Holds `runs` (whole pages, armed by dsport's checks) through the host:
+/// Holds `runs` (whole pages, armed by prism5's checks) through the host:
 /// it serves the request in its event loop, between debug events, so no
 /// fault it answers can interleave with a hold: a fault raised before finds
 /// its page armed and is answered first (the run is then refused: a page
@@ -935,7 +935,7 @@ pub fn status() -> String {
     )
 }
 
-/// The host (`wants_host`): runs dsport with the other arguments as its
+/// The host (`wants_host`): runs prism5 with the other arguments as its
 /// debuggee and answers write faults on armed pages; exits with its exit
 /// code.
 pub fn run_host() -> ! {
@@ -944,19 +944,19 @@ pub fn run_host() -> ! {
     let s: &Shared = unsafe {
         let h = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, (size as u64 >> 32) as u32, size as u32, wide(&name).as_ptr());
         if h.is_null() {
-            eprintln!("dsport --host: CreateFileMapping: error {}", GetLastError());
+            eprintln!("prism5 --host: CreateFileMapping: error {}", GetLastError());
             std::process::exit(2);
         }
         let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
         if v.Value.is_null() {
-            eprintln!("dsport --host: MapViewOfFile: error {}", GetLastError());
+            eprintln!("prism5 --host: MapViewOfFile: error {}", GetLastError());
             std::process::exit(2);
         }
         let s = v.Value as *mut Shared;
         (*s).magic = MAGIC;
         &*s
     };
-    // Signalled for each held-page request (dsport's service waits on it;
+    // Signalled for each held-page request (prism5's service waits on it;
     // made before the debuggee, which opens it at start-up).
     let held_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(&format!("{name}-held")).as_ptr()) };
     let exe = std::env::current_exe().expect("own path");
@@ -974,7 +974,7 @@ pub fn run_host() -> ! {
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, DEBUG_ONLY_THIS_PROCESS, std::ptr::null(), std::ptr::null(), &si, &mut pi) };
     if ok == 0 {
-        eprintln!("dsport --host: CreateProcess: error {}", unsafe { GetLastError() });
+        eprintln!("prism5 --host: CreateProcess: error {}", unsafe { GetLastError() });
         std::process::exit(2);
     }
     // Threads that fault on a held page without being suspended: (thread,
@@ -1032,7 +1032,7 @@ pub fn run_host() -> ! {
                 // (`HELD_ANSWERED`: held pages answered as armed ones.)
                 let answered = held && s.flags.load(Ordering::Acquire) & HELD_ANSWERED != 0;
                 if held && !answered {
-                    // Not answered: the thread waits, suspended, for dsport
+                    // Not answered: the thread waits, suspended, for prism5
                     // to put the page's words back and resume it (it runs
                     // the access again then).
                     let page = addr & !(PAGE - 1);
@@ -1096,7 +1096,7 @@ pub fn run_host() -> ! {
                     s.host_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 } else if exc == 0xC000_0005 && e.dwFirstChance != 0 && (s.split[0].load(Ordering::SeqCst)..s.split[1].load(Ordering::SeqCst)).contains(&addr) {
                     // Inside a view split (section-backed memory): tried
-                    // again until the split maps the page back (dsport's own
+                    // again until the split maps the page back (prism5's own
                     // wait would run on the faulting thread's stack, over
                     // the guest's red zone).
                     s.split_retried.fetch_add(1, Ordering::Relaxed);
@@ -1198,7 +1198,7 @@ unsafe fn note_module(modules: &mut Vec<(u64, u64, String)>, process: HANDLE, ba
     modules.push((base, size.max(0x1000), name));
 }
 
-/// `a` as a module and offset (`dsport.exe+0x1234`).
+/// `a` as a module and offset (`prism5.exe+0x1234`).
 fn module_at(modules: &[(u64, u64, String)], a: u64) -> Option<String> {
     modules.iter().find(|m| a >= m.0 && a < m.0 + m.1).map(|m| format!("{}+{:#x}", m.2, a - m.0))
 }
@@ -1263,7 +1263,7 @@ fn append_game_log(s: &Shared, line: &str) {
 /// word other than those of an arm in progress made read-write, run by run
 /// (page by page where a run fails: it may cross separately allocated
 /// regions), and their bits cleared where that worked. The pages it did.
-/// The host serves dsport's hold request, if one is pending (`hold_by_host`):
+/// The host serves prism5's hold request, if one is pending (`hold_by_host`):
 /// a run whose pages are all armed and none held gets its held bits, then
 /// no-access; else it is refused.
 fn serve_holds(s: &Shared, process: HANDLE) {
@@ -1477,7 +1477,7 @@ fn self_test() -> Result<String, String> {
 /// until the test has released the page and put new values there; they see
 /// the new values only, the values below the stack pointer intact, both
 /// waiters resumed by one release; a word answer for an armed page leaves a
-/// held page of its word held; nothing is passed on to dsport. On a failure
+/// held page of its word held; nothing is passed on to prism5. On a failure
 /// the pages are released and waiting threads resumed (threads that never
 /// ran on are left).
 fn held_test() -> Result<String, String> {
@@ -1643,11 +1643,11 @@ fn held_test() -> Result<String, String> {
         }
         let p = s.passed.load(Ordering::Acquire) - passed;
         if p != 0 {
-            return Err(format!("{p} exceptions passed on to dsport during the held test"));
+            return Err(format!("{p} exceptions passed on to prism5 during the held test"));
         }
         let w = waits.lock();
         Ok(format!(
-            "held pages: reads by another thread, a write from code that keeps values below its stack pointer and two readers of one page waited, suspended by the host, until released with new values ({} waits from the fault to the resume, {:.0} us on average, {:.0} us at most, the test polling as the service), saw only the new values, the values below the stack pointer intact, one release resumed both readers{}; nothing passed on to dsport",
+            "held pages: reads by another thread, a write from code that keeps values below its stack pointer and two readers of one page waited, suspended by the host, until released with new values ({} waits from the fault to the resume, {:.0} us on average, {:.0} us at most, the test polling as the service), saw only the new values, the values below the stack pointer intact, one release resumed both readers{}; nothing passed on to prism5",
             w.len(),
             w.iter().sum::<u64>() as f64 / 1000.0 / w.len().max(1) as f64,
             w.iter().copied().max().unwrap_or(0) as f64 / 1000.0,
@@ -1671,7 +1671,7 @@ fn held_test() -> Result<String, String> {
 /// (`gpu::resident::take_written`): a take reports new pages and arms them
 /// through the host; writes (one from code that keeps values below its
 /// stack pointer) are answered by the host, the values intact, nothing
-/// passed on to dsport, and each written page is reported by the next take
+/// passed on to prism5, and each written page is reported by the next take
 /// only.
 fn tracking_test() -> Result<String, String> {
     const PAGES: u64 = 16;
@@ -1710,7 +1710,7 @@ fn tracking_test() -> Result<String, String> {
     disarm(a, PAGES * PAGE);
     let more = s.passed.load(Ordering::Acquire) - passed;
     if more != 0 {
-        return Err(format!("{more} exceptions passed on to dsport during the tracking test"));
+        return Err(format!("{more} exceptions passed on to prism5 during the tracking test"));
     }
     Ok("write tracking on sections through the host: writes to taken pages answered there (the values below the stack pointer intact, nothing passed on) and reported by the next take only".into())
 }
@@ -1722,7 +1722,7 @@ fn tracking_test() -> Result<String, String> {
 /// were the same line for line.)
 const NO_GAME: [&str; 4] = ["--pipeline-test", "--dispatch-bench", "--compile-bench", "--record-bench"];
 
-/// Whether this process hosts dsport instead of running it: with `--host`,
+/// Whether this process hosts prism5 instead of running it: with `--host`,
 /// and by default when front end 2 is wanted (it arms quiet guest pages, and
 /// a write fault answered inside the process would overwrite the 128 bytes
 /// below the faulting thread's stack pointer), except with `--no-host`, in

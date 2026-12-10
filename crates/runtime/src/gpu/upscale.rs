@@ -11,7 +11,7 @@
 //! The choice is live: every upscaler whose library is installed is prepared when the Vulkan
 //! device is made (its extensions and features), its context made at its first use, and a
 //! switch resets the history. The libraries are loaded from the `upscalers` folder beside
-//! dsport.exe (`DS_UPSCALER_DIR` names another), each after a check of its Authenticode
+//! prism5.exe (`DS_UPSCALER_DIR` names another), each after a check of its Authenticode
 //! signature and its publisher (WinVerifyTrust: NVIDIA, Intel or AMD; `DS_UPSCALER_UNSIGNED=1`
 //! skips it for development copies). The port's GPL-3.0 section 7 permission covers linking
 //! them.
@@ -387,7 +387,7 @@ impl WideNull for std::ffi::OsStr {
     }
 }
 
-/// The upscalers' folder: `DS_UPSCALER_DIR`, else `upscalers` beside dsport.exe (a
+/// The upscalers' folder: `DS_UPSCALER_DIR`, else `upscalers` beside prism5.exe (a
 /// development checkout's: local-data/upscalers; `dsconfig::paths`).
 fn lib_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("DS_UPSCALER_DIR") {
@@ -1828,7 +1828,7 @@ pub fn streamline_trial_end() {
     }
 }
 
-/// Exit codes of `dsport --probe-streamline`: loaded, refused without a fault, out of time (its
+/// Exit codes of `prism5 --probe-streamline`: loaded, refused without a fault, out of time (its
 /// own limit, `PROBE_SECS`).
 const PROBE_LOADED: u32 = 0;
 const PROBE_REFUSED: u32 = 3;
@@ -1845,7 +1845,7 @@ enum ProbeEnd {
     Other(String),
 }
 
-/// Runs `dsport --probe-streamline <dir>` at normal priority (a launcher check's lower one is not
+/// Runs `prism5 --probe-streamline <dir>` at normal priority (a launcher check's lower one is not
 /// inherited) and waits up to `PROBE_SECS` and a little more (it ends itself at `PROBE_SECS`).
 fn run_probe(dir: &Path) -> ProbeEnd {
     use std::os::windows::process::CommandExt;
@@ -1889,7 +1889,7 @@ fn run_probe(dir: &Path) -> ProbeEnd {
     }
 }
 
-/// `dsport --probe-streamline <dir>` (`main`, before anything else of a start): loads Streamline
+/// `prism5 --probe-streamline <dir>` (`main`, before anything else of a start): loads Streamline
 /// from `dir` as a start does (its library, slInit with DLSS, DLSS's requirements) and ends at
 /// once (no library's exit code runs): `PROBE_LOADED`, or `PROBE_REFUSED` when it refused without
 /// a fault; at `PROBE_SECS` it ends itself (`PROBE_TIMED_OUT`), so a load that hangs does not

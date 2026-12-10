@@ -5,6 +5,6 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../../.." && pwd)
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
-(cd "$repo" && METAL_SPV_IN="$1" METAL_OUT="$w" cargo test -q -p dsport compile_dumped_stages -- --nocapture 2>&1 | grep -E "^metal shaders|: ")
+(cd "$repo" && METAL_SPV_IN="$1" METAL_OUT="$w" cargo test -q -p prism5 compile_dumped_stages -- --nocapture 2>&1 | grep -E "^metal shaders|: ")
 swiftc -O "$here/verify.swift" -o "$w/verify"
 "$w/verify" "$w"

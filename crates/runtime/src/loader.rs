@@ -88,7 +88,7 @@ pub fn describe_addr(addr: u64) -> String {
     }
     let host = crate::exception::host_image();
     if addr >= host.0 && addr < host.1 {
-        return format!("dsport+{:#x}", addr - host.0);
+        return format!("prism5+{:#x}", addr - host.0);
     }
     format!("{addr:#x}")
 }

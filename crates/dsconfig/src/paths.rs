@@ -119,9 +119,9 @@ pub const GAME_EXE: &str = "prism5.exe";
 #[cfg(unix)]
 pub const GAME_EXE: &str = "prism5";
 #[cfg(windows)]
-pub const GAME_EXE_DEV: &str = "dsport.exe";
+pub const GAME_EXE_DEV: &str = "prism5.exe";
 #[cfg(unix)]
-pub const GAME_EXE_DEV: &str = "dsport";
+pub const GAME_EXE_DEV: &str = "prism5";
 #[cfg(windows)]
 pub const LAUNCHER_EXE: &str = "prism5-launcher.exe";
 #[cfg(unix)]

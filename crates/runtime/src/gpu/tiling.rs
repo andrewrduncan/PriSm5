@@ -591,7 +591,7 @@ mod tests {
     #[test]
     #[ignore]
     fn detile_speed() {
-        // `cargo test --release -p dsport detile_speed -- --ignored
+        // `cargo test --release -p prism5 detile_speed -- --ignored
         // --nocapture`: a 2048x2048 BC7 texture's mips outside the tail (the
         // 64 KiB R_X swizzle of the title's streamed textures), on one
         // thread, by rows against by blocks, sources in the caches (one

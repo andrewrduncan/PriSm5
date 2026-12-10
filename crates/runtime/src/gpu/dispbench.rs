@@ -1,4 +1,4 @@
-//! `dsport --dispatch-bench`: whether the GPU overlaps consecutive small
+//! `prism5 --dispatch-bench`: whether the GPU overlaps consecutive small
 //! dispatches. The title's particle chain records ~1,000 dispatches a frame
 //! at a vista, one or a few workgroups of a long program each, at ~35 us of
 //! GPU time each (FINDINGS.md 2026-10-24). Here one workgroup per dispatch

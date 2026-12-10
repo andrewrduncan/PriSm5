@@ -145,7 +145,7 @@ def phase_cpu_environment(data, monitor):
 
 
 def report(run, metrics, diagnostic=False):
-    logs=sorted((run/'user').rglob('dsport.log'))
+    logs=sorted((run/'user').rglob('prism5.log'))
     text='\n'.join(p.read_text(errors='replace') for p in logs)
     phases={}
     flip_ranges={}
@@ -515,7 +515,7 @@ def main():
         timing='no capture/validation/probes during clean intervals; adjacent32-flip TSC self profiles always; optional separate20s perf sampling and sampled fault recovery; GPU diagnostic LAST: 5s/5s CPU profile, bucket census and32-flip GPU segment traces, never baseline FPS',
         timeout_each_s=630,run_seconds=600,warm_retry='Dedicated unmeasured same-route passes through all variants before A/B/C. Require a complete zero-compile cycle; stop loudly if not warm. Every timed session copies the same prepared store.',warmup_passes=args.warmup_passes,quick_wins=args.quick_wins,cpu_lock='~/.cache/cpu-heavy.lock (DS_CPU_HEAVY_LOCK overrides); taken by this script, do not double-wrap with flock',cooldown='Before EACH launch, including repeats/diagnostics: <=70C (DS_RELAY_SESSION_TEMP), bounded600s (DS_RELAY_COOLDOWN_S). No session starts on cooldown failure.',cpu='DS_RELAY_CPUS or 8 logical CPUs; nice10; workers2; thermal observe per second, no SIGSTOP,105/60s abort; --thermal-pause restores preparation cooling')
     if args.dry_run: print(json.dumps(plan,indent=2)); return 0
-    if not (repo/'target/release/dsport').is_file(): parser.error('build release dsport first')
+    if not (repo/'target/release/prism5').is_file(): parser.error('build release prism5 first')
     output.mkdir(parents=True); print(f'Steady relay output: {output}',flush=True); (output/'plan.json').write_text(json.dumps(plan,indent=2)+'\n')
     snapshot=output/'seed'; snapshot.mkdir()
     linux_snapshot.copy_tree(seed/'saves',snapshot/'saves')
@@ -570,7 +570,7 @@ def main():
             warm_labels=plan['sessions'][:3] if args.record_candidate else plan['sessions'][:len(variants)]
             warm_results,warm_sessions=warm_store(warm_labels,args.warmup_passes,run_one,
                 lambda r,ss: persist(r,{**ss,**{l:dict(state='not run (waiting for warm store)',attempts=[]) for l in plan['sessions']}}))
-            with (repo/'target/release/dsport').open('rb') as binary:
+            with (repo/'target/release/prism5').open('rb') as binary:
                 binary_hash=hashlib.file_digest(binary,'sha256').hexdigest()
             (output/'warmup.json').write_text(json.dumps(dict(passed=True,sessions=list(warm_results),
                 shader_store=str(master),driver_store=str(master_driver),binary_sha256=binary_hash,translation_identity=next(reversed(warm_results.values())).get('translation_identity',[])),indent=2)+'\n')

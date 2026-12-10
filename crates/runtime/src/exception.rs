@@ -527,7 +527,7 @@ pub fn host_symbol(addr: u64) -> String {
     let ready = sym_ready(&mut g);
     let (b, e) = host_image();
     let fallback = if addr >= b && addr < e {
-        format!("dsport+{:#x}", addr - b)
+        format!("prism5+{:#x}", addr - b)
     } else {
         match module_offset(addr) {
             Some((m, off)) => format!("{m}+{off:#x}"),

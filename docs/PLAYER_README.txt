@@ -184,7 +184,7 @@ When something goes wrong
 -------------------------
 The game tells you when it cannot go on, for example when the graphics card stops responding.
 It then closes and names its log folder. Please report the problem on the project's GitHub
-issues page and attach that session's log folder (dsport.log, and crash.txt when there is
+issues page and attach that session's log folder (prism5.log, and crash.txt when there is
 one). If the game does not start at all, try safe mode in the launcher. For a problem with the
 shader preparation, attach the whole logs folder (Open logs): launcher.log and a folder for
 each of its steps.

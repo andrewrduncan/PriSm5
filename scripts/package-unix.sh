@@ -66,10 +66,10 @@ if [ "$build" = 1 ]; then
   game_flags="$remap"
   # (Linux: the package's own libSDL3 in lib/ beside the game.)
   [ "$os" = linux ] && game_flags="$game_flags -C link-arg=-Wl,-rpath,\$ORIGIN/lib"
-  RUSTFLAGS="$game_flags" cargo build --locked --profile "$profile" --target "$game_target" --target-dir "$target_dir" -p dsport "${game_features[@]}"
+  RUSTFLAGS="$game_flags" cargo build --locked --profile "$profile" --target "$game_target" --target-dir "$target_dir" -p prism5 "${game_features[@]}"
 fi
 setup_bin="$target_dir/$setup_target/$profile/prism5-setup"
-game_bin="$target_dir/$game_target/$profile/dsport"
+game_bin="$target_dir/$game_target/$profile/prism5"
 for f in "$setup_bin" "$game_bin"; do [ -f "$f" ] || { echo "missing $f"; exit 1; }; done
 
 # The packaged programs must not name this machine's folders or user (after their debug
@@ -98,7 +98,7 @@ mkdir -p "$stage"
 
 notices() {
   local out="$1"
-  local args=(--programs setup,dsport --target "$game_target" --out "$out" "${lenient[@]}")
+  local args=(--programs setup,prism5 --target "$game_target" --out "$out" "${lenient[@]}")
   [ "$os" = linux ] && args+=(--sdl-license "${SDL_LICENSE:?SDL_LICENSE must name the LICENSE.txt of the bundled SDL3}")
   "$python" -I scripts/notices.py "${args[@]}"
 }

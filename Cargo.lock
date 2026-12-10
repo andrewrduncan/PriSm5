@@ -813,34 +813,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dsport"
-version = "0.1.7"
-dependencies = [
- "ash",
- "block2 0.6.2",
- "cc",
- "dsconfig",
- "fontdue",
- "iced-x86",
- "libc",
- "mimalloc",
- "miniz_oxide 0.8.9",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "parking_lot",
- "rdna",
- "rspirv",
- "sce-elf",
- "sdl3",
- "serde",
- "serde_json",
- "spirv-cross2",
- "windows 0.61.3",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "ecolor"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2655,6 +2627,34 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
+
+[[package]]
+name = "prism5"
+version = "0.1.7"
+dependencies = [
+ "ash",
+ "block2 0.6.2",
+ "cc",
+ "dsconfig",
+ "fontdue",
+ "iced-x86",
+ "libc",
+ "mimalloc",
+ "miniz_oxide 0.8.9",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "parking_lot",
+ "rdna",
+ "rspirv",
+ "sce-elf",
+ "sdl3",
+ "serde",
+ "serde_json",
+ "spirv-cross2",
+ "windows 0.61.3",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "proc-macro-crate"

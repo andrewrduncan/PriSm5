@@ -2857,7 +2857,7 @@ fn sample_holder(waiter: &std::panic::Location<'static>) {
         .map(|(i, &a)| {
             let f = crate::exception::frame_label(a);
             match crate::exception::host_line(a.saturating_sub((i > 0) as u64)) {
-                Some(l) if f.starts_with("dsport::") => format!("{} ({l})", f.rsplit("::").next().unwrap_or(&f)),
+                Some(l) if f.starts_with("prism5::") => format!("{} ({l})", f.rsplit("::").next().unwrap_or(&f)),
                 _ => f,
             }
         })

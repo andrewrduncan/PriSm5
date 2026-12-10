@@ -411,7 +411,7 @@ fn init_inner() -> Result<(), String> {
         }
         let entry = ash::Entry::load().map_err(|e| format!("loading Vulkan: {e}"))?;
         init_stage(1);
-        let app_name = c"dsport";
+        let app_name = c"prism5";
         let app = vk::ApplicationInfo::default()
             .application_name(app_name)
             .engine_name(app_name)

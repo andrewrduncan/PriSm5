@@ -837,7 +837,7 @@ pub fn create(title: &str, width: u32, height: u32) -> Result<&'static Window, S
         .spawn(move || unsafe {
             crate::log::set_thread_name("ui");
             let hinst = GetModuleHandleW(std::ptr::null());
-            let class = wide("dsport_window");
+            let class = wide("prism5_window");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -934,7 +934,7 @@ pub fn create_hidden() -> Result<(isize, isize), String> {
         .spawn(move || unsafe {
             crate::log::set_thread_name("hidden-window");
             let hinst = GetModuleHandleW(std::ptr::null());
-            let class = wide("dsport_hidden");
+            let class = wide("prism5_hidden");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,

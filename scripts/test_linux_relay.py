@@ -237,7 +237,7 @@ class Accounting(unittest.TestCase):
     def test_timeout_collects_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            binary = repo/'target/release/dsport'
+            binary = repo/'target/release/prism5'
             binary.parent.mkdir(parents=True)
             binary.write_text('#!/bin/sh\nsleep 30\n')
             binary.chmod(0o755)
