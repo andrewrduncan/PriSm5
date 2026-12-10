@@ -60,14 +60,14 @@ A native Metal backend: the game's x86-64 code runs under Rosetta 2, and its gra
 ## Features
 
 - No CPU emulation: the game's own x86-64 code runs directly on your processor.
-- The port's settings (window, resolution, upscaler and the rest) live outside the game: in the setup app and launcher, and in an Advanced Settings panel of the game's window (in progress). The game's own menus are left as they are ([content policy](docs/content-policy.md)).
+- The port's settings (window, resolution, upscaler and the rest) live outside the game: in the setup app and launcher, and in the Advanced Settings panel of the game's window (F2, ⌘, on macOS, or the controller's PS / Guide button), which changes them while you play, with a controller or the keyboard ([settings](docs/settings.md)). The game's own menus are left as they are ([content policy](docs/content-policy.md)).
 - Windowed, borderless or exclusive fullscreen with a choice of monitor, resolution and refresh rate.
 - 16:9 and 16:10 without stretching. A wider screen shows 16:9 with bars at the sides.
 - HDR output through the game's own HDR mode.
 - Upscalers fed the game's own motion vectors and jitter: NVIDIA DLSS, AMD FSR and Intel XeSS on Windows and MetalFX on macOS (Linux has none yet; it has FSR3 frame generation): upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which the launcher can download for you.
 - Every language of the game's releases, Thai, Korean and Chinese included.
 - Render scale, sharpening, geometry detail, shadow distance, texture filtering, bloom and vignette.
-- A frame rate limit of 30, 60 or uncapped. The game keeps its normal speed at any frame rate.
+- A frame rate limit of 30, 60, uncapped or automatic (60 where your machine holds it, else 30). The game keeps its normal speed at any frame rate.
 - On Windows, a performance overlay with the frame rate, its 1% and 0.1% lows, and the CPU, GPU and memory use (Linux and macOS: to come).
 - Even frame pacing at any refresh rate, with G-SYNC and FreeSync.
 - Keyboard and mouse with raw mouse look and a mouse pointer in menus; keys are set in `controls.txt`.
@@ -107,7 +107,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 - Linux: a steady frame rate in the busiest places, no graphical glitches, and testing on more graphics cards.
 - macOS: playable frame rates on Apple silicon, then the setup app as the Mac's installer.
 - Windows: PriSm5's changes tested on Windows hardware, and signed PriSm5 releases.
-- The Advanced Settings panel in the game's window on every platform.
+- The Advanced Settings panel tried on Windows and Linux as it was on macOS, and drawn there as it is on macOS.
 - More games: each new dump played, its problems fixed in the shared layer where possible, and given a profile.
 - Mod support: a mods folder whose files the game loads in place of its own, so mods never change your game files.
 - Online play: messages, bloodstains, co-op and invasions through a community server. This is the biggest goal and the furthest off.

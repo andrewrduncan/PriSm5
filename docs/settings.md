@@ -5,7 +5,10 @@
 ## Settings
 
 - The port adds nothing to the game's own menus ([content policy](content-policy.md)); the game's SETTINGS screen has the game's own settings only. The port's settings are kept in `pcsettings.txt` in the settings folder.
-- In the game's window: Settings (Advanced Settings), opened from the app menu, ⌘, on macOS or a hotkey, sets the port's settings while the game runs (in progress).
+- In the game's window: **Advanced Settings** sets the port's settings while the game runs. Open and close it with F2, with **Settings…** in the app menu (⌘,) on macOS, with the controller's PS / Guide button, or by holding View and Menu together for a second (Create and Options on a PlayStation controller). It is drawn over the game's picture, never into the game's menus; the game keeps running behind it and gets no controller or keyboard input while it is open. See [Controls](controls.md#advanced-settings) for moving in it.
+- It offers the Frame Rate Limit (30 FPS, 60 FPS, Uncapped, Automatic), Render Scale, Window Mode, the anti-aliasing or upscaler with its Upscaling mode, and Sharpening. The upscalers are the ones ready on your machine: MetalFX on macOS; DLSS, FSR and XeSS on Windows; none yet on Linux, where it offers the game's TAA or Off and no Upscaling row. On Windows it also offers the monitor, the fullscreen resolution and the refresh rate. macOS and Linux have Windowed and Borderless Fullscreen.
+- Every change takes effect at once, with no restart, and is kept in `pcsettings.txt`, the same file the setup app writes. Changed values are marked until you apply them; closing the panel drops changes not applied.
+- On macOS, choose MetalFX before the game starts (in the setup app): turning it on while the game runs can end the game (a known problem with the number of files the game keeps open).
 - In the launcher: the **Display** page sets the window mode, monitor, resolution, refresh rate, render scale and frame rate limit before the game starts.
 - Motion Blur Fix is No Blur by default: the game's motion blur is off, so plants and detail stay sharp while the camera moves. Game's Blur uses the game's own Motion Blur setting, which smears every camera move. Reduced Blur keeps a tenth of it.
 - Shadow Distance shortens how far the sun's shadows reach. A shorter distance raises the frame rate in busy places.

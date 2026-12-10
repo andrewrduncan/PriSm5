@@ -40,6 +40,7 @@ The ones a driving agent uses most:
 | `cam`, `uistack`, `gamestep` | Camera controllers, the UI stack, frame steps |
 | `find`, `find32`, `findstr`, `peek`, `poke`, `mem` | Guest memory search, read, write, dump |
 | `convar`, `convars`, `pcset`, `pcstate` | PC settings and their console variables |
+| `panel open\|close\|toggle\|up\|down\|left\|right\|apply\|back\|state` | The Advanced Settings panel, as a controller moves in it (`state` logs its rows) |
 | `probe`, `emucheck`, `itemcensus`, `dump`, `capture` | GPU diagnosis |
 | `note <text>` | A marker in the log |
 | `quit` | Orderly shutdown |
