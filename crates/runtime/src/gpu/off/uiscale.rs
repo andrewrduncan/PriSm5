@@ -2,7 +2,7 @@
 //! interface layer is never replaced and the title draws its own.
 use crate::gpu::hal;
 
-pub const COMPOSITE_PS: u64 = 0x100888d100;
+pub const COMPOSITE_PS: u64 = crate::gpu::title_va(0x100888d100);
 
 #[derive(Clone, Copy)]
 pub struct Job {

@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The title's composite at the render size (01.007.000): the TAA output, the depth of field's
 /// layers and bloom into the scene image its output pass (`uiscale::COMPOSITE_PS`) scales.
-pub const SCENE_COMPOSITE_PS: u64 = 0x1008890d00;
+pub const SCENE_COMPOSITE_PS: u64 = crate::gpu::title_va(0x1008890d00);
 
 /// What this frame's TAA replacement left for its composite: the TAA output's T# base, the render
 /// size, the upscaler's size and its output (the TAA's alpha laid in, `upmerge::record_up`).

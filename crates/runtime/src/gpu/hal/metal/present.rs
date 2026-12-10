@@ -514,6 +514,12 @@ pub fn image(image: Image, format: Format, _width: u32, _height: u32, hdr: bool)
         return;
     };
     let srgb = REENCODE_SRGB && is_srgb(format) && pixel_format(format).is_some();
+    // Frame generation (`gpu::framegen`): the frame interpolated from the last one and this one
+    // first, then this one half a real interval later.
+    #[cfg(gpu_metal)]
+    if !hdr && crate::gpu::framegen::enabled() {
+        crate::gpu::framegen::present(image, |t| show(layer, t, srgb, false, None));
+    }
     show(layer, tex, srgb, hdr, None);
 }
 

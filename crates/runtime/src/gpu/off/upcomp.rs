@@ -3,7 +3,7 @@
 use crate::gpu::hal;
 use std::sync::atomic::AtomicU64;
 
-pub const SCENE_COMPOSITE_PS: u64 = 0x1008890d00;
+pub const SCENE_COMPOSITE_PS: u64 = crate::gpu::title_va(0x1008890d00);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {

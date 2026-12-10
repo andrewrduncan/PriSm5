@@ -132,7 +132,7 @@ fn sync_mode() -> bool {
 /// the list (empty: none); `tune race_checks` finds such inputs (changes
 /// with no CP or GPU writer).
 fn sync_cs(addr: u64) -> bool {
-    const DEFAULT: [u64; 2] = [0x10_089c_a600, 0x10_089d_0b00];
+    const DEFAULT: [u64; 2] = [super::title_va(0x10_089c_a600), super::title_va(0x10_089d_0b00)];
     static SET: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let s = SET.get_or_init(|| match std::env::var("DS_SYNC_CS") {
         Ok(v) => v.split(',').filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect(),
@@ -14049,7 +14049,7 @@ pub(crate) const STOPPED: &str = "stopped (parallel run)";
 
 /// The title's TAA program (01.007.000; `gpu::upscale`): resources 1 colour, 2 depth, 4 motion
 /// vectors, 9 output.
-const TAA_CS: u64 = 0x100893aa00;
+const TAA_CS: u64 = super::title_va(0x100893aa00);
 
 /// The title's per-view placement of virtual geometry instances (01.007.000:
 /// vg_createinstancesperviewpermodel, one dispatch a frame over the whole instance pool): it
@@ -14060,10 +14060,10 @@ const TAA_CS: u64 = 0x100893aa00;
 /// records an earlier placement left fall into other models' ranges (the tutorial tunnel's
 /// weeds drawn as tall thorned grass sticking out of its walls; FINDINGS.md 2026-11-14). The
 /// buffer is zeroed before the placement (`DS_VG_CLEAR=0`: not).
-const VG_PLACEMENT_CS: u64 = 0x10089ad900;
+const VG_PLACEMENT_CS: u64 = super::title_va(0x10089ad900);
 /// The title's index culls (01.007.000, `xprindexculling`): they add the counts the title's CPU
 /// reads (`cullread`).
-const CULL_CS: [u64; 4] = [0x1008993700, 0x1008994d00, 0x1008997600, 0x1008998c00];
+const CULL_CS: [u64; 4] = [super::title_va(0x1008993700), super::title_va(0x1008994d00), super::title_va(0x1008997600), super::title_va(0x1008998c00)];
 
 /// Diagnosis (`DS_CULL_CENSUS=1`): per frame (the graphics CP's flips), the words every index
 /// cull dispatch of the frame read at the same address with one value (the frame's shared
@@ -14142,7 +14142,7 @@ fn vg_clear_on() -> bool {
             return false;
         }
         let ok = super::cp::guest_readable(VG_PLACEMENT_CS, 32) && (0..8).all(|i| unsafe { *((VG_PLACEMENT_CS + 4 * i as u64) as *const u32) } == VG_PLACEMENT_CODE[i]);
-        crate::info!("gpu: virtual geometry per-view clear {}", if ok { "on (cs 0x10089ad900 recognized)" } else { "off (the placement program is not at its address)" });
+        crate::info!("gpu: virtual geometry per-view clear {}", if ok { "on (the placement cs recognized)" } else { "off (the placement program is not at its address)" });
         ok
     })
 }
@@ -14260,7 +14260,7 @@ fn taa_probe(p: &Prepared) {
         START.store(at.trim().parse().unwrap_or(0), Ordering::Relaxed);
         LEFT.store(left, Ordering::Relaxed);
     }
-    if left == 0 || p.addr != 0x100893aa00 || super::FRAMES.load(Ordering::Relaxed) < START.load(Ordering::Relaxed) {
+    if left == 0 || p.addr != TAA_CS || super::FRAMES.load(Ordering::Relaxed) < START.load(Ordering::Relaxed) {
         return;
     }
     LEFT.store(left - 1, Ordering::Relaxed);
@@ -21366,7 +21366,7 @@ impl Exec {
     /// Copies a stage's SGPR data into the ring (space reserved) and binds it;
     /// where it went (ring buffer, offset).
     fn bind_sgpr(&mut self, p: &Prepared, bound: &mut Bound) -> Result<(hal::Buffer, u64), String> {
-        if p.addr == 0x100892b200 {
+        if p.addr == super::title_va(0x100892b200) {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.swap(p.tr.key, Ordering::Relaxed) != p.tr.key {
                 crate::info!("scatter binding: code {:#x}, translation {:#x}, per_lane {}, lane_votes {}, wave64 {}, lockstep {}, wave_masks {}, sgpr_ubo {}, gpu_loads {:#x}; {} SGPR dwords", p.code_hash, p.tr.key, p.tr.spec.per_lane, p.tr.spec.lane_votes, p.tr.spec.wave64, p.tr.out.lockstep, p.tr.out.wave_masks, p.tr.spec.sgpr_ubo, p.tr.spec.gpu_loads, p.sgpr_data.len());

@@ -13,7 +13,7 @@ use ash::vk;
 use parking_lot::Mutex;
 
 /// The title's interface composite (01.007.000).
-pub const COMPOSITE_PS: u64 = 0x100888d100;
+pub const COMPOSITE_PS: u64 = crate::gpu::title_va(0x100888d100);
 
 struct Spare {
     image: vk::Image,

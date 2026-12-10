@@ -7939,10 +7939,22 @@ impl Images {
         })
     }
 
-    /// (The upscalers are the Vulkan backend's.)
+    /// Metal: the image and its view for frame generation's copies (`gpu::framegen`; layouts
+    /// and usage are the Vulkan presenters' and unused here).
     #[cfg(gpu_metal)]
-    pub fn upscale_tex(&mut self, _t: &Tsharp, _storage: bool, _frame: u64) -> Result<super::upscale::Tex, String> {
-        Err("no upscalers on this backend".into())
+    pub fn upscale_tex(&mut self, t: &Tsharp, storage: bool, frame: u64) -> Result<super::upscale::Tex, String> {
+        let (view, image) = self.view(t, storage, frame)?;
+        let key = self.map.values().find(|i| i.image == image).map(|i| i.key).ok_or("its image is not in the cache")?;
+        let aspect = if is_depth(key.format) { ash::vk::ImageAspectFlags::DEPTH } else { ash::vk::ImageAspectFlags::COLOR };
+        Ok(super::upscale::Tex {
+            image,
+            view,
+            range: ash::vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
+            format: ash::vk::Format::from_raw(key.format.as_raw()),
+            size: (key.width, key.height),
+            usage: ash::vk::ImageUsageFlags::empty(),
+            layout: ash::vk::ImageLayout::GENERAL,
+        })
     }
 
     /// Diagnosis (`imgpng <address> <name>`): the largest GPU-written color image at `base`
