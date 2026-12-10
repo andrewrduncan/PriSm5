@@ -1,5 +1,5 @@
 [package]
-name = "dsport"
+name = "prism5"
 # Fixed, not the workspace's: cargo derives the hash in every symbol of this crate from its
 # version, and a PGO profile names the functions by those symbols. With the release version
 # here each release needed the profile trained again (~40 minutes); the release version reaches
@@ -11,7 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "dsport"
+name = "prism5"
 path = "src/main.rs"
 
 [features]

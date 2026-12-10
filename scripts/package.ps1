@@ -1,7 +1,7 @@
 # Builds the player package:
 #   dist\PriSm5-<version>\     prism5.exe, prism5-launcher.exe, README.txt, upscalers\
 #   dist\PriSm5-<version>.zip  (the same files, no top folder)
-# (prism5.exe is the runtime the build names dsport.exe.)
+# (prism5.exe is the runtime the build names prism5.exe.)
 # README.txt is the player README (with the port's copyright and license notice), then the
 # third-party notices of the two programs (THIRD_PARTY_NOTICES.txt, made by scripts\notices.py
 # from what was just built), then the text of the port's license, the GNU GPL version 3.
@@ -13,7 +13,7 @@
 # Only the files listed here go in (an allowlist): nothing of the game, no keys, saves, caches
 # or logs, and not NVIDIA's nvngx_dlss.dll (players add their own copy).
 #   .\scripts\package.ps1 [-NoBuild] [-Pgo <profile.profdata>] [-NoUpscalers] [-Upscalers <dir>]
-# -Pgo: dsport.exe built with that profile (profile-guided optimization from scripts\pgo.ps1;
+# -Pgo: prism5.exe built with that profile (profile-guided optimization from scripts\pgo.ps1;
 # the launcher without it).
 # The "upscalers" folder: XeSS, NVIDIA Streamline and FSR as their makers ship them, with their
 # license texts, from local-data\upscalers (scripts\upscalers.ps1); each DLL must carry a valid
@@ -35,20 +35,20 @@ if (-not $NoBuild) {
   if ($Pgo) {
     if (-not (Test-Path $Pgo)) { Pop-Location; Write-Host "no profile at $Pgo"; exit 1 }
     $env:CARGO_ENCODED_RUSTFLAGS = ($flags + @("-Cprofile-use=$((Resolve-Path $Pgo).Path)")) -join [char]0x1f
-    & $cargo build --profile dist --locked --target $target -p dsport 2>&1 | ForEach-Object { "$_" }
+    & $cargo build --profile dist --locked --target $target -p prism5 2>&1 | ForEach-Object { "$_" }
     $code = $LASTEXITCODE
     if ($code -eq 0) {
       # The profile must name this build's functions (scripts\pgo.ps1: their symbols' hashes come
-      # from the version), else dsport's own code goes without PGO.
+      # from the version), else prism5's own code goes without PGO.
       $want = Get-Content "$((Resolve-Path $Pgo).Path).unit" -ErrorAction SilentlyContinue | Select-Object -First 1
-      $got = Get-ChildItem (Join-Path $root "target\$target\dist\.fingerprint") -Directory -Filter 'dsport-*' -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName 'bin-dsport') } |
-        Sort-Object { (Get-Item (Join-Path $_.FullName 'bin-dsport')).LastWriteTime } -Descending |
+      $got = Get-ChildItem (Join-Path $root "target\$target\dist\.fingerprint") -Directory -Filter 'prism5-*' -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName 'bin-prism5') } |
+        Sort-Object { (Get-Item (Join-Path $_.FullName 'bin-prism5')).LastWriteTime } -Descending |
         Select-Object -First 1 | ForEach-Object { $_.Name }
       if (-not $want -or $want -ne $got) {
         Pop-Location
         Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
-        Write-Host "the profile names the functions of $(if ($want) { $want } else { 'an unknown build (no .unit file beside it)' }), this build is ${got}: it would go without PGO for dsport's own code (train again after the version change: scripts\pgo.ps1)"
+        Write-Host "the profile names the functions of $(if ($want) { $want } else { 'an unknown build (no .unit file beside it)' }), this build is ${got}: it would go without PGO for prism5's own code (train again after the version change: scripts\pgo.ps1)"
         exit 1
       }
       Write-Host "PGO: the profile names this build's functions ($got)"
@@ -58,7 +58,7 @@ if (-not $NoBuild) {
     }
   } else {
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
-    & $cargo build --profile dist --locked --target $target -p dsport -p launcher 2>&1 | ForEach-Object { "$_" }
+    & $cargo build --profile dist --locked --target $target -p prism5 -p launcher 2>&1 | ForEach-Object { "$_" }
     $code = $LASTEXITCODE
   }
   Pop-Location
@@ -78,7 +78,7 @@ $out = Join-Path $dist ".stage-$name"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out -ErrorAction Stop }
 New-Item -ItemType Directory -Force $out | Out-Null
 # Shipped name = built name.
-$programs = [ordered]@{ 'prism5.exe' = 'dsport.exe'; 'prism5-launcher.exe' = 'prism5-launcher.exe' }
+$programs = [ordered]@{ 'prism5.exe' = 'prism5.exe'; 'prism5-launcher.exe' = 'prism5-launcher.exe' }
 foreach ($f in $programs.Keys) {
   $src = Join-Path $bin $programs[$f]
   if (-not (Test-Path $src)) { Write-Host "missing $src"; exit 1 }
@@ -193,10 +193,10 @@ function Get-BuildId([string]$path) {
   }
   return 'none'
 }
-$buildId = Get-BuildId (Join-Path $bin 'dsport.exe')
+$buildId = Get-BuildId (Join-Path $bin 'prism5.exe')
 $symDir = Join-Path $dist "symbols\$name-$buildId"
 New-Item -ItemType Directory -Force $symDir | Out-Null
-foreach ($f in 'dsport.exe', 'dsport.pdb', 'prism5-launcher.exe', 'prism5_launcher.pdb') {
+foreach ($f in 'prism5.exe', 'prism5.pdb', 'prism5-launcher.exe', 'prism5_launcher.pdb') {
   $src = Join-Path $bin $f
   if (Test-Path $src) { Copy-Item $src $symDir -Force } else { Write-Host "no $f to keep in $symDir (a player's stacks then cannot be read)" }
 }

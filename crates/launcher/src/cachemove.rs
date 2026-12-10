@@ -512,7 +512,7 @@ mod tests {
     fn copies_every_file_and_stops() {
         let d = tmp("copy");
         let from = d.join("from");
-        for (f, n) in [("a.txt", 10usize), ("logs/20261201-1/dsport.log", 5000), ("shaders/pipelines/x.bin", 70_000), ("empty/.keep", 0)] {
+        for (f, n) in [("a.txt", 10usize), ("logs/20261201-1/prism5.log", 5000), ("shaders/pipelines/x.bin", 70_000), ("empty/.keep", 0)] {
             let p = from.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, vec![7u8; n]).unwrap();

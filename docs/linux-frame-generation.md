@@ -26,7 +26,7 @@ headers/loader and `glslangValidator`, then:
 
 ```sh
 python3 scripts/linux-build-framegen.py
-DS_FRAME_GENERATION=fsr3 target/release/dsport --app /path/to/PPSA01341-app0
+DS_FRAME_GENERATION=fsr3 target/release/prism5 --app /path/to/PPSA01341-app0
 ```
 
 The build downloads about 200 MB of pinned source, verifies SHA-256, excludes prebuilt SDK
@@ -121,7 +121,7 @@ the CPU-work lock. A failed short validation prevents long runs.
 Outputs are under `local-data/linux-port/framegen/`. Read `summary.txt`, `comparison.json`,
 `validation.txt`, `framegen-stages.txt` and the presentation CSVs. Require a created context,
 generated completions, active validation with no errors, and visual review. A loaded bridge
-alone is not success. `dsport.log` and `framegen-state.json` explain input gates, pairing and
+alone is not success. `prism5.log` and `framegen-state.json` explain input gates, pairing and
 creation failures. `HUDless draw skipped` counts rejected draw probes, not missed display
 flips: empty attachments/scissors or asynchronous compilation cannot produce a snapshot.
 

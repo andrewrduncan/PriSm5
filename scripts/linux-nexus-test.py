@@ -35,7 +35,7 @@ def load_summary(run):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--binary',type=Path,default=HERE.parent/'target/release/dsport')
+    p.add_argument('--binary',type=Path,default=HERE.parent/'target/release/prism5')
     p.add_argument('--save-seed',type=Path,required=True)
     p.add_argument('--shader-seed',type=Path,required=True)
     p.add_argument('--dry-run',action='store_true')

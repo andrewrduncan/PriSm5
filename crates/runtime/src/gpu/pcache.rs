@@ -2157,7 +2157,7 @@ mod tests {
     }
 }
 
-/// `dsport --pb-test` (diagnosis): pipeline binaries on one small compute
+/// `prism5 --pb-test` (diagnosis): pipeline binaries on one small compute
 /// pipeline with no title running: made, its binaries probed from the
 /// driver's internal cache, then made with CAPTURE_DATA and its binaries
 /// captured, each step logged before its call (the driver faulted in both

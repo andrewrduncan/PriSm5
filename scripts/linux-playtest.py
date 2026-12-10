@@ -66,7 +66,7 @@ def main():
                 diagnostics='target dumps/clear trace; timings invalid' if args.case == 'diagnostic' else 'no GPU timestamps or validation; lightweight waits/thread accounting')
     if args.dry_run:
         print(json.dumps(plan, indent=2)); return 0
-    if not (repo/'target/release/dsport').is_file(): p.error('build --release -p dsport first')
+    if not (repo/'target/release/prism5').is_file(): p.error('build --release -p prism5 first')
     output.mkdir(parents=True)
     (output/'plan.json').write_text(json.dumps(plan, indent=2)+'\n')
     # Writes only into our isolated snapshot, never the player's live settings or save.
@@ -86,7 +86,7 @@ def main():
         results.append(result)
         if failed(result): break
     (output/'summary.txt').write_text('Read each metrics.json, thread-summary.txt, waits-*/wait-summary.txt and pipeline-reuse.json.\n'
-        'Diagnostic: capture-*.txt, targets-*/stats.txt/PNGs, UI clear probe metadata and trace clears in dsport.log.\n'
+        'Diagnostic: capture-*.txt, targets-*/stats.txt/PNGs, UI clear probe metadata and trace clears in prism5.log.\n'
         'Compare equal saves and render sizes; never report diagnostic timings as FPS. Thermal pauses invalidate timing.\n'
         + '\n'.join(f"Run {i+1}: exit {r['exit_code']}, fps {r.get('flips_per_second')}, valid {r.get('measurement_valid')}" for i,r in enumerate(results))+'\n')
     print(output)

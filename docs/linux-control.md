@@ -18,7 +18,7 @@ socket runs where it does from the file.
 ## 1. The control file
 
 ```sh
-DS_READONLY_ROOTS=/path/to/game-root target/release/dsport --app /path/to/PPSA01341-app0 --control /tmp/ds.ctl &
+DS_READONLY_ROOTS=/path/to/game-root target/release/prism5 --app /path/to/PPSA01341-app0 --control /tmp/ds.ctl &
 echo "press cross" >> /tmp/ds.ctl
 echo "shot title" >> /tmp/ds.ctl     # -> <run dir>/title.png
 echo "quit" >> /tmp/ds.ctl
@@ -50,7 +50,7 @@ Windows-only on Linux (they answer with an error): `watch` (DR0-3 hardware watch
 ## 2. JSON-RPC 2.0 on a Unix socket
 
 ```sh
-DS_READONLY_ROOTS=/path/to/game-root target/release/dsport --app /path/to/PPSA01341-app0 --rpc "$XDG_RUNTIME_DIR/prism5.sock"
+DS_READONLY_ROOTS=/path/to/game-root target/release/prism5 --app /path/to/PPSA01341-app0 --rpc "$XDG_RUNTIME_DIR/prism5.sock"
 ```
 
 The socket (mode 0600) replaces a stale socket at the same path and is removed at shutdown.
@@ -116,6 +116,6 @@ input to take effect, and `shot` to look. Screenshots are 4K PNGs of about 18 MB
 directory (`~/.cache/PriSm5/linux-runs/<stamp>-<pid>/`); delete the run directories after
 use.
 
-Tests: `cargo test -p dsport control::rpc` covers the request parsing and parameters;
+Tests: `cargo test -p prism5 control::rpc` covers the request parsing and parameters;
 `python3 -m unittest tools/prism5-mcp/test_prism5_mcp.py` tests the MCP server
 against a fake socket.

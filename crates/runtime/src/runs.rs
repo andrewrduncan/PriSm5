@@ -84,7 +84,7 @@ mod tests {
         for (run, n) in [("20261201-000000-1", 3), ("20261202-000000-2", 3), ("20261203-000000-3", 3)] {
             let d = root.join(run);
             std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("dsport.log"), b"log").unwrap();
+            std::fs::write(d.join("prism5.log"), b"log").unwrap();
             for i in 0..n {
                 std::fs::write(d.join(format!("elapsed-{:04}s.png", i * 5)), vec![0u8; 100]).unwrap();
             }
@@ -93,7 +93,7 @@ mod tests {
         prune_shots(&root, 450);
         let left = |run: &str| std::fs::read_dir(root.join(run)).unwrap().flatten().filter(|e| is_interval_shot(e.file_name().to_str().unwrap())).count();
         assert_eq!((left("20261201-000000-1"), left("20261202-000000-2"), left("20261203-000000-3")), (0, 1, 3));
-        assert!(root.join("20261201-000000-1/dsport.log").exists(), "logs kept");
+        assert!(root.join("20261201-000000-1/prism5.log").exists(), "logs kept");
         std::fs::write(root.join("20261202-000000-2/KEEP"), b"crash").unwrap();
         prune(&root, 1);
         assert!(!root.join("20261201-000000-1").exists() && root.join("20261202-000000-2").exists() && root.join("20261203-000000-3").exists());

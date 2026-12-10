@@ -50,7 +50,7 @@ SAFE = [
 
 
 def binary(args):
-    b = Path(args.binary) if args.binary else next((p for p in (REPO / "target/fastrel/dsport", REPO / "target/release/dsport") if p.exists()), REPO / "target/fastrel/dsport")
+    b = Path(args.binary) if args.binary else next((p for p in (REPO / "target/fastrel/prism5", REPO / "target/release/prism5") if p.exists()), REPO / "target/fastrel/prism5")
     if not b.exists():
         sys.exit(f"no binary at {b}")
     return b
@@ -63,13 +63,13 @@ def check_name(name):
 
 
 def running():
-    r = subprocess.run(["pgrep", "-x", "dsport"], capture_output=True, text=True)
+    r = subprocess.run(["pgrep", "-x", "prism5"], capture_output=True, text=True)
     return r.stdout.split()
 
 
 def launch(args, plan, env_extra, label, hidden=None):
     if running():
-        print(f"another dsport runs ({' '.join(running())}): waiting for it (one game at a time)")
+        print(f"another prism5 runs ({' '.join(running())}): waiting for it (one game at a time)")
         while running():
             time.sleep(5)
     BENCH.mkdir(parents=True, exist_ok=True)
@@ -212,7 +212,7 @@ def clean(run_dir):
 
 
 def parse(run_dir, name):
-    log = run_dir / "dsport.log"
+    log = run_dir / "prism5.log"
     t = {}
     flips = {}
     hitch, causes, zones = [], {}, []
@@ -381,7 +381,7 @@ def build(args):
                 shutil.copytree(src, up)
                 break
     print(f"build: {time.time() - t0:.0f} s", flush=True)
-    return tdir / "dsport"
+    return tdir / "prism5"
 
 
 def cmd_ab(args):

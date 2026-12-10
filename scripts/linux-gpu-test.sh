@@ -35,8 +35,8 @@ export DS_READONLY_ROOTS="${DS_READONLY_ROOTS:+$DS_READONLY_ROOTS:}$game_dir"
 mode_args=()
 if [[ $mode == offscreen ]]; then mode_args=(--offscreen); fi
 if [[ $dry_run == 1 ]]; then
-    printf 'Build (guarded, two Cargo jobs by default): CARGO_HOME=%q python3 scripts/linux_guard.py <run>/build-guard timeout -k 5s 600s cargo build --release -p dsport\n' "$CARGO_HOME"
-    printf 'Run: timeout -k 5s %ss %q --app %q %s --relay-continue --run-seconds %s\n' "$hard_seconds" "$repo_dir/target/release/dsport" "$game_dir" "${mode_args[*]}" "$run_seconds"
+    printf 'Build (guarded, two Cargo jobs by default): CARGO_HOME=%q python3 scripts/linux_guard.py <run>/build-guard timeout -k 5s 600s cargo build --release -p prism5\n' "$CARGO_HOME"
+    printf 'Run: timeout -k 5s %ss %q --app %q %s --relay-continue --run-seconds %s\n' "$hard_seconds" "$repo_dir/target/release/prism5" "$game_dir" "${mode_args[*]}" "$run_seconds"
     printf 'CPU: DS_RELAY_CPUS or 8 allowed logical CPUs selected by sysfs performance-core topology; nice 10. Compile workers: %s.\n' "${DS_COMPILE_WORKERS:-2}"
     printf 'Thermal guard: poll2s, pause at %s C sustained %ss, resume below %s C, abort at %s C sustained %ss; bounded cooldown. Paused timings INVALID.\n' "${DS_RELAY_TEMP_PAUSE:-103}" "${DS_RELAY_TEMP_HOLD_S:-10}" "${DS_RELAY_TEMP_RESUME:-97}" "${DS_RELAY_TEMP_ABORT:-105}" "${DS_RELAY_TEMP_ABORT_S:-60}"
     if [[ $full == 0 ]]; then
@@ -108,12 +108,12 @@ ulimit -c 0 # raw crash.log + stderr are collected; do not create system-wide ga
     git status --short
     git diff --stat
     printf 'Wayland=%s DISPLAY=%s SDL_VIDEO_DRIVER=%s\n' "${WAYLAND_DISPLAY:-}" "${DISPLAY:-}" "${SDL_VIDEO_DRIVER:-auto}"
-    printf 'command: timeout -k 5s %ss %q --app %q %s --relay-continue --run-seconds %s\n' "$hard_seconds" "$repo_dir/target/release/dsport" "$game_dir" "${mode_args[*]}" "$run_seconds"
+    printf 'command: timeout -k 5s %ss %q --app %q %s --relay-continue --run-seconds %s\n' "$hard_seconds" "$repo_dir/target/release/prism5" "$game_dir" "${mode_args[*]}" "$run_seconds"
     env | LC_ALL=C sort | sed -n '/^DS_/p; /^DSPORT_HOME=/p; /^XDG_/p; /^VK_/p; /^SDL_/p; /^CARGO_HOME=/p'
 } > "$run_dir/environment.txt" 2>&1
 printf '%s\n' "$run_dir" > "$out_root/latest.txt"
 printf 'GPU relay in progress: %s\n' "$run_dir" > "$out_root/summary.txt"
-if python3 scripts/linux_guard.py "$run_dir/build-guard" timeout -k 5s 600s cargo build --release -p dsport > "$run_dir/build.log" 2>&1; then
+if python3 scripts/linux_guard.py "$run_dir/build-guard" timeout -k 5s 600s cargo build --release -p prism5 > "$run_dir/build.log" 2>&1; then
     :
 else
     code=$?

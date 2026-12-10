@@ -84,7 +84,7 @@ def main():
             try:
                 m = relay.run_session(repo, game, session, 'offscreen', str(args.seconds), str(args.seconds+30), cache, 'startup', save,
                                       out/('persistent-driver' if kind == 'persistent' else f'reset-{i}-driver'))
-                text='\n'.join(p.read_text(errors='replace') for p in (session/'user').rglob('dsport.log'))
+                text='\n'.join(p.read_text(errors='replace') for p in (session/'user').rglob('prism5.log'))
                 flips=max((int(n) for n in re.findall(r'Linux heartbeat:.*?\bflips=(\d+)',text)),default=0)
                 rows.append(dict(session=session.name, exit=m['exit_code'], crash_bytes=m['crash_bytes'], video_flips=flips,
                     thermal=m['thermal'], pipeline_reuse=m.get('pipeline_reuse'), failed=m['exit_code']!=0 or bool(m['crash_bytes']) or flips==0))

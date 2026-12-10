@@ -1,4 +1,4 @@
-//! What the port's runtime (`dsport`) and its launcher share: where the port keeps its files
+//! What the port's runtime (`prism5`) and its launcher share: where the port keeps its files
 //! (`paths`), the game folder's checks (`game`), the import of saves made elsewhere (`saves`).
 
 pub mod display;

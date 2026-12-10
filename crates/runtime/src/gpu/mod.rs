@@ -3487,14 +3487,14 @@ pub fn start_profiler() {
                     let labels: Vec<String> = frames.iter().map(|&a| crate::exception::frame_label(a)).collect();
                     let mut fns: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
                     let waiting = fns.iter().any(|f| f.contains("Wait") || f.contains("Sleep") || f.contains("DelayExecution") || f.contains("SetTimer") || f.contains("CreateWaitableTimer"));
-                    let is_ours = |f: &str| (f.starts_with("dsport::") || f.starts_with("rdna::")) && !f.contains("parking_lot");
+                    let is_ours = |f: &str| (f.starts_with("prism5::") || f.starts_with("rdna::")) && !f.contains("parking_lot");
                     let at = fns.iter().position(|f| is_ours(f));
                     let ours = at.map_or("(none)", |i| fns[i]);
                     // (A thread whose innermost function of ours is its entry
                     // runs none of our work: a worker idle in an unnamed
                     // system wait, ~92% of the workers' samples counted as
                     // busy before.)
-                    let waiting = waiting || ours == "dsport::thread::spawn_host::proc_";
+                    let waiting = waiting || ours == "prism5::thread::spawn_host::proc_";
                     if !waiting {
                         if let Some(m) = PROFILE_BUSY.lock().as_mut() {
                             *m.entry((kind, ours.to_string())).or_default() += 1;
@@ -3721,7 +3721,7 @@ fn profile_summary() -> String {
         let top = std::env::var("DS_PROFILE_FN_TOP").ok().and_then(|x| x.parse().ok()).unwrap_or(40);
         for kind in PROFILE_KINDS {
             let total = totals.get(kind).copied().unwrap_or(0).max(1);
-            let mut v: Vec<(&String, &u64)> = m.iter().filter(|((k, f), _)| *k == kind && (f.starts_with("dsport::") || f.contains("Wait") || f.contains("Sleep") || f.contains("Submit"))).map(|((_, f), n)| (f, n)).collect();
+            let mut v: Vec<(&String, &u64)> = m.iter().filter(|((k, f), _)| *k == kind && (f.starts_with("prism5::") || f.contains("Wait") || f.contains("Sleep") || f.contains("Submit"))).map(|((_, f), n)| (f, n)).collect();
             v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
             s.push_str(&format!("    gpu profile {kind}: {total} samples, inclusive share per function:\n"));
             for (f, n) in v.iter().take(top) {

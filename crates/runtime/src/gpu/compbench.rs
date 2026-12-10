@@ -1,4 +1,4 @@
-//! `dsport --compile-bench <min instructions> <max programs>`: how long the
+//! `prism5 --compile-bench <min instructions> <max programs>`: how long the
 //! driver takes to compile the learned compute programs' pipelines (the
 //! first-visit freezes of 2026-10-23: the title's particle programs took
 //! 6-12.8 s each). Each program kept in the shader-spec store
@@ -813,7 +813,7 @@ pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usiz
     });
     let programs = if done == all { all.to_string() } else { format!("{done} of {all}") };
     let t = format!(
-        "# The game's shaders prepared ahead (dsport --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
+        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
         crate::utc_stamp(),
         id.name,
         id.driver,

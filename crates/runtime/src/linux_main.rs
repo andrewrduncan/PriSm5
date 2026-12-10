@@ -134,7 +134,7 @@ fn run() -> Result<(), String> {
             Some("--write-watch-check") => write_watch_check = true,
             Some("--load-only") => load_only = true,
             Some("--help" | "-h") => {
-                println!("dsport --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N resumes isolated new-game, compute preparation and the full shared level tour.\n--prepare-seconds N bounds that invocation (default14400); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
+                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N resumes isolated new-game, compute preparation and the full shared level tour.\n--prepare-seconds N bounds that invocation (default14400); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
@@ -226,7 +226,7 @@ fn run() -> Result<(), String> {
         if progress.as_ref() != Some(&expected) { return Err("preparation progress must stay in its owned directory".into()); }
         prepplay::setup_linux(stage, paths, &shaders, expected, prepare_threads, prepare_chunk)?;
     }
-    log::init(&run_dir.join("dsport.log")).map_err(|e| e.to_string())?;
+    log::init(&run_dir.join("prism5.log")).map_err(|e| e.to_string())?;
     RUN_DIR.set(run_dir.clone()).ok();
     std::fs::write(cache.join("active-pid"), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
     log::set_thread_name("linux-bootstrap");

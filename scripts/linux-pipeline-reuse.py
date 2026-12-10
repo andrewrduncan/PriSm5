@@ -77,7 +77,7 @@ def main():
                 visible=False, audio='null', fps_cap=30, workers=int(os.environ.get('DS_COMPILE_WORKERS', '2')), environment=env,
                 binary_seed='fresh; copy translations/specs, omit .pb/.shared and old binaries-mode.txt', cold_driver=args.cold_driver)
     if args.dry_run: print(json.dumps(plan, indent=2)); return 0
-    if not (repo/'target/release/dsport').is_file(): p.error('build --release -p dsport first')
+    if not (repo/'target/release/prism5').is_file(): p.error('build --release -p prism5 first')
     output.mkdir(parents=True)
     (output/'plan.json').write_text(json.dumps(plan, indent=2)+'\n')
     cache = output/'shaders'
@@ -97,7 +97,7 @@ def main():
         c['passed'] &= c['sessions_complete'] and c['thermal_valid']
     else: c = dict(passed=False, error='session failed; inspect logs')
     (output/'comparison.json').write_text(json.dumps(c, indent=2)+'\n')
-    (output/'summary.txt').write_text(json.dumps(c, indent=2)+'\nInspect run-*/user/linux-runs/*/pipeline-reuse.json (full ledger, fresh failures, driver cache environment), cache inventories, dsport.log, frame PNGs and monitor.jsonl. These runs verify reuse, not uncapped FPS.\n')
+    (output/'summary.txt').write_text(json.dumps(c, indent=2)+'\nInspect run-*/user/linux-runs/*/pipeline-reuse.json (full ledger, fresh failures, driver cache environment), cache inventories, prism5.log, frame PNGs and monitor.jsonl. These runs verify reuse, not uncapped FPS.\n')
     print(output)
     return 0 if c['passed'] else 1
 

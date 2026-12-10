@@ -15,12 +15,12 @@ keyboard labels. See [install.md](install.md) for the required decrypted game fi
 From the checkout:
 
 ```sh
-CARGO_HOME="$PWD/.cargo-home" cargo build --release -p dsport
-target/release/dsport --app /path/to/PPSA01341-app0
+CARGO_HOME="$PWD/.cargo-home" cargo build --release -p prism5
+target/release/prism5 --app /path/to/PPSA01341-app0
 ```
 
 The second command starts a resizable window with real audio. Alternatively, export
-`DS_GAME_DIR` and run `target/release/dsport`. `--app` also accepts a `.zar` archive, read
+`DS_GAME_DIR` and run `target/release/prism5`. `--app` also accepts a `.zar` archive, read
 without extraction into the game tree. Plain ELF files and SELF containers with decrypted
 segments work in folders or archives; encrypted or compressed SELF segments are unsupported.
 NVIDIA is preferred when several GPUs are available. SDL selects Wayland or X11;
@@ -29,7 +29,7 @@ NVIDIA is preferred when several GPUs are available. SDL selects Wayland or X11;
 ### Before the first start
 
 - **Open files.** The game opens many files at once; with the common soft limit of 1024 it
-  dies opening `.cani` files. Raise it in the shell that starts dsport: `ulimit -n 524288`
+  dies opening `.cani` files. Raise it in the shell that starts prism5: `ulimit -n 524288`
   (check with `ulimit -n`; some distributions already default to 524288). If the hard limit
   is lower, raise `nofile` in `/etc/security/limits.conf` or `DefaultLimitNOFILE` in systemd's
   `system.conf`.
@@ -165,7 +165,7 @@ completed stages. See [maintainer notes](linux-notes.md) for memory and synchron
 
 ## Troubleshooting and developer verification
 
-Keep the affected `linux-runs/...` directory under the cache root, particularly `dsport.log`,
+Keep the affected `linux-runs/...` directory under the cache root, particularly `prism5.log`,
 `crash.log` and `fault-maps.txt` if present. Ctrl+F10 requests a Linux thread snapshot in a new
 `threads-N` subdirectory: registered HLE waits, kernel wait states, sampled instruction
 pointers, frame-pointer chains, raw stack words and mappings. F10 remains the capture burst.
@@ -175,7 +175,7 @@ are not a complete unwind. Review paths and raw memory in reports before posting
 
 ```sh
 CARGO_HOME="$PWD/.cargo-home" CARGO_BUILD_JOBS=2 cargo check --workspace
-CARGO_HOME="$PWD/.cargo-home" CARGO_BUILD_JOBS=2 cargo build --release -p dsport
+CARGO_HOME="$PWD/.cargo-home" CARGO_BUILD_JOBS=2 cargo build --release -p prism5
 CARGO_HOME="$PWD/.cargo-home" CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --workspace
 python3 -m unittest discover -s scripts -p 'test_linux_*.py'
 ```

@@ -30,7 +30,7 @@ class FrameGeneration(unittest.TestCase):
     def test_missing_input_and_native_create_diagnostics_are_collected(self):
         with tempfile.TemporaryDirectory() as d:
             run=Path(d);(run/'user').mkdir()
-            (run/'user/dsport.log').write_text('FG TAA scheduled [1]: 3840x2160\nFG HUDless deferred [1]: no TAA inputs yet\n')
+            (run/'user/prism5.log').write_text('FG TAA scheduled [1]: 3840x2160\nFG HUDless deferred [1]: no TAA inputs yet\n')
             (run/'console.log').write_text('FSR3 bridge: begin optical flow context\nFSR3 bridge: end optical flow context, code 5\n')
             (run/'user/framegen-state.json').write_text('{"stages":{"TAA scheduled":1},"generated":0}')
             r=fg.diagnostics(run)

@@ -13,7 +13,7 @@ FRAME = re.compile(r"0x[0-9a-f]+\((.*?) base=0x[0-9a-f]+ elf=(0x[0-9a-f]+)\)")
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    parser.add_argument("--binary", type=Path, help="path to the play's dsport if it moved")
+    parser.add_argument("--binary", type=Path, help="path to the play's prism5 if it moved")
     args = parser.parse_args()
     with args.log.open(errors="replace") as log:
         samples = [line.rstrip() for line in log if "slow chunk stack: " in line]
@@ -27,7 +27,7 @@ def main():
 
     symbols = {}
     for module, offsets in addresses.items():
-        path = args.binary if args.binary and Path(module).name == "dsport" else Path(module)
+        path = args.binary if args.binary and Path(module).name == "prism5" else Path(module)
         if not path.is_file():
             print(f"Missing module: {path}", file=sys.stderr)
             continue

@@ -147,7 +147,7 @@ class LogTail:
 
     def read(self):
         lines=[]
-        for path in sorted(self.root.glob('linux-runs/*/dsport.log')):
+        for path in sorted(self.root.glob('linux-runs/*/prism5.log')):
             with path.open('r', errors='replace') as f:
                 f.seek(self.offsets.get(path,0)); text=self.partial.get(path,'')+f.read(); self.offsets[path]=f.tell()
             complete, sep, pending=text.rpartition('\n')
@@ -328,7 +328,7 @@ def main():
             raise
         finally:
             if process: process.stop(); process.wait()
-        text='\n'.join(log.read_text(errors='replace') for log in sorted((run/'user').glob('linux-runs/*/dsport.log')))
+        text='\n'.join(log.read_text(errors='replace') for log in sorted((run/'user').glob('linux-runs/*/prism5.log')))
         result=report(run,flips,env,code,text,reason)
         result['binary_sha256']=plan['binary_sha256']
         result['pipeline_reuse']=[json.loads(p.read_text()) for p in (run/'user').glob('linux-runs/*/pipeline-reuse.json')]

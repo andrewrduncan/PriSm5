@@ -9,7 +9,7 @@ It is an image-correctness test, not a frame-rate measurement.
 
 ```sh
 export DS_GAME_DIR=/path/to/PPSA01341-app0
-python3 scripts/linux-exposure-check.py --binary target/release/dsport \
+python3 scripts/linux-exposure-check.py --binary target/release/prism5 \
   --save-seed local-data/linux-port/save-seed \
   --shader-seed /path/to/immutable/shader-store \
   --label current-uffd --env DS_LINUX_WRITE_WATCH=uffd
@@ -56,7 +56,7 @@ for rev in 2efc3a7 8d0c5fc d91a8b0; do
   git worktree add --detach "$wt" "$rev" || break
   flock -n "$HOME/.cache/cpu-heavy.lock" \
     env CARGO_HOME="$repo/.cargo-home" CARGO_BUILD_JOBS=1 \
-    timeout -k 5s 1800s taskset -c "$build_cpu" nice -n 10 cargo build --release -p dsport \
+    timeout -k 5s 1800s taskset -c "$build_cpu" nice -n 10 cargo build --release -p prism5 \
       --manifest-path "$wt/Cargo.toml" --target-dir "$wt/target" || break
 done
 ```
@@ -72,7 +72,7 @@ export DS_RELAY_SHADER_SEED=/path/to/immutable/shader-store
 for rev in 2efc3a7 8d0c5fc d91a8b0; do
   for watch in mprotect uffd; do
     python3 scripts/linux-exposure-check.py \
-      --binary "local-data/linux-port/exposure-builds/$rev/target/release/dsport" \
+      --binary "local-data/linux-port/exposure-builds/$rev/target/release/prism5" \
       --shader-seed "$DS_RELAY_SHADER_SEED" --label "$rev-$watch" \
       --env "DS_LINUX_WRITE_WATCH=$watch" || echo "Inspect failed arm: $rev-$watch"
   done
@@ -80,7 +80,7 @@ done
 # Isolate the new float-preservation policy from both tracking backends.
 for watch in mprotect uffd; do
   python3 scripts/linux-exposure-check.py \
-    --binary local-data/linux-port/exposure-builds/d91a8b0/target/release/dsport \
+    --binary local-data/linux-port/exposure-builds/d91a8b0/target/release/prism5 \
     --shader-seed "$DS_RELAY_SHADER_SEED" --label "d91a8b0-$watch-nan-off" \
     --env "DS_LINUX_WRITE_WATCH=$watch" --env DS_NAN_PRESERVE=0 \
     || echo "Inspect failed control: $watch"
@@ -158,7 +158,7 @@ immutable shader seed. All arms use uffd (already excluded as the exposure cause
 export DS_GAME_DIR=/path/to/PPSA01341-app0
 export DS_RELAY_SHADER_SEED=/path/to/immutable/shader-store
 for mask in 3 0; do
-  python3 scripts/linux-exposure-check.py --binary target/release/dsport \
+  python3 scripts/linux-exposure-check.py --binary target/release/prism5 \
     --shader-seed "$DS_RELAY_SHADER_SEED" --label "claims-$mask" --trace-clears \
     --env DS_LINUX_WRITE_WATCH=uffd --env "DS_META_CLAIMS=$mask" \
     || echo "Inspect invalid arm: claims-$mask"
@@ -181,12 +181,12 @@ attachment memo; its effect on this scene still needs the image comparison.
 
 ```sh
 for mask in 1 2; do
-  python3 scripts/linux-exposure-check.py --binary target/release/dsport \
+  python3 scripts/linux-exposure-check.py --binary target/release/prism5 \
     --shader-seed "$DS_RELAY_SHADER_SEED" --label "claims-$mask" --trace-clears \
     --env DS_LINUX_WRITE_WATCH=uffd --env "DS_META_CLAIMS=$mask" \
     || echo "Inspect invalid arm: claims-$mask"
 done
-python3 scripts/linux-exposure-check.py --binary target/release/dsport \
+python3 scripts/linux-exposure-check.py --binary target/release/prism5 \
   --shader-seed "$DS_RELAY_SHADER_SEED" --label claims-rebind --trace-clears \
   --env DS_LINUX_WRITE_WATCH=uffd --env DS_META_CLAIMS=3 --env DS_META_CLAIM_REBIND=1
 ```

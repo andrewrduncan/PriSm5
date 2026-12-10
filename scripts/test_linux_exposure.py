@@ -71,7 +71,7 @@ class ExposureTests(unittest.TestCase):
     def test_tail_preserves_partial_lines_and_incremental_phase(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);folder=root/'linux-runs/session';folder.mkdir(parents=True)
-            log=folder/'dsport.log';log.write_text('relay step: gameplay-measure-begin; menu stack Some(0) scene(s), HUD bytes Some(880)\nLinux heartbeat: 90s flips=')
+            log=folder/'prism5.log';log.write_text('relay step: gameplay-measure-begin; menu stack Some(0) scene(s), HUD bytes Some(880)\nLinux heartbeat: 90s flips=')
             tail=e.LogTail(root);state=e.evidence(tail.read())
             self.assertIsNone(state['begin_upper_flip'])
             with log.open('a') as f:f.write('3000\n')

@@ -326,7 +326,7 @@ def run_session(repo, game, run, mode, seconds, hard, cache, profile="clean", sa
                 (run/'user'/name).write_text(text)
     linux_snapshot.check_writable(run/'user'/'saves')
     (run/'saves-before.json').write_text(json.dumps(save_inventory(run/'user'), indent=2)+'\n')
-    command = ['timeout', '-k', '5s', hard+'s', str(repo/'target/release/dsport'), '--app', str(game),
+    command = ['timeout', '-k', '5s', hard+'s', str(repo/'target/release/prism5'), '--app', str(game),
                *session_input(profile, saved_user), '--run-seconds', seconds] + (['--offscreen'] if mode == 'offscreen' else [])
     (run/'command.json').write_text(json.dumps({'argv': command, 'DSPORT_HOME': env['DSPORT_HOME'],
         'shader_cache': str(cache), 'environment': {k: v for k, v in env.items() if k.startswith(('DS_', 'XDG_', 'SDL_', '__GL_', 'MESA_'))}}, indent=2)+'\n')
@@ -352,7 +352,7 @@ def run_session(repo, game, run, mode, seconds, hard, cache, profile="clean", sa
                 except subprocess.TimeoutExpired:
                     pass
                 elapsed = time.monotonic()-started
-                logs = sorted((run/'user').rglob('dsport.log'))
+                logs = sorted((run/'user').rglob('prism5.log'))
                 if logs:
                     with logs[-1].open(errors='replace') as log:
                         log.seek(log_offset)
@@ -432,7 +432,7 @@ def run_session(repo, game, run, mode, seconds, hard, cache, profile="clean", sa
     (run/'cache-after.txt').write_text(cache_inventory(cache))
     (run/'driver-cache-after.txt').write_text(cache_inventory(driver_cache))
     (run/'saves-after.json').write_text(json.dumps(save_inventory(run/'user'), indent=2)+'\n')
-    logs = sorted((run/'user').rglob('dsport.log'))
+    logs = sorted((run/'user').rglob('prism5.log'))
     text = '\n'.join(p.read_text(errors='replace') for p in logs)
     markers = ['Vulkan', 'vulkan:', 'SDL', 'sceVideoOutOpen', 'flip #', 'screenshot', 'unresolved', 'FATAL',
                'failed', 'Linux heartbeat', 'fault', 'fe2:', 'resident:', 'entering eboot', 'relay step:',
@@ -496,7 +496,7 @@ def isolated_scatter(repo, run):
     output.mkdir()
     env = session_environment(os.environ, 'diagnostic')
     env.update(DS_NAN_EARLY='0', DS_RECORD_PROFILE='0', DS_LINUX_HIDDEN='1', SDL_AUDIO_DRIVER='dummy')
-    command = ['timeout', '-k', '5s', '600s', str(repo/'target/release/dsport'),
+    command = ['timeout', '-k', '5s', '600s', str(repo/'target/release/prism5'),
                '--scatter-check', str(run/'scatter-fixture'), str(output)]
     (output/'command.json').write_text(json.dumps({'argv': command}, indent=2)+'\n')
     with (output/'console.log').open('wb') as log:
@@ -505,7 +505,7 @@ def isolated_scatter(repo, run):
         finally:
             p.stop()
             p.wait()
-    text = (output/'dsport.log').read_text(errors='replace') if (output/'dsport.log').exists() else ''
+    text = (output/'prism5.log').read_text(errors='replace') if (output/'prism5.log').exists() else ''
     errors = [l for l in text.splitlines() if ' E: vulkan:' in l or 'VUID-' in l]
     (output/'validation.txt').write_text('\n'.join(errors)+'\n')
     (output/'result.json').write_text(json.dumps(dict(exit_code=code, validation_errors=len(errors)))+'\n')
@@ -521,7 +521,7 @@ def real_audio_check(repo, run):
     env.pop('SDL_AUDIO_DRIVER', None)
     env.pop('SDL_AUDIODRIVER', None)
     env['DS_AUDIO_CHECK_SECONDS'] = '20'
-    command = ['timeout', '-k', '5s', '30s', str(repo/'target/release/dsport'), '--audio-check']
+    command = ['timeout', '-k', '5s', '30s', str(repo/'target/release/prism5'), '--audio-check']
     (output/'command.json').write_text(json.dumps({'argv': command, 'DS_AUDIO_CHECK_SECONDS': '20', 'SDL_AUDIO_DRIVER': 'auto'}, indent=2)+'\n')
     with (output/'console.log').open('wb') as log:
         p = linux_guard.Process(command, output=output, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
@@ -546,7 +546,7 @@ def tracking_benchmark(repo, run):
         for backend in ('mprotect', 'uffd'):
             env = os.environ.copy()
             env.update(DS_LINUX_WRITE_WATCH=backend, DS_LINUX_VOLATILE_BACKOFF='0')
-            cmd = ['timeout', '-k', '5s', '30s', str(repo/'target/release/dsport'), '--write-watch-check']
+            cmd = ['timeout', '-k', '5s', '30s', str(repo/'target/release/prism5'), '--write-watch-check']
             with (output/f'{backend}-{trial}.log').open('w') as log:
                 p = linux_guard.Process(cmd, output=output/f'{backend}-{trial}', stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
                 try: code = p.wait()
@@ -623,7 +623,7 @@ def prepare_cache(repo, game, run, cache, seed):
     env.update(DSPORT_HOME=str(output/'user'), DS_LINUX_SHADER_CACHE=str(cache),
                DS_PREPARE_SEED=str(seed), DS_PREPARE_LEVELS='8-1', DS_PREPARE_TOUR='2:2:0.25',
                DS_PREPARE_SHOTS='1', DS_LINUX_HIDDEN='1', SDL_AUDIO_DRIVER='dummy', DS_RELAY_FPS_LIMIT='30')
-    command = ['timeout', '-k', '10s', '630s', str(repo/'target/release/dsport'), '--app', str(game),
+    command = ['timeout', '-k', '10s', '630s', str(repo/'target/release/prism5'), '--app', str(game),
                '--prepare-shaders', os.environ.get('DS_COMPILE_WORKERS', '2'), '--prepare-seconds', '600']
     (output/'command.json').write_text(json.dumps(dict(argv=command, environment={k:v for k,v in env.items() if k.startswith(('DS_', 'DSPORT_', 'XDG_', 'SDL_'))}), indent=2)+'\n')
     with (output/'console.log').open('wb') as log:
@@ -739,7 +739,7 @@ Visible cold/warm reuse renderer and driver caches; both movement passes are cap
 Every frame >=250ms has retained operation/wait reasons in user/linux-runs/*/frame-stalls.jsonl and frame-stalls.trace.json; stalls-summary.json ranks them. Categories overlap; do not add them. pread events show file, offset, sizes, setup and kernel/retry cost. No fabricated cross-thread stack samples.
 Pipeline reuse proof: pipeline-reuse-summary.json and per-interval *-pipeline-reuse.json; source creation is not necessarily compiler time. Full-suite preparation/summary.json records bounded selected-level completion (not full coverage).
 Host-profile records existing CPU step/packet/write-watch counters to cpu-gameplay-profile.txt, reset after loading. It optionally attaches perf for20s only during stationary gameplay; inspect perf-console.log, perf-exit-code.txt and perf-report.txt. Missing tools or denied events are explicit. gpu-timing has a separate GPU segment timeline; instrumentation changes batching and is not a performance baseline.
-Per-thread CPU/wchan/runqueue in thread-times.csv/summary, GPU clocks/util/power in gpu-clocks.csv, CPU thermal/clock/load/cgroup evidence retained. Sparse page-entry->range counts and compilation/cache statistics remain in dsport.log.
+Per-thread CPU/wchan/runqueue in thread-times.csv/summary, GPU clocks/util/power in gpu-clocks.csv, CPU thermal/clock/load/cgroup evidence retained. Sparse page-entry->range counts and compilation/cache statistics remain in prism5.log.
 Visible sessions:800x450, null audio, scripted controls, no focus/grab/fullscreen requests; finish through SDL close. Full suite adds a separate validation session and a20s real SDL silence check without changing sinks.
 All argv/env/cache paths in command.json. Every process bounded and reaped. Default player presentation is FIFO; tracking defaults to uffd after mprotect tour corruption; explicit mprotect sessions are diagnostic. No commits or game-tree writes.
 """

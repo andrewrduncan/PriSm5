@@ -32,7 +32,7 @@ def command(repo, game, seconds, env):
     workers = int(env.get('DS_COMPILE_WORKERS', '2'))
     if not 1 <= workers <= 64: raise ValueError('DS_COMPILE_WORKERS must be 1..64')
     if not 1 <= seconds <= 86400: raise ValueError('--seconds must be 1..86400')
-    return ['timeout', '-k', '10s', str(seconds + 30), str(repo/'target/release/dsport'),
+    return ['timeout', '-k', '10s', str(seconds + 30), str(repo/'target/release/prism5'),
             '--app', str(game), '--prepare-shaders', str(workers), '--prepare-seconds', str(seconds)]
 
 
@@ -63,7 +63,7 @@ def main():
                              cpus=linux_guard.select_cpus(env.get('DS_RELAY_CPUS')), nice=10,
                              thermal='103 C for10s pause / below97 C resume / 105 C for60s abort, configurable DS_RELAY_TEMP_*'), indent=2))
         return 0
-    if not (repo/'target/release/dsport').is_file(): parser.error('build dsport --release first (see docs/linux.md)')
+    if not (repo/'target/release/prism5').is_file(): parser.error('build prism5 --release first (see docs/linux.md)')
     print(f'Thermal monitor: {output}', flush=True)
     return linux_guard.run(cmd, output, env=env, cwd=repo)
 

@@ -1,7 +1,7 @@
 //! Which pipelines recent sessions used (`<shader-spec store>.used`), so the
 //! precompile (`gpu::precompile`) keeps alive only those it will likely
 //! need. Every pipeline costs the driver host memory while it lives: ~2.6
-//! MiB made from pipeline binaries, ~0.5 MiB through cache files (`dsport
+//! MiB made from pipeline binaries, ~0.5 MiB through cache files (`prism5
 //! --compile-bench` with `DS_CB_MEMTEST`, FINDINGS.md 2026-11-09); a
 //! precompile of every learned spec and recipe made ~15,000 pipelines a
 //! boot, ~2,000 of them used, and the process committed 73 GB.

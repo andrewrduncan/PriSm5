@@ -1,5 +1,5 @@
 //! The Shaders page: the game's shaders prepared ahead, in two steps: the game plays by itself in
-//! the background to learn them (`dsport --prepare-play newgame`, then `tour`: a new game, then
+//! the background to learn them (`prism5 --prepare-play newgame`, then `tour`: a new game, then
 //! every level with its walks, fights and boss; no window, no sound, the player's controllers,
 //! keyboard and mouse left alone; its saves and settings its own), and beside the play, on the
 //! CPU it leaves idle, every compute program of the game's shader files is compiled into the
@@ -7,7 +7,7 @@
 //! played). Its progress, a stop that lets the current step end, and the option to prepare them
 //! when Play is pressed the first time. Prepared shaders hold for one graphics card and driver (prepared.txt records them,
 //! played.txt the self-play's stages) and for the game's translation of them: a new driver, or a
-//! version of the port that translates the shaders differently (`dsport
+//! version of the port that translates the shaders differently (`prism5
 //! --translation-fingerprint`, checked once at start on a thread of its own), asks for another
 //! preparation.
 
@@ -120,7 +120,7 @@ pub fn log(app: &App, line: &str) {
     }
 }
 
-/// This build's translation fingerprint (`dsport --translation-fingerprint`): None while the
+/// This build's translation fingerprint (`prism5 --translation-fingerprint`): None while the
 /// check runs, then its answer.
 static CHECK: std::sync::Mutex<Option<Result<String, String>>> = std::sync::Mutex::new(None);
 /// The game's version, graphics card and driver as its check reported them: the card and driver
@@ -204,7 +204,7 @@ pub fn start_check(app: &App) {
     });
 }
 
-/// The prepared shaders' probe (`dsport --pb-check probe`: the store check's pipelines made again
+/// The prepared shaders' probe (`prism5 --pb-check probe`: the store check's pipelines made again
 /// from the store, nothing changed): its exit status once it has one (0 the driver takes them, 20
 /// it refuses them now, else unknown). Run at the launcher's start once a store is prepared
 /// (2026-11-20 night: this PC's driver refused ~3,400 stored pipelines, binaries and cache data
@@ -1060,7 +1060,7 @@ fn record(app: &App, f: impl FnOnce(&mut Played)) {
     let (translation, device, driver) = (keep(translation, "translation"), keep(device, "device"), keep(driver, "driver"));
     let line = |v: Option<i32>| v.map_or(String::new(), |c| c.to_string());
     let t = format!(
-        "# The game's self-play that learned the shaders (dsport --prepare-play); written by the launcher\n# (0: played to its end, {STAGE_STOPPED}: stopped, other: it could not go on; parts: the levels' parts played; cut: the time ran out first)\nnewgame = {}\nparts = {}\ntour = {}\ncut = {}\ntranslation = {translation}\ndriver = {driver}\ndevice = {device}\n",
+        "# The game's self-play that learned the shaders (prism5 --prepare-play); written by the launcher\n# (0: played to its end, {STAGE_STOPPED}: stopped, other: it could not go on; parts: the levels' parts played; cut: the time ran out first)\nnewgame = {}\nparts = {}\ntour = {}\ncut = {}\ntranslation = {translation}\ndriver = {driver}\ndevice = {device}\n",
         line(p.newgame),
         p.parts,
         line(p.tour),
@@ -1130,7 +1130,7 @@ fn check_state(app: &App) -> Option<String> {
 
 fn record_check(app: &App, result: &str) {
     let (_, device, driver) = identity();
-    let t = format!("# The check before preparing the shaders (dsport --pb-check): whether what one game session stores the next one takes; written by the launcher\nresult = {result}\ndevice = {device}\ndriver = {driver}\ndate = {}\n", utc_stamp());
+    let t = format!("# The check before preparing the shaders (prism5 --pb-check): whether what one game session stores the next one takes; written by the launcher\nresult = {result}\ndevice = {device}\ndriver = {driver}\ndate = {}\n", utc_stamp());
     write_record(&check_file(app), &t);
 }
 
@@ -1717,7 +1717,7 @@ pub fn tick(app: &mut App) {
         let _ = std::fs::remove_file(progress_file(app).with_extension("stop"));
         let asked = app.shaders.stopping.take().is_some();
         // (Stopped without the launcher asking: a game started meanwhile asked the step to stop,
-        // `dsport`'s `ask_preparation_to_stop`; the compute step's stop status is 4.)
+        // `prism5`'s `ask_preparation_to_stop`; the compute step's stop status is 4.)
         let paused = !asked && (code == STAGE_STOPPED || (step == Step::Compute && code == 4));
         let stopped = asked || paused;
         let code = if stopped && code != 0 { STAGE_STOPPED } else { code };

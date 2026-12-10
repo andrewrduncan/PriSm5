@@ -56,7 +56,7 @@ show their folders with an Open button.
   manager (`open`), PNG files of a window (`png`). Both the setup app and the Win32 launcher
   call it.
 - `crates/dsconfig` stays what the game shares with both (paths, the game folder's checks,
-  saves, `.zar` archives). Changes there are small separate commits that keep `dsport`
+  saves, `.zar` archives). Changes there are small separate commits that keep `prism5`
   building.
 
 **Why a new crate rather than porting the launcher in place.** The launcher is ~7,000 lines
@@ -119,7 +119,7 @@ open-files limit raised to its hard limit first.
   `MACOS_SIGN_IDENTITY` names the identity; notarization needs an App Store Connect key).
   `LSMinimumSystemVersion` is 13.0 for now: the Metal backend's real minimum is to be
   confirmed. The app has no icon yet (`assets/prism5.ico` converted to `.icns` is next).
-- Third-party notices: `scripts/notices.py --target <triple> --programs setup,dsport` (the
+- Third-party notices: `scripts/notices.py --target <triple> --programs setup,prism5` (the
   Windows file stays as before). The egui stack brings about 50 crates that ship no license
   file of their own (accesskit, egui, objc2, the ICU crates under Unicode-3.0, ...).
   Development packages list them (`--lenient`); a tagged release fails until their license

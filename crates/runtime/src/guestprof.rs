@@ -404,7 +404,7 @@ fn explain_samples(t: &Trace, all: &std::collections::VecDeque<(u64, Vec<u32>, u
     }
     let ours = |k: u32| {
         let l = &t.labels[k as usize];
-        (l.starts_with("dsport::") || l.starts_with("rdna::")) && !l.contains("parking_lot")
+        (l.starts_with("prism5::") || l.starts_with("rdna::")) && !l.contains("parking_lot")
     };
     let mut incl: HashMap<u32, u32> = HashMap::new();
     let mut leaf: HashMap<u64, u32> = HashMap::new();
@@ -435,7 +435,7 @@ fn explain_samples(t: &Trace, all: &std::collections::VecDeque<(u64, Vec<u32>, u
     v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let short = |k: u32| {
         let l = &t.labels[k as usize];
-        l.strip_prefix("dsport::").unwrap_or(l).to_string()
+        l.strip_prefix("prism5::").unwrap_or(l).to_string()
     };
     let parts: Vec<String> = v.iter().take(14).map(|&(k, c)| format!("{} {}%", short(k), c * 100 / n)).collect();
     let mut lv: Vec<(u64, u32)> = leaf.into_iter().collect();

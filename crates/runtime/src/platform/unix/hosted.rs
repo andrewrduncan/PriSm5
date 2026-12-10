@@ -6,7 +6,7 @@
 //! Windows arms guest pages through a debugger-host process: a fault handled inside the process
 //! overwrites the 128 bytes below the faulting thread's stack pointer, where the title's leaf
 //! functions keep values (`hosted.rs`). Linux has no such hazard: the kernel skips the red zone
-//! when it builds a signal frame, and dsport's handlers run on alternate stacks. So the same
+//! when it builds a signal frame, and prism5's handlers run on alternate stacks. So the same
 //! interface is served here by the process itself:
 //!
 //! - `arm` sets the pages' bits, then makes them read-only (`arm_noaccess`: no-access). A

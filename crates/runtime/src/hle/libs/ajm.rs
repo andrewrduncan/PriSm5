@@ -964,7 +964,7 @@ mod tests {
     /// with, or with the configuration of its own .at9 header when it has one,
     /// and reports where libatrac9 fails, trying each byte offset of the first
     /// frames too. `DS_AT9_INPUT=<file> DS_AT9_CONFIG=<8 hex digits> cargo
-    /// test --release -p dsport at9_offline -- --ignored --nocapture`.
+    /// test --release -p prism5 at9_offline -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn at9_offline() {
@@ -1072,7 +1072,7 @@ mod tests {
     /// sound bank (.bnk) or an .xvag stream (after its header's padding)
     /// decoded as the title's jobs feed one (from its header, then what each
     /// job leaves, 1 MiB of PCM a job) through decode(); failures by result.
-    /// `DS_AT9_DIR=<dir> dsport-<hash>.exe at9_survey --ignored --nocapture`
+    /// `DS_AT9_DIR=<dir> prism5-<hash>.exe at9_survey --ignored --nocapture`
     #[test]
     #[ignore]
     fn at9_survey() {

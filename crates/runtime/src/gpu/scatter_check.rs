@@ -17,7 +17,7 @@ fn err(e: impl std::fmt::Debug) -> String {
 pub fn run(input: &Path, output: &Path) -> Result<(), String> {
     let output = crate::platform::files::output_path(output, &[]).map_err(err)?;
     std::fs::create_dir_all(&output).map_err(err)?;
-    crate::log::init(&output.join("dsport.log")).map_err(err)?;
+    crate::log::init(&output.join("prism5.log")).map_err(err)?;
     unsafe {
         std::env::set_var("DS_LINUX_HIDDEN", "1");
     }

@@ -135,7 +135,7 @@ fn stage_status(stage: &str, parts: usize, progress: &Path, exit: Result<i32, St
     if health_completed(progress, &expected) { return Ok(0); }
     let code = exit?;
     if code == 0 {
-        return Err(format!("{stage} exited without completion health for {expected}; checkpoint retained; inspect {} and user/linux-runs/*/dsport.log", progress.with_extension("health").display()));
+        return Err(format!("{stage} exited without completion health for {expected}; checkpoint retained; inspect {} and user/linux-runs/*/prism5.log", progress.with_extension("health").display()));
     }
     Ok(code)
 }
@@ -372,7 +372,7 @@ mod tests {
         const NAME: &str = "platform::prepare::tests::completion_handoff_persists_without_console_info";
         if let Some(root) = std::env::var_os("PRISM5_PREP_HANDOFF_CHILD") {
             let root = PathBuf::from(root);
-            crate::log::init(&root.join("dsport.log")).unwrap();
+            crate::log::init(&root.join("prism5.log")).unwrap();
             crate::info!("prepare-play: stage newgame played to its end in 351 s");
             crate::prepplay::write_health(Some(&root.join("newgame.progress")), &crate::prepplay::health_line("newgame", 0));
             crate::log::flush();
@@ -389,7 +389,7 @@ mod tests {
         let exit = bounded(&mut cmd, 10, &progress.with_extension("stop"));
         assert_eq!(stage_status("newgame", 3, &progress, exit).unwrap(), 0);
         assert!(!std::fs::read_to_string(root.join("console.log")).unwrap().contains("played to its end"));
-        assert!(std::fs::read_to_string(root.join("dsport.log")).unwrap().contains("played to its end"));
+        assert!(std::fs::read_to_string(root.join("prism5.log")).unwrap().contains("played to its end"));
         let mut state = test_state();
         state.record_completed(&root, "newgame").unwrap();
         let resumed: State = serde_json::from_slice(&std::fs::read(root.join("state.json")).unwrap()).unwrap();

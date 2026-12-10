@@ -5,7 +5,7 @@ flat surfaces. It must contain `saves/`. The checker copies it and the shader st
 private run directory; the player files and game folder remain untouched. A tutorial save
 cannot establish whether Nexus streaming is correct.
 
-Build `dsport` and the FSR bridge as described in [linux.md](linux.md). Export the three paths:
+Build `prism5` and the FSR bridge as described in [linux.md](linux.md). Export the three paths:
 
 ```sh
 export DS_GAME_DIR=/path/to/PPSA01341-app0
@@ -21,7 +21,7 @@ Each stops after flips 3600/3900/4200, usually about four minutes; a timeout bou
 
 ```sh
 for case in off fg fg-real-only depth-off cpu-detile vertices; do
-  python3 scripts/linux-exposure-check.py --binary target/release/dsport \
+  python3 scripts/linux-exposure-check.py --binary target/release/prism5 \
     --save-seed "$DS_RELAY_SAVE_SEED" --shader-seed "$DS_RELAY_SHADER_SEED" \
     --play-case "$case" --label "play-$case" \
     || echo "Inspect failed case: $case"
@@ -38,7 +38,7 @@ done
 | `vertices` | FG off, vertex-position census plus one frame's commands, shader binaries and target dumps. Finds large/near-zero-W clip positions and target NaNs; substantially slower, not an fps measurement. |
 
 Review `local-data/linux-port/exposure/run-*/summary.json` (`play_metrics`), `summary.txt`,
-`user/linux-runs/*/dsport.log`, fixed-flip screenshots and `generated-*` / `window-*` PNGs.
+`user/linux-runs/*/prism5.log`, fixed-flip screenshots and `generated-*` / `window-*` PNGs.
 FG dumps live in `fg-inputs-*`; inspect `real.png`, `generated.png`, `hudless.png`, depth and
 motion together. Census output is `outliers.txt`; capture output is `capture-*.txt`,
 `targets-*` and `shaders/`. These are local diagnostic artifacts, not files to publish.
@@ -64,7 +64,7 @@ milliseconds. Counts of zero-filled subresources are reports, not unique missing
 Analyze a saved log without launching anything:
 
 ```sh
-python3 scripts/linux_play_metrics.py /path/to/dsport.log > /path/to/analysis.json
+python3 scripts/linux_play_metrics.py /path/to/prism5.log > /path/to/analysis.json
 ```
 
 Movie audio and video use different paths: the guest's Bink workers drive video/shader uploads;

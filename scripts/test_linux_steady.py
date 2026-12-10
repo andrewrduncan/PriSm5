@@ -170,7 +170,7 @@ class Steady(unittest.TestCase):
     def test_complete_report_distinguishes_clean_diagnostic_and_missing_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); user=root/'user/run';user.mkdir(parents=True)
-            (user/'dsport.log').write_text('render size 3840x2160 set\nswapchain 3840x2160 B8G8\nSDL window mode 1 applied\nsteady route complete: stationary then walking\n')
+            (user/'prism5.log').write_text('render size 3840x2160 set\nswapchain 3840x2160 B8G8\nSDL window mode 1 applied\nsteady route complete: stationary then walking\n')
             (root/'gpu-clocks.csv').write_text('elapsed_s,index,pstate,graphics_MHz,memory_MHz,gpu_util_pct,memory_util_pct,power_W,phase\n1,0,P0,2800,14000,90,2,160,steady-walking\n')
             for label,seconds in [('stationary',30),('walking',60)]:
                 (user/(label+'-steady.json')).write_text(json.dumps(dict(phase=label,seconds=seconds,counters=dict(flips=100),intervals_us_and_flip=[[16667,100 if label=='stationary' else 300]],threads=[],job_workers={},upscaler='Off')))

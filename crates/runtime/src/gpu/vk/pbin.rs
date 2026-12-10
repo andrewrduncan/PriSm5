@@ -8,7 +8,7 @@
 //! On the RTX 4090's driver (610.88) a query of the global key
 //! (vkGetPipelineKeyKHR without a create info) made every later
 //! vkCreatePipelineBinariesKHR fault in the driver (outside the validation
-//! layer; `dsport --pb-test`): it is not made, the store keys binaries by the
+//! layer; `prism5 --pb-test`): it is not made, the store keys binaries by the
 //! device's pipeline cache UUID and driver version instead (`Fns::global`).
 
 use ash::vk;
@@ -268,7 +268,7 @@ impl Fns {
     /// The binaries of the pipeline that `create_info` (a VkComputePipelineCreateInfo
     /// or VkGraphicsPipelineCreateInfo) makes, from the driver's internal
     /// cache (right after that pipeline was made): each one's key and data
-    /// (`dsport --pb-test`).
+    /// (`prism5 --pb-test`).
     pub fn probe(&self, create_info: *const c_void) -> Result<Vec<(Vec<u8>, Vec<u8>)>, vk::Result> {
         let pci = PipelineCreateInfo { s_type: ST_PIPELINE_CREATE_INFO, p_next: create_info as *mut c_void };
         let ci = CreateInfo { s_type: ST_CREATE_INFO, p_next: std::ptr::null(), p_keys_and_data: std::ptr::null(), pipeline: vk::Pipeline::null(), p_pipeline_create_info: &pci };
