@@ -251,12 +251,19 @@ pub fn graphics_items() -> Vec<Item> {
         },
         toggle("Bloom", "Bloom", "The glow around bright lights.", true),
         toggle("Vignette", "Vignette", "The darkening toward the image's edges.", true),
-        #[cfg(unix)]
+        #[cfg(all(unix, not(gpu_metal)))]
         Item {
             id: s("FrameGeneration"),
             label: s("Frame Generation (Experimental)"),
             tooltip: s("FSR3 inserts an intermediate frame at native resolution. Adds latency. Requires the optional Linux FSR3 library and a restart after installing it."),
             kind: ItemKind::Choice(vec![s("Off"), s("FSR3 2x")], 0),
+        },
+        #[cfg(gpu_metal)]
+        Item {
+            id: s("FrameGeneration"),
+            label: s("Frame Generation"),
+            tooltip: s("MetalFX inserts an interpolated frame between the game's frames: about twice the frames on screen for about a tenth of the game's frame rate. Controls respond at the game's own rate."),
+            kind: ItemKind::Choice(vec![s("Off"), s("MetalFX 2x")], FG_DEFAULT),
         },
         #[cfg(windows)]
         Item {
@@ -411,7 +418,7 @@ pub fn apply() {
     // the TAA off it has no inputs and stops (a player's session, 2026-11-25: Anti-Aliasing Off
     // mid-game, and every frame after it real only). While it is on, Off keeps the TAA.
     #[cfg(unix)]
-    let fg = crate::gpu::framegen::wanted(get("FrameGeneration").unwrap_or(0));
+    let fg = crate::gpu::framegen::wanted(get("FrameGeneration").unwrap_or(FG_DEFAULT));
     #[cfg(not(unix))]
     let fg = false;
     if aa == AA_OFF && fg {
@@ -440,7 +447,7 @@ pub fn apply() {
     // scripts' `tune` lines, still decide where they are given.
     static FRAME_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     #[cfg(unix)]
-    crate::gpu::framegen::set_choice(get("FrameGeneration").unwrap_or(0));
+    crate::gpu::framegen::set_choice(get("FrameGeneration").unwrap_or(FG_DEFAULT));
     let limit = get("FrameRateLimit").unwrap_or(1).min(2);
     let was = FRAME_LIMIT.swap(limit, std::sync::atomic::Ordering::Relaxed);
     if was != limit && !(was == u32::MAX && limit == 1) {
@@ -1614,3 +1621,8 @@ mod frame_generation_tests {
         }
     }
 }
+
+/// Frame generation's setting before the player chose one: on with Metal's MetalFX
+/// interpolation, off with Linux's optional FSR3 library.
+#[cfg(unix)]
+const FG_DEFAULT: u32 = if cfg!(gpu_metal) { 1 } else { 0 };
