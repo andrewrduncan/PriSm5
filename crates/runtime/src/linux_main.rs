@@ -262,6 +262,7 @@ fn run() -> Result<(), String> {
     }
 
     pcsettings::init(paths.settings_file(), false);
+    crate::gpu::window::placement::set_file(paths.settings_file().with_file_name("window.txt"));
     hle::libs::savedata::init(pcsettings::saves::start(paths, &game.id));
 
     if pb_check.as_deref() == Some("probe") { gpu::pcache::set_read_only(); }

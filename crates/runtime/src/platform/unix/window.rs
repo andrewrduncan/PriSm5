@@ -58,7 +58,16 @@ impl State {
         let video = sdl.video().map_err(|e| e.to_string())?;
         // SDL's default selects the available compositor backend; SDL_VIDEO_DRIVER can force
         // wayland or x11. No protocol code, mouse grab or focus request lives in this backend.
+        // (The window's place and size when it last closed, while it is still on a display.)
+        let placed = if hidden { None } else { placement::restore(&video, width, height) };
+        let (width, height) = placed.map_or((width, height), |p| (p.w, p.h));
         let mut builder = video.window(title, width, height);
+        if let Some(p) = placed {
+            builder.position(p.x, p.y);
+            if p.maximized {
+                builder.maximized();
+            }
+        }
         #[cfg(gpu_vulkan)]
         builder.vulkan();
         #[cfg(gpu_metal)]
@@ -134,13 +143,17 @@ impl State {
             let title = if shown > 0.5 { format!("{} — {fps:.1} fps, {:.1} shown with frame generation", self.title, fps + shown) } else { format!("{} — {fps:.1} fps", self.title) };
             let _ = self.window.set_title(&title);
         }
+        placement::save_if_due(&self.window, false);
         for event in self.events.poll_iter() {
             match event {
                 Event::Quit { .. }
                 | Event::Window {
                     win_event: WindowEvent::CloseRequested,
                     ..
-                } => return false,
+                } => {
+                    placement::save_if_due(&self.window, true);
+                    return false;
+                }
                 Event::Window {
                     win_event: WindowEvent::FocusLost,
                     ..
@@ -165,6 +178,9 @@ impl State {
                 }
                 Event::Window { win_event: WindowEvent::PixelSizeChanged(_, _), .. } => {
                     RESIZED.store(true, Ordering::Release);
+                }
+                Event::Window { win_event: WindowEvent::Moved(..) | WindowEvent::Resized(..) | WindowEvent::Maximized, .. } => {
+                    placement::changed();
                 }
                 // (Hidden from view: macOS stops returning the window's drawables, so presents
                 // block; they are skipped meanwhile, `gpu::vk::present`.)
@@ -820,5 +836,95 @@ mod cursor_tests {
         assert!(!cursor_pad_axis(100, 200));
         assert!(!cursor_pad_axis(15000, 15001));
         assert!(cursor_pad_axis(0, 15000));
+    }
+}
+
+/// The window's place, size and maximized state kept between runs (`window.txt` beside the PC
+/// settings, `set_file`), in the desktop's logical points: written at most once a second while
+/// it moves or is resized and when it closes, never while fullscreen; restored when the window
+/// is made if its centre is on a display now (a monitor unplugged since: the default place).
+pub mod placement {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    static FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    static DIRTY: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Placement {
+        pub x: i32,
+        pub y: i32,
+        pub w: u32,
+        pub h: u32,
+        pub maximized: bool,
+    }
+
+    /// Where the placement is kept (before the window is made).
+    pub fn set_file(path: std::path::PathBuf) {
+        let _ = FILE.set(path);
+    }
+
+    pub fn changed() {
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+
+    pub fn parse(text: &str) -> Option<Placement> {
+        let v: Vec<i64> = text.split_whitespace().map(|t| t.parse().ok()).collect::<Option<_>>()?;
+        let [x, y, w, h, m] = v[..] else { return None };
+        let ok = (320..=16384).contains(&w) && (180..=16384).contains(&h) && x.abs() < 100_000 && y.abs() < 100_000;
+        ok.then_some(Placement { x: x as i32, y: y as i32, w: w as u32, h: h as u32, maximized: m != 0 })
+    }
+
+    pub fn restore(video: &sdl3::VideoSubsystem, _w: u32, _h: u32) -> Option<Placement> {
+        // (A size asked for by the environment wins.)
+        if std::env::var_os("DS_LINUX_WINDOW_SIZE").is_some() {
+            return None;
+        }
+        let p = parse(&std::fs::read_to_string(FILE.get()?).ok()?)?;
+        let (cx, cy) = (p.x + p.w as i32 / 2, p.y + p.h as i32 / 2);
+        let on = video.displays().ok()?.iter().filter_map(|d| d.get_bounds().ok()).any(|b| b.contains_point((cx, cy)));
+        if !on {
+            crate::info!("window: the last place {p:?} is on no display now: the default place");
+            return None;
+        }
+        crate::info!("window: at its last place {p:?}");
+        Some(p)
+    }
+
+    /// Writes the placement when it changed (at most once a second; `now`: at once).
+    pub fn save_if_due(window: &sdl3::video::Window, now: bool) {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        if !DIRTY.load(Ordering::Relaxed) || super::FULLSCREEN.load(Ordering::Relaxed) || window.window_flags() & sdl3::sys::video::SDL_WINDOW_FULLSCREEN != 0 {
+            return;
+        }
+        let Some(file) = FILE.get() else { return };
+        let mut last = LAST.lock().unwrap();
+        if !now && last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        DIRTY.store(false, Ordering::Relaxed);
+        let maximized = window.is_maximized();
+        // (Maximized: the size it had before is not known here; the maximized one is kept, and the
+        // flag maximizes it again.)
+        let (x, y) = window.position();
+        let (w, h) = window.size();
+        let text = format!("{x} {y} {w} {h} {}\n", maximized as u8);
+        if std::fs::read_to_string(file).ok().as_deref() != Some(text.as_str()) {
+            if let Err(e) = std::fs::write(file, &text) {
+                crate::warn!("window: placement not kept ({}: {e})", file.display());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn parses_placements() {
+            assert_eq!(super::parse("10 -20 1280 720 1\n"), Some(super::Placement { x: 10, y: -20, w: 1280, h: 720, maximized: true }));
+            assert_eq!(super::parse("10 20 100 720 0"), None);
+            assert_eq!(super::parse("10 20 1280"), None);
+            assert_eq!(super::parse("a b c d e"), None);
+        }
     }
 }
