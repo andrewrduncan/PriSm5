@@ -497,7 +497,27 @@ pub(super) struct GfxState {
     pub index: Option<(Buffer, u64, IndexType)>,
     /// The state changed since it was applied to the encoder (or the encoder is new).
     pub dirty: bool,
+    /// What the open encoder was last given (None: nothing yet, or overwritten by clear quads);
+    /// `apply` sends only what differs.
+    pub applied: Option<Applied>,
 }
+
+/// The encoder state `apply` set last.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Applied {
+    pipeline: *const Gfx,
+    clamp: bool,
+    cull: CullMode,
+    front: FrontFace,
+    viewport: (f64, f64, f64, f64, f64, f64),
+    scissor: (usize, usize, usize, usize),
+    ds: DepthStencil,
+    reference: [u32; 2],
+    bias: [f32; 3],
+    blend: [f32; 4],
+    bounds: [f32; 2],
+}
+unsafe impl Send for Applied {}
 
 impl Default for GfxState {
     fn default() -> Self {
@@ -520,6 +540,7 @@ impl Default for GfxState {
             blend: [0.0; 4],
             index: None,
             dirty: true,
+            applied: None,
         }
     }
 }
@@ -552,28 +573,64 @@ fn apply(r: &mut Rec, e: &ProtocolObject<dyn MTL4RenderCommandEncoder>, g: &Gfx)
     }
     let (w, h) = r.pass.as_ref().map_or((1, 1), |p| (p.width, p.height));
     let s = &r.gfx;
-    e.setRenderPipelineState(&g.state);
-    e.setDepthClipMode(if g.depth_clamp { MTLDepthClipMode::Clamp } else { MTLDepthClipMode::Clip });
-    e.setCullMode(state::cull(s.cull).unwrap_or(MTLCullMode::None));
-    e.setFrontFacingWinding(state::winding(s.front));
-    let vp = s.viewport.unwrap_or(Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
-    e.setViewport(viewport(&vp));
-    let sc = s.scissor.unwrap_or(Rect { x: 0, y: 0, width: w as u32, height: h as u32 });
-    e.setScissorRect(scissor(&sc, w, h));
-    e.setDepthStencilState(Some(&depth_stencil_state(&s.ds)));
-    e.setStencilFrontReferenceValue_backReferenceValue(s.reference[0], s.reference[1]);
-    if s.bias_on {
-        e.setDepthBias_slopeScale_clamp(s.bias[0], s.bias[2], s.bias[1]);
-    } else {
-        e.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
+    let vp = viewport(&s.viewport.unwrap_or(Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 }));
+    let sc = scissor(&s.scissor.unwrap_or(Rect { x: 0, y: 0, width: w as u32, height: h as u32 }), w, h);
+    let bias = if s.bias_on { s.bias } else { [0.0; 3] };
+    let bounds = if s.bounds_on { s.bounds } else { [0.0, 1.0] };
+    let now = Applied {
+        pipeline: g as *const Gfx,
+        clamp: g.depth_clamp,
+        cull: s.cull,
+        front: s.front,
+        viewport: (vp.originX, vp.originY, vp.width, vp.height, vp.znear, vp.zfar),
+        scissor: (sc.x, sc.y, sc.width, sc.height),
+        ds: s.ds,
+        reference: s.reference,
+        bias,
+        blend: s.blend,
+        bounds,
+    };
+    // Only what differs from what the encoder holds (a new encoder or clear quads: everything).
+    let old = s.applied;
+    let changed = |f: &dyn Fn(&Applied) -> bool| old.as_ref().is_none_or(f);
+    if changed(&|o| o.pipeline != now.pipeline) {
+        e.setRenderPipelineState(&g.state);
     }
-    e.setBlendColorRed_green_blue_alpha(s.blend[0], s.blend[1], s.blend[2], s.blend[3]);
+    if changed(&|o| o.clamp != now.clamp) {
+        e.setDepthClipMode(if now.clamp { MTLDepthClipMode::Clamp } else { MTLDepthClipMode::Clip });
+    }
+    if changed(&|o| o.cull != now.cull) {
+        e.setCullMode(state::cull(now.cull).unwrap_or(MTLCullMode::None));
+    }
+    if changed(&|o| o.front != now.front) {
+        e.setFrontFacingWinding(state::winding(now.front));
+    }
+    if changed(&|o| o.viewport != now.viewport) {
+        e.setViewport(vp);
+    }
+    if changed(&|o| o.scissor != now.scissor) {
+        e.setScissorRect(sc);
+    }
+    if changed(&|o| o.ds != now.ds) {
+        e.setDepthStencilState(Some(&depth_stencil_state(&now.ds)));
+    }
+    if changed(&|o| o.reference != now.reference) {
+        e.setStencilFrontReferenceValue_backReferenceValue(now.reference[0], now.reference[1]);
+    }
+    if changed(&|o| o.bias != now.bias) {
+        e.setDepthBias_slopeScale_clamp(bias[0], bias[2], bias[1]);
+    }
+    if changed(&|o| o.blend != now.blend) {
+        e.setBlendColorRed_green_blue_alpha(now.blend[0], now.blend[1], now.blend[2], now.blend[3]);
+    }
     if device().caps.depth_bounds {
-        let [lo, hi] = if s.bounds_on { s.bounds } else { [0.0, 1.0] };
-        e.setDepthTestMinBound_maxBound(lo, hi);
+        if changed(&|o| o.bounds != now.bounds) {
+            e.setDepthTestMinBound_maxBound(bounds[0], bounds[1]);
+        }
     } else if s.bounds_on {
         once!("metal: the depth bounds test needs an Apple10 GPU; not applied");
     }
+    r.gfx.applied = Some(now);
     r.gfx.dirty = false;
 }
 
@@ -732,6 +789,7 @@ fn open(r: &mut Rec) -> Option<Mtl<dyn MTL4RenderCommandEncoder>> {
     e.setArgumentTable_atStages(&r.ftable, MTLRenderStages::Fragment);
     r.enc = Enc::Render(e.clone());
     r.gfx.dirty = true;
+    r.gfx.applied = None;
     if !clears.is_empty() {
         clear_quads(r, &e, &clears, &[area]);
     }
@@ -867,6 +925,7 @@ fn clear_quads(r: &mut Rec, e: &ProtocolObject<dyn MTL4RenderCommandEncoder>, cl
         unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
     }
     r.gfx.dirty = true;
+    r.gfx.applied = None;
 }
 
 pub(super) fn clear_attachments(r: &mut Rec, clears: &[ClearAttachment], rects: &[Rect]) {

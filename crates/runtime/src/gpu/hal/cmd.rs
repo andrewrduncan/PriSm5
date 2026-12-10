@@ -103,6 +103,10 @@ impl Cmd {
         G::clear_attachments(self.0, clears, rects)
     }
     #[inline]
+    pub fn draw_state(self, s: &DrawState) {
+        G::draw_state(self.0, s)
+    }
+    #[inline]
     pub fn set_viewport(self, v: Viewport) {
         G::set_viewport(self.0, v)
     }

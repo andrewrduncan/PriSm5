@@ -336,14 +336,16 @@ pub(crate) struct DynCache {
     scissor: Option<[i32; 4]>,
     bias: Option<[u32; 3]>,
     blend: Option<[u32; 4]>,
+    /// The draw state given last (Metal: `hal::Cmd::draw_state`).
+    state: Option<hal::DrawState>,
 }
 
 const DYN_SLOTS: usize = 22;
 
 impl DynCache {
     /// What it holds apart from the push descriptors (`tune buffer_delta 2`).
-    fn sig(&self) -> ([u64; DYN_SLOTS], hal::Pipeline, Option<[u32; 6]>, Option<[i32; 4]>, Option<[u32; 3]>, Option<[u32; 4]>) {
-        (self.words, self.pipeline, self.viewport, self.scissor, self.bias, self.blend)
+    fn sig(&self) -> ([u64; DYN_SLOTS], hal::Pipeline, Option<[u32; 6]>, Option<[i32; 4]>, Option<[u32; 3]>, Option<[u32; 4]>, Option<hal::DrawState>) {
+        (self.words, self.pipeline, self.viewport, self.scissor, self.bias, self.blend, self.state)
     }
 
     /// Whether state `slot` must be recorded with value `v` (and notes it).
@@ -355,6 +357,116 @@ impl DynCache {
         self.words[slot] = w;
         true
     }
+}
+
+/// Records a draw's state, then the depth/stencil clear it asked for; true: the draw is the clear
+/// alone (nothing more to record). Metal takes the whole block when it changed and applies it its
+/// own way.
+#[cfg(gpu_metal)]
+fn emit_state(cmd: hal::CmdBuffer, dc: &mut DynCache, st: &hal::DrawState, clear: Option<hal::ClearAttachment>, no_colors: bool) -> bool {
+    if dc.state.as_ref() != Some(st) {
+        hal::Cmd::raw(cmd).draw_state(st);
+        dc.state = Some(*st);
+    }
+    if let Some(ca) = clear {
+        hal::Cmd::raw(cmd).clear_attachments(&[ca], &[st.scissor]);
+        return no_colors;
+    }
+    false
+}
+
+/// Vulkan: the dynamic-state setters, each only when its value changed (`DynCache`), in the
+/// order the core always recorded them.
+#[cfg(not(gpu_metal))]
+fn emit_state(cmd: hal::CmdBuffer, dc: &mut DynCache, st: &hal::DrawState, clear: Option<hal::ClearAttachment>, no_colors: bool) -> bool {
+    let vp = st.viewport;
+    let vpw = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
+    if dc.viewport != Some(vpw) {
+        hal::Cmd::raw(cmd).set_viewport(vp);
+        dc.viewport = Some(vpw);
+    }
+    let sc = st.scissor;
+    let scw = [sc.x, sc.y, sc.width as i32, sc.height as i32];
+    if dc.scissor != Some(scw) {
+        hal::Cmd::raw(cmd).set_scissor(sc);
+        dc.scissor = Some(scw);
+    }
+    if let Some(ca) = clear {
+        hal::Cmd::raw(cmd).clear_attachments(&[ca], &[sc]);
+        if no_colors {
+            return true;
+        }
+    }
+    if dc.set(0, st.cull as u64) {
+        hal::Cmd::raw(cmd).set_cull_mode(st.cull);
+    }
+    if dc.set(1, st.front as u64) {
+        hal::Cmd::raw(cmd).set_front_face(st.front);
+    }
+    if dc.set(2, st.topology as u64) {
+        hal::Cmd::raw(cmd).set_topology(st.topology);
+    }
+    if dc.set(3, st.restart as u64) {
+        hal::Cmd::raw(cmd).set_primitive_restart(st.restart);
+    }
+    if dc.set(4, 0) {
+        hal::Cmd::raw(cmd).set_rasterizer_discard(false);
+    }
+    if dc.set(5, st.depth_test as u64) {
+        hal::Cmd::raw(cmd).set_depth_test(st.depth_test);
+    }
+    if dc.set(6, st.depth_write as u64) {
+        hal::Cmd::raw(cmd).set_depth_write(st.depth_write);
+    }
+    if dc.set(7, st.depth_compare as u64) {
+        hal::Cmd::raw(cmd).set_depth_compare(st.depth_compare);
+    }
+    if dc.set(8, 0) {
+        hal::Cmd::raw(cmd).set_depth_bounds_enable(false);
+    }
+    if dc.set(9, st.stencil_test as u64) {
+        hal::Cmd::raw(cmd).set_stencil_test(st.stencil_test);
+    }
+    let pack = |f: &hal::StencilFaceState| (f.fail as u64) | (f.pass as u64) << 16 | (f.depth_fail as u64) << 32 | (f.compare as u64) << 48;
+    for (slot, face, f) in [(10, hal::StencilFace::Front, &st.faces[0]), (11, hal::StencilFace::Back, &st.faces[1])] {
+        if dc.set(slot, pack(f)) {
+            hal::Cmd::raw(cmd).set_stencil_op(face, f.fail, f.pass, f.depth_fail, f.compare);
+        }
+    }
+    for (slot, face, v) in [(12, hal::StencilFace::Front, st.faces[0].reference), (13, hal::StencilFace::Back, st.faces[1].reference)] {
+        if dc.set(slot, v as u64) {
+            hal::Cmd::raw(cmd).set_stencil_reference(face, v);
+        }
+    }
+    for (slot, face, v) in [(14, hal::StencilFace::Front, st.faces[0].compare_mask), (15, hal::StencilFace::Back, st.faces[1].compare_mask)] {
+        if dc.set(slot, v as u64) {
+            hal::Cmd::raw(cmd).set_stencil_compare_mask(face, v);
+        }
+    }
+    for (slot, face, v) in [(16, hal::StencilFace::Front, st.faces[0].write_mask), (17, hal::StencilFace::Back, st.faces[1].write_mask)] {
+        if dc.set(slot, v as u64) {
+            hal::Cmd::raw(cmd).set_stencil_write_mask(face, v);
+        }
+    }
+    if dc.set(18, st.bias.is_some() as u64) {
+        hal::Cmd::raw(cmd).set_depth_bias_enable(st.bias.is_some());
+    }
+    if let Some([k, clamp, slope]) = st.bias {
+        let bw = [k.to_bits(), clamp.to_bits(), slope.to_bits()];
+        if dc.bias != Some(bw) {
+            hal::Cmd::raw(cmd).set_depth_bias(k, clamp, slope);
+            dc.bias = Some(bw);
+        }
+    }
+    if dc.set(20, 1) {
+        hal::Cmd::raw(cmd).set_line_width(1.0);
+    }
+    let bc = st.blend.map(f32::to_bits);
+    if dc.blend != Some(bc) {
+        hal::Cmd::raw(cmd).set_blend_constants(st.blend);
+        dc.blend = Some(bc);
+    }
+    false
 }
 
 pub(super) struct Rendering {
@@ -3628,11 +3740,6 @@ impl Exec {
             super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, &bounds, &mut dc.pushed[0], rebound);
             super::push_sgpr_bases(cmd, layout, false, &bounds);
             if delta.is_none() {
-                let vpw = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
-                if dc.viewport != Some(vpw) {
-                    hal::Cmd::raw(cmd).set_viewport(vp);
-                    dc.viewport = Some(vpw);
-                }
                 let mut sc = hal::Rect { x: x0, y: y0, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
                 // Diagnosis (control `tiny <ps>`): those draws cover one pixel
                 // (their vertex work stays, pixel work goes).
@@ -3640,33 +3747,18 @@ impl Exec {
                     sc.width = 1;
                     sc.height = 1;
                 }
-                let scw = [sc.x, sc.y, sc.width as i32, sc.height as i32];
-                if dc.scissor != Some(scw) {
-                    hal::Cmd::raw(cmd).set_scissor(sc);
-                    dc.scissor = Some(scw);
-                }
                 // Depth/stencil clears requested through DB_RENDER_CONTROL.
-                if clear_z || clear_s {
+                let clear = (clear_z || clear_s).then(|| {
                     let (depth, stencil) = (f32r(reg(0x2802C)), reg(0x28028) & 0xFF);
-                    let ca = match (clear_z, clear_s) {
+                    match (clear_z, clear_s) {
                         (true, true) => hal::ClearAttachment::DepthStencil(depth, stencil),
                         (true, false) => hal::ClearAttachment::Depth(depth),
                         _ => hal::ClearAttachment::Stencil(stencil),
-                    };
-                    hal::Cmd::raw(cmd).clear_attachments(&[ca], &[sc]);
-                    if colors.iter().all(Option::is_none) {
-                        return Ok(true);
                     }
-                }
+                });
                 let mode = reg(0x28814);
                 let cull = hal::CullMode::new(mode & 1 != 0 && !rect, mode & 2 != 0 && !rect);
-                if dc.set(0, cull as u64) {
-                    hal::Cmd::raw(cmd).set_cull_mode(cull);
-                }
                 let front = if mode & 4 != 0 { hal::FrontFace::Clockwise } else { hal::FrontFace::CounterClockwise };
-                if dc.set(1, front as u64) {
-                    hal::Cmd::raw(cmd).set_front_face(front);
-                }
                 // (A tessellation pipeline's draws are patches, `TESS_PIPELINES`.)
                 let tess = c.bary_tess && TESS_PIPELINES.lock().contains(&hal::AsRaw::as_raw(pipeline));
                 let restart = reg(0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) && a.index.is_some();
@@ -3678,21 +3770,6 @@ impl Exec {
                 }
                 let topology = if tess { hal::Topology::PatchList } else { topology };
                 let restart = restart && !tess;
-                if dc.set(2, topology as u64) {
-                    hal::Cmd::raw(cmd).set_topology(topology);
-                }
-                if dc.set(3, restart as u64) {
-                    hal::Cmd::raw(cmd).set_primitive_restart(restart);
-                }
-                if dc.set(4, 0) {
-                    hal::Cmd::raw(cmd).set_rasterizer_discard(false);
-                }
-                if dc.set(5, z_test as u64) {
-                    hal::Cmd::raw(cmd).set_depth_test(z_test);
-                }
-                if dc.set(6, z_write as u64) {
-                    hal::Cmd::raw(cmd).set_depth_write(z_write);
-                }
                 // DS_DEPTH_EQUAL_BIAS=<units> (diagnosis): EQUAL tests without
                 // depth writes pass a little in front of the stored depth instead
                 // (reversed Z when the depth clear value is 0); `always`: they
@@ -3710,77 +3787,32 @@ impl Exec {
                     }
                     None => compare_op(dctl >> 4),
                 };
-                if dc.set(7, zop as u64) {
-                    hal::Cmd::raw(cmd).set_depth_compare(zop);
-                }
                 let eq_bias = eq_bias.filter(|b| b.is_finite());
-                if dc.set(8, 0) {
-                    hal::Cmd::raw(cmd).set_depth_bounds_enable(false);
-                }
-                if dc.set(9, s_test as u64) {
-                    hal::Cmd::raw(cmd).set_stencil_test(s_test);
-                }
                 let back = dctl & (1 << 7) != 0;
                 let ffunc = compare_op(dctl >> 8);
                 let bfunc = if back { compare_op(dctl >> 20) } else { ffunc };
-                let sop = |w: u32, f: hal::CompareOp| (stencil_op(w), stencil_op(w >> 4), stencil_op(w >> 8), f);
-                let pack = |o: (hal::StencilOp, hal::StencilOp, hal::StencilOp, hal::CompareOp)| (o.0 as u64) | (o.1 as u64) << 16 | (o.2 as u64) << 32 | (o.3 as u64) << 48;
-                let fo = sop(sctl, ffunc);
-                if dc.set(10, pack(fo)) {
-                    hal::Cmd::raw(cmd).set_stencil_op(hal::StencilFace::Front, fo.0, fo.1, fo.2, fo.3);
-                }
                 let bs = if back { sctl >> 12 } else { sctl };
-                let bo = sop(bs, bfunc);
-                if dc.set(11, pack(bo)) {
-                    hal::Cmd::raw(cmd).set_stencil_op(hal::StencilFace::Back, bo.0, bo.1, bo.2, bo.3);
-                }
                 let rb = if back { refm_bf } else { refm };
-                for (slot, face, v) in [
-                    (12, hal::StencilFace::Front, refm & 0xFF),
-                    (13, hal::StencilFace::Back, rb & 0xFF),
-                ] {
-                    if dc.set(slot, v as u64) {
-                        hal::Cmd::raw(cmd).set_stencil_reference(face, v);
-                    }
-                }
-                for (slot, face, v) in [
-                    (14, hal::StencilFace::Front, (refm >> 8) & 0xFF),
-                    (15, hal::StencilFace::Back, (rb >> 8) & 0xFF),
-                ] {
-                    if dc.set(slot, v as u64) {
-                        hal::Cmd::raw(cmd).set_stencil_compare_mask(face, v);
-                    }
-                }
-                for (slot, face, v) in [
-                    (16, hal::StencilFace::Front, (refm >> 16) & 0xFF),
-                    (17, hal::StencilFace::Back, (rb >> 16) & 0xFF),
-                ] {
-                    if dc.set(slot, v as u64) {
-                        hal::Cmd::raw(cmd).set_stencil_write_mask(face, v);
-                    }
-                }
+                let face = |w: u32, f: hal::CompareOp, refs: u32| hal::StencilFaceState {
+                    fail: stencil_op(w),
+                    pass: stencil_op(w >> 4),
+                    depth_fail: stencil_op(w >> 8),
+                    compare: f,
+                    reference: refs & 0xFF,
+                    compare_mask: (refs >> 8) & 0xFF,
+                    write_mask: (refs >> 16) & 0xFF,
+                };
                 // PA_SU_SC_MODE_CNTL.POLY_OFFSET_FRONT/BACK_ENABLE with
                 // PA_SU_POLY_OFFSET_* (scale in 1/16 units).
                 let poly_offset = mode & (3 << 11) != 0;
-                let bias_on = poly_offset || eq_bias.is_some();
-                if dc.set(18, bias_on as u64) {
-                    hal::Cmd::raw(cmd).set_depth_bias_enable(bias_on);
-                }
                 let bias = if let (Some(units), false) = (eq_bias, poly_offset) {
-                    Some((if reversed { units } else { -units }, 0.0, 0.0))
+                    Some([if reversed { units } else { -units }, 0.0, 0.0])
                 } else if poly_offset {
                     let (sr, or) = if mode & (1 << 11) != 0 { (0x28B80, 0x28B84) } else { (0x28B88, 0x28B8C) };
-                    Some((f32r(reg(or)), f32r(reg(0x28B7C)), f32r(reg(sr)) / 16.0))
+                    Some([f32r(reg(or)), f32r(reg(0x28B7C)), f32r(reg(sr)) / 16.0])
                 } else {
                     None
                 };
-                if let Some((k, clamp, slope)) = bias {
-                    let bw = [k.to_bits(), clamp.to_bits(), slope.to_bits()];
-                    if dc.bias != Some(bw) {
-                        hal::Cmd::raw(cmd).set_depth_bias(k, clamp, slope);
-                        dc.bias = Some(bw);
-                    }
-                }
                 // DS_TRACE_DEPTH_DRAWS=<hex depth base> (diagnosis): the first 400 draws into that
                 // depth surface, with their depth, cull, polygon offset, clip, clamp and
                 // conservative rasterization registers.
@@ -3834,13 +3866,24 @@ impl Exec {
                         }
                     }
                 }
-                if dc.set(20, 1) {
-                    hal::Cmd::raw(cmd).set_line_width(1.0);
-                }
                 let bc = [reg(0x28414), reg(0x28418), reg(0x2841C), reg(0x28420)];
-                if dc.blend != Some(bc) {
-                    hal::Cmd::raw(cmd).set_blend_constants([f32r(bc[0]), f32r(bc[1]), f32r(bc[2]), f32r(bc[3])]);
-                    dc.blend = Some(bc);
+                let st = hal::DrawState {
+                    viewport: vp,
+                    scissor: sc,
+                    cull,
+                    front,
+                    topology,
+                    restart,
+                    depth_test: z_test,
+                    depth_write: z_write,
+                    depth_compare: zop,
+                    stencil_test: s_test,
+                    faces: [face(sctl, ffunc, refm), face(bs, bfunc, rb)],
+                    bias,
+                    blend: [f32r(bc[0]), f32r(bc[1]), f32r(bc[2]), f32r(bc[3])],
+                };
+                if emit_state(cmd, dc, &st, clear, colors.iter().all(Option::is_none)) {
+                    return Ok(true);
                 }
             }
             if dyn_before.is_some_and(|b| b != dc.sig()) {
