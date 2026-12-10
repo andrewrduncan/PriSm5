@@ -50,8 +50,8 @@ runtime's keys: `Setting_PC_WindowMode`, `RenderScale`, `AntiAliasing`, `Upscale
 (Windows' exclusive fullscreen lists the monitor's modes; elsewhere the display's own),
 the upscaler per system (Windows DLSS, FSR, XeSS; macOS MetalFX; Linux none yet) or the game's
 anti-aliasing, the render resolution (Render Scale, or the upscaler's mode, each with the size
-it gives on this display), the frame rate cap (30, 60, Uncapped, Automatic: Automatic is stored
-as 3, which the runtime reads as Uncapped until it learns it), suggestions for this computer
+it gives on this display), the frame rate cap (30, 60, Uncapped, Automatic: 60 where the computer
+holds it, else 30), suggestions for this computer
 with **Use suggested**, and **Reset settings** (the files set aside as `.bak`, as the
 launcher's). The settings are global, one set for every game. While the game runs the page
 waits; it reads the files again when the game ends. **Saves** (`setup_core::saves`, the

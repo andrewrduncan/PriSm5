@@ -294,7 +294,8 @@ fn vblank_thread() {
         };
         let now = Instant::now();
         let pace_mark = crate::gpu::timeline::mark();
-        let ready_at_wait = pace_mark.is_some() && PORT.lock().as_ref().is_some_and(|p| p.pending.front().is_some_and(|f| f.ready));
+        let ready_now = (pace_mark.is_some() || crate::framecap::auto()) && PORT.lock().as_ref().is_some_and(|p| p.pending.front().is_some_and(|f| f.ready));
+        let ready_at_wait = pace_mark.is_some() && ready_now;
         if grid {
             if next > now {
                 crate::thread::short_sleep(next - now);
@@ -315,7 +316,11 @@ fn vblank_thread() {
             }
         }
         crate::gpu::timeline::end("vblank", pace_mark, || if ready_at_wait { "wait: pacing (ready frame)".into() } else { "idle: no ready frame".into() });
+        let slept_from = now;
         let now = Instant::now();
+        if ready_now {
+            crate::framecap::ready_waited(now - slept_from);
+        }
         let tick = now >= next;
         // The tick's own time: the flip shown at it counts from there, not from this wake. A
         // thread woken a grid step or more late (held up by the presenter) is at a later
@@ -443,6 +448,7 @@ fn vblank_thread() {
             }
         }
         if let Some(n) = flipped {
+            crate::framecap::shown(now);
             crate::gpu::timeline::flipped(n as u64);
             // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
             // outside the display's lock, which the completion thread needs.)
