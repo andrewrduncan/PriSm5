@@ -42,6 +42,7 @@ pub struct App {
     page: Page,
     pub game: GamePage,
     pub settings: crate::settings_page::SettingsPage,
+    pub saves: crate::saves_page::SavesPage,
     pub pc: setup_core::pc::Pc,
     /// One line under the page: what just happened.
     pub status: String,
@@ -58,7 +59,8 @@ impl App {
         let pc = setup_core::pc::read();
         let game = GamePage::new(&paths, &cc.egui_ctx);
         let settings = crate::settings_page::SettingsPage::new(&paths);
-        App { paths, page, game, settings, pc, status: String::new(), running: None, shot, frames: 0 }
+        let saves = crate::saves_page::SavesPage::new(&paths);
+        App { paths, page, game, settings, saves, pc, status: String::new(), running: None, shot, frames: 0 }
     }
 
     /// The game started from here is running (it owns the settings and saves then).
@@ -101,6 +103,7 @@ impl App {
         let _ = std::fs::remove_file(self.paths.running_marker());
         // (The game may have changed its settings while it ran.)
         self.settings.reload(&self.paths);
+        self.saves.reload(&self.paths);
         self.status = if code == 0 {
             String::new()
         } else {
@@ -168,6 +171,10 @@ impl eframe::App for App {
                 let mark = if p == Page::Game && !self.game.ok() && !self.game.busy() { "  (to do)" } else { "" };
                 if ui.selectable_label(self.page == p, format!("{}{mark}", p.name())).clicked() {
                     self.page = p;
+                    // (Saves and backups change while the app is open: read again on showing.)
+                    if p == Page::Saves {
+                        self.saves.reload(&self.paths);
+                    }
                 }
             }
         });
@@ -199,7 +206,7 @@ impl eframe::App for App {
                 Page::Game => crate::game_page::show(self, ui),
                 Page::Settings => crate::settings_page::show(self, ui),
                 Page::Shaders => crate::pages::shaders(self, ui),
-                Page::Saves => crate::pages::saves(self, ui),
+                Page::Saves => crate::saves_page::show(self, ui),
             });
         });
     }

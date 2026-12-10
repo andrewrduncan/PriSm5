@@ -18,6 +18,7 @@
 mod app;
 mod game_page;
 mod pages;
+mod saves_page;
 mod settings_page;
 
 use std::path::PathBuf;
