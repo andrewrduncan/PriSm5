@@ -1622,7 +1622,6 @@ mod frame_generation_tests {
     }
 }
 
-/// Frame generation's setting before the player chose one: on with Metal's MetalFX
-/// interpolation, off with Linux's optional FSR3 library.
+/// Frame generation's setting before the player chose one: off.
 #[cfg(unix)]
-const FG_DEFAULT: u32 = if cfg!(gpu_metal) { 1 } else { 0 };
+const FG_DEFAULT: u32 = 0;

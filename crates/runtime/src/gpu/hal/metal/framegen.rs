@@ -16,7 +16,7 @@
 //! half a real interval later (the presenter runs on the vblank thread; the title's flips and
 //! clocks are unchanged).
 //!
-//! On by default; `DS_FRAME_GENERATION=0` (or `off`) turns it off. Movies are never
+//! Off by default; PC settings or `DS_FRAME_GENERATION=1` turn it on. Movies are never
 //! interpolated.
 
 use crate::gpu::hal::{self, AsRaw};
@@ -60,9 +60,8 @@ fn env_choice() -> Option<u32> {
     std::env::var("DS_FRAME_GENERATION").ok().map(|v| u32::from(matches!(v.as_str(), "metalfx" | "1" | "fsr3" | "on")))
 }
 
-/// On unless `DS_FRAME_GENERATION=0`/`off` (on Metal the default since 2026-12-09: ~2 frames
-/// shown per real frame for ~10% of the real rate).
-const DEFAULT_ON: u32 = 1;
+/// Off unless the player chooses it (PC settings) or `DS_FRAME_GENERATION=1`.
+const DEFAULT_ON: u32 = 0;
 
 pub fn wanted(value: u32) -> bool {
     env_choice().map_or(value != 0, |v| v != 0)
