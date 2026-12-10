@@ -2311,7 +2311,7 @@ pub mod upmerge;
 #[cfg_attr(gpu_metal, path = "hal/metal/upcomp.rs")]
 pub mod upcomp;
 pub mod passmap;
-#[cfg_attr(gpu_metal, path = "off/uiscale.rs")]
+#[cfg_attr(gpu_metal, path = "hal/metal/uiscale.rs")]
 pub mod uiscale;
 pub mod verify;
 #[cfg(all(unix, gpu_vulkan))]
