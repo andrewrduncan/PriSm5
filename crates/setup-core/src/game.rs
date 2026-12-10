@@ -56,15 +56,20 @@ pub fn check(dir: &Path) -> Checked {
 pub fn describe(g: &Game) -> (String, bool) {
     let what = if g.source.is_archive() { "Found in the archive" } else { "Found in" };
     let name = g.profile.map(|p| p.name.to_string()).or_else(|| g.name.clone()).unwrap_or_else(|| g.id.clone());
+    let Some(p) = g.profile else {
+        // (A game without a profile: PriSm5's general support only, nothing made for it.)
+        let t = format!(
+            "{name} {} can be started.\n{what} {}.\nPriSm5 has not been tested with {name} ({}). It starts with PriSm5's general support only, without fixes made for this game, and may not run.",
+            g.version,
+            crate::short(&g.app, 90),
+            g.id
+        );
+        return (t, true);
+    };
     let mut t = format!("{name} {} is ready.\n{what} {}.", g.version, crate::short(&g.app, 90));
     let mut warning = false;
-    let Some(p) = g.profile else {
-        warning = true;
-        t.push_str(&format!("\n{name} ({}) has not been tested with PriSm5 yet. It runs on the shared layer alone and may not work.", g.id));
-        return (t, warning);
-    };
     match p.releases.iter().find(|(r, _)| *r == g.id) {
-        Some((_, region)) => t.push_str(&format!("\nThe release for {region} ({}).", g.id)),
+        Some((_, region)) => t.push_str(&format!("\nThe release for {region} ({}). PriSm5 has fixes made for this game.", g.id)),
         None => {
             warning = true;
             let known: Vec<&str> = p.releases.iter().map(|(r, _)| *r).collect();
@@ -92,5 +97,30 @@ mod tests {
         let c = super::check(std::path::Path::new("/nonexistent/prism5-test"));
         assert!(!c.ok());
         assert!(c.text.contains("No PS5 game files"), "{}", c.text);
+    }
+
+    fn game(id: &str, profile: Option<&'static dsconfig::game::Profile>) -> dsconfig::game::Game {
+        let app = std::path::PathBuf::from("/games/x-app0");
+        dsconfig::game::Game {
+            id: id.into(),
+            name: Some("Some Game".into()),
+            profile,
+            modules: Vec::new(),
+            code: app.clone(),
+            source: dsconfig::zar::Source::Dir(app.clone()),
+            app,
+            code_dir: String::new(),
+            version: "01.000.000".into(),
+        }
+    }
+
+    #[test]
+    fn profiled_and_unprofiled_games_are_told_apart() {
+        let (t, warning) = super::describe(&game("PPSA99999", None));
+        assert!(warning && t.starts_with("Some Game 01.000.000 can be started.") && t.contains("has not been tested with Some Game (PPSA99999)"), "{t}");
+        // (A profiled game's release; its executable is not there to read: a warning, but it says
+        // the game has fixes.)
+        let (t, _) = super::describe(&game("PPSA01342", Some(&dsconfig::game::DEMONS_SOULS)));
+        assert!(t.starts_with("Demon's Souls 01.000.000 is ready.") && t.contains("PriSm5 has fixes made for this game"), "{t}");
     }
 }

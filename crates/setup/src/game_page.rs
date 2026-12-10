@@ -97,8 +97,7 @@ impl GamePage {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Game");
-    ui.add_space(6.0);
+    crate::pages::heading(ui, "Game");
     let page = &mut app.game;
     ui.horizontal(|ui| {
         ui.label("Game:");

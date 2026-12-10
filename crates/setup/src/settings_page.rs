@@ -94,8 +94,7 @@ fn note(ui: &mut egui::Ui, text: impl Into<String>) {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Settings");
-    ui.add_space(4.0);
+    crate::pages::heading(ui, "Settings");
     ui.label("How the game starts: these are its defaults. The game window's Advanced Settings changes the same values while you play.");
     note(ui, "One set of settings for every game: they are kept in the settings folder, not per game.");
     ui.add_space(8.0);

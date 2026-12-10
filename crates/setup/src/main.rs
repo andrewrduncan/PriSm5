@@ -1,12 +1,13 @@
-//! prism5-setup: sets up and starts PriSm5, the Demon's Souls PC port, on Windows, Linux and
-//! macOS. One egui codebase for the three systems (docs/setup-app.md); its logic is
+//! prism5-setup: sets up and starts PriSm5, which runs PS5 games natively, on Windows, Linux
+//! and macOS. One egui codebase for the three systems (docs/setup-app.md); its logic is
 //! `setup_core`'s and `dsconfig`'s, shared with the game and the Windows launcher.
 //!
-//! - Game: the game folder or its `.zar` archive, checked when chosen (title, version 01.007.000,
-//!   the decrypted executable and libraries, the data folders), kept once it passes; what this
-//!   computer brings.
-//! - Settings, Shaders, Saves: the files the game reads (`dsconfig::paths`), the shaders prepared
-//!   ahead, saves and their backups (being moved here from the Windows launcher).
+//! - Game: the game folder or its `.zar` archive, checked when chosen (the title and its profile
+//!   when PriSm5 has one, the decrypted executable and libraries, the data folders), kept once it
+//!   passes; what this computer brings.
+//! - Settings: the game's defaults for the next start (`setup_core::settings`).
+//! - Saves: the saves, their backups, restore and import (`setup_core::saves`).
+//! - Shaders: the shaders prepared ahead (being moved here from the Windows launcher).
 //! - Play, Open logs.
 //!
 //! `prism5-setup --check <folder>` checks a game folder without the window (exit 0 when it

@@ -59,8 +59,7 @@ fn game_name(app: &App, title: &str) -> String {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Saves");
-    ui.add_space(4.0);
+    crate::pages::heading(ui, "Saves");
     let playing = app.playing();
     if playing {
         ui.label(egui::RichText::new("The game is running and keeps its saves open. Restore and import wait until it ends.").color(ui.visuals().warn_fg_color));
