@@ -375,6 +375,10 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         }
     };
     let store = super::super::super::store::global();
+    // The pipeline's key in the store: everything that makes it.
+    let (fsrc, fentry) = fmsl.as_ref().map_or(("", ""), |m| (m.source.as_str(), m.entry.as_str()));
+    let state_desc = format!("{:?}", (b.colors, b.blend, b.depth, b.topology_class, route, MESH_THREADS));
+    let pkey = super::super::super::store::hash_bytes(&[vmsl.source.as_bytes(), vmsl.entry.as_bytes(), fsrc.as_bytes(), fentry.as_bytes(), state_desc.as_bytes()]);
     let state = match route {
         Route::Mesh { .. } => {
             let d = MTLMeshRenderPipelineDescriptor::new();
@@ -384,7 +388,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
             d.setDepthAttachmentPixelFormat(dpf);
             d.setStencilAttachmentPixelFormat(spf);
             d.setMaxTotalThreadsPerMeshThreadgroup(MESH_THREADS);
-            store.mesh_pipeline(&d)?
+            store.mesh_pipeline(pkey, &d)?
         }
         _ => {
             let d = MTLRenderPipelineDescriptor::new();
@@ -399,7 +403,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
                 _ => MTLPrimitiveTopologyClass::Triangle,
             };
             unsafe { d.setInputPrimitiveTopology(class) };
-            store.render_pipeline(&d)?
+            store.render_pipeline(pkey, &d)?
         }
     };
     let (flayout, fpush) = fmsl.map_or((shader::Layout::default(), false), |m| (m.layout, m.push_constants));

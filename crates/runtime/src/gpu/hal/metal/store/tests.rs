@@ -35,7 +35,7 @@ fn build_all(s: &Store, stages: &[Vec<u32>]) -> f64 {
         let m = s.to_msl(w, true).unwrap();
         let lib = device().dev.newLibraryWithSource_options_error(&NSString::from_str(&m.source), Some(&o)).unwrap();
         let f = lib.newFunctionWithName(&NSString::from_str(&m.entry)).unwrap();
-        s.compute_pipeline(&f).unwrap();
+        s.compute_pipeline(hash_bytes(&[m.source.as_bytes(), m.entry.as_bytes()]), &f).unwrap();
         s.note('c', i as u64);
     }
     t.elapsed().as_secs_f64()
@@ -61,7 +61,7 @@ fn cold_then_warm_build_of_the_title_compute_stages() {
     let sdir = cold.dir().unwrap().to_path_buf();
     assert_eq!(n(&cold, MSL_MADE), stages.len() as u64);
     assert_eq!(std::fs::read_dir(sdir.join("msl")).unwrap().count(), stages.len());
-    assert!(sdir.join("pipelines.archive").exists() && sdir.join("keys").exists());
+    assert!(sdir.join("pipelines.archive").exists() && sdir.join("keys").exists() && sdir.join("index").exists());
     let cold_compiled = n(&cold, ARCHIVE_MISS);
     drop(cold);
     let warm = Store::open(Some(&dir), false);
@@ -90,12 +90,13 @@ fn unreadable_files_are_ignored() {
     let dir = temp_dir("corrupt");
     // The store's own directory, made by opening it once, then spoiled.
     let sdir = Store::open(Some(&dir), false).dir().unwrap().to_path_buf();
-    let key = hash(&[&vs, &[0, shader::MSL_VERSION.0, shader::MSL_VERSION.1]]);
+    let key = hash(&[&vs, &[0, shader::MSL_VERSION.0, shader::MSL_VERSION.1, shader::msl_variant()]]);
     std::fs::write(sdir.join("pipelines.archive"), b"not an archive at all").unwrap();
     std::fs::write(sdir.join("keys"), b"torn").unwrap();
     std::fs::write(sdir.join("msl").join(format!("{key:016x}")), b"RXMSL\0\0\x01 and then nonsense").unwrap();
     let s = Store::open(Some(&dir), false);
-    assert!(n(&s, BAD_FILES) >= 2, "archive and keys counted");
+    assert!(n(&s, BAD_FILES) >= 2, "archive (in no index) and keys counted");
+    assert!(!sdir.join("pipelines.archive").exists(), "an archive in no index is removed");
     let m = s.to_msl(&vs, false).unwrap();
     assert_eq!(m.stage, Stage::Vertex);
     assert_eq!(n(&s, MSL_MADE), 1, "the bad MSL file converted again");
