@@ -5,7 +5,7 @@ use dsconfig::game::{Game, Problem};
 use std::path::{Path, PathBuf};
 
 /// Shown while no game folder is chosen.
-pub const PROMPT: &str = "Choose the game's folder or its .zar archive: the PS5 game Demon's Souls (PPSA01341 or PPSA01342), version 01.007.000, with its executable decrypted.";
+pub const PROMPT: &str = "Choose a PS5 game's folder or its .zar archive, with its executable and libraries decrypted.";
 
 /// A game folder or archive, checked.
 #[derive(Clone, Debug)]
@@ -55,20 +55,27 @@ pub fn check(dir: &Path) -> Checked {
 /// warning (another release, an executable that differs from the tested one).
 pub fn describe(g: &Game) -> (String, bool) {
     let what = if g.source.is_archive() { "Found in the archive" } else { "Found in" };
-    let mut t = format!("Demon's Souls {} is ready.\n{what} {}.", g.version, crate::short(&g.app, 90));
+    let name = g.profile.map(|p| p.name.to_string()).or_else(|| g.name.clone()).unwrap_or_else(|| g.id.clone());
+    let mut t = format!("{name} {} is ready.\n{what} {}.", g.version, crate::short(&g.app, 90));
     let mut warning = false;
-    match dsconfig::game::release_region(&g.id) {
-        Some(region) => t.push_str(&format!("\nThe release for {region} ({}).", g.id)),
+    let Some(p) = g.profile else {
+        warning = true;
+        t.push_str(&format!("\n{name} ({}) has not been tested with PriSm5 yet. It runs on the shared layer alone and may not work.", g.id));
+        return (t, warning);
+    };
+    match p.releases.iter().find(|(r, _)| *r == g.id) {
+        Some((_, region)) => t.push_str(&format!("\nThe release for {region} ({}).", g.id)),
         None => {
             warning = true;
-            t.push_str(&format!("\nThis is the {} release. The port was made for PPSA01341 and PPSA01342.", g.id))
+            let known: Vec<&str> = p.releases.iter().map(|(r, _)| *r).collect();
+            t.push_str(&format!("\nThis is the {} release. PriSm5 was tested with {}.", g.id, known.join(" and ")))
         }
     }
     match dsconfig::game::tested_executable(g) {
         Ok(true) => {}
         Ok(false) => {
             warning = true;
-            t.push_str("\nIts executable differs from the one this port was tested with. It may not work.")
+            t.push_str("\nIts executable differs from the one PriSm5 was tested with. It may not work.")
         }
         Err(e) => {
             warning = true;
@@ -84,6 +91,6 @@ mod tests {
     fn missing_folder_says_so() {
         let c = super::check(std::path::Path::new("/nonexistent/prism5-test"));
         assert!(!c.ok());
-        assert!(c.text.contains("No Demon's Souls game files"), "{}", c.text);
+        assert!(c.text.contains("No PS5 game files"), "{}", c.text);
     }
 }

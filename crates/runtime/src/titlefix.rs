@@ -680,6 +680,11 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         crate::info!("title fixes off (DS_TITLEFIX=0)");
         return;
     }
+    // (These fixes are Demon's Souls' own: another game gets none of them.)
+    if crate::game::profile().map(|p| p.key) != Some(dsconfig::game::DEMONS_SOULS.key) {
+        crate::info!("title fixes: none for this game");
+        return;
+    }
     crate::dispmode::init();
     crate::pcsettings::convar::init(p.base, p.image);
     crate::gamestep::init(p.base);

@@ -2,10 +2,27 @@
 //! 2026-11-23: issue #3). Set once at start; the guest's `/app0` mount (`hle::kernel::fs`), the
 //! loader, the shader files' readers and the trophies read the game through it.
 
+use dsconfig::game::Profile;
 use dsconfig::zar::Source;
 use std::sync::OnceLock;
 
 static SOURCE: OnceLock<Source> = OnceLock::new();
+static PROFILE: OnceLock<Option<&'static Profile>> = OnceLock::new();
+
+/// The game's profile from now on (`dsconfig::game::Profile`; None: a game PriSm5 has no fixes
+/// of its own for). Set once at start, before the loader runs the title fixes.
+pub fn set_profile(p: Option<&'static Profile>) {
+    let _ = PROFILE.set(p);
+    match p {
+        Some(p) => crate::info!("game profile: {} ({})", p.name, p.key),
+        None => crate::info!("game profile: none (the shared layer only; no game-specific fixes)"),
+    }
+}
+
+/// The game's profile (None until `set_profile`, or for a game without one).
+pub fn profile() -> Option<&'static Profile> {
+    PROFILE.get().copied().flatten()
+}
 
 /// The game's files from now on (the first call's).
 pub fn set(s: Source) {

@@ -372,13 +372,13 @@ pub fn command(app: &mut App, id: i32, code: u32) {
     match (id, code) {
         (ID_CHECK, 0) => check_field(app),
         (ID_BROWSE, 0) => {
-            if let Some(p) = ui::pick_folder(app.hwnd, "The Demon's Souls game folder (PPSA01341 or PPSA01342, 01.007.000)") {
+            if let Some(p) = ui::pick_folder(app.hwnd, "A PS5 game's folder (it holds eboot.bin and sce_sys)") {
                 unsafe { ui::set_text(h(app.game.dir), &p.display().to_string()) };
                 check_field(app);
             }
         }
         (ID_ZAR, 0) => {
-            if let Some(p) = ui::pick_file(app.hwnd, "The Demon's Souls game as a .zar archive (PPSA01341 or PPSA01342, 01.007.000)", ".zar archives", "*.zar", None) {
+            if let Some(p) = ui::pick_file(app.hwnd, "A PS5 game as a .zar archive", ".zar archives", "*.zar", None) {
                 unsafe { ui::set_text(h(app.game.dir), &p.display().to_string()) };
                 check_field(app);
             }
