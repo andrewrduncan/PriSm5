@@ -1,4 +1,6 @@
-<p align="center"><img src="assets/prism5-logo.png" alt="PriSm5" width="560"></p>
+<p align="center"><img src="assets/prism5-hero.png" alt="PriSm5: a PS5 game's own code split by a prism into Windows, Linux and macOS builds" width="900"></p>
+
+<h1 align="center">PriSm5</h1>
 
 PriSm5 runs PS5 games natively on PC and Mac. A prism takes in white light and splits it into its spectrum; PriSm5 takes a game's own PS5 program and builds it out for each platform: Windows and Linux on Vulkan, macOS on Metal. There is no CPU emulation: the game's x86-64 code runs directly, and the PS5's system libraries are reimplemented. The first title is Demon's Souls (PS5). The port adds nothing to a game's content ([content policy](docs/content-policy.md)): what it controls is how the game runs on your machine.
 
