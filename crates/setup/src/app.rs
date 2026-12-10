@@ -17,6 +17,11 @@ pub enum Page {
 impl Page {
     const ALL: [Page; 4] = [Page::Game, Page::Settings, Page::Shaders, Page::Saves];
 
+    /// `--page <name>`: the page shown first.
+    pub fn from_name(name: &str) -> Option<Page> {
+        Page::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(name))
+    }
+
     fn name(self) -> &'static str {
         match self {
             Page::Game => "Game",
@@ -36,6 +41,7 @@ pub struct App {
     pub paths: Paths,
     page: Page,
     pub game: GamePage,
+    pub settings: crate::settings_page::SettingsPage,
     pub pc: setup_core::pc::Pc,
     /// One line under the page: what just happened.
     pub status: String,
@@ -46,12 +52,18 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, page: Page) -> App {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let paths = Paths::current();
         let pc = setup_core::pc::read();
         let game = GamePage::new(&paths, &cc.egui_ctx);
-        App { paths, page: Page::Game, game, pc, status: String::new(), running: None, shot, frames: 0 }
+        let settings = crate::settings_page::SettingsPage::new(&paths);
+        App { paths, page, game, settings, pc, status: String::new(), running: None, shot, frames: 0 }
+    }
+
+    /// The game started from here is running (it owns the settings and saves then).
+    pub fn playing(&self) -> bool {
+        self.running.is_some()
     }
 
     fn play(&mut self) {
@@ -87,6 +99,8 @@ impl App {
         let Some(code) = self.running.as_ref().and_then(|r| *r.exit.lock().unwrap()) else { return };
         self.running = None;
         let _ = std::fs::remove_file(self.paths.running_marker());
+        // (The game may have changed its settings while it ran.)
+        self.settings.reload(&self.paths);
         self.status = if code == 0 {
             String::new()
         } else {
@@ -183,7 +197,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.page {
                 Page::Game => crate::game_page::show(self, ui),
-                Page::Settings => crate::pages::settings(self, ui),
+                Page::Settings => crate::settings_page::show(self, ui),
                 Page::Shaders => crate::pages::shaders(self, ui),
                 Page::Saves => crate::pages::saves(self, ui),
             });
