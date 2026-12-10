@@ -128,8 +128,8 @@ pub fn items() -> Vec<Item> {
         Item {
             id: s("FrameRateLimit"),
             label: s("Frame Rate Limit"),
-            tooltip: s("60 FPS is the original. Uncapped shows frames as soon as they are ready."),
-            kind: ItemKind::Choice(vec![s("30 FPS"), s("60 FPS"), s("Uncapped")], 1),
+            tooltip: s("60 FPS is the original. Uncapped shows frames as soon as they are ready. Automatic keeps 60 where this computer holds it and 30 where it does not, for even pacing."),
+            kind: ItemKind::Choice(vec![s("30 FPS"), s("60 FPS"), s("Uncapped"), s("Automatic")], 1),
         },
         Item {
             id: s("MouseSensitivity"),
@@ -381,18 +381,24 @@ pub fn apply() {
     crate::hle::libs::audio2::OUTPUT_CHOICE.store(get("AudioOutput").unwrap_or(0).min(5), std::sync::atomic::Ordering::Relaxed);
     crate::hle::libs::audio2::PAD_SPEAKER.store(get("PadSpeaker") == Some(1), std::sync::atomic::Ordering::Relaxed);
     // Frame Rate Limit: 0 30 FPS (`tune frame_cap` 30), 1 60 FPS (the original's: the title
-    // flips at every 59.94 Hz vblank), 2 Uncapped (`tune uncapped`). Set when it changes (at
+    // flips at every 59.94 Hz vblank), 2 Uncapped (`tune uncapped`), 3 Automatic (60 or 30 as
+    // the machine holds it: `framecap`, which sets `tune frame_cap`). Set when it changes (at
     // start only away from the default), and as defaults: DS_FRAME_CAP and DS_UNCAPPED, and
     // scripts' `tune` lines, still decide where they are given.
     static FRAME_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     #[cfg(unix)]
     crate::gpu::framegen::set_choice(get("FrameGeneration").unwrap_or(FG_DEFAULT));
-    let limit = get("FrameRateLimit").unwrap_or(1).min(2);
+    let limit = get("FrameRateLimit").unwrap_or(1).min(3);
     let was = FRAME_LIMIT.swap(limit, std::sync::atomic::Ordering::Relaxed);
     if was != limit && !(was == u32::MAX && limit == 1) {
-        crate::gpu::tune::set_default("frame_cap", if limit == 0 { 30 } else { 0 });
         crate::gpu::tune::set_default("uncapped", (limit == 2) as u64);
-        crate::info!("pc settings: Frame Rate Limit {}", ["30 FPS", "60 FPS", "Uncapped"][limit as usize]);
+        if limit == 3 {
+            crate::framecap::set_auto(true);
+        } else {
+            crate::framecap::set_auto(false);
+            crate::gpu::tune::set_default("frame_cap", if limit == 0 { 30 } else { 0 });
+        }
+        crate::info!("pc settings: Frame Rate Limit {}", ["30 FPS", "60 FPS", "Uncapped", "Automatic"][limit as usize]);
         // (In exclusive fullscreen at the Automatic refresh rate the mode follows the limit:
         // a whole multiple of 60 Hz while limited, the highest rate uncapped: `display`.)
         let uncapped_changed = if was == u32::MAX { limit == 2 } else { (was == 2) != (limit == 2) };

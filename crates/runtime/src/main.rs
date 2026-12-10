@@ -52,6 +52,7 @@ mod jobidle;
 mod bench;
 mod camhook;
 mod gamestep;
+mod framecap;
 mod game;
 mod dispmode;
 mod display;

@@ -247,11 +247,8 @@ fn rows(app: &mut App, ui: &mut egui::Ui, screen: Option<(u32, u32)>) -> bool {
                 FrameCap::Fps30 => "Even pacing on a computer that cannot hold 60.",
                 FrameCap::Fps60 => "The game's own frame rate.",
                 FrameCap::Uncapped => "Frames as soon as they are ready.",
-                FrameCap::Automatic => "PriSm5 picks a cap this computer holds (at 45 fps: 30, for even pacing).",
+                FrameCap::Automatic => "60 where this computer holds it, 30 where it does not, for even pacing.",
             });
-            if !s.frame_cap.runtime_supports() {
-                ui.label(egui::RichText::new("This version of the game does not pick a cap yet: until it does, Automatic runs uncapped.").small().color(ui.visuals().warn_fg_color));
-            }
         });
         ui.end_row();
     });

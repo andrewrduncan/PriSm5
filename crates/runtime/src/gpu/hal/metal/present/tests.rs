@@ -55,7 +55,7 @@ fn draw(src: &ProtocolObject<dyn MTLTexture>, srgb: bool, dst: &ProtocolObject<d
     resident_add(args.as_ref());
     cb.beginCommandBufferWithAllocator(&alloc);
     let rect = fit(src.width() as u32, src.height() as u32, dst.width() as u32, dst.height() as u32);
-    encode(&cb, &table, (&args, 0), src, srgb, dst, rect).unwrap();
+    encode(&cb, &table, (&args, 0), src, srgb, dst, rect, &[]).unwrap();
     cb.endCommandBuffer();
     flush_new_images();
     let done = d.dev.newSharedEvent().unwrap();

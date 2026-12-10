@@ -106,13 +106,8 @@ pub enum FrameCap {
     Fps30 = 0,
     Fps60 = 1,
     Uncapped = 2,
-    /// The runtime picks a cap the computer sustains (45 fps measured: capped at 30, for even
-    /// frame pacing).
-    ///
-    /// TODO(frame-cap-automatic): the runtime's FrameRateLimit has options 0-2 and reads 3 as
-    /// Uncapped (`pcsettings::apply`'s `.min(2)`) until it learns Automatic: a fourth option
-    /// "Automatic" in its catalog and the measurement and cap in `apply`/`gpu::tune`. The value
-    /// is stored now so that the choice is kept.
+    /// The runtime keeps 60 where the computer holds it and 30 where it does not, for even
+    /// frame pacing (the runtime's `framecap`).
     Automatic = 3,
 }
 
@@ -135,11 +130,6 @@ impl FrameCap {
             FrameCap::Uncapped => "Uncapped",
             FrameCap::Automatic => "Automatic",
         }
-    }
-
-    /// Whether the runtime does what this choice says yet (see `Automatic`'s TODO).
-    pub fn runtime_supports(self) -> bool {
-        self != FrameCap::Automatic
     }
 }
 
