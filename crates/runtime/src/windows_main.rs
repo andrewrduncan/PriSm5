@@ -322,28 +322,7 @@ fn parse_args() -> Config {
     }
 }
 
-/// Keeps the newest `keep` run directories without a KEEP marker
-/// (`DS_KEEP_RUNS=<n>` sets the number); those with one are never removed
-/// and take no place among them (until 2026-11-05 they did, and with ~170
-/// marked the unmarked ones lasted ~30 boots). A run marks itself when its
-/// GPU device is lost or it crashes (`keep_run`).
-fn prune_runs(runs: &Path, keep: usize) {
-    let keep = std::env::var("DS_KEEP_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(keep);
-    let Ok(rd) = std::fs::read_dir(runs) else { return };
-    // (Run folders are named by their time; the quick checks' `checks` folder is not one.)
-    let dated = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
-    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && dated(p) && !p.join("KEEP").exists()).collect();
-    dirs.sort();
-    if dirs.len() <= keep {
-        return;
-    }
-    let n = dirs.len() - keep;
-    for d in dirs.into_iter().take(n) {
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
-/// Keeps this run's directory from pruning (`prune_runs`): a line naming
+/// Keeps this run's directory from pruning (`runs::prune`): a line naming
 /// why, appended to its KEEP marker.
 pub fn keep_run(reason: &str) {
     if let Some(dir) = RUN_DIR.get() {
@@ -876,7 +855,9 @@ This happens when other software takes that range. Restart the PC and try again.
     PATHS.set(cfg.paths.clone()).ok();
     HEADLESS.store(cfg.headless, std::sync::atomic::Ordering::Relaxed);
     // (The run's own logs folder: the self-play's log is among the player's.)
-    prune_runs(cfg.run_dir.parent().unwrap_or(&cfg.paths.logs()), cfg.paths.logs_kept());
+    let runs = cfg.run_dir.parent().map_or_else(|| cfg.paths.logs(), |p| p.to_path_buf());
+    crate::runs::prune(&runs, cfg.paths.logs_kept());
+    crate::runs::prune_shots(&runs, crate::runs::shot_budget());
     if let Err(e) = std::fs::create_dir_all(&cfg.run_dir).and_then(|_| log::init(&cfg.run_dir.join("dsport.log"))) {
         player_error(&format!("The game could not write its log in {}.\n\n{e}", cfg.run_dir.display()));
         std::process::exit(1);
