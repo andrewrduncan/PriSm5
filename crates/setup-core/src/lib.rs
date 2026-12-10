@@ -9,6 +9,8 @@
 //! game itself shares with them stays in `dsconfig`.
 
 pub mod game;
+pub mod icon;
+pub mod install;
 pub mod launch;
 pub mod logs;
 pub mod open;
