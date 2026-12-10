@@ -380,12 +380,17 @@ mod tests {
         std::fs::write(tmp.join("outside"), b"outside").unwrap();
         std::os::unix::fs::symlink(tmp.join("outside"), app.join("link")).unwrap();
         assert!(g.source.read("link").is_err());
-        std::fs::write(app.join("ui/A"), b"a").unwrap();
-        std::fs::write(app.join("ui/a"), b"b").unwrap();
-        assert_eq!(g.source.read("UI/A").unwrap(), b"a");
-        std::fs::write(app.join("ui/TEST"), b"a").unwrap();
-        std::fs::write(app.join("ui/Test"), b"b").unwrap();
-        assert!(g.source.read("ui/test").is_err());
+        // (Names that differ only by case are two files only where the file system tells case
+        // apart: not on macOS's default APFS, where the second write replaced the first.)
+        std::fs::write(app.join("ui/case-probe"), b"").unwrap();
+        if !app.join("ui/CASE-PROBE").exists() {
+            std::fs::write(app.join("ui/A"), b"a").unwrap();
+            std::fs::write(app.join("ui/a"), b"b").unwrap();
+            assert_eq!(g.source.read("UI/A").unwrap(), b"a");
+            std::fs::write(app.join("ui/TEST"), b"a").unwrap();
+            std::fs::write(app.join("ui/Test"), b"b").unwrap();
+            assert!(g.source.read("ui/test").is_err());
+        }
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
