@@ -136,6 +136,93 @@ impl Canvas {
     }
 }
 
+/// Where a label sits in its rectangle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+impl Canvas {
+    /// `text` at `size` design units (shrunk to fit the width), aligned in `rect` (design units)
+    /// and centred on its height; each glyph is blended where it falls (no mask of the whole
+    /// canvas: a panel of many labels draws in a few milliseconds at 4K).
+    pub fn label(&mut self, text: &str, rect: (f32, f32, f32, f32), size: f32, color: [u8; 3], align: Align) {
+        let Some(f) = font() else { return };
+        if text.is_empty() {
+            return;
+        }
+        let s = self.scale;
+        let (x, y, w, h) = (rect.0 * s, rect.1 * s, rect.2 * s, rect.3 * s);
+        let mut px = (size * s).max(1.0);
+        let advance = |px: f32| text.chars().map(|c| f.metrics(c, px).advance_width).sum::<f32>();
+        let mut tw = advance(px);
+        if tw > w && tw > 0.0 {
+            px *= w / tw;
+            tw = advance(px);
+        }
+        let Some(m) = f.horizontal_line_metrics(px) else { return };
+        let mut pen = match align {
+            Align::Left => x,
+            Align::Center => x + (w - tw) / 2.0,
+            Align::Right => x + w - tw,
+        };
+        let baseline = (y + h / 2.0 + (m.ascent + m.descent) / 2.0).round() as i32;
+        for ch in text.chars() {
+            let (gm, bitmap) = f.rasterize(ch, px);
+            let left = pen.round() as i32 + gm.xmin;
+            let top = baseline - gm.ymin - gm.height as i32;
+            for gy in 0..gm.height {
+                let dy = top + gy as i32;
+                if dy < 0 || dy >= self.h as i32 {
+                    continue;
+                }
+                for gx in 0..gm.width {
+                    let dx = left + gx as i32;
+                    let a = bitmap[gy * gm.width + gx] as u32;
+                    if a == 0 || dx < 0 || dx >= self.w as i32 {
+                        continue;
+                    }
+                    let p = &mut self.pixels[(dy as usize * self.w + dx as usize) * 4..][..3];
+                    for i in 0..3 {
+                        p[i] = ((p[i] as u32 * (255 - a) + color[2 - i] as u32 * a) / 255) as u8;
+                    }
+                }
+            }
+            pen += gm.advance_width;
+        }
+    }
+
+    /// A label's width in design units at `size` (before any shrinking to fit).
+    pub fn label_width(&self, text: &str, size: f32) -> f32 {
+        width(text, size * self.scale) / self.scale
+    }
+
+    /// A filled triangle pointing left or right in `rect` (design units): the panel's arrows
+    /// (no font has to hold them).
+    pub fn arrow(&mut self, rect: (f32, f32, f32, f32), right: bool, color: [u8; 3]) {
+        let s = self.scale;
+        let (x0, y0, w, h) = (rect.0 * s, rect.1 * s, rect.2 * s, rect.3 * s);
+        let rows = h.round().max(1.0) as i32;
+        for r in 0..rows {
+            let t = (r as f32 + 0.5) / rows as f32;
+            // The width at this row: widest at the middle.
+            let span = w * (1.0 - (2.0 * t - 1.0).abs());
+            let (a, b) = if right { (x0, x0 + span) } else { (x0 + w - span, x0 + w) };
+            let y = (y0 + r as f32) as i32;
+            if y < 0 || y >= self.h as i32 {
+                continue;
+            }
+            for x in a.round() as i32..b.round() as i32 {
+                if x >= 0 && x < self.w as i32 {
+                    self.pixels[(y as usize * self.w + x as usize) * 4..][..4].copy_from_slice(&[color[2], color[1], color[0], 255]);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

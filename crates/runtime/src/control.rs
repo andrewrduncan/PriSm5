@@ -94,7 +94,7 @@ pub const COMMANDS: &[&str] = &[
     "stacks", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
-    "vmas", "quit",
+    "vmas", "panel", "quit",
 ];
 
 fn dispatch(line: &str, flip: u64) -> Result<(), String> {
@@ -287,6 +287,11 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let text = line.trim_start().strip_prefix("ime").unwrap_or("").trim().to_string();
                 *hle::libs::ime_dialog::CONTROL_TEXT.lock() = Some(text);
                 Ok(())
+            }
+            "panel" => {
+                // Tests of the Advanced Settings panel without a controller: `panel open|close|
+                // toggle|up|down|left|right|apply|back|state` (`crate::panel::control`).
+                crate::panel::control(parts.next().unwrap_or("state"))
             }
             "overlay" => {
                 // Tests: `overlay test on|off` shows a sample system-dialog box over the picture.

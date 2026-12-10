@@ -599,6 +599,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             event(if msg == WM_LBUTTONDOWN { Event::Left } else { Event::Right });
             0
         }
+        // (The Advanced Settings panel's while it is open: `crate::panel`.)
+        WM_MOUSEWHEEL if crate::panel::active() => {
+            crate::panel::wheel(((wp >> 16) & 0xFFFF) as i16 as i32);
+            0
+        }
         WM_MOUSEWHEEL if pointer_on() => {
             use crate::pcsettings::pointer::{Event, event};
             let notches = ((wp >> 16) & 0xFFFF) as i16 as i32 / 120;
@@ -644,6 +649,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if !crate::hle::libs::savedata::list_active() {
                         IME_SWALLOW.store(wp as u32, Ordering::Relaxed);
                     }
+                    return 0;
+                }
+                // The Advanced Settings panel (`crate::panel`): F2 opens and closes it; while it
+                // is open every key is its own (the game's input is neutral meanwhile).
+                if crate::panel::key_down(wp as u8, repeat) {
                     return 0;
                 }
             }
