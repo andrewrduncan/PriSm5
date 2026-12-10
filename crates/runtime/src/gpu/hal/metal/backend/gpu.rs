@@ -1754,10 +1754,11 @@ impl GpuBackend for Metal {
 
     // ---- memory ----
     fn card_size() -> u64 {
-        device().dev.recommendedMaxWorkingSetSize()
+        super::unified_budget()
     }
     fn card_room() -> u64 {
-        Self::card_size().saturating_sub(device().dev.currentAllocatedSize() as u64)
+        let (used, budget) = Self::device_budget().unwrap_or_default();
+        budget.saturating_sub(used)
     }
     fn budget_share(div: u64, max: u64) -> u64 {
         (Self::card_size() / div.max(1)).min(max)
@@ -1787,8 +1788,9 @@ impl GpuBackend for Metal {
     fn note_gpu_dropped(_buf: Buffer) {}
     fn note_gpu_freed(_buf: Buffer) {}
     fn device_budget() -> Option<(u64, u64)> {
-        let d = &device().dev;
-        Some((d.currentAllocatedSize() as u64, d.recommendedMaxWorkingSetSize()))
+        // (What the GPU side adds: the guest imports are the title's own pages.)
+        let used = (device().dev.currentAllocatedSize() as u64).saturating_sub(super::IMPORTED_BYTES.load(std::sync::atomic::Ordering::Relaxed));
+        Some((used, super::unified_budget()))
     }
     fn image_bytes() -> Option<u64> {
         None
@@ -2174,6 +2176,38 @@ fn commit_on(q: &ProtocolObject<dyn MTL4CommandQueue>, cbs: &[Mtl<dyn MTL4Comman
     }
     let timed = crate::gpu::timeline::on().then(|| timed_options(seq, note.to_string()));
     unsafe { q.commit_count_options(p, ptrs.len(), &timed.as_ref().unwrap_or(feedback_options()).0) };
+}
+
+/// Work of a module's own (MetalFX and its merges, `gpu::upscale`) encoded straight into `cmd`'s
+/// command buffer between the core's commands. Everything recorded before it finishes first: `f`
+/// gets a fence that work signalled, for encoders it does not open itself (MetalFX's: the
+/// scaler's `fence`); encoders it opens itself start with a queue barrier after all stages.
+/// Everything recorded after it starts after it (the next encoder's queue barrier). `f` runs
+/// with the command buffer's recording locked: it must not record through the HAL.
+pub fn encode_external(cmd: Cmd, f: impl FnOnce(&ProtocolObject<dyn MTL4CommandBuffer>, &ProtocolObject<dyn objc2_metal::MTLFence>)) {
+    struct Shared(Mtl<dyn objc2_metal::MTLFence>, Mtl<dyn MTLComputePipelineState>);
+    unsafe impl Send for Shared {}
+    unsafe impl Sync for Shared {}
+    static ONE: OnceLock<Shared> = OnceLock::new();
+    let one = ONE.get_or_init(|| {
+        let d = device();
+        let fence = d.dev.newFence().expect("Metal: fence");
+        let src = NSString::from_str("kernel void external_nop() {}");
+        let lib = d.dev.newLibraryWithSource_options_error(&src, None).expect("Metal: external nop library");
+        let f = lib.newFunctionWithName(&NSString::from_str("external_nop")).expect("Metal: external nop function");
+        let p = d.dev.newComputePipelineStateWithFunction_error(&f).expect("Metal: external nop pipeline");
+        Shared(fence, p)
+    });
+    let mut r = rec(cmd);
+    r.close();
+    let e = r.cb.computeCommandEncoder().expect("Metal: compute encoder");
+    e.barrierAfterQueueStages_beforeStages_visibilityOptions(ALL_STAGES, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
+    e.setComputePipelineState(&one.1);
+    e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
+    e.updateFence_afterEncoderStages(&one.0, MTLStages::Dispatch);
+    e.endEncoding();
+    f(&r.cb, &one.0);
+    r.barred |= ALL_STAGES;
 }
 
 pub fn commit(cbs: &[Mtl<dyn MTL4CommandBuffer>], seq: u64, note: &str) {
