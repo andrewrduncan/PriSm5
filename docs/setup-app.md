@@ -106,7 +106,8 @@ a `dsconfig` change for the game and the app together, with a move of existing f
 
 The game's start (`setup_core::launch`): Windows runs `prism5.exe` beside the app, which
 reads `game.txt`; Linux and macOS run `prism5 --app <the checked folder or archive>`, the
-open-files limit raised to its hard limit first.
+open-files limit raised to its hard limit first; on macOS with `ROSETTA_ADVERTISE_AVX=1`, so that
+Rosetta 2 reports the AVX and AVX2 it translates (without it the game's CPU check stops it).
 
 ## Packages
 

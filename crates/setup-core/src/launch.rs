@@ -6,6 +6,11 @@
 //!   no safe mode yet. The open-files limit is raised to the hard limit for it first (Linux: the
 //!   game opens many files at once).
 //!
+//! - macOS: the game (x86-64, under Rosetta 2) is started with `ROSETTA_ADVERTISE_AVX=1`, which
+//!   makes Rosetta report the AVX and AVX2 it translates: without it the game's CPU check
+//!   (`cpucheck`) finds them missing and the game ends at once ("This processor lacks
+//!   instructions the game's code uses").
+//!
 //! In the macOS app bundle the game is in `Contents/MacOS` beside the setup app; elsewhere in the
 //! package's folder (`dsconfig::paths::game_exe_in`).
 
@@ -33,7 +38,23 @@ pub fn command(paths: &Paths, app: &Path, safe_mode: bool) -> Command {
     } else {
         cmd.arg("--app").arg(app);
     }
+    if cfg!(target_os = "macos") {
+        cmd.env("ROSETTA_ADVERTISE_AVX", "1");
+    }
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_start_asks_rosetta_for_avx() {
+        let tmp = std::env::temp_dir();
+        let p = dsconfig::paths::Paths { layout: dsconfig::paths::Layout::Portable, exe_dir: tmp.clone(), user: tmp.clone(), cache: tmp.clone(), root: None };
+        let c = super::command(&p, std::path::Path::new("/games/x-app0"), false);
+        assert!(c.get_envs().any(|(k, v)| k == "ROSETTA_ADVERTISE_AVX" && v == Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["--app", "/games/x-app0"]);
+    }
 }
 
 /// Raises this process's open-files limit to its hard limit, which the game then inherits (no-op
