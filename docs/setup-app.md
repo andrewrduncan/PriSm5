@@ -47,7 +47,7 @@ show their folders with an Open button.
 
 ## Code: a new app, the launcher's logic shared
 
-- `crates/setup` (`regaliant-setup`): the egui app (eframe 0.38 with wgpu: Metal on macOS,
+- `crates/setup` (`prism5-setup`): the egui app (eframe 0.38 with wgpu: Metal on macOS,
   DX12 or Vulkan on Windows, Vulkan or OpenGL on Linux; the systems' own file pickers through
   rfd, on Linux the XDG desktop portal, so no GTK). Only user-interface code.
 - `crates/setup-core` (`setup_core`): the launcher's logic without any user interface, for
@@ -67,7 +67,7 @@ into `setup-core`, where the Win32 launcher keeps using it while the egui page i
 Nothing is written twice. The first move (this step) took the game check's words, the memory
 advice, the memory and thread counts, the logs' newest session and last errors, the short
 path text and the PNG writer out of the launcher. When the setup app has every page, it takes
-over the name `regaliant-launcher` (the updater's package file list and the docs then hold),
+over the name `prism5-launcher` (the updater's package file list and the docs then hold),
 and `crates/launcher` is removed.
 
 **Order of work.** Shaders next: `shaders.rs` (2,160 lines) splits into the preparation's
@@ -83,30 +83,30 @@ Linux), uninstall and the cache folder move. The Vulkan card query (`sys::gpu`, 
 ## Files and folders
 
 The app uses `dsconfig::paths` as the game does, so both read the same files: installed
-layout `%APPDATA%\Regaliant` and `%LOCALAPPDATA%\Regaliant` on Windows, `$XDG_DATA_HOME` and
-`$XDG_CACHE_HOME` (`~/.local/share/Regaliant`, `~/.cache/Regaliant`) on Linux and today on
+layout `%APPDATA%\PriSm5` and `%LOCALAPPDATA%\PriSm5` on Windows, `$XDG_DATA_HOME` and
+`$XDG_CACHE_HOME` (`~/.local/share/PriSm5`, `~/.cache/PriSm5`) on Linux and today on
 macOS too; `portable.txt` or `DSPORT_HOME` as before. (macOS conventions would be
-`~/Library/Application Support/Regaliant` and `~/Library/Caches/Regaliant`; moving there is
+`~/Library/Application Support/PriSm5` and `~/Library/Caches/PriSm5`; moving there is
 a `dsconfig` change for the game and the app together, with a move of existing files.)
 
-The game's start (`setup_core::launch`): Windows runs `regaliant.exe` beside the app, which
-reads `game.txt`; Linux and macOS run `regaliant --app <the checked folder or archive>`, the
+The game's start (`setup_core::launch`): Windows runs `prism5.exe` beside the app, which
+reads `game.txt`; Linux and macOS run `prism5 --app <the checked folder or archive>`, the
 open-files limit raised to its hard limit first.
 
 ## Packages
 
 | System | Package | Contents |
 | --- | --- | --- |
-| Windows | `Regaliant-<version>.zip` (`scripts/package.ps1`, as today) | `regaliant.exe`, `regaliant-launcher.exe`, `README.txt`, `upscalers\` |
-| macOS | `Regaliant-<version>-macos.dmg` (`scripts/package-unix.sh macos`) | `Regaliant.app`: `Contents/MacOS/regaliant-setup` (arm64), `Contents/MacOS/regaliant` (x86_64, Metal backend, runs under Rosetta 2), `Contents/Resources/` README, LICENSE, notices |
-| Linux | `Regaliant-<version>-linux-x86_64.tar.gz` (`scripts/package-unix.sh linux`) | `regaliant-setup`, `regaliant`, `lib/libSDL3.so.0` (found by the game's `$ORIGIN/lib` rpath), README, LICENSE, notices |
+| Windows | `PriSm5-<version>.zip` (`scripts/package.ps1`, as today) | `prism5.exe`, `prism5-launcher.exe`, `README.txt`, `upscalers\` |
+| macOS | `PriSm5-<version>-macos.dmg` (`scripts/package-unix.sh macos`) | `PriSm5.app`: `Contents/MacOS/prism5-setup` (arm64), `Contents/MacOS/prism5` (x86_64, Metal backend, runs under Rosetta 2), `Contents/Resources/` README, LICENSE, notices |
+| Linux | `PriSm5-<version>-linux-x86_64.tar.gz` (`scripts/package-unix.sh linux`) | `prism5-setup`, `prism5`, `lib/libSDL3.so.0` (found by the game's `$ORIGIN/lib` rpath), README, LICENSE, notices |
 
 - Both scripts take only an allowlist of files and refuse a program that names the build
   machine's folders (Rust paths remapped, C paths mapped with `-ffile-prefix-map`, debug
   information moved out: dSYM bundles on macOS, `.debug` files on Linux, kept in
   `dist/symbols/` and never packaged).
 - Windows ships the setup app beside the package as a preview
-  (`regaliant-setup-<version>-windows-preview.exe`) until it replaces the launcher; then
+  (`prism5-setup-<version>-windows-preview.exe`) until it replaces the launcher; then
   it goes into the zip under the launcher's name.
 - Linux: a tarball first (it runs from any folder, as the Windows zip does). An AppImage can
   follow: the same files plus an AppRun, a `.desktop` file and an icon; it adds desktop
@@ -118,7 +118,7 @@ open-files limit raised to its hard limit first.
   Privacy & Security. A Developer ID certificate and notarization remove that (a user step:
   `MACOS_SIGN_IDENTITY` names the identity; notarization needs an App Store Connect key).
   `LSMinimumSystemVersion` is 13.0 for now: the Metal backend's real minimum is to be
-  confirmed. The app has no icon yet (`assets/regaliant.ico` converted to `.icns` is next).
+  confirmed. The app has no icon yet (`assets/prism5.ico` converted to `.icns` is next).
 - Third-party notices: `scripts/notices.py --target <triple> --programs setup,dsport` (the
   Windows file stays as before). The egui stack brings about 50 crates that ship no license
   file of their own (accesskit, egui, objc2, the ICU crates under Unicode-3.0, ...).
@@ -149,7 +149,7 @@ machine. So:
 
 - `release.yml` has no `pull_request` or `pull_request_target` trigger at all, and its macOS
   job checks again that the event is not a pull request and that the repository is
-  `andrewrduncan/Regaliant-X` (a fork's copy of the workflow cannot reach the runner either:
+  `andrewrduncan/PriSm5` (a fork's copy of the workflow cannot reach the runner either:
   a runner belongs to this repository only).
 - `ci.yml`, which does run pull requests, uses only GitHub's runners.
 - On `main` the Mac builds only when the repository variable `MAC_BUILD_ON_MAIN` is `true`
@@ -165,8 +165,8 @@ machine. So:
 
 ## Checks
 
-- `regaliant-setup --check <folder>`: the game check without the window (exit 0 when it passes).
-- `regaliant-setup --shot <file.png>`: writes the app's own window after the first check, then
+- `prism5-setup --check <folder>`: the game check without the window (exit 0 when it passes).
+- `prism5-setup --shot <file.png>`: writes the app's own window after the first check, then
   closes (layout checks; never a screenshot of the desktop).
 - `DSPORT_HOME=<folder>`: a portable layout in that folder, so that a test does not touch the
   player's own settings.

@@ -13,5 +13,5 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
     }
-    link_icon(&dir.join("../../assets/regaliant.ico"));
+    link_icon(&dir.join("../../assets/prism5.ico"));
 }

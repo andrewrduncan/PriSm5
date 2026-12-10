@@ -1,5 +1,5 @@
 // Optional Linux FSR3 bridge. Built by scripts/linux-build-framegen.py, not by Cargo.
-// The pinned MIT SDK owns the interpolation/optical-flow passes; Regaliant owns WSI.
+// The pinned MIT SDK owns the interpolation/optical-flow passes; PriSm5 owns WSI.
 #include <vulkan/vulkan.h>
 #include <FidelityFX/host/ffx_frameinterpolation.h>
 #include <FidelityFX/host/ffx_opticalflow.h>
@@ -52,8 +52,8 @@ static FfxResource resource(const Image& i, const wchar_t* name) {
 extern "C" FfxErrorCode ffxSetFrameGenerationConfigToSwapchainVK(FfxFrameGenerationConfig const*) {
     return FFX_ERROR_INCOMPLETE_INTERFACE;
 }
-extern "C" uint32_t regaliant_fsrfg_abi() { return 2; }
-extern "C" int regaliant_fsrfg_create(VkInstance instance, VkPhysicalDevice physical, VkDevice device,
+extern "C" uint32_t prism5_fsrfg_abi() { return 2; }
+extern "C" int prism5_fsrfg_create(VkInstance instance, VkPhysicalDevice physical, VkDevice device,
     uint32_t width,uint32_t height,uint32_t render_width,uint32_t render_height, uint32_t infinite, void** result) {
     *result=nullptr;
     std::fprintf(stderr,"FSR3 bridge: create output %ux%u, render %ux%u\n",width,height,render_width,render_height);
@@ -99,7 +99,7 @@ extern "C" int regaliant_fsrfg_create(VkInstance instance, VkPhysicalDevice phys
     } catch (...) { return -2; }
 }
 // All external images enter/leave GENERAL. Caller waits for this dispatch before reuse/destroy.
-extern "C" int regaliant_fsrfg_dispatch(void* state,VkCommandBuffer cmd,const Params* p) {
+extern "C" int prism5_fsrfg_dispatch(void* state,VkCommandBuffer cmd,const Params* p) {
     auto& s=*static_cast<State*>(state);
     int e;
     if((e=s.motion.record(cmd,std::array<Image,4>{p->motion,p->depth,p->prepared_motion,p->motion_status},
@@ -111,19 +111,19 @@ extern "C" int regaliant_fsrfg_dispatch(void* state,VkCommandBuffer cmd,const Pa
     prep.motionVectorScale={-float(p->motion.width),-float(p->motion.height)};
     prep.frameTimeDelta=p->milliseconds;prep.cameraNear=p->near_plane;prep.cameraFar=p->far_plane;
     prep.cameraFovAngleVertical=p->fov;prep.viewSpaceToMetersFactor=1.0f;prep.frameID=s.frame;
-    prep.depth=resource(p->depth,L"Regaliant depth");prep.motionVectors=resource(p->prepared_motion,L"Regaliant valid motion");
+    prep.depth=resource(p->depth,L"PriSm5 depth");prep.motionVectors=resource(p->prepared_motion,L"PriSm5 valid motion");
     prep.dilatedDepth=s.get(2);prep.dilatedMotionVectors=s.get(3);prep.reconstructedPrevDepth=s.get(4);
     if ((e=ffxFrameInterpolationPrepare(&s.fi,&prep))) return 800+e;
     FfxOpticalflowDispatchDescription of{};
-    of.commandList=prep.commandList;of.color=resource(p->hudless,L"Regaliant pre-UI");
+    of.commandList=prep.commandList;of.color=resource(p->hudless,L"PriSm5 pre-UI");
     of.opticalFlowVector=s.get(0);of.opticalFlowSCD=s.get(1);of.reset=p->reset||s.frame==0;
     of.backbufferTransferFunction=p->linear?FFX_BACKBUFFER_TRANSFER_FUNCTION_SCRGB:FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
     of.minMaxLuminance={0,1};
     if ((e=ffxOpticalflowContextDispatch(&s.of,&of))) return 900+e;
     FfxFrameInterpolationDispatchDescription fi{};
     fi.commandList=prep.commandList;fi.displaySize={p->color.width,p->color.height};fi.renderSize=prep.renderSize;
-    fi.currentBackBuffer=resource(p->color,L"Regaliant final");fi.currentBackBuffer_HUDLess=of.color;
-    fi.output=resource(p->output,L"Regaliant generated");
+    fi.currentBackBuffer=resource(p->color,L"PriSm5 final");fi.currentBackBuffer_HUDLess=of.color;
+    fi.output=resource(p->output,L"PriSm5 generated");
     fi.interpolationRect={0,0,int32_t(p->color.width),int32_t(p->color.height)};
     fi.opticalFlowVector=s.get(0);fi.opticalFlowSceneChangeDetection=s.get(1);
     fi.opticalFlowBlockSize=8;fi.opticalFlowBufferSize={(p->color.width+7)/8,(p->color.height+7)/8};
@@ -136,4 +136,4 @@ extern "C" int regaliant_fsrfg_dispatch(void* state,VkCommandBuffer cmd,const Pa
     if ((e=ffxFrameInterpolationDispatch(&s.fi,&fi))) return 1000+e;
     return 0;
 }
-extern "C" void regaliant_fsrfg_destroy(void* state) { delete static_cast<State*>(state); }
+extern "C" void prism5_fsrfg_destroy(void* state) { delete static_cast<State*>(state); }

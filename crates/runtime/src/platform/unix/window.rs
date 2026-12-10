@@ -471,7 +471,7 @@ pub fn create_hidden() -> Result<(isize, isize), String> {
     if std::env::var("DS_LINUX_HIDDEN").ok().as_deref() != Some("1") {
         return Err("hidden helper requires the main-thread hidden SDL window".into());
     }
-    let w = create("Regaliant", 1280, 720)?;
+    let w = create("PriSm5", 1280, 720)?;
     Ok((w.hwnd, w.hinstance))
 }
 /// The window's `CAMetalLayer` (null before the window exists).
@@ -488,14 +488,14 @@ pub fn metal_layer_now() -> Option<*mut std::ffi::c_void> {
 /// The window's `CAMetalLayer`, the window made first when it is not yet (main thread).
 #[cfg(gpu_metal)]
 pub fn metal_layer() -> Result<*mut std::ffi::c_void, String> {
-    create("Regaliant", 1280, 720)?;
+    create("PriSm5", 1280, 720)?;
     let l = METAL_LAYER.load(Ordering::Acquire);
     if l.is_null() { Err("no Metal layer on the window".into()) } else { Ok(l) }
 }
 
 #[cfg(gpu_vulkan)]
 pub fn instance_extensions() -> Result<Vec<std::ffi::CString>, String> {
-    create("Regaliant", 1280, 720)?;
+    create("PriSm5", 1280, 720)?;
     STATE.with(|s| {
         s.borrow()
             .as_ref()
@@ -728,14 +728,14 @@ mod tests {
     fn sdl_pad_and_keyboard_mapping() {
         // The shared IME test changes process-wide pad swallowing. Exercise the complete
         // input path in its own process, without an SDL window or physical devices.
-        if std::env::var_os("REGALIANT_INPUT_TEST").is_none() {
+        if std::env::var_os("PRISM5_INPUT_TEST").is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "gpu::window::tests::sdl_pad_and_keyboard_mapping",
                     "--nocapture",
                 ])
-                .env("REGALIANT_INPUT_TEST", "1")
+                .env("PRISM5_INPUT_TEST", "1")
                 .output()
                 .unwrap();
             assert!(

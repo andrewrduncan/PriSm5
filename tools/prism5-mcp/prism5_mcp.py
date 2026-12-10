@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Regaliant MCP server (stdio): the Linux build's JSON-RPC control socket as MCP tools.
+"""PriSm5 MCP server (stdio): the Linux build's JSON-RPC control socket as MCP tools.
 
 Start the game with `--rpc <socket>` (or DS_LINUX_RPC=<socket>), then run this server with
-REGALIANT_RPC=<socket> (default: $XDG_RUNTIME_DIR/regaliant.sock). Python 3.9+, standard library
+PRISM5_RPC=<socket> (default: $XDG_RUNTIME_DIR/prism5.sock). Python 3.9+, standard library
 only. See docs/linux-control.md.
 """
 
@@ -12,7 +12,7 @@ import socket
 import sys
 
 PROTOCOL = "2025-06-18"
-SOCKET = os.environ.get("REGALIANT_RPC") or os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "regaliant.sock")
+SOCKET = os.environ.get("PRISM5_RPC") or os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "prism5.sock")
 
 
 class Rpc:
@@ -85,7 +85,7 @@ TOOLS = [
 
 
 def all_command_tools(rpc):
-    """REGALIANT_MCP_ALL_COMMANDS=1: every control command as its own tool too."""
+    """PRISM5_MCP_ALL_COMMANDS=1: every control command as its own tool too."""
     have = {t[0] for t in TOOLS}
     cmds = rpc.call("methods").get("result", {}).get("commands", [])
     return [(c, c, f"Control command '{c}' (docs/linux-control.md).", obj(ARGS), lambda a: a.get("args"))
@@ -137,13 +137,13 @@ def main():
         if rid is None:
             continue  # notifications (initialized, cancelled)
         if method == "initialize":
-            if os.environ.get("REGALIANT_MCP_ALL_COMMANDS") == "1":
+            if os.environ.get("PRISM5_MCP_ALL_COMMANDS") == "1":
                 try:
                     tools.update({t[0]: t for t in all_command_tools(rpc)})
                 except (OSError, ConnectionError, ValueError):
                     pass
             reply(rid, {"protocolVersion": params.get("protocolVersion", PROTOCOL), "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "regaliant", "version": "0.1.0"}})
+                        "serverInfo": {"name": "prism5", "version": "0.1.0"}})
         elif method == "ping":
             reply(rid, {})
         elif method == "tools/list":

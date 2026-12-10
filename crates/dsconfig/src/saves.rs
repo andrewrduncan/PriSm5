@@ -217,14 +217,16 @@ pub fn import(from: &Path, saves: &Path, title: &str, stamp: &str) -> Report {
 /// users' folders and folders an import renamed are left alone.
 /// The file a misplaced folder gets when it was imported but could not be renamed
 /// (`misplaced` passes it over).
-pub const IMPORTED_MARK: &str = "imported-by-regaliant.txt";
+pub const IMPORTED_MARK: &str = "imported-by-prism5.txt";
+/// The mark's name before the project was renamed PriSm5 (still honoured).
+pub const LEGACY_IMPORTED_MARK: &str = "imported-by-regaliant.txt";
 
 pub fn misplaced(saves: &Path, title: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let is_user = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     let skip = |n: &str| n.starts_with('.') || n.contains(" (imported ");
     // (Marked when it could not be renamed after its import: not again at every start.)
-    let marked = |p: &Path| p.join(IMPORTED_MARK).is_file();
+    let marked = |p: &Path| p.join(IMPORTED_MARK).is_file() || p.join(LEGACY_IMPORTED_MARK).is_file();
     let holds = |p: &Path| {
         let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
         (save_name(&name).is_some() && p.join("USR-DATA").is_file()) || !find(p).is_empty()

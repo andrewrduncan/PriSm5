@@ -43,7 +43,7 @@ jobs:
       - name: Rust (stable)
         shell: bash
         run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add x86_64-pc-windows-msvc
-      # The Windows package as today (scripts/package.ps1: regaliant.exe and the Win32 launcher),
+      # The Windows package as today (scripts/package.ps1: prism5.exe and the Win32 launcher),
       # without the upscalers' libraries and unsigned (the update key is the publisher's). The
       # setup app ships beside it as a preview until it replaces the launcher.
       - name: Package (scripts/package.ps1)
@@ -54,13 +54,13 @@ jobs:
         run: |
           cargo build --locked --profile dist --target x86_64-pc-windows-msvc -p setup
           ver=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          cp target/x86_64-pc-windows-msvc/dist/regaliant-setup.exe "dist/regaliant-setup-$ver-windows-preview.exe"
+          cp target/x86_64-pc-windows-msvc/dist/prism5-setup.exe "dist/prism5-setup-$ver-windows-preview.exe"
       - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: |
-            dist/Regaliant-*.zip
-            dist/regaliant-setup-*-windows-preview.exe
+            dist/PriSm5-*.zip
+            dist/prism5-setup-*-windows-preview.exe
           if-no-files-found: error
 
   linux:
@@ -81,14 +81,14 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: linux
-          path: dist/Regaliant-*-linux-x86_64.tar.gz
+          path: dist/PriSm5-*-linux-x86_64.tar.gz
           if-no-files-found: error
 
   macos:
     # Self-hosted: never for pull requests (no such trigger above; checked again here), only in
     # this repository, and on main only when MAC_BUILD_ON_MAIN is "true".
     if: >-
-      github.repository == 'andrewrduncan/Regaliant-X' &&
+      github.repository == 'andrewrduncan/PriSm5' &&
       github.event_name != 'pull_request' && github.event_name != 'pull_request_target' &&
       (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || vars.MAC_BUILD_ON_MAIN == 'true')
     runs-on: [self-hosted, macOS, ARM64]
@@ -112,7 +112,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: macos
-          path: dist/Regaliant-*-macos.dmg
+          path: dist/PriSm5-*-macos.dmg
           if-no-files-found: error
       - name: Clean up the build output
         if: always()
@@ -138,5 +138,5 @@ jobs:
           ls -la packages
           (cd packages && sha256sum * > SHA256SUMS.txt)
           gh release create "$TAG" packages/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "Regaliant $TAG" \
+            --title "PriSm5 $TAG" \
             --notes "Draft made by the release workflow. Before publishing: sign the Windows zip for updates (docs/UPDATES.md) and add its .sig, check the macOS and Linux packages, write the notes."

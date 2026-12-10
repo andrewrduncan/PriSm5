@@ -103,16 +103,16 @@ mod tests {
     use super::*;
     #[test]
     fn protected_game_targets_and_extra_roots() {
-        if std::env::var_os("REGALIANT_OUTPUT_TEST").is_none() {
-            let root = std::env::temp_dir().join(format!("regaliant-output-policy-{}", std::process::id()));
+        if std::env::var_os("PRISM5_OUTPUT_TEST").is_none() {
+            let root = std::env::temp_dir().join(format!("prism5-output-policy-{}", std::process::id()));
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "platform::files::tests::protected_game_targets_and_extra_roots", "--nocapture"])
-                .env("REGALIANT_OUTPUT_TEST", &root).env("DS_READONLY_ROOTS", root.join("extra"))
+                .env("PRISM5_OUTPUT_TEST", &root).env("DS_READONLY_ROOTS", root.join("extra"))
                 .output().unwrap();
             assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             return;
         }
-        let root = PathBuf::from(std::env::var_os("REGALIANT_OUTPUT_TEST").unwrap());
+        let root = PathBuf::from(std::env::var_os("PRISM5_OUTPUT_TEST").unwrap());
         for p in ["game", "external", "extra", "output"] { std::fs::create_dir_all(root.join(p)).unwrap(); }
         std::os::unix::fs::symlink(root.join("external"), root.join("game/linked")).unwrap();
         std::os::unix::fs::symlink(root.join("game"), root.join("alias")).unwrap();
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn case_resolution_and_read_only_boundaries() {
-        let root = std::env::temp_dir().join(format!("regaliant-paths-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-paths-{}", std::process::id()));
         std::fs::create_dir_all(root.join("game/Textures")).unwrap();
         std::fs::write(root.join("game/Textures/Stone.DDS"), b"asset").unwrap();
         let mount = ReadOnlyMount::new(&root.join("game")).unwrap();

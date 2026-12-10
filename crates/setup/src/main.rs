@@ -1,4 +1,4 @@
-//! regaliant-setup: sets up and starts Regaliant, the Demon's Souls PC port, on Windows, Linux and
+//! prism5-setup: sets up and starts PriSm5, the Demon's Souls PC port, on Windows, Linux and
 //! macOS. One egui codebase for the three systems (docs/setup-app.md); its logic is
 //! `setup_core`'s and `dsconfig`'s, shared with the game and the Windows launcher.
 //!
@@ -9,7 +9,7 @@
 //!   ahead, saves and their backups (being moved here from the Windows launcher).
 //! - Play, Open logs.
 //!
-//! `regaliant-setup --check <folder>` checks a game folder without the window (exit 0 when it
+//! `prism5-setup --check <folder>` checks a game folder without the window (exit 0 when it
 //! passes); `--shot <file.png>` writes the app's own window to a PNG once it has drawn, then
 //! closes (layout checks); `--version`.
 
@@ -21,7 +21,7 @@ mod pages;
 
 use std::path::PathBuf;
 
-pub const TITLE: &str = "Regaliant setup";
+pub const TITLE: &str = "PriSm5 setup";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> std::process::ExitCode {
@@ -30,7 +30,7 @@ fn main() -> std::process::ExitCode {
     while let Some(a) = args.next() {
         match a.to_str() {
             Some("--version") => {
-                println!("regaliant-setup {VERSION}");
+                println!("prism5-setup {VERSION}");
                 return std::process::ExitCode::SUCCESS;
             }
             Some("--check") => {
@@ -44,7 +44,7 @@ fn main() -> std::process::ExitCode {
             }
             Some("--shot") => shot = args.next().map(PathBuf::from),
             _ => {
-                eprintln!("usage: regaliant-setup [--check <game folder>] [--shot <file.png>] [--version]");
+                eprintln!("usage: prism5-setup [--check <game folder>] [--shot <file.png>] [--version]");
                 return std::process::ExitCode::from(2);
             }
         }

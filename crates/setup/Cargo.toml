@@ -1,14 +1,14 @@
 [package]
 name = "setup"
 version.workspace = true
-description = "Regaliant's setup app for Windows, Linux and macOS (egui): the game folder and its check, settings for this computer, shader preparation, saves, Play (docs/setup-app.md)"
+description = "PriSm5's setup app for Windows, Linux and macOS (egui): the game folder and its check, settings for this computer, shader preparation, saves, Play (docs/setup-app.md)"
 edition.workspace = true
 license.workspace = true
 # (eframe 0.38 and rfd 0.18 need a newer Rust than the workspace's floor; only this app does.)
 rust-version = "1.92"
 
 [[bin]]
-name = "regaliant-setup"
+name = "prism5-setup"
 path = "src/main.rs"
 
 [dependencies]

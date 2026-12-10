@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 extern "C" fn cancel(_: i32) { CANCELLED.store(true, Relaxed); }
 const PAUSED: i32 = crate::prepplay::EXIT_STOPPED;
-const MARKER: &str = "Regaliant isolated Linux preparation v1\n";
+const MARKER: &str = "PriSm5 isolated Linux preparation v1\n";
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn completion_handoff_persists_without_console_info() {
         const NAME: &str = "platform::prepare::tests::completion_handoff_persists_without_console_info";
-        if let Some(root) = std::env::var_os("REGALIANT_PREP_HANDOFF_CHILD") {
+        if let Some(root) = std::env::var_os("PRISM5_PREP_HANDOFF_CHILD") {
             let root = PathBuf::from(root);
             crate::log::init(&root.join("dsport.log")).unwrap();
             crate::info!("prepare-play: stage newgame played to its end in 351 s");
@@ -378,13 +378,13 @@ mod tests {
             crate::log::flush();
             return;
         }
-        let root = std::env::temp_dir().join(format!("regaliant-prep-handoff-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-prep-handoff-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let progress = root.join("newgame.progress");
         begin_attempt(&progress).unwrap();
         let console = std::fs::File::create(root.join("console.log")).unwrap();
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", NAME, "--nocapture"]).env("REGALIANT_PREP_HANDOFF_CHILD", &root)
+        cmd.args(["--exact", NAME, "--nocapture"]).env("PRISM5_PREP_HANDOFF_CHILD", &root)
             .stdout(console.try_clone().unwrap()).stderr(console);
         let exit = bounded(&mut cmd, 10, &progress.with_extension("stop"));
         assert_eq!(stage_status("newgame", 3, &progress, exit).unwrap(), 0);
@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn completion_requires_current_matching_health_and_keeps_continue_checkpoint() {
-        let root = std::env::temp_dir().join(format!("regaliant-prep-status-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-prep-status-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let progress = root.join("tour-1.progress");
         let health = progress.with_extension("health");
@@ -457,7 +457,7 @@ mod tests {
     }
     #[test]
     fn child_failure_timeout_and_success() {
-        let stop = std::env::temp_dir().join(format!("regaliant-prepare-test-{}.stop", std::process::id()));
+        let stop = std::env::temp_dir().join(format!("prism5-prepare-test-{}.stop", std::process::id()));
         assert_eq!(bounded(Command::new("/bin/sh").args(["-c", "exit 0"]), 2, &stop).unwrap(), 0);
         assert_eq!(bounded(Command::new("/bin/sh").args(["-c", "exit 7"]), 2, &stop).unwrap(), 7);
         assert_eq!(bounded(Command::new("/bin/sh").args(["-c", "sleep 30"]), 0, &stop).unwrap(), PAUSED);
@@ -466,7 +466,7 @@ mod tests {
     }
     #[test]
     fn ownership_checkpoint_and_lock_survive_restart() {
-        let root = std::env::temp_dir().join(format!("regaliant-owned-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-owned-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("user")).unwrap();
         let paths = dsconfig::paths::Paths { layout:dsconfig::paths::Layout::Portable, exe_dir:root.clone(), user:root.join("user"), cache:root.join("user"), root:None };
@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn readonly_seed_produces_writable_private_save() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("regaliant-readonly-seed-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-readonly-seed-{}", std::process::id()));
         std::fs::create_dir_all(root.join("seed")).unwrap();
         let source = root.join("seed/save");
         std::fs::write(&source, b"original").unwrap();

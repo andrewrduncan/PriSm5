@@ -5,7 +5,7 @@
 //! `cache-folder.txt` name the new folder (removed when the default is chosen again), the
 //! processes the launcher starts are handed it (`DSPORT_CACHE`) and the old folder goes. A failed
 //! or stopped copy removes what it made and leaves the files where they were. A chosen folder
-//! that already holds Regaliant's files can be used as it is (Windows reinstalled, a drive moved
+//! that already holds PriSm5's files can be used as it is (Windows reinstalled, a drive moved
 //! by hand). Only the installed layout: a portable copy keeps its files beside it.
 
 use crate::{App, TITLE, sys, ui};
@@ -107,8 +107,8 @@ fn busy(app: &App) -> Option<&'static str> {
     None
 }
 
-/// The folder Regaliant's files go to for a picked folder, and the folder the record names: a
-/// picked folder named Regaliant is taken as that folder itself (not a Regaliant folder in it).
+/// The folder PriSm5's files go to for a picked folder, and the folder the record names: a
+/// picked folder named PriSm5 is taken as that folder itself (not a PriSm5 folder in it).
 fn target(picked: &Path) -> (PathBuf, PathBuf) {
     match (picked.file_name(), picked.parent()) {
         (Some(n), Some(parent)) if n.to_string_lossy().eq_ignore_ascii_case(paths::APP_FOLDER) => (parent.to_path_buf(), picked.to_path_buf()),
@@ -144,7 +144,7 @@ fn inside(a: &Path, b: &Path) -> bool {
     a == b || a.strip_prefix(&b).is_some_and(|r| r.starts_with('\\'))
 }
 
-/// Why Regaliant's files cannot go to `to` (from `from`), if they cannot.
+/// Why PriSm5's files cannot go to `to` (from `from`), if they cannot.
 fn refuse(from: &Path, to: &Path, game: Option<&Path>, user: &Path) -> Option<String> {
     if norm(to) == norm(from) {
         return Some(format!("Prepared shaders and logs are already kept in {}.", from.display()));
@@ -171,8 +171,8 @@ fn non_empty(p: &Path) -> bool {
     std::fs::read_dir(p).is_ok_and(|mut r| r.next().is_some())
 }
 
-/// Whether `p` holds Regaliant's files (its prepared shaders, logs or working folders).
-fn is_regaliant(p: &Path) -> bool {
+/// Whether `p` holds PriSm5's files (its prepared shaders, logs or working folders).
+fn is_prism5(p: &Path) -> bool {
     ["shaders", "logs", "runtime"].iter().any(|d| p.join(d).is_dir())
 }
 
@@ -229,7 +229,7 @@ fn record(user: &Path, chosen: &Path, to: &Path) -> Result<(), String> {
     r.map_err(|e| format!("{}: {e}", user.join(paths::CACHE_POINTER).display()))
 }
 
-/// Removes the old folder (only a folder named Regaliant): what could not be removed.
+/// Removes the old folder (only a folder named PriSm5): what could not be removed.
 fn remove_old(from: &Path) -> Vec<String> {
     if !from.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(paths::APP_FOLDER)) {
         return vec![format!("{} was left in place", from.display())];
@@ -260,7 +260,7 @@ pub fn test_move(picked: &Path) -> Result<String, String> {
         return Err(why);
     }
     if non_empty(&to) {
-        if !is_regaliant(&to) {
+        if !is_prism5(&to) {
             return Err(format!("{} holds other files", to.display()));
         }
         record(&p.user, &chosen, &to)?;
@@ -313,13 +313,13 @@ pub fn start(app: &mut App) {
         say(app.hwnd, &why, MB_ICONWARNING);
         return;
     }
-    // (A Regaliant folder with files there already: used as it is, or left alone.)
+    // (A PriSm5 folder with files there already: used as it is, or left alone.)
     if non_empty(&to) {
-        if !is_regaliant(&to) {
+        if !is_prism5(&to) {
             say(app.hwnd, &format!("{} already holds other files. Choose another folder.", to.display()), MB_ICONWARNING);
             return;
         }
-        let t = format!("{} already holds Regaliant's prepared shaders or logs.\n\nUse that folder as it is? The files in {} stay where they are.", to.display(), from.display());
+        let t = format!("{} already holds PriSm5's prepared shaders or logs.\n\nUse that folder as it is? The files in {} stay where they are.", to.display(), from.display());
         if unsafe { ui::message(app.hwnd, &t, TITLE, MB_ICONQUESTION | MB_YESNO) } != IDYES {
             return;
         }
@@ -486,23 +486,23 @@ mod tests {
 
     #[test]
     fn targets_and_refusals() {
-        assert_eq!(target(Path::new("E:\\Games")), (PathBuf::from("E:\\Games"), PathBuf::from("E:\\Games\\Regaliant")));
-        assert_eq!(target(Path::new("E:\\regaliant")), (PathBuf::from("E:\\"), PathBuf::from("E:\\regaliant")));
-        assert_eq!(target(Path::new("E:\\")), (PathBuf::from("E:\\"), PathBuf::from("E:\\Regaliant")));
+        assert_eq!(target(Path::new("E:\\Games")), (PathBuf::from("E:\\Games"), PathBuf::from("E:\\Games\\PriSm5")));
+        assert_eq!(target(Path::new("E:\\prism5")), (PathBuf::from("E:\\"), PathBuf::from("E:\\prism5")));
+        assert_eq!(target(Path::new("E:\\")), (PathBuf::from("E:\\"), PathBuf::from("E:\\PriSm5")));
         let d = tmp("refuse");
-        let from = d.join("Local").join("Regaliant");
-        let user = d.join("Roaming").join("Regaliant");
+        let from = d.join("Local").join("PriSm5");
+        let user = d.join("Roaming").join("PriSm5");
         std::fs::create_dir_all(&from).unwrap();
         std::fs::create_dir_all(&user).unwrap();
         let game = d.join("Game");
         std::fs::create_dir_all(&game).unwrap();
         // (One spelling: case, a trailing separator, `..`.)
-        assert!(refuse(&from, &d.join("LOCAL").join("regaliant\\"), None, &user).is_some());
-        assert!(refuse(&from, &d.join("Game").join("..").join("Local").join("Regaliant"), None, &user).is_some());
-        assert!(refuse(&from, &from.join("Regaliant"), None, &user).is_some());
-        assert!(refuse(&from, &d.join("Roaming").join("Regaliant"), None, &user).is_some());
-        assert!(refuse(&from, &game.join("Regaliant"), Some(&game), &user).is_some());
-        assert!(refuse(&from, &d.join("Other").join("Regaliant"), Some(&game), &user).is_none());
+        assert!(refuse(&from, &d.join("LOCAL").join("prism5\\"), None, &user).is_some());
+        assert!(refuse(&from, &d.join("Game").join("..").join("Local").join("PriSm5"), None, &user).is_some());
+        assert!(refuse(&from, &from.join("PriSm5"), None, &user).is_some());
+        assert!(refuse(&from, &d.join("Roaming").join("PriSm5"), None, &user).is_some());
+        assert!(refuse(&from, &game.join("PriSm5"), Some(&game), &user).is_some());
+        assert!(refuse(&from, &d.join("Other").join("PriSm5"), Some(&game), &user).is_none());
         assert!(inside(&d.join("a").join("b"), &d.join("A")));
         assert!(!inside(&d.join("ab"), &d.join("a")));
         let _ = std::fs::remove_dir_all(&d);
@@ -518,14 +518,14 @@ mod tests {
             std::fs::write(&p, vec![7u8; n]).unwrap();
         }
         std::fs::create_dir_all(from.join("bare")).unwrap();
-        let to = d.join("to").join("Regaliant");
+        let to = d.join("to").join("PriSm5");
         let copied = AtomicU64::new(0);
         copy_tree(&from, &to, &copied, &AtomicBool::new(false)).unwrap();
         assert_eq!(copied.load(Relaxed), 75_010);
         assert_eq!(tree_size(&to), tree_size(&from));
         assert!(to.join("bare").is_dir() && to.join("empty").join(".keep").is_file());
         assert_eq!(std::fs::read(to.join("shaders/pipelines/x.bin")).unwrap(), vec![7u8; 70_000]);
-        assert!(is_regaliant(&to) && !is_regaliant(&from.join("logs")));
+        assert!(is_prism5(&to) && !is_prism5(&from.join("logs")));
         let stopped = d.join("stopped");
         assert_eq!(copy_tree(&from, &stopped, &AtomicU64::new(0), &AtomicBool::new(true)), Err("stopped".into()));
         assert_eq!(remove_old(&d.join("from")), vec![format!("{} was left in place", d.join("from").display())]);

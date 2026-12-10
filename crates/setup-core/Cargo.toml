@@ -1,7 +1,7 @@
 [package]
 name = "setup-core"
 version.workspace = true
-description = "Regaliant's setup logic without a user interface: the game folder's check and its summary, what this computer brings, the logs, the game's start. Shared by the setup app (crates/setup) and the Windows launcher"
+description = "PriSm5's setup logic without a user interface: the game folder's check and its summary, what this computer brings, the logs, the game's start. Shared by the setup app (crates/setup) and the Windows launcher"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

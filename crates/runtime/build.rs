@@ -11,7 +11,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(gpu_metal)");
     let metal = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") && std::env::var_os("CARGO_FEATURE_METAL").is_some();
     println!("cargo::rustc-cfg={}", if metal { "gpu_metal" } else { "gpu_vulkan" });
-    // The release version (the workspace's, Cargo.toml at the root): `REGALIANT_VERSION`. The
+    // The release version (the workspace's, Cargo.toml at the root): `PRISM5_VERSION`. The
     // crate's own version stays fixed (its Cargo.toml says why).
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
     println!("cargo:rerun-if-changed={}", root.display());
@@ -21,7 +21,7 @@ fn main() {
         .nth(1)
         .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("version = \"").and_then(|v| v.strip_suffix('"'))))
         .expect("[workspace.package] version");
-    println!("cargo:rustc-env=REGALIANT_VERSION={version}");
+    println!("cargo:rustc-env=PRISM5_VERSION={version}");
     // Keep bottom-up allocations (heaps, stacks) in the low 4 GiB so the guest
     // address range (16 GiB .. 8 TiB) can be reserved at startup. Image ASLR stays on.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -32,7 +32,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=-Wl,-rpath,/usr/lib/swift");
     }
     // The program icon, also the game window's (`gpu::vk::window`).
-    link_icon(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/regaliant.ico"));
+    link_icon(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/prism5.ico"));
 
     // Audio decoders (third_party/, see THIRD_PARTY.md).
     let tp = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party");

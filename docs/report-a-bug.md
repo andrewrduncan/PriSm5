@@ -8,8 +8,8 @@
    On Linux, use the cache folder's `linux-runs` directory; there is no graphical launcher.
    Ctrl+F10 writes a `threads-N` folder there. See [Linux troubleshooting](linux.md#troubleshooting-and-developer-verification).
    Review raw thread/mapping reports for personal paths and memory contents before sharing.
-4. Open a [bug report](https://github.com/SulphurS16/Regaliant/issues/new?template=bug_report.yml). Say what happened and where, add your PC's specs and attach the zip.
+4. Open a [bug report](https://github.com/andrewrduncan/PriSm5/issues/new?template=bug_report.yml). Say what happened and where, add your PC's specs and attach the zip.
 
-Ideas are welcome too: open a [feature request](https://github.com/SulphurS16/Regaliant/issues/new?template=feature_request.yml). For questions and help, ask on the [Discord](https://discord.gg/rSr5JhxxtZ).
+Ideas are welcome too: open a [feature request](https://github.com/andrewrduncan/PriSm5/issues/new?template=feature_request.yml). For questions and help, ask on the [Discord](https://discord.gg/rSr5JhxxtZ).
 
 Please don't share game files, keys, decrypted files or download links in issues.

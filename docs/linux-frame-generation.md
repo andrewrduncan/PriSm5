@@ -8,7 +8,7 @@ enable an upscaler or change the game's render resolution. Whole-run recording
 ## Backend and build
 
 AMD's raw interpolation and optical-flow APIs produce an intermediate image without owning
-presentation. Regaliant retains its Vulkan swapchain and Wayland integration.
+presentation. PriSm5 retains its Vulkan swapchain and Wayland integration.
 [Interpolation API](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.4/docs/techniques/frame-interpolation.md),
 [optical flow](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.4/docs/techniques/optical-flow.md).
 
@@ -17,7 +17,7 @@ The MIT backend is ychwch's unofficial SDK 1.1.4 Linux port, pinned to
 GLSL-to-SPIR-V compilation with glslang, without Wine or a Windows swapchain proxy.
 This is not an AMD Linux-support claim.
 [Backend source](https://github.com/ychwch/FidelityFX-SDK-Linux/tree/2c90b7f4b877b97e5779aa4d09d338c1e29cb75c).
-Regaliant does not integrate native Linux DLSS frame generation; Linux optical-flow support
+PriSm5 does not integrate native Linux DLSS frame generation; Linux optical-flow support
 alone does not supply that integration.
 [NVIDIA integration requirements](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideDLSS_G.md).
 

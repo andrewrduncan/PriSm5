@@ -610,11 +610,11 @@ fn per_vertex_mesh_route() {
 }
 
 /// Every graphics stage of the title-screen capture (`METAL_SPV_IN`, default
-/// ~/Games/regaliant-mac/spv-title) through `to_msl` and Metal: vertex stages as vertex-only
+/// ~/Games/prism5-mac/spv-title) through `to_msl` and Metal: vertex stages as vertex-only
 /// pipelines and as mesh stages (`vertex_to_mesh`), pixel stages as functions.
 #[test]
 fn title_graphics_stages() {
-    let dir = std::env::var("METAL_SPV_IN").unwrap_or_else(|_| format!("{}/Games/regaliant-mac/spv-title", std::env::var("HOME").unwrap_or_default()));
+    let dir = std::env::var("METAL_SPV_IN").unwrap_or_else(|_| format!("{}/Games/prism5-mac/spv-title", std::env::var("HOME").unwrap_or_default()));
     let Ok(rd) = std::fs::read_dir(&dir) else {
         eprintln!("title stages: {dir} not there; skipped");
         return;

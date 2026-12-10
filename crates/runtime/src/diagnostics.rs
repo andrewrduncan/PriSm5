@@ -89,7 +89,7 @@ pub(crate) unsafe fn set_unless_given(k: &str, v: &str) {
 mod diagnostics_tests {
     #[test]
     fn settings_file_and_environment_precedence() {
-        if std::env::var_os("REGALIANT_DIAGNOSTICS_TEST").is_some() {
+        if std::env::var_os("PRISM5_DIAGNOSTICS_TEST").is_some() {
             let notes = super::apply_diagnostics();
             assert!(!notes.is_empty());
             assert_eq!(std::env::var("DS_DIAG_TEST_A").unwrap(), "file");
@@ -101,7 +101,7 @@ mod diagnostics_tests {
             assert_eq!(std::env::var("DS_DIAG_TEST_A").unwrap(), "preparation");
             return;
         }
-        let root = std::env::temp_dir().join(format!("regaliant-diagnostics-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-diagnostics-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let text = "# comment\nDS_DIAG_TEST_A=file\nDS_DIAG_TEST_B=file\nDS_HOSTED=1\nDS_SIM_MODULE=should-not-load\nNOT_A_SWITCH=1\n";
         for utf16 in [false, true] {
@@ -109,7 +109,7 @@ mod diagnostics_tests {
             std::fs::write(root.join("diagnostics.txt"), bytes).unwrap();
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "diagnostics_tests::settings_file_and_environment_precedence", "--nocapture"])
-                .env("REGALIANT_DIAGNOSTICS_TEST", &root).env("DSPORT_HOME", &root)
+                .env("PRISM5_DIAGNOSTICS_TEST", &root).env("DSPORT_HOME", &root)
                 .env("DS_DIAG_TEST_B", "environment").env_remove("DS_DIAG_TEST_A")
                 .env_remove("DS_HOSTED").env_remove("DS_DIAGNOSTICS_SET").env_remove("NOT_A_SWITCH").env_remove("DS_SIM_MODULE")
                 .output().unwrap();

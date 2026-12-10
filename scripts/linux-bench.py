@@ -22,10 +22,10 @@ from pathlib import Path
 HOME = Path.home()
 REPO = Path(__file__).resolve().parent.parent
 GAME = "/mnt/tomb-3/Emulation/PS5/PS5-Games/Demon Souls - PPSA01341-1.07/PPSA01341-app0"
-DEVLOG = HOME / ".cache/Regaliant/runtime/devlog"
+DEVLOG = HOME / ".cache/PriSm5/runtime/devlog"
 BENCH = DEVLOG / "bench"
-RUNS = HOME / ".cache/Regaliant/linux-runs"
-SAVES = HOME / ".local/share/Regaliant/saves"
+RUNS = HOME / ".cache/PriSm5/linux-runs"
+SAVES = HOME / ".local/share/PriSm5/saves"
 # Results beside the other linux-port data (a worktree under local-data/linux-port, or the repo).
 _LP = REPO.parent if REPO.parent.name == "linux-port" else REPO / "local-data/linux-port"
 RESULTS = Path(os.environ.get("DS_BENCH_RESULTS", _LP / "bench-results"))
@@ -367,7 +367,7 @@ def summarize(rs):
 def build(args):
     """fastrel build (incremental: seconds when nothing changed); upscalers beside it."""
     env = dict(os.environ)
-    env.setdefault("RUSTUP_HOME", str(Path("/mnt/tomb-2/Decomp/PS5/Regaliant/local-data/linux-port/toolchains/rustup")))
+    env.setdefault("RUSTUP_HOME", str(Path("/mnt/tomb-2/Decomp/PS5/PriSm5/local-data/linux-port/toolchains/rustup")))
     env.setdefault("CARGO_TARGET_DIR", str(REPO / "target"))
     t0 = time.time()
     r = subprocess.run(["cargo", "build", "--profile", "fastrel"], cwd=REPO, env=env, capture_output=True, text=True)
@@ -376,7 +376,7 @@ def build(args):
     tdir = Path(env["CARGO_TARGET_DIR"]) / "fastrel"
     up = tdir / "upscalers"
     if not up.exists():
-        for src in (REPO / "target/release/upscalers", Path("/mnt/tomb-2/Decomp/PS5/Regaliant/target/release/upscalers")):
+        for src in (REPO / "target/release/upscalers", Path("/mnt/tomb-2/Decomp/PS5/PriSm5/target/release/upscalers")):
             if src.exists():
                 shutil.copytree(src, up)
                 break

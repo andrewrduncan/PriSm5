@@ -255,7 +255,7 @@ pub fn compute_threads() -> usize {
     threads().saturating_sub(1).min(by_mem).clamp(2, 32)
 }
 
-/// Whether process `pid` runs and is the game (`regaliant.exe`, or `dsport.exe` in a checkout): a
+/// Whether process `pid` runs and is the game (`prism5.exe`, or `dsport.exe` in a checkout): a
 /// running marker left by a session that crashed can name a process id Windows gave another
 /// program since (the release review of 2026-11-20 night).
 pub fn process_alive(pid: u32) -> bool {
@@ -274,7 +274,8 @@ pub fn process_alive(pid: u32) -> bool {
             if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) != 0 {
                 let path = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
                 let name = path.rsplit('\\').next().unwrap_or("");
-                ok = name == "regaliant.exe" || name == "dsport.exe";
+                // (regaliant.exe: the program before the project was renamed PriSm5.)
+                ok = name == "prism5.exe" || name == "regaliant.exe" || name == "dsport.exe";
             }
         }
         CloseHandle(h);

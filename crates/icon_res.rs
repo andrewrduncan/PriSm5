@@ -1,4 +1,4 @@
-// The program icon (assets/regaliant.ico) as a Windows resource, written without a resource
+// The program icon (assets/prism5.ico) as a Windows resource, written without a resource
 // compiler: the launcher's and the runtime's build scripts include this file. The MSVC linker
 // takes the .res file among its inputs (beside an embedded manifest).
 
@@ -7,7 +7,7 @@ const RT_GROUP_ICON: u16 = 14;
 /// US English, as a resource compiler marks resources by default.
 const LANG_EN_US: u16 = 0x0409;
 
-/// Writes `<OUT_DIR>/regaliant.res` from the icon file `ico` (its images as icons 1..n, the
+/// Writes `<OUT_DIR>/prism5.res` from the icon file `ico` (its images as icons 1..n, the
 /// group as icon 1: the programs' icon and their windows' class icon) and links it into the
 /// package's programs.
 fn link_icon(ico: &std::path::Path) {
@@ -39,7 +39,7 @@ fn link_icon(ico: &std::path::Path) {
         group.extend_from_slice(&id.to_le_bytes());
     }
     resource(&mut res, RT_GROUP_ICON, 1, 0x1030, LANG_EN_US, &group);
-    let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("regaliant.res");
+    let out = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("prism5.res");
     std::fs::write(&out, &res).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     println!("cargo:rustc-link-arg-bins={}", out.display());
 }

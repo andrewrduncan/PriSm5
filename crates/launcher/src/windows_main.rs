@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-pub const TITLE: &str = "Regaliant";
+pub const TITLE: &str = "PriSm5";
 /// The release version (the workspace's, this package's own).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CLIENT: (i32, i32) = (780, 600);
@@ -498,7 +498,7 @@ fn main() {
         let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES };
         InitCommonControlsEx(&icc);
         let hinst = GetModuleHandleW(std::ptr::null());
-        let class = wide("regaliant_launcher");
+        let class = wide("prism5_launcher");
         // (Started by an update: the launcher that started it waits, hidden, until this one says it
         // is up, and puts the earlier version back otherwise.)
         let after_update = arg("--after-update").and_then(|p| p.parse::<u32>().ok());

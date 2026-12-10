@@ -3,14 +3,14 @@ mod tests {
     use crate::mem::*;
     #[test]
     fn physical_aliases_remap_release_and_vma_splitting() {
-        if std::env::var_os("REGALIANT_SHARED_MEM_TEST").is_none() {
+        if std::env::var_os("PRISM5_SHARED_MEM_TEST").is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "platform::mem_tests::tests::physical_aliases_remap_release_and_vma_splitting",
                     "--nocapture",
                 ])
-                .env("REGALIANT_SHARED_MEM_TEST", "1")
+                .env("PRISM5_SHARED_MEM_TEST", "1")
                 .env("DS_SECTIONS", "1")
                 .output()
                 .unwrap();
@@ -65,14 +65,14 @@ mod tests {
     }
     #[test]
     fn readers_survive_section_split_races() {
-        if std::env::var_os("REGALIANT_SPLIT_TEST").is_none() {
+        if std::env::var_os("PRISM5_SPLIT_TEST").is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "platform::mem_tests::tests::readers_survive_section_split_races",
                     "--nocapture",
                 ])
-                .env("REGALIANT_SPLIT_TEST", "1")
+                .env("PRISM5_SPLIT_TEST", "1")
                 .env("DS_SECTIONS", "1")
                 .output()
                 .unwrap();

@@ -35,7 +35,7 @@ Their dependencies are MIT and/or Apache-2.0, except libloading (ISC, used by as
 
 ## In the programs built from this repository
 
-`regaliant.exe` and `regaliant-launcher.exe` contain the Rust standard library (MIT OR
+`prism5.exe` and `prism5-launcher.exe` contain the Rust standard library (MIT OR
 Apache-2.0), the crates and components above and the Microsoft C runtime (linked statically).
 Their notices are in `THIRD_PARTY_NOTICES.txt` (made by `scripts/notices.py`), and the player
 package's `README.txt` carries them after the player instructions, followed by the text of the
@@ -43,7 +43,7 @@ GPL.
 
 ## Shipped beside the programs (the player package's `upscalers` folder)
 
-Loaded by `regaliant.exe` at run time for the Anti-Aliasing setting, unmodified, from the vendors'
+Loaded by `prism5.exe` at run time for the Anti-Aliasing setting, unmodified, from the vendors'
 release archives (`scripts/upscalers.ps1`). They are not under the GPL: the port's license adds a
 section 7 permission to link with and ship them under their own terms (README, License).
 
@@ -54,7 +54,7 @@ section 7 permission to link with and ship them under their own terms (README, L
 | AMD FSR SDK 2.4.0 | amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll | MIT (fidelityfx.license.md, which lists the files under each license) |
 
 Not shipped: NVIDIA DLSS itself (`nvngx_dlss.dll`, under NVIDIA's RTX SDKs license). Players
-who want DLSS put their own copy in the folder. `regaliant.exe` uses it through Streamline after
+who want DLSS put their own copy in the folder. `prism5.exe` uses it through Streamline after
 checking that it carries NVIDIA's signature. The section 7 permission covers linking with it.
 
 NVIDIA DLSS and NVIDIA Streamline are trademarks and/or registered trademarks of NVIDIA

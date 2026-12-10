@@ -243,7 +243,7 @@ pub fn physical_memory() -> Option<(u64, u64, u64, u64)> {
 pub fn scratch_file() -> i32 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!("regaliant-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let path = std::env::temp_dir().join(format!("prism5-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path) else { return -1 };
     let _ = std::fs::remove_file(&path);
     std::os::fd::IntoRawFd::into_raw_fd(f)
@@ -255,7 +255,7 @@ pub fn scratch_file() -> i32 {
 pub fn shared_memory_file(len: u64) -> i32 {
     #[cfg(target_os = "linux")]
     {
-        let fd = unsafe { libc::memfd_create(c"regaliant-section".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        let fd = unsafe { libc::memfd_create(c"prism5-section".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
         if fd < 0 {
             return -1;
         }

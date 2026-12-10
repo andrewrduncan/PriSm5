@@ -1,6 +1,6 @@
 # Linux (experimental)
 
-Regaliant runs the decrypted PS5 executable natively on Linux x86-64, with Vulkan graphics
+PriSm5 runs the decrypted PS5 executable natively on Linux x86-64, with Vulkan graphics
 and SDL3 windowing, input and audio. Gameplay, save resumption, fractional-scale fullscreen
 and the full shader-preparation tour have been exercised on Linux. Performance and hardware
 coverage remain limited; steady 60 fps is not guaranteed. Optional
@@ -81,10 +81,10 @@ verification. `SDL_AUDIO_DRIVER=dummy` selects silent output for unattended diag
 
 ## Files and caches
 
-Settings, controls, achievements and saves use `$XDG_DATA_HOME/Regaliant`
-(default `~/.local/share/Regaliant`). Saves are in its `saves` directory.
-Logs, shader stores and preparation state use `$XDG_CACHE_HOME/Regaliant`
-(default `~/.cache/Regaliant`). `DSPORT_HOME=/absolute/path` puts both in that directory;
+Settings, controls, achievements and saves use `$XDG_DATA_HOME/PriSm5`
+(default `~/.local/share/PriSm5`). Saves are in its `saves` directory.
+Logs, shader stores and preparation state use `$XDG_CACHE_HOME/PriSm5`
+(default `~/.cache/PriSm5`). `DSPORT_HOME=/absolute/path` puts both in that directory;
 `DS_LINUX_SHADER_CACHE=/absolute/path` selects a separate renderer cache.
 
 The game source is read-only. Output paths into it, including symlink aliases and targets,
@@ -204,7 +204,7 @@ validation, or thermal pauses invalidate performance comparisons. KHR presentati
 is not a physical input-to-photon latency measurement. Watch moving scenes as well as PNGs.
 
 For scripted or agent-driven runs, `--control <file>` and `--rpc <socket>` take commands
-(buttons, sticks, screenshots, counters), and `tools/regaliant-mcp` exposes the socket over
+(buttons, sticks, screenshots, counters), and `tools/prism5-mcp` exposes the socket over
 MCP. See [linux-control.md](linux-control.md).
 
 ## Unsupported or pending

@@ -285,14 +285,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn direct_resident_write_recovery() {
-        if std::env::var_os("REGALIANT_DIRECT_TEST").is_none() {
+        if std::env::var_os("PRISM5_DIRECT_TEST").is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "platform::signals::tests::direct_resident_write_recovery",
                     "--nocapture",
                 ])
-                .env("REGALIANT_DIRECT_TEST", "1")
+                .env("PRISM5_DIRECT_TEST", "1")
                 .env("DS_SECTIONS", "1")
                 .env("DS_RESIDENT", "0").env("DS_LINUX_WRITE_WATCH", "mprotect").env("DS_LINUX_VOLATILE_BACKOFF", "0")
                 .env_remove("DS_LINUX_DIRECT_FAULT")
@@ -306,7 +306,7 @@ mod tests {
             );
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "platform::signals::tests::direct_resident_write_recovery", "--nocapture"])
-                .env("REGALIANT_DIRECT_TEST", "readonly").env("DS_SECTIONS", "1").env("DS_RESIDENT", "0").env("DS_LINUX_WRITE_WATCH", "mprotect").env("DS_LINUX_VOLATILE_BACKOFF", "0")
+                .env("PRISM5_DIRECT_TEST", "readonly").env("DS_SECTIONS", "1").env("DS_RESIDENT", "0").env("DS_LINUX_WRITE_WATCH", "mprotect").env("DS_LINUX_VOLATILE_BACKOFF", "0")
                 .env_remove("DS_LINUX_DIRECT_FAULT").output().unwrap();
             assert_eq!(out.status.code(), Some(139), "guest read-only protection must remain fatal: {}", String::from_utf8_lossy(&out.stderr));
             return;
@@ -377,7 +377,7 @@ mod tests {
         assert_eq!(unsafe { *(a as *const u64) }, 777);
         let guard = r::remap_guard();
         let mut old = 0;
-        let readonly = std::env::var("REGALIANT_DIRECT_TEST").ok().as_deref() == Some("readonly");
+        let readonly = std::env::var("PRISM5_DIRECT_TEST").ok().as_deref() == Some("readonly");
         let protection = if readonly { PAGE_READONLY } else { PAGE_READWRITE };
         assert_ne!(
             unsafe { VirtualProtect(a as _, 4096 * 8, protection, &mut old) },
@@ -398,7 +398,7 @@ mod tests {
     /// Temporary section holes are covered separately by readers_survive_section_split_races.
     #[test]
     fn reserved_boundary_access_is_not_a_lazy_commit() {
-        if let Ok(kind) = std::env::var("REGALIANT_RESERVED_FAULT_TEST") {
+        if let Ok(kind) = std::env::var("PRISM5_RESERVED_FAULT_TEST") {
             use crate::platform::os::*;
             crate::hle::kernel::time::init();
             let _stack = super::SignalStack::new().unwrap();
@@ -429,7 +429,7 @@ mod tests {
         for kind in ["reserved-read", "reserved-write", "decommitted-read", "decommitted-write"] {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "platform::signals::tests::reserved_boundary_access_is_not_a_lazy_commit", "--nocapture"])
-                .env("REGALIANT_RESERVED_FAULT_TEST", kind)
+                .env("PRISM5_RESERVED_FAULT_TEST", kind)
                 .output().unwrap();
             let report = String::from_utf8_lossy(&out.stderr);
             assert_eq!(out.status.code(), Some(128 + libc::SIGSEGV), "{kind}: {report}");
@@ -442,7 +442,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn synchronous_fault_report() {
-        if let Ok(kind) = std::env::var("REGALIANT_SIGNAL_TEST") {
+        if let Ok(kind) = std::env::var("PRISM5_SIGNAL_TEST") {
             let _stack = super::SignalStack::new().unwrap();
             super::install(-1).unwrap();
             super::super::tls::set(0, 123);
@@ -456,7 +456,7 @@ mod tests {
                     "bus" => {
                         use std::os::fd::{AsRawFd, FromRawFd};
                         let fd = libc::memfd_create(
-                            c"regaliant-sigbus-test".as_ptr(),
+                            c"prism5-sigbus-test".as_ptr(),
                             libc::MFD_CLOEXEC,
                         );
                         assert!(fd >= 0);
@@ -495,7 +495,7 @@ mod tests {
                     "platform::signals::tests::synchronous_fault_report",
                     "--nocapture",
                 ])
-                .env("REGALIANT_SIGNAL_TEST", kind)
+                .env("PRISM5_SIGNAL_TEST", kind)
                 .output()
                 .unwrap();
             assert_eq!(

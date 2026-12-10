@@ -1119,12 +1119,12 @@ mod crash_tests {
     #[cfg(unix)]
     fn inflight_preserves_linux_scope_and_counts_a_dead_session_once() {
         const NAME: &str = "gpu::pcache::crash_tests::inflight_preserves_linux_scope_and_counts_a_dead_session_once";
-        if std::env::var_os("REGALIANT_INFLIGHT_CHILD").is_none() {
+        if std::env::var_os("PRISM5_INFLIGHT_CHILD").is_none() {
             assert!(std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"]).env("REGALIANT_INFLIGHT_CHILD", "1").status().unwrap().success());
+                .args(["--exact", NAME, "--nocapture"]).env("PRISM5_INFLIGHT_CHILD", "1").status().unwrap().success());
             return;
         }
-        let dir = std::env::temp_dir().join(format!("regaliant-inflight-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("prism5-inflight-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         super::DIR.set(dir.clone()).unwrap();
         super::IDENTITY.set(("test-driver".into(), "test-cache".into())).unwrap();
@@ -1983,7 +1983,7 @@ mod tests {
     fn fake_driver_capture_store_load_replay() {
         // Fake driver's ordered capture: private code plus a large shared dictionary.
         // Exercise the production serializer, atomic writer and shared-data reader on disk.
-        let root = std::env::temp_dir().join(format!("regaliant-pb-roundtrip-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("prism5-pb-roundtrip-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let global = [1; 36];
         let bins = vec![(vec![2; 8], vec![5; 32]), (vec![3; 8], vec![7; SHARED_MIN])];

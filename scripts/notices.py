@@ -1,5 +1,5 @@
 r"""Writes THIRD_PARTY_NOTICES.txt: the license notices of the third-party code compiled into
-regaliant.exe and regaliant-launcher.exe (this project's own code: LICENSE).
+prism5.exe and prism5-launcher.exe (this project's own code: LICENSE).
 
     python -I scripts\notices.py
     python3 -I scripts/notices.py --target aarch64-apple-darwin --programs setup,dsport --out <file>
@@ -31,7 +31,7 @@ OUT = ROOT / 'THIRD_PARTY_NOTICES.txt'
 TARGET = 'x86_64-pc-windows-msvc'
 PROGRAMS = ('dsport', 'launcher')
 # The programs' shipped names in the notices' title.
-SHIPPED = {'dsport': 'regaliant', 'launcher': 'regaliant-launcher', 'setup': 'regaliant-setup'}
+SHIPPED = {'dsport': 'prism5', 'launcher': 'prism5-launcher', 'setup': 'prism5-setup'}
 # The game's (third_party) C code and derived code are in these notices only with dsport.
 EXTRA = []
 # Where a crate offers several licenses, the first of these it offers is used.
@@ -271,10 +271,10 @@ def rust_std_section():
 
 
 INTRO = """\
-Third-party notices: regaliant.exe and regaliant-launcher.exe
+Third-party notices: prism5.exe and prism5-launcher.exe
 -------------------------------------------------------------
 
-Regaliant, an unofficial PC port of Demon's Souls, is free software under the GNU General Public
+PriSm5, an unofficial PC port of Demon's Souls, is free software under the GNU General Public
 License, version 3 or (at your option) any later version (LICENSE). Besides its own code,
 the two programs contain the third-party code below, used under the licenses shown, all of
 which allow it in a program under the GPL version 3. Where a component offers a choice of

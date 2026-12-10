@@ -160,9 +160,9 @@ mod tests {
     #[test]
     fn hang_report_samples_waiting_host_threads() {
         const NAME: &str = "platform::hang::tests::hang_report_samples_waiting_host_threads";
-        if std::env::var_os("REGALIANT_HANG_TEST").is_none() {
+        if std::env::var_os("PRISM5_HANG_TEST").is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"])
-                .env("REGALIANT_HANG_TEST", "1").output().unwrap();
+                .env("PRISM5_HANG_TEST", "1").output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr)); return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -172,7 +172,7 @@ mod tests {
             rx.recv().unwrap();
         }).unwrap();
         let tid = started.recv().unwrap();
-        let dir = std::env::temp_dir().join(format!("regaliant-hang-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("prism5-hang-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         super::dump(&dir, "test hang").unwrap();
         let text = std::fs::read_to_string(dir.join("hang-threads.txt")).unwrap();

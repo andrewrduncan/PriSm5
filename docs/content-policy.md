@@ -2,7 +2,7 @@
 
 [Back to the main page](../README.md)
 
-Regaliant runs the game's own code and data. What it changes is limited to **translation variables**: how our layer runs the game on a PC. These cover the render and output size, upscaler, sharpening, frame rate limit, window mode, HUD size, the game's own render values (for example shadow distance), audio output and the input mapping. Each one is a value our layer reads (`pcsettings.txt`, environment variables). None of them is drawn into the game or added to its files.
+PriSm5 runs the game's own code and data. What it changes is limited to **translation variables**: how our layer runs the game on a PC. These cover the render and output size, upscaler, sharpening, frame rate limit, window mode, HUD size, the game's own render values (for example shadow distance), audio output and the input mapping. Each one is a value our layer reads (`pcsettings.txt`, environment variables). None of them is drawn into the game or added to its files.
 
 The port **does not add content to the game**:
 
