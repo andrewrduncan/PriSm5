@@ -289,13 +289,9 @@ mod tests {
     }
 
     fn pipe(id: u64) -> Pipe {
-        use ash::vk::Handle;
-        Pipe {
-            pipeline: vk::Pipeline::from_raw(id),
-            layout: vk::PipelineLayout::null(),
-            set_layout: vk::DescriptorSetLayout::null(),
-            push: false,
-        }
+        // (Handles of whichever backend is built: `AsRaw`.)
+        use crate::gpu::hal::AsRaw;
+        Pipe { pipeline: AsRaw::from_raw(id), layout: AsRaw::from_raw(0), set_layout: AsRaw::from_raw(0), push: false }
     }
 
     #[test]

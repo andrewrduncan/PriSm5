@@ -8669,6 +8669,15 @@ mod refresh_completion_tests {
     use std::time::{Duration, Instant};
 
     // CPU-only fixture. No operation in these error paths needs a Vulkan device.
+    #[cfg(gpu_vulkan)]
+    fn test_memory() -> hal::ImageMemory {
+        super::super::slab::Mem::test_empty()
+    }
+    #[cfg(gpu_metal)]
+    fn test_memory() -> hal::ImageMemory {
+        Default::default()
+    }
+
     fn pending(base: u64) -> (Images, RefreshJob) {
         let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
         let key = ImageKey { base, format: hal::Format::R8_UNORM, width: 32, height: 32, layers: 1, levels: 1, ty3d: false, cube: false };
@@ -8682,7 +8691,7 @@ mod refresh_completion_tests {
             key, image, views: Default::default(), gpu_written: false, source: Some(region),
             hashes: Some([42; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0,
             gpu_parts: vec![], mip_gens: vec![], span: 4096, layout: Some(t), overwritten: false,
-            writer: 0, source_gen: None, mem: super::super::slab::Mem::test_empty(), bytes: 0, used: UseStamp::new(0),
+            writer: 0, source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
         });
         let job = RefreshJob { key, image, t, region, range: (base, 4096), parts: Some(vec![(base, 1)]),
             all: false, cause: 3, remap: None, wait, first: false, keep: vec![] };
