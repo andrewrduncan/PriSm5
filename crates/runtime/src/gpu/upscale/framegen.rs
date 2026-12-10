@@ -1243,7 +1243,7 @@ pub fn finish_shot(fence: vk::Fence) {
     for (k, &(buf, mem, ptr)) in r.bufs.iter().enumerate() {
         let raw = unsafe { std::slice::from_raw_parts(ptr as *const u8, n * 4) }.to_vec();
         let rgba = if k == 0 {
-            crate::gpu::images::to_rgba8(r.format, &raw)
+            crate::gpu::images::to_rgba8(crate::gpu::hal::vulkan::from_vk_format(r.format), &raw)
         } else {
             Some(raw.chunks_exact(4).flat_map(|b| {
                 let v = (f32::from_le_bytes([b[0], b[1], b[2], b[3]]).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1257,7 +1257,7 @@ pub fn finish_shot(fence: vk::Fence) {
             }
         }
         unsafe {
-            hal::free_buffer(buf, mem);
+            crate::gpu::hal::free_buffer(buf, mem);
         }
     }
 }
