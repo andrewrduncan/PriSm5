@@ -1,9 +1,75 @@
 # AGC → Metal, natively
 
-Status: design draft (2026-12-09), branch `metal`. Nothing here is implemented yet.
+Status: design draft (2026-12-09), branch `metal`. Nothing here is implemented yet. The
+decision section below supersedes the single-HAL layering for Apple Silicon.
 Companion to `gpu-backends.md`, which describes the current layering (a neutral `gpu::hal` with
 Vulkan and Metal behind it). This document asks whether that layering is the right one for Apple
 GPUs, and lays out a staged path to a Metal-native GPU front end.
+
+## Decision (2026-12-09): two renderers over an intent-level core
+
+The project builds the GPU side two separate ways:
+
+- **x86 hosts (Linux, Windows):** the current path. `gpu::hal` at Vulkan's level, the Vulkan
+  backend, and the Linux optimisations (`linux-perf`). Nothing in it changes for the Mac.
+- **Apple Silicon:** a renderer written for Metal 4 by Metal's own practice, built as native arm64
+  code in its own process (the title's x86 code still runs under Rosetta; the renderer is ours).
+
+A shared layer in the middle stays, but at the level of **what the title asked for**, not of how
+Vulkan does it. Today's `gpu::hal` is close to `vkCmd*` one for one, and the Metal backend emulates
+it draw by draw:
+
+| Vulkan concept in `gpu::hal` | What the Metal backend does with it | Cost per draw |
+|---|---|---|
+| Descriptor pools/sets (`api_gpu.rs:416-420`) | Table entries under a mutex, binary-searched per slot at each draw (`backend/gpu.rs:2312`) | medium |
+| Push descriptors (`push_bindings`) | Whole argument buffer rebuilt in the ring for every draw and dispatch, per stage (`render.rs:1205`); the core's partial-push diffing saves nothing | high |
+| Push constants | 256-byte shadow copied to the ring per draw (`gpu.rs:1581`) | low-medium |
+| ~20 dynamic-state setters | Any change marks all state dirty; `apply` re-sends everything, depth-stencil state through a global-mutex map (`render.rs:448,549`): ~12 encoder calls per changed field | high |
+| Global pipeline barriers (~146 call sites) | Encoder plus queue barrier, carried into later encoders (`gpu.rs:475-590`) | low CPU, serialises the GPU |
+| `begin/end_rendering` | Pass bookkeeping; any compute/copy inside a pass closes the encoder, the next draw reopens it with Load (`render.rs:597-741`) | medium on reopen |
+| `clear_attachments` | Quads through an internal pipeline | medium |
+| Every `hal::Cmd` call | Takes the recording's mutex (`gpu.rs:593`) | low, times every call |
+| Image layouts | Ignored (the core keeps `General`) | none |
+
+Shaders take the same detour: RDNA2 → `rdna::translate` → SPIR-V → SPIRV-Cross → MSL → Metal compiler.
+
+### The boundary
+
+Already API-neutral, shared by both renderers: PM4 parsing and the command processors' semantics
+(`cp.rs`), `rdna` decoding and analysis, V#/T# decode, register → state decode (`hal::state`),
+guest memory, image detiling.
+
+The new interface sits just above `hal::Cmd`. The core emits whole records:
+
+- `Draw` / `Dispatch`: shader keys, a fixed state block (raster, blend, depth-stencil, viewport,
+  scissor; hashed once), resources as guest addresses or resource ids, each marked read or write,
+  and the render targets.
+- Pass intent: targets and their load/store/clear, not begin/end calls.
+- Ordering intent: "after this CP write", "reads what dispatch N wrote", label waits and signals,
+  instead of barriers.
+- Copies, fills, uploads, and presentation.
+
+Each renderer owns everything below:
+
+- **Metal:** argument tables and heap/residency sets (bindless over the guest heap), whole-state
+  blocks baked to pipeline + depth-stencil objects once, encoder and pass grouping, fences and
+  shared events per dependency instead of global barriers, MTL4 allocators per thread. Later:
+  descriptors loaded by the GPU (stages 1-2 below), queue-per-ring sync (stage 3), RDNA → MSL
+  (stage 4).
+- **Vulkan:** today's code: descriptor sets or push descriptors, layouts, dynamic state,
+  pipeline barriers. It moves below the interface unchanged, so its optimisations stay.
+
+### Order of work
+
+- **A. Interface, x86 unchanged.** Define the records; make today's `exec.rs`/`draw.rs` emission
+  produce them; an adapter replays them through the current `hal` (Vulkan and the current Metal
+  backend). Gate: identical shots and fps on Mac and on the rig.
+- **B. Metal renderer, in process.** A new renderer consuming the records directly, chosen at
+  build time on macOS, with the old Metal backend as the fallback until B matches it in shots and
+  beats it in fps. Measured at the ramparts and Outpost with `measure.sh`.
+- **C. Native process.** Move the Metal renderer and the command processors' recording into an
+  arm64 helper that shares the guest memory mapping (Stage 5 proposal below).
+- **D.** The stages 1-4 below, inside the Metal renderer.
 
 ## Why this document
 
