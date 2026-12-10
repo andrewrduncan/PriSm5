@@ -1,0 +1,22 @@
+[package]
+name = "setup"
+version.workspace = true
+description = "Regaliant's setup app for Windows, Linux and macOS (egui): the game folder and its check, settings for this computer, shader preparation, saves, Play (docs/setup-app.md)"
+edition.workspace = true
+license.workspace = true
+# (eframe 0.38 and rfd 0.18 need a newer Rust than the workspace's floor; only this app does.)
+rust-version = "1.92"
+
+[[bin]]
+name = "regaliant-setup"
+path = "src/main.rs"
+
+[dependencies]
+dsconfig = { path = "../dsconfig" }
+setup-core = { path = "../setup-core" }
+# The window (egui with wgpu: Metal on macOS, DX12 or Vulkan on Windows, Vulkan or OpenGL on
+# Linux). Its default fonts (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font) are compiled in,
+# under their own open licences (UFL 1.0, MIT/Bitstream Vera, OFL 1.1, MIT): THIRD_PARTY_NOTICES.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wgpu", "wayland", "x11"] }
+# The systems' own folder and file pickers (Linux: the XDG desktop portal, no GTK).
+rfd = "0.18"

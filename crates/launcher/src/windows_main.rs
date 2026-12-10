@@ -254,21 +254,14 @@ pub fn start_game(app: &mut App) {
     }
 }
 
-/// The newest run folder in the logs (a session's log): folders named by their time (the
-/// launcher's quick checks log in `checks`, `Paths::check_logs`).
+/// The newest run folder in the logs (a session's log): `setup_core::logs`.
 fn newest_log(paths: &Paths) -> Option<PathBuf> {
-    let dated = |p: &PathBuf| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
-    let mut v: Vec<PathBuf> = std::fs::read_dir(paths.logs()).ok()?.flatten().map(|e| e.path()).filter(dated).collect();
-    v.sort();
-    v.pop()
+    setup_core::logs::newest(paths)
 }
 
-/// The last error lines of a session's log (the time stamps left out).
+/// The last error lines of a session's log: `setup_core::logs`.
 fn last_errors(dir: &std::path::Path) -> Vec<String> {
-    let Ok(b) = std::fs::read(dir.join("dsport.log")) else { return Vec::new() };
-    let t = String::from_utf8_lossy(&b);
-    let errs: Vec<String> = t.lines().filter_map(|l| l.split_once("] E: ").map(|(_, m)| m.chars().take(300).collect())).collect();
-    errs[errs.len().saturating_sub(5)..].to_vec()
+    setup_core::logs::last_errors(dir)
 }
 
 fn handle_exit(hwnd: HWND, wp: WPARAM) {

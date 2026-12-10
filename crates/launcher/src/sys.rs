@@ -88,23 +88,14 @@ fn gpu_query() -> Result<Gpu, String> {
     }
 }
 
-/// The installed memory in bytes (`DS_SIM_MEMORY_GB=<n>`, a test: that much).
+/// The installed memory in bytes (`DS_SIM_MEMORY_GB=<n>`, a test: that much): `setup_core::pc`.
 pub fn memory() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    if let Some(gb) = std::env::var("DS_SIM_MEMORY_GB").ok().and_then(|v| v.parse::<f64>().ok()) {
-        return (gb * (1u64 << 30) as f64) as u64;
-    }
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullTotalPhys }
+    setup_core::pc::memory()
 }
 
-/// The logical processors (`DS_SIM_THREADS=<n>`, a test: that many).
+/// The logical processors (`DS_SIM_THREADS=<n>`, a test: that many): `setup_core::pc`.
 pub fn threads() -> usize {
-    if let Some(n) = std::env::var("DS_SIM_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0) {
-        return n;
-    }
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    setup_core::pc::threads()
 }
 
 /// Shader preparation threads: all logical processors but two, at most one per 1.5 GB of memory

@@ -1,5 +1,7 @@
 # Build output and project-local caches
 /target/
+# Separate build folders (one per developer or check, e.g. target-ui, target-ui-mac-metal)
+/target-*/
 /.cargo-home/
 
 # Local files of a development checkout: game files, saves, logs, caches, downloads (never in Git)
