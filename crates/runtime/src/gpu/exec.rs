@@ -7472,10 +7472,16 @@ static XCOPY_SNAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static PRE_NS: AtomicU64 = AtomicU64::new(0);
 
 /// `DS_GPU_SHADOW=0` binds written buffers in host memory directly (A/B
-/// comparisons of the shadow path).
+/// comparisons of the shadow path). Off by default on Metal (`DS_GPU_SHADOW=1`: on): the CPU and
+/// GPU share one memory there, so a shadow is only two copies and a merge (ramparts 2026-12-09:
+/// with batch-start copies off too, 24.5-24.7 fps against 22.5-22.9, the image unchanged).
 fn shadow_writes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_GPU_SHADOW").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| match std::env::var("DS_GPU_SHADOW").ok().as_deref() {
+        Some("0") => false,
+        Some(_) => true,
+        None => !cfg!(gpu_metal),
+    })
 }
 
 /// Written buffers below this size are written in host memory directly
