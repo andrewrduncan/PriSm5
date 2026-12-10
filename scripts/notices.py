@@ -2,6 +2,12 @@ r"""Writes THIRD_PARTY_NOTICES.txt: the license notices of the third-party code 
 regaliant.exe and regaliant-launcher.exe (this project's own code: LICENSE).
 
     python -I scripts\notices.py
+    python3 -I scripts/notices.py --target aarch64-apple-darwin --programs setup,dsport --out <file>
+
+Without options: the Windows package's programs (dsport, launcher) for x86_64-pc-windows-msvc
+into THIRD_PARTY_NOTICES.txt. The macOS and Linux packages (scripts/package-unix.sh) name their
+own target and programs (the setup app's crates; with it the fonts egui compiles in, and SDL3
+where the package carries it) and write beside the package.
 
 The crates are the ones linked into the two programs for the Windows target (`cargo metadata`
 with Cargo.lock: normal dependencies, without proc-macros and build-time crates), each with the
@@ -24,6 +30,10 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / 'THIRD_PARTY_NOTICES.txt'
 TARGET = 'x86_64-pc-windows-msvc'
 PROGRAMS = ('dsport', 'launcher')
+# The programs' shipped names in the notices' title.
+SHIPPED = {'dsport': 'regaliant', 'launcher': 'regaliant-launcher', 'setup': 'regaliant-setup'}
+# The game's (third_party) C code and derived code are in these notices only with dsport.
+EXTRA = []
 # Where a crate offers several licenses, the first of these it offers is used.
 PREFERENCE = ('MIT', 'ISC', 'Zlib', '0BSD', 'Apache-2.0', 'BSD-3-Clause')
 EXT = r'(\.(md|txt))?'
@@ -72,7 +82,19 @@ DEALINGS IN THE SOFTWARE.
 """
 
 
-def fail(msg):
+class Missing(Exception):
+    """A crate's license text not found (`--lenient`: listed instead of failing)."""
+
+
+# `--lenient` (development packages): crates whose license text is not found are listed in a
+# section of their own instead of failing; a release is built without it.
+LENIENT = False
+MISSING = []
+
+
+def fail(msg, crate=False):
+    if crate and LENIENT:
+        raise Missing(msg)
     sys.exit(f'notices.py: {msg}')
 
 
@@ -115,19 +137,19 @@ def license_text(p):
     expr = (p.get('license') or '').strip()
     name = f"{p['name']} {p['version']}"
     if not expr:
-        fail(f'{name}: no license field')
+        fail(f'{name}: no license field', True)
     if p['name'] in BY_HAND:
         decided, files = BY_HAND[p['name']]
         if expr != decided:
-            fail(f"{name}: '{expr}' is not the expression decided on ('{decided}')")
+            fail(f"{name}: '{expr}' is not the expression decided on ('{decided}')", True)
         d = Path(p['manifest_path']).parent
         return expr, '\n'.join(read(d / f) for f in files)
     if ' AND ' in expr or ' WITH ' in expr:
-        fail(f"{name}: '{expr}' needs a decision by hand")
+        fail(f"{name}: '{expr}' needs a decision by hand", True)
     offered = [o.strip(' ()') for o in re.split(r'\s+OR\s+|/', expr)]
     lic = next((x for x in PREFERENCE if x in offered), None)
     if lic is None:
-        fail(f"{name}: none of {PREFERENCE} in '{expr}'")
+        fail(f"{name}: none of {PREFERENCE} in '{expr}'", True)
     d = Path(p['manifest_path']).parent
     files = sorted(f.name for f in d.iterdir() if f.is_file())
     patterns = LICENSE_FILES[lic] + (SINGLE_FILES if len(offered) == 1 else [])
@@ -137,7 +159,7 @@ def license_text(p):
     elif UPSTREAM_TEXTS.get(p['name'], (None,))[0] == lic:
         text = read(ROOT / UPSTREAM_TEXTS[p['name']][1])
     else:
-        fail(f'{name}: no {lic} license file among {files}')
+        fail(f'{name}: no {lic} license file among {files}', True)
     if lic == 'Apache-2.0':
         for f in files:
             if re.fullmatch(NOTICE_FILE, f, re.I):
@@ -148,7 +170,11 @@ def license_text(p):
 def crates_section(crates):
     groups = {}
     for p in crates:
-        lic, text = license_text(p)
+        try:
+            lic, text = license_text(p)
+        except Missing as e:
+            MISSING.append((p, str(e)))
+            continue
         groups.setdefault((lic, text), []).append(p)
     parts = []
     for (lic, text), members in groups.items():
@@ -259,10 +285,71 @@ license files.
 """
 
 
+def egui_fonts_notice(crates):
+    """The fonts egui compiles into the setup app (epaint_default_fonts), each with its own
+    license file from that crate: Ubuntu Light (Ubuntu Font Licence 1.0), Hack (its MIT-style
+    license with the Bitstream Vera notice), Noto Emoji (SIL OFL 1.1), emoji-icon-font (MIT)."""
+    p = next((p for p in crates if p['name'] == 'epaint_default_fonts'), None)
+    if p is None:
+        return None
+    d = Path(p['manifest_path']).parent / 'fonts'
+    parts = []
+    for title, f in [('Ubuntu-Light.ttf', 'UFL.txt'), ('Hack-Regular.ttf', 'Hack-Regular.txt'), ('NotoEmoji-Regular.ttf, egui-icons.ttf', 'OFL.txt'), ('emoji-icon-font.ttf', 'emoji-icon-font-mit-license.txt')]:
+        if not (d / f).is_file():
+            fail(f'no {f} in {d}')
+        parts.append(f"{'-' * WIDTH}\n{title}\n{'-' * WIDTH}\n\n{read(d / f)}")
+    return '\n'.join(parts)
+
+
+def sdl_notice(meta, sdl_license):
+    """SDL3: built into the macOS game by sdl3-src, or the Linux package's libSDL3 (its source's
+    LICENSE.txt given with --sdl-license)."""
+    if sdl_license:
+        return read(Path(sdl_license))
+    p = next((p for p in meta['packages'] if p['name'] == 'sdl3-src'), None)
+    if p is None:
+        return None
+    d = Path(p['manifest_path']).parent
+    lic = next((f for f in d.rglob('LICENSE.txt') if f.parent.name.lower().startswith('sdl')), None)
+    if lic is None:
+        fail(f'no SDL LICENSE.txt under {d}')
+    return read(lic)
+
+
 def main():
+    global TARGET, PROGRAMS, OUT
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--target', default=TARGET)
+    ap.add_argument('--programs', default=','.join(PROGRAMS))
+    ap.add_argument('--out', default=str(OUT))
+    ap.add_argument('--sdl-license', help='the LICENSE.txt of the SDL3 the package carries (Linux)')
+    ap.add_argument('--lenient', action='store_true', help='list crates whose license text is not found instead of failing (development packages only)')
+    a = ap.parse_args()
+    global LENIENT
+    LENIENT = a.lenient
+    TARGET, PROGRAMS, OUT = a.target, tuple(a.programs.split(',')), Path(a.out)
     meta = metadata()
-    sections = [
-        ('Rust crates', crates_section(linked_crates(meta))),
+    crates = linked_crates(meta)
+    names = [SHIPPED.get(p, p) for p in PROGRAMS]
+    intro = INTRO
+    if 'setup' in PROGRAMS or TARGET != 'x86_64-pc-windows-msvc':
+        title = f"Third-party notices: {', '.join(names)} ({TARGET})"
+        intro = title + '\n' + '-' * len(title) + INTRO[INTRO.index('\n', INTRO.index('\n') + 1):].replace('the two programs', 'the programs')
+    sections = [('Rust crates', crates_section(crates))]
+    fonts = egui_fonts_notice(crates)
+    if fonts:
+        sections.append(('The fonts compiled into the setup app (from epaint_default_fonts)', fonts))
+    # (The game's SDL3; the setup app has none.)
+    sdl = sdl_notice(meta, a.sdl_license) if 'dsport' in PROGRAMS or a.sdl_license else None
+    if sdl:
+        sections.append(('SDL3: the window, input and sound of the game', sdl))
+    if 'dsport' not in PROGRAMS:
+        sections += [('zstd (built by zstd-sys): the game read from and written to a .zar archive', zstd_notice(meta)),
+                     ('The Rust standard library', rust_std_section())]
+        write(intro, sections)
+        return
+    sections += [
         ('mimalloc (built by libmimalloc-sys): the memory allocator', mimalloc_notice(meta)),
         ('zstd (built by zstd-sys): the game read from and written to a .zar archive', zstd_notice(meta)),
         ('LibAtrac9 (third_party/libatrac9): ATRAC9 decoding', read(ROOT / 'third_party/libatrac9/LICENSE')),
@@ -273,7 +360,17 @@ def main():
          'Copyright (c) 2026 SulphurS16 and the Bloodborne native port contributors\n\n' + MIT_TEXT),
         ('The Rust standard library', rust_std_section()),
     ]
-    out = [INTRO]
+    write(intro, sections)
+
+
+def write(intro, sections):
+    if MISSING:
+        lines = [f"{p['name']} {p['version']} ({p.get('license')}): {p.get('repository') or 'no repository named'}" for p, _ in MISSING]
+        sections.append(('Development build: license texts still to be added for these crates (their licenses as declared)', '\n'.join(lines)))
+        print(f'{len(MISSING)} crates without a license text found (listed in the notices):', file=sys.stderr)
+        for _, why in MISSING:
+            print('  ' + why, file=sys.stderr)
+    out = [intro]
     for n, (title, body) in enumerate(sections, 1):
         out.append(f"\n{'-' * WIDTH}\n{n}. {title}\n{'-' * WIDTH}\n\n{body}")
     OUT.write_text(''.join(out), encoding='utf-8', newline='\n')

@@ -1,0 +1,173 @@
+# The setup app (Windows, Linux, macOS)
+
+[Back to the main page](../README.md)
+
+One downloadable setup app per system, built from one Rust codebase, replaces today's
+Windows-only Win32 launcher (`crates/launcher`; its Linux entry is a stub and Macs have only
+scripts). Players download it from the project's GitHub Releases. With it a player chooses
+their own copy of the game and has it checked, picks settings that suit their computer,
+prepares the game's shaders ahead, manages saves and their backups, starts in safe mode,
+resets settings, opens the logs, updates and plays.
+
+Nothing is compiled on the player's machine. The game's files (the player's own dump) are
+only read at run time from the folder the player chooses. They are never part of a build,
+a package or a download.
+
+## Screens and flow
+
+A window with the pages on the left and a bar along the bottom (Play, Open logs, a status
+line). The pages are the Win32 launcher's pages, kept so that players and docs carry over:
+
+1. **Game** (the first page, marked "to do" until a game passes its check). The player types
+   or picks a folder (**Folder...**) or a `.zar` archive (**.zar file...**). It is checked on
+   a thread of its own (the check reads the executable): title PPSA01341 or PPSA01342,
+   version 01.007.000, the decrypted `eboot.bin` and the two libraries, the data folders.
+   The result is the runtime's own wording (`dsconfig::game::Problem`): green when it is
+   ready, amber when it runs with a warning (another release, an untested executable), red
+   with what is missing. A game that passes is kept in `game.txt` (`Paths::set_game`).
+   Below that, **This computer** / **This Mac**: processor, memory and advice for this
+   system (Windows: memory and page file; Linux: the open-files limit; Mac: Apple silicon,
+   Rosetta 2, the game's ~22 GB of memory). Windows also has the **safe mode for one start**
+   box (the Unix runtime has no safe mode yet).
+2. **Settings.** The files the game reads (`dsconfig::paths`: `pcsettings.txt`,
+   `display.txt`, `controls.txt`). Next: the Display choices for the next start, choices
+   suggested for this computer (resolution and render scale from the display and the
+   card's memory; on a Mac the Metal backend's own choices), and **Reset settings**.
+3. **Shaders.** Preparation ahead with progress, stop and continue, and "prepare at the first
+   Play". Next: the Win32 page's logic moved here (below).
+4. **Saves.** The save folder, the backups the game makes, restore, import of saves made
+   elsewhere, the PS5 Saves folder (`dsconfig::saves` already holds the import logic).
+5. The bar: **Play** (enabled once the game passed its check and the game's program is
+   beside the app), **Open logs** (the newest session's folder selected in the file
+   manager). When the game stops with an error, its log's last error lines are shown.
+   Next: **Update** beside Play (below).
+
+Today (this first step) the Game page, Play and Open logs work; Settings, Shaders and Saves
+show their folders with an Open button.
+
+## Code: a new app, the launcher's logic shared
+
+- `crates/setup` (`regaliant-setup`): the egui app (eframe 0.38 with wgpu: Metal on macOS,
+  DX12 or Vulkan on Windows, Vulkan or OpenGL on Linux; the systems' own file pickers through
+  rfd, on Linux the XDG desktop portal, so no GTK). Only user-interface code.
+- `crates/setup-core` (`setup_core`): the launcher's logic without any user interface, for
+  all three systems: the game check and its words (`game`), this computer and the advice
+  about it (`pc`), the logs (`logs`), the game's start per system (`launch`), the file
+  manager (`open`), PNG files of a window (`png`). Both the setup app and the Win32 launcher
+  call it.
+- `crates/dsconfig` stays what the game shares with both (paths, the game folder's checks,
+  saves, `.zar` archives). Changes there are small separate commits that keep `dsport`
+  building.
+
+**Why a new crate rather than porting the launcher in place.** The launcher is ~7,000 lines
+written against Win32 (control ids, `HWND`s, message boxes and timers run through every page)
+and it is what Windows players use today. Rewriting it in place would leave Windows without a
+working launcher until every page is redone. Instead, page by page, its OS-neutral logic moves
+into `setup-core`, where the Win32 launcher keeps using it while the egui page is built on top.
+Nothing is written twice. The first move (this step) took the game check's words, the memory
+advice, the memory and thread counts, the logs' newest session and last errors, the short
+path text and the PNG writer out of the launcher. When the setup app has every page, it takes
+over the name `regaliant-launcher` (the updater's package file list and the docs then hold),
+and `crates/launcher` is removed.
+
+**Order of work.** Shaders next: `shaders.rs` (2,160 lines) splits into the preparation's
+state, steps and progress reading (to `setup-core`: files, `prepared.txt`/`played.txt`,
+the steps' command lines per system: Windows `--prepare-play`, Unix `--prepare-shaders`)
+and its page. Then Saves (`saves.rs`), Settings (`display.rs`; DLSS only on Windows), updates
+(`update.rs`: the release check, the Ed25519 signature check and the journalled file swap are
+OS-neutral; the GitHub request moves from WinHTTP to a Rust HTTPS client; per system the
+package's file list and the swap: a zip on Windows, the `.app` on macOS, the folder on
+Linux), uninstall and the cache folder move. The Vulkan card query (`sys::gpu`, ash) moves to
+`setup-core` for Windows and Linux.
+
+## Files and folders
+
+The app uses `dsconfig::paths` as the game does, so both read the same files: installed
+layout `%APPDATA%\Regaliant` and `%LOCALAPPDATA%\Regaliant` on Windows, `$XDG_DATA_HOME` and
+`$XDG_CACHE_HOME` (`~/.local/share/Regaliant`, `~/.cache/Regaliant`) on Linux and today on
+macOS too; `portable.txt` or `DSPORT_HOME` as before. (macOS conventions would be
+`~/Library/Application Support/Regaliant` and `~/Library/Caches/Regaliant`; moving there is
+a `dsconfig` change for the game and the app together, with a move of existing files.)
+
+The game's start (`setup_core::launch`): Windows runs `regaliant.exe` beside the app, which
+reads `game.txt`; Linux and macOS run `regaliant --app <the checked folder or archive>`, the
+open-files limit raised to its hard limit first.
+
+## Packages
+
+| System | Package | Contents |
+| --- | --- | --- |
+| Windows | `Regaliant-<version>.zip` (`scripts/package.ps1`, as today) | `regaliant.exe`, `regaliant-launcher.exe`, `README.txt`, `upscalers\` |
+| macOS | `Regaliant-<version>-macos.dmg` (`scripts/package-unix.sh macos`) | `Regaliant.app`: `Contents/MacOS/regaliant-setup` (arm64), `Contents/MacOS/regaliant` (x86_64, Metal backend, runs under Rosetta 2), `Contents/Resources/` README, LICENSE, notices |
+| Linux | `Regaliant-<version>-linux-x86_64.tar.gz` (`scripts/package-unix.sh linux`) | `regaliant-setup`, `regaliant`, `lib/libSDL3.so.0` (found by the game's `$ORIGIN/lib` rpath), README, LICENSE, notices |
+
+- Both scripts take only an allowlist of files and refuse a program that names the build
+  machine's folders (Rust paths remapped, C paths mapped with `-ffile-prefix-map`, debug
+  information moved out: dSYM bundles on macOS, `.debug` files on Linux, kept in
+  `dist/symbols/` and never packaged).
+- Windows ships the setup app beside the package as a preview
+  (`regaliant-setup-<version>-windows-preview.exe`) until it replaces the launcher; then
+  it goes into the zip under the launcher's name.
+- Linux: a tarball first (it runs from any folder, as the Windows zip does). An AppImage can
+  follow: the same files plus an AppRun, a `.desktop` file and an icon; it adds desktop
+  integration, not portability (the game still needs the player's Vulkan driver).
+  Built on Ubuntu 22.04 (glibc 2.35) so it runs on most current distributions; SDL3 is
+  built from the same source the macOS game links statically (the `sdl3-src` crate) and loads
+  X11, Wayland, PipeWire, PulseAudio and ALSA at run time.
+- macOS: signed ad hoc. Gatekeeper then asks players to allow it in System Settings >
+  Privacy & Security. A Developer ID certificate and notarization remove that (a user step:
+  `MACOS_SIGN_IDENTITY` names the identity; notarization needs an App Store Connect key).
+  `LSMinimumSystemVersion` is 13.0 for now: the Metal backend's real minimum is to be
+  confirmed. The app has no icon yet (`assets/regaliant.ico` converted to `.icns` is next).
+- Third-party notices: `scripts/notices.py --target <triple> --programs setup,dsport` (the
+  Windows file stays as before). The egui stack brings about 50 crates that ship no license
+  file of their own (accesskit, egui, objc2, the ICU crates under Unicode-3.0, ...).
+  Development packages list them (`--lenient`); a tagged release fails until their license
+  texts are added to `third_party/licenses` and named in the script, the way iced-x86's is.
+  The fonts egui compiles in come with their licenses (Ubuntu Font Licence, Hack's license,
+  SIL OFL 1.1, MIT).
+
+## CI
+
+Two workflows in `.github/workflows`:
+
+- **`ci.yml`** on every push and pull request, on GitHub's runners only (Windows, Ubuntu
+  22.04, macOS): builds the setup app and `setup-core` (and on Windows the Win32 launcher),
+  runs the `setup-core` and `dsconfig` tests, and runs the app without a window
+  (`--version`, `--check` on an empty folder).
+- **`release.yml`** on a push of a `v*` tag, a push to `main`, and by hand: the Windows package
+  (`package.ps1 -NoUpscalers`, unsigned) and the setup app preview, the Linux package, and the
+  macOS package on the self-hosted Mac mini. Development runs leave the packages as the run's
+  artifacts. A tag builds the player profile (`dist`) with complete notices and makes a
+  **draft** release with the three packages and `SHA256SUMS.txt`; a person signs the Windows
+  zip for updates (`docs/UPDATES.md`; the key never goes to CI), checks the packages and
+  publishes it.
+
+**The self-hosted Mac and a public repository.** Anyone can open a pull request on a public
+repository, and a workflow that runs it on a self-hosted runner runs their code on that
+machine. So:
+
+- `release.yml` has no `pull_request` or `pull_request_target` trigger at all, and its macOS
+  job checks again that the event is not a pull request and that the repository is
+  `andrewrduncan/Regaliant-X` (a fork's copy of the workflow cannot reach the runner either:
+  a runner belongs to this repository only).
+- `ci.yml`, which does run pull requests, uses only GitHub's runners.
+- On `main` the Mac builds only when the repository variable `MAC_BUILD_ON_MAIN` is `true`
+  (the Mac mini is also a development machine); tags and runs by hand always build it. The
+  job uses at most 6 parallel compiles and removes its build output afterwards.
+- Checkouts do not keep the token (`persist-credentials: false`); jobs have read-only
+  permissions except the draft release's `contents: write`. No secrets are used.
+- In the repository's Settings > Actions > General, keep **Fork pull request workflows from
+  outside collaborators** on "Require approval for all outside collaborators": a fork's pull
+  request then runs `ci.yml` only after a maintainer approves it. Approve only after reading
+  what it changes, workflows included.
+- The runner's own setup: [Registering the Mac mini runner](setup-app-runner.md).
+
+## Checks
+
+- `regaliant-setup --check <folder>`: the game check without the window (exit 0 when it passes).
+- `regaliant-setup --shot <file.png>`: writes the app's own window after the first check, then
+  closes (layout checks; never a screenshot of the desktop).
+- `DSPORT_HOME=<folder>`: a portable layout in that folder, so that a test does not touch the
+  player's own settings.
+- `DS_SIM_MEMORY_GB` and `DS_SIM_THREADS` stand in for a smaller computer (as for the game).

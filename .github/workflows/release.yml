@@ -1,0 +1,142 @@
+# The player packages for Windows, Linux and macOS (docs/setup-app.md, "CI").
+#
+# - Windows and Linux on GitHub's runners; macOS on the project's own Mac mini, a self-hosted
+#   runner labelled [self-hosted, macOS, ARM64] (docs/setup-app-runner.md registers it).
+# - The repository is public, so this workflow has NO pull_request trigger: a pull request
+#   from a fork can never run code on the self-hosted Mac. It runs on a push of a v* tag, on a
+#   push to main and by hand (workflow_dispatch); each self-hosted job checks that again.
+# - The Mac builds on a push to main only when the repository variable MAC_BUILD_ON_MAIN is
+#   "true" (Settings > Secrets and variables > Actions > Variables): the Mac mini is also a
+#   development machine. Tags and runs by hand always build it.
+# - A push of a v* tag builds the player builds (the dist profile) with complete third-party
+#   notices and makes a DRAFT release with the three packages; a person checks it, signs the
+#   Windows zip for updates (docs/UPDATES.md) and publishes it. Other runs build development
+#   packages (release profile, notices that list licence texts still missing) as artifacts.
+# - No secrets are used: the draft release is made with the run's own GITHUB_TOKEN.
+name: Release packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust (stable)
+        shell: bash
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add x86_64-pc-windows-msvc
+      # The Windows package as today (scripts/package.ps1: regaliant.exe and the Win32 launcher),
+      # without the upscalers' libraries and unsigned (the update key is the publisher's). The
+      # setup app ships beside it as a preview until it replaces the launcher.
+      - name: Package (scripts/package.ps1)
+        shell: pwsh
+        run: ./scripts/package.ps1 -NoUpscalers
+      - name: Setup app (preview)
+        shell: bash
+        run: |
+          cargo build --locked --profile dist --target x86_64-pc-windows-msvc -p setup
+          ver=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          cp target/x86_64-pc-windows-msvc/dist/regaliant-setup.exe "dist/regaliant-setup-$ver-windows-preview.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/Regaliant-*.zip
+            dist/regaliant-setup-*-windows-preview.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: SDL3 (from the sdl3-src crate's source)
+        run: scripts/ci-sdl3-linux.sh
+      - name: Package (scripts/package-unix.sh linux)
+        run: |
+          if [ "$IS_TAG" = true ]; then scripts/package-unix.sh linux --profile dist
+          else scripts/package-unix.sh linux --lenient-notices; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/Regaliant-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  macos:
+    # Self-hosted: never for pull requests (no such trigger above; checked again here), only in
+    # this repository, and on main only when MAC_BUILD_ON_MAIN is "true".
+    if: >-
+      github.repository == 'andrewrduncan/Regaliant-X' &&
+      github.event_name != 'pull_request' && github.event_name != 'pull_request_target' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || vars.MAC_BUILD_ON_MAIN == 'true')
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 120
+    env:
+      # (The Mac mini is shared with development: fewer parallel compiles, less memory.)
+      CARGO_BUILD_JOBS: '6'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          clean: true
+      - name: Rust targets
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+      - name: Package (scripts/package-unix.sh macos)
+        run: |
+          if [ "$IS_TAG" = true ]; then scripts/package-unix.sh macos --profile dist
+          else scripts/package-unix.sh macos --lenient-notices; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/Regaliant-*-macos.dmg
+          if-no-files-found: error
+      - name: Clean up the build output
+        if: always()
+        run: rm -rf target-package dist
+
+  publish:
+    # A draft release for a v* tag, with the three packages; a person publishes it.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -la packages
+          (cd packages && sha256sum * > SHA256SUMS.txt)
+          gh release create "$TAG" packages/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Regaliant $TAG" \
+            --notes "Draft made by the release workflow. Before publishing: sign the Windows zip for updates (docs/UPDATES.md) and add its .sig, check the macOS and Linux packages, write the notes."
