@@ -238,7 +238,7 @@ fn args(sw: u32, sh: u32, w: u32, h: u32, srgb: bool) -> Args {
 /// Records, in `cb`, `src` scaled into `dst` at `rect` (x, y, w, h) with black around it, after
 /// all work earlier on the queue. `args_at`: 32 bytes of shared memory for the arguments, `table`
 /// the argument table to bind them with.
-fn encode(cb: &ProtocolObject<dyn MTL4CommandBuffer>, table: &ProtocolObject<dyn MTL4ArgumentTable>, args_at: (&ProtocolObject<dyn MTLBuffer>, usize), src: &ProtocolObject<dyn MTLTexture>, srgb: bool, dst: &ProtocolObject<dyn MTLTexture>, rect: (u32, u32, u32, u32)) -> Result<(), String> {
+fn encode(cb: &ProtocolObject<dyn MTL4CommandBuffer>, table: &ProtocolObject<dyn MTL4ArgumentTable>, args_at: (&ProtocolObject<dyn MTLBuffer>, usize), src: &ProtocolObject<dyn MTLTexture>, srgb: bool, dst: &ProtocolObject<dyn MTLTexture>, rect: (u32, u32, u32, u32), overlays: &[(&ProtocolObject<dyn MTLTexture>, (u32, u32, u32, u32))]) -> Result<(), String> {
     let p = pipeline(dst.pixelFormat())?;
     let a = args(src.width() as u32, src.height() as u32, rect.2, rect.3, srgb);
     unsafe { args_at.0.contents().as_ptr().cast::<u8>().add(args_at.1).cast::<Args>().write_unaligned(a) };
@@ -261,8 +261,39 @@ fn encode(cb: &ProtocolObject<dyn MTL4CommandBuffer>, table: &ProtocolObject<dyn
     e.setArgumentTable_atStages(table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
     e.setViewport(MTLViewport { originX: rect.0 as f64, originY: rect.1 as f64, width: rect.2 as f64, height: rect.3 as f64, znear: 0.0, zfar: 1.0 });
     unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+    // The overlays (`crate::overlay`) over it at 1:1, each with arguments of its own after the
+    // frame's (32 bytes apiece in the slot's 256); the table's bindings are taken at each draw.
+    let one = Args { footprint: [1.0, 1.0], taps: [1, 1], srgb: 0, sharpen: 0.0, pad: [0; 2] };
+    for (k, (tex, (x, y, w, h))) in overlays.iter().enumerate().take(OVERLAY_MAX) {
+        let at = args_at.1 + 32 * (k + 1);
+        unsafe {
+            args_at.0.contents().as_ptr().cast::<u8>().add(at).cast::<Args>().write_unaligned(one);
+            table.setTexture_atIndex(tex.gpuResourceID(), 0);
+            table.setAddress_atIndex(args_at.0.gpuAddress() + at as u64, 1);
+        }
+        e.setViewport(MTLViewport { originX: *x as f64, originY: *y as f64, width: *w as f64, height: *h as f64, znear: 0.0, zfar: 1.0 });
+        unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+    }
     e.endEncoding();
     Ok(())
+}
+
+/// The overlays drawn at most (their arguments share the slot's 256 bytes with the frame's).
+const OVERLAY_MAX: usize = 7;
+
+/// A texture holding an overlay's pixels (top-down BGRA8, `w`x`h`).
+fn overlay_texture(px: &[u8], w: u32, h: u32) -> Option<Mtl<dyn MTLTexture>> {
+    if w == 0 || h == 0 || px.len() < (w * h * 4) as usize {
+        return None;
+    }
+    let td = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, w as usize, h as usize, false) };
+    td.setUsage(MTLTextureUsage::ShaderRead);
+    td.setStorageMode(MTLStorageMode::Shared);
+    let tex = device().dev.newTextureWithDescriptor(&td)?;
+    let region = MTLRegion { origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 }, size: objc2_metal::MTLSize { width: w as usize, height: h as usize, depth: 1 } };
+    unsafe { tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::new(px.as_ptr() as *mut c_void).unwrap(), w as usize * 4) };
+    resident_add(tex.as_ref());
+    Some(tex)
 }
 
 // ---- the presenter -------------------------------------------------------------------------------
@@ -277,6 +308,9 @@ struct Slot {
     ccb: Mtl<dyn MTL4CommandBuffer>,
     /// An uploaded frame (`pixels`), kept until the slot's frame is done.
     upload: Option<Mtl<dyn MTLTexture>>,
+    /// Overlay textures replaced at this slot's frame (`Presenter::overlays`): earlier frames
+    /// may still read them, so they are released when the slot comes round again.
+    retired: Vec<Mtl<dyn MTLTexture>>,
 }
 
 struct Presenter {
@@ -293,6 +327,8 @@ struct Presenter {
     frame: u64,
     hdr: Option<bool>,
     size: (f64, f64),
+    /// The overlays' textures (`crate::overlay`), by name, with the key of the pixels they hold.
+    overlays: HashMap<&'static str, ((u64, u64), Mtl<dyn MTLTexture>)>,
 }
 unsafe impl Send for Presenter {}
 
@@ -323,6 +359,7 @@ impl Presenter {
                 alloc: d.dev.newCommandAllocator().ok_or("no command allocator")?,
                 cb: d.dev.newCommandBuffer().ok_or("no command buffer")?,
                 upload: None,
+                retired: Vec::new(),
                 copy: None,
                 calloc: d.dev.newCommandAllocator().ok_or("no command allocator")?,
                 ccb: d.dev.newCommandBuffer().ok_or("no command buffer")?,
@@ -348,7 +385,7 @@ impl Presenter {
         } else {
             None
         };
-        Ok(Presenter { layer: layer as usize, slots, table, args, done, pq, ready, frame: 0, hdr: None, size: (0.0, 0.0) })
+        Ok(Presenter { layer: layer as usize, slots, table, args, done, pq, ready, frame: 0, hdr: None, size: (0.0, 0.0), overlays: HashMap::new() })
     }
 
     fn layer(&self) -> &'static AnyObject {
@@ -405,6 +442,9 @@ impl Presenter {
         if let Some(old) = std::mem::replace(&mut s.upload, upload) {
             resident_remove(ProtocolObject::from_retained(old));
         }
+        for old in s.retired.drain(..) {
+            resident_remove(ProtocolObject::from_retained(old));
+        }
         let d = device();
         // With a present queue: the frame copied on the main queue (after the batches that
         // rendered it) into the slot's own texture, which the present queue then reads; the
@@ -444,7 +484,45 @@ impl Presenter {
         s.alloc.reset();
         s.cb.beginCommandBufferWithAllocator(&s.alloc);
         let rect = fit(src.width() as u32, src.height() as u32, dw.min(target.width() as u32), dh.min(target.height() as u32));
-        let r = encode(&s.cb, &self.table, (&self.args, i * 256), src, srgb, &target, rect);
+        // The overlays' textures, made again when their pixels change (the one replaced retired
+        // with this slot: frames before this one may still read it).
+        let layers = crate::overlay::layers(rect, hdr);
+        let mut added = false;
+        let mut retire = Vec::new();
+        for l in &layers {
+            if self.overlays.get(l.name).is_some_and(|(k, _)| *k == l.key) {
+                continue;
+            }
+            let first = !self.overlays.contains_key(l.name);
+            let Some(tex) = overlay_texture(l.px(), l.w, l.h) else {
+                crate::warn!("present: no texture of {}x{} for the {}", l.w, l.h, l.name);
+                continue;
+            };
+            if first {
+                crate::info!("present: the {} shown, {}x{} at {},{} over the picture at {rect:?}", l.name, l.w, l.h, l.x, l.y);
+            }
+            added = true;
+            if let Some((_, old)) = self.overlays.insert(l.name, (l.key, tex)) {
+                retire.push(old);
+            }
+        }
+        // (An overlay gone: its texture retired too.)
+        let gone: Vec<&'static str> = self.overlays.keys().copied().filter(|n| !layers.iter().any(|l| l.name == *n)).collect();
+        for n in gone {
+            if let Some((_, old)) = self.overlays.remove(n) {
+                retire.push(old);
+            }
+        }
+        if added {
+            super::backend::commit_residency();
+        }
+        let draws: Vec<(&ProtocolObject<dyn MTLTexture>, (u32, u32, u32, u32))> = layers
+            .iter()
+            .filter_map(|l| self.overlays.get(l.name).filter(|(k, _)| *k == l.key).map(|(_, t)| (&**t, (l.x, l.y, l.w, l.h))))
+            .collect();
+        let r = encode(&s.cb, &self.table, (&self.args, i * 256), src, srgb, &target, rect, &draws);
+        drop(draws);
+        s.retired.extend(retire);
         s.cb.endCommandBuffer();
         r?;
         if let Some(pq) = &self.pq {

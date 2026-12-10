@@ -66,6 +66,7 @@ mod cullread;
 mod cpudraw;
 mod titlemem;
 mod textbox;
+mod overlay;
 mod uistate;
 #[cfg_attr(unix, path = "platform/unix/vrr.rs")]
 mod vrr;
