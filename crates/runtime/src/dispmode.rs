@@ -264,7 +264,10 @@ fn start_aspect() {
     if (a / (16.0 / 9.0) - 1.0).abs() < 0.01 {
         return;
     }
-    let a = a.clamp(1.5, 3.6);
+    // (At most 16:9 since 2026-12-10: a wider output needs the UI's 16:9 frame moved off the
+    // canvas's left edge, which the port did by rewriting the title's UI files; it no longer
+    // changes the game's content, so a wide screen shows 16:9 with bars.)
+    let a = a.clamp(1.5, 16.0 / 9.0);
     let ow = (2160.0 * a / 8.0).round() as u32 * 8;
     OUTPUT.store((ow as u64) << 32 | 2160, Ordering::Relaxed);
     ASPECT.store((ow as f32 / 2160.0).to_bits(), Ordering::Relaxed);

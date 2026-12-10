@@ -897,7 +897,8 @@ pub fn list_wheel(delta: i32) {
 
 /// The list's buttons and keys, named as the prompts show them.
 fn list_hint() -> String {
-    let pad = if crate::pcsettings::prompts::shown_set() == 1 { "Up/Down Choose    Cross Load    Circle Back" } else { "Up/Down Choose    (A) Load    (B) Back" };
+    // (PlayStation buttons, as the game itself shows.)
+    let pad = "Up/Down Choose    Cross Load    Circle Back";
     format!("{pad}\nUp/Down or wheel Choose    Enter or left click Load    Esc or right click Back")
 }
 
@@ -937,9 +938,9 @@ pub fn overlay() -> Option<(u64, crate::textbox::Content)> {
             position: format!("{} / {}", l.sel + 1, l.items.len()),
         }),
     };
-    // (Apart from the text entry's generations; the prompts' set is in it: the hint names its
-    // buttons.)
-    let set = crate::pcsettings::prompts::shown_set() as u64;
+    // (Apart from the text entry's generations; bit 0 the PlayStation hint, as when prompt sets
+    // changed it.)
+    let set = 1u64;
     Some((1 << 63 | LIST_EDITS.load(std::sync::atomic::Ordering::Relaxed) << 2 | set, content))
 }
 

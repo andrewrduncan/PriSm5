@@ -1,5 +1,5 @@
 pub fn generated(path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
-    crate::pcsettings::generated(path).or_else(|| crate::hle::kernel::fs::skipped_movie_audio(path))
+    crate::hle::kernel::fs::skipped_movie_audio(path)
 }
 pub fn setting(name: &str) -> Option<u32> {
     crate::pcsettings::store::value(name)

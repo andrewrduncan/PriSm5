@@ -24,8 +24,8 @@ Defaults, Dark Souls III-style:
 | Menu | Escape |
 | Switch spells, items and weapons | Arrow keys, mouse wheel |
 | Free the mouse | F1 |
-| Fullscreen | Alt+Enter |
+| Fullscreen | F11, Alt+Enter, ⌘F (macOS) or Ctrl+F |
 
-In menus the mouse pointer selects what it points at, the left button confirms and the right button goes back. Every key can be changed in the game: SETTINGS > PC > Key Bindings.
+In menus the mouse pointer selects what it points at, the left button confirms and the right button goes back. Keys are set in `controls.txt` in the settings folder.
 
 Your character's name is typed into a box in the game's window. With a controller the box shows a keyboard: the d-pad moves, A types, X erases and Menu confirms.

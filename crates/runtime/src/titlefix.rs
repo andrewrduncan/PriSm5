@@ -414,36 +414,6 @@ const FIXES: &[Fix] = &[
         why: "the UI is laid out on a 3840x2160 canvas in modes 3-5",
         only_with: None,
     },
-    // The title menu's handler of a choice (eboot+0x7c9ae0): r12d the chosen item's hash, read
-    // from the game values and compared with its items' from eboot+0x7c9d70, `cmp r12d,imm32`
-    // (7 bytes; an unknown choice leaves the menu as it was). `quit::menu_hook` answers the
-    // port's Exit Game item (`QuitGame`, `pcsettings::front_end`).
-    Fix {
-        name: "title menu Exit Game",
-        offset: 0x7c9d70,
-        from: (7, 0xd918dc0def1635c6),
-        change: Change::Hook { at: 0, handler: crate::quit::menu_hook },
-        kind: "Quit Game (the title menu's Exit Game)",
-        why: "the port's Exit Game item on the title menu ends the session",
-        only_with: None,
-    },
-    // The title's handler of a changed setting (eboot+0xb4700, an observer of
-    // its settings registry; rsi the setting): `push rbp; mov rbp,rsp; push
-    // rbx; push rax`. The PC settings learn every change there (`pcsettings`).
-    Fix {
-        name: "setting changes (PC settings)",
-        offset: 0xb4700,
-        from: (6, 0x83070935aae6d2c9),
-        change: Change::Hook { at: 0, handler: crate::pcsettings::changed_hook },
-        kind: "PC settings",
-        why: "the port applies its settings when the title's SETTINGS screen changes them",
-        only_with: None,
-    },
-    // The PC settings' values at the title's own settings paths (`pcsettings::store`): the
-    // menu bindings' scans of the store (`UISetting_<type>::Evaluate`) for the PC keys ...
-    // The button prompts (`pcsettings::prompts`): the text renderer's inline-image draw
-    // (eboot+0x150e380) after its map from a text's button hash to a glyph entity's name hash
-    // (r15d), before the entity's lookup: `lea rcx,[rbp-90h]`.
     // The menu pointer (`pcsettings::pointer`): the menu list's selection change
     // (UIBehaviorMenuList, eboot+0xe2a8d0: xmm0 the move's direction, rdi the list, esi an
     // item index used when the direction is zero, as the list's own focus handler calls it),
@@ -466,61 +436,6 @@ const FIXES: &[Fix] = &[
         change: Change::Hook { at: 0, handler: crate::pcsettings::pointer::grid_hook },
         kind: "PC controls",
         why: "the mouse pointer selects the grid cell under it at once instead of stepping toward it",
-        only_with: None,
-    },
-    Fix {
-        name: "button prompts (glyphs)",
-        offset: 0x150e645,
-        from: (7, 0x5852fe0d91453bd2),
-        change: Change::Hook { at: 0, handler: crate::pcsettings::prompts::glyph_hook },
-        kind: "PC controls",
-        why: "the title's text shows PlayStation buttons only: keyboard, mouse and Xbox glyphs stand in for them",
-        only_with: None,
-    },
-    Fix {
-        name: "PC settings (bool lookups)",
-        offset: 0xc3a8e5,
-        from: (8, 0xc752abb0241b5555),
-        change: Change::Hook { at: 0, handler: crate::pcsettings::store::eval_bool_hook },
-        kind: "PC settings",
-        why: "the achievement pop-up is shown by a setting the title's store does not hold",
-        only_with: None,
-    },
-    Fix {
-        name: "PC settings (int lookups)",
-        offset: 0xc24245,
-        from: (8, 0xd03f73fd5c6e9315),
-        change: Change::Hook { at: 0, handler: crate::pcsettings::store::eval_int_hook },
-        kind: "PC settings",
-        why: "the title's store holds only the settings it registers",
-        only_with: None,
-    },
-    Fix {
-        name: "PC settings (float lookups)",
-        offset: 0xc24d15,
-        from: (7, 0x75b77c455c297c78),
-        change: Change::Hook { at: 0, handler: crate::pcsettings::store::eval_float_hook },
-        kind: "PC settings",
-        why: "the title's store holds only the settings it registers",
-        only_with: None,
-    },
-    // ... and the menu's setters (`mov qword ptr [rbp-48h],0` after each loads the store).
-    Fix {
-        name: "PC settings (int changes)",
-        offset: 0xfa5cba,
-        from: (8, 0x484e6b386f04fc65),
-        change: Change::Hook { at: 0, handler: crate::pcsettings::store::set_int_hook },
-        kind: "PC settings",
-        why: "the port keeps and applies the PC settings the menu changes",
-        only_with: None,
-    },
-    Fix {
-        name: "PC settings (float changes)",
-        offset: 0xfa5ee5,
-        from: (8, 0x484e6b386f04fc65),
-        change: Change::Hook { at: 0, handler: crate::pcsettings::store::set_float_hook },
-        kind: "PC settings",
-        why: "the port keeps and applies the PC settings the menu changes",
         only_with: None,
     },
     // The engine's frame allocator init (eboot+0x8114a0, `TaggedFrameAllocator`
@@ -812,5 +727,5 @@ pub fn status() -> String {
         .map(|(i, f)| format!("'{}' ran {} times", f.name, RUNS[i].load(Ordering::Relaxed)))
         .collect();
     let fixes = if runs.is_empty() { String::new() } else { format!("    title fixes: {}\n", runs.join(", ")) };
-    fixes + &crate::cullread::status() + &crate::cpudraw::status() + &crate::jobidle::status() + &crate::gamestep::status() + &crate::camhook::status() + &crate::bench::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
+    fixes + &crate::cullread::status() + &crate::cpudraw::status() + &crate::jobidle::status() + &crate::gamestep::status() + &crate::camhook::status() + &crate::bench::status() + &crate::vgdiag::status() + &crate::dispmode::status()
 }
