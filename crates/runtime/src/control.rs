@@ -92,7 +92,7 @@ pub const COMMANDS: &[&str] = &[
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "mousemove", "mouse", "wheel", "capture", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "vslist", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
-    "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
+    "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "quit",
 ];
@@ -1029,6 +1029,19 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let x = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5);
                 let y = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(-0.5);
                 gpu::upscale::set_jitter_scale(x, y);
+                Ok(())
+            }
+            #[cfg(gpu_metal)]
+            "mfxsharpen" => {
+                // `mfxsharpen <amount>`: MetalFX's own sharpening (`upmerge::SHARPEN`).
+                let v = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.35);
+                gpu::upmerge::SHARPEN.store(v.to_bits() as u64, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            #[cfg(gpu_metal)]
+            "mfxflags" => {
+                // `mfxflags <n>`: MetalFX upscaler test switches (`upscale::FLAGS`).
+                gpu::upscale::FLAGS.store(parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             #[cfg(unix)]

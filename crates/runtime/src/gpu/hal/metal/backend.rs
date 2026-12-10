@@ -784,7 +784,7 @@ pub(crate) fn insert_buffer_pub(buf: Mtl<dyn MTLBuffer>, size: u64) -> Result<Bu
 }
 
 mod gpu;
-pub use gpu::{commit, flush_new_images, sparse_block, sparse_buffer, sparse_free_block, sparse_update, SparseOp, SPARSE_PAGE};
+pub use gpu::{commit, encode_external, flush_new_images, sparse_block, sparse_buffer, sparse_free_block, sparse_update, SparseOp, SPARSE_PAGE};
 
 #[cfg(test)]
 mod tests;

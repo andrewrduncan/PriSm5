@@ -2303,11 +2303,12 @@ pub mod track;
 pub mod shaders;
 pub mod swizzle_tables;
 pub mod tiling;
-#[cfg_attr(unix, path = "../platform/unix/upscale.rs")]
+#[cfg_attr(gpu_metal, path = "hal/metal/upscale.rs")]
+#[cfg_attr(all(unix, not(gpu_metal)), path = "../platform/unix/upscale.rs")]
 pub mod upscale;
-#[cfg_attr(gpu_metal, path = "off/upmerge.rs")]
+#[cfg_attr(gpu_metal, path = "hal/metal/upmerge.rs")]
 pub mod upmerge;
-#[cfg_attr(gpu_metal, path = "off/upcomp.rs")]
+#[cfg_attr(gpu_metal, path = "hal/metal/upcomp.rs")]
 pub mod upcomp;
 pub mod passmap;
 #[cfg_attr(gpu_metal, path = "off/uiscale.rs")]
