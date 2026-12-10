@@ -11,13 +11,14 @@
 //!
 //! `prism5-setup --check <folder>` checks a game folder without the window (exit 0 when it
 //! passes); `--shot <file.png>` writes the app's own window to a PNG once it has drawn, then
-//! closes (layout checks); `--version`.
+//! closes (layout checks); `--page <name>` shows that page first; `--version`.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 mod game_page;
 mod pages;
+mod settings_page;
 
 use std::path::PathBuf;
 
@@ -27,6 +28,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mut shot: Option<PathBuf> = None;
+    let mut page = app::Page::Game;
     while let Some(a) = args.next() {
         match a.to_str() {
             Some("--version") => {
@@ -43,8 +45,15 @@ fn main() -> std::process::ExitCode {
                 return if c.ok() { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE };
             }
             Some("--shot") => shot = args.next().map(PathBuf::from),
+            Some("--page") => match args.next().and_then(|p| p.to_str().and_then(app::Page::from_name)) {
+                Some(p) => page = p,
+                None => {
+                    eprintln!("--page needs a page: game, settings, shaders or saves");
+                    return std::process::ExitCode::from(2);
+                }
+            },
             _ => {
-                eprintln!("usage: prism5-setup [--check <game folder>] [--shot <file.png>] [--version]");
+                eprintln!("usage: prism5-setup [--check <game folder>] [--shot <file.png>] [--page <game|settings|shaders|saves>] [--version]");
                 return std::process::ExitCode::from(2);
             }
         }
@@ -53,7 +62,7 @@ fn main() -> std::process::ExitCode {
         viewport: eframe::egui::ViewportBuilder::default().with_title(TITLE).with_inner_size([820.0, 560.0]).with_min_inner_size([640.0, 440.0]),
         ..Default::default()
     };
-    match eframe::run_native(TITLE, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot))))) {
+    match eframe::run_native(TITLE, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot, page))))) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("The setup app could not open its window: {e}");

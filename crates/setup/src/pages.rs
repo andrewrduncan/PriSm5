@@ -1,4 +1,4 @@
-//! The Settings, Shaders and Saves pages. For now each shows where its files are, with a button
+//! The Shaders and Saves pages. For now each shows where its files are, with a button
 //! that opens the folder; their controls move here from the Windows launcher next
 //! (docs/setup-app.md, "Order of work").
 
@@ -22,16 +22,6 @@ fn folder_row(app: &mut App, ui: &mut egui::Ui, what: &str, dir: &Path) {
 fn coming(ui: &mut egui::Ui, text: &str) {
     ui.add_space(10.0);
     ui.label(egui::RichText::new(text).weak());
-}
-
-pub fn settings(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Settings");
-    ui.add_space(6.0);
-    ui.label("The game's own settings are in its menus (SETTINGS > PC). Its settings files are here:");
-    ui.add_space(6.0);
-    let user = app.paths.user.clone();
-    folder_row(app, ui, "Settings and key bindings", &user);
-    coming(ui, "Display choices and a reset of the settings for this computer come here next.");
 }
 
 pub fn shaders(app: &mut App, ui: &mut egui::Ui) {

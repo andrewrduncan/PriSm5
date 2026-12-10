@@ -64,29 +64,14 @@ unsafe fn selected(c: HWND) -> usize {
     unsafe { SendMessageW(c, CB_GETCURSEL, 0, 0) }.max(0) as usize
 }
 
-/// A PC setting's value in pcsettings.txt (`Setting_PC_<id> = <n>`).
+/// A PC setting's value in pcsettings.txt (`Setting_PC_<id> = <n>`; `setup_core::settings`).
 fn setting(app: &App, id: &str) -> Option<u32> {
-    let key = format!("Setting_PC_{id}");
-    dsconfig::paths::read_kv(&app.paths.settings_file()).into_iter().find(|(k, _)| *k == key).and_then(|(_, v)| v.parse().ok())
+    setup_core::settings::read_value(&app.paths.settings_file(), id)
 }
 
 /// Sets PC settings in pcsettings.txt (its other lines kept as they are).
 fn set_settings(app: &App, values: &[(&str, u32)]) -> std::io::Result<()> {
-    let path = app.paths.settings_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| "# PC settings (the game's SETTINGS screen, PC tab); written by the port\n".into());
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    for (id, v) in values {
-        let key = format!("Setting_PC_{id}");
-        let line = format!("{key} = {v}");
-        match lines.iter().position(|l| l.split_once('=').is_some_and(|(k, _)| k.trim() == key)) {
-            Some(i) => lines[i] = line,
-            None => lines.push(line),
-        }
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(&path, lines.join("\n") + "\n")
+    setup_core::settings::set_values(&app.paths.settings_file(), values)
 }
 
 pub fn build(app: &mut App) {

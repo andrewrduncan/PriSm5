@@ -42,8 +42,19 @@ line). The pages are the Win32 launcher's pages, kept so that players and docs c
    manager). When the game stops with an error, its log's last error lines are shown.
    Next: **Update** beside Play (below).
 
-Today (this first step) the Game page, Play and Open logs work; Settings, Shaders and Saves
-show their folders with an Open button.
+Today the Game page, Settings, Play and Open logs work; Shaders and Saves show their folders
+with an Open button. **Settings** (`setup_core::settings`) sets the game's defaults for the
+next start, written to `pcsettings.txt` and `display.txt` as soon as a choice changes (the
+runtime's keys: `Setting_PC_WindowMode`, `RenderScale`, `AntiAliasing`, `UpscaleMode`,
+`FrameRateLimit`; display.txt's `resolution` and `refresh`): window mode, output resolution
+(Windows' exclusive fullscreen lists the monitor's modes; elsewhere the display's own),
+the upscaler per system (Windows DLSS, FSR, XeSS; macOS MetalFX; Linux none yet) or the game's
+anti-aliasing, the render resolution (Render Scale, or the upscaler's mode, each with the size
+it gives on this display), the frame rate cap (30, 60, Uncapped, Automatic: Automatic is stored
+as 3, which the runtime reads as Uncapped until it learns it), suggestions for this computer
+with **Use suggested**, and **Reset settings** (the files set aside as `.bak`, as the
+launcher's). The settings are global, one set for every game. While the game runs the page
+waits; it reads the files again when the game ends.
 
 ## Code: a new app, the launcher's logic shared
 
@@ -167,7 +178,8 @@ machine. So:
 
 - `prism5-setup --check <folder>`: the game check without the window (exit 0 when it passes).
 - `prism5-setup --shot <file.png>`: writes the app's own window after the first check, then
-  closes (layout checks; never a screenshot of the desktop).
+  closes (layout checks; never a screenshot of the desktop). `--page <game|settings|shaders|saves>`
+  shows that page first.
 - `DSPORT_HOME=<folder>`: a portable layout in that folder, so that a test does not touch the
   player's own settings.
 - `DS_SIM_MEMORY_GB` and `DS_SIM_THREADS` stand in for a smaller computer (as for the game).

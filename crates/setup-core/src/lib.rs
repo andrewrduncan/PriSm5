@@ -1,7 +1,7 @@
 //! PriSm5's setup logic without a user interface, for every desktop system the port runs on
 //! (Windows, Linux, macOS): the game folder's check and what to tell the player about it
 //! (`game`), what this computer brings (`pc`), the game's logs (`logs`), the game's start
-//! (`launch`) and the file manager (`open`).
+//! (`launch`), the file manager (`open`) and the settings chosen before a start (`settings`).
 //!
 //! The setup app (`crates/setup`, egui) and the Windows launcher (`crates/launcher`, Win32)
 //! both call these, so that a check or a message is written once (docs/setup-app.md). What the
@@ -13,6 +13,7 @@ pub mod logs;
 pub mod open;
 pub mod pc;
 pub mod png;
+pub mod settings;
 
 /// `p` shortened to about `max` characters, its middle left out ("C:\Games\...\PPSA01341-app0").
 pub fn short(p: &std::path::Path, max: usize) -> String {

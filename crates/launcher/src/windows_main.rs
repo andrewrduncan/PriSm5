@@ -322,15 +322,7 @@ fn reset_settings(app: &mut App) {
     if unsafe { ui::message(app.hwnd, text, TITLE, MB_ICONQUESTION | MB_OKCANCEL) } != IDOK {
         return;
     }
-    let files = [app.paths.settings_file(), app.paths.display_file(), app.paths.controls_file(), app.paths.user.join("audio-device.txt")];
-    let mut failed = Vec::new();
-    for f in files.iter().filter(|f| f.exists()) {
-        let mut b = f.clone().into_os_string();
-        b.push(".bak");
-        if let Err(e) = std::fs::rename(f, PathBuf::from(b)) {
-            failed.push(format!("{}: {e}", f.display()));
-        }
-    }
+    let failed = setup_core::settings::reset(&app.paths);
     // (The Display page shows the defaults now.)
     display::refresh(app);
     if failed.is_empty() {
