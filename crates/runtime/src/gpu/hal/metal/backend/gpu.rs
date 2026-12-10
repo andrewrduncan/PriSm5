@@ -1790,7 +1790,7 @@ impl GpuBackend for Metal {
     fn device_budget() -> Option<(u64, u64)> {
         // (What the GPU side adds: the guest imports are the title's own pages.)
         let used = (device().dev.currentAllocatedSize() as u64).saturating_sub(super::IMPORTED_BYTES.load(std::sync::atomic::Ordering::Relaxed));
-        Some((used, super::unified_budget()))
+        Some((used, super::pressure_budget(used)))
     }
     fn image_bytes() -> Option<u64> {
         None
