@@ -588,10 +588,16 @@ impl Backend for Metal {
         // the buffer; no deallocator (the guest owns the pages).
         let buf = unsafe { device().dev.newBufferWithBytesNoCopy_length_options_deallocator(NonNull::new(ptr as *mut c_void).unwrap(), size as usize, opts, None) }
             .ok_or_else(|| format!("newBufferWithBytesNoCopy refused {ptr:#x}+{size:#x}"))?;
-        insert_buffer(buf, true, ptr as *mut u8, size)
+        let o = insert_buffer(buf, true, ptr as *mut u8, size)?;
+        IMPORTED.lock().insert(o.buffer.0, size);
+        IMPORTED_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        Ok(o)
     }
 
     fn destroy_buffer(b: OwnedBuffer<Self>) {
+        if let Some(size) = IMPORTED.lock().remove(&b.buffer.0) {
+            IMPORTED_BYTES.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(buf) = BUFFERS.remove(b.buffer.0) {
             resident_remove(ProtocolObject::from_retained(buf));
         }
@@ -734,6 +740,30 @@ impl Backend for Metal {
 
 /// Every buffer's slot keeps its GPU address (bindings need it); the low bit of the mapping word
 /// says whether the contract reports it (`buffer_address`).
+/// Live guest imports (no-copy buffers over the title's own pages) by buffer id, and their bytes:
+/// Metal counts them in `currentAllocatedSize`, but they add no memory (`device_budget`).
+static IMPORTED: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+pub(crate) static IMPORTED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The memory the GPU side may hold beyond the title's own (textures, our buffers) before the
+/// caches evict: a quarter of the Mac's memory. Metal's `recommendedMaxWorkingSetSize` (~80% of
+/// it) is what one process could give the GPU, but the same memory holds the title's own (~12
+/// GB at the Boletarian Palace), Rosetta and the rest of the system: with it as the budget the
+/// texture cache never evicted, and a session moving through new areas took the 36 GB Mac to
+/// 32 GB and swapping (2026-12-09). `DS_METAL_BUDGET_MIB` sets it.
+pub(crate) fn unified_budget() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        if let Some(m) = std::env::var("DS_METAL_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return m << 20;
+        }
+        let total = crate::platform::sys::physical_memory().map_or(16 << 30, |m| m.0);
+        let b = (total / 4).max(3 << 30).min(device().dev.recommendedMaxWorkingSetSize());
+        crate::info!("metal: GPU-side memory budget {} MiB (a quarter of {} MiB; DS_METAL_BUDGET_MIB)", b >> 20, total >> 20);
+        b
+    })
+}
+
 fn insert_buffer(buf: Mtl<dyn MTLBuffer>, addressed: bool, ptr: *mut u8, size: u64) -> Result<OwnedBuffer<Metal>, String> {
     let gpu = buf.gpuAddress();
     let address = if addressed { gpu } else { 0 };
