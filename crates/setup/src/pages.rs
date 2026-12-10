@@ -6,6 +6,12 @@ use crate::app::App;
 use eframe::egui;
 use std::path::Path;
 
+/// A page's title, with the same space under it on every page.
+pub fn heading(ui: &mut egui::Ui, title: &str) {
+    ui.heading(title);
+    ui.add_space(6.0);
+}
+
 fn folder_row(app: &mut App, ui: &mut egui::Ui, what: &str, dir: &Path) {
     ui.horizontal(|ui| {
         ui.label(format!("{what}:"));
@@ -25,8 +31,7 @@ fn coming(ui: &mut egui::Ui, text: &str) {
 }
 
 pub fn shaders(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading("Shaders");
-    ui.add_space(6.0);
+    heading(ui, "Shaders");
     ui.label("The game's shaders can be prepared ahead, so that it does not stutter the first time a place or effect shows.");
     ui.add_space(6.0);
     let dir = app.paths.shaders();

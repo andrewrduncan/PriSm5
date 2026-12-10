@@ -187,8 +187,19 @@ impl eframe::App for App {
                 let program = setup_core::launch::game_program(&self.paths).is_file();
                 let can_play = program && self.game.ok() && !self.game.busy() && !playing;
                 let mut play = ui.add_enabled(can_play, egui::Button::new(egui::RichText::new(if playing { "Playing..." } else { "Play" }).strong()).min_size(egui::vec2(96.0, 30.0)));
-                if !program {
-                    play = play.on_disabled_hover_text(format!("The game's program ({}) is not beside the setup app.", dsconfig::paths::GAME_EXE));
+                let why = if playing {
+                    "The game is running.".to_string()
+                } else if self.game.busy() {
+                    "The game is being checked.".to_string()
+                } else if !self.game.ok() {
+                    "Choose a game that passes its check on the Game page first.".to_string()
+                } else if !program {
+                    format!("The game's program ({}) is not beside the setup app.", dsconfig::paths::GAME_EXE)
+                } else {
+                    String::new()
+                };
+                if !can_play {
+                    play = play.on_disabled_hover_text(why);
                 }
                 if play.clicked() {
                     self.play();
