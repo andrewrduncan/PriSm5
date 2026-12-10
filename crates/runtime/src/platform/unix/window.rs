@@ -221,7 +221,10 @@ impl State {
                         }
                         continue;
                     }
-                    if !repeat && (k == K::F11 || (k == K::Return && alt)) {
+                    // Fullscreen: F11, Alt+Enter, and ⌘F on macOS / Ctrl+F elsewhere.
+                    let cmd = keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD);
+                    let fs_chord = k == K::F && if cfg!(target_os = "macos") { cmd && !ctrl && !alt } else { ctrl && !alt };
+                    if !repeat && (k == K::F11 || (k == K::Return && alt) || fs_chord) {
                         set_fullscreen(None);
                         let _ = crate::pcsettings::store::set_by_name(
                             "Setting_PC_WindowMode",
@@ -248,21 +251,6 @@ impl State {
                         else { crate::hle::libs::videoout::burst_hotkey(); }
                         continue;
                     }
-                    let general = match vk {
-                        0xa0 | 0xa1 => 0x10,
-                        0xa2 | 0xa3 => 0x11,
-                        0xa4 | 0xa5 => 0x12,
-                        v => v,
-                    };
-                    if !repeat
-                        && crate::pcsettings::bindings::key_down(
-                            general,
-                            (general != vk).then_some(vk),
-                        )
-                    {
-                        self.swallowed.insert(k);
-                        continue;
-                    }
                     self.input.keys.insert(k);
                     crate::input::note_device(crate::input::DEVICE_KBM);
                 }
@@ -271,15 +259,6 @@ impl State {
                 } => {
                     self.swallowed.remove(&k);
                     self.input.keys.remove(&k);
-                    if let Some(vk) = virtual_key(k) {
-                        let general = match vk {
-                            0xa0 | 0xa1 => 0x10,
-                            0xa2 | 0xa3 => 0x11,
-                            0xa4 | 0xa5 => 0x12,
-                            v => v,
-                        };
-                        crate::pcsettings::bindings::key_up(general, (general != vk).then_some(vk));
-                    }
                 }
                 Event::MouseMotion {
                     x, y, xrel, yrel, ..
@@ -316,9 +295,6 @@ impl State {
                         }
                         continue;
                     }
-                    if crate::pcsettings::bindings::mouse_down(index, 0) {
-                        continue;
-                    }
                     if crate::pcsettings::pointer::ACTIVE.load(Ordering::Relaxed) {
                         use crate::pcsettings::pointer::{Event as P, event};
                         if mouse_btn == B::Left {
@@ -346,9 +322,6 @@ impl State {
                     if crate::hle::libs::savedata::list_active() {
                         crate::input::note_device(crate::input::DEVICE_KBM);
                         crate::hle::libs::savedata::list_wheel((y * 120.0) as i32);
-                        continue;
-                    }
-                    if crate::pcsettings::bindings::mouse_down(None, (y * 120.0) as i32) {
                         continue;
                     }
                     if crate::pcsettings::pointer::ACTIVE.load(Ordering::Relaxed) {

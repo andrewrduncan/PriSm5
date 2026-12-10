@@ -401,11 +401,8 @@ fn keys_view(d: &Dialog) -> crate::textbox::Keys {
 
 /// The controller keyboard's buttons, named as the prompts show them.
 fn pad_hint() -> String {
-    if crate::pcsettings::prompts::shown_set() == 1 {
-        "Cross Type    Square Delete    Triangle Space    L1 Shift\nOptions Done    Circle Cancel".into()
-    } else {
-        "(A) Type    (X) Delete    (Y) Space    (LB) Shift\n(Menu) Done    (B) Cancel".into()
-    }
+    // (PlayStation buttons, as the game itself shows.)
+    "Cross Type    Square Delete    Triangle Space    L1 Shift\nOptions Done    Circle Cancel".into()
 }
 
 /// What the box shows now and a generation that changes with it (None: no box).
@@ -424,8 +421,8 @@ pub fn overlay() -> Option<(u64, crate::textbox::Content)> {
         keys: d.pad_mode.then(|| keys_view(d)),
         list: None,
     };
-    // (The prompts' set is in the generation: the hint names its buttons.)
-    let set = if d.pad_mode { crate::pcsettings::prompts::shown_set() as u64 } else { 0 };
+    // (The hint's set in the generation: 1, PlayStation, in pad mode.)
+    let set = if d.pad_mode { 1u64 } else { 0 };
     let generation = (EDITS.load(Relaxed) as u64) << 35 | set << 33 | (phase & 1) << 32;
     Some((generation, content))
 }

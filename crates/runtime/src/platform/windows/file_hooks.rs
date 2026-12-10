@@ -1,4 +1,4 @@
-pub fn generated(path: &str) -> Option<std::sync::Arc<Vec<u8>>> { crate::pcsettings::generated(path) }
+pub fn generated(_path: &str) -> Option<std::sync::Arc<Vec<u8>>> { None }
 pub fn setting(name: &str) -> Option<u32> { crate::pcsettings::store::value(name) }
 pub fn host_write(base: u64, size: u64) -> crate::gpu::track::HostWrite { crate::gpu::track::host_write(base, size) }
 pub fn trace_writes(f: impl Fn() -> String, base: u64, size: u64) { crate::gpu::exec::trace_writes(f, base, size); }

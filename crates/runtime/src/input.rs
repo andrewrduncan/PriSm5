@@ -592,11 +592,6 @@ fn xinput(st: &mut PadState) -> (u32, i16, i16) {
     if crate::hle::libs::ime_dialog::active() || crate::hle::libs::savedata::list_active() {
         return (phys, g.sThumbLX, g.sThumbLY);
     }
-    // A controller binding being captured: the pad is the menu's alone (`pcsettings::bindings`);
-    // a button held when it ended reaches the game once released and pressed again.
-    if crate::pcsettings::bindings::pad_input(phys) {
-        return (phys, g.sThumbLX, g.sThumbLY);
-    }
     // (The box sees the buttons as held, also those kept from the game: a box opened again while
     // the button that closed the last one is still down sees no new press.)
     let held = phys;
@@ -1442,9 +1437,8 @@ fn mouse_look(st: &mut PadState, l: &Layout) {
 const WALK_TILT: f32 = 0.4;
 
 fn keyboard_mouse(st: &mut PadState) {
-    // A key binding being captured: the keyboard and mouse are the menu's alone; none at all in
-    // the shader preparation's self-play (`SYSTEM_OFF`).
-    if crate::pcsettings::bindings::capturing() || SYSTEM_OFF.load(Relaxed) {
+    // None at all in the shader preparation's self-play (`SYSTEM_OFF`).
+    if SYSTEM_OFF.load(Relaxed) {
         return;
     }
     let l = layout();

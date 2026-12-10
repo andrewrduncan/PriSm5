@@ -1,20 +1,12 @@
-//! The PC settings' values, in the title's own settings paths (PPSA01341 01.007.000;
-//! FINDINGS.md 2026-11-06 afternoon). The title's settings store (`[[ctx+0x10]+0xA155F0]`, built
-//! at eboot+0xbd0120) keeps vectors of 12-byte {key hash, sub-key, value} entries: bools at
-//! +0x18, ints at +0x40, floats at +0x90 (begin, end); a key is FNV-1a of the setting's name in
-//! upper case. The menu's bindings (`UISetting_<type>::Evaluate`: int eboot+0xc241f0, float
-//! +0xc24cc0) scan them and fall back to the item's default; the menu's setters (int
-//! eboot+0xfa5cb3, float +0xfa5ede) post {key, sub-key, value} to the store, which keeps only
-//! the settings it registers. For the PC keys the port answers the scans (the hooks hand the
-//! scan a one-entry store with the port's value, so it takes the title's own "found" path) and
-//! takes the setters' values, keeps them in local-data/pcsettings.txt and applies them at once.
-//! PC toggles are int choices (Off, On): a bool item also scans the store itself
-//! (eboot+0xfa5990) and through further paths, and shows no value without an entry.
+//! The port's settings values: each setting's definition (`Def`: name, kind, default, and for
+//! some a live value read from or kept elsewhere), the values set, kept in
+//! local-data/pcsettings.txt. Our layer reads them (`value`), the window's Settings and the setup
+//! app set them (`set_value`, `set_by_name`). (Until 2026-12-10 the store also answered the
+//! title's own settings lookups for the PC tab the port built into its SETTINGS screen.)
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -35,22 +27,6 @@ pub struct Def {
 /// What a live row shows.
 #[derive(Clone, Copy, Debug)]
 pub enum Live {
-    /// A trophy unlocked (1) or not.
-    Trophy(u32),
-    /// The unlocked trophies of a grade (P, G, S, B).
-    Count(char),
-    /// The achievement pop-up shows (bool).
-    Popup,
-    /// The text hash of the pop-up's trophy name.
-    PopupName,
-    /// The text hash of the pop-up's title line.
-    PopupTitle,
-    /// Whether a set of button prompts is shown (`prompts::shown_setting`).
-    Prompts(u8),
-    /// A key binding's row: the option of an action's input (`bindings`); a change rebinds.
-    Binding(u16),
-    /// A controller binding's row: the option of the pad button on an action (`bindings`).
-    PadBinding(u16),
     /// The audio device (0: the system's default, k: `audio::output_devices()[k - 1]`; the
     /// choice kept as its endpoint id in local-data/audio-device.txt).
     AudioDevice,
@@ -60,9 +36,6 @@ pub enum Live {
     /// Anti-Aliasing: the menu shows the session list's index of the code kept
     /// (`super::aa_list`); a change keeps the code.
     AntiAliasing,
-    /// The Quality Preset: the preset the settings match (`presets::current`); a change sets
-    /// the preset's settings.
-    Preset,
 }
 
 struct Store {
@@ -72,8 +45,6 @@ struct Store {
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
-/// What the hooks saw: [-, int scans answered, float, PC values taken, title values seen].
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn fmt(kind: Kind, bits: u32) -> String {
     match kind {
@@ -149,21 +120,7 @@ pub fn get(hash: u32) -> Option<u32> {
     let g = STORE.lock();
     let s = g.as_ref()?;
     let d = s.defs.get(&hash)?;
-    if let Some(Live::Preset) = d.live {
-        // Reads other settings (the store's lock released first).
-        drop(g);
-        return Some(super::presets::current());
-    }
     match d.live {
-        Some(Live::Trophy(id)) => return Some(crate::achievements::unlocked(id) as u32),
-        Some(Live::Count(g)) => return Some(crate::achievements::count(g).0),
-        Some(Live::Popup) => return Some(super::popup::visible() as u32),
-        Some(Live::PopupName) => return Some(super::popup::name_hash()),
-        Some(Live::PopupTitle) => return Some(super::cgpr::fnv1a(super::popup::TITLE_KEY.as_bytes())),
-        Some(Live::Prompts(w)) => return Some(super::prompts::shown_setting(w)),
-        Some(Live::Binding(a)) => return Some(super::bindings::index_of(a as usize)),
-        Some(Live::PadBinding(a)) => return Some(super::bindings::pad_index_of(a as usize)),
-        Some(Live::Preset) => unreachable!(),
         Some(Live::AudioDevice) => {
             let id = crate::audio::output_device();
             return Some(id.and_then(|id| crate::audio::output_devices().iter().position(|d| d.0 == id)).map(|k| k as u32 + 1).unwrap_or(0));
@@ -208,22 +165,6 @@ fn set(hash: u32, bits: u32) -> bool {
     let mut g = STORE.lock();
     let Some(s) = g.as_mut() else { return false };
     let Some(d) = s.defs.get(&hash).cloned() else { return false };
-    if let Some(Live::Binding(a)) = d.live {
-        // A key binding: the layout changes (the value is the layout's).
-        drop(g);
-        super::bindings::set(a as usize, bits);
-        return true;
-    }
-    if let Some(Live::PadBinding(a)) = d.live {
-        drop(g);
-        super::bindings::pad_set(a as usize, bits);
-        return true;
-    }
-    if let Some(Live::Preset) = d.live {
-        drop(g);
-        super::presets::apply(bits);
-        return true;
-    }
     if let Some(Live::AudioDevice) = d.live {
         let path = s.path.as_ref().map(|p| p.with_file_name("audio-device.txt"));
         drop(g);
@@ -248,10 +189,6 @@ fn set(hash: u32, bits: u32) -> bool {
         }
         return true;
     }
-    if d.live.is_some() && !matches!(d.live, Some(Live::AntiAliasing)) {
-        // A row showing the achievements; the menu cannot change it.
-        return true;
-    }
     if s.values.get(&hash) == Some(&bits) {
         return true;
     }
@@ -260,7 +197,7 @@ fn set(hash: u32, bits: u32) -> bool {
     if let Some(p) = &s.path {
         let mut names: Vec<(&String, Kind, u32)> = s.values.iter().filter_map(|(h, v)| s.defs.get(h).map(|d| (&d.name, d.kind, *v))).collect();
         names.sort();
-        let text: String = std::iter::once("# PC settings (the game's SETTINGS screen, PC tab); written by the port\n".to_string())
+        let text: String = std::iter::once("# Regaliant settings (the window's Settings and the setup app); written by the port\n".to_string())
             .chain(names.iter().map(|(n, k, v)| format!("{n} = {}\n", fmt(*k, *v))))
             .collect();
         if let Err(e) = std::fs::write(p, text) {
@@ -268,90 +205,6 @@ fn set(hash: u32, bits: u32) -> bool {
         }
     }
     true
-}
-
-fn reg(regs: *const u64, i: usize) -> u64 {
-    unsafe { *regs.add(i) }
-}
-
-fn set_reg(regs: *const u64, i: usize, v: u64) {
-    unsafe { *(regs as *mut u64).add(i) = v };
-}
-
-/// A store of one entry for a scan the port answers: each vector (bools +0x18, ints +0x40,
-/// floats +0x90) holds the same {key, sub-key, value}, so the scan takes the title's own
-/// "found" path with the PC value. One a thread (the scan follows its hook at once).
-#[repr(C, align(16))]
-struct OneEntry {
-    store: [u64; 0x28],
-    entry: [u32; 4],
-}
-
-thread_local! {
-    static ONE: std::cell::UnsafeCell<Box<OneEntry>> = std::cell::UnsafeCell::new(Box::new(OneEntry { store: [0; 0x28], entry: [0; 4] }));
-}
-
-/// The address of this thread's one-entry store holding {key, sub-key, value}.
-fn one_entry(key: u32, sub: u32, value: u32) -> u64 {
-    ONE.with(|c| {
-        let o = unsafe { &mut **c.get() };
-        o.entry = [key, sub, value, 0];
-        let e = o.entry.as_ptr() as u64;
-        for (begin, end) in [(0x18, 0x20), (0x40, 0x48), (0x90, 0x98)] {
-            o.store[begin / 8] = e;
-            o.store[end / 8] = e + 12;
-        }
-        o.store.as_ptr() as u64
-    })
-}
-
-/// The title's settings store as its `Evaluate` hooks last saw it (0: not yet).
-static TITLE_STORE: AtomicU64 = AtomicU64::new(0);
-
-/// A title setting's int value from the title's own store (its first entry of the key; None
-/// before a menu or the HUD evaluated a setting, or when the title has no entry for it).
-#[allow(dead_code)]
-pub fn title_int(name: &str) -> Option<u32> {
-    let store = TITLE_STORE.load(Ordering::Relaxed);
-    if store < 0x10000 {
-        return None;
-    }
-    let key = super::setting_hash(name);
-    let (begin, end) = unsafe { (((store + 0x40) as *const u64).read_volatile(), ((store + 0x48) as *const u64).read_volatile()) };
-    if begin < 0x10000 || end < begin || end - begin > 12 * 4096 || (end - begin) % 12 != 0 {
-        return None;
-    }
-    (begin..end).step_by(12).find(|&e| unsafe { (e as *const u32).read_volatile() } == key).map(|e| unsafe { ((e + 8) as *const u32).read_volatile() })
-}
-
-/// A scan of the store for `key` (with `sub` its sub-key) in register `store_reg`: for a PC key
-/// the register is pointed at a one-entry store with the port's value. (Before that, the
-/// register holds the title's own store: noted for `title_int`.)
-fn answer(regs: *const u64, key: u32, sub: u32, store_reg: usize, stat: usize) {
-    let store = reg(regs, store_reg);
-    if store >= 0x10000 {
-        TITLE_STORE.store(store, Ordering::Relaxed);
-    }
-    if let Some(v) = get(key) {
-        STATS[stat].fetch_add(1, Ordering::Relaxed);
-        set_reg(regs, store_reg, one_entry(key, sub, v));
-    }
-}
-
-/// `UISetting_bool::Evaluate` before its scan (eboot+0xc3a8e5: r12d the key, ebx the sub-key,
-/// r13 the store): the achievement pop-up's visibility (`popup`).
-pub extern "sysv64" fn eval_bool_hook(regs: *const u64, _arg: u32) {
-    answer(regs, reg(regs, 12) as u32, reg(regs, 3) as u32, 13, 0);
-}
-
-/// `UISetting_int::Evaluate` before its scan (eboot+0xc24245; the same registers).
-pub extern "sysv64" fn eval_int_hook(regs: *const u64, _arg: u32) {
-    answer(regs, reg(regs, 12) as u32, reg(regs, 3) as u32, 13, 1);
-}
-
-/// `UISetting_float::Evaluate` before its scan (eboot+0xc24d15; the same registers).
-pub extern "sysv64" fn eval_float_hook(regs: *const u64, _arg: u32) {
-    answer(regs, reg(regs, 12) as u32, reg(regs, 3) as u32, 13, 2);
 }
 
 /// A PC setting by name (`pcset`; the value as in pcsettings.txt).
@@ -364,31 +217,3 @@ pub fn set_by_name(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn taken(key: u32, bits: u32, kind: &str) {
-    if set(key, bits) {
-        super::apply();
-        STATS[3].fetch_add(1, Ordering::Relaxed);
-    } else if STATS[4].fetch_add(1, Ordering::Relaxed) < 64 {
-        let name = super::setting_name(key).unwrap_or_else(|| format!("#{key:08x}"));
-        crate::info!("pc settings: the menu set {name} ({kind}) = {bits:#x}");
-    }
-}
-
-/// The int setter (eboot+0xfa5cba: r12d the key, r14d the value).
-pub extern "sysv64" fn set_int_hook(regs: *const u64, _arg: u32) {
-    taken(reg(regs, 12) as u32, reg(regs, 14) as u32, "int");
-}
-
-/// The float setter (eboot+0xfa5ee5: r13d the key, the value at [r15+0x10]).
-pub extern "sysv64" fn set_float_hook(regs: *const u64, _arg: u32) {
-    let v = unsafe { ((reg(regs, 15) + 0x10) as *const u32).read_volatile() };
-    taken(reg(regs, 13) as u32, v, "float");
-}
-
-pub fn status() -> String {
-    let s: Vec<u64> = STATS.iter().map(|a| a.load(Ordering::Relaxed)).collect();
-    if s.iter().all(|&v| v == 0) {
-        return String::new();
-    }
-    format!("    pc settings: scans answered (int/float) {}/{}, PC values taken {}, title values seen {}\n", s[1], s[2], s[3], s[4])
-}

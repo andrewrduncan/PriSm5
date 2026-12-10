@@ -37,13 +37,13 @@ Testing so far has been on one NVIDIA PC. The Features, Performance and Known is
 ## Features
 
 - No CPU emulation: the game's own x86-64 code runs directly on your processor.
-- A PC tab in the game's own SETTINGS screen. Most settings take effect at once.
+- The port's settings (window, resolution, upscaler and the rest) live outside the game: in the setup app and launcher, and in an Advanced Settings panel of the game's window (in progress). The game's own menus are left as they are ([content policy](docs/content-policy.md)).
 - Windowed, borderless or exclusive fullscreen with a choice of monitor, resolution and refresh rate.
-- 16:9, 16:10, 21:9 and 32:9 without stretching. A wider screen shows more to the sides, and the HUD can stay in a 16:9 or 21:9 area.
+- 16:9 and 16:10 without stretching. A wider screen shows 16:9 with bars at the sides.
 - HDR output through the game's own HDR mode.
 - NVIDIA DLSS, AMD FSR and Intel XeSS, fed the game's own motion vectors and jitter: upscaling to your screen's resolution (Quality, Balanced, Performance, Ultra Performance) or anti-aliasing at it (Native AA). DLSS needs NVIDIA's DLSS file, which the launcher can download for you.
 - Every language of the game's releases, Thai, Korean and Chinese included.
-- Render scale, sharpening, quality presets, geometry detail, shadow distance, texture filtering, bloom and vignette.
+- Render scale, sharpening, geometry detail, shadow distance, texture filtering, bloom and vignette.
 - A frame rate limit of 30, 60 or uncapped. The game keeps its normal speed at any frame rate.
 - A performance overlay with the frame rate, its 1% and 0.1% lows, and the CPU, GPU and memory use.
 - Even frame pacing at any refresh rate, with G-SYNC and FreeSync.

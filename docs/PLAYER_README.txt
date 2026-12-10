@@ -67,8 +67,7 @@ Keyboard and mouse (defaults, Dark Souls III-style):
   F1                 free the mouse            Alt+Enter        fullscreen or window
 
 In menus the mouse pointer selects what it points at, the left button confirms and the right
-button goes back. The prompts show the keys you bound. Every key can be changed in the game:
-SETTINGS > PC > Key Bindings.
+button goes back. Keys are set in controls.txt in the settings folder.
 
 To enter your character's name the game shows a text box. Type the name and press Enter.
 Escape cancels. With a controller the box shows a keyboard: the d-pad or left stick moves,
@@ -78,26 +77,16 @@ and B cancels.
 
 PC settings
 -----------
-The game's SETTINGS screen has a PC tab with the port's settings. Most take effect at once.
-- On the tab: window mode (windowed, borderless or exclusive fullscreen), resolution, render
-  scale, Anti-Aliasing / Upscaler (the game's TAA, off, DLSS, FSR or XeSS), Upscaling, frame
-  rate limit (30, 60 or uncapped) and mouse sensitivity.
-- Graphics & Display: quality preset, geometry detail, texture filtering, sharpening, Motion
-  Blur Fix, bloom, vignette, HDR, aspect ratio (16:9, 16:10, 21:9, 32:9), monitor, refresh
-  rate and the performance overlay.
+The port adds nothing to the game's own menus. Its settings (window mode, resolution, render
+scale, Anti-Aliasing / Upscaler, Upscaling, frame rate limit and the rest) are set in the
+launcher's Display page before the game starts, and are kept in pcsettings.txt in the
+settings folder. A Settings panel in the game's window is in progress. F11 or Alt+Enter
+switches between window and fullscreen.
 
 Upscaling sets how far below your screen's resolution DLSS, FSR or XeSS render: Quality,
 Balanced, Performance or Ultra Performance. The upscaler then fills in to your screen's
 resolution. Performance runs faster, Quality looks sharper. Native AA renders at your screen's
 resolution and only smooths edges. With the game's TAA, Render Scale sets the resolution instead.
-- Controls, Sound & Saves: mouse inversion, menu and HUD size, HUD margin, HUD area (the HUD
-  in a 16:9 or 21:9 area of a wider screen), language region (the game's other language
-  lists, Thai, Korean and Chinese included), button prompts,
-  sound output (headphones, stereo, 5.1, 7.1, Windows Sonic or Dolby Atmos) and device, the
-  controller speaker's sounds through your speakers (Pad Speaker), skip intro logos, save
-  folder, import of a PS5 save.
-- Key Bindings and Controller Bindings: every action's key, mouse button and controller button.
-
 Performance Overlay shows in the bottom-right corner: the frame rate and its 1% and 0.1% lows
 over the last 20 seconds, the CPU use of the game's busiest thread (100% is a whole core, the
 limit when one thread holds the frame rate back), the GPU's use and clock, and video memory and
@@ -137,7 +126,7 @@ The launcher
 - Game: the game folder or its .zar archive and its check, Compress to .zar (see "Saving disk
   space"), what your PC brings, and safe mode for the next start.
 - Display: window mode, monitor, fullscreen resolution and refresh rate, render scale and
-  frame rate limit for the next start. The game's PC tab changes the same settings.
+  frame rate limit for the next start.
   Safe mode starts the game in a window with the default settings and without an upscaler. Use
   it when the game does not start.
 - Shaders: prepares the game's shaders ahead. Without them the game compiles each shader the

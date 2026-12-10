@@ -243,7 +243,6 @@ fn vblank_thread() {
             crate::input::motion_tick();
             crate::pcsettings::mouse_blur_tick();
             crate::pcsettings::convar::tick();
-            crate::pcsettings::popup::tick();
             crate::pcsettings::pointer::tick();
             crate::dispmode::tick();
         }

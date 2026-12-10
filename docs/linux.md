@@ -48,8 +48,8 @@ cooling. No game files, keys or shader binaries are supplied by this repository.
 
 ## Controls, display and sound
 
-Keyboard, mouse and SDL gamepads (including Xbox, DualSense and DualShock 4) use the game's
-PC settings tab and `controls.txt`. PlayStation controllers select PlayStation button labels;
+Keyboard, mouse and SDL gamepads (including Xbox, DualSense and DualShock 4) use
+`controls.txt`. The game shows its own PlayStation button labels;
 the touchpad click maps to the View/touchpad binding. Rumble and the light bar use SDL;
 adaptive triggers and motion sensors are not mapped. Controller output still needs broader
 physical-device testing. Basic character-name entry is supported.
@@ -116,7 +116,7 @@ preparation settings.
 
 To import a decrypted PS5 save, **copy** its folders into `PS5 Saves` under the settings
 folder. Each `SAVEDATA...` or `sdimg_SAVEDATA...` folder must contain `USR-DATA`; an enclosing
-`PPSA01341` folder is fine. Enable **Import PS5 Saves** in SETTINGS > PC, quit and restart.
+`PPSA01341` folder is fine. Set `Setting_PC_ImportSaves = 1` in `pcsettings.txt` (Advanced Settings will offer it), then start the game.
 Existing saves are backed up in `save-backups`; the import folder is renamed after success.
 PS5 backup folders (`sdimg_sce_bu_...`) and symbolic links are skipped. The importer does not
 decrypt saves. Keep original exports elsewhere and never import from inside the game root.

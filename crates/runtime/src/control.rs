@@ -87,7 +87,7 @@ pub fn run_line(line: &str) -> Result<Vec<String>, (String, Vec<String>)> {
 /// The command names `dispatch` knows (the RPC server's methods, `docs/linux-control.md`).
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const COMMANDS: &[&str] = &[
-    "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "bindinput", "pointer", "uinodes", "uistack",
+    "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "pointer", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "mousemove", "mouse", "wheel", "capture", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "vslist", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
@@ -181,10 +181,6 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     Some(dir) => uistate::dump_elements(dir, tag).map(|m| info!("{m}")),
                     None => Err("no run directory".into()),
                 }
-            }
-            "bindinput" => {
-                // Tests: `bindinput <input>` (as in controls.txt) for a key binding waiting for its key.
-                pcsettings::bindings::test_input(parts.next().unwrap_or(""))
             }
             "pointer" => {
                 // Tests: `pointer <x> <y>` moves the menu pointer to canvas coordinates (1920x1080);
