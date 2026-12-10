@@ -646,7 +646,7 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
     let dev = &device().dev;
     let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&compile_options())).map_err(|e| format!("Metal compile: {}", e.localizedDescription()))?;
     let f = lib.newFunctionWithName(&NSString::from_str(&msl.entry)).ok_or("Metal: no entry point")?;
-    let state = store.compute_pipeline(&f)?;
+    let state = store.compute_pipeline(super::super::store::hash_bytes(&[msl.source.as_bytes(), msl.entry.as_bytes()]), &f)?;
     let [x, y, z] = msl.local_size;
     let threads = (x * y * z) as usize;
     if threads > state.maxTotalThreadsPerThreadgroup() {

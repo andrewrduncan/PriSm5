@@ -4,10 +4,14 @@
 //!   (`msl/<key>`), keyed by a hash of the SPIR-V and the conversion options. With Metal's own
 //!   compiler cache warm, SPIRV-Cross is most of a pipeline's build time (measured on the title's
 //!   compute stages: about 21 ms of 24).
-//! - **GPU binaries** (`compute_pipeline`, `render_pipeline`, `mesh_pipeline`): an
-//!   `MTLBinaryArchive` (`pipelines.archive`). A pipeline is looked up there first
+//! - **GPU binaries** (`compute_pipeline`, `render_pipeline`, `mesh_pipeline`): `MTLBinaryArchive`
+//!   files (segments, `Segments`) and an `index` of which segment holds each pipeline (by a hash
+//!   of its MSL and state, `hash_bytes`). A pipeline is looked up in its segment first
 //!   (`FailOnBinaryArchiveMiss`); a miss is compiled and added. This is what a cold Metal compiler
 //!   cache (a new OS build, an evicted cache) would otherwise recompile: about 0.6 s a stage.
+//!   Only the segments in use are open, and only a few at a time (`OPEN_BUDGET`): Metal reads a
+//!   whole archive into memory when it opens one, and opening every segment at start cost 4 GiB
+//!   of memory for a 6.3 GB store (2026-12-10, 219 segments, 534 of ~21,000 pipelines used).
 //! - **The keys built** (`keys`): the core's pipeline keys (`cache_key`s of `build_compute` and
 //!   `build_graphics`, by kind as `gpu::pcache` names them), so `pcache::stored_cheap` can answer.
 //!
@@ -41,7 +45,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 type Mtl<P> = Retained<ProtocolObject<P>>;
 
 /// The store's format and the MSL conversion's: a change makes older stores unread.
-pub const SCHEMA: u32 = 2;
+/// 3: pipelines indexed by segment (segments of schema 2 have no index).
+pub const SCHEMA: u32 = 3;
 
 /// Counters: MSL from memory, from its file, converted; pipelines from the archive, compiled
 /// (and added); files written, write failures; unreadable files ignored.
@@ -64,6 +69,19 @@ pub fn hash(parts: &[&[u32]]) -> u64 {
             h = (h ^ w as u64).wrapping_mul(0x100_0000_01b3);
             h ^= h >> 29;
         }
+    }
+    h
+}
+
+/// A stable 64-bit hash of bytes (the same across runs and builds): a pipeline's key in the index.
+pub fn hash_bytes(parts: &[&[u8]]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ SCHEMA as u64;
+    for p in parts {
+        h = (h ^ p.len() as u64).wrapping_mul(0x100_0000_01b3).rotate_left(17);
+        for &b in p.iter() {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        h ^= h >> 29;
     }
     h
 }
@@ -186,10 +204,26 @@ fn decode_msl(b: &[u8]) -> Option<Msl> {
 /// that write fine on their own and together in a new archive), and while it did, nothing compiled
 /// was kept: 1,254 pipelines compiled in one play session, first-visit freezes of up to 22 s,
 /// every run.
+///
+/// Segments are opened when a pipeline they hold is looked up, and closed (least recently used
+/// first) once the open ones' files pass `OPEN_BUDGET`. A segment the index does not name (written
+/// before a crash, or every pipeline of it written again in a later one) is removed at open.
 struct Segments {
-    list: Vec<(PathBuf, Mtl<dyn MTLBinaryArchive>)>,
+    /// The segment files, by number.
+    files: HashMap<u32, PathBuf>,
+    /// Which segment holds each pipeline (pipeline key, `hash_bytes`).
+    index: HashMap<u64, u32>,
+    index_dirty: bool,
+    /// The open segments, least recently used first, with their file sizes.
+    open: Vec<(u32, Mtl<dyn MTLBinaryArchive>, u64)>,
     next: u32,
 }
+
+/// The open segments' files at most (one is kept open whatever its size).
+const OPEN_BUDGET: u64 = 256 << 20;
+
+/// Segments opened (`status`).
+static SEGMENTS_OPENED: AtomicU64 = AtomicU64::new(0);
 unsafe impl Send for Segments {}
 
 fn segment_path(dir: &Path, n: u32) -> PathBuf {
@@ -239,9 +273,9 @@ pub struct Store {
     read_only: bool,
     /// The archive segments.
     archive: Mutex<Segments>,
-    /// The pipelines added since the archive was last written. Held while adding; a write holds
-    /// it only to take them and to swap archives.
-    added: Mutex<Vec<Added>>,
+    /// The pipelines added since the archive was last written, with their keys. Held while
+    /// adding; a write holds it only to take them.
+    added: Mutex<Vec<(u64, Added)>>,
     /// Writes, one at a time.
     write_lock: Mutex<()>,
     /// When the oldest pipeline not yet written was added.
@@ -288,29 +322,41 @@ impl Store {
             r.join(name)
         });
         let mut bad = 0u64;
-        let mut list = Vec::new();
+        let mut files = HashMap::new();
+        let mut index = HashMap::new();
         let mut next = 0;
         if let Some(d) = &dir {
-            let mut found: Vec<(u32, PathBuf)> = std::fs::read_dir(d)
+            files = std::fs::read_dir(d)
                 .into_iter()
                 .flatten()
                 .flatten()
                 .filter_map(|e| Some((segment_number(&e.file_name().to_string_lossy())?, e.path())))
                 .collect();
-            found.sort();
-            next = found.last().map_or(0, |f| f.0 + 1);
-            for (_, p) in found.into_iter().filter(|_| !archive_off()) {
-                match Self::new_archive(Some(&p)) {
-                    Ok(a) => list.push((p, a)),
-                    Err(e) => {
-                        crate::warn!("metal pipeline store: {} unreadable ({e}); ignored", p.display());
-                        bad += 1;
-                        if !read_only {
-                            let _ = std::fs::remove_file(&p);
+            next = files.keys().max().map_or(0, |n| n + 1);
+            if let Ok(b) = std::fs::read(d.join("index")) {
+                // (key, segment) records; a torn or foreign file reads as none.
+                if b.len() % 12 == 0 {
+                    for r in b.chunks_exact(12) {
+                        let seg = u32::from_le_bytes(r[8..].try_into().unwrap());
+                        if files.contains_key(&seg) {
+                            index.insert(u64::from_le_bytes(r[..8].try_into().unwrap()), seg);
                         }
                     }
+                } else {
+                    bad += 1;
                 }
             }
+            let used: HashSet<u32> = index.values().copied().collect();
+            files.retain(|n, p| {
+                let keep = used.contains(n);
+                if !keep {
+                    bad += 1;
+                    if !read_only {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+                keep
+            });
         }
         let mut keys = HashSet::new();
         if let Some(d) = &dir {
@@ -328,7 +374,7 @@ impl Store {
         Store {
             dir,
             read_only,
-            archive: Mutex::new(Segments { list, next }),
+            archive: Mutex::new(Segments { files, index, index_dirty: false, open: Vec::new(), next }),
             first_added: Mutex::new(None),
             added: Mutex::new(Vec::new()),
             write_lock: Mutex::new(()),
@@ -387,14 +433,46 @@ impl Store {
         Ok(m)
     }
 
-    fn archives(&self) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
-        // (DS_METAL_ARCHIVE=0: none attached either. Metal's shader validation,
-        // MTL_SHADER_VALIDATION=1, crashes loading an archive's blocks.)
-        if archive_off() {
-            return NSArray::from_retained_slice(&[]);
+    /// Segment `n`, opened if it is not (closing the least recently used past `OPEN_BUDGET`).
+    /// An unreadable one is removed, with its index entries.
+    fn segment(&self, n: u32) -> Option<Mtl<dyn MTLBinaryArchive>> {
+        let path = {
+            let mut segs = self.archive.lock().unwrap();
+            if let Some(i) = segs.open.iter().position(|o| o.0 == n) {
+                let o = segs.open.remove(i);
+                let a = o.1.clone();
+                segs.open.push(o);
+                return Some(a);
+            }
+            segs.files.get(&n)?.clone()
+        };
+        // Opened without the lock: other pipelines' lookups go on meanwhile.
+        let opened = Self::new_archive(Some(&path));
+        let mut segs = self.archive.lock().unwrap();
+        match opened {
+            Ok(a) => {
+                SEGMENTS_OPENED.fetch_add(1, Ordering::Relaxed);
+                if !segs.open.iter().any(|o| o.0 == n) {
+                    let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+                    segs.open.push((n, a.clone(), size));
+                    while segs.open.len() > 1 && segs.open.iter().map(|o| o.2).sum::<u64>() > OPEN_BUDGET {
+                        segs.open.remove(0);
+                    }
+                }
+                Some(a)
+            }
+            Err(e) => {
+                crate::warn!("metal pipeline store: {} unreadable ({e}); ignored", path.display());
+                self.count(BAD_FILES, 1);
+                segs.files.remove(&n);
+                segs.index.retain(|_, s| *s != n);
+                segs.index_dirty = true;
+                if !self.read_only {
+                    let _ = std::fs::remove_file(&path);
+                }
+                None
+            }
         }
-        let segs = self.archive.lock().unwrap();
-        NSArray::from_retained_slice(&segs.list.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>())
     }
 
     fn new_archive(from: Option<&Path>) -> Result<Mtl<dyn MTLBinaryArchive>, String> {
@@ -409,49 +487,69 @@ impl Store {
         a.serializeToURL_error(&url(to)).map_err(|e| e.localizedDescription().to_string())
     }
 
-    /// A pipeline from the archive (`lookup` with `FailOnBinaryArchiveMiss`), else compiled
-    /// (`make`) and its binaries added (`add`).
-    fn pipeline<T>(&self, lookup: impl Fn(MTLPipelineOption) -> Result<T, String>, added: impl Fn() -> Added) -> Result<T, String> {
-        // DS_METAL_ARCHIVE=0: neither looked up nor added (every pipeline compiled).
+    /// Pipeline `key` from its segment (`attach`ed to the descriptor, `lookup` with
+    /// `FailOnBinaryArchiveMiss`), else compiled (no archive attached) and its binaries added.
+    fn pipeline<T>(
+        &self,
+        key: u64,
+        attach: impl Fn(&NSArray<ProtocolObject<dyn MTLBinaryArchive>>),
+        lookup: impl Fn(MTLPipelineOption) -> Result<T, String>,
+        added: impl Fn() -> Added,
+    ) -> Result<T, String> {
+        let none = NSArray::from_retained_slice(&[]);
+        // DS_METAL_ARCHIVE=0: neither looked up nor added (every pipeline compiled). (Metal's
+        // shader validation, MTL_SHADER_VALIDATION=1, crashes loading an archive's blocks.)
         if archive_off() {
+            attach(&none);
             self.count(ARCHIVE_MISS, 1);
             return lookup(MTLPipelineOption::None);
         }
-        if let Ok(p) = lookup(MTLPipelineOption::FailOnBinaryArchiveMiss) {
-            self.count(ARCHIVE_HIT, 1);
-            return Ok(p);
+        let seg = self.archive.lock().unwrap().index.get(&key).copied();
+        if let Some(a) = seg.and_then(|n| self.segment(n)) {
+            attach(&NSArray::from_retained_slice(&[a]));
+            let found = lookup(MTLPipelineOption::FailOnBinaryArchiveMiss);
+            attach(&none);
+            if let Ok(p) = found {
+                self.count(ARCHIVE_HIT, 1);
+                return Ok(p);
+            }
         }
+        attach(&none);
         let p = lookup(MTLPipelineOption::None)?;
         self.count(ARCHIVE_MISS, 1);
         if !self.read_only && self.dir.is_some() {
-            self.added.lock().unwrap().push(added());
+            self.added.lock().unwrap().push((key, added()));
             self.first_added.lock().unwrap().get_or_insert_with(std::time::Instant::now);
             self.archive_dirty.store(true, Ordering::Release);
         }
         Ok(p)
     }
 
-    pub fn compute_pipeline(&self, f: &ProtocolObject<dyn MTLFunction>) -> Result<Mtl<dyn MTLComputePipelineState>, String> {
+    /// `key`: the pipeline's (`hash_bytes` of everything that makes it: MSL, entry, state).
+    pub fn compute_pipeline(&self, key: u64, f: &ProtocolObject<dyn MTLFunction>) -> Result<Mtl<dyn MTLComputePipelineState>, String> {
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(f));
-        d.setBinaryArchives(Some(&self.archives()));
         self.pipeline(
+            key,
+            |a| d.setBinaryArchives(Some(a)),
             |o| device().dev.newComputePipelineStateWithDescriptor_options_reflection_error(&d, o, None).map_err(|e| format!("compute pipeline: {}", e.localizedDescription())),
             || Added::Compute(d.copy()),
         )
     }
 
-    pub fn render_pipeline(&self, d: &MTLRenderPipelineDescriptor) -> Result<Mtl<dyn MTLRenderPipelineState>, String> {
-        d.setBinaryArchives(Some(&self.archives()));
+    pub fn render_pipeline(&self, key: u64, d: &MTLRenderPipelineDescriptor) -> Result<Mtl<dyn MTLRenderPipelineState>, String> {
         self.pipeline(
+            key,
+            |a| d.setBinaryArchives(Some(a)),
             |o| device().dev.newRenderPipelineStateWithDescriptor_options_reflection_error(d, o, None).map_err(|e| format!("render pipeline: {}", e.localizedDescription())),
             || Added::Render(d.copy()),
         )
     }
 
-    pub fn mesh_pipeline(&self, d: &MTLMeshRenderPipelineDescriptor) -> Result<Mtl<dyn MTLRenderPipelineState>, String> {
-        d.setBinaryArchives(Some(&self.archives()));
+    pub fn mesh_pipeline(&self, key: u64, d: &MTLMeshRenderPipelineDescriptor) -> Result<Mtl<dyn MTLRenderPipelineState>, String> {
         self.pipeline(
+            key,
+            |a| d.setBinaryArchives(Some(a)),
             |o| device().dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(d, o, None).map_err(|e| format!("render pipeline: {}", e.localizedDescription())),
             || Added::Mesh(d.copy()),
         )
@@ -510,6 +608,24 @@ impl Store {
                 fail("the pipeline archive", e);
             }
         }
+        // (After the segments it names.)
+        let index = {
+            let mut segs = self.archive.lock().unwrap();
+            std::mem::take(&mut segs.index_dirty).then(|| {
+                let mut b = Vec::with_capacity(segs.index.len() * 12);
+                for (k, n) in &segs.index {
+                    b.extend_from_slice(&k.to_le_bytes());
+                    b.extend_from_slice(&n.to_le_bytes());
+                }
+                b
+            })
+        };
+        if let Some(b) = index {
+            if let Err(e) = write_atomic(&dir.join("index"), &b) {
+                self.archive.lock().unwrap().index_dirty = true;
+                fail("the pipeline index", e);
+            }
+        }
     }
 
     /// Writes the pipelines added since the last write as new segments: all together in one if
@@ -517,40 +633,46 @@ impl Store {
     /// alone is left out (and compiled again next run).
     fn write_archive(&self, dir: &Path) -> std::io::Result<()> {
         let _w = self.write_lock.lock().unwrap();
-        let tried: Vec<Added> = {
+        let tried: Vec<(u64, Added)> = {
             let mut list = self.added.lock().unwrap();
             *self.first_added.lock().unwrap() = None;
             std::mem::take(&mut *list)
         };
         let tmp = dir.join("pipelines.tmp");
         let mut left_out = 0;
-        let mut groups: Vec<&[Added]> = vec![&tried];
+        let mut groups: Vec<&[(u64, Added)]> = vec![&tried];
         while let Some(g) = groups.pop() {
             if g.is_empty() {
                 continue;
             }
-            let written = Self::new_archive(None).ok().filter(|a| g.iter().all(|x| x.add_to(a)) && Self::serialize(a, &tmp).is_ok());
+            // (The archive written is not kept open: a lookup opens the segment if it is needed.)
+            let written = Self::new_archive(None).ok().is_some_and(|a| g.iter().all(|x| x.1.add_to(&a)) && Self::serialize(&a, &tmp).is_ok());
             match written {
-                Some(a) => {
+                true => {
                     let mut segs = self.archive.lock().unwrap();
-                    let p = segment_path(dir, segs.next);
+                    let n = segs.next;
+                    let p = segment_path(dir, n);
                     std::fs::rename(&tmp, &p)?;
                     segs.next += 1;
-                    segs.list.push((p, a));
+                    segs.files.insert(n, p);
+                    for (k, _) in g {
+                        segs.index.insert(*k, n);
+                    }
+                    segs.index_dirty = true;
                     self.count(WRITTEN, 1);
                 }
-                None if g.len() == 1 => {
+                false if g.len() == 1 => {
                     left_out += 1;
-                    crate::warn!("metal pipeline store: leaving out a pipeline the archiver cannot write ({})", g[0].names());
+                    crate::warn!("metal pipeline store: leaving out a pipeline the archiver cannot write ({})", g[0].1.names());
                 }
-                None => {
+                false => {
                     let (a, b) = g.split_at(g.len() / 2);
                     groups.push(b);
                     groups.push(a);
                 }
             }
         }
-        let segs = self.archive.lock().unwrap().list.len();
+        let segs = self.archive.lock().unwrap().files.len();
         crate::info!("metal pipeline store: {} pipelines written, {left_out} left out; {segs} archive segments", tried.len() - left_out);
         Ok(())
     }
@@ -607,8 +729,8 @@ pub fn stored(kind: char, key: u64) -> bool {
 pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    metal pipeline store: MSL {} from memory, {} from files, {} converted; pipelines {} from the archive, {} compiled; {} files written, {} write failures, {} unreadable files ignored\n",
-        s[MSL_MEM], s[MSL_FILE], s[MSL_MADE], s[ARCHIVE_HIT], s[ARCHIVE_MISS], s[WRITTEN], s[WRITE_FAILS], s[BAD_FILES]
+        "    metal pipeline store: MSL {} from memory, {} from files, {} converted; pipelines {} from the archive ({} segments opened), {} compiled; {} files written, {} write failures, {} unusable files ignored\n",
+        s[MSL_MEM], s[MSL_FILE], s[MSL_MADE], s[ARCHIVE_HIT], SEGMENTS_OPENED.load(Ordering::Relaxed), s[ARCHIVE_MISS], s[WRITTEN], s[WRITE_FAILS], s[BAD_FILES]
     )
 }
 
