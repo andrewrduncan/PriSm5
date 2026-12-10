@@ -54,7 +54,8 @@ pub mod tune {
         Tunable { name: "lod_stats", env: "DS_LOD_STATS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "cmp_emulate", env: "DS_CMP_EMULATE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_waits", env: "DS_TEX_WAITS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "pre_max", env: "DS_PRE_MAX", default: 8 << 20, value: AtomicU64::new(UNSET) },
+        // (0 on Metal: batch-start copies into video memory are copies within the one memory there.)
+        Tunable { name: "pre_max", env: "DS_PRE_MAX", default: if cfg!(gpu_metal) { 0 } else { 8 << 20 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "scratch_writes", env: "DS_SCRATCH_WRITES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "trace_sync", env: "DS_TRACE_SYNC_N", default: 0, value: AtomicU64::new(UNSET) },
         // (Off on Metal: the CPU and GPU share one memory there, so a home's video-memory copy
