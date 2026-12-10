@@ -245,3 +245,22 @@ settings, three 10 s windows, `measure.sh`).
   sets the size of the image table and the miss rate.
 - Can every ACB ring map to its own Metal queue, or should they be multiplexed onto two (graphics
   and compute)?
+
+### Stage 0, third round (2026-12-09 evening)
+
+Timeline (`timeline 6`) at ~20.6 fps: the GPU is 80% busy; nearly all idle time is *starved*
+(the next batch not yet committed): ~7.5 ms a frame, most of it before queue 0x50's batches,
+whose CP waits on labels the graphics CP has not recorded yet. During those gaps the graphics
+CP is recording (or waiting on its chunk workers), not waiting on the GPU. Outside them it
+spent ~28% of its time waiting for a free batch slot.
+
+- `slots_gfx` 12 on macOS (was 8): +1.0-1.4 fps (21.5-22.2), same work per frame, same image,
+  about the same video memory (the slots are made on first use).
+- Ruled out: thread QoS for the front end's threads (user-interactive: no change, so not an
+  E-core problem); parallel compute-queue recording under the old front end (workers ran,
+  no change).
+- What is left is CPU recording cost: ~7 us per buffer-delta draw on the graphics CP, ~20 us
+  for other draws, ~18 us per command in chunk workers; stage preparation ~4.5-5.7 us each
+  (`preparations ahead`). The profile (`sample`) is flat across the per-command path, all of it
+  x86 code translated by Rosetta. Contended global locks: the image cache (118k waits, 5.9 s in
+  a 2-minute run) is the largest.

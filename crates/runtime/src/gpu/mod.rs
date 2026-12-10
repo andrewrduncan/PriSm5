@@ -118,7 +118,7 @@ pub mod tune {
         Tunable { name: "ww_probe", env: "DS_WW_PROBE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cmdbuf_merge", env: "DS_CMDBUF_MERGE", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_spins", env: "DS_PAR_SPINS", default: 512, value: AtomicU64::new(UNSET) },
-        Tunable { name: "slots_gfx", env: "DS_GPU_SLOTS_GFX", default: 8, value: AtomicU64::new(UNSET) },
+        Tunable { name: "slots_gfx", env: "DS_GPU_SLOTS_GFX", default: if cfg!(target_os = "macos") { 12 } else { 8 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "split_every", env: "DS_SPLIT_EVERY", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "plan_check", env: "DS_PLAN_CHECK", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "homes_watch", env: "DS_HOMES_WATCH", default: 1, value: AtomicU64::new(UNSET) },
@@ -957,7 +957,9 @@ pub mod tune {
     /// the others): its batches wait for a slot when the GPU is behind. 8
     /// against 4: level until 2026-11-12 (TRIED.md); 8 since then, once the
     /// SGPR rings moved to video memory (Castlewall Front x1.008, the swamp
-    /// x1.017, FINDINGS.md 2026-11-12 midday).
+    /// x1.017, FINDINGS.md 2026-11-12 midday). 12 on macOS (Metal, under Rosetta): the graphics
+    /// CP spent ~28% of its time waiting for a slot while the GPU idled ~20% for want of
+    /// work recorded behind those labels; Outpost Passage 20.6-20.8 -> 21.8-22.2 fps.
     #[inline]
     pub fn slots_gfx() -> u64 {
         get(75)
