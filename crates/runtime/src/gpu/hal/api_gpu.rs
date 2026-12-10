@@ -225,6 +225,40 @@ pub struct Rect {
     pub height: u32,
 }
 
+/// One stencil face's whole state (`DrawState`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct StencilFaceState {
+    pub fail: StencilOp,
+    pub pass: StencilOp,
+    pub depth_fail: StencilOp,
+    pub compare: CompareOp,
+    pub reference: u32,
+    pub compare_mask: u32,
+    pub write_mask: u32,
+}
+
+/// A draw's whole fixed-function state, as the title set it: what to draw with, not how an API
+/// sets it. A backend applies it its own way (Metal: baked state objects, only what changed;
+/// Vulkan: the dynamic-state setters, through the core's cache). Rasterizer discard, depth bounds
+/// and line width are off/1 for every title draw.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct DrawState {
+    pub viewport: Viewport,
+    pub scissor: Rect,
+    pub cull: CullMode,
+    pub front: FrontFace,
+    pub topology: Topology,
+    pub restart: bool,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub depth_compare: CompareOp,
+    pub stencil_test: bool,
+    pub faces: [StencilFaceState; 2],
+    /// Depth bias (constant, clamp, slope) when on.
+    pub bias: Option<[f32; 3]>,
+    pub blend: [f32; 4],
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Viewport {
     pub x: f32,
@@ -515,6 +549,33 @@ pub trait GpuBackend: super::Backend {
     fn set_stencil_reference(cmd: Self::Cmd, face: StencilFace, reference: u32);
     fn set_blend_constants(cmd: Self::Cmd, c: [f32; 4]);
     fn set_line_width(cmd: Self::Cmd, w: f32);
+    /// A draw's whole state at once. The default goes through the setters above.
+    fn draw_state(cmd: Self::Cmd, s: &DrawState) {
+        Self::set_viewport(cmd, s.viewport);
+        Self::set_scissor(cmd, s.scissor);
+        Self::set_cull_mode(cmd, s.cull);
+        Self::set_front_face(cmd, s.front);
+        Self::set_topology(cmd, s.topology);
+        Self::set_primitive_restart(cmd, s.restart);
+        Self::set_rasterizer_discard(cmd, false);
+        Self::set_depth_test(cmd, s.depth_test);
+        Self::set_depth_write(cmd, s.depth_write);
+        Self::set_depth_compare(cmd, s.depth_compare);
+        Self::set_depth_bounds_enable(cmd, false);
+        Self::set_stencil_test(cmd, s.stencil_test);
+        for (face, f) in [(StencilFace::Front, &s.faces[0]), (StencilFace::Back, &s.faces[1])] {
+            Self::set_stencil_op(cmd, face, f.fail, f.pass, f.depth_fail, f.compare);
+            Self::set_stencil_reference(cmd, face, f.reference);
+            Self::set_stencil_compare_mask(cmd, face, f.compare_mask);
+            Self::set_stencil_write_mask(cmd, face, f.write_mask);
+        }
+        Self::set_depth_bias_enable(cmd, s.bias.is_some());
+        if let Some([k, c, sl]) = s.bias {
+            Self::set_depth_bias(cmd, k, c, sl);
+        }
+        Self::set_line_width(cmd, 1.0);
+        Self::set_blend_constants(cmd, s.blend);
+    }
 
     fn bind_index_buffer(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, ty: IndexType);
     fn draw(cmd: Self::Cmd, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32);

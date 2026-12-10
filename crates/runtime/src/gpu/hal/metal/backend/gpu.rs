@@ -1674,6 +1674,34 @@ impl GpuBackend for Metal {
     fn set_blend_constants(cmd: Cmd, c: [f32; 4]) {
         rec(cmd).gfx.set(|g| g.blend = c);
     }
+    fn draw_state(cmd: Cmd, s: &crate::gpu::hal::DrawState) {
+        let face = |f: &crate::gpu::hal::StencilFaceState| render::Face {
+            fail: f.fail,
+            pass: f.pass,
+            depth_fail: f.depth_fail,
+            compare: f.compare,
+            read_mask: f.compare_mask as u8,
+            write_mask: f.write_mask as u8,
+        };
+        let mut r = rec(cmd);
+        let g = &mut r.gfx;
+        g.viewport = Some(s.viewport);
+        g.scissor = Some(s.scissor);
+        g.cull = s.cull;
+        g.front = s.front;
+        g.topology = s.topology;
+        g.restart = s.restart;
+        g.discard = false;
+        g.ds = render::DepthStencil { test: s.depth_test, write: s.depth_write, compare: s.depth_compare, stencil: s.stencil_test, faces: [face(&s.faces[0]), face(&s.faces[1])] };
+        g.reference = [s.faces[0].reference, s.faces[1].reference];
+        g.bias_on = s.bias.is_some();
+        if let Some(b) = s.bias {
+            g.bias = b;
+        }
+        g.bounds_on = false;
+        g.blend = s.blend;
+        g.dirty = true;
+    }
     fn set_line_width(_cmd: Cmd, w: f32) {
         if w != 1.0 {
             once!("metal: wide lines ({w}) are not supported; drawn 1 pixel wide");
