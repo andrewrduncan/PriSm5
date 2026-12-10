@@ -5,6 +5,7 @@
 //! - Game: the game folder or its `.zar` archive, checked when chosen (the title and its profile
 //!   when PriSm5 has one, the decrypted executable and libraries, the data folders), kept once it
 //!   passes; what this computer brings.
+//! - Install: the game made an app of this system, with its own icon (`setup_core::install`).
 //! - Settings: the game's defaults for the next start (`setup_core::settings`).
 //! - Saves: the saves, their backups, restore and import (`setup_core::saves`).
 //! - Shaders: the shaders prepared ahead (being moved here from the Windows launcher).
@@ -18,6 +19,7 @@
 
 mod app;
 mod game_page;
+mod install_page;
 mod pages;
 mod saves_page;
 mod settings_page;
@@ -50,12 +52,12 @@ fn main() -> std::process::ExitCode {
             Some("--page") => match args.next().and_then(|p| p.to_str().and_then(app::Page::from_name)) {
                 Some(p) => page = p,
                 None => {
-                    eprintln!("--page needs a page: game, settings, shaders or saves");
+                    eprintln!("--page needs a page: game, install, settings, shaders or saves");
                     return std::process::ExitCode::from(2);
                 }
             },
             _ => {
-                eprintln!("usage: prism5-setup [--check <game folder>] [--shot <file.png>] [--page <game|settings|shaders|saves>] [--version]");
+                eprintln!("usage: prism5-setup [--check <game folder>] [--shot <file.png>] [--page <game|install|settings|shaders|saves>] [--version]");
                 return std::process::ExitCode::from(2);
             }
         }

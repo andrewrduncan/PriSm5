@@ -9,13 +9,14 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Game,
+    Install,
     Settings,
     Shaders,
     Saves,
 }
 
 impl Page {
-    const ALL: [Page; 4] = [Page::Game, Page::Settings, Page::Shaders, Page::Saves];
+    const ALL: [Page; 5] = [Page::Game, Page::Install, Page::Settings, Page::Shaders, Page::Saves];
 
     /// `--page <name>`: the page shown first.
     pub fn from_name(name: &str) -> Option<Page> {
@@ -25,6 +26,7 @@ impl Page {
     fn name(self) -> &'static str {
         match self {
             Page::Game => "Game",
+            Page::Install => "Install",
             Page::Settings => "Settings",
             Page::Shaders => "Shaders",
             Page::Saves => "Saves",
@@ -43,6 +45,7 @@ pub struct App {
     pub game: GamePage,
     pub settings: crate::settings_page::SettingsPage,
     pub saves: crate::saves_page::SavesPage,
+    pub install: crate::install_page::InstallPage,
     pub pc: setup_core::pc::Pc,
     /// One line under the page: what just happened.
     pub status: String,
@@ -60,7 +63,8 @@ impl App {
         let game = GamePage::new(&paths, &cc.egui_ctx);
         let settings = crate::settings_page::SettingsPage::new(&paths);
         let saves = crate::saves_page::SavesPage::new(&paths);
-        App { paths, page, game, settings, saves, pc, status: String::new(), running: None, shot, frames: 0 }
+        let install = crate::install_page::InstallPage::new(&paths);
+        App { paths, page, game, settings, saves, install, pc, status: String::new(), running: None, shot, frames: 0 }
     }
 
     /// The game started from here is running (it owns the settings and saves then).
@@ -68,6 +72,7 @@ impl App {
         self.running.is_some()
     }
 
+    /// Play: the checked game from where it is, with the program beside this app.
     fn play(&mut self) {
         let Some(app_dir) = self.game.checked().and_then(|c| c.app()) else { return };
         let exe = setup_core::launch::game_program(&self.paths);
@@ -75,9 +80,17 @@ impl App {
             self.status = format!("{} was not found next to the setup app.", dsconfig::paths::GAME_EXE);
             return;
         }
-        setup_core::launch::raise_open_files();
         let safe = self.game.safe_mode;
-        match setup_core::launch::command(&self.paths, &app_dir, safe).spawn() {
+        let cmd = setup_core::launch::command(&self.paths, &app_dir, safe);
+        if self.play_command(cmd, if safe { "The game (safe mode)" } else { "The game" }) && safe {
+            self.game.safe_mode = false;
+        }
+    }
+
+    /// Starts the game with `cmd` and follows it until it ends; false when it did not start.
+    pub fn play_command(&mut self, mut cmd: std::process::Command, what: &str) -> bool {
+        setup_core::launch::raise_open_files();
+        match cmd.spawn() {
             Ok(mut child) => {
                 let exit = Arc::new(Mutex::new(None));
                 let (e2, ctx) = (exit.clone(), self.game.ctx.clone());
@@ -87,12 +100,13 @@ impl App {
                     ctx.request_repaint();
                 });
                 self.running = Some(Running { exit });
-                if safe {
-                    self.game.safe_mode = false;
-                }
-                self.status = if safe { "The game runs in safe mode.".into() } else { "The game runs.".into() };
+                self.status = format!("{what} runs.");
+                true
             }
-            Err(e) => self.status = format!("Could not start {}: {e}", exe.display()),
+            Err(e) => {
+                self.status = format!("Could not start {}: {e}", cmd.get_program().to_string_lossy());
+                false
+            }
         }
     }
 
@@ -127,7 +141,7 @@ impl App {
 
     fn take_shot(&mut self, ctx: &egui::Context) {
         // (A few frames after the game's check: the first ones lay the page out.)
-        if self.game.busy() {
+        if self.game.busy() || self.install.measuring() {
             return;
         }
         self.frames += 1;
@@ -151,6 +165,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(s) = self.game.poll() {
+            self.status = s;
+        }
+        if let Some(s) = self.install.poll() {
             self.status = s;
         }
         self.poll_game();
@@ -204,6 +221,10 @@ impl eframe::App for App {
                 if play.clicked() {
                     self.play();
                 }
+                let can_install = self.game.ok() && !self.game.busy();
+                if ui.add_enabled(can_install, egui::Button::new("Install...").min_size(egui::vec2(96.0, 30.0))).on_hover_text("Make the game an app of this system, with its own icon").on_disabled_hover_text("Choose a game that passes its check on the Game page first.").clicked() {
+                    self.page = Page::Install;
+                }
                 if ui.button("Open logs").clicked() {
                     self.open_logs();
                 }
@@ -215,6 +236,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.page {
                 Page::Game => crate::game_page::show(self, ui),
+                Page::Install => crate::install_page::show(self, ui),
                 Page::Settings => crate::settings_page::show(self, ui),
                 Page::Shaders => crate::pages::shaders(self, ui),
                 Page::Saves => crate::saves_page::show(self, ui),
