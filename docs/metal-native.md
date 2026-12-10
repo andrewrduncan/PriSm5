@@ -264,3 +264,25 @@ spent ~28% of its time waiting for a free batch slot.
   (`preparations ahead`). The profile (`sample`) is flat across the per-command path, all of it
   x86 code translated by Rosetta. Contended global locks: the image cache (118k waits, 5.9 s in
   a 2-minute run) is the largest.
+
+### Rosetta's share, and a proposed Stage 5 (native GPU front end)
+
+A microbenchmark of the front end's kinds of work, the same Rust built for x86_64 (Rosetta) and
+arm64 on the M4 Max: hash-map lookups 8.2 vs 5.0 ns, 64-byte copies 1.36 vs 0.86, heap
+allocation and free 32 vs 15, branchy integer code 3.4 vs 1.4; locks, atomics and thread-locals
+equal. So the per-command recording path costs roughly 1.6-2.4x what it would natively, and the
+Metal driver's user-space half (AGX encoders) runs translated too. Allocation is only ~3-5% of
+the recording threads' samples, so trimming it would not change the picture.
+
+Where that leaves a frame (Outpost, 1440p, ~22 fps): GPU busy ~34 ms a frame; the rest is the
+GPU starved by CPU recording. Recording at native speed would make the game GPU-bound, at ~29 fps
+with today's shaders. Beyond that, the shader codegen (Stage 4) is the lever.
+
+Proposed Stage 5: the GPU front end (CPs, recording, the Metal backend) in an arm64 helper
+process; the title stays x86_64 under Rosetta. Guest memory is one shared-memory object mapped
+at the same address in both processes, so command buffers, descriptors and labels need no
+copies. Submissions, flips and the title's few synchronous GPU queries go through a shared-memory
+ring. To settle before building it: write watching (mprotect in the title's process versus
+reads in the helper), the HLE calls that reach into GPU state directly (videoout, the title
+fixes that wait on GPU writes), the x86-only bits in the front end (`_rdtsc`), and crash and
+teardown handling across two processes. This is a large change and needs a go-ahead first.
