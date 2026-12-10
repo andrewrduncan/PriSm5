@@ -59,6 +59,18 @@ Each renderer owns everything below:
 - **Vulkan:** today's code: descriptor sets or push descriptors, layouts, dynamic state,
   pipeline barriers. It moves below the interface unchanged, so its optimisations stay.
 
+### Measured: where recording time goes (2026-12-09, ramparts, `sample` 15 s)
+
+Of the recording threads' busy time (waits excluded), **19% is inside the Metal backend**
+(`hal::metal`, Metal/objc calls included): 24% on `gpu-gfx`, 20-24% on the `gpu-gfx-par*`
+threads, 9-12% on the ACB rings. The other ~80% is the core: `Exec::draw_inner`/`dispatch`
+(descriptor and image resolution, range tracking, the state caches), PM4 handling, shader lookup.
+Part of that core time exists only to feed a Vulkan-shaped interface (push diffing, `dyncache`,
+barrier policy, pass management), so the Vulkan shape costs somewhat over 19%, but the new
+interface by itself cannot remove most recording time. What removes it: the native arm64 process
+(all of it, 1.6-2.4x by the Rosetta microbenchmarks) and descriptors resolved by the GPU (stage D).
+The gfx thread is ~70% busy and waits ~16% in `Cp::wait` (labels).
+
 ### Order of work
 
 - **A. Interface, x86 unchanged.** Define the records; make today's `exec.rs`/`draw.rs` emission
