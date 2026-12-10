@@ -59,4 +59,4 @@ jobs:
           # A folder without the game must fail its check with the player's message.
           if "$exe" --check "$RUNNER_TEMP" > check.txt; then echo "the check passed on an empty folder"; exit 1; fi
           cat check.txt
-          grep -q "No Demon's Souls game files" check.txt
+          grep -q "No PS5 game files" check.txt
