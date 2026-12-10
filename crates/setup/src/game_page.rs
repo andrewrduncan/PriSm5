@@ -141,6 +141,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     });
 
+    // The installed copy, when there is one.
+    if let Some((i, size)) = app.game.checked().and_then(|c| c.id()).and_then(|id| app.install.of(id)).cloned() {
+        ui.add_space(10.0);
+        crate::install_page::installed_box(app, ui, &i, size);
+    }
+
     ui.add_space(14.0);
     ui.label(egui::RichText::new(if cfg!(target_os = "macos") { "This Mac" } else { "This computer" }).strong());
     egui::Frame::group(ui.style()).show(ui, |ui| {

@@ -42,7 +42,7 @@ line). The pages are the Win32 launcher's pages, kept so that players and docs c
    manager). When the game stops with an error, its log's last error lines are shown.
    Next: **Update** beside Play (below).
 
-Today the Game page, Settings, Saves, Play and Open logs work; Shaders shows its folder with
+Today the Game page, Install, Settings, Saves, Play and Open logs work; Shaders shows its folder with
 an Open button. **Settings** (`setup_core::settings`) sets the game's defaults for the
 next start, written to `pcsettings.txt` and `display.txt` as soon as a choice changes (the
 runtime's keys: `Setting_PC_WindowMode`, `RenderScale`, `AntiAliasing`, `UpscaleMode`,
@@ -59,6 +59,31 @@ Win32 launcher's Saves page calls it too) lists the save folder in use and its s
 the backups with why each was made, restores one (the save as it is kept as a backup first),
 imports saves made elsewhere for the checked game (`dsconfig::saves::import`), and opens the
 save, backups and PS5 Saves folders; restore and import wait while the game runs.
+
+## Install
+
+Two main actions: **Play** starts the game from the player's dump where it is; **Install**
+(the bar's Install... and its page) makes the checked game an app of the system
+(`setup_core::install`), at a place recommended per system, per user and without
+administrator rights, which the player can change (another folder, an external disk or drive):
+
+| System | Recommended place | What it makes |
+| --- | --- | --- |
+| macOS | `~/Applications/<Game name>.app` | A bundle: `Contents/Info.plist` (`LSEnvironment` `ROSETTA_ADVERTISE_AVX=1`), `Contents/MacOS/launch` (a script that starts the bundled `prism5 --app ../Resources/game.zar`), `Contents/MacOS/prism5`, `Contents/Resources/game.zar` (or the folder `game`) and `icon.icns` from the game's `sce_sys/icon0.png`. Everything is inside, so dragging the app to the Trash removes it. |
+| Linux | `~/.local/share/PriSm5/Games/<TITLE ID>/` | The game, `prism5`, its `lib/` and `icon.png`; `~/.local/share/applications/prism5-<titleid>.desktop` and `~/.local/share/icons/hicolor/<size>/apps/prism5-<titleid>.png`, so the desktop's app menu lists it (Steam Deck, Bazzite: Steam can add it as a non-Steam game). |
+| Windows | `%LOCALAPPDATA%\Programs\PriSm5\<Game name>\` | The game, `prism5.exe`, its `upscalers\`, `icon.ico` (the icon at 256x256); a Start menu shortcut `PriSm5\<Game name>.lnk` (made through PowerShell's `WScript.Shell`). |
+
+The game goes in as **Compact** (a `.zar` archive, about two thirds of the folder; the
+default) or a **Folder copy**; a game chosen as a `.zar` is copied as it is. The page shows the
+room needed and the free space there, and refuses when it does not fit (1 GB kept free). The
+install is made in `.<name>.installing` beside the target with progress and Cancel, moved into
+place when complete, checked with the game's check, then its menu entry is made; a cancel or a
+failure removes all of it. The dump is only read. The install bundles its own copy of the game's
+program (a later PriSm5 reaches it by installing again). Each install is recorded in the settings
+folder's `installed/<TITLE ID>.txt`; the Game page then shows the installed copy (where, size)
+with Play, Show in Finder/Explorer/Files and Uninstall (after a confirmation: the install and its
+menu entry, never saves). Settings and saves stay in PriSm5's shared folders. Names: the profile's,
+else param.json's title, else the title id, made safe for file names.
 
 ## Code: a new app, the launcher's logic shared
 
