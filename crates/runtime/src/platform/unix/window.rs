@@ -127,7 +127,12 @@ impl State {
             let flips = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed);
             let fps = flips.saturating_sub(self.fps_at.1) as f64 / dt;
             self.fps_at = (std::time::Instant::now(), flips);
-            let _ = self.window.set_title(&format!("{} — {fps:.1} fps", self.title));
+            // With frame generation: the frames shown too (the title's plus the generated ones).
+            static GENERATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let g = crate::gpu::framegen::telemetry()[0];
+            let shown = g.saturating_sub(GENERATED.swap(g, Ordering::Relaxed)) as f64 / dt;
+            let title = if shown > 0.5 { format!("{} — {fps:.1} fps, {:.1} shown with frame generation", self.title, fps + shown) } else { format!("{} — {fps:.1} fps", self.title) };
+            let _ = self.window.set_title(&title);
         }
         for event in self.events.poll_iter() {
             match event {
