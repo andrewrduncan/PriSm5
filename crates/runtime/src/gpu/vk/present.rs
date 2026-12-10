@@ -54,10 +54,9 @@ struct Presenter {
     /// The frame watch (`framewatch`: one-frame flashes), made on first use.
     watch: Option<super::framewatch::Watch>,
     watch_failed: bool,
-    /// The system text box drawn over the frame (`crate::textbox`), made on first use.
-    text_box: Option<TextBox>,
-    /// The performance overlay's picture (`crate::perfhud`), made on first use.
-    perf_box: Option<TextBox>,
+    /// The overlays' images (`crate::overlay`: the system dialogs' box, the performance overlay,
+    /// the Advanced Settings panel), by name, each made on first use.
+    overlays: Vec<(&'static str, Option<TextBox>)>,
     /// The last present's id on this swapchain (`DS_PRESENT_STATS=1`: `waiter`).
     present_id: u64,
     /// The swapchain went through Streamline's proxies (frame generation, `upscale::framegen`):
@@ -196,15 +195,15 @@ pub fn stats_line() -> String {
     )
 }
 
-/// The system text box's image (BGRA8 UNORM), its staging buffers (one per presenter slot) and
-/// the content it holds (the dialog's generation, the frame height and HDR it was drawn for).
+/// An overlay's image (BGRA8 UNORM), its staging buffers (one per presenter slot) and the
+/// content it holds (`overlay::Layer::key`).
 struct TextBox {
     image: vk::Image,
     memory: vk::DeviceMemory,
     w: u32,
     h: u32,
     staging: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)>,
-    key: Option<(u64, u32, bool)>,
+    key: Option<(u64, u64)>,
 }
 
 impl TextBox {
@@ -303,77 +302,52 @@ unsafe fn upload_box(cmd: vk::CommandBuffer, t: &TextBox, slot: usize, px: &[u8]
     }
 }
 
-/// Draws the system text box (the character's name: `hle::libs::ime_dialog`) over the frame in
-/// `dst` (TRANSFER_DST_OPTIMAL), centred across the picture at 38% of its height.
-unsafe fn draw_text_box(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst: vk::Image, picture: (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
-    // A size whose image or staging buffers could not be made, and when: tried again after 2 s,
-    // not every frame.
-    static FAILED: Mutex<Option<((u32, u32), std::time::Instant)>> = Mutex::new(None);
-    // (The text entry's box, or the save list's: `hle::libs::savedata`.)
-    let (generation, content) = crate::hle::libs::ime_dialog::overlay().or_else(crate::hle::libs::savedata::overlay)?;
+/// Draws the overlays (`crate::overlay::layers`: the system dialogs' box, the performance
+/// overlay, the Advanced Settings panel) over the frame in `dst` (TRANSFER_DST_OPTIMAL), each
+/// at 1:1 where the overlay places it; their rectangles (frame generation keeps them as UI).
+/// (Until the panel came, 2026-12-10, this presenter had its own copies of the box's and the
+/// performance overlay's placement; the Metal one drew `overlay::layers` already.)
+unsafe fn draw_layers(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst: vk::Image, picture: (u32, u32, u32, u32)) -> Vec<(u32, u32, u32, u32)> {
+    // A layer and size whose image or staging buffers could not be made, and when: tried again
+    // after 2 s, not every frame.
+    static FAILED: Mutex<Vec<(&'static str, (u32, u32), std::time::Instant)>> = Mutex::new(Vec::new());
     let c = ctx();
-    let (rx, ry, rw, rh) = picture;
-    let (w, h) = crate::textbox::size_for(rh, &content);
-    if w > rw || h > rh || FAILED.lock().is_some_and(|(s, at)| s == (w, h) && at.elapsed() < std::time::Duration::from_secs(2)) {
-        return None;
-    }
-    unsafe {
-        if !ensure_box(&p.fences, slot, &mut p.text_box, w, h, "text box") {
-            if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(s, _)| s != (w, h)) {
-                crate::warn!("text box: no image of {w}x{h} for it (tried again every 2 s)");
+    let mut out = Vec::new();
+    for l in crate::overlay::layers(picture, p.hdr) {
+        let size = (l.w, l.h);
+        if FAILED.lock().iter().any(|(n, s, at)| *n == l.name && *s == size && at.elapsed() < std::time::Duration::from_secs(2)) {
+            continue;
+        }
+        let i = match p.overlays.iter().position(|(n, _)| *n == l.name) {
+            Some(i) => i,
+            None => {
+                p.overlays.push((l.name, None));
+                p.overlays.len() - 1
             }
-            return None;
-        }
-        let hdr = p.hdr;
-        let t = p.text_box.as_mut().unwrap();
-        let key = (generation, rh, hdr);
-        if t.key != Some(key) {
-            let (mut px, _, _) = crate::textbox::render(&content, rh);
-            if hdr {
-                crate::textbox::to_pq(&mut px, 203.0);
+        };
+        unsafe {
+            if !ensure_box(&p.fences, slot, &mut p.overlays[i].1, l.w, l.h, l.name) {
+                let mut f = FAILED.lock();
+                let known = f.iter().any(|(n, s, _)| *n == l.name && *s == size);
+                f.retain(|(n, _, _)| *n != l.name);
+                f.push((l.name, size, std::time::Instant::now()));
+                if !known {
+                    crate::warn!("{}: no image of {}x{} for it (tried again every 2 s)", l.name, l.w, l.h);
+                }
+                continue;
             }
-            upload_box(cmd, t, slot, &px);
-            t.key = Some(key);
-        }
-        // Over the frame just blitted to `dst`.
-        barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        let x = rx + (rw - w) / 2;
-        let y = (ry + rh * 38 / 100).saturating_sub(h / 2).max(ry);
-        blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, w, h), dst, (x, y, w, h));
-        Some((x, y, w, h))
-    }
-}
-
-/// Draws the performance overlay (`crate::perfhud`) in the picture's bottom-right corner (the
-/// HUD keeps its health bar top left, its souls top right and its items bottom left).
-unsafe fn draw_perf(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst: vk::Image, picture: (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
-    static FAILED: Mutex<Option<((u32, u32), std::time::Instant)>> = Mutex::new(None);
-    let (rx, ry, rw, rh) = picture;
-    let pic = crate::perfhud::picture(rh, p.hdr)?;
-    let (w, h) = (pic.w, pic.h);
-    let margin = (rh / 90).max(6);
-    if w + 2 * margin > rw || h + 2 * margin > rh || FAILED.lock().is_some_and(|(s, at)| s == (w, h) && at.elapsed() < std::time::Duration::from_secs(2)) {
-        return None;
-    }
-    let c = ctx();
-    unsafe {
-        if !ensure_box(&p.fences, slot, &mut p.perf_box, w, h, "performance overlay") {
-            if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(s, _)| s != (w, h)) {
-                crate::warn!("performance overlay: no image of {w}x{h} for it (tried again every 2 s)");
+            let t = p.overlays[i].1.as_mut().unwrap();
+            if t.key != Some(l.key) {
+                upload_box(cmd, t, slot, l.px());
+                t.key = Some(l.key);
             }
-            return None;
+            barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            let at = (l.x, l.y, l.w, l.h);
+            blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, l.w, l.h), dst, at);
+            out.push(at);
         }
-        let t = p.perf_box.as_mut().unwrap();
-        let key = (pic.generation, pic.frame, false);
-        if t.key != Some(key) {
-            upload_box(cmd, t, slot, &pic.px);
-            t.key = Some(key);
-        }
-        barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        let at = (rx + rw - margin - w, ry + rh - margin - h, w, h);
-        blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, w, h), dst, at);
-        Some(at)
     }
+    out
 }
 
 unsafe impl Send for Presenter {}
@@ -1098,8 +1072,7 @@ pub fn init(title: &str) -> Result<(), String> {
             want_hdr: false,
             watch: None,
             watch_failed: false,
-            text_box: None,
-            perf_box: None,
+            overlays: Vec::new(),
             present_id: 0,
             proxy: None,
             failing: 0,
@@ -1332,11 +1305,9 @@ pub fn present(src: Source) -> bool {
                 w.record(cmd, f, from, from_layout, fw, fh);
             }
         }
-        // The system text box (the character's name) over the frame.
-        let mut boxes = Vec::new();
-        boxes.extend(draw_text_box(p, cmd, f, dst, (rx, ry, rw, rh)));
-        // The performance overlay (a PC setting) in the picture's corner.
-        boxes.extend(draw_perf(p, cmd, f, dst, (rx, ry, rw, rh)));
+        // The overlays over the frame: the system text box (the character's name), the
+        // performance overlay (a PC setting) in the picture's corner, the Advanced Settings panel.
+        let boxes = draw_layers(p, cmd, f, dst, (rx, ry, rw, rh));
         // Frame generation's frame without the HUD and the HUD's alpha for this frame, at the
         // window's size, the boxes as UI (`upscale::framegen::present_ui`).
         if let Some(fg) = buffer.filter(|_| crate::gpu::upscale::framegen::active()).and_then(crate::gpu::upscale::framegen::frame_of) {

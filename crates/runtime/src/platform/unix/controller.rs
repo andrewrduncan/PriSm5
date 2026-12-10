@@ -47,6 +47,8 @@ pub fn publish(connected: bool, buttons: &HashSet<Button>, axes: &HashMap<Axis, 
         (Button::Back, 0x20),
         (Button::Touchpad, 0x20), // DualSense touchpad click uses the shared View binding.
         (Button::Start, 0x10),
+        // (The PS / Guide button: the port's Advanced Settings panel, never the game's.)
+        (Button::Guide, crate::panel::XINPUT_GUIDE),
         (Button::DPadUp, 1),
         (Button::DPadDown, 2),
         (Button::DPadLeft, 4),

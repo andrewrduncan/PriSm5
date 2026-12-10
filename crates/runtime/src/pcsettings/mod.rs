@@ -98,7 +98,7 @@ pub fn items() -> Vec<Item> {
         Item {
             id: s("WindowMode"),
             label: s("Window Mode"),
-            tooltip: s("A window or fullscreen. Alt+Enter switches too."),
+            tooltip: s("A window or fullscreen. F11, Alt+Enter, Ctrl+F or Cmd+F on a Mac switch too."),
             kind: ItemKind::Choice(vec![s("Windowed"), s("Borderless Fullscreen"), s("Fullscreen")], 0),
         },
         Item {
@@ -110,19 +110,19 @@ pub fn items() -> Vec<Item> {
         Item {
             id: s("RenderScale"),
             label: s("Render Scale"),
-            tooltip: s("Lower runs faster, higher looks sharper. With DLSS, FSR or XeSS, Upscaling sets it instead."),
+            tooltip: s("Lower runs faster, higher looks sharper. With an upscaler (DLSS, FSR, XeSS or MetalFX), Upscaling sets it instead."),
             kind: ItemKind::Choice(std::iter::once(s("Visual Mode")).chain(RENDER_SCALES.iter().map(|p| format!("{p}%"))).collect(), 0),
         },
         Item {
             id: s("AntiAliasing"),
             label: s("Anti-Aliasing / Upscaler"),
-            tooltip: s("The game's TAA, or DLSS, FSR or XeSS in its place."),
+            tooltip: s("The game's TAA, or an upscaler in its place: DLSS, FSR or XeSS on Windows, MetalFX on a Mac."),
             kind: ItemKind::AntiAliasing,
         },
         Item {
             id: s("UpscaleMode"),
             label: s("Upscaling"),
-            tooltip: s("How far below the screen's resolution DLSS, FSR or XeSS render. Performance runs faster, Quality looks sharper."),
+            tooltip: s("How far below the screen's resolution the upscaler renders. Performance runs faster, Quality looks sharper."),
             kind: ItemKind::Choice(vec![s("Native AA"), s("Quality"), s("Balanced"), s("Performance"), s("Ultra Performance")], 1),
         },
         Item {
@@ -249,6 +249,83 @@ pub fn graphics_items() -> Vec<Item> {
     return items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::gpu::upscale::framegen::enabled()).collect();
     #[cfg(not(windows))]
     items
+}
+
+/// The window's Advanced Settings panel (`crate::panel`): the catalog's settings it offers, in
+/// its order (the owner's list of 2026-12-10: the frame rate limit, the render size, the output,
+/// the upscaler and its mode, sharpening). The game's own settings and the key and button
+/// bindings are not in it. `panel_items` takes these from the catalog and keeps those this
+/// platform has (`panel_offers`).
+pub const PANEL_IDS: [&str; 9] = ["FrameRateLimit", "RenderScale", "WindowMode", "Monitor", "Resolution", "RefreshRate", "AntiAliasing", "UpscaleMode", "Sharpness"];
+
+/// The platforms the panel tells apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Platform {
+    Windows,
+    Linux,
+    MacOS,
+}
+
+impl Platform {
+    pub const fn this() -> Self {
+        if cfg!(windows) {
+            Platform::Windows
+        } else if cfg!(target_os = "macos") {
+            Platform::MacOS
+        } else {
+            Platform::Linux
+        }
+    }
+}
+
+/// What this session has that the panel's choices depend on: an upscaler ready beyond the
+/// game's TAA (DLSS, FSR, XeSS or MetalFX) and the monitor's lists (Windows' exclusive mode).
+#[derive(Clone, Copy, Debug)]
+pub struct PanelHost {
+    pub platform: Platform,
+    pub upscaler: bool,
+}
+
+impl PanelHost {
+    pub fn now() -> Self {
+        PanelHost { platform: Platform::this(), upscaler: aa_list().iter().any(|(c, _)| *c >= AA_DLSS) }
+    }
+}
+
+/// Whether the panel offers the setting `id` of options `options` on `host`: the monitor,
+/// fullscreen resolution and refresh rate only on Windows (the only window with an exclusive
+/// mode and a monitor choice) and only with more than one choice; the Upscaling mode only with
+/// an upscaler ready (Linux has none yet).
+pub fn panel_offers(id: &str, options: usize, host: PanelHost) -> bool {
+    match id {
+        "Monitor" | "Resolution" | "RefreshRate" => host.platform == Platform::Windows && options > 1,
+        "UpscaleMode" => host.upscaler,
+        _ => true,
+    }
+}
+
+/// How many of a setting's options (a prefix) the panel offers on `platform`: macOS's and
+/// Linux's window has windowed and borderless fullscreen, not Windows' exclusive mode
+/// (`platform::unix::window::set_window_mode`).
+pub fn panel_option_count(id: &str, options: usize, platform: Platform) -> usize {
+    match (id, platform) {
+        ("WindowMode", Platform::MacOS | Platform::Linux) => options.min(2),
+        _ => options,
+    }
+}
+
+/// The panel's settings on this platform, in `PANEL_IDS` order, from the catalog.
+pub fn panel_items() -> Vec<Item> {
+    let host = PanelHost::now();
+    let mut all: Vec<Item> = items().into_iter().chain(graphics_items()).collect();
+    PANEL_IDS
+        .iter()
+        .filter_map(|id| {
+            let item = all.swap_remove(all.iter().position(|i| i.id == *id)?);
+            let n = item.options().len();
+            (matches!(item.kind, ItemKind::Slider { .. }) || panel_offers(id, n, host)).then_some(item)
+        })
+        .collect()
 }
 
 /// Geometry Detail's tessellation per option (density, fade-out start, smallest edge): None for

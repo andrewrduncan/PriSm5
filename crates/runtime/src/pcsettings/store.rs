@@ -161,7 +161,19 @@ pub fn set_value(name: &str, bits: u32) -> bool {
     set(super::setting_hash(name), bits)
 }
 
+/// Counts the changes to the values (the window's panel shows the values anew when it moves:
+/// a change made elsewhere, such as F11's window mode or the control channel's `pcset`).
+pub static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn set(hash: u32, bits: u32) -> bool {
+    let done = set_inner(hash, bits);
+    if done {
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    done
+}
+
+fn set_inner(hash: u32, bits: u32) -> bool {
     let mut g = STORE.lock();
     let Some(s) = g.as_mut() else { return false };
     let Some(d) = s.defs.get(&hash).cloned() else { return false };

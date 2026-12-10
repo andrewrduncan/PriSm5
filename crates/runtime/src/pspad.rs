@@ -5,8 +5,9 @@
 //! Their input reports are put in XInput's layout (`Gamepad`: Cross A, Circle B, Square X,
 //! Triangle Y, L1 / R1 the shoulders, L2 / R2 the triggers' travel, Options Menu, the touch pad's
 //! click View, the sticks in XInput's range), so the pad layer (`input`) maps them as it maps an
-//! Xbox pad and merges every controller into the game's one pad. Create / Share, PS and mute
-//! reach nothing, as on the PS5. Layouts:
+//! Xbox pad and merges every controller into the game's one pad. Create / Share and mute reach
+//! nothing, as on the PS5; PS opens the port's Advanced Settings panel (`panel`), never the
+//! game. Layouts:
 //!   DUALSHOCK 4: report 0x01 over USB, and over Bluetooth until a program writes to it; then
 //!     0x11 with the same data 2 bytes later. Data: left X, left Y, right X, right Y (0-255,
 //!     128 the centre, Y down), the d-pad (low 4 bits: 0 up, clockwise to 7, 8 none) with Square
@@ -57,6 +58,8 @@ pub const BUTTON_A: u16 = 0x1000;
 pub const BUTTON_B: u16 = 0x2000;
 pub const BUTTON_X: u16 = 0x4000;
 pub const BUTTON_Y: u16 = 0x8000;
+/// The PS button (XInputGetStateEx's Guide bit): it opens the port's Advanced Settings panel.
+pub const GUIDE: u16 = crate::panel::XINPUT_GUIDE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Model {
@@ -149,6 +152,9 @@ pub fn parse_report(model: Model, bluetooth: bool, r: &[u8]) -> Option<Gamepad> 
     }
     if b2 & 0x02 != 0 {
         w |= BACK; // the touch pad's click
+    }
+    if b2 & 0x01 != 0 {
+        w |= GUIDE; // the PS button: the port's Advanced Settings panel (`panel`), never the game's
     }
     // The first touch point (contact byte: bit 7 set when no finger is on the pad; then X in 12
     // bits: the low 8, then 4 in the next byte's low half): the DualSense's full layout at data
@@ -767,7 +773,7 @@ mod tests {
         // Cross with the d-pad up, L1, Options, the touch pad's click; Create and PS pressed too.
         let r = ds_usb([0, 255, 128, 128], 200, 10, [0x20, 0x01 | 0x10 | 0x20, 0x01 | 0x02]);
         let p = parse_report(Model::DualSense, false, &r).unwrap();
-        assert_eq!(p.buttons, BUTTON_A | DPAD_UP | LEFT_SHOULDER | START | BACK);
+        assert_eq!(p.buttons, BUTTON_A | DPAD_UP | LEFT_SHOULDER | START | BACK | GUIDE);
         assert_eq!((p.lt, p.rt), (200, 10));
         assert_eq!((p.lx, p.ly), (-32768, -32768));
         assert_eq!((p.rx, p.ry), (128, -129));

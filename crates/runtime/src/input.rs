@@ -587,6 +587,10 @@ fn xinput(st: &mut PadState) -> (u32, i16, i16) {
             phys |= 1 << i;
         }
     }
+    // (The PS / Guide button, for the Advanced Settings panel only: never the game's.)
+    if g.wButtons & crate::panel::XINPUT_GUIDE != 0 {
+        phys |= crate::panel::GUIDE_BIT;
+    }
     // The system text box (the character's name) or the save list: the pad is its alone while
     // it is open (`pad_state`).
     if crate::hle::libs::ime_dialog::active() || crate::hle::libs::savedata::list_active() {
@@ -1344,7 +1348,7 @@ pub fn layout_gen() -> u32 {
 /// Raw mouse look with the mouse captured.
 fn raw_active() -> bool {
     use crate::gpu::window::{CAPTURED, CAPTURE_TEST};
-    raw_mouse_look() && (CAPTURED.load(Relaxed) || CAPTURE_TEST.load(Relaxed))
+    raw_mouse_look() && (CAPTURED.load(Relaxed) || CAPTURE_TEST.load(Relaxed)) && !crate::panel::active()
 }
 
 /// Mouse motion waits for the gameplay camera (`camhook`).
@@ -1520,7 +1524,10 @@ pub fn pad_state() -> PadState {
     // press. The save list: Load Game's characters, `hle::libs::savedata`.)
     let ime = crate::hle::libs::ime_dialog::pad_input(phys | script_bits, lx, ly);
     let list = crate::hle::libs::savedata::list_pad_input(phys | script_bits, lx, ly);
-    if ime || list {
+    // (The port's Advanced Settings panel likewise while it is open: `panel`. It also sees the
+    // pad while closed, for the buttons that open it.)
+    let panel = !ime && !list && crate::panel::pad_input(phys | script_bits, lx, ly);
+    if ime || list || panel {
         SCRIPT_KEPT.store(script_bits, Relaxed);
         return PadState::default();
     }

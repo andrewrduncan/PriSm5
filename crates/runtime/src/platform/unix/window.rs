@@ -77,6 +77,11 @@ impl State {
             builder.hidden();
         }
         let window = builder.build().map_err(|e| e.to_string())?;
+        // The app menu's Settings… item (⌘,) opens the Advanced Settings panel.
+        #[cfg(target_os = "macos")]
+        if !hidden {
+            app_menu::install();
+        }
         // The Metal presenter's layer: a Metal view on the window (kept for the process).
         #[cfg(gpu_metal)]
         unsafe {
@@ -233,6 +238,17 @@ impl State {
                         self.swallowed.insert(k);
                         continue;
                     }
+                    // Advanced Settings (`crate::panel`): F2, and ⌘, on macOS (when the app
+                    // menu's Settings… item does not take it first); every key while it is open.
+                    if cfg!(target_os = "macos") && cmd && !ctrl && !alt && k == K::Comma {
+                        if !repeat {
+                            crate::panel::toggle("Cmd+,");
+                        }
+                        continue;
+                    }
+                    if crate::panel::key_down(vk, repeat) {
+                        continue;
+                    }
                     if !repeat && k == K::F1 {
                         self.capture_wanted = !self.capture_wanted;
                         self.cursor.mouse();
@@ -287,6 +303,16 @@ impl State {
                         B::X2 => Some(4),
                         _ => None,
                     };
+                    if crate::panel::active() {
+                        // (The panel's: a click on a row, its arrows or its buttons.)
+                        let (px, py) = pointer_pixels_at(self.input.pointer, self.window.size(), self.window.size_in_pixels());
+                        match mouse_btn {
+                            B::Left => crate::panel::click(px, py, true),
+                            B::Right => crate::panel::click(px, py, false),
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if crate::hle::libs::savedata::list_active() {
                         if let Some(bit @ 0..=1) = index {
                             MOUSE_SWALLOW.fetch_or(1 << bit, Ordering::Relaxed);
@@ -319,6 +345,10 @@ impl State {
                 }
                 Event::MouseWheel { x, y, .. } => {
                     self.cursor.mouse();
+                    if crate::panel::active() {
+                        crate::panel::wheel((y * 120.0) as i32);
+                        continue;
+                    }
                     if crate::hle::libs::savedata::list_active() {
                         crate::input::note_device(crate::input::DEVICE_KBM);
                         crate::hle::libs::savedata::list_wheel((y * 120.0) as i32);
@@ -367,9 +397,16 @@ impl State {
             }
             self.text_active = active;
         }
+        // (The app menu's Settings… item, macOS.)
+        #[cfg(target_os = "macos")]
+        if app_menu::REQUESTED.swap(false, Ordering::Relaxed) {
+            crate::panel::toggle("app menu Settings…");
+        }
+        // (The mouse is free while the Advanced Settings panel is open: it clicks in it.)
         let capture = self.focused
             && self.capture_wanted
             && !active
+            && !crate::panel::active()
             && !crate::pcsettings::pointer::ACTIVE.load(Ordering::Relaxed);
         if CAPTURED.swap(capture, Ordering::Relaxed) != capture {
             self._sdl
@@ -395,7 +432,7 @@ impl State {
             use sdl3::gamepad::{Axis::*, Button::*};
             crate::platform::controller::set_type(pad.r#type());
             if self.active_pad != selected { crate::info!("SDL active gamepad: {:?}, type {:?}, prompt style {}; mapping {:?}", pad.name(), pad.r#type(), crate::platform::controller::prompt_style(), pad.mapping()); }
-            for b in [South, East, West, North, LeftShoulder, RightShoulder, LeftStick, RightStick, Back, Touchpad, Start, DPadUp, DPadDown, DPadLeft, DPadRight] {
+            for b in [South, East, West, North, LeftShoulder, RightShoulder, LeftStick, RightStick, Back, Touchpad, Start, Guide, DPadUp, DPadDown, DPadLeft, DPadRight] {
                 if pad.button(b) { self.input.pad_buttons.insert(b); }
             }
             for a in [LeftX, LeftY, RightX, RightY, TriggerLeft, TriggerRight] { self.input.pad_axes.insert(a, pad.axis(a)); }
@@ -899,5 +936,79 @@ pub mod placement {
             assert_eq!(super::parse("10 20 1280"), None);
             assert_eq!(super::parse("a b c d e"), None);
         }
+    }
+}
+
+/// macOS: the app menu's Settings… item (⌘,; SDL's own menu has it as a disabled
+/// "Preferences…") opens and closes the Advanced Settings panel (`crate::panel`), through a
+/// small Objective-C target whose action sets `REQUESTED` (taken by the window's poll).
+#[cfg(target_os = "macos")]
+mod app_menu {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, NSObject, Sel};
+    use objc2::{ClassType, msg_send, sel};
+    use objc2_foundation::NSString;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C-unwind" fn open_settings(_this: *mut NSObject, _cmd: Sel, _sender: *mut AnyObject) {
+        REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    /// Puts the item in the app menu (on the main thread, after SDL made the menus).
+    pub fn install() {
+        let Some(mut builder) = ClassBuilder::new(c"PriSm5SettingsTarget", NSObject::class()) else {
+            crate::warn!("app menu: no Settings… item (the target class exists already)");
+            return;
+        };
+        unsafe { builder.add_method(sel!(openSettings:), open_settings as extern "C-unwind" fn(*mut NSObject, Sel, *mut AnyObject)) };
+        let class = builder.register();
+        unsafe {
+            let Some(app_class) = AnyClass::get(c"NSApplication") else { return };
+            let app: *mut AnyObject = msg_send![app_class, sharedApplication];
+            let main: *mut AnyObject = if app.is_null() { std::ptr::null_mut() } else { msg_send![app, mainMenu] };
+            if main.is_null() {
+                crate::warn!("app menu: no main menu for the Settings… item");
+                return;
+            }
+            let first: *mut AnyObject = msg_send![main, itemAtIndex: 0isize];
+            let menu: *mut AnyObject = if first.is_null() { std::ptr::null_mut() } else { msg_send![first, submenu] };
+            if menu.is_null() {
+                crate::warn!("app menu: no app menu for the Settings… item");
+                return;
+            }
+            // (The target lives for the process: a menu item does not retain its target.)
+            let target: Retained<AnyObject> = msg_send![class, new];
+            let target = Retained::into_raw(target);
+            let title = NSString::from_str("Settings\u{2026}");
+            let comma = NSString::from_str(",");
+            // SDL's "Preferences…" (⌘,, no action) becomes Settings…; else one is added.
+            let n: isize = msg_send![menu, numberOfItems];
+            let mut item: *mut AnyObject = std::ptr::null_mut();
+            for i in 0..n {
+                let it: *mut AnyObject = msg_send![menu, itemAtIndex: i];
+                if it.is_null() {
+                    continue;
+                }
+                let key: *mut NSString = msg_send![it, keyEquivalent];
+                if !key.is_null() && (*key).to_string() == "," {
+                    item = it;
+                    break;
+                }
+            }
+            if item.is_null() {
+                let class_item = AnyClass::get(c"NSMenuItem").unwrap();
+                let alloc: *mut AnyObject = msg_send![class_item, alloc];
+                let made: *mut AnyObject = msg_send![alloc, initWithTitle: &*title, action: sel!(openSettings:), keyEquivalent: &*comma];
+                let _: () = msg_send![menu, insertItem: made, atIndex: n.min(2)];
+                item = made;
+            }
+            let _: () = msg_send![item, setTitle: &*title];
+            let _: () = msg_send![item, setTarget: target];
+            let _: () = msg_send![item, setAction: sel!(openSettings:)];
+            let _: () = msg_send![item, setEnabled: true];
+        }
+        crate::info!("app menu: Settings… (Cmd+,) opens the Advanced Settings panel");
     }
 }

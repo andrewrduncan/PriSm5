@@ -1,9 +1,10 @@
 //! What the port draws over the game's picture, for the presenters: the system dialogs the PS5
 //! itself would show (the text entry, `hle::libs::ime_dialog`; the save list,
-//! `hle::libs::savedata`) and the performance overlay (`perfhud`). Each is an opaque picture
+//! `hle::libs::savedata`), the performance overlay (`perfhud`) and the port's Advanced Settings
+//! panel (`panel`). Each is an opaque picture
 //! (top-down BGRA8, display values; PQ values for HDR10 frames) placed in the picture as shown.
-//! The Metal presenter draws these; the Vulkan one still has its own copies of the same placement
-//! (`gpu::vk::present`'s `draw_text_box`, `draw_perf`), to move onto this.
+//! Both presenters draw these (`gpu::hal::metal::present`, `gpu::vk::present`'s `draw_layers`),
+//! in order, each at 1:1.
 
 use std::sync::{Arc, Mutex};
 
@@ -101,6 +102,15 @@ pub fn layers(picture: (u32, u32, u32, u32), hdr: bool) -> Vec<Layer> {
                 px: Pixels::Perf(pic),
             });
         }
+    }
+    // The Advanced Settings panel, centred over the picture, over the rest.
+    if let Some(p) = crate::panel::picture(rw, rh, hdr)
+        && p.w <= rw
+        && p.h <= rh
+    {
+        let (x, y) = (rx + (rw - p.w) / 2, ry + (rh - p.h) / 2);
+        crate::panel::placed(x, y);
+        out.push(Layer { name: "panel", key: p.key, w: p.w, h: p.h, px: Pixels::Box(p.px), x, y });
     }
     out
 }
