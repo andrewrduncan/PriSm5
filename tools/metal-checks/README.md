@@ -18,6 +18,11 @@ depends on (docs/gpu-backends.md). Build and run with the Xcode command line too
   mesh stage for lists, strips, fans, 16/32-bit indices, first-index/vertex offsets and instancing.
   On an M4 Max: identical coverage in all 9 cases, per-vertex values within 1.1e-5 (relative) of
   the hardware's interpolation, the passed-through parameter bit-identical.
+- `queue_overlap.swift`: whether two `MTL4CommandQueue`s overlap barriered dispatch chains
+  (docs/design/async-compute.md 5.3). On an M4 Max two queues are 1.1-1.45x *slower* than one
+  ordered queue for narrow chains, 0.64x for a wide chain beside a narrow one, ~1.0x when both
+  fill the GPU; two command buffers of one commit on one queue, with no barrier between, overlap
+  almost perfectly (0.51x narrow).
 - `argument_buffer_layout.swift`: where argument buffer members live when the CPU writes the buffer
   directly (GPU addresses, `gpuResourceID`s). On an M4 Max: in declaration order, packed 8 bytes
   per descriptor; the `[[id(n)]]` values do not set offsets.

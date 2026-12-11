@@ -7278,6 +7278,10 @@ pub fn request_label_submit(a: u64) {
         f.store(true, Ordering::SeqCst);
     }
 }
+/// Whether a batch not yet submitted writes the label at `a` GPU-side (`DS_CRITPATH`).
+pub fn label_unsubmitted(a: u64) -> bool {
+    UNSUBMITTED_LABELS.lock().as_ref().is_some_and(|m| m.contains_key(&(a & !7)))
+}
 /// Resident shadows: bindings that reused one, read-only bindings served
 /// from one, merges, and merges forced before an in-place use.
 static SHADOWS_REUSED: AtomicU64 = AtomicU64::new(0);
@@ -23758,6 +23762,7 @@ pub fn status() -> String {
         + &draw::prep_repeat_line()
         + &draw::batch_line()
         + &super::xwait::status()
+        + &super::xwait::critpath_status()
         + &super::resident::owned_line()
         + &mm_place_line()
         + &super::lodstats::status()
