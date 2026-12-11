@@ -14305,17 +14305,29 @@ pub static AT_PROBE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// thread reads that guest range as fast as it can (one core) and logs each change it sees
 /// (`mem poll` lines: the words that changed, old and new, the flip queued and the time), at most
 /// 4,000 changes, for 180 s: the title's writes of a range the GPU reads live, even brief ones.
+/// Several ranges, comma-separated: a thread (a core) each.
 pub fn start_mem_poll() {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some((addr, len)) = std::env::var("DS_MEM_POLL").ok().and_then(|v| {
-        let (a, b) = v.split_once(':')?;
-        Some((u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()? & !3, b.trim().parse::<u64>().ok()?.clamp(4, 4096) & !3))
-    }) else {
-        return;
-    };
-    if STARTED.swap(true, Ordering::SeqCst) {
+    let ranges: Vec<(u64, u64)> = std::env::var("DS_MEM_POLL")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .filter_map(|r| {
+                    let (a, b) = r.split_once(':')?;
+                    Some((u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()? & !3, b.trim().parse::<u64>().ok()?.clamp(4, 4096) & !3))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if ranges.is_empty() || STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    for (addr, len) in ranges {
+        mem_poll(addr, len);
+    }
+}
+
+fn mem_poll(addr: u64, len: u64) {
     let _ = std::thread::Builder::new().name("mem-poll".into()).spawn(move || {
         let n = (len / 4) as usize;
         let read = |out: &mut Vec<u32>| -> bool {
