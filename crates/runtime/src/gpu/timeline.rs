@@ -302,6 +302,20 @@ fn gpu_on(track: &str, begin: u64, end: u64, name: impl FnOnce() -> String) {
 /// recording ends and the file is written on a thread of its own.
 pub fn flipped(n: u64) {
     if !on() {
+        // (`DS_TIMELINE_AT=<flip>:<flips>`: a timeline of that many flips from that flip on, without
+        // the control socket.)
+        static AT: OnceLock<Option<(u64, u32)>> = OnceLock::new();
+        if let Some((at, flips)) = *AT.get_or_init(|| {
+            let v = std::env::var("DS_TIMELINE_AT").ok()?;
+            let (a, b) = v.split_once(':')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        }) {
+            if n == at {
+                if let Err(e) = start(flips) {
+                    crate::warn!("timeline at flip {n}: {e}");
+                }
+            }
+        }
         return;
     }
     let t = now();
