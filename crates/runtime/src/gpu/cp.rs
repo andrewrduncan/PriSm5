@@ -1857,8 +1857,8 @@ fn label_event(queue: &str, kind: u8, addr: u64, value: u64, reference: u64, pac
     if kind == b'W' && !WAITED.lock().as_ref().is_some_and(|w| w.contains(&a)) {
         return;
     }
-    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let us = T0.get_or_init(Instant::now).elapsed().as_micros() as u64;
+    // (The log's clock: the label events line up with logged CPU-side events.)
+    let us = (crate::log::elapsed_ms() * 1000.0) as u64;
     let mut g = LABEL_LOG.lock();
     if g.len() >= LABEL_LOG_CAP {
         g.pop_front();

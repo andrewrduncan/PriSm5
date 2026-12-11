@@ -235,9 +235,18 @@ fn run() -> Result<(), String> {
     // `DS_TRACE_HLE=1` (diagnosis): every HLE call logged with its arguments (and the log at the
     // debug level), as the Windows build's trace flag; `DS_LENIENT_IMPORTS=1`: an unimplemented
     // import returns 0 with a warning instead of ending the run (bring-up of a new title).
-    if std::env::var("DS_TRACE_HLE").ok().as_deref() == Some("1") {
-        log::LEVEL.store(log::Level::Debug as u8, std::sync::atomic::Ordering::Relaxed);
-        log::TRACE_HLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    // `DS_TRACE_HLE=<name>,<name>...`: only the calls whose names contain one of them (case
+    // ignored), at the info level (a wait or a submission among the title's other calls).
+    match std::env::var("DS_TRACE_HLE").ok().as_deref() {
+        Some("1") => {
+            log::LEVEL.store(log::Level::Debug as u8, std::sync::atomic::Ordering::Relaxed);
+            log::TRACE_HLE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(v) if !v.is_empty() && v != "0" => {
+            hle::set_trace_filter(v);
+            log::TRACE_HLE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        _ => {}
     }
     if std::env::var("DS_LENIENT_IMPORTS").ok().as_deref() == Some("1") {
         hle::LENIENT_IMPORTS.store(true, std::sync::atomic::Ordering::Relaxed);

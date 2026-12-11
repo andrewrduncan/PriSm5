@@ -113,7 +113,22 @@ impl<T> ArgFmt for *mut T {
 }
 
 pub fn trace_call(name: &str, args: &[String]) {
-    crate::log::write(crate::log::Level::Debug, format_args!("hle {}({})", name, args.join(", ")));
+    match TRACE_FILTER.get() {
+        Some(names) => {
+            if names.iter().any(|n| name.to_ascii_lowercase().contains(n.as_str())) {
+                crate::log::write(crate::log::Level::Info, format_args!("hle {}({})", name, args.join(", ")));
+            }
+        }
+        None => crate::log::write(crate::log::Level::Debug, format_args!("hle {}({})", name, args.join(", "))),
+    }
+}
+
+/// `DS_TRACE_HLE=<name>,...`: the traced calls' name parts, lower case (none: every call).
+static TRACE_FILTER: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Traces only the HLE calls whose names contain one of `list`'s comma-separated parts.
+pub fn set_trace_filter(list: &str) {
+    let _ = TRACE_FILTER.set(list.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect());
 }
 
 // ---------------------------------------------------------------------------
