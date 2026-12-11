@@ -38,7 +38,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 190] = [
+    static ALL: [Tunable; 191] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -234,6 +234,7 @@ pub mod tune {
         Tunable { name: "tick_lead", env: "DS_TICK_LEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fast_read", env: "DS_FAST_READ", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -538,6 +539,16 @@ pub mod tune {
     #[inline]
     pub fn span_cache() -> bool {
         get(31) != 0
+    }
+
+    /// The shader-input reader's cheaper reads (`Reader::read_into`, `Reader::u32`): a
+    /// span hit checked inline, and forwarding consulted only for reads inside the span
+    /// its entries lie in, by a memo kept for one preparation (`forward::Memo`: the same
+    /// answers as asking every time). 0: as before (for A/B). `DS_FAST_READ=2` also
+    /// checks every memo answer against the full path (diagnostics).
+    #[inline]
+    pub fn fast_read() -> u64 {
+        get(190)
     }
 
     /// Dispatches of the title's fill kernel over a whole range are buffer
