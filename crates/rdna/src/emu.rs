@@ -154,7 +154,7 @@ fn bfe(x: u32, off: u32, w: u32, signed: bool) -> u32 {
     }
 }
 
-fn half_to_f32(h: u16) -> f32 {
+pub(crate) fn half_to_f32(h: u16) -> f32 {
     let s = ((h >> 15) & 1) as u32;
     let e = ((h >> 10) & 0x1F) as i32;
     let m = (h & 0x3FF) as u32;
@@ -179,7 +179,7 @@ fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits_)
 }
 
-fn f32_to_half(x: f32) -> u16 {
+pub(crate) fn f32_to_half(x: f32) -> u16 {
     // Round to nearest even.
     let b = x.to_bits();
     let s = ((b >> 16) & 0x8000) as u16;
@@ -211,6 +211,29 @@ fn f32_to_half(x: f32) -> u16 {
         r += 1;
     }
     s | r as u16
+}
+
+/// f32 -> f16 rounding toward zero (v_cvt_pkrtz_f16_f32): finite values past
+/// the half range give the largest finite half, never infinity.
+pub fn f32_to_half_rtz(x: f32) -> u16 {
+    let b = x.to_bits();
+    let s = ((b >> 16) & 0x8000) as u16;
+    let e = ((b >> 23) & 0xFF) as i32;
+    let m = b & 0x7F_FFFF;
+    if e == 0xFF {
+        return s | 0x7C00 | if m != 0 { 0x200 } else { 0 };
+    }
+    let e2 = e - 127 + 15;
+    if e2 >= 31 {
+        return s | 0x7BFF;
+    }
+    if e2 <= 0 {
+        if e2 < -10 {
+            return s;
+        }
+        return s | ((m | 0x80_0000) >> (14 - e2) as u32) as u16;
+    }
+    s | (((e2 as u32) << 10) | (m >> 13)) as u16
 }
 
 /// Register value of a raw format component.
@@ -1569,14 +1592,7 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_cvt_f32_ubyte3" => u((us(0)? >> 24) as f32),
                 "v_cvt_f16_f32" => f32_to_half(fs(0)?) as u32,
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
-                "v_cvt_pkrtz_f16_f32" => {
-                    // Round toward zero.
-                    let h = |x: f32| -> u32 {
-                        let r = f32_to_half(x);
-                        if (half_to_f32(r) as f64).abs() > (x as f64).abs() && r & 0x3FF != 0 { (r - 1) as u32 } else { r as u32 }
-                    };
-                    h(fs(0)?) | (h(fs(1)?) << 16)
-                }
+                "v_cvt_pkrtz_f16_f32" => f32_to_half_rtz(fs(0)?) as u32 | ((f32_to_half_rtz(fs(1)?) as u32) << 16),
                 "v_cvt_pk_i16_i32" => {
                     let s = |x: u32| (x as i32).clamp(-32768, 32767) as u32 & 0xFFFF;
                     s(us(0)?) | (s(us(1)?) << 16)

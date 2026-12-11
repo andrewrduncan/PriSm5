@@ -1357,9 +1357,7 @@ fn pack_component(tr: &mut T, v: Word, bits_: u32, num: Num) -> R<Word> {
             32 => v,
             16 => {
                 let x = tr.to_f(v)?;
-                let z = tr.f(0.0);
-                let vv = e(tr.b.composite_construct(tr.t.v2f, None, [x, z]))?;
-                tr.glsl1(u, GLOp::PackHalf2x16, vv)?
+                super::alu::f_to_half_sat(tr, x)?
             }
             _ => {
                 tr.warn(format!("float buffer store component of {bits_} bits unsupported"));
@@ -1478,8 +1476,7 @@ fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word], r: usize
         let us = e(tr.b.convert_f_to_u(u, None, x))?;
         let ss = e(tr.b.convert_f_to_s(i32t, None, x))?;
         let ss = tr.to_u(ss)?;
-        let hv = e(tr.b.composite_construct(tr.t.v2f, None, [x, f0]))?;
-        let h = tr.glsl1(u, GLOp::PackHalf2x16, hv)?;
+        let h = super::alu::f_to_half_sat(tr, x)?;
         let is16 = e(tr.b.i_equal(bt, None, wk, k16))?;
         let fl = e(tr.b.select(u, None, is16, h, v))?;
         // By the class (0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5
@@ -2775,7 +2772,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     }
                     let x = e(tr.b.composite_extract(comp_ty, None, res, [c]))?;
                     let h = match class {
-                        NumClass::Float => super::alu::f_to_half(tr, x)?,
+                        NumClass::Float => super::alu::f_to_half_sat(tr, x)?,
                         _ => {
                             let xu = tr.to_u(x)?;
                             let m = tr.u(0xFFFF);
