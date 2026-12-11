@@ -43,8 +43,12 @@ const E_NO_SUPPORT_FORMAT: i32 = 0x8046_0019u32 as i32;
 const E_NO_SUPPORT_GLYPH: i32 = 0x8046_0042u32 as i32;
 const E_NO_SUPPORT_SURFACE: i32 = 0x8046_0050u32 as i32;
 
-const FORM_HORIZONTAL: u32 = 0x11;
-const FORM_VERTICAL: u32 = 0x12;
+/// Writing forms. All three are horizontal: the pen moves along x on one
+/// baseline. 0x10 is the default form: a string made from it takes the
+/// direction of its first strong character (0x11 right to left, else 0x12).
+const FORM_DEFAULT: u32 = 0x10;
+const FORM_RTL: u32 = 0x11;
+const FORM_LTR: u32 = 0x12;
 
 /// Text source: start, end (0: NUL-terminated), current, parser, its
 /// object, default font; the first word keeps our magic and writing form.
@@ -681,7 +685,6 @@ unsafe fn render_glyph(font: u64, code: u32, surf: u64, x: f32, y: f32, metrics:
 
 static RTL: AtomicBool = AtomicBool::new(false);
 static COMPLEX: AtomicBool = AtomicBool::new(false);
-static VERTICAL: AtomicBool = AtomicBool::new(false);
 static PARSE_ERRORS: AtomicU32 = AtomicU32::new(0);
 
 sysv! {
@@ -690,7 +693,7 @@ sysv! {
             return E_INVALID_PARAMETER;
         }
         std::ptr::write_bytes(source as *mut u8, 0, 0x60);
-        wr64(source + src::SYS, (FORM_HORIZONTAL as u64) << 32 | src::MAGIC as u64);
+        wr64(source + src::SYS, (FORM_DEFAULT as u64) << 32 | src::MAGIC as u64);
         wr64(source + src::START, text);
         wr64(source + src::END, if size != 0 { text + size as u64 } else { 0 });
         wr64(source + src::CURRENT, text);
@@ -719,7 +722,7 @@ sysv! {
         if !source_ok(source) {
             return E_INVALID_TEXT_SOURCE;
         }
-        if !(form as u32 == FORM_HORIZONTAL || form as u32 == FORM_VERTICAL) {
+        if !matches!(form as u32, FORM_DEFAULT | FORM_RTL | FORM_LTR) {
             return E_INVALID_PARAMETER;
         }
         wr32(source + src::SYS + 4, form as u32);
@@ -745,10 +748,7 @@ sysv! {
                 None => {}
             }
         }
-        let form = rd32(source + src::SYS + 4);
-        if form == FORM_VERTICAL {
-            once(&VERTICAL, || "vertical text: laid out top to bottom with horizontal glyph metrics".into());
-        }
+        let form = string_form(rd32(source + src::SYS + 4), chars.iter().map(|c| c.code));
         let h = with(|s| {
             let n = chars.len() as u64;
             let base = if n > 0 { s.pool.alloc(n * ch::SIZE) } else { 0 };
@@ -867,6 +867,33 @@ sysv! {
 
 unsafe fn source_ok(source: u64) -> bool {
     source != 0 && unsafe { rd32(source + src::SYS) } == src::MAGIC
+}
+
+/// The form a string takes from its source's form: 0x11 and 0x12 are kept;
+/// the default form (0x10) becomes the direction of the first strong
+/// character (0x11 right to left, 0x12 left to right, 0x12 with none).
+/// LRM and RLM are strong; text inside an isolate (up to its PDI) is
+/// skipped; embeddings and overrides are not strong.
+fn string_form(source_form: u32, codes: impl Iterator<Item = u32>) -> u32 {
+    if source_form != FORM_DEFAULT {
+        return source_form;
+    }
+    let mut isolates = 0u32;
+    for c in codes {
+        match c {
+            0x2066..=0x2068 => isolates += 1,
+            0x2069 => isolates = isolates.saturating_sub(1),
+            _ if isolates > 0 => {}
+            0x200e => return FORM_LTR,
+            0x200f => return FORM_RTL,
+            _ => match fr::strong_direction(c) {
+                Some(true) => return FORM_RTL,
+                Some(false) => return FORM_LTR,
+                None => {}
+            },
+        }
+    }
+    FORM_LTR
 }
 
 /// Line and paragraph breaks and the end of text: the parser stops there.
@@ -1009,14 +1036,15 @@ sysv! {
             wr64(w + wr::STEP_CHAR, 0);
             return 0;
         }
-        let vertical = rd32(w + wr::MAGIC + 4) == FORM_VERTICAL;
         let (code, font) = (rd32(cur + ch::CODE), rd64(cur + ch::FONT));
         let (m, layout) = with(|s| match s.font(font) {
             Some(f) => (glyph_metrics(f, code), Some(f.chain.layout(&f.render_style()))),
             None => (Metrics::default(), None),
         });
         let (px, py) = (rdf(w + wr::PEN), rdf(w + wr::PEN + 4));
-        let (ax, ay) = if vertical { (0.0, -m.v_advance) } else { (m.advance, 0.0) };
+        // Every form is horizontal: the pen moves along x and stays on the
+        // baseline; the step keeps the glyph's own metrics.
+        let (ax, ay) = (m.advance, 0.0);
         let step = w + wr::STEP;
         std::ptr::write_bytes(step as *mut u8, 0, 0x48);
         wrf(step, px);
@@ -1037,7 +1065,7 @@ sysv! {
         wrf(mt + 4, rdf(mt + 4) + ay);
         if let Some(l) = layout {
             let (top, bottom) = (-l.ascent, -l.descent);
-            let (left, right) = if vertical { (-m.advance / 2.0, m.advance / 2.0) } else { (px.min(px + ax), px.max(px + ax)) };
+            let (left, right) = (px.min(px + ax), px.max(px + ax));
             if any {
                 wrf(mt + 8, rdf(mt + 8).min(top));
                 wrf(mt + 0xc, rdf(mt + 0xc).max(bottom - py));
@@ -1139,9 +1167,8 @@ sysv! {
     /// title's `user` pointer, handed back in its render step.
     fn sceFontWritingLineWritesOrder(h: u64, flags: u64, metrics: u64, user: u64) -> i32 {
         let o = if metrics != 0 {
-            let vertical = with(|s| s.line(h).map(|l| l.form == FORM_VERTICAL)).unwrap_or(false);
             Order {
-                advance: if vertical { -rdf(metrics + 4) } else { rdf(metrics) },
+                advance: rdf(metrics),
                 top: rdf(metrics + 8),
                 bottom: rdf(metrics + 0xc),
                 measured: true,
@@ -1154,13 +1181,12 @@ sysv! {
     }
 
     /// The line's ordering space: its start and end along the line (end
-    /// past start horizontally, below it vertically, y up), and the room
-    /// for adjustment (none).
+    /// past start, along x), and the room for adjustment (none).
     fn sceFontWritingLineGetOrderingSpace(h: u64, start: *mut f32, adjust: *mut f32, spaces: *mut f32, end: *mut f32) -> i32 {
-        let Some((vertical, length)) = with(|s| s.line(h).map(|l| (l.form == FORM_VERTICAL, l.orders.iter().map(|o| o.advance).sum::<f32>()))) else {
+        let Some(length) = with(|s| s.line(h).map(|l| l.orders.iter().map(|o| o.advance).sum::<f32>())) else {
             return E_INVALID_WRITING;
         };
-        for (p, v) in [(start, 0.0), (adjust, 0.0), (spaces, 0.0), (end, if vertical { -length } else { length })] {
+        for (p, v) in [(start, 0.0), (adjust, 0.0), (spaces, 0.0), (end, length)] {
             if !p.is_null() {
                 p.write_unaligned(v);
             }
@@ -1181,9 +1207,8 @@ sysv! {
             let o = l.orders[l.next];
             l.next += 1;
             let step = l.step;
-            let vertical = l.form == FORM_VERTICAL;
             std::ptr::write_bytes(step as *mut u8, 0, 0x30);
-            let (x, y, ax, ay) = if vertical { (0.0, pos, 0.0, o.advance) } else { (pos, 0.0, o.advance, 0.0) };
+            let (x, y, ax, ay) = (pos, 0.0, o.advance, 0.0);
             wrf(step, x);
             wrf(step + 4, y);
             wrf(step + 8, ax);
@@ -1203,7 +1228,7 @@ sysv! {
             let top = measured.iter().map(|o| o.top).fold(f32::MAX, f32::min);
             let bottom = measured.iter().map(|o| o.bottom).fold(f32::MIN, f32::max);
             let (top, bottom) = if measured.is_empty() { (0.0, 0.0) } else { (top, bottom) };
-            if l.form == FORM_VERTICAL { [0.0, length, top, bottom, 0.0, 0.0] } else { [length, 0.0, top, bottom, 0.0, length] }
+            [length, 0.0, top, bottom, 0.0, length]
         })) else {
             return E_INVALID_WRITING;
         };
@@ -1450,6 +1475,71 @@ mod tests {
 
             assert_eq!(sceFontCloseFont(f), OK);
             assert_eq!(sceFontCloseFont(f), E_INVALID_FONT_HANDLE);
+        }
+    }
+
+    #[test]
+    fn writing_forms_are_horizontal() {
+        assert_eq!(string_form(FORM_DEFAULT, "Hi".chars().map(|c| c as u32)), FORM_LTR);
+        assert_eq!(string_form(FORM_DEFAULT, "12 שלום".chars().map(|c| c as u32)), FORM_RTL);
+        assert_eq!(string_form(FORM_DEFAULT, "123 !".chars().map(|c| c as u32)), FORM_LTR);
+        assert_eq!(string_form(FORM_DEFAULT, "\u{200f}abc".chars().map(|c| c as u32)), FORM_RTL);
+        assert_eq!(string_form(FORM_DEFAULT, "\u{2067}abc\u{2069}ب".chars().map(|c| c as u32)), FORM_RTL);
+        assert_eq!(string_form(FORM_RTL, "abc".chars().map(|c| c as u32)), FORM_RTL);
+        assert_eq!(string_form(FORM_LTR, "ب".chars().map(|c| c as u32)), FORM_LTR);
+        unsafe {
+            let l = lib();
+            let mut f = out();
+            assert_eq!(sceFontOpenFontSet(l, 0x18070044, 0, 0, &mut f), OK);
+            assert_eq!(sceFontSetScalePixel(f, 20.0, 20.0), OK);
+            let text = b"Ab";
+            for form in [None, Some(FORM_DEFAULT), Some(FORM_RTL), Some(FORM_LTR)] {
+                let mut source = [0u64; 12];
+                let sp = source.as_mut_ptr() as u64;
+                assert_eq!(sceFontTextSourceInit(sp, text.as_ptr() as u64, text.len() as u32, 0, 0), OK);
+                if let Some(form) = form {
+                    assert_eq!(sceFontTextSourceSetWritingForm(sp, form as i32), OK);
+                }
+                assert_eq!(sceFontTextSourceSetDefaultFont(sp, f), OK);
+                let mut st = out();
+                assert_eq!(sceFontCreateString(0, sp, 0, &mut st), OK);
+                let want = if form == Some(FORM_RTL) { FORM_RTL } else { FORM_LTR };
+                assert_eq!(sceFontStringGetWritingForm(st) as u32, want);
+                let mut n = 0u32;
+                let first = sceFontStringRefersTextCharacters(st, &mut n);
+                let mut w = [0u8; 0x100];
+                let wp = w.as_mut_ptr() as u64;
+                assert_eq!(sceFontWritingInit(wp, st, first), OK);
+                // Both glyphs on one baseline, the pen moving right by the advance.
+                let s1 = sceFontWritingRefersRenderStep(wp);
+                let (x1, y1, ax1, ay1) = (rdf(s1), rdf(s1 + 4), rdf(s1 + 8), rdf(s1 + 0xc));
+                assert_eq!((x1, y1, ay1), (0.0, 0.0, 0.0));
+                assert!(ax1 > 5.0);
+                let s2 = sceFontWritingRefersRenderStep(wp);
+                assert_eq!((rdf(s2), rdf(s2 + 4), rdf(s2 + 0xc)), (ax1, 0.0, 0.0));
+                assert_eq!((rdf(s2 + 0x20), rdf(s2 + 0x24)), (ax1, 0.0));
+                // The step keeps the glyph's own metrics (width, height).
+                assert!(rdf(s2 + 0x28) > 1.0 && rdf(s2 + 0x2c) > 1.0);
+                assert_eq!(sceFontDestroyString(&mut st), OK);
+            }
+            let mut source = [0u64; 12];
+            let sp = source.as_mut_ptr() as u64;
+            assert_eq!(sceFontTextSourceInit(sp, text.as_ptr() as u64, 2, 0, 0), OK);
+            assert_eq!(sceFontTextSourceSetWritingForm(sp, 0x13), E_INVALID_PARAMETER);
+            // A line in form 0x12 runs along x.
+            let mut line = out();
+            assert_eq!(sceFontCreateWritingLine(0, FORM_LTR as i32, 0, &mut line), OK);
+            let wm = [7.0f32, 0.0, -10.0, 3.0, 0.0, 7.0];
+            assert_eq!(sceFontWritingLineWritesOrder(line, 0, wm.as_ptr() as u64, 1), OK);
+            assert_eq!(sceFontWritingLineWritesOrder(line, 0, wm.as_ptr() as u64, 2), OK);
+            sceFontWritingLineRefersRenderStep(line);
+            let r2 = sceFontWritingLineRefersRenderStep(line);
+            assert_eq!((rdf(r2), rdf(r2 + 4), rdf(r2 + 8), rdf(r2 + 0xc)), (7.0, 0.0, 7.0, 0.0));
+            let mut lm = [0f32; 6];
+            assert_eq!(sceFontWritingLineGetRenderMetrics(line, lm.as_mut_ptr() as u64), OK);
+            assert_eq!(lm, [14.0, 0.0, -10.0, 3.0, 0.0, 14.0]);
+            assert_eq!(sceFontDestroyWritingLine(&mut line), OK);
+            assert_eq!(sceFontCloseFont(f), OK);
         }
     }
 
