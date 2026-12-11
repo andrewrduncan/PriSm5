@@ -734,6 +734,9 @@ fn store_dwords(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> R<()> {
 
 /// Loads `nbytes` (1..=4) little-endian bytes at an arbitrary byte address.
 fn load_bytes(tr: &mut T, var: Word, addr: Word, nbytes: u32) -> R<Word> {
+    if super::funnel_loads() {
+        return load_bytes_funnel(tr, var, addr, nbytes);
+    }
     let u = tr.t.u32;
     let two = tr.u(2);
     let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
@@ -750,6 +753,45 @@ fn load_bytes(tr: &mut T, var: Word, addr: Word, nbytes: u32) -> R<Word> {
     let sh = e(tr.b.shift_left_logical(u, None, sub, k3))?;
     let shifted = e(tr.b.shift_right_logical(tr.t.u64, None, wide, sh))?;
     let r = e(tr.b.u_convert(u, None, shifted))?;
+    if nbytes >= 4 {
+        return Ok(r);
+    }
+    let m = tr.u((1u32 << (nbytes * 8)) - 1);
+    e(tr.b.bitwise_and(u, None, r, m))
+}
+
+/// `load_bytes` with 32-bit shifts (`DS_FUNNEL_LOADS=1`): the dword at the address, and the
+/// next one only when the bytes reach into it; `(lo >> s) | (hi << (32 - s))` for a shift `s`
+/// of 8, 16 or 24 bits is the low dword of the pair shifted right by `s`, as before.
+fn load_bytes_funnel(tr: &mut T, var: Word, addr: Word, nbytes: u32) -> R<Word> {
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let two = tr.u(2);
+    let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+    let lo = load_dword(tr, var, idx)?;
+    let k3 = tr.u(3);
+    let sub = e(tr.b.bitwise_and(u, None, addr, k3))?;
+    let sh = e(tr.b.shift_left_logical(u, None, sub, k3))?;
+    let lo_sh = e(tr.b.shift_right_logical(u, None, lo, sh))?;
+    // The bytes reach the next dword: sub + nbytes > 4.
+    let room = tr.u(4 - nbytes.min(4));
+    let spill = e(tr.b.u_greater_than(bt, None, sub, room))?;
+    let start = tr.current_label()?;
+    let (merge, two_b) = (tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(spill, two_b, merge, []))?;
+    e(tr.b.begin_block(Some(two_b)))?;
+    let one = tr.u(1);
+    let idx1 = e(tr.b.i_add(u, None, idx, one))?;
+    let hi = load_dword(tr, var, idx1)?;
+    let k32 = tr.u(32);
+    let back = e(tr.b.i_sub(u, None, k32, sh))?;
+    let hi_sh = e(tr.b.shift_left_logical(u, None, hi, back))?;
+    let both = e(tr.b.bitwise_or(u, None, lo_sh, hi_sh))?;
+    let two_end = tr.current_label()?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    let r = e(tr.b.phi(u, None, [(both, two_end), (lo_sh, start)]))?;
     if nbytes >= 4 {
         return Ok(r);
     }

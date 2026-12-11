@@ -583,3 +583,74 @@ fn residency_batches_and_commits() {
     flush_new_images();
 }
 
+
+/// `DS_LANE_FAST=ballot` and `DS_FUNNEL_LOADS=1` (rdna::translate) against the forms they replace,
+/// as Metal runs them: a wave64 ballot over a 64-invocation group from one simd ballot shifted
+/// to the simdgroup's first local index (where `li - lane` is the same in its invocations) and
+/// from the OR reductions; the low dword of a dword pair shifted right by 0-24 bits with one
+/// 64-bit shift and with 32-bit shifts. Every invocation writes both; they must agree.
+#[test]
+fn lane_fast_forms_agree() {
+    let src = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void k(device uint* g [[buffer(0)]], uint li [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint grp [[threadgroup_position_in_grid]]) {
+    threadgroup atomic_uint slot[2];
+    if (li < 2u) atomic_store_explicit(&slot[li], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint seed = g[grp * 64u + li];
+    bool c = (seed & 1u) != 0u;
+    uint bit = c ? (1u << (li & 31u)) : 0u;
+    uint lo_part = li < 32u ? bit : 0u, hi_part = li < 32u ? 0u : bit;
+    uint s_lo = simd_or(lo_part), s_hi = simd_or(hi_part);
+    if (simd_is_first()) { atomic_fetch_or_explicit(&slot[0], s_lo, memory_order_relaxed); atomic_fetch_or_explicit(&slot[1], s_hi, memory_order_relaxed); }
+    uint base = li - lane;
+    bool same = simd_all(simd_broadcast_first(base) == base);
+    uint f_lo = 0u, f_hi = 0u;
+    if (same) {
+        ulong b = (ulong)(simd_vote::vote_t)simd_ballot(c);
+        ulong m = b << (base & 63u);
+        f_lo = uint(m); f_hi = uint(m >> 32);
+    }
+    uint out = 64u * 1024u + (grp * 64u + li) * 8u;
+    g[out + 0] = s_lo; g[out + 1] = s_hi; g[out + 2] = f_lo; g[out + 3] = f_hi; g[out + 4] = same ? 1u : 0u;
+    uint lo = seed * 2654435761u, hi = seed ^ 0x9e3779b9u, sh = (seed >> 3) & 24u;
+    uint wide = uint((as_type<ulong>(uint2(lo, hi))) >> ulong(sh));
+    uint fun = sh == 0u ? lo : ((lo >> sh) | (hi << (32u - sh)));
+    g[out + 5] = wide; g[out + 6] = fun;
+}"#;
+    let ps = kernel(src, "k");
+    let groups = 64usize;
+    let words = 64 * 1024 + groups * 64 * 8;
+    let b = Metal::create_buffer((words * 4) as u64, BufUsage::STORAGE | BufUsage::ADDRESS, Placement::Host).expect("buffer");
+    let g = unsafe { std::slice::from_raw_parts_mut(b.ptr as *mut u32, words) };
+    let mut x = 0x1234_5678u32;
+    for w in g.iter_mut().take(groups * 64) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *w = x;
+    }
+    let t = table(1, 0);
+    unsafe { t.setAddress_atIndex(b.address, 0) };
+    run(
+        |_| {},
+        |enc| {
+            enc.setComputePipelineState(&ps);
+            enc.setArgumentTable(Some(&t));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: groups, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+        },
+    );
+    let mut fast = 0;
+    for i in 0..groups * 64 {
+        let o = &g[64 * 1024 + i * 8..64 * 1024 + i * 8 + 8];
+        if o[4] == 1 {
+            fast += 1;
+            assert_eq!((o[2], o[3]), (o[0], o[1]), "ballot of invocation {i}");
+        }
+        assert_eq!(o[5], o[6], "funnel shift of invocation {i}");
+    }
+    // (The reductions' halves per simdgroup: each simdgroup holds only its own lanes' bits.)
+    assert_eq!(fast, groups * 64, "simdgroups of consecutive local indices");
+    Metal::destroy_buffer(b);
+    flush_new_images();
+}

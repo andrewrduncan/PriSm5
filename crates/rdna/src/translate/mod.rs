@@ -1164,6 +1164,12 @@ pub(crate) struct T<'a> {
     /// and this invocation's ballot counter (mod 3).
     pub vote: Option<Word>,
     pub vote_ctr: Option<Word>,
+    /// `DS_LANE_FAST=actmask`: the subgroup ballot of the invocations present, for the block it
+    /// was made in (function, block).
+    pub present: Option<((usize, usize), Word)>,
+    /// `DS_LANE_FAST=xchg`: the last wave64 lane exchange (`wave_read`): the pc after its
+    /// v_readlane, its VGPR, the block, and the slot's offset.
+    pub last_xchg: Option<(u32, u32, (usize, usize), Word)>,
     /// Sync blocks (see the module documentation) and the dispatcher steps
     /// of the current round.
     pub sync_starts: Vec<u32>,
@@ -1856,13 +1862,33 @@ impl<'a> T<'a> {
         self.b.capability(Capability::GroupNonUniformShuffle);
         self.b.capability(Capability::GroupNonUniformBallot);
         let sg = self.u(spirv::Scope::Subgroup as u32);
-        let t = self.bool_c(true);
-        let ballot = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, t))?;
+        let ballot = self.present_ballot()?;
         let live = e(self.b.group_non_uniform_ballot_bit_extract(self.t.bool_, None, sg, ballot, src))?;
         let x = e(self.b.group_non_uniform_shuffle(self.t.u32, None, sg, v, src))?;
         let z = self.u(0);
         let x = e(self.b.select(self.t.u32, None, live, x, z))?;
         Ok((x, live))
+    }
+
+    /// The subgroup ballot of the invocations present (`true`): once a block with
+    /// `DS_LANE_FAST=actmask` (the same invocations run all of a block), else each time.
+    fn present_ballot(&mut self) -> R<Word> {
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let here = self.b.selected_function().zip(self.b.selected_block());
+        let fast = lane_fast("actmask");
+        if fast {
+            if let (Some((at, w)), Some(h)) = (self.present, here) {
+                if at == h {
+                    return Ok(w);
+                }
+            }
+        }
+        let t = self.bool_c(true);
+        let w = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, t))?;
+        if fast {
+            self.present = here.map(|h| (h, w));
+        }
+        Ok(w)
     }
 
     /// Lane fetch that also requires the source lane's EXEC bit.
@@ -1873,7 +1899,14 @@ impl<'a> T<'a> {
         let one = self.u(1);
         let z = self.u(0);
         let exb = e(self.b.select(u, None, act, one, z))?;
-        let (sex, _) = self.lane_fetch(exb, src)?;
+        let sex = if lane_fast("actmask") {
+            // (The source's presence is `live` already: an absent one reads 0 either way.)
+            let sg = self.u(spirv::Scope::Subgroup as u32);
+            let s = e(self.b.group_non_uniform_shuffle(u, None, sg, exb, src))?;
+            e(self.b.select(u, None, live, s, z))?
+        } else {
+            self.lane_fetch(exb, src)?.0
+        };
         let act = e(self.b.i_not_equal(self.t.bool_, None, sex, z))?;
         let ok_ = e(self.b.logical_and(self.t.bool_, None, live, act))?;
         let x = e(self.b.select(u, None, ok_, x, z))?;
@@ -1901,6 +1934,28 @@ impl<'a> T<'a> {
             return Ok(self.lane_fetch(v, l)?.0);
         }
         let li = self.local_index.unwrap();
+        // (`DS_LANE_FAST=xchg`: a v_readlane right after one of the same VGPR, in the same block,
+        // reads the slot that one filled: the VGPR has not changed, no exchange came between.)
+        let here = self.b.selected_function().zip(self.b.selected_block());
+        let src_vgpr = (ins.base_name() == Some("v_readlane_b32") && ins.src(0) >= crate::OP_VGPR0).then(|| (ins.src(0) - crate::OP_VGPR0) as u32);
+        let fast = lane_fast("xchg");
+        if fast {
+            if let (Some((next, vg, at, off)), Some(sv), Some(h)) = (self.last_xchg, src_vgpr, here) {
+                if next == ins.pc && vg == sv && at == h {
+                    self.last_xchg = Some((ins.pc + 4 * ins.len as u32, sv, h, off));
+                    let xchg = self.xchg.ok_or("lane exchange reuse without its array")?;
+                    let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
+                    let m = self.u(!63);
+                    let base = e(self.b.bitwise_and(u, None, li, m))?;
+                    let k63 = self.u(63);
+                    let l = e(self.b.bitwise_and(u, None, lane, k63))?;
+                    let idx = e(self.b.i_add(u, None, base, l))?;
+                    let idx = e(self.b.i_add(u, None, off, idx))?;
+                    let src = e(self.b.access_chain(p_wg, None, xchg, [idx]))?;
+                    return e(self.b.load(u, None, src, None, []));
+                }
+            }
+        }
         let xchg = match self.xchg {
             Some(x) => x,
             None => {
@@ -1924,6 +1979,10 @@ impl<'a> T<'a> {
         let off = match off {
             Some(o) => o,
             None => self.u(0),
+        };
+        self.last_xchg = match (fast, src_vgpr, here) {
+            (true, Some(sv), Some(h)) => Some((ins.pc + 4 * ins.len as u32, sv, h, off)),
+            _ => None,
         };
         let at = e(self.b.i_add(u, None, off, li))?;
         let mine = e(self.b.access_chain(p_wg, None, xchg, [at]))?;
@@ -2132,6 +2191,37 @@ impl<'a> T<'a> {
         Ok(())
     }
 
+    /// The vote slot after `k` (0, 1, 2 in turn: the counter starts at 0 and only these step it).
+    fn ring_next(&mut self, k: Word) -> R<Word> {
+        let u = self.t.u32;
+        let one = self.u(1);
+        let kn = e(self.b.i_add(u, None, k, one))?;
+        if lane_fast("ring") {
+            let two = self.u(2);
+            let z = self.u(0);
+            let wrap = e(self.b.i_equal(self.t.bool_, None, k, two))?;
+            return e(self.b.select(u, None, wrap, z, kn));
+        }
+        let three = self.u(3);
+        e(self.b.u_mod(u, None, kn, three))
+    }
+
+    /// The vote slot before `k` ((k + 2) mod 3).
+    fn ring_prev(&mut self, k: Word) -> R<Word> {
+        let u = self.t.u32;
+        let two = self.u(2);
+        if lane_fast("ring") {
+            let one = self.u(1);
+            let z = self.u(0);
+            let first = e(self.b.i_equal(self.t.bool_, None, k, z))?;
+            let km = e(self.b.i_sub(u, None, k, one))?;
+            return e(self.b.select(u, None, first, two, km));
+        }
+        let three = self.u(3);
+        let old = e(self.b.i_add(u, None, k, two))?;
+        e(self.b.u_mod(u, None, old, three))
+    }
+
     /// Ballot of a per-lane condition over the workgroup (lockstep mode: the
     /// workgroup is one wave): (lo, hi) lane masks. Each subgroup ORs its
     /// lanes' bits of either half and one of its invocations adds them to a
@@ -2147,9 +2237,8 @@ impl<'a> T<'a> {
         let k = e(self.b.load(u, None, ctr, None, []))?;
         let one = self.u(1);
         let two = self.u(2);
-        let three = self.u(3);
-        let kn = e(self.b.i_add(u, None, k, one))?;
-        let kn = e(self.b.u_mod(u, None, kn, three))?;
+        let _three = self.u(3);
+        let kn = self.ring_next(k)?;
         ok(self.b.store(ctr, kn, None, []))?;
         let base = e(self.b.i_mul(u, None, k, two))?;
         let k31 = self.u(31);
@@ -2164,8 +2253,13 @@ impl<'a> T<'a> {
         self.b.capability(Capability::GroupNonUniform);
         self.b.capability(Capability::GroupNonUniformArithmetic);
         let sg = self.u(spirv::Scope::Subgroup as u32);
-        let lo_sum = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, lo_part, None))?;
-        let hi_sum = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_part, None))?;
+        let (lo_sum, hi_sum) = if lane_fast("ballot") {
+            self.subgroup_wave_bits(c, li, lo_part, hi_part)?
+        } else {
+            let lo_sum = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, lo_part, None))?;
+            let hi_sum = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_part, None))?;
+            (lo_sum, hi_sum)
+        };
         let elected = e(self.b.group_non_uniform_elect(self.t.bool_, None, sg))?;
         let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
         self.guarded(elected, &mut |tr| {
@@ -2184,8 +2278,7 @@ impl<'a> T<'a> {
         let base1 = e(self.b.i_add(u, None, base, one))?;
         let p = e(self.b.access_chain(p_wg, None, vote, [base1]))?;
         let hi = e(self.b.load(u, None, p, None, []))?;
-        let old = e(self.b.i_add(u, None, k, two))?;
-        let old = e(self.b.u_mod(u, None, old, three))?;
+        let old = self.ring_prev(k)?;
         let old = e(self.b.i_mul(u, None, old, two))?;
         let first = e(self.b.i_equal(self.t.bool_, None, li, z))?;
         self.guarded(first, &mut |tr| {
@@ -2195,6 +2288,48 @@ impl<'a> T<'a> {
             let p = e(tr.b.access_chain(p_wg, None, vote, [old1]))?;
             ok(tr.b.store(p, z, None, []))
         })?;
+        Ok((lo, hi))
+    }
+
+    /// The subgroup's lanes' bits of a wave ballot (`DS_LANE_FAST=ballot`): where the subgroup's
+    /// invocations are consecutive local indices (`li` minus the subgroup index the same in
+    /// all of them, which every device so far gives), its subgroup ballot of `c` shifted to the
+    /// first one's local index; otherwise the OR reductions of `lo_part` and `hi_part` as before.
+    /// The same bits either way: invocation `base + i` holds ballot bit `i`, and its own bit is
+    /// `1 << (base + i)` of the wave mask.
+    fn subgroup_wave_bits(&mut self, c: Word, li: Word, lo_part: Word, hi_part: Word) -> R<(Word, Word)> {
+        let u = self.t.u32;
+        let bt = self.t.bool_;
+        self.b.capability(Capability::GroupNonUniformVote);
+        self.b.capability(Capability::GroupNonUniformBallot);
+        self.b.capability(Capability::Int64);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let sid = self.subgroup_lane()?;
+        let base = e(self.b.i_sub(u, None, li, sid))?;
+        let same = e(self.b.group_non_uniform_all_equal(bt, None, sg, base))?;
+        let (merge, fast_b, slow_b) = (self.b.id(), self.b.id(), self.b.id());
+        ok(self.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(self.b.branch_conditional(same, fast_b, slow_b, []))?;
+        e(self.b.begin_block(Some(fast_b)))?;
+        let bal = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, c))?;
+        let bx = e(self.b.composite_extract(u, None, bal, [0]))?;
+        let by = e(self.b.composite_extract(u, None, bal, [1]))?;
+        let v = e(self.b.composite_construct(self.t.v2u, None, [bx, by]))?;
+        let wide = e(self.b.bitcast(self.t.u64, None, v))?;
+        let k63 = self.u(63);
+        let sh = e(self.b.bitwise_and(u, None, base, k63))?;
+        let m = e(self.b.shift_left_logical(self.t.u64, None, wide, sh))?;
+        let mv = e(self.b.bitcast(self.t.v2u, None, m))?;
+        let f_lo = e(self.b.composite_extract(u, None, mv, [0]))?;
+        let f_hi = e(self.b.composite_extract(u, None, mv, [1]))?;
+        ok(self.b.branch(merge))?;
+        e(self.b.begin_block(Some(slow_b)))?;
+        let s_lo = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, lo_part, None))?;
+        let s_hi = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_part, None))?;
+        ok(self.b.branch(merge))?;
+        e(self.b.begin_block(Some(merge)))?;
+        let lo = e(self.b.phi(u, None, [(f_lo, fast_b), (s_lo, slow_b)]))?;
+        let hi = e(self.b.phi(u, None, [(f_hi, fast_b), (s_hi, slow_b)]))?;
         Ok((lo, hi))
     }
 
@@ -2208,9 +2343,8 @@ impl<'a> T<'a> {
         let k = e(self.b.load(u, None, ctr, None, []))?;
         let one = self.u(1);
         let two = self.u(2);
-        let three = self.u(3);
-        let kn = e(self.b.i_add(u, None, k, one))?;
-        let kn = e(self.b.u_mod(u, None, kn, three))?;
+        let _three = self.u(3);
+        let kn = self.ring_next(k)?;
         ok(self.b.store(ctr, kn, None, []))?;
         let idx = e(self.b.i_mul(u, None, k, two))?;
         let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
@@ -2233,8 +2367,7 @@ impl<'a> T<'a> {
         self.workgroup_barrier()?;
         let p = e(self.b.access_chain(p_wg, None, vote, [idx]))?;
         let x = e(self.b.load(u, None, p, None, []))?;
-        let old = e(self.b.i_add(u, None, k, two))?;
-        let old = e(self.b.u_mod(u, None, old, three))?;
+        let old = self.ring_prev(k)?;
         let old = e(self.b.i_mul(u, None, old, two))?;
         let z = self.u(0);
         let first = e(self.b.i_equal(self.t.bool_, None, li, z))?;
@@ -2979,6 +3112,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         rt_word3: None,
         vote: None,
         vote_ctr: None,
+        present: None,
+        last_xchg: None,
         sync_starts: Vec::new(),
         sync_steps: None,
         lds_state: 0,
@@ -3951,6 +4086,31 @@ fn exec_masked(ins: &Inst) -> bool {
 /// sorting cast two such votes per step (FINDINGS.md 2026-10-30).
 /// `DS_MASKED_SKIP=0` (diagnosis): every lane-dependent branch of lockstep
 /// mode decided by a vote, as before 2026-10-30.
+/// `DS_LANE_FAST`: exact cheaper forms of lockstep mode's lane emulation (each gives what the
+/// form it replaces gives, bit for bit). `1` or `all`: every one; else a list (`,` or `;`) of
+/// `ballot` (wave ballots from one subgroup ballot where the subgroup's invocations are
+/// consecutive, checked as it runs; the OR reductions otherwise), `xchg` (a v_readlane right
+/// after one of the same VGPR reads the exchange slot already filled: no store, no barrier),
+/// `actmask` (one subgroup ballot of the invocations present a block, and DPP/lane fetches of
+/// the source lane's EXEC bit test its presence once), `ring` (the vote slots' counter steps
+/// without a modulo). Unset: as before.
+pub(crate) fn lane_fast(what: &str) -> bool {
+    static V: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match V.get_or_init(|| std::env::var("DS_LANE_FAST").ok()).as_deref() {
+        None | Some("0") | Some("") => false,
+        Some("1") | Some("all") => true,
+        Some(l) => l.split([',', ';']).any(|x| x.trim() == what),
+    }
+}
+
+/// `DS_FUNNEL_LOADS=1`: unaligned byte loads (`mem::load_bytes`) shift two dwords with 32-bit
+/// shifts instead of a 64-bit one, and load the second only when the bytes reach into it (the
+/// same value, bit for bit). Unset: as before.
+pub(crate) fn funnel_loads() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_FUNNEL_LOADS").ok().as_deref() == Some("1"))
+}
+
 pub(crate) fn masked_skip_on() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *W.get_or_init(|| std::env::var("DS_MASKED_SKIP").ok().as_deref() != Some("0"))
