@@ -245,6 +245,9 @@ pub fn repeat_ends_line() -> String {
 
 pub struct Cp {
     pub name: String,
+    /// The event id of this queue's end-of-pipe interrupts: 0 for graphics,
+    /// the queue id for a compute queue (`eop_source`).
+    pub eop_source: u32,
     /// Outcome of the last draw (frame captures; no allocation per draw).
     pub last_draw: std::borrow::Cow<'static, str>,
     /// `DS_ARGS_CHECK`: the address and words the indirect draw being executed read.
@@ -2528,6 +2531,7 @@ impl Cp {
     pub fn new(name: &str, compute: bool) -> Cp {
         Cp {
             name: name.to_string(),
+            eop_source: eop_source(name),
             last_draw: std::borrow::Cow::Borrowed(""),
             args_checked: None,
             repeat_ok: false,
@@ -7638,6 +7642,7 @@ impl Cp {
             self.fence_pending = false;
             return;
         }
+        let source = self.eop_source;
         let seq = self.effect(
             true,
             write.then_some((a, 8)),
@@ -7653,7 +7658,7 @@ impl Cp {
                 // Not for a replayed frame (`gpu::replay`): the title is held.
                 if int_sel != 0 && int_sel != 3 && !super::replay::replaying() {
                     EOP_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
-                    crate::hle::libs::agcdriver::raise_eop(ctx);
+                    crate::hle::libs::agcdriver::raise_eop(ctx, source);
                 }
             }),
         );
@@ -8488,3 +8493,24 @@ fn gds_write(off: u64, v: u32) {
     unsafe { (super::exec::gds_ptr().add(o as usize) as *mut u32).write_volatile(v) }
 }
 
+/// The end-of-pipe event id of the queue a command processor named `name`
+/// runs (or works for): 0 for graphics ("gpu-gfx"), the queue id for a
+/// compute queue ("gpu-acb0x48": 0x48), as titles add them with
+/// `sceAgcDriverAddEqEvent`.
+fn eop_source(name: &str) -> u32 {
+    name.strip_prefix("gpu-acb0x")
+        .map(|r| r.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""))
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod eop_tests {
+    #[test]
+    fn eop_source_by_queue() {
+        assert_eq!(super::eop_source("gpu-gfx"), 0);
+        assert_eq!(super::eop_source("gpu-acb0x48"), 0x48);
+        assert_eq!(super::eop_source("gpu-acb0x40-par2"), 0x40);
+        assert_eq!(super::eop_source("gpu-gfx-par0"), 0);
+    }
+}

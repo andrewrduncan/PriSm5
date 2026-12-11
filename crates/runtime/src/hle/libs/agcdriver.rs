@@ -2,9 +2,9 @@
 //!
 //! Submissions go to the command processor (`crate::gpu`): DCBs to the
 //! graphics queue, ACBs to their compute queue. End-of-pipe interrupts
-//! (RELEASE_MEM with an interrupt) trigger every event added with
-//! `sceAgcDriverAddEqEvent` (filter EVFILT_GRAPHICS, ident = event id,
-//! data = interrupt context id).
+//! (RELEASE_MEM with an interrupt) trigger the events added with
+//! `sceAgcDriverAddEqEvent` under their queue's event id (filter
+//! EVFILT_GRAPHICS, ident = event id, data = interrupt context id).
 //!
 //! Resource registration (owners/resources named by the title for GPU capture
 //! tools) is recorded and used to name guest memory in GPU diagnostics.
@@ -34,10 +34,20 @@ static EQ_EVENTS: Mutex<Vec<(u64, i32, u64)>> = Mutex::new(Vec::new());
 const ERR_EINVAL: i32 = 0x8002_0016u32 as i32;
 const ERR_EBADF: i32 = 0x8002_0009u32 as i32;
 
-/// Called by the command processor for RELEASE_MEM interrupts.
-pub fn raise_eop(ctx: u32) {
+/// Called by the command processor for RELEASE_MEM interrupts of the queue
+/// whose event id is `source` (0: graphics; a compute queue: its queue id).
+/// The events added under that id are triggered: a title adds one per
+/// queue it waits on (Astro Bot: 0 on the graphics queue's equeues, 0x40
+/// and 0x48 on its compute equeue), and a compute queue's interrupt is not
+/// the graphics queue's (its handler recycles labels the other queues have
+/// yet to wait on). With no event under that id, every event is triggered.
+pub fn raise_eop(ctx: u32, source: u32) {
     let list = EQ_EVENTS.lock().clone();
+    let routed = list.iter().any(|(_, id, _)| *id as u32 == source);
     for (eq, id, _) in list {
+        if routed && id as u32 != source {
+            continue;
+        }
         if let Some(q) = unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
             q.trigger(id as u64, crate::hle::kernel::equeue::EVFILT_GRAPHICS, Some(ctx as u64), None);
         }
