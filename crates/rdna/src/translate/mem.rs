@@ -3989,7 +3989,9 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
     let d0 = ins.ds_data0() as u32;
     let d1 = ins.ds_data1() as u32;
     if name == "ds_bpermute_b32" || name == "ds_permute_b32" {
-        // Lane-addressed exchange (address / 4 = lane) within 32 lanes.
+        // Lane-addressed exchange (address / 4 = lane) within 32 lanes: a wave64's within its
+        // half (the hardware's), the half this invocation's subgroup lane is in where the
+        // subgroup has 64.
         let a = tr.vreg(ins.ds_addr() as u32)?;
         let k = tr.u(off16);
         let a = e(tr.b.i_add(u, None, a, k))?;
@@ -3997,6 +3999,14 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         let l = e(tr.b.shift_right_logical(u, None, a, two))?;
         let k31 = tr.u(31);
         let l = e(tr.b.bitwise_and(u, None, l, k31))?;
+        let l = if tr.spec.wave64 {
+            let me = tr.subgroup_lane()?;
+            let k32 = tr.u(32);
+            let half = e(tr.b.bitwise_and(u, None, me, k32))?;
+            e(tr.b.bitwise_or(u, None, l, half))?
+        } else {
+            l
+        };
         let v = tr.vreg(d0)?;
         if name == "ds_permute_b32" {
             tr.warn(format!("{:#x}: ds_permute_b32 approximated as a backward permute", ins.pc));

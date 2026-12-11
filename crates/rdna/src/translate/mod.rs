@@ -1200,6 +1200,8 @@ pub(crate) struct T<'a> {
     vcache_block: Option<(usize, usize)>,
     /// SubgroupLocalInvocationId input (created on first use).
     pub sg_lane_var: Option<Word>,
+    /// `SubgroupSize` input (made on first use, `subgroup_size`).
+    pub sg_size_var: Option<Word>,
     /// (vgpr, lane) slots written by v_writelane with constant lanes (SGPR
     /// spills): per-invocation copies of those lanes' values.
     pub lane_slots: HashMap<(u32, u32), Word>,
@@ -1227,6 +1229,8 @@ pub(crate) struct T<'a> {
     pub wave_masks: bool,
     /// Subgroup waves (`Spec::sg_waves`).
     pub sg_waves: bool,
+    /// The module asks for subgroups that hold its whole wave ([`wants_wave_subgroups`]).
+    pub wave_sg: bool,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -1854,6 +1858,37 @@ impl<'a> T<'a> {
         e(self.b.load(self.t.u32, None, var, None, []))
     }
 
+    /// The subgroup's size (`SubgroupSize`; for cross-lane operations whose exactness depends on
+    /// whether the subgroup holds the whole wave).
+    pub fn subgroup_size(&mut self) -> R<Word> {
+        self.b.capability(Capability::GroupNonUniform);
+        let var = match self.sg_size_var {
+            Some(v) => v,
+            None => {
+                let v = self.input(self.t.u32, Some(BuiltIn::SubgroupSize), None);
+                if self.spec.stage == Stage::Fragment {
+                    self.b.decorate(v, Decoration::Flat, []);
+                }
+                self.sg_size_var = Some(v);
+                v
+            }
+        };
+        e(self.b.load(self.t.u32, None, var, None, []))
+    }
+
+    /// The subgroup index of hardware lane `l` of a wave64 program's wave: lane `l` itself where
+    /// the subgroup holds the wave (64 lanes: exact), else lane `l` mod 32 of this invocation's
+    /// 32-lane subgroup (the other half's lanes are not reachable there).
+    pub fn wave64_lane(&mut self, l: Word) -> R<Word> {
+        let u = self.t.u32;
+        let n = self.subgroup_size()?;
+        let one = self.u(1);
+        let k = e(self.b.i_sub(u, None, n, one))?;
+        let k63 = self.u(63);
+        let k = e(self.b.bitwise_and(u, None, k, k63))?;
+        e(self.b.bitwise_and(u, None, l, k))
+    }
+
     /// Hardware lane index of this invocation within its wave.
     pub fn lane(&mut self) -> R<Word> {
         match self.lane_id {
@@ -1936,7 +1971,12 @@ impl<'a> T<'a> {
         }
         if !exchange {
             if self.spec.wave64 && !self.sg_waves {
-                self.warn(format!("{:#x}: wave64 lane read within the 32-lane subgroup", ins.pc));
+                // (Exact in subgroups of 64: `wave_sg` asks for them.)
+                if !self.wave_sg {
+                    self.warn(format!("{:#x}: wave64 lane read within the 32-lane subgroup", ins.pc));
+                }
+                let l = self.wave64_lane(lane)?;
+                return Ok(self.lane_fetch(v, l)?.0);
             }
             // (Subgroup waves: lanes past the subgroup are absent, read 0.)
             let k = self.u(if self.sg_waves { 63 } else { 31 });
@@ -2057,9 +2097,23 @@ impl<'a> T<'a> {
             return Ok(self.lane_fetch(v, first)?.0);
         }
         let bits = e(self.b.composite_extract(u, None, ballot, [0]))?;
-        let any = e(self.b.i_not_equal(bt, None, bits, z))?;
         let lsb = self.glsl1(self.t.i32, spirv::GlslStd450Op::FindILsb, bits)?;
         let lsb = self.to_u(lsb)?;
+        let (any, lsb) = if self.spec.wave64 {
+            // A wave64 program: the subgroup's first active lane of the two halves (the
+            // second's bits are 0 in a subgroup of 32; in one of 64 the read is exact).
+            let hi = e(self.b.composite_extract(u, None, ballot, [1]))?;
+            let both = e(self.b.bitwise_or(u, None, bits, hi))?;
+            let any = e(self.b.i_not_equal(bt, None, both, z))?;
+            let lo_any = e(self.b.i_not_equal(bt, None, bits, z))?;
+            let hlsb = self.glsl1(self.t.i32, spirv::GlslStd450Op::FindILsb, hi)?;
+            let hlsb = self.to_u(hlsb)?;
+            let k32 = self.u(32);
+            let hlsb = e(self.b.i_add(u, None, hlsb, k32))?;
+            (any, e(self.b.select(u, None, lo_any, lsb, hlsb))?)
+        } else {
+            (e(self.b.i_not_equal(bt, None, bits, z))?, lsb)
+        };
         let first = e(self.b.select(u, None, any, lsb, z))?;
         let (val, _) = self.lane_fetch(v, first)?;
         let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
@@ -2068,7 +2122,9 @@ impl<'a> T<'a> {
             return Ok(val);
         }
         if !(compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some()) {
-            self.warn(format!("{:#x}: wave64 first-lane read within the 32-lane subgroup", ins.pc));
+            if !self.wave_sg {
+                self.warn(format!("{:#x}: wave64 first-lane read within the 32-lane subgroup", ins.pc));
+            }
             return Ok(val);
         }
         if barrier_diag(Why::ReadFirst) {
@@ -3201,6 +3257,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         bitcasts: HashMap::default(),
         vcache_block: None,
         sg_lane_var: None,
+        sg_size_var: None,
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
         table_offsets: HashMap::default(),
@@ -3216,6 +3273,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         in_locs: 0,
         wave_masks,
         sg_waves,
+        wave_sg: wants_wave_subgroups(code, spec),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -3818,6 +3876,9 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         }
         tr.warnings.push(format!("barrier census: {}; with no memory access since the barrier before (same block {inb}, every predecessor {head}){votes}", by.join(", ")));
     }
+    if tr.wave_sg {
+        tr.b.module_processed(WAVE_SUBGROUPS_MARK);
+    }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
     // Batched translations bind the whole ring as their SGPR data (their
@@ -3835,6 +3896,53 @@ fn wave_masks_wanted(addr: u64) -> bool {
         Err(_) => true,
         Ok(v) => v.split(',').any(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).is_ok_and(|x| x == addr && x != 0)),
     }
+}
+
+/// [`WAVE_SUBGROUPS_MARK`]'s `OpModuleProcessed` string.
+pub const WAVE_SUBGROUPS_MARK: &str = "rdna: subgroups of 64 lanes, each a wave";
+
+/// Whether a wave64 pixel program reads lanes of its wave that lanes elsewhere in the wave hold
+/// other values of (`v_readlane_b32`, `v_readfirstlane_b32` of lane-dependent values,
+/// `v_writelane_b32`): exact only where its subgroups hold the whole wave, 64 lanes, which the
+/// module then asks for ([`WAVE_SUBGROUPS_MARK`], [`asks_wave_subgroups`]; a device that cannot
+/// give them runs it in its subgroups of 32 as before, each lane reading its own half).
+pub fn wants_wave_subgroups(code: &[Inst], spec: &Spec) -> bool {
+    if spec.stage != Stage::Fragment || !spec.wave64 || std::env::var("DS_WAVE_SUBGROUPS").ok().as_deref() == Some("0") {
+        return false;
+    }
+    let starts = block_starts(code);
+    code.iter().enumerate().any(|(k, i)| match i.base_name() {
+        Some("v_writelane_b32") => true,
+        Some("v_readlane_b32" | "v_readfirstlane_b32") => !uniform_lane_read(code, &starts, k),
+        _ => false,
+    })
+}
+
+/// Whether a translated module asks for subgroups of 64 lanes ([`wants_wave_subgroups`]): its
+/// `OpModuleProcessed` [`WAVE_SUBGROUPS_MARK`], among the debug instructions before the first
+/// annotation.
+pub fn asks_wave_subgroups(spirv: &[u32]) -> bool {
+    const OP_MODULE_PROCESSED: u32 = 330;
+    const OP_DECORATE: u32 = 71;
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return false;
+    }
+    let mark = WAVE_SUBGROUPS_MARK.as_bytes();
+    let mut i = 5;
+    while i < spirv.len() {
+        let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
+        if wc == 0 || i + wc > spirv.len() || op == OP_DECORATE || (op >= 19 && op <= 39) {
+            return false;
+        }
+        if op == OP_MODULE_PROCESSED {
+            let s: Vec<u8> = spirv[i + 1..i + wc].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect();
+            if s == mark {
+                return true;
+            }
+        }
+        i += wc;
+    }
+    false
 }
 
 /// `DS_SGWAVE=<hex,...>`: subgroup waves for these programs too (by code
@@ -6471,5 +6579,52 @@ mod tests {
         let Some(words) = crate::title_words("count_kernel") else { return };
         let code = crate::decode_program(&words).unwrap();
         assert!(lane0_elections(&code, &cs_spec([8, 8, 1])).is_empty());
+    }
+
+    /// A wave64 pixel program reading lane 63 of a lane-dependent VGPR (v_readlane_b32 s4, v0, 63;
+    /// v_mov_b32 v1, s4; exp mrt0 v1 x4 done vm): its module asks for subgroups of 64
+    /// (`WAVE_SUBGROUPS_MARK`), reads the lane through the subgroup's size (exact in one of 64,
+    /// the 32-lane subgroup's lane 31 in one of 32), without the 32-lane warning. The same read
+    /// of a value every lane holds (v0 from s0 first), a wave32 program and a compute program ask
+    /// for nothing. `RDNA_WAVE_SG_DUMP=<dir>`: the module written there for spirv-val.
+    #[test]
+    fn wave64_pixel_lane_reads_ask_for_wave_subgroups() {
+        let read = [0xd760_0004u32, 0x0001_7f00];
+        let tail = [0x7e02_0204u32, 0xf800_180f, 0x0101_0101, 0xbf81_0000];
+        let words: Vec<u32> = read.iter().chain(tail.iter()).copied().collect();
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[0].base_name(), Some("v_readlane_b32"));
+        let mut spec = ps_spec(&[]);
+        spec.wave64 = true;
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("32-lane")), "{:?}", out.warnings);
+        assert!(asks_wave_subgroups(&out.spirv));
+        // BuiltIn SubgroupSize (36) decorated on an input.
+        let mut i = 5;
+        let mut size_builtin = false;
+        while i < out.spirv.len() {
+            let (op, n) = (out.spirv[i] & 0xFFFF, (out.spirv[i] >> 16) as usize);
+            size_builtin |= op == 71 && n >= 4 && out.spirv[i + 2] == 11 && out.spirv[i + 3] == 36;
+            i += n.max(1);
+        }
+        assert!(size_builtin, "SubgroupSize read");
+        if let Ok(dir) = std::env::var("RDNA_WAVE_SG_DUMP") {
+            let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("wave64_ps.spv"), bytes).unwrap();
+        }
+        // A value every lane holds: v_mov_b32 v0, s0 first.
+        let uniform: Vec<u32> = [0x7e00_0200u32].iter().chain(words.iter()).copied().collect();
+        let ucode = crate::decode_program(&uniform).unwrap();
+        let plan = crate::analysis::analyze(&ucode, 0, 0);
+        assert!(!asks_wave_subgroups(&translate(&ucode, &plan, &spec).unwrap().spirv));
+        // Wave32, and compute.
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        spec.wave64 = false;
+        assert!(!asks_wave_subgroups(&translate(&code, &plan, &spec).unwrap().spirv));
+        let mut cs = cs_spec([64, 1, 1]);
+        cs.wave64 = true;
+        assert!(!wants_wave_subgroups(&code, &cs));
+        assert!(!asks_wave_subgroups(&[]));
     }
 }
