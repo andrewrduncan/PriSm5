@@ -715,8 +715,27 @@ impl<'a> Reader<'a> {
             }
             Prov::PtrLo(ptr, b) => Some((self.ptr(ptr, user)? + *b as u64) as u32),
             Prov::PtrHi(ptr, b) => Some(((self.ptr(ptr, user)? + *b as u64) >> 32) as u32),
+            // A value the shader computes before using it (`rdna::analysis::Expr`): its leaves
+            // and loads read through this reader, so they are tracked like the other words.
+            Prov::Expr(e) => e.eval(&mut ExprReader { rd: self, user }),
             Prov::Unknown | Prov::Table(..) => None,
         }
+    }
+}
+
+/// `Reader` as the environment of draw-time expressions.
+struct ExprReader<'r, 'a, 'u> {
+    rd: &'r mut Reader<'a>,
+    user: &'u [u32],
+}
+
+impl<'a> rdna::analysis::ExprEnv<'a> for ExprReader<'_, 'a, '_> {
+    fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
+        self.rd.eval(p, self.user)
+    }
+    fn load(&mut self, ptr: &'a Ptr, offset: u32) -> Option<u32> {
+        let b = self.rd.ptr(ptr, self.user)?;
+        self.rd.u32(b.wrapping_add(offset as u64))
     }
 }
 
@@ -3615,6 +3634,14 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
         match p {
             Prov::User(i) => *m |= 1 << (*i).min(31),
             Prov::Mem(ptr, _) | Prov::PtrLo(ptr, _) | Prov::PtrHi(ptr, _) => walk_ptr(ptr, m),
+            Prov::Expr(e) => e.visit(&mut |leaf, ptr| {
+                if let Some(l) = leaf {
+                    walk(l, m);
+                }
+                if let Some(p) = ptr {
+                    walk_ptr(p, m);
+                }
+            }),
             _ => {}
         }
     }

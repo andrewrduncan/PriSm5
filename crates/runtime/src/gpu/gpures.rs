@@ -57,6 +57,21 @@ pub fn res_roots(r: &Resource) -> Option<Vec<Root>> {
                 Some(x) => x,
                 None => continue,
             },
+            Prov::Expr(e) => {
+                // Every user dword and pointer the draw-time value reads.
+                let mut roots = Vec::new();
+                e.visit(&mut |leaf, ptr| match (leaf, ptr) {
+                    (Some(Prov::User(k)), _) => roots.push((*k, None)),
+                    (Some(Prov::Mem(ptr, _)), _) | (_, Some(ptr)) => roots.extend(root_of_ptr(ptr)),
+                    _ => {}
+                });
+                for root in roots {
+                    if !v.contains(&root) {
+                        v.push(root);
+                    }
+                }
+                continue;
+            }
             Prov::Table(..) | Prov::Unknown => return None,
         };
         if !v.contains(&root) {
