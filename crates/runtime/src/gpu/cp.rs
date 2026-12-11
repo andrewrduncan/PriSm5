@@ -1476,7 +1476,7 @@ pub fn cpw_since(addr: u64, after: u64) -> Option<(u64, u64, String, u64, u32)> 
 fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
     super::homes::cpu_written(addr, 8);
     record_label_write(addr, value);
-    super::holdprobe::landed(queue, addr, value);
+    super::labelhold::landed(queue, addr, value);
     {
         let mut g = LAST_WRITE.lock();
         let m = g.get_or_insert_with(Default::default);
@@ -1511,6 +1511,11 @@ struct ActiveWait {
 }
 
 static ACTIVE_WAITS: parking_lot::Mutex<Vec<ActiveWait>> = parking_lot::Mutex::new(Vec::new());
+
+/// A command processor polls the label at `a` (8-byte aligned) now.
+pub(super) fn polled(a: u64) -> bool {
+    ACTIVE_WAITS.lock().iter().any(|w| w.addr & !7 == a)
+}
 /// Linux watchdog: bounded registry read, no guest memory dereference or driver call.
 #[cfg(unix)]
 pub fn hang_waits() -> String {
@@ -1674,7 +1679,7 @@ fn latch_waits(addr: u64, bytes: u64) {
 /// writes none").
 pub(super) fn gpu_label_written(queue: &str, addr: u64, value: u64, bytes: u8) {
     record_label_write(addr, value);
-    super::holdprobe::landed(queue, addr, value);
+    super::labelhold::landed(queue, addr, value);
     let mut woke: Vec<u64> = Vec::new();
     {
         let g = ACTIVE_WAITS.lock();
@@ -5523,6 +5528,10 @@ impl Cp {
         // Writes recorded into held batches follow the work before them:
         // always recorded into its batch.
         let held = self.held.is_some();
+        // A label write held until its waiter reaches its wait (`labelhold`): the CPU performs it.
+        if !held && label.is_some_and(|(v, _)| super::labelhold::would_hold(&self.name, a, v)) {
+            return false;
+        }
         // `DS_NO_GPU_CPW=1` (diagnosis): CP writes are never performed by the GPU (CPU effects
         // after the work before them completes).
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -7363,18 +7372,26 @@ impl Cp {
                 if self.gpu_cp_write(a, &gpu_vals, label, false) {
                     return;
                 }
+                let write = move || {
+                    for (i, v) in vals.iter().enumerate() {
+                        let d = if no_incr { a } else { a + 4 * i as u64 };
+                        unsafe { wr32(d, *v) };
+                    }
+                    if vals.len() <= 4 {
+                        note_write(&name, a, vals[0] as u64 | (vals.get(1).copied().unwrap_or(0) as u64) << 32, at);
+                    }
+                };
                 let seq = self.effect(
                     false,
                     Some((a, len)),
-                    Box::new(move || {
-                        for (i, v) in vals.iter().enumerate() {
-                            let d = if no_incr { a } else { a + 4 * i as u64 };
-                            unsafe { wr32(d, *v) };
+                    match label {
+                        // (A label: held until its waiter reaches its wait, `labelhold`.)
+                        Some((v, _)) if super::labelhold::hold_mode() != 0 => {
+                            let q = self.name.clone();
+                            Box::new(move || super::labelhold::write_or_hold(&q, a, v, None, Box::new(write)))
                         }
-                        if vals.len() <= 4 {
-                            note_write(&name, a, vals[0] as u64 | (vals.get(1).copied().unwrap_or(0) as u64) << 32, at);
-                        }
-                    }),
+                        _ => Box::new(write),
+                    },
                 );
                 if let (Some(s), Some((v, bytes))) = (seq, label) {
                     promise(s, a, v, bytes, true, self.fe2_promise_view());
@@ -7689,21 +7706,31 @@ impl Cp {
         let seq = self.effect(
             true,
             write.then_some((a, 8)),
-            Box::new(move || {
-                if write {
-                    match data_sel {
-                        1 => unsafe { wr32(a, data as u32) },
-                        2 => unsafe { wr64(a, data) },
-                        _ => unsafe { wr64(a, gpu_clock()) },
+            {
+                let interrupt = int_sel != 0 && int_sel != 3;
+                let perform = move || {
+                    if write {
+                        match data_sel {
+                            1 => unsafe { wr32(a, data as u32) },
+                            2 => unsafe { wr64(a, data) },
+                            _ => unsafe { wr64(a, gpu_clock()) },
+                        }
+                        note_write(&name, a, data, at);
                     }
-                    note_write(&name, a, data, at);
+                    // Not for a replayed frame (`gpu::replay`): the title is held.
+                    if interrupt && !super::replay::replaying() {
+                        EOP_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+                        crate::hle::libs::agcdriver::raise_eop(ctx, source);
+                    }
+                };
+                // A label (and its interrupt): held until its waiter reaches its wait (`labelhold`).
+                if matches!(data_sel, 1 | 2) && super::labelhold::hold_mode() != 0 {
+                    let (q, v) = (self.name.clone(), if data_sel == 1 { data & 0xFFFF_FFFF } else { data });
+                    Box::new(move || super::labelhold::write_or_hold(&q, a, v, interrupt.then_some(source), Box::new(perform))) as Box<dyn FnOnce() + Send>
+                } else {
+                    Box::new(perform)
                 }
-                // Not for a replayed frame (`gpu::replay`): the title is held.
-                if int_sel != 0 && int_sel != 3 && !super::replay::replaying() {
-                    EOP_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
-                    crate::hle::libs::agcdriver::raise_eop(ctx, source);
-                }
-            }),
+            },
         );
         if let Some(s) = seq {
             match data_sel {
@@ -7716,7 +7743,7 @@ impl Cp {
 
     /// Polls `addr` until the comparison holds (WAIT_REG_MEM).
     fn wait(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64, at: u64) -> Flow {
-        super::holdprobe::reached(&self.name, at, a);
+        super::labelhold::reached(&self.name, at, a);
         if self.held.is_some() {
             return self.held_wait(control, a, wide, reference, mask);
         }
@@ -7844,7 +7871,7 @@ impl Cp {
             note_why(&PAST_WAIT_NOT, why);
         }
         label_event(&self.name, b'S', a, v0, reference, at);
-        super::holdprobe::blocked(&self.name, at);
+        super::labelhold::blocked(&self.name, at, a);
         // Let recorded work and deferred effects progress while polling; a
         // queue holding this label in an unsubmitted batch submits it.
         self.submit_gpu("wait");
