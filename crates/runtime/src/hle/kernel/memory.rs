@@ -18,7 +18,7 @@ const FLEXIBLE_TOTAL: u64 = 1024 << 20;
 fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> Result<u64, i32> {
     let align = align.max(PAGE);
     if flags & MAP_FIXED != 0 {
-        if hint % PAGE != 0 || hint < mem::GUEST_BASE || hint + size > mem::GUEST_END {
+        if hint % PAGE != 0 || hint < mem::GUEST_BASE || hint + size > mem::TITLE_END {
             return Err(EINVAL);
         }
         if flags & MAP_NO_OVERWRITE != 0 {
@@ -37,7 +37,7 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> R
         return Ok(hint);
     }
     let start = if hint >= mem::GUEST_BASE { hint } else { mem::MMAP_BASE };
-    st.find_free(start, size, align, mem::GUEST_END).ok_or(ENOMEM)
+    st.find_free(start, size, align, mem::TITLE_END).ok_or(ENOMEM)
 }
 
 fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind, phys: u64, align: u64, name: &str) -> i32 {

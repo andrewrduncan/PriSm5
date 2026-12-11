@@ -19,12 +19,24 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use crate::platform::os::Win32::System::Memory::*;
 
-pub const GUEST_BASE: u64 = 0x4_0000_0000; // 16 GiB
+// The guest address space. A title may map at fixed addresses the console gives it, so the range
+// it can ask for, [GUEST_BASE, INTERNAL_BASE), holds nothing of the runtime's own; the runtime's
+// guest-visible memory (HLE objects, import stubs) lies above it, at addresses no title can request.
+// The PS5's own libc maps its heap ('orbis_user_malloc') at a fixed 0x3_0000_0000 (12 GiB), and
+// titles map their own fixed ranges from there up (Astro Bot: 0x4_0000_0000, 'GpuOnionMemory');
+// before 2026-12-11 the range began at 16 GiB with the runtime's memory at its start, so both were
+// refused. Lower addresses are the hosts': x86-64 macOS binaries keep the low 4 GiB unmapped and
+// load at 4 GiB, and Windows keeps [8, 12) GiB for NVIDIA's CUDA block (`CUDA_LO`).
+pub const GUEST_BASE: u64 = 0x3_0000_0000; // 12 GiB
 pub const GUEST_END: u64 = 0x800_0000_0000; // 8 TiB (the title reserves ~1 TiB for virtual textures)
 pub const MODULE_BASE: u64 = 0x8_0000_0000; // eboot image base (matches reference loaders)
 pub const MODULE_END: u64 = 0x10_0000_0000;
 pub const MMAP_BASE: u64 = 0x10_0000_0000; // default search start for guest mappings
-pub const INTERNAL_BASE: u64 = 0x4_0000_0000; // runtime-owned guest-visible memory
+/// Runtime-owned guest-visible memory, [INTERNAL_BASE, GUEST_END): above every address a title
+/// may map (`TITLE_END`).
+pub const INTERNAL_BASE: u64 = 0x7f0_0000_0000;
+/// The end of the range a title's mappings may take, fixed or not.
+pub const TITLE_END: u64 = INTERNAL_BASE;
 pub const PAGE: u64 = 0x4000; // PS5 page size
 /// Direct memory available to the title: PS5 game memory of 13.5 GiB minus the
 /// default 1 GiB flexible budget (values from public reverse engineering, unconfirmed).
@@ -1071,9 +1083,12 @@ pub fn reserve_guest_range_early() {
 /// start CUDA (`with_cuda_window`), until CUDA's block is there. With it a spare of up to 2 GiB
 /// below 8 GiB: the driver reserves ~1 GiB bottom-up inside vkCreateDevice before CUDA's block,
 /// which went into the window when nothing below 8 GiB was free (`DS_SIM_LOW_VA=16`: CUDA then
-/// took [12, 16) GiB); released with the window, the spare takes it instead.
+/// took [12, 16) GiB); released with the window, the spare takes it instead. Since 2026-12-11 the
+/// guest range starts at 12 GiB (`GUEST_BASE`: titles map there at fixed addresses), so the window
+/// is [8, 12) GiB, room for exactly one block; the guard holding all of it from the start is what
+/// keeps that block for CUDA (to be checked on an NVIDIA PC with DLSS).
 const CUDA_LO: u64 = 0x2_0000_0000; // 8 GiB
-const CUDA_HI: u64 = GUEST_BASE; // 16 GiB
+const CUDA_HI: u64 = GUEST_BASE; // 12 GiB (16 GiB before 2026-12-11: [12, 16) GiB is the title's now)
 const CUDA_BLOCK: u64 = 0x1_0000_0000; // 4 GiB
 const CUDA_SPARE: u64 = 0x8000_0000; // 2 GiB
 /// The guard's pieces (base, size), kept without allocating: the window's free runs, then the
@@ -1198,7 +1213,7 @@ pub fn with_cuda_window<R>(why: &str, f: impl FnOnce() -> R) -> R {
         Some((b, n)) => {
             CUDA_DONE.store(true, Release);
             crate::info!(
-                "address space: CUDA's block {b:#x}+{:.2} GiB made in {why} (its 8-16 GiB window kept free since the start; below 8 GiB {:.2} GiB free then and a spare of {:.2} GiB for the call's own memory)",
+                "address space: CUDA's block {b:#x}+{:.2} GiB made in {why} (its 8-12 GiB window kept free since the start; below 8 GiB {:.2} GiB free then and a spare of {:.2} GiB for the call's own memory)",
                 gib(n),
                 gib(below),
                 gib(spare)
@@ -1220,7 +1235,7 @@ fn cuda_note() -> String {
     }
     let held = CUDA_AT_START.load(Relaxed);
     format!(
-        "; the 8-16 GiB window CUDA needs (DLSS) kept free until the GPU starts it: {:.2} GiB of it{}",
+        "; the 8-12 GiB window CUDA needs (DLSS) kept free until the GPU starts it: {:.2} GiB of it{}",
         held as f64 / (1u64 << 30) as f64,
         if held == CUDA_HI - CUDA_LO { "" } else { " (the rest held before the start)" }
     )
@@ -1290,9 +1305,9 @@ fn reserve_guest_range_once() {
 /// `DS_SIM_LOW_VA=<GiB>` (a test, 1-64): that much address space reserved bottom-up in 64 MiB
 /// pieces right after the guest range, as the process's own growth before its Vulkan device takes
 /// it on some PCs (the heap's segments, hinted into the guest range, land low; other modules and
-/// drivers add theirs): on a player's laptop the 8-16 GiB window CUDA needs was full by the
+/// drivers add theirs): on a player's laptop the 8-12 GiB window CUDA needs was full by the
 /// device's creation, and NVIDIA's driver ended the process inside vkCreateDevice (FINDINGS.md
-/// 2026-12-01 "CUDA's window"). [GiB asked, bytes placed below 16 GiB, bytes placed above.]
+/// 2026-12-01 "CUDA's window"). [GiB asked, bytes placed below 12 GiB, bytes placed above.]
 static SIM_LOW_VA: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// `DS_SIM_LOW_VA` (`SIM_LOW_VA`). Allocates nothing.
@@ -1349,9 +1364,9 @@ pub fn note_address_space() {
     let sim = if sim == 0 {
         String::new()
     } else {
-        format!(" (`DS_SIM_LOW_VA={sim}`: {:.2} GiB taken below 16 GiB, {:.2} GiB above the guest range)", gib(SIM_LOW_VA[1].load(Relaxed)), gib(SIM_LOW_VA[2].load(Relaxed)))
+        format!(" (`DS_SIM_LOW_VA={sim}`: {:.2} GiB taken below 12 GiB, {:.2} GiB above the guest range)", gib(SIM_LOW_VA[1].load(Relaxed)), gib(SIM_LOW_VA[2].load(Relaxed)))
     };
-    crate::info!("address space: {:.2} GiB free below 16 GiB, the largest run {:.2} GiB at {at:#x}{sim}{}", gib(low), gib(big), cuda_note());
+    crate::info!("address space: {:.2} GiB free below 12 GiB, the largest run {:.2} GiB at {at:#x}{sim}{}", gib(low), gib(big), cuda_note());
 }
 
 /// The process's committed memory by area (issue #38: players ran out of commit with 40-44 GB of it
@@ -3916,7 +3931,7 @@ impl MemState {
     /// Allocates runtime-owned guest-visible memory (stub code, HLE data objects).
     pub fn alloc_internal(&mut self, size: u64, prot: u32, name: &str) -> Result<u64, MemError> {
         let size = align_up(size, PAGE);
-        let addr = self.find_free(self.internal_cursor, size, PAGE, MODULE_BASE).ok_or(MemError::NoSpace)?;
+        let addr = self.find_free(self.internal_cursor, size, PAGE, GUEST_END).ok_or(MemError::NoSpace)?;
         self.map(addr, size, VmaKind::Internal, prot, 0, 0, name)?;
         self.internal_cursor = addr + size;
         Ok(addr)
