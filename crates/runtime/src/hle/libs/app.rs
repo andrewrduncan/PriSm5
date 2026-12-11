@@ -228,6 +228,17 @@ sysv! {
         *info = safe_area_ratio();
         0
     }
+    /// The HDR tone-map luminances of the system's HDR adjustment: {f32 max full-frame, f32 max,
+    /// f32 min} in nits. Not adjusted here: the 1000-nit peak the HDR output's metadata declares
+    /// (`gpu::vk::present`) for both maxima, 0 for the minimum. (The layout is the SDK's
+    /// SceSystemServiceHdrToneMapLuminance as public research has it; unconfirmed.)
+    fn sceSystemServiceGetHdrToneMapLuminance(out: *mut f32) -> i32 {
+        if out.is_null() { return 0x80A1_0002u32 as i32; }
+        *out = 1000.0;
+        *out.add(1) = 1000.0;
+        *out.add(2) = 0.0;
+        0
+    }
     /// System setting to skip notice screens: off, so the title shows its
     /// notices as on a console with default settings.
     fn sceSystemServiceGetNoticeScreenSkipFlag(flag: *mut u8) -> i32 {
@@ -329,7 +340,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceSystemService", [
         sceSystemServiceGetStatus, sceSystemServiceReceiveEvent, sceSystemServiceParamGetInt,
         sceSystemServiceParamGetString, sceSystemServiceHideSplashScreen, sceSystemServiceGetDisplaySafeAreaInfo, sceSystemServiceLaunchWebBrowser,
-        sceSystemServiceGetNoticeScreenSkipFlag,
+        sceSystemServiceGetNoticeScreenSkipFlag, sceSystemServiceGetHdrToneMapLuminance,
     ]);
     reg!(r, "libScePlayGo", [
         scePlayGoInitialize, scePlayGoOpen, scePlayGoGetLocus, scePlayGoGetChunkId, scePlayGoSetInstallSpeed,

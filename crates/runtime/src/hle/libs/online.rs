@@ -164,6 +164,13 @@ sysv! {
 }
 
 fixed! {
+    // Rudp (reliable UDP for peer-to-peer play): the library itself starts and ends on an
+    // offline console; a connection (a context) is what would need the network.
+    sceRudpInit => 0,
+    sceRudpEnd => 0,
+    sceRudpEnableInternalIOThread => 0,
+    sceRudpSetEventHandler => 0,
+    sceRudpTerminate => 0,
     // NpManager
     sceNpSetContentRestriction => 0,
     sceNpSetNpTitleId => 0,
@@ -324,6 +331,7 @@ fixed! {
 }
 
 pub fn register(r: &mut Registry) {
+    reg!(r, "libSceRudp", [sceRudpInit, sceRudpEnd, sceRudpEnableInternalIOThread, sceRudpSetEventHandler, sceRudpTerminate]);
     reg!(r, "libSceNpManager", [
         sceNpGetState, sceNpGetGamePresenceStatus, sceNpCreateAsyncRequest, sceNpPollAsync, sceNpCheckPlus,
         sceNpRegisterStateCallback, sceNpRegisterGamePresenceCallback, sceNpRegisterPlusEventCallback,
