@@ -9678,6 +9678,14 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
         return;
     }
     let list: Vec<String> = shaders.iter().map(|a| format!("{a:#x}")).collect();
+    // The label log up to here (`cp::label_dump`): how the queues' waits before the
+    // runaway work passed (a live value, a past write, a counter that moved on).
+    if let Some(dir) = crate::run_dir() {
+        let f = dir.join(format!("watchdog-{addr:x}-labels.txt"));
+        if std::fs::write(&f, super::cp::label_dump(4000)).is_ok() {
+            crate::info!("gpu[{queue}]: loop watchdog: label log written to {}", f.display());
+        }
+    }
     let saved = super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default();
     // Where it comes from, and the background compiles pending then (a
     // particle program's dispatches run while others of its effect are
