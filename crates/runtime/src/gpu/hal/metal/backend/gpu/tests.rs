@@ -1200,3 +1200,154 @@ fn ordering_cost() {
     M::destroy_fence(fence);
     M::destroy_cmd_pool(pool);
 }
+
+/// `rdna::subvote`'s subgroup-decided branches against the workgroup votes they replace, as
+/// Metal runs a translated wave64 program (two 32-lane simdgroups): a lane-dependent EXEC mask
+/// (`v_cmpx_lt_u32 s0, v0`, lanes above the user value s0), an `s_cbranch_execz` over a region
+/// writing a VGPR under it and an SGPR dead after it, then an LDS exchange between the halves
+/// (each lane reads lane ^ 32). For thresholds leaving both halves, one half or none active,
+/// the registers dumped at the end must agree between the forms and with the expected values;
+/// the subgroup form must have fewer workgroup barriers. Synthetic code, no title data.
+#[test]
+fn subgroup_votes_match_workgroup_votes() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let code_words: [u32; 16] = [
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0x7DA2_0000, // v_cmpx_lt_u32 s0, v0
+        0xBF88_0002, // s_cbranch_execz 0x14
+        0x4A02_0100, // v_add_u32 v1, v0, v0
+        0xBE94_0301, // s_mov_b32 s20, s1 (dead after the region)
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xD834_0000, 0x0000_0104, // ds_write_b32 v4, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3A0A_08FF, 0x0000_0080, // v_xor_b32 v5, 0x80, v4
+        0xD8D8_0000, 0x0300_0005, // ds_read_b32 v3, v5
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF81_0000, // s_endpgm
+    ];
+    let code = rdna::decode_program(&code_words).unwrap();
+    let plan = rdna::analysis::analyze(&code, 2, 0);
+    let spec = tr::Spec {
+        stage: tr::Stage::Compute,
+        user_sgprs: 2,
+        user_base: 0,
+        code_base: 0x1000,
+        wave64: true,
+        ps_input_addr: 0,
+        ps_inputs: Vec::new(),
+        barycentric: false,
+        bary_gs: false,
+        mrt: [tr::MrtSpec::default(); 8],
+        cs_local_size: [64, 1, 1],
+        cs_rsrc2: 1 << 15,
+        resources: Vec::new(),
+        binding_base: 0,
+        probe: None,
+        dump: Some((0x38, [0, 0, 0])),
+        force_dispatcher: false,
+        dispatcher_for_loops: false,
+        dom_nest: false,
+        reg_vars: true,
+        lane_guards: true,
+        mip_views: true,
+        lod_stats: false,
+        lod_lean: false,
+        early_tests: false,
+        early_ok: false,
+        per_lane: false,
+        lane_votes: false,
+        lockstep_off: false,
+        sg_waves: false,
+        sg_appends: false,
+        known_active: false,
+        hw_bounds: false,
+        base_instance_sgpr: None,
+        sgpr_pc: None,
+        addresses: false,
+        batched: false,
+        write_marks: false,
+        marks_untouched: false,
+        touch_test: false,
+        mark_twice: false,
+        touch_twice: false,
+        part_twice: false,
+        dep_loads: false,
+        marks_part: false,
+        marks_held: false,
+        sgpr_ubo: 0,
+        gpu_loads: 0,
+        gpu_res: 0,
+        pt_linear: false,
+        outlier: None,
+    };
+    // OpControlBarriers (the subgroup form decides with OpGroupNonUniformAny instead).
+    let barriers = |w: &[u32]| {
+        let (mut i, mut n) = (5, 0);
+        while i < w.len() {
+            n += usize::from(w[i] & 0xffff == 224);
+            i += ((w[i] >> 16) as usize).max(1);
+        }
+        n
+    };
+    let forms: Vec<_> = [false, true].iter().map(|&on| tr::translate_forms(&code, &plan, &spec, on).unwrap_or_else(|e| panic!("subgroup votes {on}: {e}"))).collect();
+    let counts: Vec<usize> = forms.iter().map(|o| barriers(&o.spirv)).collect();
+    assert!(counts[1] < counts[0], "subgroup form must drop the vote's barrier: {counts:?}");
+    let pipes: Vec<_> = forms
+        .iter()
+        .map(|o| {
+            let bindings: Vec<BindingDesc> = o
+                .bindings
+                .iter()
+                .map(|b| {
+                    assert!(matches!(b.kind, B::SgprData | B::Debug | B::Watchdog | B::Gds), "binding {:?}", b.kind);
+                    BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }
+                })
+                .collect();
+            let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+            let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+            M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap()
+        })
+        .collect();
+    let stride = tr::DUMP_STRIDE as usize;
+    for s0 in [0u32, 20, 31, 32, 40, 63, 64] {
+        let mut dumps = Vec::new();
+        for (o, p) in forms.iter().zip(&pipes) {
+            let sgpr = host(1 << 16);
+            u32s(&sgpr)[..2].copy_from_slice(&[s0, 0x5eed]);
+            let debug = host(tr::DUMP_DWORDS as u64 * 4);
+            let other = host(1 << 16);
+            let binds: Vec<(u32, DescKind, BufferRange)> = o
+                .bindings
+                .iter()
+                .map(|b| {
+                    let buf = match b.kind {
+                        B::SgprData => &sgpr,
+                        B::Debug => &debug,
+                        _ => &other,
+                    };
+                    (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+                })
+                .collect();
+            one_shot(|c| {
+                M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+                M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+                if o.sgpr_pc.is_some() {
+                    M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+                }
+                M::dispatch(c, 1, 1, 1);
+            });
+            dumps.push(u32s(&debug)[..64 * stride].to_vec());
+        }
+        for l in 0..64usize {
+            let (off, sub) = (&dumps[0][l * stride..], &dumps[1][l * stride..]);
+            let v1 = |l: usize| if l as u32 > s0 { 2 * l as u32 } else { 0 };
+            let want = [l as u32, v1(l), 0, v1(l ^ 32), 4 * l as u32, (4 * l as u32) ^ 0x80];
+            assert_eq!(off[385], 1, "s0 {s0} lane {l}: dumped once");
+            assert_eq!(&off[..6], &want, "s0 {s0} lane {l}: workgroup votes");
+            assert_eq!(&sub[..6], &want, "s0 {s0} lane {l}: subgroup votes");
+            assert_eq!(&sub[256..276], &off[256..276], "s0 {s0} lane {l}: s0-s19");
+            assert_eq!(sub[384..386], off[384..386], "s0 {s0} lane {l}: SCC, count");
+        }
+    }
+}

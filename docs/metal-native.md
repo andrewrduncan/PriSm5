@@ -287,6 +287,55 @@ settings, three 10 s windows, `measure.sh`).
   diffs above that seen earlier came from the shared test home's save changing between runs.
   A shot diff cannot tell an exact rewrite from an inexact one here; exactness needs a GPU test.
 
+**Lane-emulation barriers: upper bound per kind, and what can be exact (2026-12-11).**
+- Every workgroup barrier the translator emits is tagged with why it is there
+  (`DS_BARRIER_CENSUS=1` lists them per translation). In the scene measured: 194 programs with
+  barriers; 3606 vote barriers, 811 LDS-ordering barriers, 512 lane-read barriers, 483
+  first-lane-read barriers, 323 ballot barriers, 159 init barriers and 6 `s_barrier`s, across
+  131 lockstep translations (28 of them in wave-mask mode).
+- Upper bound per kind (`DS_BARRIER_DIAG=<kind>` drops that kind's cross-subgroup part; inexact,
+  diagnosis only). Pristine save, 1440p, rounds 2-3 of three:
+
+  | Arm | fps | Gain | Shot diff (normal 13-16) |
+  |---|---|---|---|
+  | baseline | 22.97 | | 3-15 |
+  | votes | 23.6 | +2.9% | 9-10 |
+  | LDS ordering | 22.85 | 0 | 4 |
+  | ballots | 25.0 | +8.9% | 45-49, visibly wrong |
+  | lane reads | 2.6 | unusable | 31-44 |
+  | all of them | 27.3 | +19% | 37-48 |
+
+  Lane reads alone collapse: each half then reads a different light index while the ballots
+  driving the same loops stay whole-wave, so the loops stop agreeing. The "all" arm also cuts
+  work (each half walks only its own lights), so it overstates what barriers alone cost.
+- Why most of it cannot be exact:
+  - Ballots: the light loops take one light index from the whole wave's first active lane and
+    apply it to all 64 lanes, so every lane sees the union of the wave's lights. That is real
+    cross-half data flow. Split per half, each half sees different lights (the diffs above). It
+    would be exact only when both halves hold the same light mask, which depends on run-time
+    data, not on the code.
+  - VCC branches (415 sites, 392 in loops; most of the votes in the hottest program): "if any
+    lane passes, every active lane runs the region". The lanes that fail still compute and keep
+    the result, so a half deciding alone gives other values. Making it exact would need
+    value-level reasoning about later overwrites.
+  - LDS ordering is worth nothing, and adjacent barriers do not exist to merge (0 in a block, 2
+    at block heads). In-row DPP never produced a barrier.
+- What is exact: `DS_SUBGROUP_VOTES=1` (`rdna::subvote`). A forward `s_cbranch_execz` is decided
+  per 32-lane half with no barrier when its region has no side effect that ignores EXEC, no
+  scalar write live after it, nothing needing the other half (LDS, lane reads, `s_barrier`, a
+  nested workgroup vote) and no branch leaving it. A forward `s_cbranch_execnz` over a region
+  like that is always taken. Structured translations only. That covers 1722 vote sites (638
+  in loops). A barrier landing inside such a region falls back to the full vote. Proved by the
+  GPU test `subgroup_votes_match_workgroup_votes`, which runs both forms of a synthetic wave64
+  program on Metal (one half, both halves and no lanes active, with an LDS exchange between the
+  halves) and compares the registers. `DS_EMU_CHECK` could compare only one hot program (0
+  texels differ); the interpreter lacks the sampling instructions of the others.
+- Measured (pristine save, 1440p, page words on, rounds 2-3 of three): 23.9 fps off and 24.2 on
+  (+1.3%; every window on was above every window off). Shot diffs were 4-5, the movie test was
+  clean (4 of 4 runs) and a 20-minute soak passed. Kept off by default (`DS_SUBGROUP_VOTES=1` to
+  use it). The rest of the +8.7% that removing every barrier showed is not reachable exactly; the
+  remaining lever is the shader codegen (Stage 4).
+
 **Stage 1: GPU-side buffer descriptors.**
 - Extend `gpu_res` from batched compute to every compute dispatch, then to draws: shaders load
   their V#s from guest memory through the page table; the CPU still resolves images.
