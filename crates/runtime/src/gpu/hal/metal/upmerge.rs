@@ -276,7 +276,7 @@ fn run(cb: hal::CmdBuffer, up: bool, t0: hal::ImageView, t1: hal::ImageView, exp
     let size = MTLSize { width: grid.0 as usize, height: grid.1 as usize, depth: 1 };
     let tg = MTLSize { width: 8, height: 8, depth: 1 };
     mb::encode_external(cb, |mcb: &ProtocolObject<dyn MTL4CommandBuffer>, _| {
-        let Some(e) = mcb.computeCommandEncoder() else { return };
+        let Some(e) = objc2::rc::autoreleasepool(|_| mcb.computeCommandEncoder()) else { return };
         e.barrierAfterQueueStages_beforeStages_visibilityOptions(MTLStages::Dispatch | MTLStages::Blit | MTLStages::Fragment | MTLStages::Vertex, MTLStages::Dispatch, MTL4VisibilityOptions::Device);
         unsafe {
             k.table.setTexture_atIndex(a.gpuResourceID(), 0);
