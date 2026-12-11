@@ -392,6 +392,32 @@ to 1440p with `DS_PAR=3`, the graphics CP thread is the limiter (87% busy, ~28.7
   the workers' turn waits and a longer CP path. 0.5 is at the optimum, so cost-sized CP chunks
   and work stealing (worker chunks take ~1.9 ms against a 0.45 ms gap) were dropped.
 
+**GPU profile at 720p + MetalFX to 1440p (`DS_PAR=3`, M4 Max), 2026-12-11.** Metal System Trace,
+this process's GPU intervals only (WindowServer and other apps add 4-5 ms a flip to the trace).
+- About 18 ms of GPU work a flip: compute 12.2-12.4, vertex about 2.5, fragment 3.1-3.3, with
+  hardly any overlap among them. The GPU is busy about 51% of the time at 28-29 fps, so this Mac
+  is CPU-bound. A GPU a quarter of this one would need about 72 ms a flip.
+- About 80 compute and 188 render encoders a flip. An encoder per dispatch
+  (`DS_GPU_LABELS=3`) adds about 5,000 encoders and 35 ms, about 7 us each, so that mode's
+  per-program times hold only for large single dispatches. Instruments records our encoder
+  labels for only about half the encoders, so per-program figures come from a sample.
+- The top compute programs are 0.5-1.1 ms a flip each, most dispatched once a flip (cs
+  0x700a73d600 or 0x700a76d600: the same program at another address, 0x7008a05b00, 0x70088ab600,
+  0x700a726d00, 0x700892b200, 0x7008a95b00). The largest pixel programs are about 0.2 ms.
+- Our own work is small: forwarding has none on the GPU, buffer updates and CP writes are well
+  under 1 ms, fills and clears about 0.2 ms, MetalFX about 0.55 ms. Write marks (`DS_WRITE_MARKS=0`,
+  timing only) change the GPU time within noise; their cost is on the CPU.
+- Metal's compiler reports "spills" for nearly every translated compute program (64-912 bytes a
+  thread; 70% of compute time is in such pipelines). They do not depend on the threadgroup bound:
+  pipelines built with `maxTotalThreadsPerThreadgroup` set to the translation's local size
+  (64) reported the same spill sizes, program by program, and the same GPU time (17.4-17.8 ms
+  against 17.8-18.0 ms a flip, three rounds) and fps. Even trivial kernels report 16 bytes, so this is
+  probably fixed stack use, not register pressure. Not kept.
+- Render passes are not being reopened. The pass census (`DS_METAL_ROUTE_STATS=1`) finds no
+  render encoder closed inside a begun pass. About 107 passes begin a flip, nearly all on
+  different attachments; about 8.5 a flip follow a pass on the same attachments, all with compute work
+  between them. Merging passes would save about 0.1 ms, so it is not built.
+
 **Stage 1: GPU-side buffer descriptors.**
 - Extend `gpu_res` from batched compute to every compute dispatch, then to draws: shaders load
   their V#s from guest memory through the page table; the CPU still resolves images.
