@@ -1470,6 +1470,43 @@ static EVICTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::
 /// broke every level (the title maps its direct memory again with its
 /// contents; 2026-10-19).
 const EVICT_AGE: u64 = 120;
+
+/// `DS_PURGEABLE=1`: cold uploaded textures parked with purgeable memory (`Images::park_cold`).
+pub(crate) fn purgeable() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PURGEABLE").is_ok_and(|v| v == "1"))
+}
+
+/// A texture `park_cold` took out of the cache.
+struct Parked {
+    img: Image,
+    ticket: super::exec::QuietTicket,
+    /// Its memory purgeable now.
+    volatile: bool,
+    /// The flip it was parked.
+    at: u64,
+}
+
+/// Parked textures: [parked, made purgeable, taken back as they were, taken back purged (made
+/// anew), replaced by a new image of their key, destroyed past the cap].
+pub(crate) static PARK_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// The parked textures' counts, for the log.
+pub(crate) fn park_line(now: Option<usize>) -> String {
+    let s: Vec<u64> = PARK_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    format!(
+        "parked textures (DS_PURGEABLE): {} now, {} MiB purgeable ({} MiB of it taken by the OS); {} parked, {} made purgeable, {} taken back as they were, {} taken back purged (made anew), {} replaced, {} destroyed past the cap",
+        now.map_or("?".to_string(), |n| n.to_string()),
+        PARKED_BYTES.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        PURGED_NOW.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        s[0], s[1], s[2], s[3], s[4], s[5]
+    )
+}
+
+/// Bytes of parked textures whose memory the OS has taken (at the last `park_settle`).
+pub(crate) static PURGED_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bytes of parked textures whose memory is purgeable.
+pub(crate) static PARKED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The age for a texture in video memory while video memory is under pressure (`under_pressure`,
 /// with the system-memory fallback on): it comes back in system memory (`create_texture`), so
 /// the video memory it held goes to the mirror. Tried without the fallback on 2026-11-22 small
@@ -1894,8 +1931,22 @@ pub fn maybe_evict() {
     let frame = super::FRAMES.load(Relaxed);
     free_left_targets(frame);
     let Some((raw_used, budget)) = hal::device_budget() else { return };
-    // (Slab memory no image uses is free for new images.)
-    let used = raw_used.saturating_sub(hal::idle_image_bytes());
+    // (Cold textures parked, their memory purgeable: at most the budget of them kept.)
+    if purgeable() {
+        if let Some(mut g) = IMAGES.try_lock() {
+            if let Some(im) = g.as_mut() {
+                im.park_cold(frame);
+                im.park_settle(budget);
+                static LAST_PARK_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if ms >= LAST_PARK_LOG.load(Relaxed) + 30_000 {
+                    LAST_PARK_LOG.store(ms, Relaxed);
+                    crate::info!("images: {}", park_line(Some(im.parked.len())));
+                }
+            }
+        }
+    }
+    // (Slab memory no image uses is free for new images; purgeable memory the OS takes back.)
+    let used = raw_used.saturating_sub(hal::idle_image_bytes()).saturating_sub(PARKED_BYTES.load(Relaxed));
     if budget > 0 {
         let pm = used.saturating_mul(1000) / budget;
         if pm > VRAM_PEAK[0].load(Relaxed) {
@@ -2621,6 +2672,8 @@ pub struct Images {
     /// Images whose re-upload a thread left for after the lock
     /// (`RefreshJob`).
     refreshing: HashMap<ImageKey, std::sync::Arc<RefreshWait>>,
+    /// Cold uploaded textures out of the cache, their memory purgeable (`DS_PURGEABLE`).
+    parked: HashMap<ImageKey, Parked>,
 }
 
 unsafe impl Send for Images {}
@@ -4005,7 +4058,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), refreshing: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -6356,6 +6409,15 @@ impl Images {
             }
             return Ok(k);
         }
+        // (Parked when cold, `DS_PURGEABLE`: back as it was if the OS kept its memory, then
+        // checked against guest memory as any cached texture is at its lookup.)
+        if self.unpark(&key) {
+            let ts = timed();
+            self.refresh(key, t, frame)?;
+            note_step(0, ts);
+            self.note_layout(key, t);
+            return Ok(key);
+        }
         let ts = timed();
         let t_first = std::time::Instant::now();
         let (image, mem, bytes) = self.create_texture(key, storage)?;
@@ -6687,6 +6749,115 @@ impl Images {
             }
         }
         out
+    }
+
+    /// `DS_PURGEABLE`: uploaded textures unused for `EVICT_AGE` flips leave the cache as eviction
+    /// takes them (the same ones: not GPU-written, no GPU-written blocks, write-tracked), but are
+    /// kept aside, their write tracking on. Once no batch can name them (`exec::quiet_done`)
+    /// their memory turns purgeable: the OS takes it back under memory pressure and it leaves
+    /// the footprint. A lookup of the same key takes one back (`unpark`): as it was when the OS
+    /// kept its memory, then refreshed from guest memory as every cached texture is at its
+    /// lookup; made anew and uploaded, as after an eviction, when the OS took it. Returns the
+    /// textures parked and their bytes.
+    fn park_cold(&mut self, frame: u64) -> (usize, u64) {
+        let keys: Vec<ImageKey> = self
+            .map
+            .iter()
+            .filter(|(k, i)| {
+                !i.gpu_written
+                    && i.gpu_parts.is_empty()
+                    && i.source.is_some()
+                    && !i.overwritten
+                    && frame.saturating_sub(i.used.get()) >= EVICT_AGE
+                    && !<hal::B as hal::Backend>::in_system(&i.mem)
+                    && !self.refreshing.contains_key(*k)
+                    && !self.pending_clears.contains_key(*k)
+                    && !self.meta_now.contains_key(*k)
+                    && !self.owned.get(&k.base).is_some_and(|v| v.contains(*k))
+            })
+            .map(|(k, _)| *k)
+            .filter(|k| !self.stencil_of.values().any(|v| v == k) && !self.meta_of.values().any(|v| v.0 == *k))
+            .collect();
+        let (mut n, mut bytes) = (0, 0);
+        for k in keys {
+            if self.upload_pending(self.map[&k].image) {
+                continue;
+            }
+            let Some(img) = self.map_remove(&k) else { continue };
+            self.pending_change += 1;
+            self.last_note = None;
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            n += 1;
+            bytes += img.bytes;
+            PARK_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.parked.insert(k, Parked { img, ticket: super::exec::quiet_ticket(), volatile: false, at: frame });
+        }
+        (n, bytes)
+    }
+
+    /// Parked textures no batch can name any more made purgeable; those past `cap` bytes, the
+    /// longest parked first, destroyed. Returns the purgeable bytes.
+    fn park_settle(&mut self, cap: u64) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        for p in self.parked.values_mut() {
+            if !p.volatile && super::exec::quiet_done(&mut p.ticket) {
+                if <hal::B as hal::Backend>::set_purgeable(p.img.image, true).is_some() {
+                    p.volatile = true;
+                    PARK_STATS[1].fetch_add(1, Relaxed);
+                }
+            }
+        }
+        let mut total: u64 = self.parked.values().map(|p| p.img.bytes).sum();
+        if total > cap {
+            let mut by_age: Vec<(u64, ImageKey)> = self.parked.iter().map(|(k, p)| (p.at, *k)).collect();
+            by_age.sort_unstable_by_key(|e| e.0);
+            for (_, k) in by_age {
+                if total <= cap {
+                    break;
+                }
+                if let Some(p) = self.parked.remove(&k) {
+                    total -= p.img.bytes;
+                    self.unpark_drop(p, 5);
+                }
+            }
+        }
+        let v = self.parked.values().filter(|p| p.volatile).map(|p| p.img.bytes).sum();
+        PARKED_BYTES.store(v, Relaxed);
+        // (Those whose memory the OS took meanwhile, for the log.)
+        let gone: u64 = self.parked.values().filter(|p| p.volatile && <hal::B as hal::Backend>::purged(p.img.image) == Some(true)).map(|p| p.img.bytes).sum();
+        PURGED_NOW.store(gone, Relaxed);
+        v
+    }
+
+    /// Takes `key`'s parked texture back into the cache: false when there is none, or the OS
+    /// took its memory (then destroyed: the caller makes it anew).
+    fn unpark(&mut self, key: &ImageKey) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(p) = self.parked.remove(key) else { return false };
+        if p.volatile {
+            PARKED_BYTES.fetch_sub(p.img.bytes.min(PARKED_BYTES.load(Relaxed)), Relaxed);
+            if <hal::B as hal::Backend>::set_purgeable(p.img.image, false) == Some(false) {
+                self.unpark_drop(p, 3);
+                return false;
+            }
+        }
+        PARK_STATS[2].fetch_add(1, Relaxed);
+        let img = p.img;
+        img.used.stamp(super::FRAMES.load(Relaxed));
+        self.map_insert(*key, img);
+        true
+    }
+
+    /// Destroys a parked texture once no batch can name it (`why`: the `PARK_STATS` slot).
+    fn unpark_drop(&mut self, p: Parked, why: usize) {
+        PARK_STATS[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(id) = p.img.source {
+            super::track::unwatch(id);
+        }
+        let img = p.img;
+        let views = img.views.values().copied().collect();
+        super::exec::bury_images(vec![Evicted { image: img.image, mem: img.mem, views, bytes: img.bytes }]);
     }
 
     pub fn evict(&mut self, frame: u64, want: u64) -> (Vec<Evicted>, u64, usize) {
@@ -7192,6 +7363,9 @@ impl Images {
 
     /// Adds an image (keeps the by-address index).
     fn map_insert(&mut self, key: ImageKey, img: Image) {
+        if let Some(p) = self.parked.remove(&key) {
+            self.unpark_drop(p, 4);
+        }
         if img.gpu_written || self.gpu_bases.contains(&key.base) {
             gpu_images_changed();
         }
