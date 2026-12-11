@@ -654,7 +654,7 @@ impl Rec {
             return e.clone();
         }
         self.close();
-        let e = self.cb.computeCommandEncoder().expect("Metal: compute encoder");
+        let e = encoder(|| self.cb.computeCommandEncoder()).expect("Metal: compute encoder");
         if !self.scoped_in(&*e, COMPUTE_STAGES) && !self.barred.is_empty() {
             e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
             if !sticky_barrier() {
@@ -672,7 +672,7 @@ impl Rec {
     /// A render pass (the caller ends it).
     fn render(&mut self, rp: &MTL4RenderPassDescriptor) -> Mtl<dyn MTL4RenderCommandEncoder> {
         self.close();
-        let e = self.cb.renderCommandEncoderWithDescriptor(rp).expect("Metal: render encoder");
+        let e = encoder(|| self.cb.renderCommandEncoderWithDescriptor(rp)).expect("Metal: render encoder");
         if let Some(l) = &self.label {
             e.setLabel(Some(l));
         }
@@ -684,6 +684,17 @@ impl Rec {
         }
         e
     }
+}
+
+/// An encoder from a Metal 4 command buffer, made inside an autorelease pool that ends with the
+/// call. The command buffer returns encoders autoreleased; when the return-value handoff that
+/// skips the autorelease does not happen (it depends on the caller's code, and Rosetta's), the
+/// autorelease pool of the recording thread holds a second reference, and the core's threads
+/// never drain one. The render encoders of `Rec::render` (clears, blits) all stayed alive:
+/// 980,598 `AGXG16XFamilyRenderContext_mtlnext`, 270 MiB, at flip 4511, every one made there
+/// (`heap`, `malloc_history`, 2026-12-11). With the pool ours is the only reference.
+pub(super) fn encoder<T>(make: impl FnOnce() -> Option<T>) -> Option<T> {
+    objc2::rc::autoreleasepool(|_| make())
 }
 
 /// The command buffer's recording state.
@@ -2095,7 +2106,7 @@ fn flush_zeroing() -> Option<(Mtl<dyn MTLSharedEvent>, u64)> {
     let alloc = d.dev.newCommandAllocator().expect("Metal: command allocator");
     let cb = d.dev.newCommandBuffer().expect("Metal: command buffer");
     cb.beginCommandBufferWithAllocator(&alloc);
-    let e = cb.computeCommandEncoder().expect("Metal: compute encoder");
+    let e = encoder(|| cb.computeCommandEncoder()).expect("Metal: compute encoder");
     for (t, f, slices) in &pending {
         zero_texture(&e, &z.zeros, &t.0, *f, *slices);
     }
@@ -2324,7 +2335,7 @@ pub fn encode_external(cmd: Cmd, f: impl FnOnce(&ProtocolObject<dyn MTL4CommandB
     });
     let mut r = rec(cmd);
     r.close();
-    let e = r.cb.computeCommandEncoder().expect("Metal: compute encoder");
+    let e = encoder(|| r.cb.computeCommandEncoder()).expect("Metal: compute encoder");
     e.barrierAfterQueueStages_beforeStages_visibilityOptions(ALL_STAGES, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
     e.setComputePipelineState(&one.1);
     e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 1, height: 1, depth: 1 }, MTLSize { width: 1, height: 1, depth: 1 });
