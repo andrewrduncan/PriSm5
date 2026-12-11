@@ -546,7 +546,66 @@ sysv! {
     }
 }
 
+/// One line about a shader object (diagnosis of the unnamed linking pair below).
+unsafe fn describe_shader(sh: u64) -> String {
+    use shader::*;
+    if sh == 0 {
+        return "null".into();
+    }
+    unsafe {
+        let ty = *((sh + TYPE) as *const u8);
+        let (ncx, nsh) = (*((sh + NUM_CX) as *const u8), *((sh + NUM_SH) as *const u8));
+        let regs = rd64(sh + SH_REGS);
+        let sh_regs: Vec<String> = if regs != 0 { (0..nsh as u64).map(|i| format!("{:#x}={:#x}", rd32(regs + 8 * i), rd32(regs + 8 * i + 4))).collect() } else { Vec::new() };
+        format!("{sh:#x} type {ty} code {:#x} size {:#x} cx {ncx} sh {nsh} [{}]", rd64(sh + CODE), rd32(sh + SHADER_SIZE), sh_regs.join(" "))
+    }
+}
+
+/// How many calls of the unnamed linking pair were logged in full.
+static LINK_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+sysv! {
+    /// NID HV4j+E0MBHE (name unknown): a third CreateInterpolantMapping entry point. Astro Bot
+    /// calls it as (regs, gs, ps) with a gs-type (2) and a ps-type (1) shader object, checking both
+    /// types first, into a 256-byte buffer it then copies whole beside the pair: the 32
+    /// SPI_PS_INPUT_CNTL (register, value) pairs `interpolant_mapping` writes. (High confidence.)
+    fn ds_agc_interpolant_mapping3(regs: u64, gs: u64, ps: u64) -> i32 {
+        if regs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        interpolant_mapping(regs, gs, ps)
+    }
+    /// NID dolOmWH+huQ (name unknown): the memory needed to link two shader stages, written as
+    /// {u64 size, u8 log2 alignment} to `out`. Astro Bot calls it with an export-stage (type 4) and
+    /// a geometry-stage (type 6) shader object, allocates that much and passes it to fd5Bp5tGTgo.
+    /// Linking is not implemented (unknown format), so no memory is asked for: size 0, which the
+    /// caller handles (it then passes null memory). (Medium confidence in the meaning; a stub.)
+    fn ds_agc_link_shaders_size(out: u64, first: u64, second: u64) -> i32 {
+        if out != 0 {
+            *(out as *mut u64) = 0;
+            *((out + 8) as *mut u8) = 8;
+        }
+        if LINK_LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 4 {
+            crate::warn!("agc: link-size query (dolOmWH+huQ, a stub: size 0): first {}; second {}", describe_shader(first), describe_shader(second));
+        }
+        0
+    }
+    /// NID fd5Bp5tGTgo (name unknown): links two shader stages into the shader object at `out`
+    /// (Astro Bot then checks the result for a gs type (2) and maps its outputs to the pixel
+    /// shader's inputs), using `memory` of the size dolOmWH+huQ gave. Not implemented: it returns
+    /// 0x8A6C0008, the one error the caller expects and passes over. (A logged stub; geometry
+    /// shaders built this way are missing until linking is understood.)
+    fn ds_agc_link_shaders(out: u64, first: u64, second: u64, memory: u64) -> i32 {
+        let n = LINK_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 4 {
+            crate::warn!("agc: link (fd5Bp5tGTgo, a stub: refused) into {out:#x} with memory {memory:#x}: first {}; second {}", describe_shader(first), describe_shader(second));
+        }
+        0x8A6C_0008u32 as i32
+    }
+}
+
 pub fn register(r: &mut Registry) {
+    r.func_nid("libSceAgc", "HV4j+E0MBHE", "agc_create_interpolant_mapping3 (HV4j+E0MBHE)", ds_agc_interpolant_mapping3 as *const () as u64);
+    r.func_nid("libSceAgc", "dolOmWH+huQ", "agc_link_shaders_size (dolOmWH+huQ)", ds_agc_link_shaders_size as *const () as u64);
+    r.func_nid("libSceAgc", "fd5Bp5tGTgo", "agc_link_shaders (fd5Bp5tGTgo)", ds_agc_link_shaders as *const () as u64);
     r.func_nid("libSceAgc", "23LRUSvYu1M", "agc_init (23LRUSvYu1M)", ds_agc_init as *const () as u64);
     r.func_nid("libSceAgc", "dbOlWdppb4o", "agc_create_interpolant_mapping2 (dbOlWdppb4o)", ds_agc_create_interpolant_mapping2 as *const () as u64);
     reg!(r, "libSceAgc", [
