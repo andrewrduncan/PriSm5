@@ -1820,7 +1820,35 @@ pub(super) fn descriptor_bindings(out: &rdna::translate::Output) -> impl Iterato
 /// The global data share's bytes (`rdna::translate::GDS_BYTES`), as shaders
 /// see them once their queue's earlier work completed.
 pub(super) fn gds_ptr() -> *mut u8 {
-    fixed().gds_ptr
+    let p = fixed().gds_ptr;
+    start_gds_poll(p);
+    p
+}
+
+/// `DS_GDS_POLL=1` (diagnosis, 2026-12-11): every 2 s, the global data share's nonzero dwords
+/// (the first 48), for 180 s: whether counters the command processors clear each frame keep
+/// growing where the shaders count.
+fn start_gds_poll(p: *mut u8) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if std::env::var("DS_GDS_POLL").ok().as_deref() != Some("1") || STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let a = p as usize;
+    let _ = std::thread::Builder::new().name("gds-poll".into()).spawn(move || {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < 180 {
+            let n = rdna::translate::GDS_BYTES as usize / 4;
+            let w: Vec<String> = (0..n)
+                .filter_map(|i| {
+                    let v = unsafe { ((a + 4 * i) as *const u32).read_volatile() };
+                    (v != 0).then(|| format!("{:#x}={v:#x}", 4 * i))
+                })
+                .take(48)
+                .collect();
+            crate::info!("gds poll at flip {}: {}", super::FRAMES.load(Ordering::Relaxed), if w.is_empty() { "all zero".into() } else { w.join(" ") });
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
 }
 
 fn fixed() -> &'static Fixed {
