@@ -14,6 +14,8 @@ pub mod app;
 pub mod devices;
 pub mod fiber;
 pub mod ime_dialog;
+pub mod font;
+pub mod font_raster;
 pub mod guest_pool;
 pub mod json2;
 pub mod json2_tree;
@@ -40,6 +42,7 @@ pub fn register(r: &mut Registry) {
     app::register(r);
     online::register(r);
     ime_dialog::register(r);
+    font::register(r);
     json2::register(r);
     devices::register(r);
     ajm::register(r);
