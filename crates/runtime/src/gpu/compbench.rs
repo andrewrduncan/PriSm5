@@ -1460,6 +1460,9 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
                 }
             }
         }
+        // (Its translation's warnings follow, logged for shader 0x0: `DS_BARRIER_CENSUS` reads them
+        // by this line.)
+        crate::info!("compile bench: translating {h:#018x} ({n} instructions, wave64 {}, local size {:?})", spec.wave64, spec.cs_local_size);
         let tr = match super::shaders::translate_code_for_spec(code, *h, spec) {
             Ok(t) => t,
             Err(e) => {

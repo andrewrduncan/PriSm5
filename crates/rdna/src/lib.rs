@@ -20,6 +20,7 @@ pub mod format;
 pub mod kernels;
 pub mod translate;
 pub mod tables;
+pub mod subvote;
 pub mod uniform;
 pub mod wavemask;
 

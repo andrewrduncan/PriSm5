@@ -202,9 +202,9 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sendmsg" | "s_sendmsghalt" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
         "s_barrier" => {
             if tr.spec.stage == Stage::Compute {
-                let wg = tr.u(spirv::Scope::Workgroup as u32);
+                let _wg = tr.u(spirv::Scope::Workgroup as u32);
                 let sem = tr.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::UNIFORM_MEMORY).bits());
-                ok(tr.b.control_barrier(wg, wg, sem))?;
+                tr.barrier(super::Why::SBarrier, sem)?;
                 tr.lds_state = 0;
             }
         }

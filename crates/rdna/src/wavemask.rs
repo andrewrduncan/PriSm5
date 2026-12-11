@@ -862,3 +862,72 @@ mod tests {
         assert!(complete_masks(&code, true).contains(&code[0].pc));
     }
 }
+
+/// SGPRs 0..127 and SCC (index 128) whose value may still be read, before each instruction at
+/// the given pcs (conservative: reads it does not recognize count, writes it does not recognize
+/// kill nothing; every VALU, vector memory and LDS instruction reads EXEC). For
+/// [`crate::subvote`].
+pub(crate) fn live_before(code: &[Inst], wave64: bool, pcs: &[u32]) -> crate::HashMap<u32, [bool; 129]> {
+    let mut out = crate::HashMap::default();
+    if code.is_empty() {
+        return out;
+    }
+    let fx: Vec<Fx> = code
+        .iter()
+        .map(|i| {
+            let mut f = effects_opts(i, wave64, false);
+            // (Liveness: a bitwise copy reads its source whatever its use.)
+            let props: Vec<usize> = f.prop.iter().map(|&(s, _)| s).collect();
+            f.whole.extend(props);
+            f.prop.clear();
+            if matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc | Enc::Vintrp | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch | Enc::Ds) {
+                f.whole.extend([EXEC, EXEC + 1]);
+            }
+            f
+        })
+        .collect();
+    let cfg = Cfg::new(code);
+    let nb = cfg.starts.len();
+    let exit = cfg.exit();
+    let mut live_in: Vec<Live> = vec![[false; N]; nb];
+    let live_out = |live_in: &Vec<Live>, b: usize| {
+        let mut l = [false; N];
+        for &s in &cfg.succ[b] {
+            if s != exit {
+                for k in 0..N {
+                    l[k] |= live_in[s][k];
+                }
+            }
+        }
+        l
+    };
+    loop {
+        let mut changed = false;
+        for b in (0..nb).rev() {
+            let mut l = live_out(&live_in, b);
+            for i in (cfg.starts[b]..cfg.end(b)).rev() {
+                step(&mut l, &fx[i], false);
+            }
+            for k in 0..N {
+                if l[k] && !live_in[b][k] {
+                    live_in[b][k] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let want: crate::HashSet<u32> = pcs.iter().copied().collect();
+    for b in 0..nb {
+        let mut l = live_out(&live_in, b);
+        for i in (cfg.starts[b]..cfg.end(b)).rev() {
+            step(&mut l, &fx[i], false);
+            if want.contains(&code[i].pc) {
+                out.insert(code[i].pc, l);
+            }
+        }
+    }
+    out
+}
