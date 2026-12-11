@@ -240,6 +240,11 @@ sysv! {
         crate::debug!("virtual range {addr:#x}+{len:#x} named '{}'", cstr(name));
         0
     }
+    /// Takes a range's name back (as naming, only logged).
+    fn sceKernelClearVirtualRangeName(addr: u64, len: u64) -> i32 {
+        crate::debug!("virtual range {addr:#x}+{len:#x} name cleared");
+        0
+    }
     fn sceKernelQueryMemoryProtection(addr: u64, start: *mut u64, end: *mut u64, prot: *mut u32) -> i32 {
         let st = MEM.lock();
         match st.find(addr) {
@@ -321,7 +326,8 @@ pub fn register(r: &mut Registry) {
         sceKernelGetDirectMemoryType, sceKernelMapDirectMemory, sceKernelMapNamedDirectMemory,
         sceKernelMapFlexibleMemory, sceKernelMapNamedFlexibleMemory, sceKernelMapNamedSystemFlexibleMemory,
         sceKernelReleaseFlexibleMemory, sceKernelAvailableFlexibleMemorySize, sceKernelConfiguredFlexibleMemorySize, sceKernelMunmap, sceKernelMprotect,
-        sceKernelMtypeprotect, sceKernelReserveVirtualRange, sceKernelSetVirtualRangeName, sceKernelQueryMemoryProtection, sceKernelVirtualQuery,
+        sceKernelMtypeprotect, sceKernelReserveVirtualRange, sceKernelSetVirtualRangeName, sceKernelClearVirtualRangeName,
+        sceKernelQueryMemoryProtection, sceKernelVirtualQuery,
         sceKernelBatchMap, sceKernelBatchMap2, sceKernelMmap, mmap, munmap, mprotect, msync, madvise, getpagesize,
         sceKernelIsStack,
     ]);
