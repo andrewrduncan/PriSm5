@@ -3837,10 +3837,18 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
 // ---------------------------------------------------------------------------
 // LDS / GDS
 
-/// GDS instructions on the shared GDS storage buffer. Address: M0[15:0]
-/// (allocation base) + instruction offset (+ VGPR address except for
-/// append/consume/ordered count). Lanes are waves of one, so ds_append /
-/// ds_consume add / subtract 1 per active lane and return the pre-op value.
+/// GDS instructions on the shared GDS storage buffer. M0 holds the
+/// allocation: base in [31:16], size in bytes in [15:0]. Address: base +
+/// instruction offset (+ VGPR address except for append/consume/ordered
+/// count); an access at or past the size is dropped (a read returns 0), as
+/// on the hardware. The command processors' DMA_DATA and COPY_DATA name GDS
+/// by absolute byte address, so a title that clears and copies out its
+/// counters there sees the shaders' counts only with the base applied
+/// (Astro Bot: M0 0x0c600020, counters at 0xc68..0xc7c; with the base taken
+/// from [15:0] they landed at 0x28..0x3c, were never cleared, and an
+/// indirect dispatch sized from them grew by ~6,000 groups a frame, 27 ms
+/// at flip 103 to 250 ms at flip 603). Lanes are waves of one, so ds_append
+/// / ds_consume add / subtract 1 per active lane and return the pre-op value.
 fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
     let Some(gds) = tr.gds else { return Err(format!("{:#x}: GDS binding missing", ins.pc)) };
@@ -3855,13 +3863,16 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     let off16 = ins.ds_offset0() | (ins.ds_offset1() << 8);
     let m0 = tr.sreg(crate::OP_M0 as u32)?;
     let lo16 = tr.u(0xFFFF);
-    let base = e(tr.b.bitwise_and(u, None, m0, lo16))?;
-    let k = tr.u(off16);
-    let mut addr = e(tr.b.i_add(u, None, base, k))?;
+    let sixteen = tr.u(16);
+    let base = e(tr.b.shift_right_logical(u, None, m0, sixteen))?;
+    let size = e(tr.b.bitwise_and(u, None, m0, lo16))?;
+    let mut rel = tr.u(off16);
     if !append {
         let va = tr.vreg(ins.ds_addr() as u32)?;
-        addr = e(tr.b.i_add(u, None, addr, va))?;
+        rel = e(tr.b.i_add(u, None, rel, va))?;
     }
+    let in_range = e(tr.b.u_less_than(tr.t.bool_, None, rel, size))?;
+    let addr = e(tr.b.i_add(u, None, base, rel))?;
     let two = tr.u(2);
     let dw = e(tr.b.shift_right_logical(u, None, addr, two))?;
     let lim = tr.u(super::GDS_BYTES / 4 - 1);
@@ -3870,8 +3881,19 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     let vd = ins.vdst() as u32;
     let d0 = ins.ds_data0() as u32;
     let act = tr.active()?;
+    let act = e(tr.b.logical_and(tr.t.bool_, None, act, in_range))?;
     let mut unsupported = false;
     let name = name.to_string();
+    // (A read past the size returns 0: the destination is zeroed for the lanes the access skips.)
+    if name == "ds_read_b32" || (name.contains("_rtn_") || append) {
+        let z = tr.u(0);
+        let cur = tr.vreg(vd)?;
+        let all = tr.active()?;
+        let skipped = e(tr.b.logical_not(tr.t.bool_, None, in_range))?;
+        let skipped = e(tr.b.logical_and(tr.t.bool_, None, all, skipped))?;
+        let v = e(tr.b.select(u, None, skipped, z, cur))?;
+        tr.set_vreg_raw(vd, v)?;
+    }
     tr.guarded(act, &mut |tr| {
         let one = tr.u(1);
         let ret = match name.as_str() {
