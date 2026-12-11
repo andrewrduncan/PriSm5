@@ -1859,6 +1859,11 @@ fn label_event(queue: &str, kind: u8, addr: u64, value: u64, reference: u64, pac
     }
     // (The log's clock: the label events line up with logged CPU-side events.)
     let us = (crate::log::elapsed_ms() * 1000.0) as u64;
+    // (In a timeline too, as instants on the queue's label track.)
+    if super::timeline::on() {
+        let t = super::timeline::now();
+        super::timeline::host_span(&format!("labels {queue}"), t, t, format!("{} {a:#x} = {value:#x} (ref {reference:#x}, packet {packet:#x})", kind as char));
+    }
     let mut g = LABEL_LOG.lock();
     if g.len() >= LABEL_LOG_CAP {
         g.pop_front();
