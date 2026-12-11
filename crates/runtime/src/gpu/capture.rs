@@ -845,7 +845,7 @@ pub fn draw(cp: &Cp, what: &str) {
                     let _ = std::fs::create_dir_all(&sdir);
                     let path = sdir.join(format!("{:012x}-{:016x}.spv", p.addr, p.tr.key));
                     if !path.exists() {
-                        let bytes: Vec<u8> = p.tr.out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let bytes: Vec<u8> = p.tr.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
                         let _ = std::fs::write(&path, bytes);
                     }
                     let _ = writeln!(s, "      {name} spirv {}", path.file_name().unwrap().to_string_lossy());

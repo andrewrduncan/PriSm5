@@ -393,7 +393,7 @@ pub fn translation_fingerprint(src: &dsconfig::zar::Source) -> Result<String, St
                 FP_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return None;
             };
-            Some((h, super::shaders::hash_words(&tr.out.spirv)))
+            Some((h, super::shaders::hash_words(&tr.spirv())))
         })
         .collect();
     items.sort_unstable();
@@ -1469,28 +1469,28 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         };
         let translate_ms = t0.elapsed().as_secs_f64() * 1e3;
         if let Some(d) = &spv_dir {
-            let bytes: Vec<u8> = tr.out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let bytes: Vec<u8> = tr.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
             let _ = std::fs::write(d.join(format!("{h:016x}.spv")), bytes);
         }
         // DS_CB_SPV_IN=<dir>: `<hash>.spv` there replaces the translation's
         // module (the same interface, e.g. `spvval --opt` output).
         let replaced = spv_in.as_ref().and_then(|d| std::fs::read(d.join(format!("{h:016x}.spv"))).ok()).map(|b| {
             let mut t = (*tr).clone();
-            t.out.spirv = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            t.set_spirv(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
             t
         });
         let tr = replaced.as_ref().unwrap_or(&tr);
         // DS_CB_NOCOMPILE=1: translations only (with DS_CB_SPV: the modules
         // for `spvval`).
         if std::env::var("DS_CB_NOCOMPILE").ok().as_deref() == Some("1") {
-            rows.push((*h, *n, tr.out.spirv.len(), translate_ms, 0.0));
+            rows.push((*h, *n, tr.spirv_len(), translate_ms, 0.0));
             continue;
         }
         match super::exec::bench_compute_pipeline(tr) {
             Ok(d) => {
                 let ms = d.as_secs_f64() * 1e3;
-                crate::info!("compile bench: {h:#018x}: {n} instructions, {} SPIR-V words{}, translated in {translate_ms:.0} ms, compiled in {ms:.0} ms", tr.out.spirv.len(), if replaced.is_some() { " (replaced)" } else { "" });
-                rows.push((*h, *n, tr.out.spirv.len(), translate_ms, ms));
+                crate::info!("compile bench: {h:#018x}: {n} instructions, {} SPIR-V words{}, translated in {translate_ms:.0} ms, compiled in {ms:.0} ms", tr.spirv_len(), if replaced.is_some() { " (replaced)" } else { "" });
+                rows.push((*h, *n, tr.spirv_len(), translate_ms, ms));
             }
             Err(e) => crate::warn!("compile bench: {h:#018x}: pipeline creation failed: {e}"),
         }

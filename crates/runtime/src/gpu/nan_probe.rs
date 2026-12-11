@@ -316,7 +316,7 @@ fn save_inputs(dir: &std::path::Path, probe: &Probe, when: &str) {
             let _ = std::fs::write(dir.join(format!("{:x}-{name}.bin", p.addr)), bytes);
         }
         let _ = std::fs::write(dir.join(format!("{:x}-spec.txt", p.addr)), p.tr.spec.to_words());
-        let spirv: Vec<u8> = p.tr.out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spirv: Vec<u8> = p.tr.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
         let _ = std::fs::write(dir.join(format!("{:x}-{:x}.spv", p.addr, p.tr.key)), spirv);
         report += &format!("shader {:#x}, translation {:#x}\n{}\n", p.addr, p.tr.key, super::shaders::describe_resources(p).join("\n"));
         let mut textures = Vec::new();

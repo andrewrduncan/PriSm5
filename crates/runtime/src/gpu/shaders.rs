@@ -283,6 +283,62 @@ pub struct Translated {
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
     pub spec: Spec,
+    /// `DS_SPIRV_PACKED`: `out.spirv` deflated (`out.spirv` is then empty); read through `spirv`.
+    packed: Option<Arc<[u8]>>,
+    /// The SPIR-V's length in words (`out.spirv`'s, or the packed module's).
+    spirv_words: usize,
+}
+
+impl Translated {
+    /// The SPIR-V module, the very words translated (inflated when kept packed).
+    pub fn spirv(&self) -> std::borrow::Cow<'_, [u32]> {
+        match &self.packed {
+            None => std::borrow::Cow::Borrowed(&self.out.spirv),
+            Some(z) => {
+                let b = miniz_oxide::inflate::decompress_to_vec(z).expect("packed SPIR-V inflates");
+                SPIRV_INFLATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::borrow::Cow::Owned(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+            }
+        }
+    }
+
+    /// Its length in words.
+    pub fn spirv_len(&self) -> usize {
+        self.spirv_words
+    }
+
+    /// Replaces the module (diagnosis: an external module in its place), kept unpacked.
+    pub fn set_spirv(&mut self, words: Vec<u32>) {
+        self.spirv_words = words.len();
+        self.out.spirv = words;
+        self.packed = None;
+    }
+}
+
+/// `DS_SPIRV_PACKED=1`: translations keep their SPIR-V deflated, inflated for each pipeline build
+/// (the modules held all session were ~650 MB of the heap in play, 2026-12-11). Lossless.
+pub(crate) fn spirv_packed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SPIRV_PACKED").is_ok_and(|v| v == "1"))
+}
+
+/// Packed SPIR-V: [modules packed, words before, bytes after, inflations].
+pub(crate) static SPIRV_PACK_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) static SPIRV_INFLATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `out`'s SPIR-V deflated (fast level) and `out.spirv` emptied, when `spirv_packed`.
+fn pack_spirv(out: &mut Output) -> Option<Arc<[u8]>> {
+    if !spirv_packed() || out.spirv.is_empty() {
+        return None;
+    }
+    let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let z: Arc<[u8]> = miniz_oxide::deflate::compress_to_vec(&bytes, 1).into();
+    use std::sync::atomic::Ordering::Relaxed;
+    SPIRV_PACK_STATS[0].fetch_add(1, Relaxed);
+    SPIRV_PACK_STATS[1].fetch_add(out.spirv.len() as u64, Relaxed);
+    SPIRV_PACK_STATS[2].fetch_add(z.len() as u64, Relaxed);
+    out.spirv = Vec::new();
+    Some(z)
 }
 
 /// `DS_GPU_DATA_LOADS=1`: data-only scalar loads read by the shader on the GPU instead of
@@ -3918,7 +3974,10 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     atomic_res.dedup();
     let program_hash = plan_key ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56;
     let binding_facts = super::record_opts::BindingFacts::new(plan, &out.bindings);
-    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec }
+    let mut out = out;
+    let spirv_words = out.spirv.len();
+    let packed = pack_spirv(&mut out);
+    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec, packed, spirv_words }
 }
 
 /// `translate_code_for_spec` keeping neither the translation nor its plan,
