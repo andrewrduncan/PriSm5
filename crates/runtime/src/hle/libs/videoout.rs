@@ -741,6 +741,19 @@ sysv! {
             0
         }).unwrap_or_else(|e| e)
     }
+    /// SceVideoOutVblankStatus {u64 count, u64 processTime, u64 tsc, u8 flags, pad}: the
+    /// port's vblanks so far and the last one's times. Titles time their frame rate with
+    /// it (Astro Bot divides by the count's change over 60 frames: a zero count faulted).
+    fn sceVideoOutGetVblankStatus(h: i32, st: *mut u8) -> i32 {
+        if st.is_null() { return ERR_INVALID_ADDRESS; }
+        port(h, |p| {
+            std::ptr::write_bytes(st, 0, 0x20);
+            *(st as *mut u64) = p.vblanks;
+            *(st.add(0x08) as *mut u64) = p.vblank_time;
+            *(st.add(0x10) as *mut u64) = p.vblank_tsc;
+            0
+        }).unwrap_or_else(|e| e)
+    }
     fn sceVideoOutSetWindowModeMargins(h: i32, top: i32, bottom: i32) -> i32 {
         port(h, |_| {
             crate::info!("sceVideoOutSetWindowModeMargins(top {top}, bottom {bottom}) (recorded only)");
@@ -755,7 +768,7 @@ pub fn register(r: &mut Registry) {
         sceVideoOutAdjustColor_, sceVideoOutGetOutputStatus, sceVideoOutSetBufferAttribute2,
         sceVideoOutRegisterBuffers2, sceVideoOutSubmitChangeBufferAttribute2, sceVideoOutUnregisterBuffers,
         sceVideoOutSubmitFlip, sceVideoOutIsFlipPending, sceVideoOutWaitVblank, sceVideoOutGetFlipStatus,
-        sceVideoOutSetWindowModeMargins,
+        sceVideoOutGetVblankStatus, sceVideoOutSetWindowModeMargins,
     ]);
 }
 
