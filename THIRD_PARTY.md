@@ -3,7 +3,7 @@
 The port's own code is licensed under the GNU General Public License, version 3 or (at your
 option) any later version ([LICENSE](LICENSE)). The components below keep their own licenses,
 all of which allow their use in a program under the GPL version 3 (MIT, Apache-2.0, ISC, BSD,
-Zlib, 0BSD, CC0).
+Zlib, 0BSD, CC0, and the SIL Open Font License 1.1 for the bundled fonts).
 
 ## Rust crates (fetched by Cargo, not included; versions pinned in `Cargo.lock`)
 
@@ -16,6 +16,7 @@ Zlib, 0BSD, CC0).
 | rspirv / spirv | SPIR-V module construction in the shader translator (`crates/rdna`) | Apache-2.0 |
 | miniz_oxide / adler2 | zlib for screenshots and the launcher's pictures | MIT OR Zlib OR Apache-2.0 / 0BSD OR MIT OR Apache-2.0 |
 | serde_json | reading the game's `param.json` | MIT OR Apache-2.0 |
+| ab_glyph / ab_glyph_rasterizer / owned_ttf_parser | libSceFont: font outlines, glyph metrics and coverage rasterizing | Apache-2.0 |
 | mimalloc / libmimalloc-sys | the memory allocator (libmimalloc-sys builds Microsoft's mimalloc C sources bundled in it) | MIT |
 | zstd / zstd-safe / zstd-sys | the game read from a `.zar` archive and the launcher's Compress (zstd-sys builds Meta's zstd C sources bundled in it) | BSD-3-Clause (zstd-sys: BSD-3-Clause AND BSD-2-Clause; the zstd library: BSD-3-Clause) |
 | cc (build dependency) | compiles the vendored C sources below and mimalloc | MIT OR Apache-2.0 |
@@ -29,6 +30,7 @@ Their dependencies are MIT and/or Apache-2.0, except libloading (ISC, used by as
 | --- | --- | --- | --- |
 | LibAtrac9 (Alex Barney), C implementation | `third_party/libatrac9` | ATRAC9 audio decoding | MIT (`third_party/libatrac9/LICENSE`) |
 | minimp3 (lieff) | `third_party/minimp3/minimp3.h` | MP3 audio decoding | CC0-1.0 (`third_party/minimp3/LICENSE`) |
+| Noto Sans Regular and Bold, Noto Sans CJK Regular (a collection: Japanese, Korean, Simplified and Traditional Chinese), Noto Sans Arabic Regular, Noto Sans Thai Regular (Google and the Noto Project Authors; CJK: Adobe) | `third_party/noto-fonts` (unmodified, from notofonts/notofonts.github.io and notofonts/noto-cjk) | compiled into `prism5`: the substitutes for the PS5 system fonts (libSceFont; bold CJK, Arabic and Thai by emboldening) | OFL-1.1 (`third_party/noto-fonts/OFL-*.txt`) |
 | Mesa addrlib's gfx10 swizzle patterns and layout logic (Advanced Micro Devices, Inc.) | `crates/runtime/src/gpu/swizzle_tables.rs` (tables generated from `gfx10SwizzlePattern.h`), `crates/runtime/src/gpu/tiling.rs` (a re-implementation) | the GPU's texture and surface layouts | MIT |
 | The earlier native port by the same author | much of `crates/runtime`, `crates/sce-elf` and `crates/rdna` derives from it | the loader, system library layers and shader translator | MIT ("Copyright (c) 2026 SulphurS16 and the Bloodborne native port contributors") |
 | License texts of crates that ship none | `third_party/licenses` | read by `scripts/notices.py` | iced-x86: MIT (its repository's text), rspirv and spirv: Apache-2.0 (the license text) |

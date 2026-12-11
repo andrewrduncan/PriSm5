@@ -46,6 +46,7 @@ pub fn register(r: &mut super::Registry) {
     agcdriver::register(r);
     videoout::register(r);
     ime_dialog::register(r);
+    font::register(r);
     json2::register(r);
     fiber::register(r);
     audio2::register(r);
@@ -67,6 +68,10 @@ pub mod videoout;
 
 #[path = "libs/ime_dialog.rs"]
 pub mod ime_dialog;
+#[path = "libs/font.rs"]
+pub mod font;
+#[path = "libs/font_raster.rs"]
+pub mod font_raster;
 #[path = "libs/guest_pool.rs"]
 pub mod guest_pool;
 #[path = "libs/json2.rs"]

@@ -354,6 +354,10 @@ def main():
         ('zstd (built by zstd-sys): the game read from and written to a .zar archive', zstd_notice(meta)),
         ('LibAtrac9 (third_party/libatrac9): ATRAC9 decoding', read(ROOT / 'third_party/libatrac9/LICENSE')),
         ('minimp3 (third_party/minimp3): MP3 decoding (CC0, no notice required)', read(ROOT / 'third_party/minimp3/LICENSE')),
+        ('Noto Sans, Noto Sans CJK, Noto Sans Arabic and Noto Sans Thai (third_party/noto-fonts): the fonts compiled in '
+         'for the PS5 system fonts (libSceFont), under the SIL Open Font License 1.1',
+         '\n\n'.join(f'{name}:\n\n' + read(ROOT / 'third_party/noto-fonts' / f'OFL-{name.replace(" ", "")}.txt')
+                    for name in ['Noto Sans', 'Noto Sans CJK', 'Noto Sans Arabic', 'Noto Sans Thai'])),
         ('Mesa addrlib: the gfx10 surface layout tables and logic (crates/runtime/src/gpu/swizzle_tables.rs, tiling.rs)',
          'Copyright (C) 2007-2024 Advanced Micro Devices, Inc. All rights reserved.\n\n' + MIT_TEXT),
         ('The earlier native port much of crates/runtime, crates/sce-elf and crates/rdna derives from',
