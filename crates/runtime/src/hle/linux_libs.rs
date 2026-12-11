@@ -46,6 +46,7 @@ pub fn register(r: &mut super::Registry) {
     agcdriver::register(r);
     videoout::register(r);
     ime_dialog::register(r);
+    json2::register(r);
     fiber::register(r);
     audio2::register(r);
     ps5svc::register(r);
@@ -66,3 +67,7 @@ pub mod videoout;
 
 #[path = "libs/ime_dialog.rs"]
 pub mod ime_dialog;
+#[path = "libs/json2.rs"]
+pub mod json2;
+#[path = "libs/json2_tree.rs"]
+pub mod json2_tree;
