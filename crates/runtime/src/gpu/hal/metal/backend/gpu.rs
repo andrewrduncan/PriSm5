@@ -536,6 +536,34 @@ fn labels_mode() -> u8 {
     })
 }
 
+/// `DS_GPU_LABELS=3`: work of ours (copies, fills, clears, blits) in encoders of its own labelled
+/// `int <kind>`, so a Metal System Trace does not count it under the program recorded before it.
+/// The label in force before comes back when the guard drops (after the work's own `rec` guard,
+/// which is declared later).
+struct Internal(Cmd, Option<Option<objc2::rc::Retained<NSString>>>);
+
+impl Internal {
+    fn begin(cmd: Cmd, kind: &str) -> Internal {
+        if labels_mode() != 3 {
+            return Internal(cmd, None);
+        }
+        let mut r = rec(cmd);
+        r.close();
+        let l = Some(NSString::from_str(&format!("int {kind}")));
+        Internal(cmd, Some(std::mem::replace(&mut r.label, l)))
+    }
+}
+
+impl Drop for Internal {
+    fn drop(&mut self) {
+        if let Some(l) = self.1.take() {
+            let mut r = rec(self.0);
+            r.close();
+            r.label = l;
+        }
+    }
+}
+
 /// `METAL_STICKY_BARRIER=0` (diagnosis, under-orders): only the first encoder after a barrier
 /// starts with the queue barrier, to measure what the later encoders' queue barriers cost.
 fn sticky_barrier() -> bool {
@@ -1416,6 +1444,7 @@ impl GpuBackend for Metal {
         }
     }
     fn copy_buffer(cmd: Cmd, src: Buffer, dst: Buffer, regions: &[BufferCopy]) {
+        let _internal = Internal::begin(cmd, "copy buffer");
         let (Some(s), Some(d)) = (buffer_obj(src), buffer_obj(dst)) else { return };
         let e = rec(cmd).compute();
         for r in regions {
@@ -1423,6 +1452,7 @@ impl GpuBackend for Metal {
         }
     }
     fn fill_buffer(cmd: Cmd, buf: Buffer, offset: u64, size: u64, value: u32) {
+        let _internal = Internal::begin(cmd, "fill");
         let Some(b) = buffer_obj(buf) else { return };
         let len = b.length() as u64;
         let size = if size == u64::MAX { (len.saturating_sub(offset)) & !3 } else { size };
@@ -1450,6 +1480,7 @@ impl GpuBackend for Metal {
         e.dispatchThreads_threadsPerThreadgroup(MTLSize { width: words as usize, height: 1, depth: 1 }, k.local);
     }
     fn update_buffer(cmd: Cmd, buf: Buffer, offset: u64, data: &[u8]) {
+        let _internal = Internal::begin(cmd, "update buffer");
         let Some(d) = buffer_obj(buf) else { return };
         let mut r = rec(cmd);
         let a = r.ring.write(data);
@@ -1458,6 +1489,7 @@ impl GpuBackend for Metal {
         unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(src, a.offset as usize, d, offset as usize, data.len()) };
     }
     fn copy_buffer_to_image(cmd: Cmd, src: Buffer, dst: Image, _layout: Layout, regions: &[BufferImageCopy]) {
+        let _internal = Internal::begin(cmd, "buffer to image");
         let (Some(b), Some((info, tex))) = (buffer_obj(src), image(dst)) else { return };
         let e = rec(cmd).compute();
         for r in regions {
@@ -1465,6 +1497,7 @@ impl GpuBackend for Metal {
         }
     }
     fn copy_image_to_buffer(cmd: Cmd, src: Image, _layout: Layout, dst: Buffer, regions: &[BufferImageCopy]) {
+        let _internal = Internal::begin(cmd, "image to buffer");
         let (Some(b), Some((info, tex))) = (buffer_obj(dst), image(src)) else { return };
         let e = rec(cmd).compute();
         for r in regions {
@@ -1472,6 +1505,7 @@ impl GpuBackend for Metal {
         }
     }
     fn copy_image(cmd: Cmd, src: Image, _sl: Layout, dst: Image, _dl: Layout, regions: &[ImageCopy]) {
+        let _internal = Internal::begin(cmd, "copy image");
         let (Some((si, st)), Some((di, dt))) = (image(src), image(dst)) else { return };
         let mut r = rec(cmd);
         let same = pixel_format(si.format).map(|p| p.0) == pixel_format(di.format).map(|p| p.0);
@@ -1530,6 +1564,7 @@ impl GpuBackend for Metal {
         }
     }
     fn blit_image(cmd: Cmd, src: Image, _sl: Layout, dst: Image, _dl: Layout, regions: &[ImageBlit], filter: Filter) {
+        let _internal = Internal::begin(cmd, "blit image");
         let (Some((si, st)), Some((di, dt))) = (image(src), image(dst)) else { return };
         let Some((dpf, _)) = pixel_format(di.format) else { return };
         let Some((spf, _)) = pixel_format(si.format) else { return };
@@ -1597,6 +1632,7 @@ impl GpuBackend for Metal {
         }
     }
     fn clear_color_image(cmd: Cmd, image_: Image, _layout: Layout, value: ClearColor, ranges: &[Subresources]) {
+        let _internal = Internal::begin(cmd, "clear color");
         let Some((info, tex)) = image(image_) else { return };
         if !Metal::format_caps(info.format).contains(crate::gpu::hal::FormatCaps::COLOR_TARGET) {
             once!("metal: clears of {:?} images (not renderable) are not implemented; skipped", info.format);
@@ -1619,6 +1655,7 @@ impl GpuBackend for Metal {
         });
     }
     fn clear_depth_stencil_image(cmd: Cmd, image_: Image, _layout: Layout, depth: f32, stencil: u32, ranges: &[Subresources]) {
+        let _internal = Internal::begin(cmd, "clear depth");
         let Some((info, tex)) = image(image_) else { return };
         let Some((pf, _)) = pixel_format(info.format) else { return };
         let has_depth = pf != MTLPixelFormat::Stencil8;
