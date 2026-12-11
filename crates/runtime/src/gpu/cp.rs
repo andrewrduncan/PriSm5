@@ -1271,6 +1271,12 @@ const COLD_WRITES_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 /// queues then waited on labels graphics writes). Kept apart from `LABEL_WRITES`, and only
 /// for stalled waits: consulted at every wait's start (or moving the generation every write)
 /// it changed Demon's Souls' waits, 86 to 47-54 fps.
+///
+/// This compensates for our timing; it is not PS5 semantics. On the console the graphics
+/// queue is at that wait long before the reset. The cause is ours: pipelines compiled
+/// synchronously on a queue's first frame put it hundreds of milliseconds behind. If
+/// first-frame compile stalls prove common, compiling pipelines asynchronously or ahead of
+/// time is the real fix (it also helps weak CPUs); this stays as a deadlock breaker.
 static COLD_WRITES: parking_lot::Mutex<Option<HashMap<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
 
 /// Records a CP write of a label: into `LABEL_WRITES` (the history waits check as they go)
