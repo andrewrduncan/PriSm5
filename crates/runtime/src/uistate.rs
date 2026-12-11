@@ -35,6 +35,10 @@ fn rd64(a: u64) -> Option<u64> {
 fn checked() -> Option<u64> {
     static OK: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
+        // (Demon's Souls' UI manager: another game's executable is not looked at.)
+        if !crate::game::is_demons_souls() {
+            return None;
+        }
         let b = base()?;
         let same = |at: u64, code: &[u8]| crate::mem::readable(b + at, code.len() as u64) && unsafe { std::slice::from_raw_parts((b + at) as *const u8, code.len()) } == code;
         if same(STACK_CODE_AT, &STACK_CODE) && same(HUD_CODE_AT, &HUD_CODE) {

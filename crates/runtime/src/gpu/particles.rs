@@ -42,6 +42,10 @@ static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Reads the bundles in the game's files (its folder or archive) on a
 /// background thread; until it is done no program counts as a particle one.
 pub fn start(src: dsconfig::zar::Source) {
+    // (Demon's Souls' cooked particle shader bundles: another game has none at that path.)
+    if !crate::game::is_demons_souls() {
+        return;
+    }
     let _ = crate::thread::spawn_host("particle-scan", 1 << 20, Box::new(move || scan(&src)));
 }
 

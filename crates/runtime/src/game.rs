@@ -24,6 +24,13 @@ pub fn profile() -> Option<&'static Profile> {
     PROFILE.get().copied().flatten()
 }
 
+/// Whether the game is Demon's Souls (its profile): the gate of every hook made for its executable
+/// alone (title fixes, the engine map, the UI-state reader, the Motion Blur Fix), so another game
+/// meets none of them.
+pub fn is_demons_souls() -> bool {
+    profile().map(|p| p.key) == Some(dsconfig::game::DEMONS_SOULS.key)
+}
+
 /// The game's files from now on (the first call's).
 pub fn set(s: Source) {
     let _ = SOURCE.set(s);
