@@ -349,6 +349,8 @@ fn run() -> Result<(), String> {
     drop(unresolved);
     log::flush();
     if load_only { log::flush(); return Ok(()); }
+    // `DS_MEM_POLL` (diagnosis): the range is watched from boot, not only from an `atprobe`.
+    gpu::exec::start_mem_poll();
     if let Some(path) = &rpc_path {
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         let path = platform::files::output_path(&path, &[&game.app]).map_err(|e| format!("--rpc: {e}"))?;
