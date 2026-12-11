@@ -471,6 +471,9 @@ struct Rec {
     /// `DS_SCOPED_BARRIERS`: this command buffer's barriers order only its ring's own work (the
     /// ring's fence, see `scoped_fence`), not all earlier work on the queue.
     scoped: Option<&'static ScopedFence>,
+    /// `DS_METAL_ROUTE_STATS=1`: the attachments of the last pass ended, and whether compute work
+    /// was encoded since (`render::note_begin`).
+    pub(super) ended: Option<(Vec<usize>, bool)>,
 }
 
 /// `DS_SCOPED_BARRIERS=compute|graphics` (measurement only, unsafe; docs/design/async-compute.md
@@ -606,6 +609,7 @@ impl Rec {
             push: [0; 256],
             label: None,
             scoped: None,
+            ended: None,
         })
     }
 
@@ -638,7 +642,16 @@ impl Rec {
 
     /// Ends the open encoder. A render pass stays begun: its next draw opens a new encoder that
     /// loads what this one stored.
+    #[track_caller]
     fn close(&mut self) {
+        if render::route_stats_on() {
+            if matches!(self.enc, Enc::Render(_)) && self.pass.is_some() {
+                render::note_reopen(std::panic::Location::caller());
+            }
+            if let Some(e) = &mut self.ended {
+                e.1 |= matches!(self.enc, Enc::Compute(_));
+            }
+        }
         match std::mem::replace(&mut self.enc, Enc::None) {
             Enc::Compute(e) => {
                 self.scoped_out(&*e, COMPUTE_STAGES);
@@ -677,6 +690,7 @@ impl Rec {
     }
 
     /// The compute encoder, opened if needed.
+    #[track_caller]
     fn compute(&mut self) -> Mtl<dyn MTL4ComputeCommandEncoder> {
         if let Enc::Compute(e) = &self.enc {
             return e.clone();
@@ -698,6 +712,7 @@ impl Rec {
     }
 
     /// A render pass (the caller ends it).
+    #[track_caller]
     fn render(&mut self, rp: &MTL4RenderPassDescriptor) -> Mtl<dyn MTL4RenderCommandEncoder> {
         self.close();
         let e = encoder(|| self.cb.renderCommandEncoderWithDescriptor(rp)).expect("Metal: render encoder");
@@ -1767,8 +1782,12 @@ impl GpuBackend for Metal {
     }
     fn end_rendering(cmd: Cmd) {
         let mut r = rec(cmd);
+        // (The pass first: closing its encoder here is no reopening.)
+        let pass = r.pass.take();
         r.close();
-        r.pass = None;
+        if render::route_stats_on() {
+            r.ended = pass.map(|p| (p.attachments(), false));
+        }
     }
     fn clear_attachments(cmd: Cmd, clears: &[ClearAttachment], rects: &[Rect]) {
         render::clear_attachments(&mut rec(cmd), clears, rects);

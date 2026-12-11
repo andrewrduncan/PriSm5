@@ -681,6 +681,7 @@ fn load_action(l: LoadOp) -> MTLLoadAction {
 
 pub(super) fn begin(r: &mut Rec, d: &RenderingDesc<ImageView>) {
     r.close();
+    let ended = r.ended.take();
     let view = |v: ImageView| unsafe { view_object(v) }.map(|t| t.retain());
     let mut size = None;
     let mut area_clears = Vec::new();
@@ -734,8 +735,61 @@ pub(super) fn begin(r: &mut Rec, d: &RenderingDesc<ImageView>) {
         area_clears,
         area: d.area,
     });
+    if route_stats_on() {
+        let p = r.pass.as_ref().unwrap();
+        let loads = p.colors.iter().flatten().all(|c| c.load == MTLLoadAction::Load) && p.depth.as_ref().is_none_or(|(a, _, _)| a.load == MTLLoadAction::Load) && p.area_clears.is_empty();
+        note_begin(ended.map(|(a, between)| (a == p.attachments(), between)), loads);
+    }
     // Opened now: a pass that only clears still clears.
     let _ = open(r);
+}
+
+impl Pass {
+    /// Its attachments' textures (colour slots, then depth), for comparing passes.
+    pub(super) fn attachments(&self) -> Vec<usize> {
+        let id = |t: &Mtl<dyn MTLTexture>| &**t as *const _ as *const u8 as usize;
+        self.colors.iter().map(|c| c.as_ref().map_or(0, |c| id(&c.tex))).chain(self.depth.as_ref().map(|(a, d, s)| id(&a.tex) ^ (*d as usize) << 1 ^ *s as usize)).collect()
+    }
+}
+
+/// `DS_METAL_ROUTE_STATS=1`: who closed a begun pass's render encoder (so the pass's next draw
+/// reopens it, loading and storing its attachments again), by the closing call's source line.
+pub(super) fn note_reopen(at: &'static std::panic::Location<'static>) {
+    static M: Mutex<Option<HashMap<(&'static str, u32), u64>>> = Mutex::new(None);
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let mut m = M.lock().unwrap();
+    *m.get_or_insert_with(HashMap::new).entry((at.file(), at.line())).or_insert(0) += 1;
+    let now = T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let last = LAST.load(Relaxed);
+    if now >= last + 5 && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        let mut v: Vec<_> = m.take().unwrap_or_default().into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        let s: Vec<String> = v.iter().take(12).map(|((f, l), n)| format!("{}:{l} {n}", f.rsplit('/').next().unwrap_or(f))).collect();
+        crate::warn!("metal pass encoders closed inside the pass (5 s): {}", s.join(", "));
+    }
+}
+
+/// `DS_METAL_ROUTE_STATS=1`: a pass begun right after one with the same attachments (`same`:
+/// Some((same attachments, other work in between))), and whether it only loads them.
+fn note_begin(same: Option<(bool, bool)>, loads: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // [begun, after a pass with the same attachments: nothing between and loading, nothing
+    // between and clearing, compute between and loading, compute between and clearing]
+    static S: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    S[0].fetch_add(1, Relaxed);
+    if let Some((true, between)) = same {
+        S[1 + 2 * between as usize + !loads as usize].fetch_add(1, Relaxed);
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let last = LAST.load(Relaxed);
+    if now >= last + 5 && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        let v: Vec<u64> = S.iter().map(|a| a.swap(0, Relaxed)).collect();
+        crate::warn!("metal pass begins (5 s): {}; after a pass with the same attachments: {} with nothing between (loading), {} (clearing), {} with compute between (loading), {} (clearing)", v[0], v[1], v[2], v[3], v[4]);
+    }
 }
 
 /// The render encoder of the begun pass, opened if needed (None: no pass).
@@ -955,7 +1009,7 @@ pub(super) enum Call {
 }
 
 /// Draws and vertices per route (`DS_METAL_ROUTE_STATS=1`): logged every 5 s.
-fn route_stats_on() -> bool {
+pub(super) fn route_stats_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_METAL_ROUTE_STATS").is_ok_and(|v| v == "1"))
 }
