@@ -1276,7 +1276,15 @@ fn record_label_write(addr: u64, value: u64) {
     let mut g = LABEL_WRITES.lock();
     let m = g.get_or_insert_with(HashMap::new);
     if m.len() >= LABEL_WRITES_ADDRS && !m.contains_key(&addr) {
+        // Amortized: each eviction frees at least a quarter of the map (titles that write
+        // labels at new addresses all the time, rings of them, would otherwise scan it on
+        // every write: Demon's Souls fell from 86 to 46 fps). Labels written recently go
+        // first after the stale ones; waited labels stay.
         m.retain(|_, h| h.back().is_some_and(|(t, _)| now.duration_since(*t) < LABEL_WRITES_AGE));
+        if m.len() > LABEL_WRITES_ADDRS * 3 / 4 {
+            let waited = WAITED.lock();
+            m.retain(|a, _| waited.as_ref().is_some_and(|w| w.contains(&(a & !7))));
+        }
     }
     let h = m.entry(addr).or_default();
     match h.back_mut() {
