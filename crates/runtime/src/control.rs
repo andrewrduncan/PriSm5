@@ -94,7 +94,7 @@ pub const COMMANDS: &[&str] = &[
     "stacks", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
-    "vmas", "panel", "fds", "quit",
+    "vmas", "memscan", "panel", "fds", "quit",
 ];
 
 fn dispatch(line: &str, flip: u64) -> Result<(), String> {
@@ -1281,6 +1281,54 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     }
                     None => Err("usage: clearimg <hex address>".into()),
                 }
+            }
+            "memscan" => {
+                // Diagnosis (memory on small Macs): per guest mapping name, the pages resident
+                // (mincore), those of them all zeros (reading only resident pages: no page is
+                // brought in or decompressed), and those the OS paged out or compressed (xnu's MINCORE_PAGED_OUT, 0x20).
+                #[cfg(unix)]
+                {
+                    let spans: Vec<(u64, u64, String)> = mem::MEM.lock().vmas.values().filter(|m| m.kind != mem::VmaKind::Reserved && m.prot & 1 != 0).map(|m| (m.start, m.end(), format!("{:?} {}", m.kind, m.name))).collect();
+                    let page = 4096u64;
+                    let mut by: std::collections::BTreeMap<String, [u64; 4]> = std::collections::BTreeMap::new();
+                    let t0 = Instant::now();
+                    let mut vec = vec![0u8; 1 << 16];
+                    for (lo, hi, name) in &spans {
+                        let e = by.entry(name.clone()).or_default();
+                        let mut a = *lo & !(page - 1);
+                        while a < *hi {
+                            let n = (((*hi - a) + page - 1) / page).min(vec.len() as u64);
+                            let ok_ = unsafe { libc::mincore(a as *mut libc::c_void, (n * page) as usize, vec.as_mut_ptr() as *mut _) } == 0;
+                            for k in 0..n {
+                                e[0] += page;
+                                if !ok_ {
+                                    continue;
+                                }
+                                let f = vec[k as usize] as i32;
+                                if f & libc::MINCORE_INCORE != 0 {
+                                    e[1] += page;
+                                    let w = unsafe { std::slice::from_raw_parts((a + k * page) as *const u64, (page / 8) as usize) };
+                                    if w.iter().all(|&x| x == 0) {
+                                        e[2] += page;
+                                    }
+                                } else if f & 0x20 != 0 {
+                                    e[3] += page;
+                                }
+                            }
+                            a += n * page;
+                        }
+                    }
+                    let mut rows: Vec<(String, [u64; 4])> = by.into_iter().collect();
+                    rows.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+                    let tot = rows.iter().fold([0u64; 4], |mut t, r| { for i in 0..4 { t[i] += r.1[i]; } t });
+                    let mib = |b: u64| b >> 20;
+                    let mut out = format!("memscan ({} ms): guest {} MiB mapped, {} MiB resident, {} MiB of it zeros, {} MiB paged out or compressed; by mapping:", t0.elapsed().as_millis(), mib(tot[0]), mib(tot[1]), mib(tot[2]), mib(tot[3]));
+                    for (name, t) in rows.iter().take(40) {
+                        out.push_str(&format!("\n  {:>6} MiB resident, {:>6} MiB zeros, {:>6} MiB out, of {:>6} MiB: {name}", mib(t[1]), mib(t[2]), mib(t[3]), mib(t[0])));
+                    }
+                    info!("{out}");
+                }
+                Ok(())
             }
             "vmas" => {
                 // Debug: guest address space layout.
