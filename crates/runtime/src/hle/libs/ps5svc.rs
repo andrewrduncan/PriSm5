@@ -1,4 +1,4 @@
-//! PS5 system services on the startup path: Json2 (C++ API), HTTP/2, NP Web
+//! PS5 system services on the startup path: HTTP/2, NP Web
 //! API 2, game-update check, game intents, system gestures, Share, NP state and
 //! the Universal Data System (telemetry).
 //!
@@ -235,18 +235,6 @@ fn next_id() -> i32 {
 }
 
 sysv! {
-    // sce::Json::MemAllocator::MemAllocator() — base-object constructor; the
-    // title's derived allocator installs its own vtable afterwards.
-    fn _ZN3sce4Json12MemAllocatorC2Ev(this: u64) -> u64 { this }
-    fn _ZN3sce4Json12MemAllocatorD2Ev(this: u64) {}
-    // sce::Json::Initializer
-    fn _ZN3sce4Json11InitializerC1Ev(this: u64) -> u64 { this }
-    fn _ZN3sce4Json11InitializerD1Ev(this: u64) {}
-    fn _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE(this: u64, param: u64) -> i32 {
-        stub_log("sce::Json::Initializer::initialize (no JSON work is requested offline)", 0);
-        0
-    }
-
     fn sceHttp2Init(net_id: i32, ssl_id: i32, pool_size: u64, max_requests: i32) -> i32 {
         let id = next_id();
         crate::info!("sceHttp2Init(pool {pool_size:#x}, max {max_requests}) -> context {id} (offline: no request will reach a network)");
@@ -322,6 +310,19 @@ sysv! {
     // ---- Share (screenshots/video sharing): accepted, nothing is captured.
     fn sceShareInitialize() -> i32 { stub_log("sceShareInitialize (sharing features inactive)", 0); 0 }
     fn sceShareSetContentParam(param: u64) -> i32 { 0 }
+    /// libSceShare Sygnk9dr5WQ (unnamed), as Astro Bot calls it: (callback, user data, ...) after
+    /// sceShareInitialize. Recorded as registered; the share events it would report never come.
+    fn ds_share_register_callback(callback: u64, user: u64) -> i32 {
+        stub_log("libSceShare Sygnk9dr5WQ (a callback registration; sharing inactive, never called)", 0);
+        0
+    }
+    /// libSceContentExport 0GnN4QCgIfs (unnamed), as Astro Bot calls it: one parameter block
+    /// holding the title's allocate and free functions, and a nonzero result is fatal to it: the
+    /// library's init. Succeeds; no export is ever started on this console.
+    fn ds_content_export_init(param: u64) -> i32 {
+        stub_log("libSceContentExport 0GnN4QCgIfs (init: content export inactive)", 0);
+        0
+    }
 
     // ---- NP (PSN): offline console.
     fn sceNpRegisterStateCallbackA(cb: u64, arg: u64) -> i32 { stub_log("sceNpRegisterStateCallbackA (offline: state stays signed out)", 1); 1 }
@@ -375,6 +376,7 @@ sysv! {
         0
     }
     fn sceNpUniversalDataSystemRegisterContext(ctx: i32, h: i32, flags: u32) -> i32 { 0 }
+    fn sceNpUniversalDataSystemDestroyHandle(h: i32) -> i32 { 0 }
     // ---- UDS events: property objects/arrays and events are opaque handles
     // (host allocations); posting discards the event.
     fn sceNpUniversalDataSystemCreateEvent(name: *const u8, props: u64, out: *mut u64, props_out: *mut u64) -> i32 {
@@ -525,10 +527,6 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
-    reg!(r, "libSceJson2", [
-        _ZN3sce4Json12MemAllocatorC2Ev, _ZN3sce4Json12MemAllocatorD2Ev, _ZN3sce4Json11InitializerC1Ev,
-        _ZN3sce4Json11InitializerD1Ev, _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE,
-    ]);
     reg!(r, "libSceHttp2", [sceHttp2Init, sceHttp2Term]);
     reg!(r, "libSceNpWebApi2", [
         sceNpWebApi2Initialize, sceNpWebApi2Terminate, sceNpWebApi2CreateUserContext, sceNpWebApi2DeleteUserContext,
@@ -545,13 +543,15 @@ pub fn register(r: &mut Registry) {
         sceSystemGestureGetTouchEventsCount, sceSystemGestureGetTouchEventByIndex,
     ]);
     reg!(r, "libSceShare", [sceShareInitialize, sceShareSetContentParam]);
+    r.func_nid("libSceShare", "Sygnk9dr5WQ", "Sygnk9dr5WQ (unnamed: registers a callback)", ds_share_register_callback as *const () as u64);
+    r.func_nid("libSceContentExport", "0GnN4QCgIfs", "0GnN4QCgIfs (unnamed: init with allocator callbacks)", ds_content_export_init as *const () as u64);
     reg!(r, "libSceNpManager", [sceNpRegisterStateCallbackA, sceNpUnregisterStateCallbackA]);
     reg!(r, "libSceNpSessionSignaling", [sceNpSessionSignalingInitialize]);
     r.func_nid("libSceUserServicePlatformPrivacyWs1", "D-CzAxQL0XI", "D-CzAxQL0XI (unnamed)", ds_user_service_platform_privacy as *const () as u64);
     reg!(r, "libSceNpEntitlementAccess", [sceNpEntitlementAccessInitialize, sceNpEntitlementAccessGetAddcontEntitlementInfoList]);
     reg!(r, "libSceNpUniversalDataSystem", [
         sceNpUniversalDataSystemInitialize, sceNpUniversalDataSystemCreateContext, sceNpUniversalDataSystemCreateHandle,
-        sceNpUniversalDataSystemRegisterContext, sceNpUniversalDataSystemGetMemoryStat,
+        sceNpUniversalDataSystemRegisterContext, sceNpUniversalDataSystemDestroyHandle, sceNpUniversalDataSystemGetMemoryStat,
         sceNpUniversalDataSystemCreateEvent, sceNpUniversalDataSystemDestroyEvent, sceNpUniversalDataSystemCreateEventPropertyObject,
         sceNpUniversalDataSystemDestroyEventPropertyObject, sceNpUniversalDataSystemCreateEventPropertyArray,
         sceNpUniversalDataSystemDestroyEventPropertyArray, sceNpUniversalDataSystemEventPropertyObjectSetString,

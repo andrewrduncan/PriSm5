@@ -82,6 +82,8 @@ sysv! {
         0
     }
 
+    fn ds_np_trophy2_destroy(id: i32) -> i32 { 0 }
+
     // ---- libSceNpWebApi / Auth
     fn sceNpWebApiInitialize(http_ctx: i32, pool: u64) -> i32 { next_id() }
     fn sceNpAuthCreateAsyncRequest(param: *const u8) -> i32 { next_id() }
@@ -340,6 +342,17 @@ pub fn register(r: &mut Registry) {
         sceNpGetNpId, sceNpCheckNpAvailability, sceNpGetParentalControlInfo,
     ]);
     reg!(r, "libSceNpCommon", [sceNpCmpNpId, sceNpCmpOnlineId]);
+    // NpTrophy2 (PS5): the same calls as NpTrophy for an offline console.
+    for (name, f) in [
+        ("sceNpTrophy2CreateContext", sceNpTrophyCreateContext as *const ()),
+        ("sceNpTrophy2CreateHandle", sceNpTrophyCreateHandle as _),
+        ("sceNpTrophy2RegisterContext", sceNpTrophyRegisterContext as _),
+        ("sceNpTrophy2DestroyHandle", ds_np_trophy2_destroy as _),
+        ("sceNpTrophy2DestroyContext", ds_np_trophy2_destroy as _),
+        ("sceNpTrophy2UnlockTrophy", sceNpTrophyUnlockTrophy as _),
+    ] {
+        r.func("libSceNpTrophy2", name, f as u64);
+    }
     reg!(r, "libSceNpTrophy", [
         sceNpTrophyCreateContext, sceNpTrophyCreateHandle, sceNpTrophyUnlockTrophy, sceNpTrophyGetGameInfo,
         sceNpTrophyGetTrophyInfo, sceNpTrophyRegisterContext,
