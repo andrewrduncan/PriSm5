@@ -1247,7 +1247,7 @@ fn compare(func: u32, value: u64, reference: u64) -> bool {
 /// (and the exact address written: two 4-byte labels share a slot).
 static LAST_WRITE: parking_lot::Mutex<Option<std::collections::HashMap<u64, (String, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
 
-/// Recent CP writes to each label (time, value), newest last: a
+/// Recent CP writes to each polled label (time, value), newest last: a
 /// queue that reaches a WAIT_REG_MEM late still sees the writes made after
 /// its command buffer was submitted (`missed_write`).
 static LABEL_WRITES: parking_lot::Mutex<Option<HashMap<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
@@ -1257,37 +1257,28 @@ const LABEL_WRITES_KEEP: usize = 64;
 /// its batch completes, a CP write just after memory; a check made between them, keyed by the
 /// value in memory, came too early and was never made again: the review of 2026-11-24.)
 static LABEL_WRITES_GEN: AtomicU64 = AtomicU64::new(0);
-/// Labels `LABEL_WRITES` keeps; past it, those unwritten for `LABEL_WRITES_AGE` go.
-const LABEL_WRITES_ADDRS: usize = 1 << 14;
-const LABEL_WRITES_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Labels `COLD_WRITES` keeps; past it, those unwritten for `COLD_WRITES_AGE` go.
+const COLD_WRITES_ADDRS: usize = 1 << 14;
+const COLD_WRITES_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Records a CP write of a label (`LABEL_WRITES`): every label, not only
-/// those a queue has waited on already. A label's first use can be written
-/// before any queue reaches its wait, and reset by the CPU before a late
-/// queue does: Astro Bot's compute queue 0x48 set 0x400202dc0 for the
-/// graphics queue's 'WaitAsyncFroxelUpdate_0', the title's CPU reset it
-/// 0.1 ms later, and graphics, behind on its first frame's pipeline
-/// compiles, reached the wait 365 ms after and blocked forever ("recorded
-/// writes none"; the compute queues then waited on labels graphics writes).
-/// A repeated value refreshes its time: counters several queues write each
-/// frame keep their recent frames in the window.
+/// Recent CP writes of labels no queue had waited on when they were written (time, value),
+/// newest last: a wait stalled for `STALL_ONE_STEP` passes on one made after its command
+/// buffer was submitted (`cold_missed`). A label's first use can be written before any queue
+/// reaches its wait and reset by the CPU before a late queue does: Astro Bot's compute queue
+/// 0x48 set 0x400202dc0 for the graphics queue's 'WaitAsyncFroxelUpdate_0', the title's CPU
+/// reset it 0.1 ms later, and graphics, behind on its first frame's pipeline compiles,
+/// reached the wait 365 ms after and blocked forever ("recorded writes none"; both compute
+/// queues then waited on labels graphics writes). Kept apart from `LABEL_WRITES`, and only
+/// for stalled waits: consulted at every wait's start (or moving the generation every write)
+/// it changed Demon's Souls' waits, 86 to 47-54 fps.
+static COLD_WRITES: parking_lot::Mutex<Option<HashMap<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
+
+/// Records a CP write of a label: into `LABEL_WRITES` (the history waits check as they go)
+/// for a label a queue has waited on, else into `COLD_WRITES`. A repeated value refreshes
+/// its time: counters several queues write each frame keep their recent frames in the window.
 fn record_label_write(addr: u64, value: u64) {
     let now = Instant::now();
-    let mut g = LABEL_WRITES.lock();
-    let m = g.get_or_insert_with(HashMap::new);
-    if m.len() >= LABEL_WRITES_ADDRS && !m.contains_key(&addr) {
-        // Amortized: each eviction frees at least a quarter of the map (titles that write
-        // labels at new addresses all the time, rings of them, would otherwise scan it on
-        // every write: Demon's Souls fell from 86 to 46 fps). Labels written recently go
-        // first after the stale ones; waited labels stay.
-        m.retain(|_, h| h.back().is_some_and(|(t, _)| now.duration_since(*t) < LABEL_WRITES_AGE));
-        if m.len() > LABEL_WRITES_ADDRS * 3 / 4 {
-            let waited = WAITED.lock();
-            m.retain(|a, _| waited.as_ref().is_some_and(|w| w.contains(&(a & !7))));
-        }
-    }
-    let h = m.entry(addr).or_default();
-    match h.back_mut() {
+    let push = |h: &mut std::collections::VecDeque<(Instant, u64)>| match h.back_mut() {
         Some(last) if last.1 == value => last.0 = now,
         _ => {
             if h.len() >= LABEL_WRITES_KEEP {
@@ -1295,15 +1286,33 @@ fn record_label_write(addr: u64, value: u64) {
             }
             h.push_back((now, value));
         }
-    }
-    drop(g);
-    // Waiting queues check the history again when the generation moves: only for a label a
-    // queue has waited on (a wait reached later checks the history as it starts). Moving it
-    // for every write had every waiter take the history's lock on every poll: Demon's Souls
-    // fell from 80 to 47 fps.
+    };
     if WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
+        push(LABEL_WRITES.lock().get_or_insert_with(HashMap::new).entry(addr).or_default());
         LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
+        return;
     }
+    let mut g = COLD_WRITES.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= COLD_WRITES_ADDRS && !m.contains_key(&addr) {
+        // Amortized: an eviction frees at least a quarter of the map.
+        m.retain(|_, h| h.back().is_some_and(|(t, _)| now.duration_since(*t) < COLD_WRITES_AGE));
+        if m.len() > COLD_WRITES_ADDRS * 3 / 4 {
+            m.clear();
+        }
+    }
+    push(m.entry(addr).or_default());
+}
+
+/// Whether a write of a label no queue had waited on, made at or after `since`, satisfies
+/// the comparison (`COLD_WRITES`).
+fn cold_missed(addr: u64, wide: bool, func: u32, mask: u64, reference: u64, since: Instant) -> bool {
+    let g = COLD_WRITES.lock();
+    let Some(h) = g.as_ref().and_then(|m| m.get(&addr)) else { return false };
+    h.iter().rev().take_while(|(t, _)| *t >= since).any(|&(_, v)| {
+        let v = if wide { v } else { v & 0xFFFF_FFFF };
+        compare(func, v & mask, reference & mask)
+    })
 }
 
 /// Waits passed on a write made after their submission (diagnostics).
@@ -7933,7 +7942,8 @@ impl Cp {
                             // ACTIVE_WAITS registration, then be reset. Recheck history,
                             // not only counters: a 0/1 flag is deliberately no counter.
                             // (Once stalled, a counter one step on may pass too.)
-                            let missed = new_writes && submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since));
+                            let missed = (new_writes && submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since)))
+                                || (newly_stalled && stalled && submitted_at.is_some_and(|since| cold_missed(a, wide, func, mask, reference, since)));
                             history_moved.set(missed);
                             let counter = !missed && counter_passed(a, wide, func, mask, reference, stalled);
                             counter_moved.set(counter);
