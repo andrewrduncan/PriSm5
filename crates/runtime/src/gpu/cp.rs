@@ -1476,6 +1476,7 @@ pub fn cpw_since(addr: u64, after: u64) -> Option<(u64, u64, String, u64, u32)> 
 fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
     super::homes::cpu_written(addr, 8);
     record_label_write(addr, value);
+    super::holdprobe::landed(queue, addr, value);
     {
         let mut g = LAST_WRITE.lock();
         let m = g.get_or_insert_with(Default::default);
@@ -1673,6 +1674,7 @@ fn latch_waits(addr: u64, bytes: u64) {
 /// writes none").
 pub(super) fn gpu_label_written(queue: &str, addr: u64, value: u64, bytes: u8) {
     record_label_write(addr, value);
+    super::holdprobe::landed(queue, addr, value);
     let mut woke: Vec<u64> = Vec::new();
     {
         let g = ACTIVE_WAITS.lock();
@@ -7714,6 +7716,7 @@ impl Cp {
 
     /// Polls `addr` until the comparison holds (WAIT_REG_MEM).
     fn wait(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64, at: u64) -> Flow {
+        super::holdprobe::reached(&self.name, at, a);
         if self.held.is_some() {
             return self.held_wait(control, a, wide, reference, mask);
         }
@@ -7841,6 +7844,7 @@ impl Cp {
             note_why(&PAST_WAIT_NOT, why);
         }
         label_event(&self.name, b'S', a, v0, reference, at);
+        super::holdprobe::blocked(&self.name, at);
         // Let recorded work and deferred effects progress while polling; a
         // queue holding this label in an unsubmitted batch submits it.
         self.submit_gpu("wait");
