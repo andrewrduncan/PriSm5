@@ -54,6 +54,13 @@ pub fn raise_eop(ctx: u32, source: u32) {
     }
 }
 
+/// Whether `raise_eop(_, source)` triggers an event on the equeue `eq`.
+pub fn eop_goes_to(source: u32, eq: u64) -> bool {
+    let list = EQ_EVENTS.lock();
+    let routed = list.iter().any(|(_, id, _)| *id as u32 == source);
+    list.iter().any(|&(q, id, _)| q == eq && (!routed || id as u32 == source))
+}
+
 /// Name of the registered resource containing `addr`, if any (diagnostics).
 pub fn resource_at(addr: u64) -> Option<Resource> {
     RESOURCES.lock().values().find(|r| addr >= r.addr && addr < r.addr + r.size.max(1)).cloned()

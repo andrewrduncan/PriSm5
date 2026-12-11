@@ -15,7 +15,7 @@ pub mod record_opts;
 pub mod capture;
 pub mod nan_probe;
 pub mod cp;
-pub mod holdprobe;
+pub mod labelhold;
 pub mod desc;
 pub mod emucheck;
 pub mod drawring;
@@ -2357,8 +2357,8 @@ pub fn shutting_down() -> bool {
 /// Stops command-processor waits (process shutdown).
 pub fn shutdown() {
     SHUTDOWN.store(true, Ordering::SeqCst);
-    if holdprobe::on() {
-        crate::info!("hold probe at exit: {}", holdprobe::summary());
+    if labelhold::on() {
+        crate::info!("label hold at exit: {}", labelhold::summary());
     }
     // (The Metal pipeline store's last pipelines, written now rather than lost.)
     #[cfg(gpu_metal)]
@@ -2974,7 +2974,7 @@ fn worker(q: &'static Queue, name: &str) {
         }
         let snap = (q.id == GFX && snap_range().is_some()).then(|| (SNAP.lock().as_mut().and_then(|m| m.remove(&batch.index)), snap_hash()));
         run_submission(&mut cp, &batch, name);
-        holdprobe::sub_done(name, batch.index);
+        labelhold::sub_done(name, batch.index);
         if let Some((Some(h_sub), h_begin)) = snap {
             let h_end = snap_hash();
             SNAP_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -3331,9 +3331,9 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
         }
     }
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
-    if holdprobe::on() {
+    if labelhold::on() {
         let name = if queue_id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{queue_id:#x}") };
-        holdprobe::submitted(&name, index, &buffers);
+        labelhold::submitted(&name, index, &buffers);
     }
     if trace_submit() {
         let (d, w, o) = buffers.iter().map(|&(a, n)| packet_mix(a, n)).fold((0, 0, 0), |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2));
