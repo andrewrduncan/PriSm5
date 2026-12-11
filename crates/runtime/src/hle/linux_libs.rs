@@ -22,6 +22,8 @@ pub mod app;
 pub mod audio2;
 #[path = "libs/devices.rs"]
 pub mod devices;
+#[path = "libs/avplayer.rs"]
+pub mod avplayer;
 #[path = "libs/audio_propagation.rs"]
 pub mod audio_propagation;
 #[path = "libs/fiber.rs"]
@@ -56,6 +58,7 @@ pub fn register(r: &mut super::Registry) {
     app::register(r);
     online::register(r);
     audio_propagation::register(r);
+    avplayer::register(r);
     devices::register(r);
     ajm::register(r);
     acm::register(r);
