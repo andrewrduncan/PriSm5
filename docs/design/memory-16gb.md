@@ -1,9 +1,10 @@
 # Memory on 16 GB Macs
 
 Status: measured (2026-12-11, M4 Max, Demon's Souls ramparts as the test case). On by default,
-with opt-outs: packed SPIR-V and a bounded MSL map (`DS_SPIRV_PACKED=0`, `DS_MSL_MAP_MIB=0`).
-Default off: purgeable parked textures (`DS_PURGEABLE=1`). Design only, on hold: the copy-out of
-cold GPU-written images (section 4). Paths are relative to `crates/runtime/src/gpu/`. Nothing here is per title: every
+with opt-outs: packed SPIR-V and a bounded MSL map (`DS_SPIRV_PACKED=0`, `DS_MSL_MAP_MIB=0`),
+and on Metal purgeable parked textures (`DS_PURGEABLE=0`; Vulkan has no purgeable memory and
+does not park). Design only, on hold: the copy-out of cold GPU-written images (section 4).
+Paths are relative to `crates/runtime/src/gpu/`. Nothing here is per title: every
 rule is by image kind, age and memory state.
 
 ## 1. Where the memory is
@@ -67,7 +68,9 @@ The medium allocations (64 KB-1 MB, 1.4 GB), by `malloc_history`:
   remaps, the same tracking a live texture relies on). Memory taken: destroyed and made anew,
   as after an eviction.
 - Bounded: parked textures beyond the GPU-side budget are destroyed, the longest parked first.
-- Vulkan has no purgeable memory: `set_purgeable` returns None there and nothing turns volatile.
+- On by default where the backend has purgeable memory (`Backend::PURGEABLE`: Metal).
+  Vulkan has none: it does not park unless `DS_PURGEABLE=1` asks, and then nothing turns
+  volatile (`set_purgeable` returns None).
 
 ### Results (2026-12-11, pristine test save, M4 Max 36 GB, x86_64 build under Rosetta)
 
@@ -103,7 +106,7 @@ Purgeable parked textures (`DS_PURGEABLE=1`), 2 rounds each way:
     come before it purges volatile textures.
   - The off arm was not run, so there is no A/B under pressure.
 
-## 4. Cold GPU-written images: copy-out (design, not built)
+## 4. Cold GPU-written images: copy-out (design, not built; on hold)
 
 GPU-written images are never evicted: guest memory does not hold their contents, and evicting
 idle ones lost 4-2's architecture (TRIED.md 2026-10-19). In play they are ~1.7 GB, 389 MB of it

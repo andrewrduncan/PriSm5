@@ -254,8 +254,11 @@ pub trait Backend: Sized + 'static {
     /// Whether an image's memory is system memory the GPU reaches over the bus (a texture moved
     /// out of video memory under pressure); false where there is one pool.
     fn in_system(memory: &Self::ImageMemory) -> bool;
+    /// Whether `set_purgeable` does anything (the image cache parks cold textures by default only
+    /// then: `images::purgeable`).
+    const PURGEABLE: bool = false;
     /// An image's memory made purgeable (`volatile`: the OS may discard its contents under memory
-    /// pressure, and it leaves the process's footprint) or kept again. Kept again: Some(false) when
+    /// pressure; it still counts in the footprint until the OS takes it) or kept again. Kept again: Some(false) when
     /// its contents were discarded meanwhile. None: not supported (nothing changed).
     fn set_purgeable(_image: Self::Image, _volatile: bool) -> Option<bool> {
         None
