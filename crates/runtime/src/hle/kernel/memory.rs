@@ -212,6 +212,13 @@ sysv! {
         *out = FLEXIBLE_TOTAL.saturating_sub(MEM.lock().flexible_used);
         0
     }
+    /// The flexible memory the process was given (what `sceKernelAvailableFlexibleMemorySize`
+    /// counts down from).
+    fn sceKernelConfiguredFlexibleMemorySize(out: *mut u64) -> i32 {
+        if out.is_null() { return sce(EINVAL); }
+        *out = FLEXIBLE_TOTAL;
+        0
+    }
     fn sceKernelMunmap(addr: u64, len: u64) -> i32 {
         if addr % PAGE != 0 || len == 0 { return sce(EINVAL); }
         MEM.lock().unmap_range(addr, addr + mem::align_up(len, PAGE));
@@ -313,7 +320,7 @@ pub fn register(r: &mut Registry) {
         sceKernelReleaseDirectMemory, sceKernelCheckedReleaseDirectMemory, sceKernelAvailableDirectMemorySize,
         sceKernelGetDirectMemoryType, sceKernelMapDirectMemory, sceKernelMapNamedDirectMemory,
         sceKernelMapFlexibleMemory, sceKernelMapNamedFlexibleMemory, sceKernelMapNamedSystemFlexibleMemory,
-        sceKernelReleaseFlexibleMemory, sceKernelAvailableFlexibleMemorySize, sceKernelMunmap, sceKernelMprotect,
+        sceKernelReleaseFlexibleMemory, sceKernelAvailableFlexibleMemorySize, sceKernelConfiguredFlexibleMemorySize, sceKernelMunmap, sceKernelMprotect,
         sceKernelMtypeprotect, sceKernelReserveVirtualRange, sceKernelSetVirtualRangeName, sceKernelQueryMemoryProtection, sceKernelVirtualQuery,
         sceKernelBatchMap, sceKernelBatchMap2, sceKernelMmap, mmap, munmap, mprotect, msync, madvise, getpagesize,
         sceKernelIsStack,
