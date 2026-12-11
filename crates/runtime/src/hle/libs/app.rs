@@ -328,6 +328,11 @@ sysv! {
 
 fixed! {
     scePlayGoInitialize => 0,
+    scePlayGoClose => 0,
+    scePlayGoTerminate => 0,
+    // A USB keyboard for text input: opened, and no key ever comes (none is attached).
+    sceImeKeyboardOpen => 0,
+    sceImeKeyboardClose => 0,
     sceSystemServiceLaunchWebBrowser => 0x80A1_0002u32,
 }
 
@@ -344,8 +349,9 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libScePlayGo", [
         scePlayGoInitialize, scePlayGoOpen, scePlayGoGetLocus, scePlayGoGetChunkId, scePlayGoSetInstallSpeed,
-        scePlayGoGetInstallSpeed, scePlayGoGetEta, scePlayGoGetToDoList, scePlayGoPrefetch,
+        scePlayGoGetInstallSpeed, scePlayGoGetEta, scePlayGoGetToDoList, scePlayGoPrefetch, scePlayGoClose, scePlayGoTerminate,
     ]);
+    reg!(r, "libSceIme", [sceImeKeyboardOpen, sceImeKeyboardClose]);
     let _ = cstr; // shared helper import
 }
 
