@@ -812,10 +812,22 @@ fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout
             crate::gpu::vk::name_object(m, &st.name);
             modules.push((stage_flag(st.kind), m));
         }
-        let mut req32: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = modules.iter().map(|_| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32)).collect();
+        // (A wave64 pixel program that reads lanes across its wave: subgroups of 64, its waves,
+        // where the device gives them, `Ctx::wave64_fragment`.)
+        let wave64: Vec<bool> = b.stages.iter().map(|st| c.wave64_fragment && st.kind == StageKind::Fragment && rdna::translate::asks_wave_subgroups(st.spirv)).collect();
+        {
+            // (The first pipelines so made, named in the log.)
+            static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            for (st, _) in b.stages.iter().zip(&wave64).filter(|(_, w)| **w) {
+                if NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                    crate::info!("Vulkan: {} runs in subgroups of 64 lanes (wave64 lane reads)", st.name);
+                }
+            }
+        }
+        let mut req: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = wave64.iter().map(|&w| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(if w { 64 } else { 32 })).collect();
         let stages: Vec<vk::PipelineShaderStageCreateInfo> = modules
             .iter()
-            .zip(req32.iter_mut())
+            .zip(req.iter_mut())
             .map(|((s, m), r)| {
                 let st = vk::PipelineShaderStageCreateInfo::default().stage(*s).module(*m).name(c"main");
                 if c.wants_subgroup32(*s) { st.push_next(r) } else { st }
