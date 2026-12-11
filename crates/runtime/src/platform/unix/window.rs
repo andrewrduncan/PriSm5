@@ -60,6 +60,10 @@ impl State {
         // (The window's place and size when it last closed, while it is still on a display.)
         let placed = if hidden { None } else { placement::restore(&video, width, height) };
         let (width, height) = placed.map_or((width, height), |p| (p.w, p.h));
+        // (Opened at the output's aspect: a window kept in another shape (tall and narrow, a
+        // user-reported portrait one) takes the output's height for its width. Not a maximized one,
+        // which takes the display's shape.)
+        let (width, height) = if placed.is_some_and(|p| p.maximized) { (width, height) } else { output_aspect_size(width, height) };
         let mut builder = video.window(title, width, height);
         if let Some(p) = placed {
             builder.position(p.x, p.y);
@@ -176,17 +180,25 @@ impl State {
                 }
                 Event::Window { win_event: WindowEvent::PixelSizeChanged(_, _), .. } => {
                     RESIZED.store(true, Ordering::Release);
+                    note_window_event(&self.window, "pixel size changed");
                 }
-                Event::Window { win_event: WindowEvent::Moved(..) | WindowEvent::Resized(..) | WindowEvent::Maximized, .. } => {
+                Event::Window { win_event: e @ (WindowEvent::Moved(..) | WindowEvent::Resized(..) | WindowEvent::Maximized), .. } => {
                     placement::changed();
+                    if !matches!(e, WindowEvent::Moved(..)) {
+                        note_window_event(&self.window, if matches!(e, WindowEvent::Maximized) { "maximized" } else { "resized" });
+                    }
                 }
                 // (Hidden from view: macOS stops returning the window's drawables, so presents
                 // block; they are skipped meanwhile, `gpu::vk::present`.)
-                Event::Window { win_event: WindowEvent::Occluded | WindowEvent::Hidden | WindowEvent::Minimized, .. } => {
-                    OCCLUDED.store(true, Ordering::Release);
+                Event::Window { win_event: e @ (WindowEvent::Occluded | WindowEvent::Hidden | WindowEvent::Minimized), .. } => {
+                    if !OCCLUDED.swap(true, Ordering::AcqRel) {
+                        note_window_event(&self.window, &format!("out of view ({e:?})"));
+                    }
                 }
-                Event::Window { win_event: WindowEvent::Exposed | WindowEvent::Shown | WindowEvent::Restored, .. } => {
-                    OCCLUDED.store(false, Ordering::Release);
+                Event::Window { win_event: e @ (WindowEvent::Exposed | WindowEvent::Shown | WindowEvent::Restored), .. } => {
+                    if OCCLUDED.swap(false, Ordering::AcqRel) {
+                        note_window_event(&self.window, &format!("in view again ({e:?})"));
+                    }
                 }
                 Event::TextInput { text, .. } => {
                     for c in text.encode_utf16() {
@@ -475,6 +487,30 @@ pub unsafe fn surface(
         .map_err(|e| e.to_string())
     })
 }
+/// `w`x`h` (points) at the output's aspect (`dispmode::output_size`, 16:9 before it is known):
+/// the width kept, the height made to match; within 1% left as it is.
+fn output_aspect_size(w: u32, h: u32) -> (u32, u32) {
+    let (ow, oh) = crate::dispmode::output_size();
+    let (ow, oh) = if ow == 0 || oh == 0 { (16, 9) } else { (ow, oh) };
+    let want = ((w as u64 * oh as u64 + ow as u64 / 2) / ow as u64).max(180) as u32;
+    if want.abs_diff(h) * 100 <= h.max(1) {
+        return (w, h);
+    }
+    crate::info!("window: {w}x{h} opened as {w}x{want}, the output's aspect ({ow}:{oh})");
+    (w, want)
+}
+
+/// SDL's window events that change the window's shape or visibility, logged with its size in
+/// points and pixels (the first 64, then every 64th): what a window that shows the wrong part of
+/// the frame went through.
+fn note_window_event(window: &sdl3::video::Window, what: &str) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 64 || n % 64 == 0 {
+        crate::info!("SDL window {what}: size {:?}, pixels {:?}, position {:?} (event {})", window.size(), window.size_in_pixels(), window.position(), n + 1);
+    }
+}
+
 fn note_display(window: &sdl3::video::Window) {
     use sdl3::sys::video::*;
     let mode = unsafe { SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.raw())) };
@@ -898,5 +934,18 @@ mod app_menu {
             let _: () = msg_send![item, setEnabled: true];
         }
         crate::info!("app menu: Settings… (Cmd+,) opens the Advanced Settings panel");
+    }
+}
+
+#[cfg(test)]
+mod aspect_tests {
+    /// A window kept tall and narrow opens at the output's aspect (16:9 before the output is
+    /// set); one within 1% of it as it was.
+    #[test]
+    fn windows_open_at_the_output_aspect() {
+        assert_eq!(super::output_aspect_size(1280, 720), (1280, 720));
+        assert_eq!(super::output_aspect_size(1280, 723), (1280, 723));
+        assert_eq!(super::output_aspect_size(282, 728), (282, 180));
+        assert_eq!(super::output_aspect_size(1600, 1200), (1600, 900));
     }
 }
