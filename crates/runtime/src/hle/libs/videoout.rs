@@ -178,6 +178,24 @@ fn movie_cap() -> u64 {
     if cap > 0 && crate::thread::movie_playing() { cap } else { crate::gpu::tune::frame_cap() }
 }
 
+/// Where the vblank thread is (freeze reports): the stage and since when (ms of process time).
+static VBLANK_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const STAGES: [&str; 5] = ["not started", "pacing (sleeping to the next vblank or the limit's line)", "flip bookkeeping (display lock)", "presenting (present_buffer: the presenter, readback, overlays)", "per-vblank work (settings ticks)"];
+
+fn stage(s: u64) {
+    let ms = crate::hle::kernel::time::process_time_us() / 1000;
+    VBLANK_STAGE.store(s << 56 | (ms & ((1 << 56) - 1)), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The vblank thread's stage and how long it has been in it (freeze reports).
+pub fn vblank_state() -> String {
+    let v = VBLANK_STAGE.load(std::sync::atomic::Ordering::Relaxed);
+    let (s, at) = ((v >> 56) as usize, v & ((1 << 56) - 1));
+    let now = crate::hle::kernel::time::process_time_us() / 1000;
+    format!("vblank thread: {} for {} ms; flips pending: {}", STAGES.get(s).copied().unwrap_or("?"), now.saturating_sub(at),
+        PORT.try_lock().map(|g| g.as_ref().map_or("no port".into(), |p| format!("{} (front ready: {})", p.pending.len(), p.pending.front().is_some_and(|f| f.ready)))).unwrap_or_else(|| "display lock busy".into()))
+}
+
 fn vblank_thread() {
     crate::log::set_thread_name("vblank");
     // (`DS_SIM_HANG_AT=<s>`, a test: this thread stops that long after it began, no flip from
@@ -240,6 +258,7 @@ fn vblank_thread() {
         // Once a vblank: the PC settings' console variables (changed values, objects the title
         // builds later) and the other per-vblank work.
         if std::mem::take(&mut ticked) {
+            stage(4);
             crate::input::motion_tick();
             crate::pcsettings::mouse_blur_tick();
             crate::pcsettings::convar::tick();
@@ -292,6 +311,7 @@ fn vblank_thread() {
             let own = base * (flip_rate + 1);
             if cap > 0 { own.max(Duration::from_secs_f64(1.0 / cap as f64)) } else { own }
         };
+        stage(1);
         let now = Instant::now();
         let pace_mark = crate::gpu::timeline::mark();
         let ready_now = (pace_mark.is_some() || crate::framecap::auto()) && PORT.lock().as_ref().is_some_and(|p| p.pending.front().is_some_and(|f| f.ready));
@@ -348,6 +368,7 @@ fn vblank_thread() {
         }
         let mut show: Option<DisplayBuffer> = None;
         let mut flipped = None;
+        stage(2);
         {
             let mut g = PORT.lock();
             let Some(p) = g.as_mut() else { continue };
@@ -468,6 +489,7 @@ fn vblank_thread() {
                 crate::gpu::present::shown_flip(n as u64);
             }
             crate::displayclock::note_present();
+            stage(3);
             present_buffer(&b);
             crate::gpu::timeline::end("vblank", present_mark, || "present/readback/overlay".into());
         }
