@@ -475,8 +475,9 @@ fn run() -> Result<(), String> {
             if offscreen && gpu::shaders::vs_outlier().is_some() {
                 gpu::exec::outlier_note(crate::log::elapsed_ms(), gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             }
-            static CENSUS_AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-            if *CENSUS_AT.get_or_init(|| std::env::var("DS_NAN_CENSUS_SECONDS").ok().and_then(|v| v.parse().ok())) == Some(seconds) {
+            // `DS_NAN_CENSUS_SECONDS=65,75`: a NaN census at each of those seconds.
+            static CENSUS_AT: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+            if CENSUS_AT.get_or_init(|| std::env::var("DS_NAN_CENSUS_SECONDS").map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default()).contains(&seconds) {
                 gpu::images::request_nan_census();
             }
             static SHOT_SECONDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
