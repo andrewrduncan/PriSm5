@@ -903,9 +903,15 @@ pub fn loop_limit() -> u32 {
     }
 }
 /// Size of the watchdog binding in dwords (`LOOP_LIMIT`'s record).
-pub const WATCHDOG_DWORDS: u32 = 36;
-/// The first of the watchdog record's SGPR dwords (s0-s31).
+pub const WATCHDOG_DWORDS: u32 = WATCHDOG_SGPRS_AT + WATCHDOG_SGPRS;
+/// The first of the watchdog record's SGPR dwords.
 pub const WATCHDOG_SGPRS_AT: u32 = 4;
+/// SGPRs the watchdog record keeps (s0-s105, VCC included: a list walk's
+/// links and loop bounds sit in high SGPRs as often as in low ones).
+pub const WATCHDOG_SGPRS: u32 = 108;
+/// The watchdog record's dword holding where the stopped invocation was:
+/// the header of the loop it stopped in (the code-relative address).
+pub const WATCHDOG_PC_AT: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct Binding {
@@ -1251,6 +1257,9 @@ pub(crate) struct T<'a> {
     /// with backward branches; see [`LOOP_LIMIT`]).
     pub watchdog: Option<Word>,
     pub loop_ctr: Option<Word>,
+    /// Function u32: the header of the loop the watchdog stopped (structured
+    /// loops; the record's address of where an invocation stopped).
+    pub stop_at: Option<Word>,
     /// Debug binding (see `Spec::dump`) and WorkgroupId (compute).
     pub dump_buf: Option<Word>,
     /// The LOD-statistics binding (`Spec::lod_stats`).
@@ -3283,6 +3292,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         probe_var: None,
         watchdog: None,
         loop_ctr: None,
+        stop_at: None,
         dump_buf: None,
         lod_stats_var: None,
         helper_var: None,
@@ -3517,6 +3527,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     if tr.watchdog.is_some() {
         let z = tr.u(0);
         tr.loop_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+        tr.stop_at = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
     }
     if tr.spec.probe.is_some() {
         let z = tr.u(0);
@@ -4954,6 +4965,11 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
         let ks = tr.u(PC_STOPPED);
         let npc = e(tr.b.select(tr.t.u32, None, stop, ks, pc))?;
         ok(tr.b.store(tr.pc_var, npc, None, []))?;
+        if let Some(sa) = tr.stop_at {
+            let old = e(tr.b.load(tr.t.u32, None, sa, None, []))?;
+            let at = e(tr.b.select(tr.t.u32, None, stop, kh, old))?;
+            ok(tr.b.store(sa, at, None, []))?;
+        }
         let go = e(tr.b.logical_not(bt, None, over))?;
         again = e(tr.b.logical_and(bt, None, again, go))?;
     }
@@ -4985,9 +5001,21 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
         let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i]))?;
         ok(tr.b.store(p, c, None, []))?;
     }
+    // Where it stopped: the stopped loop's header (structured), else the
+    // next block's address (dispatcher).
+    let ks = tr.u(PC_STOPPED);
+    let structured = e(tr.b.i_equal(tr.t.bool_, None, pc3, ks))?;
+    let at = match tr.stop_at {
+        Some(sa) => e(tr.b.load(tr.t.u32, None, sa, None, []))?,
+        None => pc3,
+    };
+    let at = e(tr.b.select(tr.t.u32, None, structured, at, pc3))?;
+    let i3 = tr.u(WATCHDOG_PC_AT);
+    let p3 = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i3]))?;
+    ok(tr.b.store(p3, at, None, []))?;
     // Its SGPRs as they were when it stopped (a loop's bound read from
     // memory, the user data's pointers).
-    for k in 0..32u32 {
+    for k in 0..WATCHDOG_SGPRS {
         let v = tr.sreg(k)?;
         let i = tr.u(WATCHDOG_SGPRS_AT + k);
         let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i]))?;

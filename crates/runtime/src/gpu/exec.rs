@@ -9670,7 +9670,8 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
     }
     let addr = unsafe { std::ptr::read_volatile(p.add(1)) as u64 | (std::ptr::read_volatile(p.add(2)) as u64) << 32 };
     // The SGPRs of the last invocation stopped (`rdna::translate::LOOP_LIMIT`).
-    let sgprs: Vec<u32> = (0..32).map(|k| unsafe { std::ptr::read_volatile(p.add((rdna::translate::WATCHDOG_SGPRS_AT + k) as usize)) }).collect();
+    let at = unsafe { std::ptr::read_volatile(p.add(rdna::translate::WATCHDOG_PC_AT as usize)) };
+    let sgprs: Vec<u32> = (0..rdna::translate::WATCHDOG_SGPRS).map(|k| unsafe { std::ptr::read_volatile(p.add((rdna::translate::WATCHDOG_SGPRS_AT + k) as usize)) }).collect();
     WATCHDOG_STOPS.fetch_add(n as u64, Ordering::Relaxed);
     static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
     if !SEEN.lock().get_or_insert_with(HashSet::new).insert(addr) {
@@ -9683,9 +9684,9 @@ fn check_watchdog(queue: &str, shaders: &[u64]) {
     // left out).
     let from = super::shaders::program_hash(addr).ok().and_then(super::particles::origin).map(|d| format!(" from {d}")).unwrap_or_default();
     let pending = ASYNC_QUEUED.lock().as_ref().map_or(0, |s| s.len());
-    let regs: Vec<String> = sgprs.iter().enumerate().map(|(k, v)| format!("s{k}={v:#x}")).collect();
+    let regs: Vec<String> = sgprs.iter().enumerate().filter(|(_, v)| **v != 0).map(|(k, v)| format!("s{k}={v:#x}")).collect();
     crate::warn!(
-        "gpu[{queue}]: loop watchdog stopped {n} invocation(s) of shader {addr:#x}{from} after {} blocks; its results are wrong (batch shaders {}; {pending} background compiles pending){saved}; a stopped invocation's SGPRs: {}",
+        "gpu[{queue}]: loop watchdog stopped {n} invocation(s) of shader {addr:#x}{from} after {} blocks; its results are wrong (batch shaders {}; {pending} background compiles pending){saved}; a stopped invocation stopped in the loop at {at:#x}; its SGPRs: {}",
         rdna::translate::loop_limit(),
         list.join(" "),
         regs.join(" ")
