@@ -94,7 +94,7 @@ pub const COMMANDS: &[&str] = &[
     "stacks", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
-    "vmas", "panel", "quit",
+    "vmas", "panel", "fds", "quit",
 ];
 
 fn dispatch(line: &str, flip: u64) -> Result<(), String> {
@@ -286,6 +286,16 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // Text for a pending system IME dialog (e.g. the character name).
                 let text = line.trim_start().strip_prefix("ime").unwrap_or("").trim().to_string();
                 *hle::libs::ime_dialog::CONTROL_TEXT.lock() = Some(text);
+                Ok(())
+            }
+            "fds" => {
+                // Open descriptors: the host's, the guest's (those holding a host file), APR's.
+                let (guest, host_files) = hle::kernel::fs::open_counts();
+                #[cfg(unix)]
+                let host = crate::host_fd_count().map_or("?".to_string(), |n| n.to_string());
+                #[cfg(not(unix))]
+                let host = "?".to_string();
+                info!("fds: host {host}; guest {guest} open ({host_files} host files); {}", hle::libs::ampr::handle_status());
                 Ok(())
             }
             "panel" => {

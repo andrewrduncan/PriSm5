@@ -235,6 +235,7 @@ fn run() -> Result<(), String> {
     info!("PriSm5 Linux native bootstrap; game {} {}; read-only {}", game.id, game.version, game.app.display());
     info!("output: {}; user data: {}", run_dir.display(), user.display());
     for note in dsconfig::paths::migrations() { info!("data folder: {note}"); }
+    raise_open_file_limit();
     info!("Linux shared renderer: offscreen={offscreen} headless={headless} load_only={load_only}");
     std::panic::set_hook(Box::new(|p| {
         eprintln!("FATAL Linux runtime panic: {p}\n{}", std::backtrace::Backtrace::force_capture());
@@ -614,4 +615,30 @@ mod linux_shutdown_tests {
             .env("PRISM5_SHUTDOWN_TEST", "1").output().unwrap();
         assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     }
+}
+
+/// The open-file limit raised to 65,536 (or the hard limit) when it is lower: a safeguard beside
+/// keeping the count low (APR's host files are capped, `hle::libs::ampr::OPEN_MAX`). The shell
+/// default on macOS is 256. (macOS stdio cannot use descriptors past 32,767 whatever the limit.)
+fn raise_open_file_limit() {
+    const WANT: libc::rlim_t = 65_536;
+    let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) } != 0 {
+        return;
+    }
+    let want = WANT.min(r.rlim_max);
+    if r.rlim_cur < want {
+        let was = r.rlim_cur;
+        r.rlim_cur = want;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &r) } == 0 {
+            info!("open-file limit raised from {was} to {want}");
+        } else {
+            warn!("open-file limit: {was}, not raised to {want} ({})", std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// Host descriptors open in this process (`fds` control command).
+pub(crate) fn host_fd_count() -> Option<usize> {
+    std::fs::read_dir("/dev/fd").ok().map(|d| d.count())
 }
