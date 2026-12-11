@@ -1170,6 +1170,8 @@ pub(crate) struct T<'a> {
     /// `DS_LANE_FAST=xchg`: the last wave64 lane exchange (`wave_read`): the pc after its
     /// v_readlane, its VGPR, the block, and the slot's offset.
     pub last_xchg: Option<(u32, u32, (usize, usize), Word)>,
+    /// Workgroup barriers emitted, by why (`Why`): the census of `DS_BARRIER_CENSUS`.
+    pub barriers: [u32; WHY_N],
     /// Sync blocks (see the module documentation) and the dispatcher steps
     /// of the current round.
     pub sync_starts: Vec<u32>,
@@ -1920,7 +1922,8 @@ impl<'a> T<'a> {
     /// (reported).
     pub fn wave_read(&mut self, ins: &Inst, v: Word, lane: Word) -> R<Word> {
         let u = self.t.u32;
-        let exchange = !self.sg_waves && self.spec.wave64 && self.spec.stage == Stage::Compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some();
+        // (Diagnosis, `DS_BARRIER_DIAG=read`: within the subgroup, inexact.)
+        let exchange = !self.sg_waves && self.spec.wave64 && self.spec.stage == Stage::Compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some() && !barrier_diag(Why::Read);
         if exchange {
             self.lds_state = 0;
         }
@@ -1969,12 +1972,13 @@ impl<'a> T<'a> {
             }
         };
         let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
-        let wg = self.u(spirv::Scope::Workgroup as u32);
+        // (The scope constant made first, as before: the module's constants keep their order.)
+        let _wg = self.u(spirv::Scope::Workgroup as u32);
         let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
         let n = self.xchg_len();
         let off = self.xchg_slot(n)?;
         if off.is_none() {
-            ok(self.b.control_barrier(wg, wg, sem))?;
+            self.barrier(Why::Read, sem)?;
         }
         let off = match off {
             Some(o) => o,
@@ -1987,7 +1991,7 @@ impl<'a> T<'a> {
         let at = e(self.b.i_add(u, None, off, li))?;
         let mine = e(self.b.access_chain(p_wg, None, xchg, [at]))?;
         ok(self.b.store(mine, v, None, []))?;
-        ok(self.b.control_barrier(wg, wg, sem))?;
+        self.barrier(Why::Read, sem)?;
         let m = self.u(!63);
         let base = e(self.b.bitwise_and(u, None, li, m))?;
         let k63 = self.u(63);
@@ -2060,6 +2064,10 @@ impl<'a> T<'a> {
             self.warn(format!("{:#x}: wave64 first-lane read within the 32-lane subgroup", ins.pc));
             return Ok(val);
         }
+        if barrier_diag(Why::ReadFirst) {
+            // (Diagnosis, `DS_BARRIER_DIAG=readfirst`: the subgroup's first active lane, inexact.)
+            return Ok(val);
+        }
         // Each lane publishes its half's candidate and whether that half has
         // an active lane; the wave takes the lower half's unless it has none.
         self.lds_state = 0;
@@ -2078,12 +2086,12 @@ impl<'a> T<'a> {
             }
         };
         let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
-        let wg = self.u(spirv::Scope::Workgroup as u32);
+        let _wg = self.u(spirv::Scope::Workgroup as u32);
         let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
         let kn = self.u(n);
         let off = self.xchg_slot(2 * n)?;
         if off.is_none() {
-            ok(self.b.control_barrier(wg, wg, sem))?;
+            self.barrier(Why::ReadFirst, sem)?;
         }
         let off = off.unwrap_or(z);
         let li = e(self.b.i_add(u, None, off, li))?;
@@ -2093,7 +2101,7 @@ impl<'a> T<'a> {
         let i = e(self.b.i_add(u, None, kn, li))?;
         let p = e(self.b.access_chain(p_wg, None, xf, [i]))?;
         ok(self.b.store(p, anyu, None, []))?;
-        ok(self.b.control_barrier(wg, wg, sem))?;
+        self.barrier(Why::ReadFirst, sem)?;
         let m = self.u(!63);
         let li0 = self.local_index.unwrap();
         let base = e(self.b.bitwise_and(u, None, li0, m))?;
@@ -2160,13 +2168,28 @@ impl<'a> T<'a> {
         }
     }
 
-    /// Workgroup barrier ordering workgroup memory (uniform blocks only).
-    pub fn workgroup_barrier(&mut self) -> R<()> {
-        let wg = self.u(spirv::Scope::Workgroup as u32);
+    /// Workgroup barrier ordering workgroup memory (uniform blocks only), for `why`.
+    pub fn workgroup_barrier(&mut self, why: Why) -> R<()> {
+        let _wg = self.u(spirv::Scope::Workgroup as u32);
         let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
-        ok(self.b.control_barrier(wg, wg, sem))?;
+        self.barrier(why, sem)?;
         self.lds_state = 0;
         Ok(())
+    }
+
+    /// Every workgroup barrier of a translation, with its memory semantics: counted by why
+    /// (`DS_BARRIER_CENSUS`). Diagnosis only, inexact: `DS_BARRIER_DIAG=<why>[,...]` drops the
+    /// cross-subgroup part of that kind, the upper bound of what an exact analysis could save
+    /// for it: LDS ordering (and init, s_barrier) gets subgroup barriers, each 32-lane half
+    /// ordered within itself; votes, ballots and lane reads are decided within the subgroup
+    /// (`wave_any`, `wave_ballot`, `wave_read`, `wave_read_first`).
+    pub fn barrier(&mut self, why: Why, sem: Word) -> R<()> {
+        self.barriers[why as usize] += 1;
+        // (Votes, ballots and lane reads diagnosed so decide within the subgroup instead, as
+        // their callers do: with a subgroup barrier their workgroup slots would race.)
+        let scope = if barrier_diag(why) && matches!(why, Why::Lds | Why::Init | Why::SBarrier) { spirv::Scope::Subgroup } else { spirv::Scope::Workgroup };
+        let sc = self.u(scope as u32);
+        ok(self.b.control_barrier(sc, sc, sem))
     }
 
     /// Orders an LDS access after other lanes' earlier accesses, as lockstep
@@ -2185,7 +2208,7 @@ impl<'a> T<'a> {
         let all = *ALL.get_or_init(|| std::env::var("DS_LDS_BARRIERS").ok().as_deref() == Some("1"));
         let need = all || if write { self.lds_state != 0 } else { self.lds_state & 2 != 0 };
         if need {
-            self.workgroup_barrier()?;
+            self.workgroup_barrier(Why::Lds)?;
         }
         self.lds_state |= if write { 2 } else { 1 };
         Ok(())
@@ -2260,6 +2283,11 @@ impl<'a> T<'a> {
             let hi_sum = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_part, None))?;
             (lo_sum, hi_sum)
         };
+        if barrier_diag(Why::Ballot) {
+            // (Diagnosis, `DS_BARRIER_DIAG=ballot`: the subgroup's own lanes' bits only, inexact.
+            // The slot counter still steps, unused.)
+            return Ok((lo_sum, hi_sum));
+        }
         let elected = e(self.b.group_non_uniform_elect(self.t.bool_, None, sg))?;
         let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, u);
         self.guarded(elected, &mut |tr| {
@@ -2272,7 +2300,7 @@ impl<'a> T<'a> {
             e(tr.b.atomic_or(u, None, p, scope, sem, hi_sum))?;
             Ok(())
         })?;
-        self.workgroup_barrier()?;
+        self.workgroup_barrier(Why::Ballot)?;
         let p = e(self.b.access_chain(p_wg, None, vote, [base]))?;
         let lo = e(self.b.load(u, None, p, None, []))?;
         let base1 = e(self.b.i_add(u, None, base, one))?;
@@ -2336,6 +2364,13 @@ impl<'a> T<'a> {
     /// Whether any invocation of the workgroup has `c` (lockstep mode; the
     /// slot protocol of `wave_ballot` with one dword).
     pub fn wave_any(&mut self, c: Word) -> R<Word> {
+        if barrier_diag(Why::Vote) {
+            // (Diagnosis, `DS_BARRIER_DIAG=vote`: every vote decided within the subgroup, inexact.)
+            self.b.capability(Capability::GroupNonUniform);
+            self.b.capability(Capability::GroupNonUniformVote);
+            let sg = self.u(spirv::Scope::Subgroup as u32);
+            return e(self.b.group_non_uniform_any(self.t.bool_, None, sg, c));
+        }
         let (Some(vote), Some(ctr), Some(li)) = (self.vote, self.vote_ctr, self.local_index) else {
             return Err("vote outside lockstep mode".into());
         };
@@ -2364,7 +2399,7 @@ impl<'a> T<'a> {
             e(tr.b.atomic_or(u, None, p, scope, sem, one))?;
             Ok(())
         })?;
-        self.workgroup_barrier()?;
+        self.workgroup_barrier(Why::Vote)?;
         let p = e(self.b.access_chain(p_wg, None, vote, [idx]))?;
         let x = e(self.b.load(u, None, p, None, []))?;
         let old = self.ring_prev(k)?;
@@ -3114,6 +3149,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         vote_ctr: None,
         present: None,
         last_xchg: None,
+        barriers: [0; WHY_N],
         sync_starts: Vec::new(),
         sync_steps: None,
         lds_state: 0,
@@ -3612,7 +3648,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             }
             Ok(())
         })?;
-        tr.workgroup_barrier()?;
+        tr.workgroup_barrier(Why::Init)?;
     }
 
     // Buffers only scalar loads read (`Spec::hw_bounds`: their loads go
@@ -3703,6 +3739,34 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             tr.b.execution_mode(func, ExecutionMode::LocalSize, [l[0].max(1), l[1].max(1), l[2].max(1)]);
         }
         Stage::Vertex => {}
+    }
+    if barrier_census_on() && tr.barriers.iter().any(|&n| n > 0) {
+        let (inb, head) = redundant_barriers(tr.b.module_ref());
+        let by: Vec<String> = WHY_NAMES.iter().zip(tr.barriers).filter(|x| x.1 > 0).map(|(n, k)| format!("{n} {k}")).collect();
+        let mut votes = String::new();
+        if tr.lockstep && !tr.wave_masks {
+            let div = &tr.uniformity.divergent_branches;
+            let plan = crate::subvote::plan(code, spec.wave64, structured, div);
+            let back: Vec<(u32, u32)> = code.iter().filter_map(|i| i.branch_target().filter(|&t| t <= i.pc).map(|t| (t, i.pc))).collect();
+            let mut why: std::collections::BTreeMap<&str, (u32, u32)> = std::collections::BTreeMap::new();
+            for (k, ins) in code.iter().enumerate() {
+                if !div.contains(&ins.pc) || ins.branch_target().is_none() || (masked_skip_on() && masked_skip(code, k).is_some()) {
+                    continue;
+                }
+                let w = match plan.get(&ins.pc) {
+                    Some(crate::subvote::Form::Subgroup) => "subgroup",
+                    Some(crate::subvote::Form::Always(_)) => "always taken",
+                    None => crate::subvote::why_not(code, k, spec.wave64, structured, div, &plan),
+                };
+                let in_loop = back.iter().any(|&(h, e)| h <= ins.pc && ins.pc <= e);
+                let x = why.entry(w).or_default();
+                x.0 += 1;
+                x.1 += in_loop as u32;
+            }
+            let list: Vec<String> = why.iter().map(|(w, (n, l))| format!("{w} {n} ({l} in loops)")).collect();
+            votes = format!("; votes by form: {}", list.join(", "));
+        }
+        tr.warnings.push(format!("barrier census: {}; with no memory access since the barrier before (same block {inb}, every predecessor {head}){votes}", by.join(", ")));
     }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
@@ -4073,6 +4137,158 @@ fn exec_masked(ins: &Inst) -> bool {
         Enc::Sopp => matches!(ins.name(), Some("s_waitcnt" | "s_nop" | "s_inst_prefetch")),
         _ => lane_local(ins),
     }
+}
+
+/// Why a workgroup barrier is there (`T::barrier`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// Ballot slots cleared at the start.
+    Init = 0,
+    /// LDS ordering (`lds_order`).
+    Lds = 1,
+    /// Lockstep vote of a lane-dependent branch (`wave_any`).
+    Vote = 2,
+    /// Complete lane mask (`wave_ballot`).
+    Ballot = 3,
+    /// wave64 v_readlane exchange (`wave_read`).
+    Read = 4,
+    /// wave64 v_readfirstlane (`wave_read_first`).
+    ReadFirst = 5,
+    /// The program's s_barrier.
+    SBarrier = 6,
+}
+pub const WHY_N: usize = 7;
+pub const WHY_NAMES: [&str; WHY_N] = ["init", "lds", "vote", "ballot", "read", "readfirst", "s_barrier"];
+
+/// `DS_BARRIER_CENSUS=1` (diagnosis): each translation with workgroup barriers reports them by
+/// why, and how many follow a barrier with no memory access they order in between.
+fn barrier_census_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_BARRIER_CENSUS").is_ok_and(|v| v == "1"))
+}
+
+/// Control barriers that order nothing: since the barrier before (whose memory semantics cover
+/// theirs) no instruction accessed memory they order (workgroup memory; with uniform-memory
+/// semantics, also buffers and images). Such a barrier separates the same accesses as the one
+/// before. Counted (a) after one in the same block and (b) first in a block whose every
+/// predecessor ends that way. Function calls count as accesses.
+pub fn redundant_barriers(m: &rspirv::dr::Module) -> (u32, u32) {
+    use rspirv::spirv::Op;
+    let mut ptr_sc: HashMap<Word, StorageClass> = HashMap::default();
+    let mut ty: HashMap<Word, Word> = HashMap::default();
+    let mut consts: HashMap<Word, u32> = HashMap::default();
+    for i in m.types_global_values.iter() {
+        if i.class.opcode == Op::TypePointer {
+            if let (Some(r), Some(Operand::StorageClass(c))) = (i.result_id, i.operands.first()) {
+                ptr_sc.insert(r, *c);
+            }
+        }
+        if i.class.opcode == Op::Constant {
+            if let (Some(r), Some(Operand::LiteralBit32(v))) = (i.result_id, i.operands.first()) {
+                consts.insert(r, *v);
+            }
+        }
+        if let (Some(r), Some(t)) = (i.result_id, i.result_type) {
+            ty.insert(r, t);
+        }
+    }
+    let uniform_sem = spirv::MemorySemantics::UNIFORM_MEMORY.bits() | spirv::MemorySemantics::IMAGE_MEMORY.bits();
+    // Memory an instruction accesses: 1 workgroup, 2 other (buffers, images), 3 both / unknown.
+    let class = |i: &rspirv::dr::Instruction, ty: &HashMap<Word, Word>| -> u8 {
+        let sc_of = |id: Word| ty.get(&id).and_then(|t| ptr_sc.get(t)).copied();
+        let of_ptr = |id: Word| match sc_of(id) {
+            Some(StorageClass::Workgroup) => 1,
+            Some(StorageClass::Function | StorageClass::Private | StorageClass::Input | StorageClass::Output | StorageClass::PushConstant) => 0,
+            _ => 2,
+        };
+        let first_id = || i.operands.iter().find_map(|o| if let Operand::IdRef(x) = o { Some(*x) } else { None });
+        match i.class.opcode {
+            Op::Load | Op::Store | Op::AtomicLoad | Op::AtomicStore | Op::AtomicExchange | Op::AtomicCompareExchange | Op::AtomicIIncrement | Op::AtomicIDecrement | Op::AtomicIAdd | Op::AtomicISub | Op::AtomicSMin | Op::AtomicUMin | Op::AtomicSMax | Op::AtomicUMax | Op::AtomicAnd | Op::AtomicOr | Op::AtomicXor => first_id().map_or(3, of_ptr),
+            Op::CopyMemory => 3,
+            Op::FunctionCall => 3,
+            Op::ImageWrite | Op::ImageRead | Op::ImageFetch | Op::ImageTexelPointer => 2,
+            o if format!("{o:?}").starts_with("ImageSample") || format!("{o:?}").starts_with("ImageGather") => 0,
+            _ => 0,
+        }
+    };
+    let (mut inb, mut head) = (0u32, 0u32);
+    for f in &m.functions {
+        let mut fty = ty.clone();
+        for b in &f.blocks {
+            for i in &b.instructions {
+                if let (Some(r), Some(t)) = (i.result_id, i.result_type) {
+                    fty.insert(r, t);
+                }
+            }
+        }
+        // Per block: (its first barrier's semantics and whether an access came before it,
+        // its tail: the last barrier's semantics and the accesses after it).
+        struct B { label: Word, first: Option<(u32, u8)>, tail: Option<(u32, u8)>, succ: Vec<Word> }
+        let mut bs: Vec<B> = Vec::new();
+        for b in &f.blocks {
+            let label = b.label.as_ref().and_then(|l| l.result_id).unwrap_or(0);
+            let (mut first, mut last): (Option<(u32, u8)>, Option<u32>) = (None, None);
+            let mut acc = 0u8;
+            let mut succ = Vec::new();
+            for i in &b.instructions {
+                if i.class.opcode == Op::ControlBarrier {
+                    let sem = match i.operands.get(2) { Some(Operand::IdRef(x)) => consts.get(x).copied().unwrap_or(u32::MAX), _ => u32::MAX };
+                    match last {
+                        None => first = Some((sem, acc)),
+                        Some(prev) => {
+                            let covered = prev & sem == sem;
+                            let touched = acc & 1 != 0 || (sem & uniform_sem != 0 && acc & 2 != 0);
+                            if covered && !touched {
+                                inb += 1;
+                            }
+                        }
+                    }
+                    last = Some(sem);
+                    acc = 0;
+                    continue;
+                }
+                acc |= class(i, &fty);
+                for o in &i.operands {
+                    if matches!(i.class.opcode, Op::Branch | Op::BranchConditional | Op::Switch) {
+                        if let Operand::IdRef(x) = o {
+                            succ.push(*x);
+                        }
+                    }
+                }
+            }
+            let tail = last.map(|s| (s, acc));
+            bs.push(B { label, first, tail, succ });
+        }
+        for b in &bs {
+            let Some((sem, before)) = b.first else { continue };
+            let touched_here = before & 1 != 0 || (sem & uniform_sem != 0 && before & 2 != 0);
+            if touched_here {
+                continue;
+            }
+            let preds: Vec<&B> = bs.iter().filter(|p| p.succ.contains(&b.label)).collect();
+            if preds.is_empty() {
+                continue;
+            }
+            let all = preds.iter().all(|p| match p.tail {
+                Some((ps, pa)) => ps & sem == sem && !(pa & 1 != 0 || (sem & uniform_sem != 0 && pa & 2 != 0)),
+                None => false,
+            });
+            if all {
+                head += 1;
+            }
+        }
+    }
+    (inb, head)
+}
+
+/// `DS_BARRIER_DIAG=<why>[,...]` (diagnosis, inexact; names as `WHY_NAMES`): see `T::barrier`.
+fn barrier_diag(why: Why) -> bool {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let m = *V.get_or_init(|| {
+        let v = std::env::var("DS_BARRIER_DIAG").unwrap_or_default();
+        v.split([',', ';']).filter_map(|x| WHY_NAMES.iter().position(|n| *n == x.trim())).fold(0, |m, i| m | 1 << i)
+    });
+    m & (1 << why as u32) != 0
 }
 
 /// A forward s_cbranch_execz over (or s_cbranch_execnz past) instructions
