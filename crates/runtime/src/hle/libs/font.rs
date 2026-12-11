@@ -1227,10 +1227,10 @@ fn line_do(h: u64, f: impl FnOnce(&mut LineObj)) -> i32 {
 // ---------------------------------------------------------------------------
 
 pub fn register(r: &mut Registry) {
+    // The FreeType selections are libSceFontFt's.
+    crate::reg!(r, "libSceFontFt", [sceFontSelectLibraryFt, sceFontSelectRendererFt]);
     crate::reg!(r, "libSceFont", [
         sceFontMemoryInit,
-        sceFontSelectLibraryFt,
-        sceFontSelectRendererFt,
         sceFontCreateLibraryWithEdition,
         sceFontCreateRendererWithEdition,
         sceFontDestroyRenderer,
