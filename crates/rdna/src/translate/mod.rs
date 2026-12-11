@@ -5584,6 +5584,61 @@ mod tests {
     /// V_MED3_F32 with the fog's operands, med3(71.0, v0, 0) (assembled here: VOP3 0x157, a
     /// literal, v0, the inline 0): translated with the hardware's NaN rule, bit tests and a
     /// select, no `OpIsNan`. `RDNA_GS_DUMP=<dir>` writes the module there for spirv-val.
+    /// GDS addressing (Astro Bot's tile counters): M0 = 0x0c600020 is base 0xc60, size 32; a
+    /// ds_add_rtn_u32 at offset 8 counts at 0xc68. The same program translated (the GDS address
+    /// from M0's high half, bounded by its low half: a shift right by 16 and an unsigned compare,
+    /// no warning) and run on the emulator (the counts land at 0xc68, nothing at 0x28; an access
+    /// past the size is dropped and returns 0).
+    #[test]
+    fn gds_address_from_m0_high_half() {
+        let program = |offset: u32| {
+            vec![
+                0xbefc_03ff, 0x0c60_0020, // s_mov_b32 m0, 0x0c600020
+                0x7e00_0280,              // v_mov_b32 v0, 0
+                0x7e02_0281,              // v_mov_b32 v1, 1
+                0xd882_0000 | offset,     // ds_add_rtn_u32 v2, v0, v1 offset:<offset> gds
+                0x0200_0100,
+                0xbf81_0000,              // s_endpgm
+            ]
+        };
+        let code = crate::decode_program(&program(8)).unwrap();
+        assert_eq!(code[3].name(), Some("ds_add_rtn_u32"));
+        assert!(code[3].ds_gds());
+        let spec = cs_spec([4, 1, 1]);
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let mut ops = Vec::new();
+        let mut i = 5;
+        while i < out.spirv.len() {
+            ops.push(out.spirv[i] & 0xFFFF);
+            i += ((out.spirv[i] >> 16) as usize).max(1);
+        }
+        assert!(ops.contains(&194), "OpShiftRightLogical: the base from M0[31:16]");
+        assert!(ops.contains(&176), "OpULessThan: the size bound from M0[15:0]");
+        for (offset, at, count) in [(8u32, 0xc68usize, 4u32), (0x20, 0xc80, 0)] {
+            let code = crate::decode_program(&program(offset)).unwrap();
+            struct NoMem;
+            impl crate::emu::Env for NoMem {
+                fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+                    false
+                }
+                fn write(&mut self, _: u64, _: &[u8]) {}
+                fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+                    None
+                }
+                fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+            }
+            let mut env = NoMem;
+            let launch = crate::emu::Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], lds_bytes: 0, code_base: 0, probe: None };
+            let mut g = crate::emu::Group::new(&code, &mut env, launch);
+            g.run(1000).unwrap();
+            let dw = |a: usize| u32::from_le_bytes(g.gds[a..a + 4].try_into().unwrap());
+            assert_eq!(dw(at), count, "offset {offset:#x}");
+            assert_eq!(dw(0x28), 0);
+        }
+    }
+
     #[test]
     fn med3_takes_the_hardware_nan_rule() {
         let words = [0xd557_0000, 0x0202_00ff, 0x428e_0000, 0xbf81_0000];
