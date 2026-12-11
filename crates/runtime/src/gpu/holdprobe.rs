@@ -32,6 +32,8 @@ struct Queued {
     wide: bool,
     /// A write that satisfies it landed while it was queued: (when, writer).
     held: Option<(Instant, String)>,
+    /// The first guest CPU wait call during the hold: when, and which.
+    cpu: Option<(Instant, &'static str)>,
 }
 
 #[derive(Default)]
@@ -41,6 +43,9 @@ struct State {
     /// Hold times (µs) by (writer, waiter) and by how the hold ended.
     holds: HashMap<(String, String), Vec<u64>>,
     ends: HashMap<&'static str, u64>,
+    /// Holds a guest CPU wait call came during: the time from the hold's start to the call (µs),
+    /// by call.
+    cpu_first: HashMap<&'static str, Vec<u64>>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -121,7 +126,7 @@ pub fn submitted(queue: &str, sub: u64, bufs: &[(u64, u32)]) {
     let mut g = STATE.lock();
     let st = g.get_or_insert_with(State::default);
     for (label, at, func, reference, mask, wide) in found {
-        st.waits.entry(label & !7).or_default().push(Queued { queue: queue.to_string(), sub, at, func, reference, mask, wide, held: None });
+        st.waits.entry(label & !7).or_default().push(Queued { queue: queue.to_string(), sub, at, func, reference, mask, wide, held: None, cpu: None });
     }
 }
 
@@ -153,6 +158,9 @@ fn end(st: &mut State, w: Queued, why: &'static str) {
     *st.ends.entry(why).or_default() += 1;
     if let Some((t, writer)) = w.held {
         st.holds.entry((writer, w.queue)).or_default().push(t.elapsed().as_micros() as u64);
+        if let Some((c, call)) = w.cpu {
+            st.cpu_first.entry(call).or_default().push(c.duration_since(t).as_micros() as u64);
+        }
     }
 }
 
@@ -219,13 +227,16 @@ pub fn sub_done(queue: &str, sub: u64) {
 
 /// The guest CPU entered a call that may synchronize on a label (kernel waits): under the rule
 /// every hold ends here; counted, not ended (the probe measures the rule without it too).
-pub fn cpu_sync() {
+pub fn cpu_sync(call: &'static str) {
     if !on() {
         return;
     }
-    if let Some(st) = STATE.lock().as_ref() {
-        let n = st.waits.values().flatten().filter(|w| w.held.is_some()).count();
-        COUNTS[4].fetch_add(n as u64, Ordering::Relaxed);
+    if let Some(st) = STATE.lock().as_mut() {
+        let now = Instant::now();
+        for w in st.waits.values_mut().flatten().filter(|w| w.held.is_some() && w.cpu.is_none()) {
+            w.cpu = Some((now, call));
+            COUNTS[4].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -236,7 +247,7 @@ fn release(f: impl Fn(&Queued) -> bool, why: &'static str) {
     for ws in st.waits.values_mut() {
         for w in ws.iter_mut().filter(|w| f(w)) {
             // (The wait stays queued; only its hold ends.)
-            gone.push(Queued { queue: w.queue.clone(), sub: w.sub, at: w.at, func: w.func, reference: w.reference, mask: w.mask, wide: w.wide, held: w.held.take() });
+            gone.push(Queued { queue: w.queue.clone(), sub: w.sub, at: w.at, func: w.func, reference: w.reference, mask: w.mask, wide: w.wide, held: w.held.take(), cpu: w.cpu.take() });
         }
     }
     for w in gone {
@@ -271,8 +282,10 @@ pub fn summary() -> String {
     let mut ends: Vec<String> = st.ends.iter().map(|(k, v)| format!("{k} {v}")).collect();
     ends.sort();
     let queued: usize = st.waits.values().map(|v| v.len()).sum();
+    let mut cpu: Vec<String> = st.cpu_first.iter_mut().map(|(k, v)| format!("{k} {} (after p50 {} us, p99 {} us)", v.len(), pct(v, 0.5), pct(v, 0.99))).collect();
+    cpu.sort();
     format!(
-        "{} writes on queued-wait labels, {} with a satisfied queued waiter; holds {}: p50 {p50} us, p99 {p99} us, max {max} us; by pair: {}; waits ended: {}; scanned {}, reached unscanned {}, queued now {queued}; CPU sync calls during holds {}",
+        "{} writes on queued-wait labels, {} with a satisfied queued waiter; holds {}: p50 {p50} us, p99 {p99} us, max {max} us; by pair: {}; waits ended: {}; scanned {}, reached unscanned {}, queued now {queued}; holds a CPU wait call came during {} ({})",
         c[0],
         c[1],
         all.len(),
@@ -280,6 +293,7 @@ pub fn summary() -> String {
         ends.join(", "),
         c[3],
         c[2],
-        c[4]
+        c[4],
+        cpu.join(", ")
     )
 }
