@@ -372,7 +372,7 @@ fn run() -> Result<(), String> {
         let _signal_stack = platform::signals::SignalStack::new().expect("guest signal stack");
         thread::enter(guest);
         log::set_thread_name("guest-main");
-        for m in &libs {
+        for m in loader::init_order(&eboot, &libs).into_iter().map(|i| &libs[i]) {
             if let Some(init) = m.init {
                 info!("entering module {} at {}", m.name, loader::describe_addr(init));
                 let result = thread::run_entry(guest, init, 0, 0);

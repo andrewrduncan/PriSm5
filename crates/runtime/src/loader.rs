@@ -107,6 +107,54 @@ fn prot_from_flags(flags: u32) -> u32 {
     p
 }
 
+/// The order to run the libraries' init functions in, as the console's dynamic linker starts
+/// them: each after the libraries it links to (whose exported libraries it imports, as
+/// `resolve_import` links them: the title's libc.prx serves `libSceLibcInternal` too) or names
+/// as needed modules (`DT_NEEDED_MODULE`); otherwise in the order the executable lists them as
+/// needed modules, then in the given order. (A title's own libc.prx must start before a library
+/// whose static constructors call its `__cxa_atexit`: started after one, libc found its static
+/// exit-handler table full of that library's entries and its heap's own first registration went
+/// to `malloc`, which needed the heap being set up: a wait for itself. Neither a list sorted by
+/// file name nor the executable's own list put `libc.prx` first.) A dependency cycle keeps the
+/// order it was met in.
+pub fn init_order(main: &LoadedModule, libs: &[Arc<LoadedModule>]) -> Vec<usize> {
+    let name = |m: &LoadedModule| m.dynamic.module_info.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| m.name.clone());
+    let names: Vec<String> = libs.iter().map(|m| name(m)).collect();
+    let find = |r: &sce_elf::ModuleRef| names.iter().position(|n| *n == r.name);
+    let exporter = |lib: &str| libs.iter().position(|m| m.dynamic.export_libs.iter().any(|e| e.name == lib));
+    let deps: Vec<Vec<usize>> = libs
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let linked = m.dynamic.import_libs.iter().filter_map(|l| exporter(&l.name).or_else(|| (l.name == "libSceLibcInternal").then(|| exporter("libc")).flatten()));
+            let mut d: Vec<usize> = m.dynamic.needed_modules.iter().filter_map(find).chain(linked).filter(|&j| j != i).collect();
+            d.sort_unstable();
+            d.dedup();
+            d
+        })
+        .collect();
+    let mut order = Vec::with_capacity(libs.len());
+    let mut seen = vec![false; libs.len()];
+    fn visit(i: usize, deps: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
+        if seen[i] {
+            return;
+        }
+        seen[i] = true;
+        for &d in &deps[i] {
+            visit(d, deps, seen, order);
+        }
+        order.push(i);
+    }
+    for i in main.dynamic.needed_modules.iter().filter_map(find).chain(0..libs.len()) {
+        visit(i, &deps, &mut seen, &mut order);
+    }
+    crate::info!(
+        "module init order: {}",
+        order.iter().map(|&i| format!("{} (after {:?})", names[i], deps[i].iter().map(|&j| names[j].as_str()).collect::<Vec<_>>())).collect::<Vec<_>>().join(", ")
+    );
+    order
+}
+
 /// Loads (maps and copies) a module without relocating it.
 #[cfg(windows)]
 pub fn load(path: &Path, is_main: bool) -> Result<Arc<LoadedModule>, String> {
