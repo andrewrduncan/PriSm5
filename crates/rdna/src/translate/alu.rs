@@ -1163,6 +1163,38 @@ fn bsrc(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
     Ok(x)
 }
 
+/// v_cvt_pkrtz_f16_f32 rounds toward zero, as its name says (`DS_TR_PKRTZ=0`: rounded to
+/// nearest even as before 2026-12-11, where a finite value past 65504 became infinity, for
+/// A/B runs).
+fn pkrtz_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TR_PKRTZ").ok().as_deref() != Some("0"))
+}
+
+/// Two f32 packed as f16 bits (low, high) rounded toward zero: packed to
+/// nearest even, then each half whose magnitude came out above its input's
+/// (rounded away from zero, including a finite value made infinite) is
+/// stepped down by one in magnitude, its sign-magnitude bits less one (never
+/// borrowing: such a half is nonzero). NaN and infinity compare false and
+/// stay as packed.
+fn pack_half_rtz(b: &mut rspirv::dr::Builder, glsl: Word, t: (Word, Word, Word, Word), v: Word) -> R<Word> {
+    let (u, bt, v2f, bv2) = t;
+    let packed = e(b.ext_inst(u, None, glsl, GLOp::PackHalf2x16 as u32, [rspirv::dr::Operand::IdRef(v)]))?;
+    let back = e(b.ext_inst(v2f, None, glsl, GLOp::UnpackHalf2x16 as u32, [rspirv::dr::Operand::IdRef(packed)]))?;
+    let back = e(b.ext_inst(v2f, None, glsl, GLOp::FAbs as u32, [rspirv::dr::Operand::IdRef(back)]))?;
+    let input = e(b.ext_inst(v2f, None, glsl, GLOp::FAbs as u32, [rspirv::dr::Operand::IdRef(v)]))?;
+    let away = e(b.f_ord_greater_than(bv2, None, back, input))?;
+    let lo_away = e(b.composite_extract(bt, None, away, [0]))?;
+    let hi_away = e(b.composite_extract(bt, None, away, [1]))?;
+    let zero = b.constant_bit32(u, 0);
+    let one = b.constant_bit32(u, 1);
+    let hi_one = b.constant_bit32(u, 1 << 16);
+    let lo = e(b.select(u, None, lo_away, one, zero))?;
+    let hi = e(b.select(u, None, hi_away, hi_one, zero))?;
+    let step = e(b.bitwise_or(u, None, lo, hi))?;
+    e(b.i_sub(u, None, packed, step))
+}
+
 /// 16-bit compares and integer arithmetic are translated (`DS_TR_OPS16=0`:
 /// left untranslated as before 2026-10-12, for A/B runs).
 fn ops16() -> bool {
@@ -1505,6 +1537,34 @@ fn cube_op(tr: &mut T, which: &str, x: Word, y: Word, z: Word) -> R<Word> {
 pub(crate) fn half_to_f(tr: &mut T, raw: Word, hi: bool) -> R<Word> {
     let v = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, raw)?;
     e(tr.b.composite_extract(tr.t.f32, None, v, [hi as u32]))
+}
+
+/// f32 -> f16 bits as the hardware's format conversion makes them (buffer and
+/// image stores through a 16-bit float format, d16 image data): rounded to
+/// nearest even, but a finite value past the half range saturates to
+/// +-65504 instead of becoming infinity (measured on AMD and Metal storage
+/// and colour writes, 2026-12-11); infinity and NaN stay. `DS_TR_PKRTZ=0`
+/// reverts to the plain pack, for A/B runs.
+pub(crate) fn f_to_half_sat(tr: &mut T, x: Word) -> R<Word> {
+    if !pkrtz_exact() {
+        return f_to_half(tr, x);
+    }
+    let x = saturate_half_range(&mut tr.b, tr.glsl, (tr.t.f32, tr.t.bool_), x)?;
+    f_to_half(tr, x)
+}
+
+/// x, or +-65504 for a finite x past it (NaN and infinity unchanged).
+fn saturate_half_range(b: &mut rspirv::dr::Builder, glsl: Word, t: (Word, Word), x: Word) -> R<Word> {
+    let (f, bt) = t;
+    let ax = e(b.ext_inst(f, None, glsl, GLOp::FAbs as u32, [rspirv::dr::Operand::IdRef(x)]))?;
+    let max = b.constant_bit32(f, 65504f32.to_bits());
+    let inf = b.constant_bit32(f, f32::INFINITY.to_bits());
+    let over = e(b.f_ord_greater_than(bt, None, ax, max))?;
+    let finite = e(b.f_ord_less_than(bt, None, ax, inf))?;
+    let sat = e(b.logical_and(bt, None, over, finite))?;
+    let signed = e(b.ext_inst(f, None, glsl, GLOp::FSign as u32, [rspirv::dr::Operand::IdRef(x)]))?;
+    let clamped = e(b.f_mul(f, None, signed, max))?;
+    e(b.select(f, None, sat, clamped, x))
 }
 
 /// f32 -> f16 bits in the low 16 bits (high bits zero).
@@ -2051,7 +2111,13 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 "v_cvt_pknorm_u16_f32" => GLOp::PackUnorm2x16,
                 _ => GLOp::PackHalf2x16,
             };
-            let r = tr.glsl1(u, op, vv)?;
+            let r = if op == GLOp::PackHalf2x16 && pkrtz_exact() {
+                let glsl = tr.glsl;
+                let bv2 = tr.b.type_vector(tr.t.bool_, 2);
+                pack_half_rtz(&mut tr.b, glsl, (u, tr.t.bool_, tr.t.v2f, bv2), vv)?
+            } else {
+                tr.glsl1(u, op, vv)?
+            };
             uout(tr, &v, r)?;
         }
         "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {
@@ -2662,5 +2728,176 @@ mod tests {
                 assert!(!eval(sign | 0x7f80_0000 | payload, 56));
             }
         }
+    }
+
+    // The emitted pack, run with the GLSL packs modelled as the hardware's
+    // round-to-nearest-even conversion, against the emulator's bit-exact
+    // round-toward-zero reference.
+    #[test]
+    fn pkrtz_spirv_rounds_toward_zero() {
+        use crate::emu::{f32_to_half, f32_to_half_rtz, half_to_f32};
+        let mut b = Builder::new();
+        let glsl = b.ext_inst_import("GLSL.std.450");
+        let u = b.type_int(32, 0);
+        let f = b.type_float(32, None);
+        let bt = b.type_bool();
+        let v2f = b.type_vector(f, 2);
+        let bv2 = b.type_vector(bt, 2);
+        let ty = b.type_function(u, [v2f]);
+        b.begin_function(u, None, FunctionControl::NONE, ty).unwrap();
+        let arg = b.function_parameter(v2f).unwrap();
+        b.begin_block(None).unwrap();
+        let result = pack_half_rtz(&mut b, glsl, (u, bt, v2f, bv2), arg).unwrap();
+        b.ret_value(result).unwrap();
+        b.end_function().unwrap();
+        let module = b.module();
+        let mut constants: std::collections::HashMap<Word, Vec<u32>> = std::collections::HashMap::new();
+        for i in &module.types_global_values {
+            if i.class.opcode == Op::Constant {
+                let Operand::LiteralBit32(v) = i.operands[0] else { panic!("constant") };
+                constants.insert(i.result_id.unwrap(), vec![v]);
+            }
+        }
+        let fl = |x: u32| f32::from_bits(x);
+        let eval = |x: f32, y: f32| -> u32 {
+            let mut values = constants.clone();
+            values.insert(arg, vec![x.to_bits(), y.to_bits()]);
+            for i in &module.functions[0].blocks[0].instructions {
+                let get = |k: usize, values: &std::collections::HashMap<Word, Vec<u32>>| match &i.operands[k] {
+                    Operand::IdRef(id) => values[id].clone(),
+                    o => panic!("operand {o:?}"),
+                };
+                let r: Vec<u32> = match i.class.opcode {
+                    Op::ExtInst => {
+                        let Operand::LiteralExtInstInteger(op) = i.operands[1] else { panic!("ext inst") };
+                        let a = get(2, &values);
+                        match op {
+                            x if x == GLOp::PackHalf2x16 as u32 => vec![f32_to_half(fl(a[0])) as u32 | (f32_to_half(fl(a[1])) as u32) << 16],
+                            x if x == GLOp::UnpackHalf2x16 as u32 => vec![half_to_f32(a[0] as u16).to_bits(), half_to_f32((a[0] >> 16) as u16).to_bits()],
+                            x if x == GLOp::FAbs as u32 => a.iter().map(|v| v & 0x7fff_ffff).collect(),
+                            op => panic!("ext inst {op}"),
+                        }
+                    }
+                    Op::FOrdGreaterThan => {
+                        let (a, c) = (get(0, &values), get(1, &values));
+                        a.iter().zip(&c).map(|(p, q)| (fl(*p) > fl(*q)) as u32).collect()
+                    }
+                    Op::CompositeExtract => {
+                        let Operand::LiteralBit32(k) = i.operands[1] else { panic!("index") };
+                        vec![get(0, &values)[k as usize]]
+                    }
+                    Op::Select => vec![if get(0, &values)[0] != 0 { get(1, &values)[0] } else { get(2, &values)[0] }],
+                    Op::BitwiseOr => vec![get(0, &values)[0] | get(1, &values)[0]],
+                    Op::ISub => vec![get(0, &values)[0].wrapping_sub(get(1, &values)[0])],
+                    Op::ReturnValue => return get(0, &values)[0],
+                    op => panic!("unexpected {op:?}"),
+                };
+                values.insert(i.result_id.unwrap(), r);
+            }
+            panic!("no result")
+        };
+        let mut cases: Vec<f32> = vec![
+            65504.0, 65519.0, 65520.0, 65535.0, 70000.0, 1e6, f32::MAX, -65519.0, -65520.0, -70000.0, -1e6,
+            f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN, 0.0, -0.0, 1.0, -1.0, 1.9999, 2.0, -1.9999,
+            0.1, -0.1, 1.0 / 3.0, 3.14159, 1000.7, 6.0e-5, 6.1e-5, 5.96e-8, 3.0e-8, 1.0e-7, -1.0e-7, 1.0e-40,
+            f32::from_bits(0x3880_1fff), f32::from_bits(0x3880_1000), f32::from_bits(0x3880_3000),
+        ];
+        // And a sweep of bit patterns across the half range and past it.
+        let mut x = 0x3300_0000u32;
+        while x < 0x4800_0000 {
+            cases.push(f32::from_bits(x));
+            cases.push(-f32::from_bits(x));
+            x += 0x0000_1235;
+        }
+        for &a in &cases {
+            let got = eval(a, -a);
+            let want = f32_to_half_rtz(a) as u32 | (f32_to_half_rtz(-a) as u32) << 16;
+            assert_eq!(got, want, "x={a:e} ({:#010x}): {got:#010x} != {want:#010x}", a.to_bits());
+        }
+        // The named edges.
+        assert_eq!(f32_to_half_rtz(65520.0), 0x7bff);
+        assert_eq!(f32_to_half_rtz(70000.0), 0x7bff);
+        assert_eq!(f32_to_half_rtz(-1e6), 0xfbff);
+        assert_eq!(f32_to_half_rtz(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_half_rtz(1.9999), 0x3fff);
+        assert_eq!(f32_to_half_rtz(f32::NAN) & 0x7c00, 0x7c00);
+        assert_ne!(f32_to_half_rtz(f32::NAN) & 0x3ff, 0);
+    }
+
+    // The format conversion's saturation, emitted and run, then packed as the
+    // hardware rounds (to nearest even): finite overflow to +-65504.
+    #[test]
+    fn half_format_conversion_saturates_finite_overflow() {
+        use crate::emu::f32_to_half;
+        let mut b = Builder::new();
+        let glsl = b.ext_inst_import("GLSL.std.450");
+        let f = b.type_float(32, None);
+        let bt = b.type_bool();
+        let ty = b.type_function(f, [f]);
+        b.begin_function(f, None, FunctionControl::NONE, ty).unwrap();
+        let arg = b.function_parameter(f).unwrap();
+        b.begin_block(None).unwrap();
+        let result = saturate_half_range(&mut b, glsl, (f, bt), arg).unwrap();
+        b.ret_value(result).unwrap();
+        b.end_function().unwrap();
+        let module = b.module();
+        let mut constants = std::collections::HashMap::new();
+        for i in &module.types_global_values {
+            if i.class.opcode == Op::Constant {
+                let Operand::LiteralBit32(v) = i.operands[0] else { panic!("constant") };
+                constants.insert(i.result_id.unwrap(), v);
+            }
+        }
+        let fl = f32::from_bits;
+        let eval = |x: f32| -> f32 {
+            let mut values = constants.clone();
+            values.insert(arg, x.to_bits());
+            for i in &module.functions[0].blocks[0].instructions {
+                let id = |k: usize| match &i.operands[k] {
+                    Operand::IdRef(id) => values[id],
+                    o => panic!("operand {o:?}"),
+                };
+                let r: u32 = match i.class.opcode {
+                    Op::ExtInst => {
+                        let Operand::LiteralExtInstInteger(op) = i.operands[1] else { panic!("ext inst") };
+                        let a = fl(id(2));
+                        match op {
+                            x if x == GLOp::FAbs as u32 => a.abs().to_bits(),
+                            x if x == GLOp::FSign as u32 => (if a > 0.0 { 1.0f32 } else if a < 0.0 { -1.0 } else { a }).to_bits(),
+                            op => panic!("ext inst {op}"),
+                        }
+                    }
+                    Op::FOrdGreaterThan => (fl(id(0)) > fl(id(1))) as u32,
+                    Op::FOrdLessThan => (fl(id(0)) < fl(id(1))) as u32,
+                    Op::LogicalAnd => (id(0) != 0 && id(1) != 0) as u32,
+                    Op::FMul => (fl(id(0)) * fl(id(1))).to_bits(),
+                    Op::Select => if id(0) != 0 { id(1) } else { id(2) },
+                    Op::ReturnValue => return fl(id(0)),
+                    op => panic!("unexpected {op:?}"),
+                };
+                values.insert(i.result_id.unwrap(), r);
+            }
+            panic!("no result")
+        };
+        let cases: [(f32, u16); 16] = [
+            (65504.0, 0x7bff), (65519.0, 0x7bff), (65520.0, 0x7bff), (70000.0, 0x7bff), (1e6, 0x7bff), (f32::MAX, 0x7bff),
+            (-65520.0, 0xfbff), (-70000.0, 0xfbff), (-1e6, 0xfbff),
+            (f32::INFINITY, 0x7c00), (f32::NEG_INFINITY, 0xfc00),
+            (1.0, 0x3c00), (-2.0, 0xc000), (0.0, 0x0000), (-0.0, 0x8000), (5.96e-8, 0x0001),
+        ];
+        for (x, want) in cases {
+            assert_eq!(f32_to_half(eval(x)), want, "x={x:e}");
+        }
+        // Ordinary values keep round-to-nearest-even (unchanged by the saturation).
+        let mut x = 0x3300_0000u32;
+        while x < 0x477f_e000 {
+            for v in [fl(x), -fl(x)] {
+                assert_eq!(eval(v).to_bits(), v.to_bits(), "x={v:e}");
+            }
+            x += 0x0000_1235;
+        }
+        let n = eval(f32::NAN);
+        assert!(n.is_nan());
+        assert_eq!(f32_to_half(n) & 0x7c00, 0x7c00);
     }
 }
