@@ -1305,7 +1305,9 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                                     continue;
                                 }
                                 let f = vec[k as usize] as i32;
-                                if f & libc::MINCORE_INCORE != 0 {
+                                // (Bit 0 is "resident" on Linux and macOS alike: macOS's
+                                // MINCORE_INCORE, which Linux's libc does not define.)
+                                if f & 1 != 0 {
                                     e[1] += page;
                                     let w = unsafe { std::slice::from_raw_parts((a + k * page) as *const u64, (page / 8) as usize) };
                                     if w.iter().all(|&x| x == 0) {
