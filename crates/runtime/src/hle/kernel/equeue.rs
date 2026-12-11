@@ -148,6 +148,7 @@ sysv! {
     }
     fn sceKernelDeleteEqueue(h: u64) -> i32 { if from_handle(h).is_some() { 0 } else { sce(EBADF) } }
     fn sceKernelWaitEqueue(h: u64, ev: *mut Kevent, num: i32, out: *mut i32, timeout: *const u32) -> i32 {
+        crate::gpu::holdprobe::cpu_sync();
         let Some(q) = from_handle(h) else { return sce(EBADF) };
         if ev.is_null() || num < 1 { return sce(EINVAL); }
         let deadline = if timeout.is_null() { None } else { Some(Instant::now() + Duration::from_micros(*timeout as u64)) };
