@@ -82,6 +82,10 @@ pub struct Ctx {
     /// Stages given 32-lane subgroups (`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`):
     /// the translation's cross-lane code is written for subgroups of 32 (`subgroup32`).
     pub subgroup32: vk::ShaderStageFlags,
+    /// Pixel programs that ask for subgroups holding their whole wave (wave64 lane reads,
+    /// `rdna::translate::asks_wave_subgroups`) get subgroups of 64 lanes: the device lets a
+    /// fragment stage be given that size (AMD RDNA3 and 4). `DS_WAVE_SUBGROUPS=0`: 32 as others.
+    pub wave64_fragment: bool,
     /// VK_EXT_calibrated_timestamps with the device and performance-counter
     /// time domains (`gpu::timeline`: GPU timestamps on the CPU clock).
     pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
@@ -868,7 +872,7 @@ fn init_inner() -> Result<(), String> {
         // differs (AMD 64, Intel 8 to 32), the stages it lets a pipeline give a size get 32
         // (subgroupSizeControl, Vulkan 1.3); `DS_SUBGROUP32=1` does so on any device (a test
         // of the path), `=0` never.
-        let (subgroup_size, subgroup32, sg_note) = {
+        let (subgroup_size, subgroup32, wave64_fragment, sg_note) = {
             let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
             let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
@@ -885,16 +889,19 @@ fn init_inner() -> Result<(), String> {
             // AMD RDNA2 and Intel let compute alone be given a size (RDNA3 and 4 fragment too).
             let allowed = if gpu_compat().is_some() { p13.required_subgroup_size_stages & vk::ShaderStageFlags::COMPUTE } else { p13.required_subgroup_size_stages };
             let stages = if wanted && control { allowed } else { vk::ShaderStageFlags::empty() };
+            // (Fragment stages already given a size, so the feature is on.)
+            let wave64 = stages.contains(vk::ShaderStageFlags::FRAGMENT) && p13.min_subgroup_size <= 64 && p13.max_subgroup_size >= 64 && std::env::var("DS_WAVE_SUBGROUPS").ok().as_deref() != Some("0");
             let note = format!(
-                "Vulkan subgroups: default {} lanes (sizes {}-{}; a size can be required for {:?}{}); 32 required for {:?}",
+                "Vulkan subgroups: default {} lanes (sizes {}-{}; a size can be required for {:?}{}); 32 required for {:?}{}",
                 p11.subgroup_size,
                 p13.min_subgroup_size,
                 p13.max_subgroup_size,
                 p13.required_subgroup_size_stages,
                 if f13s.subgroup_size_control != 0 { "" } else { ", subgroupSizeControl unsupported" },
-                stages
+                stages,
+                if wave64 { "; 64 for wave64 pixel programs reading lanes across the wave" } else { "" }
             );
-            (p11.subgroup_size, stages, note)
+            (p11.subgroup_size, stages, wave64, note)
         };
         crate::info!("{sg_note}");
         // (What the driver lets a module declare about denormals, signed zeros, infinities, NaNs and
@@ -1392,6 +1399,7 @@ fn init_inner() -> Result<(), String> {
             memory_budget,
             subgroup_size,
             subgroup32,
+            wave64_fragment,
         };
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}; {driver_desc})", ctx.device_name, validation);
         if let Some(v) = gpu_compat() {
