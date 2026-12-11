@@ -1247,7 +1247,7 @@ fn compare(func: u32, value: u64, reference: u64) -> bool {
 /// (and the exact address written: two 4-byte labels share a slot).
 static LAST_WRITE: parking_lot::Mutex<Option<std::collections::HashMap<u64, (String, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
 
-/// Recent CP writes to each polled label (time, value), newest last: a
+/// Recent CP writes to each label (time, value), newest last: a
 /// queue that reaches a WAIT_REG_MEM late still sees the writes made after
 /// its command buffer was submitted (`missed_write`).
 static LABEL_WRITES: parking_lot::Mutex<Option<HashMap<u64, std::collections::VecDeque<(Instant, u64)>>>> = parking_lot::Mutex::new(None);
@@ -1257,6 +1257,40 @@ const LABEL_WRITES_KEEP: usize = 64;
 /// its batch completes, a CP write just after memory; a check made between them, keyed by the
 /// value in memory, came too early and was never made again: the review of 2026-11-24.)
 static LABEL_WRITES_GEN: AtomicU64 = AtomicU64::new(0);
+/// Labels `LABEL_WRITES` keeps; past it, those unwritten for `LABEL_WRITES_AGE` go.
+const LABEL_WRITES_ADDRS: usize = 1 << 14;
+const LABEL_WRITES_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Records a CP write of a label (`LABEL_WRITES`): every label, not only
+/// those a queue has waited on already. A label's first use can be written
+/// before any queue reaches its wait, and reset by the CPU before a late
+/// queue does: Astro Bot's compute queue 0x48 set 0x400202dc0 for the
+/// graphics queue's 'WaitAsyncFroxelUpdate_0', the title's CPU reset it
+/// 0.1 ms later, and graphics, behind on its first frame's pipeline
+/// compiles, reached the wait 365 ms after and blocked forever ("recorded
+/// writes none"; the compute queues then waited on labels graphics writes).
+/// A repeated value refreshes its time: counters several queues write each
+/// frame keep their recent frames in the window.
+fn record_label_write(addr: u64, value: u64) {
+    let now = Instant::now();
+    let mut g = LABEL_WRITES.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= LABEL_WRITES_ADDRS && !m.contains_key(&addr) {
+        m.retain(|_, h| h.back().is_some_and(|(t, _)| now.duration_since(*t) < LABEL_WRITES_AGE));
+    }
+    let h = m.entry(addr).or_default();
+    match h.back_mut() {
+        Some(last) if last.1 == value => last.0 = now,
+        _ => {
+            if h.len() >= LABEL_WRITES_KEEP {
+                h.pop_front();
+            }
+            h.push_back((now, value));
+        }
+    }
+    LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
+}
+
 /// Waits passed on a write made after their submission (diagnostics).
 pub static MISSED: AtomicU64 = AtomicU64::new(0);
 
@@ -1411,22 +1445,7 @@ pub fn cpw_since(addr: u64, after: u64) -> Option<(u64, u64, String, u64, u32)> 
 
 fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
     super::homes::cpu_written(addr, 8);
-    if WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
-        let mut g = LABEL_WRITES.lock();
-        let h = g.get_or_insert_with(HashMap::new).entry(addr).or_default();
-        // A repeated value refreshes its time: counters several queues
-        // write each frame keep their recent frames in the window.
-        match h.back_mut() {
-            Some(last) if last.1 == value => last.0 = Instant::now(),
-            _ => {
-                if h.len() >= LABEL_WRITES_KEEP {
-                    h.pop_front();
-                }
-                h.push_back((Instant::now(), value));
-            }
-        }
-        LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
-    }
+    record_label_write(addr, value);
     {
         let mut g = LAST_WRITE.lock();
         let m = g.get_or_insert_with(Default::default);
@@ -1623,20 +1642,7 @@ fn latch_waits(addr: u64, bytes: u64) {
 /// for 1 at 0x11d37ff7e0, which acb0x20's GPU-side write had set ("recorded
 /// writes none").
 pub(super) fn gpu_label_written(queue: &str, addr: u64, value: u64, bytes: u8) {
-    if WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
-        let mut g = LABEL_WRITES.lock();
-        let h = g.get_or_insert_with(HashMap::new).entry(addr).or_default();
-        match h.back_mut() {
-            Some(last) if last.1 == value => last.0 = Instant::now(),
-            _ => {
-                if h.len() >= LABEL_WRITES_KEEP {
-                    h.pop_front();
-                }
-                h.push_back((Instant::now(), value));
-            }
-        }
-        LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
-    }
+    record_label_write(addr, value);
     let mut woke: Vec<u64> = Vec::new();
     {
         let g = ACTIVE_WAITS.lock();
