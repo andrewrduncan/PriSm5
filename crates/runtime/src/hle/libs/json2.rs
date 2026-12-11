@@ -30,10 +30,10 @@
 //! only supply its own null value.
 
 use super::json2_tree::{Id, Tree, Val, ty};
+use super::guest_pool::Pool;
 use crate::hle::Registry;
 use crate::sysv;
 use parking_lot::Mutex;
-use std::collections::HashMap;
 
 /// Handle tag (bits 48..63): "JS".
 const TAG: u64 = 0x4A53;
@@ -52,43 +52,6 @@ fn handle(id: Id) -> u64 {
 
 fn unhandle(h: u64) -> Option<Id> {
     (h >> 48 == TAG).then(|| Id { index: h as u32, generation: (h >> 32) as u16 })
-}
-
-/// Guest memory for reference blocks and C strings: power-of-two classes from 16 bytes, freed
-/// blocks reused, carved from the HLE arena.
-#[derive(Default)]
-struct Pool {
-    free: HashMap<u64, Vec<u64>>,
-    class: HashMap<u64, u64>,
-}
-
-impl Pool {
-    fn alloc(&mut self, size: u64) -> u64 {
-        let c = size.max(16).next_power_of_two();
-        let p = match self.free.get_mut(&c).and_then(|v| v.pop()) {
-            Some(p) => p,
-            None => carve(c),
-        };
-        self.class.insert(p, c);
-        unsafe { std::ptr::write_bytes(p as *mut u8, 0, c as usize) };
-        p
-    }
-    fn release(&mut self, p: u64) {
-        if let Some(c) = self.class.remove(&p) {
-            self.free.entry(c).or_default().push(p);
-        }
-    }
-}
-
-#[cfg(not(test))]
-fn carve(size: u64) -> u64 {
-    crate::mem::arena_alloc(size, 16)
-}
-
-/// (Unit tests have no guest range: host memory stands in.)
-#[cfg(test)]
-fn carve(size: u64) -> u64 {
-    unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(size as usize, 16).unwrap()) as u64 }
 }
 
 struct State {

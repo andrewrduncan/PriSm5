@@ -67,6 +67,8 @@ pub mod videoout;
 
 #[path = "libs/ime_dialog.rs"]
 pub mod ime_dialog;
+#[path = "libs/guest_pool.rs"]
+pub mod guest_pool;
 #[path = "libs/json2.rs"]
 pub mod json2;
 #[path = "libs/json2_tree.rs"]
