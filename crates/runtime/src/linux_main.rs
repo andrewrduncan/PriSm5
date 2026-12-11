@@ -232,6 +232,16 @@ fn run() -> Result<(), String> {
     RUN_DIR.set(run_dir.clone()).ok();
     std::fs::write(cache.join("active-pid"), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
     log::set_thread_name("linux-bootstrap");
+    // `DS_TRACE_HLE=1` (diagnosis): every HLE call logged with its arguments (and the log at the
+    // debug level), as the Windows build's trace flag; `DS_LENIENT_IMPORTS=1`: an unimplemented
+    // import returns 0 with a warning instead of ending the run (bring-up of a new title).
+    if std::env::var("DS_TRACE_HLE").ok().as_deref() == Some("1") {
+        log::LEVEL.store(log::Level::Debug as u8, std::sync::atomic::Ordering::Relaxed);
+        log::TRACE_HLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if std::env::var("DS_LENIENT_IMPORTS").ok().as_deref() == Some("1") {
+        hle::LENIENT_IMPORTS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     info!("PriSm5 Linux native bootstrap; game {} {}; read-only {}", game.id, game.version, game.app.display());
     info!("output: {}; user data: {}", run_dir.display(), user.display());
     for note in dsconfig::paths::migrations() { info!("data folder: {note}"); }
