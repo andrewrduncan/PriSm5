@@ -1,9 +1,9 @@
 # Memory on 16 GB Macs
 
-Status: measured (2026-12-11, M4 Max, Demon's Souls ramparts as the test case). Built behind
-default-off switches: packed SPIR-V and a bounded MSL map (`DS_SPIRV_PACKED`, `DS_MSL_MAP_MIB`),
-purgeable parked textures (`DS_PURGEABLE`). Design only: the copy-out of cold GPU-written images
-(section 4). Paths are relative to `crates/runtime/src/gpu/`. Nothing here is per title: every
+Status: measured (2026-12-11, M4 Max, Demon's Souls ramparts as the test case). On by default,
+with opt-outs: packed SPIR-V and a bounded MSL map (`DS_SPIRV_PACKED=0`, `DS_MSL_MAP_MIB=0`).
+Default off: purgeable parked textures (`DS_PURGEABLE=1`). Design only, on hold: the copy-out of
+cold GPU-written images (section 4). Paths are relative to `crates/runtime/src/gpu/`. Nothing here is per title: every
 rule is by image kind, age and memory state.
 
 ## 1. Where the memory is
@@ -37,12 +37,13 @@ The medium allocations (64 KB-1 MB, 1.4 GB), by `malloc_history`:
 
 ## 2. Shader memory (`DS_SPIRV_PACKED`, `DS_MSL_MAP_MIB`)
 
-- `DS_SPIRV_PACKED=1`: each translation keeps its module deflated (`shaders.rs`,
+- Packed SPIR-V (default; `DS_SPIRV_PACKED=0` opts out): each translation keeps its module deflated (`shaders.rs`,
   `Translated::spirv`); pipeline builds inflate it (compute in `exec.rs`, graphics in
   `exec/draw.rs`). Lossless: the words a pipeline gets are the words translated. Every reader of a
   translation's module goes through `spirv()`; `build_compute_pipeline` takes the module as its
   own argument so that no caller can pass an emptied one.
-- `DS_MSL_MAP_MIB=<n>`: the MSL map keeps at most n MiB of source, least recently used dropped
+- Bounded MSL map (default 32 MiB; `DS_MSL_MAP_MIB=<n>` sets it, `0` keeps all of it): the MSL
+  map keeps at most n MiB of source, least recently used dropped
   past it. A dropped stage comes back from its file or is converted again; conversion is
   deterministic, so either way it is the same MSL.
 

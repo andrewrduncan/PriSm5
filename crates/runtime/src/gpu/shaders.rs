@@ -315,11 +315,12 @@ impl Translated {
     }
 }
 
-/// `DS_SPIRV_PACKED=1`: translations keep their SPIR-V deflated, inflated for each pipeline build
-/// (the modules held all session were ~650 MB of the heap in play, 2026-12-11). Lossless.
+/// On by default (`DS_SPIRV_PACKED=0` to opt out): translations keep their SPIR-V deflated,
+/// inflated for each pipeline build (the modules held all session were ~650 MB of the heap in
+/// play, 2026-12-11; packed, ~200 MB, with no fps or pipeline-build cost). Lossless.
 pub(crate) fn spirv_packed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_SPIRV_PACKED").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("DS_SPIRV_PACKED").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Packed SPIR-V: [modules packed, words before, bytes after, inflations].
