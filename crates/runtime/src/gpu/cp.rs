@@ -1296,7 +1296,14 @@ fn record_label_write(addr: u64, value: u64) {
             h.push_back((now, value));
         }
     }
-    LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
+    drop(g);
+    // Waiting queues check the history again when the generation moves: only for a label a
+    // queue has waited on (a wait reached later checks the history as it starts). Moving it
+    // for every write had every waiter take the history's lock on every poll: Demon's Souls
+    // fell from 80 to 47 fps.
+    if WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
+        LABEL_WRITES_GEN.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Waits passed on a write made after their submission (diagnostics).
