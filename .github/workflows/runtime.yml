@@ -1,0 +1,56 @@
+# The game runtime (package prism5) compiles for Linux and Windows on every push to any
+# branch, on GitHub's own runners. CI (ci.yml) builds only the setup app, and Release
+# (release.yml) builds the runtime only on main, so a Linux-only compile error could reach
+# main unseen (fecdb7f, libc::MINCORE_INCORE, 2026-12-11).
+# - No pull_request trigger: the repository is public. Push and by hand only.
+# - cargo check (no linking, no packaging), with the registry and target cached.
+# - macOS is not here: the game's Mac build runs on the self-hosted Mac (release.yml).
+name: Runtime check
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: runtime check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rust (stable)
+        shell: bash
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: runtime-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: runtime-${{ runner.os }}-
+      # (The SDL3 the Linux game links against, as release.yml installs it: its build script
+      # looks for the library even for a check.)
+      - name: SDL3 (Linux)
+        if: runner.os == 'Linux'
+        run: scripts/ci-sdl3-linux.sh
+      - name: cargo check -p prism5
+        shell: bash
+        run: cargo check --locked -p prism5
