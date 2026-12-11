@@ -8562,6 +8562,13 @@ impl GpuPages {
         }
     }
 
+    /// Marked pages of [a, a+n) and the pages it spans inside the map.
+    fn count(&self, a: u64, n: u64) -> (u64, u64) {
+        let Some((p0, p1)) = Self::pages(a, n) else { return (0, 0) };
+        let marked = Self::word_masks(p0, p1).map(|(w, m)| (self.0[w].load(Ordering::Acquire) & m).count_ones() as u64).sum();
+        (marked, p1 - p0 + 1)
+    }
+
     fn any(&self, a: u64, n: u64) -> bool {
         let Some((p0, p1)) = Self::pages(a, n) else { return false };
         if super::record_opts::page_words() {
@@ -8593,6 +8600,12 @@ mod gpu_pages_words_tests {
     }
 }
 static INFLIGHT_SPAN: SpanMarks = SpanMarks::new();
+/// Pages of [a, a+n) that recorded GPU work has written (marked, of the pages inside the map;
+/// diagnosis: where a first upload's guest bytes came from).
+pub(crate) fn gpu_written_pages(a: u64, n: u64) -> (u64, u64) {
+    GPU_PAGES.count(a, n)
+}
+
 /// Deferred CP writes that later GPU work may read (performed by the
 /// completion thread once their batch finished): a batch binding such a
 /// range is submitted only after that.

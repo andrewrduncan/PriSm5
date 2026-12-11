@@ -1031,6 +1031,13 @@ pub fn guest_size(t: &Tsharp) -> Option<u64> {
 /// forever: a channel of the picture then goes to zero from that frame on. Tiling moves whole
 /// texels, so the guest bytes classify per channel as the image's. Images up to 32 MiB (a gameplay-start hitch otherwise); at
 /// most 64 reports a session.
+/// Bytes a first upload's NaN scan reads (`DS_NAN_UPLOAD_SCAN_MIB=<n>`, default 32 MiB): a
+/// larger image is scanned in 64 KiB pieces spread evenly over it, its report saying so.
+fn upload_scan_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("DS_NAN_UPLOAD_SCAN_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(32) << 20)
+}
+
 fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)> {
     static REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if REPORTS.load(std::sync::atomic::Ordering::Relaxed) >= 64 || is_compressed(key.format) {
@@ -1046,13 +1053,52 @@ fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)>
     } else {
         tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, false).map(|l| l.size(key.layers))
     };
-    let size = size.filter(|&n| n > 0 && n <= 32 << 20)?;
+    // (Past the default 32 MiB only when asked: `DS_NAN_UPLOAD_SCAN_MIB`.)
+    let size = size.filter(|&n| n > 0 && (n <= 32 << 20 || upload_scan_cap() > 32 << 20))?;
     if !super::cp::guest_readable(t.base, size) {
         return None;
     }
     // SAFETY: readable guest range (checked above); a racing CPU write only changes what is counted.
-    let bytes = unsafe { std::slice::from_raw_parts(t.base as *const u8, size as usize) };
+    let whole = unsafe { std::slice::from_raw_parts(t.base as *const u8, size as usize) };
+    let cap = upload_scan_cap().max(32 << 20);
+    let strided: Option<Vec<u8>>;
+    let bytes: &[u8] = if size <= cap {
+        strided = None;
+        whole
+    } else {
+        const PIECE: usize = 64 << 10;
+        let pieces = (cap as usize / PIECE).max(1);
+        let step = (size as usize / pieces).max(PIECE) & !(PIECE - 1);
+        let mut v = Vec::with_capacity(pieces * PIECE);
+        let mut at = 0;
+        while at + PIECE <= whole.len() && v.len() < pieces * PIECE {
+            v.extend_from_slice(&whole[at..at + PIECE]);
+            at += step;
+        }
+        strided = Some(v);
+        strided.as_deref().unwrap_or(whole)
+    };
     let c = super::nan_probe::count(vkf, bytes)?;
+    // Large scans (past the default cap) say where the guest bytes came from, NaN or not.
+    if size > 32 << 20 {
+        let (gpu, pages) = super::exec::gpu_written_pages(t.base, size);
+        crate::info!(
+            "images: first upload of {:#x} {}x{}x{}{} {:?} ({} MiB): {} the bytes{}; {} NaN, {} infinite, {} zero components; GPU-written pages {gpu} of {pages}{}",
+            t.base,
+            key.width,
+            key.height,
+            key.layers,
+            if key.ty3d { " 3D" } else { "" },
+            key.format,
+            size >> 20,
+            if strided.is_some() { "scanned a stride of" } else { "scanned all" },
+            if strided.is_some() { format!(" ({} of {} MiB, 64 KiB pieces spread evenly)", bytes.len() >> 20, size >> 20) } else { String::new() },
+            c.nan,
+            c.inf,
+            c.zero,
+            if gpu == 0 && bytes.iter().all(|&b| b == 0) { " (all zero and no GPU write: never written?)" } else { "" }
+        );
+    }
     if c.nan == 0 && c.inf == 0 {
         return None;
     }
