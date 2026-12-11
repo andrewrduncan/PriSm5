@@ -306,13 +306,16 @@ sysv! {
             s.view_ref(id)
         })
     }
-    /// The member under a key, added (null) if missing; the value becomes an object if it is not one.
+    /// `Value* referValue(const String& key)`: the member under a key, or null when the value is
+    /// not an object or has no such member (a lookup: nothing is added). Titles test the pointer
+    /// before reading an optional member (Astro Bot: `if (v.referValue("applyToAll"))
+    /// assert(v["applyToAll"].getType() == kValueTypeBoolean)`).
     fn json_value_refer_value(this: u64, key: u64) -> u64 {
         with(|s| {
             let k = s.bytes(key);
-            let Some(id) = s.id(this) else { return s.null_ref() };
-            if !matches!(s.tree.val(id), Some(Val::Object(_))) { s.tree.set(id, Val::Object(Vec::new())); }
-            match s.tree.member(id, &k, true) { Some(m) => s.value_ref(m), None => s.null_ref() }
+            let Some(id) = s.id(this) else { return 0 };
+            if !matches!(s.tree.val(id), Some(Val::Object(_))) { return 0; }
+            match s.tree.member(id, &k, false) { Some(m) => s.value_ref(m), None => 0 }
         })
     }
     /// JSON text into a String.
@@ -625,6 +628,12 @@ mod tests {
             let av = obj();
             json_value_ctor_copy(av, ar);
             json_value_assign(json_value_refer_value(ob, k), av);
+            // A missing member, or a value that is not an object, refers to nothing.
+            let k2 = obj();
+            json_string_ctor_cstr(k2, c("missing").as_ptr() as _);
+            assert_eq!(json_value_refer_value(ob, k2), 0);
+            assert_eq!(json_value_refer_value(five, k), 0);
+            json_string_dtor(k2);
             let w = obj();
             json_value_ctor_copy(w, ob);
             json_value_serialize(w, st);
