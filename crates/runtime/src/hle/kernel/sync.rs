@@ -230,6 +230,38 @@ pub struct GCond {
     magic: u64,
     seq: Mutex<u64>,
     cv: Condvar,
+    /// Diagnostics (freeze reports, `cond_detail`): the guest's pthread_cond_t, the mutex of the
+    /// latest wait, waiters now, signals and broadcasts so far, and the latest signaller (guest
+    /// thread id, 0: none or not a guest thread) with when (process ms).
+    slot: u64,
+    mutex: AtomicU64,
+    waiters: AtomicU64,
+    signals: AtomicU64,
+    broadcasts: AtomicU64,
+    last_by: AtomicU64,
+    last_ms: AtomicU64,
+}
+
+/// "condvar at <guest address>: mutex ..., N waiting, N signals and N broadcasts, the latest by
+/// thread T at X s (Y s ago)": what a guest stuck in a condvar wait waits for (freeze reports).
+fn cond_detail(p: u64) -> String {
+    let c = unsafe { &*(p as *const GCond) };
+    let m = c.mutex.load(Ordering::Relaxed);
+    let mutex = if m == 0 { "no mutex yet".to_string() } else { format!("mutex {m:#x} {}", mutex_detail(m)) };
+    let (n, b) = (c.signals.load(Ordering::Relaxed), c.broadcasts.load(Ordering::Relaxed));
+    let latest = if n + b == 0 {
+        "never signalled".to_string()
+    } else {
+        let at = c.last_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        let ago = crate::log::elapsed_ms() / 1000.0 - at;
+        format!("the latest by thread {} at {at:.3} s ({ago:.2} s ago)", crate::thread::name_of(c.last_by.load(Ordering::Relaxed)))
+    };
+    let seq = c.seq.try_lock().map_or("?".to_string(), |g| g.to_string());
+    format!(
+        "(pthread_cond_t at {:#x}; {mutex}; {} waiting; sequence {seq}; {n} signals and {b} broadcasts, {latest})",
+        c.slot,
+        c.waiters.load(Ordering::Relaxed)
+    )
 }
 
 unsafe fn cond_from(slot: *mut u64) -> Result<&'static GCond, i32> {
@@ -247,7 +279,18 @@ unsafe fn cond_from(slot: *mut u64) -> Result<&'static GCond, i32> {
     if v > 0x10 {
         return Ok(unsafe { &*(v as *const GCond) });
     }
-    let c: &'static GCond = Box::leak(Box::new(GCond { magic: COND_MAGIC, seq: Mutex::new(0), cv: Condvar::new() }));
+    let c: &'static GCond = Box::leak(Box::new(GCond {
+        magic: COND_MAGIC,
+        seq: Mutex::new(0),
+        cv: Condvar::new(),
+        slot: slot as u64,
+        mutex: AtomicU64::new(0),
+        waiters: AtomicU64::new(0),
+        signals: AtomicU64::new(0),
+        broadcasts: AtomicU64::new(0),
+        last_by: AtomicU64::new(0),
+        last_ms: AtomicU64::new(0),
+    }));
     a.store(c as *const _ as u64, Ordering::Release);
     Ok(c)
 }
@@ -262,7 +305,9 @@ impl GCond {
             Err(e) => return e,
         };
         let mut timed_out = false;
-        let _w = crate::thread::waiting(if deadline.is_some() { "cond (timed)" } else { "cond" }, self as *const _ as u64, None);
+        self.mutex.store(m as *const GMutex as u64, Ordering::Relaxed);
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        let _w = crate::thread::waiting(if deadline.is_some() { "cond (timed)" } else { "cond" }, self as *const _ as u64, Some(cond_detail));
         loop {
             match deadline {
                 Some(d) => {
@@ -278,6 +323,7 @@ impl GCond {
             }
         }
         drop(g);
+        self.waiters.fetch_sub(1, Ordering::Relaxed);
         m.reacquire(count);
         if timed_out {
             super::note_timeout("cond", self as *const _ as u64, "", 0);
@@ -286,12 +332,20 @@ impl GCond {
             0
         }
     }
+    /// The latest signaller (diagnostics: `cond_detail`).
+    fn note_signal(&self, broadcast: bool) {
+        (if broadcast { &self.broadcasts } else { &self.signals }).fetch_add(1, Ordering::Relaxed);
+        self.last_by.store(crate::thread::current().map_or(0, |t| t.id), Ordering::Relaxed);
+        self.last_ms.store(crate::log::elapsed_ms() as u64, Ordering::Relaxed);
+    }
     fn signal(&self) {
+        self.note_signal(false);
         let mut g = self.seq.lock();
         *g = g.wrapping_add(1);
         self.cv.notify_one();
     }
     fn broadcast(&self) {
+        self.note_signal(true);
         let mut g = self.seq.lock();
         *g = g.wrapping_add(1);
         self.cv.notify_all();
