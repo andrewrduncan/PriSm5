@@ -178,6 +178,8 @@ sysv! {
     /// The accessibility vibration setting. Its value's layout is not public; the output is left
     /// as the caller set it, so the title keeps its default (what the lenient import did).
     fn sceUserServiceGetAccessibilityVibration(user: i32, out: *mut u8) -> i32 { crate::hle::stub_log("sceUserServiceGetAccessibilityVibration (title default)", 0); 0 }
+    /// The accessibility trigger-effect setting, the same way.
+    fn sceUserServiceGetAccessibilityTriggerEffect(user: i32, out: *mut u8) -> i32 { crate::hle::stub_log("sceUserServiceGetAccessibilityTriggerEffect (title default)", 0); 0 }
     /// Game presets {u64 size, u32 fields...}: every field 0 = not set, so
     /// the title keeps its own defaults (eboot+0x7c91e9 reads them that way).
     fn sceUserServiceGetGamePresets(user: i32, presets: *mut u64) -> i32 {
@@ -336,6 +338,8 @@ fixed! {
     // A USB keyboard for text input: opened, and no key ever comes (none is attached).
     sceImeKeyboardOpen => 0,
     sceImeKeyboardClose => 0,
+    // The keyboard opens (above) but never has input: no events, the handler is not called.
+    sceImeUpdate => 0,
     sceSystemServiceLaunchWebBrowser => 0x80A1_0002u32,
 }
 
@@ -344,7 +348,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceUserService", [
         sceUserServiceInitialize, sceUserServiceTerminate, sceUserServiceGetInitialUser,
         sceUserServiceGetLoginUserIdList, sceUserServiceGetUserName, sceUserServiceGetEvent, sceUserServiceGetGamePresets,
-        sceUserServiceGetAccessibilityVibration,
+        sceUserServiceGetAccessibilityVibration, sceUserServiceGetAccessibilityTriggerEffect,
     ]);
     reg!(r, "libSceSystemService", [
         sceSystemServiceGetStatus, sceSystemServiceReceiveEvent, sceSystemServiceParamGetInt,
@@ -355,7 +359,7 @@ pub fn register(r: &mut Registry) {
         scePlayGoInitialize, scePlayGoOpen, scePlayGoGetLocus, scePlayGoGetChunkId, scePlayGoSetInstallSpeed,
         scePlayGoGetInstallSpeed, scePlayGoGetEta, scePlayGoGetToDoList, scePlayGoPrefetch, scePlayGoClose, scePlayGoTerminate,
     ]);
-    reg!(r, "libSceIme", [sceImeKeyboardOpen, sceImeKeyboardClose]);
+    reg!(r, "libSceIme", [sceImeKeyboardOpen, sceImeKeyboardClose, sceImeUpdate]);
     let _ = cstr; // shared helper import
 }
 
