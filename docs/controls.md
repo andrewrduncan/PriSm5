@@ -4,7 +4,9 @@
 
 Xbox and other XInput controllers work like the PS5 pad, with their own button prompts. PlayStation controllers (DualSense, DualSense Edge and DUALSHOCK 4) work directly over USB or Bluetooth, without Steam Input, with the game's own button prompts, vibration and light bar. Connect controllers at any time. All connected controllers play as one pad, so Steam Input can stay on with its default layout. If you remapped buttons in Steam Input or DS4Windows, turn it off for this game: the game also reads the controller itself, so the original buttons press too.
 
-## Keyboard and mouse
+## Keyboard
+
+The game reads no mouse: the PS5 game does not support one, so neither does the port. The mouse works only in the port's own Advanced Settings panel and save list.
 
 Defaults, Dark Souls III-style:
 
@@ -12,28 +14,27 @@ Defaults, Dark Souls III-style:
 | --- | --- |
 | Move | W A S D |
 | Walk | Left Alt |
-| Camera | Mouse, or I J K L |
+| Camera | I J K L |
 | Dash (hold), roll, back in menus | Space |
-| Attack / strong attack | Left click / Shift + left click |
-| Guard / parry | Right click / Left Ctrl |
+| Parry | Left Ctrl |
 | Two-hand | F |
 | Use item | R |
 | Interact, confirm | E or Enter |
-| Lock on | Q or middle click |
+| Lock on | Q |
 | Tool belt | G |
 | Menu | Escape |
-| Switch spells, items and weapons | Arrow keys, mouse wheel |
-| Free the mouse | F1 |
+| Switch spells, items and weapons | Arrow keys |
+| R1 / L1 (also next and previous page in menus) | Shift + Right / Shift + Left |
 | Advanced Settings (the port's settings) | F2, ⌘, (macOS) |
 | Fullscreen | F11, Alt+Enter, ⌘F (macOS) or Ctrl+F |
 
-In menus the mouse pointer selects what it points at, the left button confirms and the right button goes back. Keys are set in `controls.txt` in the settings folder.
+Attack, strong attack and guard were on the mouse buttons and have no other default key: bind them (`r1`, `r2`, `l1`) in `controls.txt` in the settings folder, where all keys are set. Mouse lines in an older `controls.txt` are ignored.
 
 Your character's name is typed into a box in the game's window. With a controller the box shows a keyboard: the d-pad moves, A types, X erases and Menu confirms.
 
 ## Advanced Settings
 
-The port's own settings panel (frame rate limit, render scale, window mode, upscaler, sharpening: [Settings](settings.md)) works fully with a controller, as well as with the keyboard and mouse.
+The port's own settings panel (frame rate limit, render scale, window mode, upscaler, sharpening: [Settings](settings.md)) works fully with a controller, as well as with the keyboard and mouse (the mouse works here, not in the game).
 
 | | Controller | Keyboard and mouse |
 | --- | --- | --- |

@@ -7,7 +7,7 @@
 //! - its active HUD scenes: a vector at +0x1288 / +0x1290;
 //! - scenes in transition: menu stack +0x910 / +0x918, HUD +0x11F0 / +0x11F8.
 //!
-//! The menu stack tells the port whether a menu is open (the menu pointer, `pcsettings`).
+//! The menu stack tells the port whether a menu is open (the self-play, `prepplay`).
 //! The offsets are checked against the code bytes they were read from first; another
 //! executable reports nothing.
 
@@ -135,7 +135,7 @@ fn dump_by_vtable(dir: &std::path::Path, name: &str, vtable: u64, words_n: u64) 
 }
 
 // ---------------------------------------------------------------------------
-// The runtime UI node tree (the menu pointer, `pcsettings::pointer`). From the disassembly of
+// The runtime UI node tree (diagnosis: `uinodes`). From the disassembly of
 // the node's size and position update (eboot+0xe0b8f0) and dumps of every node in a boot
 // (2026-11-06): a node's definition (a UIElement: X +0xa4, Y +0xa8, W +0xb0, H +0xb4) at +0x110,
 // its parent at +0x2c8, flags at +0x2dc (0x41 set on the focused item), its position relative

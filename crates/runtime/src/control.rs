@@ -12,16 +12,14 @@ pub mod rpc;
 /// appended to the file since the last poll.
 ///   press <buttons> [hold]   e.g. `press down`, `press cross 10`, `press ls_up+r1 30`; the hold
 ///                            is in flips (default 6), or wall-clock with a suffix: `4s`, `300ms`
-///   key <input> [ms]         hold a key or mouse button of the keyboard and mouse layout
-///                            (controls.txt names: `key W 1000`, `key Mouse1`; default 200 ms)
-///   mouse <dx> <dy>          mouse motion in counts; `wheel <n>` wheel notches (up positive)
-///   capture on|off           mouse input as if the window had captured the cursor (headless)
+///   key <input> [ms]         hold a key of the keyboard layout (controls.txt names:
+///                            `key W 1000`; default 200 ms)
 ///   stick l|r <x> <y> [ms]   hold a stick at a tilt (-128..127 from the centre; default 1000 ms)
 ///   find32 <hex u32>|<lo>-<hi>  guest addresses (4-byte aligned) holding a 32-bit value (first 64)
 ///   fscan start|changed|same|floats [+|-|=|*]  search the title's flexible memory for a value by
 ///                            how it changes (pages, then f32 values; see `fscan`)
 ///   fmat                     yaw-only rotation matrices in the title's flexible memory (see `fmat`)
-///   cam                      the gameplay camera's controllers (raw mouse look), with
+///   cam                      the gameplay camera's controllers (`camhook`), with
 ///                            DS_CAMDEBUG=1 also its rigs
 ///   pcset <setting> <value>  a PC setting (`Setting_PC_...`) as if changed in the SETTINGS screen
 ///   convars                  the PC settings' title console variables and their values
@@ -87,9 +85,9 @@ pub fn run_line(line: &str) -> Result<Vec<String>, (String, Vec<String>)> {
 /// The command names `dispatch` knows (the RPC server's methods, `docs/linux-control.md`).
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const COMMANDS: &[&str] = &[
-    "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "pointer", "uinodes", "uistack",
+    "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
-    "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "mousemove", "mouse", "wheel", "capture", "watch",
+    "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "vslist", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "status", "waits", "iostat", "wbs", "ptaudit", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
@@ -180,35 +178,6 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 match crate::run_dir() {
                     Some(dir) => uistate::dump_elements(dir, tag).map(|m| info!("{m}")),
                     None => Err("no run directory".into()),
-                }
-            }
-            "pointer" => {
-                // Tests: `pointer <x> <y>` moves the menu pointer to canvas coordinates (1920x1080);
-                // `pointer screen <x> <y>` to a point of the picture as shown, through the window;
-                // `pointer click|right|wheel <n>`.
-                use pcsettings::pointer::{Event, event, test_move, test_screen};
-                match (parts.next(), parts.next()) {
-                    (Some("screen"), Some(x)) => match (x.parse::<f32>(), parts.next().and_then(|y| y.parse::<f32>().ok())) {
-                        (Ok(x), Some(y)) => test_screen(x, y),
-                        _ => Err("usage: pointer screen <x> <y>".into()),
-                    },
-                    (Some("click"), _) => {
-                        event(Event::Left);
-                        Ok(())
-                    }
-                    (Some("right"), _) => {
-                        event(Event::Right);
-                        Ok(())
-                    }
-                    (Some("wheel"), Some(n)) => n.parse::<i32>().map(|n| event(Event::Wheel(n))).map_err(|e| e.to_string()),
-                    (Some(x), Some(y)) => match (x.parse::<f32>(), y.parse::<f32>()) {
-                        (Ok(x), Ok(y)) => {
-                            test_move(x, y);
-                            Ok(())
-                        }
-                        _ => Err("usage: pointer <x> <y> | click | right | wheel <n>".into()),
-                    },
-                    _ => Err("usage: pointer <x> <y> | click | right | wheel <n>".into()),
                 }
             }
             "uinodes" => {
@@ -506,55 +475,11 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
             }
             "key" => {
-                // Diagnosis: `key <input> [ms]` holds a key or mouse button of
-                // the keyboard and mouse layout (default 200 ms).
+                // Diagnosis: `key <input> [ms]` holds a key of the keyboard
+                // layout (default 200 ms).
                 let name = parts.next().unwrap_or("");
                 let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(200);
                 input::inject_hold(name, Duration::from_millis(ms))
-            }
-            "mousemove" => {
-                // Diagnosis: `mousemove <dx/s> <dy/s> <ms>` steady mouse motion (counts a second)
-                // fed at every vblank, as a polled mouse delivers it.
-                let dx = parts.next().and_then(|v| v.parse::<f64>().ok());
-                let dy = parts.next().and_then(|v| v.parse::<f64>().ok());
-                let ms = parts.next().and_then(|v| v.parse::<u64>().ok());
-                match (dx, dy, ms) {
-                    (Some(dx), Some(dy), Some(ms)) => {
-                        input::inject_motion_for(dx, dy, std::time::Duration::from_millis(ms));
-                        Ok(())
-                    }
-                    _ => Err("usage: mousemove <dx/s> <dy/s> <ms>".into()),
-                }
-            }
-            "mouse" => {
-                // Diagnosis: `mouse <dx> <dy>` mouse motion in counts.
-                let dx = parts.next().and_then(|v| v.parse::<i64>().ok());
-                let dy = parts.next().and_then(|v| v.parse::<i64>().ok());
-                match (dx, dy) {
-                    (Some(dx), Some(dy)) => {
-                        input::inject_motion(dx, dy, 0);
-                        Ok(())
-                    }
-                    _ => Err("usage: mouse <dx> <dy>".into()),
-                }
-            }
-            "wheel" => {
-                // Diagnosis: `wheel <notches>` (up positive).
-                match parts.next().and_then(|v| v.parse::<i32>().ok()) {
-                    Some(n) => {
-                        input::inject_motion(0, 0, n);
-                        Ok(())
-                    }
-                    None => Err("usage: wheel <notches>".into()),
-                }
-            }
-            "capture" if matches!(parts.clone().next(), Some("on" | "off")) => {
-                // Diagnosis: `capture on|off`: mouse input counts as if the
-                // window had captured the cursor (headless runs). Any other
-                // `capture` is a frame capture (below).
-                let on = parts.next() == Some("on");
-                gpu::window::CAPTURE_TEST.store(on, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
             }
             #[cfg(not(windows))]
             "watch" => Err("hardware watchpoints (DR0-3) are Windows-only".into()),

@@ -1,17 +1,18 @@
 //! Host input aggregation for the PS5 pad: an XInput controller (each button
 //! on the PS5 pad's button in its place unless the layout remaps it), the
-//! output window's keyboard and mouse in a Dark Souls III-style PC layout, and
-//! a scripted timeline for reproducible runs.
+//! output window's keyboard in a Dark Souls III-style PC layout, and a
+//! scripted timeline for reproducible runs.
 //!
-//! Keyboard and mouse (`Layout`, window focused): the layout is read from
+//! Keyboard (`Layout`, window focused): the layout is read from
 //! local-data/controls.txt, written with the defaults (`DEFAULT_LAYOUT`) on
-//! first start; each line binds a key, mouse button or wheel direction
-//! (optionally with Shift+, Ctrl+ or Alt+) to a pad button, a stick
-//! direction or `walk`. A binding with modifiers wins over the plain one of
-//! the same input while its modifiers are held (Shift+Mouse1 = R2 instead of
-//! Mouse1 = R1). Wheel notches are d-pad taps. Mouse motion (raw counts,
-//! `window`) turns the camera through the right stick: its speed over the
-//! interval since the last pad read sets the deflection (`mouse_look`).
+//! first start; each line binds a key (optionally with Shift+, Ctrl+ or Alt+)
+//! to a pad button, a stick direction or `walk`. A binding with modifiers wins
+//! over the plain one of the same key while its modifiers are held
+//! (Shift+Right = R1 instead of Right = d-pad right).
+//!
+//! The mouse is not the game's (2026-12-11: a game that does not read a mouse
+//! itself gets none). Files written before keep loading: their mouse bindings
+//! and mouse look settings are read past (`RETIRED_INPUTS`).
 //!
 //! Scripted input (`DS_INPUT`): `flip:buttons[:hold]` entries separated by
 //! `;`, e.g. `DS_INPUT=700:cross;760:down:3;800:cross`. `buttons` joins names
@@ -20,7 +21,6 @@
 //! rs_up/down/left/right). Each press lasts `hold` GPU flips (default 6).
 
 use parking_lot::Mutex;
-use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -241,21 +241,6 @@ pub fn control_now(line: &str) -> bool {
     true
 }
 
-/// The menu pointer's presses (`press_quiet`): the game's alone (the system text box takes the
-/// pad's and the control channel's, never these: a click or a hover step there would cancel
-/// or move it).
-static QUIET_TIMED: parking_lot::Mutex<Vec<(std::time::Instant, Step)>> = parking_lot::Mutex::new(Vec::new());
-
-/// `press_for` without making the pad the device in use (the menu pointer's presses).
-pub fn press_quiet(names: &str, dur: std::time::Duration) -> Result<(), String> {
-    let steps = parse_script(&format!("0:{names}:1"))?;
-    let now = std::time::Instant::now();
-    let mut live = QUIET_TIMED.lock();
-    live.retain(|x| x.0 > now);
-    live.extend(steps.into_iter().map(|s| (now + dur, s)));
-    Ok(())
-}
-
 /// Presses `names` from now for `dur`.
 pub fn press_for(names: &str, dur: std::time::Duration) -> Result<(), String> {
     let steps = parse_script(&format!("0:{names}:1"))?;
@@ -303,19 +288,9 @@ pub fn hold_stick(right: bool, x: i32, y: i32, dur: std::time::Duration) {
     g.push((if flips > 0 { now } else { now + dur }, right, x.clamp(-128, 127), y.clamp(-128, 127), u64::MAX, flips));
 }
 
-/// The scripted presses and sticks into `st`; `quiet`: the menu pointer's presses too.
-fn scripted(st: &mut PadState, flip: u64, quiet: bool) {
+/// The scripted presses and sticks into `st`.
+fn scripted(st: &mut PadState, flip: u64) {
     let now = std::time::Instant::now();
-    if quiet {
-        for (until, step) in QUIET_TIMED.lock().iter() {
-            if now < *until {
-                st.buttons |= step.buttons;
-                for &s in &step.sticks {
-                    apply_stick(st, s);
-                }
-            }
-        }
-    }
     for (until, right, x, y, first, flips) in STICKS.lock().iter_mut() {
         let on = if *flips > 0 {
             if *first == u64::MAX {
@@ -368,7 +343,7 @@ fn scripted(st: &mut PadState, flip: u64, quiet: bool) {
     }
 }
 
-/// The system's controllers, keyboard and mouse are not read (the shader preparation's self-play,
+/// The system's controllers and keyboard are not read (the shader preparation's self-play,
 /// `prepplay`: it plays by its own presses while the player may be using the PC); the presses
 /// and sticks given through `press_for`, `hold_stick` and the control channel still reach the game.
 pub static SYSTEM_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -630,12 +605,12 @@ fn xinput(st: &mut PadState) -> (u32, i16, i16) {
 }
 
 // ---------------------------------------------------------------------------
-// Keyboard and mouse
+// Keyboard
 
-/// The default keyboard and mouse layout, also written to controls.txt on
+/// The default keyboard layout, also written to controls.txt on
 /// first start: Dark Souls III's PC defaults on the PS5 pad's buttons.
 pub const DEFAULT_LAYOUT: &str = "\
-# Keyboard and mouse layout of PriSm5 (Dark Souls III-style PC
+# Keyboard layout of PriSm5 (Dark Souls III-style PC
 # controls), and the controller's buttons where remapped. The menu's Key
 # Bindings and Controller Bindings write it; or edit it and restart; delete it
 # to get the defaults back.
@@ -643,9 +618,7 @@ pub const DEFAULT_LAYOUT: &str = "\
 # Lines: <input> = <pad target>. Inputs: key names (A..Z, 0..9, Space, Enter,
 # Esc, Tab, Backspace, Up, Down, Left, Right, Shift, LShift, RShift, Ctrl,
 # LCtrl, RCtrl, Alt, LAlt, RAlt, F2..F12, Insert, Delete, Home, End, PageUp,
-# PageDown, CapsLock), mouse buttons (Mouse1 left, Mouse2 right, Mouse3
-# middle, Mouse4 and Mouse5 the side buttons), WheelUp, WheelDown; each may
-# have Shift+, Ctrl+ or Alt+ in front (that binding then wins while the
+# PageDown, CapsLock); each may have Shift+, Ctrl+ or Alt+ in front (that binding then wins while the
 # modifier is held). Targets: cross circle square triangle l1 r1 l2 r2 l3 r3
 # options touchpad (the touch pad's left half) touchpad_r (its right half; the
 # game's Left and Right TouchPad Mode settings choose what each half does),
@@ -655,19 +628,6 @@ pub const DEFAULT_LAYOUT: &str = "\
 # Controller buttons (an Xbox controller's names: PadA PadB PadX PadY PadLB
 # PadRB PadLT PadRT PadLS PadRS PadView PadMenu PadUp PadDown PadLeft
 # PadRight) take a button target each: PadA = cross is the default.
-# F1 releases the mouse cursor or takes it back.
-
-# Mouse look: 1 on, 0 off; raw (1: the mouse turns the camera by its counts,
-# without acceleration, smoothing or a speed cap; 0: through the right stick,
-# with the game's response curve and top speed); sensitivity (1.0: 2000 mouse
-# counts turn the camera as far as a second of full right stick at the game's
-# base camera speed); the vertical axis's own sensitivity (optional, the same
-# as mouse_sensitivity when left out); invert the vertical axis (1).
-mouse_look = 1
-mouse_look_raw = 1
-mouse_sensitivity = 1.0
-# mouse_sensitivity_y = 1.0
-mouse_invert_y = 0
 
 W = ls_up
 S = ls_down
@@ -675,30 +635,22 @@ A = ls_left
 D = ls_right
 LAlt = walk
 Space = circle          # dash (hold), backstep, roll; back in menus
-Mouse1 = r1             # attack (right hand)
-Shift+Mouse1 = r2       # strong attack
-Mouse2 = l1             # guard (left hand)
 LCtrl = l2              # parry / left-hand strong attack
 F = triangle            # two-hand
 R = square              # use item
 E = cross               # interact; confirm in menus
 Q = r3                  # lock on / reset camera
-Mouse3 = r3
 G = touchpad            # tool belt
 Esc = options           # menu
 Up = up                 # switch spell
 Down = down             # switch item
 Right = right           # switch right-hand weapon
 Left = left             # switch left-hand weapon
-WheelUp = up
-WheelDown = down
-Shift+WheelUp = right
-Shift+WheelDown = left
 Shift+Left = l1         # menus: previous page
 Shift+Right = r1        # menus: next page
 Enter = cross
 Backspace = circle
-I = rs_up               # camera without a mouse
+I = rs_up               # camera
 K = rs_down
 J = rs_left
 L = rs_right
@@ -711,11 +663,20 @@ const MOD_ALT: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Src {
+    /// A key by virtual-key code.
     Key(u8),
-    /// Mouse button by bit (`window::MOUSE_BUTTONS`).
-    Mouse(u8),
-    WheelUp,
-    WheelDown,
+}
+
+/// Inputs and settings of layouts written before the mouse was left to the game
+/// (2026-12-11): read past.
+const RETIRED_INPUTS: &[&str] = &["mouse1", "mouse2", "mouse3", "mouse4", "mouse5", "wheelup", "wheeldown"];
+const RETIRED_SETTINGS: &[&str] = &["mouse_look", "mouse_look_raw", "mouse_sensitivity", "mouse_sensitivity_y", "mouse_invert_y"];
+
+/// A layout line's input (`Shift+Mouse1`) or setting (`mouse_look`) that is no longer read.
+fn retired(input: &str) -> bool {
+    let n = input.trim().to_ascii_lowercase();
+    let base = n.rsplit('+').next().unwrap_or("").trim();
+    RETIRED_SETTINGS.contains(&n.as_str()) || RETIRED_INPUTS.contains(&base)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -737,16 +698,8 @@ struct Layout {
     binds: Vec<Bind>,
     /// Each binding's comment in the file (`# ...`), kept when the file is written again.
     comments: Vec<Option<String>>,
-    mouse_look: bool,
-    sensitivity: f32,
-    /// The vertical axis's own sensitivity (`mouse_sensitivity_y`; None: the
-    /// same as `sensitivity`).
-    sensitivity_y: Option<f32>,
-    invert_y: bool,
-    /// Mouse counts turn the gameplay camera directly (`camhook`), not
-    /// through the stick (`mouse_look_raw`, default 1 since 2026-10-21, also
-    /// for files written before; `DS_MOUSE_RAW` overrides).
-    mouse_raw: bool,
+    /// Lines read past (`retired`).
+    retired: usize,
     /// Each pad button's target (`PAD_BUTTONS` order; `PAD_DEFAULT` unless remapped).
     pad: [u32; 16],
     /// The file has the pad's lines (they are written again; else only once remapped).
@@ -815,17 +768,7 @@ fn parse_src(s: &str) -> Option<(Src, u8)> {
         mods |= m;
         rest = rest[len..].trim_start();
     }
-    let src = match rest.to_ascii_lowercase().as_str() {
-        "mouse1" => Src::Mouse(0),
-        "mouse2" => Src::Mouse(1),
-        "mouse3" => Src::Mouse(2),
-        "mouse4" => Src::Mouse(3),
-        "mouse5" => Src::Mouse(4),
-        "wheelup" => Src::WheelUp,
-        "wheeldown" => Src::WheelDown,
-        _ => Src::Key(key_code(rest)?),
-    };
-    Some((src, mods))
+    Some((Src::Key(key_code(rest)?), mods))
 }
 
 fn parse_dst(s: &str) -> Option<Dst> {
@@ -840,7 +783,7 @@ fn parse_dst(s: &str) -> Option<Dst> {
 }
 
 fn parse_layout(text: &str) -> Result<Layout, String> {
-    let mut l = Layout { binds: Vec::new(), comments: Vec::new(), mouse_look: true, sensitivity: 1.0, sensitivity_y: None, invert_y: false, mouse_raw: true, pad: PAD_DEFAULT, pad_lines: false };
+    let mut l = Layout { binds: Vec::new(), comments: Vec::new(), retired: 0, pad: PAD_DEFAULT, pad_lines: false };
     for (i, full) in text.lines().enumerate() {
         let comment = full.find('#').map(|c| full[c..].trim_end().to_string());
         let line = full.split('#').next().unwrap_or("").trim();
@@ -849,16 +792,8 @@ fn parse_layout(text: &str) -> Result<Layout, String> {
         }
         let Some((a, b)) = line.split_once('=') else { return Err(format!("line {}: expected <input> = <target>", i + 1)) };
         let (a, b) = (a.trim(), b.trim());
-        match a.to_ascii_lowercase().as_str() {
-            "mouse_look" => l.mouse_look = b != "0",
-            "mouse_invert_y" => l.invert_y = b != "0",
-            "mouse_look_raw" => l.mouse_raw = b != "0",
-            "mouse_sensitivity" => {
-                l.sensitivity = b.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| format!("line {}: bad sensitivity '{b}'", i + 1))?;
-            }
-            "mouse_sensitivity_y" => {
-                l.sensitivity_y = Some(b.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| format!("line {}: bad sensitivity '{b}'", i + 1))?);
-            }
+        match a {
+            _ if retired(a) => l.retired += 1,
             _ if pad_index(a).is_some() => {
                 let Some(Dst::Button(t)) = parse_dst(b) else { return Err(format!("line {}: a controller button takes a button target, not '{b}'", i + 1)) };
                 l.pad[pad_index(a).unwrap()] = t;
@@ -885,7 +820,7 @@ fn layout() -> std::sync::Arc<Layout> {
     LAYOUT.lock().get_or_insert_with(|| std::sync::Arc::new(parse_layout(DEFAULT_LAYOUT).expect("default layout"))).clone()
 }
 
-/// Reads the keyboard and mouse layout from `path` (written with the
+/// Reads the keyboard layout from `path` (written with the
 /// defaults when missing; the defaults on errors, logged).
 pub fn init(path: &std::path::Path) {
     if !path.exists() {
@@ -893,10 +828,10 @@ pub fn init(path: &std::path::Path) {
             crate::warn!("input: {} not written ({e})", path.display());
         }
     }
-    let mut l = match std::fs::read_to_string(path) {
+    let l = match std::fs::read_to_string(path) {
         Ok(text) => match parse_layout(&text) {
             Ok(l) => {
-                crate::info!("input: keyboard and mouse layout from {} ({} bindings; mouse look {}{}, sensitivity {}{}, invert y {})", path.display(), l.binds.len(), l.mouse_look, if l.mouse_raw { " (raw)" } else { "" }, l.sensitivity, l.sensitivity_y.map(|v| format!(" (vertical {v})")).unwrap_or_default(), l.invert_y);
+                crate::info!("input: keyboard layout from {} ({} bindings{})", path.display(), l.binds.len(), if l.retired > 0 { format!("; {} mouse lines ignored", l.retired) } else { String::new() });
                 l
             }
             Err(e) => {
@@ -906,10 +841,6 @@ pub fn init(path: &std::path::Path) {
         },
         Err(_) => parse_layout(DEFAULT_LAYOUT).expect("default layout"),
     };
-    if let Ok(v) = std::env::var("DS_MOUSE_RAW") {
-        l.mouse_raw = v != "0";
-        crate::info!("input: raw mouse look {} (DS_MOUSE_RAW)", if l.mouse_raw { "on" } else { "off" });
-    }
     *LAYOUT.lock() = Some(std::sync::Arc::new(l));
     *LAYOUT_PATH.lock() = Some(path.to_path_buf());
 }
@@ -922,9 +853,6 @@ pub fn rebind(target: &str, input: Option<(PromptInput, u8)>) -> Result<(), Stri
     let dst = parse_dst(target).ok_or_else(|| format!("unknown target {target}"))?;
     let src_of = |i: PromptInput| match i {
         PromptInput::Key(k) => Src::Key(k),
-        PromptInput::Mouse(m) => Src::Mouse(m),
-        PromptInput::WheelUp => Src::WheelUp,
-        PromptInput::WheelDown => Src::WheelDown,
     };
     let old = layout();
     let mut l = (*old).clone();
@@ -975,16 +903,10 @@ pub fn rebind(target: &str, input: Option<(PromptInput, u8)>) -> Result<(), Stri
     save(&l)
 }
 
-/// An input named as in the layout file (`Shift+Mouse1`, `G`): the prompts' form.
+/// An input named as in the layout file (`Shift+Left`, `G`): the prompts' form.
 pub fn parse_prompt_input(name: &str) -> Option<(PromptInput, u8)> {
-    let (src, mods) = parse_src(name)?;
-    let i = match src {
-        Src::Key(k) => PromptInput::Key(k),
-        Src::Mouse(m) => PromptInput::Mouse(m),
-        Src::WheelUp => PromptInput::WheelUp,
-        Src::WheelDown => PromptInput::WheelDown,
-    };
-    Some((i, mods))
+    let (Src::Key(k), mods) = parse_src(name)?;
+    Some((PromptInput::Key(k), mods))
 }
 
 /// An input's name as the layout file writes it.
@@ -997,9 +919,6 @@ pub fn prompt_name(i: PromptInput, mods: u8) -> String {
     }
     s += &match i {
         PromptInput::Key(k) => key_name(k),
-        PromptInput::Mouse(m) => format!("Mouse{}", m + 1),
-        PromptInput::WheelUp => "WheelUp".into(),
-        PromptInput::WheelDown => "WheelDown".into(),
     };
     s
 }
@@ -1030,12 +949,13 @@ fn render(l: &Layout, text: &str) -> String {
     let mut head = Vec::new();
     for line in text.lines() {
         let body = line.split('#').next().unwrap_or("").trim();
-        let is_binding = body.split_once('=').is_some_and(|(a, _)| {
-            let a = a.trim();
-            (parse_src(a).is_some() || pad_index(a).is_some()) && !matches!(a.to_ascii_lowercase().as_str(), "mouse_look" | "mouse_invert_y" | "mouse_look_raw" | "mouse_sensitivity" | "mouse_sensitivity_y")
-        });
-        if is_binding {
+        let input = body.split_once('=').map(|(a, _)| a.trim());
+        if input.is_some_and(|a| parse_src(a).is_some() || pad_index(a).is_some()) {
             break;
+        }
+        // (A file from before keeps its text, not the mouse settings no longer read.)
+        if input.is_some_and(retired) {
+            continue;
         }
         head.push(line.to_string());
     }
@@ -1048,12 +968,8 @@ fn render(l: &Layout, text: &str) -> String {
         out.push('\n');
     }
     for (i, b) in l.binds.iter().enumerate() {
-        let input = match b.src {
-            Src::Key(k) => PromptInput::Key(k),
-            Src::Mouse(m) => PromptInput::Mouse(m),
-            Src::WheelUp => PromptInput::WheelUp,
-            Src::WheelDown => PromptInput::WheelDown,
-        };
+        let Src::Key(k) = b.src;
+        let input = PromptInput::Key(k);
         let line = format!("{} = {}", prompt_name(input, b.mods), target_name(b.dst));
         match l.comments.get(i).cloned().flatten() {
             Some(c) => out += &format!("{line:<24}{c}\n"),
@@ -1103,16 +1019,15 @@ pub fn rebind_pad(target: &str, button: usize) -> Result<(), String> {
     save(&l)
 }
 
-/// Keys and mouse buttons held by the control channel (`inject_hold`):
-/// until when.
+/// Keys held by the control channel (`inject_hold`): until when.
 static INJECTED: Mutex<Vec<(Instant, Src)>> = Mutex::new(Vec::new());
 
-/// Diagnosis (control channel `key`): holds a key or mouse button (a layout
-/// input name without modifiers) for `dur`, as if pressed in the window.
+/// Diagnosis (control channel `key`): holds a key (a layout input name without
+/// modifiers) for `dur`, as if pressed in the window.
 pub fn inject_hold(name: &str, dur: Duration) -> Result<(), String> {
-    let (src, mods) = parse_src(name).ok_or_else(|| format!("unknown input '{name}'"))?;
-    if mods != 0 || matches!(src, Src::WheelUp | Src::WheelDown) {
-        return Err(format!("'{name}': a key or mouse button without modifiers"));
+    let (src, mods) = parse_src(name).ok_or_else(|| format!("unknown key '{name}'"))?;
+    if mods != 0 {
+        return Err(format!("'{name}': a key without modifiers"));
     }
     note_device(DEVICE_KBM);
     let now = Instant::now();
@@ -1122,54 +1037,11 @@ pub fn inject_hold(name: &str, dur: Duration) -> Result<(), String> {
     Ok(())
 }
 
-/// Diagnosis (control channel `mouse`, `wheel`): mouse motion in counts and
-/// wheel notches (up positive), as if reported by the window.
-pub fn inject_motion(dx: i64, dy: i64, wheel: i32) {
-    use crate::gpu::window::{MOUSE_DX, MOUSE_DY, MOUSE_WHEEL};
-    note_device(DEVICE_KBM);
-    MOUSE_DX.fetch_add(dx, Relaxed);
-    MOUSE_DY.fetch_add(dy, Relaxed);
-    MOUSE_WHEEL.fetch_add(wheel * 120, Relaxed);
-}
-
-/// Diagnosis (control channel `mousemove`): steady mouse motion, counts a second, for a while,
-/// fed at every vblank (`motion_tick`) as a polled mouse delivers it.
-static MOTION: Mutex<Option<(f64, f64, Instant, Instant, f64, f64)>> = Mutex::new(None);
-
-pub fn inject_motion_for(dx_per_s: f64, dy_per_s: f64, dur: Duration) {
-    let now = Instant::now();
-    note_device(DEVICE_KBM);
-    *MOTION.lock() = Some((dx_per_s, dy_per_s, now + dur, now, 0.0, 0.0));
-}
-
-/// The vblank thread's tick: the steady motion's counts since the last tick.
-pub fn motion_tick() {
-    use crate::gpu::window::{MOUSE_DX, MOUSE_DY};
-    let mut g = MOTION.lock();
-    let Some((vx, vy, until, last, fx, fy)) = *g else { return };
-    let now = Instant::now().min(until);
-    let dt = now.duration_since(last).as_secs_f64();
-    let (ax, ay) = (fx + vx * dt, fy + vy * dt);
-    let (ix, iy) = (ax.trunc(), ay.trunc());
-    MOUSE_DX.fetch_add(ix as i64, Relaxed);
-    MOUSE_DY.fetch_add(iy as i64, Relaxed);
-    if ix != 0.0 || iy != 0.0 {
-        note_device(DEVICE_KBM);
-    }
-    *g = if now >= until { None } else { Some((vx, vy, until, now, ax - ix, ay - iy)) };
-}
-
 /// Whether `src` is held: in the window or by the control channel (a sided
 /// modifier held there also holds the common one).
 fn held(src: Src) -> bool {
-    use crate::gpu::window::{MOUSE_BUTTONS, MOUSE_SWALLOW, key_down};
-    let window = match src {
-        Src::Key(k) => key_down(k),
-        // (A click the save list took is not the game's until released.)
-        Src::Mouse(m) => MOUSE_BUTTONS.load(Relaxed) & !MOUSE_SWALLOW.load(Relaxed) & (1 << m) != 0,
-        Src::WheelUp | Src::WheelDown => false,
-    };
-    if window {
+    let Src::Key(k) = src;
+    if crate::gpu::window::key_down(k) {
         return true;
     }
     let now = Instant::now();
@@ -1199,8 +1071,8 @@ fn applying(l: &Layout, src: Src, held: u8) -> impl Iterator<Item = &Bind> {
 pub const DEVICE_NONE: u8 = 0;
 pub const DEVICE_KBM: u8 = 1;
 pub const DEVICE_PAD: u8 = 2;
-/// The device the player used last: keyboard and mouse (keys, mouse buttons, the wheel and
-/// motion in the window) or the pad (a button, a trigger, a stick past a dead zone).
+/// The device the player used last: keyboard and mouse (keys; the mouse in the port's own
+/// panel and save list) or the pad (a button, a trigger, a stick past a dead zone).
 static LAST_DEVICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(DEVICE_NONE);
 
 pub fn note_device(d: u8) {
@@ -1218,10 +1090,6 @@ pub fn last_device() -> u8 {
 pub enum PromptInput {
     /// A key by virtual-key code.
     Key(u8),
-    /// A mouse button: 0 left, 1 right, 2 middle, 3 and 4 the side buttons.
-    Mouse(u8),
-    WheelUp,
-    WheelDown,
 }
 
 pub const PROMPT_SHIFT: u8 = MOD_SHIFT;
@@ -1233,13 +1101,8 @@ pub const PROMPT_ALT: u8 = MOD_ALT;
 pub fn binding_of(target: &str) -> Option<(PromptInput, u8)> {
     let dst = parse_dst(target)?;
     layout().binds.iter().find(|b| b.dst == dst).map(|b| {
-        let input = match b.src {
-            Src::Key(k) => PromptInput::Key(k),
-            Src::Mouse(m) => PromptInput::Mouse(m),
-            Src::WheelUp => PromptInput::WheelUp,
-            Src::WheelDown => PromptInput::WheelDown,
-        };
-        (input, b.mods)
+        let Src::Key(k) = b.src;
+        (PromptInput::Key(k), b.mods)
     })
 }
 
@@ -1249,13 +1112,8 @@ pub fn bound_inputs() -> Vec<(PromptInput, u8)> {
         .binds
         .iter()
         .map(|b| {
-            let input = match b.src {
-                Src::Key(k) => PromptInput::Key(k),
-                Src::Mouse(m) => PromptInput::Mouse(m),
-                Src::WheelUp => PromptInput::WheelUp,
-                Src::WheelDown => PromptInput::WheelDown,
-            };
-            (input, b.mods)
+            let Src::Key(k) = b.src;
+            (PromptInput::Key(k), b.mods)
         })
         .collect();
     v.sort();
@@ -1275,172 +1133,15 @@ pub fn bindable_keys() -> Vec<u8> {
     v
 }
 
-/// Wheel taps not yet given to the title, and the one being given: its
-/// button, whether it is down, pad reads and the flip of its phase's start.
-/// A phase lasts at least two reads and one flip (the title may read the pad
-/// more than once per frame).
-static TAPS: Mutex<(VecDeque<u32>, Option<(u32, bool, u32, u64)>)> = Mutex::new((VecDeque::new(), None));
-
-fn wheel_taps(st: &mut PadState, l: &Layout, held: u8) {
-    use crate::gpu::window::MOUSE_WHEEL;
-    let mut g = TAPS.lock();
-    let w = MOUSE_WHEEL.load(Relaxed);
-    let notches = w / 120;
-    if notches != 0 {
-        MOUSE_WHEEL.fetch_sub(notches * 120, Relaxed);
-        let src = if notches > 0 { Src::WheelUp } else { Src::WheelDown };
-        let buttons: u32 = applying(l, src, held).filter_map(|b| if let Dst::Button(x) = b.dst { Some(x) } else { None }).fold(0, |a, x| a | x);
-        for _ in 0..notches.unsigned_abs() {
-            if buttons != 0 && g.0.len() < 8 {
-                g.0.push_back(buttons);
-            }
-        }
-    }
-    let flip = crate::gpu::FRAMES.load(Relaxed);
-    let (queue, cur) = &mut *g;
-    loop {
-        match cur {
-            None => match queue.pop_front() {
-                Some(b) => *cur = Some((b, true, 0, flip)),
-                None => break,
-            },
-            Some((_, down, reads, since)) if *reads >= 2 && flip > *since => {
-                if *down {
-                    (*down, *reads, *since) = (false, 0, flip);
-                    break;
-                }
-                *cur = None;
-            }
-            Some(_) => break,
-        }
-    }
-    if let Some((b, down, reads, _)) = cur {
-        if *down {
-            st.buttons |= *b;
-        }
-        *reads += 1;
-    }
-}
-
-/// Mouse look: the last deflection given and when the motion was last taken.
-static LOOK: Mutex<(Option<Instant>, f32, f32)> = Mutex::new((None, 0.0, 0.0));
-
-/// Mouse counts per second for a full right-stick deflection at sensitivity 1.
-const FULL_SPEED: f32 = 2000.0;
-/// Deflection added before mouse motion's own (a stick dead zone to step
-/// over). None: the title's camera takes the raw stick, (rx - 128) / 127,
-/// even at 1/127 (its pad layer applies the radial dead zone our
-/// scePadGetControllerInformation reports, 13 of 127, only to values the
-/// camera does not use; FINDINGS.md 2026-10-17).
-const STICK_DEAD: f32 = 0.0;
-
-/// Raw mouse look is chosen (`mouse_look_raw`, `DS_MOUSE_RAW`).
-pub fn raw_mouse_look() -> bool {
-    let l = layout();
-    l.mouse_look && l.mouse_raw
-}
-
 /// The layout's change count (`LAYOUT_GEN`).
 pub fn layout_gen() -> u32 {
     LAYOUT_GEN.load(Relaxed)
 }
 
-/// Raw mouse look with the mouse captured.
-fn raw_active() -> bool {
-    use crate::gpu::window::{CAPTURED, CAPTURE_TEST};
-    raw_mouse_look() && (CAPTURED.load(Relaxed) || CAPTURE_TEST.load(Relaxed)) && !crate::panel::active()
-}
-
-/// Mouse motion waits for the gameplay camera (`camhook`).
-pub fn camera_motion_pending() -> bool {
-    use crate::gpu::window::{MOUSE_DX, MOUSE_DY};
-    raw_active() && (MOUSE_DX.load(Relaxed) != 0 || MOUSE_DY.load(Relaxed) != 0)
-}
-
-/// Mouse motion for the gameplay camera (`camhook`), taken: None when raw
-/// mouse look is off or the mouse is not captured (then nothing is taken).
-pub fn take_camera_motion() -> Option<(i64, i64)> {
-    use crate::gpu::window::{MOUSE_DX, MOUSE_DY};
-    if !raw_active() {
-        return None;
-    }
-    let (dx, dy) = (MOUSE_DX.swap(0, Relaxed), MOUSE_DY.swap(0, Relaxed));
-    Some((dx, if invert_y(&layout()) { -dy } else { dy }))
-}
-
-/// The PC settings' mouse sensitivity (a factor on controls.txt's, f32 bits) and vertical
-/// inversion (flipping controls.txt's), from the SETTINGS screen's PC tab: read at every use.
-pub static PC_SENSITIVITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
-pub static PC_INVERT_Y: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn pc_sensitivity() -> f32 {
-    let v = f32::from_bits(PC_SENSITIVITY.load(Relaxed));
-    if v.is_finite() && v > 0.0 { v } else { 1.0 }
-}
-
-fn invert_y(l: &Layout) -> bool {
-    l.invert_y ^ PC_INVERT_Y.load(Relaxed)
-}
-
-/// The camera's base yaw speed when the title's is unusable (radians per
-/// second at full tilt).
-const RAW_FALLBACK_YAW_SPEED: f32 = 2.2;
-
-/// Radians of yaw and of pitch per mouse count (raw mouse look), the same on
-/// both axes unless `mouse_sensitivity_y` sets the vertical one: FULL_SPEED
-/// counts at sensitivity 1 turn as far as a second of
-/// full stick at the camera's base yaw speed (`yaw_speed`, radians per
-/// second), as mouse look through the stick does below full tilt. Signs as
-/// the camera's angles turn for right and downward motion.
-pub fn camera_radians_per_count(yaw_speed: f32) -> (f32, f32) {
-    let speed = if yaw_speed.is_finite() && yaw_speed > 0.0 && yaw_speed < 100.0 { yaw_speed } else { RAW_FALLBACK_YAW_SPEED };
-    let l = layout();
-    let k = speed / FULL_SPEED;
-    let pc = pc_sensitivity();
-    (k * l.sensitivity * pc * RAW_YAW_SIGN, k * l.sensitivity_y.unwrap_or(l.sensitivity) * pc * RAW_PITCH_SIGN)
-}
-
-/// The camera's yaw and pitch rise for rightward and downward motion, as for
-/// the stick tilted right and down (FINDINGS.md 2026-10-21 evening).
-const RAW_YAW_SIGN: f32 = 1.0;
-const RAW_PITCH_SIGN: f32 = 1.0;
-
-fn mouse_look(st: &mut PadState, l: &Layout) {
-    use crate::gpu::window::{CAPTURED, CAPTURE_TEST, MOUSE_DX, MOUSE_DY};
-    let mut g = LOOK.lock();
-    // Raw mouse look while the gameplay camera runs: the hook takes the
-    // motion (`take_camera_motion`), the stick stays.
-    if !l.mouse_look || !(CAPTURED.load(Relaxed) || CAPTURE_TEST.load(Relaxed)) || (l.mouse_raw && crate::camhook::live()) {
-        *g = (None, 0.0, 0.0);
-        return;
-    }
-    let now = Instant::now();
-    // The title may read the pad several times a frame: motion is taken
-    // over at least 8 ms, reads in between give the last deflection.
-    let due = g.0.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(8));
-    if due {
-        let secs = g.0.map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f32()).clamp(1.0 / 240.0, 0.25);
-        let (dx, dy) = (MOUSE_DX.swap(0, Relaxed) as f32, MOUSE_DY.swap(0, Relaxed) as f32);
-        let pc = pc_sensitivity();
-        let full = FULL_SPEED / (l.sensitivity * pc);
-        let full_y = FULL_SPEED / (l.sensitivity_y.unwrap_or(l.sensitivity) * pc);
-        let dy = if invert_y(l) { -dy } else { dy };
-        *g = (Some(now), (dx / secs / full).clamp(-1.0, 1.0), (dy / secs / full_y).clamp(-1.0, 1.0));
-    }
-    // Radially, as the title removes the dead zone.
-    let m = (g.1 * g.1 + g.2 * g.2).sqrt();
-    if m > 1e-3 {
-        let r = STICK_DEAD + (1.0 - STICK_DEAD) * m.min(1.0);
-        let to_axis = |d: f32| (128.0 + d / m * r * 127.0).round().clamp(0.0, 255.0) as u8;
-        st.rx = to_axis(g.1);
-        st.ry = to_axis(g.2);
-    }
-}
-
 /// Left-stick tilt while `walk` is held.
 const WALK_TILT: f32 = 0.4;
 
-fn keyboard_mouse(st: &mut PadState) {
+fn keyboard(st: &mut PadState) {
     // None at all in the shader preparation's self-play (`SYSTEM_OFF`).
     if SYSTEM_OFF.load(Relaxed) {
         return;
@@ -1487,8 +1188,6 @@ fn keyboard_mouse(st: &mut PadState) {
         st.lx = tilt(st.lx);
         st.ly = tilt(st.ly);
     }
-    wheel_taps(st, &l, mods);
-    mouse_look(st, &l);
 }
 
 /// Cross presses (its rising edges in the combined state) since start: the key bindings' capture
@@ -1508,7 +1207,7 @@ pub fn pad_state() -> PadState {
     // the control channel's presses (tests) as the pad's; while it is open the game sees no
     // input (as on the console while its keyboard shows) and the window's keys are the box's.
     let mut sc = PadState::default();
-    scripted(&mut sc, crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed), false);
+    scripted(&mut sc, crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     let mut script_bits = 0u32;
     for (i, &t) in PAD_DEFAULT.iter().enumerate() {
         if sc.buttons & t != 0 {
@@ -1533,8 +1232,8 @@ pub fn pad_state() -> PadState {
     }
     let kept = SCRIPT_KEPT.load(Relaxed) & script_bits;
     SCRIPT_KEPT.store(kept, Relaxed);
-    keyboard_mouse(&mut st);
-    scripted(&mut st, crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed), true);
+    keyboard(&mut st);
+    scripted(&mut st, crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
     for (i, &t) in PAD_DEFAULT.iter().enumerate() {
         if kept & (1 << i) != 0 {
             st.buttons &= !t;
@@ -1578,18 +1277,28 @@ mod tests {
     #[test]
     fn default_layout_parses() {
         let l = parse_layout(DEFAULT_LAYOUT).unwrap();
-        assert!(l.mouse_look && !l.invert_y && l.sensitivity == 1.0 && l.mouse_raw);
-        // Files written before the key existed get raw mouse look too.
-        assert!(parse_layout("mouse_look = 1\n").unwrap().mouse_raw);
-        assert!(!parse_layout("mouse_look_raw = 0\n").unwrap().mouse_raw);
+        assert_eq!(l.retired, 0);
         let find = |src: Src, mods: u8| l.binds.iter().find(|b| b.src == src && b.mods == mods).map(|b| b.dst);
-        assert_eq!(find(Src::Mouse(0), 0), Some(Dst::Button(BTN_R1)));
-        assert_eq!(find(Src::Mouse(0), MOD_SHIFT), Some(Dst::Button(BTN_R2)));
+        assert_eq!(find(Src::Key(0x27), MOD_SHIFT), Some(Dst::Button(BTN_R1)));
         assert_eq!(find(Src::Key(0x20), 0), Some(Dst::Button(BTN_CIRCLE)));
         assert_eq!(find(Src::Key(0xA4), 0), Some(Dst::Walk));
         assert_eq!(find(Src::Key(0x1B), 0), Some(Dst::Button(BTN_OPTIONS)));
         assert_eq!(find(Src::Key(b'W'), 0), Some(Dst::Stick(Stick::LUp)));
-        assert_eq!(find(Src::WheelDown, MOD_SHIFT), Some(Dst::Button(BTN_LEFT)));
+        assert_eq!(find(Src::Key(0x25), 0), Some(Dst::Button(BTN_LEFT)));
+    }
+
+    /// A layout written before the mouse was left to the game still loads: its mouse bindings
+    /// and settings are read past, and written back without them.
+    #[test]
+    fn old_mouse_lines_are_ignored() {
+        let old = "# Mouse look\nmouse_look = 1\nmouse_look_raw = 1\nmouse_sensitivity = 1.0\nmouse_invert_y = 0\n\nW = ls_up\nMouse1 = r1             # attack\nShift+Mouse1 = r2\nWheelUp = up\nQ = r3\n";
+        let l = parse_layout(old).unwrap();
+        assert_eq!(l.retired, 7);
+        assert_eq!(l.binds.len(), 2);
+        let out = render(&l, old);
+        assert!(!out.to_ascii_lowercase().contains("mouse1") && !out.contains("mouse_look") && !out.contains("WheelUp"), "{out}");
+        assert!(out.contains("W = ls_up\nQ = r3\n"), "{out}");
+        assert!(parse_src("Mouse1").is_none() && parse_src("shift+wheelup").is_none());
     }
 
     #[test]
@@ -1615,20 +1324,21 @@ mod tests {
         // A rebinding keeps the other lines and every comment where it was.
         let mut m = l.clone();
         let i = m.binds.iter().position(|b| b.dst == Dst::Button(BTN_R1)).unwrap();
-        m.binds[i].src = Src::Mouse(1);
+        m.binds[i].src = Src::Key(b'T');
+        m.binds[i].mods = 0;
         let text = render(&m, DEFAULT_LAYOUT);
         let again = parse_layout(&text).unwrap();
         assert_eq!(again.binds.len(), l.binds.len());
-        assert_eq!(again.binds[i].src, Src::Mouse(1));
+        assert_eq!((again.binds[i].src, again.binds[i].mods), (Src::Key(b'T'), 0));
         assert_eq!(again.comments, l.comments);
-        assert!(text.contains("Mouse2 = r1             # attack (right hand)"));
+        assert!(text.contains("T = r1                  # menus: next page"), "{text}");
         assert!(text.contains("LAlt = walk"));
     }
 
     #[test]
     fn modified_binding_wins() {
-        let l = parse_layout("Mouse1 = r1\nShift+Mouse1 = r2\nCtrl+Shift+Mouse1 = l3\n").unwrap();
-        let got = |held: u8| applying(&l, Src::Mouse(0), held).map(|b| b.dst).collect::<Vec<_>>();
+        let l = parse_layout("H = r1\nShift+H = r2\nCtrl+Shift+H = l3\n").unwrap();
+        let got = |held: u8| applying(&l, Src::Key(b'H'), held).map(|b| b.dst).collect::<Vec<_>>();
         assert_eq!(got(0), vec![Dst::Button(BTN_R1)]);
         assert_eq!(got(MOD_SHIFT), vec![Dst::Button(BTN_R2)]);
         assert_eq!(got(MOD_SHIFT | MOD_CTRL), vec![Dst::Button(BTN_L3)]);
@@ -1639,13 +1349,9 @@ mod tests {
     fn layout_errors_name_the_line() {
         assert!(parse_layout("W = jump").unwrap_err().contains("line 1"));
         assert!(parse_layout("\nHyper+W = ls_up").unwrap_err().contains("line 2"));
-        assert!(parse_layout("mouse_sensitivity = -1").is_err());
-        assert!(parse_layout("mouse_sensitivity_y = 0").is_err());
-        let l = parse_layout("mouse_sensitivity = 2\nmouse_sensitivity_y = 0.5").unwrap();
-        assert!(l.sensitivity == 2.0 && l.sensitivity_y == Some(0.5));
-        assert_eq!(parse_layout(DEFAULT_LAYOUT).unwrap().sensitivity_y, None);
+        assert!(parse_layout("Hyper+W = ls_up").is_err());
         assert_eq!(key_code("f12"), Some(0x7B));
         assert_eq!(key_code("LAlt"), Some(0xA4));
-        assert_eq!(parse_src("shift+wheelup"), Some((Src::WheelUp, MOD_SHIFT)));
+        assert_eq!(parse_src("shift+G"), Some((Src::Key(b'G'), MOD_SHIFT)));
     }
 }

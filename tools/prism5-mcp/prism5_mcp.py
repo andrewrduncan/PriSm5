@@ -70,13 +70,12 @@ TOOLS = [
     ("stick", "stick", "Hold a stick at a tilt (-128..127 from centre, y down) for ms (default 1000).",
      obj({"side": {"type": "string", "enum": ["l", "r"]}, "x": {"type": "integer"}, "y": {"type": "integer"}, "ms": {"type": "integer"}}, ["side", "x", "y"]),
      lambda a: [a["side"], a["x"], a["y"]] + ([a["ms"]] if "ms" in a else [])),
-    ("key", "key", "Hold a keyboard key or mouse button by its controls.txt name (e.g. W, Mouse1) for ms (default 200).",
+    ("key", "key", "Hold a keyboard key by its controls.txt name (e.g. W, Space) for ms (default 200).",
      obj({"input": {"type": "string"}, "ms": {"type": "integer"}}, ["input"]), lambda a: [a["input"]] + ([a["ms"]] if "ms" in a else [])),
-    ("mouse", "mouse", "Mouse motion in counts.", obj({"dx": {"type": "integer"}, "dy": {"type": "integer"}}, ["dx", "dy"]), lambda a: [a["dx"], a["dy"]]),
     ("note", "note", "Write a marker line into the game log.", obj({"text": {"type": "string"}}, ["text"]), lambda a: a["text"]),
     ("log", "log", "Game log lines since a cursor (from the RPC server's start); returns lines and the next cursor.",
      obj({"cursor": {"type": "integer"}, "max": {"type": "integer"}}), lambda a: {k: a[k] for k in ("cursor", "max") if k in a}),
-    ("command", "command", "Run any control line (press, key, stick, mouse, burst, dump, find, find32, findstr, peek, poke, mem, cam, convar, "
+    ("command", "command", "Run any control line (press, key, stick, burst, dump, find, find32, findstr, peek, poke, mem, cam, convar, "
      "convars, pcset, probe, emucheck, walktest, itemcensus, stacks, status (text report), ...); returns what it logged. List: the methods tool.",
      obj({"line": {"type": "string"}}, ["line"]), lambda a: {"line": a["line"]}),
     ("methods", "methods", "The RPC server's queries and control commands.", obj(), lambda a: None),

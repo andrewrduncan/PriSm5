@@ -495,7 +495,7 @@ pub fn start() {
     prepare_files(s);
     crate::log::tap_on();
     crate::info!(
-        "prepare-play: stage {} (the shader preparation's self-play: no window, no sound, the system's controllers, keyboard and mouse left alone; its settings, saves and title folders in {})",
+        "prepare-play: stage {} (the shader preparation's self-play: no window, no sound, the system's controllers and keyboard left alone; its settings, saves and title folders in {})",
         s.stage.name(),
         crate::paths().cache.display()
     );

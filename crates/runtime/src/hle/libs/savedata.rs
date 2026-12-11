@@ -860,9 +860,7 @@ fn list_finish(g: &mut Option<SaveList>, chosen: Option<usize>) {
     }
     d.holds = false;
     LIST_EDITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // (The wheel turned over the list is not the game's: its menus would scroll by it.)
     WHEEL_REST.store(0, std::sync::atomic::Ordering::Relaxed);
-    crate::gpu::window::MOUSE_WHEEL.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The pad's buttons held (bit i: `input::PAD_BUTTONS[i]`) and its left stick (XInput's range,

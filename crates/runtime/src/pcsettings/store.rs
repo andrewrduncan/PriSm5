@@ -67,6 +67,9 @@ fn parse(kind: Kind, s: &str) -> Option<u32> {
     }
 }
 
+/// Settings an older pcsettings.txt may still hold that are gone: read past without a warning.
+const RETIRED: &[&str] = &["Setting_PC_MouseSensitivity", "Setting_PC_InvertMouseY"];
+
 /// Loads the values (`name = value` lines; unknown names and bad values are logged and left
 /// out) for these definitions.
 pub fn init(path: PathBuf, defs: Vec<Def>) {
@@ -93,6 +96,8 @@ pub fn init(path: PathBuf, defs: Vec<Def>) {
                     }
                     None => crate::warn!("pc settings: {}: bad value '{}' for {k}", path.display(), v.trim()),
                 },
+                // (Settings the port no longer has, mouse look's since 2026-12-11: left out.)
+                None if RETIRED.contains(&k.trim()) => crate::info!("pc settings: {}: '{}' is no longer a setting; ignored", path.display(), k.trim()),
                 None => crate::warn!("pc settings: {}: unknown setting '{}'", path.display(), k.trim()),
             }
         }

@@ -3,27 +3,27 @@
 use ash::vk;
 use sdl3::event::{Event, WindowEvent};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[derive(Default, Debug)]
 pub struct Input {
     pub keys: HashSet<sdl3::keyboard::Scancode>,
-    pub mouse_buttons: HashSet<sdl3::mouse::MouseButton>,
+    /// The mouse over the window (logical points): for the port's own panel and save list
+    /// only. The mouse is not the game's.
     pub pointer: (f32, f32),
-    pub relative: (f32, f32),
-    pub wheel: (f32, f32),
     pub pad_buttons: HashSet<sdl3::gamepad::Button>,
     pub pad_axes: HashMap<sdl3::gamepad::Axis, i16>,
 }
 
-// Visibility is independent of F1 capture. Ignore small stick noise when choosing the
-// last input device, so a resting controller cannot hide a mouse being used in a menu.
+// The cursor hides over the window while the controller is in use and, in fullscreen, after
+// three seconds without mouse activity. Ignore small stick noise when choosing the last input
+// device, so a resting controller cannot hide a mouse being used in the port's panel.
 struct CursorPolicy { last_mouse: std::time::Instant, pad_last: bool }
 impl CursorPolicy {
     fn new() -> Self { Self { last_mouse: std::time::Instant::now(), pad_last: false } }
     fn mouse(&mut self) { self.last_mouse = std::time::Instant::now(); self.pad_last = false; }
-    fn visible(&self, over: bool, focused: bool, fullscreen: bool, captured: bool, idle: std::time::Duration) -> bool {
-        !over || !focused || (!captured && !self.pad_last && !(fullscreen && idle >= std::time::Duration::from_secs(3)))
+    fn visible(&self, over: bool, focused: bool, fullscreen: bool, idle: std::time::Duration) -> bool {
+        !over || !focused || (!self.pad_last && !(fullscreen && idle >= std::time::Duration::from_secs(3)))
     }
 }
 fn cursor_pad_axis(old: i16, value: i16) -> bool {
@@ -35,7 +35,6 @@ struct State {
     cursor: CursorPolicy,
     cursor_visible: bool,
     focused: bool,
-    capture_wanted: bool,
     text_active: bool,
     swallowed: HashSet<sdl3::keyboard::Scancode>,
     pub window: sdl3::video::Window,
@@ -109,7 +108,6 @@ impl State {
             cursor: CursorPolicy::new(),
             cursor_visible: true,
             focused: false,
-            capture_wanted: false,
             text_active: false,
             swallowed: HashSet::new(),
             window,
@@ -134,8 +132,6 @@ impl State {
                 .poll_iter()
                 .any(|e| matches!(e, Event::Quit { .. } | Event::Window { win_event: WindowEvent::CloseRequested, .. }));
         }
-        self.input.relative = (0.0, 0.0);
-        self.input.wheel = (0.0, 0.0);
         let dt = self.fps_at.0.elapsed().as_secs_f64();
         if dt >= 1.0 {
             let flips = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed);
@@ -164,11 +160,8 @@ impl State {
                     ..
                 } => {
                     self.focused = false;
-                    self.capture_wanted = false;
                     self.swallowed.clear();
                     self.input.keys.clear();
-                    self.input.mouse_buttons.clear();
-                    MOUSE_SWALLOW.store(0, Ordering::Relaxed);
                 }
                 Event::Window {
                     win_event: WindowEvent::FocusGained,
@@ -249,10 +242,6 @@ impl State {
                     if crate::panel::key_down(vk, repeat) {
                         continue;
                     }
-                    if !repeat && k == K::F1 {
-                        self.capture_wanted = !self.capture_wanted;
-                        self.cursor.mouse();
-                    }
                     if !repeat && k == K::F9 && crate::gpu::capture::scene_probe_enabled() {
                         crate::gpu::capture::arm_scene_probe();
                         self.swallowed.insert(k);
@@ -276,91 +265,35 @@ impl State {
                     self.swallowed.remove(&k);
                     self.input.keys.remove(&k);
                 }
-                Event::MouseMotion {
-                    x, y, xrel, yrel, ..
-                } => {
+                // The mouse: the cursor shows again, and the port's own panel and save list take
+                // clicks and the wheel. None of it reaches the game.
+                Event::MouseMotion { x, y, xrel, yrel, .. } => {
                     if xrel != 0.0 || yrel != 0.0 { self.cursor.mouse(); }
                     self.input.pointer = (x, y);
-                    self.input.relative.0 += xrel;
-                    self.input.relative.1 += yrel;
-                    if !CAPTURED.load(Ordering::Relaxed) {
-                        use crate::pcsettings::pointer::{CLIENT_X, CLIENT_Y, MOVES};
-                        let (px, py) = pointer_pixels_at((x, y), self.window.size(), self.window.size_in_pixels());
-                        CLIENT_X.store(px, Ordering::Relaxed);
-                        CLIENT_Y.store(py, Ordering::Relaxed);
-                        MOVES.fetch_add(1, Ordering::Relaxed);
-                        crate::input::note_device(crate::input::DEVICE_KBM);
-                    }
                 }
                 Event::MouseButtonDown { mouse_btn, .. } => {
                     self.cursor.mouse();
                     use sdl3::mouse::MouseButton as B;
-                    let index = match mouse_btn {
-                        B::Left => Some(0),
-                        B::Right => Some(1),
-                        B::Middle => Some(2),
-                        B::X1 => Some(3),
-                        B::X2 => Some(4),
-                        _ => None,
-                    };
+                    if !matches!(mouse_btn, B::Left | B::Right) {
+                        continue;
+                    }
                     if crate::panel::active() {
                         // (The panel's: a click on a row, its arrows or its buttons.)
                         let (px, py) = pointer_pixels_at(self.input.pointer, self.window.size(), self.window.size_in_pixels());
-                        match mouse_btn {
-                            B::Left => crate::panel::click(px, py, true),
-                            B::Right => crate::panel::click(px, py, false),
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    if crate::hle::libs::savedata::list_active() {
-                        if let Some(bit @ 0..=1) = index {
-                            MOUSE_SWALLOW.fetch_or(1 << bit, Ordering::Relaxed);
-                            crate::input::note_device(crate::input::DEVICE_KBM);
-                            crate::hle::libs::savedata::list_click(bit == 0);
-                        }
-                        continue;
-                    }
-                    if crate::pcsettings::pointer::ACTIVE.load(Ordering::Relaxed) {
-                        use crate::pcsettings::pointer::{Event as P, event};
-                        if mouse_btn == B::Left {
-                            event(P::Left);
-                        }
-                        if mouse_btn == B::Right {
-                            event(P::Right);
-                        }
-                    } else if CAPTURED.load(Ordering::Relaxed) {
-                        self.input.mouse_buttons.insert(mouse_btn);
+                        crate::panel::click(px, py, mouse_btn == B::Left);
+                    } else if crate::hle::libs::savedata::list_active() {
+                        crate::input::note_device(crate::input::DEVICE_KBM);
+                        crate::hle::libs::savedata::list_click(mouse_btn == B::Left);
                     }
                 }
-                Event::MouseButtonUp { mouse_btn, .. } => {
-                    self.cursor.mouse();
-                    self.input.mouse_buttons.remove(&mouse_btn);
-                    let bit = match mouse_btn {
-                        sdl3::mouse::MouseButton::Left => 1,
-                        sdl3::mouse::MouseButton::Right => 2,
-                        _ => 0,
-                    };
-                    MOUSE_SWALLOW.fetch_and(!bit, Ordering::Relaxed);
-                }
-                Event::MouseWheel { x, y, .. } => {
+                Event::MouseButtonUp { .. } => self.cursor.mouse(),
+                Event::MouseWheel { y, .. } => {
                     self.cursor.mouse();
                     if crate::panel::active() {
                         crate::panel::wheel((y * 120.0) as i32);
-                        continue;
-                    }
-                    if crate::hle::libs::savedata::list_active() {
+                    } else if crate::hle::libs::savedata::list_active() {
                         crate::input::note_device(crate::input::DEVICE_KBM);
                         crate::hle::libs::savedata::list_wheel((y * 120.0) as i32);
-                        continue;
-                    }
-                    if crate::pcsettings::pointer::ACTIVE.load(Ordering::Relaxed) {
-                        crate::pcsettings::pointer::event(
-                            crate::pcsettings::pointer::Event::Wheel(y as i32),
-                        );
-                    } else {
-                        self.input.wheel.0 += x;
-                        self.input.wheel.1 += y;
                     }
                 }
                 Event::GamepadAdded { which, .. } => {
@@ -402,26 +335,11 @@ impl State {
         if app_menu::REQUESTED.swap(false, Ordering::Relaxed) {
             crate::panel::toggle("app menu Settings…");
         }
-        // (The mouse is free while the Advanced Settings panel is open: it clicks in it.)
-        let capture = self.focused
-            && self.capture_wanted
-            && !active
-            && !crate::panel::active()
-            && !crate::pcsettings::pointer::ACTIVE.load(Ordering::Relaxed);
-        if CAPTURED.swap(capture, Ordering::Relaxed) != capture {
-            self._sdl
-                .mouse()
-                .set_relative_mouse_mode(&self.window, capture);
-        }
         let visible = self.cursor.visible(self.window.has_mouse_focus(), self.focused,
-            self.window.fullscreen_state() != sdl3::video::FullscreenType::Off, capture, self.cursor.last_mouse.elapsed());
+            self.window.fullscreen_state() != sdl3::video::FullscreenType::Off, self.cursor.last_mouse.elapsed());
         if visible != self.cursor_visible {
             self._sdl.mouse().show_cursor(visible);
             self.cursor_visible = visible;
-        }
-        if !capture {
-            self.input.relative = (0.0, 0.0);
-            self.input.mouse_buttons.clear();
         }
         // SDL's standardized positional mapping works for Xbox and DualSense. Sample
         // one pad, never merge one controller's buttons with another's axes.
@@ -465,13 +383,6 @@ pub static RESIZED: AtomicBool = AtomicBool::new(false);
 pub static CLIENT_W: AtomicU32 = AtomicU32::new(1280);
 pub static CLIENT_H: AtomicU32 = AtomicU32::new(720);
 pub static KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
-pub static MOUSE_DX: AtomicI64 = AtomicI64::new(0);
-pub static MOUSE_DY: AtomicI64 = AtomicI64::new(0);
-pub static MOUSE_WHEEL: AtomicI32 = AtomicI32::new(0);
-pub static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
-pub static MOUSE_SWALLOW: AtomicU32 = AtomicU32::new(0);
-pub static CAPTURED: AtomicBool = AtomicBool::new(false);
-pub static CAPTURE_TEST: AtomicBool = AtomicBool::new(false);
 pub static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 pub fn create(title: &str, width: u32, height: u32) -> Result<&'static Window, String> {
     if let Some(w) = WINDOW.get() {
@@ -630,10 +541,6 @@ pub fn get() -> Option<&'static Window> {
 pub fn key_down(k: u8) -> bool {
     KEYS[k as usize].load(Ordering::Relaxed)
 }
-pub fn pointer_mode_changed() {}
-pub fn pointer_pixels(n: usize) -> Vec<u8> {
-    vec![0; n * n * 4]
-}
 static REQUESTED_MODE: AtomicU32 = AtomicU32::new(0);
 static APPLIED_MODE: AtomicU32 = AtomicU32::new(0);
 pub fn set_fullscreen(on: Option<bool>) {
@@ -734,22 +641,6 @@ fn publish(input: &Input, connected: bool) {
             Ordering::Relaxed,
         );
     }
-    MOUSE_DX.fetch_add(input.relative.0 as i64, Ordering::Relaxed);
-    MOUSE_DY.fetch_add(input.relative.1 as i64, Ordering::Relaxed);
-    MOUSE_WHEEL.fetch_add((input.wheel.1 * 120.0) as i32, Ordering::Relaxed);
-    let mut buttons = 0;
-    for (b, bit) in [
-        (sdl3::mouse::MouseButton::Left, 1),
-        (sdl3::mouse::MouseButton::Right, 2),
-        (sdl3::mouse::MouseButton::Middle, 4),
-        (sdl3::mouse::MouseButton::X1, 8),
-        (sdl3::mouse::MouseButton::X2, 16),
-    ] {
-        if input.mouse_buttons.contains(&b) {
-            buttons |= bit;
-        }
-    }
-    MOUSE_BUTTONS.store(buttons, Ordering::Relaxed);
     crate::platform::controller::publish(connected, &input.pad_buttons, &input.pad_axes);
 }
 
@@ -803,10 +694,8 @@ mod tests {
         // (The touch pad's click carries its half, the left one by default: `input::TOUCHPAD_L`.)
         assert_eq!(pad.buttons, crate::input::BTN_CROSS | crate::input::BTN_R2 | crate::input::TOUCHPAD_L);
         input.keys.extend([Key::W, Key::LAlt, Key::LShift]);
-        input.mouse_buttons.insert(sdl3::mouse::MouseButton::Left);
         publish(&input, true);
         assert!(key_down(b'W') && key_down(0x10) && key_down(0x12));
-        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), 1);
         publish(&Input::default(), false);
     }
 }
@@ -831,18 +720,17 @@ mod hidpi_tests {
 mod cursor_tests {
     use super::*;
     #[test]
-    fn controller_mouse_idle_and_focus_do_not_change_capture() {
+    fn cursor_hides_for_the_controller_and_when_idle_in_fullscreen() {
         let mut p = CursorPolicy::new();
         let idle = std::time::Duration::from_secs(4);
-        assert!(!p.visible(true, true, true, false, idle));
-        assert!(p.visible(true, true, false, false, idle));
+        assert!(!p.visible(true, true, true, idle));
+        assert!(p.visible(true, true, false, idle));
         p.pad_last = true;
-        assert!(!p.visible(true, true, false, false, std::time::Duration::ZERO));
-        assert!(p.visible(false, true, true, false, idle));
-        assert!(p.visible(true, false, true, false, idle));
+        assert!(!p.visible(true, true, false, std::time::Duration::ZERO));
+        assert!(p.visible(false, true, true, idle));
+        assert!(p.visible(true, false, true, idle));
         p.mouse();
-        assert!(p.visible(true, true, true, false, std::time::Duration::ZERO));
-        assert!(!p.visible(true, true, true, true, std::time::Duration::ZERO));
+        assert!(p.visible(true, true, true, std::time::Duration::ZERO));
         assert!(!cursor_pad_axis(100, 200));
         assert!(!cursor_pad_axis(15000, 15001));
         assert!(cursor_pad_axis(0, 15000));

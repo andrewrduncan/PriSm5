@@ -1,7 +1,7 @@
 //! Patches of the title's own code (PPSA01341 01.007.000): stand-ins for
 //! behavior this port does not reproduce yet, fixes of title bugs the port's
-//! runs reach, adaptations to a shared PC (`jobidle`) and PC controls
-//! (`camhook`). Each fix checks the original bytes first (another
+//! runs reach, adaptations to a shared PC (`jobidle`), translation variables
+//! (`dispmode`) and diagnosis (`camhook`). Each fix checks the original bytes first (another
 //! title version is left alone and the mismatch logged), every applied fix is
 //! logged, and `DS_TITLEFIX=0` turns them all off (to investigate the
 //! underlying problem).
@@ -96,39 +96,16 @@ const FIXES: &[Fix] = &[
         why: "a worker that runs a job is busy again",
         only_with: None,
     },
-    // Raw mouse look (`camhook`, FINDINGS.md 2026-10-21 evening): the camera
+    // The gameplay camera observed (`camhook`, FINDINGS.md 2026-10-21 evening): the camera
     // stick reader (eboot+0x18bd60) after it loaded the stick into rdx: `mov
-    // edi,[rbx+74h]; mov rsi,[rbx]` (rbx the camera's work context).
+    // edi,[rbx+74h]; mov rsi,[rbx]` (rbx the camera's work context). Reads only.
     Fix {
-        name: "raw mouse look (stick)",
+        name: "gameplay camera noted",
         offset: 0x18bd99,
         from: (6, 0x6b3b326505e11815),
-        change: Change::Hook { at: 0, handler: crate::camhook::stick_hook },
-        kind: "PC controls, `mouse_look_raw`",
-        why: "mouse look through the right stick inherits the stick's response curve and top speed",
-        only_with: None,
-    },
-    // ... and the end of the stage that adds the stick to the camera's pitch
-    // and yaw (eboot+0x18cf00), which all of its paths reach: `mov
-    // rax,[r15]; cmp rax,[rbp-20h]` (its stack guard check; rbx the context).
-    Fix {
-        name: "raw mouse look (angles)",
-        offset: 0x18d1c4,
-        from: (7, 0xd82de55227e30b5e),
-        change: Change::Hook { at: 0, handler: crate::camhook::apply_hook },
-        kind: "PC controls, `mouse_look_raw`",
-        why: "the mouse turns the camera by its counts, not through the stick",
-        only_with: None,
-    },
-    // ... and the bow's precision aim (`camhook::aim_hook`): after its stick stage stored the
-    // aim's pitch and yaw (eboot+0x17692e), `vmovss xmm1,[rbx+9Ch]` (rbx the aim controller).
-    Fix {
-        name: "raw mouse look (bow aim)",
-        offset: 0x176936,
-        from: (8, 0xd74d122ae79883ef),
-        change: Change::Hook { at: 0, handler: crate::camhook::aim_hook },
-        kind: "PC controls, `mouse_look_raw`",
-        why: "the mouse aims the bow by its counts, not through the stick",
+        change: Change::Hook { at: 0, handler: crate::camhook::controller_hook },
+        kind: "diagnosis",
+        why: "the player's position and the camera's yaw for timing tests, hitch and benchmark logs",
         only_with: None,
     },
     // The replayable benchmark (`bench`): the area loader's update, after it took the active
@@ -414,30 +391,6 @@ const FIXES: &[Fix] = &[
         why: "the UI is laid out on a 3840x2160 canvas in modes 3-5",
         only_with: None,
     },
-    // The menu pointer (`pcsettings::pointer`): the menu list's selection change
-    // (UIBehaviorMenuList, eboot+0xe2a8d0: xmm0 the move's direction, rdi the list, esi an
-    // item index used when the direction is zero, as the list's own focus handler calls it),
-    // at its entry: `push rbp; mov rbp,rsp; push r15`.
-    Fix {
-        name: "menu pointer selects directly",
-        offset: 0xe2a8d0,
-        from: (6, 0x82d75a35aabe38aa),
-        change: Change::Hook { at: 0, handler: crate::pcsettings::pointer::select_hook },
-        kind: "PC controls",
-        why: "the mouse pointer selects the item under it at once instead of stepping toward it",
-        only_with: None,
-    },
-    // ... and the input grid's cell selection (UIBehaviorInputGrid, eboot+0xf648b0: rdi the
-    // grid, esi the column, edx the row), at its entry: `push rbp; mov rbp,rsp; push r15`.
-    Fix {
-        name: "menu pointer selects grid cells directly",
-        offset: 0xf648b0,
-        from: (6, 0x82d75a35aabe38aa),
-        change: Change::Hook { at: 0, handler: crate::pcsettings::pointer::grid_hook },
-        kind: "PC controls",
-        why: "the mouse pointer selects the grid cell under it at once instead of stepping toward it",
-        only_with: None,
-    },
     // The engine's frame allocator init (eboot+0x8114a0, `TaggedFrameAllocator`
     // with its arena: rdi, rsi): `mov byte ptr [rdi+8],1; lea rcx,[rdi+0C8h]`.
     Fix {
@@ -716,8 +669,8 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
         crate::jobidle::enable();
     }
-    // Raw mouse look needs both of its hooks.
-    if (4..=5).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
+    // The gameplay camera's observer.
+    if APPLIED[4].load(Ordering::Relaxed) {
         crate::camhook::enable();
     }
 }

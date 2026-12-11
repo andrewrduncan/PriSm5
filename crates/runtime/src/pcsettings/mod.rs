@@ -11,7 +11,6 @@
 //! the commit that adds this note; the history has them).
 
 pub mod convar;
-pub mod pointer;
 pub mod saves;
 pub mod store;
 
@@ -130,12 +129,6 @@ pub fn items() -> Vec<Item> {
             label: s("Frame Rate Limit"),
             tooltip: s("60 FPS is the original. Uncapped shows frames as soon as they are ready. Automatic keeps 60 where this computer holds it and 30 where it does not, for even pacing."),
             kind: ItemKind::Choice(vec![s("30 FPS"), s("60 FPS"), s("Uncapped"), s("Automatic")], 1),
-        },
-        Item {
-            id: s("MouseSensitivity"),
-            label: s("Mouse Sensitivity"),
-            tooltip: s("How far the camera turns per mouse movement."),
-            kind: ItemKind::Slider { min: 0.1, max: 3.0, default: 1.0 },
         },
     ]
 }
@@ -339,7 +332,6 @@ pub fn game_items() -> Vec<Item> {
     let s = |v: &str| v.to_string();
     let toggle = |id: &str, label: &str, tooltip: &str, on| Item { id: s(id), label: s(label), tooltip: s(tooltip), kind: ItemKind::Toggle(on) };
     vec![
-        toggle("InvertMouseY", "Invert Mouse Y", "Moving the mouse forward looks down.", false),
         Item {
             id: s("UiSize"),
             label: s("Menu & HUD Size"),
@@ -410,9 +402,6 @@ pub fn apply() {
     // from its neighbours' mean, within their range).
     let sharpen = SHARPNESS.get(get("Sharpness").unwrap_or(0) as usize).copied().unwrap_or(0.0);
     crate::gpu::present::SHARPEN.store((sharpen * 2.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
-    let sens = get("MouseSensitivity").map(f32::from_bits).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
-    crate::input::PC_SENSITIVITY.store(sens.to_bits(), std::sync::atomic::Ordering::Relaxed);
-    crate::input::PC_INVERT_Y.store(get("InvertMouseY") == Some(1), std::sync::atomic::Ordering::Relaxed);
     MOUSE_BLUR.store(get("MouseMotionBlur").unwrap_or(2).min(2) as u8, std::sync::atomic::Ordering::Relaxed);
     crate::perfhud::set_mode(get("PerfOverlay").unwrap_or(0).min(2) as u8);
     let geo = GEOMETRY_DETAIL.get(get("GeometryDetail").unwrap_or(0) as usize).copied().flatten();
@@ -641,7 +630,6 @@ pub fn window_mode() -> Option<u32> {
 pub fn state_report() {
     use std::sync::atomic::Ordering::Relaxed;
     let v = |id: &str| store::value(&format!("Setting_PC_{id}")).map_or("-".to_string(), |x| x.to_string());
-    let f = |id: &str| store::value(&format!("Setting_PC_{id}")).map_or("-".to_string(), |x| format!("{:.2}", f32::from_bits(x)));
     let up = crate::gpu::upscale::choice();
     let lines = [
         format!("WindowMode {} (window in mode {})", v("WindowMode"), crate::gpu::window::window_mode()),
@@ -650,8 +638,6 @@ pub fn state_report() {
         format!("RenderScale {} (scale {}%)", v("RenderScale"), crate::dispmode::SCALE_PCT.load(Relaxed)),
         format!("UpscaleMode {} (factor {:.2}, upscaler in use {}, output {:?}, render {:?})", v("UpscaleMode"), crate::dispmode::UPSCALE_FACTOR.load(Relaxed) as f32 / 100.0, crate::gpu::upscale::active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
         format!("Sharpness {} (amount {:.2})", v("Sharpness"), f32::from_bits(crate::gpu::present::SHARPEN.load(Relaxed))),
-        format!("MouseSensitivity {} (in effect {:.2})", f("MouseSensitivity"), f32::from_bits(crate::input::PC_SENSITIVITY.load(Relaxed))),
-        format!("InvertMouseY {} (in effect {})", v("InvertMouseY"), crate::input::PC_INVERT_Y.load(Relaxed)),
         format!("AudioOutput {} (in effect {})", v("AudioOutput"), crate::hle::libs::audio2::OUTPUT_CHOICE.load(Relaxed)),
         format!("GeometryDetail {}", v("GeometryDetail")),
         format!("ShadowDistance {} (cap {:?})", v("ShadowDistance"), SHADOW_REACH.get(store::value("Setting_PC_ShadowDistance").unwrap_or(0) as usize).copied().flatten()),

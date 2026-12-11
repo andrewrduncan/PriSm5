@@ -259,10 +259,8 @@ fn vblank_thread() {
         // builds later) and the other per-vblank work.
         if std::mem::take(&mut ticked) {
             stage(4);
-            crate::input::motion_tick();
             crate::pcsettings::mouse_blur_tick();
             crate::pcsettings::convar::tick();
-            crate::pcsettings::pointer::tick();
             crate::dispmode::tick();
         }
         // The rate changed (`tune uncapped`): the next vblank one new period from now.

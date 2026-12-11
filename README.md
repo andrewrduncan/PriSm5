@@ -70,7 +70,7 @@ A native Metal backend: the game's x86-64 code runs under Rosetta 2, and its gra
 - A frame rate limit of 30, 60, uncapped or automatic (60 where your machine holds it, else 30). The game keeps its normal speed at any frame rate.
 - On Windows, a performance overlay with the frame rate, its 1% and 0.1% lows, and the CPU, GPU and memory use (Linux and macOS: to come).
 - Even frame pacing at any refresh rate, with G-SYNC and FreeSync.
-- Keyboard and mouse with raw mouse look and a mouse pointer in menus; keys are set in `controls.txt`.
+- Keyboard controls, set in `controls.txt`. The game reads no mouse, as on the PS5; the mouse works in the port's own settings panel.
 - Xbox and PlayStation controllers. The game shows its own PlayStation button prompts. On Windows a DualSense works directly over USB or Bluetooth, without Steam Input.
 - 5.1 and 7.1 sound, and headphone output of the game's 3D sound (on Windows also through Windows Sonic or Dolby Atmos for Headphones).
 - Trophies recorded as achievements.

@@ -54,20 +54,21 @@ Vibration works on both, and a PlayStation controller's light bar follows the ga
 remapped buttons in Steam Input or DS4Windows, turn it off for this game: the game also reads
 the controller itself, so the original buttons press too.
 
-Keyboard and mouse (defaults, Dark Souls III-style):
+Keyboard (defaults, Dark Souls III-style):
   W A S D            move                      Left Alt         walk
-  mouse              camera                    I J K L          camera (keys)
+  I J K L            camera                    Left Ctrl        parry
   Space              dash (hold), roll, back in menus
-  left button        attack                    Shift+left button  strong attack
-  right button       guard                     Left Ctrl        parry
   F                  two-hand                  R                use item
-  E, Enter           interact, confirm         Q, middle button lock on
+  E, Enter           interact, confirm         Q                lock on
   G                  tool belt                 Escape           menu
-  arrow keys, wheel  switch spells, items and weapons
-  F1                 free the mouse            Alt+Enter        fullscreen or window
+  arrow keys         switch spells, items and weapons
+  Shift+Right/Left   R1 / L1 (next and previous page in menus)
+  Alt+Enter          fullscreen or window
 
-In menus the mouse pointer selects what it points at, the left button confirms and the right
-button goes back. Keys are set in controls.txt in the settings folder.
+The game reads no mouse (the PS5 game does not support one); the mouse works only in the
+port's Advanced Settings panel and save list. Attack, strong attack and guard were on the mouse
+buttons and have no other default key: bind them (r1, r2, l1) in controls.txt in the settings
+folder, where all keys are set. Mouse lines in an older controls.txt are ignored.
 
 To enter your character's name the game shows a text box. Type the name and press Enter.
 Escape cancels. With a controller the box shows a keyboard: the d-pad or left stick moves,
