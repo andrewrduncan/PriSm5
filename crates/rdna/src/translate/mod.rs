@@ -1182,6 +1182,13 @@ pub(crate) struct T<'a> {
     /// Inside a lane guard (`emit_block_body`): this lane is active, so
     /// register writes need no select and `active` is true.
     pub lane_guard: bool,
+    /// `DS_SUBGROUP_VOTES=1`: lane-dependent branches each subgroup decides for itself, or that
+    /// need no vote ([`crate::subvote`]).
+    pub subvotes: crate::HashMap<u32, crate::subvote::Form>,
+    /// The vote being emitted is a subgroup's (`wave_any`).
+    pub vote_subgroup: bool,
+    /// The regions (branch pc, target) of `subvotes`' `Subgroup` branches.
+    pub sub_regions: Vec<(u32, u32)>,
     /// Lane-dependent branches decided without a vote (`masked_skip`).
     pub masked_skips: u32,
     /// Inside a lane guard, for the current block only (values made in a
@@ -2185,6 +2192,14 @@ impl<'a> T<'a> {
     /// (`wave_any`, `wave_ballot`, `wave_read`, `wave_read_first`).
     pub fn barrier(&mut self, why: Why, sem: Word) -> R<()> {
         self.barriers[why as usize] += 1;
+        // (`crate::subvote` keeps barriers out of the regions subgroups decide for themselves:
+        // one there would be reached by some subgroups only.)
+        if !self.subvotes.is_empty() {
+            let pc = self.cur_pc;
+            if self.sub_regions.iter().any(|&(lo, hi)| lo < pc && pc < hi) {
+                return Err(format!("{pc:#x}: workgroup barrier in a region subgroups decide for themselves").into());
+            }
+        }
         // (Votes, ballots and lane reads diagnosed so decide within the subgroup instead, as
         // their callers do: with a subgroup barrier their workgroup slots would race.)
         let scope = if barrier_diag(why) && matches!(why, Why::Lds | Why::Init | Why::SBarrier) { spirv::Scope::Subgroup } else { spirv::Scope::Workgroup };
@@ -2364,8 +2379,9 @@ impl<'a> T<'a> {
     /// Whether any invocation of the workgroup has `c` (lockstep mode; the
     /// slot protocol of `wave_ballot` with one dword).
     pub fn wave_any(&mut self, c: Word) -> R<Word> {
-        if barrier_diag(Why::Vote) {
-            // (Diagnosis, `DS_BARRIER_DIAG=vote`: every vote decided within the subgroup, inexact.)
+        if self.vote_subgroup || barrier_diag(Why::Vote) {
+            // (`crate::subvote`: this subgroup's invocations decide for themselves. Diagnosis,
+            // `DS_BARRIER_DIAG=vote`: every vote so, inexact.)
             self.b.capability(Capability::GroupNonUniform);
             self.b.capability(Capability::GroupNonUniformVote);
             let sg = self.u(spirv::Scope::Subgroup as u32);
@@ -2985,6 +3001,29 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    if !subgroup_votes_on() {
+        return translate_with(code, plan, spec, false);
+    }
+    // (A barrier in a region subgroups decide for themselves would be a fault of
+    // `crate::subvote`'s analysis: then every branch keeps its workgroup vote.)
+    match translate_with(code, plan, spec, true) {
+        Err(e) if e.contains("subgroups decide for themselves") => {
+            let mut out = translate_with(code, plan, spec, false)?;
+            out.warnings.push(format!("subgroup votes left out: {e}"));
+            Ok(out)
+        }
+        r => r,
+    }
+}
+
+/// `translate` with the subgroup-decided branches of `crate::subvote` on or off, whatever
+/// `DS_SUBGROUP_VOTES` says (tests of the two forms; on, a region the analysis got wrong is an
+/// error here, not a fallback).
+pub fn translate_forms(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_votes: bool) -> R<Output> {
+    translate_with(code, plan, spec, subgroup_votes)
+}
+
+fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -3155,6 +3194,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lds_state: 0,
         lane_guard: false,
         masked_skips: 0,
+        subvotes: crate::HashMap::default(),
+        vote_subgroup: false,
+        sub_regions: Vec::new(),
         vcache: HashMap::default(),
         bitcasts: HashMap::default(),
         vcache_block: None,
@@ -3450,6 +3492,14 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             tr.vote = Some(tr.global_var(pt, StorageClass::Workgroup));
         }
         tr.uniformity.set_lockstep();
+        if subvotes && !tr.wave_masks && !tr.sg_waves {
+            tr.subvotes = crate::subvote::plan(code, spec.wave64, structured, &tr.uniformity.divergent_branches);
+            tr.sub_regions = code
+                .iter()
+                .filter(|i| tr.subvotes.get(&i.pc) == Some(&crate::subvote::Form::Subgroup))
+                .filter_map(|i| Some((i.pc, i.branch_target()?)))
+                .collect();
+        }
     }
     if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_RT, .. })) {
         let n = tr.u(128);
@@ -4160,6 +4210,14 @@ pub enum Why {
 pub const WHY_N: usize = 7;
 pub const WHY_NAMES: [&str; WHY_N] = ["init", "lds", "vote", "ballot", "read", "readfirst", "s_barrier"];
 
+/// `DS_SUBGROUP_VOTES=1`: lane-dependent branches over regions a subgroup with no active lane
+/// cannot tell from skipped are decided by each subgroup for itself, without a workgroup
+/// barrier ([`crate::subvote`]; exact). Unset: every one by a workgroup vote, as before.
+pub(crate) fn subgroup_votes_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_SUBGROUP_VOTES").is_ok_and(|v| v == "1"))
+}
+
 /// `DS_BARRIER_CENSUS=1` (diagnosis): each translation with workgroup barriers reports them by
 /// why, and how many follow a barrier with no memory access they order in between.
 fn barrier_census_on() -> bool {
@@ -4403,12 +4461,20 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
             // partial there.)
             let decide = masked_skip_on() && tr.lockstep && if tr.wave_masks { crate::wavemask::exec_partial() } else { tr.uniformity.divergent_branches.contains(&ins.pc) };
             let skip = decide.then(|| masked_skip(code, k)).flatten();
-            let cond = match skip {
-                Some(taken) => {
+            // (`DS_SUBGROUP_VOTES=1`, lockstep mode outside wave-mask mode: `crate::subvote`.)
+            let sub = if skip.is_none() && decide && !tr.wave_masks { tr.subvotes.get(&ins.pc).copied() } else { None };
+            let cond = match (skip, sub) {
+                (Some(taken), _) | (None, Some(crate::subvote::Form::Always(taken))) => {
                     tr.masked_skips += 1;
                     Some(tr.bool_c(taken))
                 }
-                None => branch_cond(tr, ins, &code[first..k])?,
+                (None, Some(crate::subvote::Form::Subgroup)) => {
+                    tr.vote_subgroup = true;
+                    let c = branch_cond(tr, ins, &code[first..k]);
+                    tr.vote_subgroup = false;
+                    c?
+                }
+                (None, None) => branch_cond(tr, ins, &code[first..k])?,
             };
             let tv = tr.u(target);
             let val = match cond {
