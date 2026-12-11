@@ -17,6 +17,7 @@ pub mod ime_dialog;
 pub mod font;
 pub mod font_raster;
 pub mod guest_pool;
+pub mod audio_propagation;
 pub mod json2;
 pub mod json2_tree;
 pub mod libc_internal;
@@ -41,6 +42,7 @@ pub fn register(r: &mut Registry) {
     ps5svc::register(r);
     app::register(r);
     online::register(r);
+    audio_propagation::register(r);
     ime_dialog::register(r);
     font::register(r);
     json2::register(r);
