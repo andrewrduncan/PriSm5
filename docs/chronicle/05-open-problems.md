@@ -8,6 +8,24 @@ Oversized glows, stray geometry and some black textures remain in the fork READM
 
 The final Palace replay tested whether a missing image-view LOD clamp explained zero-filled texture mips. With the new T# clamp enabled, the runtime created no nonzero-clamp view. All 1,536 freshly translated shaders lacked both the explicit clamp form examined and TFE/LWE residency requests. That eliminates those ignored inputs as the explanation for that replay. The change supplies the descriptor behavior where the device supports it, but shaders requesting residency status elsewhere still lack a translated status result. Which producer failed to populate each black texture remains open (`0ee206e`). [Linux texture investigation](04-linux.md)
 
+## An intermittent colour-channel tint (Metal, Demon's Souls)
+
+In about 1 in 15–30 Metal runs, the whole picture lost one or two colour channels from the first gameplay frame to the end of the run (green, cyan, magenta), while the HUD stayed clean. The tinted area grew as low-resolution blocks that followed depth. Here is the mechanism, from the NaN census (`images::nan_census`) of a tinted run. The low-resolution fog scatter (`fogscatter`, cs 0x7008935200, 107x60x72 RGBA16F) gained NaN in R and B independently, about 109k and 134k texels beyond its deliberate marker. G and A held only the marker. The marker is the game's own: slices behind the depth are stored as -1 (NaN) in all four channels. The scatter rejects its temporal history only when history alpha is not finite (`v_cmp_class` mask 56 on -|a|), so a NaN in an RGB channel is accepted again every frame and spreads through filtering. The raymarch (0x7008936600, R/B NaN), the composite and a 640x360 resample of the scene (0x7008962c00) only inherit it.
+
+Ruled out, with measurements:
+- **f16 overflow on writes.** Metal storage and colour writes saturate finite overflow to ±65504, and so does AMD (RX 9070 XT, RADV); only in-shader `half()` conversions overflow to infinity.
+- **f32 denormal mode.** All 135 programs of a gameplay frame declare f32 flush (FLOAT_MODE denorm 0, f16 allowed, IEEE off, DX10 clamp on), and the M4 GPU flushes f32 denormal inputs and outputs in both math modes.
+- **Half denormals.** They unpack exactly.
+- **The scatter's f16 triple table.** It is a constant 4-record RGBA16F buffer, finite and the same at the title and in gameplay.
+- **Stale guest bytes in first uploads**, including the 180 MiB 256x256x360 array uploaded at gameplay start, which is all zeros in every run.
+- **Also ruled out:** the shared shader cache, MetalFX, per-lane translation, uninitialised render targets, the legacy multiply, clamp, min/max/med3, rcp/rsq/sqrt.
+
+Fix shipped in `fe93eda`, as instruction semantics for every title. `v_cvt_pkrtz_f16_f32` now rounds toward zero; it had rounded to nearest even and so made infinity from 65520 up. In-shader f16 conversions that stand in for the hardware's format conversion (buffer-format stores and d16 image data) now saturate to ±65504. `DS_TR_PKRTZ=0` reverts both. Afterwards, 0 of 12 runs tinted (8 with the onset census at 65 s and 75 s, all clean). That is consistent with a fix but does not prove one at this rate.
+
+Open link: two compute programs store `pkrtz`-packed records to a buffer (cs 0x70089a6a00 and 0x70089a3b00: 48-byte records of rsq-scaled vectors). No one has shown that the scatter reads their output, so it is not proven that a value over 65520 in them was the run-varying source.
+
+The detector is on by default: interval shots check for a colour channel collapsed in three shots in a row, then log a census once (NaN and infinity per channel, with each image's last writer). If the tint recurs on a build with `fe93eda`, run with `DS_NAN_UPLOAD_SCAN_MIB=256 DS_NAN_CENSUS_SECONDS=65,75` (all default off) to log the first-upload scans and the state at onset. If a run still tints with the fix, the cause is not the f16 path.
+
 ## Experiments with unresolved correctness costs
 
 Whole-run parallel recording (`DS_PAR_WHOLE_RUN=1`) hands a synchronization-free stretch to a worker and records primary batches concurrently in submission order. Boundary screenshots and packet coverage looked plausible. Moving gameplay showed green shapes, flicker and black pops. The state or resource handoff is unresolved. Pending clears, label-only batches, mirror visibility and speculative end-state validation remain candidates. It stays off and is incompatible with frame generation. [Linux maintainer notes](../linux-notes.md)
