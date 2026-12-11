@@ -604,9 +604,27 @@ fn start_freeze_watch() {
             warn!("no flip for {} s after flip {f}: thread report in {}", since.elapsed().as_secs(), dir.display());
             // (On macOS there is no /proc: the thread report fails, and these lines are the report.)
             if let Err(e) = platform::hang::dump(&dir, "freeze: no flip") { warn!("freeze report: {e}"); }
-            info!("{}", hle::libs::videoout::vblank_state());
-            info!("guest threads at the freeze:\n{}", control::thread_summary());
-            info!("gpu queues at the freeze:\n{}", gpu::status());
+            // macOS: every thread's host stack (guest code included) from the system's sampler,
+            // into the freeze directory (`/proc` is not there for the thread report).
+            #[cfg(target_os = "macos")]
+            {
+                let out = dir.join("sample.txt");
+                match std::process::Command::new("/usr/bin/sample").arg(std::process::id().to_string()).arg("2").arg("-mayDie").arg("-file").arg(&out).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+                    Ok(mut child) => {
+                        info!("freeze report: sampling every thread's stack into {}", out.display());
+                        let _ = std::thread::Builder::new().name("freeze-sample".into()).spawn(move || child.wait());
+                    }
+                    Err(e) => warn!("freeze report: no stack sample ({e})"),
+                }
+            }
+            let vblank = hle::libs::videoout::vblank_state();
+            let guests = control::thread_summary();
+            let queues = gpu::status();
+            info!("{vblank}");
+            info!("guest threads at the freeze:\n{guests}");
+            info!("gpu queues at the freeze:\n{queues}");
+            // (The report's own file too: the log lines are the only copy otherwise.)
+            let _ = std::fs::write(dir.join("freeze-report.txt"), format!("{vblank}\nguest threads at the freeze:\n{guests}\ngpu queues at the freeze:\n{queues}"));
         }
     });
 }
