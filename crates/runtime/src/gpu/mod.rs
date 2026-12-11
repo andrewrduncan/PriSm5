@@ -234,7 +234,7 @@ pub mod tune {
         Tunable { name: "tick_lead", env: "DS_TICK_LEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
-        Tunable { name: "fast_read", env: "DS_FAST_READ", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fast_read", env: "DS_FAST_READ", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -544,8 +544,8 @@ pub mod tune {
     /// The shader-input reader's cheaper reads (`Reader::read_into`, `Reader::u32`): a
     /// span hit checked inline, and forwarding consulted only for reads inside the span
     /// its entries lie in, by a memo kept for one preparation (`forward::Memo`: the same
-    /// answers as asking every time). 0: as before (for A/B). `DS_FAST_READ=2` also
-    /// checks every memo answer against the full path (diagnostics).
+    /// answers as asking every time). On by default since 2026-12-11; 0: as before (for A/B).
+    /// `DS_FAST_READ=2` also checks every memo answer against the full path (diagnostics).
     #[inline]
     pub fn fast_read() -> u64 {
         get(190)

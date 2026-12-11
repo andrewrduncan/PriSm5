@@ -343,7 +343,8 @@ to 1440p with `DS_PAR=3`, the graphics CP thread is the limiter (87% busy, ~28.7
   located by call-site lines: `Reader::read_into`'s readability check (a call per read) and
   forwarding's `overlay` (per read: two thread-local lookups and a walk of the entries) were
   the bulk of the reads, not the per-word copy.
-- `DS_FAST_READ=1` (default off for now; `=2` checks every memo answer against the full path):
+- `DS_FAST_READ` (on by default since 2026-12-11; `=0` turns it off, `=2` checks every memo answer
+  against the full path):
   - a hit in the reader's kept spans answers inline;
   - forwarding is consulted through a per-preparation memo of the span the thread's entries lie
     in, valid while forwarding's `GEN` holds. Within a preparation the thread's held view moves
@@ -358,9 +359,10 @@ to 1440p with `DS_PAR=3`, the graphics CP thread is the limiter (87% busy, ~28.7
   - One profiler run with it on froze at flip 3197: all queues idle with nothing pending, and the
     title stopped submitting. That is not the flip-2022 signature (graphics in
     WaitUntilSafeForRendering). The memo cannot reach polled memory: `Reader` serves shader
-    inputs only, never CP label or fence reads. Six repeats (3 on, 3 off) did not freeze. On macOS
-    the freeze watch's thread report is empty (it reads `/proc`), so the title's wait is unknown.
-    Default-on is held until that freeze is explained.
+    inputs only, never CP label or fence reads. 26 repeats did not freeze: 13 with it on, 13 with
+    it off (+1.6% on in the 20-run set). The freeze is tracked as its own issue. Freeze reports on
+    macOS now sample every thread's stack, and condvar waits name their mutex and last signaller
+    (`aaaece3`).
 - Reusing a preparation (lever 1) was measured with `DS_LEAN_REPEATS=1` over 14.2M preparations:
   - 15.4% repeat the plan's last one on the thread with the same user data, and all but a few
     of those also read the same words;
@@ -378,6 +380,17 @@ to 1440p with `DS_PAR=3`, the graphics CP thread is the limiter (87% busy, ~28.7
     and filling the SGPR data, 4.2% self. On 47% of preparations, after the compare and the
     rebuilt `Found`, that is about 1-2% of the CP. That is under the 2% fps bar, so it is not
     built.
+- The graphics CP's wait for its parallel-run workers is 3.7-4.2 ms a flip at `DS_PAR=3`, about
+  0.43 ms a run at 9 runs a flip. Workers wait another 1.7-2.0 ms a flip for their submission
+  turn. A sweep of the CP's chunk size (`DS_PAR_WEIGHT`, two interleaved rounds; flips in a
+  20 s window) gave:
+  - 0.5 (the default): the CP waits 4.1 ms a flip; 556 and 548 flips;
+  - 0.75: 2.1 ms; 526 and 560;
+  - 1.0: 1.1 ms; 521 and 547;
+  - 1.25: 0.7 ms, but workers wait 12.6 ms a flip for their turn; 506 and 506.
+  The CP records slower per command than the workers do. A larger CP chunk turns its wait into
+  the workers' turn waits and a longer CP path. 0.5 is at the optimum, so cost-sized CP chunks
+  and work stealing (worker chunks take ~1.9 ms against a 0.45 ms gap) were dropped.
 
 **Stage 1: GPU-side buffer descriptors.**
 - Extend `gpu_res` from batched compute to every compute dispatch, then to draws: shaders load
