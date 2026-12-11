@@ -520,6 +520,22 @@ fn scoped_fence() -> Option<&'static ScopedFence> {
     Some(f)
 }
 
+/// `DS_GPU_LABELS`: 1 every command's work in encoders of its own under a debug group named for
+/// it (Xcode's GPU capture; it splits encoders, so it changes the timing); 2 (measurement) no
+/// splits: each encoder is labelled with the label current when it opened, its first command's,
+/// so a Metal System Trace times encoders (dispatch runs, render passes) by their first program at
+/// the frame's own encoder count; 3 as 2, with a compute encoder of its own for every dispatch
+/// (per-program compute times; render passes stay whole).
+fn labels_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("DS_GPU_LABELS").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("3") => 3,
+        _ => 0,
+    })
+}
+
 /// `METAL_STICKY_BARRIER=0` (diagnosis, under-orders): only the first encoder after a barrier
 /// starts with the queue barrier, to measure what the later encoders' queue barriers cost.
 fn sticky_barrier() -> bool {
@@ -1921,11 +1937,20 @@ impl GpuBackend for Metal {
 
     // ---- diagnostics ----
     fn labels_on() -> bool {
-        // (As on Vulkan: DS_GPU_LABELS=1, for Xcode's GPU capture here.)
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("DS_GPU_LABELS").is_ok_and(|v| v == "1"))
+        // (As on Vulkan: DS_GPU_LABELS=1, for Xcode's GPU capture here; 2 and 3: `labels_mode`.)
+        labels_mode() != 0
     }
     fn label_begin(cmd: Cmd, name: &str) {
+        if labels_mode() >= 2 {
+            // Encoders are not split (3: compute encoders are, at each label): the next encoder
+            // opened takes the latest label.
+            let mut r = rec(cmd);
+            if labels_mode() == 3 && matches!(r.enc, Enc::Compute(_)) {
+                r.close();
+            }
+            r.label = Some(NSString::from_str(name));
+            return;
+        }
         if Self::labels_on() {
             // Debug groups of the command buffer span encoders; they are pushed between them.
             let mut r = rec(cmd);
@@ -1936,7 +1961,7 @@ impl GpuBackend for Metal {
         }
     }
     fn label_end(cmd: Cmd) {
-        if Self::labels_on() {
+        if labels_mode() == 1 {
             let mut r = rec(cmd);
             r.close();
             r.cb.popDebugGroup();
