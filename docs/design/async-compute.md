@@ -1,7 +1,8 @@
 # Asynchronous compute on host queues
 
-Status: design, not implemented (2026-12-10, branch `design-async-compute` from `origin/main`
-54d2de9). Paths are relative to `crates/runtime/src/gpu/` unless given in full; line numbers are
+Status: design; stage 0 (instrumentation) built and measured, results in section 5, which
+revise the plan: stage 2 is deferred and stage 1 on Metal becomes precise ordering on one queue
+(2026-12-10, branch `design-async-compute` from `origin/main` 54d2de9). Paths are relative to `crates/runtime/src/gpu/` unless given in full; line numbers are
 at that commit.
 
 This document details stage 3 ("native synchronisation") of [metal-native.md](../metal-native.md)
@@ -644,6 +645,12 @@ CPU are an image-cache coherence question on macOS, unchanged by this design.
 
 **Switches:** `DS_CRITPATH=1` enables the extra timeline edges (default off; zero cost off).
 
+**Built (2026-12-10; results in section 5):** items 2 (as `DS_CRITPATH=1`'s wait classes, with
+the writer's state from the waits it is blocked in, not from held stretches or chunk turns), 3, 4
+(existing switches) and 5, and `tools/critpath.py` for item 1 without the per-`seq` walk: it
+attributes CP-blocked and GPU-busy time per flip, which settled the question. Item 6 is not built:
+nothing in section 5 depends on it.
+
 **Expected gain:** none. It decides the order of stages 1 and 2:
 
 - if (a) is small but (b) is large, do stage 2 first;
@@ -809,30 +816,177 @@ the frame-watch walk.
 
 ---
 
-## 4. Open questions for the owner
+## 4. Decisions (2026-12-10)
 
-1. **Speculation on the compute queues (stage 2).** It is where most of the expected gain is, and
-   the riskiest part (stale record-time reads with no write faults to catch them). Is a value
-   re-check of small reads (I4) an acceptable guard, or should stage 2 wait for GPU-side
-   descriptors (metal-native stage 1) to shrink what the CP reads?
-2. **Order of stages 1 and 2.** I propose letting stage 0's two what-ifs decide (section 3, stage
-   0), rather than doing the second queue first by default. Agreed?
-3. **One host queue per ring on Metal** (my proposal), or graphics plus one compute queue as on
-   Vulkan? (metal-native.md left this open.)
-4. **Per-queue completion.** Replacing the global completed prefix (`done_seq`) touches every
-   `seq <= done_seq()` test. Do it only if stage 0 shows the coupling costs something?
-5. **Vulkan precise rule.** Is per-queue upload validity in FE2 (needed for the precise
-   compute → main rule on Linux) worth doing, or is the `progress` rule plus stretches enough
-   there?
-6. **Missing references.** Several code comments cite `FINDINGS.md`, `RENDERER.md` ("Ordered async
-   compute"), `docs/FRONTEND2.md`, `tools/schedmodel.py`, `tools/labelflow.py` and
-   `tools/timeline.py`. None are in this repository or its history on `origin/main`. Where are
-   they? The 2026-11-16 and 2026-11-18 async-compute entries would sharpen stage 4's
-   preconditions.
-7. **Correctness gate.** Is the shots/movies/frame-watch set in section 3 enough to accept an
-   ordering change, or do you want a pixel-stable capture first? The regional diff's 13-16 noise
-   hides small regressions.
-8. **Branch for stage 4.** `main` with `--features` split, or the rig's Linux branch after its
-   fusion work lands?
-9. **`DS_LABEL_SPLIT` on Metal.** More command buffers in exchange for earlier signals. Acceptable
-   given that per-command-buffer cost on Metal is low, or should it wait for a measurement?
+The questions this section asked were answered by the coordinator, deciding for the owner while
+he is away:
+
+1. **Recording ahead on the compute queues** with value re-checks of small held reads (I4) is
+   acceptable behind a default-off switch. It becomes default only after the correctness gates
+   pass and a review.
+2. **Stage 0 decides** the order of stages 1 and 2.
+3. **Graphics plus one compute queue first.** Per-ring queues only if stage 0 shows they would
+   matter.
+4. **Per-queue completion tracking** if stage 1 needs it, with the global order kept behind the
+   switch's off state.
+5. **FE2 rework for Vulkan** (per-queue upload validity) is deferred.
+6. **Missing references.** `FINDINGS.md`, `RENDERER.md`, `docs/FRONTEND2.md`,
+   `tools/schedmodel.py`, `tools/labelflow.py` and `tools/timeline.py`, cited by code comments,
+   are Regaliant-era files that never reached this repository. Nothing here depends on them; the
+   comments' claims are taken at face value or re-measured.
+7. **Acceptance for any ordering change:**
+   - the gameplay screenshot within the normal regional diff (13-16) on two runs;
+   - `psrun.sh` movie playback correct;
+   - a 30-minute gameplay soak without device loss, hangs or flashes;
+   - flips/s measured warm, two or more interleaved rounds each.
+8. **The Vulkan stage** goes on branch `vulkan`, later, with the rig's agent.
+9. **Measure in stage 0** (section 5).
+
+---
+
+## 5. Stage 0 results (2026-12-10, M4 Max, macOS 26.6.2)
+
+Ramparts, the usual gameplay spot (`togame.sh`'s path), `DS_RENDER_SIZE=2560x1440`, the native
+Metal backend under Rosetta (`run-metal.sh`, FE2 off), warm caches, three 10 s windows per run.
+The tools:
+
+- **`DS_CRITPATH=1`** (`xwait.rs`): every blocking label wait of every command processor, classed
+  where it began by where the awaited write was:
+  - recorded in a batch not yet submitted;
+  - not recorded, its writer CP running;
+  - not recorded, its writer CP itself blocked in a label wait (with how long);
+  - a CPU label.
+
+  The totals go to `status` and `profile report`, and the class goes into the wait's timeline span
+  name. No read hooks; it costs nothing measurable (crit runs 25.0 and 25.7 fps against baselines
+  of 25.3-25.7).
+- **`DS_PROBE_XWAIT=2`** (`xwait.rs`): the `DS_PROBE_XWAIT=1` probe in the other direction, for
+  compute queue 0x50's waits on labels of other queues. It turns on `sync_for`'s diagnosis hooks
+  (24.4 fps): a measurement run only.
+- **`tools/critpath.py`** over a `timeline <n>` capture: each CP's blocked time by writer and
+  class, the time the graphics CP and 0x50 were both blocked, and the GPU's busy time (the union
+  of Metal's commit-feedback spans) against the CPs' waits.
+- **`tools/metal-checks/queue_overlap.swift`**: the two-queue overlap microbenchmark.
+
+### 5.1 Where the time goes
+
+`timeline 120` with `DS_CRITPATH=1`: 119 flips, 39.85 ms per flip (25 fps).
+
+| Track | per flip |
+|---|---|
+| graphics CP blocked in label waits | **0.13 ms** |
+| compute 0x50 blocked on graphics labels (unrecorded, graphics CP running) | 20.9 ms |
+| other compute rings (0x20-0x48) blocked on graphics labels, each | 13.8-27.9 ms |
+| graphics CP: waits for a free batch slot ("the GPU behind") | 8.9 ms |
+| graphics CP: GPU waits for another queue's batch writing inputs | 2.7 ms |
+| GPU busy (union of command buffer spans) | 32.4 ms (81%) |
+| GPU time of graphics batches / all compute rings / other (chunks, uploads) | 18.7 / 10.5 / 3.7 ms |
+| GPU time overlapping other GPU time | 0.4 ms |
+| graphics CP and 0x50 both blocked | 0.13 ms |
+
+- **Every long compute-queue wait is for a graphics write that had not been recorded yet, with the
+  graphics CP running** (not blocked). The promise comes 5-9 ms into the wait on average. Waits on
+  writes recorded but unsubmitted are nil: `label_early` and `request_label_submit` already cover
+  that class. Waits whose writer was itself blocked are under 2% of the time.
+- **The graphics CP is almost never blocked on compute labels** (0.13 ms per flip): its stretches
+  past 0x50's labels (`past_wait_*`) already take those waits off its path.
+- **So the compute queues' waiting is idle time, not critical-path time.** The frame is the
+  graphics CP's: recording (its own batches plus the parallel chunks) and about 11.6 ms per flip
+  of waiting for the GPU (slots and cross-queue inputs). The GPU is busy 81% of the time and runs
+  everything serially.
+- The ~145 ms per 310 ms window of 0x50 waiting (section 1.10) reproduces (20.9 ms of 39.85), but
+  its cause is the graphics CP's recording, not 0x50's.
+
+### 5.2 Upper bounds (unsafe skips, pictures may be wrong)
+
+Flips/s, three windows each, runs interleaved:
+
+| Run | fps |
+|---|---|
+| baseline (warm, base1, base2, base3) | 25.2, 25.3, 25.7, 25.4 |
+| `DS_CRITPATH=1` (crit1, crit2) | 25.0, 25.7 |
+| `DS_XWAIT_SKIP=2` (0x50 ignores waits on other queues' labels) | 25.5, 26.1 |
+| `DS_XWAIT_SKIP=1` (graphics CP ignores waits on 0x50's labels) | 25.1, 25.4 |
+| `DS_PROBE_XWAIT=2` | 24.4 |
+
+- **Stage 2's ceiling is about +1.5% here**, inside run-to-run noise (baselines 25.2-25.7):
+  removing every wait of 0x50 on other queues' labels outright gains 0.4 fps on average.
+- `DS_XWAIT_SKIP=1` gains nothing: the stretches already removed that side's waits.
+- The look-ahead probe (`DS_PROBE_XWAIT=2`): 988 waits of 0x50 on graphics labels in the window,
+  8.3 s in total, **none** followed by a CPU read of what the graphics queue wrote during the wait;
+  58 with no graphics writes at all. Recording ahead would be safe (100% overlappable), but by 5.2
+  it would buy nothing in this scene.
+
+### 5.3 Metal queue overlap (`queue_overlap.swift`)
+
+The same chains of barriered dispatches (each dispatch behind an encoder barrier, as the backend
+records them). Each case is the median of 7, two sessions on an idle GPU:
+
+| Shape | halves alone | one queue, ordered | one queue, 2 command buffers, no barrier between | two queues | two queues / ordered |
+|---|---|---|---|---|---|
+| narrow (1 group per dispatch) | 10.8 + 10.9 ms | 21.8-23.6 | 11.1-12.0 | 24.1-34.2 | **1.10-1.45** |
+| small (16 groups) | 11.0 + 11.0 | 21.8-22.0 | 11.2-11.6 | 26.6-28.0 | **1.21-1.29** |
+| wide (4096 groups) | 19.0 + 19.0 | 37.7-37.8 | 36.5 | 36.4-36.5 | 0.96-0.97 |
+| wide beside narrow | 19.0 + 10.4 | 29.2 | 19.4 | 18.6 | **0.64** |
+
+- **Two Metal queues do not overlap latency-bound work on an M4 Max: they are slower than one
+  ordered queue** (the GPU appears to time-slice the queues). They overlap a narrow chain beside a
+  wide one well (0.64), and nothing when both fill the GPU.
+- **Within one queue, command buffers with no barrier between them overlap almost perfectly**
+  (narrow 0.51 of ordered, wide beside narrow 0.66). Metal 4 orders nothing between command
+  buffers by itself. The backend orders them with its start-of-command-buffer queue barrier
+  (`start_barrier`, `METAL_CB_START_BARRIER`) and the queue barrier in every `barrier`.
+- Vulkan's two-queue ratio (`dispbench.rs`) was 0.48-0.58; on Apple the queue split is the wrong
+  tool for narrow work.
+
+### 5.4 What stage 0 decides
+
+1. **Stage 2 (recording ahead on the compute queues) is not worth building now.** Its ceiling here
+   is about 1.5%, because the compute queues' waits are not on the critical path. It is feasible (the
+   probe found no dependent reads), so it stays in the plan for scenes where the graphics CP does
+   block on the compute queues (the Outpost Passage chain of the earlier perf notes) and should be
+   re-measured there first.
+2. **Stage 1's lever is the GPU, and on Metal it should not be a second queue.** The graphics CP
+   waits about 11.6 ms per flip for the GPU, and the GPU runs every batch in series with ~10 ms of
+   compute-ring work per flip. On Apple, overlap comes from **dropping barriers between
+   independent work on the one queue**, not from a second queue (5.3). The Metal form of stage 1
+   becomes precise ordering on one queue:
+   - a compute batch with no unfinished dependency starts without the start-of-command-buffer
+     queue barrier;
+   - the barriers inside the graphics batches that follow order only after the work they depend
+     on, which needs `MTLFence`s or events between producer and consumer encoders instead of
+     queue barriers ordering after *all* earlier work.
+
+   That is a backend change (`barrier` in `gpu.rs`) on top of the same dependency rule (2.4), so
+   the rule and its census are still the first step. A second queue stays an option only for
+   wide-beside-narrow pairs.
+3. **First measurement for the one-queue form:** `METAL_CB_START_BARRIER=0` (existing switch,
+   unsafe) as an upper bound for overlap at command-buffer starts alone; see 5.5.
+
+### 5.5 Dropping the start-of-command-buffer barrier
+
+`METAL_CB_START_BARRIER=0` (existing switch, unsafe), from the test home's start spot (a second
+spot, about 23.2 fps). Interleaved runs:
+
+| Run | fps |
+|---|---|
+| baseline (w3, ref_a, ref_b, b6, b7) | 23.2, 23.3, 23.2, 23.2, 23.2 |
+| `METAL_CB_START_BARRIER=0` (nsb1, nsb2) | 23.3, 22.8 |
+
+No gain. The barriers inside each batch (every `barrier` also encodes a queue barrier after all
+earlier work) keep consecutive command buffers in series anyway. The one-queue form of stage 1
+therefore needs the producer/consumer ordering of 5.4 item 2 (fences or events in place of queue
+barriers), not only a relaxed start. Its first step is an unsafe bound with the same shape: queue
+barriers turned into encoder-only barriers for batches of the compute rings, measured with the
+timeline to see how much of the graphics CP's ~11.6 ms of GPU waiting per flip it takes away.
+
+### 5.6 Seen during the runs (baseline build, no switches)
+
+- **A freeze**: run `~/.cache/PriSm5/linux-runs/20261211-004300-9589`, no flip after flip 2022
+  (freeze-watch report `freeze-2022/`). The graphics CP was in `WaitUntilSafeForRendering`
+  (display buffer 1 displayed or queued, 4 submissions pending). Every compute ring 0x20-0x50 was
+  in WAIT_REG_MEM on `[0x7041757e20] == 0x7e5` (func 3), whose value was 0x7e3, last written by
+  the graphics queue.
+- **A tinted picture**: run `~/.cache/PriSm5/linux-runs/20261211-010154-16258`, from gameplay
+  start to the end of the run, the blue channel near 0 (yellow-green picture), the runs before and
+  after it clean.

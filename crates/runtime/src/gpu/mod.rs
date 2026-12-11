@@ -3600,6 +3600,7 @@ pub fn reset_profile() {
     exec::reset_pre_window();
     exec::reset_import_window();
     xwait::reset();
+    xwait::critpath_reset();
     census::reset();
     smalltrack::reset();
     RUN_AHEAD.lock().clear();
@@ -3686,6 +3687,7 @@ pub fn profile_report() -> String {
     s.push_str(&exec::import_window_line());
     s.push_str(&crate::mem::host_calls_line());
     s.push_str(&xwait::status());
+    s.push_str(&xwait::critpath_status());
     if census::on() {
         s.push_str(&census::status());
     }

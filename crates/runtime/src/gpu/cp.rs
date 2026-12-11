@@ -7794,12 +7794,17 @@ impl Cp {
         // promise, a latched CP write or a GPU-performed write seen
         // (`wake_label`).
         let gpu_label = last_write(a).is_some_and(|(q, _, _)| q.starts_with("gpu-"));
-        let probe = super::xwait::on() && self.name == "gpu-gfx";
+        let probe = super::xwait::probes(&self.name);
         if probe {
             if let Some((q, _, _)) = last_write(a) {
-                super::xwait::wait_start(&q);
+                super::xwait::wait_start(&self.name, &q);
             }
         }
+        // (`DS_CRITPATH`: where the awaited write was as the wait began.)
+        let chain = super::xwait::critpath_on().then(|| {
+            let by = last_write(a).map(|w| w.0).unwrap_or_else(|| "cpu".into());
+            super::xwait::chain_begin(&self.name, &by, super::exec::label_unsubmitted(a))
+        });
         // An equality wait whose counter moves past its value while this queue waits passes too
         // (`counter_passed`, checked again whenever the label write history gains a value,
         // `LABEL_WRITES_GEN`; the first poll checks once, for history added since the check
@@ -7855,7 +7860,10 @@ impl Cp {
         }
         {
             let by = last_write(a).map(|w| w.0).unwrap_or_else(|| "cpu".into());
-            tw.end(&self.name, || format!("wait: label {a:#x} (written by {by})"));
+            tw.end(&self.name, || match chain {
+                Some(c) => format!("wait: label {a:#x} (written by {by}; {})", super::xwait::class_name(c)),
+                None => format!("wait: label {a:#x} (written by {by})"),
+            });
             let mut g = WAIT_STATS.lock();
             let e = g.get_or_insert_with(HashMap::new).entry((self.name.clone(), by)).or_default();
             e.0 += 1;
@@ -7899,6 +7907,10 @@ impl Cp {
             }
         }
         self.last_wait_gpu = kind == b'P' || kind == b'L';
+        if chain.is_some() {
+            let made = (kind == b'P').then(|| PROMISES.lock().as_ref().and_then(|m| m.get(&a).map(|p| p.4))).flatten();
+            super::xwait::chain_end(&self.name, made);
+        }
         long_wait(&self.name, a, wide, func, mask, reference, at, t0, kind);
         match r {
             Flow::Stop => Flow::Stop,
