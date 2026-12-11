@@ -177,6 +177,22 @@ pub fn note_dispatch(p: &Prepared, groups: [u32; 3], queue: &str) -> Option<(u64
     let r = roles(p)?;
     let Some(Resolved::Buffer(dst)) = p.found.resources.get(r.dst) else { return None };
     let bytes = (groups[0] as u64 * 64).min(dst.num_records as u64) * 4;
+    if super::record_opts::copy_ring() {
+        // The ring is diagnostics only: a recorder that finds it busy leaves this copy out of it
+        // rather than wait, and the queue's name is this thread's, made once.
+        thread_local! {
+            static NAME: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+        }
+        if let Some(mut g) = RECENT_COPIES.try_lock() {
+            let name = NAME.with(|n| n.borrow_mut().get_or_insert_with(|| Arc::from(queue)).clone());
+            let name = if &*name == queue { name } else { Arc::from(queue) };
+            if g.len() >= 512 {
+                g.pop_front();
+            }
+            g.push_back((name, dst.base, bytes, super::FRAMES.load(Ordering::Relaxed)));
+        }
+        return Some((dst.base, bytes));
+    }
     let mut g = RECENT_COPIES.lock();
     if g.len() >= 512 {
         g.pop_front();

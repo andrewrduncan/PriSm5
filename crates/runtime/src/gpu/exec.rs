@@ -8492,8 +8492,29 @@ impl GpuPages {
         (n != 0 && lo < hi).then(|| ((lo - GPU_PAGES_LO) >> 12, (hi - 1 - GPU_PAGES_LO) >> 12))
     }
 
+    /// Pages p0..=p1 as (word index, mask of its pages in the range).
+    fn word_masks(p0: u64, p1: u64) -> impl Iterator<Item = (usize, u64)> {
+        let (w0, w1) = (p0 >> 6, p1 >> 6);
+        (w0..=w1).map(move |w| {
+            let lo = if w == w0 { p0 & 63 } else { 0 };
+            let hi = if w == w1 { p1 & 63 } else { 63 };
+            (w as usize, (u64::MAX >> (63 - hi)) & (u64::MAX << lo))
+        })
+    }
+
     fn mark(&self, a: u64, n: u64) {
         let Some((p0, p1)) = Self::pages(a, n) else { return };
+        if super::record_opts::page_words() {
+            // A word of 64 pages at a time (the culls' 112 MiB outputs were 28,672 page steps in
+            // every dispatch that wrote them): the same bits set, each changed word with Release.
+            for (w, m) in Self::word_masks(p0, p1) {
+                let w = &self.0[w];
+                if w.load(Ordering::Relaxed) & m != m {
+                    w.fetch_or(m, Ordering::Release);
+                }
+            }
+            return;
+        }
         for p in p0..=p1 {
             let bit = 1u64 << (p & 63);
             let w = &self.0[(p >> 6) as usize];
@@ -8505,7 +8526,32 @@ impl GpuPages {
 
     fn any(&self, a: u64, n: u64) -> bool {
         let Some((p0, p1)) = Self::pages(a, n) else { return false };
+        if super::record_opts::page_words() {
+            return Self::word_masks(p0, p1).any(|(w, m)| self.0[w].load(Ordering::Acquire) & m != 0);
+        }
         (p0..=p1).any(|p| self.0[(p >> 6) as usize].load(Ordering::Acquire) & (1u64 << (p & 63)) != 0)
+    }
+}
+#[cfg(test)]
+mod gpu_pages_words_tests {
+    use super::GpuPages;
+    #[test]
+    fn word_masks_cover_exactly_the_pages() {
+        for (p0, p1) in [(0u64, 0u64), (0, 63), (0, 64), (5, 5), (5, 70), (63, 64), (64, 127), (3, 300), (130, 191)] {
+            let mut want = std::collections::BTreeSet::new();
+            for p in p0..=p1 {
+                want.insert(p);
+            }
+            let mut got = std::collections::BTreeSet::new();
+            for (w, m) in GpuPages::word_masks(p0, p1) {
+                for b in 0..64 {
+                    if m & (1 << b) != 0 {
+                        got.insert(w as u64 * 64 + b);
+                    }
+                }
+            }
+            assert_eq!(want, got, "{p0}..={p1}");
+        }
     }
 }
 static INFLIGHT_SPAN: SpanMarks = SpanMarks::new();

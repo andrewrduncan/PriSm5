@@ -940,6 +940,11 @@ fn repaged(addr: u64, size: u64) {
 
 /// Takes the ranges whose pages changed since the last call ([start, end)).
 pub fn take_repaged() -> Vec<(u64, u64)> {
+    // `DS_REC_REPAGED_LOAD=1`: a plain load first (every recorder's span lookup asks; the swap
+    // wrote the shared flag's cache line each time, almost always false).
+    if crate::gpu::record_opts::repaged_load() && !REPAGED_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
     if !REPAGED_PENDING.swap(false, std::sync::atomic::Ordering::Acquire) {
         return Vec::new();
     }
