@@ -238,6 +238,13 @@ fn layers_reached(meta: u64, per: u64, layers: u32, b: u64, e: u64, fill: bool) 
 /// The word of a metadata block whose first dwords `words` hold one byte value throughout, as
 /// a fast clear leaves it (DCC codes 00, 40, 80, C0, 10, 20 and FF; HTILE 0 and all ones);
 /// None: other data (`Exec::record_fast_clears`, CP DMA fills).
+/// The word of an HTILE block whose first dwords `words` all hold it: HTILE states are whole
+/// words (`htile_clears`; Astro Bot's depth clears fill 0xfffffff0), not byte codes.
+pub fn uniform_htile(words: &[u32]) -> Option<u32> {
+    let first = *words.first()?;
+    words.iter().all(|&w| w == first).then_some(first)
+}
+
 pub fn uniform_word(words: &[u32]) -> Option<u32> {
     let first = *words.first()?;
     (first.to_le_bytes().iter().all(|&x| x == first as u8) && words.iter().all(|&w| w == first)).then_some(first)
@@ -1196,6 +1203,16 @@ pub fn has_stencil(f: hal::Format) -> bool {
 }
 
 /// All aspects of a format.
+/// What an HTILE word says was fast-cleared: (depth, stencil). ZMASK ([3:0]) 0 is a depth tile
+/// at DB_DEPTH_CLEAR in both layouts; a Z-only HTILE (`z_only`: STENCIL_INFO.TILE_STENCIL_DISABLE,
+/// [17:4] min and [31:18] max Z) holds no stencil state, so its clears leave stencil as it is
+/// (Astro Bot fills 0xfffffff0: depth cleared, the range at its top); with stencil, a word of 0
+/// is both cleared. Any other ZMASK is data in the depth itself (all ones: expanded).
+pub fn htile_clears(v: u32, z_only: bool) -> (bool, bool) {
+    let depth = v & 0xF == 0;
+    (depth, !z_only && v == 0)
+}
+
 pub fn aspects(f: hal::Format) -> hal::Aspects {
     f.aspects()
 }
@@ -6557,7 +6574,12 @@ impl Images {
             self.pending_change += 1;
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-            let (Some(img), Some(&(_, clear))) = (self.map.get(k), self.meta_of.get(&meta)) else { continue };
+            let (Some(img), Some(&(_, clear))) = (self.map.get(k), self.meta_of.get(&meta)) else {
+                if trace_clears() {
+                    crate::info!("trace clears: {:#x} take: image {} metadata {meta:#x} bound {}: dropped", k.base, self.map.contains_key(k), self.meta_of.contains_key(&meta));
+                }
+                continue;
+            };
             if out.iter().any(|c: &FastClear| c.key == *k) {
                 continue;
             }
@@ -9156,4 +9178,28 @@ fn trace_reupload(t: &Tsharp, why: &str, frame: u64, parts: usize, gpu_parts: bo
         return;
     }
     crate::info!("reupload trace: {:#x} {}x{} frame {frame}: {why}, {parts} part(s), gpu parts {gpu_parts}", t.base, t.width, t.height);
+}
+
+#[cfg(test)]
+mod htile_tests {
+    use super::htile_clears;
+    #[test]
+    fn htile_clear_words_by_layout() {
+        // Z-only: ZMASK 0 with the range at its top (a clear to 1.0), stencil untouched.
+        assert_eq!(htile_clears(0xffff_fff0, true), (true, false));
+        assert_eq!(htile_clears(0, true), (true, false));
+        // Expanded or compressed depth: no clear.
+        assert_eq!(htile_clears(u32::MAX, true), (false, false));
+        assert_eq!(htile_clears(0xffff_fff3, true), (false, false));
+        // Depth and stencil: 0 clears both; ZMASK 0 with stencil state clears depth only.
+        assert_eq!(htile_clears(0, false), (true, true));
+        assert_eq!(htile_clears(0x0000_0030, false), (true, false));
+        assert_eq!(htile_clears(u32::MAX, false), (false, false));
+        // Read back: one word throughout, not one byte.
+        assert_eq!(super::uniform_htile(&[0xffff_fff0; 16]), Some(0xffff_fff0));
+        assert_eq!(super::uniform_word(&[0xffff_fff0; 16]), None);
+        let mut w = [0xffff_fff0u32; 16];
+        w[9] = 0xffff_ffff;
+        assert_eq!(super::uniform_htile(&w), None);
+    }
 }
