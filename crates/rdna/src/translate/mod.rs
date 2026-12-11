@@ -964,6 +964,18 @@ pub fn loop_limit() -> u32 {
         n => n,
     }
 }
+/// Past this many blocks an invocation of a looping program also stops when
+/// another invocation has been stopped (the watchdog record's count, which the
+/// runtime clears after each batch), checking every [`WATCHDOG_JOIN_EVERY`]
+/// blocks. A pass whose every invocation loops (a list walk on a list with a
+/// cycle) otherwise runs each to `LOOP_LIMIT`: Astro Bot's 1920x1080 G-buffer
+/// pass, ~43,700 invocations stopped a draw, held the queue past the kernel's
+/// timeout (device lost) at 2^16 blocks each. The join only acts once some
+/// invocation of the batch has reached the full limit, so a sound long loop
+/// in a batch where nothing was stopped runs as before.
+pub const WATCHDOG_JOIN: u32 = 1 << 14;
+/// How often (in blocks) a long-looping invocation reads the record.
+pub const WATCHDOG_JOIN_EVERY: u32 = 1 << 12;
 /// Size of the watchdog binding in dwords (`LOOP_LIMIT`'s record).
 pub const WATCHDOG_DWORDS: u32 = WATCHDOG_SGPRS_AT + WATCHDOG_SGPRS;
 /// The first of the watchdog record's SGPR dwords.
@@ -5022,6 +5034,36 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
     Ok(())
 }
 
+/// The loop watchdog's join (see [`WATCHDOG_JOIN`]): `n` is this invocation's
+/// block count just stored; returns the count to compare with the limit (the
+/// limit itself once another invocation was stopped).
+fn watchdog_join(tr: &mut T, n: Word) -> R<Word> {
+    let (Some(wd), Some(ctr)) = (tr.watchdog, tr.loop_ctr) else { return Ok(n) };
+    if loop_limit() <= WATCHDOG_JOIN {
+        return Ok(n);
+    }
+    let bt = tr.t.bool_;
+    let u = tr.t.u32;
+    let kj = tr.u(WATCHDOG_JOIN);
+    let past = e(tr.b.u_greater_than_equal(bt, None, n, kj))?;
+    let mask = tr.u(WATCHDOG_JOIN_EVERY - 1);
+    let low = e(tr.b.bitwise_and(u, None, n, mask))?;
+    let z = tr.u(0);
+    let tick = e(tr.b.i_equal(bt, None, low, z))?;
+    let check = e(tr.b.logical_and(bt, None, past, tick))?;
+    tr.guarded(check, &mut |tr| {
+        let z = tr.u(0);
+        let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, z]))?;
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let v = e(tr.b.atomic_load(tr.t.u32, None, p, scope, z))?;
+        let stopped = e(tr.b.i_not_equal(tr.t.bool_, None, v, z))?;
+        let lim = tr.u(loop_limit());
+        let m = e(tr.b.select(tr.t.u32, None, stopped, lim, n))?;
+        ok(tr.b.store(ctr, m, None, []))
+    })?;
+    e(tr.b.load(u, None, ctr, None, []))
+}
+
 /// The loop with header `h` over blocks `lo..hi`: repeats while the next
 /// address is `h` (counted by the loop watchdog).
 fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
@@ -5043,6 +5085,7 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
         let one = tr.u(1);
         let n = e(tr.b.i_add(tr.t.u32, None, n, one))?;
         ok(tr.b.store(ctr, n, None, []))?;
+        let n = watchdog_join(tr, n)?;
         let lim = tr.u(loop_limit());
         let over = e(tr.b.u_greater_than_equal(bt, None, n, lim))?;
         // Stopped: no block runs any more (the record follows at the end).
@@ -5189,6 +5232,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
         let one = tr.u(1);
         let n = e(tr.b.i_add(tr.t.u32, None, n, one))?;
         ok(tr.b.store(ctr, n, None, []))?;
+        let n = watchdog_join(tr, n)?;
         let lim = tr.u(loop_limit());
         let over = e(tr.b.u_greater_than_equal(tr.t.bool_, None, n, lim))?;
         done = e(tr.b.logical_or(tr.t.bool_, None, done, over))?;
