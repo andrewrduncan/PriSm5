@@ -300,7 +300,52 @@ struct SaveParam {
 }
 
 fn memory_file(user: i32) -> PathBuf {
-    user_root(user, std::ptr::null()).join("sdmemory").join("memory.dat")
+    memory_slot_file(user, 0)
+}
+
+/// Save data memory slot `slot`'s file (slot 0: the one of the first API, `memory.dat`).
+fn memory_slot_file(user: i32, slot: u32) -> PathBuf {
+    let name = if slot == 0 { "memory.dat".to_string() } else { format!("memory{slot}.dat") };
+    user_root(user, std::ptr::null()).join("sdmemory").join(name)
+}
+
+/// Sizes save data memory slot `slot` to at least `size` bytes; returns the size it had (0: new).
+fn memory_setup(user: i32, slot: u32, size: u64) -> Result<u64, i32> {
+    let f = memory_slot_file(user, slot);
+    let _ = std::fs::create_dir_all(f.parent().unwrap());
+    let cur = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+    if cur < size {
+        let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&f).map_err(|_| ERR_INTERNAL)?;
+        file.set_len(size).map_err(|_| ERR_INTERNAL)?;
+    }
+    crate::info!("save data memory: user {user} slot {slot} size {size:#x} (had {cur:#x})");
+    Ok(cur)
+}
+
+/// Reads `size` bytes at `offset` of save data memory slot `slot` into guest `buf`.
+unsafe fn memory_read(user: i32, slot: u32, buf: *mut u8, size: u64, offset: i64) -> i32 {
+    use crate::platform::files::FileExt;
+    let f = match std::fs::File::open(memory_slot_file(user, slot)) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
+    let out = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
+    let _w = crate::platform::file_hooks::host_write(buf as u64, size);
+    out.fill(0);
+    let what = |done| format!("save data memory read [{:#x}+{size:#x}] into {:#x}", offset as u64 + done, buf as u64 + done);
+    if let Err(e) = crate::mem::kernel_read_at(&what, out, offset as u64, |buf, at| f.seek_read(buf, at)) {
+        crate::warn!("save data memory read failed: {e}");
+        return ERR_INTERNAL;
+    }
+    0
+}
+
+/// Writes `size` bytes of guest `buf` at `offset` of save data memory slot `slot`.
+unsafe fn memory_write(user: i32, slot: u32, buf: *const u8, size: u64, offset: i64) -> i32 {
+    use crate::platform::files::FileExt;
+    let path = memory_slot_file(user, slot);
+    if let Some(d) = path.parent() { backup_once(d); }
+    let f = match std::fs::OpenOptions::new().write(true).open(&path) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
+    let what = || format!("save data memory write [{offset:#x}+{size:#x}] from {:#x}", buf as u64);
+    if crate::mem::kernel_io(&what, buf as u64, size, false, || f.seek_write(unsafe { std::slice::from_raw_parts(buf, size as usize) }, offset as u64)).is_err() { return ERR_INTERNAL; }
+    0
 }
 
 sysv! {
@@ -438,27 +483,59 @@ sysv! {
         0
     }
     fn sceSaveDataSetupSaveDataMemory(user: i32, size: u64, param: *const u8) -> i32 {
-        let f = memory_file(user);
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let cur = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-        if cur < size {
-            let file = match std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&f) { Ok(x) => x, Err(_) => return ERR_INTERNAL };
-            if file.set_len(size).is_err() { return ERR_INTERNAL; }
-        }
-        crate::info!("sceSaveDataSetupSaveDataMemory user {user} size {size:#x}");
-        0
+        match memory_setup(user, 0, size) { Ok(_) => 0, Err(e) => e }
     }
     fn sceSaveDataGetSaveDataMemory(user: i32, buf: *mut u8, size: u64, offset: i64) -> i32 {
-        use crate::platform::files::FileExt;
-        let f = match std::fs::File::open(memory_file(user)) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
-        let out = std::slice::from_raw_parts_mut(buf, size as usize);
-        let _w = crate::platform::file_hooks::host_write(buf as u64, size);
-        out.fill(0);
-        let what = |done| format!("save data memory read [{:#x}+{size:#x}] into {:#x}", offset as u64 + done, buf as u64 + done);
-        if let Err(e) = crate::mem::kernel_read_at(&what, out, offset as u64, |buf, at| f.seek_read(buf, at)) {
-            crate::warn!("save data memory read failed: {e}");
-            return ERR_INTERNAL;
+        memory_read(user, 0, buf, size, offset)
+    }
+    // ---- The second save data memory API: slots, its arguments in structures.
+    // Setup2 {u32 option, i32 user @4, u64 memory_size @8, u64 icon_memory_size @16,
+    // param* @24, icon* @32, u32 slot @40, reserved} -> SetupResult {u64 existed_size, reserved};
+    // Get2 {i32 user, pad, MemoryData* @8, param* @16, icon* @24, u32 slot @32, reserved};
+    // Set2 {i32 user, pad, MemoryData* @8 (data_num of them), param* @16, icon* @24,
+    // u32 data_num @32, u32 slot @36, reserved}; MemoryData {buf*, u64 size @8, i64 offset @16,
+    // reserved} (64 bytes); Sync {i32 user, u32 slot @4, u32 option @8, reserved}. (The
+    // parameter and icon blocks are not kept: the files are the memory itself.)
+    fn sceSaveDataSetupSaveDataMemory2(setup: *const u8, result: *mut u8) -> i32 {
+        if setup.is_null() { return ERR_PARAMETER; }
+        let user = *(setup.add(4) as *const i32);
+        let size = *(setup.add(8) as *const u64);
+        let slot = *(setup.add(40) as *const u32);
+        match memory_setup(user, slot, size) {
+            Ok(had) => {
+                if !result.is_null() { *(result as *mut u64) = had; }
+                0
+            }
+            Err(e) => e,
         }
+    }
+    fn sceSaveDataGetSaveDataMemory2(get: *const u8) -> i32 {
+        if get.is_null() { return ERR_PARAMETER; }
+        let user = *(get as *const i32);
+        let data = *(get.add(8) as *const u64) as *const u8;
+        let slot = *(get.add(32) as *const u32);
+        if data.is_null() { return 0; }
+        let (buf, size, offset) = (*(data as *const u64) as *mut u8, *(data.add(8) as *const u64), *(data.add(16) as *const i64));
+        if buf.is_null() { return ERR_PARAMETER; }
+        memory_read(user, slot, buf, size, offset)
+    }
+    fn sceSaveDataSetSaveDataMemory2(set: *const u8) -> i32 {
+        if set.is_null() { return ERR_PARAMETER; }
+        let user = *(set as *const i32);
+        let data = *(set.add(8) as *const u64) as *const u8;
+        let count = *(set.add(32) as *const u32);
+        let slot = *(set.add(36) as *const u32);
+        for i in 0..count as usize {
+            let d = data.add(i * 64);
+            let (buf, size, offset) = (*(d as *const u64) as *const u8, *(d.add(8) as *const u64), *(d.add(16) as *const i64));
+            if buf.is_null() { return ERR_PARAMETER; }
+            let r = memory_write(user, slot, buf, size, offset);
+            if r != 0 { return r; }
+        }
+        0
+    }
+    fn sceSaveDataSyncSaveDataMemory(sync: *const u8) -> i32 {
+        // (Writes go to the file at once; the OS flushes it.)
         0
     }
     // ---- PS5: Mount3 {i32 user, pad, dir_name* @8, u64 blocks @16,
@@ -578,13 +655,7 @@ sysv! {
     }
 
     fn sceSaveDataSetSaveDataMemory(user: i32, buf: *const u8, size: u64, offset: i64) -> i32 {
-        use crate::platform::files::FileExt;
-        let path = memory_file(user);
-        if let Some(d) = path.parent() { backup_once(d); }
-        let f = match std::fs::OpenOptions::new().write(true).open(&path) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
-        let what = || format!("save data memory write [{offset:#x}+{size:#x}] from {:#x}", buf as u64);
-        if crate::mem::kernel_io(&what, buf as u64, size, false, || f.seek_write(std::slice::from_raw_parts(buf, size as usize), offset as u64)).is_err() { return ERR_INTERNAL; }
-        0
+        memory_write(user, 0, buf, size, offset)
     }
 }
 
@@ -600,7 +671,8 @@ pub fn register(r: &mut Registry) {
         sceSaveDataDelete, sceSaveDataSetupSaveDataMemory, sceSaveDataGetSaveDataMemory, sceSaveDataSetSaveDataMemory,
         sceSaveDataInitialize, sceSaveDataInitialize3, sceSaveDataTerminate, sceSaveDataMount3, sceSaveDataUmount2,
         sceSaveDataCreateTransactionResource, sceSaveDataDeleteTransactionResource, sceSaveDataPrepare, sceSaveDataCommit,
-        sceSaveDataGetMountInfo,
+        sceSaveDataGetMountInfo, sceSaveDataSetupSaveDataMemory2, sceSaveDataGetSaveDataMemory2,
+        sceSaveDataSetSaveDataMemory2, sceSaveDataSyncSaveDataMemory,
     ]);
     reg!(r, "libSceSaveDataDialog", [
         sceSaveDataDialogInitialize, sceSaveDataDialogTerminate, sceSaveDataDialogOpen, sceSaveDataDialogClose,
