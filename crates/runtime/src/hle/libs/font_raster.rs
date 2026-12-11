@@ -329,6 +329,17 @@ pub enum Unshaped {
     Complex,
 }
 
+/// A character's strong direction by Unicode block: Some(true) right to
+/// left, Some(false) left to right (letters), None for weak and neutral
+/// characters (digits, punctuation, spaces, marks).
+pub fn strong_direction(c: u32) -> Option<bool> {
+    if matches!(unshaped(c), Some(Unshaped::RightToLeft)) {
+        return Some(true);
+    }
+    let ch = char::from_u32(c)?;
+    ch.is_alphabetic().then_some(false)
+}
+
 pub fn unshaped(c: u32) -> Option<Unshaped> {
     match c {
         0x0590..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff => {
