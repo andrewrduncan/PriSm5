@@ -38,6 +38,7 @@ pub mod errno {
     pub const ENAMETOOLONG: i32 = 63;
     pub const ENOTEMPTY: i32 = 66;
     pub const ENOSYS: i32 = 78;
+    pub const EOVERFLOW: i32 = 84;
     pub const ECANCELED: i32 = 85;
 }
 

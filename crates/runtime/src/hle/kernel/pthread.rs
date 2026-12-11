@@ -220,6 +220,12 @@ sysv! {
     fn scePthreadAttrSetstackaddr(attr: *mut u64, addr: u64) -> i32 {
         match attr_ref(attr) { Some(a) => { a.stack_addr = addr; 0 } None => sce(EINVAL) }
     }
+    fn scePthreadAttrSetstack(attr: *mut u64, addr: u64, size: u64) -> i32 {
+        match attr_ref(attr) { Some(a) if addr != 0 && size != 0 => { a.stack_addr = addr; a.stack_size = size; 0 } _ => sce(EINVAL) }
+    }
+    fn scePthreadAttrGetstack(attr: *mut u64, addr: *mut u64, size: *mut u64) -> i32 {
+        match attr_ref(attr) { Some(a) if !addr.is_null() && !size.is_null() => { *addr = a.stack_addr; *size = a.stack_size; 0 } _ => sce(EINVAL) }
+    }
     fn scePthreadAttrSetdetachstate(attr: *mut u64, state: i32) -> i32 {
         match attr_ref(attr) { Some(a) => { a.detach = state; 0 } None => sce(EINVAL) }
     }
@@ -387,7 +393,7 @@ sysv! {
 pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
         scePthreadAttrInit, scePthreadAttrDestroy, scePthreadAttrSetstacksize, scePthreadAttrGetstacksize,
-        scePthreadAttrSetstackaddr, scePthreadAttrSetdetachstate, scePthreadAttrGetdetachstate,
+        scePthreadAttrSetstackaddr, scePthreadAttrSetstack, scePthreadAttrGetstack, scePthreadAttrSetdetachstate, scePthreadAttrGetdetachstate,
         scePthreadAttrSetschedpolicy, scePthreadAttrGetschedpolicy, scePthreadAttrSetschedparam,
         scePthreadAttrGetschedparam, scePthreadAttrSetinheritsched, scePthreadAttrSetaffinity,
         scePthreadAttrGetaffinity, scePthreadAttrSetguardsize, scePthreadAttrGet, scePthreadCreate,

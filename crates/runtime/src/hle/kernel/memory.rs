@@ -49,7 +49,11 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     let mut st = MEM.lock();
     let addr = match choose_addr(&st, hint, len, align, flags) {
         Ok(a) => a,
-        Err(e) => return sce(e),
+        Err(e) => {
+            let at = if flags & MAP_FIXED != 0 { st.find(hint).map(|v| format!("{:?} {:#x}+{:#x} '{}'", v.kind, v.start, v.size, v.name)) } else { None };
+            crate::warn!("map {kind:?} '{name}' {hint:#x}+{len:#x} flags {flags:#x} refused (errno {e}); at the address: {}", at.as_deref().unwrap_or("nothing"));
+            return sce(e);
+        }
     };
     match st.map(addr, len, kind, prot as u32, phys, 0, name) {
         Ok(a) => {
@@ -224,6 +228,11 @@ sysv! {
     fn sceKernelReserveVirtualRange(addr: *mut u64, len: u64, flags: i32, align: u64) -> i32 {
         map_common(addr, len, 0, flags, VmaKind::Reserved, 0, align, "reserved")
     }
+    /// Names a range for the console's memory tools; only logged here.
+    fn sceKernelSetVirtualRangeName(addr: u64, len: u64, name: *const u8) -> i32 {
+        crate::debug!("virtual range {addr:#x}+{len:#x} named '{}'", cstr(name));
+        0
+    }
     fn sceKernelQueryMemoryProtection(addr: u64, start: *mut u64, end: *mut u64, prot: *mut u32) -> i32 {
         let st = MEM.lock();
         match st.find(addr) {
@@ -305,7 +314,7 @@ pub fn register(r: &mut Registry) {
         sceKernelGetDirectMemoryType, sceKernelMapDirectMemory, sceKernelMapNamedDirectMemory,
         sceKernelMapFlexibleMemory, sceKernelMapNamedFlexibleMemory, sceKernelMapNamedSystemFlexibleMemory,
         sceKernelReleaseFlexibleMemory, sceKernelAvailableFlexibleMemorySize, sceKernelMunmap, sceKernelMprotect,
-        sceKernelMtypeprotect, sceKernelReserveVirtualRange, sceKernelQueryMemoryProtection, sceKernelVirtualQuery,
+        sceKernelMtypeprotect, sceKernelReserveVirtualRange, sceKernelSetVirtualRangeName, sceKernelQueryMemoryProtection, sceKernelVirtualQuery,
         sceKernelBatchMap, sceKernelBatchMap2, sceKernelMmap, mmap, munmap, mprotect, msync, madvise, getpagesize,
         sceKernelIsStack,
     ]);
