@@ -55,7 +55,216 @@ pub enum Prov {
     /// read: an entry of a table read at a run-time offset (e.g. a T# picked
     /// per light probe, or per material layer in a waterfall loop).
     Table(u32, u8),
+    /// A dword the shader computes from dwords resolved at draw time (`Expr`):
+    /// evaluated on the CPU when the draw is prepared.
+    Expr(Box<Expr>),
 }
+
+/// Most levels an `Expr` nests and most nodes it holds; deeper or larger
+/// values stay unknown.
+pub const EXPR_MAX_DEPTH: usize = 10;
+pub const EXPR_MAX_NODES: usize = 64;
+
+/// Binary operations of draw-time scalar expressions (the SALU semantics:
+/// shift counts take their low 5 bits, arithmetic wraps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    Shl,
+    Shr,
+    And,
+    Or,
+    Xor,
+    Add,
+    Mul,
+}
+
+/// Unsigned comparisons of `s_cmp_*_u32` (and the signed forms with a
+/// non-negative constant, which compare the same).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A draw-time scalar expression (closed language): what a shader computes
+/// from user data, constants and memory before it uses the result as part
+/// of a descriptor or as the offset of a table read (a vertex fetch whose
+/// buffer index and format come from a per-draw word, say). Evaluation
+/// (`Expr::eval`) is total: shifts and bitfields are clamped as on the
+/// hardware and arithmetic wraps; only a read can fail.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Expr {
+    /// A dword the analysis resolves directly: `Prov::User`, `Const` or `Mem`.
+    Leaf(Prov),
+    Bin(BinOp, Box<Expr>, Box<Expr>),
+    /// s_bfe_u32: bits [off, off + width) of the value, off = spec[4:0], width = spec[22:16]
+    /// (at most 32; 0 gives 0).
+    Bfe(Box<Expr>, Box<Expr>),
+    /// s_bfe_u64 of the pair (lo, hi): off = spec[5:0], width = spec[22:16] (at most 64);
+    /// the result's high half when `.3`.
+    Bfe64(Box<Expr>, Box<Expr>, Box<Expr>, bool),
+    /// s_cselect_b32 on the comparison of `.1` with the constant `.2`: `.3` when it holds,
+    /// else `.4`.
+    Select(CmpOp, Box<Expr>, u32, Box<Expr>, Box<Expr>),
+    /// The dword at pointer `.0` plus `.1` plus `.2` bytes (an s_load at a run-time offset).
+    Load(Ptr, u32, Box<Expr>),
+}
+
+/// What evaluating an `Expr` reads: its leaves and the dwords behind pointers.
+pub trait ExprEnv<'a> {
+    fn leaf(&mut self, p: &'a Prov) -> Option<u32>;
+    fn load(&mut self, ptr: &'a Ptr, offset: u32) -> Option<u32>;
+}
+
+impl Expr {
+    pub fn depth(&self) -> usize {
+        match self {
+            Expr::Leaf(_) => 1,
+            Expr::Bin(_, a, b) | Expr::Bfe(a, b) => 1 + a.depth().max(b.depth()),
+            Expr::Bfe64(a, b, c, _) => 1 + a.depth().max(b.depth()).max(c.depth()),
+            Expr::Select(_, a, _, b, c) => 1 + a.depth().max(b.depth()).max(c.depth()),
+            Expr::Load(_, _, a) => 1 + a.depth(),
+        }
+    }
+
+    pub fn nodes(&self) -> usize {
+        match self {
+            Expr::Leaf(_) => 1,
+            Expr::Bin(_, a, b) | Expr::Bfe(a, b) => 1 + a.nodes() + b.nodes(),
+            Expr::Bfe64(a, b, c, _) => 1 + a.nodes() + b.nodes() + c.nodes(),
+            Expr::Select(_, a, _, b, c) => 1 + a.nodes() + b.nodes() + c.nodes(),
+            Expr::Load(_, _, a) => 1 + a.nodes(),
+        }
+    }
+
+    /// Every leaf and loaded pointer (dependency walks: which user data a value uses).
+    pub fn visit<'a>(&'a self, f: &mut dyn FnMut(Option<&'a Prov>, Option<&'a Ptr>)) {
+        match self {
+            Expr::Leaf(p) => f(Some(p), None),
+            Expr::Bin(_, a, b) | Expr::Bfe(a, b) => {
+                a.visit(f);
+                b.visit(f);
+            }
+            Expr::Bfe64(a, b, c, _) | Expr::Select(_, a, _, b, c) => {
+                a.visit(f);
+                b.visit(f);
+                c.visit(f);
+            }
+            Expr::Load(p, _, a) => {
+                f(None, Some(p));
+                a.visit(f);
+            }
+        }
+    }
+
+    pub fn eval<'a>(&'a self, env: &mut dyn ExprEnv<'a>) -> Option<u32> {
+        Some(match self {
+            Expr::Leaf(p) => env.leaf(p)?,
+            Expr::Bin(op, a, b) => {
+                let (x, y) = (a.eval(env)?, b.eval(env)?);
+                match op {
+                    BinOp::Shl => x << (y & 31),
+                    BinOp::Shr => x >> (y & 31),
+                    BinOp::And => x & y,
+                    BinOp::Or => x | y,
+                    BinOp::Xor => x ^ y,
+                    BinOp::Add => x.wrapping_add(y),
+                    BinOp::Mul => x.wrapping_mul(y),
+                }
+            }
+            Expr::Bfe(v, spec) => {
+                let (v, spec) = (v.eval(env)? as u64, spec.eval(env)?);
+                let (off, w) = (spec & 31, ((spec >> 16) & 0x7F).min(32));
+                if w == 0 { 0 } else { ((v >> off) & ((1u64 << w) - 1)) as u32 }
+            }
+            Expr::Bfe64(lo, hi, spec, high) => {
+                let v = lo.eval(env)? as u64 | (hi.eval(env)? as u64) << 32;
+                let spec = spec.eval(env)?;
+                let (off, w) = (spec & 63, ((spec >> 16) & 0x7F).min(64));
+                let r = if w == 0 { 0 } else { (v >> off) & (u64::MAX >> (64 - w)) };
+                if *high { (r >> 32) as u32 } else { r as u32 }
+            }
+            Expr::Select(op, a, c, t, f) => {
+                let x = a.eval(env)?;
+                let holds = match op {
+                    CmpOp::Eq => x == *c,
+                    CmpOp::Ne => x != *c,
+                    CmpOp::Lt => x < *c,
+                    CmpOp::Le => x <= *c,
+                    CmpOp::Gt => x > *c,
+                    CmpOp::Ge => x >= *c,
+                };
+                if holds { t.eval(env)? } else { f.eval(env)? }
+            }
+            Expr::Load(p, bias, off) => {
+                let o = off.eval(env)?;
+                env.load(p, bias.wrapping_add(o))?
+            }
+        })
+    }
+}
+
+/// The expression a provenance stands for (None: no expression covers it).
+fn as_expr(p: &Prov) -> Option<Expr> {
+    match p {
+        Prov::User(_) | Prov::Const(_) | Prov::Mem(..) => Some(Expr::Leaf(p.clone())),
+        Prov::Expr(e) => Some((**e).clone()),
+        _ => None,
+    }
+}
+
+/// An expression as a provenance, unknown past the limits (and when it only
+/// uses constants: folded by the caller's constant rules instead).
+fn expr_prov(e: Expr) -> Prov {
+    if e.depth() > EXPR_MAX_DEPTH || e.nodes() > EXPR_MAX_NODES {
+        return Prov::Unknown;
+    }
+    // Constants only: the value itself.
+    struct Consts;
+    impl<'a> ExprEnv<'a> for Consts {
+        fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
+            if let Prov::Const(c) = p { Some(*c) } else { None }
+        }
+        fn load(&mut self, _: &'a Ptr, _: u32) -> Option<u32> {
+            None
+        }
+    }
+    match e.eval(&mut Consts) {
+        Some(c) => Prov::Const(c),
+        None => Prov::Expr(Box::new(e)),
+    }
+}
+
+/// A two-operand SALU result as an expression, when one operand is not a
+/// constant and both are expressions.
+fn sop2_expr(name: &str, a: &Prov, b: &Prov) -> Option<Expr> {
+    if matches!((a, b), (Prov::Const(_), Prov::Const(_))) {
+        return None;
+    }
+    let (x, y) = (as_expr(a)?, as_expr(b)?);
+    let bin = |op, x, y| Expr::Bin(op, Box::new(x), Box::new(y));
+    let shl_add = |n: u32, x, y| bin(BinOp::Add, bin(BinOp::Shl, x, Expr::Leaf(Prov::Const(n))), y);
+    Some(match name {
+        "s_lshl_b32" => bin(BinOp::Shl, x, y),
+        "s_lshr_b32" => bin(BinOp::Shr, x, y),
+        "s_and_b32" => bin(BinOp::And, x, y),
+        "s_or_b32" => bin(BinOp::Or, x, y),
+        "s_xor_b32" => bin(BinOp::Xor, x, y),
+        "s_add_u32" | "s_add_i32" => bin(BinOp::Add, x, y),
+        "s_mul_i32" => bin(BinOp::Mul, x, y),
+        "s_bfe_u32" => Expr::Bfe(Box::new(x), Box::new(y)),
+        "s_lshl1_add_u32" => shl_add(1, x, y),
+        "s_lshl2_add_u32" => shl_add(2, x, y),
+        "s_lshl3_add_u32" => shl_add(3, x, y),
+        "s_lshl4_add_u32" => shl_add(4, x, y),
+        _ => return None,
+    })
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResKind {
@@ -182,6 +391,9 @@ struct State {
     s: Vec<Prov>,
     /// SGPR values spilled into VGPR lanes (v_writelane with constant lanes).
     lanes: Vec<((u16, u32), Prov)>,
+    /// SCC as the comparison of an expression with a constant (`s_cmp_*`), for
+    /// `s_cselect_b32`; None when unknown.
+    scc: Option<(CmpOp, Expr, u32)>,
 }
 
 impl State {
@@ -196,6 +408,10 @@ impl State {
         }
         let before = self.lanes.len();
         self.lanes.retain(|(k, v)| o.lanes.iter().any(|(k2, v2)| k2 == k && v2 == v));
+        if self.scc.is_some() && self.scc != o.scc {
+            self.scc = None;
+            changed = true;
+        }
         changed || self.lanes.len() != before
     }
     fn get(&self, r: u16) -> Prov {
@@ -312,6 +528,15 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
                 walk_ptr(ptr, refs);
             }
             Prov::PtrLo(ptr, _) | Prov::PtrHi(ptr, _) => walk_ptr(ptr, refs),
+            // A draw-time value: the loads its leaves and pointers come from feed a descriptor.
+            Prov::Expr(e) => e.visit(&mut |leaf, ptr| {
+                if let Some(l) = leaf {
+                    walk_prov(l, refs);
+                }
+                if let Some(p) = ptr {
+                    walk_ptr(p, refs);
+                }
+            }),
             _ => {}
         }
     }
@@ -335,7 +560,7 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new() };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -455,7 +680,51 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
         return;
     }
     let name = ins.base_name().unwrap_or("");
+    // SCC: kept by the moves and selects, set by comparisons with a constant
+    // (below), unknown after any other scalar ALU instruction.
+    let scc = if matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc) {
+        let keep = matches!(name, "s_mov_b32" | "s_mov_b64" | "s_cselect_b32" | "s_cselect_b64" | "s_movk_i32" | "s_cmovk_i32" | "s_cmov_b32" | "s_cmov_b64");
+        let prev = st.scc.take();
+        if keep {
+            st.scc = prev.clone();
+        }
+        prev
+    } else {
+        st.scc.clone()
+    };
     match ins.enc {
+        Enc::Sopc => {
+            let cmp = match name.trim_end_matches("_u32").trim_end_matches("_i32") {
+                "s_cmp_eq" => Some(CmpOp::Eq),
+                "s_cmp_lg" => Some(CmpOp::Ne),
+                "s_cmp_lt" => Some(CmpOp::Lt),
+                "s_cmp_le" => Some(CmpOp::Le),
+                "s_cmp_gt" => Some(CmpOp::Gt),
+                "s_cmp_ge" => Some(CmpOp::Ge),
+                _ => None,
+            };
+            let signed = name.ends_with("_i32");
+            let (a, b) = (src_operand(st, ins, ins.ssrc0()), src_operand(st, ins, ins.ssrc1()));
+            // The constant on the right (the operands swapped and the comparison mirrored).
+            let mirror = |c: CmpOp| match c {
+                CmpOp::Lt => CmpOp::Gt,
+                CmpOp::Gt => CmpOp::Lt,
+                CmpOp::Le => CmpOp::Ge,
+                CmpOp::Ge => CmpOp::Le,
+                o => o,
+            };
+            st.scc = match (cmp, &a, &b) {
+                (Some(_), Prov::Const(_), Prov::Const(_)) => None,
+                (Some(c), _, Prov::Const(k)) => as_expr(&a).map(|e| (c, e, *k)),
+                (Some(c), Prov::Const(k), _) => as_expr(&b).map(|e| (mirror(c), e, *k)),
+                _ => None,
+            };
+            // A signed comparison agrees with the unsigned one only for a non-negative constant
+            // (equality always does).
+            if signed && st.scc.as_ref().is_some_and(|(c, _, k)| !matches!(c, CmpOp::Eq | CmpOp::Ne) && (*k as i32) < 0) {
+                st.scc = None;
+            }
+        }
         Enc::Sop1 => {
             let d = ins.sdst();
             let s = ins.ssrc0();
@@ -504,7 +773,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                     Some((p, bias)) => Prov::PtrLo(p, bias.wrapping_add(*c)),
                     None => match a {
                         Prov::Const(x) => Prov::Const(x.wrapping_add(*c)),
-                        _ => Prov::Unknown,
+                        _ => sop2_expr(name, &a, &b).map_or(Prov::Unknown, expr_prov),
                     },
                 },
                 // The same with the constant first: s_getpc_b64 s[4:5];
@@ -545,8 +814,32 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                 ("s_pack_ll_b32_b16", Prov::Const(x), Prov::Const(y)) => Prov::Const((x & 0xFFFF) | (y << 16)),
                 // s_and_b32 hi, ptr_hi, 0xffff (address masking keeps the pointer)
                 ("s_and_b32", Prov::PtrHi(p, bias), Prov::Const(0xFFFF)) => Prov::PtrHi(p.clone(), *bias),
-                _ => Prov::Unknown,
+                // s_cselect_b32 on a comparison with a constant (or the same value either way).
+                ("s_cselect_b32", _, _) if a == b && a != Prov::Unknown => a.clone(),
+                ("s_cselect_b32", _, _) => match (&scc, as_expr(&a), as_expr(&b)) {
+                    (Some((c, x, k)), Some(t), Some(f)) => expr_prov(Expr::Select(*c, Box::new(x.clone()), *k, Box::new(t), Box::new(f))),
+                    _ => Prov::Unknown,
+                },
+                _ => sop2_expr(name, &a, &b).map_or(Prov::Unknown, expr_prov),
             };
+            if name == "s_bfe_u64" {
+                // A 64-bit field of a register pair at an offset and width computed at draw time.
+                let s0 = ins.ssrc0();
+                let hi = if s0 < 128 { st.get(s0 + 1) } else if let Prov::Const(c) = a { Prov::Const(if (c as i32) < 0 { u32::MAX } else { 0 }) } else { Prov::Unknown };
+                let parts = (as_expr(&a), as_expr(&hi), as_expr(&b));
+                match parts {
+                    (Some(lo), Some(hi), Some(spec)) => {
+                        let half = |h| expr_prov(Expr::Bfe64(Box::new(lo.clone()), Box::new(hi.clone()), Box::new(spec.clone()), h));
+                        st.set(d, half(false));
+                        st.set(d + 1, half(true));
+                    }
+                    _ => {
+                        st.set(d, Prov::Unknown);
+                        st.set(d + 1, Prov::Unknown);
+                    }
+                }
+                return;
+            }
             st.set(d, result);
             if writes_pair(name) {
                 st.set(d + 1, Prov::Unknown);
@@ -589,6 +882,9 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                     _ => None,
                 }
             };
+            // A run-time offset the analysis computes (draw-time expression): what the load
+            // reads is known when the draw is prepared.
+            let off_expr = if off.is_none() && soff != crate::OP_NULL { as_expr(&st.get(soff)) } else { None };
             if name.starts_with("s_load") {
                 match (st.ptr(ins.smem_sbase()), off) {
                     (Some((p, bias)), Some(o)) if !force.contains(&ins.pc) => {
@@ -620,6 +916,11 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                             plan.table_loads.insert(ins.pc, vec![Prov::PtrLo(p.clone(), at), Prov::PtrHi(p, at)]);
                             for k in 0..n {
                                 st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
+                            }
+                        } else if let Some(e) = off_expr.filter(|_| !force.contains(&ins.pc)) {
+                            let at = bias.wrapping_add(ins.smem_offset() as u32);
+                            for k in 0..n {
+                                st.set(d + k as u16, expr_prov(Expr::Load(p.clone(), at.wrapping_add(4 * k), Box::new(e.clone()))));
                             }
                         } else {
                             for k in 0..n {
@@ -765,4 +1066,176 @@ mod tests {
         assert_eq!(gpu.resources[r].extent, Some(0x14));
         assert!(!gpu.inst_load.contains_key(&code[1].pc));
     }
+
+    /// Opcode of `name` in one of the decoder's tables (test encoding).
+    fn op_of(t: crate::tables::Table, name: &str) -> u32 {
+        t.iter().find(|(_, n)| *n == name).unwrap_or_else(|| panic!("{name}")).0 as u32
+    }
+    fn sop2(name: &str, d: u32, a: u32, b: u32) -> u32 {
+        0x8000_0000 | op_of(crate::tables::SOP2, name) << 23 | d << 16 | b << 8 | a
+    }
+    fn sop1(name: &str, d: u32, a: u32) -> u32 {
+        0xbe80_0000 | d << 16 | op_of(crate::tables::SOP1, name) << 8 | a
+    }
+    fn sopc(name: &str, a: u32, b: u32) -> u32 {
+        0xbf00_0000 | op_of(crate::tables::SOPC, name) << 16 | b << 8 | a
+    }
+    /// s_load_dword(xN) s[d..], s[base:base+1], offset [+ soffset SGPR].
+    fn smem(name: &str, d: u32, base: u32, soffset: Option<u32>, offset: u32) -> [u32; 2] {
+        [0xf400_0000 | op_of(crate::tables::SMEM, name) << 18 | d << 6 | base >> 1, soffset.unwrap_or(125) << 25 | offset]
+    }
+    const LIT: u32 = 255;
+
+    /// A vertex fetch whose buffer and format come from a per-draw word (the pattern of a
+    /// final-output pass): format word w = mem[user ptr s[0:1]]; the V# is entry
+    /// ((w << 4) & 0x1f0) of the table at s[2:3], read at that run-time offset; its dword 3
+    /// is patched with fields of w (a bitfield of a constant pair at an offset computed from
+    /// w) unless w's bits [13:7] are zero.
+    fn fetch_program() -> Vec<u32> {
+        let mut w = Vec::new();
+        w.extend(smem("s_load_dword", 16, 0, None, 0));
+        w.push(0xbf8c_c07f); // s_waitcnt lgkmcnt(0)
+        w.push(sop2("s_lshl_b32", 17, 16, 128 + 4));
+        w.extend([sop2("s_and_b32", 17, 17, LIT), 0x1f0]);
+        w.extend(smem("s_load_dwordx4", 4, 2, Some(17), 0));
+        w.extend([sop2("s_bfe_u32", 18, 16, LIT), 0x0007_0007]);
+        w.push(sop2("s_lshl_b32", 19, 18, 128 + 12));
+        w.extend([sop2("s_bfe_u32", 20, 16, LIT), 0x0002_0005]);
+        w.extend([sop2("s_lshl4_add_u32", 20, 20, LIT), 0x000c_0000]);
+        w.extend([sop1("s_mov_b32", 8, LIT), 0x022c_0204]);
+        w.extend([sop1("s_mov_b32", 9, LIT), 0x0fac_03ac]);
+        w.push(sop2("s_bfe_u64", 14, 8, 20));
+        w.push(0xbf8c_c07f);
+        w.extend([sop2("s_and_b32", 21, 7, LIT), 0xfff8_0000]);
+        w.push(sop2("s_or_b32", 21, 21, 19));
+        w.push(sop2("s_or_b32", 21, 21, 14));
+        w.push(sopc("s_cmp_eq_u32", 18, 128));
+        w.push(sop2("s_cselect_b32", 7, 7, 21));
+        // buffer_load_format_xyzw v[1:4], v0, s[4:7], 0 idxen
+        w.extend([0xe00c_2000, 0x8001_0100]);
+        w.push(0xbf81_0000); // s_endpgm
+        w
+    }
+
+    /// Guest memory for `Expr::eval`: user data and a few dwords.
+    struct Mem<'m> {
+        user: &'m [u32],
+        mem: &'m HashMap<u64, u32>,
+    }
+    impl Mem<'_> {
+        fn ptr(&self, p: &Ptr) -> Option<u64> {
+            match p {
+                Ptr::User(i) => Some(*self.user.get(*i as usize)? as u64 | (*self.user.get(*i as usize + 1)? as u64) << 32),
+                Ptr::Mem(inner, off) => {
+                    let b = self.ptr(inner)? + *off as u64;
+                    Some(*self.mem.get(&b)? as u64 | (*self.mem.get(&(b + 4))? as u64) << 32)
+                }
+                Ptr::Pc(_) => None,
+            }
+        }
+    }
+    impl<'a> ExprEnv<'a> for Mem<'_> {
+        fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
+            match p {
+                Prov::User(i) => self.user.get(*i as usize).copied(),
+                Prov::Const(c) => Some(*c),
+                Prov::Mem(ptr, off) => self.mem.get(&(self.ptr(ptr)? + *off as u64)).copied(),
+                _ => None,
+            }
+        }
+        fn load(&mut self, ptr: &'a Ptr, offset: u32) -> Option<u32> {
+            self.mem.get(&(self.ptr(ptr)? + offset as u64)).copied()
+        }
+    }
+
+    /// The draw-time expressions of `fetch_program`: the table entry picked by the format
+    /// word (the index) and its dword 3 patched or kept (the format), checked against the
+    /// shader's arithmetic done directly, for words that patch and words that keep it.
+    #[test]
+    fn descriptor_from_a_per_draw_word() {
+        let code = crate::decode_program(&fetch_program()).unwrap();
+        assert_eq!(code[4].name(), Some("s_load_dwordx4"));
+        assert_eq!(code[11].name(), Some("s_bfe_u64"));
+        let plan = analyze(&code, 4, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let buf = plan.resources.iter().find(|r| r.kind == ResKind::Buffer).unwrap();
+        assert!(buf.dwords.iter().all(|d| matches!(d, Prov::Expr(_))), "{:?}", buf.dwords);
+        // The table read at the run-time offset stays bound for the shader's own load.
+        assert!(plan.resources.iter().any(|r| r.kind == ResKind::Global && r.dwords[0] == Prov::PtrLo(Ptr::User(2), 0)));
+        // The format word feeds a descriptor: not a data-only load.
+        let fmt = plan.loads.iter().position(|l| l.ptr == Ptr::User(0) && l.offset == 0).unwrap();
+        assert!(!plan.load_data[fmt]);
+        for e in buf.dwords.iter().filter_map(|d| if let Prov::Expr(e) = d { Some(e) } else { None }) {
+            assert!(e.depth() <= EXPR_MAX_DEPTH && e.nodes() <= EXPR_MAX_NODES);
+        }
+        let (fmt_at, table) = (0x1_0000_1000u64, 0x1_0000_2000u64);
+        let user = [fmt_at as u32, (fmt_at >> 32) as u32, table as u32, (table >> 32) as u32];
+        for word in [0u32, 0x13, 0x3f_ff, 0x80 | 0x20 | 0x5, 0x1f_80, 0xffff_ffff] {
+            let mut mem = HashMap::default();
+            mem.insert(fmt_at, word);
+            for e in 0..32u64 {
+                for k in 0..4u64 {
+                    mem.insert(table + 16 * e + 4 * k, (0x1000 * e + k) as u32 | if k == 3 { 0xabc8_0000 } else { 0 });
+                }
+            }
+            // The shader's arithmetic.
+            let entry = ((word << 4) & 0x1f0) as u64;
+            let v: Vec<u32> = (0..4).map(|k| mem[&(table + entry + 4 * k)]).collect();
+            let s18 = (word >> 7) & 0x7f;
+            let spec = (((word >> 5) & 3) << 4).wrapping_add(0xc_0000);
+            let pair = 0x0fac_03ac_022c_0204u64;
+            let (off, width) = (spec & 63, ((spec >> 16) & 0x7f).min(64));
+            let s14 = if width == 0 { 0 } else { ((pair >> off) & (u64::MAX >> (64 - width))) as u32 };
+            let patched = (v[3] & 0xfff8_0000) | (s18 << 12) | s14;
+            let want = [v[0], v[1], v[2], if s18 == 0 { v[3] } else { patched }];
+            let mut env = Mem { user: &user, mem: &mem };
+            let got: Vec<u32> = buf.dwords.iter().map(|d| if let Prov::Expr(e) = d { e.eval(&mut env).unwrap() } else { unreachable!() }).collect();
+            assert_eq!(got, want, "word {word:#x}");
+        }
+        // A read that fails fails the value (the draw is skipped), never a panic.
+        let mem = HashMap::default();
+        let mut env = Mem { user: &user, mem: &mem };
+        if let Prov::Expr(e) = &buf.dwords[3] {
+            assert_eq!(e.eval(&mut env), None);
+        }
+    }
+
+    /// Evaluation is total: shift counts, bitfield offsets and widths out of range are
+    /// clamped as on the hardware.
+    #[test]
+    fn expressions_clamp_odd_fields() {
+        let c = |x: u32| Box::new(Expr::Leaf(Prov::Const(x)));
+        let mem = HashMap::default();
+        let mut env = Mem { user: &[], mem: &mem };
+        for x in [0u32, 1, 31, 32, 33, 63, 64, 0x7f, 0x80, u32::MAX] {
+            for spec in [x, x << 16, x | x << 16, u32::MAX] {
+                Expr::Bfe(c(0xdead_beef), c(spec)).eval(&mut env).unwrap();
+                Expr::Bfe64(c(0xdead_beef), c(0x1234_5678), c(spec), true).eval(&mut env).unwrap();
+                Expr::Bfe64(c(0xdead_beef), c(0x1234_5678), c(spec), false).eval(&mut env).unwrap();
+            }
+            for op in [BinOp::Shl, BinOp::Shr, BinOp::Mul, BinOp::Add] {
+                Expr::Bin(op, c(u32::MAX), c(x)).eval(&mut env).unwrap();
+            }
+        }
+        // Width 32 of a dword is the dword; width 64 of a pair is the pair.
+        assert_eq!(Expr::Bfe(c(0xdead_beef), c(32 << 16)).eval(&mut env), Some(0xdead_beef));
+        assert_eq!(Expr::Bfe64(c(1), c(2), c(64 << 16), true).eval(&mut env), Some(2));
+        assert_eq!(Expr::Bfe(c(0xf0), c(4 | 4 << 16)).eval(&mut env), Some(0xf));
+        // Shift counts use their low five bits.
+        assert_eq!(Expr::Bin(BinOp::Shl, c(1), c(33)).eval(&mut env), Some(2));
+    }
+
+    /// A chain deeper than the limit stays unknown.
+    #[test]
+    fn expressions_past_the_depth_limit_stay_unknown() {
+        let mut e = Expr::Leaf(Prov::User(0));
+        for _ in 0..EXPR_MAX_DEPTH {
+            e = Expr::Bin(BinOp::Add, Box::new(e), Box::new(Expr::Leaf(Prov::User(1))));
+        }
+        assert_eq!(expr_prov(e), Prov::Unknown);
+        // Constants fold.
+        let c = Expr::Bin(BinOp::Shl, Box::new(Expr::Leaf(Prov::Const(3))), Box::new(Expr::Leaf(Prov::Const(4))));
+        assert_eq!(expr_prov(c), Prov::Const(48));
+    }
+
 }
