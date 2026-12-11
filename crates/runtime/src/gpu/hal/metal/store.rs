@@ -269,11 +269,11 @@ impl Added {
 
 /// `DS_MSL_MAP_MIB=<n>`: the in-memory MSL map holds at most n MiB of source, the least recently
 /// used dropped past it (to three quarters of it). A dropped stage comes back from its file, or is
-/// converted again (deterministic), at its next pipeline: the same MSL either way. Unset: kept all
-/// session (191 MB of the heap in play, 2026-12-11).
+/// converted again (deterministic), at its next pipeline: the same MSL either way. Default 32 MiB;
+/// `DS_MSL_MAP_MIB=0` keeps all of it all session (191 MB of the heap in play, 2026-12-11).
 fn msl_map_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| std::env::var("DS_MSL_MAP_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&m| m > 0).map(|m| m << 20))
+    *CAP.get_or_init(|| Some(std::env::var("DS_MSL_MAP_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(32)).filter(|&m| m > 0).map(|m| m << 20))
 }
 
 /// MSL by key, with use ticks for `msl_map_cap`.
