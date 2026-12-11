@@ -175,6 +175,9 @@ sysv! {
         write_cstr(name, size as usize, "Hunter");
         0
     }
+    /// The accessibility vibration setting. Its value's layout is not public; the output is left
+    /// as the caller set it, so the title keeps its default (what the lenient import did).
+    fn sceUserServiceGetAccessibilityVibration(user: i32, out: *mut u8) -> i32 { crate::hle::stub_log("sceUserServiceGetAccessibilityVibration (title default)", 0); 0 }
     /// Game presets {u64 size, u32 fields...}: every field 0 = not set, so
     /// the title keeps its own defaults (eboot+0x7c91e9 reads them that way).
     fn sceUserServiceGetGamePresets(user: i32, presets: *mut u64) -> i32 {
@@ -341,6 +344,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceUserService", [
         sceUserServiceInitialize, sceUserServiceTerminate, sceUserServiceGetInitialUser,
         sceUserServiceGetLoginUserIdList, sceUserServiceGetUserName, sceUserServiceGetEvent, sceUserServiceGetGamePresets,
+        sceUserServiceGetAccessibilityVibration,
     ]);
     reg!(r, "libSceSystemService", [
         sceSystemServiceGetStatus, sceSystemServiceReceiveEvent, sceSystemServiceParamGetInt,
