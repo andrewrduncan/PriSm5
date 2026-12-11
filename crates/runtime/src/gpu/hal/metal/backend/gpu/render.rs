@@ -783,6 +783,9 @@ fn open(r: &mut Rec) -> Option<Mtl<dyn MTL4RenderCommandEncoder>> {
     let clears = std::mem::take(&mut p.area_clears);
     let area = p.area;
     let e = r.cb.renderCommandEncoderWithDescriptor(&rp).expect("Metal: render encoder");
+    if let Some(l) = &r.label {
+        e.setLabel(Some(l));
+    }
     if !r.scoped_in(&*e, RENDER_STAGES) && !r.barred.is_empty() {
         e.barrierAfterQueueStages_beforeStages_visibilityOptions(r.barred, RENDER_STAGES, MTL4VisibilityOptions::Device);
         if !super::sticky_barrier() {
