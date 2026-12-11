@@ -1345,6 +1345,9 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         p[2].load(Relaxed) >> 20,
                         gpu::shaders::SPIRV_INFLATES.load(Relaxed)
                     );
+                    if gpu::images::purgeable() {
+                        info!("memscan: {}", gpu::images::park_line(None));
+                    }
                 }
                 Ok(())
             }

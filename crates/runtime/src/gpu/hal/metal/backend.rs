@@ -45,7 +45,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::{
-    MTLAllocation, MTLBuffer, MTLDevice, MTLHazardTrackingMode, MTLPixelFormat, MTLResidencySet, MTLResource, MTLResourceOptions, MTLSamplerState, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLAllocation, MTLBuffer, MTLDevice, MTLHazardTrackingMode, MTLPixelFormat, MTLPurgeableState, MTLResidencySet, MTLResource, MTLResourceOptions, MTLSamplerState, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
     MTLTextureSwizzleChannels, MTLTextureType, MTLTextureUsage,
 };
 use std::ffi::c_void;
@@ -679,6 +679,29 @@ impl Backend for Metal {
 
     fn in_system(_memory: &NoMemory) -> bool {
         false
+    }
+
+    fn set_purgeable(image: Image, volatile: bool) -> Option<bool> {
+        // SAFETY: the core keeps the image alive while it changes its state.
+        let tex = unsafe { IMAGES.object(image.0) }?;
+        // (Out of the residency set while volatile: a resource the set keeps resident is not one
+        // the OS can take back. Back in before it is used again: the set is committed before
+        // the next command buffers.)
+        let state = if volatile { MTLPurgeableState::Volatile } else { MTLPurgeableState::NonVolatile };
+        if !volatile {
+            resident_add(tex.as_ref());
+        }
+        let before = tex.setPurgeableState(state);
+        if volatile {
+            resident_remove(ProtocolObject::from_retained(objc2::Message::retain(tex)));
+        }
+        Some(before != MTLPurgeableState::Empty)
+    }
+
+    fn purged(image: Image) -> Option<bool> {
+        // SAFETY: as `set_purgeable`.
+        let tex = unsafe { IMAGES.object(image.0) }?;
+        Some(tex.setPurgeableState(MTLPurgeableState::KeepCurrent) == MTLPurgeableState::Empty)
     }
 
     fn destroy_image(image: Image, _memory: NoMemory) {

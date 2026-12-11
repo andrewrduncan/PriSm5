@@ -1034,6 +1034,29 @@ pub(crate) fn bury_images(v: Vec<super::images::Evicted>) {
     IMAGE_GRAVE_LEN.store(g.len() as u64, Ordering::Release);
 }
 
+/// When no batch can name an image the cache let go of: the rule `reap_dead_images` destroys
+/// buried images by (every recording open at `quiet_ticket` closed, and the batches submitted by
+/// then done). The image cache's parked textures turn volatile only past it (`DS_PURGEABLE`).
+pub(crate) struct QuietTicket {
+    generation: u64,
+    seq: Option<u64>,
+}
+
+pub(crate) fn quiet_ticket() -> QuietTicket {
+    QuietTicket { generation: SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1, seq: None }
+}
+
+/// Whether `t`'s images can no longer be named by any batch (false after a device loss).
+pub(crate) fn quiet_done(t: &mut QuietTicket) -> bool {
+    if t.seq.is_none() {
+        let oldest_open = EXEC_GENS.lock().iter().map(|g| g.load(Ordering::SeqCst)).min().unwrap_or(u64::MAX);
+        if oldest_open >= t.generation {
+            t.seq = Some(NEXT_SEQ.load(Ordering::SeqCst) - 1);
+        }
+    }
+    matches!(t.seq, Some(s) if done_seq() >= s) && !DEVICE_LOST.load(Ordering::Relaxed)
+}
+
 fn reap_dead_images() {
     if IMAGE_GRAVE_LEN.load(Ordering::Acquire) == 0 {
         return;

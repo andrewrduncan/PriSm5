@@ -654,3 +654,20 @@ kernel void k(device uint* g [[buffer(0)]], uint li [[thread_index_in_threadgrou
     Metal::destroy_buffer(b);
     flush_new_images();
 }
+
+/// `set_purgeable` (DS_PURGEABLE's parked textures): volatile takes the texture out of the
+/// residency set and `purged` reads its state without changing it; kept again it is back in the
+/// set, and reports its memory kept (nothing pressed the OS in between).
+#[test]
+fn purgeable_round_trip() {
+    let (image, mem, _) = Metal::create_image(&img(Format::R8G8B8A8_UNORM, ImageDim::D2, 256, 256, 4, 1, ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST, false, false), false).unwrap_or_else(|e| panic!("{e}"));
+    let tex = alloc_of_image(image);
+    assert!(resident(tex.as_ref()), "a new image is resident");
+    assert!(Metal::set_purgeable(image, true).is_some());
+    assert!(!resident(tex.as_ref()), "a volatile image leaves the residency set");
+    assert_eq!(Metal::purged(image), Some(false));
+    assert_eq!(Metal::purged(image), Some(false), "reading the state leaves it volatile");
+    assert_eq!(Metal::set_purgeable(image, false), Some(true), "kept again with its memory");
+    assert!(resident(tex.as_ref()), "kept again: back in the residency set");
+    Metal::destroy_image(image, mem);
+}
