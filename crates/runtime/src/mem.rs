@@ -27,6 +27,14 @@ use crate::platform::os::Win32::System::Memory::*;
 // before 2026-12-11 the range began at 16 GiB with the runtime's memory at its start, so both were
 // refused. Lower addresses are the hosts': x86-64 macOS binaries keep the low 4 GiB unmapped and
 // load at 4 GiB, and Windows keeps [8, 12) GiB for NVIDIA's CUDA block (`CUDA_LO`).
+// Known limitation (macOS): under Rosetta the system puts the main thread's stack (8 MiB and a
+// 56 MiB guard) at about 0x3_0000_0000..0x3_1000_0000, moved by ASLR. The guest range is
+// reserved around it, so a fixed map there fails (PS5 libc's heap: a title that uses it does not
+// start on the Mac; Demon's Souls does not). The linker cannot move it: ld64 refuses
+// -stack_addr for LC_MAIN executables and caps -pagezero_size at 4 GiB. A non-PIE high image
+// base does not launch (tested 2026-12-11). The remedy left is at run time: switch to a stack of
+// our own and unmap the original after copying argv and the environment. Deferred until a title
+// needs it on the Mac.
 pub const GUEST_BASE: u64 = 0x3_0000_0000; // 12 GiB
 pub const GUEST_END: u64 = 0x800_0000_0000; // 8 TiB (the title reserves ~1 TiB for virtual textures)
 pub const MODULE_BASE: u64 = 0x8_0000_0000; // eboot image base (matches reference loaders)

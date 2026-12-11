@@ -96,6 +96,10 @@ On Windows (from Regaliant's testing):
 - In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](docs/settings.md#frame-rate-and-refresh-rate)).
 - AMD and Intel graphics cards, HDR screens and 16 GB of memory have not been tested.
 
+On macOS:
+
+- Games other than Demon's Souls that map memory at 12 GiB (as the PS5's own C library does for its heap) cannot run yet: under Rosetta, macOS puts the program's main stack there. Demon's Souls does not map there and is unaffected.
+
 See [all known issues](docs/known-issues.md). Found a bug? Here is [how to report a bug](docs/report-a-bug.md).
 
 ## Roadmap

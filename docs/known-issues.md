@@ -15,5 +15,6 @@
 - PCs with 16 GB of memory have not been tested on a real PC. A simulation of one played the tested levels. 32 GB is recommended.
 - Online features (messages, bloodstains, co-op and invasions) are not available. The game plays offline.
 - Linux, Proton and the Steam Deck are not supported yet.
+- On macOS, games other than Demon's Souls that map memory at 12 GiB (as the PS5's own C library does for its heap) cannot run yet: under Rosetta, macOS puts the program's main stack there, and no linker option moves it. Demon's Souls does not map there and is unaffected.
 
 Found a bug that is not here? See [how to report a bug](report-a-bug.md).
