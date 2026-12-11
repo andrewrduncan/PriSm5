@@ -612,8 +612,21 @@ thread_local! {
     pub(crate) static BARY_MESH_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Translation variable (`DS_FMA_CONTRACT=1`; off by default): float adds, subtracts and
+/// multiplies are left without `NoContraction`, so the driver may fuse them into FMAs. Faster
+/// shaders, but results can differ in the last bit from the hardware's unfused v_mad/v_mac (see
+/// where the decoration is made). Part of every spec's hash, so its translations and pipelines
+/// never mix with the default's.
+pub fn fma_contract() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FMA_CONTRACT").ok().as_deref() == Some("1"))
+}
+
 impl std::hash::Hash for Spec {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if fma_contract() {
+            0xf3a0_c0de_u32.hash(state);
+        }
         if soft_bounds() {
             0x5b0f_7b0e_u32.hash(state);
         }
@@ -3524,16 +3537,20 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // are not fused): keep the driver from contracting them into FMAs, which
     // changes results in the last bit (texture coordinates on texel
     // boundaries select other texels).
-    let ids: Vec<Word> = tr
-        .b
-        .module_ref()
-        .functions
-        .iter()
-        .flat_map(|f| f.blocks.iter())
-        .flat_map(|b| b.instructions.iter())
-        .filter(|i| matches!(i.class.opcode, spirv::Op::FAdd | spirv::Op::FSub | spirv::Op::FMul))
-        .filter_map(|i| i.result_id)
-        .collect();
+    // (`fma_contract`: none, the translation variable.)
+    let ids: Vec<Word> = if fma_contract() {
+        Vec::new()
+    } else {
+        tr.b
+            .module_ref()
+            .functions
+            .iter()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| matches!(i.class.opcode, spirv::Op::FAdd | spirv::Op::FSub | spirv::Op::FMul))
+            .filter_map(|i| i.result_id)
+            .collect()
+    };
     for id in ids {
         tr.b.decorate(id, Decoration::NoContraction, []);
     }
