@@ -304,6 +304,8 @@ fixed! {
     sceHttpDestroyEpoll => 0,
     sceHttpsEnableOption => 0,
     sceHttpsDisableOption => 0,
+    // No connection succeeds here, so the certificate callback is never called.
+    sceHttpsSetSslCallback => 0,
     sceHttpAddRequestHeader => 0,
     sceHttpSetRequestContentLength => 0,
     sceHttpSetConnectTimeOut => 0,
@@ -404,7 +406,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceHttp", [
         sceHttpCreateEpoll, sceHttpWaitRequest, sceHttpCreateConnectionWithURL, sceHttpCreateRequestWithURL,
         sceHttpInit, sceHttpTerm, sceHttpCreateTemplate, sceHttpDeleteTemplate, sceHttpSetNonblock,
-        sceHttpDestroyEpoll, sceHttpsEnableOption, sceHttpsDisableOption, sceHttpAddRequestHeader,
+        sceHttpDestroyEpoll, sceHttpsEnableOption, sceHttpsDisableOption, sceHttpsSetSslCallback, sceHttpAddRequestHeader,
         sceHttpSetRequestContentLength, sceHttpSetConnectTimeOut, sceHttpSetEpoll, sceHttpUnsetEpoll,
         sceHttpDeleteRequest, sceHttpDeleteConnection, sceHttpSendRequest, sceHttpGetStatusCode,
         sceHttpGetResponseContentLength, sceHttpReadData,
