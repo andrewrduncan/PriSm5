@@ -33,6 +33,10 @@ const MIB_ENTRIES: u64 = 0xFC000;
 /// Checks the allocator's code and keeps the base when it is the expected
 /// title version (`titlefix::apply`).
 pub fn init(base: u64, image: &[u8]) {
+    // (Demon's Souls' page allocator: another game's executable is not looked at.)
+    if !crate::game::is_demons_souls() {
+        return;
+    }
     let entry_ok = image.get(RVP..RVP + 16) == Some(&RVP_ENTRY[..]);
     let disp_ok = image.get(MIB_TABLE_DISP_AT..MIB_TABLE_DISP_AT + 4) == Some(&(MIB_TABLE as u32).to_le_bytes()[..]);
     let ref_ok = image.get(TRACKING_REF_AT..TRACKING_REF_AT + 4).is_some_and(|b| {

@@ -525,6 +525,10 @@ pub const MOUSE_BLUR_REDUCED: f32 = 0.1;
 /// Motion Blur Fix, whatever the device in use.
 pub fn mouse_blur_tick() {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    // (Demon's Souls' `r_motionBlurAmount`: nothing to scale in another game.)
+    if !crate::game::is_demons_souls() {
+        return;
+    }
     static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
     let state = MOUSE_BLUR.load(Relaxed);
     if LAST.swap(state, Relaxed) == state {

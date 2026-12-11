@@ -681,7 +681,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         return;
     }
     // (These fixes are Demon's Souls' own: another game gets none of them.)
-    if crate::game::profile().map(|p| p.key) != Some(dsconfig::game::DEMONS_SOULS.key) {
+    if !crate::game::is_demons_souls() {
         crate::info!("title fixes: none for this game");
         return;
     }
