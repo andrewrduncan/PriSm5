@@ -17,6 +17,32 @@ pub fn static_bind() -> bool {
     { false }
 }
 
+/// A default-off switch read once (`DS_REC_*=1`).
+macro_rules! rec_switch {
+    ($(#[$m:meta])* $name:ident, $var:literal) => {
+        $(#[$m])*
+        #[inline]
+        pub fn $name() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var($var).ok().as_deref() == Some("1"))
+        }
+    };
+}
+
+rec_switch!(
+    /// `DS_REC_PAGE_WORDS=1`: the GPU-written page map (`GpuPages`) marked and tested a 64-page
+    /// word at a time instead of page by page. Same bits, same answers.
+    page_words, "DS_REC_PAGE_WORDS");
+
+rec_switch!(
+    /// `DS_REC_COPY_RING=1`: the copy kernel's diagnostic ring of recent copies (`forward`)
+    /// skipped when another recorder holds it, and the queue name not allocated per copy.
+    copy_ring, "DS_REC_COPY_RING");
+
+rec_switch!(
+    /// `DS_REC_REPAGED_LOAD=1`: `mem::take_repaged` reads its pending flag before swapping it.
+    repaged_load, "DS_REC_REPAGED_LOAD");
+
 /// Elapsed statistics only. Never use this for guest clocks, submission deadlines or waits.
 /// Diagnostics retain Instant. No lazy calibration here: memory tests can precede time::init.
 #[derive(Clone, Copy)]
