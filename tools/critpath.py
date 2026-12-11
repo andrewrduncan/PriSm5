@@ -96,6 +96,9 @@ def main(path):
     print(f"  graphics CP and compute 0x50 both blocked: {per(total(both)):.2f} ms per flip")
     if gpu_track:
         idle = complement(gpu, lo, hi)
+        # (Command buffers running at once: the summed span time beyond their union.)
+        summed = sum(b - a for a, b in clip(spans[gpu_track]))
+        print(f"  GPU command buffers overlapping one another: {per(summed - total(gpu)):.2f} ms per flip (summed spans {per(summed):.2f} ms)")
         print(f"  GPU ({gpu_track}) busy {per(total(gpu)):.2f} ms per flip, idle {per(total(idle)):.2f}")
         print(f"  GPU idle while compute 0x50 blocked: {per(total(intersect(idle, acb))):.2f} ms; while the graphics CP blocked: {per(total(intersect(idle, gfx))):.2f} ms; while both: {per(total(intersect(idle, both))):.2f} ms")
     else:

@@ -1,8 +1,9 @@
 # Asynchronous compute on host queues
 
-Status: design; stage 0 (instrumentation) built and measured, results in section 5, which
-revise the plan: stage 2 is deferred and stage 1 on Metal becomes precise ordering on one queue
-(2026-12-10, branch `design-async-compute` from `origin/main` 54d2de9). Paths are relative to `crates/runtime/src/gpu/` unless given in full; line numbers are
+Status: design; stage 0 (instrumentation) and the one-queue upper bound built and measured
+(section 5). On the M4 Max neither the second queue, nor recording ahead on the compute queues,
+nor one-queue overlap gains more than ~1.5%, so stages 1 and 2 are not built; their switches
+remain for re-measuring elsewhere (2026-12-10, branch `design-async-compute` from `origin/main` 54d2de9). Paths are relative to `crates/runtime/src/gpu/` unless given in full; line numbers are
 at that commit.
 
 This document details stage 3 ("native synchronisation") of [metal-native.md](../metal-native.md)
@@ -944,8 +945,9 @@ records them). Each case is the median of 7, two sessions on an idle GPU:
 1. **Stage 2 (recording ahead on the compute queues) is not worth building now.** Its ceiling here
    is about 1.5%, because the compute queues' waits are not on the critical path. It is feasible (the
    probe found no dependent reads), so it stays in the plan for scenes where the graphics CP does
-   block on the compute queues (the Outpost Passage chain of the earlier perf notes) and should be
-   re-measured there first.
+   block on the compute queues (the Outpost Passage chain of the earlier perf notes). **Deferred
+   (decided 2026-12-10); re-measure in Outpost Passage** (`DS_CRITPATH=1`, `DS_XWAIT_SKIP=2`)
+   before building it.
 2. **Stage 1's lever is the GPU, and on Metal it should not be a second queue.** The graphics CP
    waits about 11.6 ms per flip for the GPU, and the GPU runs every batch in series with ~10 ms of
    compute-ring work per flip. On Apple, overlap comes from **dropping barriers between
@@ -990,3 +992,47 @@ timeline to see how much of the graphics CP's ~11.6 ms of GPU waiting per flip i
 - **A tinted picture**: run `~/.cache/PriSm5/linux-runs/20261211-010154-16258`, from gameplay
   start to the end of the run, the blue channel near 0 (yellow-green picture), the runs before and
   after it clean.
+
+### 5.7 Upper bound for one-queue overlap: `DS_SCOPED_BARRIERS`
+
+`DS_SCOPED_BARRIERS=compute|graphics` (measurement only, unsafe, default off;
+`hal/metal/backend/gpu.rs`, `scoped_barriers`). The command buffers that one side's threads
+record (`gpu-acb*` or `gpu-gfx*`, the latter with its parallel workers) order their encoders
+only after their own ring's earlier encoders. Each ring has an `MTLFence`: every encoder waits
+for it at its start and updates it at its end. These command buffers get neither the start
+barrier nor queue barriers, so they order after nothing else on the queue, and the other side's
+work overlaps them. Encoder barriers inside an encoder stay. Orderings across rings are dropped,
+so pictures may be wrong. (None was visibly wrong in these runs: the shot diffs to the new
+references were 2-19.)
+
+Test home, warm, each run's three 10 s windows (off1's first window was disturbed by a build on
+the machine and is left out), the runs interleaved:
+
+| Run | fps | GPU overlap per flip | summed command buffer time per flip | GPU busy (union) per flip |
+|---|---|---|---|---|
+| off (w5, off1, off2, off3) | 23.3, 23.2, 23.1, 22.7 | 0.28 ms | 34.6 ms | 34.3 ms |
+| compute scoped (sc1, sc2) | 23.4, 23.3 | 2.78 ms | 36.5 ms | 33.7 ms |
+| graphics scoped (sg1, sg2) | 23.3, 23.3 | 1.08 ms | 34.7 ms | 33.7 ms |
+
+(The overlap columns come from the `timeline 120` captures of off1, sc1 and sg1; a flip lasts
+42-43 ms while the timeline records.)
+
+- **The bound is about +1.2% (compute scoped) and +1.0% (graphics scoped)** against the off
+  runs' 23.1 average, far below the ~8% that
+  would justify building the correct version with per-resource fences or events.
+- **The overlap is real but buys no throughput.** With the compute rings scoped, command buffers
+  overlap 2.8 ms per flip instead of 0.3. But their summed time grows by 1.9 ms, so the GPU's busy
+  time shrinks by only 0.6 ms. The work that overlaps runs slower side by side: the GPU is already
+  full while it runs.
+- **Why the graphics CP waits for the GPU** (`DS_CRITPATH` timeline, off1): its 9.1 ms per flip of
+  batch-slot waits fall entirely in time when the GPU is busy (0.00 ms of them with the GPU idle).
+  The 2.7 ms of waits for another queue's batch are almost all in busy time too (0.15 ms idle).
+  The frame alternates between stretches where the GPU is the limit and stretches where the
+  graphics CP's recording is (the GPU idle ~8.5 ms per flip). Overlapping queues helps neither.
+
+**Conclusion.** On this M4 Max and in these scenes, asynchronous compute does not pay: not
+by a second queue (5.3), not by removing the compute queues' CPU waits (5.2), and not by
+overlapping on one queue (this section). The levers left are less GPU work per frame in the
+GPU-bound stretches and faster graphics recording in the others. Stage 1 (correct one-queue
+ordering) is not built. Its switch stays as a tool to re-measure the bound on other scenes (Outpost
+Passage), other GPUs (M5, Apple10) or after GPU-time cuts.

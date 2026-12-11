@@ -468,6 +468,56 @@ struct Rec {
     /// The open command label (`DS_GPU_LABELS=1`): each encoder opened under it carries it, so
     /// Instruments' Metal System Trace times the work by label.
     label: Option<objc2::rc::Retained<NSString>>,
+    /// `DS_SCOPED_BARRIERS`: this command buffer's barriers order only its ring's own work (the
+    /// ring's fence, see `scoped_fence`), not all earlier work on the queue.
+    scoped: Option<&'static ScopedFence>,
+}
+
+/// `DS_SCOPED_BARRIERS=compute|graphics` (measurement only, unsafe; docs/design/async-compute.md
+/// 5.7): command buffers recorded by the compute rings' (`gpu-acb*`) or the graphics queue's
+/// (`gpu-gfx*`) threads order their encoders after their own ring's earlier encoders with an
+/// `MTLFence` instead of queue barriers after all earlier work, so the two kinds of work overlap
+/// on the one queue. Orderings across rings are dropped: pictures may be wrong.
+fn scoped_barriers() -> Option<&'static str> {
+    static MODE: OnceLock<Option<&'static str>> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("DS_SCOPED_BARRIERS").ok().as_deref() {
+        Some("compute") => Some("gpu-acb"),
+        Some("graphics") => Some("gpu-gfx"),
+        _ => None,
+    })
+}
+
+/// A ring's fence (`DS_SCOPED_BARRIERS`): every encoder of the ring's command buffers updates it
+/// at its end and waits for it at its start.
+struct ScopedFence {
+    fence: Mtl<dyn objc2_metal::MTLFence>,
+    /// Updated at least once (an encoder waits only then).
+    used: AtomicBool,
+    begun: std::sync::atomic::AtomicU64,
+}
+// SAFETY: MTLFence is thread-safe; only encoders use it.
+unsafe impl Send for ScopedFence {}
+unsafe impl Sync for ScopedFence {}
+
+/// The calling thread's ring fence when its command buffers are scoped (`scoped_barriers`).
+fn scoped_fence() -> Option<&'static ScopedFence> {
+    let prefix = scoped_barriers()?;
+    let name = crate::log::thread_name();
+    if !name.starts_with(prefix) {
+        return None;
+    }
+    // (Graphics: one fence for the queue's thread and its parallel workers, "gpu-gfx-par*".)
+    let ring = if prefix == "gpu-gfx" { "gpu-gfx".to_string() } else { name };
+    static FENCES: StdMutex<Vec<(String, &'static ScopedFence)>> = StdMutex::new(Vec::new());
+    let mut g = FENCES.lock().unwrap();
+    if let Some(f) = g.iter().find(|f| f.0 == ring) {
+        return Some(f.1);
+    }
+    let fence = device().dev.newFence()?;
+    let f: &'static ScopedFence = Box::leak(Box::new(ScopedFence { fence, used: AtomicBool::new(false), begun: std::sync::atomic::AtomicU64::new(0) }));
+    crate::info!("metal: DS_SCOPED_BARRIERS: {ring}'s command buffers order only after their own work (measurement only; pictures may be wrong)");
+    g.push((ring, f));
+    Some(f)
 }
 
 /// `METAL_STICKY_BARRIER=0` (diagnosis, under-orders): only the first encoder after a barrier
@@ -511,6 +561,7 @@ impl Rec {
             compute: Binds::default(),
             push: [0; 256],
             label: None,
+            scoped: None,
         })
     }
 
@@ -545,10 +596,40 @@ impl Rec {
     /// loads what this one stored.
     fn close(&mut self) {
         match std::mem::replace(&mut self.enc, Enc::None) {
-            Enc::Compute(e) => e.endEncoding(),
-            Enc::Render(e) => e.endEncoding(),
+            Enc::Compute(e) => {
+                self.scoped_out(&*e, COMPUTE_STAGES);
+                e.endEncoding()
+            }
+            Enc::Render(e) => {
+                self.scoped_out(&*e, RENDER_STAGES);
+                e.endEncoding()
+            }
             Enc::None => {}
         }
+    }
+
+    /// `DS_SCOPED_BARRIERS`: an encoder of a scoped command buffer starts after its ring's
+    /// earlier encoders. Returns whether the command buffer is scoped (then no queue barrier).
+    fn scoped_in<E: objc2_metal::MTL4CommandEncoder + objc2::Message>(&self, e: &E, stages: MTLStages) -> bool {
+        let Some(f) = self.scoped else { return false };
+        if f.used.load(Ordering::Acquire) {
+            e.waitForFence_beforeEncoderStages(&f.fence, stages);
+        }
+        true
+    }
+
+    /// `DS_SCOPED_BARRIERS`: an encoder of a scoped command buffer ends: its ring's fence follows it.
+    fn scoped_out<E: objc2_metal::MTL4CommandEncoder + objc2::Message>(&self, e: &E, stages: MTLStages) {
+        if let Some(f) = self.scoped {
+            e.updateFence_afterEncoderStages(&f.fence, stages);
+            f.used.store(true, Ordering::Release);
+        }
+    }
+
+    /// Ends a render encoder opened with `render` (blits and clears).
+    fn end_render(&self, e: &ProtocolObject<dyn MTL4RenderCommandEncoder>) {
+        self.scoped_out(e, RENDER_STAGES);
+        e.endEncoding();
     }
 
     /// The compute encoder, opened if needed.
@@ -558,7 +639,7 @@ impl Rec {
         }
         self.close();
         let e = self.cb.computeCommandEncoder().expect("Metal: compute encoder");
-        if !self.barred.is_empty() {
+        if !self.scoped_in(&*e, COMPUTE_STAGES) && !self.barred.is_empty() {
             e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, COMPUTE_STAGES, MTL4VisibilityOptions::Device);
             if !sticky_barrier() {
                 self.barred = MTLStages::empty();
@@ -579,7 +660,7 @@ impl Rec {
         if let Some(l) = &self.label {
             e.setLabel(Some(l));
         }
-        if !self.barred.is_empty() {
+        if !self.scoped_in(&*e, RENDER_STAGES) && !self.barred.is_empty() {
             e.barrierAfterQueueStages_beforeStages_visibilityOptions(self.barred, RENDER_STAGES, MTL4VisibilityOptions::Device);
             if !sticky_barrier() {
                 self.barred = MTLStages::empty();
@@ -1036,8 +1117,12 @@ impl GpuBackend for Metal {
         r.recycle();
         r.reset_storage();
         r.cb.beginCommandBufferWithAllocator(&r.alloc);
-        // Its first encoder starts after all earlier work on the queue (`start_barrier`).
-        if start_barrier() {
+        // Its first encoder starts after all earlier work on the queue (`start_barrier`), or
+        // after its ring's (`DS_SCOPED_BARRIERS`).
+        r.scoped = scoped_fence();
+        if let Some(f) = r.scoped {
+            f.begun.fetch_add(1, Ordering::Relaxed);
+        } else if start_barrier() {
             r.barred = ALL_STAGES;
         }
         r.recording = true;
@@ -1273,7 +1358,11 @@ impl GpuBackend for Metal {
     fn barrier(cmd: Cmd, src: Stages, dst: Stages, _memory: &[MemoryBarrier], _images: &[ImageBarrier<Image>]) {
         let (Some(after), Some(before)) = (stages(src, true), stages(dst, false)) else { return };
         let mut r = rec(cmd);
-        r.barred |= after;
+        // (Scoped: earlier encoders are the ring fence's; only the open encoder's own barrier.)
+        let scoped = r.scoped.is_some();
+        if !scoped {
+            r.barred |= after;
+        }
         match &r.enc {
             Enc::Compute(e) => {
                 let inner = after & COMPUTE_STAGES;
@@ -1281,7 +1370,9 @@ impl GpuBackend for Metal {
                 if !inner.is_empty() {
                     e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, MTL4VisibilityOptions::Device);
                 }
-                e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
+                if !scoped {
+                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
+                }
             }
             Enc::Render(e) => {
                 // (Inside a render pass: Vulkan allows only self-dependencies there.)
@@ -1290,7 +1381,9 @@ impl GpuBackend for Metal {
                 if !inner.is_empty() {
                     e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(inner, b, MTL4VisibilityOptions::Device);
                 }
-                e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
+                if !scoped {
+                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(after, b, MTL4VisibilityOptions::Device);
+                }
             }
             Enc::None => {}
         }
@@ -1471,7 +1564,7 @@ impl GpuBackend for Metal {
                 e.setArgumentTable_atStages(&r.rtable, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
                 e.setViewport(vp);
                 unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
-                e.endEncoding();
+                r.end_render(&e);
             }
             r.views.push(view);
         }
@@ -1492,7 +1585,10 @@ impl GpuBackend for Metal {
             a.setLoadAction(MTLLoadAction::Clear);
             a.setStoreAction(MTLStoreAction::Store);
             a.setClearColor(clear_color(value));
-            r.render(&rp).endEncoding();
+            {
+                let e = r.render(&rp);
+                r.end_render(&e);
+            }
         });
     }
     fn clear_depth_stencil_image(cmd: Cmd, image_: Image, _layout: Layout, depth: f32, stencil: u32, ranges: &[Subresources]) {
@@ -1527,7 +1623,10 @@ impl GpuBackend for Metal {
                     a.setStoreAction(MTLStoreAction::Store);
                     a.setClearStencil(stencil);
                 }
-                r.render(&rp).endEncoding();
+                {
+                let e = r.render(&rp);
+                r.end_render(&e);
+            }
             });
         }
     }
