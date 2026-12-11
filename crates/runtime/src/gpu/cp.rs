@@ -7370,8 +7370,8 @@ impl Cp {
             crate::error!("gpu[{}]: COPY_DATA from {src_v:#x} outside guest memory", self.name);
             return;
         }
-        if !matches!(src, 0 | 1 | 2 | 5 | 9) {
-            self.note("COPY_DATA from GDS/perf counters reads 0");
+        if !matches!(src, 0 | 1 | 2 | 3 | 5 | 9) {
+            self.note("COPY_DATA from perf counters/atomic returns reads 0");
         }
         if !matches!(src, 1 | 2 | 5 | 9) || !matches!(dst, 1 | 2 | 5) {
             gds_note(&self.name, self.cur_packet, || format!("COPY_DATA src {src} {src_v:#x} -> dst {dst} {dst_a:#x} (wide {wide})"));
@@ -7380,6 +7380,7 @@ impl Cp {
         let read = move || -> u64 {
             match src {
                 0 => reg,
+                3 => gds_read(src_v) as u64 | if wide { (gds_read(src_v + 4) as u64) << 32 } else { 0 },
                 1 | 2 => {
                     if wide { unsafe { rd64(src_v) } } else { (unsafe { rd32(src_v) }) as u64 }
                 }
@@ -7396,7 +7397,7 @@ impl Cp {
                 }
                 let (name, at) = (self.name.clone(), self.cur_packet);
                 let seq = self.effect(
-                    false,
+                    src == 3,
                     Some((dst_a, if wide { 8 } else { 4 })),
                     Box::new(move || {
                         let value = read();
@@ -7410,13 +7411,24 @@ impl Cp {
             }
             0 => {
                 // A register needs the value now: memory sources must be current.
-                if matches!(src, 1 | 2) && self.exec.as_ref().is_some_and(|e| e.busy()) {
+                if matches!(src, 1 | 2 | 3) && self.exec.as_ref().is_some_and(|e| e.busy()) {
                     self.sync();
                 }
                 let v = read();
                 self.write_reg_addr(dst_a as u32, v as u32);
             }
-            _ => self.note("COPY_DATA to GDS/other ignored"),
+            3 => {
+                // Into GDS: now, after this queue's earlier GPU work.
+                if self.exec.as_ref().is_some_and(|e| e.busy()) {
+                    self.sync();
+                }
+                let v = read();
+                gds_write(dst_a, v as u32);
+                if wide {
+                    gds_write(dst_a + 4, (v >> 32) as u32);
+                }
+            }
+            _ => self.note("COPY_DATA to perf counters/other ignored"),
         }
     }
 
@@ -7439,8 +7451,38 @@ impl Cp {
             gds_note(&self.name, self.cur_packet, || format!("DMA_DATA src_sel {src_sel}{} {src:#x} -> dst_sel {dst_sel}{} {dst:#x}, {bytes:#x} bytes (sa inc {}, da inc {})",
                 if sas { " (register)" } else { "" }, if das { " (register)" } else { "" }, !saic, !daic));
         }
-        if dst_sel == 1 || das {
-            self.note("DMA_DATA to GDS/registers ignored");
+        if dst_sel == 1 && !das {
+            // Into GDS: now, after this queue's earlier GPU work (the shaders after it read it).
+            let n = if daic { 1 } else { (bytes / 4).max(1) };
+            let words: Vec<u32> = match src_sel {
+                2 => vec![src as u32; n as usize],
+                1 if !sas => (0..n).map(|i| gds_read(src + if saic { 0 } else { 4 * i })).collect(),
+                0 | 3 if !sas => {
+                    if !valid(src, if saic { 4 } else { 4 * n }) {
+                        crate::error!("gpu[{}]: DMA_DATA from {src:#x}+{bytes:#x} outside guest memory", self.name);
+                        return;
+                    }
+                    if self.exec.as_ref().is_some_and(|e| e.busy()) {
+                        self.sync();
+                    }
+                    (0..n).map(|i| unsafe { rd32(src + if saic { 0 } else { 4 * i }) }).collect()
+                }
+                _ => vec![if sas { self.reg_by_addr(src as u32) } else { 0 }; n as usize],
+            };
+            if self.exec.as_ref().is_some_and(|e| e.busy()) {
+                self.sync();
+            }
+            if daic {
+                gds_write(dst, *words.last().unwrap_or(&0));
+            } else {
+                for (i, w) in words.into_iter().enumerate() {
+                    gds_write(dst + 4 * i as u64, w);
+                }
+            }
+            return;
+        }
+        if das {
+            self.note("DMA_DATA to registers ignored");
             return;
         }
         if !valid(dst, if daic { 4 } else { bytes }) {
@@ -7522,10 +7564,24 @@ impl Cp {
                     super::exec::note_cp_source(s, (src, if saic { 4 } else { bytes }));
                 }
             }
+            1 if !sas => {
+                // From GDS: after the GPU work before it (the shaders that count there).
+                self.effect(
+                    true,
+                    range,
+                    Box::new(move || {
+                        for i in 0..(if daic { 1 } else { (bytes / 4).max(1) }) {
+                            let v = gds_read(src + if saic { 0 } else { 4 * i });
+                            unsafe { wr32(if daic { dst } else { dst + 4 * i }, v) };
+                        }
+                        note_block(&name, dst, if daic { 4 } else { bytes }, at);
+                    }),
+                );
+            }
             _ => {
-                // Register or GDS source: register values / counters.
+                // Register source: register values.
                 let v = if sas { self.reg_by_addr(src as u32) } else { 0 };
-                self.note("DMA_DATA from registers/GDS: register value or 0");
+                self.note("DMA_DATA from registers: register value or 0");
                 super::replay::note_cp_write(dst, if daic { 4 } else { bytes });
                 super::forward::written(dst, if daic { 4 } else { bytes });
                 for i in 0..(bytes / 4).max(1) {
@@ -8420,3 +8476,15 @@ fn gds_note(queue: &str, packet: u64, what: impl FnOnce() -> String) {
         crate::info!("gpu[{queue}]: {} (packet {packet:#x})", what());
     }
 }
+
+/// A GDS dword (byte offset, wrapped to its size).
+fn gds_read(off: u64) -> u32 {
+    let o = (off & (rdna::translate::GDS_BYTES as u64 - 1)) & !3;
+    unsafe { (super::exec::gds_ptr().add(o as usize) as *const u32).read_volatile() }
+}
+
+fn gds_write(off: u64, v: u32) {
+    let o = (off & (rdna::translate::GDS_BYTES as u64 - 1)) & !3;
+    unsafe { (super::exec::gds_ptr().add(o as usize) as *mut u32).write_volatile(v) }
+}
+

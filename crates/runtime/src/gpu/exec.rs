@@ -1178,7 +1178,11 @@ fn push_key(key: u64, push: bool) -> u64 {
 
 /// Buffers every queue binds, created once.
 struct Fixed {
+    /// The global data share: shaders' GDS instructions, and the command
+    /// processors' DMA_DATA and COPY_DATA to and from it (`gds_ptr`), host
+    /// visible.
     gds: hal::Buffer,
+    gds_ptr: *mut u8,
     /// Register dumps (`DS_DUMP`), host visible.
     debug: hal::Buffer,
     debug_ptr: *mut u8,
@@ -1813,10 +1817,17 @@ pub(super) fn descriptor_bindings(out: &rdna::translate::Output) -> impl Iterato
     out.bindings.iter().filter(|b| !matches!(b.kind, BindingKind::Address(_)))
 }
 
+/// The global data share's bytes (`rdna::translate::GDS_BYTES`), as shaders
+/// see them once their queue's earlier work completed.
+pub(super) fn gds_ptr() -> *mut u8 {
+    fixed().gds_ptr
+}
+
 fn fixed() -> &'static Fixed {
     FIXED.get_or_init(|| {
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
-        let (gds, _) = hal::device_buffer(rdna::translate::GDS_BYTES as u64, usage).expect("GDS buffer");
+        let (gds, _, gds_ptr) = hal::host_buffer(rdna::translate::GDS_BYTES as u64, usage).expect("GDS buffer");
+        unsafe { std::ptr::write_bytes(gds_ptr, 0, rdna::translate::GDS_BYTES as usize) };
         let (dummy, _) = hal::device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
         let (zero, _) = hal::device_buffer(ZERO_PAGE_BYTES, usage).expect("zero page");
         let (debug, _, debug_ptr) = hal::host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
@@ -1828,13 +1839,12 @@ fn fixed() -> &'static Fixed {
         let (watchdog, _, watchdog_ptr) = hal::host_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4, usage).expect("watchdog buffer");
         unsafe { std::ptr::write_bytes(watchdog_ptr, 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
         WATCHDOG_PTR.store(watchdog_ptr as *mut u32, Ordering::SeqCst);
-        // Zero-initialize the GDS and the dummy buffer once.
+        // Zero-initialize the dummy buffer once (the GDS is zeroed above).
         {
             let pool = hal::create_cmd_pool(hal::Queue::Main, false).expect("pool");
             let cmd = hal::allocate_cmds(pool, 1).expect("cmd")[0];
             let fence = hal::create_fence(false).expect("fence");
             hal::begin(cmd, true).ok();
-            hal::Cmd::raw(cmd).fill_buffer(gds, 0, hal::WHOLE_SIZE, 0);
             hal::Cmd::raw(cmd).fill_buffer(dummy, 0, hal::WHOLE_SIZE, 0);
             hal::Cmd::raw(cmd).fill_buffer(zero, 0, hal::WHOLE_SIZE, 0);
             // Every bank: no mip sampled (15), count 0.
@@ -1847,7 +1857,7 @@ fn fixed() -> &'static Fixed {
             hal::destroy_fence(fence);
             hal::destroy_cmd_pool(pool);
         }
-        Fixed { gds, debug, debug_ptr, watchdog, dummy, zero_va: hal::buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, import_align: hal::caps().import_align }
+        Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va: hal::buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, import_align: hal::caps().import_align }
     })
 }
 
