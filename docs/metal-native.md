@@ -271,6 +271,22 @@ settings, three 10 s windows, `measure.sh`).
 - A speed-up has to be checked against the work done per frame (draws and dispatches) and the
   image, not fps alone.
 
+**Exact lane rewrites (2026-12-11): the barriers are the cost, not the instructions.**
+- Exact, pattern-based rewrites of the wave64-on-32 emulation (`DS_LANE_FAST`, default off; each
+  part separately: `ballot` = subgroup ballot shifted by the subgroup's base lane when it is an
+  aligned half of the wave, checked at run time; `xchg` = a `v_readlane` pair shares one
+  exchange; `actmask` = `ballot(true)` once a block; `ring` = vote ring index without UMod) and
+  `DS_FUNNEL_LOADS` (unaligned loads read the second dword only when they spill). Shared
+  translator, so Vulkan gets them too. Bit-identical in the GPU test `lane_fast_forms_agree`.
+- They removed what they target in the hot programs' MSL (barriers 44→39, 67→64, ...;
+  `ballot(true)` 53→7, 32→5, ...; every `% 3` and 64-bit shift) and changed nothing measurable:
+  22.5 fps off, 22.5 all on, two rounds each on one save. Freeing the five hot programs from
+  lockstep (not exact) gave 24.7. What lockstep costs is its workgroup barriers, which the exact
+  forms must keep; the instructions around them are not the cost. Kept off.
+- Shot diffs of all three arms, the inexact one too, were at noise (6-8) on one restored save:
+  diffs above that seen earlier came from the shared test home's save changing between runs.
+  A shot diff cannot tell an exact rewrite from an inexact one here; exactness needs a GPU test.
+
 **Stage 1: GPU-side buffer descriptors.**
 - Extend `gpu_res` from batched compute to every compute dispatch, then to draws: shaders load
   their V#s from guest memory through the page table; the CPU still resolves images.
