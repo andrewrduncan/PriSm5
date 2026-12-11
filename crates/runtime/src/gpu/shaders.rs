@@ -3958,6 +3958,7 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     for w in &out.warnings {
         crate::warn!("{:?} shader {addr:#x}: {w}", spec.stage);
     }
+    pc_census(addr, spec.stage, &insts);
     let t = Arc::new(translated(insts, out, plan, plan_key, spec_hash, key_spec));
     TRANSLATIONS.lock().get_or_insert_with(HashMap::new).insert((plan_key, spec_hash), t.clone());
     Ok(t)
@@ -5174,4 +5175,29 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     prep_lap(9);
     prep_lap_end();
     Ok(prepared)
+}
+
+/// `DS_PC_CENSUS=1` (diagnosis, 2026-12-11): each program using instructions that move the
+/// program counter (s_swappc_b64, s_setpc_b64, s_getpc_b64, s_call_b64), once: its sites
+/// with the six instructions before each, and the program saved (`capture::save_program`):
+/// how the title's shaders call subroutines, before the translator lowers them.
+fn pc_census(addr: u64, stage: impl std::fmt::Debug, insts: &[rdna::Inst]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var("DS_PC_CENSUS").ok().as_deref() == Some("1")) {
+        return;
+    }
+    let pc_op = |i: &rdna::Inst| matches!(i.base_name().unwrap_or(""), "s_swappc_b64" | "s_setpc_b64" | "s_call_b64");
+    if !insts.iter().any(pc_op) || !SEEN.lock().get_or_insert_with(Default::default).insert(addr) {
+        return;
+    }
+    let mut lines = Vec::new();
+    for (k, i) in insts.iter().enumerate() {
+        if pc_op(i) {
+            let from = k.saturating_sub(6);
+            lines.push(insts[from..=k].iter().map(rdna::disasm).collect::<Vec<_>>().join(" | "));
+        }
+    }
+    let saved = super::capture::save_program(addr).map(|f| format!("; saved to {}", f.display())).unwrap_or_default();
+    crate::info!("pc census: {stage:?} shader {addr:#x}: {} instructions, {} sites{saved}\n    {}", insts.len(), lines.len(), lines.join("\n    "));
 }
