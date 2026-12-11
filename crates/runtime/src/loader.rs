@@ -425,7 +425,21 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
     let mut stats = LinkStats::default();
     let mut cache: HashMap<usize, u64> = HashMap::new();
     let own_tls = m.tls.map(|t| t.index).unwrap_or(0);
+    // `DS_DUMP_IMPORTS=<file>`: each import slot as "<module> <slot offset> <NID> <library>"
+    // (diagnosis: finding a library's call sites in a disassembly through its PLT slots).
+    let mut dump = std::env::var_os("DS_DUMP_IMPORTS")
+        .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     for r in m.dynamic.relas.iter().chain(m.dynamic.plt_relas.iter()) {
+        if let Some(f) = dump.as_mut()
+            && matches!(r.r_type(), reloc::GLOB_DAT | reloc::JUMP_SLOT)
+            && let Some(sym) = m.dynamic.symbols.get(r.sym())
+            && !sym.is_defined()
+            && let Some((nid, lib_id, _)) = sce_elf::nid::split_symbol(&sym.name)
+        {
+            use std::io::Write;
+            let lib = m.dynamic.import_lib_by_id(lib_id).map(|l| l.name.as_str()).unwrap_or("?");
+            let _ = writeln!(f, "{} {:#x} {nid} {lib}", m.name, r.offset);
+        }
         let target = m.base + r.offset;
         if r.offset >= m.image_size {
             return Err(format!("{}: relocation offset {:#x} outside image", m.name, r.offset));
