@@ -14241,7 +14241,7 @@ pub static AT_PROBE: parking_lot::Mutex<Option<(u32, Vec<u64>, u64, f32, f32)>> 
 /// time, across the recording threads; the release review of 2026-11-20 night).
 pub static AT_PROBE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `DS_MEM_POLL=<hex address>:<bytes>` (diagnosis, 2026-11-20): from the first `atprobe` on, a
+/// `DS_MEM_POLL=<hex address>:<bytes>` (diagnosis, 2026-11-20): from boot (Linux) or the first `atprobe` on, a
 /// thread reads that guest range as fast as it can (one core) and logs each change it sees
 /// (`mem poll` lines: the words that changed, old and new, the flip queued and the time), at most
 /// 4,000 changes, for 180 s: the title's writes of a range the GPU reads live, even brief ones.
