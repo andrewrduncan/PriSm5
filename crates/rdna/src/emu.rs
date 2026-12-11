@@ -110,6 +110,9 @@ pub struct Group<'a, E: Env> {
     index: HashMap<u32, usize>,
     env: &'a mut E,
     lds: Vec<u8>,
+    /// The global data share (`translate::GDS_BYTES`), zero at the start: GDS instructions use it
+    /// with M0's allocation (`gds_address`), as the translator does.
+    pub gds: Vec<u8>,
     waves: Vec<Wave>,
     lanes: usize,
     launch: Launch,
@@ -410,7 +413,7 @@ impl<'a, E: Env> Group<'a, E> {
             waves.push(wave);
         }
         let lds = vec![0u8; launch.lds_bytes.max(4) as usize];
-        Group { code, index, env, lds, waves, lanes, launch, steps: 0, trace: None }
+        Group { code, gds: vec![0; crate::translate::GDS_BYTES as usize], index, env, lds, waves, lanes, launch, steps: 0, trace: None }
     }
 
     /// Runs the group to completion (or until `max_steps` instructions).
@@ -1735,9 +1738,51 @@ impl<'a, E: Env> Group<'a, E> {
         }
     }
 
+    /// GDS instructions: append/consume, read/write and 32-bit atomics, one lane after another
+    /// (lanes are waves of one, as in the translation). The address is M0's base plus the
+    /// offset (plus the VGPR address but for append/consume/ordered count); an access at or
+    /// past M0's size is dropped and a returning one gives 0 (`gds_address`).
+    fn gds_op(&mut self, w: usize, ins: &Inst, name: &str) -> R<()> {
+        let lanes = self.lanes;
+        let exec = self.waves[w].exec();
+        let m0 = self.waves[w].s[M0];
+        let off16 = ins.ds_offset0() | (ins.ds_offset1() << 8);
+        let append = matches!(name, "ds_append" | "ds_consume" | "ds_ordered_count");
+        let (addr, d0, vd) = (ins.ds_addr() as usize, ins.ds_data0() as usize, ins.vdst() as usize);
+        let returns = append || name == "ds_read_b32" || name.contains("_rtn_");
+        for l in (0..lanes).filter(|&l| exec >> l & 1 != 0) {
+            let rel = if append { off16 } else { off16.wrapping_add(self.waves[w].v[addr][l]) };
+            let Some(a) = gds_address(m0, rel) else {
+                if returns {
+                    self.waves[w].v[vd][l] = 0;
+                }
+                continue;
+            };
+            let a = a as usize;
+            let old = u32::from_le_bytes(self.gds[a..a + 4].try_into().unwrap());
+            let data = self.waves[w].v[d0][l];
+            let new = match name {
+                "ds_append" => Some(old.wrapping_add(1)),
+                "ds_consume" => Some(old.wrapping_sub(1)),
+                "ds_ordered_count" | "ds_add_u32" | "ds_add_rtn_u32" => Some(old.wrapping_add(data)),
+                "ds_sub_u32" | "ds_sub_rtn_u32" => Some(old.wrapping_sub(data)),
+                "ds_write_b32" => Some(data),
+                "ds_read_b32" => None,
+                _ => return Err(format!("{:#x}: GDS {name} not emulated", ins.pc)),
+            };
+            if let Some(n) = new {
+                self.gds[a..a + 4].copy_from_slice(&n.to_le_bytes());
+            }
+            if returns {
+                self.waves[w].v[vd][l] = old;
+            }
+        }
+        Ok(())
+    }
+
     fn ds(&mut self, w: usize, ins: &Inst, name: &str) -> R<()> {
         if ins.ds_gds() {
-            return Err(format!("{:#x}: GDS {name} not emulated", ins.pc));
+            return self.gds_op(w, ins, name);
         }
         let lanes = self.lanes;
         let exec = self.waves[w].exec();
@@ -2589,5 +2634,82 @@ mod med3_tests {
         assert_eq!(med3_f32(2.0, 1.0, n), 1.0);
         assert_eq!(med3_f32(n, n, 2.0), 2.0);
         assert!(med3_f32(n, n, n).is_nan());
+    }
+}
+
+/// The GDS byte address (dword aligned, within `translate::GDS_BYTES`) of an access at `rel`
+/// bytes into the allocation M0 describes: base in M0[31:16], size in bytes in M0[15:0]; None
+/// at or past the size (the access is dropped). The translator emits the same rule
+/// (`translate::mem::gds`).
+pub fn gds_address(m0: u32, rel: u32) -> Option<u32> {
+    let (base, size) = (m0 >> 16, m0 & 0xFFFF);
+    (rel < size).then(|| (base.wrapping_add(rel) & (crate::translate::GDS_BYTES - 1)) & !3)
+}
+
+#[cfg(test)]
+mod gds_tests {
+    use super::*;
+    struct NoMem;
+    impl Env for NoMem {
+        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+            false
+        }
+        fn write(&mut self, _: u64, _: &[u8]) {
+            panic!("unexpected write")
+        }
+        fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+            None
+        }
+        fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+    }
+    fn launch() -> Launch {
+        Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], lds_bytes: 0, code_base: 0, probe: None }
+    }
+    /// A GDS DS instruction: offset, VGPR address, data, destination.
+    fn gds_ins(off: u32, addr: u32, data: u32, vdst: u32) -> Inst {
+        Inst { enc: Enc::Ds, op: 0, pc: 0, len: 2, w0: (off & 0xFFFF) | (1 << 17), w1: addr | (data << 8) | (vdst << 24), lit: None, ext: crate::Ext::None, nsa: [0; 12] }
+    }
+    fn dword(g: &Group<NoMem>, a: usize) -> u32 {
+        u32::from_le_bytes(g.gds[a..a + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn address_rule_takes_the_base_from_the_high_half() {
+        // Astro Bot's allocation: base 0xc60, 32 bytes; its CP clears 0xc68..0xc7c.
+        assert_eq!(gds_address(0x0c60_0020, 0x8), Some(0xc68));
+        assert_eq!(gds_address(0x0c60_0020, 0x1c), Some(0xc7c));
+        assert_eq!(gds_address(0x0c60_0020, 0x20), None);
+        assert_eq!(gds_address(0x0c60_0020, u32::MAX), None);
+        assert_eq!(gds_address(0, 0), None);
+        // A base near the end wraps within the GDS, never out of it.
+        assert!(gds_address(0xffff_ffff, 0x10).unwrap() < crate::translate::GDS_BYTES);
+    }
+
+    #[test]
+    fn gds_add_counts_at_the_allocation_and_drops_past_its_size() {
+        let mut e = NoMem;
+        let mut g = Group::new(&[], &mut e, launch());
+        g.waves[0].s[M0] = 0x0c60_0020;
+        g.waves[0].set_exec(0b1111);
+        for l in 0..4 {
+            g.waves[0].v[1][l] = if l < 3 { 0 } else { 0x20 }; // lane 3: past the size
+            g.waves[0].v[2][l] = 1;
+        }
+        // ds_add_rtn_u32 v3, v1, v2 offset:8 gds
+        g.ds(0, &gds_ins(8, 1, 2, 3), "ds_add_rtn_u32").unwrap();
+        assert_eq!(dword(&g, 0xc68), 3);
+        assert_eq!(dword(&g, 0x28), 0, "the low half is the size, not the base");
+        assert_eq!((0..4).map(|l| g.waves[0].v[3][l]).collect::<Vec<_>>(), vec![0, 1, 2, 0]);
+        // ds_append v4 offset:0x10 gds: one per lane, pre-op values.
+        g.ds(0, &gds_ins(0x10, 0, 0, 4), "ds_append").unwrap();
+        assert_eq!(dword(&g, 0xc70), 4);
+        assert_eq!((0..4).map(|l| g.waves[0].v[4][l]).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        // ds_read_b32 past the size gives 0.
+        for l in 0..4 {
+            g.waves[0].v[1][l] = 0x40;
+            g.waves[0].v[5][l] = 7;
+        }
+        g.ds(0, &gds_ins(0, 1, 0, 5), "ds_read_b32").unwrap();
+        assert_eq!(g.waves[0].v[5][0], 0);
     }
 }
