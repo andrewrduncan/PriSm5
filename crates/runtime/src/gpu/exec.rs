@@ -17864,6 +17864,9 @@ impl Exec {
                     } else if super::cp::guest_readable(c.meta, 4) {
                         4
                     } else {
+                        if super::images::trace_clears() {
+                            crate::info!("trace clears: {:#x} metadata {:#x} not readable: dropped", c.key.base, c.meta);
+                        }
                         continue;
                     };
                     let mut words = [0u32; SAMPLE as usize / 4];
@@ -17873,7 +17876,9 @@ impl Exec {
                     // (A fill's clear an unknown write replaced: other data over the block
                     // leaves it standing, a later clear of one code replaces it.)
                     let before = c.kept;
-                    if let Some(first) = super::images::uniform_word(&words[..n as usize / 4]) {
+                    let read = &words[..n as usize / 4];
+                    let one = if super::images::is_depth(c.key.format) { super::images::uniform_htile(read) } else { super::images::uniform_word(read) };
+                    if let Some(first) = one {
                         first
                     } else if let Some(v) = before {
                         FAST_CLEARS_NOT_UNIFORM[1].fetch_add(1, Ordering::Relaxed);
@@ -17909,21 +17914,31 @@ impl Exec {
             }
             let full = hal::Subresources { aspects: super::images::aspects(k.format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: first, layers: count };
             let what = if super::images::is_depth(k.format) {
-                // HTILE: 0 = depth and stencil cleared; all ones = expanded.
-                if v == u32::MAX {
-                    continue;
-                }
-                if v != 0 {
-                    self.report(format!("images: HTILE value {v:#x} of {:#x} not interpreted (no clear)", k.base));
+                // HTILE (`images::htile_clears`; the layout bit rides in the stencil clear word's bit 31).
+                let (zc, sc) = super::images::htile_clears(v, c.clear[1] >> 31 != 0);
+                if !zc && !sc {
+                    if v & 0xF != 0xF {
+                        self.report(format!("images: HTILE value {v:#x} of {:#x} not interpreted (no clear)", k.base));
+                    }
                     continue;
                 }
                 let (depth, stencil) = (f32::from_bits(c.clear[0]), c.clear[1] & 0xFF);
+                let mut aspects = hal::Aspects::empty();
+                if zc && full.aspects.contains(hal::Aspects::DEPTH) {
+                    aspects |= hal::Aspects::DEPTH;
+                }
+                if sc && full.aspects.contains(hal::Aspects::STENCIL) {
+                    aspects |= hal::Aspects::STENCIL;
+                }
+                if aspects.is_empty() {
+                    continue;
+                }
                 self.begin();
                 if !self.recording {
                     return;
                 }
-                hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[full]);
-                format!("depth {} stencil {}", depth, stencil)
+                hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
+                format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })
             } else {
                 match dcc_clear_color(v & 0xFF, k.format, c.clear) {
                     Ok(Some(color)) => {

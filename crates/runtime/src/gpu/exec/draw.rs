@@ -1100,9 +1100,10 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
         mip: (view >> 26) & 0xF,
         slice,
         stencil_base: if sinfo & 1 != 0 { stencil_base } else { 0 },
-        // HTILE (Z_INFO.TILE_SURFACE_ENABLE); DB_DEPTH_CLEAR, DB_STENCIL_CLEAR.
+        // HTILE (Z_INFO.TILE_SURFACE_ENABLE); DB_DEPTH_CLEAR, DB_STENCIL_CLEAR (its [7:0]) with
+        // STENCIL_INFO.TILE_STENCIL_DISABLE in bit 31: the HTILE layout (`images::htile_clears`).
         meta: if zinfo & (1 << 29) != 0 { ((ctx_reg(cp, 0x28014) as u64) << 8) | ((ctx_reg(cp, 0x28078) as u64 & 0xFF) << 40) } else { 0 },
-        clear: [ctx_reg(cp, 0x2802C), ctx_reg(cp, 0x28028)],
+        clear: [ctx_reg(cp, 0x2802C), (ctx_reg(cp, 0x28028) & 0xFF) | (sinfo >> 29 & 1) << 31],
     })
 }
 
