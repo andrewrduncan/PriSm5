@@ -409,6 +409,88 @@ fn drop_stale(base: u64) {
     }
 }
 
+/// A shader-input reader's memo of this thread's forwarding over one preparation
+/// (`tune::fast_read`): the span its entries lie in, [lo, hi) (empty: forwarding is not
+/// active here), as of generation `generation`. A read outside it takes guest memory's
+/// words as they are, which is what `overlay` and `word_or` answer then: their copy of the
+/// entries is made again only when `GEN` or this thread's held view moves, and within one
+/// preparation the held view moves only when they end a stale entry (`drop_stale`), after
+/// which the memo is taken again. (Recording, which adds and ends entries otherwise, does
+/// not run while a reader lives. `DS_FAST_READ=2` checks every answer the memo gives.)
+#[derive(Clone, Copy)]
+pub struct Memo {
+    generation: u64,
+    lo: u64,
+    hi: u64,
+}
+
+impl Memo {
+    /// Taken at the first read (`GEN` starts at 1).
+    pub const fn new() -> Memo {
+        Memo { generation: 0, lo: 0, hi: 0 }
+    }
+
+    /// Whether [addr, end) lies outside every entry as of the memo, and the memo holds.
+    #[inline(always)]
+    fn misses(&self, addr: u64, end: u64) -> bool {
+        (end <= self.lo || self.hi <= addr) && GEN.load(Ordering::Acquire) == self.generation
+    }
+
+    /// Taken again (the generation read first: a change meanwhile leaves it behind, and
+    /// the next read takes the full path).
+    #[inline(never)]
+    fn take(&mut self) {
+        let generation = GEN.load(Ordering::Acquire);
+        let (lo, hi) = if active() { with_local_span(|_, span| span) } else { (u64::MAX, 0) };
+        *self = Memo { generation, lo, hi };
+    }
+}
+
+/// [memo answers checked against the full path (`DS_FAST_READ=2`), of them differing].
+pub static MEMO_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `overlay` with a reader's memo (`Memo`).
+#[inline]
+pub fn overlay_memo(m: &mut Memo, addr: u64, out: &mut [u32]) {
+    let end = addr + 4 * out.len() as u64;
+    if m.misses(addr, end) {
+        if super::tune::fast_read() >= 2 {
+            check_memo(m, addr, out);
+        }
+        return;
+    }
+    overlay(addr, out);
+    m.take();
+}
+
+/// `word_or` with a reader's memo (`Memo`).
+#[inline]
+pub fn word_or_memo(m: &mut Memo, addr: u64, mem: u32) -> u32 {
+    if m.misses(addr, addr + 4) {
+        if super::tune::fast_read() >= 2 {
+            check_memo(m, addr, &mut [mem]);
+        }
+        return mem;
+    }
+    let w = word_or(addr, mem);
+    m.take();
+    w
+}
+
+/// `DS_FAST_READ=2`: the full path's answer where the memo left `out` as read.
+#[cold]
+fn check_memo(m: &Memo, addr: u64, out: &mut [u32]) {
+    let mut full = out.to_vec();
+    overlay(addr, &mut full);
+    MEMO_STATS[0].fetch_add(1, Ordering::Relaxed);
+    // (A change meanwhile may differ rightly: counted only while the memo still holds.)
+    if full != out && GEN.load(Ordering::Acquire) == m.generation {
+        if MEMO_STATS[1].fetch_add(1, Ordering::Relaxed) < 20 {
+            crate::info!("forward memo: a read at {addr:#x} ({} words) outside the memo's span {:#x}..{:#x} takes forwarded words", out.len(), m.lo, m.hi);
+        }
+    }
+}
+
 /// The word a reader takes at `addr` (4-byte aligned) given `mem`, what
 /// guest memory holds there: the copied word while memory still holds the
 /// destination's old word (the copy has not run) or that word itself.
@@ -1292,5 +1374,14 @@ pub fn status_line() -> String {
         HELD_STATS[1].load(Ordering::Relaxed),
         HELD_STATS[2].load(Ordering::Relaxed),
         owners.join(", ")
-    )
+    ) + &memo_line()
+}
+
+/// `DS_FAST_READ=2`: the readers' memo answers checked ("" otherwise).
+fn memo_line() -> String {
+    let (n, d) = (MEMO_STATS[0].load(Ordering::Relaxed), MEMO_STATS[1].load(Ordering::Relaxed));
+    if n == 0 {
+        return String::new();
+    }
+    format!("    forwarding memo of the shader-input readers (`DS_FAST_READ=2`): {n} answers checked against the full path, {d} differing\n")
 }

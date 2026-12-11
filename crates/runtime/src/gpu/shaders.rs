@@ -484,6 +484,8 @@ pub struct Reader<'a> {
     /// `mem::MAP_GEN` when the spans were loaded (`load_spans`; u64::MAX:
     /// not kept).
     span_gen: u64,
+    /// This preparation's memo of forwarding (`tune::fast_read`).
+    fwd: super::forward::Memo,
 }
 
 thread_local! {
@@ -521,6 +523,7 @@ impl<'a> Reader<'a> {
             code_base,
             chain_vals: pool::addrs(0),
             span_gen: u64::MAX,
+            fwd: super::forward::Memo::new(),
         }
     }
 
@@ -537,6 +540,7 @@ impl<'a> Reader<'a> {
             code_base,
             chain_vals: Vec::new(),
             span_gen: u64::MAX,
+            fwd: super::forward::Memo::new(),
         }
     }
 
@@ -581,7 +585,22 @@ impl<'a> Reader<'a> {
     /// read's mapping, else one memory-map lookup (`readable_span` was ~7% of
     /// the recording threads' time, about 50 lookups per command, mostly
     /// from here: run 20261012-202512).
+    ///
+    /// `tune::fast_read`: a read inside a kept span answers here, inline (the same answer
+    /// as `readable_full`, which looks in the spans first).
+    #[inline(always)]
     fn readable(&mut self, addr: u64, n: u64) -> bool {
+        if super::tune::fast_read() != 0 && super::tune::span_cache() {
+            let end = addr.saturating_add(n);
+            if self.spans.iter().any(|&(s, e)| addr >= s && end <= e) {
+                return true;
+            }
+        }
+        self.readable_full(addr, n)
+    }
+
+    #[inline(never)]
+    fn readable_full(&mut self, addr: u64, n: u64) -> bool {
         let end = addr.saturating_add(n);
         if !super::tune::span_cache() {
             // The earlier behavior: the last read's mapping, two lookups.
@@ -631,7 +650,8 @@ impl<'a> Reader<'a> {
             _ => self.reads.push((addr, 4)),
         }
         // A copy recorded earlier leaves other words there (`gpu::forward`).
-        let w = super::forward::word_or(addr, unsafe { std::ptr::read_volatile(addr as *const u32) });
+        let mem = unsafe { std::ptr::read_volatile(addr as *const u32) };
+        let w = if super::tune::fast_read() != 0 { super::forward::word_or_memo(&mut self.fwd, addr, mem) } else { super::forward::word_or(addr, mem) };
         self.words.push(w);
         Some(w)
     }
@@ -654,7 +674,11 @@ impl<'a> Reader<'a> {
         for (k, o) in out.iter_mut().enumerate() {
             *o = unsafe { std::ptr::read_volatile((addr + 4 * k as u64) as *const u32) };
         }
-        super::forward::overlay(addr, out);
+        if super::tune::fast_read() != 0 {
+            super::forward::overlay_memo(&mut self.fwd, addr, out);
+        } else {
+            super::forward::overlay(addr, out);
+        }
         self.words.extend_from_slice(out);
         true
     }
