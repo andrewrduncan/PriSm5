@@ -267,6 +267,63 @@ impl Added {
     }
 }
 
+/// `DS_MSL_MAP_MIB=<n>`: the in-memory MSL map holds at most n MiB of source, the least recently
+/// used dropped past it (to three quarters of it). A dropped stage comes back from its file, or is
+/// converted again (deterministic), at its next pipeline: the same MSL either way. Unset: kept all
+/// session (191 MB of the heap in play, 2026-12-11).
+fn msl_map_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("DS_MSL_MAP_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&m| m > 0).map(|m| m << 20))
+}
+
+/// MSL by key, with use ticks for `msl_map_cap`.
+#[derive(Default)]
+struct MslMap {
+    map: HashMap<u64, (Arc<Msl>, u64)>,
+    tick: u64,
+    bytes: u64,
+}
+
+/// MSL map: [entries dropped, bytes dropped].
+pub(crate) static MSL_DROPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl MslMap {
+    fn get(&mut self, key: u64) -> Option<Arc<Msl>> {
+        self.tick += 1;
+        let t = self.tick;
+        self.map.get_mut(&key).map(|e| {
+            e.1 = t;
+            e.0.clone()
+        })
+    }
+
+    fn insert(&mut self, key: u64, m: Arc<Msl>) {
+        self.tick += 1;
+        let size = m.source.len() as u64;
+        if let Some(old) = self.map.insert(key, (m, self.tick)) {
+            self.bytes -= old.0.source.len() as u64;
+        }
+        self.bytes += size;
+        let Some(cap) = msl_map_cap() else { return };
+        if self.bytes <= cap {
+            return;
+        }
+        let mut by_age: Vec<(u64, u64)> = self.map.iter().map(|(k, e)| (e.1, *k)).collect();
+        by_age.sort_unstable();
+        for (_, k) in by_age {
+            if self.bytes <= cap / 4 * 3 || k == key {
+                break;
+            }
+            if let Some(e) = self.map.remove(&k) {
+                let b = e.0.source.len() as u64;
+                self.bytes -= b;
+                MSL_DROPPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                MSL_DROPPED[1].fetch_add(b, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// A pipeline store in a directory (one per process in the backend: `global`).
 pub struct Store {
     dir: Option<PathBuf>,
@@ -281,7 +338,7 @@ pub struct Store {
     /// When the oldest pipeline not yet written was added.
     first_added: Mutex<Option<std::time::Instant>>,
     archive_dirty: AtomicBool,
-    msl: Mutex<HashMap<u64, Arc<Msl>>>,
+    msl: Mutex<MslMap>,
     /// MSL files to write: (key, file contents).
     msl_pending: Mutex<Vec<(u64, Vec<u8>)>>,
     keys: Mutex<HashSet<(u8, u64)>>,
@@ -379,7 +436,7 @@ impl Store {
             added: Mutex::new(Vec::new()),
             write_lock: Mutex::new(()),
             archive_dirty: AtomicBool::new(false),
-            msl: Mutex::new(HashMap::new()),
+            msl: Mutex::new(MslMap::default()),
             msl_pending: Mutex::new(Vec::new()),
             keys: Mutex::new(keys),
             keys_dirty: AtomicBool::new(false),
@@ -405,9 +462,9 @@ impl Store {
     /// The MSL of a SPIR-V stage (`shader::to_msl_with`), from memory, its file, or converted.
     pub fn to_msl(&self, words: &[u32], dispatch_base: bool) -> Result<Arc<Msl>, String> {
         let key = hash(&[words, &[dispatch_base as u32, shader::MSL_VERSION.0, shader::MSL_VERSION.1, shader::msl_variant()]]);
-        if let Some(m) = self.msl.lock().unwrap().get(&key) {
+        if let Some(m) = self.msl.lock().unwrap().get(key) {
             self.count(MSL_MEM, 1);
-            return Ok(m.clone());
+            return Ok(m);
         }
         if let Some(d) = &self.dir {
             if let Ok(b) = std::fs::read(d.join("msl").join(format!("{key:016x}"))) {

@@ -1330,6 +1330,22 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     }
                     info!("{out}");
                 }
+                // (Shader memory: `DS_SPIRV_PACKED`, `DS_MSL_MAP_MIB`.)
+                {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let p = &gpu::shaders::SPIRV_PACK_STATS;
+                    #[cfg(gpu_metal)]
+                    let dropped = format!("; MSL map dropped {} stages ({} MiB)", gpu::hal::metal::store::MSL_DROPPED[0].load(Relaxed), gpu::hal::metal::store::MSL_DROPPED[1].load(Relaxed) >> 20);
+                    #[cfg(not(gpu_metal))]
+                    let dropped = String::new();
+                    info!(
+                        "memscan: SPIR-V packed {} modules, {} MiB -> {} MiB, inflated {} times{dropped}",
+                        p[0].load(Relaxed),
+                        (p[1].load(Relaxed) * 4) >> 20,
+                        p[2].load(Relaxed) >> 20,
+                        gpu::shaders::SPIRV_INFLATES.load(Relaxed)
+                    );
+                }
                 Ok(())
             }
             "vmas" => {

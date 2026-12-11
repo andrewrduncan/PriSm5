@@ -1873,7 +1873,8 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     let missing = if key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_none() {
         ps.map_or(0, |p| p.0.out.in_mask & !vs.0.out.param_mask & !batch)
     } else { 0 };
-    let linked_vs = link_vertex_outputs(&vs.0.out.spirv, missing)?;
+    let vs_spirv = vs.0.spirv();
+    let linked_vs = link_vertex_outputs(&vs_spirv, missing)?;
     // The stage programs: the vertex stage, a generated geometry stage (rect lists, or per-vertex
     // values through a geometry or tessellation stages), the pixel stage.
     let mut generated: Vec<(hal::StageKind, Vec<u32>, String)> = Vec::new();
@@ -1892,10 +1893,12 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         }
     }
     let tess = c.bary_tess && key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_some();
+    // (The fragment stage's module: inflated once here when its translation keeps it packed.)
+    let ps_spirv = ps.map(|p| p.0.spirv());
     let mut stages = vec![hal::GfxStage { kind: hal::StageKind::Vertex, spirv: &linked_vs, name: format!("vs {:#x}", vs.1) }];
     stages.extend(generated.iter().map(|(k, code, name)| hal::GfxStage { kind: *k, spirv: code, name: name.clone() }));
-    if let Some(p) = ps {
-        stages.push(hal::GfxStage { kind: hal::StageKind::Fragment, spirv: &p.0.out.spirv, name: format!("ps {:#x}", p.1) });
+    if let (Some(p), Some(code)) = (ps, &ps_spirv) {
+        stages.push(hal::GfxStage { kind: hal::StageKind::Fragment, spirv: code, name: format!("ps {:#x}", p.1) });
     }
     let mut bindings: Vec<hal::BindingDesc> = Vec::new();
     for (tr, st) in [(Some(vs.0), hal::ShaderStages::VERTEX), (ps.map(|p| p.0), hal::ShaderStages::FRAGMENT)] {
@@ -1935,7 +1938,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     // pipelines without one keep their fingerprints.)
     let code_fingerprint = {
         let gs = [key.rect_gs.unwrap_or(u32::MAX), vs.0.out.param_mask];
-        let ps_code: &[u32] = ps.map_or(&[], |p| p.0.out.spirv.as_slice());
+        let ps_code: &[u32] = ps_spirv.as_deref().unwrap_or(&[]);
         match bary_gs_of(key, vs, ps) {
             Some((_, batch)) => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code, &[BARY_GS_VERSION, batch as u32, if tess { 0x7e55_0001 | (bary_tess_ccw() as u32) << 8 } else { 0 }]]),
             None => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code]),

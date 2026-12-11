@@ -4347,7 +4347,7 @@ fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u6
     created.set(true);
     let t0 = std::time::Instant::now();
     let temporary = std::cell::Cell::new(None);
-    let pipe = build_compute_pipeline(&tr.out, push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary))?;
+    let pipe = build_compute_pipeline(&tr.out, &tr.spirv(), push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary))?;
     let foreground = t0.elapsed();
     super::compile::note_program(addr);
     super::precompile::note_compute_pipeline(addr, tr);
@@ -4360,7 +4360,7 @@ fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u6
     super::hitch::note_since(super::hitch::Kind::Pipeline, t0, || format!("cs {addr:#x}"));
     let ms = t0.elapsed().as_millis();
     if ms >= 200 {
-        crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms", addr, tr.out.spirv.len());
+        crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms", addr, tr.spirv_len());
     }
     if let Some(first) = temporary.get() {
         let ticket = fastpipe::made();
@@ -4671,7 +4671,7 @@ pub(super) static FORCE_NONCE: std::sync::atomic::AtomicBool = std::sync::atomic
 /// pipeline cache (`--compile-bench`): how long its creation took.
 pub(super) fn bench_compute_pipeline(tr: &super::shaders::Translated) -> Result<std::time::Duration, String> {
     let t = std::time::Instant::now();
-    let pipe = compute_pipeline(&tr.out, push_fits_tr(tr), None, Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.out, &tr.spirv(), push_fits_tr(tr), None, Some(tr.program_hash))?;
     let d = t.elapsed();
     super::pstats::report(pipe.pipeline, &format!("compile bench {:#018x}", tr.key));
     {
@@ -4687,7 +4687,7 @@ pub(super) fn bench_compute_pipeline(tr: &super::shaders::Translated) -> Result<
 /// `DS_CB_MEMTEST`): pipeline, layout and set layout.
 pub(super) fn store_compute_pipeline_parts(tr: &super::shaders::Translated) -> Result<(hal::Pipeline, hal::PipelineLayout, hal::BindLayout), String> {
     let push_mode = push_fits_tr(tr);
-    let pipe = compute_pipeline(&tr.out, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.out, &tr.spirv(), push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
     Ok((pipe.pipeline, pipe.layout, pipe.set_layout))
 }
 
@@ -4707,7 +4707,7 @@ pub(super) fn destroy_pipeline_parts(p: (hal::Pipeline, hal::PipelineLayout, hal
 pub(super) fn store_compute_pipeline(tr: &super::shaders::Translated) -> Result<std::time::Duration, String> {
     let push_mode = push_fits_tr(tr);
     let t = std::time::Instant::now();
-    let pipe = compute_pipeline(&tr.out, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.out, &tr.spirv(), push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
     let d = t.elapsed();
     {
         hal::destroy_pipeline(pipe.pipeline);
@@ -4724,16 +4724,17 @@ pub(crate) static EXTRA_PIPE_FLAGS: AtomicU64 = AtomicU64::new(0);
 /// Creates a compute pipeline (and its layouts) for a translated shader
 /// (`push_mode`: a push descriptor layout if it fits, the backend's `build_compute`/`build_graphics`; with
 /// `cache_key`, through that key's pipeline cache file).
-fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: Option<u64>, program_hash: Option<u64>) -> Result<Pipe, String> {
-    build_compute_pipeline(out, push_mode, cache_key, program_hash, None)
+fn compute_pipeline(out: &rdna::translate::Output, spirv: &[u32], push_mode: bool, cache_key: Option<u64>, program_hash: Option<u64>) -> Result<Pipe, String> {
+    build_compute_pipeline(out, spirv, push_mode, cache_key, program_hash, None)
 }
 
-fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: Option<u64>, program_hash: Option<u64>, temporary: Option<&std::cell::Cell<Option<fastpipe::FirstBuildTiming>>>) -> Result<Pipe, String> {
+/// (`spirv`: the module, `out`'s or its `Translated::spirv`, which a packed translation inflates.)
+fn build_compute_pipeline(out: &rdna::translate::Output, spirv: &[u32], push_mode: bool, cache_key: Option<u64>, program_hash: Option<u64>, temporary: Option<&std::cell::Cell<Option<fastpipe::FirstBuildTiming>>>) -> Result<Pipe, String> {
     let bindings: Vec<hal::BindingDesc> = descriptor_bindings(out).map(|b| hal::BindingDesc { binding: b.binding, kind: descriptor_type(b.kind), count: binding_count(b.kind), stages: hal::ShaderStages::COMPUTE }).collect();
     // (The SGPR data offset, 4 bytes, when the program reads it: the push constant range passed to the backend.)
     let pc = [hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 }];
     let push_constants: &[hal::PushRange] = if out.sgpr_pc.is_some() { &pc } else { &[] };
-    let b = hal::build_compute(&hal::ComputeBuild { spirv: &out.spirv, bindings: &bindings, push_mode, push_constants, cache_key, program_hash, temporary })?;
+    let b = hal::build_compute(&hal::ComputeBuild { spirv, bindings: &bindings, push_mode, push_constants, cache_key, program_hash, temporary })?;
     Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push })
 }
 
@@ -4815,7 +4816,7 @@ pub fn pipeline_test(capture: &str) -> i32 {
         };
         let t0 = std::time::Instant::now();
         // Sets of its own pool (no pushed descriptors).
-        let p = match compute_pipeline(out, false, None, None) {
+        let p = match compute_pipeline(out, &out.spirv, false, None, None) {
             Ok(p) => p,
             Err(e) => {
                 failed += 1;
@@ -4911,7 +4912,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
     let c = ctx();
     let dummy = fixed().dummy;
     let n = out.bindings.len();
-    let (push, set_pipe) = match (compute_pipeline(out, true, None, None), compute_pipeline(out, false, None, None)) {
+    let (push, set_pipe) = match (compute_pipeline(out, &out.spirv, true, None, None), compute_pipeline(out, &out.spirv, false, None, None)) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => {
             crate::error!("record bench: cs {addr:#x}: {e}");
