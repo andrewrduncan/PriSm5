@@ -14,6 +14,7 @@ pub mod app;
 pub mod devices;
 pub mod fiber;
 pub mod ime_dialog;
+pub mod guest_pool;
 pub mod json2;
 pub mod json2_tree;
 pub mod libc_internal;
