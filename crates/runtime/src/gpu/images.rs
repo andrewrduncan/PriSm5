@@ -1133,6 +1133,12 @@ pub fn take_nan_census_request() -> bool {
 
 /// NaN components per channel of a float format's texels (`first_upload_float_check`).
 fn channel_nan_counts(f: ash::vk::Format, bytes: &[u8]) -> Vec<u64> {
+    channel_nan_inf_counts(f, bytes).0
+}
+
+/// NaN and infinite components per channel of a float image's texels (empty
+/// for other formats).
+fn channel_nan_inf_counts(f: ash::vk::Format, bytes: &[u8]) -> (Vec<u64>, Vec<u64>) {
     let (bytes_per, channels) = match f {
         ash::vk::Format::R16_SFLOAT => (2, 1),
         ash::vk::Format::R16G16_SFLOAT => (2, 2),
@@ -1140,22 +1146,25 @@ fn channel_nan_counts(f: ash::vk::Format, bytes: &[u8]) -> Vec<u64> {
         ash::vk::Format::R32_SFLOAT => (4, 1),
         ash::vk::Format::R32G32_SFLOAT => (4, 2),
         ash::vk::Format::R32G32B32A32_SFLOAT => (4, 4),
-        _ => return Vec::new(),
+        _ => return (Vec::new(), Vec::new()),
     };
-    let mut out = vec![0u64; channels];
+    let mut nans = vec![0u64; channels];
+    let mut infs = vec![0u64; channels];
     for texel in bytes.chunks_exact(bytes_per * channels) {
-        for (c, n) in out.iter_mut().enumerate() {
+        for c in 0..channels {
             let v = &texel[c * bytes_per..(c + 1) * bytes_per];
-            let nan = if bytes_per == 2 {
+            let (nan, inf) = if bytes_per == 2 {
                 let b = u16::from_le_bytes([v[0], v[1]]);
-                b & 0x7c00 == 0x7c00 && b & 0x3ff != 0
+                (b & 0x7c00 == 0x7c00 && b & 0x3ff != 0, b & 0x7fff == 0x7c00)
             } else {
-                f32::from_le_bytes([v[0], v[1], v[2], v[3]]).is_nan()
+                let x = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                (x.is_nan(), x.is_infinite())
             };
-            *n += nan as u64;
+            nans[c] += nan as u64;
+            infs[c] += inf as u64;
         }
     }
-    out
+    (nans, infs)
 }
 
 pub fn elem_log2(fmt: u16) -> Option<u32> {
@@ -4657,14 +4666,14 @@ impl Images {
             });
             // SAFETY: the host-visible staging buffer of `size` bytes the copy above filled.
             let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
-            let per = channel_nan_counts(ash::vk::Format::from_raw(k.format.as_raw()), raw);
+            let (per, inf) = channel_nan_inf_counts(ash::vk::Format::from_raw(k.format.as_raw()), raw);
             hal::free_buffer(buf, mem);
-            let n: u64 = per.iter().sum();
+            let n: u64 = per.iter().sum::<u64>() + inf.iter().sum::<u64>();
             if n > 0 {
                 found.push((
                     n,
                     format!(
-                        "{:#x} {}x{}x{}{} {:?}: NaN per channel {per:?} of {} texels (last writer shader {writer:#x})",
+                        "{:#x} {}x{}x{}{} {:?}: NaN per channel {per:?}, infinite per channel {inf:?} of {} texels (last writer shader {writer:#x})",
                         k.base,
                         k.width,
                         k.height,
@@ -4677,7 +4686,7 @@ impl Images {
             }
         }
         found.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut out = vec![format!("NaN census: {} of {looked} GPU-written float images hold NaN ({skipped} not looked at: over 32 MiB or the 1 GiB total)", found.len())];
+        let mut out = vec![format!("NaN census: {} of {looked} GPU-written float images hold NaN or infinities ({skipped} not looked at: over 32 MiB or the 1 GiB total)", found.len())];
         out.extend(found.into_iter().take(40).map(|f| f.1));
         out
     }
