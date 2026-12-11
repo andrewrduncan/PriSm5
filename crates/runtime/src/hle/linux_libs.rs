@@ -22,6 +22,8 @@ pub mod app;
 pub mod audio2;
 #[path = "libs/devices.rs"]
 pub mod devices;
+#[path = "libs/audio_propagation.rs"]
+pub mod audio_propagation;
 #[path = "libs/fiber.rs"]
 pub mod fiber;
 #[path = "libs/libc_internal.rs"]
@@ -53,6 +55,7 @@ pub fn register(r: &mut super::Registry) {
     ps5svc::register(r);
     app::register(r);
     online::register(r);
+    audio_propagation::register(r);
     devices::register(r);
     ajm::register(r);
     acm::register(r);
