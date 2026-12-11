@@ -1083,7 +1083,7 @@ fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)>
     if size > 32 << 20 {
         let (gpu, pages) = super::exec::gpu_written_pages(t.base, size);
         crate::info!(
-            "images: first upload of {:#x} {}x{}x{}{} {:?} ({} MiB): {} the bytes{}; {} NaN, {} infinite, {} zero components; GPU-written pages {gpu} of {pages}{}",
+            "images: first upload of {:#x} {}x{}x{}{} {:?} ({} MiB): {} the bytes{}; {} NaN, {} infinite, {} zero components; {}{}",
             t.base,
             key.width,
             key.height,
@@ -1096,7 +1096,8 @@ fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)>
             c.nan,
             c.inf,
             c.zero,
-            if gpu == 0 && bytes.iter().all(|&b| b == 0) { " (all zero and no GPU write: never written?)" } else { "" }
+            if pages == 0 { "outside the GPU-written page map (no GPU write record)".to_string() } else { format!("GPU-written pages {gpu} of {pages}") },
+            if pages > 0 && gpu == 0 && bytes.iter().all(|&b| b == 0) { " (all zero and no GPU write: never written?)" } else { "" }
         );
     }
     if c.nan == 0 && c.inf == 0 {
