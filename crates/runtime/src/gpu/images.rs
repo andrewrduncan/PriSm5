@@ -1017,6 +1017,147 @@ pub fn guest_size(t: &Tsharp) -> Option<u64> {
     tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)).map(|l| l.size(key.layers))
 }
 
+/// Diagnosis (default on, cheap): a float image's first upload whose guest bytes hold NaN or
+/// infinity encodings. Such an image is often a render target or volume the GPU writes later
+/// (`becomes a storage image`): its first contents are whatever guest memory held, and a
+/// history buffer (temporal filters, volumetric fog) read before its first write carries a NaN
+/// forever: a channel of the picture then goes to zero from that frame on. Tiling moves whole
+/// texels, so the guest bytes classify per channel as the image's. Images up to 32 MiB (a gameplay-start hitch otherwise); at
+/// most 64 reports a session.
+fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)> {
+    static REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if REPORTS.load(std::sync::atomic::Ordering::Relaxed) >= 64 || is_compressed(key.format) {
+        return None;
+    }
+    let vkf = ash::vk::Format::from_raw(key.format.as_raw());
+    if super::nan_probe::count(vkf, &[]).is_none() {
+        return None;
+    }
+    let el = elem_log2(t.format)?;
+    let size = if key.ty3d {
+        tiling::layout_3d(t.sw_mode, el, key.width, key.height, key.layers).map(|l| l.size())
+    } else {
+        tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, false).map(|l| l.size(key.layers))
+    };
+    let size = size.filter(|&n| n > 0 && n <= 32 << 20)?;
+    if !super::cp::guest_readable(t.base, size) {
+        return None;
+    }
+    // SAFETY: readable guest range (checked above); a racing CPU write only changes what is counted.
+    let bytes = unsafe { std::slice::from_raw_parts(t.base as *const u8, size as usize) };
+    let c = super::nan_probe::count(vkf, bytes)?;
+    if c.nan == 0 && c.inf == 0 {
+        return None;
+    }
+    if REPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        let channels = channel_nan_counts(vkf, bytes);
+        Some((format!(
+            "images: first upload of {:#x} {}x{}x{}{} {:?} from guest memory holds {} NaN and {} infinite components of {} (NaN per channel {:?}; first NaN texel/channel/bits {:?}; zero components {})",
+            t.base,
+            key.width,
+            key.height,
+            key.layers,
+            if key.ty3d { " 3D" } else { "" },
+            key.format,
+            c.nan,
+            c.inf,
+            size,
+            channels,
+            c.first,
+            c.zero
+        ), size))
+    } else {
+        None
+    }
+}
+
+/// A NaN census asked for by `picture_channel_check` (taken by the flip thread).
+static NAN_CENSUS_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Diagnosis (default on, interval shots only): a picture with one colour channel collapsed
+/// against the others in a third of the screen in three interval shots in a row, the way a NaN carried by a history buffer
+/// (temporal filters, volumetric fog) shows once tonemapped: that channel goes to zero where the
+/// NaN reaches and stays there. Reported once a run, with a NaN census of the GPU-written float
+/// images at the next flip (`nan_census`), so the resource that holds it is named.
+pub fn picture_channel_check(name: &str, rgba: &[u8], w: u32, h: u32) {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if w < 3 || h == 0 || rgba.len() < (w * h * 4) as usize || REPORTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut thirds = [[0u64; 3]; 3];
+    let mut counts = [0u64; 3];
+    // (Every 4th row and column: a 4K shot reads ~0.5 M texels.)
+    for y in (0..h).step_by(4) {
+        for x in (0..w).step_by(4) {
+            let i = ((y * w + x) * 4) as usize;
+            let t = (x * 3 / w) as usize;
+            for c in 0..3 {
+                thirds[t][c] += rgba[i + c] as u64;
+            }
+            counts[t] += 1;
+        }
+    }
+    let means: Vec<[f64; 3]> = thirds.iter().zip(counts).map(|(s, n)| s.map(|v| v as f64 / n.max(1) as f64)).collect();
+    let collapsed = means.iter().any(|m| {
+        let (lo, hi) = (m.iter().cloned().fold(f64::MAX, f64::min), m.iter().cloned().fold(0.0, f64::max));
+        hi > 15.0 && lo < 0.2 * hi
+    });
+    // (Three interval shots in a row: title logos and the opening movie have single frames
+    // with a channel near zero; the NaN's tint stays to the end of the run.)
+    static STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !collapsed {
+        STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    if STREAK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 < 3 || REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    crate::warn!(
+        "picture: a colour channel near zero in three interval shots to {name} (mean RGB of the left, middle and right thirds {:.1?} {:.1?} {:.1?}): a NaN in the scene's history buffers is likely; a NaN census of the GPU-written float images follows",
+        means[0], means[1], means[2]
+    );
+    NAN_CENSUS_WANTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Asks for a NaN census at the next flip (`DS_NAN_CENSUS_SECONDS=<n>`: at second n of the
+/// run, to check the census itself or to look at a run by hand).
+pub fn request_nan_census() {
+    NAN_CENSUS_WANTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether a NaN census is wanted now (once; `picture_channel_check`).
+pub fn take_nan_census_request() -> bool {
+    // (A plain load first: this runs every flip.)
+    NAN_CENSUS_WANTED.load(std::sync::atomic::Ordering::Relaxed) && NAN_CENSUS_WANTED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// NaN components per channel of a float format's texels (`first_upload_float_check`).
+fn channel_nan_counts(f: ash::vk::Format, bytes: &[u8]) -> Vec<u64> {
+    let (bytes_per, channels) = match f {
+        ash::vk::Format::R16_SFLOAT => (2, 1),
+        ash::vk::Format::R16G16_SFLOAT => (2, 2),
+        ash::vk::Format::R16G16B16A16_SFLOAT => (2, 4),
+        ash::vk::Format::R32_SFLOAT => (4, 1),
+        ash::vk::Format::R32G32_SFLOAT => (4, 2),
+        ash::vk::Format::R32G32B32A32_SFLOAT => (4, 4),
+        _ => return Vec::new(),
+    };
+    let mut out = vec![0u64; channels];
+    for texel in bytes.chunks_exact(bytes_per * channels) {
+        for (c, n) in out.iter_mut().enumerate() {
+            let v = &texel[c * bytes_per..(c + 1) * bytes_per];
+            let nan = if bytes_per == 2 {
+                let b = u16::from_le_bytes([v[0], v[1]]);
+                b & 0x7c00 == 0x7c00 && b & 0x3ff != 0
+            } else {
+                f32::from_le_bytes([v[0], v[1], v[2], v[3]]).is_nan()
+            };
+            *n += nan as u64;
+        }
+    }
+    out
+}
+
 pub fn elem_log2(fmt: u16) -> Option<u32> {
     let f = rdna::format::gfx10(fmt)?;
     Some(f.bytes().trailing_zeros())
@@ -4471,6 +4612,76 @@ impl Images {
         }
     }
 
+    /// The GPU-written half and full float images holding NaN now (mip 0, every layer or slice;
+    /// images up to 32 MiB, 1 GiB in all), NaN components per channel, largest counts first;
+    /// with the number looked at (`picture_channel_check`).
+    pub fn nan_census(&mut self) -> Vec<String> {
+        let mut imgs: Vec<(hal::Image, ImageKey, u64)> = self
+            .map
+            .values()
+            .filter(|i| i.gpu_written && !is_depth(i.key.format))
+            .filter(|i| {
+                matches!(
+                    i.key.format,
+                    hal::Format::R16G16B16A16_SFLOAT | hal::Format::R16G16_SFLOAT | hal::Format::R16_SFLOAT | hal::Format::R32G32B32A32_SFLOAT | hal::Format::R32G32_SFLOAT | hal::Format::R32_SFLOAT
+                )
+            })
+            .map(|i| (i.image, i.key, i.writer))
+            .collect();
+        imgs.sort_by_key(|(_, k, _)| (k.base, k.width, k.height));
+        let mut found: Vec<(u64, String)> = Vec::new();
+        let (mut looked, mut skipped, mut total) = (0usize, 0usize, 0u64);
+        for (image, k, writer) in imgs {
+            let bpp = texel_bytes(k.format) as u64;
+            let (layers, depth) = if k.ty3d { (1, k.layers) } else { (k.layers, 1) };
+            let size = bpp * k.width as u64 * k.height as u64 * (layers * depth) as u64;
+            if size == 0 || size > 32 << 20 || total + size > 1 << 30 {
+                skipped += 1;
+                continue;
+            }
+            let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else {
+                skipped += 1;
+                continue;
+            };
+            total += size;
+            looked += 1;
+            self.one_shot(|cmd| {
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                let region = hal::BufferImageCopy::default()
+                    .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: layers })
+                    .image_extent(hal::Extent3D { width: k.width, height: k.height, depth });
+                hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, buf, &[region]);
+                let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
+            });
+            // SAFETY: the host-visible staging buffer of `size` bytes the copy above filled.
+            let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
+            let per = channel_nan_counts(ash::vk::Format::from_raw(k.format.as_raw()), raw);
+            hal::free_buffer(buf, mem);
+            let n: u64 = per.iter().sum();
+            if n > 0 {
+                found.push((
+                    n,
+                    format!(
+                        "{:#x} {}x{}x{}{} {:?}: NaN per channel {per:?} of {} texels (last writer shader {writer:#x})",
+                        k.base,
+                        k.width,
+                        k.height,
+                        k.layers,
+                        if k.ty3d { " 3D" } else { "" },
+                        k.format,
+                        size / bpp
+                    ),
+                ));
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut out = vec![format!("NaN census: {} of {looked} GPU-written float images hold NaN ({skipped} not looked at: over 32 MiB or the 1 GiB total)", found.len())];
+        out.extend(found.into_iter().take(40).map(|f| f.1));
+        out
+    }
+
     /// Value statistics of every cached image at guest address `base` (mip
     /// 0, all layers or slices; float formats), with the largest magnitude
     /// of the first channel per layer/slice; BC1 textures: each layer's mean
@@ -6424,6 +6635,14 @@ impl Images {
         let t_first = std::time::Instant::now();
         let (image, mem, bytes) = self.create_texture(key, storage)?;
         let t_created = std::time::Instant::now();
+        if let Some(m) = first_upload_float_check(&key, t) {
+            // (The GPU-written images over the same guest bytes: memory the title reuses for a new
+            // target. Their contents never reach guest memory, so the new image starts from
+            // whatever the CPU last left there.)
+            let end = t.base + m.1;
+            let over: Vec<String> = self.map.values().filter(|i| i.gpu_written && i.key.base < end && t.base < i.key.base + i.span.max(1)).take(4).map(|i| format!("{:#x} {}x{}x{} {:?}", i.key.base, i.key.width, i.key.height, i.key.layers, i.key.format)).collect();
+            crate::warn!("{}; GPU-written images over its guest bytes: {}", m.0, if over.is_empty() { "none known".to_string() } else { over.join(", ") });
+        }
         note_step(1, ts);
         // A texture detiled on the CPU: its first upload after the lock, as
         // its re-uploads are (`RefreshJob`; since 2026-11-02, Castlewall's

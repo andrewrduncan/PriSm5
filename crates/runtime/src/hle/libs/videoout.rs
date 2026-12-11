@@ -967,6 +967,11 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             crate::info!("probe flip {flip}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
         }
     }
+    // (A NaN census a shot's collapsed colour channel asked for: `images::picture_channel_check`.)
+    if crate::gpu::images::take_nan_census_request() && crate::gpu::present::ready() && crate::gpu::exec::enabled() {
+        let lines = crate::gpu::images::with(|im| im.nan_census());
+        crate::warn!("flip {flip}: {}", lines.join("\n    "));
+    }
     let (mut requested, pending) = {
         let mut request = SHOT_REQUEST.lock();
         let taken = request.take();
@@ -1040,6 +1045,9 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             let write = move || {
                 let _pending = pending;
                 let r = crate::gpu::images::to_rgba8(format, &raw).ok_or_else(|| format!("no RGBA8 conversion for {format:?}")).and_then(|rgba| {
+                    if let Some(n) = path.file_name().and_then(|n| n.to_str()).filter(|n| n.starts_with("elapsed-")) {
+                        crate::gpu::images::picture_channel_check(n, &rgba, w, h);
+                    }
                     let (rgba, w, h) = match crop {
                         Some(c) => crop_rgba(&rgba, w, h, c),
                         None => (rgba, w, h),
