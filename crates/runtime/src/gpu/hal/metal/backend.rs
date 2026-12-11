@@ -681,6 +681,8 @@ impl Backend for Metal {
         false
     }
 
+    const PURGEABLE: bool = true;
+
     fn set_purgeable(image: Image, volatile: bool) -> Option<bool> {
         // SAFETY: the core keeps the image alive while it changes its state.
         let tex = unsafe { IMAGES.object(image.0) }?;

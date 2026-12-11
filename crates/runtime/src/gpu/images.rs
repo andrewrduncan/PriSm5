@@ -1471,10 +1471,12 @@ static EVICTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::
 /// contents; 2026-10-19).
 const EVICT_AGE: u64 = 120;
 
-/// `DS_PURGEABLE=1`: cold uploaded textures parked with purgeable memory (`Images::park_cold`).
+/// Cold uploaded textures parked with purgeable memory (`Images::park_cold`), which the OS may
+/// take under memory pressure. On by default where the backend has purgeable memory (Metal);
+/// `DS_PURGEABLE=0` opts out, `=1` parks without it too.
 pub(crate) fn purgeable() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_PURGEABLE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("DS_PURGEABLE").map_or(<hal::B as hal::Backend>::PURGEABLE, |v| v.trim() != "0"))
 }
 
 /// A texture `park_cold` took out of the cache.
