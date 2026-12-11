@@ -3681,7 +3681,6 @@ pub fn profile_report() -> String {
     s.push_str(&shaders::fmt_line());
     s.push_str(&present::watch_line());
     s.push_str(&exec::worker_progs_line());
-    s.push_str(&crate::pcsettings::pointer::direct_line());
     s.push_str(&crate::displayclock::status_line());
     s.push_str(&present::stats_line());
     s.push_str(&exec::import_window_line());

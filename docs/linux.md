@@ -48,21 +48,22 @@ cooling. No game files, keys or shader binaries are supplied by this repository.
 
 ## Controls, display and sound
 
-Keyboard, mouse and SDL gamepads (including Xbox, DualSense and DualShock 4) use
-`controls.txt`. The game shows its own PlayStation button labels;
+Keyboard and SDL gamepads (including Xbox, DualSense and DualShock 4) use
+`controls.txt`. The game reads no mouse; the mouse works only in the port's own Advanced
+Settings panel and save list. The game shows its own PlayStation button labels;
 the touchpad click maps to the View/touchpad binding. Rumble and the light bar use SDL;
 adaptive triggers and motion sensors are not mapped. Controller output still needs broader
 physical-device testing. Basic character-name entry is supported.
 
-F1 captures or releases the mouse. Controller input hides the pointer over the window;
-mouse movement or a mouse button shows it again when capture is off. In fullscreen it also
-hides after three seconds without mouse activity. Hiding does not grab the mouse.
+Controller input hides the pointer over the window; mouse movement or a mouse button shows
+it again. In fullscreen it also hides after three seconds without mouse activity. Hiding
+does not grab the mouse.
 Alt+Enter or F11 switches between windowed and borderless fullscreen. Closing the window
 flushes completed saves and shader records before exiting. Quit through the game menu when
 possible: closing during a save cannot guarantee that an unfinished save completes.
 
-The swapchain uses physical pixels on scaled displays, and mouse coordinates follow the
-UI's pixel size. On a 3840×2160 screen, select **PC → Render Scale → 100%** for native 4K.
+The swapchain uses physical pixels on scaled displays, and the panel's mouse coordinates
+follow the UI's pixel size. On a 3840×2160 screen, select **PC → Render Scale → 100%** for native 4K.
 **Visual Mode** instead uses the title's chosen render size. A 4K swapchain alone does not
 mean the game renders at 4K. Shapes wider than 16:9 cap the internal render height at
 **1512 lines**, including Cinematic and higher render-scale choices, to fit the title's

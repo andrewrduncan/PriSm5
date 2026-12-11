@@ -8,10 +8,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[derive(Default, Debug)]
 pub struct Input {
     pub keys: HashSet<sdl3::keyboard::Scancode>,
-    pub mouse_buttons: HashSet<sdl3::mouse::MouseButton>,
-    pub pointer: (f32, f32),
-    pub relative: (f32, f32),
-    pub wheel: (f32, f32),
     pub pad_buttons: HashSet<sdl3::gamepad::Button>,
     pub pad_axes: HashMap<sdl3::gamepad::Axis, i16>,
 }
@@ -101,18 +97,12 @@ impl Frontend {
 
     /// Pumps on the main thread. Returns false on a window-close request.
     pub fn poll(&mut self) -> bool {
-        self.input.relative = (0.0, 0.0);
-        self.input.wheel = (0.0, 0.0);
         for event in self.events.poll_iter() {
             match event {
                 Event::Quit { .. } | Event::Window { win_event: WindowEvent::CloseRequested, .. } => return false,
-                Event::Window { win_event: WindowEvent::FocusLost, .. } => { self.input.keys.clear(); self.input.mouse_buttons.clear(); }
+                Event::Window { win_event: WindowEvent::FocusLost, .. } => { self.input.keys.clear(); }
                 Event::KeyDown { scancode: Some(k), .. } => { self.input.keys.insert(k); }
                 Event::KeyUp { scancode: Some(k), .. } => { self.input.keys.remove(&k); }
-                Event::MouseMotion { x, y, xrel, yrel, .. } => { self.input.pointer = (x, y); self.input.relative.0 += xrel; self.input.relative.1 += yrel; }
-                Event::MouseButtonDown { mouse_btn, .. } => { self.input.mouse_buttons.insert(mouse_btn); }
-                Event::MouseButtonUp { mouse_btn, .. } => { self.input.mouse_buttons.remove(&mouse_btn); }
-                Event::MouseWheel { x, y, .. } => { self.input.wheel.0 += x; self.input.wheel.1 += y; }
                 Event::GamepadAdded { which, .. } => { if let Ok(pad) = self.gamepads.open(which) { self.pads.insert(which, pad); } }
                 Event::GamepadRemoved { which, .. } => { self.pads.remove(&which); self.input.pad_axes.clear(); self.input.pad_buttons.clear(); }
                 Event::GamepadButtonDown { button, .. } => { self.input.pad_buttons.insert(button); }

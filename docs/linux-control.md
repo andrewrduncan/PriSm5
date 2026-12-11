@@ -33,8 +33,7 @@ The ones a driving agent uses most:
 | --- | --- |
 | `press <buttons> [hold]` | Pad buttons, `+`-joined (`cross`, `ls_up+r1`); hold in flips (default 6) or `4s`, `300ms` |
 | `stick l\|r <x> <y> [ms]` | A stick held at a tilt (-128..127 from the centre, y down; default 1000 ms) |
-| `key <input> [ms]` | A keyboard key or mouse button by its `controls.txt` name (default 200 ms) |
-| `mouse <dx> <dy>`, `wheel <n>` | Mouse motion in counts, wheel notches |
+| `key <input> [ms]` | A keyboard key by its `controls.txt` name (default 200 ms) |
 | `walktest <x> <y> <ms> [name]` | The left stick held, the player's speed logged |
 | `shot <name>`, `burst <name> <n> ...` | Screenshots of the next flip(s) into the run directory |
 | `cam`, `uistack`, `gamestep` | Camera controllers, the UI stack, frame steps |
@@ -96,7 +95,7 @@ standard library. It connects to the socket at `PRISM5_RPC`, which defaults to
 failure, so it can start before the game.
 
 Its tools are `status`, `pipeline_misses`, `shot`, `wait_flips`, `press`, `stick`, `key`,
-`mouse`, `note`, `log`, `command` (any control line), `methods` and `quit`. To also get every
+`note`, `log`, `command` (any control line), `methods` and `quit`. To also get every
 control command as its own tool, which is about 100 more, set `PRISM5_MCP_ALL_COMMANDS=1`
 while the game runs.
 

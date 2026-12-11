@@ -450,7 +450,7 @@ pub const COMBO_HOLD: Duration = Duration::from_millis(1000);
 const REPEAT_FIRST: Duration = Duration::from_millis(400);
 const REPEAT_NEXT: Duration = Duration::from_millis(130);
 
-/// The panel's hotkey (F2: F1 frees the mouse, F10 saves frames, F11 is fullscreen).
+/// The panel's hotkey (F2: F10 saves frames, F11 is fullscreen).
 pub const HOTKEY_VK: u8 = 0x71;
 
 /// A key pressed in the game's window (Windows' virtual-key code): true when the panel takes
@@ -1006,7 +1006,6 @@ mod tests {
         for id in crate::pcsettings::PANEL_IDS {
             assert!(catalog.iter().any(|c| c == id), "{id} not in the catalog");
         }
-        assert!(!crate::pcsettings::PANEL_IDS.contains(&"MouseSensitivity"));
     }
 
     #[test]
