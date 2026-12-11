@@ -336,6 +336,49 @@ settings, three 10 s windows, `measure.sh`).
   use it). The rest of the +8.7% that removing every barrier showed is not reachable exactly; the
   remaining lever is the shader codegen (Stage 4).
 
+**Shader-input preparation on the graphics CP (`lean::prepare`), 2026-12-11.** At 720p + MetalFX
+to 1440p with `DS_PAR=3`, the graphics CP thread is the limiter (87% busy, ~28.7 fps).
+`lean::prepare` is 16.6% of its samples.
+- The profiles run under Rosetta, so leaf PCs in our own code are not symbolised. Costs are
+  located by call-site lines: `Reader::read_into`'s readability check (a call per read) and
+  forwarding's `overlay` (per read: two thread-local lookups and a walk of the entries) were
+  the bulk of the reads, not the per-word copy.
+- `DS_FAST_READ=1` (default off for now; `=2` checks every memo answer against the full path):
+  - a hit in the reader's kept spans answers inline;
+  - forwarding is consulted through a per-preparation memo of the span the thread's entries lie
+    in, valid while forwarding's `GEN` holds. Within a preparation the thread's held view moves
+    only when the reader ends a stale entry, after which the memo is taken again.
+  - The per-word volatile loads stay: one aligned 32-bit load per word, so a word the title
+    writes meanwhile is never torn (a block copy could tear). They do not guard against
+    unmapping; neither form does. Preparation does not hold `GUEST_READERS`, as before.
+  - Results: `=2` found 0 of 669M answers differing. A/B over two interleaved rounds: 27.0 ->
+    28.2 fps (median window, +4%). On the rebased build, three more rounds gave 28.3 -> 29.0
+    (+2.5%). Shot diffs were normal, the movie test clean (7 of 7 measured) and a 20-minute soak
+    clean.
+  - One profiler run with it on froze at flip 3197: all queues idle with nothing pending, and the
+    title stopped submitting. That is not the flip-2022 signature (graphics in
+    WaitUntilSafeForRendering). The memo cannot reach polled memory: `Reader` serves shader
+    inputs only, never CP label or fence reads. Six repeats (3 on, 3 off) did not freeze. On macOS
+    the freeze watch's thread report is empty (it reads `/proc`), so the title's wait is unknown.
+    Default-on is held until that freeze is explained.
+- Reusing a preparation (lever 1) was measured with `DS_LEAN_REPEATS=1` over 14.2M preparations:
+  - 15.4% repeat the plan's last one on the thread with the same user data, and all but a few
+    of those also read the same words;
+  - 31.4% read the same words with other user data.
+  - Proving memory unchanged without reading it again needs CPU write tracking, which is off
+    (`DS_TRACK`; the title rewrites its descriptor and constant pages every frame). So any exact
+    reuse reads every word again and compares. The reads and pointer walks are ~9-10% of the CP
+    (with fast read on).
+  - The result embeds user data (the SGPR data's prefix), the program address, the resource
+    addresses, the read and unread ranges, the scalar loads' addresses, the mapping and image
+    generations, and depth-view answers from the image cache's current state. So a match on
+    words alone must still rebuild everything address-dependent, and skip reuse when depth
+    views are involved.
+  - What reuse could skip is `prepare_with`'s own work: decoding, specs, the translation lookup
+    and filling the SGPR data, 4.2% self. On 47% of preparations, after the compare and the
+    rebuilt `Found`, that is about 1-2% of the CP. That is under the 2% fps bar, so it is not
+    built.
+
 **Stage 1: GPU-side buffer descriptors.**
 - Extend `gpu_res` from batched compute to every compute dispatch, then to draws: shaders load
   their V#s from guest memory through the page table; the CPU still resolves images.
