@@ -14,6 +14,8 @@ pub mod app;
 pub mod devices;
 pub mod fiber;
 pub mod ime_dialog;
+pub mod json2;
+pub mod json2_tree;
 pub mod libc_internal;
 pub mod online;
 pub mod ps5svc;
@@ -37,6 +39,7 @@ pub fn register(r: &mut Registry) {
     app::register(r);
     online::register(r);
     ime_dialog::register(r);
+    json2::register(r);
     devices::register(r);
     ajm::register(r);
     acm::register(r);
