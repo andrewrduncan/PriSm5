@@ -386,6 +386,9 @@ sysv! {
         0
     }
     fn scePadSetTriggerEffect(h: i32, param: *const u8) -> i32 { crate::hle::stub_log("scePadSetTriggerEffect (no adaptive triggers on the host pad)", 0); 0 }
+    /// No adaptive triggers on the host pad, so no effect is ever running. The state's layout is
+    /// not public; it is left as the caller set it (what the lenient import did, without harm).
+    fn scePadGetTriggerEffectState(h: i32, state: *mut u8) -> i32 { crate::hle::stub_log("scePadGetTriggerEffectState (no adaptive triggers on the host pad)", 0); 0 }
     fn scePadSetMotionSensorState(h: i32, enable: i32) -> i32 { crate::hle::stub_log("scePadSetMotionSensorState (no motion sensors mapped)", 0); 0 }
     fn scePadGetControllerInformation(h: i32, info: *mut u8) -> i32 {
         if info.is_null() { return 0x80920001u32 as i32; }
@@ -442,7 +445,7 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libScePad", [
         scePadInit, scePadOpen, scePadClose, scePadReadState, scePadGetControllerInformation, scePadSetVibration,
-        scePadRead, scePadGetHandle, scePadSetLightBar, scePadSetTriggerEffect, scePadSetMotionSensorState,
+        scePadRead, scePadGetHandle, scePadSetLightBar, scePadSetTriggerEffect, scePadGetTriggerEffectState, scePadSetMotionSensorState,
         scePadResetOrientation, scePadSetAngularVelocityDeadbandState, scePadSetTiltCorrectionState,
     ]);
     reg!(r, "libSceMouse", [sceMouseInit, sceMouseOpen, sceMouseClose, sceMouseRead]);
