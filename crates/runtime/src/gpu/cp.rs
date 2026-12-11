@@ -7373,6 +7373,9 @@ impl Cp {
         if !matches!(src, 0 | 1 | 2 | 5 | 9) {
             self.note("COPY_DATA from GDS/perf counters reads 0");
         }
+        if !matches!(src, 1 | 2 | 5 | 9) || !matches!(dst, 1 | 2 | 5) {
+            gds_note(&self.name, self.cur_packet, || format!("COPY_DATA src {src} {src_v:#x} -> dst {dst} {dst_a:#x} (wide {wide})"));
+        }
         let reg = if src == 0 { self.reg_by_addr(src_v as u32) as u64 } else { 0 };
         let read = move || -> u64 {
             match src {
@@ -7431,6 +7434,10 @@ impl Cp {
         let dst = addr64(p(3), p(4));
         if bytes == 0 {
             return;
+        }
+        if dst_sel == 1 || das || src_sel == 1 || sas {
+            gds_note(&self.name, self.cur_packet, || format!("DMA_DATA src_sel {src_sel}{} {src:#x} -> dst_sel {dst_sel}{} {dst:#x}, {bytes:#x} bytes (sa inc {}, da inc {})",
+                if sas { " (register)" } else { "" }, if das { " (register)" } else { "" }, !saic, !daic));
         }
         if dst_sel == 1 || das {
             self.note("DMA_DATA to GDS/registers ignored");
@@ -8401,5 +8408,15 @@ mod whole_run_tests {
         s.own_waits.push(1); assert!(!s.pure_direct()); s.own_waits.clear();
         s.cp_writes.push((1, 2, 4)); assert!(!s.pure_direct()); s.cp_writes.clear();
         s.sync = true; assert!(!s.pure_direct());
+    }
+}
+
+/// The first 32 CP copies with a register or GDS end are logged with their
+/// operands (a title's queues that pass values through GDS or registers:
+/// which labels and counters they touch).
+fn gds_note(queue: &str, packet: u64, what: impl FnOnce() -> String) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 32 {
+        crate::info!("gpu[{queue}]: {} (packet {packet:#x})", what());
     }
 }
