@@ -13,7 +13,9 @@
 //! are. The layer switches when the title switches.
 //!
 //! **Fit.** The frame keeps its aspect, centred, black bars only where the window's aspect differs
-//! by 1% or more (`fit`, as the Vulkan presenter). One draw scales it: bilinear up to 2:1 down,
+//! by 1% or more (`fit`, as the Vulkan presenter), against the layer's size read at each frame. A
+//! drawable the layer shows at another size (after a resize, before the next frame) is fitted by
+//! the layer itself (`resizeAspect`); a layer that stops following the window is logged. One draw scales it: bilinear up to 2:1 down,
 //! beyond that `ceil(ratio)` x `ceil(ratio)` bilinear taps over each pixel's footprint (a box
 //! filter: no texels skipped, where one bilinear tap would alias).
 //!
@@ -327,6 +329,8 @@ struct Presenter {
     frame: u64,
     hdr: Option<bool>,
     size: (f64, f64),
+    /// Frames in a row whose layer size differed from the window's (`track_size`).
+    mismatch: u32,
     /// The overlays' textures (`crate::overlay`), by name, with the key of the pixels they hold.
     overlays: HashMap<&'static str, ((u64, u64), Mtl<dyn MTLTexture>)>,
 }
@@ -343,6 +347,10 @@ impl Presenter {
             let _: () = msg_send![l, setDevice: &*d.dev];
             let _: () = msg_send![l, setFramebufferOnly: true];
             let _: () = msg_send![l, setMaximumDrawableCount: SLOTS];
+            // (A drawable shown in a layer of another size, between a resize and the next frame
+            // or while no frames come (loading, out of view): scaled to fit with its aspect kept,
+            // not cropped or stretched.)
+            let _: () = msg_send![l, setContentsGravity: &*NSString::from_str("resizeAspect")];
             let _: () = msg_send![l, setDisplaySyncEnabled: std::env::var("DS_DISPLAY_SYNC").ok().as_deref() != Some("0")];
             let responds: bool = msg_send![l, respondsToSelector: sel!(residencySet)];
             if responds {
@@ -385,7 +393,7 @@ impl Presenter {
         } else {
             None
         };
-        Ok(Presenter { layer: layer as usize, slots, table, args, done, pq, ready, frame: 0, hdr: None, size: (0.0, 0.0), overlays: HashMap::new() })
+        Ok(Presenter { layer: layer as usize, slots, table, args, done, pq, ready, frame: 0, hdr: None, size: (0.0, 0.0), mismatch: 0, overlays: HashMap::new() })
     }
 
     fn layer(&self) -> &'static AnyObject {
@@ -414,9 +422,29 @@ impl Presenter {
         let (b, scale): (NSRect, f64) = unsafe { (msg_send![l, bounds], msg_send![l, contentsScale]) };
         let size = ((b.size.width * scale).round().max(1.0), (b.size.height * scale).round().max(1.0));
         if size != self.size {
+            crate::info!("present: drawable {}x{} (the layer's bounds {}x{} points x {scale}; was {}x{})", size.0, size.1, b.size.width, b.size.height, self.size.0, self.size.1);
             self.size = size;
             unsafe {
                 let _: () = msg_send![l, setDrawableSize: NSSize::new(size.0, size.1)];
+            }
+        }
+        // (The layer follows the window's view: a layer of another size than the window's pixels
+        // for a second shows the frame cropped or stretched there. Logged once per pair of sizes.)
+        #[cfg(gpu_metal)]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let win = (crate::gpu::window::CLIENT_W.load(Relaxed) as f64, crate::gpu::window::CLIENT_H.load(Relaxed) as f64);
+            if win.0 > 0.0 && ((win.0 - size.0).abs() > 2.0 || (win.1 - size.1).abs() > 2.0) {
+                self.mismatch += 1;
+                if self.mismatch == 30 {
+                    static LAST: Mutex<Option<((u64, u64), (u64, u64))>> = Mutex::new(None);
+                    let pair = ((size.0 as u64, size.1 as u64), (win.0 as u64, win.1 as u64));
+                    if LAST.lock().unwrap().replace(pair) != Some(pair) {
+                        crate::warn!("present: the layer is {}x{} pixels but the window {}x{} for 30 frames: the frame fits the layer, which no longer follows the window", size.0, size.1, win.0, win.1);
+                    }
+                }
+            } else {
+                self.mismatch = 0;
             }
         }
         (size.0 as u32, size.1 as u32)
