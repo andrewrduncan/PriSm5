@@ -42,6 +42,7 @@ The ones a driving agent uses most:
 | `convar`, `convars`, `pcset`, `pcstate` | PC settings and their console variables |
 | `panel open\|close\|toggle\|up\|down\|left\|right\|apply\|back\|state` | The Advanced Settings panel, as a controller moves in it (`state` logs its rows) |
 | `probe`, `emucheck`, `itemcensus`, `dump`, `capture` | GPU diagnosis |
+| `fds` | Open files: the process's host file descriptors, the guest's open files, and the game's package files held open (at most 256) and reopened |
 | `note <text>` | A marker in the log |
 | `quit` | Orderly shutdown |
 

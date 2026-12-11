@@ -190,7 +190,10 @@ struct AprFile {
     /// Its host file, or its node in the game's archive.
     at: crate::hle::kernel::fs::Found,
     size: u64,
+    /// Its host file while open (`open_handle`; at most `OPEN_MAX` are, `OPEN`).
     handle: Mutex<Option<Arc<File>>>,
+    /// Its host file was opened before (a later open is a reopen, `REOPENS`).
+    opened: std::sync::atomic::AtomicBool,
     /// Content the port serves from memory (`crate::pcsettings`: title files it extends).
     mem: Option<Arc<Vec<u8>>>,
 }
@@ -231,7 +234,7 @@ fn resolve_path(guest: &str) -> Result<(u32, u64), i32> {
     if let Some(d) = &mem {
         crate::info!("apr: '{guest}' served from the port's extended copy ({} bytes)", d.len());
     }
-    t.files.push(Arc::new(AprFile { path: guest.to_string(), at, size: md.size, handle: Mutex::new(None), mem }));
+    t.files.push(Arc::new(AprFile { path: guest.to_string(), at, size: md.size, handle: Mutex::new(None), opened: Default::default(), mem }));
     let id = t.files.len() as u32;
     t.by_path.insert(guest.to_string(), id);
     Ok((id, md.size))
@@ -241,18 +244,74 @@ fn file(id: u32) -> Option<Arc<AprFile>> {
     FILES.lock().as_ref()?.files.get((id as usize).wrapping_sub(1)).cloned()
 }
 
-fn open_handle(f: &AprFile) -> Result<Arc<File>, i32> {
-    let mut h = f.handle.lock();
-    if let Some(x) = h.as_ref() {
-        return Ok(x.clone());
+/// The host files open for APR reads at most. APR ids live for the whole session (the title
+/// resolves a path once and reads by its id; there is no close), and until 2026-12-10 each id
+/// kept its host file open from its first read on: Demon's Souls reads from tens of thousands of
+/// files, and by gameplay held 38,000 descriptors. Past 32,767 macOS's stdio cannot open a file
+/// (`FILE` keeps its descriptor in a short), and MetalFX's first use mid-game aborted the process
+/// loading a Metal library ("Too many open files"). Now the files used last stay open, the
+/// others are opened again when read (game files are read-only: reads are positioned, no state
+/// is lost).
+pub const OPEN_MAX: usize = 256;
+
+/// The files with a host file open, the one used last at the back.
+static OPEN: Mutex<VecDeque<Arc<AprFile>>> = Mutex::new(VecDeque::new());
+/// Host files opened again after they were closed for others (`status`).
+static REOPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `f` is used now: the last to be closed. Returns the files over `OPEN_MAX` to close (their
+/// handles are dropped by the caller, without this lock held).
+fn note_used(f: &Arc<AprFile>) -> Vec<Arc<AprFile>> {
+    let mut o = OPEN.lock();
+    if o.back().is_some_and(|b| Arc::ptr_eq(b, f)) {
+        return Vec::new();
     }
-    let crate::hle::kernel::fs::Found::Host(host) = &f.at else { return Err(EIO) };
-    let file = Arc::new(File::open(host).map_err(|e| {
-        crate::warn!("apr: open {} ({}) failed: {e}", f.path, host.display());
-        EIO
-    })?);
-    *h = Some(file.clone());
+    if let Some(i) = o.iter().position(|x| Arc::ptr_eq(x, f)) {
+        o.remove(i);
+    }
+    o.push_back(f.clone());
+    let over = o.len().saturating_sub(OPEN_MAX);
+    o.drain(..over).collect()
+}
+
+/// The host file of `f`, opened when it is not (a read in flight keeps its own reference: a
+/// file closed for others meanwhile closes when that read is done).
+fn open_handle(f: &Arc<AprFile>) -> Result<Arc<File>, i32> {
+    let held = f.handle.lock().clone();
+    let file = match held {
+        Some(x) => x,
+        None => {
+            let crate::hle::kernel::fs::Found::Host(host) = &f.at else { return Err(EIO) };
+            let opened = Arc::new(File::open(host).map_err(|e| {
+                crate::warn!("apr: open {} ({}) failed: {e}", f.path, host.display());
+                EIO
+            })?);
+            let mut h = f.handle.lock();
+            // (Another thread may have opened it meanwhile: one handle kept.)
+            match h.as_ref() {
+                Some(x) => x.clone(),
+                None => {
+                    if f.opened.swap(true, Ordering::Relaxed) {
+                        REOPENS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    *h = Some(opened.clone());
+                    opened
+                }
+            }
+        }
+    };
+    // (Outside the file's lock: closing others takes theirs.)
+    for old in note_used(f) {
+        if !Arc::ptr_eq(&old, f) {
+            *old.handle.lock() = None;
+        }
+    }
     Ok(file)
+}
+
+/// APR's host files: open now, at most, and opened again since they were closed.
+pub fn handle_status() -> String {
+    format!("apr host files open {} of at most {OPEN_MAX}, {} opened again", OPEN.lock().len(), REOPENS.load(Ordering::Relaxed))
 }
 
 /// Common worker of the sceKernelAprResolveFilepaths* family.
@@ -1045,6 +1104,45 @@ fn _assert_send(_: OnceLock<()>) {}
 #[cfg(all(test, unix))]
 mod io_tests {
     use super::*;
+
+    /// The tests that use APR's shared tables (the open host files), one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// APR keeps at most `OPEN_MAX` host files open: the least used are closed and opened again
+    /// when read, and a read gets the file's own bytes either way.
+    #[test]
+    fn host_files_are_capped_and_reopened() {
+        let _serial = SERIAL.lock();
+        let dir = std::env::temp_dir().join(format!("prism5-apr-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = OPEN_MAX + 40;
+        let files: Vec<Arc<AprFile>> = (0..n)
+            .map(|i| {
+                let p = dir.join(format!("f{i}"));
+                std::fs::write(&p, format!("file {i}")).unwrap();
+                Arc::new(AprFile { path: format!("f{i}"), at: crate::hle::kernel::fs::Found::Host(p), size: 0, handle: Mutex::new(None), opened: Default::default(), mem: None })
+            })
+            .collect();
+        let read = |f: &Arc<AprFile>| {
+            let h = open_handle(f).unwrap();
+            let mut b = vec![0u8; 16];
+            let k = std::os::unix::fs::FileExt::read_at(&*h, &mut b, 0).unwrap();
+            String::from_utf8_lossy(&b[..k]).into_owned()
+        };
+        for (i, f) in files.iter().enumerate() {
+            assert_eq!(read(f), format!("file {i}"));
+        }
+        let open = files.iter().filter(|f| f.handle.lock().is_some()).count();
+        assert!(open <= OPEN_MAX, "{open} open");
+        assert!(files[0].handle.lock().is_none(), "the least used is closed");
+        assert!(files[n - 1].handle.lock().is_some(), "the last used stays open");
+        let before = REOPENS.load(Ordering::Relaxed);
+        assert_eq!(read(&files[0]), "file 0");
+        assert!(REOPENS.load(Ordering::Relaxed) > before);
+        // (A file in use stays open: read again, it is the last to close.)
+        assert!(files[0].handle.lock().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use crate::platform::os::*;
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::FileExt;
@@ -1098,6 +1196,7 @@ mod io_tests {
 
     #[test]
     fn apr_completion_follows_full_read_and_is_not_emitted_after_eof() {
+        let _serial = SERIAL.lock();
         crate::hle::kernel::time::init();
         unsafe {
             let fd = crate::platform::sys::scratch_file();
@@ -1110,7 +1209,7 @@ mod io_tests {
                 let t = g.get_or_insert_with(Default::default);
                 t.files.push(Arc::new(AprFile { path: "apr-completion-test".into(),
                     at: crate::hle::kernel::fs::Found::Host(std::path::PathBuf::new()),
-                    size: bytes.len() as u64, handle: Mutex::new(Some(file.clone())), mem: None }));
+                    size: bytes.len() as u64, handle: Mutex::new(Some(file.clone())), opened: Default::default(), mem: None }));
                 t.files.len() as u32
             };
             let p = VirtualAlloc(std::ptr::null(), 24576, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);

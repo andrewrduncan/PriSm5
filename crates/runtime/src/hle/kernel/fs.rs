@@ -261,6 +261,15 @@ fn alloc_fd(fd: Fd) -> i32 {
     (t.len() - 1) as i32
 }
 
+/// The guest's open descriptors: all, and those holding a host file (`fds` control command).
+pub fn open_counts() -> (usize, usize) {
+    let t = FDS.lock();
+    let open = t.iter().skip(3).flatten();
+    let all = open.clone().count();
+    let host = open.filter(|f| matches!(f.kind, Kind::File { .. })).count();
+    (all, host)
+}
+
 fn get_fd(fd: i32) -> Option<Arc<Fd>> {
     if (0..=2).contains(&fd) {
         return Some(Arc::new(Fd { kind: Kind::Console(fd), pos: Mutex::new(0), path: "console".into() }));
