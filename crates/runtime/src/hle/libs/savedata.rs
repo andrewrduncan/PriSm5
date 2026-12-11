@@ -585,6 +585,12 @@ sysv! {
         crate::debug!("sceSaveDataUmount2 {} mode {mode:#x}", cstr(mp));
         0
     }
+    /// Mounting a PS4 title's save to transfer it to this one: there are no PS4 saves here, so
+    /// there is none to find.
+    fn sceSaveDataTransferringMount(m: *const u8, result: *mut u8) -> i32 {
+        crate::debug!("sceSaveDataTransferringMount: no PS4 saves");
+        ERR_NOT_FOUND
+    }
     fn sceSaveDataCreateTransactionResource(size: u32) -> i32 {
         static NEXT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -672,7 +678,7 @@ pub fn register(r: &mut Registry) {
         sceSaveDataInitialize, sceSaveDataInitialize3, sceSaveDataTerminate, sceSaveDataMount3, sceSaveDataUmount2,
         sceSaveDataCreateTransactionResource, sceSaveDataDeleteTransactionResource, sceSaveDataPrepare, sceSaveDataCommit,
         sceSaveDataGetMountInfo, sceSaveDataSetupSaveDataMemory2, sceSaveDataGetSaveDataMemory2,
-        sceSaveDataSetSaveDataMemory2, sceSaveDataSyncSaveDataMemory,
+        sceSaveDataSetSaveDataMemory2, sceSaveDataSyncSaveDataMemory, sceSaveDataTransferringMount,
     ]);
     reg!(r, "libSceSaveDataDialog", [
         sceSaveDataDialogInitialize, sceSaveDataDialogTerminate, sceSaveDataDialogOpen, sceSaveDataDialogClose,
