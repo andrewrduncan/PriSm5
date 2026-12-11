@@ -586,7 +586,10 @@ fn start_freeze_watch() {
             let dir = root.join(format!("freeze-{f}"));
             if std::fs::create_dir_all(&dir).is_err() { continue; }
             warn!("no flip for {} s after flip {f}: thread report in {}", since.elapsed().as_secs(), dir.display());
+            // (On macOS there is no /proc: the thread report fails, and these lines are the report.)
             if let Err(e) = platform::hang::dump(&dir, "freeze: no flip") { warn!("freeze report: {e}"); }
+            info!("{}", hle::libs::videoout::vblank_state());
+            info!("guest threads at the freeze:\n{}", control::thread_summary());
             info!("gpu queues at the freeze:\n{}", gpu::status());
         }
     });
