@@ -204,3 +204,9 @@ fn offscreen_layer_presents() {
         *PRESENTER.lock().unwrap() = None;
     });
 }
+
+#[test]
+fn srgb_frames_show_their_stored_values() {
+    assert!(reencode(Format::R8G8B8A8_SRGB) && reencode(Format::B8G8R8A8_SRGB));
+    assert!(!reencode(Format::R8G8B8A8_UNORM) && !reencode(Format::A2B10G10R10_UNORM_PACK32));
+}

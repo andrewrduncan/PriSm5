@@ -39,6 +39,8 @@ struct Presenter {
     upload: Option<(vk::Image, vk::DeviceMemory, u32, u32)>,
     /// The halving chain's images, largest first.
     halves: Vec<Half>,
+    /// An sRGB frame's bits in its UNORM format (`stored_values_format`).
+    raw: Option<Half>,
     /// The last (frame size, window size) logged.
     logged: (u32, u32, u32, u32),
     /// The PC settings' sharpening pass (made on first use; `sharpen_failed` after an error).
@@ -1064,6 +1066,7 @@ pub fn init(title: &str) -> Result<(), String> {
             staging: None,
             upload: None,
             halves: Vec::new(),
+            raw: None,
             logged: (0, 0, 0, 0),
             sharpen: None,
             sharpen_failed: false,
@@ -1226,7 +1229,35 @@ pub fn present(src: Source) -> bool {
                 }
             },
         };
-        let blit_layout = if src_layout == vk::ImageLayout::GENERAL { src_layout } else { vk::ImageLayout::TRANSFER_SRC_OPTIMAL };
+        let mut blit_layout = if src_layout == vk::ImageLayout::GENERAL { src_layout } else { vk::ImageLayout::TRANSFER_SRC_OPTIMAL };
+        // The display shows the values the buffer stores (the console's scan-out): an sRGB frame
+        // is copied bit for bit into its UNORM format first, since a blit from an sRGB image
+        // decodes it and the UNORM swapchain would show the decoded values.
+        let (src_img, src_format) = match stored_values_format(src_format) {
+            Some(unorm) => match raw_image(p, f, unorm, sw, sh) {
+                Ok(raw) => {
+                    barrier(c, cmd, raw, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                    let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                    let region = vk::ImageCopy {
+                        src_subresource: layers,
+                        src_offset: vk::Offset3D::default(),
+                        dst_subresource: layers,
+                        dst_offset: vk::Offset3D::default(),
+                        extent: vk::Extent3D { width: sw, height: sh, depth: 1 },
+                    };
+                    c.device.cmd_copy_image(cmd, src_img, blit_layout, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+                    barrier(c, cmd, raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                    blit_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                    (raw, unorm)
+                }
+                Err(e) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| crate::warn!("present: no {sw}x{sh} image for an sRGB frame's stored values ({e}): shown decoded"));
+                    (src_img, src_format)
+                }
+            },
+            None => (src_img, src_format),
+        };
         let fitted = crate::gpu::tune::present_fit();
         let (rx, ry, rw, rh) = if fitted { fit(sw, sh, p.extent.width, p.extent.height) } else { (0, 0, p.extent.width, p.extent.height) };
         if (rw, rh) != (p.extent.width, p.extent.height) {
@@ -1509,6 +1540,56 @@ fn blit_to(c: &super::Ctx, cmd: vk::CommandBuffer, src: vk::Image, src_layout: v
     unsafe { c.device.cmd_blit_image(cmd, src, src_layout, dst, dst_layout, &[region], vk::Filter::LINEAR) };
 }
 
+/// The UNORM format holding an sRGB format's bits (the values the display shows), for an sRGB
+/// frame; None for every other format.
+fn stored_values_format(f: vk::Format) -> Option<vk::Format> {
+    Some(match f {
+        vk::Format::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_UNORM,
+        vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+        vk::Format::A8B8G8R8_SRGB_PACK32 => vk::Format::A8B8G8R8_UNORM_PACK32,
+        _ => return None,
+    })
+}
+
+/// The image an sRGB frame's bits are copied into (`stored_values_format`), made or remade on
+/// demand like the halving chain's.
+unsafe fn raw_image(p: &mut Presenter, current: usize, format: vk::Format, w: u32, h: u32) -> Result<vk::Image, String> {
+    let c = ctx();
+    if let Some(r) = p.raw.as_ref() {
+        if (r.format, r.width, r.height) == (format, w, h) {
+            return Ok(r.image);
+        }
+    }
+    unsafe {
+        let others: Vec<vk::Fence> = p.fences.iter().enumerate().filter(|&(i, _)| i != current).map(|(_, &f)| f).collect();
+        c.device.wait_for_fences(&others, true, u64::MAX).ok();
+        if let Some(old) = p.raw.take() {
+            c.device.destroy_image(old.image, None);
+            c.device.free_tracked(old.memory, None);
+        }
+        let ici = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+        let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+        let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            Ok(m) => m,
+            Err(e) => {
+                c.device.destroy_image(image, None);
+                return Err(e);
+            }
+        };
+        c.device.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
+        p.raw = Some(Half { image, memory, format, width: w, height: h });
+        Ok(image)
+    }
+}
+
 /// The halving chain's image `level` at `w`x`h`: the frame's format when it
 /// can be blitted to and from, else 10:10:10:2. Made or remade on demand
 /// (after the presenter's other frames in flight, the only other users, are
@@ -1599,6 +1680,15 @@ unsafe fn upload_pixels(p: &mut Presenter, cmd: vk::CommandBuffer, data: &[u8], 
 #[cfg(test)]
 mod tests {
     use super::fit;
+
+    #[test]
+    fn srgb_frames_keep_their_bits() {
+        use ash::vk::Format as F;
+        assert_eq!(super::stored_values_format(F::B8G8R8A8_SRGB), Some(F::B8G8R8A8_UNORM));
+        assert_eq!(super::stored_values_format(F::R8G8B8A8_SRGB), Some(F::R8G8B8A8_UNORM));
+        assert_eq!(super::stored_values_format(F::A2B10G10R10_UNORM_PACK32), None);
+        assert_eq!(super::stored_values_format(F::B8G8R8A8_UNORM), None);
+    }
 
     #[test]
     fn fit_keeps_the_frame_shape() {

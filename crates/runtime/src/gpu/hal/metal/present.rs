@@ -5,10 +5,10 @@
 //! makes drawables resident through it). The drawable size follows the layer's pixel size
 //! (bounds x contentsScale), checked every frame (window resizes).
 //!
-//! **Formats.** SDR frames go to a BGRA8Unorm drawable in the sRGB colour space: a UNORM source's
-//! values unchanged; an sRGB-format source decoded by the sampler and written as it comes out,
-//! as the Vulkan presenter's blit into its UNORM swapchain does (the two backends show the same
-//! frame; `REENCODE_SRGB` keeps the stored values instead). HDR frames (PQ-encoded BT.2020) go to an
+//! **Formats.** SDR frames go to a BGRA8Unorm drawable in the sRGB colour space with the values
+//! the display buffer stores, as the console's display scans them out: a UNORM source unchanged,
+//! an sRGB-format source decoded by the sampler and encoded again (the format of the image the
+//! title rendered through does not change what the buffer holds). HDR frames (PQ-encoded BT.2020) go to an
 //! extended-dynamic-range layer: RGB10A2Unorm in the ITU-R 2100 PQ colour space, values as they
 //! are. The layer switches when the title switches.
 //!
@@ -621,12 +621,14 @@ fn target() -> Option<*mut c_void> {
     Some(layer)
 }
 
-/// Re-encode sRGB sources (their stored values on screen) rather than show them decoded as the
-/// Vulkan presenter does. Off: both backends show the same frame.
-const REENCODE_SRGB: bool = false;
-
 fn is_srgb(f: Format) -> bool {
     f.name().is_some_and(|n| n.contains("SRGB"))
+}
+
+/// Whether a frame in `format` is encoded again after sampling: an sRGB source, so the display
+/// shows the values the buffer stores (as the console's scan-out does), not the decoded ones.
+fn reencode(format: Format) -> bool {
+    is_srgb(format) && pixel_format(format).is_some()
 }
 
 /// Shows `image` (rendered by batches already submitted); `hdr`: PQ-encoded BT.2020.
@@ -637,7 +639,7 @@ pub fn image(image: Image, format: Format, _width: u32, _height: u32, hdr: bool)
         STATS[DROPPED].fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let srgb = REENCODE_SRGB && is_srgb(format) && pixel_format(format).is_some();
+    let srgb = reencode(format);
     // Frame generation (`gpu::framegen`): the frame interpolated from the last one and this one
     // first, then this one half a real interval later.
     #[cfg(gpu_metal)]
