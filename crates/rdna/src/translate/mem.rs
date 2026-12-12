@@ -4450,8 +4450,9 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
 /// (Astro Bot: M0 0x0c600020, counters at 0xc68..0xc7c; with the base taken
 /// from [15:0] they landed at 0x28..0x3c, were never cleared, and an
 /// indirect dispatch sized from them grew by ~6,000 groups a frame, 27 ms
-/// at flip 103 to 250 ms at flip 603). Lanes are waves of one, so ds_append
-/// / ds_consume add / subtract 1 per active lane and return the pre-op value.
+/// at flip 103 to 250 ms at flip 603). Where lanes are waves of one, ds_append
+/// / ds_consume add / subtract 1 per active lane and return the pre-op value (the
+/// lane's v_mbcnt of a lane mask is 0 there); in wave-mask mode see `wave_append`.
 fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
     let Some(gds) = tr.gds else { return Err(format!("{:#x}: GDS binding missing", ins.pc)) };
@@ -4496,6 +4497,9 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         let skipped = e(tr.b.logical_and(tr.t.bool_, None, all, skipped))?;
         let v = e(tr.b.select(u, None, skipped, z, cur))?;
         tr.set_vreg_raw(vd, v)?;
+    }
+    if tr.wave_masks && matches!(name.as_str(), "ds_append" | "ds_consume") {
+        return wave_append(tr, name == "ds_append", p, vd, act);
     }
     tr.guarded(act, &mut |tr| {
         let one = tr.u(1);
@@ -4543,6 +4547,55 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         tr.warn(format!("{:#x}: unsupported GDS {}", ins.pc, ins.name().unwrap_or("")));
     }
     Ok(())
+}
+
+/// ds_append / ds_consume in wave-mask mode, where v_mbcnt ranks a lane among the wave's EXEC
+/// lanes. The hardware adds (subtracts) the wave's active-lane count once and gives every lane the
+/// pre-op value; the program then takes slot `old + rank` (append) or `old - 1 - rank` (consume).
+/// Here the first active lane of each subgroup does the atomic for the subgroup's active lanes,
+/// and every lane takes that lane's pre-op value corrected by that lane's rank in the wave, so
+/// `ret ± rank` is the lane's slot and the slots are dense and distinct; where the subgroup holds
+/// the whole wave the correction is 0 and the value is the hardware's. (Per-lane atomics with the
+/// wave's ranks added gave slots up to twice the count apart: Astro's tile classification
+/// 0x5007b4c00 appended tiles to slots its indirect dispatch never read, and read slots never
+/// written that frame: the screen-aligned tile mosaic.)
+fn wave_append(tr: &mut T, append: bool, p: Word, vd: u32, act: Word) -> R<()> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    tr.b.capability(spirv::Capability::GroupNonUniformBallot);
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    // This lane's rank among the wave's EXEC lanes (v_mbcnt of EXEC).
+    let (lo, hi) = super::alu::lane_masks(tr)?;
+    let exec_lo = tr.sreg(crate::OP_EXEC_LO as u32)?;
+    let below = e(tr.b.bitwise_and(u, None, exec_lo, lo))?;
+    let mut rank = e(tr.b.bit_count(u, None, below))?;
+    if tr.spec.wave64 {
+        let exec_hi = tr.sreg(crate::OP_EXEC_HI as u32)?;
+        let below = e(tr.b.bitwise_and(u, None, exec_hi, hi))?;
+        let c = e(tr.b.bit_count(u, None, below))?;
+        rank = e(tr.b.i_add(u, None, rank, c))?;
+    }
+    let ballot = e(tr.b.group_non_uniform_ballot(tr.t.v4u, None, sg, act))?;
+    let count = e(tr.b.group_non_uniform_ballot_bit_count(u, None, sg, spirv::GroupOperation::Reduce, ballot))?;
+    let first = e(tr.b.group_non_uniform_ballot_find_lsb(u, None, sg, ballot))?;
+    let me = tr.subgroup_lane()?;
+    let is_first = e(tr.b.i_equal(bt, None, me, first))?;
+    let lead = e(tr.b.logical_and(bt, None, act, is_first))?;
+    let mut unsupported = false;
+    tr.guarded(lead, &mut |tr| {
+        match atomic_op(tr, if append { "add" } else { "sub" }, p, spirv::Scope::Device, count, None)? {
+            Some(old) => tr.set_vreg_raw(vd, old)?,
+            None => unsupported = true,
+        }
+        Ok(())
+    })?;
+    if unsupported {
+        return Err("GDS append: atomic unsupported".into());
+    }
+    let v = tr.vreg(vd)?;
+    let (old, _) = tr.lane_fetch(v, first)?;
+    let (lead_rank, _) = tr.lane_fetch(rank, first)?;
+    let ret = if append { e(tr.b.i_sub(u, None, old, lead_rank))? } else { e(tr.b.i_add(u, None, old, lead_rank))? };
+    tr.guarded(act, &mut |tr| tr.set_vreg_raw(vd, ret))
 }
 
 /// ds_swizzle_b32 (no LDS access): offset bit 15 selects quad permute mode

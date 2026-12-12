@@ -1472,7 +1472,7 @@ fn fclass_bits(b: &mut rspirv::dr::Builder, u: Word, bt: Word, raw: Word, mask: 
 }
 
 /// Masks of the lanes below this one (lo, hi) for v_mbcnt.
-fn lane_masks(tr: &mut T) -> R<(Word, Word)> {
+pub(super) fn lane_masks(tr: &mut T) -> R<(Word, Word)> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let lane = tr.lane()?;
