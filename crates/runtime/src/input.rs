@@ -104,6 +104,7 @@ fn parse_name(n: &str) -> Option<Result<u32, Stick>> {
         "options" | "start" => Ok(BTN_OPTIONS),
         "touchpad" | "touchpad_l" => Ok(TOUCHPAD_L),
         "touchpad_r" => Ok(TOUCHPAD_R),
+        "shake" => Ok(SHAKE),
         "ls_up" => Err(Stick::LUp),
         "ls_down" => Err(Stick::LDown),
         "ls_left" => Err(Stick::LLeft),
@@ -1268,6 +1269,7 @@ mod tests {
         assert_eq!(s.len(), 3);
         assert_eq!(s[0], Step { flip: 700, hold: 6, buttons: BTN_CROSS, sticks: vec![] });
         assert_eq!(s[1].buttons, BTN_DOWN);
+        assert_eq!(parse_script("900:shake:120").unwrap()[0].buttons, SHAKE);
         assert_eq!(s[1].sticks, vec![Stick::LLeft]);
         assert_eq!(s[1].hold, 3);
         assert!(parse_script("700:jump").is_err());

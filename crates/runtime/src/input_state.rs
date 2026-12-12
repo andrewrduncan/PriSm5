@@ -25,6 +25,10 @@ pub const TOUCH_SIDES: u32 = TOUCH_LEFT | TOUCH_RIGHT;
 /// A click on the touch pad's left half (`touchpad`, `touchpad_l`) and on its right (`touchpad_r`).
 pub const TOUCHPAD_L: u32 = BTN_TOUCHPAD | TOUCH_LEFT;
 pub const TOUCHPAD_R: u32 = BTN_TOUCHPAD | TOUCH_RIGHT;
+/// The controller shaken (`shake`): a mark that never reaches the game as a button; while it is
+/// held the motion sensors report a shake (`devices::motion_of`). Titles ask for one in their
+/// tutorials (a video showing the pad shaken, waiting for the accelerometer).
+pub const SHAKE: u32 = 0x1000_0000;
 /// The View button's place in `PAD_BUTTONS` (a PlayStation controller's touch pad click).
 pub const PAD_VIEW: usize = 10;
 
