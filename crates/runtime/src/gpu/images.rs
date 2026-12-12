@@ -8081,6 +8081,21 @@ impl Images {
 
     /// Adds an image (keeps the by-address index).
     fn map_insert(&mut self, key: ImageKey, img: Image) {
+        // DS_TRACE_IMAGE=<hex base> (diagnosis): each host image made at that base, how
+        // (GPU-written target or texture from guest memory) and by which program's binding.
+        {
+            static WATCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let w = *WATCH.get_or_init(|| std::env::var("DS_TRACE_IMAGE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+            if w != 0 && key.base == w {
+                crate::info!(
+                    "images: trace {:#x}: made {}x{}x{} {:?} levels {} ({}, from guest memory {}) at frame {} binding program {:#x} [{}]",
+                    key.base, key.width, key.height, key.layers, key.format, key.levels,
+                    if img.gpu_written { "GPU-written" } else { "texture" }, img.source.is_some(),
+                    super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), BINDING_SHADER.with(|s| s.get()),
+                    std::thread::current().name().unwrap_or("?")
+                );
+            }
+        }
         if let Some(p) = self.parked.remove(&key) {
             self.unpark_drop(p, 4);
         }
