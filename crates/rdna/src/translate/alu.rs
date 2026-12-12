@@ -1887,7 +1887,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let a = usrc(tr, ins, &v, 0)?;
             let r = if tr.sg.results.contains(&ins.pc) {
                 tr.leader_read(a)?
-            } else if tr.uniformity.is_uniform(ins.pc) && !tr.own_lane_reads.contains(&ins.pc) {
+            } else if tr.uniformity.is_uniform(ins.pc) && !tr.own_lane_reads.contains(&ins.pc) || tr.wave_firsts.contains(&ins.pc) {
+                // (Subgroups of 64, `WavePlan`: the first invocation present in divergent code.)
                 tr.wave_read_first(ins, a)?
             } else {
                 a

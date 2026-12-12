@@ -721,6 +721,7 @@ impl super::Backend for Vulkan {
             nan_preserve_widths: vk::nan_preserve_widths(),
             subgroup_partitioned: vk::subgroup_partitioned(),
             subgroup_modes_checked: vk::subgroup_modes_checked(),
+            wave64_compute: vk::wave64_compute(),
         }
     }
 
