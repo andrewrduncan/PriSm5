@@ -1103,7 +1103,7 @@ pub fn guest_size(t: &Tsharp) -> Option<u64> {
     let key = Images::key_of(t)?;
     let el = elem_log2(t.format)?;
     if key.ty3d {
-        return tiling::layout_3d(t.sw_mode, el, key.width, key.height, key.layers).map(|l| l.size());
+        return tiling::layout_3d_mips(t.sw_mode, el, key.width, key.height, key.layers, key.levels).map(|l| l[0].size());
     }
     tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)).map(|l| l.size(key.layers))
 }
@@ -1133,7 +1133,7 @@ fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)>
     }
     let el = elem_log2(t.format)?;
     let size = if key.ty3d {
-        tiling::layout_3d(t.sw_mode, el, key.width, key.height, key.layers).map(|l| l.size())
+        tiling::layout_3d_mips(t.sw_mode, el, key.width, key.height, key.layers, key.levels).map(|l| l[0].size())
     } else {
         tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, false).map(|l| l.size(key.layers))
     };
@@ -5913,13 +5913,14 @@ impl Images {
         Ok((t.base, size))
     }
 
-    /// Uploads a 3D texture (one mip, thick standard swizzle).
+    /// Uploads a 3D texture (thick standard swizzle, every mip).
     fn upload_3d(&mut self, image: hal::Image, key: ImageKey, t: &Tsharp, first: bool) -> Result<(u64, u64), String> {
-        if !tiling::is_thick_3d(t.sw_mode) || key.levels > 1 || is_block(t.format) {
+        if !tiling::is_thick_3d(t.sw_mode) || is_block(t.format) {
             return Err(format!("3D texture layout not implemented (swizzle mode {}, {} mips)", t.sw_mode, key.levels));
         }
         let el = elem_log2(t.format).ok_or("unknown element size")?;
-        let lay = tiling::layout_3d(t.sw_mode, el, key.width, key.height, key.layers).ok_or_else(|| format!("3D swizzle mode {} not supported", t.sw_mode))?;
+        let mips = tiling::layout_3d_mips(t.sw_mode, el, key.width, key.height, key.layers, key.levels).ok_or_else(|| format!("3D swizzle mode {} not supported", t.sw_mode))?;
+        let lay = &mips[0];
         let size = lay.size();
         // As for 2D textures: the mapping table before the lock, the
         // operating system after it only when a mapping changed meanwhile.
@@ -5930,7 +5931,8 @@ impl Images {
             0 => false,
             n => size >= n << 20,
         } && host_bits_same(t.format);
-        let masks = if want_gpu { lay.gpu_masks() } else { None };
+        // (One mip only: a chain's slabs interleave its mips.)
+        let masks = if want_gpu && mips.len() == 1 { lay.gpu_masks() } else { None };
         if want_gpu && masks.is_none() && GPU_DETILE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
             crate::warn!("images: 3D texture {:#x} {}x{}x{} {:?} detiled on the CPU: its swizzle mode {} takes coordinate bits above its blocks", t.base, key.width, key.height, key.layers, t.format, t.sw_mode);
         }
@@ -5965,7 +5967,7 @@ impl Images {
         }
         // (Only while no mapping changed since the windows were made.)
         if let (Some(masks), true, false) = (masks, held, windows.is_empty()) {
-            match self.upload_gpu_3d(image, first, &lay, t, &masks, &windows) {
+            match self.upload_gpu_3d(image, first, lay, t, &masks, &windows) {
                 Ok(_) => {
                     drop(readers);
                     self.uploads += 1;
@@ -5981,20 +5983,33 @@ impl Images {
             GPU_DETILE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, size as usize) };
-        // Detiled straight into the staging buffer (no intermediate copy).
-        let len = lay.width as usize * lay.height as usize * lay.depth as usize * (1usize << el);
+        // Detiled straight into the staging buffer (no intermediate copy): the
+        // mips one after another, each 16-byte aligned, a copy region each.
+        let mut regions = Vec::with_capacity(mips.len());
+        let mut len = 0usize;
+        for (i, m) in mips.iter().enumerate() {
+            regions.push(
+                hal::BufferImageCopy::default()
+                    .buffer_offset(len as u64)
+                    .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: i as u32, base_array_layer: 0, layer_count: 1 })
+                    .image_extent(hal::Extent3D { width: m.width, height: m.height, depth: m.depth }),
+            );
+            len += (m.width as usize * m.height as usize * m.depth as usize) << el;
+            len = len.next_multiple_of(16);
+        }
         let (buf, mem, ptr) = hal::host_buffer(len.max(4) as u64, hal::BufUsage::TRANSFER_SRC)?;
-        lay.detile_into(src, unsafe { std::slice::from_raw_parts_mut(ptr, len) });
-        to_host_bits(t.format, unsafe { std::slice::from_raw_parts_mut(ptr, len) });
+        for (m, r) in mips.iter().zip(&regions) {
+            let n = (m.width as usize * m.height as usize * m.depth as usize) << el;
+            let out = unsafe { std::slice::from_raw_parts_mut(ptr.add(r.buffer_offset as usize), n) };
+            m.detile_into(src, out);
+            to_host_bits(t.format, out);
+        }
         drop(readers);
-        let region = hal::BufferImageCopy::default()
-            .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-            .image_extent(hal::Extent3D { width: key.width, height: key.height, depth: key.layers });
         let base = t.base;
         self.one_shot(|cmd| {
             hal::checkpoint(cmd, hal::mark::UPLOAD, base);
             upload_barrier(cmd, image, first);
-            hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, hal::Layout::General, &[region]);
+            hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, hal::Layout::General, &regions);
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
         });
