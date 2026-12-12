@@ -1,0 +1,217 @@
+//! A small RDNA (gfx10) encoder for test programs: the decoder's inverse, by mnemonic.
+//!
+//! Each method appends one instruction; opcodes come from the decoder's tables (`tables`), so an
+//! encoded instruction always decodes to the mnemonic it was written with (the tests below check
+//! every encoding by decoding it back). Only the forms conformance tests need are covered: no DPP,
+//! SDWA or image instructions yet.
+//!
+//! ```
+//! use rdna::asm::{Asm, Src::*};
+//! let mut a = Asm::new();
+//! a.vop2("v_add_u32", 4, I(1), 3); // v4 = 1 + v3
+//! a.end();
+//! assert_eq!(rdna::decode_program(&a.words()).unwrap()[0].name(), Some("v_add_u32"));
+//! ```
+
+use crate::tables::{self, Table};
+
+/// A source operand.
+#[derive(Clone, Copy, Debug)]
+pub enum Src {
+    /// SGPR n.
+    S(u16),
+    /// VGPR n.
+    V(u16),
+    /// Inline integer constant (-16..=64).
+    I(i32),
+    /// 32-bit literal (one per instruction).
+    L(u32),
+    /// A raw operand code (VCC_LO, EXEC_LO, M0, inline floats, ...).
+    Code(u16),
+}
+
+impl Src {
+    /// The 9-bit operand code and the literal it needs, if any.
+    fn code(self) -> (u16, Option<u32>) {
+        match self {
+            Src::S(n) => (n, None),
+            Src::V(n) => (crate::OP_VGPR0 + n, None),
+            Src::I(i @ 0..=64) => (128 + i as u16, None),
+            Src::I(i @ -16..=-1) => ((192 - i) as u16, None),
+            Src::I(i) => (crate::OP_LITERAL, Some(i as u32)),
+            Src::L(x) => (crate::OP_LITERAL, Some(x)),
+            Src::Code(c) => (c, None),
+        }
+    }
+}
+
+/// VOP3 modifiers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mods {
+    pub clamp: bool,
+    /// Per source (bit i: source i).
+    pub abs: u32,
+    pub neg: u32,
+    /// Output modifier: 1 *2, 2 *4, 3 /2.
+    pub omod: u32,
+    /// op_sel bits (sources 0-2, destination 3).
+    pub opsel: u32,
+}
+
+/// The opcode of mnemonic `name` in `t` (an entry may list aliases as `a/b`).
+fn opcode(t: Table, name: &str) -> u16 {
+    t.iter()
+        .find(|(_, n)| n.split('/').any(|x| x == name))
+        .map(|&(op, _)| op)
+        .unwrap_or_else(|| panic!("asm: no opcode {name}"))
+}
+
+/// The VOP3 opcode of `name` (native VOP3 forms, some tabled with an `_e64` suffix, and the
+/// VOP1/VOP2/VOPC ones promoted).
+fn vop3_opcode(name: &str) -> u16 {
+    let is = |x: &str| x == name || x.strip_suffix("_e64") == Some(name);
+    (0..1024u16).find(|&op| crate::vop3_name(op).is_some_and(|n| n.split('/').any(is))).unwrap_or_else(|| panic!("asm: no VOP3 opcode {name}"))
+}
+
+#[derive(Default)]
+pub struct Asm {
+    w: Vec<u32>,
+}
+
+impl Asm {
+    pub fn new() -> Asm {
+        Asm::default()
+    }
+
+    /// The program's words.
+    pub fn words(&self) -> Vec<u32> {
+        self.w.clone()
+    }
+
+    /// Appends `w0` and the literal of the sources that need one (one literal at most).
+    fn push(&mut self, w: &[u32], srcs: &[Src]) {
+        self.w.extend_from_slice(w);
+        let lits: Vec<u32> = srcs.iter().filter_map(|s| s.code().1).collect();
+        assert!(lits.windows(2).all(|p| p[0] == p[1]), "asm: two different literals");
+        if let Some(&l) = lits.first() {
+            self.w.push(l);
+        }
+    }
+
+    pub fn sop1(&mut self, name: &str, sdst: u16, s0: Src) {
+        let op = opcode(tables::SOP1, name) as u32;
+        self.push(&[0xBE80_0000 | (sdst as u32) << 16 | op << 8 | s0.code().0 as u32], &[s0]);
+    }
+
+    pub fn sop2(&mut self, name: &str, sdst: u16, s0: Src, s1: Src) {
+        let op = opcode(tables::SOP2, name) as u32;
+        self.push(&[0x8000_0000 | op << 23 | (sdst as u32) << 16 | (s1.code().0 as u32) << 8 | s0.code().0 as u32], &[s0, s1]);
+    }
+
+    pub fn sopk(&mut self, name: &str, sdst: u16, imm: u16) {
+        let op = opcode(tables::SOPK, name) as u32;
+        self.w.push(0xB000_0000 | op << 23 | (sdst as u32) << 16 | imm as u32);
+    }
+
+    pub fn sopc(&mut self, name: &str, s0: Src, s1: Src) {
+        let op = opcode(tables::SOPC, name) as u32;
+        self.push(&[0xBF00_0000 | op << 16 | (s1.code().0 as u32) << 8 | s0.code().0 as u32], &[s0, s1]);
+    }
+
+    pub fn sopp(&mut self, name: &str, imm: u16) {
+        let op = opcode(tables::SOPP, name) as u32;
+        self.w.push(0xBF80_0000 | op << 16 | imm as u32);
+    }
+
+    /// s_endpgm.
+    pub fn end(&mut self) {
+        self.sopp("s_endpgm", 0);
+    }
+
+    pub fn vop1(&mut self, name: &str, vdst: u16, s0: Src) {
+        let op = opcode(tables::VOP1, name) as u32;
+        self.push(&[0x7E00_0000 | (vdst as u32) << 17 | op << 9 | s0.code().0 as u32], &[s0]);
+    }
+
+    pub fn vop2(&mut self, name: &str, vdst: u16, s0: Src, vsrc1: u16) {
+        let op = opcode(tables::VOP2, name) as u32;
+        self.push(&[op << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | s0.code().0 as u32], &[s0]);
+    }
+
+    /// A compare into VCC.
+    pub fn vopc(&mut self, name: &str, s0: Src, vsrc1: u16) {
+        let op = opcode(tables::VOPC, name) as u32;
+        self.push(&[0x7C00_0000 | op << 17 | (vsrc1 as u32) << 9 | s0.code().0 as u32], &[s0]);
+    }
+
+    /// VOP3 form; `dst` is the VGPR (or the SGPR of a compare / carry-out form).
+    pub fn vop3(&mut self, name: &str, dst: u16, srcs: &[Src], m: Mods) {
+        let op = vop3_opcode(name) as u32;
+        let c = |i: usize| srcs.get(i).map_or(0, |s| s.code().0 as u32);
+        let w0 = 0xD400_0000 | op << 16 | (m.clamp as u32) << 15 | (m.opsel & 15) << 11 | (m.abs & 7) << 8 | dst as u32 & 0xFF;
+        let w1 = (m.neg & 7) << 29 | (m.omod & 3) << 27 | c(2) << 18 | c(1) << 9 | c(0);
+        self.push(&[w0, w1], srcs);
+    }
+
+    /// LDS / GDS instruction (`offset`: offset1:offset0).
+    pub fn ds(&mut self, name: &str, vdst: u16, addr: u16, data0: u16, data1: u16, offset: u16) {
+        let op = opcode(tables::DS, name) as u32;
+        self.w.push(0xD800_0000 | op << 18 | offset as u32);
+        self.w.push((vdst as u32) << 24 | (data1 as u32) << 16 | (data0 as u32) << 8 | addr as u32);
+    }
+
+    /// Untyped buffer access through the V# at SGPR `srsrc` (a multiple of 4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mubuf(&mut self, name: &str, vdata: u16, vaddr: u16, srsrc: u16, soffset: Src, offset: u16, offen: bool, idxen: bool) {
+        let op = opcode(tables::MUBUF, name) as u32;
+        self.w.push(0xE000_0000 | op << 18 | (idxen as u32) << 13 | (offen as u32) << 12 | (offset as u32 & 0xFFF));
+        self.w.push((soffset.code().0 as u32) << 24 | ((srsrc / 4) as u32) << 16 | (vdata as u32) << 8 | vaddr as u32);
+    }
+
+    /// Typed buffer access with unified format `format`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtbuf(&mut self, name: &str, vdata: u16, vaddr: u16, srsrc: u16, soffset: Src, offset: u16, offen: bool, idxen: bool, format: u32) {
+        let op = opcode(tables::MTBUF, name) as u32;
+        self.w.push(0xE800_0000 | (format & 0x7F) << 19 | (op & 7) << 16 | (idxen as u32) << 13 | (offen as u32) << 12 | (offset as u32 & 0xFFF));
+        self.w.push((soffset.code().0 as u32) << 24 | (op >> 3) << 21 | ((srsrc / 4) as u32) << 16 | (vdata as u32) << 8 | vaddr as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Src::*;
+    use super::*;
+    use crate::Enc;
+
+    /// Every form decodes back to its mnemonic and fields.
+    #[test]
+    fn encodings_decode_back() {
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", 20, L(0x1234_5678));
+        a.sop2("s_add_u32", 21, S(20), I(-3));
+        a.sopk("s_movk_i32", 22, 0x1234);
+        a.sopc("s_cmp_eq_u32", S(21), I(5));
+        a.vop1("v_mov_b32", 5, V(3));
+        a.vop2("v_add_u32", 6, I(1), 5);
+        a.vopc("v_cmp_eq_u32", I(0), 6);
+        a.vop3("v_fma_f32", 7, &[V(4), V(5), L(0x3F80_0000)], Mods { clamp: true, neg: 2, ..Mods::default() });
+        a.ds("ds_swizzle_b32", 8, 3, 5, 0, 0xC020);
+        a.mubuf("buffer_load_dword", 9, 1, 4, I(0), 16, true, false);
+        a.mtbuf("tbuffer_store_format_x", 10, 2, 8, I(0), 4, true, false, 22);
+        a.end();
+        let p = crate::decode_program(&a.words()).unwrap();
+        let names: Vec<_> = p.iter().map(|i| i.name().unwrap()).collect();
+        assert_eq!(
+            names,
+            ["s_mov_b32", "s_add_u32", "s_movk_i32", "s_cmp_eq_u32", "v_mov_b32", "v_add_u32", "v_cmp_eq_u32", "v_fma_f32", "ds_swizzle_b32", "buffer_load_dword", "tbuffer_store_format_x", "s_endpgm"]
+        );
+        assert_eq!((p[0].sdst(), p[0].lit), (20, Some(0x1234_5678)));
+        assert_eq!((p[1].ssrc0(), p[1].ssrc1()), (20, 195));
+        assert_eq!(p[2].simm16(), 0x1234);
+        assert_eq!((p[5].vdst(), p[5].src(0), p[5].src(1)), (6, 129, crate::OP_VGPR0 + 5));
+        assert_eq!((p[7].enc, p[7].vdst(), p[7].src(2), p[7].lit), (Enc::Vop3, 7, crate::OP_LITERAL, Some(0x3F80_0000)));
+        assert_eq!((p[8].vdst(), p[8].ds_addr(), p[8].ds_data0(), p[8].ds_offset0() | p[8].ds_offset1() << 8), (8, 3, 5, 0xC020));
+        assert_eq!((p[9].vdst(), p[9].buf_vaddr(), p[9].buf_srsrc(), p[9].buf_offset(), p[9].buf_offen()), (9, 1, 4, 16, true));
+        assert_eq!((p[10].vdst(), p[10].buf_srsrc(), p[10].mtbuf_format()), (10, 8, 22));
+    }
+}

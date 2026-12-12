@@ -8655,6 +8655,10 @@ fn float_mode_census(cp: &Cp, stage: &'static str, rsrc1: u32) {
         return;
     }
     let r = cp.reg(Space::Sh, rsrc1);
+    if r == 0 {
+        // (A stage the draw does not use.)
+        return;
+    }
     let key = (stage, (r >> 12) & 0xFF, (r >> 21) & 1, (r >> 23) & 1);
     static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(&'static str, u32, u32, u32)>>> = parking_lot::Mutex::new(None);
     if SEEN.lock().get_or_insert_with(Default::default).insert(key) {

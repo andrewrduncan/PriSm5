@@ -15,6 +15,9 @@
 //!
 //! Answer: `RSP1`, status (0 done, 1 failed), then on success per buffer its byte length and bytes;
 //! on failure the message's byte length and bytes.
+//!
+//! `--conformance` runs PriSm5's own cases (`rdna::conformance`) through the same `Dispatch`; the
+//! request files serve external suites.
 
 use crate::hle::libs::agc_cmd;
 use crate::mem;
@@ -31,12 +34,13 @@ const PGM_RSRC1: u32 = 0x212;
 const RESOURCE_LIMITS: u32 = 0x215;
 const USER_DATA_0: u32 = 0x240;
 
-struct Words<'a> {
+/// Reads a request's words in order.
+struct Reader<'a> {
     w: &'a [u32],
     i: usize,
 }
 
-impl Words<'_> {
+impl Reader<'_> {
     fn u(&mut self) -> Result<u32, String> {
         let x = *self.w.get(self.i).ok_or("request truncated")?;
         self.i += 1;
@@ -49,12 +53,16 @@ impl Words<'_> {
     }
 }
 
+/// A buffer of the request: its address in the test process, byte length and copy in guest memory.
 struct Buffer {
     orig: u64,
     len: u64,
     at: u64,
 }
 
+/// Fresh guest memory for one request. Never freed: each request gets addresses no earlier one
+/// used, so nothing kept by address (decoded programs, translations, GPU-side copies) can serve
+/// one request another's state. A suite run uses a few hundred MiB of guest address space.
 fn guest(len: u64, name: &str) -> Result<u64, String> {
     let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
     mem::MEM.lock().alloc_internal(len.max(mem::PAGE), prot, name).map_err(|e| format!("guest memory for {name}: {e:?}"))
@@ -83,93 +91,171 @@ fn rebase(user: &mut [u32], bufs: &[Buffer]) {
     }
 }
 
-fn one(req: &[u32]) -> Result<Vec<u32>, String> {
-    let mut r = Words { w: req, i: 0 };
-    if r.u()? != REQ {
-        return Err("not a RUN1 request".into());
-    }
-    let wave = r.u()?;
-    let rsrc1 = r.u()?;
-    let rsrc2_in = r.u()?;
-    let threads = [r.u()?, r.u()?, r.u()?];
-    let groups = [r.u()?, r.u()?, r.u()?];
-    let lds = r.u()?;
-    let code_orig = r.u()? as u64 | (r.u()? as u64) << 32;
-    let n = r.u()? as usize;
-    let code = r.take(n)?.to_vec();
-    let n = r.u()? as usize;
-    let mut user = r.take(n)?.to_vec();
-    let nb = r.u()? as usize;
-    let mut bufs = Vec::with_capacity(nb + 1);
-    let mut datas = Vec::with_capacity(nb);
-    for k in 0..nb {
-        let orig = r.u()? as u64 | (r.u()? as u64) << 32;
-        let len = r.u()? as u64;
-        let data = r.take(len.div_ceil(4) as usize)?.to_vec();
-        let at = guest(len, &format!("run-dispatch buffer {k}"))?;
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, at as *mut u8, len as usize) };
-        bufs.push(Buffer { orig, len, at });
-        datas.push(len);
-    }
-    let code_at = guest(code.len() as u64 * 4, "run-dispatch program")?;
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), code_at as *mut u32, code.len()) };
-    bufs.push(Buffer { orig: code_orig, len: code.len() as u64 * 4, at: code_at });
-    rebase(&mut user, &bufs);
+/// One compute dispatch: its registers, program and buffers (by their addresses in the requester;
+/// user-data pointers to them are rebased).
+pub struct Dispatch {
+    pub wave64: bool,
+    /// COMPUTE_PGM_RSRC1 (the float mode with it) and RSRC2 (its LDS_SIZE is set from `lds`).
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    pub threads: [u32; 3],
+    pub groups: [u32; 3],
+    /// LDS bytes.
+    pub lds: u32,
+    pub code_orig: u64,
+    pub code: Vec<u32>,
+    /// At most 16 dwords.
+    pub user: Vec<u32>,
+    /// (Original address, bytes.)
+    pub buffers: Vec<(u64, Vec<u8>)>,
+}
 
-    let label = guest(mem::PAGE, "run-dispatch label")?;
-    unsafe { std::ptr::write_volatile(label as *mut u32, 0) };
-    let cb_len = 64 * 1024u64;
-    let cb_mem = guest(cb_len, "run-dispatch command buffer")?;
-    // The title-owned CommandBuffer struct `agc::alloc_dw` reads: {bottom, top, cursor_up,
-    // cursor_down, callback, user_data, reserved_dw}.
-    let mut cb = [cb_mem, cb_mem + cb_len, cb_mem, cb_mem + cb_len, 0, 0, 0u64, 0];
-    let cbp = cb.as_mut_ptr() as u64;
-    // LDS_SIZE (RSRC2[23:15]) in 512-byte units.
-    let rsrc2 = (rsrc2_in & !(0x1FF << 15)) | (lds.div_ceil(512).min(0x1FF) << 15);
-    let set = |offset: u32, values: &[u32]| unsafe { agc_cmd::sceAgcCbSetShRegisterRangeDirect(cbp, offset, values.as_ptr(), values.len() as u32) };
-    let mut ok = set(NUM_THREAD_X, &threads) != 0;
-    ok &= set(PGM_LO, &[(code_at >> 8) as u32, (code_at >> 40) as u32]) != 0;
-    ok &= set(PGM_RSRC1, &[rsrc1, rsrc2]) != 0;
-    ok &= set(RESOURCE_LIMITS, &[0]) != 0;
-    if !user.is_empty() {
-        ok &= set(USER_DATA_0, &user[..user.len().min(16)]) != 0;
-    }
-    let modifier = if wave == 32 { 0x8000 } else { 0 };
-    ok &= unsafe { agc_cmd::sceAgcCbDispatch(cbp, groups[0].max(1), groups[1].max(1), groups[2].max(1), modifier) } != 0;
-    // End of pipe (BOTTOM_OF_PIPE_TS), 32-bit data, no interrupt.
-    ok &= unsafe { agc_cmd::sceAgcCbReleaseMem(cbp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } != 0;
-    if !ok {
-        return Err("command buffer writers failed".into());
-    }
-    // (The writers moved the upward cursor through the pointer.)
-    let dwords = ((unsafe { std::ptr::read_volatile((cbp + 16) as *const u64) } - cb_mem) / 4) as u32;
-    super::submit(super::GFX, vec![(cb_mem, dwords)]);
-    // Nothing follows (no flip): the command processor completes its recorded work, the label's
-    // write included, as a frame replay's quiesce has it.
-    super::enqueue(super::GFX, Vec::new(), Some(super::Ctl::Finish));
-    let t0 = Instant::now();
-    while unsafe { std::ptr::read_volatile(label as *const u32) } != 1 {
-        if t0.elapsed() > Duration::from_secs(30) {
-            let q = super::queue(super::GFX);
-            let lv = unsafe { std::ptr::read_volatile(label as *const u32) };
-            return Err(format!(
-                "dispatch did not complete in 30 s (graphics queue: {} entries queued, {} done; label {lv:#x}; command buffer {cb_mem:#x}, {dwords} dwords)",
-                q.submitted.load(std::sync::atomic::Ordering::SeqCst),
-                q.done.load(std::sync::atomic::Ordering::SeqCst)
-            ));
+/// COMPUTE_PGM_RSRC1 as the titles run (FLOAT_MODE 0xC0, DX10_CLAMP), with VGPR / SGPR blocks for
+/// any small program.
+pub const RSRC1_TITLE: u32 = 0x3F | 0xF << 6 | 0xC0 << 12 | 1 << 21;
+
+impl Dispatch {
+    /// Parses a `RUN1` request.
+    fn parse(req: &[u32]) -> Result<Dispatch, String> {
+        let mut r = Reader { w: req, i: 0 };
+        if r.u()? != REQ {
+            return Err("not a RUN1 request".into());
         }
-        std::thread::sleep(Duration::from_micros(200));
+        let wave64 = r.u()? == 64;
+        let (rsrc1, rsrc2) = (r.u()?, r.u()?);
+        let threads = [r.u()?, r.u()?, r.u()?];
+        let groups = [r.u()?, r.u()?, r.u()?];
+        let lds = r.u()?;
+        let code_orig = r.u()? as u64 | (r.u()? as u64) << 32;
+        let n = r.u()? as usize;
+        let code = r.take(n)?.to_vec();
+        let n = r.u()? as usize;
+        let user = r.take(n)?.to_vec();
+        let nb = r.u()? as usize;
+        let mut buffers = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            let orig = r.u()? as u64 | (r.u()? as u64) << 32;
+            let len = r.u()? as usize;
+            let bytes: Vec<u8> = r.take(len.div_ceil(4))?.iter().flat_map(|w| w.to_le_bytes()).take(len).collect();
+            buffers.push((orig, bytes));
+        }
+        Ok(Dispatch { wave64, rsrc1, rsrc2, threads, groups, lds, code_orig, code, user, buffers })
     }
+
+    /// Runs the dispatch on the GPU; the buffers' contents after it.
+    pub fn run(&self) -> Result<Vec<Vec<u8>>, String> {
+        if self.user.len() > 16 {
+            return Err(format!("{} user-data dwords (USER_DATA holds 16)", self.user.len()));
+        }
+        let mut bufs = Vec::with_capacity(self.buffers.len() + 1);
+        for (k, (orig, data)) in self.buffers.iter().enumerate() {
+            let at = guest(data.len() as u64, &format!("run-dispatch buffer {k}"))?;
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, data.len()) };
+            bufs.push(Buffer { orig: *orig, len: data.len() as u64, at });
+        }
+        let code_at = guest(self.code.len() as u64 * 4, "run-dispatch program")?;
+        unsafe { std::ptr::copy_nonoverlapping(self.code.as_ptr(), code_at as *mut u32, self.code.len()) };
+        bufs.push(Buffer { orig: self.code_orig, len: self.code.len() as u64 * 4, at: code_at });
+        let mut user = self.user.clone();
+        rebase(&mut user, &bufs);
+
+        let label = guest(mem::PAGE, "run-dispatch label")?;
+        unsafe { std::ptr::write_volatile(label as *mut u32, 0) };
+        let cb_len = 64 * 1024u64;
+        let cb_mem = guest(cb_len, "run-dispatch command buffer")?;
+        // The title-owned CommandBuffer struct `agc::alloc_dw` reads: {bottom, top, cursor_up,
+        // cursor_down, callback, user_data, reserved_dw}.
+        let mut cb = [cb_mem, cb_mem + cb_len, cb_mem, cb_mem + cb_len, 0, 0, 0u64, 0];
+        let cbp = cb.as_mut_ptr() as u64;
+        // LDS_SIZE (RSRC2[23:15]) in 512-byte units.
+        let rsrc2 = (self.rsrc2 & !(0x1FF << 15)) | (self.lds.div_ceil(512).min(0x1FF) << 15);
+        let set = |offset: u32, values: &[u32]| unsafe { agc_cmd::sceAgcCbSetShRegisterRangeDirect(cbp, offset, values.as_ptr(), values.len() as u32) };
+        let mut ok = set(NUM_THREAD_X, &self.threads) != 0;
+        ok &= set(PGM_LO, &[(code_at >> 8) as u32, (code_at >> 40) as u32]) != 0;
+        ok &= set(PGM_RSRC1, &[self.rsrc1, rsrc2]) != 0;
+        ok &= set(RESOURCE_LIMITS, &[0]) != 0;
+        if !user.is_empty() {
+            ok &= set(USER_DATA_0, &user) != 0;
+        }
+        let modifier = if self.wave64 { 0 } else { 0x8000 };
+        let g = self.groups.map(|n| n.max(1));
+        ok &= unsafe { agc_cmd::sceAgcCbDispatch(cbp, g[0], g[1], g[2], modifier) } != 0;
+        // End of pipe (BOTTOM_OF_PIPE_TS), 32-bit data, no interrupt.
+        ok &= unsafe { agc_cmd::sceAgcCbReleaseMem(cbp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } != 0;
+        if !ok {
+            return Err("command buffer writers failed".into());
+        }
+        // (The writers moved the upward cursor through the pointer.)
+        let dwords = ((unsafe { std::ptr::read_volatile((cbp + 16) as *const u64) } - cb_mem) / 4) as u32;
+        super::submit(super::GFX, vec![(cb_mem, dwords)]);
+        // Nothing follows (no flip): the command processor completes its recorded work, the
+        // label's write included, as a frame replay's quiesce has it.
+        super::enqueue(super::GFX, Vec::new(), Some(super::Ctl::Finish));
+        let t0 = Instant::now();
+        while unsafe { std::ptr::read_volatile(label as *const u32) } != 1 {
+            if t0.elapsed() > Duration::from_secs(30) {
+                let q = super::queue(super::GFX);
+                let lv = unsafe { std::ptr::read_volatile(label as *const u32) };
+                return Err(format!(
+                    "dispatch did not complete in 30 s (graphics queue: {} entries queued, {} done; label {lv:#x}; command buffer {cb_mem:#x}, {dwords} dwords)",
+                    q.submitted.load(std::sync::atomic::Ordering::SeqCst),
+                    q.done.load(std::sync::atomic::Ordering::SeqCst)
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        // (The program's copy, last, is not returned.)
+        let n = self.buffers.len();
+        Ok(bufs[..n].iter().map(|b| unsafe { std::slice::from_raw_parts(b.at as *const u8, b.len as usize) }.to_vec()).collect())
+    }
+}
+
+/// Runs one request; the answer's words.
+fn one(req: &[u32]) -> Result<Vec<u32>, String> {
     let mut out = vec![RSP, 0];
-    for (b, &len) in bufs.iter().zip(&datas) {
-        out.push(len as u32);
-        let mut words = vec![0u32; len.div_ceil(4) as usize];
-        unsafe { std::ptr::copy_nonoverlapping(b.at as *const u8, words.as_mut_ptr() as *mut u8, len as usize) };
-        out.extend(words);
+    for b in Dispatch::parse(req)?.run()? {
+        out.push(b.len() as u32);
+        out.extend(words(&b));
     }
     Ok(out)
 }
 
+/// `prism5 --app <game> --conformance`: runs `rdna::conformance`'s cases on the GPU; the exit
+/// status (0 when every case gives the hardware's output).
+pub fn conformance() -> i32 {
+    use rdna::conformance as c;
+    let mut failed = 0;
+    let cases = c::cases();
+    for case in &cases {
+        let d = Dispatch {
+            wave64: case.wave64,
+            rsrc1: RSRC1_TITLE,
+            rsrc2: case.rsrc2(),
+            threads: [case.lanes(), 1, 1],
+            groups: [1, 1, 1],
+            lds: 0,
+            code_orig: 0,
+            code: case.code.clone(),
+            user: case.user_data(c::INPUT_BASE, c::OUTPUT_BASE),
+            buffers: vec![
+                (c::INPUT_BASE, case.input.iter().flat_map(|w| w.to_le_bytes()).collect()),
+                (c::OUTPUT_BASE, vec![c::UNWRITTEN; case.expect.len()].iter().flat_map(|w| w.to_le_bytes()).collect()),
+            ],
+        };
+        let got = d.run().map(|b| words(&b[1]));
+        match got.and_then(|o| c::check(case, &o)) {
+            Ok(()) => println!("PASS {}", case.name),
+            Err(e) => {
+                failed += 1;
+                println!("FAIL {e}");
+            }
+        }
+    }
+    println!("conformance: {} of {} cases pass", cases.len() - failed, cases.len());
+    (failed != 0) as i32
+}
+
+/// Little-endian words of `bytes`, the last one zero-padded.
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes.chunks(4).map(|c| {
         let mut w = [0u8; 4];
@@ -178,6 +264,7 @@ fn words(bytes: &[u8]) -> Vec<u32> {
     }).collect()
 }
 
+/// Writes the answer to request `path` (`<name>.resp`, through a temporary name).
 fn answer(path: &Path, out: &[u32]) {
     let bytes: Vec<u8> = out.iter().flat_map(|w| w.to_le_bytes()).collect();
     let tmp = path.with_extension("resp.tmp");
@@ -186,6 +273,7 @@ fn answer(path: &Path, out: &[u32]) {
     }
 }
 
+/// Serves the requests in `dir` until a `stop` file appears; the exit status.
 pub fn run(dir: &Path) -> i32 {
     info!("run-dispatch: serving requests in {}", dir.display());
     let _ = std::fs::write(dir.join("ready"), b"");

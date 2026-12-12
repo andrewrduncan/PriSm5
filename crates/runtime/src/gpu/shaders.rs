@@ -362,8 +362,6 @@ pub(crate) fn hash_words(w: &[u32]) -> u64 {
     h.finish()
 }
 
-/// Program words at `addr`: the Agc shader object's code size when known,
-/// else up to the first s_endpgm (at most 256 KiB).
 /// The size in bytes of a program no shader object describes: up to the
 /// `s_endpgm` that ends it, the first one no branch before it jumps past (an
 /// early exit's `s_endpgm` is followed by the blocks a branch reaches past it,
@@ -403,6 +401,8 @@ fn unregistered_code_size(addr: u64) -> usize {
     n
 }
 
+/// Program words at `addr`: the Agc shader object's code size when known,
+/// else `unregistered_code_size`'s.
 fn code_slice(addr: u64) -> Option<&'static [u32]> {
     let size = match crate::hle::libs::agc::shader_code_size(addr) {
         Some(n) => n,

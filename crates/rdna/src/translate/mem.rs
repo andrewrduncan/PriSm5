@@ -1573,10 +1573,9 @@ fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word], r: usize
         // UNORM / SNORM do (`pack_component`).
         let ui = tr.glsl2(u, GLOp::UMin, v, mask)?;
         let vi = tr.to_i(v)?;
+        // [-2^(w-1), 2^(w-1) - 1]: the low bound is !half.
         let shi = tr.to_i(half)?;
-        let slo = e(tr.b.s_negate(i32t, None, shi))?;
-        let km1 = tr.i(-1);
-        let slo = e(tr.b.i_add(i32t, None, slo, km1))?;
+        let slo = e(tr.b.not(i32t, None, shi))?;
         let si = tr.glsl3(i32t, GLOp::SClamp, vi, slo, shi)?;
         let si = tr.to_u(si)?;
         let h = super::alu::f_to_half_sat(tr, x)?;

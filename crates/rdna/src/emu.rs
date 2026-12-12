@@ -2640,6 +2640,47 @@ mod volume_tests {
             assert_eq!(g.waves[0].v[4][l], l as u32 + 100);
         }
     }
+
+    /// ds_swizzle_b32 moves its ADDR operand's value (DATA0 is ignored), in bitmask and rotate
+    /// modes; the masked rotation's lanes are the hardware's (AnyPS5's DsSwizzle execution test).
+    #[test]
+    fn swizzle_reads_addr_and_rotates() {
+        let mut e = Volume { nan: false };
+        let mut g = Group::new(&[], &mut e, launch());
+        for l in 0..64 {
+            g.waves[0].v[3][l] = 1000 + l as u32;
+            g.waves[0].v[5][l] = 7;
+        }
+        // vdst v4, addr v3, data0 v5.
+        let swz = |g: &mut Group<'_, Volume>, off: u32| {
+            g.ds(0, &ins(Enc::Ds, off, (4 << 24) | (5 << 8) | 3), "ds_swizzle_b32").unwrap();
+            g.waves[0].v[4]
+        };
+        // Bitmask identity (and 31, or 0, xor 0).
+        let r = swz(&mut g, 0x1F);
+        assert!((0..64).all(|l| r[l] == 1000 + l as u32));
+        // Rotate left by 1 within 32 lanes.
+        let r = swz(&mut g, 0xC000 | (1 << 5));
+        assert_eq!((r[0], r[31], r[32], r[63]), (1001, 1000, 1033, 1032));
+        // Rotate right by 5, lane bits 2-3 kept.
+        let r = swz(&mut g, 0xC000 | 0x400 | (5 << 5) | 0xC);
+        for (l, src) in [(0, 19), (1, 16), (4, 23), (5, 4), (16, 3), (17, 0)] {
+            assert_eq!(r[l], 1000 + src, "lane {l}");
+        }
+    }
+
+    /// Formatted-store components: integers saturate to the width, scaled formats store as
+    /// normalized ones (the hardware's, AnyPS5's FormattedStore execution test).
+    #[test]
+    fn formatted_store_components_saturate() {
+        assert_eq!(to_component(0x100, 8, Num::Uint), 0xFF);
+        assert_eq!(to_component(u32::MAX, 8, Num::Uint), 0xFF);
+        assert_eq!(to_component(0xFFFF, 16, Num::Sint), 0x7FFF);
+        assert_eq!(to_component(0xFFFF_8000, 16, Num::Sint), 0x8000);
+        assert_eq!(to_component(1.0f32.to_bits(), 8, Num::Uscaled), 0xFF);
+        assert_eq!(to_component(0.5f32.to_bits(), 8, Num::Uscaled), 0x80);
+        assert_eq!(to_component((-1.0f32).to_bits(), 16, Num::Sscaled), 0x8001);
+    }
 }
 
 #[cfg(test)]

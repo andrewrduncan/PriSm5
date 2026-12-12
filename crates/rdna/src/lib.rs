@@ -14,7 +14,9 @@ pub type HashSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault
 pub const SOURCE_HASH: &str = env!("RDNA_SOURCE_HASH");
 
 pub mod analysis;
+pub mod asm;
 pub mod capture;
+pub mod conformance;
 pub mod emu;
 pub mod format;
 pub mod kernels;
