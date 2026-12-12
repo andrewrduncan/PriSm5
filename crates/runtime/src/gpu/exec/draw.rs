@@ -1016,6 +1016,18 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
     );
 }
 
+/// DS_ZTEST_ALWAYS_PS=<hex>[,..] (diagnosis): draws with those pixel programs pass the depth
+/// test always (do their fragments reach the depth test at all?); Some(true) with
+/// DS_ZTEST_ALWAYS_WRITE=1: they also write depth (what depth do they make?).
+fn ztest_always(ps: u64) -> Option<bool> {
+    static PS: std::sync::OnceLock<(Vec<u64>, bool)> = std::sync::OnceLock::new();
+    let (l, w) = PS.get_or_init(|| {
+        let l = std::env::var("DS_ZTEST_ALWAYS_PS").map(|v| v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+        (l, std::env::var("DS_ZTEST_ALWAYS_WRITE").ok().as_deref() == Some("1"))
+    });
+    (!l.is_empty() && l.contains(&ps)).then_some(*w)
+}
+
 fn equal_bias() -> Option<f32> {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -3512,7 +3524,7 @@ impl Exec {
                     None => (false, false),
                 };
                 let z_test = has_z && dctl & 2 != 0;
-                let z_write = z_test && dctl & 4 != 0;
+                let z_write = z_test && (dctl & 4 != 0 || ztest_always(ps.as_ref().map_or(0, |p| p.addr)) == Some(true));
                 let s_test = has_s && dctl & 1 != 0;
                 let sctl = reg(0x2842C);
                 let refm = reg(0x28430);
@@ -4138,13 +4150,7 @@ impl Exec {
                 // always pass (do the draw's fragments exist at all?).
                 let eq_bias = equal_bias().filter(|_| z_test && !z_write && (dctl >> 4) & 7 == 2);
                 let reversed = f32r(reg(0x2802C)) == 0.0;
-                // DS_ZTEST_ALWAYS_PS=<hex>[,..] (diagnosis): draws with those pixel programs pass
-                // the depth test always (do their fragments reach the depth test at all?).
-                let z_always = {
-                    static PS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-                    let l = PS.get_or_init(|| std::env::var("DS_ZTEST_ALWAYS_PS").map(|v| v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
-                    !l.is_empty() && l.contains(&ps_addr)
-                };
+                let z_always = z_test && ztest_always(ps_addr).is_some();
                 let zop = match eq_bias {
                     _ if z_always => hal::CompareOp::Always,
                     Some(b) if b.is_infinite() => hal::CompareOp::Always,
