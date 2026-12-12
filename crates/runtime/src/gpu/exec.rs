@@ -269,10 +269,11 @@ fn sync_why_status() -> String {
             w(5),
             w(3)
         ) + &format!(
-            "    stored graphics pipelines made at their first draw (`async_gfx_inline`): {} ({} ms), {} left out once a frame's budget was spent\n",
+            "    stored graphics pipelines made at their first draw (`async_gfx_inline`): {} ({} ms), {} left out once a frame's budget was spent, {} whose creation alone passed what was left of it (made on in the background)\n",
             draw::INLINE_STATS[0].load(Ordering::Relaxed),
             draw::INLINE_STATS[1].load(Ordering::Relaxed) / 1_000_000,
-            draw::INLINE_STATS[2].load(Ordering::Relaxed)
+            draw::INLINE_STATS[2].load(Ordering::Relaxed),
+            draw::INLINE_STATS[3].load(Ordering::Relaxed)
         )
     }
 }
@@ -4282,7 +4283,7 @@ pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) ->
             })*
         };
     }
-    fields!(stage, user_sgprs, user_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, early_tests, early_ok, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo);
+    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, early_tests, early_ok, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo);
     if a.resources.len() != b.resources.len() {
         d.push(format!("resources {:?} -> {:?}", a.resources, b.resources));
     } else {

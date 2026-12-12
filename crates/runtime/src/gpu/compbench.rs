@@ -795,7 +795,12 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         let _ = std::fs::write(p, format!("{} {}\n{} {}\n", all, all, total_words, total_words));
     }
     if let Some(m) = marker {
-        write_marker(src, m, all, all, failed.load(Relaxed), t_all.elapsed().as_secs_f64());
+        // (The marker counts what the store holds now: those the list left out as held are
+        // programs prepared before, as `work_item`'s own skips. Without them a resumed
+        // preparation said "0 skipped" after an earlier run had made half the list.)
+        let held = LISTED_HELD.load(Relaxed);
+        STORED_SKIPS.fetch_add(held as u64, Relaxed);
+        write_marker(src, m, all + held, all + held, failed.load(Relaxed), t_all.elapsed().as_secs_f64());
     }
     0
 }
@@ -812,8 +817,10 @@ pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usiz
         String::new()
     });
     let programs = if done == all { all.to_string() } else { format!("{done} of {all}") };
+    // (Of them, those the store held already: made by an earlier preparation or session.)
+    let skipped = STORED_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
     let t = format!(
-        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
+        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nskipped = {skipped}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
         crate::utc_stamp(),
         id.name,
         id.driver,
@@ -836,6 +843,9 @@ pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usiz
 
 /// A compute program's variant to prepare: (code hash, code, spec, code words).
 type Prog = (u64, std::sync::Arc<Vec<u32>>, rdna::translate::Spec, usize);
+
+/// Listed compute programs `work_list` left out because the store held them already.
+static LISTED_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Work items the store held already (their translation skipped).
 pub static STORED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1064,11 +1074,13 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     // a spec equal to a guess is made once, the store then holds it).
     let (learned, recipes) = super::precompile::learned_work();
     let guessed = progs.len();
-    // (Keys specialized to one buffer format: their dispatches run the run-time variant, which
-    // the guesses above make, while the specialized one is made in the background at its first
-    // use (`shaders::fmt_line`), so the preparation leaves them out unless `DS_FMT_PREPARE=1`:
-    // ~2,870 of the list, docs/SHADERS.md P2.)
-    let keep_fmt = std::env::var("DS_FMT_PREPARE").ok().as_deref() == Some("1");
+    // (Keys specialized to one buffer format: prepared too. Left out until 2026-12-12 (their
+    // dispatches run the run-time variant while the specialized one is made at its first use),
+    // but a session's start makes every learned spec of the objects the title creates, these
+    // among them (`precompile::run`): a prepared Demon's Souls home's walk still compiled 2,793
+    // compute pipelines from source, 250 s of the precompile threads beside the game, all but a
+    // few of them these. `DS_FMT_PREPARE=0` leaves them out again.)
+    let keep_fmt = std::env::var("DS_FMT_PREPARE").ok().as_deref() != Some("0");
     let mut fmt_left = 0usize;
     {
         let have: std::collections::HashSet<(u64, u64)> = progs.iter().map(|p| (p.0, spec_hash(&p.2))).collect();
@@ -1127,6 +1139,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         progs.retain(|(h, _, spec, _)| !super::exec::compute_key_prepared(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1)));
     }
     let held = listed - progs.len();
+    LISTED_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
     let gfx_words: usize = recipes.iter().map(|r| r.1).sum();
     let total_words: usize = progs.iter().map(|p| p.3).sum::<usize>() + gfx_words;
     crate::info!(
@@ -1437,6 +1450,11 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
             spec.lockstep_off = true;
         }
         // DS_CB_SG_WAVES=1: as subgroup waves (`Spec::sg_waves`).
+        // DS_CB_WAVE_SG64=1: as on a device with compute subgroups of 64 and maximal
+        // reconvergence (`Spec::wave_sg64`).
+        if std::env::var("DS_CB_WAVE_SG64").ok().as_deref() == Some("1") {
+            spec.wave_sg64 = true;
+        }
         if std::env::var("DS_CB_SG_WAVES").ok().as_deref() == Some("1") {
             spec.sg_waves = true;
         }
@@ -1459,6 +1477,28 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
                     }
                 }
             }
+        }
+        // DS_CB_LOCKSTEP_CENSUS=1: why each program runs in lockstep mode (`rdna::translate::
+        // lockstep_census`), one line per program; no translation or compile.
+        if matches!(std::env::var("DS_CB_LOCKSTEP_CENSUS").ok().as_deref(), Some("1" | "2")) {
+            if let Ok(insts) = rdna::decode_program(code) {
+                crate::info!("lockstep census: {h:016x} {n} instructions {}", rdna::translate::lockstep_census(&spec, &insts));
+                // (`DS_CB_CODE_DIR=<dir>`: each program's words as <hash>.bin, for offline analysis.)
+                if let Ok(dir) = std::env::var("DS_CB_CODE_DIR") {
+                    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let _ = std::fs::write(format!("{dir}/{h:016x}.bin"), bytes);
+                }
+                // (=2: each divergent cross-lane operation with the instructions around it.)
+                if std::env::var("DS_CB_LOCKSTEP_CENSUS").ok().as_deref() == Some("2") {
+                    for pc in rdna::translate::divergent_lane_ops(&insts) {
+                        let Some(k) = insts.iter().position(|i| i.pc == pc) else { continue };
+                        for i in &insts[k.saturating_sub(10)..(k + 4).min(insts.len())] {
+                            crate::info!("lockstep census: {h:016x}   {}{:#06x}: {}", if i.pc == pc { ">" } else { " " }, i.pc, rdna::disasm(i));
+                        }
+                    }
+                }
+            }
+            continue;
         }
         // (Its translation's warnings follow, logged for shader 0x0: `DS_BARRIER_CENSUS` reads them
         // by this line.)

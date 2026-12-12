@@ -689,7 +689,9 @@ fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLay
         let tm = std::time::Instant::now();
         let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("shader module: {e}"))?;
         crate::gpu::pcache::note_module(tm.elapsed().as_nanos() as u64);
-        let mut req32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+        // (A single wave left out of lockstep in subgroups of 64, `Ctx::wave64_compute`.)
+        let wave64 = c.wave64_compute && rdna::translate::asks_wave_subgroups(b.spirv);
+        let mut req32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(if wave64 { 64 } else { 32 });
         let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
             stage = stage.push_next(&mut req32);

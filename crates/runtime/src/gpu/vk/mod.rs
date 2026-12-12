@@ -89,6 +89,11 @@ pub struct Ctx {
     /// `rdna::translate::asks_wave_subgroups`) get subgroups of 64 lanes: the device lets a
     /// fragment stage be given that size (AMD RDNA3 and 4). `DS_WAVE_SUBGROUPS=0`: 32 as others.
     pub wave64_fragment: bool,
+    /// Compute modules that ask for subgroups holding their whole wave (a single wave64 left
+    /// out of lockstep, `rdna::translate::Spec::wave_sg64`) get subgroups of 64 lanes: the
+    /// device lets a compute stage be given that size, with maximal reconvergence and subgroup
+    /// arithmetic (AMD RDNA). `DS_WAVE_SG64=0`: never.
+    pub wave64_compute: bool,
     /// VK_EXT_calibrated_timestamps with the device and performance-counter
     /// time domains (`gpu::timeline`: GPU timestamps on the CPU clock).
     pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
@@ -192,6 +197,10 @@ pub struct CopyQueue {
     pub copied: vk::Semaphore,
 }
 
+/// Device extensions only presentation uses, left out of the pipeline binaries' compatibility
+/// identity (`binary_compatibility`): whether a session has them (a display, `DS_PRESENT_STATS`,
+/// HDR output, exclusive fullscreen) changes nothing a pipeline is made from.
+const PRESENTATION_EXTENSIONS: [&str; 6] = ["VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait", "VK_EXT_hdr_metadata", "VK_EXT_full_screen_exclusive", "VK_EXT_swapchain_maintenance1"];
 static CTX: OnceLock<Ctx> = OnceLock::new();
 
 /// The chosen device is one the translation's subgroup modes were checked on
@@ -875,7 +884,7 @@ fn init_inner() -> Result<(), String> {
         // differs (AMD 64, Intel 8 to 32), the stages it lets a pipeline give a size get 32
         // (subgroupSizeControl, Vulkan 1.3); `DS_SUBGROUP32=1` does so on any device (a test
         // of the path), `=0` never.
-        let (subgroup_size, subgroup32, wave64_fragment, sg_note) = {
+        let (subgroup_size, subgroup32, wave64_fragment, wave64_compute, sg_note) = {
             let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
             let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
@@ -894,6 +903,16 @@ fn init_inner() -> Result<(), String> {
             let stages = if wanted && control { allowed } else { vk::ShaderStageFlags::empty() };
             // (Fragment stages already given a size, so the feature is on.)
             let wave64 = stages.contains(vk::ShaderStageFlags::FRAGMENT) && p13.min_subgroup_size <= 64 && p13.max_subgroup_size >= 64 && std::env::var("DS_WAVE_SUBGROUPS").ok().as_deref() != Some("0");
+            // (Compute in subgroups of 64: the lanes a block runs together must be the wave's
+            // EXEC, so only with maximal reconvergence; the reductions need arithmetic.)
+            let arith = p11.subgroup_supported_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::SHUFFLE)
+                && p11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE);
+            let wave64c = stages.contains(vk::ShaderStageFlags::COMPUTE)
+                && p13.min_subgroup_size <= 64
+                && p13.max_subgroup_size >= 64
+                && max_reconv
+                && arith
+                && std::env::var("DS_WAVE_SG64").ok().as_deref() != Some("0");
             let note = format!(
                 "Vulkan subgroups: default {} lanes (sizes {}-{}; a size can be required for {:?}{}); 32 required for {:?}{}",
                 p11.subgroup_size,
@@ -903,8 +922,8 @@ fn init_inner() -> Result<(), String> {
                 if f13s.subgroup_size_control != 0 { "" } else { ", subgroupSizeControl unsupported" },
                 stages,
                 if wave64 { "; 64 for wave64 pixel programs reading lanes across the wave" } else { "" }
-            );
-            (p11.subgroup_size, stages, wave64, note)
+            ) + if wave64c { "; 64 for single compute waves left out of lockstep (DS_WAVE_SG64=0: never)" } else { "" };
+            (p11.subgroup_size, stages, wave64, wave64c, note)
         };
         crate::info!("{sg_note}");
         // (What the driver lets a module declare about denormals, signed zeros, infinities, NaNs and
@@ -1180,12 +1199,16 @@ fn init_inner() -> Result<(), String> {
         crate::info!("Vulkan depth clamped to the viewport range while clipping (VK_EXT_depth_clip_enable): {depth_clip_control}");
         // Value-only compatibility identity, before push_next links these feature structs.
         // Driver UUID/version alone does not distinguish enabled robustness/subgroup features.
-        let mut binary_extensions: Vec<_> = dexts.iter().map(|&p| CStr::from_ptr(p).to_string_lossy().into_owned()).collect();
+        // Presentation's extensions are left out: nothing a pipeline is made from. (They differ
+        // between a session with a display and the shader preparation, offscreen: with them in,
+        // every prepared binary was refused in play as `other_device_contract` and made from
+        // its code at its first draw, ~24 ms each on RADV, 2026-12-12.)
+        let mut binary_extensions: Vec<_> = dexts.iter().map(|&p| CStr::from_ptr(p).to_string_lossy().into_owned())
+            .filter(|e| !PRESENTATION_EXTENSIONS.contains(&e.as_str())).collect();
         binary_extensions.sort();
-        let binary_present_wait = has_pw;
-        let binary_features = format!("{features:?}|{f11:?}|{f12:?}|{f13:?}|{}|{:?}|{barycentric}|{max_reconv}|{}|{pbins}|{binary_present_wait}|{has_fault}|{has_stats}",
+        let binary_features = format!("{features:?}|{f11:?}|{f12:?}|{f13:?}|{}|{:?}|{barycentric}|{max_reconv}|{}|{pbins}|{has_fault}|{has_stats}",
             has_robust2, if has_robust2 { Some(r2) } else { None }, up_dev.mutable_descriptor);
-        let binary_compatibility = format!("contract1|{binary_extensions:?}|{binary_features}");
+        let binary_compatibility = format!("contract2|{binary_extensions:?}|{binary_features}");
         crate::info!("Vulkan pipeline compatibility: {binary_compatibility}");
         // Image views clamped to the T#'s MIN_LOD (`images`): the title's streaming sets it to
         // its finest resident mip, and the mips below stay unmapped (zero-filled here, black).
@@ -1428,6 +1451,7 @@ fn init_inner() -> Result<(), String> {
             subgroup_size,
             subgroup32,
             wave64_fragment,
+            wave64_compute,
         };
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}; {driver_desc})", ctx.device_name, validation);
         if let Some(v) = gpu_compat() {
@@ -2205,6 +2229,12 @@ pub mod mark {
 /// -2.8% at Doran, frames +1.1-1.2%: FINDINGS.md 2026-11-06).
 pub fn subgroup_partitioned() -> bool {
     try_ctx().is_some_and(|c| c.partitioned)
+}
+
+/// Compute pipelines can be given subgroups of 64 lanes with maximal reconvergence
+/// (`Ctx::wave64_compute`).
+pub fn wave64_compute() -> bool {
+    try_ctx().is_some_and(|c| c.wave64_compute)
 }
 
 /// Command labels are recorded (DS_GPU_LABELS=1, `Exec::label`).

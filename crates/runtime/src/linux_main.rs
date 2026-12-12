@@ -86,12 +86,14 @@ fn run() -> Result<(), String> {
     let mut relay = false;
     let mut relay_continue = false;
     let mut precompile = None;
+    let mut compile_bench: Option<Vec<String>> = None;
     let mut prepare = None;
     let mut prepare_seconds = None;
     let mut prepare_stage = None;
     let mut prepare_root = None;
     let mut prepare_threads = 4usize;
     let mut prepare_chunk = None;
+    let mut prepare_tour = false;
     let mut progress = None;
     let mut pb_check = None;
     let mut control_file: Option<PathBuf> = None;
@@ -101,9 +103,17 @@ fn run() -> Result<(), String> {
             Some("--scatter-check") => scatter_check = Some((PathBuf::from(args.next().ok_or("--scatter-check needs a fixture directory")?), PathBuf::from(args.next().ok_or("--scatter-check needs an output directory")?))),
             Some("--app") => app = Some(PathBuf::from(args.next().ok_or("--app needs a game folder")?)),
             Some("--precompile-all") => precompile = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())).filter(|&n| n > 0 && n <= 64).ok_or("--precompile-all needs 1..64 compiler threads")?),
+            Some("--compile-bench") => {
+                let mut v = Vec::new();
+                for _ in 0..2 {
+                    v.push(args.next().and_then(|s| s.to_str().map(str::to_string)).ok_or("--compile-bench needs <min instructions> <max programs>")?);
+                }
+                compile_bench = Some(v);
+            }
             Some("--prepare-shaders") => prepare = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())).filter(|&n| n > 0 && n <= 64).ok_or("--prepare-shaders needs 1..64 compiler threads")?),
             Some("--prepare-seconds") => prepare_seconds = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u64>().ok())).filter(|&n| n > 0 && n <= 86400).ok_or("--prepare-seconds needs 1..86400")?),
             Some("--prepare-play") => prepare_stage = Some(args.next().and_then(|s| s.to_str().and_then(prepplay::Stage::parse)).ok_or("--prepare-play needs newgame or tour")?),
+            Some("--prepare-tour") => prepare_tour = true,
             Some("--prepare-root") => prepare_root = Some(PathBuf::from(args.next().ok_or("--prepare-root needs a directory")?)),
             Some("--prepare-threads") => prepare_threads = args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<usize>().ok())).filter(|&n| n > 0 && n <= 64).ok_or("--prepare-threads needs 1..64")?,
             Some("--prepare-chunk") => {
@@ -134,7 +144,7 @@ fn run() -> Result<(), String> {
             Some("--write-watch-check") => write_watch_check = true,
             Some("--load-only") => load_only = true,
             Some("--help" | "-h") => {
-                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N resumes isolated new-game, compute preparation and the full shared level tour.\n--prepare-seconds N bounds that invocation (default14400); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
+                println!("prism5 --app <game-folder> [--offscreen | --headless] [--load-only]\n--offscreen renders and captures game flips without a visible window, swapchain or audio.\n--headless disables GPU execution and audio. Set DSPORT_HOME outside the game tree.\n--run-seconds N bounds execution; --relay-newgame enables isolated self-play; --relay-continue loads its existing saves.\n--prepare-shaders N compiles every shader the translation store knows on N threads (resumable; status in <root>/status.txt).\n--prepare-tour adds the isolated new game and the full level tour (games whose profile has one).\n--prepare-seconds N bounds that invocation (default 14400); --prepare-root DIR keeps its state (default <cache>/prepare/linux-full); rerun to resume interrupted work.\n--pb-check write|read|probe checks cross-process pipeline store reuse.\n--precompile-all N compiles known shader specs without self-play.\n--compile-bench MIN MAX times the learned compute programs\' translations and pipeline compiles (DS_CB_* switches).\n--platform-check tests a hidden SDL/Vulkan surface; --audio-check queues silence.\n--write-watch-check exercises exact CPU dirty tracking without a GPU.\n--scatter-check <local-fixture> <output-dir> runs only the isolated fog shader diagnostic.\n--control <file> runs the control lines appended to the file; --rpc <socket> (or DS_LINUX_RPC) serves them and queries as JSON-RPC 2.0 (docs/linux-control.md).");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
@@ -147,11 +157,13 @@ fn run() -> Result<(), String> {
         if headless || load_only || relay || precompile.is_some() || platform_check || audio_check || write_watch_check || scatter_check.is_some() || run_seconds.is_some() || prepare_stage.is_some() || pb_check.is_some() {
             return Err("--prepare-shaders accepts --app and optional --offscreen only; its children have built-in deadlines".into());
         }
-        let code = platform::prepare::run(&app.ok_or("--app <game-folder> is required")?, threads, prepare_seconds.unwrap_or(14400))?;
+        if progress.is_some() || prepare_chunk.is_some() { return Err("--prepare-shaders writes its own progress (<root>/status.txt)".into()); }
+        let code = platform::prepare::run(&app.ok_or("--app <game-folder> is required")?, threads, prepare_seconds.unwrap_or(14400), prepare_root.as_deref(), prepare_tour)?;
         std::process::exit(code);
     }
-    if prepare_seconds.is_some() { return Err("--prepare-seconds requires --prepare-shaders".into()); }
-    if prepare_stage.is_none() && (prepare_root.is_some() || prepare_chunk.is_some() || progress.is_some()) { return Err("internal preparation arguments require --prepare-play".into()); }
+    if prepare_seconds.is_some() || prepare_tour { return Err("--prepare-seconds and --prepare-tour require --prepare-shaders".into()); }
+    // (`--progress` goes with the preparation's children: `--prepare-play` and `--precompile-all`.)
+    if prepare_stage.is_none() && (prepare_root.is_some() || prepare_chunk.is_some() || (progress.is_some() && precompile.is_none())) { return Err("internal preparation arguments require --prepare-play".into()); }
     if prepare_stage.is_some() && (headless || load_only || relay || precompile.is_some() || pb_check.is_some() || !offscreen) { return Err("--prepare-play needs its isolated --offscreen child".into()); }
     if let Some((input, output)) = scatter_check {
         if let Some(app) = &app {
@@ -177,7 +189,8 @@ fn run() -> Result<(), String> {
     if write_watch_check { platform::write_watch::check()?; return Ok(()); }
     if audio_check { audio::smoke_test()?; println!("SDL audio silence queue consumed"); return Ok(()); }
     if precompile.is_some() && (headless || load_only || relay) { return Err("--precompile-all requires the GPU and cannot be combined with --headless, --load-only or --relay-newgame".into()); }
-    if precompile.is_some() || pb_check.is_some() { offscreen = true; }
+    if compile_bench.is_some() && (headless || load_only || relay || precompile.is_some()) { return Err("--compile-bench requires the GPU and runs alone".into()); }
+    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() { offscreen = true; }
     if offscreen && headless { return Err("--offscreen and --headless are mutually exclusive".into()); }
     if offscreen { unsafe { std::env::set_var("DS_LINUX_HIDDEN", "1"); } }
     if relay {
@@ -325,9 +338,15 @@ fn run() -> Result<(), String> {
         gpu::start_profiler();
     }
     if let Some(phase) = pb_check { shutdown(gpu::pcache::pb_check(&phase)); }
+    // `--compile-bench <min instructions> <max programs>` (`gpu::compbench::run`, with its
+    // `DS_CB_*` switches): the learned compute programs' translations and pipeline compiles, timed.
+    if let Some(a) = &compile_bench {
+        let code = gpu::compbench::run(a, &game.source);
+        shutdown(code);
+    }
     if let Some(threads) = precompile {
         gpu::pcache::background_process();
-        let code = gpu::compbench::precompile_all(&game.source, threads as usize, None, Some(&shaders.join("prepared.txt")));
+        let code = gpu::compbench::precompile_all(&game.source, threads as usize, progress.as_deref(), Some(&shaders.join("prepared.txt")));
         shutdown(code);
     }
     let load = |name: &str, main: bool| {
