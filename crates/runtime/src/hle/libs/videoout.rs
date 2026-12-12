@@ -707,6 +707,7 @@ sysv! {
         }).unwrap_or_else(|e| e)
     }
     fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 {
+        crate::gpu::pace::boundary(crate::gpu::pace::Boundary::Flip);
         submit_flip(h, index, arg)
     }
     fn sceVideoOutIsFlipPending(h: i32) -> i32 {

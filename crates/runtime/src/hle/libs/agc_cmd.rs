@@ -494,9 +494,11 @@ sysv! {
         private(cb, ACB, pop::WAIT_SAFE_FOR_RENDERING, &[handle, index])
     }
     fn sceAgcDcbSetFlip(cb: u64, handle: u32, index: i32, mode: u32, arg: i64) -> u64 {
+        crate::gpu::pace::boundary(crate::gpu::pace::Boundary::Flip);
         private(cb, DCB, pop::FLIP, &[handle, index as u32, mode, lo(arg as u64), hi(arg as u64)])
     }
     fn sceAgcAcbSetFlip(cb: u64, handle: u32, index: i32, mode: u32, arg: i64) -> u64 {
+        crate::gpu::pace::boundary(crate::gpu::pace::Boundary::Flip);
         private(cb, ACB, pop::FLIP, &[handle, index as u32, mode, lo(arg as u64), hi(arg as u64)])
     }
     fn sceAgcDcbSetWorkloadsActive(cb: u64, stream: u32, ids: *const u32, count: u32) -> u64 {
@@ -824,7 +826,7 @@ sysv! {
         *out = if kind != 0 { cmd + 8 } else { cmd + 4 };
         OK
     }
-    fn sceAgcSuspendPoint() -> i32 { crate::gpu::suspend_point(); 0 }
+    fn sceAgcSuspendPoint() -> i32 { crate::gpu::pace::boundary(crate::gpu::pace::Boundary::SuspendPoint); 0 }
     fn sceAgcDebugRaiseException(id: u32) -> i32 {
         crate::warn!("sceAgcDebugRaiseException({id:#x}) (ignored)");
         0
