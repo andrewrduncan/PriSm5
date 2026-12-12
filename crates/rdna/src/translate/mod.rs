@@ -6373,7 +6373,7 @@ mod tests {
         }
     }
 
-    fn cs_spec(local: [u32; 3]) -> Spec {
+    pub(crate) fn cs_spec(local: [u32; 3]) -> Spec {
         Spec {
             stage: Stage::Compute,
             user_sgprs: 2,
@@ -7514,6 +7514,25 @@ mod tests {
         gaps_dump("f16.spv", &out);
     }
 
+    /// f16 and packed f16 arithmetic translate without "unsupported" warnings.
+    #[test]
+    fn f16_and_packed_f16_arithmetic_translate() {
+        // v_add_f16 v1, v2, v3 ; v_mul_f16 ; v_fmac_f16 ; v_fma_f16 v1, v2, v3, v4 ;
+        // v_pk_add_f16 v1, v2, v3 ; v_pk_mul_f16 ; v_pk_fma_f16 v1, v2, v3, v4 ; v_pk_fmac_f16 v1, v2, v3 ;
+        // v_pk_add_f16 v1, 1.0, v3 op_sel:[1,0] neg_hi:[0,1] ; s_endpgm
+        let w1 = 0x0412_0702;
+        let words = [
+            0x6402_0702, 0x6A02_0702, 0x6C02_0702, 0xD74B_0001, w1, 0xCC0F_4001, 0x1802_0702, 0xCC10_4001, 0x1802_0702, 0xCC0E_4001, 0x1C12_0702,
+            0x7802_0702, 0xCC0F_4A01, 0x1802_06F2, 0xBF81_0000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(&names[..9], ["v_add_f16", "v_mul_f16", "v_fmac_f16", "v_fma_f16", "v_pk_add_f16", "v_pk_mul_f16", "v_pk_fma_f16", "v_pk_fmac_f16", "v_pk_add_f16"]);
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("unsupported")), "{:?}", out.warnings);
+    }
+
     /// image_atomic_add / swap / cmpswap on a 2D storage image: a texel pointer on an R32ui
     /// image, no warnings.
     #[test]
@@ -7704,5 +7723,59 @@ mod tests {
         cs.wave64 = true;
         assert!(!wants_wave_subgroups(&code, &cs));
         assert!(!asks_wave_subgroups(&[]));
+    }
+}
+
+/// Unsupported instructions across a directory of raw programs (`CENSUS_DIR`, e.g. a shader
+/// store's `<codehash>.bin` files): `CENSUS_DIR=... cargo test --release -p rdna
+/// unsupported_census -- --ignored --nocapture`. The stage is guessed from the program
+/// (v_interp: pixel, exp: vertex, else compute) and every resource is a 2D float image.
+#[cfg(test)]
+mod census {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn unsupported_census() {
+        let dir = std::env::var("CENSUS_DIR").unwrap();
+        let mut counts: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+        for ent in std::fs::read_dir(dir).unwrap() {
+            let p = ent.unwrap().path();
+            let bytes = std::fs::read(&p).unwrap();
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let Ok(code) = crate::decode_program(&words) else { continue };
+            let has_exp = code.iter().any(|i| i.enc == Enc::Exp);
+            let has_interp = code.iter().any(|i| i.enc == Enc::Vintrp);
+            let mut spec = tests_spec();
+            spec.stage = if has_interp { Stage::Fragment } else if has_exp { Stage::Vertex } else { Stage::Compute };
+            if spec.stage == Stage::Fragment {
+                spec.ps_input_addr = 0x7f;
+                spec.ps_inputs = (0..32).map(|k| PsInput { param: k, flat: false, default: None }).collect();
+            }
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let mut seen = BTreeSet::new();
+            let r = std::panic::catch_unwind(|| translate(&code, &plan, &spec));
+            match r {
+                Ok(Ok(out)) => {
+                    for w in &out.warnings {
+                        if let Some(i) = w.find("unsupported ") {
+                            let n = w[i + 12..].split_whitespace().next().unwrap_or("").to_string();
+                            if seen.insert(n.clone()) {
+                                counts.entry(n).or_default().0 += 1;
+                            }
+                        }
+                    }
+                }
+                Ok(Err(e)) => counts.entry(format!("ERR {}", e.to_string().chars().take(60).collect::<String>())).or_default().1 += 1,
+                Err(_) => counts.entry("PANIC".into()).or_default().1 += 1,
+            }
+        }
+        for (k, v) in counts {
+            println!("CENSUS {k} programs={} failed={}", v.0, v.1);
+        }
+    }
+    fn tests_spec() -> Spec {
+        let mut s = super::tests::cs_spec([64, 1, 1]);
+        s.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }; 64];
+        s
     }
 }
