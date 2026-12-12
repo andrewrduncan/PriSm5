@@ -3516,6 +3516,9 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         rt_vsharp: None,
         consts64: HashMap::default(),
     };
+    for n in &plan.notes {
+        tr.warn(n.clone());
+    }
     if let Some(why) = sg_why {
         tr.warn(format!("wave-aggregated appends left as they were ({why})"));
     }

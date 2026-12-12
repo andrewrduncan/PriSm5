@@ -322,6 +322,8 @@ pub struct Plan {
     pub inst_load: HashMap<u32, usize>,
     /// Problems found (unresolvable descriptors etc.).
     pub errors: Vec<String>,
+    /// Fallbacks taken that leave the program translatable (reported as translation warnings).
+    pub notes: Vec<String>,
     /// s_buffer_load pc -> provenance of the V# it reads through.
     pub table_loads: HashMap<u32, Vec<Prov>>,
     /// Per resource: its descriptor dwords are consecutive words behind one
@@ -453,6 +455,10 @@ fn src_operand(st: &State, ins: &Inst, op: u16) -> Prov {
 fn writes_pair(name: &str) -> bool {
     name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64") || name == "s_getpc_b64" || name == "s_swappc_b64"
 }
+
+/// The S# an unresolvable sampler resource gets: wrap on every axis, MAX_LOD 15.99 (word 1
+/// bits 23:12), linear mag, min, z and mip filters (word 2 bits 27:20, one each).
+pub const DEFAULT_SAMPLER: [u32; 4] = [0, 0x00FF_F000, 0x0550_0000, 0];
 
 /// Runs the analysis. User-data dword `i` (of `user_sgprs`) is loaded into
 /// SGPR `user_base + i` (8 for merged/NGG shaders, 0 otherwise).
@@ -669,8 +675,17 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             _ => false,
         })
         .collect();
-    for (i, r) in plan.resources.iter().enumerate() {
+    for (i, r) in plan.resources.iter_mut().enumerate() {
         if r.dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))) {
+            if r.kind == ResKind::Sampler {
+                // A sampler the CPU cannot resolve (one of two S#s chosen by a branch on a
+                // constant-buffer value, merged by the analysis): a default S# (linear filters,
+                // wrap, the whole LOD range: the title's usual one) rather than refusing the
+                // program, which drops its draws. Filtering and addressing may differ.
+                plan.notes.push(format!("sampler resource {i} unresolvable ({:?}): a default linear, wrapping S# used", r.dwords));
+                r.dwords = DEFAULT_SAMPLER.iter().map(|&w| Prov::Const(w)).collect();
+                continue;
+            }
             plan.errors.push(format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords));
         }
     }
