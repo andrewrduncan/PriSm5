@@ -4138,7 +4138,15 @@ impl Exec {
                 // always pass (do the draw's fragments exist at all?).
                 let eq_bias = equal_bias().filter(|_| z_test && !z_write && (dctl >> 4) & 7 == 2);
                 let reversed = f32r(reg(0x2802C)) == 0.0;
+                // DS_ZTEST_ALWAYS_PS=<hex>[,..] (diagnosis): draws with those pixel programs pass
+                // the depth test always (do their fragments reach the depth test at all?).
+                let z_always = {
+                    static PS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+                    let l = PS.get_or_init(|| std::env::var("DS_ZTEST_ALWAYS_PS").map(|v| v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
+                    !l.is_empty() && l.contains(&ps_addr)
+                };
                 let zop = match eq_bias {
+                    _ if z_always => hal::CompareOp::Always,
                     Some(b) if b.is_infinite() => hal::CompareOp::Always,
                     Some(_) => {
                         if reversed {
