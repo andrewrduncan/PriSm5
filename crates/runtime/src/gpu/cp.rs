@@ -5712,6 +5712,7 @@ impl Cp {
         }
         let mut e = self.exec.take().unwrap();
         super::xwait::note_command(&self.name);
+        float_mode_census(self, "cs", 0x212);
         e.dispatch(self, groups, initiator);
         self.exec = Some(e);
         self.split_if_due();
@@ -5934,6 +5935,9 @@ impl Cp {
         e.draw_same = same;
         e.draw_same_ctx = same_ctx;
         e.ps_epoch = self.ps_epoch;
+        float_mode_census(self, "ps", 0x00A);
+        float_mode_census(self, "gs", 0x08A);
+        float_mode_census(self, "hs", 0x10A);
         self.last_draw = e.draw(self, args);
         self.exec = Some(e);
         self.split_if_due();
@@ -8640,5 +8644,20 @@ mod eop_tests {
         assert_eq!(super::eop_source("gpu-acb0x48"), 0x48);
         assert_eq!(super::eop_source("gpu-acb0x40-par2"), 0x40);
         assert_eq!(super::eop_source("gpu-gfx-par0"), 0);
+    }
+}
+
+/// `DS_FLOAT_MODE_CENSUS=1`: each distinct float mode a program stage runs with
+/// (PGM_RSRC1's FLOAT_MODE, DX10_CLAMP and IEEE_MODE), logged once.
+fn float_mode_census(cp: &Cp, stage: &'static str, rsrc1: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_FLOAT_MODE_CENSUS").ok().as_deref() == Some("1")) {
+        return;
+    }
+    let r = cp.reg(Space::Sh, rsrc1);
+    let key = (stage, (r >> 12) & 0xFF, (r >> 21) & 1, (r >> 23) & 1);
+    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(&'static str, u32, u32, u32)>>> = parking_lot::Mutex::new(None);
+    if SEEN.lock().get_or_insert_with(Default::default).insert(key) {
+        crate::info!("float mode census: {stage} FLOAT_MODE {:#04x} DX10_CLAMP {} IEEE_MODE {} (RSRC1 {r:#010x})", key.1, key.2, key.3);
     }
 }
