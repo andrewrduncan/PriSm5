@@ -53,7 +53,12 @@ pub fn pixel_format(f: Format) -> Option<(P, Substitute)> {
         F::A2B10G10R10_UNORM_PACK32 => (P::RGB10A2Unorm, Exact),
         F::A2B10G10R10_UINT_PACK32 => (P::RGB10A2Uint, Exact),
         F::A2R10G10B10_UNORM_PACK32 => (P::BGR10A2Unorm, Exact),
-        F::B5G6R5_UNORM_PACK16 => (P::B5G6R5Unorm, Exact),
+        // (Metal's packed 16-bit names list components from the least significant bits: its
+        // B5G6R5 has R at the top, Vulkan's R5G6B5; `packed_16_bit_layouts` checks each.)
+        F::R5G6B5_UNORM_PACK16 => (P::B5G6R5Unorm, Exact),
+        F::R4G4B4A4_UNORM_PACK16 => (P::ABGR4Unorm, Exact),
+        F::R5G5B5A1_UNORM_PACK16 => (P::A1BGR5Unorm, Exact),
+        F::A1R5G5B5_UNORM_PACK16 => (P::BGR5A1Unorm, Exact),
         F::R8G8B8A8_UNORM => (P::RGBA8Unorm, Exact),
         F::R8G8B8A8_SNORM => (P::RGBA8Snorm, Exact),
         F::R8G8B8A8_UINT => (P::RGBA8Uint, Exact),
@@ -101,6 +106,58 @@ pub fn pixel_format(f: Format) -> Option<(P, Substitute)> {
 mod tests {
     use super::*;
     use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLStorageMode, MTLTextureDescriptor, MTLTextureUsage};
+
+    /// The packed 16-bit formats hold their fields where Vulkan's formats of the same names do
+    /// (the layouts `gpu::images::img_layout` relies on): a texel with one field all ones reads
+    /// one in that channel alone.
+    #[test]
+    fn packed_16_bit_layouts() {
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLLibrary, MTLOrigin, MTLRegion, MTLResourceOptions, MTLSize, MTLTexture};
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
+        let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k(texture2d<float, access::read> t [[texture(0)]], device float4* o [[buffer(0)]]) { o[0] = t.read(uint2(0, 0)); }";
+        let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(src), None).expect("library");
+        let ps = dev.newComputePipelineStateWithFunction_error(&lib.newFunctionWithName(&NSString::from_str("k")).expect("function")).expect("pipeline");
+        let q = dev.newCommandQueue().expect("queue");
+        // (format, [R, G, B, A] field masks, Vulkan's layout.)
+        let cases: [(Format, [u16; 4]); 4] = [
+            (Format::R5G6B5_UNORM_PACK16, [0xF800, 0x07E0, 0x001F, 0]),
+            (Format::R4G4B4A4_UNORM_PACK16, [0xF000, 0x0F00, 0x00F0, 0x000F]),
+            (Format::R5G5B5A1_UNORM_PACK16, [0xF800, 0x07C0, 0x003E, 0x0001]),
+            (Format::A1R5G5B5_UNORM_PACK16, [0x7C00, 0x03E0, 0x001F, 0x8000]),
+        ];
+        for (f, masks) in cases {
+            let (p, _) = pixel_format(f).unwrap();
+            for (c, &m) in masks.iter().enumerate().filter(|(_, m)| **m != 0) {
+                let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(p, 1, 1, false) };
+                d.setUsage(MTLTextureUsage::ShaderRead);
+                d.setStorageMode(MTLStorageMode::Shared);
+                let t = dev.newTextureWithDescriptor(&d).expect("texture");
+                let texel = m.to_le_bytes();
+                let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: 1, height: 1, depth: 1 } };
+                unsafe { t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, std::ptr::NonNull::new(texel.as_ptr() as *mut _).unwrap(), 2) };
+                let b = dev.newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared).expect("buffer");
+                let cb = q.commandBuffer().expect("command buffer");
+                let e = cb.computeCommandEncoder().expect("encoder");
+                e.setComputePipelineState(&ps);
+                unsafe {
+                    e.setTexture_atIndex(Some(&t), 0);
+                    e.setBuffer_offset_atIndex(Some(&b), 0, 0);
+                }
+                let one = MTLSize { width: 1, height: 1, depth: 1 };
+                e.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+                e.endEncoding();
+                cb.commit();
+                cb.waitUntilCompleted();
+                let v = unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const f32, 4) };
+                for k in 0..4 {
+                    // (Alpha of a format without one reads one.)
+                    let want = if k == c || (k == 3 && masks[3] == 0) { 1.0 } else { 0.0 };
+                    assert_eq!(v[k], want, "{f:?} field {m:#06x}: channel {k} of {v:?}");
+                }
+            }
+        }
+    }
 
     /// Every named format maps (apart from UNDEFINED), and the device makes a texture of each:
     /// sampled and renderable where the format can be, depth formats as depth targets.

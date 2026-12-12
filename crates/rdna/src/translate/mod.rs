@@ -135,12 +135,45 @@ pub enum NumClass {
 }
 
 /// Fragment output / export conversion for one MRT.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct MrtSpec {
     /// SPI_SHADER_COL_FORMAT value for this target (0 = none).
     pub export_format: u8,
     /// 0 float, 1 sint, 2 uint (render target number type).
     pub class: u8,
+    /// The export component each output channel takes ([`MrtSpec::perm`]), packed two bits per
+    /// channel from R and XORed with the identity's packing, so 0 is the identity. A target's
+    /// COMP_SWAP and a host format that holds the guest layout's components in another order
+    /// (`gpu::images::cb_layout`) both reorder the exports.
+    pub swizzle: u8,
+}
+
+/// Packing of the identity permutation (`MrtSpec::swizzle` is XORed with it).
+const SWIZZLE_IDENTITY: u8 = 0b11_10_01_00;
+
+impl MrtSpec {
+    /// `perm[c]`: the export component (0 R .. 3 A) output channel `c` takes.
+    pub fn perm(&self) -> [u8; 4] {
+        let p = self.swizzle ^ SWIZZLE_IDENTITY;
+        std::array::from_fn(|c| (p >> (2 * c)) & 3)
+    }
+
+    /// The `swizzle` value of `perm` (0 for the identity).
+    pub fn pack_perm(perm: [u8; 4]) -> u8 {
+        perm.iter().enumerate().fold(0u8, |a, (c, &s)| a | (s & 3) << (2 * c)) ^ SWIZZLE_IDENTITY
+    }
+}
+
+// (By hand: a target without a reordering hashes as it did before `swizzle` existed, so keys of
+// translations made without one stay the same.)
+impl std::hash::Hash for MrtSpec {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.export_format.hash(state);
+        self.class.hash(state);
+        if self.swizzle != 0 {
+            self.swizzle.hash(state);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -5426,7 +5459,7 @@ impl Spec {
             format!("{gpu_res:x}"),
             opt(outlier.map(|(a, b)| format!("{a},{b:x}"))),
         ];
-        w.push(mrt.iter().map(|m| format!("{}.{}", m.export_format, m.class)).collect::<Vec<_>>().join(","));
+        w.push(mrt.iter().map(|m| if m.swizzle == 0 { format!("{}.{}", m.export_format, m.class) } else { format!("{}.{}.{}", m.export_format, m.class, m.swizzle) }).collect::<Vec<_>>().join(","));
         w.push(if ps_inputs.is_empty() {
             "-".into()
         } else {
@@ -5535,8 +5568,12 @@ impl Spec {
         }
         let mut mrt = [MrtSpec::default(); 8];
         for (m, w) in mrt.iter_mut().zip(mrt_w) {
-            let (a, b) = w.split_once('.')?;
-            *m = MrtSpec { export_format: a.parse().ok()?, class: b.parse().ok()? };
+            let mut f = w.split('.');
+            let (a, b, c) = (f.next()?, f.next()?, f.next());
+            if f.next().is_some() {
+                return None;
+            }
+            *m = MrtSpec { export_format: a.parse().ok()?, class: b.parse().ok()?, swizzle: c.map_or(Some(0), |c| c.parse().ok())? };
         }
         let ps_w = t.next()?;
         let ps_inputs = if ps_w == "-" {
@@ -5683,8 +5720,8 @@ mod tests {
         s.ps_inputs = vec![PsInput { param: 3, flat: true, default: None }, PsInput { param: 7, flat: false, default: Some(2) }];
         s.barycentric = b();
         s.bary_gs = b();
-        s.mrt[0] = MrtSpec { export_format: 4, class: 2 };
-        s.mrt[7] = MrtSpec { export_format: 9, class: 1 };
+        s.mrt[0] = MrtSpec { export_format: 4, class: 2, swizzle: 0 };
+        s.mrt[7] = MrtSpec { export_format: 9, class: 1, swizzle: MrtSpec::pack_perm([2, 1, 0, 3]) };
         s.cs_rsrc2 = 0x8984;
         s.resources = vec![
             ResSpec::Buffer { format: 20, dst_sel: 4 },
@@ -6467,6 +6504,55 @@ mod tests {
         let mut out: Vec<_> = inputs.iter().filter_map(|v| decs.get(v).and_then(|d| d.0.map(|l| (l, d.1, d.2)))).collect();
         out.sort();
         out
+    }
+
+    /// The components stored to output location `loc`: the constituents of the composite each
+    /// store to it writes.
+    fn output_constituents(spirv: &[u32], loc: u32) -> Vec<Vec<u32>> {
+        let (mut var_loc, mut outputs, mut composites, mut stores) = (HashMap::default(), Vec::new(), HashMap::default(), Vec::new());
+        let mut i = 5;
+        while i < spirv.len() {
+            let (op, n) = (spirv[i] & 0xFFFF, (spirv[i] >> 16) as usize);
+            let a = &spirv[i + 1..i + n];
+            match op {
+                71 if a[1] == 30 => {
+                    var_loc.insert(a[0], a[2]);
+                }
+                59 if a[2] == 3 => outputs.push(a[1]),
+                80 => {
+                    composites.insert(a[1], a[2..].to_vec());
+                }
+                62 => stores.push((a[0], a[1])),
+                _ => {}
+            }
+            i += n.max(1);
+        }
+        let var = outputs.into_iter().find(|v| var_loc.get(v) == Some(&loc)).expect("output at the location");
+        stores.iter().filter(|s| s.0 == var).filter_map(|s| composites.get(&s.1).cloned()).collect()
+    }
+
+    /// A target's channel order (`MrtSpec::swizzle`) reorders the exported components: output
+    /// channel c takes export component perm[c], and nothing else in the program changes.
+    #[test]
+    fn export_follows_target_channel_order() {
+        // v_mov_b32 v0, 1.0; v_mov_b32 v1, 2.0; v_mov_b32 v2, 0.5; v_mov_b32 v3, 4.0;
+        // exp mrt0 v0, v1, v2, v3 done vm; s_endpgm
+        let words = [0x7e0002f2, 0x7e0202f4, 0x7e0402f0, 0x7e0602f6, 0xf800180f, 0x03020100, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = ps_spec(&[]);
+        spec.mrt[0] = MrtSpec { export_format: 9, class: 0, swizzle: 0 };
+        let plain = output_constituents(&translate(&code, &plan, &spec).unwrap().spirv, 0);
+        assert_eq!(plain.len(), 1);
+        for perm in [[2, 1, 0, 3], [3, 2, 1, 0], [3, 0, 1, 2], [1, 1, 2, 3]] {
+            spec.mrt[0].swizzle = MrtSpec::pack_perm(perm);
+            assert_ne!(spec.mrt[0].swizzle, 0);
+            assert_eq!(spec.mrt[0].perm(), perm);
+            let out = output_constituents(&translate(&code, &plan, &spec).unwrap().spirv, 0);
+            let want: Vec<u32> = perm.iter().map(|&k| plain[0][k as usize]).collect();
+            assert_eq!(out, vec![want], "perm {perm:?}");
+        }
+        assert_eq!(MrtSpec::pack_perm([0, 1, 2, 3]), 0);
     }
 
     /// Two attributes on one parameter, one read per vertex and one flat (ps

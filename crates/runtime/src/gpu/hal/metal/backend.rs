@@ -423,8 +423,9 @@ fn format_caps_on(f: Format, float32_filter: bool) -> FormatCaps {
     if !rgb9e5 {
         c |= FormatCaps::COLOR_TARGET;
     }
-    // Shader writes: not sRGB, RGB9E5 or the packed 16-bit B5G6R5.
-    if !srgb && !rgb9e5 && f != Format::B5G6R5_UNORM_PACK16 {
+    // Shader writes: not sRGB, RGB9E5 or the packed 16-bit formats.
+    let packed16 = matches!(f, Format::R5G6B5_UNORM_PACK16 | Format::R4G4B4A4_UNORM_PACK16 | Format::R5G5B5A1_UNORM_PACK16 | Format::A1R5G5B5_UNORM_PACK16);
+    if !srgb && !rgb9e5 && !packed16 {
         c |= FormatCaps::STORAGE;
     }
     c

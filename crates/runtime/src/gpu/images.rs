@@ -946,70 +946,154 @@ pub struct DepthCopy {
     pub seq: u64,
 }
 
-/// Vulkan format of a gfx10 image FORMAT.
-pub fn vk_format(fmt: u16) -> Option<hal::Format> {
+/// How a guest colour layout is held in a host format. The gfx10 names list components from
+/// the most significant bits (X is in the low bits): where a host format holds the same fields in
+/// another order, `channel` says which host channel (0 R .. 3 A) holds each memory component X..W
+/// (sampled views compose it into their swizzle, colour targets into their exports'); where no
+/// host format holds the fields at the guest's bit positions but a rotation of the texel word
+/// lines them up with one, the host texel is the guest's rotated right by `rotate` bits (uploads
+/// convert; 10_10_10_2 and 11_11_10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLayout {
+    pub format: hal::Format,
+    pub channel: [u8; 4],
+    pub rotate: u8,
+}
+
+impl HostLayout {
+    const fn same(format: hal::Format) -> Self {
+        HostLayout { format, channel: [0, 1, 2, 3], rotate: 0 }
+    }
+
+    const fn moved(format: hal::Format, channel: [u8; 4]) -> Self {
+        HostLayout { format, channel, rotate: 0 }
+    }
+
+    const fn rotated(format: hal::Format, channel: [u8; 4], rotate: u8) -> Self {
+        HostLayout { format, channel, rotate }
+    }
+
+    /// Host texels hold the guest's bits in the guest's channel order.
+    pub fn identity(&self) -> bool {
+        self.channel == [0, 1, 2, 3] && self.rotate == 0
+    }
+
+    /// A sampled view's swizzle (DST_SEL values: 0 zero, 1 one, 4..7 X..W) in host channels.
+    pub fn view_swizzle(&self, sel: [u8; 4]) -> [u8; 4] {
+        sel.map(|s| if (4..8).contains(&s) { 4 + self.channel[(s - 4) as usize] } else { s })
+    }
+
+    /// Guest texels (little-endian 32-bit words) as the host holds them.
+    pub fn to_host(&self, texels: &mut [u8]) {
+        if self.rotate == 0 {
+            return;
+        }
+        for w in texels.chunks_exact_mut(4) {
+            let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]).rotate_right(self.rotate as u32);
+            w.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// The host layout of a gfx10 image FORMAT.
+pub fn img_layout(fmt: u16) -> Option<HostLayout> {
     use hal::Format as F;
+    use HostLayout as L;
     Some(match fmt {
-        1 => F::R8_UNORM,
-        2 => F::R8_SNORM,
-        5 => F::R8_UINT,
-        6 => F::R8_SINT,
-        7 => F::R16_UNORM,
-        8 => F::R16_SNORM,
-        11 => F::R16_UINT,
-        12 => F::R16_SINT,
-        13 => F::R16_SFLOAT,
-        14 => F::R8G8_UNORM,
-        15 => F::R8G8_SNORM,
-        18 => F::R8G8_UINT,
-        19 => F::R8G8_SINT,
-        20 => F::R32_UINT,
-        21 => F::R32_SINT,
-        22 => F::R32_SFLOAT,
-        23 => F::R16G16_UNORM,
-        24 => F::R16G16_SNORM,
-        27 => F::R16G16_UINT,
-        28 => F::R16G16_SINT,
-        29 => F::R16G16_SFLOAT,
-        36 => F::B10G11R11_UFLOAT_PACK32,
-        50 => F::A2B10G10R10_UNORM_PACK32,
-        54 => F::A2B10G10R10_UINT_PACK32,
-        56 => F::R8G8B8A8_UNORM,
-        57 => F::R8G8B8A8_SNORM,
-        60 => F::R8G8B8A8_UINT,
-        61 => F::R8G8B8A8_SINT,
-        62 => F::R32G32_UINT,
-        63 => F::R32G32_SINT,
-        64 => F::R32G32_SFLOAT,
-        65 => F::R16G16B16A16_UNORM,
-        66 => F::R16G16B16A16_SNORM,
-        69 => F::R16G16B16A16_UINT,
-        70 => F::R16G16B16A16_SINT,
-        71 => F::R16G16B16A16_SFLOAT,
-        75 => F::R32G32B32A32_UINT,
-        76 => F::R32G32B32A32_SINT,
-        77 => F::R32G32B32A32_SFLOAT,
-        128 => F::R8_SRGB,
-        129 => F::R8G8_SRGB,
-        130 => F::R8G8B8A8_SRGB,
-        132 => F::E5B9G9R9_UFLOAT_PACK32,
-        133 => F::B5G6R5_UNORM_PACK16,
-        169 => F::BC1_RGBA_UNORM_BLOCK,
-        170 => F::BC1_RGBA_SRGB_BLOCK,
-        171 => F::BC2_UNORM_BLOCK,
-        172 => F::BC2_SRGB_BLOCK,
-        173 => F::BC3_UNORM_BLOCK,
-        174 => F::BC3_SRGB_BLOCK,
-        175 => F::BC4_UNORM_BLOCK,
-        176 => F::BC4_SNORM_BLOCK,
-        177 => F::BC5_UNORM_BLOCK,
-        178 => F::BC5_SNORM_BLOCK,
-        179 => F::BC6H_UFLOAT_BLOCK,
-        180 => F::BC6H_SFLOAT_BLOCK,
-        181 => F::BC7_UNORM_BLOCK,
-        182 => F::BC7_SRGB_BLOCK,
+        1 => L::same(F::R8_UNORM),
+        2 => L::same(F::R8_SNORM),
+        5 => L::same(F::R8_UINT),
+        6 => L::same(F::R8_SINT),
+        7 => L::same(F::R16_UNORM),
+        8 => L::same(F::R16_SNORM),
+        11 => L::same(F::R16_UINT),
+        12 => L::same(F::R16_SINT),
+        13 => L::same(F::R16_SFLOAT),
+        14 => L::same(F::R8G8_UNORM),
+        15 => L::same(F::R8G8_SNORM),
+        18 => L::same(F::R8G8_UINT),
+        19 => L::same(F::R8G8_SINT),
+        20 => L::same(F::R32_UINT),
+        21 => L::same(F::R32_SINT),
+        22 => L::same(F::R32_SFLOAT),
+        23 => L::same(F::R16G16_UNORM),
+        24 => L::same(F::R16G16_SNORM),
+        27 => L::same(F::R16G16_UINT),
+        28 => L::same(F::R16G16_SINT),
+        29 => L::same(F::R16G16_SFLOAT),
+        36 => L::same(F::B10G11R11_UFLOAT_PACK32),
+        50 => L::same(F::A2B10G10R10_UNORM_PACK32),
+        54 => L::same(F::A2B10G10R10_UINT_PACK32),
+        56 => L::same(F::R8G8B8A8_UNORM),
+        57 => L::same(F::R8G8B8A8_SNORM),
+        60 => L::same(F::R8G8B8A8_UINT),
+        61 => L::same(F::R8G8B8A8_SINT),
+        62 => L::same(F::R32G32_UINT),
+        63 => L::same(F::R32G32_SINT),
+        64 => L::same(F::R32G32_SFLOAT),
+        65 => L::same(F::R16G16B16A16_UNORM),
+        66 => L::same(F::R16G16B16A16_SNORM),
+        69 => L::same(F::R16G16B16A16_UINT),
+        70 => L::same(F::R16G16B16A16_SINT),
+        71 => L::same(F::R16G16B16A16_SFLOAT),
+        75 => L::same(F::R32G32B32A32_UINT),
+        76 => L::same(F::R32G32B32A32_SINT),
+        77 => L::same(F::R32G32B32A32_SFLOAT),
+        128 => L::same(F::R8_SRGB),
+        129 => L::same(F::R8G8_SRGB),
+        130 => L::same(F::R8G8B8A8_SRGB),
+        132 => L::same(F::E5B9G9R9_UFLOAT_PACK32),
+        169 => L::same(F::BC1_RGBA_UNORM_BLOCK),
+        170 => L::same(F::BC1_RGBA_SRGB_BLOCK),
+        171 => L::same(F::BC2_UNORM_BLOCK),
+        172 => L::same(F::BC2_SRGB_BLOCK),
+        173 => L::same(F::BC3_UNORM_BLOCK),
+        174 => L::same(F::BC3_SRGB_BLOCK),
+        175 => L::same(F::BC4_UNORM_BLOCK),
+        176 => L::same(F::BC4_SNORM_BLOCK),
+        177 => L::same(F::BC5_UNORM_BLOCK),
+        178 => L::same(F::BC5_SNORM_BLOCK),
+        179 => L::same(F::BC6H_UFLOAT_BLOCK),
+        180 => L::same(F::BC6H_SFLOAT_BLOCK),
+        181 => L::same(F::BC7_UNORM_BLOCK),
+        182 => L::same(F::BC7_SRGB_BLOCK),
+        // 11_11_10_FLOAT: Y (bits 10-20) and Z (21-31) are B10G11R11's R and G ten bits down,
+        // X (0-9) its B rotated to the top.
+        43 => L::rotated(F::B10G11R11_UFLOAT_PACK32, [2, 0, 1, 3], 10),
+        // 10_10_10_2 UNORM/UINT: Y, Z, W (bits 2-31) are A2B10G10R10's R, G, B two bits down,
+        // X (0-1) its A rotated to the top.
+        44 => L::rotated(F::A2B10G10R10_UNORM_PACK32, [3, 0, 1, 2], 2),
+        48 => L::rotated(F::A2B10G10R10_UINT_PACK32, [3, 0, 1, 2], 2),
+        // 5_6_5: X in bits 0-4, Z in 11-15: R5G6B5 (R at the top) with X and Z in B and R.
+        133 => L::moved(F::R5G6B5_UNORM_PACK16, [2, 1, 0, 3]),
+        // 1_5_5_5: X 0-4, Y 5-9, Z 10-14, W 15: A1R5G5B5.
+        134 => L::moved(F::A1R5G5B5_UNORM_PACK16, [2, 1, 0, 3]),
+        // 5_5_5_1: X bit 0, Y 1-5, Z 6-10, W 11-15: R5G5B5A1 reversed.
+        135 => L::moved(F::R5G5B5A1_UNORM_PACK16, [3, 2, 1, 0]),
+        // 4_4_4_4: X 0-3 .. W 12-15: R4G4B4A4 reversed.
+        136 => L::moved(F::R4G4B4A4_UNORM_PACK16, [3, 2, 1, 0]),
+        // (32_32_32, 72-74: 96-bit textures are linear only, and linear textures are not
+        // uploaded yet: `choose_2d`.)
         _ => return None,
     })
+}
+
+/// Whether the host holds texels of image FORMAT `fmt` with the guest's bits (a GPU copy of
+/// guest bytes serves): not when [`HostLayout::rotate`] converts them.
+fn host_bits_same(fmt: u16) -> bool {
+    img_layout(fmt).is_none_or(|l| l.rotate == 0)
+}
+
+/// Detiled guest texels of image FORMAT `fmt` as the host holds them ([`HostLayout::to_host`]).
+fn to_host_bits(fmt: u16, texels: &mut [u8]) {
+    if let Some(l) = img_layout(fmt) {
+        l.to_host(texels);
+    }
+}
+
+/// Host format of a gfx10 image FORMAT (see [`img_layout`] for the channel order).
+pub fn vk_format(fmt: u16) -> Option<hal::Format> {
+    img_layout(fmt).map(|l| l.format)
 }
 
 /// Bytes per element: texel, or 4x4 block of compressed formats (log2).
@@ -1274,64 +1358,305 @@ fn view_compatible(a: hal::Format, b: hal::Format) -> bool {
     a == b || (texel_bytes(a) != 0 && texel_bytes(a) == texel_bytes(b) && !is_depth(a) && !is_depth(b) && is_compressed(a) == is_compressed(b))
 }
 
-/// CB color format (CB_COLORn_INFO FORMAT, NUMBER_TYPE, COMP_SWAP) -> Vulkan format.
-pub fn cb_format(fmt: u32, ntype: u32, swap: u32) -> Option<hal::Format> {
-    use hal::Format as F;
-    // NUMBER_TYPE: 0 unorm, 1 snorm, 4 uint, 5 sint, 6 srgb, 7 float.
-    let f = match (fmt, ntype) {
-        (1, 0) => F::R8_UNORM,
-        (1, 1) => F::R8_SNORM,
-        (1, 4) => F::R8_UINT,
-        (1, 5) => F::R8_SINT,
-        (1, 6) => F::R8_SRGB,
-        (2, 0) => F::R16_UNORM,
-        (2, 1) => F::R16_SNORM,
-        (2, 4) => F::R16_UINT,
-        (2, 5) => F::R16_SINT,
-        (2, 7) => F::R16_SFLOAT,
-        (3, 0) => F::R8G8_UNORM,
-        (3, 1) => F::R8G8_SNORM,
-        (3, 4) => F::R8G8_UINT,
-        (3, 5) => F::R8G8_SINT,
-        (3, 6) => F::R8G8_SRGB,
-        (4, 4) => F::R32_UINT,
-        (4, 5) => F::R32_SINT,
-        (4, 7) => F::R32_SFLOAT,
-        (5, 0) => F::R16G16_UNORM,
-        (5, 1) => F::R16G16_SNORM,
-        (5, 4) => F::R16G16_UINT,
-        (5, 5) => F::R16G16_SINT,
-        (5, 7) => F::R16G16_SFLOAT,
-        (6, 7) => F::B10G11R11_UFLOAT_PACK32,
-        (9, 0) => F::A2B10G10R10_UNORM_PACK32,
-        (9, 4) => F::A2B10G10R10_UINT_PACK32,
-        (10, 0) => F::R8G8B8A8_UNORM,
-        (10, 1) => F::R8G8B8A8_SNORM,
-        (10, 4) => F::R8G8B8A8_UINT,
-        (10, 5) => F::R8G8B8A8_SINT,
-        (10, 6) => F::R8G8B8A8_SRGB,
-        (11, 4) => F::R32G32_UINT,
-        (11, 5) => F::R32G32_SINT,
-        (11, 7) => F::R32G32_SFLOAT,
-        (12, 0) => F::R16G16B16A16_UNORM,
-        (12, 1) => F::R16G16B16A16_SNORM,
-        (12, 4) => F::R16G16B16A16_UINT,
-        (12, 5) => F::R16G16B16A16_SINT,
-        (12, 7) => F::R16G16B16A16_SFLOAT,
-        (14, 4) => F::R32G32B32A32_UINT,
-        (14, 5) => F::R32G32B32A32_SINT,
-        (14, 7) => F::R32G32B32A32_SFLOAT,
-        (16, 0) => F::B5G6R5_UNORM_PACK16,
-        _ => return None,
-    };
-    // COMP_SWAP 1 (ALT) on 4-component formats stores BGRA.
-    Some(match (f, swap) {
-        (_, 0) => f,
-        (F::R8G8B8A8_UNORM, 1) => F::B8G8R8A8_UNORM,
-        (F::R8G8B8A8_SRGB, 1) => F::B8G8R8A8_SRGB,
-        (F::A2B10G10R10_UNORM_PACK32, 1) => F::A2R10G10B10_UNORM_PACK32,
+/// The memory component (0 X .. 3 W) of each export component a colour target's COMP_SWAP
+/// stores, by its format's component count: memory component i takes export component `[i]`.
+/// STD keeps the order, ALT moves the last component to alpha (RG -> RA, RGB -> RGA, RGBA ->
+/// BGRA), STD_REV reverses and ALT_REV puts alpha first (A, AR, AGR, ARGB).
+pub fn comp_swap(components: u32, swap: u32) -> Option<[u8; 4]> {
+    Some(match (components, swap & 3) {
+        (_, 0) => [0, 1, 2, 3],
+        (1, s) => [s as u8, 1, 2, 3],
+        (2, 1) => [0, 3, 2, 3],
+        (2, 2) => [1, 0, 2, 3],
+        (2, 3) => [3, 0, 2, 3],
+        (3, 1) => [0, 1, 3, 3],
+        (3, 2) => [2, 1, 0, 3],
+        (3, 3) => [3, 1, 0, 3],
+        (4, 1) => [2, 1, 0, 3],
+        (4, 2) => [3, 2, 1, 0],
+        (4, 3) => [3, 0, 1, 2],
         _ => return None,
     })
+}
+
+/// A colour target's host layout and its components (CB_COLORn_INFO FORMAT and NUMBER_TYPE;
+/// the layouts are the image formats' of the same names, [`img_layout`]).
+fn cb_host(fmt: u32, ntype: u32) -> Option<(HostLayout, u32)> {
+    use hal::Format as F;
+    use HostLayout as L;
+    // NUMBER_TYPE: 0 unorm, 1 snorm, 4 uint, 5 sint, 6 srgb, 7 float.
+    let l = match (fmt, ntype) {
+        (1, 0) => L::same(F::R8_UNORM),
+        (1, 1) => L::same(F::R8_SNORM),
+        (1, 4) => L::same(F::R8_UINT),
+        (1, 5) => L::same(F::R8_SINT),
+        (1, 6) => L::same(F::R8_SRGB),
+        (2, 0) => L::same(F::R16_UNORM),
+        (2, 1) => L::same(F::R16_SNORM),
+        (2, 4) => L::same(F::R16_UINT),
+        (2, 5) => L::same(F::R16_SINT),
+        (2, 7) => L::same(F::R16_SFLOAT),
+        (3, 0) => L::same(F::R8G8_UNORM),
+        (3, 1) => L::same(F::R8G8_SNORM),
+        (3, 4) => L::same(F::R8G8_UINT),
+        (3, 5) => L::same(F::R8G8_SINT),
+        (3, 6) => L::same(F::R8G8_SRGB),
+        (4, 4) => L::same(F::R32_UINT),
+        (4, 5) => L::same(F::R32_SINT),
+        (4, 7) => L::same(F::R32_SFLOAT),
+        (5, 0) => L::same(F::R16G16_UNORM),
+        (5, 1) => L::same(F::R16G16_SNORM),
+        (5, 4) => L::same(F::R16G16_UINT),
+        (5, 5) => L::same(F::R16G16_SINT),
+        (5, 7) => L::same(F::R16G16_SFLOAT),
+        (6, 7) => L::same(F::B10G11R11_UFLOAT_PACK32),
+        (9, 0) => L::same(F::A2B10G10R10_UNORM_PACK32),
+        (9, 4) => L::same(F::A2B10G10R10_UINT_PACK32),
+        (10, 0) => L::same(F::R8G8B8A8_UNORM),
+        (10, 1) => L::same(F::R8G8B8A8_SNORM),
+        (10, 4) => L::same(F::R8G8B8A8_UINT),
+        (10, 5) => L::same(F::R8G8B8A8_SINT),
+        (10, 6) => L::same(F::R8G8B8A8_SRGB),
+        (11, 4) => L::same(F::R32G32_UINT),
+        (11, 5) => L::same(F::R32G32_SINT),
+        (11, 7) => L::same(F::R32G32_SFLOAT),
+        (12, 0) => L::same(F::R16G16B16A16_UNORM),
+        (12, 1) => L::same(F::R16G16B16A16_SNORM),
+        (12, 4) => L::same(F::R16G16B16A16_UINT),
+        (12, 5) => L::same(F::R16G16B16A16_SINT),
+        (12, 7) => L::same(F::R16G16B16A16_SFLOAT),
+        (14, 4) => L::same(F::R32G32B32A32_UINT),
+        (14, 5) => L::same(F::R32G32B32A32_SINT),
+        (14, 7) => L::same(F::R32G32B32A32_SFLOAT),
+        (7, 7) => img_layout(43)?,
+        (8, 0) => img_layout(44)?,
+        (8, 4) => img_layout(48)?,
+        (16, 0) => img_layout(133)?,
+        (17, 0) => img_layout(134)?,
+        (18, 0) => img_layout(135)?,
+        (19, 0) => img_layout(136)?,
+        _ => return None,
+    };
+    let n = match fmt {
+        1 | 2 | 4 => 1,
+        3 | 5 | 11 => 2,
+        6 | 7 | 16 => 3,
+        _ => 4,
+    };
+    Some((l, n))
+}
+
+/// A colour target's host format and the export component each host channel takes (`perm[c]`
+/// for host channel c: [`rdna::translate::MrtSpec::perm`]), from CB_COLORn_INFO FORMAT,
+/// NUMBER_TYPE and COMP_SWAP. Host formats that store the swapped order themselves are used where
+/// they exist (8_8_8_8 and 2_10_10_10 with ALT: BGRA); otherwise the exports are reordered.
+pub fn cb_layout(fmt: u32, ntype: u32, swap: u32) -> Option<(hal::Format, [u8; 4])> {
+    use hal::Format as F;
+    let (l, n) = cb_host(fmt, ntype)?;
+    let native = match (l.format, swap) {
+        (F::R8G8B8A8_UNORM, 1) => Some(F::B8G8R8A8_UNORM),
+        (F::R8G8B8A8_SRGB, 1) => Some(F::B8G8R8A8_SRGB),
+        (F::A2B10G10R10_UNORM_PACK32, 1) if l.identity() => Some(F::A2R10G10B10_UNORM_PACK32),
+        _ => None,
+    };
+    if let Some(f) = native {
+        return Some((f, [0, 1, 2, 3]));
+    }
+    let src = comp_swap(n, swap)?;
+    let mut perm = [0, 1, 2, 3];
+    for i in 0..n as usize {
+        perm[l.channel[i] as usize] = src[i];
+    }
+    // (Channels the guest layout lacks, e.g. alpha of 5_6_5: the export's own.)
+    Some((l.format, perm))
+}
+
+/// CB color format (CB_COLORn_INFO FORMAT, NUMBER_TYPE, COMP_SWAP) -> host format.
+pub fn cb_format(fmt: u32, ntype: u32, swap: u32) -> Option<hal::Format> {
+    cb_layout(fmt, ntype, swap).map(|l| l.0)
+}
+
+/// A colour target's write mask (CB_TARGET_MASK's four bits, export components R..A) in its
+/// host channels: host channel c is written when the export component it takes is.
+pub fn cb_write_mask(mask: u8, perm: [u8; 4]) -> u8 {
+    (0..4).fold(0, |a, c| a | ((mask >> perm[c]) & 1) << c)
+}
+
+/// The export component each host channel of the colour target with CB_COLORn_INFO `info` takes
+/// ([`cb_layout`]; the identity for formats it does not take).
+pub fn cb_perm(info: u32) -> [u8; 4] {
+    cb_layout((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3).map_or([0, 1, 2, 3], |l| l.1)
+}
+
+/// The write mask of the colour target with CB_COLORn_INFO `info` and CB_BLENDn_CONTROL `blend`
+/// in its host channels ([`cb_write_mask`]). Blending of a target whose exports are reordered is
+/// exact while alpha stays alpha and no constant colour is used (the channels blend with their
+/// own values, and alpha factors read alpha); otherwise it blends other channels than the
+/// hardware's, noted once per (info, blend).
+pub fn cb_host_mask(info: u32, mask: u8, blend: u32) -> u8 {
+    let perm = cb_perm(info);
+    if perm == [0, 1, 2, 3] {
+        return mask;
+    }
+    if blend & (1 << 30) != 0 {
+        let factors = [blend & 0x1F, (blend >> 8) & 0x1F, (blend >> 16) & 0x1F, (blend >> 24) & 0x1F];
+        if perm[3] != 3 || factors.iter().any(|f| matches!(f, 13 | 14)) {
+            static SEEN: Mutex<Option<std::collections::HashSet<(u32, u32)>>> = Mutex::new(None);
+            if SEEN.lock().get_or_insert_with(Default::default).insert((info, blend)) {
+                crate::warn!("images: colour target format {} swap {} blends with its exports reordered {perm:?} (CB_BLEND {blend:#x}): alpha or constant-colour factors apply to other channels than on the console", (info >> 2) & 0x1F, (info >> 11) & 3);
+            }
+        }
+    }
+    cb_write_mask(mask, perm)
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use hal::Format as F;
+
+    /// (bit offset, width) of a host format's R, G, B, A fields, from the Vulkan names (packed
+    /// formats list components from the most significant bits; array formats from byte 0).
+    fn host_fields(f: hal::Format) -> [(u32, u32); 4] {
+        match f {
+            F::R8G8B8A8_UNORM | F::R8G8B8A8_SNORM | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT | F::R8G8B8A8_SRGB => [(0, 8), (8, 8), (16, 8), (24, 8)],
+            F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => [(16, 8), (8, 8), (0, 8), (24, 8)],
+            F::A2B10G10R10_UNORM_PACK32 | F::A2B10G10R10_UINT_PACK32 => [(0, 10), (10, 10), (20, 10), (30, 2)],
+            F::A2R10G10B10_UNORM_PACK32 => [(20, 10), (10, 10), (0, 10), (30, 2)],
+            F::B10G11R11_UFLOAT_PACK32 => [(0, 11), (11, 11), (22, 10), (0, 0)],
+            F::R5G6B5_UNORM_PACK16 => [(11, 5), (5, 6), (0, 5), (0, 0)],
+            F::R4G4B4A4_UNORM_PACK16 => [(12, 4), (8, 4), (4, 4), (0, 4)],
+            F::R5G5B5A1_UNORM_PACK16 => [(11, 5), (6, 5), (1, 5), (0, 1)],
+            F::A1R5G5B5_UNORM_PACK16 => [(10, 5), (5, 5), (0, 5), (15, 1)],
+            F::R8G8_UNORM | F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT | F::R8G8_SRGB => [(0, 8), (8, 8), (0, 0), (0, 0)],
+            F::R16G16_UNORM | F::R16G16_SNORM | F::R16G16_UINT | F::R16G16_SINT | F::R16G16_SFLOAT => [(0, 16), (16, 16), (0, 0), (0, 0)],
+            F::R16G16B16A16_UNORM | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R16G16B16A16_SFLOAT => [(0, 16), (16, 16), (32, 16), (48, 16)],
+            F::R32G32_UINT | F::R32G32_SINT | F::R32G32_SFLOAT => [(0, 32), (32, 32), (0, 0), (0, 0)],
+            F::R32G32B32A32_UINT | F::R32G32B32A32_SINT | F::R32G32B32A32_SFLOAT => [(0, 32), (32, 32), (64, 32), (96, 32)],
+            _ if f.texel_bytes() > 0 && f.texel_bytes() <= 4 && !f.is_depth() => [(0, 8 * f.texel_bytes()), (0, 0), (0, 0), (0, 0)],
+            _ => panic!("no field table for {f:?}"),
+        }
+    }
+
+    fn ones(width: u32) -> u128 {
+        if width == 0 { 0 } else { u128::MAX >> (128 - width) }
+    }
+
+    /// The host channel holding guest memory component `i` of image FORMAT `fmt` held as `l`:
+    /// the guest texel with that component's field all ones, converted to the host's bits.
+    fn host_channel_of(fmt: u16, l: HostLayout, host: hal::Format, i: usize) -> usize {
+        let g = rdna::format::gfx10(fmt).unwrap();
+        let off: u32 = g.bits[..i].iter().map(|&b| b as u32).sum();
+        let bytes = g.bytes() as usize;
+        let texel = ones(g.bits[i] as u32) << off;
+        let mut b = texel.to_le_bytes()[..bytes].to_vec();
+        l.to_host(&mut b);
+        let mut v = [0u8; 16];
+        v[..bytes].copy_from_slice(&b);
+        let host_bits = u128::from_le_bytes(v);
+        let fields = host_fields(host);
+        let hits: Vec<usize> = (0..4).filter(|&c| fields[c].1 != 0 && host_bits == ones(fields[c].1) << fields[c].0).collect();
+        assert_eq!(hits.len(), 1, "format {fmt} component {i}: host bits {host_bits:#x} are no single {host:?} field");
+        assert_eq!(fields[hits[0]].1, g.bits[i] as u32, "format {fmt} component {i}: field width");
+        hits[0]
+    }
+
+    /// Every colour image FORMAT the table takes: each memory component lands, with its width,
+    /// in the host channel its layout names (the gfx10 layouts from `rdna::format`'s names, the
+    /// host formats' from Vulkan's), including the rotated 10_10_10_2 and 11_11_10.
+    #[test]
+    fn image_layouts_hold_each_component() {
+        let mut checked = 0;
+        for fmt in 0..169u16 {
+            let Some(l) = img_layout(fmt) else { continue };
+            if l.format.is_depth() || matches!(l.format, F::E5B9G9R9_UFLOAT_PACK32) {
+                continue;
+            }
+            let g = rdna::format::gfx10(fmt).unwrap();
+            assert_eq!(g.bytes(), l.format.texel_bytes(), "format {fmt} {:?}", l.format);
+            for i in 0..g.components() as usize {
+                if host_fields(l.format)[1].1 == 0 && g.components() == 1 {
+                    break; // one-component formats: the whole texel
+                }
+                assert_eq!(host_channel_of(fmt, l, l.format, i), l.channel[i] as usize, "format {fmt} component {i}");
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 49);
+        for fmt in [43, 44, 48, 133, 134, 135, 136] {
+            assert!(img_layout(fmt).is_some(), "format {fmt}");
+        }
+        // The rotation: a 10_10_10_2 texel of X=1, Y=0x3FF, Z=0, W=0x155 as A2B10G10R10.
+        let mut b = (1u32 | 0x3FF << 2 | 0x155 << 22).to_le_bytes();
+        img_layout(44).unwrap().to_host(&mut b);
+        assert_eq!(u32::from_le_bytes(b), 0x3FF | 0x155 << 20 | 1 << 30);
+    }
+
+    /// A sampled view's DST_SEL in host channels: 4_4_4_4 (held reversed) read as XYZW reads
+    /// A, B, G, R of R4G4B4A4; constants stay.
+    #[test]
+    fn view_swizzles_follow_the_layout() {
+        let l = img_layout(136).unwrap();
+        assert_eq!(l.view_swizzle([4, 5, 6, 7]), [7, 6, 5, 4]);
+        assert_eq!(l.view_swizzle([6, 5, 4, 1]), [5, 6, 7, 1]);
+        assert_eq!(img_layout(56).unwrap().view_swizzle([6, 5, 4, 7]), [6, 5, 4, 7]);
+        assert_eq!(img_layout(133).unwrap().view_swizzle([4, 5, 6, 1]), [6, 5, 4, 1]);
+    }
+
+    /// Every colour target format, number type and COMP_SWAP `cb_layout` takes: each memory
+    /// component of the guest layout receives the export component COMP_SWAP names for it,
+    /// through the host channel that holds it and the export that channel takes.
+    #[test]
+    fn target_swaps_reach_memory() {
+        // (CB FORMAT -> the image FORMAT of the same layout, UNORM or FLOAT.)
+        let img = |fmt: u32| -> u16 {
+            match fmt {
+                1 => 1, 2 => 7, 3 => 14, 4 => 20, 5 => 23, 6 => 36, 7 => 43, 8 => 44, 9 => 50, 10 => 56, 11 => 62, 12 => 65, 14 => 75, 16 => 133, 17 => 134, 18 => 135, 19 => 136,
+                _ => unreachable!(),
+            }
+        };
+        let mut checked = 0;
+        for fmt in 1..32u32 {
+            for ntype in 0..8u32 {
+                let Some((gl, n)) = cb_host(fmt, ntype) else { continue };
+                for swap in 0..4 {
+                    let (host, perm) = cb_layout(fmt, ntype, swap).unwrap_or_else(|| panic!("format {fmt} type {ntype} swap {swap}"));
+                    let want = comp_swap(n, swap).unwrap();
+                    for i in 0..n as usize {
+                        if n == 1 {
+                            // (The one field: host channel R.)
+                            assert_eq!(perm[0], want[0], "format {fmt} swap {swap}");
+                            continue;
+                        }
+                        // The guest layout held in the host format actually used (a native
+                        // swapped format holds the guest bits at other channels).
+                        let l = HostLayout { format: host, ..gl };
+                        let c = host_channel_of(img(fmt), l, host, i);
+                        assert_eq!(perm[c], want[i], "format {fmt} type {ntype} swap {swap}: memory component {i} (host channel {c})");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 4 * 49);
+        // The swaps: 8_8_8_8 ALT is BGRA in memory, held natively; ALT_REV ARGB.
+        assert_eq!(cb_layout(10, 0, 1), Some((F::B8G8R8A8_UNORM, [0, 1, 2, 3])));
+        assert_eq!(cb_layout(10, 0, 3), Some((F::R8G8B8A8_UNORM, [3, 0, 1, 2])));
+        assert_eq!(cb_layout(10, 4, 1), Some((F::R8G8B8A8_UINT, [2, 1, 0, 3])));
+        // One component: ALT_REV stores alpha (an A8 target).
+        assert_eq!(cb_layout(1, 0, 3).unwrap().1[0], 3);
+        // 4_4_4_4 STD: X (low nibble) is R4G4B4A4's A, so A takes R.
+        assert_eq!(cb_layout(19, 0, 0), Some((F::R4G4B4A4_UNORM_PACK16, [3, 2, 1, 0])));
+    }
+
+    /// Write masks move with the exports: a 4_4_4_4 target writing only R writes host A.
+    #[test]
+    fn write_masks_follow_the_exports() {
+        assert_eq!(cb_write_mask(0b0001, [3, 2, 1, 0]), 0b1000);
+        assert_eq!(cb_write_mask(0b0111, [2, 1, 0, 3]), 0b0111);
+        assert_eq!(cb_write_mask(0b1000, [3, 0, 1, 2]), 0b0001);
+        assert_eq!(cb_write_mask(0b1111, [0, 1, 2, 3]), 0b1111);
+    }
 }
 
 pub fn half_to_f32(h: u16) -> f32 {
@@ -3311,7 +3636,9 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     super::fe2::c4_release_sync(t.base, size, false);
     let c4_ms = t_c4.elapsed().as_secs_f64() * 1e3;
     // GPU detiling for textures of at least `tune gpu_detile` MiB.
+    // (Not for layouts the host holds rotated: `HostLayout::rotate`, converted on the CPU.)
     let gpu = allow_gpu
+        && host_bits_same(t.format)
         && match super::tune::gpu_detile() {
             0 => false,
             n => size >= n << 20,
@@ -4107,6 +4434,7 @@ fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
     let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, total) };
     let t_alloc = std::time::Instant::now();
     detile_parts(&lay, src, &parts, dst);
+    to_host_bits(job.t.format, &mut dst[..zero_off]);
     dst[zero_off..].fill(0);
     let t_detiled = std::time::Instant::now();
     // A first upload's sums (for later partial re-uploads), as `upload_inner`
@@ -5463,6 +5791,7 @@ impl Images {
         let t_alloc = std::time::Instant::now();
         let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, total) };
         detile_parts(&lay, src, &parts, dst);
+        to_host_bits(t.format, &mut dst[..zero_off]);
         let t_detiled = std::time::Instant::now();
         dst[zero_off..].fill(0);
         UPLOAD_PHASES[0].fetch_add((t_alloc - t_chosen).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -5600,7 +5929,7 @@ impl Images {
         let want_gpu = match super::tune::gpu_detile() {
             0 => false,
             n => size >= n << 20,
-        };
+        } && host_bits_same(t.format);
         let masks = if want_gpu { lay.gpu_masks() } else { None };
         if want_gpu && masks.is_none() && GPU_DETILE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
             crate::warn!("images: 3D texture {:#x} {}x{}x{} {:?} detiled on the CPU: its swizzle mode {} takes coordinate bits above its blocks", t.base, key.width, key.height, key.layers, t.format, t.sw_mode);
@@ -5656,6 +5985,7 @@ impl Images {
         let len = lay.width as usize * lay.height as usize * lay.depth as usize * (1usize << el);
         let (buf, mem, ptr) = hal::host_buffer(len.max(4) as u64, hal::BufUsage::TRANSFER_SRC)?;
         lay.detile_into(src, unsafe { std::slice::from_raw_parts_mut(ptr, len) });
+        to_host_bits(t.format, unsafe { std::slice::from_raw_parts_mut(ptr, len) });
         drop(readers);
         let region = hal::BufferImageCopy::default()
             .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
@@ -8822,11 +9152,16 @@ impl Images {
             self.make_whole(&key);
             key = self.image_for(t, frame, storage)?;
         }
-        let req = vk_format(t.format).unwrap();
+        let layout = img_layout(t.format).unwrap();
+        let req = layout.format;
         let depth = is_depth(key.format);
         let stencil = depth && req == hal::Format::R8_UINT;
         if depth && storage {
             return Err(format!("texture {:#x} aliases a depth surface (storage access not supported)", t.base));
+        }
+        // (Storage views take no swizzle and image stores no conversion.)
+        if storage && !layout.identity() {
+            return Err(format!("texture {:#x} format {} is held in another channel order or bit layout (storage access not supported)", t.base, t.format));
         }
         // Rendered depth is sampled through a view of its depth aspect (the
         // value arrives in R, like the 32-bit float texture the title reads).
@@ -8853,7 +9188,14 @@ impl Images {
             }
         };
         let sel = |s: u16| -> u8 { (s & 7) as u8 };
-        let swz = if storage { [4, 5, 6, 7] } else { [sel(t.dst_sel), sel(t.dst_sel >> 3), sel(t.dst_sel >> 6), sel(t.dst_sel >> 9)] };
+        // (The swizzle in host channels: `HostLayout::channel`. Depth views read the depth
+        // surface's own format.)
+        let swz = if storage {
+            [4, 5, 6, 7]
+        } else {
+            let swz = [sel(t.dst_sel), sel(t.dst_sel >> 3), sel(t.dst_sel >> 6), sel(t.dst_sel >> 9)];
+            if depth { swz } else { layout.view_swizzle(swz) }
+        };
         // (The T#'s MIN_LOD, 4.8 fixed point in the resource's mips: where its streaming stops
         // the sampling, `vk::Ctx::view_min_lod`. Part of the view key: the same image is bound
         // with other clamps as its mips stream in.)
