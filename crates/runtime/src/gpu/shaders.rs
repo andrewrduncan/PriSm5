@@ -2347,6 +2347,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         gpu_res: 0,
         pt_linear: false,
         outlier: None,
+        pos_xform: 0,
     };
     apply_modes(&mut spec, code_hash);
     if lockstep_hashes_log() {
@@ -3023,6 +3024,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         gpu_res: 0,
         pt_linear: false,
         outlier: None,
+        pos_xform: 0,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(1) {
@@ -3201,7 +3203,8 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
     prep_lap(1);
-    let mut spec = ngg_spec(addr, rsrc2, stages, &insts);
+    let pos_xform = super::exec::draw::pos_xform(cp.ctx(0x28818), cp.ctx(0x28810), cp.ctx(0x2843C));
+    let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
@@ -3224,6 +3227,8 @@ struct NggTmpl {
     batched: bool,
     tune_gen: u64,
     regs: u64,
+    /// `Spec::pos_xform` of the draw it was made for.
+    pos_xform: u8,
     insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
     code_hash: u64,
     spec: Option<Box<Spec>>,
@@ -3251,6 +3256,9 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let batched = batched_draw_now();
     let tune_gen = super::tune::generation();
     let regs = crate::hle::libs::agc::shader_registrations();
+    // (The window transform's part the stage applies: PA_CL_VTE_CNTL, PA_CL_CLIP_CNTL, the
+    // viewport's X scale.)
+    let pos_xform = super::exec::draw::pos_xform(cp.ctx(0x28818), cp.ctx(0x28810), cp.ctx(0x2843C));
     let set = ((addr >> 8) ^ (addr >> 19)) as usize & (NGG_TMPL_SLOTS / TMPL_WAYS - 1);
     let slot = NGG_TMPLS.with(|t| {
         let t = t.borrow();
@@ -3262,7 +3270,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             let t = t.borrow();
             let e = t.get(slot)?;
             let s = e.spec.as_ref()?;
-            (e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && e.regs == regs && e.tkey != 0).then(|| {
+            (e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && e.regs == regs && e.pos_xform == pos_xform && e.tkey != 0).then(|| {
                 e.used.set(tmpl_tick());
                 (e.insts.clone(), e.code_hash, e.tkey, s.user_sgprs, s.user_base)
             })
@@ -3280,8 +3288,8 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             tmpl_census(0, 1);
             return None;
         };
-        tmpl_census(0, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen { 0 } else { 4 });
-        if e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && e.regs == regs {
+        tmpl_census(0, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && e.pos_xform == pos_xform { 0 } else { 4 });
+        if e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && e.regs == regs && e.pos_xform == pos_xform {
             e.used.set(tmpl_tick());
             let mut spec = (**e.spec.as_ref()?).clone();
             let (ps_inputs, resources) = spec_vecs();
@@ -3296,14 +3304,14 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         Some(h) => {
             prep_lap(1);
             if r2_check() {
-                r2_check_spec("vs", addr, &h.2, ngg_spec(addr, rsrc2, stages, &h.0));
+                r2_check_spec("vs", addr, &h.2, ngg_spec(addr, rsrc2, stages, &h.0, pos_xform));
             }
             h
         }
         None => {
             let (insts, code_hash) = program_local(addr)?;
             prep_lap(1);
-            let spec = ngg_spec(addr, rsrc2, stages, &insts);
+            let spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
             let id = next_tmpl_id();
             let registered = LOCAL_PROGRAMS.with(|c| c.borrow().contains_key(&addr));
             let tkey = if registered { tmpl_key(&spec) } else { 0 };
@@ -3311,12 +3319,12 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
                 NGG_TMPLS.with(|t| {
                     let mut t = t.borrow_mut();
                     if t.is_empty() {
-                        t.resize_with(NGG_TMPL_SLOTS, || NggTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, wave: 0, base_instance: None, batched: false, tune_gen: 0, regs: 0, insts: None, code_hash: 0, spec: None, used: std::cell::Cell::new(0) });
+                        t.resize_with(NGG_TMPL_SLOTS, || NggTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, wave: 0, base_instance: None, batched: false, tune_gen: 0, regs: 0, pos_xform: 0, insts: None, code_hash: 0, spec: None, used: std::cell::Cell::new(0) });
                     }
                     let mut tmpl = spec.clone();
                     tmpl.ps_inputs = Vec::new();
                     tmpl.resources = Vec::new();
-                    t[slot] = NggTmpl { id, tkey, addr, rsrc2, wave, base_instance, batched, tune_gen, regs, insts: Some(insts.clone()), code_hash, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
+                    t[slot] = NggTmpl { id, tkey, addr, rsrc2, wave, base_instance, batched, tune_gen, regs, pos_xform, insts: Some(insts.clone()), code_hash, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
                 });
             }
             (insts, code_hash, spec, (id, tkey))
@@ -3330,7 +3338,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 
 /// The specialization of vertex (NGG) program `addr` for the draw's
 /// registers, before its resources (`prepare` adds them).
-fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst]) -> Spec {
+fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u8) -> Spec {
     let user_sgprs = user_count(rsrc2);
     let (ps_inputs, resources) = spec_vecs();
     let mut spec = Spec {
@@ -3388,6 +3396,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst]) -> Spec {
         gpu_res: 0,
         pt_linear: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
+        pos_xform,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
@@ -4467,7 +4476,7 @@ fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
 /// program at `addr` drawn with these registers and descriptors, under the
 /// current switches (None while vertex dumps are on: they depend on the
 /// code).
-pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instance_sgpr: Option<u16>, resources: Vec<ResSpec>) -> Option<Spec> {
+pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instance_sgpr: Option<u16>, resources: Vec<ResSpec>, pos_xform: u8) -> Option<Spec> {
     if super::capture::vs_dump().is_some() || super::capture::vs_dump_for(addr).is_some() {
         return None;
     }
@@ -4524,6 +4533,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         gpu_res: 0,
         pt_linear: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
+        pos_xform,
     })
 }
 
@@ -4585,6 +4595,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         gpu_res: 0,
         pt_linear: false,
         outlier: None,
+        pos_xform: 0,
     }
 }
 
@@ -4665,6 +4676,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         gpu_res: 0,
         pt_linear: false,
         outlier: None,
+        pos_xform: 0,
     };
     apply_modes(&mut spec, code_hash);
     spec

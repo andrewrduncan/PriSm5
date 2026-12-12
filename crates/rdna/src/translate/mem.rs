@@ -3792,6 +3792,35 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                     })?;
                 }
             }
+            // The console's window transform where the host's differs (`Spec::pos_xform`).
+            let x = tr.spec.pos_xform;
+            if x != 0 {
+                let f = tr.t.f32;
+                let w = cs[3];
+                if x & super::POS_SCREEN != 0 {
+                    let k = tr.f(2.0 / super::SCREEN_EXTENT);
+                    for c in cs.iter_mut().take(2) {
+                        let s = e(tr.b.f_mul(f, None, *c, k))?;
+                        *c = if x & super::POS_XY_RAW != 0 {
+                            let one = tr.f(1.0);
+                            let n = e(tr.b.f_sub(f, None, s, one))?;
+                            e(tr.b.f_mul(f, None, n, w))?
+                        } else {
+                            e(tr.b.f_sub(f, None, s, w))?
+                        };
+                    }
+                } else if x & super::POS_NEG_X != 0 {
+                    cs[0] = e(tr.b.f_negate(f, None, cs[0]))?;
+                }
+                if x & super::POS_Z_RAW != 0 {
+                    cs[2] = e(tr.b.f_mul(f, None, cs[2], w))?;
+                }
+                if x & super::POS_GL_Z != 0 {
+                    let half = tr.f(0.5);
+                    let s = e(tr.b.f_add(f, None, cs[2], w))?;
+                    cs[2] = e(tr.b.f_mul(f, None, s, half))?;
+                }
+            }
             for (k, c) in cs.iter_mut().enumerate() {
                 let o = tr.f([0.0, 0.0, -1.0, 1.0][k]);
                 *c = e(tr.b.select(tr.t.f32, None, bad, o, *c))?;

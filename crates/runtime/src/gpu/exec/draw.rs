@@ -1110,19 +1110,102 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
 /// Intersection of the enabled scissors (screen, window, generic, viewport 0),
 /// clipped to the render area. Empty (unprogrammed) scissors are ignored.
 fn scissor(cp: &Cp, area: (u32, u32)) -> (i32, i32, i32, i32) {
+    scissor_of(&|r| ctx_reg(cp, r), area)
+}
+
+/// PA_SC_WINDOW_OFFSET: (x, y), signed 16-bit each.
+fn window_offset(ctx: &dyn Fn(u32) -> u32) -> (i32, i32) {
+    let w = ctx(0x28200);
+    (w as u16 as i16 as i32, (w >> 16) as u16 as i16 as i32)
+}
+
+/// `scissor` from a context register reader. The window, generic and viewport scissors are in
+/// window coordinates: PA_SC_WINDOW_OFFSET moves them unless their TL register's
+/// WINDOW_OFFSET_DISABLE (bit 31) is set; the screen scissor is not moved.
+fn scissor_of(ctx: &dyn Fn(u32) -> u32, area: (u32, u32)) -> (i32, i32, i32, i32) {
     let mut s = (0i32, 0i32, area.0 as i32, area.1 as i32);
-    let vport = ctx_reg(cp, 0x28A48) & 2 != 0;
+    let vport = ctx(0x28A48) & 2 != 0;
+    let (wx, wy) = window_offset(ctx);
     for (tl, br, bits) in [(0x28030, 0x28034, 0xFFFF), (0x28204, 0x28208, 0x7FFF), (0x28240, 0x28244, 0x7FFF), (0x28250, 0x28254, 0x7FFF)] {
         if tl == 0x28250 && !vport {
             continue;
         }
-        let (a, b) = (ctx_reg(cp, tl), ctx_reg(cp, br));
-        let (x0, y0, x1, y1) = ((a & bits) as i32, ((a >> 16) & bits) as i32, (b & bits) as i32, ((b >> 16) & bits) as i32);
+        let (a, b) = (ctx(tl), ctx(br));
+        let (mut x0, mut y0, mut x1, mut y1) = ((a & bits) as i32, ((a >> 16) & bits) as i32, (b & bits) as i32, ((b >> 16) & bits) as i32);
         if x1 > x0 && y1 > y0 {
+            if tl != 0x28030 && a & (1 << 31) == 0 {
+                (x0, y0, x1, y1) = (x0 + wx, y0 + wy, x1 + wx, y1 + wy);
+            }
             s = (s.0.max(x0), s.1.max(y0), s.2.min(x1), s.3.min(y1));
         }
     }
     s
+}
+
+/// Whether the host clamps depth instead of clipping it: PA_CL_CLIP_CNTL's ZCLIP_NEAR_DISABLE
+/// and ZCLIP_FAR_DISABLE (bits 26, 27), and CLIP_DISABLE (bit 16: no clipping at all; the host
+/// still clips X and Y to the viewport, which covers the target, and the scissor bounds both).
+pub(crate) fn depth_clamp_of(clip: u32) -> bool {
+    clip & (3 << 26 | 1 << 16) != 0
+}
+
+/// The vertex stage's position transform (`rdna::translate::Spec::pos_xform`) for PA_CL_VTE_CNTL
+/// `vte`, PA_CL_CLIP_CNTL `clip` and PA_CL_VPORT_XSCALE `xscale` (bits): what
+/// `window_transform`'s host viewport needs of it.
+pub(crate) fn pos_xform(vte: u32, clip: u32, xscale: u32) -> u8 {
+    use rdna::translate::{POS_GL_Z, POS_NEG_X, POS_SCREEN, POS_XY_RAW, POS_Z_RAW};
+    let mut x = 0;
+    // DX_CLIP_SPACE_DEF (bit 19) clear: z clips at -w..w.
+    if clip & (1 << 19) == 0 {
+        x |= POS_GL_Z;
+    }
+    if vte & 0xF == 0 {
+        x |= POS_SCREEN;
+        if vte & (1 << 8) != 0 {
+            x |= POS_XY_RAW;
+        }
+    } else if vte & 0xF == 0xF && f32::from_bits(xscale) < 0.0 {
+        x |= POS_NEG_X;
+    }
+    if vte & (1 << 9) != 0 {
+        x |= POS_Z_RAW;
+    }
+    x
+}
+
+/// The host viewport of the console's window transform (PA_CL_VTE_CNTL, the PA_CL_VPORT_*
+/// scale and offset of viewport 0, PA_SU_SC_MODE_CNTL's VTX_WINDOW_OFFSET_ENABLE with
+/// PA_SC_WINDOW_OFFSET, PA_CL_CLIP_CNTL's clip space), with the vertex stage's `pos_xform`, and
+/// what it could only approximate. Screen x = x_scale * x/w + x_offset (each from its register
+/// when enabled, else 1 and 0), likewise y; depth = z_scale * z/w + z_offset, z/w in 0..1, or in
+/// -1..1 with DX_CLIP_SPACE_DEF clear (the stage moves it to 0..1, so the range is
+/// offset - scale .. offset + scale). Depth ranges are clamped to the host's 0..1.
+pub(crate) fn window_transform(ctx: &dyn Fn(u32) -> u32, area: (u32, u32)) -> (hal::Viewport, Option<String>) {
+    let vte = ctx(0x28818);
+    let clip = ctx(0x28810);
+    let (xs, xo, ys, yo, zs, zo) = (f32r(ctx(0x2843C)), f32r(ctx(0x28440)), f32r(ctx(0x28444)), f32r(ctx(0x28448)), f32r(ctx(0x2844C)), f32r(ctx(0x28450)));
+    let gl = clip & (1 << 19) == 0;
+    let mut approx = None;
+    let (wx, wy) = if ctx(0x28814) & (1 << 16) != 0 { window_offset(ctx) } else { (0, 0) };
+    let (x, y, width, height) = match vte & 0xF {
+        0xF if xs != 0.0 && ys != 0.0 => (xo - xs.abs() + wx as f32, yo - ys + wy as f32, 2.0 * xs.abs(), 2.0 * ys),
+        0 => (wx as f32, wy as f32, rdna::translate::SCREEN_EXTENT, rdna::translate::SCREEN_EXTENT),
+        _ => {
+            approx = Some(format!("PA_CL_VTE_CNTL {vte:#x} (X/Y scale and offset partly enabled, or a zero scale) approximated by the render area"));
+            (0.0, 0.0, area.0 as f32, area.1 as f32)
+        }
+    };
+    let (z0, z1) = match vte & 0x30 {
+        0x30 if gl => (zo - zs, zo + zs),
+        0x30 => (zo, zo + zs),
+        0 if gl => (-1.0, 1.0),
+        0 => (0.0, 1.0),
+        _ => {
+            approx.get_or_insert_with(|| format!("PA_CL_VTE_CNTL {vte:#x} (Z scale or offset alone) approximated by 0..1"));
+            (0.0, 1.0)
+        }
+    };
+    (hal::Viewport { x, y, width, height, min_depth: z0.clamp(0.0, 1.0), max_depth: z1.clamp(0.0, 1.0) }, approx)
 }
 
 /// Pipeline state that is baked into a graphics pipeline.
@@ -1369,7 +1452,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         masks,
         depth: depth.map(|d| d.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
         topology_class: class,
-        depth_clamp: g.clip & (3 << 26) != 0,
+        depth_clamp: depth_clamp_of(g.clip),
     };
     let push_mode = match ps {
         Some(p) => super::push_fits(&[vs, p]),
@@ -3237,7 +3320,7 @@ impl Exec {
                     return Ok(false);
                 }
                 // Pipeline.
-                let depth_clamp = clip & (3 << 26) != 0;
+                let depth_clamp = depth_clamp_of(clip);
                 let key = GfxKey {
                     vs: vs.tr.key,
                     ps: ps.as_ref().map(|p| p.tr.key).unwrap_or(0),
@@ -3711,14 +3794,13 @@ impl Exec {
         hal::checkpoint(cmd, hal::mark::DRAW, ps_addr);
         // Viewport 0 (PA_CL_VPORT_*): the hardware window transform maps
         // directly onto a Vulkan viewport (negative height for a flipped Y).
+        // (The vertex stage applies the rest: `pos_xform`, keyed into its translation.)
         let vte = reg(0x28818);
         let (xs, xo, ys, yo, zs, zo) = (f32r(reg(0x2843C)), f32r(reg(0x28440)), f32r(reg(0x28444)), f32r(reg(0x28448)), f32r(reg(0x2844C)), f32r(reg(0x28450)));
-        let vp = if vte & 0x3F == 0x3F && xs != 0.0 && ys != 0.0 {
-            hal::Viewport { x: xo - xs, y: yo - ys, width: 2.0 * xs, height: 2.0 * ys, min_depth: zo.clamp(0.0, 1.0), max_depth: (zo + zs).clamp(0.0, 1.0) }
-        } else {
-            self.report(format!("PA_CL_VTE_CNTL {vte:#x} (viewport transform disabled) approximated"));
-            hal::Viewport { x: 0.0, y: 0.0, width: area.0 as f32, height: area.1 as f32, min_depth: 0.0, max_depth: 1.0 }
-        };
+        let (vp, approx) = window_transform(&|r| reg(r), area);
+        if let Some(m) = approx {
+            self.report(m);
+        }
         if draw_traces() && (trace_ps_addrs().contains(&vs.addr) || trace_bin_match(vs.addr)) {
             crate::info!(
                 "trace vs {:#x} viewport at flip {}: {:?} xs {xs} xo {xo} ys {ys} yo {yo} zs {zs} zo {zo} vte {vte:#x} clip {:#x} zmin/zmax {}/{} depth ctl {:#x}",
@@ -5194,3 +5276,64 @@ pub(super) fn draw_diff_line() -> String {
     )
 }
 
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use rdna::translate::{POS_GL_Z, POS_NEG_X, POS_SCREEN, POS_XY_RAW, SCREEN_EXTENT};
+
+    fn regs(r: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
+        move |a| r.iter().find(|x| x.0 == a).map_or(0, |x| x.1)
+    }
+
+    const DX: u32 = 1 << 19;
+
+    /// The usual transform (all six enables, DX clip space): x = offset - scale, 2 scale wide;
+    /// depth offset .. offset + scale; the stage does nothing.
+    #[test]
+    fn full_transform() {
+        let r = [(0x28818, 0x43F), (0x28810, DX), (0x2843C, 960f32.to_bits()), (0x28440, 960f32.to_bits()), (0x28444, (-540f32).to_bits()), (0x28448, 540f32.to_bits()), (0x2844C, 1f32.to_bits())];
+        let (vp, a) = window_transform(&regs(&r), (1920, 1080));
+        assert!(a.is_none());
+        assert_eq!((vp.x, vp.y, vp.width, vp.height, vp.min_depth, vp.max_depth), (0.0, 1080.0, 1920.0, -1080.0, 0.0, 1.0));
+        assert_eq!(pos_xform(0x43F, DX, 960f32.to_bits()), 0);
+    }
+
+    /// -1..1 clip-space z: the range spans offset - scale .. offset + scale (the stage moves z);
+    /// a negative X scale: mirrored by the stage, the viewport |scale| wide at the same place.
+    #[test]
+    fn gl_depth_and_mirrored_x() {
+        let r = [(0x28818, 0x43F), (0x2843C, (-100f32).to_bits()), (0x28440, 100f32.to_bits()), (0x28444, 50f32.to_bits()), (0x28448, 50f32.to_bits()), (0x2844C, 0.5f32.to_bits()), (0x28450, 0.5f32.to_bits())];
+        let (vp, _) = window_transform(&regs(&r), (200, 100));
+        assert_eq!((vp.x, vp.width, vp.min_depth, vp.max_depth), (0.0, 200.0, 0.0, 1.0));
+        assert_eq!(pos_xform(0x43F, 0, (-100f32).to_bits()), POS_GL_Z | POS_NEG_X);
+        // The mirror: x/w = 1 is screen 100 * 1 + 100 = 0 on the console; the stage's -1 lands
+        // at 0 in the viewport too.
+        assert_eq!(vp.x + (-1.0 + 1.0) * vp.width / 2.0, 0.0);
+    }
+
+    /// Pre-transformed vertices (no X/Y scale or offset): the SCREEN_EXTENT viewport from the
+    /// window offset when vertices take it.
+    #[test]
+    fn screen_space_vertices() {
+        let r = [(0x28818, 0x130), (0x28810, DX), (0x2844C, 1f32.to_bits()), (0x28814, 1 << 16), (0x28200, (16u32 << 16) | 0xFFF8)];
+        let (vp, a) = window_transform(&regs(&r), (640, 480));
+        assert!(a.is_none());
+        assert_eq!((vp.x, vp.y, vp.width, vp.height), (-8.0, 16.0, SCREEN_EXTENT, SCREEN_EXTENT));
+        assert_eq!(pos_xform(0x130, DX, 0), POS_SCREEN | POS_XY_RAW);
+        // Partly enabled X/Y: approximated and said so.
+        assert!(window_transform(&regs(&[(0x28818, 0x3)]), (64, 64)).1.is_some());
+    }
+
+    /// The window offset moves the window, generic and viewport scissors unless their
+    /// WINDOW_OFFSET_DISABLE is set; the screen scissor never.
+    #[test]
+    fn scissors_take_the_window_offset() {
+        let tl = |x: u32, y: u32| x | y << 16;
+        let r = [(0x28200, 10 | 20 << 16), (0x28204, tl(0, 0)), (0x28208, tl(100, 100)), (0x28030, tl(0, 0)), (0x28034, tl(1000, 1000))];
+        assert_eq!(scissor_of(&regs(&r), (1000, 1000)), (10, 20, 110, 120));
+        let r = [(0x28200, 10 | 20 << 16), (0x28204, tl(0, 0) | 1 << 31), (0x28208, tl(100, 100))];
+        assert_eq!(scissor_of(&regs(&r), (1000, 1000)), (0, 0, 100, 100));
+        assert!(depth_clamp_of(1 << 16) && depth_clamp_of(1 << 26) && !depth_clamp_of(DX));
+    }
+}
