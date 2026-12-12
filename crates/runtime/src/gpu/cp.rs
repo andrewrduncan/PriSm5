@@ -7350,6 +7350,14 @@ impl Cp {
         let no_incr = (c >> 16) & 1 != 0;
         let a = addr64(p(1), p(2));
         let count = n.saturating_sub(3);
+        if dst == 3 {
+            // To GDS: DST_ADDR is a byte offset in it.
+            for i in 0..count {
+                gds_write(if no_incr { a } else { a + 4 * i }, p(3 + i));
+            }
+            gds_note(&self.name, self.cur_packet, || format!("WRITE_DATA {count} dwords -> GDS {a:#x}"));
+            return;
+        }
         match dst {
             1 | 2 | 5 => {
                 if !valid(a, 4 * count.max(1)) {
@@ -7672,8 +7680,25 @@ impl Cp {
         let a = addr64(p(2) & !3, p(3));
         let data = addr64(p(4), p(5));
         let ctx = p(6);
-        if data_sel > 4 {
-            self.note("RELEASE_MEM with GDS data ignored");
+        if data_sel == 5 {
+            // GDS data to memory: DATA_LO's GDS_INDEX (dword index, bits 0-15) and NUM_DWORDS
+            // (bits 16-31), copied now (the GDS writes before it have been done by then on our
+            // queues, which run in order).
+            let (idx, num) = ((p(4) & 0xFFFF) as u64, ((p(4) >> 16) & 0xFFFF).max(1) as u64);
+            if !valid(a, 4 * num) {
+                crate::error!("gpu[{}]: RELEASE_MEM GDS data to {a:#x} outside guest memory", self.name);
+                return;
+            }
+            let vals: Vec<u32> = (0..num).map(|i| gds_read(4 * (idx + i))).collect();
+            gds_note(&self.name, self.cur_packet, || format!("RELEASE_MEM GDS[{idx}..+{num}] -> {a:#x}: {vals:x?}"));
+            for (i, v) in vals.iter().enumerate() {
+                unsafe { ((a + 4 * i as u64) as *mut u32).write_volatile(*v) };
+            }
+            super::replay::note_cp_write(a, 4 * num);
+            return;
+        }
+        if data_sel > 5 {
+            self.note("RELEASE_MEM with an unknown data selection ignored");
         }
         let write = matches!(data_sel, 1..=4);
         if write && !valid(a, 8) {
