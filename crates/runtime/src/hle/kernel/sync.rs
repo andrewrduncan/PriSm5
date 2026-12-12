@@ -471,6 +471,20 @@ pub struct GSema {
     count: Mutex<i32>,
     max: i32,
     cv: Condvar,
+    /// The count it was created with (CancelSema with a negative count restores it).
+    init: i32,
+    /// Threads in WaitSema now.
+    waiters: std::sync::atomic::AtomicI32,
+    /// Bumped by CancelSema: the waiters of the time leave with ECANCELED.
+    cancels: std::sync::atomic::AtomicU32,
+    /// DeleteSema ran: waiters leave with EACCES.
+    deleted: std::sync::atomic::AtomicBool,
+}
+
+impl GSema {
+    fn new(name: String, init: i32, max: i32) -> GSema {
+        GSema { magic: SEMA_MAGIC, name, count: Mutex::new(init), max, cv: Condvar::new(), init, waiters: Default::default(), cancels: Default::default(), deleted: Default::default() }
+    }
 }
 
 fn sema_detail(p: u64) -> String {
@@ -687,11 +701,22 @@ sysv! {
     // Semaphores
     fn sceKernelCreateSema(out: *mut u64, name: *const u8, attr: u32, init: i32, max: i32, opt: u64) -> i32 {
         if out.is_null() || init < 0 || max <= 0 || init > max { return sce(EINVAL); }
-        let s: &'static GSema = Box::leak(Box::new(GSema { magic: SEMA_MAGIC, name: cstr(name).to_string(), count: Mutex::new(init), max, cv: Condvar::new() }));
+        let s: &'static GSema = Box::leak(Box::new(GSema::new(cstr(name).to_string(), init, max)));
         *out = s as *const _ as u64;
         0
     }
-    fn sceKernelDeleteSema(h: u64) -> i32 { match sema_from(h) { Some(s) => { s.cv.notify_all(); 0 } None => sce(ESRCH) } }
+    /// Waiters leave with EACCES (the object itself stays allocated: handles may still be read).
+    fn sceKernelDeleteSema(h: u64) -> i32 {
+        match sema_from(h) {
+            Some(s) => {
+                let _c = s.count.lock();
+                s.deleted.store(true, Ordering::Relaxed);
+                s.cv.notify_all();
+                0
+            }
+            None => sce(ESRCH),
+        }
+    }
     fn sceKernelWaitSema(h: u64, need: i32, timeout: *mut u32) -> i32 {
         crate::gpu::labelhold::cpu_sync("semaphore", None);
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
@@ -700,7 +725,15 @@ sysv! {
         let start = Instant::now();
         let deadline = if timeout.is_null() { None } else { Some(deadline_us(*timeout as u64)) };
         let mut c = s.count.lock();
+        if s.deleted.load(Ordering::Relaxed) { return sce(EACCES); }
         let _w = if *c < need { Some(crate::thread::waiting("sema", h, Some(sema_detail))) } else { None };
+        let epoch = s.cancels.load(Ordering::Relaxed);
+        s.waiters.fetch_add(1, Ordering::Relaxed);
+        struct Leave<'a>(&'a std::sync::atomic::AtomicI32);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
+        }
+        let _leave = Leave(&s.waiters);
         while *c < need {
             match deadline {
                 Some(d) => {
@@ -712,6 +745,8 @@ sysv! {
                 }
                 None => s.cv.wait(&mut c),
             }
+            if s.deleted.load(Ordering::Relaxed) { return sce(EACCES); }
+            if s.cancels.load(Ordering::Relaxed) != epoch { return sce(ECANCELED); }
         }
         *c -= need;
         if !timeout.is_null() {
@@ -736,9 +771,14 @@ sysv! {
         0
     }
     fn sceKernelCancelSema(h: u64, count: i32, waiters: *mut i32) -> i32 {
+        // The count becomes `count` (the initial count when negative); every current waiter
+        // leaves with ECANCELED; `waiters` gets how many there were.
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
-        if !waiters.is_null() { *waiters = 0; }
-        if count >= 0 { *s.count.lock() = count; }
+        if count > s.max { return sce(EINVAL); }
+        let mut c = s.count.lock();
+        if !waiters.is_null() { *waiters = s.waiters.load(Ordering::Relaxed); }
+        *c = if count >= 0 { count } else { s.init };
+        s.cancels.fetch_add(1, Ordering::Relaxed);
         s.cv.notify_all();
         0
     }
@@ -746,7 +786,7 @@ sysv! {
     fn sem_init(sem: u64, pshared: i32, value: u32) -> i32 {
         if sem == 0 || value > i32::MAX as u32 { return posix_err(EINVAL); }
         let name = format!("posix sem {sem:#x}");
-        let g: &'static GSema = Box::leak(Box::new(GSema { magic: SEMA_MAGIC, name, count: Mutex::new(value as i32), max: i32::MAX, cv: Condvar::new() }));
+        let g: &'static GSema = Box::leak(Box::new(GSema::new(name, value as i32, i32::MAX)));
         POSIX_SEMS.lock().get_or_insert_with(Default::default).insert(sem, g as *const GSema as u64);
         0
     }
