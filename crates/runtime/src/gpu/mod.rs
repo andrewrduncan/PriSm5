@@ -2365,6 +2365,39 @@ pub fn shutdown() {
     hal::metal::store::flush_if_open();
 }
 
+/// `sceAgcSuspendPoint` (the title calls it once a frame, from its draw thread).
+/// `DS_SUSPEND_THROTTLE=<ms>` (experiment, default off): the call returns once the graphics
+/// command processor has finished the submissions made before the previous call, or after
+/// `<ms>`: the title gets no more than about a frame ahead of our command processor (a PS5's
+/// front end reads a submission soon after it is made; ours starts one 30-50 ms after).
+pub fn suspend_point() {
+    static MAX: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    let Some(max) = *MAX.get_or_init(|| std::env::var("DS_SUSPEND_THROTTLE").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&v| v > 0).map(std::time::Duration::from_millis)) else { return };
+    static PREV: AtomicU64 = AtomicU64::new(0);
+    // [calls, calls that waited, of them timed out, µs waited]
+    static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let q = queue(GFX);
+    let target = PREV.swap(q.submitted.load(Ordering::SeqCst), Ordering::SeqCst);
+    let n = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if q.done.load(Ordering::SeqCst) < target {
+        let t0 = std::time::Instant::now();
+        let mut g = q.pending.lock();
+        while q.done.load(Ordering::SeqCst) < target && t0.elapsed() < max {
+            q.done_cv.wait_for(&mut g, std::time::Duration::from_millis(1));
+        }
+        drop(g);
+        STATS[1].fetch_add(1, Ordering::Relaxed);
+        if q.done.load(Ordering::SeqCst) < target {
+            STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        STATS[3].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    if n % 600 == 0 {
+        let s: Vec<u64> = STATS.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+        crate::info!("suspend point throttle: {} calls, {} waited ({} timed out), {:.1} ms waited a call", s[0], s[1], s[2], s[3] as f64 / 1000.0 / s[0].max(1) as f64);
+    }
+}
+
 /// Queue id of the graphics (DCB) queue; compute queues use their Agc ids.
 pub const GFX: u32 = u32::MAX;
 
