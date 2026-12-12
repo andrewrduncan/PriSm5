@@ -147,6 +147,9 @@ pub fn layout_3d(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32) -
 /// dimensions, while no more remain than the tail can hold; a slab of the
 /// chain is the tail block, then the other mips' slabs from the smallest up.
 pub fn layout_3d_mips(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32, levels: u32) -> Option<Vec<Layout3d>> {
+    if sw == 0 {
+        return Some(linear_3d(elem_log2, width, height, depth, levels));
+    }
     let block_log2 = block_log2(sw)?;
     let table = pattern_table_3d(sw)?;
     let index = if is_xor(sw) { pipes_log2() * 5 + elem_log2 } else { elem_log2 } as usize;
@@ -254,6 +257,59 @@ pub fn layout_3d_mips(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u
         out.push(l);
     }
     Some(out)
+}
+
+/// SW_LINEAR volumes (addrlib `Gfx10Lib::ComputeSurfaceInfoLinear`, MIT): each row's pitch
+/// aligned to 256 bytes, no height padding; a slice holds the whole mip chain from the smallest
+/// mip up (as linear 2D chains), and every mip keeps all the surface's slices (`mipDepth` is the
+/// slice count), the slices one chain apart. Expressed as blocks of one 256-byte row piece, one
+/// row and one slice deep, so the thick-3D upload and the GPU detiler read it unchanged.
+fn linear_3d(elem_log2: u32, width: u32, height: u32, depth: u32, levels: u32) -> Vec<Layout3d> {
+    let block_log2 = 8u32;
+    let e = elem_log2.min(block_log2);
+    let mut p = [0u64; 20];
+    for i in e..block_log2 {
+        p[i as usize] = 1u64 << (i - e);
+    }
+    let bw = 1u32 << (block_log2 - e);
+    let (width, height, depth) = (width.max(1), height.max(1), depth.max(1));
+    let levels = levels.max(1);
+    let size = |i: u32| ((width >> i).max(1), (height >> i).max(1));
+    let mut bases = vec![0u64; levels as usize];
+    let mut stride = 0u64;
+    for i in (0..levels).rev() {
+        let (w, h) = size(i);
+        bases[i as usize] = stride;
+        stride += w.next_multiple_of(bw) as u64 * h as u64 * (1u64 << elem_log2);
+    }
+    (0..levels)
+        .map(|i| {
+            let (w, h) = size(i);
+            let d = if levels > 1 { (depth >> i).max(1) } else { depth };
+            let pitch = w.next_multiple_of(bw);
+            Layout3d {
+                elem_log2,
+                width: w,
+                height: h,
+                depth: d,
+                block_w: bw,
+                block_h: 1,
+                block_d: 1,
+                block_log2,
+                pitch,
+                padded_height: h,
+                padded_depth: depth,
+                stride,
+                base: bases[i as usize],
+                tail: None,
+                slabs: depth,
+                p,
+                xs: (0..pitch).map(|x| field_offset(&p, block_log2, 0, x)).collect(),
+                ys: vec![0; h as usize],
+                zs: vec![0; depth as usize],
+            }
+        })
+        .collect()
 }
 
 impl Layout3d {
@@ -782,7 +838,7 @@ mod tests {
     fn fast_detile_3d_matches_offsets() {
         // Thick swizzle modes, element sizes and odd sizes: the table-driven
         // slice detiler against the per-element offsets.
-        for sw in [5u32, 9, 17, 21, 25] {
+        for sw in [0u32, 5, 9, 17, 21, 25] {
             for el in 0..5u32 {
                 for (w, h, d) in [(64u32, 32u32, 16u32), (100, 70, 9), (256, 64, 40), (33, 17, 5)] {
                     let Some(l) = layout_3d(sw, el, w, h, d) else { continue };
@@ -886,7 +942,7 @@ mod tests {
 
     #[test]
     fn fast_detile_3d_mips_match_offsets() {
-        for sw in [5u32, 9, 17, 21, 25] {
+        for sw in [0u32, 5, 9, 17, 21, 25] {
             for el in 0..5u32 {
                 for (w, h, d, n) in [(64u32, 32u32, 16u32, 7u32), (100, 70, 9, 4), (33, 17, 40, 6)] {
                     let Some(ls) = layout_3d_mips(sw, el, w, h, d, n) else { continue };
@@ -941,11 +997,39 @@ mod tests {
     /// `Layout3d::gpu_masks`, `slice_xor` and `slab_offset`: images.rs `upload_gpu_3d`), emulated
     /// here, against the CPU's `offset` for every element of volumes in each thick swizzle and
     /// element size; the non-XOR swizzles must all be covered.
+    /// Linear volumes against addrlib's linear layout: a slice holds the mip chain from the
+    /// smallest mip up, each mip's rows padded to 256 bytes, every mip with all the slices.
+    #[test]
+    fn linear_3d_matches_addrlib() {
+        for el in 0..5u32 {
+            for &(w, h, d, levels) in &[(240u32, 135u32, 64u32, 1u32), (48, 27, 64, 1), (37, 29, 19, 4), (64, 64, 8, 7)] {
+                let mips = layout_3d_mips(0, el, w, h, d, levels).unwrap();
+                let e = 1u64 << el;
+                let align = 256 / e as u32;
+                let row = |i: u32| ((w >> i).max(1).next_multiple_of(align)) as u64 * e;
+                let mip_bytes = |i: u32| row(i) * (h >> i).max(1) as u64;
+                let slice: u64 = (0..levels).map(mip_bytes).sum();
+                for (i, l) in mips.iter().enumerate() {
+                    let i = i as u32;
+                    let off: u64 = (i + 1..levels).map(mip_bytes).sum();
+                    assert_eq!(l.size(), slice * d as u64);
+                    for z in [0, l.depth - 1] {
+                        for y in [0, l.height / 2, l.height - 1] {
+                            for x in [0, l.width / 3, l.width - 1] {
+                                assert_eq!(l.offset(x, y, z), z as u64 * slice + off + y as u64 * row(i) + x as u64 * e, "element 2^{el}, {w}x{h}x{d} mip {i} at ({x}, {y}, {z})");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn gpu_masks_match_cpu_3d() {
         let parity = |v: u32| v.count_ones() & 1;
         let mut covered = 0;
-        for sw in [5u32, 9, 17, 21, 25] {
+        for sw in [0u32, 5, 9, 17, 21, 25] {
             for el in 0..5u32 {
                 for &(w, h, d) in &[(37u32, 29u32, 19u32), (64, 64, 40), (214, 120, 72), (8, 8, 8)] {
                     let Some(l) = layout_3d(sw, el, w, h, d) else { continue };
