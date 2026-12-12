@@ -5549,8 +5549,8 @@ pub(super) struct SubmitSpec {
 }
 
 /// Batches submitted in one vkQueueSubmit2 with others (`tune
-/// submit_coalesce`): [calls, batches in them].
-pub static COALESCED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// submit_coalesce`): [calls, batches in them, single submissions of a group, batches in them].
+pub static COALESCED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Fused submissions (`tune submit_fuse`): [submissions, batches in them,
 /// groups whose first batch went alone because the main queue was idle
 /// (`submit_fuse` 2)].
@@ -5892,6 +5892,26 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         super::images::flush_uploads();
         let cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
         let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
+        // (One submission for the group when no later batch of it waits for work not done yet,
+        // as fusion requires: its command buffers in order, the group's waits on the first, the
+        // last batch's signal, whose timeline value covers the earlier ones'. Each submission
+        // is a kernel call of the driver's, separate signals keep them apart: `tune submit_hold`.)
+        if super::tune::submit_fuse() && specs[i + 1..j].iter().all(|(_, s)| s.xwait <= cdone_now && s.wait <= copied_now) {
+            let all: Vec<hal::CmdBuffer> = cmds.iter().flatten().copied().collect();
+            let wait = specs[i..j].iter().map(|(_, s)| s.wait).max().unwrap_or(0);
+            let xwait = specs[i..j].iter().map(|(_, s)| s.xwait).max().unwrap_or(0);
+            let last = specs[j - 1].0;
+            COALESCED[2].fetch_add(1, Ordering::Relaxed);
+            COALESCED[3].fetch_add((j - i) as u64, Ordering::Relaxed);
+            if let Err(e) = hal::submit_batches(&[(all.as_slice(), wait, last, if xwait > cdone { xwait } else { 0 })], None) {
+                fail(e, &specs[i].1.name);
+                return;
+            }
+            LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Relaxed);
+            note_main_submission(last);
+            i = j;
+            continue;
+        }
         let list: Vec<(&[hal::CmdBuffer], u64, u64, u64)> = specs[i..j].iter().zip(&cmds).map(|((seq, s), c)| (c.as_slice(), s.wait, *seq, if s.xwait > cdone { s.xwait } else { 0 })).collect();
         COALESCED[0].fetch_add(1, Ordering::Relaxed);
         COALESCED[1].fetch_add((j - i) as u64, Ordering::Relaxed);
@@ -24054,11 +24074,13 @@ pub fn status() -> String {
         + &verify::args_line()
         + &wb_empty_line()
         + &format!(
-            "    batches submitted together (`tune submit_coalesce` {}): {} calls with {} batches; fused into one command buffer (`tune submit_fuse` {}): {} submissions with {} batches, {} groups' first batch alone (the main queue idle)
+            "    batches submitted together (`tune submit_coalesce` {}): {} calls with {} batches, {} single submissions with {} batches; fused into one command buffer (`tune submit_fuse` {}): {} submissions with {} batches, {} groups' first batch alone (the main queue idle)
 ",
             super::tune::submit_coalesce(),
             COALESCED[0].load(Ordering::Relaxed),
             COALESCED[1].load(Ordering::Relaxed),
+            COALESCED[2].load(Ordering::Relaxed),
+            COALESCED[3].load(Ordering::Relaxed),
             super::tune::submit_fuse_mode(),
             FUSED[0].load(Ordering::Relaxed),
             FUSED[1].load(Ordering::Relaxed),
