@@ -996,7 +996,19 @@ pub fn loop_limit() -> u32 {
     }
 }
 /// Size of the watchdog binding in dwords (`LOOP_LIMIT`'s record).
-pub const WATCHDOG_DWORDS: u32 = WATCHDOG_SGPRS_AT + WATCHDOG_SGPRS;
+pub const WATCHDOG_DWORDS: u32 = WATCHDOG_VGPRS_AT + WATCHDOG_VGPRS;
+/// The first of the record's VGPR dwords (`watchdog_vgprs`).
+pub const WATCHDOG_VGPRS_AT: u32 = WATCHDOG_SGPRS_AT + WATCHDOG_SGPRS;
+/// VGPRs the record keeps with `DS_WATCHDOG_VGPRS=1`: v0-v127 of the stopped invocation.
+pub const WATCHDOG_VGPRS: u32 = 128;
+
+/// `DS_WATCHDOG_VGPRS=1` (diagnosis): the watchdog record also keeps the stopped invocation's
+/// VGPRs (a loop bound or step held per lane). Off by default: reading every VGPR after the
+/// program keeps them all live through it.
+pub fn watchdog_vgprs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WATCHDOG_VGPRS").ok().as_deref() == Some("1"))
+}
 /// The first of the watchdog record's SGPR dwords.
 pub const WATCHDOG_SGPRS_AT: u32 = 4;
 /// SGPRs the watchdog record keeps (s0-s105, VCC included: a list walk's
@@ -5248,6 +5260,14 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
         let i = tr.u(WATCHDOG_SGPRS_AT + k);
         let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i]))?;
         ok(tr.b.store(p, v, None, []))?;
+    }
+    if watchdog_vgprs() {
+        for k in 0..WATCHDOG_VGPRS {
+            let v = tr.vreg(k)?;
+            let i = tr.u(WATCHDOG_VGPRS_AT + k);
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i]))?;
+            ok(tr.b.store(p, v, None, []))?;
+        }
     }
     ok(tr.b.branch(end))?;
     e(tr.b.begin_block(Some(end)))?;
