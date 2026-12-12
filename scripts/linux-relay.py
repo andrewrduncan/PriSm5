@@ -624,7 +624,7 @@ def prepare_cache(repo, game, run, cache, seed):
                DS_PREPARE_SEED=str(seed), DS_PREPARE_LEVELS='8-1', DS_PREPARE_TOUR='2:2:0.25',
                DS_PREPARE_SHOTS='1', DS_LINUX_HIDDEN='1', SDL_AUDIO_DRIVER='dummy', DS_RELAY_FPS_LIMIT='30')
     command = ['timeout', '-k', '10s', '630s', str(repo/'target/release/prism5'), '--app', str(game),
-               '--prepare-shaders', os.environ.get('DS_COMPILE_WORKERS', '2'), '--prepare-seconds', '600']
+               '--prepare-tour', '--prepare-shaders', os.environ.get('DS_COMPILE_WORKERS', '2'), '--prepare-seconds', '600']
     (output/'command.json').write_text(json.dumps(dict(argv=command, environment={k:v for k,v in env.items() if k.startswith(('DS_', 'DSPORT_', 'XDG_', 'SDL_'))}), indent=2)+'\n')
     with (output/'console.log').open('wb') as log:
         p = linux_guard.Process(command, output=output, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)

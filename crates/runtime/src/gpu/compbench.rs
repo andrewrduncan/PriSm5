@@ -812,8 +812,10 @@ pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usiz
         String::new()
     });
     let programs = if done == all { all.to_string() } else { format!("{done} of {all}") };
+    // (Of them, those the store held already: made by an earlier preparation or session.)
+    let skipped = STORED_SKIPS.load(std::sync::atomic::Ordering::Relaxed);
     let t = format!(
-        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
+        "# The game's shaders prepared ahead (prism5 --precompile-all, or the self-play's sessions); written when they were done\ndate = {}\nprograms = {programs}\nskipped = {skipped}\nfailed = {failed}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ncache_uuid = {uuid}\ntranslation = {translation}\n",
         crate::utc_stamp(),
         id.name,
         id.driver,

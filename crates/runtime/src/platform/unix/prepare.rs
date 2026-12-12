@@ -1,5 +1,16 @@
-//! Resumable Linux driver for the shared launcher preparation: new game, compute,
-//! then all three level-tour parts. Only shader data is shared with normal play.
+//! Resumable Linux and macOS driver for shader preparation (`--prepare-shaders`).
+//!
+//! - Always (every game): the compile stage, `--precompile-all` in a child, which makes every
+//!   pipeline the game's translation store knows (the shader files' compute programs, the specs
+//!   and recipes earlier sessions learned). It runs again on every invocation: what the store
+//!   already holds is skipped in moments, so a rerun resumes, and picks up what was learned since.
+//! - With `--prepare-tour`, only for games whose profile has one (`Profile::prepare_tour`): the
+//!   self-play's isolated new game and the three level-tour parts, around the compile stage, each
+//!   recorded when complete. Only shader data is shared with normal play.
+//!
+//! `<root>/status.txt` (`key = value`) names the stage running, its number and its progress file
+//! (whose first line is `<done> <all>`), then `stage = done`, `paused` or `failed` with `error`;
+//! the setup app reads it (setup_core::shaders).
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,6 +29,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
     std::fs::rename(tmp, path).map_err(|e| e.to_string())?;
     std::fs::File::open(path.parent().unwrap()).and_then(|f| f.sync_all()).map_err(|e| e.to_string())
+}
+
+/// `<root>/status.txt`: what the preparation does now, for the setup app (written whole).
+fn write_status(root: &Path, fields: &[(&str, String)]) {
+    let text: String = fields.iter().map(|(k, v)| format!("{k} = {}\n", v.replace('\n', " "))).collect();
+    let _ = atomic_write(&root.join("status.txt"), text.as_bytes());
 }
 
 fn bounded(cmd: &mut Command, seconds: u64, stop: &Path) -> Result<i32, String> {
@@ -211,8 +228,43 @@ fn policy_identity(mut switches: Vec<(String, String)>, settings: &str, display:
     Ok(dsconfig::sha::hex(&hash.finish().map_err(|e| e.to_string())?))
 }
 
-pub fn run(app: &Path, threads: u32, seconds: u64) -> Result<i32, String> {
+/// The stages of a preparation: the compile stage alone, or with the tour (`tour`, `parts` level
+/// parts) the pipeline store's checks (Vulkan: they record the driver, whose change replays the
+/// tour), the new game, the compile stage and the tour's parts.
+fn stages(tour: bool, parts: usize, probe: bool) -> Vec<String> {
+    if !tour { return vec!["compile".into()]; }
+    let mut stages: Vec<String> = Vec::new();
+    if cfg!(gpu_vulkan) {
+        if probe { stages.push("check-probe".into()); }
+        stages.extend(["check-write".into(), "check-read".into()]);
+    }
+    stages.push("newgame".into());
+    stages.push("compile".into());
+    stages.extend((1..=parts).map(|i| format!("tour-{i}")));
+    stages
+}
+
+/// `--prepare-shaders <threads> [--prepare-seconds S] [--prepare-root DIR] [--prepare-tour]`:
+/// `seconds` bounds this invocation (rerun to resume); `root` holds the state, checkpoints and
+/// logs (default `<cache>/prepare/linux-full`). Its end is in `<root>/status.txt` too.
+pub fn run(app: &Path, threads: u32, seconds: u64, root: Option<&Path>, tour: bool) -> Result<i32, String> {
+    let mut status_root = None;
+    let r = run_in(app, threads, seconds, root, tour, &mut status_root);
+    if let Some(root) = status_root {
+        match &r {
+            Ok(0) => write_status(&root, &[("stage", "done".into())]),
+            Ok(_) => write_status(&root, &[("stage", "paused".into())]),
+            Err(e) => write_status(&root, &[("stage", "failed".into()), ("error", e.clone())]),
+        }
+    }
+    r
+}
+
+fn run_in(app: &Path, threads: u32, seconds: u64, root: Option<&Path>, tour: bool, status_root: &mut Option<PathBuf>) -> Result<i32, String> {
     let game = dsconfig::game::check(app).map_err(|e| e.to_string())?;
+    if tour && !game.profile.is_some_and(|p| p.prepare_tour) {
+        return Err("this game has no level tour (--prepare-tour needs a game whose profile has one)".into());
+    }
     super::files::protect_game(&game.app).map_err(|e| e.to_string())?;
     let paths = dsconfig::paths::Paths::current();
     let forbidden = [&*game.app];
@@ -220,10 +272,13 @@ pub fn run(app: &Path, threads: u32, seconds: u64) -> Result<i32, String> {
     let shaders = std::env::var_os("DS_LINUX_SHADER_CACHE").map(PathBuf::from).unwrap_or_else(|| paths.shaders());
     let shaders = super::files::output_path(&shaders, &forbidden).map_err(|e| e.to_string())?;
     super::files::configure_driver_cache(&cache)?;
-    let root = super::files::output_path(&cache.join("prepare/linux-full"), &forbidden).map_err(|e| e.to_string())?;
+    let root = root.map(Path::to_path_buf).unwrap_or_else(|| cache.join("prepare/linux-full"));
+    let root = super::files::output_path(&std::path::absolute(&root).map_err(|e| e.to_string())?, &forbidden).map_err(|e| e.to_string())?;
     for output in [&paths.user, &cache, &shaders] { super::files::validate_output_tree(output).map_err(|e| e.to_string())?; }
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let _lock = lock_root(&root)?;
+    *status_root = Some(root.clone());
+    write_status(&root, &[("stage", "starting".into())]);
     if !root.join("owned.txt").exists() { atomic_write(&root.join("owned.txt"), MARKER.as_bytes())?; }
     if std::fs::read_to_string(root.join("owned.txt")).ok().as_deref() != Some(MARKER) { return Err("unrecognized preparation directory".into()); }
     let user = root.join("user");
@@ -240,7 +295,7 @@ pub fn run(app: &Path, threads: u32, seconds: u64) -> Result<i32, String> {
     atomic_write(&user.join("display.txt"), &display)?;
     println!("Preparation policy {translation}; shared shaders {}", shaders.display());
     let selection = ["DS_PREPARE_LEVELS", "DS_PREPARE_TOUR"].map(|k| std::env::var(k).unwrap_or_default()).join(";");
-    let limited = selection != ";";
+    let limited = tour && selection != ";";
     let mut state = if root.join("state.json").exists() {
         serde_json::from_slice::<State>(&std::fs::read(root.join("state.json")).map_err(|e| e.to_string())?).map_err(|e| format!("preparation state: {e}"))?
     } else {
@@ -261,23 +316,24 @@ pub fn run(app: &Path, threads: u32, seconds: u64) -> Result<i32, String> {
     }
     state.save(&root)?;
     atomic_write(&root.join("summary.txt"), b"Preparation incomplete; stage logs and state.json record progress. Repeat the same command after interruption or failure.\n")?;
+    // (SIGINT and SIGTERM, the setup app's Stop among them, pause: the child is asked to stop.)
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = cancel as *const () as usize;
         libc::sigemptyset(&mut sa.sa_mask);
         for sig in [libc::SIGINT, libc::SIGTERM] { if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 { return Err(std::io::Error::last_os_error().to_string()); } }
     }
-    println!("Preparing {} shaders, hidden and silent; resume with the same command. State/logs: {}", if limited { "selected levels (not full coverage)" } else { "all levels in the shared Windows tour" }, root.display());
+    let what = if !tour { "everything the translation store knows" } else if limited { "selected levels (not full coverage)" } else { "the store's shaders and all levels in the shared tour" };
+    println!("Preparing {what}, hidden and silent; resume with the same command. State/logs: {}", root.display());
     let start = Instant::now();
     let parts = if limited { 1 } else { 3 };
-    let mut stages = vec!["check-write".to_string(), "check-read".into(), "newgame".into()];
-    // The bounded relay learns real variants in its selected level; the full preparation
-    // also runs the Windows compute-list stage before touring all levels.
-    if !limited { stages.push("compile".into()); }
-    if state.driver.is_some() { stages.insert(0, "check-probe".into()); }
-    stages.extend((1..=parts).map(|i| format!("tour-{i}")));
-    for stage in stages {
-        if !stage.starts_with("check-") && state.completed.contains(&stage) { continue; }
+    // (The bounded relay learns real variants in its selected level, without the compile stage.)
+    let mut stages = stages(tour, parts, state.driver.is_some());
+    if limited { stages.retain(|s| s != "compile"); }
+    let steps = stages.len();
+    for (step, stage) in stages.into_iter().enumerate() {
+        // (The compile stage runs every time: what the store holds is skipped at once.)
+        if !stage.starts_with("check-") && stage != "compile" && state.completed.contains(&stage) { continue; }
         loop {
             let left = seconds.saturating_sub(start.elapsed().as_secs());
             if left == 0 || CANCELLED.load(Relaxed) {
@@ -287,6 +343,8 @@ pub fn run(app: &Path, threads: u32, seconds: u64) -> Result<i32, String> {
             let progress = root.join(format!("{stage}.progress"));
             let stop = progress.with_extension("stop");
             begin_attempt(&progress)?;
+            let _ = std::fs::remove_file(&progress);
+            write_status(&root, &[("stage", stage.clone()), ("step", (step + 1).to_string()), ("steps", steps.to_string()), ("progress", progress.display().to_string())]);
             let attempt = format!("{}-{}-{}", dsconfig::utc_stamp(), std::process::id(), start.elapsed().as_millis());
             let log_path = root.join(format!("{stage}-{attempt}.log"));
             let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
@@ -306,7 +364,7 @@ pub fn run(app: &Path, threads: u32, seconds: u64) -> Result<i32, String> {
                 .env("XDG_CONFIG_HOME", root.join("xdg-config")).env("XDG_STATE_HOME", root.join("xdg-state"))
                 .stdin(Stdio::null()).stderr(log.try_clone().map_err(|e| e.to_string())?).stdout(log);
             if let Some(phase) = stage.strip_prefix("check-") { cmd.args(["--pb-check", phase]); }
-            else if stage == "compile" { cmd.args(["--precompile-all", &threads.to_string()]); }
+            else if stage == "compile" { cmd.args(["--precompile-all", &threads.to_string()]).arg("--progress").arg(&progress); }
             else {
                 cmd.args(["--prepare-play", if stage == "newgame" { "newgame" } else { "tour" }])
                     .arg("--prepare-root").arg(&root).arg("--prepare-threads").arg(threads.to_string())
@@ -345,7 +403,7 @@ pub fn run(app: &Path, threads: u32, seconds: u64) -> Result<i32, String> {
             break;
         }
     }
-    let message = if limited { "Selected-level preparation completed; this is NOT whole-game coverage.\n" } else { "New game, compute list and all three shared level-tour parts completed. Unseen gameplay variants can still compile later.\n" };
+    let message = if !tour { "Every shader the translation store knows was prepared. Unseen variants can still compile during play.\n" } else if limited { "Selected-level preparation completed; this is NOT whole-game coverage.\n" } else { "New game, compute list and all three shared level-tour parts completed. Unseen gameplay variants can still compile later.\n" };
     atomic_write(&root.join("summary.txt"), message.as_bytes())?;
     println!("{message}");
     Ok(0)
@@ -499,6 +557,22 @@ mod tests {
         std::fs::write(root.join("private/save"), b"progress").unwrap();
         assert_eq!(std::fs::read(&source).unwrap(), b"original");
         assert_eq!(std::fs::metadata(source).unwrap().permissions().mode() & 0o777, 0o444);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn compile_alone_unless_the_tour_is_asked_for() {
+        assert_eq!(stages(false, 3, true), ["compile"]);
+        let t = stages(true, 3, false);
+        assert_eq!(t[t.len() - 5..], ["newgame", "compile", "tour-1", "tour-2", "tour-3"]);
+        assert_eq!(t.iter().any(|s| s.starts_with("check-")), cfg!(gpu_vulkan));
+        assert_eq!(stages(true, 1, true).first().map(String::as_str), Some(if cfg!(gpu_vulkan) { "check-probe" } else { "newgame" }));
+    }
+    #[test]
+    fn status_file_is_key_value_lines() {
+        let root = std::env::temp_dir().join(format!("prism5-prep-status-file-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        write_status(&root, &[("stage", "failed".into()), ("error", "two\nlines".into())]);
+        assert_eq!(std::fs::read_to_string(root.join("status.txt")).unwrap(), "stage = failed\nerror = two lines\n");
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

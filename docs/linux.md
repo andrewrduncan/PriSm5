@@ -148,7 +148,12 @@ Use the same environment for preparation and play. Graphics/driver/translation c
 restart shader stages while retaining the isolated save. New effects and variants can still
 compile during play. Frame generation is disabled in the tour; its SDK pipelines compile
 separately on first activation. The direct runtime `--prepare-shaders N` option does not
-provide the wrapper's CPU affinity or thermal guard.
+provide the wrapper's CPU affinity or thermal guard. On its own it is generic: it compiles
+every shader the game's translation store knows (`--precompile-all` in a child, run again on
+each invocation, what the store holds skipped in moments); `--prepare-tour` (the wrapper passes
+it) adds the new game and the level tour, for games whose profile has one. `--prepare-root DIR`
+keeps the state elsewhere, and `<root>/status.txt` names the running stage and its progress
+file (the setup app's Shaders page uses both).
 
 Progress and checkpoints are in `prepare/linux-full` under the cache directory. Stage health
 files, not exit 0 alone, confirm completion of `newgame`, `compile` and the three tour parts.
