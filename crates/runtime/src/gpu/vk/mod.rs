@@ -1770,6 +1770,7 @@ impl FreeTracked for ash::Device {
 /// (the driver's and the libraries' own); system memory the port allocated beside it.
 pub fn mem_owners_line() -> String {
     let mut by: std::collections::HashMap<(&'static str, u32), (u64, u64)> = std::collections::HashMap::new();
+    let mut by_host: std::collections::HashMap<(&'static str, u32), (u64, u64)> = std::collections::HashMap::new();
     let (mut local, mut host, mut n) = (0u64, 0u64, 0u64);
     if let Some(m) = TRACKED.lock().as_ref() {
         for &(tag, line, size, dl) in m.values() {
@@ -1781,9 +1782,33 @@ pub fn mem_owners_line() -> String {
                 e.1 += 1;
             } else {
                 host += size;
+                let e = by_host.entry((tag, line)).or_default();
+                e.0 += size;
+                e.1 += 1;
             }
         }
     }
+    // (System-memory objects by owner: imported ones are in every submission's buffer list on
+    // RADV, whose length sets the kernel's cost of each submission.)
+    let mut vh: Vec<((&'static str, u32), (u64, u64))> = by_host.into_iter().collect();
+    vh.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    let host_parts: Vec<String> = vh
+        .iter()
+        .take(8)
+        .map(|((tag, line), (bytes, count))| {
+            let name = if *line == 0 { tag.to_string() } else { format!("{}:{line}", tag.rsplit(['/', '\\']).next().unwrap_or(tag)) };
+            format!("{name} {count} ({} MiB)", bytes >> 20)
+        })
+        .collect();
+    #[cfg(target_os = "linux")]
+    let chunks = {
+        let (c, w, b) = hostmem::dmabuf::chunk_census();
+        let st: Vec<u64> = hostmem::dmabuf::CHUNK_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}", b >> 20, st[0], st[1], st[2], st[3])
+    };
+    #[cfg(not(target_os = "linux"))]
+    let chunks = String::new();
+    let host_objs = format!("; system memory objects by owner, most first: {}{chunks}", host_parts.join(", "));
     let mut v: Vec<((&'static str, u32), (u64, u64))> = by.into_iter().collect();
     v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
     let parts: Vec<String> = v
@@ -1800,7 +1825,7 @@ pub fn mem_owners_line() -> String {
         None => ("?".to_string(), "?".to_string()),
     };
     format!(
-        "video memory by owner: the device-local heap {heap} used; the port's {} MiB in {n} allocations ({}), the driver's and libraries' own (pipelines' code, the swapchain, DLSS, the mirror's tables) {rest}; the port's system memory for the GPU {} MiB; mirror blocks and image slabs kept within the budget {}",
+        "video memory by owner: the device-local heap {heap} used; the port's {} MiB in {n} allocations ({}), the driver's and libraries' own (pipelines' code, the swapchain, DLSS, the mirror's tables) {rest}; the port's system memory for the GPU {} MiB; mirror blocks and image slabs kept within the budget {}{host_objs}",
         local >> 20,
         parts.join(", "),
         host >> 20,

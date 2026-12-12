@@ -40,7 +40,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 191] = [
+    static ALL: [Tunable; 192] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -237,6 +237,7 @@ pub mod tune {
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
         Tunable { name: "fast_read", env: "DS_FAST_READ", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "submit_hold", env: "DS_SUBMIT_HOLD", default: 3000, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -551,6 +552,20 @@ pub mod tune {
     #[inline]
     pub fn fast_read() -> u64 {
         get(190)
+    }
+
+    /// The submission thread holds the batches it took while the main queue
+    /// still has two or more unfinished submissions of its own (the GPU
+    /// cannot start them before those anyway), for at most this many
+    /// microseconds, taking more as they come (up to `submit_coalesce`): they
+    /// then go to Vulkan fused into one submission (`exec::submitter_thread`).
+    /// Each submission costs the driver a kernel call that locks and fences
+    /// every memory object of the device (RADV: ~80 us with ~350 dma-buf
+    /// imports), and one per batch saturated its submission thread at ~45 fps
+    /// (2026-12-12, RX 9070 XT). 0: no hold (as before).
+    #[inline]
+    pub fn submit_hold() -> u64 {
+        get(191)
     }
 
     /// Dispatches of the title's fill kernel over a whole range are buffer
