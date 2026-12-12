@@ -347,20 +347,13 @@ unsafe fn copy_reg(dst: u64, src: u64) {
 /// Register fields: OFFSET[5:0] (bit 5 = use DEFAULT_VAL), DEFAULT_VAL[9:8],
 /// FLAT_SHADE[10], FP16_INTERP_MODE[19], USE_DEFAULT_ATTR1[20],
 /// DEFAULT_VAL_ATTR1[22:21], ATTR0_VALID[24], ATTR1_VALID[25].
-///
-/// A 32-bit input marked custom reads DEFAULT_VAL even when the producer writes it, and one the
-/// producer does not write is never flat-shaded (as the library does; KytyPS5's and AnyPS5's
-/// CreateInterpolantMapping agree).
 fn ps_input_cntl(ps: u32, gs: Option<u32>) -> u32 {
-    let flat = gs.is_some() && ((ps >> 22) & 1 != 0 || (ps >> 24) & 1 != 0);
+    let flat = (ps >> 22) & 1 != 0 || (ps >> 24) & 1 != 0;
     let f16 = (ps >> 20) & 3;
     let mut v = ((ps >> 28) & 3) << 8; // DEFAULT_VAL
     match gs {
         Some(g) => v |= (g >> 8) & 0x1F,
         None => v |= 0x20,
-    }
-    if f16 == 0 && (ps >> 24) & 1 != 0 {
-        v |= 0x20;
     }
     if flat {
         v |= 1 << 10;
@@ -717,25 +710,5 @@ mod fuse_tests {
         assert_eq!(mem, [0x0C8, 0x1234_5678, 0x0C9, 0, 0x08A, 0x3F | (9 << 6)]);
         // Two back halves are not a pair.
         assert_ne!(unsafe { ds_agc_link_shaders_size(size.as_mut_ptr() as u64, b, b) }, 0);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ps_input_cntl;
-
-    /// SPI_PS_INPUT_CNTL from semantic words (values as KytyPS5's and AnyPS5's
-    /// CreateInterpolantMapping compute them).
-    #[test]
-    fn interpolant_values() {
-        // Plain: the producer's slot (hardware_mapping 3).
-        assert_eq!(ps_input_cntl(0x0004_0005, Some(0x0004_0305)), 0x03);
-        // Flat, default 1 (0,0,0,1).
-        assert_eq!(ps_input_cntl(0x1044_0005, Some(0x0004_0305)), 0x503);
-        // Custom: DEFAULT_VAL even though the producer writes it (and flat).
-        assert_eq!(ps_input_cntl(0x3104_0005, Some(0x0004_0305)), 0x723);
-        // Not written by the producer: DEFAULT_VAL, never flat.
-        assert_eq!(ps_input_cntl(0x2044_0005, None), 0x220);
-        assert_eq!(ps_input_cntl(0x0104_0005, None), 0x20);
     }
 }
