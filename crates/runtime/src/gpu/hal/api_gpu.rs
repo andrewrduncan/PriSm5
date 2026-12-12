@@ -355,6 +355,8 @@ pub struct GfxBuild<'a> {
     /// Three-control-point patches (tessellation stages).
     pub patches: bool,
     pub depth_clamp: bool,
+    /// Triangles filled (0), as lines (1) or as points (2) (PA_SU_SC_MODE_CNTL POLY_MODE).
+    pub fill: u8,
     pub colors: &'a [Format],
     pub blend: &'a [BlendState],
     /// `Format::UNDEFINED`: none.

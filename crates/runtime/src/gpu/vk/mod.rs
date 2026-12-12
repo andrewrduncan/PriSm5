@@ -990,6 +990,7 @@ fn init_inner() -> Result<(), String> {
         // invocation (image_store_mip / image_load_mip).
         let core = instance.get_physical_device_features(pdev);
         DEPTH_BOUNDS.store(core.depth_bounds != 0, std::sync::atomic::Ordering::Relaxed);
+        FILL_NON_SOLID.store(core.fill_mode_non_solid != 0, std::sync::atomic::Ordering::Relaxed);
         let storage_dyn = core.shader_storage_image_array_dynamic_indexing != 0;
         {
             let missing: Vec<&str> = [
@@ -3107,3 +3108,5 @@ mod validation_switch_tests {
 
 /// The device has the depth bounds test (enabled when it has).
 pub static DEPTH_BOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the device has fillModeNonSolid (line and point polygon modes; enabled when present).
+pub static FILL_NON_SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

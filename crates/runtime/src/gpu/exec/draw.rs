@@ -1154,6 +1154,23 @@ pub(crate) fn depth_clamp_of(clip: u32) -> bool {
     clip & (3 << 26 | 1 << 16) != 0
 }
 
+/// The host polygon fill mode (`hal::GfxBuild::fill`: 0 fill, 1 lines, 2 points) of
+/// PA_SU_SC_MODE_CNTL `mode`: with POLY_MODE (bits 3-4) set, triangles are drawn as the
+/// POLYMODE_FRONT_PTYPE (bits 5-7) or POLYMODE_BACK_PTYPE (bits 8-10) primitive (0 points,
+/// 1 lines, 2 triangles). The host has one mode for both faces: the front's, or the back's when
+/// front faces are culled.
+pub(crate) fn fill_of(mode: u32) -> u8 {
+    if (mode >> 3) & 3 == 0 {
+        return 0;
+    }
+    let ptype = if mode & 1 != 0 { (mode >> 8) & 7 } else { (mode >> 5) & 7 };
+    match ptype {
+        0 => 2,
+        1 => 1,
+        _ => 0,
+    }
+}
+
 /// The vertex stage's position transform (`rdna::translate::Spec::pos_xform`) for PA_CL_VTE_CNTL
 /// `vte`, PA_CL_CLIP_CNTL `clip` and PA_CL_VPORT_XSCALE `xscale` (bits): what
 /// `window_transform`'s host viewport needs of it.
@@ -1225,6 +1242,7 @@ struct GfxKey {
     depth: i32,
     topology_class: u8,
     depth_clamp: bool,
+    fill: u8,
 }
 
 thread_local! {
@@ -1243,6 +1261,8 @@ pub(crate) struct GfxState {
     pub depth: i32,
     pub topology_class: u8,
     pub depth_clamp: bool,
+    /// Polygon fill mode (`fill_of`).
+    pub fill: u8,
 }
 
 /// Creates the graphics pipeline of translations made ahead from shader
@@ -1260,6 +1280,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
         depth: state.depth,
         topology_class: state.topology_class,
         depth_clamp: state.depth_clamp,
+        fill: state.fill,
     };
     let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| super::binding_count(b.kind)).sum();
     let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
@@ -1326,6 +1347,7 @@ fn gfx_known(hkey: u64) -> bool {
 pub(crate) struct GfxRegs {
     cb_color_control: u32,
     clip: u32,
+    su_mode: u32,
     col_format: u32,
     target_mask: u32,
     zinfo: u32,
@@ -1351,6 +1373,7 @@ impl GfxRegs {
         GfxRegs {
             cb_color_control: ctx(0x28808),
             clip: ctx(0x28810),
+            su_mode: ctx(0x28814),
             col_format: ctx(0x28714),
             target_mask: ctx(0x28238) & ctx(0x2823C),
             zinfo: ctx(0x28040),
@@ -1458,6 +1481,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         depth: depth.map(|d| d.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
         topology_class: class,
         depth_clamp: depth_clamp_of(g.clip),
+        fill: if class == 2 { fill_of(g.su_mode) } else { 0 },
     };
     let push_mode = match ps {
         Some(p) => super::push_fits(&[vs, p]),
@@ -1532,6 +1556,9 @@ fn ahead_gfx_diff(key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Option<
         }
         if k.depth_clamp != key.depth_clamp {
             d.push(format!("depth clamp {} -> {}", k.depth_clamp, key.depth_clamp));
+        }
+        if k.fill != key.fill {
+            d.push(format!("fill {} -> {}", k.fill, key.fill));
         }
         d
     };
@@ -1840,7 +1867,7 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
     // What a later session makes ahead when the title creates these
     // shaders' objects (`gpu::precompile`).
     if super::super::tune::precompile() > 0 {
-        let state = GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp };
+        let state = GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp, fill: key.fill };
         super::super::precompile::learn_gfx(vs, ps, &state);
     }
     super::PIPES_CREATED[1].fetch_add(1, Ordering::Relaxed);
@@ -2042,6 +2069,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         topology_class,
         patches: tess,
         depth_clamp: key.depth_clamp,
+        fill: key.fill,
         colors: &formats,
         blend: &blend,
         depth: hal::Format::from_raw(key.depth),
@@ -3336,6 +3364,7 @@ impl Exec {
                     depth: depth.map(|d| d.format.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
                     topology_class: class,
                     depth_clamp,
+                    fill: if class == 2 { fill_of(ctx_reg(cp, 0x28814)) } else { 0 },
                 };
                 let push_mode = match &ps {
                     Some(p) => super::push_fits(&[&vs, p]),
@@ -5342,5 +5371,11 @@ mod window_tests {
         let r = [(0x28200, 10 | 20 << 16), (0x28204, tl(0, 0) | 1 << 31), (0x28208, tl(100, 100))];
         assert_eq!(scissor_of(&regs(&r), (1000, 1000)), (0, 0, 100, 100));
         assert!(depth_clamp_of(1 << 16) && depth_clamp_of(1 << 26) && !depth_clamp_of(DX));
+        // POLY_MODE off: filled; dual mode: the front type (lines), or the back's (points) when
+        // front faces are culled; triangles as triangles: filled.
+        assert_eq!(fill_of(1 << 5), 0);
+        assert_eq!(fill_of(1 << 3 | 1 << 5 | 2 << 8), 1);
+        assert_eq!(fill_of(1 << 3 | 1 << 5 | 1), 2);
+        assert_eq!(fill_of(1 << 3 | 2 << 5 | 2 << 8), 0);
     }
 }

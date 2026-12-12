@@ -157,7 +157,7 @@ fn captured_stages_build() {
                 let pc: &[PushRange] = if push { &pc } else { &[] };
                 let gfx = |stages: &[GfxStage], colors: &[Format]| {
                     let blend: Vec<crate::gpu::hal::BlendState> = colors.iter().map(|_| crate::gpu::hal::BlendState { enable: false, src_color: crate::gpu::hal::BlendFactor::One, dst_color: crate::gpu::hal::BlendFactor::Zero, color_op: crate::gpu::hal::BlendOp::Add, src_alpha: crate::gpu::hal::BlendFactor::One, dst_alpha: crate::gpu::hal::BlendFactor::Zero, alpha_op: crate::gpu::hal::BlendOp::Add, write_mask: 0xf }).collect();
-                    M::build_graphics(&GfxBuild { stages, bindings: &bindings, push_mode: true, push_constants: pc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, colors, blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).map(|_| ())
+                    M::build_graphics(&GfxBuild { stages, bindings: &bindings, push_mode: true, push_constants: pc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, fill: 0, colors, blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).map(|_| ())
                 };
                 match stage {
                     shader::Stage::Compute => {
@@ -903,7 +903,7 @@ fn refusals_and_draws_outside_passes() {
         push_constants: &[],
         topology_class: Topology::TriangleList,
         patches: false,
-        depth_clamp: false,
+        depth_clamp: false, fill: 0,
         colors: &[],
         blend: &[],
         depth: Format::UNDEFINED,
@@ -1075,7 +1075,7 @@ fn submissions_are_ordered() {
     let st = [GfxStage { kind: StageKind::Vertex, spirv: &vs, name: "vs".into() }, GfxStage { kind: StageKind::Fragment, spirv: &fs, name: "fs".into() }];
     let f32x4 = Format::R32G32B32A32_SFLOAT;
     let blend = [crate::gpu::hal::BlendState { enable: false, src_color: crate::gpu::hal::BlendFactor::One, dst_color: crate::gpu::hal::BlendFactor::Zero, color_op: crate::gpu::hal::BlendOp::Add, src_alpha: crate::gpu::hal::BlendFactor::One, dst_alpha: crate::gpu::hal::BlendFactor::Zero, alpha_op: crate::gpu::hal::BlendOp::Add, write_mask: 0xf }];
-    let draw = M::build_graphics(&GfxBuild { stages: &st, bindings: &vb, push_mode: true, push_constants: &vpc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, colors: &[f32x4], blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).unwrap();
+    let draw = M::build_graphics(&GfxBuild { stages: &st, bindings: &vb, push_mode: true, push_constants: &vpc, topology_class: Topology::TriangleList, patches: false, depth_clamp: false, fill: 0, colors: &[f32x4], blend: &blend, depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() }).unwrap();
     let target = M::create_image(&ImageDesc { format: f32x4, dim: ImageDim::D2, width: 8, height: 8, depth_or_layers: 1, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::TRANSFER_SRC, cube: false, mutable_format: false }, false).unwrap().0;
     let tview = M::create_view(target, &ViewDesc { format: f32x4, dim: ViewDim::D2, swizzle: [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A], range: Subresources::COLOR, usage: ViewUsage::ColorTarget, min_lod: 0.0 }).unwrap();
     let dev = |n| M::create_buffer(n, BufUsage::STORAGE | BufUsage::TRANSFER_SRC | BufUsage::TRANSFER_DST, Placement::Device).unwrap();
