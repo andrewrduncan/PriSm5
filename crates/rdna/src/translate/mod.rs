@@ -4354,7 +4354,9 @@ pub fn lockstep_census(spec: &Spec, code: &[Inst]) -> String {
     // the divergent ops that are neither steps of a whole-wave reduction ([`crate::wavered`])
     // nor exact over the invocations present (DPP without fetch-inactive and first-lane reads,
     // outside whole-wave code).
-    let secs = crate::wavered::find(code, spec.wave64);
+    let all_secs = crate::wavered::find(code, spec.wave64);
+    let secs: Vec<_> = all_secs.iter().filter(|s| crate::wavered::partials_dead(code, s)).collect();
+    let live_partials = all_secs.len() - secs.len();
     let in_sec: crate::HashSet<u32> = secs.iter().flat_map(|s| s.steps.iter().map(|&k| code[k].pc)).collect();
     let wide = whole_wave_pcs(code);
     let mut left: std::collections::BTreeMap<&str, usize> = Default::default();
@@ -4377,7 +4379,7 @@ pub fn lockstep_census(spec: &Spec, code: &[Inst]) -> String {
     }
     let left: Vec<String> = left.iter().map(|(k, n)| format!("{k}={n}")).collect();
     format!(
-        "lockstep={} one_wave={one_wave} wave64={} lds={uses_lds} mask_values={mask_values} divergent=[{}] sections={} sg64_left=[{}]",
+        "lockstep={} one_wave={one_wave} wave64={} lds={uses_lds} mask_values={mask_values} divergent=[{}] sections={} live_partials={live_partials} sg64_left=[{}]",
         lockstep as u8,
         spec.wave64 as u8,
         kinds.join(" "),
