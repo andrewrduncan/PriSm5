@@ -1026,6 +1026,9 @@ fn equal_bias() -> Option<f32> {
     Some(f32::from_bits(EQUAL_BIAS.load(Ordering::Relaxed))).filter(|v| !v.is_nan())
 }
 
+/// Resolve passes done (`Exec::resolve_msaa`).
+pub(crate) static MSAA_RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Color target n from CB_COLORn_* (None: no target bound).
 pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> {
     let r = |o: u32| ctx_reg(cp, 0x28C60 + 0x3C * n + o);
@@ -2729,6 +2732,53 @@ impl Exec {
     }
 
     /// Records the draw; Ok(false) when it has no effect here.
+    /// A resolve pass (CB_COLOR_CONTROL.MODE 3): the hardware averages colour target 0's samples
+    /// into colour target 1 over the draw. MSAA targets render single-sampled here, so the
+    /// resolve is a copy of target 0's image into target 1's (a blit when their formats differ),
+    /// over the size they share.
+    fn resolve_msaa(&mut self, cp: &Cp) -> Result<bool, String> {
+        let (Some(src), Some(dst)) = (color_surface(cp, 0)?, color_surface(cp, 1)?) else {
+            self.report("MSAA resolve without both colour targets (skipped)".into());
+            return Ok(false);
+        };
+        if src.base == dst.base {
+            return Ok(false);
+        }
+        if self.deferred {
+            // (Image work in program order, as the block and depth copies.)
+            self.stop("MSAA resolve");
+            return Err(super::STOPPED.into());
+        }
+        let (s, d) = (images::target(&src)?, images::target(&dst)?);
+        let keys = [s.key, d.key];
+        self.resolve_fast_clears(&keys);
+        self.resolve_overwrites(&keys);
+        if self.stopped {
+            return Err(super::STOPPED.into());
+        }
+        self.xq_image_work();
+        self.begin();
+        self.end_rendering_then_barrier();
+        let (w, h) = (s.width.min(d.width), s.height.min(d.height));
+        let layers = |t: &Target, sf: &Surface| hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: sf.mip.min(t.key.levels - 1), base_array_layer: if t.key.ty3d { 0 } else { sf.slice.min(t.key.layers - 1) }, layer_count: 1 };
+        let (ss, ds) = (layers(&s, &src), layers(&d, &dst));
+        let cmd = self.cmd();
+        if s.key.format == d.key.format && s.format == d.format {
+            let region = hal::ImageCopy { src_subresource: ss, src_offset: hal::Offset3D::default(), dst_subresource: ds, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: w, height: h, depth: 1 } };
+            hal::Cmd::raw(cmd).copy_image(s.image, hal::Layout::General, d.image, hal::Layout::General, &[region]);
+        } else {
+            let end = hal::Offset3D { x: w as i32, y: h as i32, z: 1 };
+            let region = hal::ImageBlit { src_subresource: ss, src_offsets: [hal::Offset3D::default(), end], dst_subresource: ds, dst_offsets: [hal::Offset3D::default(), end] };
+            hal::Cmd::raw(cmd).blit_image(s.image, hal::Layout::General, d.image, hal::Layout::General, &[region], hal::Filter::Nearest);
+        }
+        self.barrier();
+        d.used.stamp_drawn(super::super::FRAMES.load(Ordering::Relaxed));
+        MSAA_RESOLVES.fetch_add(1, Ordering::Relaxed);
+        static SEEN: std::sync::Once = std::sync::Once::new();
+        SEEN.call_once(|| crate::info!("MSAA resolve: {:#x} into {:#x} ({w}x{h}, copied: targets render single-sampled)", src.base, dst.base));
+        Ok(true)
+    }
+
     fn draw_inner(&mut self, cp: &Cp, a: &DrawArgs, fg_hudless: bool) -> Result<bool, String> {
         self.fe2_min_want = u32::MAX;
         let delta_at = self.delta.at.take();
@@ -2763,7 +2813,7 @@ impl Exec {
         let cb_mode = (reg(0x28808) >> 4) & 7;
         if cb_mode > 1 {
             if cb_mode == 3 {
-                self.report("MSAA resolve pass not implemented (skipped)".into());
+                return self.resolve_msaa(cp);
             }
             #[cfg(unix)]
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: metadata CB mode", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
