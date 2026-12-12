@@ -3480,6 +3480,12 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         .filter(|i| matches!(i.name(), Some("image_store_mip" | "image_load_mip")))
         .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
         .collect();
+    // Images with atomics: declared R32 (a texel pointer needs a 32-bit format).
+    let atomic_res: BTreeSet<usize> = code
+        .iter()
+        .filter(|i| i.name().is_some_and(|n| n.starts_with("image_atomic_")))
+        .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
+        .collect();
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
         match (r.kind, spec.resources.get(i)) {
@@ -3543,7 +3549,13 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
                 };
                 let storage = r.written;
                 let mips = storage && spec.mip_views && mip_res.contains(&i);
-                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
+                let format = match (atomic_res.contains(&i), class) {
+                    (false, _) => spirv::ImageFormat::Unknown,
+                    (true, NumClass::Uint) => spirv::ImageFormat::R32ui,
+                    (true, NumClass::Sint) => spirv::ImageFormat::R32i,
+                    (true, NumClass::Float) => spirv::ImageFormat::R32f,
+                };
+                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, format, None);
                 let var_ty = if mips {
                     // Indexed by each lane's mip operand.
                     tr.b.extension("SPV_EXT_descriptor_indexing");
@@ -6939,6 +6951,89 @@ mod tests {
         let plan = crate::analysis::analyze(&code, 2, 0);
         let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+
+    /// Writes a module for spirv-val when `RDNA_GAPS_DUMP=<dir>` is set.
+    fn gaps_dump(name: &str, o: &Output) {
+        if let Ok(dir) = std::env::var("RDNA_GAPS_DUMP") {
+            let bytes: Vec<u8> = o.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
+        }
+    }
+
+    /// f16 min/max/min3/max3/med3 and s_trap translate without "unsupported" warnings.
+    #[test]
+    fn f16_min_max_and_trap_translate() {
+        // v_min_f16 v1, v2, v3 ; v_max_f16 v1, v2, v3 ; v_min3_f16 v1, v2, v3, v4 ;
+        // v_max3_f16 ... ; v_med3_f16 ... ; s_trap 2 ; s_endpgm
+        let w1 = 0x0412_0702;
+        let words = [0x7402_0702, 0x7202_0702, 0xD751_0001, w1, 0xD754_0001, w1, 0xD757_0001, w1, 0xBF92_0002, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(&names[..6], ["v_min_f16", "v_max_f16", "v_min3_f16", "v_max3_f16", "v_med3_f16", "s_trap"]);
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("unsupported")), "{:?}", out.warnings);
+        gaps_dump("f16.spv", &out);
+    }
+
+    /// image_atomic_add / swap / cmpswap on a 2D storage image: a texel pointer on an R32ui
+    /// image, no warnings.
+    #[test]
+    fn image_atomics_translate() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // image_atomic_<op> v4, v[0:1], s[0:7] dmask 0x1 dim 2D glc
+        let mimg = |o: u32, dmask: u32| [(0x3C << 26) | (o << 18) | (1 << 13) | (dmask << 8) | (1 << 3), 4 << 8];
+        let mut words = Vec::new();
+        words.extend(mimg(op(MIMG, "image_atomic_add"), 1));
+        words.extend(mimg(op(MIMG, "image_atomic_swap"), 1));
+        words.extend(mimg(op(MIMG, "image_atomic_cmpswap"), 3));
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(&names[..3], ["image_atomic_add", "image_atomic_swap", "image_atomic_cmpswap"]);
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        let o = translate(&code, &plan, &spec).unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        assert!(o.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_))));
+        let mut ops = Vec::new();
+        let mut i = 5;
+        while i < o.spirv.len() {
+            ops.push(o.spirv[i] & 0xFFFF);
+            i += ((o.spirv[i] >> 16) as usize).max(1);
+        }
+        assert_eq!(ops.iter().filter(|&&x| x == rspirv::spirv::Op::ImageTexelPointer as u32).count(), 3);
+        gaps_dump("image_atomics.spv", &o);
+    }
+
+    /// Buffer loads with LDS (the dword goes to LDS at M0 + offset + lane * 4) and with TFE (a
+    /// zero status VGPR after the data) translate without warnings.
+    #[test]
+    fn buffer_loads_with_lds_and_tfe() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mubuf = |opc: u32, lds: bool, tfe: bool| [(0x38 << 26) | (opc << 18) | (1 << 13) | ((lds as u32) << 16) | 8, 4 << 8 | 0x80 << 24 | (tfe as u32) << 23];
+        let mut words = Vec::new();
+        words.extend(mubuf(op(MUBUF, "buffer_load_dword"), true, false));
+        words.extend(mubuf(op(MUBUF, "buffer_load_format_xy"), false, true));
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.cs_rsrc2 = 4 << 15; // 512 dwords of LDS
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+        let o = translate(&code, &plan, &spec).unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        gaps_dump("buffer_lds_tfe.spv", &o);
+        assert_eq!(super::mem::load_dwords_for_test("buffer_load_format_d16_xyzw"), Some(2));
+        assert_eq!(super::mem::load_dwords_for_test("tbuffer_load_format_xyz"), Some(3));
+        assert_eq!(super::mem::load_dwords_for_test("buffer_load_dwordx4"), Some(4));
+        assert_eq!(super::mem::load_dwords_for_test("buffer_load_sbyte"), Some(1));
     }
 
     /// v_interp_mov_f32 of P10 / P20 (cs 0x100cc3d100's foliage alpha test:
