@@ -561,6 +561,67 @@ unsafe fn describe_shader(sh: u64) -> String {
     }
 }
 
+/// The fused type of a (front, back) shader pair: GS (2) for an export-stage front (4) with a
+/// geometry back (6), HS (3) for a local-stage front (5) with a hull back (7).
+unsafe fn fused_type(front: u64, back: u64) -> Option<u8> {
+    if front == 0 || back == 0 {
+        return None;
+    }
+    let (f, b) = unsafe { (*((front + shader::TYPE) as *const u8), *((back + shader::TYPE) as *const u8)) };
+    match (f, b) {
+        (4, 6) => Some(2),
+        (5, 7) => Some(3),
+        _ => None,
+    }
+}
+
+/// Bytes of a shader object's fixed part copied when fusing (up to its counts and type).
+const SHADER_HEAD: usize = 0x60;
+
+/// sceAgcFuseShaderHalves' result (see `ds_agc_link_shaders`).
+unsafe fn fuse(out: u64, front: u64, back: u64, memory: u64, ty: u8) {
+    use shader::*;
+    unsafe {
+        std::ptr::copy(back as *const u8, out as *mut u8, SHADER_HEAD);
+        *((out + TYPE) as *mut u8) = ty;
+        let n = *((back + NUM_SH) as *const u8) as u64;
+        let src = rd64(back + SH_REGS);
+        if n != 0 && src != 0 {
+            std::ptr::copy(src as *const u8, memory as *mut u8, 8 * n as usize);
+            *((out + SH_REGS) as *mut u64) = memory;
+        }
+        // The front stage's registers: its program address and RSRC1 (VGPRS bits 0-5, SGPRS 6-9).
+        let (lo_reg, back_lo) = if ty == 2 { (0x0C8u32, 0x088u32) } else { (0x148, 0x108) };
+        let regs = |sh: u64| -> Vec<(u32, u32)> {
+            let p = rd64(sh + SH_REGS);
+            let k = *((sh + NUM_SH) as *const u8) as u64;
+            if p == 0 { Vec::new() } else { (0..k).map(|i| (rd32(p + 8 * i), rd32(p + 8 * i + 4))).collect() }
+        };
+        let fr = regs(front);
+        let front_rsrc1 = fr.iter().find(|(r, _)| *r == lo_reg + 2 || *r == back_lo + 2).map(|x| x.1).unwrap_or(0);
+        let code = rd64(front + CODE);
+        // (The front stage's address register when the back half lists it, else the back
+        // stage's renamed to it: the fused program starts at the front half's code.)
+        let has_front = (0..n).any(|i| rd32(memory + 8 * i) == lo_reg);
+        for i in 0..n {
+            let at = memory + 8 * i;
+            let r = rd32(at);
+            if r == lo_reg || (!has_front && r == back_lo) {
+                *(at as *mut u32) = lo_reg;
+                *((at + 4) as *mut u32) = (code >> 8) as u32;
+            } else if r == lo_reg + 1 || (!has_front && r == back_lo + 1) {
+                *(at as *mut u32) = lo_reg + 1;
+                *((at + 4) as *mut u32) = (code >> 40) as u32;
+            } else if r == back_lo + 2 || r == lo_reg + 2 {
+                let v = rd32(at + 4);
+                let vg = (v & 0x3F).max(front_rsrc1 & 0x3F);
+                let sg = ((v >> 6) & 0xF).max((front_rsrc1 >> 6) & 0xF);
+                *((at + 4) as *mut u32) = (v & !0x3FF) | vg | (sg << 6);
+            }
+        }
+    }
+}
+
 /// How many calls of the unnamed linking pair were logged in full.
 static LINK_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -573,32 +634,37 @@ sysv! {
         if regs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
         interpolant_mapping(regs, gs, ps)
     }
-    /// NID dolOmWH+huQ (name unknown): the memory needed to link two shader stages, written as
-    /// {u64 size, u8 log2 alignment} to `out`. Astro Bot calls it with an export-stage (type 4) and
-    /// a geometry-stage (type 6) shader object, allocates that much and passes it to fd5Bp5tGTgo.
-    /// Linking is not implemented (unknown format), so no memory is asked for: size 0, which the
-    /// caller handles (it then passes null memory). (Medium confidence in the meaning; a stub.)
+    /// NID dolOmWH+huQ: sceAgcGetFusedShaderSize. The memory fusing a front half (export or
+    /// local stage) with a back half (geometry or hull stage) needs, written as {u64 size,
+    /// u32 alignment} to `out`: the back half's SH registers (8 bytes each), alignment 4. Other
+    /// pairs are refused (0x8A6C0008, the invalid-halves error).
     fn ds_agc_link_shaders_size(out: u64, first: u64, second: u64) -> i32 {
-        if out != 0 {
-            *(out as *mut u64) = 0;
-            *((out + 8) as *mut u8) = 8;
-        }
         if LINK_LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 4 {
-            crate::warn!("agc: link-size query (dolOmWH+huQ, a stub: size 0): first {}; second {}", describe_shader(first), describe_shader(second));
+            crate::info!("agc: fused shader size: front {}; back {}", describe_shader(first), describe_shader(second));
+        }
+        let Some(_) = fused_type(first, second) else { return 0x8A6C_0008u32 as i32 };
+        if out != 0 {
+            *(out as *mut u64) = 8 * *((second + shader::NUM_SH) as *const u8) as u64;
+            *((out + 8) as *mut u32) = 4;
         }
         0
     }
-    /// NID fd5Bp5tGTgo (name unknown): links two shader stages into the shader object at `out`
-    /// (Astro Bot then checks the result for a gs type (2) and maps its outputs to the pixel
-    /// shader's inputs), using `memory` of the size dolOmWH+huQ gave. Not implemented: it returns
-    /// 0x8A6C0008, the one error the caller expects and passes over. (A logged stub; geometry
-    /// shaders built this way are missing until linking is understood.)
+    /// NID fd5Bp5tGTgo: sceAgcFuseShaderHalves (_0200). `out` becomes a copy of the back half
+    /// typed GS (2) or HS (3); its SH registers are copied to `memory` (GetFusedShaderSize's
+    /// size), with RSRC1's VGPR and SGPR counts the larger of the two halves' and the front
+    /// stage's program address register (ES or LS) pointing at the front half's code, which runs
+    /// first and continues into the back half. Halves that are not such a pair are refused.
     fn ds_agc_link_shaders(out: u64, first: u64, second: u64, memory: u64) -> i32 {
         let n = LINK_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 4 {
-            crate::warn!("agc: link (fd5Bp5tGTgo, a stub: refused) into {out:#x} with memory {memory:#x}: first {}; second {}", describe_shader(first), describe_shader(second));
+            crate::info!("agc: fusing into {out:#x} with memory {memory:#x}: front {}; back {}", describe_shader(first), describe_shader(second));
         }
-        0x8A6C_0008u32 as i32
+        let Some(ty) = fused_type(first, second) else { return 0x8A6C_0008u32 as i32 };
+        if out == 0 || (memory == 0 && *((second + shader::NUM_SH) as *const u8) != 0) {
+            return 0x8A6C_0008u32 as i32;
+        }
+        fuse(out, first, second, memory, ty);
+        0
     }
 }
 
@@ -612,4 +678,37 @@ pub fn register(r: &mut Registry) {
         sceAgcGetRegisterDefaults2, sceAgcGetRegisterDefaults2Internal, sceAgcGetIsTrinityMode, sceAgcCreateShader,
         sceAgcCreateInterpolantMapping, sceAgcCreatePrimState, sceAgcUpdatePrimState,
     ]);
+}
+
+#[cfg(test)]
+mod fuse_tests {
+    use super::*;
+
+    /// Fusing an export-stage front with a geometry back: a GS-typed copy of the back half
+    /// whose registers start at the front half's code with the larger register counts.
+    #[test]
+    fn fuses_export_and_geometry_halves() {
+        let mut front = [0u8; 0x60];
+        let mut back = [0u8; 0x60];
+        let front_regs: [u32; 4] = [0x0CA, 0x3F | (2 << 6), 0x0C8, 0];
+        let back_regs: [u32; 6] = [0x088, 0x1234, 0x089, 0, 0x08A, 4 | (9 << 6)];
+        front[shader::TYPE as usize] = 4;
+        back[shader::TYPE as usize] = 6;
+        front[shader::NUM_SH as usize] = 2;
+        back[shader::NUM_SH as usize] = 3;
+        front[shader::CODE as usize..][..8].copy_from_slice(&0x12_3456_7800u64.to_le_bytes());
+        front[shader::SH_REGS as usize..][..8].copy_from_slice(&(front_regs.as_ptr() as u64).to_le_bytes());
+        back[shader::SH_REGS as usize..][..8].copy_from_slice(&(back_regs.as_ptr() as u64).to_le_bytes());
+        let (f, b) = (front.as_ptr() as u64, back.as_ptr() as u64);
+        let mut size = [0u64; 2];
+        assert_eq!(unsafe { ds_agc_link_shaders_size(size.as_mut_ptr() as u64, f, b) }, 0);
+        assert_eq!(size[0], 24);
+        let mut out = [0u8; 0x60];
+        let mut mem = [0u32; 6];
+        assert_eq!(unsafe { ds_agc_link_shaders(out.as_mut_ptr() as u64, f, b, mem.as_mut_ptr() as u64) }, 0);
+        assert_eq!(out[shader::TYPE as usize], 2);
+        assert_eq!(mem, [0x0C8, 0x1234_5678, 0x0C9, 0, 0x08A, 0x3F | (9 << 6)]);
+        // Two back halves are not a pair.
+        assert_ne!(unsafe { ds_agc_link_shaders_size(size.as_mut_ptr() as u64, b, b) }, 0);
+    }
 }
