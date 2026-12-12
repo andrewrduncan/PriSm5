@@ -21664,6 +21664,13 @@ impl Exec {
 
     /// Executes a dispatch of `groups` thread groups with the compute state of `cp`.
     pub fn dispatch(&mut self, cp: &Cp, groups: [u32; 3], initiator: u32) {
+        // `DS_SKIP_CS=<hex program address>,...` (diagnosis): those programs' dispatches are
+        // dropped (what reads their output then sees what was there before).
+        static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+        let skip = SKIP.get_or_init(|| std::env::var("DS_SKIP_CS").map(|v| v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
+        if !skip.is_empty() && skip.contains(&cs_addr(cp)) {
+            return;
+        }
         self.join_ts[0] = tsc();
         self.join_fast_done = false;
         self.dispatch_in(cp, groups, initiator);
