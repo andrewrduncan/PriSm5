@@ -15,7 +15,8 @@
 //!
 //! `prism5-setup --check <folder>` checks a game folder without the window (exit 0 when it
 //! passes); `--shot <file.png>` writes the app's own window to a PNG once it has drawn, then
-//! closes (layout checks); `--page <name>` shows that page first; `--version`.
+//! closes (layout checks; `--shot-after <seconds>` waits that long first, e.g. for a running
+//! preparation's progress); `--page <name>` shows that page first; `--version`.
 //! `prism5-setup --prepare [--threads N] [--tour]` prepares the chosen game's shaders without the
 //! window, as the Shaders page does (its progress printed; its result kept for the page).
 
@@ -37,6 +38,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mut shot: Option<PathBuf> = None;
+    let mut shot_after = 0.0f64;
     let mut page = app::Page::Game;
     while let Some(a) = args.next() {
         match a.to_str() {
@@ -55,6 +57,13 @@ fn main() -> std::process::ExitCode {
             }
             Some("--prepare") => return prepare(args.collect()),
             Some("--shot") => shot = args.next().map(PathBuf::from),
+            Some("--shot-after") => match args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<f64>().ok())).filter(|s| (0.0..=600.0).contains(s)) {
+                Some(s) => shot_after = s,
+                None => {
+                    eprintln!("--shot-after needs seconds (0..600)");
+                    return std::process::ExitCode::from(2);
+                }
+            },
             Some("--page") => match args.next().and_then(|p| p.to_str().and_then(app::Page::from_name)) {
                 Some(p) => page = p,
                 None => {
@@ -63,7 +72,7 @@ fn main() -> std::process::ExitCode {
                 }
             },
             _ => {
-                eprintln!("usage: prism5-setup [--check <game folder>] [--prepare [--threads N] [--tour]] [--shot <file.png>] [--page <game|install|settings|shaders|saves>] [--version]");
+                eprintln!("usage: prism5-setup [--check <game folder>] [--prepare [--threads N] [--tour]] [--shot <file.png> [--shot-after <seconds>]] [--page <game|install|settings|shaders|saves>] [--version]");
                 return std::process::ExitCode::from(2);
             }
         }
@@ -72,7 +81,7 @@ fn main() -> std::process::ExitCode {
         viewport: eframe::egui::ViewportBuilder::default().with_title(TITLE).with_inner_size([820.0, 560.0]).with_min_inner_size([640.0, 440.0]),
         ..Default::default()
     };
-    match eframe::run_native(TITLE, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot, page))))) {
+    match eframe::run_native(TITLE, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot.map(|f| (f, std::time::Duration::from_secs_f64(shot_after))), page))))) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("The setup app could not open its window: {e}");
