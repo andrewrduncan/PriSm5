@@ -2780,6 +2780,20 @@ fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
 }
 
 pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
+    // Ray intersection (image_bvh_intersect_ray, image_bvh64_intersect_ray): no traversal yet;
+    // every ray misses. The hardware's miss result: all four returned node pointers invalid
+    // (0xFFFFFFFF), which traversal loops take as "nothing to visit" and finish.
+    if ins.name().is_some_and(|n| n.starts_with("image_bvh")) {
+        static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tr.warn(format!("{:#x}: {} answers every ray as a miss (no BVH traversal)", ins.pc, ins.name().unwrap_or("")));
+        }
+        let none = tr.u(u32::MAX);
+        for k in 0..4 {
+            tr.set_vreg(ins.vdst() as u32 + k, none)?;
+        }
+        return Ok(());
+    }
     // An `ImageDim::D3OrD2` resource: the 3D variable when the T#'s TYPE
     // (word 3 bits 28-31) is 3D (10), else its 2D one.
     if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
