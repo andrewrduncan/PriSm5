@@ -3990,21 +3990,25 @@ impl Exec {
                 // depth surface, with their depth, cull, polygon offset, clip, clamp and
                 // conservative rasterization registers.
                 {
-                    // (`<hex base>[;<hex base>..]:<flip>`: from that flip on.)
-                    static WANT: std::sync::OnceLock<Option<(Vec<u64>, u64)>> = std::sync::OnceLock::new();
+                    // (`<hex base>[;<hex base>..]:<flip>`: from that flip on; `:<flip>:<hex mode>`: only
+                    // draws whose PA_SU_SC_MODE_CNTL is that value.)
+                    static WANT: std::sync::OnceLock<Option<(Vec<u64>, u64, Option<u32>)>> = std::sync::OnceLock::new();
                     static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     let want = WANT.get_or_init(|| {
                         let v = std::env::var("DS_TRACE_DEPTH_DRAWS").ok()?;
-                        let (b, f) = v.split_once(':').unwrap_or((v.as_str(), "0"));
+                        let mut it = v.split(':');
+                        let b = it.next().unwrap_or("");
+                        let f = it.next().unwrap_or("0");
+                        let m = it.next().and_then(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
                         let bases: Vec<u64> = b.split([';', ',']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect();
-                        (!bases.is_empty()).then(|| (bases, f.trim().parse().unwrap_or(0)))
+                        (!bases.is_empty()).then(|| (bases, f.trim().parse().unwrap_or(0), m))
                     });
                     let flip_now = || crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1;
-                    if let Some((ws, s)) = want.as_ref().filter(|(_, f)| flip_now() >= *f).and_then(|(ws, _)| Some((ws, depth_surface(cp)?))) {
+                    if let Some((ws, s)) = want.as_ref().filter(|(_, f, m)| flip_now() >= *f && m.is_none_or(|m| m == mode)).and_then(|(ws, _, _)| Some((ws, depth_surface(cp)?))) {
                         let db_render = reg(0x28000);
                         if ws.contains(&s.base) && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
                             crate::info!(
-                                "depth draw {:#x} flip {}: vs {vs_addr:#x} count {} instances {} indexed {} | depth control {dctl:#x} (test {z_test} write {z_write} func {}) clear {} | mode {mode:#x} (cull {:?} front {}) poly offset db fmt {:#x} clamp {} front {} x16 + {} back {} x16 + {} | clip {:#x} | db render {db_render:#x} override {:#x} override2 {:#x} | vport z [{}, {}] x {} {} y {} {} z scale {} offset {} vte {:#x} | cons raster {:#x} | aa config {:#x} | sc mode {:#x}",
+                                "depth draw {:#x} flip {}: vs {vs_addr:#x} count {} instances {} indexed {} | depth control {dctl:#x} (test {z_test} write {z_write} func {}) clear {} | mode {mode:#x} (cull {:?} front {}) poly offset db fmt {:#x} clamp {} front {} x16 + {} back {} x16 + {} | clip {:#x} | db render {db_render:#x} override {:#x} override2 {:#x} | vport z [{}, {}] x {} {} y {} {} z scale {} offset {} vte {:#x} | cons raster {:#x} | aa config {:#x} | sc mode {:#x} | host viewport {:?} scissor {:?}",
                                 s.base,
                                 crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1,
                                 a.count,
@@ -4035,6 +4039,8 @@ impl Exec {
                                 reg(0x28C54),
                                 reg(0x28BE0),
                                 reg(0x28A48),
+                                vp,
+                                sc,
                             );
                         }
                     }
