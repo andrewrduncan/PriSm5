@@ -2840,6 +2840,32 @@ fn lane0_elections(code: &[Inst], spec: &Spec) -> HashMap<u32, usize> {
 }
 
 /// Whether `p` may write SGPR `s` (pairs count both halves).
+/// Per-lane mode (each invocation emulates a wave of its own lane, EXEC's bit 0; not wave-mask
+/// mode or subgroup waves): a scalar instruction's EXEC write keeps only that bit, as a vector
+/// compare's does (`lane_mask`). A wave-wide mask (an NGG program's `s_bfe_u64 exec, -1, n`)
+/// otherwise stays in EXEC and the SGPRs it is saved to, and the mask arithmetic over it never
+/// ends: a waterfall loop (`v_readfirstlane`, `v_cmpx_eq` writing this lane's bit,
+/// `s_andn2_b64 s[k], s[k], exec`, `s_cbranch_scc1`) left 0xfffffffe_ffffffff in s[k] and spun
+/// until the loop watchdog stopped it (Astro Bot's vertex programs 0x500a9c400, 0x500ac0c00,
+/// 0x500ab8100, 0x500aa8e00). Which lanes run does not change: `active` reads bit 0.
+fn own_lane_exec(tr: &mut T, ins: &Inst) -> R<()> {
+    use crate::{OP_EXEC_HI, OP_EXEC_LO};
+    if tr.own_bit.is_some() || tr.wave_masks || tr.sg_waves {
+        return Ok(());
+    }
+    if writes_sgpr(ins, OP_EXEC_LO) {
+        let lo = tr.sreg(OP_EXEC_LO as u32)?;
+        let one = tr.u(1);
+        let bit = e(tr.b.bitwise_and(tr.t.u32, None, lo, one))?;
+        tr.set_sreg(OP_EXEC_LO as u32, bit)?;
+    }
+    if writes_sgpr(ins, OP_EXEC_HI) || writes_sgpr(ins, OP_EXEC_LO) {
+        let z = tr.u(0);
+        tr.set_sreg(OP_EXEC_HI as u32, z)?;
+    }
+    Ok(())
+}
+
 fn writes_sgpr(p: &Inst, s: u16) -> bool {
     use crate::{OP_EXEC_LO, OP_VCC_LO};
     let name = p.base_name().unwrap_or("");
@@ -5626,7 +5652,10 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
 
 fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
     match ins.enc {
-        Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => alu::scalar(tr, ins),
+        Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => {
+            alu::scalar(tr, ins)?;
+            own_lane_exec(tr, ins)
+        }
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => alu::vector(tr, ins),
         Enc::Smem => mem::smem(tr, ins),
         Enc::Vintrp => mem::interp(tr, ins),

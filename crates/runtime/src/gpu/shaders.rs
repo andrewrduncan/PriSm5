@@ -4902,7 +4902,11 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         }
     }
     if !plan.errors.is_empty() {
-        return Err(format!("{:?} shader {addr:#x}: {}", spec.stage, plan.errors.join("; ")));
+        // (The refused program saved once, as `capture::save_program` allows: development
+        // checkouts or DS_CAPTURE_CODE=1.)
+        static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+        let saved = if SAVED.lock().get_or_insert_with(Default::default).insert(addr) { super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default() } else { String::new() };
+        return Err(format!("{:?} shader {addr:#x}: {}{saved}", spec.stage, plan.errors.join("; ")));
     }
     prep_lap(3);
     prep_lap(4);
