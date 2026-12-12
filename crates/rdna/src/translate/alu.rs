@@ -208,6 +208,13 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
                 tr.lds_state = 0;
             }
         }
+        // A debugger trap (asserts): no trap handler here, so a no-op; reported once a session.
+        "s_trap" => {
+            static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tr.warn(format!("{:#x}: s_trap {} treated as a no-op (reported once)", ins.pc, ins.simm16() & 0xFF));
+            }
+        }
         _ => unsupported(tr, ins),
     }
     Ok(())
@@ -1594,6 +1601,49 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
 // ---------------------------------------------------------------------------
 // Vector
 
+/// V_MED3_F32 / V_MED3_F16 as the hardware does it (AMD's RDNA2 ISA reference): with a NaN
+/// among the inputs the result is V_MIN3 of them, the smallest of the others; else the median.
+/// The median of NMin/NMax alone gave the first input's partner (a NaN first or second) or the
+/// larger of the first two (a NaN third): the fog's slice clamp med3(71.0, x, 0) made a NaN x
+/// slice 71 where the console makes it 0.
+fn fmed3(tr: &mut T, a: Word, b: Word, c: Word) -> R<Word> {
+    let f = tr.t.f32;
+    let mn = tr.glsl2(f, GLOp::NMin, a, b)?;
+    let mx = tr.glsl2(f, GLOp::NMax, a, b)?;
+    let m2 = tr.glsl2(f, GLOp::NMin, mx, c)?;
+    let med = tr.glsl2(f, GLOp::NMax, mn, m2)?;
+    let min3 = tr.glsl2(f, GLOp::NMin, mn, c)?;
+    let bt = tr.t.bool_;
+    let na = nan_bits(tr, a)?;
+    let nb = nan_bits(tr, b)?;
+    let nc = nan_bits(tr, c)?;
+    let n1 = e(tr.b.logical_or(bt, None, na, nb))?;
+    let n = e(tr.b.logical_or(bt, None, n1, nc))?;
+    e(tr.b.select(f, None, n, min3, med))
+}
+
+/// Writes an f16 result (an f32 that came from f16 inputs, so exact) with output modifiers.
+fn fout16(tr: &mut T, v: &V, x: Word) -> R<()> {
+    let mut x = x;
+    let k = match v.omod {
+        1 => Some(2.0),
+        2 => Some(4.0),
+        3 => Some(0.5),
+        _ => None,
+    };
+    if let Some(k) = k {
+        let kk = tr.f(k);
+        x = e(tr.b.f_mul(tr.t.f32, None, x, kk))?;
+    }
+    if v.clamp {
+        let z = tr.f(0.0);
+        let o = tr.f(1.0);
+        x = tr.glsl3(tr.t.f32, GLOp::NClamp, x, z, o)?;
+    }
+    let h = f_to_half(tr, x)?;
+    out16(tr, v, h)
+}
+
 pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.base_name().unwrap_or("");
     let v = prep(tr, ins)?;
@@ -1919,28 +1969,33 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let m = tr.glsl2(f, GLOp::NMax, a, b)?;
                     tr.glsl2(f, GLOp::NMax, m, c)?
                 }
-                _ => {
-                    // As the hardware does it (AMD's RDNA2 ISA reference, V_MED3_F32): with a
-                    // NaN among the inputs the result is V_MIN3_F32 of them, the smallest of
-                    // the others; else the median. The median of NMin/NMax alone gave the
-                    // first input's partner (a NaN first or second) or the larger of the first
-                    // two (a NaN third): the fog's slice clamp med3(71.0, x, 0) made a NaN x
-                    // slice 71 where the console makes it 0.
-                    let mn = tr.glsl2(f, GLOp::NMin, a, b)?;
-                    let mx = tr.glsl2(f, GLOp::NMax, a, b)?;
-                    let m2 = tr.glsl2(f, GLOp::NMin, mx, c)?;
-                    let med = tr.glsl2(f, GLOp::NMax, mn, m2)?;
-                    let min3 = tr.glsl2(f, GLOp::NMin, mn, c)?;
-                    let bt = tr.t.bool_;
-                    let na = nan_bits(tr, a)?;
-                    let nb = nan_bits(tr, b)?;
-                    let nc = nan_bits(tr, c)?;
-                    let n1 = e(tr.b.logical_or(bt, None, na, nb))?;
-                    let n = e(tr.b.logical_or(bt, None, n1, nc))?;
-                    e(tr.b.select(f, None, n, min3, med))?
-                }
+                _ => fmed3(tr, a, b, c)?,
             };
             fout(tr, &v, r)?;
+        }
+        // ---- f16 min/max (computed on the exact f32 widening, written back as f16 bits)
+        "v_min_f16" | "v_max_f16" | "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {
+            let a = fsrc16(tr, ins, &v, 0)?;
+            let b = fsrc16(tr, ins, &v, 1)?;
+            let r = match name {
+                "v_min_f16" => tr.glsl2(f, GLOp::NMin, a, b)?,
+                "v_max_f16" => tr.glsl2(f, GLOp::NMax, a, b)?,
+                _ => {
+                    let c = fsrc16(tr, ins, &v, 2)?;
+                    match name {
+                        "v_min3_f16" => {
+                            let m = tr.glsl2(f, GLOp::NMin, a, b)?;
+                            tr.glsl2(f, GLOp::NMin, m, c)?
+                        }
+                        "v_max3_f16" => {
+                            let m = tr.glsl2(f, GLOp::NMax, a, b)?;
+                            tr.glsl2(f, GLOp::NMax, m, c)?
+                        }
+                        _ => fmed3(tr, a, b, c)?,
+                    }
+                }
+            };
+            fout16(tr, &v, r)?;
         }
         "v_fract_f32" | "v_trunc_f32" | "v_ceil_f32" | "v_rndne_f32" | "v_floor_f32" | "v_exp_f32" | "v_log_f32" | "v_rcp_f32" | "v_rcp_iflag_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_sin_f32" | "v_cos_f32" | "v_frexp_mant_f32" => {
             let a = fsrc(tr, ins, &v, 0)?;

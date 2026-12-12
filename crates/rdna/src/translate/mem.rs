@@ -1661,6 +1661,11 @@ fn apply_dst_sel(tr: &mut T, v: [Word; 4], dst_sel: u16, float: bool) -> [Word; 
 
 fn atomic_op(tr: &mut T, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
     let u = tr.t.u32;
+    atomic_op_ty(tr, u, op, p, scope, v, cmp)
+}
+
+/// `atomic_op` on a pointer to a 32-bit integer of type `u` (u32, or i32 for signed image texels).
+fn atomic_op_ty(tr: &mut T, u: Word, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
     let scope = tr.u(scope as u32);
     let sem = tr.u(0);
     Ok(Some(match op {
@@ -1866,12 +1871,94 @@ fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
 pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
-    if bits(ins.w0, 16, 1) != 0 || bits(ins.w1, 23, 1) != 0 {
-        tr.warn(format!("{:#x}: buffer lds/tfe unsupported", ins.pc));
-    }
     if name.starts_with("buffer_gl") {
         return Ok(()); // cache invalidations
     }
+    // (MTBUF has no LDS bit: its word 0 bits 16-18 are the opcode.)
+    let (lds, tfe) = (ins.enc == Enc::Mubuf && bits(ins.w0, 16, 1) != 0, bits(ins.w1, 23, 1) != 0);
+    let load = name.contains("_load_");
+    if (lds || tfe) && !load {
+        tr.warn(format!("{:#x}: {name} with lds/tfe unsupported", ins.pc));
+    }
+    if lds && load {
+        return buffer_load_lds(tr, ins);
+    }
+    buffer_access(tr, ins, r, name)?;
+    // TFE: one more VGPR after the data holds the fetch's status; buffers are never sparse
+    // here, so it is 0 (no fault).
+    if tfe && load {
+        if let Some(n) = buffer_load_vgprs(name) {
+            let z = tr.u(0);
+            tr.set_vreg(ins.vdst() as u32 + n, z)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn load_dwords_for_test(name: &str) -> Option<u32> {
+    buffer_load_vgprs(name)
+}
+
+/// Data VGPRs a buffer load writes (without TFE's status VGPR).
+fn buffer_load_vgprs(name: &str) -> Option<u32> {
+    let n = name.trim_start_matches('t');
+    Some(if let Some(c) = n.strip_prefix("buffer_load_format_d16_") {
+        match c {
+            "x" | "xy" | "hi_x" => 1,
+            "xyz" | "xyzw" => 2,
+            _ => return None,
+        }
+    } else if let Some(c) = n.strip_prefix("buffer_load_format_") {
+        c.len() as u32
+    } else if let Some(c) = n.strip_prefix("buffer_load_dword") {
+        match c {
+            "" => 1,
+            "x2" => 2,
+            "x3" => 3,
+            "x4" => 4,
+            _ => return None,
+        }
+    } else if n.starts_with("buffer_load_") {
+        1 // ubyte, sbyte, ushort, sshort and their d16 forms
+    } else {
+        return None;
+    })
+}
+
+/// A buffer load with LDS set: each lane's dword goes to LDS at M0 + the instruction offset +
+/// lane * 4 (AMD's RDNA2 ISA reference, buffer loads to LDS), not to VGPRs. Loaded through the
+/// usual path into the VDATA register, which is then restored.
+fn buffer_load_lds(tr: &mut T, ins: &Inst) -> R<()> {
+    let name = ins.name().unwrap_or("");
+    let Some(lds) = tr.lds else {
+        tr.warn(format!("{:#x}: {name} to LDS without LDS", ins.pc));
+        return Ok(());
+    };
+    let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
+    let u = tr.t.u32;
+    let vd = ins.vdst() as u32;
+    let saved = tr.vreg(vd)?;
+    buffer_access(tr, ins, r, name)?;
+    let val = tr.vreg(vd)?;
+    tr.set_vreg_raw(vd, saved)?;
+    tr.lds_order(ins.pc, true)?;
+    let m0 = tr.sreg(crate::OP_M0 as u32)?;
+    let lane = tr.lane()?;
+    let k4 = tr.u(4);
+    let t = e(tr.b.i_mul(u, None, lane, k4))?;
+    let off = tr.u(ins.buf_offset());
+    let a = e(tr.b.i_add(u, None, m0, off))?;
+    let a = e(tr.b.i_add(u, None, a, t))?;
+    let two = tr.u(2);
+    let i = e(tr.b.shift_right_logical(u, None, a, two))?;
+    let p_wg = tr.b.type_pointer(None, StorageClass::Workgroup, u);
+    let p = e(tr.b.access_chain(p_wg, None, lds, [i]))?;
+    let act = tr.active()?;
+    tr.guarded(act, &mut |tr| ok(tr.b.store(p, val, None, [])))
+}
+
+fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<()> {
     let var = tr.buffers[&r];
     if gpu_resolved(tr, r) {
         let v = rt_vsharp(tr, r, ins.buf_srsrc() as u32)?;
@@ -3255,6 +3342,73 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             Ok(())
         }
         n if n.starts_with("image_sample") || n.starts_with("image_gather4") || n == "image_get_lod" => sample(tr, ins, name, image, img_ty, si, idim, rdim, depth, res_ty, &write_result),
+        n if n.starts_with("image_atomic_") => {
+            // Data in vdata (cmpswap: the new value, then the compare value); with GLC the texel's
+            // value before the operation comes back in vdata. Through a texel pointer on the
+            // storage image, declared R32 (`atomic_res` in `translate`).
+            let op = &n["image_atomic_".len()..];
+            if !storage {
+                return Err(format!("{:#x}: {name} on a non-storage image", ins.pc));
+            }
+            let mut cs = Vec::new();
+            for _ in 0..coord_count(idim) {
+                let v = ad.take_int(tr, a16)?;
+                cs.push(tr.to_i(v)?);
+            }
+            let coord = int_coord(tr, idim, rdim, cs)?;
+            let ptr_img = if mips {
+                let z = tr.u(0);
+                let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+                e(tr.b.access_chain(pt, None, var, [z]))?
+            } else {
+                var
+            };
+            let v_raw = tr.vreg(vd)?;
+            let c_raw = if matches!(op, "cmpswap" | "fcmpswap") { Some(tr.vreg(vd + 1)?) } else { None };
+            let glc = ins.glc();
+            let act = tr.active()?;
+            let act = not_helper(tr, act)?;
+            let op = op.to_string();
+            let name = name.to_string();
+            tr.guarded(act, &mut |tr| {
+                let pt = tr.b.type_pointer(None, StorageClass::Image, comp_ty);
+                let zero = tr.u(0);
+                let p = e(tr.b.image_texel_pointer(pt, None, ptr_img, coord, zero))?;
+                let old = match class {
+                    NumClass::Uint => match atomic_op(tr, &op, p, spirv::Scope::Device, v_raw, c_raw)? {
+                        Some(o) => Some(o),
+                        None => atomic_emulated(tr, &op, p, v_raw)?,
+                    },
+                    NumClass::Sint => {
+                        let i = tr.t.i32;
+                        let v = e(tr.b.bitcast(i, None, v_raw))?;
+                        let c = match c_raw {
+                            Some(c) => Some(e(tr.b.bitcast(i, None, c))?),
+                            None => None,
+                        };
+                        match atomic_op_ty(tr, i, &op, p, spirv::Scope::Device, v, c)? {
+                            Some(o) => Some(e(tr.b.bitcast(u, None, o))?),
+                            None => None,
+                        }
+                    }
+                    // Float texels: exchange only (core SPIR-V on a float pointer).
+                    NumClass::Float if op == "swap" => {
+                        let scope = tr.u(spirv::Scope::Device as u32);
+                        let sem = tr.u(0);
+                        let v = e(tr.b.bitcast(f, None, v_raw))?;
+                        let o = e(tr.b.atomic_exchange(f, None, p, scope, sem, v))?;
+                        Some(e(tr.b.bitcast(u, None, o))?)
+                    }
+                    NumClass::Float => None,
+                };
+                match old {
+                    Some(old) if glc => tr.set_vreg_raw(vd, old)?,
+                    Some(_) => {}
+                    None => tr.warn(format!("{:#x}: unsupported {name} on a {class:?} image", ins.pc)),
+                }
+                Ok(())
+            })
+        }
         _ => {
             tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
             Ok(())

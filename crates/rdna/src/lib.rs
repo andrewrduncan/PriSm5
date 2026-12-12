@@ -664,30 +664,37 @@ pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
     Ok(inst)
 }
 
-/// Decodes a whole program (stops after s_endpgm at top level of straight-line
-/// code is reached and no branch targets lie beyond it).
+/// Decodes a whole program: up to the first program end (`s_endpgm` and its saved / ordered
+/// forms, `s_code_end`) that no branch reaches past. Words that are no instruction after an
+/// unconditional transfer (`s_branch`, `s_setpc_b64`) past every branch target are data (jump
+/// tables, constants placed after a function's return) and end it too. Relative calls
+/// (`s_call_b64`) count as branch targets, so their callees are decoded.
 pub fn decode_program(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
-    let mut out = Vec::new();
+    let mut out: Vec<Inst> = Vec::new();
     let mut i = 0usize;
     let mut max_target = 0usize;
     while i < code.len() {
-        let inst = decode(code, i)?;
+        let inst = match decode(code, i) {
+            Ok(inst) => inst,
+            Err(_) if i > max_target && out.last().is_some_and(|l| matches!(l.name(), Some("s_branch" | "s_setpc_b64"))) => break,
+            Err(e) => return Err(e),
+        };
         i += inst.len as usize;
-        if inst.enc == Enc::Sopp {
-            if let Some(n) = inst.name() {
-                if n.starts_with("s_branch") || n.starts_with("s_cbranch") {
-                    let t = (i as i64 + (inst.simm16() as i16) as i64) as usize;
-                    max_target = max_target.max(t);
-                }
-                let end = n == "s_endpgm";
-                out.push(inst);
-                if end && i > max_target {
-                    break;
-                }
-                continue;
-            }
+        let name = inst.name();
+        let branch = match (inst.enc, name) {
+            (Enc::Sopp, Some(n)) => n.starts_with("s_branch") || n.starts_with("s_cbranch"),
+            (Enc::Sopk, Some("s_call_b64")) => true,
+            _ => false,
+        };
+        if branch {
+            let t = (i as i64 + (inst.simm16() as i16) as i64) as usize;
+            max_target = max_target.max(t);
         }
+        let end = inst.enc == Enc::Sopp && matches!(name, Some("s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end"));
         out.push(inst);
+        if end && i > max_target {
+            break;
+        }
     }
     Ok(out)
 }
@@ -954,5 +961,22 @@ mod name_tests {
             }
         }
         assert_eq!(names()[Enc::Sopp as usize][1], name_searched(Enc::Sopp, 1));
+    }
+
+    /// Program ends: data after a return (`s_setpc_b64`) past every branch target ends the
+    /// program instead of failing ("unknown encoding"); a relative call's callee is decoded;
+    /// the other s_endpgm forms end it.
+    #[test]
+    fn program_ends() {
+        // s_call_b64 s[2:3], +1 ; s_endpgm ; callee: s_setpc_b64 s[2:3] ; data
+        let words = [0xBB02_0001, 0xBF81_0000, 0xBE80_2002, 0xFFFF_FFFF, 0x1234_5678];
+        let p = decode_program(&words).unwrap();
+        let names: Vec<_> = p.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names, ["s_call_b64", "s_endpgm", "s_setpc_b64"]);
+        // s_endpgm_ordered_ps_done ; data
+        let p = decode_program(&[0xBF9E_0000, 0xFFFF_FFFF]).unwrap();
+        assert_eq!(p.len(), 1);
+        // Data inside the branch range is still an error.
+        assert!(decode_program(&[0xBF82_0001, 0xFFFF_FFFF, 0xBF81_0000]).is_err());
     }
 }
