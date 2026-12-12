@@ -5913,9 +5913,9 @@ impl Images {
         Ok((t.base, size))
     }
 
-    /// Uploads a 3D texture (one mip, thick standard swizzle).
+    /// Uploads a 3D texture (one mip, thick standard swizzle or linear).
     fn upload_3d(&mut self, image: hal::Image, key: ImageKey, t: &Tsharp, first: bool) -> Result<(u64, u64), String> {
-        if !tiling::is_thick_3d(t.sw_mode) || key.levels > 1 || is_block(t.format) {
+        if !(tiling::is_thick_3d(t.sw_mode) || t.sw_mode == 0) || key.levels > 1 || is_block(t.format) {
             return Err(format!("3D texture layout not implemented (swizzle mode {}, {} mips)", t.sw_mode, key.levels));
         }
         let el = elem_log2(t.format).ok_or("unknown element size")?;

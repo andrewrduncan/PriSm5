@@ -124,6 +124,9 @@ pub struct Layout3d {
 
 /// Single-mip thick 3D layout (standard swizzles), or None.
 pub fn layout_3d(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32) -> Option<Layout3d> {
+    if sw == 0 {
+        return Some(linear_3d(elem_log2, width, height, depth));
+    }
     let block_log2 = block_log2(sw)?;
     let table = pattern_table_3d(sw)?;
     let index = if is_xor(sw) { pipes_log2() * 5 + elem_log2 } else { elem_log2 } as usize;
@@ -161,6 +164,22 @@ pub fn layout_3d(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32) -
         ys,
         zs,
     })
+}
+
+/// SW_LINEAR volumes: rows with a 256-byte-aligned pitch, slices one after another (no height
+/// padding). As blocks of one 256-byte row piece, one row and one slice deep.
+fn linear_3d(elem_log2: u32, width: u32, height: u32, depth: u32) -> Layout3d {
+    let block_log2 = 8u32;
+    let e = elem_log2.min(block_log2);
+    let mut p = [0u64; 20];
+    for i in e..block_log2 {
+        p[i as usize] = 1u64 << (i - e);
+    }
+    let bw = 1u32 << (block_log2 - e);
+    let (width, height, depth) = (width.max(1), height.max(1), depth.max(1));
+    let pitch = width.next_multiple_of(bw);
+    let xs = (0..pitch).map(|x| field_offset(&p, block_log2, 0, x)).collect();
+    Layout3d { elem_log2, width, height, depth, block_w: bw, block_h: 1, block_d: 1, block_log2, pitch, padded_height: height, padded_depth: depth, p, xs, ys: vec![0; height as usize], zs: vec![0; depth as usize] }
 }
 
 impl Layout3d {
@@ -652,7 +671,7 @@ mod tests {
     fn fast_detile_3d_matches_offsets() {
         // Thick swizzle modes, element sizes and odd sizes: the table-driven
         // slice detiler against the per-element offsets.
-        for sw in [5u32, 9, 17, 21, 25] {
+        for sw in [0u32, 5, 9, 17, 21, 25] {
             for el in 0..5u32 {
                 for (w, h, d) in [(64u32, 32u32, 16u32), (100, 70, 9), (256, 64, 40), (33, 17, 5)] {
                     let Some(l) = layout_3d(sw, el, w, h, d) else { continue };
@@ -731,7 +750,7 @@ mod tests {
     fn gpu_masks_match_cpu_3d() {
         let parity = |v: u32| v.count_ones() & 1;
         let mut covered = 0;
-        for sw in [5u32, 9, 17, 21, 25] {
+        for sw in [0u32, 5, 9, 17, 21, 25] {
             for el in 0..5u32 {
                 for &(w, h, d) in &[(37u32, 29u32, 19u32), (64, 64, 40), (214, 120, 72), (8, 8, 8)] {
                     let Some(l) = layout_3d(sw, el, w, h, d) else { continue };
