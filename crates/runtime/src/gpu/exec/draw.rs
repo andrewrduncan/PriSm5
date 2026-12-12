@@ -1621,6 +1621,9 @@ struct AsyncGfx {
     failed: std::collections::HashSet<u64>,
     jobs: std::collections::VecDeque<GfxJob>,
     ahead: std::collections::VecDeque<GfxJob>,
+    /// Keys whose stored pipeline passed what was left of the inline budget and is made by an
+    /// inline helper (`inline_make`): also pending.
+    inline_late: std::collections::HashSet<u64>,
 }
 
 struct GfxJob {
@@ -1640,6 +1643,11 @@ static ASYNC_GFX: parking_lot::Mutex<Option<AsyncGfx>> = parking_lot::Mutex::new
 pub fn async_gfx_idle() -> bool {
     ASYNC_GFX.lock().as_ref().is_none_or(|s| s.pending.is_empty() && s.jobs.is_empty() && s.ahead.is_empty())
 }
+/// Whether a key's stored pipeline passed the inline budget and is still being made (its draws
+/// left out, not waiting for it again, `inline_make`).
+fn inline_late(hkey: u64) -> bool {
+    ASYNC_GFX.lock().as_ref().is_some_and(|s| s.inline_late.contains(&hkey))
+}
 static ASYNC_GFX_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static ASYNC_GFX_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// [draws left out, pipelines queued, of them from the store, made, their
@@ -1654,9 +1662,10 @@ pub static ASYNC_GFX_WAITED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// The time first draws spent making stored graphics pipelines themselves this frame
 /// (`tune async_gfx_inline`): (frame, ns spent, ns reserved by creations under way); and
-/// [pipelines made so, their ns, stored ones left out once the frame's budget was spent].
+/// [pipelines made so, their ns, stored ones left out once the frame's budget was spent, those
+/// whose one creation passed what was left of it and went on in the background].
 static INLINE_SPENT: parking_lot::Mutex<(u64, u64, u64)> = parking_lot::Mutex::new((u64::MAX, 0, 0));
-pub static INLINE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub static INLINE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// What one inline creation is expected to cost (the mean so far, 1 ms before any): reserved
 /// before it starts, so that the parallel threads' first draws together keep to the budget
@@ -1667,10 +1676,10 @@ fn inline_estimate() -> u64 {
     if n == 0 { 1_000_000 } else { (INLINE_STATS[1].load(Ordering::Relaxed) / n).max(100_000) }
 }
 
-/// Whether a draw makes a stored pipeline itself (within the frame's budget): Some(the ns
-/// reserved for it, `inline_spent` settles them) when it does. The frame's first such
-/// draw always does.
-fn inline_ok(frame: u64) -> Option<u64> {
+/// Whether a draw makes a stored pipeline itself (within the frame's budget): Some((the ns
+/// reserved for it, `inline_spent` settles them; the ns it may wait for it, the budget left
+/// before it, `inline_make`)) when it does. The frame's first such draw always does.
+fn inline_ok(frame: u64) -> Option<(u64, u64)> {
     let budget_ms = super::super::tune::async_gfx_inline();
     if budget_ms == 0 {
         return None;
@@ -1681,11 +1690,129 @@ fn inline_ok(frame: u64) -> Option<u64> {
         *g = (frame, 0, 0);
     }
     let used = g.1 + g.2;
-    if used != 0 && used + est > budget_ms * 1_000_000 {
+    let budget = budget_ms * 1_000_000;
+    if used != 0 && used + est > budget {
         return None;
     }
     g.2 += est;
-    Some(est)
+    Some((est, budget.saturating_sub(used).max(est)))
+}
+
+/// A stored pipeline a draw has made by the inline helpers (`inline_make`): its result, and
+/// whether the draw stopped waiting for it (its key then pending in `ASYNC_GFX` until made, its
+/// draws left out meanwhile, as the background workers' are). Locked after `ASYNC_GFX`.
+struct InlineSlot {
+    state: parking_lot::Mutex<(Option<Result<Pipe, String>>, bool)>,
+    cv: parking_lot::Condvar,
+}
+
+static INLINE_JOBS: parking_lot::Mutex<std::collections::VecDeque<(GfxJob, std::sync::Arc<InlineSlot>)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+static INLINE_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+static INLINE_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The inline helpers: as many as draws may make stored pipelines at once (the parallel
+/// recording threads' first draws).
+const INLINE_HELPERS_MAX: usize = 4;
+
+/// Makes a stored pipeline for a draw within the time it may wait (`inline_ok`): Ok(Some) when
+/// made in time; Ok(None) when one creation alone would pass the frame's budget (a stored binary
+/// the driver takes long over: 75 ms once, 2026-12-12), the draw then left out while the
+/// creation goes on in the background. The creation runs on a helper thread, since a
+/// creation under way cannot be stopped.
+fn inline_make(job: GfxJob, wait_ns: u64) -> Result<Option<Pipe>, String> {
+    let (hkey, vs_addr) = (job.hkey, job.vs.1);
+    let slot = std::sync::Arc::new(InlineSlot { state: parking_lot::Mutex::new((None, false)), cv: parking_lot::Condvar::new() });
+    INLINE_JOBS.lock().push_back((job, slot.clone()));
+    while INLINE_HELPERS.load(Ordering::Acquire) < INLINE_HELPERS_MAX {
+        let n = INLINE_HELPERS.fetch_add(1, Ordering::AcqRel);
+        if n >= INLINE_HELPERS_MAX {
+            INLINE_HELPERS.fetch_sub(1, Ordering::AcqRel);
+            break;
+        }
+        let name = format!("gpu-gfxinline{n}");
+        let r = crate::thread::spawn_host(
+            &name.clone(),
+            8 << 20,
+            Box::new(move || {
+                crate::log::set_thread_name(&name);
+                crate::exception::arm_watch_current_thread(false);
+                inline_helper();
+            }),
+        );
+        if let Err(e) = r {
+            INLINE_HELPERS.fetch_sub(1, Ordering::AcqRel);
+            if n == 0 {
+                // (No helper at all: the draw makes it itself, as before.)
+                crate::warn!("gpu: no inline graphics pipeline helper ({e})");
+                let job = INLINE_JOBS.lock().pop_back().map(|(j, _)| j);
+                return match job {
+                    Some(j) => gfx_pipe_with(&j.key, j.hkey, (&*j.vs.0, j.vs.1), j.ps.as_ref().map(|p| (&*p.0, p.1)), j.push_mode, &std::cell::Cell::new(false)).map(Some),
+                    None => Ok(None),
+                };
+            }
+            break;
+        }
+    }
+    INLINE_CV.notify_one();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_nanos(wait_ns);
+    {
+        let mut st = slot.state.lock();
+        while st.0.is_none() {
+            if slot.cv.wait_until(&mut st, deadline).timed_out() {
+                break;
+            }
+        }
+        if let Some(r) = st.0.take() {
+            return r.map(Some);
+        }
+    }
+    // Not made in time: pending (its draws left out) until the helper makes it. (`ASYNC_GFX`
+    // first, as the helper locks them: made meanwhile, it is taken.)
+    let mut g = ASYNC_GFX.lock();
+    let mut st = slot.state.lock();
+    if let Some(r) = st.0.take() {
+        return r.map(Some);
+    }
+    st.1 = true;
+    let a = g.get_or_insert_with(AsyncGfx::default);
+    a.pending.insert(hkey);
+    a.inline_late.insert(hkey);
+    INLINE_STATS[3].fetch_add(1, Ordering::Relaxed);
+    if compile_trace() {
+        crate::info!("first use: vs {vs_addr:#x} key {hkey:#x}: its stored pipeline not made within {} ms, left to the background", wait_ns / 1_000_000);
+    }
+    Ok(None)
+}
+
+fn inline_helper() {
+    loop {
+        let (job, slot) = {
+            let mut g = INLINE_JOBS.lock();
+            loop {
+                if let Some(j) = g.pop_front() {
+                    break j;
+                }
+                INLINE_CV.wait(&mut g);
+            }
+        };
+        let created = std::cell::Cell::new(false);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gfx_pipe_with(&job.key, job.hkey, (&*job.vs.0, job.vs.1), job.ps.as_ref().map(|p| (&*p.0, p.1)), job.push_mode, &created))).unwrap_or_else(|_| Err("pipeline creation panicked".to_string()));
+        let mut g = ASYNC_GFX.lock();
+        let mut st = slot.state.lock();
+        if st.1 {
+            // (The draw stopped waiting: its key leaves the pending ones; a failure makes later
+            // draws make it themselves and report the error, as a background worker's does.)
+            let a = g.get_or_insert_with(AsyncGfx::default);
+            a.pending.remove(&job.hkey);
+            a.inline_late.remove(&job.hkey);
+            if let Err(e) = &r {
+                a.failed.insert(job.hkey);
+                crate::warn!("gpu: stored graphics pipeline for vs {:#x} failed in the background ({e}); its draws make it themselves", job.vs.1);
+            }
+        } else {
+            st.0 = Some(r);
+            slot.cv.notify_all();
+        }
+    }
 }
 
 fn inline_spent(frame: u64, reserved: u64, ns: u64) {
@@ -1754,17 +1881,6 @@ fn async_gfx_queue(key: &GfxKey, hkey: u64, vs: &Prepared, ps: Option<&Prepared>
     }
     ASYNC_GFX_STATS[0].fetch_add(1, Ordering::Relaxed);
     true
-}
-
-thread_local! {
-    /// This draw makes a stored pipeline itself (`inline_ok`): the ns reserved for it; its
-    /// time goes to the budget.
-    static INLINE_MARK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// Sets this thread's inline mark (Some: the ns reserved), or takes it (None: returns and clears it).
-fn inline_mark(on: Option<u64>) -> Option<u64> {
-    INLINE_MARK.with(|m| if on.is_some() { m.set(on); on } else { m.take() })
 }
 
 fn ensure_async_gfx_workers() {
@@ -3467,6 +3583,8 @@ impl Exec {
                         // one that draws wrote in 3 of the 4 frames before (a
                         // target drawn once, as a texture the title renders
                         // for later frames, waits).
+                        // (A stored pipeline the inline helpers made within the budget.)
+                        let mut inline_made: Option<Pipe> = None;
                         if super::super::tune::async_gfx() != 0 {
                             let per_frame = |t: &Target| t.used.drawn_before(frame) >= 3;
                             let why = if mem_writes {
@@ -3485,7 +3603,7 @@ impl Exec {
                             // A pipeline the store holds is made here within the frame's
                             // budget (milliseconds; an object left out is missing from the
                             // frame).
-                            let stored_inline = if why.is_none() && crate::gpu::pcache::stored_cheap('g', hkey) {
+                            let stored_inline = if why.is_none() && crate::gpu::pcache::stored_cheap('g', hkey) && !inline_late(hkey) {
                                 let r = inline_ok(frame as u64);
                                 if r.is_none() {
                                     INLINE_STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -3496,7 +3614,24 @@ impl Exec {
                             };
                             match why {
                                 None if stored_inline.is_some() => {
-                                    inline_mark(stored_inline);
+                                    let (reserved, wait_ns) = stored_inline.unwrap();
+                                    let t = std::time::Instant::now();
+                                    let job = GfxJob { key, hkey, vs: (vs.tr.0.clone(), vs.addr), ps: ps.as_ref().map(|p| (p.tr.0.clone(), p.addr)), push_mode, stored: true, queued: t };
+                                    let r = inline_make(job, wait_ns);
+                                    inline_spent(frame as u64, reserved, t.elapsed().as_nanos() as u64);
+                                    match r? {
+                                        Some(p) => inline_made = Some(p),
+                                        None => {
+                                            ASYNC_GFX_STATS[0].fetch_add(1, Ordering::Relaxed);
+                                            if lod_measure {
+                                                if let Some(p) = &ps {
+                                                    super::super::lodstats::carry(&p.resources);
+                                                }
+                                                ASYNC_GFX_WAITED[3].fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            return Ok(false);
+                                        }
+                                    }
                                 }
                                 None => {
                                     if async_gfx_submit(&key, hkey, &vs, ps.as_ref(), push_mode) {
@@ -3525,13 +3660,11 @@ impl Exec {
                             }
                         }
                         let t = std::time::Instant::now();
-                        let created = std::cell::Cell::new(false);
-                        let p = gfx_pipe_with(&key, hkey, (&**vs.tr, vs.addr), ps.as_ref().map(|p| (&**p.tr, p.addr)), push_mode, &created)?;
-                        // (On an error the mark stays set: this thread's next first use is charged
-                        // to the budget. Left as trained: the profile of this function, 2026-11-14.)
-                        if let Some(reserved) = inline_mark(None) {
-                            inline_spent(frame as u64, reserved, t.elapsed().as_nanos() as u64);
-                        }
+                        let created = std::cell::Cell::new(inline_made.is_some());
+                        let p = match inline_made {
+                            Some(p) => p,
+                            None => gfx_pipe_with(&key, hkey, (&**vs.tr, vs.addr), ps.as_ref().map(|p| (&**p.tr, p.addr)), push_mode, &created)?,
+                        };
                         if compile_trace() {
                             crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x} after {} ms{}", vs.addr, t.elapsed().as_millis(), if created.get() { "" } else { " (made by another thread)" });
                             if let Some(d) = ahead_gfx_diff(&key, &vs, ps.as_ref()) {

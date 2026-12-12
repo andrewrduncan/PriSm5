@@ -1074,11 +1074,13 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     // a spec equal to a guess is made once, the store then holds it).
     let (learned, recipes) = super::precompile::learned_work();
     let guessed = progs.len();
-    // (Keys specialized to one buffer format: their dispatches run the run-time variant, which
-    // the guesses above make, while the specialized one is made in the background at its first
-    // use (`shaders::fmt_line`), so the preparation leaves them out unless `DS_FMT_PREPARE=1`:
-    // ~2,870 of the list, docs/SHADERS.md P2.)
-    let keep_fmt = std::env::var("DS_FMT_PREPARE").ok().as_deref() == Some("1");
+    // (Keys specialized to one buffer format: prepared too. Left out until 2026-12-12 (their
+    // dispatches run the run-time variant while the specialized one is made at its first use),
+    // but a session's start makes every learned spec of the objects the title creates, these
+    // among them (`precompile::run`): a prepared Demon's Souls home's walk still compiled 2,793
+    // compute pipelines from source, 250 s of the precompile threads beside the game, all but a
+    // few of them these. `DS_FMT_PREPARE=0` leaves them out again.)
+    let keep_fmt = std::env::var("DS_FMT_PREPARE").ok().as_deref() != Some("0");
     let mut fmt_left = 0usize;
     {
         let have: std::collections::HashSet<(u64, u64)> = progs.iter().map(|p| (p.0, spec_hash(&p.2))).collect();
