@@ -9346,7 +9346,7 @@ impl Images {
                 _ => hal::CompareOp::Never,
             }),
             min_lod,
-            max_lod: if mip == 0 { min_lod + 0.25 } else { max_lod.max(min_lod) },
+            max_lod: if mip == 0 || mip0_only() { min_lod + 0.25 } else { max_lod.max(min_lod) },
             border,
         };
         let v = <hal::B as hal::Backend>::create_sampler(&desc)?;
@@ -9591,4 +9591,11 @@ mod htile_tests {
         w[9] = 0xffff_ffff;
         assert_eq!(super::uniform_htile(&w), None);
     }
+}
+
+/// `DS_MIP0_ONLY=1` (diagnosis): every sampler reads mip 0 only (separates a wrong mip chain or
+/// mip tail from a wrong top level).
+fn mip0_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MIP0_ONLY").ok().as_deref() == Some("1"))
 }
