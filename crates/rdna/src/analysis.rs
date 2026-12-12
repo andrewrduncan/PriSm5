@@ -399,6 +399,9 @@ struct State {
     /// SCC as the comparison of an expression with a constant (`s_cmp_*`), for
     /// `s_cselect_b32`; None when unknown.
     scc: Option<(CmpOp, Expr, u32)>,
+    /// Lane masks (compare results) are SGPR pairs: false only for a program that
+    /// writes EXEC with 32-bit operations alone (wave32, see `wave32_by_code`).
+    mask_pairs: bool,
 }
 
 impl State {
@@ -569,7 +572,7 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, mask_pairs: !wave32_by_code(code) };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -690,6 +693,30 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
         }
     }
     plan
+}
+
+/// A program that writes EXEC only with 32-bit scalar operations (`s_mov_b32 exec_lo`,
+/// `s_and_saveexec_b32`, ...) and never with 64-bit ones runs in wave32, where a compare's lane
+/// mask is one SGPR. Then a compare into s13 leaves s14 (often half of a descriptor table pointer)
+/// alone. A program with no EXEC writes, or with both widths, keeps the pair (the safe reading:
+/// a value lost, never a stale one kept).
+fn wave32_by_code(code: &[Inst]) -> bool {
+    let (mut w32, mut w64) = (false, false);
+    for ins in code {
+        if !matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk) {
+            continue;
+        }
+        let name = ins.base_name().unwrap_or("");
+        let wide = name.ends_with("_b64") || name.ends_with("_i64") || name.ends_with("_u64");
+        if name.contains("saveexec") || ins.sdst() == crate::OP_EXEC_LO {
+            if wide {
+                w64 = true;
+            } else {
+                w32 = true;
+            }
+        }
+    }
+    w32 && !w64
 }
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
@@ -1032,11 +1059,15 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                 // EXEC only).
                 let d = if name.starts_with("v_cmpx_") { crate::OP_EXEC_LO } else { ins.vdst() };
                 st.set(d, Prov::Unknown);
-                st.set(d + 1, Prov::Unknown);
+                if st.mask_pairs {
+                    st.set(d + 1, Prov::Unknown);
+                }
             } else if ins.is_vop3b() {
                 let d = ins.vop3_sdst();
                 st.set(d, Prov::Unknown);
-                st.set(d + 1, Prov::Unknown);
+                if st.mask_pairs {
+                    st.set(d + 1, Prov::Unknown);
+                }
             } else if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
                 st.set(ins.vdst(), Prov::Unknown);
             }
@@ -1046,7 +1077,9 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
             // table pointer across it).
             let d = if name.starts_with("v_cmpx_") { crate::OP_EXEC_LO } else { ins.sdwa_sdst().unwrap_or(crate::OP_VCC_LO) };
             st.set(d, Prov::Unknown);
-            st.set(d + 1, Prov::Unknown);
+            if st.mask_pairs {
+                st.set(d + 1, Prov::Unknown);
+            }
         }
         Enc::Global if ins.flat_saddr() != crate::OP_NULL => {
             let sa = ins.flat_saddr();
@@ -1108,6 +1141,26 @@ mod tests {
         // It reads the dword at 0x10: the binding needs 0x14 bytes of the base.
         assert_eq!(gpu.resources[r].extent, Some(0x14));
         assert!(!gpu.inst_load.contains_key(&code[1].pc));
+    }
+
+    /// A compare into s1 in a wave32 program writes s1 alone: the table pointer in s[2:3] stays
+    /// known and the V# read through it resolves. In wave64 the mask is the pair s[1:2].
+    #[test]
+    fn wave32_compare_masks_are_one_sgpr() {
+        // s_and_saveexec_b32 s10, vcc_lo (or _b64); v_cmp_eq_u32_e64 s1, v0, v1;
+        // s_load_dwordx4 s[4:7], s[2:3], 0x0; s_waitcnt lgkmcnt(0);
+        // buffer_load_dword v1, v0, s[4:7], 0 offen; s_endpgm
+        let program = |saveexec: u32| [saveexec, 0xd4c20001, 0x00020300, 0xf4080101, 0xfa000000, 0xbf8cc07f, 0xe0301000, 0x80010100, 0xbf810000];
+        let w32 = crate::decode_program(&program(0xbe8a3c6a)).unwrap();
+        assert_eq!(w32[0].name(), Some("s_and_saveexec_b32"));
+        assert_eq!(w32[1].name(), Some("v_cmp_eq_u32"));
+        let plan = analyze(&w32, 4, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let buf = plan.resources.iter().find(|r| r.kind == ResKind::Buffer).unwrap();
+        assert_eq!(buf.dwords[0], Prov::Mem(Ptr::User(2), 0));
+        let w64 = crate::decode_program(&program(0xbe8a246a)).unwrap();
+        assert_eq!(w64[0].name(), Some("s_and_saveexec_b64"));
+        assert!(!analyze(&w64, 4, 0).errors.is_empty());
     }
 
     /// Opcode of `name` in one of the decoder's tables (test encoding).
