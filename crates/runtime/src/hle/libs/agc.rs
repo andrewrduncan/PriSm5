@@ -57,7 +57,7 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
                 return 0;
             }
             let reserved = rd32(buf + cb::RESERVED_DW) as u64;
-            out_of_space_census(buf, n);
+            out_of_space_census(buf, n, &format!("out of space for {n} dwords"));
             let ok = crate::hle::call_guest(callback, &[buf, n as u64 + reserved, rd64(buf + cb::USER_DATA)]) & 0xFF != 0;
             if !ok || (n as u64) > avail(buf) {
                 crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");
@@ -66,16 +66,38 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
         }
         let p = rd64(buf + cb::CURSOR_UP);
         wr64(buf + cb::CURSOR_UP, p + n as u64 * 4);
+        nearly_full(buf);
         p
     }
+}
+
+/// A command buffer past 80% of its space for the first time (the first 8 buffers): the
+/// same census as out of space, so what fills a title's fixed-size buffers shows before a
+/// grow callback that cannot grow them runs.
+fn nearly_full(buf: u64) {
+    let (bottom, top, up, down) = unsafe { (rd64(buf + cb::BOTTOM), rd64(buf + cb::TOP), rd64(buf + cb::CURSOR_UP), rd64(buf + cb::CURSOR_DOWN)) };
+    let size = top.wrapping_sub(bottom);
+    let used = up.wrapping_sub(bottom).saturating_add(top.wrapping_sub(down));
+    if size == 0 || size > 1 << 32 || used * 5 < size * 4 {
+        return;
+    }
+    static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut s = SEEN.lock().unwrap();
+        if s.len() >= 8 || s.contains(&buf) {
+            return;
+        }
+        s.push(buf);
+    }
+    out_of_space_census(buf, 0, "past 80% full");
 }
 
 /// What filled a command buffer whose grow callback is about to run (the first 8 times): its
 /// size, the dwords below the upward cursor by packet opcode (and by private operation for
 /// this runtime's own NOP packets), and the dwords the title took from the top.
-fn out_of_space_census(buf: u64, n: u32) {
+fn out_of_space_census(buf: u64, n: u32, why: &str) {
     static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 8 {
+    if n > 0 && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 8 {
         return;
     }
     let (bottom, top, up, down) = unsafe { (rd64(buf + cb::BOTTOM), rd64(buf + cb::TOP), rd64(buf + cb::CURSOR_UP), rd64(buf + cb::CURSOR_DOWN)) };
@@ -107,7 +129,7 @@ fn out_of_space_census(buf: u64, n: u32) {
     v.sort_by(|x, y| y.1.1.cmp(&x.1.1));
     let list: Vec<String> = v.iter().take(24).map(|(k, (c, d))| format!("{k}: {c} packets {d} dw")).collect();
     crate::error!(
-        "agc: command buffer {buf:#x} out of space for {n} dwords: {} dw total, {} dw written up, {} dw taken from the top, {} unparsed words; by packet: {}; by {}",
+        "agc: command buffer {buf:#x} {why}: {} dw total, {} dw written up, {} dw taken from the top, {} unparsed words; by packet: {}; by {}",
         (top.wrapping_sub(bottom)) / 4,
         (up.wrapping_sub(bottom)) / 4,
         (top.wrapping_sub(down)) / 4,
