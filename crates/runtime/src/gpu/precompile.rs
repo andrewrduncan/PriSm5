@@ -1437,7 +1437,7 @@ fn format_stage(s: &StageSeen) -> String {
     if s.mrt.iter().any(|m| m.swizzle != 0) {
         mrt.extend(s.mrt.iter().map(|m| m.swizzle.to_string()));
     }
-    let inputs = s.ps_inputs.iter().map(|i| format!("p{}/{}/{}", i.param, i.flat as u8, i.default.unwrap_or(9)));
+    let inputs = s.ps_inputs.iter().map(|i| if i.custom { format!("p{}/{}/{}/1", i.param, i.flat as u8, i.default.unwrap_or(9)) } else { format!("p{}/{}/{}", i.param, i.flat as u8, i.default.unwrap_or(9)) });
     let mut t = vec![s.user_sgprs.to_string(), (s.wave64 as u8).to_string(), s.base_instance.map_or("-".to_string(), |b| b.to_string()), format!("{:x}", s.ps_input_addr), (s.early_tests as u8 | (s.early_ok as u8) << 1 | (s.lod_measure as u8) << 2).to_string(), format!("m{}", mrt.join("/"))];
     t.extend(inputs);
     t.extend(res_tokens(&s.resources));
@@ -1468,8 +1468,12 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
     for t in it {
         if let Some(p) = t.strip_prefix('p') {
             let v: Vec<u8> = p.split('/').map(|x| x.parse().ok()).collect::<Option<Vec<u8>>>()?;
-            let [param, flat, default] = v.as_slice() else { return None };
-            ps_inputs.push(PsInput { param: *param, flat: *flat != 0, default: (*default != 9).then_some(*default) });
+            let (param, flat, default, custom) = match v.as_slice() {
+                [p, f, d] => (*p, *f, *d, false),
+                [p, f, d, c] => (*p, *f, *d, *c != 0),
+                _ => return None,
+            };
+            ps_inputs.push(PsInput { param, flat: flat != 0, default: (default != 9).then_some(default), custom });
         } else if let Some(x) = t.strip_prefix('x') {
             pos_xform = x.parse().ok()?;
         } else {
@@ -1760,7 +1764,7 @@ mod tests {
             wave64: !ps,
             base_instance: (!ps).then_some(11),
             ps_input_addr: if ps { 0x2 } else { 0 },
-            ps_inputs: if ps { vec![PsInput { param: 0, flat: false, default: None }, PsInput { param: 3, flat: true, default: Some(2) }] } else { Vec::new() },
+            ps_inputs: if ps { vec![PsInput { param: 0, flat: false, default: None, custom: false }, PsInput { param: 3, flat: true, default: Some(2), custom: false }] } else { Vec::new() },
             mrt: std::array::from_fn(|k| MrtSpec { export_format: if ps && k < 2 { 9 } else { 0 }, class: if k == 1 { 2 } else { 0 }, swizzle: 0 }),
             early_tests: ps,
             early_ok: ps,

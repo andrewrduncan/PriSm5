@@ -1068,13 +1068,16 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
         return tr.set_vreg(ins.vdst() as u32, u);
     }
     let flat = pi.is_some_and(|p| p.flat);
+    // (v_interp_mov reads raw vertex values of flat-shaded and custom-interpolated inputs,
+    // P1 - P0 / P2 - P0 of the others.)
+    let raw = flat || pi.is_some_and(|p| p.custom);
     let loc = pi.map(|p| p.param as u32).unwrap_or(attr);
     tr.params = tr.params.max(attr + 1);
     if super::no_per_vertex() && tr.bary_io.is_none() {
         // (`NO_PER_VERTEX`: interpolated reads from the location itself, never declared flat;
         // flat reads and vertex 0's value from its flat copy, `FLAT_COPY_BASE`.)
         let mov = ins.base_name() == Some("v_interp_mov_f32");
-        let want_flat = flat || (mov && ins.intrp_vsrc() & 3 == 2);
+        let want_flat = flat || (mov && (raw || ins.intrp_vsrc() & 3 == 2));
         let copies_free = tr.spec.ps_inputs.iter().all(|i| (i.param as u32) < super::FLAT_COPY_BASE);
         let v = if want_flat && loc < super::FLAT_COPIES && copies_free {
             match tr.per_vertex_flat.get(&loc) {
@@ -1100,7 +1103,7 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
         let kc = tr.u(chan);
         let p = e(tr.b.access_chain(pf, None, v, [kc]))?;
         let x = e(tr.b.load(f, None, p, None, []))?;
-        let val = if !mov || flat {
+        let val = if !mov || raw {
             x
         } else if let (true, Some((pv, _))) = (super::pv_derivatives(), tr.bary) {
             // Inside a triangle x = P0 + i*P10 + j*P20 with (i, j) its perspective-correct
@@ -1212,7 +1215,7 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
             2 => vert(tr, 0)?,
             sel => {
                 let x = vert(tr, sel as u32 + 1)?;
-                if flat {
+                if raw {
                     x
                 } else {
                     let p0 = vert(tr, 0)?;
