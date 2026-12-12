@@ -228,6 +228,12 @@ fn headless_render() -> u64 {
     (w as u64) << 32 | h as u64
 }
 
+/// An output of `w`x`h` at the title's 2160 lines: its shape kept, the width a multiple of 8.
+fn output_at_title_lines(w: u32, h: u32) -> (u32, u32) {
+    let ow = ((2160.0 * w as f64 / h.max(1) as f64 / 8.0).round() as u32 * 8).min(7680);
+    (ow, 2160)
+}
+
 /// `lines` (at most `max_lines`) at the output's shape `ow`x`oh`, the width a multiple of 8.
 pub(crate) fn shaped_lines(lines: u32, ow: u32, oh: u32) -> (u32, u32) {
     let lines = (lines as u64).min(max_lines(ow, oh));
@@ -295,11 +301,25 @@ pub fn init() {
         let size = v.trim().split_once(['x', 'X']).and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
         match size {
             Some((w, h)) if (1920..=7680).contains(&w) && (1080..=2160).contains(&h) => {
-                OUTPUT.store((w as u64) << 32 | h as u64, Ordering::Relaxed);
-                if std::env::var("DS_OUTPUT_ASPECT").ok().as_deref() != Some("0") {
-                    ASPECT.store((w as f32 / h as f32).to_bits(), Ordering::Relaxed);
+                // (The title's 2160 lines at the asked shape, as the Aspect Ratio setting has it:
+                // the UI is drawn a canvas unit to a pixel with its elements sized for 2160 lines,
+                // so an output of fewer lines (2560x1440) drew the HUD 1.5x too big for where it
+                // sits, the emblem crossing the bars and the item diamonds overlapping,
+                // 2026-12-11. The window's size is the presenter's to fit.)
+                let (ow, oh) = output_at_title_lines(w, h);
+                if (ow, oh) == (3840, 2160) {
+                    // (The title's own: left as it is, as without the variable.)
+                    crate::warn!("DS_OUTPUT_SIZE={w}x{h}: the title's own 3840x2160 output (16:9 at the title's 2160 lines; the UI is sized for them)");
+                } else {
+                    OUTPUT.store((ow as u64) << 32 | oh as u64, Ordering::Relaxed);
+                    if std::env::var("DS_OUTPUT_ASPECT").ok().as_deref() != Some("0") {
+                        ASPECT.store((ow as f32 / oh as f32).to_bits(), Ordering::Relaxed);
+                    }
+                    if (ow, oh) != (w, h) {
+                        crate::warn!("DS_OUTPUT_SIZE={w}x{h}: output {ow}x{oh}, its shape at the title's 2160 lines (the UI is sized for them)");
+                    }
+                    crate::info!("output size {ow}x{oh} (DS_OUTPUT_SIZE, experiment): the title's 3840x2160 output, display targets and UI canvas at that size");
                 }
-                crate::info!("output size {w}x{h} (DS_OUTPUT_SIZE, experiment): the title's 3840x2160 output, display targets and UI canvas at that size");
             }
             _ => crate::warn!("DS_OUTPUT_SIZE={v}: not a size (WxH, 1920x1080 to 7680x2160); the title's own is used"),
         }
@@ -731,5 +751,16 @@ mod tests {
         assert_eq!(scaled_for(2560, 1440, 150, 3840, 2160), (3840, 2160));
         assert_eq!(scaled_for(3840, 2160, 100, 3840, 2160), (3840, 2160));
         assert_eq!(scaled_for(3840, 2160, 90, 3840, 2160), (3456, 1944));
+    }
+}
+
+#[cfg(test)]
+mod output_lines_tests {
+    /// `DS_OUTPUT_SIZE` keeps the title's 2160 lines; only the shape follows.
+    #[test]
+    fn output_keeps_the_title_lines() {
+        assert_eq!(super::output_at_title_lines(2560, 1440), (3840, 2160));
+        assert_eq!(super::output_at_title_lines(3840, 2160), (3840, 2160));
+        assert_eq!(super::output_at_title_lines(2560, 1600), (3456, 2160));
     }
 }
