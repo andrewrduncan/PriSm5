@@ -337,7 +337,7 @@ pub fn layout(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, 
     };
     let block_log2 = block_log2(sw)?;
     if sw == 0 {
-        return None; // linear: see linear_layout
+        return Some(linear(elem_log2, width, height, texel_w, texel_h, levels, &logical));
     }
     let p = pattern(sw, elem_log2)?;
     // Thin block dimensions (1 sample): width takes the extra bit.
@@ -406,6 +406,26 @@ pub fn layout(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, 
     let xs = (0..bw).map(|x| field_offset(&p, block_log2, 0, x)).collect();
     let ys = (0..bh).map(|y| field_offset(&p, block_log2, 1, y)).collect();
     Some(Layout { sw, elem_log2, block_w: bw, block_h: bh, block_log2, slice_size, mips, xs, ys })
+}
+
+/// SW_LINEAR (gfx10 addrlib): rows of a mip one after another, each row's pitch aligned to 256
+/// bytes, no height padding; the mips follow each other from mip 0 up, and the array slices each
+/// whole chain. Expressed as blocks of one 256-byte row piece (`block_w` elements by 1), so the
+/// tiled paths read it unchanged.
+fn linear(elem_log2: u32, width: u32, height: u32, texel_w: u32, texel_h: u32, levels: u32, logical: &dyn Fn(u32) -> (u32, u32, u32, u32)) -> Layout {
+    let block_log2 = 8;
+    let bw = 1u32 << (block_log2 - elem_log2.min(block_log2));
+    let mut mips = Vec::new();
+    let mut offset = 0u64;
+    for i in 0..levels.max(1) {
+        let (w, h) = (shift_ceil(width.max(1), i).max(1), shift_ceil(height.max(1), i).max(1));
+        let pitch = w.next_multiple_of(bw);
+        let (lw, lh, tw, th) = if levels > 1 { logical(i) } else { (width.max(1), height.max(1), texel_w.max(1), texel_h.max(1)) };
+        mips.push(MipLayout { width: lw, height: lh, texel_w: tw, texel_h: th, pitch, padded_height: h, offset, tail: None });
+        offset += pitch as u64 * h as u64 * (1u64 << elem_log2);
+    }
+    let xs = (0..bw).map(|x| x << elem_log2).collect();
+    Layout { sw: 0, elem_log2, block_w: bw, block_h: 1, block_log2, slice_size: offset, mips, xs, ys: vec![0] }
 }
 
 impl Layout {
@@ -558,7 +578,7 @@ mod tests {
     fn fast_detile_matches_offsets() {
         // Every swizzle mode, element size and mip (tails included), and an
         // array slice: the row detiler against the per-element offsets.
-        for sw in [1u32, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
+        for sw in [0u32, 1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
             for el in 0..5u32 {
                 for (tw, th, levels) in [(300u32, 200u32, 9u32), (1024, 512, 11), (64, 64, 7), (2048, 1024, 1)] {
                     let Some(l) = layout(sw, el, tw, th, levels, false) else { continue };
