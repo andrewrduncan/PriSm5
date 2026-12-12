@@ -103,7 +103,7 @@ fn valu_srcs(ins: &Inst) -> Vec<u16> {
 
 /// Native VOP3 instructions (`tables::VOP3`) with two sources: their third
 /// source field is unused.
-fn vop3_two_sources(name: &str) -> bool {
+pub(crate) fn vop3_two_sources(name: &str) -> bool {
     matches!(
         name,
         "v_add_f64"

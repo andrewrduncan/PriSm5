@@ -522,6 +522,16 @@ pub struct Spec {
     /// workgroup, instead of workgroup memory: for a host whose workgroup memory is smaller than
     /// the program's LDS (Metal: 32 KiB, the console up to 64 KiB).
     pub lds_device: bool,
+    /// Compute, wave64: the device runs a pipeline whose module asks for it
+    /// ([`WAVE_SUBGROUPS_MARK`]) in subgroups of 64 lanes, each subgroup a wave, and
+    /// reconverges maximally (`VK_KHR_shader_maximal_reconvergence`): the invocations a block
+    /// runs together are the lanes EXEC has on. A single wave whose lockstep comes only from
+    /// cross-lane operations in code not every lane runs then runs without it where each such
+    /// operation is exact over the invocations present ([`wave_subgroup_plan`]): steps of a
+    /// whole-wave reduction ([`crate::wavered`]), done as one subgroup reduction; DPP without
+    /// fetch-inactive and first-lane reads outside whole-wave code. The runtime sets it from
+    /// the device.
+    pub wave_sg64: bool,
     /// Diagnosis (vertex stage): (a threshold as f32 bits, the program's code hash): every
     /// vertex whose exported position is finite with |x|, |y| or |w| above the threshold counts
     /// in the debug binding's slot of the hash ([`outlier_slot`], [`OUTLIER_STRIDE`]): the
@@ -1365,8 +1375,13 @@ pub(crate) struct T<'a> {
     pub wave_masks: bool,
     /// Subgroup waves (`Spec::sg_waves`).
     pub sg_waves: bool,
-    /// The module asks for subgroups that hold its whole wave ([`wants_wave_subgroups`]).
+    /// The module asks for subgroups that hold its whole wave ([`wants_wave_subgroups`],
+    /// [`WavePlan`]).
     pub wave_sg: bool,
+    /// [`WavePlan`]: its reductions by the pc of their inputs and results, and the divergent
+    /// first-lane reads done as the subgroup's first invocation.
+    pub(crate) wave_red: HashMap<u32, WaveRed>,
+    pub wave_firsts: crate::HashSet<u32>,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -1711,6 +1726,28 @@ impl<'a> T<'a> {
     }
     pub fn set_scc(&mut self, v: Word) -> R<()> {
         ok(self.b.store(self.scc, v, None, []))
+    }
+
+    /// `x` reduced by `op` over the subgroup's invocations present ([`WavePlan`]).
+    pub(crate) fn subgroup_reduce(&mut self, op: crate::wavered::RedOp, x: Word) -> R<Word> {
+        use crate::wavered::RedOp;
+        self.b.capability(Capability::GroupNonUniform);
+        self.b.capability(Capability::GroupNonUniformArithmetic);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let (u, i) = (self.t.u32, self.t.i32);
+        let red = spirv::GroupOperation::Reduce;
+        Ok(match op {
+            RedOp::Or => e(self.b.group_non_uniform_bitwise_or(u, None, sg, red, x, None))?,
+            RedOp::And => e(self.b.group_non_uniform_bitwise_and(u, None, sg, red, x, None))?,
+            RedOp::Add => e(self.b.group_non_uniform_i_add(u, None, sg, red, x, None))?,
+            RedOp::MaxU => e(self.b.group_non_uniform_u_max(u, None, sg, red, x, None))?,
+            RedOp::MinU => e(self.b.group_non_uniform_u_min(u, None, sg, red, x, None))?,
+            RedOp::MaxI | RedOp::MinI => {
+                let xi = e(self.b.bitcast(i, None, x))?;
+                let r = if op == RedOp::MaxI { e(self.b.group_non_uniform_s_max(i, None, sg, red, xi, None))? } else { e(self.b.group_non_uniform_s_min(i, None, sg, red, xi, None))? };
+                e(self.b.bitcast(u, None, r))?
+            }
+        })
     }
 
     /// 32-bit value of an operand (SGPR, VGPR, inline constant, literal, special).
@@ -2104,7 +2141,7 @@ impl<'a> T<'a> {
     pub fn wave_read(&mut self, ins: &Inst, v: Word, lane: Word) -> R<Word> {
         let u = self.t.u32;
         // (Diagnosis, `DS_BARRIER_DIAG=read`: within the subgroup, inexact.)
-        let exchange = !self.sg_waves && self.spec.wave64 && self.spec.stage == Stage::Compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some() && !barrier_diag(Why::Read);
+        let exchange = !self.sg_waves && !self.wave_sg && self.spec.wave64 && self.spec.stage == Stage::Compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some() && !barrier_diag(Why::Read);
         if exchange {
             self.lds_state = 0;
         }
@@ -2260,7 +2297,8 @@ impl<'a> T<'a> {
         if !self.spec.wave64 || (compute && threads <= 32) {
             return Ok(val);
         }
-        if !(compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some()) {
+        // (Subgroups of 64: the first lane's read above is exact.)
+        if !(compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some()) || self.wave_sg {
             if !self.wave_sg {
                 self.warn(format!("{:#x}: wave64 first-lane read within the 32-lane subgroup", ins.pc));
             }
@@ -3329,7 +3367,7 @@ fn vgpr_def(p: &Inst, v: u16) -> Option<bool> {
 }
 
 /// Splits the program into basic blocks: returns block start pcs.
-fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
+pub(crate) fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     let mut s = BTreeSet::new();
     s.insert(code[0].pc);
     // Calls, returns and computed jumps (`crate::pcflow`).
@@ -3473,6 +3511,9 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         },
     };
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
+    // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
+    let wave_plan = if lockstep && one_wave && spec.wave_sg64 { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
     // several waves do: each vote one workgroup barrier at a lane-dependent
@@ -3606,7 +3647,9 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         in_locs: 0,
         wave_masks,
         sg_waves,
-        wave_sg: wants_wave_subgroups(code, spec),
+        wave_sg: wants_wave_subgroups(code, spec) || wave_plan.is_some(),
+        wave_red: HashMap::default(),
+        wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -3637,6 +3680,16 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     };
     for n in &plan.notes {
         tr.warn(n.clone());
+    }
+    if let Some(p) = &wave_plan {
+        let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
+        for sec in &p.sections {
+            let var = tr.global_var(pt, StorageClass::Private);
+            tr.wave_red.insert(code[sec.input].pc, WaveRed::Input { op: sec.op, vgpr: sec.input_vgpr, var });
+            let scc = crate::uniform::writes_scc(&code[sec.result]);
+            tr.wave_red.insert(code[sec.result].pc, WaveRed::Result { dst: sec.dst, var, scc: scc && matches!(code[sec.result].base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32")) });
+        }
+        tr.warn(format!("a single wave in subgroups of 64, not in lockstep: {} whole-wave reduction(s), {} first-lane read(s)", p.sections.len(), p.firsts.len()));
     }
     if let Some(why) = sg_why {
         tr.warn(format!("wave-aggregated appends left as they were ({why})"));
@@ -4328,6 +4381,195 @@ fn sg_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'st
     None
 }
 
+/// Why a compute program runs in lockstep mode (diagnosis, the compile bench's
+/// `DS_CB_LOCKSTEP_CENSUS`): whether it does, and its triggers as `lockstep_mode` weighs them:
+/// LDS, lane masks read as values, and the cross-lane operations in blocks its invocations may
+/// not all run ([`divergent_lane_ops`]) by kind (`readlane`, `readfirstlane`, `dpp`,
+/// `permlane`, `swizzle`).
+pub fn lockstep_census(spec: &Spec, code: &[Inst]) -> String {
+    let (lockstep, one_wave) = lockstep_mode(spec, code, &crate::HashSet::default());
+    let uses_lds = code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
+    let mask_values = one_wave && !uses_lds && crate::wavemask::reads_mask_values_except(code, spec.wave64, &crate::HashSet::default());
+    let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+    let ops = divergent_lane_ops(code);
+    for i in code.iter().filter(|i| ops.contains(&i.pc)) {
+        let k = match (i.base_name(), &i.ext) {
+            (_, crate::Ext::Dpp16(_) | crate::Ext::Dpp8(..)) => "dpp",
+            (Some("v_readlane_b32"), _) => "readlane",
+            (Some("v_readfirstlane_b32"), _) => "readfirstlane",
+            (Some("v_permlane16_b32" | "v_permlanex16_b32"), _) => "permlane",
+            _ => "swizzle",
+        };
+        *kinds.entry(k).or_default() += 1;
+    }
+    let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{k}={n}")).collect();
+    let cover = sg64_cover(spec, code, &ops);
+    let (secs, live_partials, left) = (cover.sections, cover.live_partials, cover.left);
+    let left: Vec<String> = left.iter().map(|(k, n)| format!("{k}={n}")).collect();
+    format!(
+        "lockstep={} one_wave={one_wave} wave64={} lds={uses_lds} mask_values={mask_values} divergent=[{}] sections={} live_partials={live_partials} sg64_left=[{}]",
+        lockstep as u8,
+        spec.wave64 as u8,
+        kinds.join(" "),
+        secs.len(),
+        left.join(" ")
+    ) + &crate::wavered::refusals(code, spec.wave64).iter().map(|(w, at, why)| format!(" refused@{w:#x}:{at:#x}:{}", why.replace(' ', "_"))).collect::<String>()
+}
+
+/// What subgroups of 64 lanes ([`Spec::wave_sg64`]) cover of a single wave's divergent
+/// cross-lane operations ([`divergent_lane_ops`], given as `ops`).
+pub(crate) struct Sg64Cover {
+    /// Whole-wave reductions ([`crate::wavered`]) whose partial values are dead after them, and
+    /// how many others there were.
+    pub sections: Vec<crate::wavered::Section>,
+    pub live_partials: usize,
+    /// The divergent first-lane reads outside whole-wave code: exact as the subgroup's first
+    /// invocation present.
+    pub firsts: crate::HashSet<u32>,
+    /// Kinds of the divergent operations covered neither way, and how many.
+    pub left: std::collections::BTreeMap<&'static str, usize>,
+}
+
+pub(crate) fn sg64_cover(spec: &Spec, code: &[Inst], ops: &[u32]) -> Sg64Cover {
+    // The divergent ops that are neither steps of a whole-wave reduction nor exact over the
+    // invocations present (DPP without fetch-inactive and first-lane reads, outside whole-wave
+    // code) stay in lockstep.
+    let all_secs = crate::wavered::find(code, spec.wave64);
+    let n_all = all_secs.len();
+    let sections: Vec<_> = all_secs.into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s)).collect();
+    let live_partials = n_all - sections.len();
+    let in_sec: crate::HashSet<u32> = sections.iter().flat_map(|s| s.steps.iter().map(|&k| code[k].pc)).collect();
+    let wide = whole_wave_pcs(code);
+    let mut left: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    let mut firsts = crate::HashSet::default();
+    for i in code.iter().filter(|i| ops.contains(&i.pc) && !in_sec.contains(&i.pc)) {
+        let present_exact = !wide.contains(&i.pc)
+            && match (i.base_name(), &i.ext) {
+                (_, crate::Ext::Dpp16(d)) => crate::bits(*d, 18, 1) == 0,
+                (_, crate::Ext::Dpp8(_, fi)) => !fi,
+                (Some("v_readfirstlane_b32"), _) => {
+                    firsts.insert(i.pc);
+                    true
+                }
+                _ => false,
+            };
+        if !present_exact {
+            let k: &'static str = match (i.base_name(), &i.ext) {
+                (_, crate::Ext::Dpp16(_) | crate::Ext::Dpp8(..)) => if wide.contains(&i.pc) { "dpp-wide" } else { "dpp-fi" },
+                (Some("v_readlane_b32"), _) => "v_readlane_b32",
+                (Some("v_readfirstlane_b32"), _) => "v_readfirstlane_b32",
+                (Some("v_writelane_b32"), _) => "v_writelane_b32",
+                (Some("v_permlane16_b32"), _) => "v_permlane16_b32",
+                (Some("v_permlanex16_b32"), _) => "v_permlanex16_b32",
+                (Some(_), _) => "other",
+                _ => "?",
+            };
+            *left.entry(k).or_default() += 1;
+        }
+    }
+    Sg64Cover { sections, live_partials, firsts, left }
+}
+
+/// Whether what a section's result instruction leaves in SCC is reproduced from the reduction:
+/// s_or / s_and / s_xor set it to `dst != 0`; otherwise SCC must be written again before it is
+/// read, in the result's block.
+fn result_scc_ok(code: &[Inst], s: &crate::wavered::Section) -> bool {
+    let r = &code[s.result];
+    if !crate::uniform::writes_scc(r) || matches!(r.base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32")) {
+        return true;
+    }
+    let starts = block_starts(code);
+    for i in &code[s.result + 1..] {
+        if starts.contains(&i.pc) {
+            return false;
+        }
+        let n = i.base_name().unwrap_or("");
+        let reads = n.starts_with("s_cbranch_scc") || n.starts_with("s_cselect") || n.starts_with("s_cmov") || matches!(n, "s_addc_u32" | "s_subb_u32");
+        if reads || i.enc == Enc::Sopp {
+            return false;
+        }
+        if crate::uniform::writes_scc(i) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A single wave that runs outside lockstep in subgroups of 64 ([`Spec::wave_sg64`]).
+pub(crate) struct WavePlan {
+    pub sections: Vec<crate::wavered::Section>,
+    pub firsts: crate::HashSet<u32>,
+}
+
+/// The plan for a single wave whose lockstep comes only from divergent cross-lane operations
+/// ([`lockstep_mode`]), when subgroups of 64 cover each of them ([`sg64_cover`]); or why not.
+pub(crate) fn wave_subgroup_plan(spec: &Spec, code: &[Inst], structured: bool, ballots: &crate::HashSet<u32>) -> Result<WavePlan, &'static str> {
+    if !spec.wave_sg64 || spec.stage != Stage::Compute || !spec.wave64 {
+        return Err("no subgroups of 64");
+    }
+    if !structured {
+        return Err("a dispatcher translation");
+    }
+    let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+    if threads > 64 {
+        return Err("several waves");
+    }
+    if code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32"))) {
+        return Err("LDS");
+    }
+    if crate::wavemask::reads_mask_values_except(code, spec.wave64, ballots) {
+        return Err("lane masks read as values");
+    }
+    let ops = divergent_lane_ops(code);
+    if ops.is_empty() {
+        return Err("no divergent cross-lane operations");
+    }
+    let cover = sg64_cover(spec, code, &ops);
+    if !cover.left.is_empty() {
+        return Err("cross-lane operations subgroups do not cover");
+    }
+    Ok(WavePlan { sections: cover.sections, firsts: cover.firsts })
+}
+
+/// A whole-wave reduction done as one subgroup reduction ([`WavePlan`]): at its input, the
+/// reduction of the input VGPR over the invocations present, into `var`; at its result, `var`
+/// into `dst` (and SCC as the result's op leaves it, [`result_scc_ok`]).
+#[derive(Clone, Copy)]
+pub(crate) enum WaveRed {
+    Input { op: crate::wavered::RedOp, vgpr: u16, var: Word },
+    Result { dst: u16, var: Word, scc: bool },
+}
+
+/// Pcs of instructions that may run with EXEC widened past the lanes that reached them: from an
+/// EXEC write that may turn lanes on (any but the narrowing saveexec forms and v_cmpx) to the
+/// end of its block, unless a move restores EXEC first.
+fn whole_wave_pcs(code: &[Inst]) -> crate::HashSet<u32> {
+    let starts = block_starts(code);
+    let mut out = crate::HashSet::default();
+    let mut wide = false;
+    for i in code {
+        if starts.contains(&i.pc) {
+            wide = false;
+        }
+        if wide {
+            out.insert(i.pc);
+        }
+        let n = i.base_name().unwrap_or("");
+        let writes_exec = matches!(i.enc, Enc::Sop1 | Enc::Sop2) && i.sdst() == crate::OP_EXEC_LO;
+        if writes_exec || n.contains("saveexec") {
+            let narrows = matches!(n, "s_and_saveexec_b64" | "s_and_saveexec_b32" | "s_andn2_b64" | "s_and_b64" | "s_andn2_saveexec_b64" | "s_andn1_saveexec_b64");
+            // (A move back from an SGPR: the saved EXEC, as the sections restore it.)
+            let restores = matches!(n, "s_mov_b64" | "s_mov_b32") && i.ssrc0() < 106;
+            if restores {
+                wide = false;
+            } else if !narrows {
+                wide = true;
+            }
+        }
+    }
+    out
+}
+
 /// Lockstep mode, and whether the workgroup is a single wave (see the
 /// module documentation).
 fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -> (bool, bool) {
@@ -4370,7 +4612,130 @@ pub fn divergent_lane_ops(code: &[Inst]) -> Vec<u32> {
     }
     let u = crate::uniform::analyze(code);
     let starts = block_starts(code);
-    code.iter().enumerate().filter(|(k, i)| crate::cross_lane(i) && !u.is_uniform(i.pc) && !uniform_lane_read(code, &starts, *k)).map(|(_, i)| i.pc).collect()
+    // (`DS_SPILL_LANES=0`: spill-slot reads count, as before 2026-12-12.)
+    let slots = if std::env::var("DS_SPILL_LANES").ok().as_deref() == Some("0") { Default::default() } else { crate::wavered::slot_reads(code) };
+    code.iter()
+        .enumerate()
+        .filter(|(k, i)| crate::cross_lane(i) && !u.is_uniform(i.pc) && !uniform_lane_read(code, &starts, *k) && !waterfall_read(code, &starts, *k) && !slots.contains(&i.pc))
+        .map(|(_, i)| i.pc)
+        .collect()
+}
+
+/// Whether the v_readfirstlane_b32 at `code[k]` heads a waterfall loop: it reads VGPR `y` into
+/// SGPR `d`; later in its block, with neither written in between, `v_cmp_eq` of `d` and `y`
+/// (no modifiers, whole dwords) gives a mask that `s_and_saveexec` makes EXEC; and a later
+/// `s_cbranch_execnz` jumps back to `code[k]` or before it. Each round takes one active lane's
+/// value and runs the body for the lanes holding it, until no lane is left: correct whichever
+/// active lane's value a round takes, so for any wave width and in a block the invocations may
+/// not all run (the lane read then reads another invocation that is there, or its own).
+fn waterfall_read(code: &[Inst], starts: &BTreeSet<u32>, k: usize) -> bool {
+    // (`DS_WATERFALL_LANES=0`: not recognized, as before 2026-12-12, for A/B runs.)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_WATERFALL_LANES").ok().as_deref() != Some("0")) {
+        return false;
+    }
+    let r = &code[k];
+    if r.base_name() != Some("v_readfirstlane_b32") || !matches!(r.ext, crate::Ext::None) || !matches!(r.enc, Enc::Vop1 | Enc::Vop3) {
+        return false;
+    }
+    let (d, y) = (r.vdst(), r.src(0));
+    if d > 105 && d != crate::OP_VCC_LO || y < crate::OP_VGPR0 {
+        return false;
+    }
+    let mut mask = None;
+    let mut j = k + 1;
+    while j < code.len() && !starts.contains(&code[j].pc) {
+        let i = &code[j];
+        if let Some((m, a, b)) = eq_compare(i) {
+            if (a, b) == (d, y) || (a, b) == (y, d) {
+                mask = Some(m);
+                j += 1;
+                break;
+            }
+        }
+        if may_write_sgpr(i, d) || may_write_vgpr(i, y - crate::OP_VGPR0) {
+            return false;
+        }
+        j += 1;
+    }
+    let Some(m) = mask else { return false };
+    let mut saved = false;
+    while j < code.len() && !starts.contains(&code[j].pc) {
+        let i = &code[j];
+        if matches!(i.base_name(), Some("s_and_saveexec_b64" | "s_and_saveexec_b32")) && i.ssrc0() == m {
+            saved = true;
+            break;
+        }
+        if may_write_sgpr(i, m) {
+            return false;
+        }
+        j += 1;
+    }
+    saved && code[j..].iter().any(|i| i.name() == Some("s_cbranch_execnz") && i.branch_target().is_some_and(|t| t <= r.pc))
+}
+
+/// A `v_cmp_eq_u32` / `v_cmp_eq_i32` without modifiers on whole dwords: (mask SGPR, src0, src1),
+/// in VOPC, SDWA VOPC or VOP3 form.
+fn eq_compare(i: &Inst) -> Option<(u16, u16, u16)> {
+    if !matches!(i.base_name(), Some("v_cmp_eq_u32" | "v_cmp_eq_i32")) {
+        return None;
+    }
+    match (i.enc, i.ext) {
+        (Enc::Vopc, crate::Ext::None) => Some((crate::OP_VCC_LO, i.src(0), i.src(1))),
+        (Enc::Vopc, crate::Ext::Sdwa(x)) => {
+            let whole = crate::bits(x, 16, 3) == 6 && crate::bits(x, 24, 3) == 6;
+            let plain = crate::bits(x, 19, 3) == 0 && crate::bits(x, 27, 3) == 0;
+            let a = crate::bits(x, 0, 8) as u16 + if crate::bits(x, 23, 1) != 0 { 0 } else { crate::OP_VGPR0 };
+            let b = crate::bits(i.w0, 9, 8) as u16 + if crate::bits(x, 31, 1) != 0 { 0 } else { crate::OP_VGPR0 };
+            (whole && plain).then(|| (i.sdwa_sdst().unwrap_or(crate::OP_VCC_LO), a, b))
+        }
+        (Enc::Vop3, crate::Ext::None) if i.vop3_abs() == 0 && i.vop3_neg() == 0 => Some((i.vdst(), i.src(0), i.src(1))),
+        _ => None,
+    }
+}
+
+/// Whether `i` may write SGPR `r` (or the pair it begins or ends): scalar destinations,
+/// compare masks, carry-outs, lane reads; unknown writers count.
+pub(crate) fn may_write_sgpr(i: &Inst, r: u16) -> bool {
+    let hits = |d: u16, n: u16| d <= r && r < d + n || d == r + 1;
+    let name = i.base_name().unwrap_or("");
+    let wide = |n: &str| if n.ends_with("_b64") || n.ends_with("_u64") || n.ends_with("_i64") { 2 } else { 1 };
+    match i.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk => hits(i.sdst(), wide(name)) || name.contains("saveexec") && r >= crate::OP_EXEC_LO,
+        Enc::Smem => {
+            let n = [("x16", 16), ("x8", 8), ("x4", 4), ("x2", 2)].iter().find(|(s, _)| name.ends_with(s)).map_or(1, |x| x.1);
+            (name.starts_with("s_load") || name.starts_with("s_buffer_load") || name.starts_with("s_mem")) && hits(i.sdst(), n)
+        }
+        Enc::Sopc | Enc::Sopp => false,
+        Enc::Vopc => hits(i.sdwa_sdst().unwrap_or(crate::OP_VCC_LO), 2),
+        Enc::Vop2 => name.contains("_co_") && hits(crate::OP_VCC_LO, 2),
+        Enc::Vop1 => name.starts_with("v_readfirstlane") && hits(i.vdst(), 1),
+        Enc::Vop3 => {
+            let kind = crate::vop3_kind(i.op);
+            (kind == crate::Vop3Kind::FromVopc && hits(i.vdst(), 2))
+                || (i.is_vop3b() && hits(i.vop3_sdst(), 2))
+                || (matches!(name, "v_readlane_b32" | "v_readfirstlane_b32") && hits(i.vdst(), 1))
+        }
+        Enc::Vop3p | Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch | Enc::Exp | Enc::Vintrp => false,
+    }
+}
+
+/// Whether `i` may write VGPR `v`: any vector instruction whose destination range (up to four
+/// registers, eight for 64-bit forms) covers it; scalar instructions do not.
+pub(crate) fn may_write_vgpr(i: &Inst, v: u16) -> bool {
+    match i.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem | Enc::Vopc | Enc::Exp => false,
+        Enc::Vop1 if i.base_name() == Some("v_readfirstlane_b32") => false,
+        Enc::Vop3 if crate::vop3_kind(i.op) == crate::Vop3Kind::FromVopc || matches!(i.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")) => false,
+        Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch if !may_return(i) => false,
+        _ => i.vdst() <= v && v < i.vdst() + 8,
+    }
+}
+
+/// Memory instructions that write VGPRs: loads, samples and returning atomics.
+fn may_return(i: &Inst) -> bool {
+    let n = i.base_name().unwrap_or("");
+    !(n.contains("store") || n.contains("write") && i.enc == Enc::Ds) || n.contains("_rtn") || i.glc() && n.contains("atomic")
 }
 
 /// Whether the lane read at `code[k]` (v_readlane_b32, v_readfirstlane_b32)
@@ -5651,6 +6016,23 @@ pub(crate) fn pc_address(tr: &mut T, pc: u32) -> R<(Word, Word)> {
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
     translate_one(tr, ins)?;
+    match tr.wave_red.get(&ins.pc).copied() {
+        Some(WaveRed::Input { op, vgpr, var }) => {
+            let x = tr.vreg(vgpr as u32)?;
+            let r = tr.subgroup_reduce(op, x)?;
+            ok(tr.b.store(var, r, None, []))?;
+        }
+        Some(WaveRed::Result { dst, var, scc }) => {
+            let r = e(tr.b.load(tr.t.u32, None, var, None, []))?;
+            tr.set_sreg(dst as u32, r)?;
+            if scc {
+                let z = tr.u(0);
+                let c = e(tr.b.i_not_equal(tr.t.bool_, None, r, z))?;
+                tr.set_scc(c)?;
+            }
+        }
+        None => {}
+    }
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
         if ins.pc == pc {
             let n = reg & 0xFFF;
@@ -5863,6 +6245,7 @@ impl Spec {
             gpu_res,
             pt_linear,
             lds_device,
+            wave_sg64,
             outlier,
             pos_xform,
         } = self;
@@ -5900,6 +6283,7 @@ impl Spec {
             *marks_held,
             *pt_linear,
             *lds_device,
+            *wave_sg64,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -6172,6 +6556,7 @@ impl Spec {
             gpu_res,
             pt_linear: f(31),
             lds_device: f(32),
+            wave_sg64: f(33),
             outlier,
             pos_xform,
         })
@@ -6248,6 +6633,7 @@ mod tests {
         s.gpu_res = 0x55;
         s.pt_linear = b();
         s.lds_device = b();
+        s.wave_sg64 = b();
         s.outlier = Some((11, 0xabc));
         s.pos_xform = POS_GL_Z | POS_NEG_X;
         let w = s.to_words();
@@ -6434,6 +6820,7 @@ mod tests {
             gpu_res: 0,
             pt_linear: false,
             lds_device: false,
+            wave_sg64: false,
             outlier: None,
             pos_xform: 0,
         }
@@ -7535,6 +7922,176 @@ mod tests {
         let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
         assert!(!out.warnings.iter().any(|w| w.contains("not followed") || w.contains("unsupported")), "{:?}", out.warnings);
         gaps_dump("calls.spv", &out);
+    }
+
+    /// The f16 unary math, f16 <-> 16-bit integer and norm conversions, the f16 literal
+    /// multiply-adds and v_cvt_f32_f64 translate without "unsupported" warnings (VOP3 forms;
+    /// v_fmamk/fmaak_f16 as VOP2 with their literal). `RDNA_GAPS_DUMP=<dir>` writes each module
+    /// there for spirv-val.
+    #[test]
+    fn f16_unary_conversions_and_f64_to_f32_translate() {
+        let names = [
+            "v_fract_f16", "v_trunc_f16", "v_ceil_f16", "v_rndne_f16", "v_floor_f16", "v_exp_f16", "v_log_f16",
+            "v_rcp_f16", "v_rsq_f16", "v_sqrt_f16", "v_sin_f16", "v_cos_f16", "v_cvt_f16_i16", "v_cvt_f16_u16",
+            "v_cvt_i16_f16", "v_cvt_u16_f16", "v_cvt_norm_i16_f16", "v_cvt_norm_u16_f16", "v_cvt_f32_f64",
+        ];
+        let find = |t: crate::tables::Table, n: &str| t.iter().find(|e| e.1 == n).map(|e| e.0 as u32);
+        let mut cases: Vec<(&str, Vec<u32>)> = Vec::new();
+        for n in names {
+            // VOP3 v4 = op(v2, v5[, ...]): VOP3-only, VOP2 (0x100 +) or VOP1 (0x180 +) opcodes.
+            let op = find(crate::tables::VOP3, n)
+                .or(find(crate::tables::VOP2, n).map(|o| 0x100 + o))
+                .or(find(crate::tables::VOP1, n).map(|o| 0x180 + o))
+                .unwrap_or_else(|| panic!("{n} not in the tables"));
+            cases.push((n, vec![0xD400_0000 | (op << 16) | 4, 0x0412_0502, 0xBF81_0000]));
+        }
+        for n in ["v_fmamk_f16", "v_fmaak_f16"] {
+            // VOP2 v1 = op(v2, v3, K = 1.5 as f16), then s_endpgm.
+            let op = find(crate::tables::VOP2, n).unwrap();
+            cases.push((n, vec![(op << 25) | (1 << 17) | (3 << 9) | 0x102, 0x3E00, 0xBF81_0000]));
+        }
+        for (n, words) in cases {
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[0].base_name(), Some(n));
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+            assert!(!out.warnings.iter().any(|w| w.contains("unsupported")), "{n}: {:?}", out.warnings);
+            gaps_dump(&format!("{n}.spv"), &out);
+        }
+    }
+
+    /// `alu::f64_bits_to_f32`'s steps, run on the CPU: they agree with Rust's own f64 -> f32
+    /// conversion (round to nearest even) for every class of input, NaNs by class.
+    #[test]
+    fn f64_to_f32_rounding_model_matches_rust() {
+        fn model(b: u64) -> u32 {
+            let hi = (b >> 32) as u32;
+            let sign = hi & 0x8000_0000;
+            let e64 = (hi >> 20) & 0x7FF;
+            let frac = b & ((1 << 52) - 1);
+            let mant = frac | if e64 != 0 { 1 << 52 } else { 0 };
+            let e32 = e64 as i32 - 896;
+            let normal = e32 >= 1;
+            let shift = (if normal { 29 } else { 30 - e32 }).min(63) as u32;
+            let q = mant >> shift;
+            let rem = mant & ((1u64 << shift) - 1);
+            let half = 1u64 << (shift - 1);
+            let up = (rem > half || (rem == half && q & 1 == 1)) as u32;
+            let ef = if normal { ((e32 - 1) as u32) << 23 } else { 0 };
+            let mut field = ef.wrapping_add(q as u32).wrapping_add(up);
+            if e32 >= 255 {
+                field = 0x7F80_0000;
+            }
+            if e64 == 0x7FF {
+                field = if frac != 0 { 0x7FC0_0000 } else { 0x7F80_0000 };
+            }
+            field | sign
+        }
+        let mut vals: Vec<u64> = vec![0, 1, 0x000F_FFFF_FFFF_FFFF, 0x7FF0_0000_0000_0000, 0x7FF8_0000_0000_0001, 0x7FEF_FFFF_FFFF_FFFF];
+        for x in [1.0f64, -2.5, 3.4028234663852886e38, 3.4028235677973366e38, 1.1754943508222875e-38, 1.401298464324817e-45, 7.006492321624085e-46, 7.006492321624087e-46, 2.1019476964872256e-45, 1e-300, 1e300, 0.1, 1.0 / 3.0, 16777217.0, 16777219.0] {
+            vals.push(x.to_bits());
+            vals.push((-x).to_bits());
+        }
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..200_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            vals.push(s);
+            // Mostly in and near f32's range: exponents 1023 +- 160.
+            let e = 863 + (s >> 52) % 320;
+            vals.push((s & 0x800F_FFFF_FFFF_FFFF) | (e << 52));
+        }
+        for b in vals {
+            let want = (f64::from_bits(b) as f32).to_bits();
+            let got = model(b);
+            if f32::from_bits(want).is_nan() {
+                assert!(f32::from_bits(got).is_nan() && got >> 31 == want >> 31, "{b:#018x}: {got:#x} vs {want:#x}");
+            } else {
+                assert_eq!(got, want, "{b:#018x} ({})", f64::from_bits(b));
+            }
+        }
+    }
+
+    /// A waterfall loop's v_readfirstlane in a block not every invocation runs is no divergent
+    /// cross-lane operation (`waterfall_read`); one whose value no compare tests still is.
+    #[test]
+    fn waterfall_readfirstlane_is_not_divergent() {
+        // 0x00 v_cmpx_le_i32 0, v0 ; 0x04 s_cbranch_execz 0x20 ; 0x08 v_readfirstlane_b32 s4, v1 ;
+        // 0x0c v_cmp_eq_u32 vcc, s4, v1 ; 0x10 s_and_saveexec_b64 s[6:7], vcc ; 0x14 v_mov_b32 v2, s4 ;
+        // 0x18 s_xor_b64 exec, exec, s[6:7] ; 0x1c s_cbranch_execnz 0x08 ; 0x20 s_endpgm
+        let words = [0x7D26_0080, 0xBF88_0006, 0x7E08_0501, 0x7D84_0204, 0xBE86_246A, 0x7E04_0204, 0x89FE_067E, 0xBF89_FFFA, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(names, ["v_cmpx_le_i32", "s_cbranch_execz", "v_readfirstlane_b32", "v_cmp_eq_u32", "s_and_saveexec_b64", "v_mov_b32", "s_xor_b64", "s_cbranch_execnz", "s_endpgm"]);
+        assert!(divergent_lane_ops(&code).is_empty(), "{:x?}", divergent_lane_ops(&code));
+        // The compare tests v3 instead of v1: no waterfall.
+        let mut w2 = words;
+        w2[3] = 0x7D84_0604;
+        let code = crate::decode_program(&w2).unwrap();
+        assert_eq!(divergent_lane_ops(&code), [0x08]);
+    }
+
+    /// A whole-wave OR (the title's light walk, [`crate::wavered`]) in a block not every lane
+    /// runs keeps a single wave64 in lockstep, unless the device gives subgroups of 64
+    /// (`Spec::wave_sg64`): then no lockstep, one subgroup OR-reduce, and the module asks for
+    /// them ([`asks_wave_subgroups`]).
+    #[test]
+    fn wave_or_in_subgroups_of_64_leaves_lockstep() {
+        let or = include!("../wavered_or_words.in");
+        // v_cmpx_le_i32 0, v0 ; s_cbranch_execz (to the end) ; the reduction ; s_endpgm
+        let mut words = vec![0x7D26_0080, 0xBF88_0000 | (or.len() as u32 - 1)];
+        words.extend_from_slice(&or);
+        let code = crate::decode_program(&words).unwrap();
+        assert!(!divergent_lane_ops(&code).is_empty());
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        let before = translate(&code, &plan, &spec).unwrap();
+        assert!(before.lockstep && !asks_wave_subgroups(&before.spirv));
+        spec.wave_sg64 = true;
+        let after = translate(&code, &plan, &spec).unwrap();
+        assert!(!after.lockstep && asks_wave_subgroups(&after.spirv), "{:?}", after.warnings);
+        assert!(after.warnings.iter().any(|w| w.contains("1 whole-wave reduction")), "{:?}", after.warnings);
+        // (OpGroupNonUniformBitwiseOr, Reduce.)
+        let ors = after.spirv.windows(5).filter(|w| w[0] == (6 << 16 | 360) && w[4] == 0).count();
+        assert!(ors >= 1, "no subgroup OR-reduce");
+        // Several waves (no lockstep without LDS either way): no plan.
+        let mut spec2 = cs_spec([128, 1, 1]);
+        spec2.wave_sg64 = true;
+        assert!(!asks_wave_subgroups(&translate(&code, &plan, &spec2).unwrap().spirv));
+    }
+
+    /// (Diagnosis: `WAVE_SG64_DIR=<dir of program .bin>`, `WAVE_SG64_OUT=<dir>`: each program
+    /// as a single compute wave64 in subgroups of 64, the modules the plan applies to written
+    /// out for `spirv-val`.)
+    #[test]
+    #[ignore]
+    fn probe_wave_sg64_modules() {
+        let (Ok(dir), Ok(out)) = (std::env::var("WAVE_SG64_DIR"), std::env::var("WAVE_SG64_OUT")) else { return };
+        let (mut n, mut planned) = (0, 0);
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let b = std::fs::read(e.path()).unwrap();
+            let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let Ok(code) = crate::decode_program(&w) else { continue };
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.wave_sg64 = true;
+            let Ok(o) = translate(&code, &plan, &spec) else { continue };
+            n += 1;
+            if !divergent_lane_ops(&code).is_empty() && !asks_wave_subgroups(&o.spirv) {
+                let starts = block_starts(&code);
+                let structured = !has_pc_ops(&code) && (starts.len() == 1 || matches!(loop_ranges(&code, &starts), Some(loops) if loops.is_empty() || !spec.dispatcher_for_loops));
+                let why = wave_subgroup_plan(&spec, &code, structured, &Default::default()).err().unwrap_or("planned, yet not asked");
+                println!("refused {}: {why} (lockstep {})", e.path().file_stem().unwrap().to_string_lossy(), o.lockstep);
+            }
+            if asks_wave_subgroups(&o.spirv) {
+                planned += 1;
+                let name = e.path().file_stem().unwrap().to_string_lossy().to_string();
+                let bytes: Vec<u8> = o.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(format!("{out}/{name}.spv"), bytes).unwrap();
+            }
+        }
+        println!("translated {n}, in subgroups of 64: {planned}");
     }
 
     /// f16 min/max/min3/max3/med3 and s_trap translate without "unsupported" warnings.
