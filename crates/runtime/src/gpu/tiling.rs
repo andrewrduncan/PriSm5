@@ -465,9 +465,15 @@ pub struct Layout {
     /// Bytes per array slice (whole mip chain).
     pub slice_size: u64,
     pub mips: Vec<MipLayout>,
-    /// Per-element offset tables within a block: offset = xs[x % bw] ^ ys[y % bh].
+    /// Per-element offset tables within a block: offset = xs[x % bw] ^ ys[y % bh] ^ the block's
+    /// [`Layout::block_xor`].
     xs: Vec<u32>,
     ys: Vec<u32>,
+    /// The swizzle pattern when some of its address bits take coordinate bits above the block's
+    /// (the pipe and bank XOR of the _X modes for 8- and 16-byte elements): addrlib applies the
+    /// pattern to the whole coordinates (`ComputeOffsetFromSwizzlePattern` with x and y, masked
+    /// to the block), so blocks differ by the XOR of those bits. None when no bit does.
+    hi: Option<[u64; 20]>,
 }
 
 fn shift_ceil(v: u32, s: u32) -> u32 {
@@ -497,7 +503,24 @@ pub fn layout(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, 
     let levels = levels.max(1);
     let mut mips: Vec<MipLayout> = Vec::new();
     let slice_size;
-    if levels > 1 {
+    if levels > 1 && block_log2 == 8 {
+        // 256-byte blocks (SW_256B_*): addrlib's `Gfx10Lib::ComputeSurfaceInfoMicroTiled`, no mip
+        // tail: each mip's pitch and height aligned to the block, the mips one after another
+        // from the smallest up (mip 0 last). (Until 2026-12-12 these took the macro-tiled chain
+        // with its tail block; KytyPS5's layout agrees with addrlib.)
+        let mut offset = 0u64;
+        let mut chain = Vec::with_capacity(levels as usize);
+        for i in (0..levels).rev() {
+            let (w, h) = (shift_ceil(width.max(1), i).max(1), shift_ceil(height.max(1), i).max(1));
+            let (pitch, ph) = (w.next_multiple_of(bw), h.next_multiple_of(bh));
+            let (lw, lh, tw, th) = logical(i);
+            chain.push(MipLayout { width: lw, height: lh, texel_w: tw, texel_h: th, pitch, padded_height: ph, offset, tail: None });
+            offset += pitch as u64 * ph as u64 * (1u64 << elem_log2);
+        }
+        chain.reverse();
+        mips = chain;
+        slice_size = offset;
+    } else if levels > 1 {
         // Mip tail: blocks of half the width (thin), the last mips stored at
         // fixed offsets inside one block at the start of the slice.
         let (tail_w, tail_h) = (bw >> 1, bh);
@@ -554,7 +577,8 @@ pub fn layout(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, 
     }
     let xs = (0..bw).map(|x| field_offset(&p, block_log2, 0, x)).collect();
     let ys = (0..bh).map(|y| field_offset(&p, block_log2, 1, y)).collect();
-    Some(Layout { sw, elem_log2, block_w: bw, block_h: bh, block_log2, slice_size, mips, xs, ys })
+    let hi = p.iter().take(block_log2 as usize).any(|&b| (b & 0xFFFF) as u32 >= bw || ((b >> 16) & 0xFFFF) as u32 >= bh).then_some(p);
+    Some(Layout { sw, elem_log2, block_w: bw, block_h: bh, block_log2, slice_size, mips, xs, ys, hi })
 }
 
 /// SW_LINEAR (gfx10 addrlib, `Gfx10Lib::HwlComputeSurfaceInfoLinear`): rows of a mip one after
@@ -578,7 +602,7 @@ fn linear(elem_log2: u32, width: u32, height: u32, texel_w: u32, texel_h: u32, l
         offset += m.pitch as u64 * m.padded_height as u64 * (1u64 << elem_log2);
     }
     let xs = (0..bw).map(|x| x << elem_log2).collect();
-    Layout { sw: 0, elem_log2, block_w: bw, block_h: 1, block_log2, slice_size: offset, mips, xs, ys: vec![0] }
+    Layout { sw: 0, elem_log2, block_w: bw, block_h: 1, block_log2, slice_size: offset, mips, xs, ys: vec![0], hi: None }
 }
 
 /// One mip of a 96-bit (32_32_32) texture (`linear_96`).
@@ -615,6 +639,16 @@ pub fn linear_96(width: u32, height: u32, levels: u32) -> (Vec<Mip96>, u64) {
 }
 
 impl Layout {
+    /// The in-block offset bits block (bx, by) XORs into each of its elements' (0 unless the
+    /// pattern takes coordinate bits above the block's, [`Layout::hi`]).
+    #[inline]
+    pub fn block_xor(&self, bx: u32, by: u32) -> u32 {
+        match &self.hi {
+            Some(p) => field_offset(p, self.block_log2, 0, bx * self.block_w) ^ field_offset(p, self.block_log2, 1, by * self.block_h),
+            None => 0,
+        }
+    }
+
     /// Byte offset of element (x, y) of `mip` in array slice `slice`.
     pub fn offset(&self, mip: usize, slice: u32, x: u32, y: u32) -> u64 {
         let m = &self.mips[mip];
@@ -626,7 +660,7 @@ impl Layout {
         let (bx, by) = (x / self.block_w, y / self.block_h);
         let pitch_blocks = (m.pitch / self.block_w).max(1) as u64;
         let block = (by as u64 * pitch_blocks + bx as u64) << self.block_log2;
-        let inner = self.xs[(x % self.block_w) as usize] ^ self.ys[(y % self.block_h) as usize];
+        let inner = self.xs[(x % self.block_w) as usize] ^ self.ys[(y % self.block_h) as usize] ^ self.block_xor(bx, by);
         base + block + inner as u64
     }
 
@@ -698,8 +732,9 @@ impl Layout {
                 let xs = &self.xs[..bw.min(w - x0)];
                 let blk = (brow + ((bx as u64) << self.block_log2)) as usize;
                 let whole = src.get(blk..blk + bsize);
+                let bxor = self.block_xor(bx as u32, (gy >> lh) as u32) as usize;
                 for k in 0..band {
-                    let ysv = self.ys[(gy + k) & mh] as usize;
+                    let ysv = self.ys[(gy + k) & mh] as usize ^ bxor;
                     let at = (r + k) * w * N + x0 * N;
                     let orow = &mut out[at..at + xs.len() * N];
                     match whole {
@@ -740,7 +775,8 @@ impl Layout {
             let rb = base + (((gy >> lh) as u64 * pitch_blocks) << self.block_log2);
             for x in 0..w {
                 let gx = x + tx;
-                let o = (rb + (((gx >> lw) as u64) << self.block_log2) + (self.xs[gx & mw] ^ ysv) as u64) as usize;
+                let bxor = self.block_xor((gx >> lw) as u32, (gy >> lh) as u32);
+                let o = (rb + (((gx >> lw) as u64) << self.block_log2) + (self.xs[gx & mw] ^ ysv ^ bxor) as u64) as usize;
                 if o + N <= src.len() {
                     orow[x * N..x * N + N].copy_from_slice(&src[o..o + N]);
                 } else {
@@ -1085,5 +1121,77 @@ mod tests {
         // mip 0 is the last (largest offset) of the chain.
         assert!(l.mips[0].offset > l.mips[1].offset);
         assert_eq!(l.mips[0].offset + 1024 * 1024 * 4, l.slice_size);
+    }
+}
+
+#[cfg(test)]
+mod block_xor_tests {
+    /// 64KB_R_X (27) and 64KB_Z_X (24) with 8- and 16-byte elements: elements past the first
+    /// block row or column take the pipe and bank XOR of the block's coordinates. Addresses of a
+    /// surface 4 blocks wide as the PS5 lays it out (KytyPS5's fixed Gen5 render-target and depth
+    /// patterns give the same addresses as addrlib's 16-pipe tables over whole coordinates;
+    /// compared over every element of 4x4-block surfaces, 2026-12-12).
+    #[test]
+    fn xor_modes_take_block_coordinates() {
+        for (sw, el, x, y, want) in [
+            (27u32, 3u32, 0u32, 64u32, 264192u64),
+            (27, 3, 474, 77, 507440),
+            (27, 3, 207, 97, 371064),
+            (27, 4, 240, 77, 513824),
+            (27, 4, 207, 194, 994768),
+            (24, 3, 207, 97, 371128),
+            (24, 3, 452, 116, 514688),
+        ] {
+            let b = super::layout(sw, el, 1, 1, 1, false).unwrap();
+            let l = super::layout(sw, el, b.block_w * 4, b.block_h * 4, 1, false).unwrap();
+            assert_eq!(l.offset(0, 0, x, y), want, "swizzle {sw}, element 2^{el}, ({x}, {y})");
+        }
+    }
+
+    /// `offset` and the CPU detiler agree with the pattern applied to whole coordinates
+    /// (addrlib), for every element of a 3x3-block surface of each thin mode and element size.
+    #[test]
+    fn offset_and_detile_match_whole_coordinates() {
+        for sw in [1u32, 5, 9, 17, 21, 24, 25, 27] {
+            for el in 0..5u32 {
+                let Some(b) = super::layout(sw, el, 1, 1, 1, false) else { continue };
+                let (w, h) = (b.block_w * 3, b.block_h * 3);
+                let l = super::layout(sw, el, w, h, 1, false).unwrap();
+                let p = super::pattern(sw, el).unwrap();
+                let e = 1usize << el;
+                let size = l.size(1) as usize;
+                let src: Vec<u8> = (0..size).map(|i| (i * 7 + i / 251) as u8).collect();
+                let mut out = Vec::new();
+                l.detile(&src, 0, 0, &mut out);
+                for y in 0..h {
+                    for x in 0..w {
+                        let blk = ((y / l.block_h) as u64 * 3 + (x / l.block_w) as u64) << l.block_log2;
+                        let whole = blk + (super::field_offset(&p, l.block_log2, 0, x) ^ super::field_offset(&p, l.block_log2, 1, y)) as u64;
+                        assert_eq!(l.offset(0, 0, x, y), whole, "swizzle {sw}, element 2^{el}, ({x}, {y})");
+                        let o = whole as usize;
+                        let d = (y as usize * w as usize + x as usize) * e;
+                        assert_eq!(&out[d..d + e], &src[o..o + e], "detile: swizzle {sw}, element 2^{el}, ({x}, {y})");
+                    }
+                }
+            }
+        }
+    }
+
+    /// SW_256B_S mip chains have no tail (addrlib's micro-tiled path): every mip padded to the
+    /// 256-byte block, from the smallest up. Offsets and slice sizes as KytyPS5's layout gives
+    /// them (2 bytes and 16 bytes per element, and BC1 blocks).
+    #[test]
+    fn block_256b_mips_have_no_tail() {
+        for (el, block, w, h, slice, offs) in [
+            (1u32, false, 64u32, 64u32, 11776u64, &[3584u64, 1536, 1024, 768, 512, 256, 0][..]),
+            (1, false, 100, 60, 20480, &[6144, 2048, 1024, 768, 512, 256, 0][..]),
+            (4, false, 100, 60, 132864, &[36864, 10240, 3072, 1024, 512, 256, 0][..]),
+            (3, true, 64, 64, 3840, &[1792, 1280, 1024, 768, 512, 256, 0][..]),
+        ] {
+            let l = super::layout(1, el, w, h, 7, block).unwrap();
+            assert_eq!(l.slice_size, slice, "element 2^{el} {w}x{h}");
+            assert!(l.mips.iter().all(|m| m.tail.is_none()));
+            assert_eq!(l.mips.iter().map(|m| m.offset).collect::<Vec<_>>(), offs, "element 2^{el} {w}x{h}");
+        }
     }
 }

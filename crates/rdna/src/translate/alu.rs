@@ -1269,6 +1269,42 @@ fn fsrc16(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
     Ok(x)
 }
 
+/// The value of inline float constant operand `op` (240-248: 0.5, -0.5, 1.0, -1.0, 2.0,
+/// -2.0, 4.0, -4.0, 1/(2*pi)) where an instruction reads it as f16: the constant itself, not
+/// a half of its f32 encoding (VOP3P mix and packed sources).
+pub(crate) fn mix_half_const(op: u16) -> Option<f32> {
+    const C: [f32; 9] = [0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 0.159_154_94];
+    (240..=248).contains(&op).then(|| C[(op - 240) as usize])
+}
+
+/// Packed-math source `k`'s low or high f16 half as f32: the half op_sel (low result) or
+/// op_sel_hi (high result) picks (VOP3P; VOP2 takes each source's matching half), negated by
+/// neg / neg_hi. An inline constant is its f16 value in both halves.
+fn pk_src(tr: &mut T, ins: &Inst, v: &V, k: usize, hi: bool) -> R<Word> {
+    const HALF_CONSTS: [u32; 9] = [0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118];
+    let op = v.src[k];
+    let raw = match op {
+        240..=248 => {
+            let h = HALF_CONSTS[(op - 240) as usize];
+            tr.u(h | h << 16)
+        }
+        _ => usrc(tr, ins, v, k)?,
+    };
+    let sel = if !v.vop3p {
+        hi
+    } else if hi {
+        v.opsel_hi >> k & 1 != 0
+    } else {
+        v.opsel >> k & 1 != 0
+    };
+    let mut x = half_to_f(tr, raw, sel)?;
+    let neg = if hi { v.neg_hi } else { v.neg };
+    if v.vop3p && neg >> k & 1 != 0 {
+        x = e(tr.b.f_negate(tr.t.f32, None, x))?;
+    }
+    Ok(x)
+}
+
 /// Writes a 16-bit result: the low half of the destination, or the high half
 /// with VOP3 op_sel[3]; gfx10 16-bit instructions keep the other half.
 fn out16(tr: &mut T, v: &V, x: Word) -> R<()> {
@@ -1971,6 +2007,66 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             };
             fout(tr, &v, r)?;
         }
+        // ---- f16 arithmetic: on the f32 widening, rounded once to f16 (an f32 sum or product
+        // of two halves is exact or rounds innocuously; the fused ones round twice at worst).
+        "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_fmac_f16" => {
+            let a = fsrc16(tr, ins, &v, 0)?;
+            let b = fsrc16(tr, ins, &v, 1)?;
+            let r = match name {
+                "v_add_f16" => e(tr.b.f_add(f, None, a, b))?,
+                "v_sub_f16" => e(tr.b.f_sub(f, None, a, b))?,
+                "v_subrev_f16" => e(tr.b.f_sub(f, None, b, a))?,
+                "v_mul_f16" => e(tr.b.f_mul(f, None, a, b))?,
+                "v_fma_f16" => {
+                    let c = fsrc16(tr, ins, &v, 2)?;
+                    tr.glsl3(f, GLOp::Fma, a, b, c)?
+                }
+                _ => {
+                    // The accumulator: the destination's half (op_sel[3] in VOP3).
+                    let old = tr.vreg(v.dst as u32)?;
+                    let c = half_to_f(tr, old, v.opsel & 8 != 0)?;
+                    tr.glsl3(f, GLOp::Fma, a, b, c)?
+                }
+            };
+            fout16(tr, &v, r)?;
+        }
+        // ---- packed f16 (VOP3P; v_pk_fmac_f16 is VOP2): each half on its own, the low half's
+        // sources chosen by op_sel and the high half's by op_sel_hi, neg / neg_hi per half.
+        "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_fma_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fmac_f16" => {
+            let nsrc = if name == "v_pk_fma_f16" { 3 } else { 2 };
+            let old = if name == "v_pk_fmac_f16" { Some(tr.vreg(v.dst as u32)?) } else { None };
+            let mut halves = [0; 2];
+            for (h, out) in halves.iter_mut().enumerate() {
+                let hi = h == 1;
+                let mut x = [0; 3];
+                for (k, xk) in x.iter_mut().enumerate().take(nsrc) {
+                    *xk = pk_src(tr, ins, &v, k, hi)?;
+                }
+                let r = match name {
+                    "v_pk_add_f16" => e(tr.b.f_add(f, None, x[0], x[1]))?,
+                    "v_pk_mul_f16" => e(tr.b.f_mul(f, None, x[0], x[1]))?,
+                    "v_pk_min_f16" => tr.glsl2(f, GLOp::NMin, x[0], x[1])?,
+                    "v_pk_max_f16" => tr.glsl2(f, GLOp::NMax, x[0], x[1])?,
+                    "v_pk_fma_f16" => tr.glsl3(f, GLOp::Fma, x[0], x[1], x[2])?,
+                    _ => {
+                        let c = half_to_f(tr, old.unwrap(), hi)?;
+                        tr.glsl3(f, GLOp::Fma, x[0], x[1], c)?
+                    }
+                };
+                let r = if v.clamp {
+                    let (z, o) = (tr.f(0.0), tr.f(1.0));
+                    tr.glsl3(f, GLOp::NClamp, r, z, o)?
+                } else {
+                    r
+                };
+                *out = f_to_half(tr, r)?;
+            }
+            let u = tr.t.u32;
+            let k16 = tr.u(16);
+            let hi = e(tr.b.shift_left_logical(u, None, halves[1], k16))?;
+            let r = e(tr.b.bitwise_or(u, None, halves[0], hi))?;
+            uout(tr, &v, r)?;
+        }
         // ---- f16 min/max (computed on the exact f32 widening, written back as f16 bits)
         "v_min_f16" | "v_max_f16" | "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {
             let a = fsrc16(tr, ins, &v, 0)?;
@@ -2251,8 +2347,17 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             // picks the half); neg_hi acts as abs.
             let mut s = [0; 3];
             for (k, sk) in s.iter_mut().enumerate() {
-                let raw = tr.operand(ins, v.src[k])?;
-                let mut x = if v.opsel_hi >> k & 1 != 0 { half_to_f(tr, raw, v.opsel >> k & 1 != 0)? } else { tr.to_f(raw)? };
+                let f16_src = v.opsel_hi >> k & 1 != 0;
+                let mut x = match mix_half_const(v.src[k]) {
+                    // An inline float constant in an f16 source is its f16 value (the low
+                    // half of the f32 encoding is 0: 1.0 read as 0.0 made the terrain's
+                    // splat weights P0 * (1 - i - j), faceted per triangle).
+                    Some(c) if f16_src => tr.f(c),
+                    _ => {
+                        let raw = tr.operand(ins, v.src[k])?;
+                        if f16_src { half_to_f(tr, raw, v.opsel >> k & 1 != 0)? } else { tr.to_f(raw)? }
+                    }
+                };
                 if v.neg_hi >> k & 1 != 0 {
                     x = tr.glsl1(f, GLOp::FAbs, x)?;
                 }

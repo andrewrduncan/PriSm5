@@ -1,6 +1,8 @@
 //! sce-inspect: dump program headers and dynamic-link metadata of PS4 modules.
 //!
-//! usage: sce-inspect [--imports] [--exports] [--names <file>] <module>...
+//! usage: sce-inspect [--imports] [--exports] [--names <file>] [--peek <vaddr> <len>] <module>...
+//!
+//! `--peek`: hex and printable bytes of the image at module virtual address `vaddr` (hex).
 
 use sce_elf::{Module, nid};
 use std::collections::{BTreeMap, HashMap};
@@ -10,12 +12,18 @@ fn main() {
     let mut show_exports = false;
     let mut name_files = Vec::new();
     let mut paths = Vec::new();
+    let mut peeks: Vec<(u64, u64)> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--imports" => show_imports = true,
             "--exports" => show_exports = true,
             "--names" => name_files.push(args.next().expect("--names needs a file")),
+            "--peek" => {
+                let a = args.next().expect("--peek needs <vaddr> <len>");
+                let n = args.next().expect("--peek needs <vaddr> <len>");
+                peeks.push((u64::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex vaddr"), n.parse().expect("len")));
+            }
             _ => paths.push(a),
         }
     }
@@ -39,6 +47,16 @@ fn main() {
             }
         };
         println!("== {p}");
+        for &(va, n) in &peeks {
+            match m.vaddr_data(va, n) {
+                Some(b) => {
+                    let hex: Vec<String> = b.iter().map(|x| format!("{x:02x}")).collect();
+                    let text: String = b.iter().map(|&x| if (0x20..0x7f).contains(&x) { x as char } else { '.' }).collect();
+                    println!("peek {va:#x}: {}\n  {text}", hex.join(" "));
+                }
+                None => println!("peek {va:#x}: not in a loaded segment"),
+            }
+        }
         println!(
             "container={:?} type={:#06x} osabi={} entry={:#x} phnum={}",
             m.container, m.ehdr.e_type, m.ehdr.osabi, m.ehdr.e_entry, m.ehdr.e_phnum

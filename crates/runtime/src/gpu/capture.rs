@@ -184,6 +184,20 @@ pub fn save_program(a: u64) -> Option<std::path::PathBuf> {
     std::fs::write(&path, bytes).ok().map(|_| path)
 }
 
+/// Saves `n` guest bytes at `a` as `buffers/<address>.bin` in the run folder,
+/// once per address (`DS_CAPTURE_BUFFERS`).
+fn save_buffer(a: u64, n: u64) -> Option<std::path::PathBuf> {
+    static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    if !SAVED.lock().get_or_insert_with(Default::default).insert(a) || !crate::gpu::cp::guest_readable(a, n) {
+        return None;
+    }
+    let dir = crate::run_dir()?.join("buffers");
+    let _ = std::fs::create_dir_all(&dir);
+    let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+    let path = dir.join(format!("{a:012x}.bin"));
+    std::fs::write(&path, bytes).ok().map(|_| path)
+}
+
 fn scan_to_endpgm(a: u64) -> usize {
     for i in 0..0x4000u64 {
         if !crate::gpu::cp::guest_readable(a + 4 * i, 4) {
@@ -831,6 +845,18 @@ pub fn draw(cp: &Cp, what: &str) {
                     }
                     let words: Vec<String> = (0..n / 4).map(|k| f32::from_bits(unsafe { std::ptr::read_volatile((v.base + 4 * k) as *const u32) })).map(|x| format!("{x}")).collect();
                     let _ = writeln!(s, "      {name} {i} constants @{:#x}: {}", v.base, words.join(" "));
+                }
+                // `DS_CAPTURE_BUFFERS=1`: larger buffers (up to 1 MiB, such as a
+                // frame's constants) saved once each as `buffers/<address>.bin`,
+                // guest memory as the capture reads it.
+                if std::env::var("DS_CAPTURE_BUFFERS").ok().as_deref() == Some("1") {
+                    for (i, r) in p.resources.iter().enumerate() {
+                        let super::shaders::Resolved::Buffer(v) = r else { continue };
+                        let Some(n) = v.byte_size().filter(|&n| n > 256 && n <= 1 << 20) else { continue };
+                        if let Some(path) = save_buffer(v.base, n) {
+                            let _ = writeln!(s, "      {name} {i} buffer {:#x} ({n} bytes) saved: {}", v.base, path.display());
+                        }
+                    }
                 }
                 if name == "es" {
                     vertex_data(&mut s, &p);

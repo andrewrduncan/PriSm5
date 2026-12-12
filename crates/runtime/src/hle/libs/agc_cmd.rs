@@ -401,17 +401,44 @@ fn set_regs_indirect(cb: u64, compute: bool, opcode: u32, regs: u64, n: u32) -> 
     emit(cb, &[hdr(opcode, 3, compute), lo(regs), hi(regs), n])
 }
 
-/// One SET_*_REG packet per register (ShaderRegister array).
+/// SET_*_REG packets for a ShaderRegister array: one per run of consecutive offsets, as the
+/// library writes them (its GetSize, 12 bytes a register, is the worst case). One packet per
+/// register took 3n dwords for n adjacent ones (n + 2 in the library): the title's command
+/// buffers filled sooner than on the console.
 unsafe fn set_regs_direct(cb: u64, compute: bool, opcode: u32, regs: *const u32, n: u32) -> u64 {
     if n == 0 || regs.is_null() {
         return 0;
     }
-    let mut v = Vec::with_capacity(3 * n as usize);
-    for i in 0..n as usize {
-        let (off, val) = unsafe { (*regs.add(2 * i), *regs.add(2 * i + 1)) };
-        v.extend_from_slice(&[hdr(opcode, 2, compute), off & 0xFFFF, val]);
+    let pairs: Vec<(u32, u32)> = (0..n as usize).map(|i| unsafe { (*regs.add(2 * i) & 0xFFFF, *regs.add(2 * i + 1)) }).collect();
+    emit(cb, &coalesce_regs(&pairs, |count| hdr(opcode, count, compute)))
+}
+
+/// Packets for (offset, value) pairs, a run of consecutive offsets in one packet:
+/// header (`hdr` of its body count), first offset, values.
+fn coalesce_regs(pairs: &[(u32, u32)], hdr: impl Fn(u32) -> u32) -> Vec<u32> {
+    let mut v = Vec::with_capacity(pairs.len() + 2);
+    let mut i = 0;
+    while i < pairs.len() {
+        let mut j = i + 1;
+        while j < pairs.len() && pairs[j].0 == pairs[j - 1].0 + 1 {
+            j += 1;
+        }
+        v.push(hdr(1 + (j - i) as u32));
+        v.push(pairs[i].0);
+        v.extend(pairs[i..j].iter().map(|p| p.1));
+        i = j;
     }
-    emit(cb, &v)
+    v
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    #[test]
+    fn consecutive_offsets_share_a_packet() {
+        let h = |n: u32| 0xC000_0000 | n << 16;
+        let v = super::coalesce_regs(&[(0x10, 1), (0x11, 2), (0x12, 3), (0x20, 4), (0x22, 5), (0x23, 6)], h);
+        assert_eq!(v, vec![h(4), 0x10, 1, 2, 3, h(2), 0x20, 4, h(3), 0x22, 5, 6]);
+    }
 }
 
 /// With `values` NULL the packet is reserved (values zeroed) for the title to

@@ -1908,7 +1908,7 @@ pub const DETILE_PC_WORDS: usize = 28;
 /// invocations) writes output dword o < `count`. An element's byte offset
 /// is `src_off` + its block's ((y >> lh) * pitch_blocks + (x >> lw)) <<
 /// block_log2 + the XOR over address bits i of the parities of x mask_i &
-/// (x % bw) and y mask_i & (y % bh) (the CPU detiler's `xs[x] ^ ys[y]`),
+/// x and y mask_i & y (the CPU detiler's `xs[x] ^ ys[y] ^ block_xor`),
 /// with (x, y) the element's coordinates plus the mip-tail offsets (tx,
 /// ty); bytes from `src_len` (a multiple of 4) on read as zero. Push constants: {src_off,
 /// dst_off, w, h, tx, ty, pitch_blocks, block_log2 | lw << 8 | lh << 16 |
@@ -1983,10 +1983,6 @@ fn build_detile() -> Result<Vec<u32>, rspirv::dr::Error> {
     let s16 = b.shift_right_logical(u32t, None, shifts, k[16])?;
     let lh = b.bitwise_and(u32t, None, s16, kff)?;
     let e = b.shift_right_logical(u32t, None, shifts, k[24])?;
-    let bw = b.shift_left_logical(u32t, None, k[1], lw)?;
-    let mw = b.i_sub(u32t, None, bw, k[1])?;
-    let bh = b.shift_left_logical(u32t, None, k[1], lh)?;
-    let mh = b.i_sub(u32t, None, bh, k[1])?;
     let total = b.i_mul(u32t, None, w, h)?;
     // Byte offset of element `el` in binding 0.
     let offset = |b: &mut Builder, el: Word| -> Result<Word, rspirv::dr::Error> {
@@ -1999,8 +1995,9 @@ fn build_detile() -> Result<Vec<u32>, rspirv::dr::Error> {
         let r = b.i_mul(u32t, None, by, pitch)?;
         let blk = b.i_add(u32t, None, r, bx)?;
         let blk = b.shift_left_logical(u32t, None, blk, bl)?;
-        let xm = b.bitwise_and(u32t, None, x, mw)?;
-        let ym = b.bitwise_and(u32t, None, y, mh)?;
+        // The pattern takes the whole coordinates: the _X modes' pipe and bank bits read
+        // coordinate bits above the block's (addrlib `ComputeOffsetFromSwizzlePattern`).
+        let (xm, ym) = (x, y);
         let mut inner = k[0];
         for i in 0..16 {
             let m = pcw[12 + i];
