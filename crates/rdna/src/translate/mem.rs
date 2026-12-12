@@ -1682,6 +1682,139 @@ fn atomic_op(tr: &mut T, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: O
     }))
 }
 
+/// `act` without fragment helper lanes: memory writes (atomics) from helper invocations have no
+/// effect on hardware.
+fn not_helper(tr: &mut T, act: Word) -> R<Word> {
+    if tr.spec.stage != Stage::Fragment {
+        return Ok(act);
+    }
+    let bt = tr.t.bool_;
+    let hv = match tr.helper_var {
+        Some(v) => v,
+        None => {
+            let v = tr.input(bt, Some(BuiltIn::HelperInvocation), None);
+            tr.helper_var = Some(v);
+            v
+        }
+    };
+    let h = e(tr.b.load(bt, None, hv, None, []))?;
+    let nh = e(tr.b.logical_not(bt, None, h))?;
+    e(tr.b.logical_and(bt, None, act, nh))
+}
+
+/// An atomic read-modify-write of the u32 at `p` by compare-exchange loop: `f(old)` gives the
+/// new value. The old value.
+fn atomic_cas(tr: &mut T, p: Word, f: &mut dyn FnMut(&mut T, Word) -> R<Word>) -> R<Word> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let (hdr, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.branch(hdr))?;
+    e(tr.b.begin_block(Some(hdr)))?;
+    ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
+    ok(tr.b.branch(body))?;
+    e(tr.b.begin_block(Some(body)))?;
+    let scope = tr.u(spirv::Scope::Device as u32);
+    let sem = tr.u(0);
+    let old = e(tr.b.atomic_load(u, None, p, scope, sem))?;
+    let new = f(tr, old)?;
+    let r = e(tr.b.atomic_compare_exchange(u, None, p, scope, sem, sem, new, old))?;
+    let done = e(tr.b.i_equal(bt, None, r, old))?;
+    ok(tr.b.branch_conditional(done, merge, cont, []))?;
+    e(tr.b.begin_block(Some(cont)))?;
+    ok(tr.b.branch(hdr))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    Ok(r)
+}
+
+/// Atomics SPIR-V has no instruction for, done by compare-exchange: float min/max (fmin, fmax,
+/// min_f32, max_f32), inc and dec (wrapping at the operand), csub (saturating at 0).
+fn atomic_emulated(tr: &mut T, op: &str, p: Word, v: Word) -> R<Option<Word>> {
+    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let op = op.to_string();
+    if !matches!(op.as_str(), "fmin" | "fmax" | "min_f32" | "max_f32" | "fadd" | "add_f32" | "inc" | "dec" | "csub") {
+        return Ok(None);
+    }
+    let r = atomic_cas(tr, p, &mut |tr, old| {
+        Ok(match op.as_str() {
+            "fadd" | "add_f32" => {
+                let a = e(tr.b.bitcast(f, None, old))?;
+                let b = e(tr.b.bitcast(f, None, v))?;
+                let m = e(tr.b.f_add(f, None, a, b))?;
+                e(tr.b.bitcast(u, None, m))?
+            }
+            "fmin" | "fmax" | "min_f32" | "max_f32" => {
+                let a = e(tr.b.bitcast(f, None, old))?;
+                let b = e(tr.b.bitcast(f, None, v))?;
+                let m = if op.contains("min") { tr.glsl2(f, GLOp::NMin, a, b)? } else { tr.glsl2(f, GLOp::NMax, a, b)? };
+                e(tr.b.bitcast(u, None, m))?
+            }
+            "inc" => {
+                // old >= v ? 0 : old + 1
+                let one = tr.u(1);
+                let z = tr.u(0);
+                let n = e(tr.b.i_add(u, None, old, one))?;
+                let ge = e(tr.b.u_greater_than_equal(bt, None, old, v))?;
+                e(tr.b.select(u, None, ge, z, n))?
+            }
+            "dec" => {
+                // old == 0 || old > v ? v : old - 1
+                let one = tr.u(1);
+                let z = tr.u(0);
+                let n = e(tr.b.i_sub(u, None, old, one))?;
+                let is0 = e(tr.b.i_equal(bt, None, old, z))?;
+                let gt = e(tr.b.u_greater_than(bt, None, old, v))?;
+                let w = e(tr.b.logical_or(bt, None, is0, gt))?;
+                e(tr.b.select(u, None, w, v, n))?
+            }
+            _ => {
+                // csub: old - v, clamped at 0.
+                let z = tr.u(0);
+                let n = e(tr.b.i_sub(u, None, old, v))?;
+                let lt = e(tr.b.u_less_than(bt, None, old, v))?;
+                e(tr.b.select(u, None, lt, z, n))?
+            }
+        })
+    })?;
+    Ok(Some(r))
+}
+
+/// A 64-bit atomic (`*_x2`) on two dwords (`lo`, `hi` pointers): read, combine, write back.
+/// Not atomic as a whole (no 64-bit atomics on the u32 views); `cmpswap_x2` compares both
+/// dwords. The old value (low, high).
+fn atomic_x2(tr: &mut T, op: &str, lo: Word, hi: Word, v: [Word; 2], cmp: Option<[Word; 2]>) -> R<Option<(Word, Word)>> {
+    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let (ma, ops) = aligned(4);
+    let ol = e(tr.b.load(u, None, lo, ma, ops.clone()))?;
+    let oh = e(tr.b.load(u, None, hi, ma, ops.clone()))?;
+    let old = u64_of(tr, ol, oh)?;
+    let x = u64_of(tr, v[0], v[1])?;
+    let new = match op {
+        "swap" => x,
+        "cmpswap" => {
+            let c = cmp.unwrap_or(v);
+            let c = u64_of(tr, c[0], c[1])?;
+            let eq = e(tr.b.i_equal(bt, None, old, c))?;
+            e(tr.b.select(u64t, None, eq, x, old))?
+        }
+        "add" => e(tr.b.i_add(u64t, None, old, x))?,
+        "sub" => e(tr.b.i_sub(u64t, None, old, x))?,
+        "and" => e(tr.b.bitwise_and(u64t, None, old, x))?,
+        "or" => e(tr.b.bitwise_or(u64t, None, old, x))?,
+        "xor" => e(tr.b.bitwise_xor(u64t, None, old, x))?,
+        "umin" | "umax" | "smin" | "smax" => {
+            let lt = if op.starts_with('u') { e(tr.b.u_less_than(bt, None, x, old))? } else { e(tr.b.s_less_than(bt, None, x, old))? };
+            let (a, b) = if op.ends_with("min") { (x, old) } else { (old, x) };
+            e(tr.b.select(u64t, None, lt, a, b))?
+        }
+        _ => return Ok(None),
+    };
+    let nv = e(tr.b.bitcast(tr.t.v2u, None, new))?;
+    let nl = e(tr.b.composite_extract(u, None, nv, [0]))?;
+    let nh = e(tr.b.composite_extract(u, None, nv, [1]))?;
+    ok(tr.b.store(lo, nl, ma, ops.clone()))?;
+    ok(tr.b.store(hi, nh, ma, ops))?;
+    Ok(Some((ol, oh)))
+}
+
 /// Byte address (relative to the binding) of a MUBUF/MTBUF access.
 fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let u = tr.t.u32;
@@ -1917,7 +2050,7 @@ pub fn guest_global(tr: &mut T, ins: &Inst) -> R<()> {
         });
     }
     if let Some(op) = kind.strip_prefix("atomic_") {
-        if op.ends_with("_x2") || op.starts_with('f') || op == "csub" || op == "inc" || op == "dec" {
+        if op.ends_with("_x2") {
             tr.warn(format!("{:#x}: {name} through the guest page table unsupported", ins.pc));
             return Ok(());
         }
@@ -1926,13 +2059,16 @@ pub fn guest_global(tr: &mut T, ins: &Inst) -> R<()> {
         let glc = bits(ins.w0, 16, 1) != 0;
         let rdst = ins.vdst() as u32;
         let (p, ok_) = guest_dword_ptr(tr, a4)?;
+        let act = not_helper(tr, act)?;
         let go = e(tr.b.logical_and(b, None, act, ok_))?;
         let op = op.to_string();
         return tr.guarded(go, &mut |tr| {
-            if let Some(old) = atomic_op(tr, &op, p, spirv::Scope::Device, v, cmp)? {
-                if glc {
-                    tr.set_vreg_raw(rdst, old)?;
-                }
+            let old = match atomic_op(tr, &op, p, spirv::Scope::Device, v, cmp)? {
+                Some(o) => Some(o),
+                None => atomic_emulated(tr, &op, p, v)?,
+            };
+            if let (Some(old), true) = (old, glc) {
+                tr.set_vreg_raw(rdst, old)?;
             }
             Ok(())
         });
@@ -2541,30 +2677,61 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
         return Ok(());
     }
     if let Some(op) = name.strip_prefix("buffer_atomic_") {
-        if op.ends_with("_x2") || op.starts_with('f') || op == "csub" || op == "inc" || op == "dec" {
-            tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
+        let glc = match ins.enc {
+            Enc::Global => bits(ins.w0, 16, 1) != 0,
+            _ => bits(ins.w0, 14, 1) != 0,
+        };
+        let ret = if ins.enc == Enc::Global { rdst } else { vd };
+        if let Some(op) = op.strip_suffix("_x2") {
+            // 64-bit: two dwords, read-modify-write (`atomic_x2`).
+            let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+            let one = tr.u(1);
+            let idx1 = e(tr.b.i_add(u, None, idx, one))?;
+            let (p0, inr) = dword_ref(tr, var, idx)?;
+            let (p1, _) = dword_ref(tr, var, idx1)?;
+            let v = [tr.vreg(vd)?, tr.vreg(vd + 1)?];
+            let cmp = if op == "cmpswap" { Some([tr.vreg(vd + 2)?, tr.vreg(vd + 3)?]) } else { None };
+            let act = tr.active()?;
+            let act = not_helper(tr, act)?;
+            let act = match inr {
+                Some(c) => e(tr.b.logical_and(tr.t.bool_, None, act, c))?,
+                None => act,
+            };
+            let op = op.to_string();
+            tr.guarded(act, &mut |tr| {
+                match atomic_x2(tr, &op, p0, p1, v, cmp)? {
+                    Some((l, h)) if glc => {
+                        tr.set_vreg_raw(ret, l)?;
+                        tr.set_vreg_raw(ret + 1, h)?;
+                    }
+                    Some(_) => {}
+                    None => tr.warn(format!("{:#x}: unsupported 64-bit atomic {op}", ins.pc)),
+                }
+                mark_dwords(tr, r, idx, 2)
+            })?;
             return Ok(());
         }
         let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
         let (p, inr) = dword_ref(tr, var, idx)?;
         let v = tr.vreg(vd)?;
-        let cmp = if op == "cmpswap" { Some(tr.vreg(vd + 1)?) } else { None };
-        let glc = match ins.enc {
-            Enc::Global => bits(ins.w0, 16, 1) != 0,
-            _ => bits(ins.w0, 14, 1) != 0,
-        };
+        let cmp = if op == "cmpswap" || op == "fcmpswap" { Some(tr.vreg(vd + 1)?) } else { None };
+        let op = if op == "fcmpswap" { "cmpswap" } else { op };
         let act = tr.active()?;
+        let act = not_helper(tr, act)?;
         // Address mode: an atomic outside the bound range does nothing.
         let act = match inr {
             Some(c) => e(tr.b.logical_and(tr.t.bool_, None, act, c))?,
             None => act,
         };
-        let ret = if ins.enc == Enc::Global { rdst } else { vd };
         tr.guarded(act, &mut |tr| {
-            if let Some(old) = atomic_op(tr, op, p, spirv::Scope::Device, v, cmp)? {
-                if glc {
-                    tr.set_vreg_raw(ret, old)?;
-                }
+            let old = match atomic_op(tr, op, p, spirv::Scope::Device, v, cmp)? {
+                Some(o) => Some(o),
+                None => atomic_emulated(tr, op, p, v)?,
+            };
+            match old {
+                Some(old) if glc => tr.set_vreg_raw(ret, old)?,
+                Some(_) => {}
+                None => tr.warn(format!("{:#x}: unsupported atomic {op}", ins.pc)),
             }
             mark_dwords(tr, r, idx, 1)
         })?;
@@ -4393,11 +4560,19 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
             let r = if name.contains("_i") { e(tr.b.bit_field_s_extract(u, None, w, sh, kw))? } else { e(tr.b.bit_field_u_extract(u, None, w, sh, kw))? };
             tr.set_vreg(vd, r)?;
         }
-        n if n.ends_with("_u32") || n.ends_with("_i32") || n.ends_with("_b32") => {
-            // Atomics; only active lanes perform them.
+        n if n.ends_with("_u32") || n.ends_with("_i32") || n.ends_with("_b32") || matches!(n.trim_start_matches("ds_").replace("_rtn", "").as_str(), "min_f32" | "max_f32" | "add_f32" | "cmpst_f32") => {
+            // Atomics; only active lanes perform them (float min/max, add and compare-store by
+            // compare-exchange, `atomic_emulated`).
             let rtn = n.contains("_rtn_");
             let op = n.trim_start_matches("ds_").replace("_rtn", "");
             let signed = op.ends_with("_i32");
+            let op = match op.as_str() {
+                "min_f32" => "fmin".to_string(),
+                "max_f32" => "fmax".to_string(),
+                "add_f32" => "fadd".to_string(),
+                "cmpst_f32" => "cmpst".to_string(),
+                o => o.to_string(),
+            };
             let op = op.trim_end_matches("_u32").trim_end_matches("_i32").trim_end_matches("_b32").to_string();
             let op = match op.as_str() {
                 "min" if signed => "smin".to_string(),
@@ -4415,7 +4590,11 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
                 let v = tr.vreg(d0)?;
                 // ds_cmpst: data0 = compare value, data1 = new value.
                 let (v, cmp) = if op == "cmpswap" { (tr.vreg(d1)?, Some(v)) } else { (v, None) };
-                match atomic_op(tr, &op, p, spirv::Scope::Workgroup, v, cmp)? {
+                let old = match atomic_op(tr, &op, p, spirv::Scope::Workgroup, v, cmp)? {
+                    Some(o) => Some(o),
+                    None => atomic_emulated(tr, &op, p, v)?,
+                };
+                match old {
                     Some(old) if rtn => tr.set_vreg_raw(vd, old)?,
                     Some(_) => {}
                     None => unsupported = true,

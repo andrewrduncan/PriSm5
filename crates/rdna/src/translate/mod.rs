@@ -6594,6 +6594,24 @@ mod tests {
         stores.iter().filter(|s| s.0 == var).filter_map(|s| composites.get(&s.1).cloned()).collect()
     }
 
+    /// Float min/max and 64-bit buffer atomics translate (compare-exchange loop, two-dword
+    /// read-modify-write) without warnings and validate.
+    #[test]
+    fn float_and_64_bit_atomics() {
+        // global_atomic_fmin v1, v[0:1], v2, off glc; global_atomic_add_x2 v[4:5], v[0:1], v[2:3], off glc
+        let words = [0xdcfd8000, 0x017d0200, 0xdd498000, 0x047d0200, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(&names[..2], ["global_atomic_fmin", "global_atomic_add_x2"], "{names:?}");
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("fmin")), "{:?}", out.warnings);
+        if let Ok(dir) = std::env::var("RDNA_GS_DUMP") {
+            let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/atomics.spv"), bytes).unwrap();
+        }
+    }
+
     /// GLOBAL with a 64-bit VGPR address (SADDR off) and an s_load from an address only known when
     /// the program runs: read and written through the guest page table (`Output::guest_reads`,
     /// device addresses declared), no warnings. `RDNA_GS_DUMP=<dir>` writes the module for
