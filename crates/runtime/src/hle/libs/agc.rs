@@ -389,6 +389,13 @@ unsafe fn interpolant_mapping(regs: u64, gs: u64, ps: u64) -> i32 {
             });
             let mask = custom.fold(0u32, |m, i| m | 1 << i);
             crate::gpu::shaders::note_custom_inputs(rd64(ps + CODE), mask);
+            // `DS_LOG_SEMANTICS=1`: each pixel program's input semantic words, once.
+            static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("DS_LOG_SEMANTICS").ok().as_deref() == Some("1"));
+            static SEEN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<u64>>> = std::sync::LazyLock::new(Default::default);
+            if *LOG && SEEN.lock().insert(rd64(ps + CODE)) {
+                let words: Vec<String> = (0..n_in.min(32)).map(|i| format!("{:08x}", rd32(ins + 4 * i as u64))).collect();
+                crate::info!("agc: pixel program {:#x} input semantics [{}]", rd64(ps + CODE), words.join(" "));
+            }
         }
         for i in 0..32u32 {
             let value = if i < n_in && ins != 0 {
