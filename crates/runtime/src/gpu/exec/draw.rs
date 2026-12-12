@@ -421,8 +421,13 @@ fn emit_state(cmd: hal::CmdBuffer, dc: &mut DynCache, st: &hal::DrawState, clear
     if dc.set(7, st.depth_compare as u64) {
         hal::Cmd::raw(cmd).set_depth_compare(st.depth_compare);
     }
-    if dc.set(8, 0) {
-        hal::Cmd::raw(cmd).set_depth_bounds_enable(false);
+    if dc.set(8, st.depth_bounds.is_some() as u64) {
+        hal::Cmd::raw(cmd).set_depth_bounds_enable(st.depth_bounds.is_some());
+    }
+    if let Some([lo, hi]) = st.depth_bounds {
+        if dc.set(21, lo.to_bits() as u64 | (hi.to_bits() as u64) << 32) {
+            hal::Cmd::raw(cmd).set_depth_bounds(lo, hi);
+        }
     }
     if dc.set(9, st.stencil_test as u64) {
         hal::Cmd::raw(cmd).set_stencil_test(st.stencil_test);
@@ -3967,6 +3972,8 @@ impl Exec {
                     faces: [face(sctl, ffunc, refm), face(bs, bfunc, rb)],
                     bias,
                     blend: [f32r(bc[0]), f32r(bc[1]), f32r(bc[2]), f32r(bc[3])],
+                    // DB_DEPTH_CONTROL bit 3; DB_DEPTH_BOUNDS_MIN / MAX.
+                    depth_bounds: (reg(0x28800) & 8 != 0).then(|| [f32r(reg(0x28020)).clamp(0.0, 1.0), f32r(reg(0x28024)).clamp(0.0, 1.0)]),
                 };
                 if emit_state(cmd, dc, &st, clear, colors.iter().all(Option::is_none)) {
                     return Ok(true);

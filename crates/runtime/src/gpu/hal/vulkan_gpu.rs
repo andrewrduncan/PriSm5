@@ -517,6 +517,7 @@ impl GpuBackend for Vulkan {
         unsafe { ctx().device.cmd_set_depth_bias(cmd, constant, clamp, slope) };
     }
     fn set_depth_bounds_enable(cmd: vk::CommandBuffer, on: bool) {
+        let on = on && crate::gpu::vk::DEPTH_BOUNDS.load(std::sync::atomic::Ordering::Relaxed);
         unsafe { ctx().device.cmd_set_depth_bounds_test_enable(cmd, on) };
     }
     fn set_depth_bounds(cmd: vk::CommandBuffer, min: f32, max: f32) {
@@ -872,6 +873,7 @@ fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout
             vk::DynamicState::DEPTH_WRITE_ENABLE,
             vk::DynamicState::DEPTH_COMPARE_OP,
             vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
+            vk::DynamicState::DEPTH_BOUNDS,
             vk::DynamicState::STENCIL_TEST_ENABLE,
             vk::DynamicState::STENCIL_OP,
             vk::DynamicState::DEPTH_BIAS_ENABLE,
