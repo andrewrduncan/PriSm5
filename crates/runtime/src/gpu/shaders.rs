@@ -2964,7 +2964,14 @@ static PS_CUSTOM_INPUTS: std::sync::LazyLock<parking_lot::RwLock<HashMap<u64, u3
 /// Records pixel program `code`'s custom-interpolated inputs (`PS_CUSTOM_INPUTS`).
 pub fn note_custom_inputs(code: u64, mask: u32) {
     if PS_CUSTOM_INPUTS.read().get(&code) != Some(&mask) {
-        PS_CUSTOM_INPUTS.write().insert(code, mask);
+        let n = {
+            let mut m = PS_CUSTOM_INPUTS.write();
+            m.insert(code, mask);
+            m.len()
+        };
+        if n <= 4 && mask != 0 {
+            crate::info!("pixel program {code:#x}: custom-interpolated inputs {mask:#x} (from its semantics)");
+        }
     }
 }
 
@@ -2975,6 +2982,12 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
     let in_control = ctx(SPI_PS_IN_CONTROL);
     let (mut ps_inputs, resources) = spec_vecs();
     let custom = PS_CUSTOM_INPUTS.read().get(&addr).copied().unwrap_or(0);
+    if custom != 0 {
+        static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            crate::info!("pixel program {addr:#x}: custom-interpolated inputs {custom:#x} in its spec");
+        }
+    }
     for n in 0..(in_control & 0x3F).min(32) {
         let c = ctx(SPI_PS_INPUT_CNTL_0 + 4 * n);
         let off = c & 0x3F;
