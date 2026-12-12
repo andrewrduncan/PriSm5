@@ -192,6 +192,26 @@ pub fn command(paths: &Paths, r: &Request) -> std::process::Command {
     cmd
 }
 
+/// SIGINT and SIGTERM taken as Stop by a preparation without the window (`prism5-setup
+/// --prepare`): the flag it returns is set, and the caller stops its job, which then pauses as
+/// the window's Stop does (without it, a SIGTERM ended this process and left the runtime
+/// preparing unattended). Windows: Ctrl+C reaches the runtime in the same console itself.
+pub fn stop_on_signals() -> &'static std::sync::atomic::AtomicBool {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(unix)]
+    {
+        extern "C" fn asked(_: libc::c_int) {
+            ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        unsafe {
+            let handler: extern "C" fn(libc::c_int) = asked;
+            libc::signal(libc::SIGINT, handler as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
+        }
+    }
+    &ASKED
+}
+
 /// `status.txt` of a Linux or macOS preparation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
