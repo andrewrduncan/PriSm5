@@ -1376,8 +1376,10 @@ const TINY_SNAP_BYTES: u64 = 256;
 /// per-frame memory before the batch executes: the batch-start copy then held the next frame's
 /// camera or the zeros of the reset allocator (race checks: 576-byte camera constants changed
 /// between recording and the end of their batch, "no CP or GPU write found"; the sky dome's
-/// vertices all at the origin). `DS_CPU_SNAP=0` turns it off.
-const CPU_SNAP_BYTES: u64 = 4096;
+/// vertices all at the origin). The title's large per-frame constants (17,904 bytes: the sky's
+/// atmosphere parameters) are among them; 64 KiB as data loads' snapshots (`snapshot_exact`).
+/// `DS_CPU_SNAP=0` turns it off.
+const CPU_SNAP_BYTES: u64 = 65536;
 
 /// A binding `cpu_snap` takes: a sized buffer of at most `CPU_SNAP_BYTES` (`DS_CPU_SNAP=0`: none).
 fn cpu_snap_fits(size: u64, buffer: bool) -> bool {
@@ -7768,8 +7770,10 @@ fn rotation_limit(name: &str) -> usize {
 #[cfg(test)]
 #[test]
 fn small_buffers_are_snapshotted_when_recorded() {
-    // A 576-byte camera constant buffer is taken when recorded, not at its batch's start.
+    // A 576-byte camera constant buffer and the 17,904-byte per-frame constants are taken when
+    // recorded, not at their batch's start.
     assert!(cpu_snap_fits(576, true));
+    assert!(cpu_snap_fits(1119 * 16, true));
     assert!(cpu_snap_fits(CPU_SNAP_BYTES, true));
     assert!(!cpu_snap_fits(CPU_SNAP_BYTES + 16, true));
     // Pointers (unsized or data loads) and empty bindings keep their own placement.
