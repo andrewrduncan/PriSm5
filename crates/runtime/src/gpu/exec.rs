@@ -5814,6 +5814,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             }
             if !s.on_c {
                 LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
+                note_main_submission(*seq);
             }
             i = j;
             continue;
@@ -5829,6 +5830,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 fail(e, &s.name);
             }
             LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
+            note_main_submission(*seq);
             FUSED[2].fetch_add(1, Ordering::Relaxed);
             i += 1;
             if j - i < 2 {
@@ -5871,6 +5873,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 return;
             }
             LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Relaxed);
+            note_main_submission(last);
             i = j;
             continue;
         }
@@ -5898,6 +5901,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             return;
         }
         LAST_MAIN_SUBMITTED.fetch_max(specs[j - 1].0, Ordering::Relaxed);
+        note_main_submission(specs[j - 1].0);
         i = j;
     }
 }
@@ -9365,6 +9369,10 @@ pub fn spans_guard() -> SpansGuard {
 pub fn wait_done(seq: u64) {
     let t = std::time::Instant::now();
     let mut logged = false;
+    if *SUBMITTED.lock() < seq {
+        HOLD_BREAK.fetch_max(seq, Ordering::AcqRel);
+        SUBMIT_CV.notify_one();
+    }
     let mut d = DONE.lock();
     while *d < seq {
         if super::shutting_down() {
@@ -9460,16 +9468,18 @@ fn submitter_thread() {
         super::prio::apply();
         // The jobs queued (up to `tune submit_coalesce`): their batches are
         // finished first, then submitted together where they can be.
-        let jobs: Vec<(u64, SubmitJob)> = {
+        let max = (super::tune::submit_coalesce() as usize).max(1);
+        let mut jobs: Vec<(u64, SubmitJob)> = {
             let mut q = SUBMIT_Q.lock();
             loop {
                 if !q.is_empty() {
-                    let n = q.len().min((super::tune::submit_coalesce() as usize).max(1));
+                    let n = q.len().min(max);
                     break q.drain(..n).collect();
                 }
                 SUBMIT_CV.wait(&mut q);
             }
         };
+        hold_for_more(&mut jobs, max);
         let tl = super::timeline::mark();
         SUBMIT_KIND.with(|k| k.set(0));
         let mut specs = Vec::with_capacity(jobs.len());
@@ -9488,6 +9498,75 @@ fn submitter_thread() {
         super::timeline::end("vk submit", call_mark, || "submit specs".into());
         super::timeline::end("vk submit", tl, || if last == first { format!("#{first}{}", ["", " own copies", " earlier copies"][SUBMIT_KIND.with(|k| k.get()) as usize]) } else { format!("#{first}-#{last}") });
         note_submitted(last);
+    }
+}
+
+/// Ends the submission thread's hold (`hold_for_more`) when it holds batches up to `seq` or
+/// later: a thread waits for one of them.
+static HOLD_BREAK: AtomicU64 = AtomicU64::new(0);
+/// The main queue's submissions not known to have completed: the last batch sequence of each
+/// (`submit_specs`; `hold_for_more`).
+static MAIN_SUBS: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
+/// Holds (`hold_for_more`): [holds, batches taken while holding, holds ended by the queue
+/// catching up, by a waiter, by the time limit, by the group's size limit, microseconds held].
+pub static HOLDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+fn note_main_submission(last: u64) {
+    MAIN_SUBS.lock().push_back(last);
+}
+
+/// The main queue's own submissions not completed yet (`MAIN_SUBS`).
+fn main_unfinished() -> usize {
+    let mut g = MAIN_SUBS.lock();
+    if g.is_empty() {
+        return 0;
+    }
+    let done = batch_value();
+    while g.front().is_some_and(|&s| s <= done) {
+        g.pop_front();
+    }
+    g.len()
+}
+
+/// `tune submit_hold`: while the main queue has two or more unfinished submissions (the GPU
+/// starts these batches only after them anyway), the jobs taken wait for more to come, up to
+/// `max` in all, for at most `submit_hold` microseconds; then they are submitted together
+/// (fused, `submit_specs`). A thread waiting for one of them (`wait_done`) ends the hold.
+fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
+    let hold = super::tune::submit_hold();
+    if hold == 0 || jobs.len() >= max || !super::tune::submit_fuse() || DEVICE_LOST.load(Ordering::Relaxed) {
+        return;
+    }
+    let first = jobs[0].0;
+    let t = std::time::Instant::now();
+    let limit = std::time::Duration::from_micros(hold);
+    let mut held = false;
+    let why = loop {
+        if main_unfinished() < 2 {
+            break 2;
+        }
+        if HOLD_BREAK.load(Ordering::Acquire) >= first {
+            break 3;
+        }
+        if t.elapsed() >= limit {
+            break 4;
+        }
+        if jobs.len() >= max {
+            break 5;
+        }
+        held = true;
+        let mut q = SUBMIT_Q.lock();
+        if q.is_empty() {
+            SUBMIT_CV.wait_for(&mut q, std::time::Duration::from_micros(100));
+        }
+        let n = q.len().min(max - jobs.len());
+        jobs.extend(q.drain(..n));
+    };
+    if held {
+        HOLDS[0].fetch_add(1, Ordering::Relaxed);
+        HOLDS[1].fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        HOLDS[why].fetch_add(1, Ordering::Relaxed);
+        HOLDS[6].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 }
 
@@ -23984,6 +24063,17 @@ pub fn status() -> String {
             FUSED[0].load(Ordering::Relaxed),
             FUSED[1].load(Ordering::Relaxed),
             FUSED[2].load(Ordering::Relaxed)
+        )
+        + &format!(
+            "    submission holds (`tune submit_hold` {} us): {} holds with {} batches; ended by the main queue down to one unfinished submission {}, a waiter {}, the time limit {}, the group's size {}; {} ms held in all\n",
+            super::tune::submit_hold(),
+            HOLDS[0].load(Ordering::Relaxed),
+            HOLDS[1].load(Ordering::Relaxed),
+            HOLDS[2].load(Ordering::Relaxed),
+            HOLDS[3].load(Ordering::Relaxed),
+            HOLDS[4].load(Ordering::Relaxed),
+            HOLDS[5].load(Ordering::Relaxed),
+            HOLDS[6].load(Ordering::Relaxed) / 1000
         )
         + &format!(
             "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions, {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
