@@ -879,9 +879,32 @@ fn store_bytes(tr: &mut T, var: Word, addr: Word, v: Word, nbytes: u32) -> R<()>
         Ok(())
     };
     match inr {
-        Some(c) => tr.guarded(c, &mut rmw),
-        None => rmw(tr),
+        Some(c) => tr.guarded(c, &mut rmw)?,
+        None => rmw(tr)?,
     }
+    if nbytes < 2 {
+        return Ok(());
+    }
+    // A 2-byte store at byte 3 of a dword: its high byte is byte 0 of the next one.
+    let bt = tr.t.bool_;
+    let straddles = e(tr.b.i_equal(bt, None, sub, k3))?;
+    tr.guarded(straddles, &mut |tr| {
+        let one = tr.u(1);
+        let next = e(tr.b.i_add(u, None, idx, one))?;
+        let k8 = tr.u(8);
+        let hi = e(tr.b.shift_right_logical(u, None, vm, k8))?;
+        let (p, inr) = dword_ref(tr, var, next)?;
+        let keep = tr.u(!0xFFu32);
+        let mut rmw = |tr: &mut T| -> R<()> {
+            e(tr.b.atomic_and(u, None, p, scope, sem, keep))?;
+            e(tr.b.atomic_or(u, None, p, scope, sem, hi))?;
+            Ok(())
+        };
+        match inr {
+            Some(c) => tr.guarded(c, &mut rmw),
+            None => rmw(tr),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4621,15 +4644,36 @@ fn wave_append(tr: &mut T, append: bool, p: Word, vd: u32, act: Word) -> R<()> {
     tr.guarded(act, &mut |tr| tr.set_vreg_raw(vd, ret))
 }
 
-/// ds_swizzle_b32 (no LDS access): offset bit 15 selects quad permute mode
+/// ds_swizzle_b32 (no LDS access; the value swizzled is the ADDR operand's): offset bits 15:14
+/// both set select rotate mode, bit 15 alone quad permute mode
 /// (lane i of each quad reads lane offset[2i+1:2i]); otherwise lanes read
 /// lane ((id & and) | or) ^ xor within groups of 32.
 fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
     let u = tr.t.u32;
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
-    let v = tr.vreg(ins.ds_data0() as u32)?;
+    // (The source is the ADDR operand: ds_swizzle has no data operand.)
+    let v = tr.vreg(ins.ds_addr() as u32)?;
     let lane = tr.subgroup_lane()?;
-    let src = if off & 0x8000 != 0 {
+    let src = if off & 0xC000 == 0xC000 {
+        // Rotate mode: within groups of 32, by offset[9:5] lanes, to the right when
+        // offset[10] is set (lane i reads lane i + n to the left, i - n to the right), the
+        // lane bits in offset[4:0] kept.
+        let n = (off >> 5) & 31;
+        let n = if off & 0x400 != 0 { (32 - n) & 31 } else { n };
+        let keep = off & 31;
+        let m31 = tr.u(31);
+        let l = e(tr.b.bitwise_and(u, None, lane, m31))?;
+        let hi_mask = tr.u(!31);
+        let hi = e(tr.b.bitwise_and(u, None, lane, hi_mask))?;
+        let kn = tr.u(n);
+        let s = e(tr.b.i_add(u, None, l, kn))?;
+        let krot = tr.u(31 & !keep);
+        let s = e(tr.b.bitwise_and(u, None, s, krot))?;
+        let kkeep = tr.u(keep);
+        let kept = e(tr.b.bitwise_and(u, None, l, kkeep))?;
+        let s = e(tr.b.bitwise_or(u, None, s, kept))?;
+        e(tr.b.bitwise_or(u, None, hi, s))?
+    } else if off & 0x8000 != 0 {
         let three = tr.u(3);
         let q = e(tr.b.bitwise_and(u, None, lane, three))?;
         let qbase = e(tr.b.i_sub(u, None, lane, q))?;

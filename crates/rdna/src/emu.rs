@@ -1811,9 +1811,17 @@ impl<'a, E: Env> Group<'a, E> {
         let active: Vec<usize> = (0..lanes).filter(|&l| exec >> l & 1 != 0).collect();
         match name {
             "ds_swizzle_b32" => {
-                let src: Vec<u32> = (0..64).map(|l| self.waves[w].v[d0][l]).collect();
+                // (The source is the ADDR operand: ds_swizzle has no data operand.)
+                let a = ins.ds_addr() as usize;
+                let src: Vec<u32> = (0..64).map(|l| self.waves[w].v[a][l]).collect();
                 for &l in &active {
-                    let s = if off16 & 0x8000 != 0 {
+                    let s = if off16 & 0xC000 == 0xC000 {
+                        // Rotate mode: by offset[9:5] lanes within 32, right when offset[10] is set.
+                        let n = ((off16 >> 5) & 31) as usize;
+                        let n = if off16 & 0x400 != 0 { (32 - n) & 31 } else { n };
+                        let keep = (off16 & 31) as usize;
+                        (l & !31) | ((((l & 31) + n) & 31 & !keep) | (l & keep))
+                    } else if off16 & 0x8000 != 0 {
                         (l & !3) | ((off16 >> (2 * (l & 3))) & 3) as usize
                     } else {
                         let and = (off16 & 31) as usize;
