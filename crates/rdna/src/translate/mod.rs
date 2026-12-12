@@ -3140,6 +3140,10 @@ fn vgpr_def(p: &Inst, v: u16) -> Option<bool> {
 fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     let mut s = BTreeSet::new();
     s.insert(code[0].pc);
+    // Calls, returns and computed jumps (`crate::pcflow`).
+    if let Some(f) = crate::pcflow::PcFlow::of(code) {
+        s.extend(f.starts);
+    }
     for (i, ins) in code.iter().enumerate() {
         if let Some(t) = ins.branch_target() {
             s.insert(t);
@@ -3154,6 +3158,11 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
         }
     }
     s
+}
+
+/// Whether the program moves the program counter through SGPRs or calls (`crate::pcflow`).
+fn has_pc_ops(code: &[Inst]) -> bool {
+    code.iter().any(crate::pcflow::is_pc_op)
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
@@ -3261,7 +3270,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     // (each subgroup runs the appends' blocks together).
     let structured = {
         let starts = block_starts(code);
-        starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops))
+        !has_pc_ops(code) && (starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops)))
     };
     let (sg, sg_why) = match spec.sg_appends {
         false => (Appends::default(), None),
@@ -3912,7 +3921,10 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
 
     // Body.
     let starts = block_starts(code);
-    if starts.len() == 1 {
+    if has_pc_ops(code) {
+        // Jumps to addresses in SGPRs: only the dispatcher follows them.
+        emit_dispatch_loop(&mut tr, code, &starts)?;
+    } else if starts.len() == 1 {
         for ins in code {
             if ins.is_endpgm() {
                 break;
@@ -4691,6 +4703,11 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
             terminated = true;
             break;
         }
+        if crate::pcflow::is_pc_op(ins) {
+            emit_pc_jump(tr, ins)?;
+            terminated = true;
+            break;
+        }
         if let Some(target) = ins.branch_target() {
             // (Lockstep mode, `masked_skip`: no vote. `DS_MASKED_SKIP=0`:
             // every lane-dependent branch voted on, as before 2026-10-30.)
@@ -5203,7 +5220,14 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     let block_ids: Vec<(u32, Word)> = starts.iter().map(|&s| (s, tr.b.id())).collect();
     ok(tr.b.selection_merge(sw_merge, spirv::SelectionControl::NONE))?;
     let targets: Vec<(Operand, Word)> = block_ids.iter().map(|&(s, id)| (Operand::LiteralBit32(s), id)).collect();
-    ok(tr.b.switch(pc, sw_merge, targets))?;
+    // An address no block starts at (a computed jump outside the program's known code): the
+    // program ends.
+    let other = tr.b.id();
+    ok(tr.b.switch(pc, other, targets))?;
+    e(tr.b.begin_block(Some(other)))?;
+    let x = tr.u(PC_EXIT);
+    ok(tr.b.store(tr.pc_var, x, None, []))?;
+    ok(tr.b.branch(sw_merge))?;
     let starts_vec: Vec<u32> = starts.iter().copied().collect();
     for (bi, &(start, id)) in block_ids.iter().enumerate() {
         e(tr.b.begin_block(Some(id)))?;
@@ -5246,6 +5270,53 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     emit_watchdog_record(tr)?;
     ok(tr.b.ret())?;
     Ok(())
+}
+
+/// `s_swappc_b64`, `s_setpc_b64` and `s_call_b64` in the dispatcher: the next block is the
+/// target's offset from the program's address (`crate::pcflow::link` places callees at their
+/// offsets), read before a call writes its return address (the pair may be the same).
+fn emit_pc_jump(tr: &mut T, ins: &Inst) -> R<()> {
+    tr.cur_pc = ins.pc;
+    let u = tr.t.u32;
+    let name = ins.name().unwrap_or("");
+    let next = match crate::pcflow::call_target(ins) {
+        Some(t) => tr.u(t),
+        None => {
+            let s = ins.ssrc0() as u32;
+            let lo = tr.sreg(s)?;
+            let (bl, _) = tr.code_base()?;
+            // The low 32 bits of target - program address: callees lie within 2 GiB of it.
+            e(tr.b.i_sub(u, None, lo, bl))?
+        }
+    };
+    if name != "s_setpc_b64" {
+        let (lo, hi) = pc_address(tr, ins.pc.wrapping_add(4))?;
+        let d = ins.sdst() as u32;
+        tr.set_sreg(d, lo)?;
+        tr.set_sreg(d + 1, hi)?;
+    }
+    ok(tr.b.store(tr.pc_var, next, None, []))
+}
+
+/// The guest address of the instruction at `pc` (the program's address plus `pc`, sign-extended:
+/// callees linked below the program have wrapped pcs).
+pub(crate) fn pc_address(tr: &mut T, pc: u32) -> R<(Word, Word)> {
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let (bl, bh) = tr.code_base()?;
+    let base = {
+        let l = e(tr.b.u_convert(u64t, None, bl))?;
+        let h = e(tr.b.u_convert(u64t, None, bh))?;
+        let k32 = tr.u(32);
+        let h = e(tr.b.shift_left_logical(u64t, None, h, k32))?;
+        e(tr.b.bitwise_or(u64t, None, l, h))?
+    };
+    let off = tr.u64c(pc as i32 as i64 as u64);
+    let a = e(tr.b.i_add(u64t, None, base, off))?;
+    let lo = e(tr.b.u_convert(u, None, a))?;
+    let k32 = tr.u64c(32);
+    let h = e(tr.b.shift_right_logical(u64t, None, a, k32))?;
+    let hi = e(tr.b.u_convert(u, None, h))?;
+    Ok((lo, hi))
 }
 
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
@@ -6959,6 +7030,30 @@ mod tests {
             let bytes: Vec<u8> = o.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
             std::fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
         }
+    }
+
+    /// A call through user data to a linked callee, its return, and a computed jump inside it:
+    /// translated by the dispatcher (the call's next block the target minus the program's
+    /// address), without "not followed" warnings.
+    #[test]
+    fn calls_and_returns_translate() {
+        // 0: s_swappc_b64 s[14:15], s[0:1] ; 4: v_mov_b32 v0, s2 ; 8: s_endpgm
+        let main = crate::decode_program(&[0xBE8E_2100, 0x7E00_0202, 0xBF81_0000]).unwrap();
+        // +0x100: s_mov_b32 s2, 5 ; s_getpc_b64 s[4:5] ; s_add_u32 s4, s4, 12 ;
+        // s_addc_u32 s5, s5, 0 ; s_setpc_b64 s[4:5] (to 0x114) ; 0x114: s_setpc_b64 s[14:15]
+        let callee = [0xBE82_0385, 0xBE84_1F00, 0x8004_8C04, 0x8205_8005, 0xBE80_2004, 0xBE80_200E];
+        let code = crate::pcflow::link(&main, &[(0x100, &callee)]).unwrap();
+        assert_eq!(crate::pcflow::PcFlow::of(&code).unwrap().static_jumps, [(0x110, 0x114)]);
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        assert_eq!(plan.calls.len(), 1);
+        assert_eq!(plan.calls[0].1, crate::analysis::Prov::User(0));
+        let starts = block_starts(&code);
+        for pc in [4u32, 0x100, 0x114] {
+            assert!(starts.contains(&pc), "{pc:#x} in {starts:?}");
+        }
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("not followed") || w.contains("unsupported")), "{:?}", out.warnings);
+        gaps_dump("calls.spv", &out);
     }
 
     /// f16 min/max/min3/max3/med3 and s_trap translate without "unsupported" warnings.

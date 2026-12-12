@@ -232,6 +232,11 @@ impl Cfg {
                 starts.insert(i + 1);
             }
         }
+        // Calls, returns and computed jumps (`crate::pcflow`).
+        let flow = crate::pcflow::PcFlow::of(code);
+        if let Some(f) = &flow {
+            starts.extend(f.starts.iter().filter_map(|pc| index.get(pc).copied()));
+        }
         let starts: Vec<usize> = starts.into_iter().collect();
         let nb = starts.len();
         let at: HashMap<usize, usize> = starts.iter().enumerate().map(|(b, &s)| (s, b)).collect();
@@ -245,6 +250,15 @@ impl Cfg {
                     return vec![exit];
                 }
                 let mut v = Vec::new();
+                if let Some(ts) = flow.as_ref().and_then(|f| f.successors(last, code.get(e).map(|i| i.pc))) {
+                    v.extend(ts.iter().map(|t| index.get(t).and_then(|j| at.get(j)).copied().unwrap_or(exit)));
+                    if v.is_empty() {
+                        v.push(exit);
+                    }
+                    v.sort_unstable();
+                    v.dedup();
+                    return v;
+                }
                 match last.branch_target() {
                     Some(t) => {
                         v.push(index.get(&t).map(|j| at[j]).unwrap_or(exit));

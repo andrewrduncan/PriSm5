@@ -4766,7 +4766,78 @@ impl Drop for PlanRecGuard {
 
 /// `tmpl`: R2's number of the stage template `spec` comes from (0: none),
 /// which the plan's latest translation is checked against (`PlanRec`).
+/// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
+/// where a call's target address comes from the user data (or constants) and is code within
+/// 2 GiB of the program; its hash then also covers the callees' addresses and code, so plans and
+/// translations are kept per linked program. Programs without calls come back unchanged (the
+/// check cached per program hash). (An R2 template keeps the callee linked when it was made.)
+fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &Spec) -> (Arc<Local<Vec<rdna::Inst>>>, u64) {
+    use std::cell::RefCell;
+    type Calls = std::rc::Rc<Vec<(u32, Prov, Prov)>>;
+    thread_local! {
+        static CALLS: RefCell<HashMap<(u64, u16, u16), Calls>> = RefCell::new(HashMap::new());
+    }
+    static LINKED: Mutex<Option<HashMap<u64, Arc<Vec<rdna::Inst>>>>> = Mutex::new(None);
+    static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+    let ckey = (code_hash, spec.user_sgprs, spec.user_base);
+    let calls = CALLS.with(|c| {
+        c.borrow_mut()
+            .entry(ckey)
+            .or_insert_with(|| {
+                if !insts.iter().any(|i| i.name() == Some("s_swappc_b64")) {
+                    return Calls::default();
+                }
+                std::rc::Rc::new(rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base).calls)
+            })
+            .clone()
+    });
+    if calls.is_empty() {
+        return (insts, code_hash);
+    }
+    let eval = |p: &Prov| match p {
+        Prov::User(i) => user.get(*i as usize).copied(),
+        Prov::Const(c) => Some(*c),
+        _ => None,
+    };
+    let mut parts: Vec<(i64, &'static [u32])> = Vec::new();
+    let mut key = code_hash;
+    for (pc, lo, hi) in calls.iter() {
+        let target = match (eval(lo), eval(hi)) {
+            (Some(l), Some(h)) => l as u64 | (h as u64) << 32,
+            _ => continue,
+        };
+        let off = target.wrapping_sub(addr) as i64;
+        if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) || parts.iter().any(|p| p.0 == off) {
+            continue;
+        }
+        let Some(words) = code_slice(target) else { continue };
+        parts.push((off, words));
+        key = key.rotate_left(7) ^ target ^ hash_words(words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
+            crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words): linked", spec.stage, words.len());
+        }
+    }
+    if parts.is_empty() {
+        return (insts, code_hash);
+    }
+    if let Some(p) = LINKED.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
+        return (Arc::new(Local(p)), key);
+    }
+    match rdna::pcflow::link(&insts, &parts) {
+        Ok(v) => {
+            let v = Arc::new(v);
+            LINKED.lock().get_or_insert_with(HashMap::new).insert(key, v.clone());
+            (Arc::new(Local(v)), key)
+        }
+        Err(e) => {
+            crate::warn!("{:?} shader {addr:#x}: callee not linked: {}", spec.stage, e.0);
+            (insts, code_hash)
+        }
+    }
+}
+
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
+    let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
     // Diagnostics (DS_PROFILE_GPU with DS_PROFILE_REPEATS=1: hashing every
     // word read and a global set per preparation inflate the prepare times
