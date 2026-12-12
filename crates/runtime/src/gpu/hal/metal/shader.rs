@@ -488,8 +488,116 @@ pub fn msl_variant() -> u32 {
     if inline_precise() { 2 } else { 0 }
 }
 
+/// SPIR-V's `OpMemoryBarrier` (the translator's memory-only barriers: LDS ordering in divergent
+/// code).
+const OP_MEMORY_BARRIER: u32 = 225;
+
+/// Whether the module holds a memory-only barrier.
+fn has_memory_barrier(words: &[u32]) -> bool {
+    let mut i = 5;
+    while i < words.len() {
+        if words[i] & 0xFFFF == OP_MEMORY_BARRIER {
+            return true;
+        }
+        i += ((words[i] >> 16) as usize).max(1);
+    }
+    false
+}
+
+/// The module without its memory-only barriers.
+fn strip_memory_barriers(words: &[u32]) -> Vec<u32> {
+    let mut out = words[..5.min(words.len())].to_vec();
+    let mut i = 5;
+    while i < words.len() {
+        let n = ((words[i] >> 16) as usize).max(1);
+        if words[i] & 0xFFFF != OP_MEMORY_BARRIER {
+            out.extend_from_slice(&words[i..(i + n).min(words.len())]);
+        }
+        i += n;
+    }
+    out
+}
+
+/// Bytes of workgroup memory the module declares (its `Workgroup` variables: the translator's
+/// LDS array and vote slots). Types it cannot size count 0.
+pub fn workgroup_bytes(words: &[u32]) -> u64 {
+    use std::collections::HashMap;
+    #[derive(Clone)]
+    enum T {
+        Scalar(u64),
+        Array(u32, u32),
+        Vector(u32, u64),
+        Struct(Vec<u32>),
+    }
+    let mut types: HashMap<u32, T> = HashMap::new();
+    let mut consts: HashMap<u32, u64> = HashMap::new();
+    let mut ptrs: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut vars: Vec<u32> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = ((words[i] >> 16) as usize).max(1);
+        let w = &words[i..(i + n).min(words.len())];
+        match (w[0] & 0xFFFF, w.len()) {
+            (21 | 22, 3..) => drop(types.insert(w[1], T::Scalar(w[2] as u64 / 8))),
+            (23, 4..) => drop(types.insert(w[1], T::Vector(w[2], w[3] as u64))),
+            (28, 4..) => drop(types.insert(w[1], T::Array(w[2], w[3]))),
+            (30, 2..) => drop(types.insert(w[1], T::Struct(w[2..].to_vec()))),
+            (43, 4..) => drop(consts.insert(w[2], w[3] as u64)),
+            (32, 4..) => drop(ptrs.insert(w[1], (w[2], w[3]))),
+            (59, 4..) if w[3] == StorageClass::Workgroup as u32 => vars.push(w[1]),
+            _ => {}
+        }
+        i += n;
+    }
+    fn size(t: u32, types: &HashMap<u32, T>, consts: &HashMap<u32, u64>, depth: u32) -> u64 {
+        if depth > 8 {
+            return 0;
+        }
+        match types.get(&t) {
+            Some(T::Scalar(b)) => *b,
+            Some(T::Vector(e, n)) => size(*e, types, consts, depth + 1) * n,
+            Some(T::Array(e, len)) => size(*e, types, consts, depth + 1) * consts.get(len).copied().unwrap_or(0),
+            Some(T::Struct(m)) => m.iter().map(|&x| size(x, types, consts, depth + 1)).sum(),
+            None => 0,
+        }
+    }
+    vars.iter().filter_map(|pt| ptrs.get(pt)).map(|&(_, t)| size(t, &types, &consts, 0)).sum()
+}
+
+/// MSL 3.2 (macOS 15) has a memory-only fence, `atomic_thread_fence`. Before it SPIRV-Cross can
+/// only lower a memory barrier to `simdgroup_barrier` / `threadgroup_barrier`, which are execution
+/// barriers: in divergent code (where the translator puts its memory barriers) they would be
+/// reached by some threads only. Checked once by compiling a fence.
+pub fn memory_fences() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        use objc2_foundation::NSString;
+        use objc2_metal::{MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice, MTLLanguageVersion};
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return false };
+        let o = MTLCompileOptions::new();
+        o.setLanguageVersion(MTLLanguageVersion::Version3_2);
+        let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k(threadgroup uint* t [[threadgroup(0)]]) { t[0] = 1u; atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup); }";
+        let on = dev.newLibraryWithSource_options_error(&NSString::from_str(src), Some(&o)).is_ok();
+        if !on {
+            crate::warn!("metal: no MSL 3.2 memory fences (macOS 15+): LDS accesses in divergent code go unordered");
+        }
+        on
+    })
+}
+
+/// The MSL version a source needs: 3.2 where it uses memory-only fences, else `MSL_VERSION`.
+pub fn language_version(source: &str) -> (u32, u32) {
+    if source.contains("atomic_thread_fence") { (3, 2) } else { MSL_VERSION }
+}
+
 pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     let (stage, layout, push_constants, vars) = reflect_vars(words)?;
+    // Memory-only barriers: MSL 3.2's fences, or dropped where there are none (never lowered to
+    // execution barriers, see `memory_fences`).
+    let fenced = has_memory_barrier(words);
+    let stripped = (fenced && !memory_fences()).then(|| strip_memory_barriers(words));
+    let words = stripped.as_deref().unwrap_or(words);
+    let fenced = fenced && stripped.is_none();
     let unaliased = unalias(words, &layout, &vars)?;
     let words = unaliased.as_deref().unwrap_or(words);
     let fixed = fix_images(words)?;
@@ -515,7 +623,8 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     let pc = BindTarget { buffer: PUSH_CONSTANT_INDEX, texture: 0, sampler: 0, count: None };
     c.add_resource_binding(model, ResourceBinding::PushConstantBuffer, &pc).map_err(err)?;
     let mut o = MslTarget::options();
-    o.version = MslVersion { major: MSL_VERSION.0, minor: MSL_VERSION.1, patch: 0 };
+    let version = if fenced { (3, 2) } else { MSL_VERSION };
+    o.version = MslVersion { major: version.0, minor: version.1, patch: 0 };
     o.argument_buffers = true;
     o.argument_buffers_tier = ArgumentBuffersTier::Tier2;
     o.force_active_argument_buffer_resources = true;
@@ -546,6 +655,29 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
 #[cfg(test)]
 mod tests {
     use objc2_foundation::NSString;
+
+    /// A memory-only barrier becomes MSL 3.2's fence (never an execution barrier), and the
+    /// source asks for MSL 3.2; without fences the barrier is dropped.
+    #[test]
+    fn memory_barriers_become_fences() {
+        let Ok(bytes) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../rdna/tests/data/divergent_lds.spv")) else { return };
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert!(super::has_memory_barrier(&words));
+        // 128 dwords of LDS (the test program's), plus the translator's own slots.
+        assert!(super::workgroup_bytes(&words) >= 512, "{}", super::workgroup_bytes(&words));
+        let stripped = super::strip_memory_barriers(&words);
+        assert!(!super::has_memory_barrier(&stripped) && stripped.len() == words.len() - 2 * 3);
+        let m = super::to_msl(&words).unwrap();
+        assert!(!m.source.contains("simdgroup_barrier") && !m.source.contains("threadgroup_barrier("), "{}", m.source);
+        if super::memory_fences() {
+            assert!(m.source.contains("atomic_thread_fence"));
+            assert_eq!(super::language_version(&m.source), (3, 2));
+            let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
+            let opts = MTLCompileOptions::new();
+            opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
+            dev.newLibraryWithSource_options_error(&NSString::from_str(&m.source), Some(&opts)).expect("compiles");
+        }
+    }
     use objc2_metal::{MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice, MTLLanguageVersion};
 
     /// `METAL_SPV_IN=<dir of .spv>`: every stage through `to_msl` and Metal's compiler, in

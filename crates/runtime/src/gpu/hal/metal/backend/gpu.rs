@@ -773,8 +773,14 @@ fn stages(s: Stages, src: bool) -> Option<MTLStages> {
 // ---- pipelines ---------------------------------------------------------------------------------
 
 fn compile_options() -> Retained<MTLCompileOptions> {
+    compile_options_for("")
+}
+
+/// Compile options for `source`: MSL 3.2 where it uses memory-only fences
+/// (`shader::language_version`), else 3.1.
+fn compile_options_for(source: &str) -> Retained<MTLCompileOptions> {
     let o = MTLCompileOptions::new();
-    o.setLanguageVersion(MTLLanguageVersion::Version3_1);
+    o.setLanguageVersion(if shader::language_version(source) == (3, 2) { MTLLanguageVersion::Version3_2 } else { MTLLanguageVersion::Version3_1 });
     // SPIR-V's float semantics (NaN, infinities, signed zeros): no fast math.
     o.setMathMode(MTLMathMode::Safe);
     o
@@ -795,7 +801,20 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
         return Err(format!("compute pipeline from a {:?} stage", msl.stage));
     }
     let dev = &device().dev;
-    let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&compile_options())).map_err(|e| format!("Metal compile: {}", e.localizedDescription()))?;
+    // Workgroup memory (the title's LDS, up to 64 KiB on the console) over the device's limit
+    // (32 KiB on Apple GPUs): no pipeline can be made. Logged once per size.
+    let wg = shader::workgroup_bytes(spirv);
+    let max = dev.maxThreadgroupMemoryLength() as u64;
+    if wg > max {
+        static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap();
+        if !seen.contains(&wg) {
+            seen.push(wg);
+            crate::warn!("metal: a compute program needs {wg} bytes of threadgroup memory (LDS); this GPU allows {max}: its dispatches are skipped");
+        }
+        return Err(format!("threadgroup memory {wg} bytes over the device's {max}"));
+    }
+    let lib = dev.newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&compile_options_for(&msl.source))).map_err(|e| format!("Metal compile: {}", e.localizedDescription()))?;
     let f = lib.newFunctionWithName(&NSString::from_str(&msl.entry)).ok_or("Metal: no entry point")?;
     let state = store.compute_pipeline(super::super::store::hash_bytes(&[msl.source.as_bytes(), msl.entry.as_bytes()]), &f)?;
     let [x, y, z] = msl.local_size;

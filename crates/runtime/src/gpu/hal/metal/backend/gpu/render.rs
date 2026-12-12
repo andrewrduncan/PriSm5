@@ -96,7 +96,7 @@ fn lib(source: &str, what: &str) -> Result<Mtl<dyn MTLLibrary>, String> {
         LIB_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(l.0.clone());
     }
-    let l = device().dev.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&compile_options())).map_err(|e| format!("Metal compile of the {what}: {}", e.localizedDescription()))?;
+    let l = device().dev.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&compile_options_for(source))).map_err(|e| format!("Metal compile of the {what}: {}", e.localizedDescription()))?;
     LIB_MISSES.fetch_add(1, Ordering::Relaxed);
     LIBS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Shared(l.clone()));
     Ok(l)
