@@ -2956,16 +2956,30 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     r
 }
 
+/// Custom-interpolated inputs (bit n: SPI_PS_INPUT_CNTL_n's input) of each pixel program by
+/// its code address, from its input semantics when the title builds its interpolant mapping
+/// (`hle::libs::agc`): not a register field, see `rdna::translate::PsInput::custom`.
+static PS_CUSTOM_INPUTS: std::sync::LazyLock<parking_lot::RwLock<HashMap<u64, u32>>> = std::sync::LazyLock::new(Default::default);
+
+/// Records pixel program `code`'s custom-interpolated inputs (`PS_CUSTOM_INPUTS`).
+pub fn note_custom_inputs(code: u64, mask: u32) {
+    if PS_CUSTOM_INPUTS.read().get(&code) != Some(&mask) {
+        PS_CUSTOM_INPUTS.write().insert(code, mask);
+    }
+}
+
 /// The specialization of pixel program `addr` for the draw's registers
 /// (`ctx` by byte address), before its resources (`prepare` adds them).
 fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
     let user_sgprs = user_count(rsrc2);
     let in_control = ctx(SPI_PS_IN_CONTROL);
     let (mut ps_inputs, resources) = spec_vecs();
+    let custom = PS_CUSTOM_INPUTS.read().get(&addr).copied().unwrap_or(0);
     for n in 0..(in_control & 0x3F).min(32) {
         let c = ctx(SPI_PS_INPUT_CNTL_0 + 4 * n);
         let off = c & 0x3F;
-        ps_inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (c >> 10) & 1 != 0, default: (off & 0x20 != 0).then_some(((c >> 8) & 3) as u8) });
+        let custom = (custom >> n) & 1 != 0;
+        ps_inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (c >> 10) & 1 != 0 && !custom, default: (off & 0x20 != 0).then_some(((c >> 8) & 3) as u8), custom });
     }
     let col = ctx(SPI_SHADER_COL_FORMAT);
     let mut mrt = [MrtSpec::default(); 8];

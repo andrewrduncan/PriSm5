@@ -183,6 +183,13 @@ pub struct PsInput {
     pub flat: bool,
     /// Use a constant default instead of a vertex output (0..3 per DEFAULT_VAL).
     pub default: Option<u8>,
+    /// A custom-interpolated input (32-bit, semantic bit 24, `sceAgcCreateInterpolantMapping`):
+    /// the program interpolates it itself, so v_interp_mov reads each vertex's raw value (as
+    /// for a flat-shaded input) while v_interp_p1/p2 interpolate it (it is never flat-shaded;
+    /// KytyPS5's custom interpolation: per-triangle constant normals otherwise, Astro Bot's
+    /// desert). Not a register field: the runtime takes it from the pixel program's
+    /// semantics.
+    pub custom: bool,
 }
 
 /// `ResSpec::Buffer` format: the V#'s FORMAT and DST_SEL are read from its
@@ -5925,7 +5932,7 @@ impl Spec {
         w.push(if ps_inputs.is_empty() {
             "-".into()
         } else {
-            ps_inputs.iter().map(|i| format!("{}.{}.{}", i.param, i.flat as u8, i.default.map_or("-".into(), |d| d.to_string()))).collect::<Vec<_>>().join(",")
+            ps_inputs.iter().map(|i| format!("{}.{}.{}{}", i.param, i.flat as u8, i.default.map_or("-".into(), |d| d.to_string()), if i.custom { ".c" } else { "" })).collect::<Vec<_>>().join(",")
         });
         let dim = |d: ImageDim| match d {
             ImageDim::D1 => 0,
@@ -6052,7 +6059,8 @@ impl Spec {
                     let flat = p.next()? == "1";
                     let d = p.next()?;
                     let default = if d == "-" { None } else { Some(d.parse::<u8>().ok()?) };
-                    Some(PsInput { param, flat, default })
+                    let custom = p.next() == Some("c");
+                    Some(PsInput { param, flat, default, custom })
                 })
                 .collect::<Option<Vec<_>>>()?
         };
@@ -6189,7 +6197,7 @@ mod tests {
         s.code_base = 0x10_0889_a200;
         s.wave64 = b();
         s.ps_input_addr = 0x7f;
-        s.ps_inputs = vec![PsInput { param: 3, flat: true, default: None }, PsInput { param: 7, flat: false, default: Some(2) }];
+        s.ps_inputs = vec![PsInput { param: 3, flat: true, default: None, custom: false }, PsInput { param: 7, flat: false, default: Some(2), custom: true }];
         s.barycentric = b();
         s.bary_gs = b();
         s.mrt[0] = MrtSpec { export_format: 4, class: 2, swizzle: 0 };
@@ -6950,7 +6958,7 @@ mod tests {
         s.stage = Stage::Fragment;
         s.barycentric = true;
         s.ps_input_addr = 0x2;
-        s.ps_inputs = inputs.iter().map(|&(param, flat)| PsInput { param, flat, default: None }).collect();
+        s.ps_inputs = inputs.iter().map(|&(param, flat)| PsInput { param, flat, default: None, custom: false }).collect();
         s
     }
 
@@ -7291,6 +7299,37 @@ mod tests {
         let out = translate(&code, &plan, &spec).unwrap();
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
         assert_eq!(input_locations(&out.spirv), vec![(0, false, false), (1, true, false), (2, true, false)]);
+    }
+
+    /// Custom-interpolated inputs (`PsInput::custom`): v_interp_p1/p2 interpolate them (no Flat
+    /// input; per-triangle constant normals otherwise), and v_interp_mov reads raw vertex values
+    /// (no subtraction of vertex 0's).
+    #[test]
+    fn custom_inputs_interpolate_and_move_raw() {
+        // v_interp_p1/p2_f32 v4, v0/v1, attr0.x ; exp mrt0 v4, v4, v4, v4 done vm ; s_endpgm
+        let words = [0xc8100000, 0xc8110001, 0xf800180f, 0x04040404, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = ps_spec(&[(0, false)]);
+        spec.ps_inputs[0].custom = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&out.spirv), vec![(0, false, false)]);
+        // v_interp_mov_f32 v4, p10, attr0.x ; v_interp_mov_f32 v5, p0, attr0.x ; exp ; s_endpgm
+        let words = [0xc8120000, 0xc8160002, 0xf800180f, 0x05050404, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let sub_count = |spirv: &[u32]| {
+            let (mut i, mut n) = (5, 0);
+            while i < spirv.len() {
+                n += (spirv[i] & 0xFFFF == 131) as u32; // OpFSub
+                i += (spirv[i] >> 16) as usize;
+            }
+            n
+        };
+        let plain = translate(&code, &plan, &ps_spec(&[(0, false)])).unwrap();
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&out.spirv), vec![(0, true, false)]);
+        assert!(sub_count(&plain.spirv) > sub_count(&out.spirv), "custom P10 is the raw vertex 1 value");
     }
 
     /// Interpolation with LINEAR_CENTER (i, j) (SPI_PS_INPUT_ADDR 0x22: PERSP_CENTER in v0-v1,
@@ -7749,7 +7788,7 @@ mod census {
             spec.stage = if has_interp { Stage::Fragment } else if has_exp { Stage::Vertex } else { Stage::Compute };
             if spec.stage == Stage::Fragment {
                 spec.ps_input_addr = 0x7f;
-                spec.ps_inputs = (0..32).map(|k| PsInput { param: k, flat: false, default: None }).collect();
+                spec.ps_inputs = (0..32).map(|k| PsInput { param: k, flat: false, default: None, custom: false }).collect();
             }
             let plan = crate::analysis::analyze(&code, 0, 0);
             let mut seen = BTreeSet::new();
