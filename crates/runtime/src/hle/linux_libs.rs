@@ -30,6 +30,8 @@ pub mod audio_propagation;
 pub mod fiber;
 #[path = "libs/libc_internal.rs"]
 pub mod libc_internal;
+#[path = "libs/missing.rs"]
+pub mod missing;
 #[path = "libs/online.rs"]
 pub mod online;
 #[path = "libs/ps5svc.rs"]
@@ -49,6 +51,7 @@ pub fn register(r: &mut super::Registry) {
     agc_cmd::register(r);
     agcdriver::register(r);
     videoout::register(r);
+    missing::register(r);
     ime_dialog::register(r);
     font::register(r);
     json2::register(r);

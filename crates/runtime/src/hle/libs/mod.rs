@@ -22,6 +22,7 @@ pub mod avplayer;
 pub mod json2;
 pub mod json2_tree;
 pub mod libc_internal;
+pub mod missing;
 pub mod online;
 pub mod ps5svc;
 pub mod rtc;
@@ -54,4 +55,5 @@ pub fn register(r: &mut Registry) {
     rtc::register(r);
     savedata::register(r);
     videoout::register(r);
+    missing::register(r);
 }

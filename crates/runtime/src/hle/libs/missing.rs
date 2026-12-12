@@ -1,0 +1,283 @@
+//! Imports no other module serves: kept so that titles which resolve every import strictly
+//! load. Each one is either a small real implementation or a documented minimal one, a fixed
+//! result that is logged the first time it is returned (`stub_log`).
+//!
+//! The fixed results describe a console that is offline, has no camera, microphone or
+//! keyboard attached, does not share, invite or chat, and has no PS5 upscaler: success where the
+//! caller only needs the call to succeed, the subsystem's "unavailable" error where a later
+//! read would otherwise take data the call never wrote.
+
+use crate::hle::{Registry, stub_log};
+use crate::{fixed, reg, sysv};
+use parking_lot::Mutex;
+
+/// SCE_CONTENT_EXPORT_ERROR_CANCELED: the user "cancelled" every export (nothing is exported to
+/// a media gallery).
+const CONTENT_EXPORT_CANCELED: i32 = 0x809D_3001u32 as i32;
+
+/// Equeues registered for flip events (sceVideoOutAddFlipEvent): (equeue handle, udata).
+static FLIP_QUEUES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Video-out events' filter (EVFILT_VIDEO_OUT) and the flip event's ident.
+const EVFILT_VIDEO_OUT: i16 = crate::hle::kernel::equeue::EVFILT_DISPLAY;
+const VIDEO_OUT_EVENT_FLIP: u64 = 0;
+
+/// Once a flip completes: every registered queue gets a flip event (data = the flip count).
+pub fn flip_events(count: u64) {
+    let qs = FLIP_QUEUES.lock().clone();
+    for (h, udata) in qs {
+        if let Some(q) = unsafe { crate::hle::kernel::equeue::from_handle(h as _) } {
+            q.trigger(VIDEO_OUT_EVENT_FLIP, EVFILT_VIDEO_OUT, Some(count), Some(udata));
+        }
+    }
+}
+
+sysv! {
+    /// Registers a flip event on equeue `eq` (one registration per queue; registering again
+    /// replaces it). Triggered on every flip (`flip_events`).
+    fn sceVideoOutAddFlipEvent(eq: u64, _handle: i32, udata: u64) -> i32 {
+        let Some(q) = crate::hle::kernel::equeue::from_handle(eq as _) else { return 0x8029_0001u32 as i32 };
+        q.add(VIDEO_OUT_EVENT_FLIP, EVFILT_VIDEO_OUT, crate::hle::kernel::equeue::EV_CLEAR, udata);
+        let mut g = FLIP_QUEUES.lock();
+        g.retain(|x| x.0 != eq);
+        g.push((eq, udata));
+        0
+    }
+    /// A 16-byte ID for this console: fixed.
+    fn sceKernelGetOpenPsId(id: *mut u8) -> i32 {
+        if id.is_null() { return 0x8002_0016u32 as i32; }
+        let v = *b"PriSm5-OpenPsId\0";
+        std::ptr::copy_nonoverlapping(v.as_ptr(), id, 16);
+        0
+    }
+    /// Wakes `thread` waiting on `cond`. Minimal: every waiter is woken (they recheck their
+    /// predicate), as a broadcast.
+    fn scePthreadCondSignalto(cond: *mut u64, _thread: u64) -> i32 {
+        stub_log("scePthreadCondSignalto (wakes all waiters)", 0);
+        crate::hle::kernel::sync::cond_broadcast(cond)
+    }
+    /// Sleeps for `req` ({i64 sec, i64 nsec}); `rem` gets 0.
+    fn _nanosleep(req: *const i64, rem: *mut i64) -> i32 {
+        if req.is_null() { return -1; }
+        let (s, ns) = (*req, *req.add(1));
+        if s < 0 || !(0..1_000_000_000).contains(&ns) { return -1; }
+        std::thread::sleep(std::time::Duration::new(s as u64, ns as u32));
+        if !rem.is_null() { *rem = 0; *rem.add(1) = 0; }
+        0
+    }
+    /// Direct-memory block information. Minimal: no block is reported (EACCES), which callers
+    /// take as "nothing more at or after this offset".
+    fn sceKernelDirectMemoryQuery(offset: i64, _flags: i32, info: *mut u8, size: u64) -> i32 {
+        if info.is_null() || offset < 0 || size < 20 { return 0x8002_0016u32 as i32; }
+        stub_log("sceKernelDirectMemoryQuery (no block reported)", 0x8002_000D);
+        0x8002_000Du32 as i32
+    }
+    /// Media-gallery export: always "cancelled" (see CONTENT_EXPORT_CANCELED); the output path,
+    /// when given, is cleared.
+    fn sceContentExportFromData(_param: u64, _data: u64, _size: u64, out_path: *mut u8) -> i32 {
+        if !out_path.is_null() { *out_path = 0; }
+        stub_log("sceContentExportFromData (cancelled: no media gallery)", CONTENT_EXPORT_CANCELED as i64);
+        CONTENT_EXPORT_CANCELED
+    }
+    /// A dialog's result: {i32 mode, i32 result, ...}; nothing was shown, so "cancelled" (1).
+    fn sceMsgDialogGetResult(result: *mut i32) -> i32 {
+        if result.is_null() { return 0x80ED_0003u32 as i32; }
+        *result.add(1) = 1;
+        0
+    }
+}
+
+fixed! {
+    // libkernel, as libc.prx uses them: no real file attributes, page locking or futex
+    // operations are needed by the host-backed libc paths.
+    sceKernelInternalMemoryGetModuleSegmentInfo => 0x8002_0016u32,
+    sceKernelMlock => 0,
+    sceKernelDebugWriteCppExceptionInfo => 0,
+    _sceKernelRtldThreadAtexitIncrement => 0,
+    _sceKernelRtldThreadAtexitDecrement => 0,
+    sceKernelUtimes => 0,
+    sceKernelChmod => 0,
+    _umtx_op => 0,
+    // Http / Http2 / Ssl (offline: requests are never sent).
+    sceHttpSetChunkedTransferEnabled => 0,
+    sceHttpAbortRequest => 0,
+    sceHttpUriEscape => 0x8043_1003u32,
+    sceHttp2SendRequest => 0x8043_1001u32,
+    sceHttp2ReadData => 0x8043_1001u32,
+    sceSslGetSerialNumber => 0x8095_F001u32,
+    // AudioIn: no microphone.
+    sceAudioInHqOpen => 0x8026_0007u32,
+    sceAudioInGetSilentState => 0,
+    sceAudioInIsPadEmbeddedMic => 0,
+    // Share.
+    sceShareUnregisterContentEventCallback => 0,
+    sceShareTerminate => 0,
+    sceShareCaptureScreenshotExtended => 0,
+    sceShareCaptureScreenshot => 0,
+    // ContentExport (exports are cancelled, see sceContentExportFromData).
+    sceContentExportFinish => 0,
+    sceContentExportStart => 0,
+    sceContentExportTerm => 0,
+    // PngDec / PngEnc: not implemented; creation fails, so callers take their no-image path.
+    scePngDecParseHeader => 0x8069_0001u32,
+    scePngDecDelete => 0,
+    scePngDecQueryMemorySize => 0x8069_0001u32,
+    scePngDecCreate => 0x8069_0001u32,
+    scePngDecDecode => 0x8069_0001u32,
+    scePngEncDelete => 0,
+    scePngEncEncode => 0x8069_1001u32,
+    scePngEncCreate => 0x8069_1001u32,
+    scePngEncQueryMemorySize => 0x8069_1001u32,
+    // NpGameIntent: no intents (ReceiveIntent: none pending).
+    sceNpGameIntentReceiveIntent => 0x8055_3001u32,
+    sceNpGameIntentGetPropertyValueString => 0x8055_3001u32,
+    sceNpGameIntentTerminate => 0,
+    // PlayerInvitationDialog: never opened.
+    scePlayerInvitationDialogUpdateStatus => 0,
+    scePlayerInvitationDialogClose => 0,
+    scePlayerInvitationDialogTerminate => 0,
+    scePlayerInvitationDialogGetResult => 0,
+    // LibcInternalExt diagnostics hooks.
+    sceLibcInternalBacktraceForGame => 0,
+    sceLibcInternalHeapErrorReportForGame => 0,
+    // ConvertKeycode: no keyboard.
+    sceConvertKeycodeGetImeKeyboardType => 0,
+    sceConvertKeycodeGetVirtualKeycode => 0,
+    // Shutdown hooks.
+    sceRemoteplayTerminate => 0,
+    sceSharePlayTerminate => 0,
+    // NpWebApi2 push events and responses (offline).
+    sceNpWebApi2PushEventUnregisterCallback => 0,
+    sceNpWebApi2PushEventStartPushContextCallback => 0,
+    sceNpWebApi2PushEventRegisterPushContextCallback => 1,
+    sceNpWebApi2PushEventDeleteFilter => 0,
+    sceNpWebApi2PushEventCreatePushContext => 0,
+    sceNpWebApi2GetHttpResponseHeaderValueLength => 0x8055_2A09u32,
+    sceNpWebApi2AbortRequest => 0,
+    sceNpWebApi2GetHttpResponseHeaderValue => 0x8055_2A09u32,
+    // NpUniversalDataSystem (events are dropped).
+    sceNpUniversalDataSystemEventPropertyObjectSetInt64 => 0,
+    sceNpUniversalDataSystemEventPropertyObjectSetBool => 0,
+    sceNpUniversalDataSystemDestroyContext => 0,
+    sceNpUniversalDataSystemTerminate => 0,
+    // VoiceChat: initialises, every request succeeds and nothing happens.
+    sceVoiceChatRequestCreateGameSessionVoiceChatChannel => 0,
+    sceVoiceChatRequestRegisterSession => 0,
+    sceVoiceChatRequestDeleteGameSessionVoiceChatChannel => 0,
+    sceVoiceChatDeleteRequest => 0,
+    sceVoiceChatRequestDeletePlayerSessionVoiceChatChannel => 0,
+    sceVoiceChatRegisterMicEventHandler => 0,
+    sceVoiceChatRequestLeavePlayerSessionVoiceChatChannel => 0,
+    sceVoiceChatCreateRequest => 1,
+    sceVoiceChatRequestJoinPlayerSessionVoiceChatChannel => 0,
+    sceVoiceChatRequestLeaveGameSessionVoiceChatChannel => 0,
+    sceVoiceChatRegisterHandlers => 0,
+    sceVoiceChatRequestUnregisterSession => 0,
+    sceVoiceChatRequestCreatePlayerSessionVoiceChatChannel => 0,
+    sceVoiceChatRequestJoinGameSessionVoiceChatChannel => 0,
+    sceVoiceChatInitialize => 0,
+    sceVoiceChatTerminate => 0,
+    sceVoiceChatProcessEvent => 0,
+    // Psml (MFSR/PSSR upscaler): unavailable. Init fails, so titles keep their own upscaling;
+    // the rest succeed with nothing to do.
+    scePsmlMfsrInit => 0x80B0_0001u32,
+    scePsmlMfsrGetSharedResourcesInitRequirement => 0x80B0_0001u32,
+    scePsmlMfsrCreateSharedResources => 0x80B0_0001u32,
+    scePsmlMfsrReleaseSharedResources => 0,
+    scePsmlMfsrGetContextBufferRequirement800M3_2 => 0x80B0_0001u32,
+    scePsmlMfsrCreateContext800M3_2 => 0x80B0_0001u32,
+    scePsmlMfsrReleaseContext => 0,
+    scePsmlMfsrGetDispatchMfsrPacketSizeInDwords => 0,
+    scePsmlMfsrGetDispatchMfsrPacket900 => 0,
+    scePsmlMfsrGetMipmapBias => 0,
+    scePsmlMfsrRequestCapture => 0,
+    scePsmlMfsrIsCaptureInProgress => 0,
+    scePsmlMfsrSelectConfig => 0,
+    // Rudp (offline: contexts are made, nothing is sent or received).
+    sceRudpCreateContext => 1,
+    sceRudpWrite => 0x8077_0013u32,
+    sceRudpInitiate => 0x8077_0013u32,
+    sceRudpBind => 0,
+    sceRudpSetOption => 0,
+    sceRudpGetContextStatus => 0,
+    sceRudpRead => 0x8077_0013u32,
+    // NpSessionSignaling (no peers).
+    sceNpSessionSignalingDestroyContext => 0,
+    sceNpSessionSignalingCreateContext2 => 0,
+    sceNpSessionSignalingGetConnectionStatus => 0,
+    sceNpSessionSignalingActivateSession => 0,
+    sceNpSessionSignalingTerminate => 0,
+    sceNpSessionSignalingGetConnectionInfo => 0x8055_2C04u32,
+    sceNpSessionSignalingDeactivate => 0,
+    sceNpSessionSignalingGetLocalNetInfo => 0x8055_2C04u32,
+}
+
+pub fn register(r: &mut Registry) {
+    reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent]);
+    reg!(r, "libSceOpenPsId", [sceKernelGetOpenPsId]);
+    reg!(r, "libkernel", [
+        scePthreadCondSignalto, _nanosleep, sceKernelDirectMemoryQuery, sceKernelInternalMemoryGetModuleSegmentInfo,
+        sceKernelMlock, sceKernelDebugWriteCppExceptionInfo, _sceKernelRtldThreadAtexitIncrement,
+        _sceKernelRtldThreadAtexitDecrement, sceKernelUtimes, sceKernelChmod, _umtx_op,
+    ]);
+    reg!(r, "libSceHttp", [sceHttpSetChunkedTransferEnabled, sceHttpAbortRequest, sceHttpUriEscape]);
+    reg!(r, "libSceHttp2", [sceHttp2SendRequest, sceHttp2ReadData]);
+    reg!(r, "libSceSsl", [sceSslGetSerialNumber]);
+    reg!(r, "libSceAudioIn", [sceAudioInHqOpen, sceAudioInGetSilentState, sceAudioInIsPadEmbeddedMic]);
+    reg!(r, "libSceShare", [sceShareUnregisterContentEventCallback, sceShareTerminate, sceShareCaptureScreenshotExtended, sceShareCaptureScreenshot]);
+    reg!(r, "libSceContentExport", [sceContentExportFromData, sceContentExportFinish, sceContentExportStart, sceContentExportTerm]);
+    reg!(r, "libScePngDec", [scePngDecParseHeader, scePngDecDelete, scePngDecQueryMemorySize, scePngDecCreate, scePngDecDecode]);
+    reg!(r, "libScePngEnc", [scePngEncDelete, scePngEncEncode, scePngEncCreate, scePngEncQueryMemorySize]);
+    reg!(r, "libSceMsgDialog", [sceMsgDialogGetResult]);
+    reg!(r, "libSceNpGameIntent", [sceNpGameIntentReceiveIntent, sceNpGameIntentGetPropertyValueString, sceNpGameIntentTerminate]);
+    reg!(r, "libScePlayerInvitationDialog", [scePlayerInvitationDialogUpdateStatus, scePlayerInvitationDialogClose, scePlayerInvitationDialogTerminate, scePlayerInvitationDialogGetResult]);
+    reg!(r, "libSceLibcInternalExt", [sceLibcInternalBacktraceForGame, sceLibcInternalHeapErrorReportForGame]);
+    reg!(r, "libSceConvertKeycode", [sceConvertKeycodeGetImeKeyboardType, sceConvertKeycodeGetVirtualKeycode]);
+    reg!(r, "libSceRemoteplay", [sceRemoteplayTerminate]);
+    reg!(r, "libSceSharePlay", [sceSharePlayTerminate]);
+    reg!(r, "libSceNpWebApi2", [
+        sceNpWebApi2PushEventUnregisterCallback, sceNpWebApi2PushEventStartPushContextCallback, sceNpWebApi2PushEventRegisterPushContextCallback,
+        sceNpWebApi2PushEventDeleteFilter, sceNpWebApi2PushEventCreatePushContext, sceNpWebApi2GetHttpResponseHeaderValueLength,
+        sceNpWebApi2AbortRequest, sceNpWebApi2GetHttpResponseHeaderValue,
+    ]);
+    reg!(r, "libSceNpUniversalDataSystem", [
+        sceNpUniversalDataSystemEventPropertyObjectSetInt64, sceNpUniversalDataSystemEventPropertyObjectSetBool,
+        sceNpUniversalDataSystemDestroyContext, sceNpUniversalDataSystemTerminate,
+    ]);
+    reg!(r, "libSceVoiceChat", [
+        sceVoiceChatRequestCreateGameSessionVoiceChatChannel, sceVoiceChatRequestRegisterSession, sceVoiceChatRequestDeleteGameSessionVoiceChatChannel,
+        sceVoiceChatDeleteRequest, sceVoiceChatRequestDeletePlayerSessionVoiceChatChannel, sceVoiceChatRegisterMicEventHandler,
+        sceVoiceChatRequestLeavePlayerSessionVoiceChatChannel, sceVoiceChatCreateRequest, sceVoiceChatRequestJoinPlayerSessionVoiceChatChannel,
+        sceVoiceChatRequestLeaveGameSessionVoiceChatChannel, sceVoiceChatRegisterHandlers, sceVoiceChatRequestUnregisterSession,
+        sceVoiceChatRequestCreatePlayerSessionVoiceChatChannel, sceVoiceChatRequestJoinGameSessionVoiceChatChannel, sceVoiceChatInitialize,
+        sceVoiceChatTerminate, sceVoiceChatProcessEvent,
+    ]);
+    reg!(r, "libScePsml", [
+        scePsmlMfsrInit, scePsmlMfsrGetSharedResourcesInitRequirement, scePsmlMfsrCreateSharedResources, scePsmlMfsrReleaseSharedResources,
+        scePsmlMfsrGetContextBufferRequirement800M3_2, scePsmlMfsrCreateContext800M3_2, scePsmlMfsrReleaseContext,
+        scePsmlMfsrGetDispatchMfsrPacketSizeInDwords, scePsmlMfsrGetDispatchMfsrPacket900, scePsmlMfsrGetMipmapBias,
+        scePsmlMfsrRequestCapture, scePsmlMfsrIsCaptureInProgress, scePsmlMfsrSelectConfig,
+    ]);
+    reg!(r, "libSceRudp", [sceRudpCreateContext, sceRudpWrite, sceRudpInitiate, sceRudpBind, sceRudpSetOption, sceRudpGetContextStatus, sceRudpRead]);
+    reg!(r, "libSceNpSessionSignaling", [
+        sceNpSessionSignalingDestroyContext, sceNpSessionSignalingCreateContext2, sceNpSessionSignalingGetConnectionStatus,
+        sceNpSessionSignalingActivateSession, sceNpSessionSignalingTerminate, sceNpSessionSignalingGetConnectionInfo,
+        sceNpSessionSignalingDeactivate, sceNpSessionSignalingGetLocalNetInfo,
+    ]);
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every import the census found unserved now resolves, by name, to the NIDs titles use.
+    #[test]
+    fn census_imports_resolve() {
+        let mut r = crate::hle::Registry::default();
+        super::register(&mut r);
+        for (lib, nid) in [
+            ("libScePsml", "3WVD91e12ZQ"), ("libSceVoiceChat", "spdS-hedavE"), ("libkernel", "04AjkP0jO9U"), ("libSceVideoOut", "HXzjK9yI30k"),
+            ("libSceOpenPsId", "DLORcroUqbc"), ("libSceMsgDialog", "Lr8ovHH9l6A"), ("libScePngDec", "WC216DD3El4"), ("libSceRudp", "rZqWV3eXgOA"),
+        ] {
+            assert!(r.lookup(lib, nid).is_some(), "{lib} {nid}");
+        }
+    }
+}

@@ -41,6 +41,47 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// RFC 3339 text of `tick` at `tz` minutes from UTC ("2026-12-11T10:20:30.12Z" style; the
+/// fraction in hundredths, as the console writes it).
+pub fn format_rfc3339(tick: u64, tz: i32) -> String {
+    let t = tick as i64 + tz as i64 * 60_000_000;
+    let us = t.rem_euclid(1_000_000);
+    let secs = t.div_euclid(1_000_000) - (UNIX_EPOCH_TICK / 1_000_000) as i64;
+    let (y, m, d) = civil_from_days(secs.div_euclid(86400));
+    let sod = secs.rem_euclid(86400);
+    let zone = if tz == 0 { "Z".to_string() } else { format!("{}{:02}:{:02}", if tz < 0 { '-' } else { '+' }, tz.abs() / 60, tz.abs() % 60) };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:02}{zone}", sod / 3600, sod / 60 % 60, sod % 60, us / 10_000)
+}
+
+/// The UTC tick of RFC 3339 text (`format_rfc3339`'s, any fraction length, Z or ±hh:mm).
+pub fn parse_rfc3339(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    let num = |a: usize, n: usize| -> Option<i64> { std::str::from_utf8(b.get(a..a + n)?).ok()?.parse().ok() };
+    let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (h, mi, se) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let mut i = 19;
+    let mut us = 0i64;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let mut scale = 100_000;
+        while let Some(c) = b.get(i).filter(|c| c.is_ascii_digit()) {
+            us += (*c - b'0') as i64 * scale;
+            scale /= 10;
+            i += 1;
+        }
+    }
+    let tz = match b.get(i) {
+        Some(b'Z') | Some(b'z') | None => 0,
+        Some(&c) if c == b'+' || c == b'-' => {
+            let v = num(i + 1, 2)? * 60 + num(i + 4, 2)?;
+            if c == b'-' { -v } else { v }
+        }
+        _ => return None,
+    };
+    let secs = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se - tz * 60;
+    Some((secs * 1_000_000 + us + UNIX_EPOCH_TICK as i64) as u64)
+}
+
 pub fn now_tick() -> u64 {
     let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     UNIX_EPOCH_TICK + d.as_micros() as u64
@@ -79,6 +120,24 @@ sysv! {
         if tick.is_null() { return ERR_INVALID; }
         *tick = now_tick();
         0
+    }
+    /// `buf` gets the tick (or now, when null) as RFC 3339 text at `tz_minutes` from UTC.
+    fn sceRtcFormatRFC3339(buf: *mut u8, tick: *const u64, tz_minutes: i32) -> i32 {
+        if buf.is_null() { return 0x8060_0002u32 as i32; }
+        let t = if tick.is_null() { now_tick() } else { *tick };
+        let s = format_rfc3339(t, tz_minutes);
+        std::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
+        *buf.add(s.len()) = 0;
+        0
+    }
+    /// The tick (UTC) of RFC 3339 text.
+    fn sceRtcParseRFC3339(tick: *mut u64, text: *const u8) -> i32 {
+        if tick.is_null() || text.is_null() { return 0x8060_0002u32 as i32; }
+        let s = std::ffi::CStr::from_ptr(text as *const std::ffi::c_char).to_string_lossy();
+        match parse_rfc3339(&s) {
+            Some(t) => { *tick = t; 0 }
+            None => 0x8060_0003u32 as i32,
+        }
     }
     fn sceRtcGetCurrentTick(tick: *mut u64) -> i32 {
         if tick.is_null() { return ERR_INVALID; }
@@ -133,6 +192,7 @@ sysv! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceRtc", [
+        sceRtcFormatRFC3339, sceRtcParseRFC3339,
         sceRtcGetTickResolution, sceRtcGetCurrentNetworkTick, sceRtcGetCurrentTick, sceRtcGetCurrentClockLocalTime,
         sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUtc, sceRtcGetTick, sceRtcSetTick, sceRtcSetTime_t,
         sceRtcGetDayOfWeek, sceRtcFormatRFC2822LocalTime,
@@ -152,5 +212,16 @@ mod tests {
         assert_eq!(dt_to_tick(&epoch), Some(UNIX_EPOCH_TICK));
         let first = DateTime { year: 1, month: 1, day: 1, ..Default::default() };
         assert_eq!(dt_to_tick(&first), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod rfc3339_tests {
+    #[test]
+    fn round_trip() {
+        let t = super::parse_rfc3339("2026-12-11T10:20:30.25Z").unwrap();
+        assert_eq!(super::format_rfc3339(t, 0), "2026-12-11T10:20:30.25Z");
+        assert_eq!(super::format_rfc3339(t, 60), "2026-12-11T11:20:30.25+01:00");
+        assert_eq!(super::parse_rfc3339("2026-12-11T11:20:30.25+01:00"), Some(t));
     }
 }
