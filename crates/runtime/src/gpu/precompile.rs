@@ -1429,7 +1429,12 @@ fn res_token(t: &str) -> Option<ResSpec> {
 /// draw measuring LOD statistics in rotation), `m` the targets' (export format, class) pairs, then `p`
 /// pixel inputs (param/flat/default, 9 none) and the resources.
 fn format_stage(s: &StageSeen) -> String {
-    let mrt: Vec<String> = s.mrt.iter().flat_map(|m| [m.export_format.to_string(), m.class.to_string()]).collect();
+    // (Each target's channel order after the pairs, only when one is reordered: stores written
+    // before it existed read the same.)
+    let mut mrt: Vec<String> = s.mrt.iter().flat_map(|m| [m.export_format.to_string(), m.class.to_string()]).collect();
+    if s.mrt.iter().any(|m| m.swizzle != 0) {
+        mrt.extend(s.mrt.iter().map(|m| m.swizzle.to_string()));
+    }
     let inputs = s.ps_inputs.iter().map(|i| format!("p{}/{}/{}", i.param, i.flat as u8, i.default.unwrap_or(9)));
     let mut t = vec![s.user_sgprs.to_string(), (s.wave64 as u8).to_string(), s.base_instance.map_or("-".to_string(), |b| b.to_string()), format!("{:x}", s.ps_input_addr), (s.early_tests as u8 | (s.early_ok as u8) << 1 | (s.lod_measure as u8) << 2).to_string(), format!("m{}", mrt.join("/"))];
     t.extend(inputs);
@@ -1449,10 +1454,10 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
     let early: u8 = it.next()?.parse().ok()?;
     let (early_tests, early_ok, lod_measure) = (early & 1 != 0, early & 2 != 0, early & 4 != 0);
     let m: Vec<u8> = it.next()?.strip_prefix('m')?.split('/').map(|x| x.parse().ok()).collect::<Option<Vec<u8>>>()?;
-    if m.len() != 16 {
+    if m.len() != 16 && m.len() != 24 {
         return None;
     }
-    let mrt: [MrtSpec; 8] = std::array::from_fn(|k| MrtSpec { export_format: m[2 * k], class: m[2 * k + 1] });
+    let mrt: [MrtSpec; 8] = std::array::from_fn(|k| MrtSpec { export_format: m[2 * k], class: m[2 * k + 1], swizzle: m.get(16 + k).copied().unwrap_or(0) });
     let (mut ps_inputs, mut resources) = (Vec::new(), Vec::new());
     for t in it {
         if let Some(p) = t.strip_prefix('p') {
@@ -1745,7 +1750,7 @@ mod tests {
             base_instance: (!ps).then_some(11),
             ps_input_addr: if ps { 0x2 } else { 0 },
             ps_inputs: if ps { vec![PsInput { param: 0, flat: false, default: None }, PsInput { param: 3, flat: true, default: Some(2) }] } else { Vec::new() },
-            mrt: std::array::from_fn(|k| MrtSpec { export_format: if ps && k < 2 { 9 } else { 0 }, class: if k == 1 { 2 } else { 0 } }),
+            mrt: std::array::from_fn(|k| MrtSpec { export_format: if ps && k < 2 { 9 } else { 0 }, class: if k == 1 { 2 } else { 0 }, swizzle: 0 }),
             early_tests: ps,
             early_ok: ps,
             lod_measure: ps,

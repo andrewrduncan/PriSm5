@@ -1331,7 +1331,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
             }
             colors[i] = images::cb_format(fmt, (info >> 8) & 7, (info >> 11) & 3)?.as_raw();
             blend[i] = g.blend[i];
-            masks[i] = m as u8;
+            masks[i] = images::cb_host_mask(info, m as u8, g.blend[i]);
             any_color = true;
         }
     }
@@ -3141,7 +3141,7 @@ impl Exec {
                         colors[i as usize] = Some(t);
                         color_metas[i as usize] = (s.meta, s.clear);
                         blend[i as usize] = reg(0x28780 + 4 * i);
-                        masks[i as usize] = m as u8;
+                        masks[i as usize] = images::cb_host_mask(reg(0x28C60 + 0x3C * i + 0x10), m as u8, blend[i as usize]);
                     }
                 }
                 // (Diagnosis: a colour target bound with another metadata than this thread's

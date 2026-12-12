@@ -3651,6 +3651,12 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             while cs.len() < 4 {
                 cs.push(if ty == tr.t.v4f { tr.f(0.0) } else if ty == tr.t.v4i { tr.i(0) } else { tr.u(0) });
             }
+            // The target's channel order (COMP_SWAP, a host format holding the layout's
+            // components in another order): output channel c takes export component perm[c].
+            if mrt.swizzle != 0 {
+                let p = mrt.perm();
+                cs = p.iter().map(|&k| cs[k as usize]).collect();
+            }
             let mut v = e(tr.b.composite_construct(ty, None, cs))?;
             if let Some(pv) = tr.probe_var {
                 let pu = e(tr.b.load(tr.t.u32, None, pv, None, []))?;
