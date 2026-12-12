@@ -58,6 +58,10 @@ pub struct Profile {
     /// The libraries in `sce_module` a complete copy holds.
     pub modules: &'static [&'static str],
     pub data_dirs: &'static [&'static str],
+    /// The runtime's self-play level tour (`prepplay`: a new game, then a walk through the
+    /// game's levels, compiling what they draw) knows this game's menus and levels. Shader
+    /// preparation offers the tour as an extra only then; everything else it does is generic.
+    pub prepare_tour: bool,
 }
 
 pub const DEMONS_SOULS: Profile = Profile {
@@ -68,6 +72,7 @@ pub const DEMONS_SOULS: Profile = Profile {
     tested_eboot: TESTED_EBOOT,
     modules: &MODULES,
     data_dirs: &DATA_DIRS,
+    prepare_tour: true,
 };
 
 /// The games with a profile.
