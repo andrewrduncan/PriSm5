@@ -23,7 +23,7 @@
 //! records the flip into a command buffer, `sceVideoOutSubmitFlip`). Once a title called
 //! `sceAgcSuspendPoint`, flips are not boundaries.
 //!
-//! `DS_PACE_MS=<ms>` (also `DS_SUSPEND_THROTTLE=<ms>`): the bound; off by default. The summary
+//! `DS_PACE_MS=<ms>` (also `DS_SUSPEND_THROTTLE=<ms>`): the bound, 50 ms by default; `=0` turns it off. The summary
 //! (every 600 boundaries, also when off) gives the waits and how long after a submission was made
 //! the graphics CP starts it (its lag).
 
@@ -39,8 +39,9 @@ pub enum Boundary {
 fn max_wait() -> Option<Duration> {
     static MAX: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        let v = std::env::var("DS_PACE_MS").or_else(|_| std::env::var("DS_SUSPEND_THROTTLE")).ok()?;
-        v.parse::<u64>().ok().filter(|&v| v > 0).map(Duration::from_millis)
+        let v = std::env::var("DS_PACE_MS").or_else(|_| std::env::var("DS_SUSPEND_THROTTLE")).ok();
+        let ms = v.and_then(|v| v.parse::<u64>().ok()).unwrap_or(50);
+        (ms > 0).then(|| Duration::from_millis(ms))
     })
 }
 
