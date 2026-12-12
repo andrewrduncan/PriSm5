@@ -1178,6 +1178,8 @@ pub(crate) struct T<'a> {
     pub last_xchg: Option<(u32, u32, (usize, usize), Word)>,
     /// Workgroup barriers emitted, by why (`Why`): the census of `DS_BARRIER_CENSUS`.
     pub barriers: [u32; WHY_N],
+    /// Memory barriers ordering LDS in divergent code (`lds_memory_barrier`).
+    pub lds_fences: u32,
     /// Sync blocks (see the module documentation) and the dispatcher steps
     /// of the current round.
     pub sync_starts: Vec<u32>,
@@ -2272,6 +2274,16 @@ impl<'a> T<'a> {
         ok(self.b.control_barrier(sc, sc, sem))
     }
 
+    /// A memory barrier (no execution barrier) on workgroup memory, at subgroup scope for a
+    /// wave32 and workgroup scope for a wave64 (`lds_order` in divergent code).
+    pub fn lds_memory_barrier(&mut self) -> R<()> {
+        let scope = if self.spec.wave64 { spirv::Scope::Workgroup } else { spirv::Scope::Subgroup };
+        let sc = self.u(scope as u32);
+        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+        self.lds_fences += 1;
+        ok(self.b.memory_barrier(sc, sem))
+    }
+
     /// Orders an LDS access after other lanes' earlier accesses, as lockstep
     /// hardware lanes are: a barrier before a read that follows writes, or a
     /// write that follows any access, since the last barrier.
@@ -2280,7 +2292,17 @@ impl<'a> T<'a> {
             return Ok(());
         }
         if !self.uniformity.is_uniform(pc) {
-            self.warn(format!("{pc:#x}: LDS access in divergent code is not ordered across lanes"));
+            // Lanes of a hardware wave run in lockstep: once a lane's LDS write completes
+            // (s_waitcnt lgkmcnt), the wave's later LDS accesses see it. Divergent code can hold
+            // no execution barrier, so a memory barrier orders this invocation's accesses and
+            // makes the writes of the lanes running with it visible: the subgroup's for a wave32
+            // (a subgroup holds the wave), the workgroup's for a wave64 (its halves may be two).
+            let need = if write { self.lds_state != 0 } else { self.lds_state & 2 != 0 };
+            if need {
+                self.lds_memory_barrier()?;
+                self.lds_state = 0;
+            }
+            self.lds_state |= if write { 2 } else { 1 };
             return Ok(());
         }
         // `DS_LDS_BARRIERS=1` (diagnosis): a barrier before every LDS access, whatever came before.
@@ -3254,6 +3276,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         present: None,
         last_xchg: None,
         barriers: [0; WHY_N],
+        lds_fences: 0,
         sync_starts: Vec::new(),
         sync_steps: None,
         lds_state: 0,
@@ -5772,6 +5795,46 @@ mod tests {
             let dw = |a: usize| u32::from_le_bytes(g.gds[a..a + 4].try_into().unwrap());
             assert_eq!(dw(at), count, "offset {offset:#x}");
             assert_eq!(dw(0x28), 0);
+        }
+    }
+
+    /// LDS written and read back in divergent code (a lane-dependent s_cbranch_execz, several
+    /// waves told apart by a v_readfirstlane, so no lockstep): hardware lanes see each other's
+    /// completed writes, so the read is ordered after the write by a memory barrier (no
+    /// execution barrier, which divergent code cannot hold), not left unordered.
+    #[test]
+    fn divergent_lds_write_then_read_is_fenced() {
+        let words = [
+            0x7e02_0500,              // v_readfirstlane_b32 s1, v0
+            0x3402_0082,              // v_lshlrev_b32 v1, 2, v0
+            0x7d88_0082,              // v_cmp_gt_u32 vcc, 2, v0
+            0xbe80_3c6a,              // s_and_saveexec_b32 s0, vcc_lo
+            0xbf88_0004,              // s_cbranch_execz +4
+            0xd834_0000, 0x0000_0001, // ds_write_b32 v1, v0
+            0xd8d8_0000, 0x0200_0001, // ds_read_b32 v2, v1
+            0x827e_007e,              // s_or_b32 exec_lo, exec_lo, s0
+            0xbf81_0000,              // s_endpgm
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names[4..7], ["s_cbranch_execz", "ds_write_b32", "ds_read_b32"], "{names:?}");
+        let mut spec = cs_spec([128, 1, 1]);
+        spec.wave64 = false;
+        spec.cs_rsrc2 |= 1 << 15; // 128 dwords of LDS
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("not ordered")), "{:?}", out.warnings);
+        let mut ops = Vec::new();
+        let mut i = 5;
+        while i < out.spirv.len() {
+            ops.push(out.spirv[i] & 0xFFFF);
+            i += ((out.spirv[i] >> 16) as usize).max(1);
+        }
+        // One before the write (what came before the block is unknown) and one before the read.
+        assert_eq!(ops.iter().filter(|&&o| o == 225).count(), 2, "OpMemoryBarrier");
+        if let Ok(dir) = std::env::var("RDNA_GS_DUMP") {
+            let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/divergent_lds.spv"), bytes).unwrap();
         }
     }
 
