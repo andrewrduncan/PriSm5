@@ -989,6 +989,7 @@ fn init_inner() -> Result<(), String> {
         // Storage images bound one view per mip level are indexed per
         // invocation (image_store_mip / image_load_mip).
         let core = instance.get_physical_device_features(pdev);
+        DEPTH_BOUNDS.store(core.depth_bounds != 0, std::sync::atomic::Ordering::Relaxed);
         let storage_dyn = core.shader_storage_image_array_dynamic_indexing != 0;
         {
             let missing: Vec<&str> = [
@@ -1032,6 +1033,7 @@ fn init_inner() -> Result<(), String> {
             .logic_op(core.logic_op != 0)
             .fill_mode_non_solid(core.fill_mode_non_solid != 0)
             .depth_clamp(core.depth_clamp != 0)
+            .depth_bounds(core.depth_bounds != 0)
             .depth_bias_clamp(core.depth_bias_clamp != 0)
             .sampler_anisotropy(core.sampler_anisotropy != 0)
             .texture_compression_bc(core.texture_compression_bc != 0)
@@ -3102,3 +3104,6 @@ mod validation_switch_tests {
         assert!(super::validation_requested(Some(OsStr::new(""))));
     }
 }
+
+/// The device has the depth bounds test (enabled when it has).
+pub static DEPTH_BOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -257,6 +257,8 @@ pub struct DrawState {
     /// Depth bias (constant, clamp, slope) when on.
     pub bias: Option<[f32; 3]>,
     pub blend: [f32; 4],
+    /// The depth bounds test's range when on (DB_DEPTH_CONTROL DEPTH_BOUNDS_ENABLE).
+    pub depth_bounds: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
