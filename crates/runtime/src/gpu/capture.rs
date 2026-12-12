@@ -186,6 +186,14 @@ pub fn save_program(a: u64) -> Option<std::path::PathBuf> {
 
 /// Saves `n` guest bytes at `a` as `buffers/<address>.bin` in the run folder,
 /// once per address (`DS_CAPTURE_BUFFERS`).
+/// `DS_CAPTURE_INDICES=1`: a captured indexed draw's indices (`buffers/<addr>.bin`).
+pub fn save_indices(a: u64, n: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS_CAPTURE_INDICES").ok().as_deref() == Some("1")) && n > 0 && n <= 1 << 24 {
+        let _ = save_buffer(a, n);
+    }
+}
+
 fn save_buffer(a: u64, n: u64) -> Option<std::path::PathBuf> {
     static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
     if !SAVED.lock().get_or_insert_with(Default::default).insert(a) || !crate::gpu::cp::guest_readable(a, n) {
