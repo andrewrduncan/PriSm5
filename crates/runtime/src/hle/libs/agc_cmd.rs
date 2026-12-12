@@ -824,7 +824,7 @@ sysv! {
         *out = if kind != 0 { cmd + 8 } else { cmd + 4 };
         OK
     }
-    fn sceAgcSuspendPoint() -> i32 { 0 }
+    fn sceAgcSuspendPoint() -> i32 { crate::gpu::suspend_point(); 0 }
     fn sceAgcDebugRaiseException(id: u32) -> i32 {
         crate::warn!("sceAgcDebugRaiseException({id:#x}) (ignored)");
         0
