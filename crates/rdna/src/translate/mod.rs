@@ -4328,6 +4328,31 @@ fn sg_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'st
     None
 }
 
+/// Why a compute program runs in lockstep mode (diagnosis, the compile bench's
+/// `DS_CB_LOCKSTEP_CENSUS`): whether it does, and its triggers as `lockstep_mode` weighs them:
+/// LDS, lane masks read as values, and the cross-lane operations in blocks its invocations may
+/// not all run ([`divergent_lane_ops`]) by kind (`readlane`, `readfirstlane`, `dpp`,
+/// `permlane`, `swizzle`).
+pub fn lockstep_census(spec: &Spec, code: &[Inst]) -> String {
+    let (lockstep, one_wave) = lockstep_mode(spec, code, &crate::HashSet::default());
+    let uses_lds = code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
+    let mask_values = one_wave && !uses_lds && crate::wavemask::reads_mask_values_except(code, spec.wave64, &crate::HashSet::default());
+    let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+    let ops = divergent_lane_ops(code);
+    for i in code.iter().filter(|i| ops.contains(&i.pc)) {
+        let k = match (i.base_name(), &i.ext) {
+            (_, crate::Ext::Dpp16(_) | crate::Ext::Dpp8(..)) => "dpp",
+            (Some("v_readlane_b32"), _) => "readlane",
+            (Some("v_readfirstlane_b32"), _) => "readfirstlane",
+            (Some("v_permlane16_b32" | "v_permlanex16_b32"), _) => "permlane",
+            _ => "swizzle",
+        };
+        *kinds.entry(k).or_default() += 1;
+    }
+    let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{k}={n}")).collect();
+    format!("lockstep={} one_wave={one_wave} wave64={} lds={uses_lds} mask_values={mask_values} divergent=[{}]", lockstep as u8, spec.wave64 as u8, kinds.join(" "))
+}
+
 /// Lockstep mode, and whether the workgroup is a single wave (see the
 /// module documentation).
 fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -> (bool, bool) {
@@ -4370,7 +4395,128 @@ pub fn divergent_lane_ops(code: &[Inst]) -> Vec<u32> {
     }
     let u = crate::uniform::analyze(code);
     let starts = block_starts(code);
-    code.iter().enumerate().filter(|(k, i)| crate::cross_lane(i) && !u.is_uniform(i.pc) && !uniform_lane_read(code, &starts, *k)).map(|(_, i)| i.pc).collect()
+    code.iter()
+        .enumerate()
+        .filter(|(k, i)| crate::cross_lane(i) && !u.is_uniform(i.pc) && !uniform_lane_read(code, &starts, *k) && !waterfall_read(code, &starts, *k))
+        .map(|(_, i)| i.pc)
+        .collect()
+}
+
+/// Whether the v_readfirstlane_b32 at `code[k]` heads a waterfall loop: it reads VGPR `y` into
+/// SGPR `d`; later in its block, with neither written in between, `v_cmp_eq` of `d` and `y`
+/// (no modifiers, whole dwords) gives a mask that `s_and_saveexec` makes EXEC; and a later
+/// `s_cbranch_execnz` jumps back to `code[k]` or before it. Each round takes one active lane's
+/// value and runs the body for the lanes holding it, until no lane is left: correct whichever
+/// active lane's value a round takes, so for any wave width and in a block the invocations may
+/// not all run (the lane read then reads another invocation that is there, or its own).
+fn waterfall_read(code: &[Inst], starts: &BTreeSet<u32>, k: usize) -> bool {
+    // (`DS_WATERFALL_LANES=0`: not recognized, as before 2026-12-12, for A/B runs.)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_WATERFALL_LANES").ok().as_deref() != Some("0")) {
+        return false;
+    }
+    let r = &code[k];
+    if r.base_name() != Some("v_readfirstlane_b32") || !matches!(r.ext, crate::Ext::None) || !matches!(r.enc, Enc::Vop1 | Enc::Vop3) {
+        return false;
+    }
+    let (d, y) = (r.vdst(), r.src(0));
+    if d > 105 && d != crate::OP_VCC_LO || y < crate::OP_VGPR0 {
+        return false;
+    }
+    let mut mask = None;
+    let mut j = k + 1;
+    while j < code.len() && !starts.contains(&code[j].pc) {
+        let i = &code[j];
+        if let Some((m, a, b)) = eq_compare(i) {
+            if (a, b) == (d, y) || (a, b) == (y, d) {
+                mask = Some(m);
+                j += 1;
+                break;
+            }
+        }
+        if may_write_sgpr(i, d) || may_write_vgpr(i, y - crate::OP_VGPR0) {
+            return false;
+        }
+        j += 1;
+    }
+    let Some(m) = mask else { return false };
+    let mut saved = false;
+    while j < code.len() && !starts.contains(&code[j].pc) {
+        let i = &code[j];
+        if matches!(i.base_name(), Some("s_and_saveexec_b64" | "s_and_saveexec_b32")) && i.ssrc0() == m {
+            saved = true;
+            break;
+        }
+        if may_write_sgpr(i, m) {
+            return false;
+        }
+        j += 1;
+    }
+    saved && code[j..].iter().any(|i| i.name() == Some("s_cbranch_execnz") && i.branch_target().is_some_and(|t| t <= r.pc))
+}
+
+/// A `v_cmp_eq_u32` / `v_cmp_eq_i32` without modifiers on whole dwords: (mask SGPR, src0, src1),
+/// in VOPC, SDWA VOPC or VOP3 form.
+fn eq_compare(i: &Inst) -> Option<(u16, u16, u16)> {
+    if !matches!(i.base_name(), Some("v_cmp_eq_u32" | "v_cmp_eq_i32")) {
+        return None;
+    }
+    match (i.enc, i.ext) {
+        (Enc::Vopc, crate::Ext::None) => Some((crate::OP_VCC_LO, i.src(0), i.src(1))),
+        (Enc::Vopc, crate::Ext::Sdwa(x)) => {
+            let whole = crate::bits(x, 16, 3) == 6 && crate::bits(x, 24, 3) == 6;
+            let plain = crate::bits(x, 19, 3) == 0 && crate::bits(x, 27, 3) == 0;
+            let a = crate::bits(x, 0, 8) as u16 + if crate::bits(x, 23, 1) != 0 { 0 } else { crate::OP_VGPR0 };
+            let b = crate::bits(i.w0, 9, 8) as u16 + if crate::bits(x, 31, 1) != 0 { 0 } else { crate::OP_VGPR0 };
+            (whole && plain).then(|| (i.sdwa_sdst().unwrap_or(crate::OP_VCC_LO), a, b))
+        }
+        (Enc::Vop3, crate::Ext::None) if i.vop3_abs() == 0 && i.vop3_neg() == 0 => Some((i.vdst(), i.src(0), i.src(1))),
+        _ => None,
+    }
+}
+
+/// Whether `i` may write SGPR `r` (or the pair it begins or ends): scalar destinations,
+/// compare masks, carry-outs, lane reads; unknown writers count.
+fn may_write_sgpr(i: &Inst, r: u16) -> bool {
+    let hits = |d: u16, n: u16| d <= r && r < d + n || d == r + 1;
+    let name = i.base_name().unwrap_or("");
+    let wide = |n: &str| if n.ends_with("_b64") || n.ends_with("_u64") || n.ends_with("_i64") { 2 } else { 1 };
+    match i.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk => hits(i.sdst(), wide(name)) || name.contains("saveexec") && r >= crate::OP_EXEC_LO,
+        Enc::Smem => {
+            let n = [("x16", 16), ("x8", 8), ("x4", 4), ("x2", 2)].iter().find(|(s, _)| name.ends_with(s)).map_or(1, |x| x.1);
+            (name.starts_with("s_load") || name.starts_with("s_buffer_load") || name.starts_with("s_mem")) && hits(i.sdst(), n)
+        }
+        Enc::Sopc | Enc::Sopp => false,
+        Enc::Vopc => hits(i.sdwa_sdst().unwrap_or(crate::OP_VCC_LO), 2),
+        Enc::Vop2 => name.contains("_co_") && hits(crate::OP_VCC_LO, 2),
+        Enc::Vop1 => name.starts_with("v_readfirstlane") && hits(i.vdst(), 1),
+        Enc::Vop3 => {
+            let kind = crate::vop3_kind(i.op);
+            (kind == crate::Vop3Kind::FromVopc && hits(i.vdst(), 2))
+                || (i.is_vop3b() && hits(i.vop3_sdst(), 2))
+                || (matches!(name, "v_readlane_b32" | "v_readfirstlane_b32") && hits(i.vdst(), 1))
+        }
+        Enc::Vop3p | Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch | Enc::Exp | Enc::Vintrp => false,
+    }
+}
+
+/// Whether `i` may write VGPR `v`: any vector instruction whose destination range (up to four
+/// registers, eight for 64-bit forms) covers it; scalar instructions do not.
+fn may_write_vgpr(i: &Inst, v: u16) -> bool {
+    match i.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem | Enc::Vopc | Enc::Exp => false,
+        Enc::Vop1 if i.base_name() == Some("v_readfirstlane_b32") => false,
+        Enc::Vop3 if crate::vop3_kind(i.op) == crate::Vop3Kind::FromVopc || matches!(i.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")) => false,
+        Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch if !may_return(i) => false,
+        _ => i.vdst() <= v && v < i.vdst() + 8,
+    }
+}
+
+/// Memory instructions that write VGPRs: loads, samples and returning atomics.
+fn may_return(i: &Inst) -> bool {
+    let n = i.base_name().unwrap_or("");
+    !(n.contains("store") || n.contains("write") && i.enc == Enc::Ds) || n.contains("_rtn") || i.glc() && n.contains("atomic")
 }
 
 /// Whether the lane read at `code[k]` (v_readlane_b32, v_readfirstlane_b32)
@@ -7624,6 +7770,25 @@ mod tests {
                 assert_eq!(got, want, "{b:#018x} ({})", f64::from_bits(b));
             }
         }
+    }
+
+    /// A waterfall loop's v_readfirstlane in a block not every invocation runs is no divergent
+    /// cross-lane operation (`waterfall_read`); one whose value no compare tests still is.
+    #[test]
+    fn waterfall_readfirstlane_is_not_divergent() {
+        // 0x00 v_cmpx_le_i32 0, v0 ; 0x04 s_cbranch_execz 0x20 ; 0x08 v_readfirstlane_b32 s4, v1 ;
+        // 0x0c v_cmp_eq_u32 vcc, s4, v1 ; 0x10 s_and_saveexec_b64 s[6:7], vcc ; 0x14 v_mov_b32 v2, s4 ;
+        // 0x18 s_xor_b64 exec, exec, s[6:7] ; 0x1c s_cbranch_execnz 0x08 ; 0x20 s_endpgm
+        let words = [0x7D26_0080, 0xBF88_0006, 0x7E08_0501, 0x7D84_0204, 0xBE86_246A, 0x7E04_0204, 0x89FE_067E, 0xBF89_FFFA, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(names, ["v_cmpx_le_i32", "s_cbranch_execz", "v_readfirstlane_b32", "v_cmp_eq_u32", "s_and_saveexec_b64", "v_mov_b32", "s_xor_b64", "s_cbranch_execnz", "s_endpgm"]);
+        assert!(divergent_lane_ops(&code).is_empty(), "{:x?}", divergent_lane_ops(&code));
+        // The compare tests v3 instead of v1: no waterfall.
+        let mut w2 = words;
+        w2[3] = 0x7D84_0604;
+        let code = crate::decode_program(&w2).unwrap();
+        assert_eq!(divergent_lane_ops(&code), [0x08]);
     }
 
     /// f16 min/max/min3/max3/med3 and s_trap translate without "unsupported" warnings.
