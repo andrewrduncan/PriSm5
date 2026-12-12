@@ -339,6 +339,9 @@ pub struct Plan {
     /// chain once; `chain_count` of them. Empty for a plan not numbered.
     pub chain_ids: Vec<u32>,
     pub chain_count: u32,
+    /// `s_swappc_b64` calls: pc and the provenance of the target address's low and high
+    /// dwords (resolved at draw time to link the callee: `crate::pcflow::link`).
+    pub calls: Vec<(u32, Prov, Prov)>,
 }
 
 impl Plan {
@@ -587,6 +590,11 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             starts.insert(i + 1);
         }
     }
+    // Calls, returns and computed jumps (`crate::pcflow`).
+    let flow = crate::pcflow::PcFlow::of(code);
+    if let Some(f) = &flow {
+        starts.extend(f.starts.iter().filter_map(|pc| index.get(pc).copied()));
+    }
     let starts: Vec<usize> = starts.into_iter().collect();
     let block_at: HashMap<usize, usize> = starts.iter().enumerate().map(|(b, &s)| (s, b)).collect();
     let end = |b: usize| starts.get(b + 1).copied().unwrap_or(n);
@@ -596,6 +604,10 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             let last = &code[e - 1];
             let mut v = Vec::new();
             if last.is_endpgm() {
+                return v;
+            }
+            if let Some(ts) = flow.as_ref().and_then(|f| f.successors(last, code.get(e).map(|i| i.pc))) {
+                v.extend(ts.iter().filter_map(|t| index.get(t).and_then(|j| block_at.get(j)).copied()));
                 return v;
             }
             match last.branch_target() {
@@ -680,6 +692,10 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
         return;
     }
     let name = ins.base_name().unwrap_or("");
+    if name == "s_swappc_b64" && !plan.calls.iter().any(|c| c.0 == ins.pc) {
+        let s = ins.ssrc0();
+        plan.calls.push((ins.pc, st.get(s), st.get(s + 1)));
+    }
     // SCC: kept by the moves and selects, set by comparisons with a constant
     // (below), unknown after any other scalar ALU instruction.
     let scc = if matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc) {

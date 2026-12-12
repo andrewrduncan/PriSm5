@@ -595,32 +595,17 @@ fn sop1(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             set_s64(tr, d, l, h)?;
         }
         "s_swappc_b64" | "s_setpc_b64" => {
-            // A call into code whose address comes from SGPRs (s_swappc: D gets the return
-            // address, as s_getpc gives it) or a computed jump. The callee is not translated: the
-            // call returns at once, its effects missing (noted); the return address is right for
-            // code that keeps it.
+            // (The dispatcher follows these: `emit_pc_jump`. Reached only outside it.)
             if name == "s_swappc_b64" {
-                let (bl, bh) = tr.code_base()?;
-                let base = to64(tr, bl, bh)?;
-                let off_lo = tr.u(ins.pc as u32 + 4);
-                let off_hi = tr.u(0);
-                let off = to64(tr, off_lo, off_hi)?;
-                let pc = e(tr.b.i_add(tr.t.u64, None, base, off))?;
-                let (lo, hi) = from64(tr, pc)?;
+                let (lo, hi) = super::pc_address(tr, ins.pc.wrapping_add(4))?;
                 set_s64(tr, d, lo, hi)?;
             }
-            tr.warn(format!("{:#x}: {name}: the code at the SGPR address is not followed (call skipped / jump ignored)", ins.pc));
+            tr.warn(format!("{:#x}: {name} outside the dispatcher: the code at the SGPR address is not followed", ins.pc));
         }
         "s_getpc_b64" => {
             // Address of the next instruction: the program's address (from
             // the SGPR data) plus its offset.
-            let (bl, bh) = tr.code_base()?;
-            let base = to64(tr, bl, bh)?;
-            let off_lo = tr.u(ins.pc as u32 + 4);
-            let off_hi = tr.u(0);
-            let off = to64(tr, off_lo, off_hi)?;
-            let pc = e(tr.b.i_add(tr.t.u64, None, base, off))?;
-            let (lo, hi) = from64(tr, pc)?;
+            let (lo, hi) = super::pc_address(tr, ins.pc.wrapping_add(4))?;
             set_s64(tr, d, lo, hi)?;
         }
         "s_abs_i32" => {
