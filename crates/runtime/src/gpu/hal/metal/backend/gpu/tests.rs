@@ -1279,6 +1279,7 @@ fn subgroup_votes_match_workgroup_votes() {
         gpu_loads: 0,
         gpu_res: 0,
         pt_linear: false,
+        lds_device: false,
         outlier: None,
         pos_xform: 0,
     };

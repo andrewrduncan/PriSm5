@@ -175,6 +175,9 @@ pub struct Caps {
     /// The most timestamps one query pool holds (Metal's counter heaps: 4096; Vulkan: no
     /// limit of its own).
     pub max_queries: u32,
+    /// The most workgroup (threadgroup) memory a compute program declares, bytes: programs
+    /// whose LDS is over it hold LDS in device memory (`rdna::translate::Spec::lds_device`).
+    pub max_workgroup_bytes: u64,
 }
 
 /// How shaders are translated for the device (chosen when it opened; readable before that, as

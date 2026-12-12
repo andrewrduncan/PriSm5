@@ -511,6 +511,10 @@ pub struct Spec {
     /// address block's header, dwords 2-3), outside the span the zero page,
     /// uncounted (`report_miss`).
     pub pt_linear: bool,
+    /// Compute: the LDS lives in device memory (`BindingKind::LdsSlices`), a slice per running
+    /// workgroup, instead of workgroup memory: for a host whose workgroup memory is smaller than
+    /// the program's LDS (Metal: 32 KiB, the console up to 64 KiB).
+    pub lds_device: bool,
     /// Diagnosis (vertex stage): (a threshold as f32 bits, the program's code hash): every
     /// vertex whose exported position is finite with |x|, |y| or |w| above the threshold counts
     /// in the debug binding's slot of the hash ([`outlier_slot`], [`OUTLIER_STRIDE`]): the
@@ -790,6 +794,9 @@ impl std::hash::Hash for Spec {
                 0x4C49_4E52u32.hash(state);
             }
         }
+        if self.lds_device {
+            0x4C44_5356u32.hash(state);
+        }
         if self.sg_appends {
             0x5347_4150u32.hash(state);
         }
@@ -932,6 +939,30 @@ pub enum BindingKind {
     Address(usize),
     /// u32 array: mirror mode's written-bit map (`Spec::write_marks`).
     Marks,
+    /// u32 array of LDS_SLICES_BYTES: device-memory LDS (`Spec::lds_device`): a bitmap of the
+    /// LDS_SLOTS slots in use (LDS_SLOT_HEADER dwords), then a slice of LDS_SLICE_DWORDS per slot.
+    LdsSlices,
+}
+
+/// Slots of device-memory LDS (`Spec::lds_device`): workgroups running at once that can each hold
+/// one (one takes a free slot when it starts and frees it when it ends; with none free it shares
+/// one).
+pub const LDS_SLOTS: u32 = 512;
+/// Dwords of the slot bitmap before the slices.
+pub const LDS_SLOT_HEADER: u32 = LDS_SLOTS / 32;
+/// Dwords of one slot's slice: the most LDS a program can ask for (64 KiB).
+pub const LDS_SLICE_DWORDS: u32 = 16384;
+/// Bytes of the `BindingKind::LdsSlices` buffer.
+pub const LDS_SLICES_BYTES: u64 = 4 * (LDS_SLOT_HEADER as u64 + LDS_SLOTS as u64 * LDS_SLICE_DWORDS as u64);
+
+/// Device-memory LDS of a translation (`T::lds_dev`).
+#[derive(Clone, Copy, Debug)]
+pub struct LdsDevice {
+    /// The slot (u32) and whether it was taken (u32 0/1): Workgroup variables.
+    pub slot: Word,
+    pub taken: Word,
+    /// This workgroup's first dword in the slices buffer.
+    pub base: Word,
 }
 
 /// Size of the global data share.
@@ -1213,6 +1244,10 @@ pub(crate) struct T<'a> {
     pub bary: Option<(Word, Word)>,
     pub frag_coord: Option<Word>,
     pub lds: Option<Word>,
+    /// Device-memory LDS (`Spec::lds_device`): this workgroup's slot (Workgroup variable, read
+    /// after the start's barrier), its first dword in `lds` (a storage buffer then), and whether
+    /// the slot was taken (freed at the end, `emit_return`).
+    pub lds_dev: Option<LdsDevice>,
     /// Register spills of stages without LDS (`spill_var`).
     pub spill: Option<Word>,
     /// GDS storage buffer (when the program uses GDS instructions).
@@ -2314,7 +2349,7 @@ impl<'a> T<'a> {
     /// Workgroup barrier ordering workgroup memory (uniform blocks only), for `why`.
     pub fn workgroup_barrier(&mut self, why: Why) -> R<()> {
         let _wg = self.u(spirv::Scope::Workgroup as u32);
-        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | self.lds_semantics()).bits());
         self.barrier(why, sem)?;
         self.lds_state = 0;
         Ok(())
@@ -2343,12 +2378,40 @@ impl<'a> T<'a> {
         ok(self.b.control_barrier(sc, sc, sem))
     }
 
+    /// The memory the LDS is in, as barrier semantics: workgroup memory, or device memory too
+    /// (`Spec::lds_device`).
+    pub fn lds_semantics(&self) -> spirv::MemorySemantics {
+        if self.lds_dev.is_some() {
+            spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::UNIFORM_MEMORY
+        } else {
+            spirv::MemorySemantics::WORKGROUP_MEMORY
+        }
+    }
+
+    /// A pointer to LDS dword `i` (a dword index): in the workgroup array, or in this
+    /// workgroup's slice of device memory (`Spec::lds_device`).
+    pub fn lds_ptr(&mut self, i: Word) -> R<Word> {
+        let lds = self.lds.ok_or("no LDS")?;
+        match self.lds_dev {
+            Some(d) => {
+                let u = self.t.u32;
+                let k = e(self.b.i_add(u, None, d.base, i))?;
+                let z = self.u(0);
+                e(self.b.access_chain(self.t.sb_u32, None, lds, [z, k]))
+            }
+            None => {
+                let p_wg = self.b.type_pointer(None, StorageClass::Workgroup, self.t.u32);
+                e(self.b.access_chain(p_wg, None, lds, [i]))
+            }
+        }
+    }
+
     /// A memory barrier (no execution barrier) on workgroup memory, at subgroup scope for a
     /// wave32 and workgroup scope for a wave64 (`lds_order` in divergent code).
     pub fn lds_memory_barrier(&mut self) -> R<()> {
         let scope = if self.spec.wave64 { spirv::Scope::Workgroup } else { spirv::Scope::Subgroup };
         let sc = self.u(scope as u32);
-        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | self.lds_semantics()).bits());
         self.lds_fences += 1;
         ok(self.b.memory_barrier(sc, sem))
     }
@@ -3351,6 +3414,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         bary: None,
         frag_coord: None,
         lds: None,
+        lds_dev: None,
         spill: None,
         gds: None,
         marks: None,
@@ -3931,7 +3995,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
             }
             translate_inst(&mut tr, ins)?;
         }
-        ok(tr.b.ret())?;
+        emit_return(&mut tr)?;
     } else {
         match loop_ranges(code, &starts) {
             Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops) => emit_structured(&mut tr, code, &starts, &loops)?,
@@ -4802,7 +4866,7 @@ fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(
     let starts_vec: Vec<u32> = starts.iter().copied().collect();
     emit_range(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
     emit_watchdog_record(tr)?;
-    ok(tr.b.ret())?;
+    emit_return(tr)?;
     Ok(())
 }
 
@@ -5268,7 +5332,116 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
         e(tr.b.begin_block(Some(ox)))?;
     }
     emit_watchdog_record(tr)?;
-    ok(tr.b.ret())?;
+    emit_return(tr)?;
+    Ok(())
+}
+
+/// The program's return: with device-memory LDS (`Spec::lds_device`) every invocation first
+/// waits for the others (a workgroup barrier; the body's control flow has reconverged here), then
+/// the first frees the workgroup's slot.
+fn emit_return(tr: &mut T) -> R<()> {
+    if let (Some(d), Some(lds), Some(idx)) = (tr.lds_dev, tr.lds, tr.local_index) {
+        tr.workgroup_barrier(Why::Init)?;
+        let (u, bt) = (tr.t.u32, tr.t.bool_);
+        let z = tr.u(0);
+        let first = e(tr.b.i_equal(bt, None, idx, z))?;
+        let taken = e(tr.b.load(u, None, d.taken, None, []))?;
+        let taken = e(tr.b.i_not_equal(bt, None, taken, z))?;
+        let go = e(tr.b.logical_and(bt, None, first, taken))?;
+        tr.guarded(go, &mut |tr| {
+            let slot = e(tr.b.load(u, None, d.slot, None, []))?;
+            let (word, bit) = lds_slot_bit(tr, slot)?;
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, lds, [z, word]))?;
+            let nb = e(tr.b.not(u, None, bit))?;
+            let scope = tr.u(spirv::Scope::Device as u32);
+            e(tr.b.atomic_and(u, None, p, scope, z, nb))?;
+            Ok(())
+        })?;
+    }
+    ok(tr.b.ret())
+}
+
+/// The bitmap dword and bit of LDS slot `slot` (`LDS_SLOTS`).
+fn lds_slot_bit(tr: &mut T, slot: Word) -> R<(Word, Word)> {
+    let u = tr.t.u32;
+    let k5 = tr.u(5);
+    let word = e(tr.b.shift_right_logical(u, None, slot, k5))?;
+    let k31 = tr.u(31);
+    let b = e(tr.b.bitwise_and(u, None, slot, k31))?;
+    let one = tr.u(1);
+    let bit = e(tr.b.shift_left_logical(u, None, one, b))?;
+    Ok((word, bit))
+}
+
+/// Device-memory LDS (`Spec::lds_device`): the slices buffer bound as `lds`, and this workgroup's
+/// slot. The first invocation takes the first free slot from one its workgroup id picks (an
+/// atomic OR on the bitmap: the bit was clear), or, none free, shares that one; a workgroup
+/// barrier, then every invocation reads it.
+pub(crate) fn lds_device_setup(tr: &mut T, idx: Word, wg: Word) -> R<()> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let v = tr.sb_var();
+    let bnd = tr.alloc_binding(BindingKind::LdsSlices);
+    tr.decorate_binding(v, bnd);
+    tr.lds = Some(v);
+    let p_wg = tr.b.type_pointer(None, StorageClass::Workgroup, u);
+    let slot_var = tr.global_var(p_wg, StorageClass::Workgroup);
+    let taken_var = tr.global_var(p_wg, StorageClass::Workgroup);
+    // The start: a hash of the workgroup id.
+    let mut h = tr.u(0);
+    for (k, m) in [(0u32, 1u32), (1, 7919), (2, 104_729)] {
+        let c = e(tr.b.composite_extract(u, None, wg, [k]))?;
+        let mk = tr.u(m);
+        let c = e(tr.b.i_mul(u, None, c, mk))?;
+        h = e(tr.b.i_add(u, None, h, c))?;
+    }
+    let mask = tr.u(LDS_SLOTS - 1);
+    let start = e(tr.b.bitwise_and(u, None, h, mask))?;
+    let z = tr.u(0);
+    let one = tr.u(1);
+    let first = e(tr.b.i_equal(bt, None, idx, z))?;
+    let (pre, then_b, merge) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.branch(pre))?;
+    e(tr.b.begin_block(Some(pre)))?;
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(first, then_b, merge, []))?;
+    e(tr.b.begin_block(Some(then_b)))?;
+    let (hdr, body, cont, lmerge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.branch(hdr))?;
+    e(tr.b.begin_block(Some(hdr)))?;
+    let k_next = tr.b.id();
+    let k = e(tr.b.phi(u, None, [(z, then_b), (k_next, cont)]))?;
+    ok(tr.b.loop_merge(lmerge, cont, spirv::LoopControl::NONE, []))?;
+    ok(tr.b.branch(body))?;
+    e(tr.b.begin_block(Some(body)))?;
+    let sk = e(tr.b.i_add(u, None, start, k))?;
+    let slot = e(tr.b.bitwise_and(u, None, sk, mask))?;
+    let (word, bit) = lds_slot_bit(tr, slot)?;
+    let p = e(tr.b.access_chain(tr.t.sb_u32, None, v, [z, word]))?;
+    let scope = tr.u(spirv::Scope::Device as u32);
+    let old = e(tr.b.atomic_or(u, None, p, scope, z, bit))?;
+    let held = e(tr.b.bitwise_and(u, None, old, bit))?;
+    let got = e(tr.b.i_equal(bt, None, held, z))?;
+    ok(tr.b.branch_conditional(got, lmerge, cont, []))?;
+    e(tr.b.begin_block(Some(cont)))?;
+    let kn = e(tr.b.i_add(u, Some(k_next), k, one))?;
+    let n = tr.u(LDS_SLOTS);
+    let more = e(tr.b.u_less_than(bt, None, kn, n))?;
+    ok(tr.b.branch_conditional(more, hdr, lmerge, []))?;
+    e(tr.b.begin_block(Some(lmerge)))?;
+    let s = e(tr.b.phi(u, None, [(slot, body), (start, cont)]))?;
+    let t = e(tr.b.phi(u, None, [(one, body), (z, cont)]))?;
+    ok(tr.b.store(slot_var, s, None, []))?;
+    ok(tr.b.store(taken_var, t, None, []))?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    tr.lds_dev = Some(LdsDevice { slot: slot_var, taken: taken_var, base: z });
+    tr.workgroup_barrier(Why::Init)?;
+    let s = e(tr.b.load(u, None, slot_var, None, []))?;
+    let n = tr.u(LDS_SLICE_DWORDS);
+    let off = e(tr.b.i_mul(u, None, s, n))?;
+    let hd = tr.u(LDS_SLOT_HEADER);
+    let base = e(tr.b.i_add(u, None, off, hd))?;
+    tr.lds_dev = Some(LdsDevice { slot: slot_var, taken: taken_var, base });
     Ok(())
 }
 
@@ -5530,6 +5703,7 @@ impl Spec {
             gpu_loads,
             gpu_res,
             pt_linear,
+            lds_device,
             outlier,
             pos_xform,
         } = self;
@@ -5566,6 +5740,7 @@ impl Spec {
             *marks_part,
             *marks_held,
             *pt_linear,
+            *lds_device,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5836,6 +6011,7 @@ impl Spec {
             gpu_loads,
             gpu_res,
             pt_linear: f(31),
+            lds_device: f(32),
             outlier,
             pos_xform,
         })
@@ -5911,6 +6087,7 @@ mod tests {
         s.gpu_loads = 0xdead_beef_0000_1234;
         s.gpu_res = 0x55;
         s.pt_linear = b();
+        s.lds_device = b();
         s.outlier = Some((11, 0xabc));
         s.pos_xform = POS_GL_Z | POS_NEG_X;
         let w = s.to_words();
@@ -6096,6 +6273,7 @@ mod tests {
             gpu_loads: 0,
             gpu_res: 0,
             pt_linear: false,
+            lds_device: false,
             outlier: None,
             pos_xform: 0,
         }
@@ -7129,6 +7307,42 @@ mod tests {
         assert_eq!(super::mem::load_dwords_for_test("tbuffer_load_format_xyz"), Some(3));
         assert_eq!(super::mem::load_dwords_for_test("buffer_load_dwordx4"), Some(4));
         assert_eq!(super::mem::load_dwords_for_test("buffer_load_sbyte"), Some(1));
+    }
+
+    /// LDS over the device's workgroup memory (`Spec::lds_device`): no workgroup array, the
+    /// slices buffer bound instead, DS ops and the program's return through it; without the flag
+    /// the same program declares its (clamped) workgroup array.
+    #[test]
+    fn device_memory_lds() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let ds = |opc: u32, addr: u32, data: u32, vdst: u32| [(0x36 << 26) | (opc << 18) | 16, addr | data << 8 | vdst << 24];
+        let mut words = Vec::new();
+        words.extend(ds(op(DS, "ds_write_b32"), 0, 1, 0)); // LDS[v0 + 16] = v1
+        words.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+        words.push(0xBF8A_0000); // s_barrier
+        words.extend(ds(op(DS, "ds_read_b32"), 0, 0, 2)); // v2 = LDS[v0 + 16]
+        words.extend(ds(op(DS, "ds_add_u32"), 0, 2, 0));
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.cs_rsrc2 = 96 << 15; // 48 KiB of LDS
+        spec.lds_device = true;
+        let o = translate(&code, &plan, &spec).unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        assert!(o.bindings.iter().any(|b| b.kind == BindingKind::LdsSlices));
+        gaps_dump("lds_device.spv", &o);
+        let m = rspirv::dr::load_words(&o.spirv).unwrap();
+        let wg_arrays = |m: &rspirv::dr::Module| {
+            m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.operands.first() == Some(&rspirv::dr::Operand::StorageClass(StorageClass::Workgroup))).count()
+        };
+        // (The translation's own small array, the slot and whether it was taken.)
+        assert_eq!(wg_arrays(&m), 3);
+        spec.lds_device = false;
+        let o = translate(&code, &plan, &spec).unwrap();
+        assert!(!o.bindings.iter().any(|b| b.kind == BindingKind::LdsSlices));
+        assert_eq!(wg_arrays(&rspirv::dr::load_words(&o.spirv).unwrap()), 2);
     }
 
     /// v_interp_mov_f32 of P10 / P20 (cs 0x100cc3d100's foliage alpha test:

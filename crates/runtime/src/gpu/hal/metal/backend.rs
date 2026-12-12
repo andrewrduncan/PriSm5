@@ -548,6 +548,7 @@ impl Backend for Metal {
             // (Pools are ranges of a few shared 4096-entry counter heaps, `COUNTER_HEAP_LIMIT`:
             // 256 a pool puts 16 in a heap; the profiler then times 64 commands a batch.)
             max_queries: 256,
+            max_workgroup_bytes: device().dev.maxThreadgroupMemoryLength() as u64,
             import_align: import_align(),
         }
     }

@@ -241,6 +241,7 @@ fn kind_code(k: BindingKind) -> (u8, usize) {
         BindingKind::Address(i) => (14, i),
         BindingKind::Marks => (15, 0),
         BindingKind::CubeFaces(i) => (16, i),
+        BindingKind::LdsSlices => (17, 0),
     }
 }
 
@@ -263,6 +264,7 @@ fn kind_of(tag: u8, i: usize) -> Option<BindingKind> {
         14 => BindingKind::Address(i),
         15 => BindingKind::Marks,
         16 => BindingKind::CubeFaces(i),
+        17 => BindingKind::LdsSlices,
         _ => return None,
     })
 }

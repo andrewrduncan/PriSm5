@@ -2289,6 +2289,15 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
     r
 }
 
+/// Whether a compute program with registers `rsrc2` holds its LDS in device memory
+/// (`Spec::lds_device`): what it asks for (LDS_SIZE, 512-byte units), plus a margin for the
+/// translation's own workgroup memory, is over the device's limit (Apple GPUs: 32 KiB; the
+/// console: 64 KiB).
+pub(crate) fn lds_in_device_memory(rsrc2: u32) -> bool {
+    let bytes = ((rsrc2 >> 15) & 0x1FF) as u64 * 512;
+    bytes > 0 && bytes + 1024 > super::hal::caps().max_workgroup_bytes
+}
+
 /// The specialization of compute program `addr` (code hash `code_hash`)
 /// for its registers, before its resources (`prepare` adds them).
 fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64) -> Spec {
@@ -2346,9 +2355,11 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         gpu_loads: 0,
         gpu_res: 0,
         pt_linear: false,
+        lds_device: false,
         outlier: None,
         pos_xform: 0,
     };
+    spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
     if lockstep_hashes_log() {
         static SEEN: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
@@ -3023,6 +3034,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         gpu_loads: 0,
         gpu_res: 0,
         pt_linear: false,
+        lds_device: false,
         outlier: None,
         pos_xform: 0,
     };
@@ -3395,6 +3407,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         gpu_loads: 0,
         gpu_res: 0,
         pt_linear: false,
+        lds_device: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
     };
@@ -4532,6 +4545,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         gpu_loads: 0,
         gpu_res: 0,
         pt_linear: false,
+        lds_device: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
     })
@@ -4594,6 +4608,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         gpu_loads: 0,
         gpu_res: 0,
         pt_linear: false,
+        lds_device: false,
         outlier: None,
         pos_xform: 0,
     }
@@ -4675,9 +4690,11 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         gpu_loads: 0,
         gpu_res: 0,
         pt_linear: false,
+        lds_device: false,
         outlier: None,
         pos_xform: 0,
     };
+    spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
     spec
 }
