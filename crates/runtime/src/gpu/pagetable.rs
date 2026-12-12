@@ -285,6 +285,24 @@ pub fn misses() -> (u32, u64) {
     }
 }
 
+/// Once a flip: the last guest address shaders read through the table without a mapping, when
+/// it changed, imported (`exec::import_missed`): programs that compute guest addresses
+/// (`Output::guest_reads`) find memory no buffer binding imported from then on. A read before
+/// that gave 0.
+pub fn page_in_misses() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let (n, last) = misses();
+    if n == 0 || LAST.swap(last, Ordering::Relaxed) == last {
+        return;
+    }
+    if super::exec::import_missed(last) {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+            crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far), imported");
+        }
+    }
+}
+
 /// Diagnosis: the table's entry for guest page `guest` as the GPU sees it
 /// (a synchronous copy into host memory).
 pub fn read_entry(guest: u64) -> Option<u64> {

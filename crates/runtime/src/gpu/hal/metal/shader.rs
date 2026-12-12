@@ -658,6 +658,19 @@ mod tests {
 
     /// A memory-only barrier becomes MSL 3.2's fence (never an execution barrier), and the
     /// source asks for MSL 3.2; without fences the barrier is dropped.
+    /// A program reaching guest memory through the guest page table (device addresses,
+    /// `rdna::translate::Output::guest_reads`; the rdna test's module) converts and compiles.
+    #[test]
+    fn guest_address_programs_compile() {
+        let Ok(bytes) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../rdna/tests/data/guest_global.spv")) else { return };
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let m = super::to_msl(&words).unwrap();
+        let dev = MTLCreateSystemDefaultDevice().expect("a Metal device");
+        let opts = MTLCompileOptions::new();
+        opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
+        dev.newLibraryWithSource_options_error(&NSString::from_str(&m.source), Some(&opts)).unwrap_or_else(|e| panic!("{e:?}\n{}", m.source));
+    }
+
     #[test]
     fn memory_barriers_become_fences() {
         let Ok(bytes) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../rdna/tests/data/divergent_lds.spv")) else { return };

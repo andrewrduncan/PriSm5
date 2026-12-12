@@ -2008,6 +2008,19 @@ pub(super) fn window_buffer_of(a: u64) -> Option<(u64, u64, u64, hal::Buffer, u6
     spans_read().iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, hal::buffer_address(s.buffer), s.buffer, s.born))
 }
 
+/// Imports the guest memory around `a` (a page shaders read through the guest page table
+/// without a mapping, `pagetable::page_in_misses`), so that later commands find it mapped:
+/// the 64 KiB around it, within what the title has mapped. Whether it was imported.
+pub(super) fn import_missed(a: u64) -> bool {
+    if window_of(a).is_some() {
+        return false;
+    }
+    let lo = a & !0xFFFF;
+    let Some(v) = crate::mem::MEM.lock().find(a).map(|v| (v.start, v.end())) else { return false };
+    let (s, e) = (lo.max(v.0), (lo + 0x1_0000).min(v.1));
+    e > s && import_span(s, e - s).is_some()
+}
+
 /// Maps every import window into the guest page table (when it is made).
 pub(super) fn map_imports_into_table() {
     for s in spans_read().iter().filter(|s| s.valid) {
@@ -20855,12 +20868,14 @@ impl Exec {
             // outside the guest span reads the zero page, buffers or none. Before 2026-11-18 only
             // stages with address-mode buffers had it, and a block's dwords start at zero.)
             let spec = &found.tr.spec;
-            if spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Address(_))), |f| f.address) {
+            if spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || found.tr.out.guest_reads || facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Address(_))), |f| f.address) {
                 p.sgpr_data[addr_at] = fx.zero_va as u32;
                 p.sgpr_data[addr_at + 1] = (fx.zero_va >> 32) as u32;
             }
             let gpu_res = found.tr.spec.gpu_res;
-            if gpu_res != 0 || found.tr.spec.gpu_loads != 0 {
+            // (And programs that reach guest memory at addresses they compute,
+            // `Output::guest_reads`: through the table, never the mirror.)
+            if gpu_res != 0 || found.tr.spec.gpu_loads != 0 || found.tr.out.guest_reads {
                 // (`Spec::pt_linear`: the mirror's device address, which GPU-resolved scalar
                 // loads read at guest offsets; else the guest page table's.)
                 let pt = if found.tr.spec.pt_linear { super::resident::mirror_address() } else { super::pagetable::address() };
