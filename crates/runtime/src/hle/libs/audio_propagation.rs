@@ -1,3 +1,5 @@
+//! TODO(census 15): real propagation (rooms, portals, materials) so propagated sound is heard.
+//!
 //! libSceAudioPropagation (PS5 acoustic ray tracing: rooms, portals, materials and sources whose
 //! sound paths the library computes), as a console with no propagation result: every call
 //! succeeds and writes nothing. The library's structures are not public, so outputs (memory

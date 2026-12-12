@@ -1,3 +1,5 @@
+//! TODO(census 15): a video and audio decoder (movies are black and silent now).
+//!
 //! libSceAvPlayer without a video decoder: a player that plays each source for its real length
 //! and shows video black and plays silence.
 //!

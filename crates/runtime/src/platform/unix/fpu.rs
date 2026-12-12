@@ -9,6 +9,8 @@ pub struct Controls {
     pub mxcsr: u32,
 }
 
+// TODO(census 15): AnyPS5 runs guests with FTZ/DAZ (MXCSR 0x9fc0); confirm the console's
+// value on hardware before changing it (physics stability).
 pub const GUEST: Controls = Controls { x87: 0x027f, mxcsr: 0x1f80 };
 
 pub fn controls() -> Controls {
