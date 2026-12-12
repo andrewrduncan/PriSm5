@@ -7537,6 +7537,95 @@ mod tests {
         gaps_dump("calls.spv", &out);
     }
 
+    /// The f16 unary math, f16 <-> 16-bit integer and norm conversions, the f16 literal
+    /// multiply-adds and v_cvt_f32_f64 translate without "unsupported" warnings (VOP3 forms;
+    /// v_fmamk/fmaak_f16 as VOP2 with their literal). `RDNA_GAPS_DUMP=<dir>` writes each module
+    /// there for spirv-val.
+    #[test]
+    fn f16_unary_conversions_and_f64_to_f32_translate() {
+        let names = [
+            "v_fract_f16", "v_trunc_f16", "v_ceil_f16", "v_rndne_f16", "v_floor_f16", "v_exp_f16", "v_log_f16",
+            "v_rcp_f16", "v_rsq_f16", "v_sqrt_f16", "v_sin_f16", "v_cos_f16", "v_cvt_f16_i16", "v_cvt_f16_u16",
+            "v_cvt_i16_f16", "v_cvt_u16_f16", "v_cvt_norm_i16_f16", "v_cvt_norm_u16_f16", "v_cvt_f32_f64",
+        ];
+        let find = |t: crate::tables::Table, n: &str| t.iter().find(|e| e.1 == n).map(|e| e.0 as u32);
+        let mut cases: Vec<(&str, Vec<u32>)> = Vec::new();
+        for n in names {
+            // VOP3 v4 = op(v2, v5[, ...]): VOP3-only, VOP2 (0x100 +) or VOP1 (0x180 +) opcodes.
+            let op = find(crate::tables::VOP3, n)
+                .or(find(crate::tables::VOP2, n).map(|o| 0x100 + o))
+                .or(find(crate::tables::VOP1, n).map(|o| 0x180 + o))
+                .unwrap_or_else(|| panic!("{n} not in the tables"));
+            cases.push((n, vec![0xD400_0000 | (op << 16) | 4, 0x0412_0502, 0xBF81_0000]));
+        }
+        for n in ["v_fmamk_f16", "v_fmaak_f16"] {
+            // VOP2 v1 = op(v2, v3, K = 1.5 as f16), then s_endpgm.
+            let op = find(crate::tables::VOP2, n).unwrap();
+            cases.push((n, vec![(op << 25) | (1 << 17) | (3 << 9) | 0x102, 0x3E00, 0xBF81_0000]));
+        }
+        for (n, words) in cases {
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[0].base_name(), Some(n));
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+            assert!(!out.warnings.iter().any(|w| w.contains("unsupported")), "{n}: {:?}", out.warnings);
+            gaps_dump(&format!("{n}.spv"), &out);
+        }
+    }
+
+    /// `alu::f64_bits_to_f32`'s steps, run on the CPU: they agree with Rust's own f64 -> f32
+    /// conversion (round to nearest even) for every class of input, NaNs by class.
+    #[test]
+    fn f64_to_f32_rounding_model_matches_rust() {
+        fn model(b: u64) -> u32 {
+            let hi = (b >> 32) as u32;
+            let sign = hi & 0x8000_0000;
+            let e64 = (hi >> 20) & 0x7FF;
+            let frac = b & ((1 << 52) - 1);
+            let mant = frac | if e64 != 0 { 1 << 52 } else { 0 };
+            let e32 = e64 as i32 - 896;
+            let normal = e32 >= 1;
+            let shift = (if normal { 29 } else { 30 - e32 }).min(63) as u32;
+            let q = mant >> shift;
+            let rem = mant & ((1u64 << shift) - 1);
+            let half = 1u64 << (shift - 1);
+            let up = (rem > half || (rem == half && q & 1 == 1)) as u32;
+            let ef = if normal { ((e32 - 1) as u32) << 23 } else { 0 };
+            let mut field = ef.wrapping_add(q as u32).wrapping_add(up);
+            if e32 >= 255 {
+                field = 0x7F80_0000;
+            }
+            if e64 == 0x7FF {
+                field = if frac != 0 { 0x7FC0_0000 } else { 0x7F80_0000 };
+            }
+            field | sign
+        }
+        let mut vals: Vec<u64> = vec![0, 1, 0x000F_FFFF_FFFF_FFFF, 0x7FF0_0000_0000_0000, 0x7FF8_0000_0000_0001, 0x7FEF_FFFF_FFFF_FFFF];
+        for x in [1.0f64, -2.5, 3.4028234663852886e38, 3.4028235677973366e38, 1.1754943508222875e-38, 1.401298464324817e-45, 7.006492321624085e-46, 7.006492321624087e-46, 2.1019476964872256e-45, 1e-300, 1e300, 0.1, 1.0 / 3.0, 16777217.0, 16777219.0] {
+            vals.push(x.to_bits());
+            vals.push((-x).to_bits());
+        }
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..200_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            vals.push(s);
+            // Mostly in and near f32's range: exponents 1023 +- 160.
+            let e = 863 + (s >> 52) % 320;
+            vals.push((s & 0x800F_FFFF_FFFF_FFFF) | (e << 52));
+        }
+        for b in vals {
+            let want = (f64::from_bits(b) as f32).to_bits();
+            let got = model(b);
+            if f32::from_bits(want).is_nan() {
+                assert!(f32::from_bits(got).is_nan() && got >> 31 == want >> 31, "{b:#018x}: {got:#x} vs {want:#x}");
+            } else {
+                assert_eq!(got, want, "{b:#018x} ({})", f64::from_bits(b));
+            }
+        }
+    }
+
     /// f16 min/max/min3/max3/med3 and s_trap translate without "unsupported" warnings.
     #[test]
     fn f16_min_max_and_trap_translate() {

@@ -1328,6 +1328,79 @@ fn out16(tr: &mut T, v: &V, x: Word) -> R<()> {
     uout(tr, v, r)
 }
 
+/// The f32 bits of the f64 with bits (lo, hi), rounded to nearest even: infinity past the
+/// largest f32, subnormal or zero results below the smallest normal, a quiet NaN of the same
+/// sign for a NaN. f64 subnormals (below 2^-1022) round to a signed zero.
+fn f64_bits_to_f32(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
+    let (u, bt, u64t) = (tr.t.u32, tr.t.bool_, tr.t.u64);
+    let i = tr.t.i32;
+    let k31 = tr.u(0x8000_0000);
+    let sign = e(tr.b.bitwise_and(u, None, hi, k31))?;
+    let k20 = tr.u(20);
+    let kexp = tr.u(0x7FF);
+    let eh = e(tr.b.shift_right_logical(u, None, hi, k20))?;
+    let e64 = e(tr.b.bitwise_and(u, None, eh, kexp))?;
+    // The significand with its implicit bit (absent for zero and subnormals).
+    let bits = to64(tr, lo, hi)?;
+    let fracm = tr.u64c((1u64 << 52) - 1);
+    let frac = e(tr.b.bitwise_and(u64t, None, bits, fracm))?;
+    let z32 = tr.u(0);
+    let normal64 = e(tr.b.i_not_equal(bt, None, e64, z32))?;
+    let imp = tr.u64c(1u64 << 52);
+    let z64 = tr.u64c(0);
+    let implicit = e(tr.b.select(u64t, None, normal64, imp, z64))?;
+    let mant = e(tr.b.bitwise_or(u64t, None, frac, implicit))?;
+    // The f32 exponent field, signed: e64 - 1023 + 127.
+    let e64i = tr.to_i(e64)?;
+    let k896 = tr.i(896);
+    let e32 = e(tr.b.i_sub(i, None, e64i, k896))?;
+    let one_i = tr.i(1);
+    let normal = e(tr.b.s_greater_than_equal(bt, None, e32, one_i))?;
+    // Shift: 29 for a normal result, 30 - e32 for a subnormal one, at most 63 (all lost).
+    let k30 = tr.i(30);
+    let sub_shift = e(tr.b.i_sub(i, None, k30, e32))?;
+    let k29 = tr.i(29);
+    let shift = e(tr.b.select(i, None, normal, k29, sub_shift))?;
+    let k63 = tr.i(63);
+    let shift = tr.glsl2(i, GLOp::SMin, shift, k63)?;
+    let shift = tr.to_u(shift)?;
+    let q = e(tr.b.shift_right_logical(u64t, None, mant, shift))?;
+    let one64 = tr.u64c(1);
+    let below = e(tr.b.shift_left_logical(u64t, None, one64, shift))?;
+    let low_mask = e(tr.b.i_sub(u64t, None, below, one64))?;
+    let rem = e(tr.b.bitwise_and(u64t, None, mant, low_mask))?;
+    let one_u = tr.u(1);
+    let sm1 = e(tr.b.i_sub(u, None, shift, one_u))?;
+    let half = e(tr.b.shift_left_logical(u64t, None, one64, sm1))?;
+    let q_odd = e(tr.b.bitwise_and(u64t, None, q, one64))?;
+    let odd = e(tr.b.i_not_equal(bt, None, q_odd, z64))?;
+    let gt = e(tr.b.u_greater_than(bt, None, rem, half))?;
+    let eq = e(tr.b.i_equal(bt, None, rem, half))?;
+    let tie_up = e(tr.b.logical_and(bt, None, eq, odd))?;
+    let up = e(tr.b.logical_or(bt, None, gt, tie_up))?;
+    let up = e(tr.b.select(u, None, up, one_u, z32))?;
+    let q32 = e(tr.b.u_convert(u, None, q))?;
+    // A normal result: (e32 - 1) << 23 plus q, whose bit 23 is the implicit one.
+    let em1 = e(tr.b.i_sub(i, None, e32, one_i))?;
+    let em1 = tr.to_u(em1)?;
+    let k23 = tr.u(23);
+    let ef = e(tr.b.shift_left_logical(u, None, em1, k23))?;
+    let ef = e(tr.b.select(u, None, normal, ef, z32))?;
+    let field = e(tr.b.i_add(u, None, ef, q32))?;
+    let field = e(tr.b.i_add(u, None, field, up))?;
+    // Overflow, infinity and NaN.
+    let inf = tr.u(0x7F80_0000);
+    let k255 = tr.i(255);
+    let over = e(tr.b.s_greater_than_equal(bt, None, e32, k255))?;
+    let field = e(tr.b.select(u, None, over, inf, field))?;
+    let special = e(tr.b.i_equal(bt, None, e64, kexp))?;
+    let fz = e(tr.b.i_not_equal(bt, None, frac, z64))?;
+    let qnan = tr.u(0x7FC0_0000);
+    let sp = e(tr.b.select(u, None, fz, qnan, inf))?;
+    let field = e(tr.b.select(u, None, special, sp, field))?;
+    e(tr.b.bitwise_or(u, None, field, sign))
+}
+
 /// 64-bit vector source (VGPR pair, SGPR pair or constant).
 fn vsrc64(tr: &mut T, ins: &Inst, op: u16) -> R<(Word, Word)> {
     if op >= 256 {
@@ -2090,6 +2163,100 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 }
             };
             fout16(tr, &v, r)?;
+        }
+        // ---- f16 unary math: on the exact f32 widening, rounded once to f16 (sin/cos take
+        // revolutions, as their f32 forms).
+        "v_fract_f16" | "v_trunc_f16" | "v_ceil_f16" | "v_rndne_f16" | "v_floor_f16" | "v_exp_f16" | "v_log_f16" | "v_rcp_f16" | "v_rsq_f16" | "v_sqrt_f16" | "v_sin_f16" | "v_cos_f16" => {
+            let a = fsrc16(tr, ins, &v, 0)?;
+            let r = match name {
+                "v_fract_f16" => tr.glsl1(f, GLOp::Fract, a)?,
+                "v_trunc_f16" => tr.glsl1(f, GLOp::Trunc, a)?,
+                "v_ceil_f16" => tr.glsl1(f, GLOp::Ceil, a)?,
+                "v_rndne_f16" => tr.glsl1(f, GLOp::RoundEven, a)?,
+                "v_floor_f16" => tr.glsl1(f, GLOp::Floor, a)?,
+                "v_exp_f16" => tr.glsl1(f, GLOp::Exp2, a)?,
+                "v_log_f16" => tr.glsl1(f, GLOp::Log2, a)?,
+                "v_rcp_f16" => {
+                    let one = tr.f(1.0);
+                    e(tr.b.f_div(f, None, one, a))?
+                }
+                "v_rsq_f16" => tr.glsl1(f, GLOp::InverseSqrt, a)?,
+                "v_sqrt_f16" => tr.glsl1(f, GLOp::Sqrt, a)?,
+                _ => {
+                    let two_pi = tr.f(std::f32::consts::TAU);
+                    let x = e(tr.b.f_mul(f, None, a, two_pi))?;
+                    tr.glsl1(f, if name == "v_sin_f16" { GLOp::Sin } else { GLOp::Cos }, x)?
+                }
+            };
+            fout16(tr, &v, r)?;
+        }
+        // ---- f16 multiply-add with a literal: the literal's low half is the f16 constant K
+        // (mk: a * K + b; ak: a * b + K).
+        "v_fmamk_f16" | "v_fmaak_f16" => {
+            let a = fsrc16(tr, ins, &v, 0)?;
+            let b = fsrc16(tr, ins, &v, 1)?;
+            let kh = tr.u(v.lit.unwrap_or(0) & 0xFFFF);
+            let k = half_to_f(tr, kh, false)?;
+            let (x, y, z) = if name == "v_fmamk_f16" { (a, k, b) } else { (a, b, k) };
+            let r = tr.glsl3(f, GLOp::Fma, x, y, z)?;
+            fout16(tr, &v, r)?;
+        }
+        // ---- 16-bit integer to f16: exact in f32, rounded once to f16.
+        "v_cvt_f16_i16" | "v_cvt_f16_u16" => {
+            let signed = name == "v_cvt_f16_i16";
+            let x = isrc16(tr, ins, &v, 0, signed)?;
+            let r = if signed {
+                let xi = tr.to_i(x)?;
+                e(tr.b.convert_s_to_f(f, None, xi))?
+            } else {
+                e(tr.b.convert_u_to_f(f, None, x))?
+            };
+            fout16(tr, &v, r)?;
+        }
+        // ---- f16 to 16-bit integer, plain (truncated) or normalized (rounded to nearest
+        // even): saturated to the type's range, a NaN gives 0, as the hardware.
+        "v_cvt_i16_f16" | "v_cvt_u16_f16" | "v_cvt_norm_i16_f16" | "v_cvt_norm_u16_f16" => {
+            let a = fsrc16(tr, ins, &v, 0)?;
+            let signed = name.contains("_i16_");
+            let x = if name.starts_with("v_cvt_norm") {
+                let (lo, hi, scale) = if signed { (-1.0, 1.0, 32767.0) } else { (0.0, 1.0, 65535.0) };
+                let (lo, hi, scale) = (tr.f(lo), tr.f(hi), tr.f(scale));
+                let c = tr.glsl3(f, GLOp::NClamp, a, lo, hi)?;
+                let s = e(tr.b.f_mul(f, None, c, scale))?;
+                tr.glsl1(f, GLOp::RoundEven, s)?
+            } else {
+                let (lo, hi) = if signed { (-32768.0, 32767.0) } else { (0.0, 65535.0) };
+                let (lo, hi) = (tr.f(lo), tr.f(hi));
+                tr.glsl3(f, GLOp::NClamp, a, lo, hi)?
+            };
+            let r = if signed {
+                let xi = e(tr.b.convert_f_to_s(i, None, x))?;
+                tr.to_u(xi)?
+            } else {
+                e(tr.b.convert_f_to_u(u, None, x))?
+            };
+            let n = nan_bits(tr, a)?;
+            let z = tr.u(0);
+            let r = e(tr.b.select(u, None, n, z, r))?;
+            out16(tr, &v, r)?;
+        }
+        // ---- f64 to f32 on the bits, rounded to nearest even (no Float64 capability: Metal
+        // has none). The 53-bit significand (implicit bit included) is shifted right by 29 for
+        // a normal result, further for a subnormal one; the integer sum of exponent field and
+        // rounded significand carries into the exponent, and up to infinity, by itself.
+        "v_cvt_f32_f64" => {
+            let (lo, mut hi) = vsrc64(tr, ins, v.src[0])?;
+            if v.abs & 1 != 0 {
+                let m = tr.u(0x7FFF_FFFF);
+                hi = e(tr.b.bitwise_and(u, None, hi, m))?;
+            }
+            if v.neg & 1 != 0 {
+                let m = tr.u(0x8000_0000);
+                hi = e(tr.b.bitwise_xor(u, None, hi, m))?;
+            }
+            let r = f64_bits_to_f32(tr, lo, hi)?;
+            let r = tr.to_f(r)?;
+            fout(tr, &v, r)?;
         }
         "v_fract_f32" | "v_trunc_f32" | "v_ceil_f32" | "v_rndne_f32" | "v_floor_f32" | "v_exp_f32" | "v_log_f32" | "v_rcp_f32" | "v_rcp_iflag_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_sin_f32" | "v_cos_f32" | "v_frexp_mant_f32" => {
             let a = fsrc(tr, ins, &v, 0)?;
