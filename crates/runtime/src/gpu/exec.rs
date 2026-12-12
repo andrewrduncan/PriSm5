@@ -3047,8 +3047,12 @@ fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
     }
     let r = found.or_else(|| {
         IMPORT_SITE.with(|c| c.set(Some(site)));
+        let t0 = std::time::Instant::now();
         let r = import_span(base, size);
         IMPORT_SITE.with(|c| c.set(None));
+        if import_trim_flips() != 0 {
+            note_trim_reimport(base, end, t0.elapsed());
+        }
         if let (Some((_, st, e)), true) = (r, super::resident::enabled()) {
             let mut g = IMPORT_SITES.lock();
             let x = g.get_or_insert_with(HashMap::new).entry((site.file(), site.line())).or_default();
@@ -3196,6 +3200,45 @@ fn import_cap() -> usize {
 /// Imports dropped for their number (`import_cap`): [windows, bytes, passes that dropped some].
 pub static COUNT_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// `DS_IMPORT_TRIM=<flips>` (default off, 0): every second the listed imports none of whose
+/// windows was used for that many flips (nor by a batch still open: `window_cold`) are dropped,
+/// whatever the heap, as `evict_cold_imports` drops them when it runs short; their pages are
+/// imported again at their next use. Imports pin the title's pages for the GPU (on a Mac a
+/// no-copy buffer in the residency set: the OS can neither compress nor page them out), and
+/// about 1.6 GB of the ~5.4 GB pinned in play sits unused for 600 flips or more (2026-12-11). At
+/// least `EVICT_COLD_FLIPS`.
+fn import_trim_flips() -> u32 {
+    static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }))
+}
+
+/// Imports dropped for being unused (`import_trim_flips`): [windows, bytes, passes that dropped
+/// some].
+pub static TRIM_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Guest ranges the trim dropped and not yet imported again (`note_trim_reimport`).
+static TRIMMED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Imports made again over pages the trim dropped: [imports, ns in all, the longest's ns].
+pub static TRIM_REIMPORTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A new import over [base, end): counted (with its time) when the trim had dropped those pages.
+fn note_trim_reimport(base: u64, end: u64, took: std::time::Duration) {
+    let mut g = TRIMMED.lock();
+    let before = g.len();
+    g.retain(|&(a, b)| !(a < end && base < b));
+    if g.len() == before {
+        return;
+    }
+    let ns = took.as_nanos() as u64;
+    let n = TRIM_REIMPORTS[0].fetch_add(1, Ordering::Relaxed);
+    TRIM_REIMPORTS[1].fetch_add(ns, Ordering::Relaxed);
+    TRIM_REIMPORTS[2].fetch_max(ns, Ordering::Relaxed);
+    if n < 10 || n % 100 == 0 || ns > 5_000_000 {
+        crate::info!("gpu: pages the trim dropped imported again ({:#x}..{:#x}, {:.2} ms; {} so, longest {:.2} ms)", base, end, ns as f64 / 1e6, n + 1, TRIM_REIMPORTS[2].load(Ordering::Relaxed) as f64 / 1e6);
+    }
+}
+
 /// Every second while this process's use of the host heap is within `HOST_ROOM` of its budget: the
 /// listed imports unused for `EVICT_MIN_FLIPS` or more are dropped, the coldest first, until the
 /// use is `HOST_TARGET` below the budget, as a remap drops them (`revalidate_spans`, its guest
@@ -3213,11 +3256,20 @@ fn evict_cold_imports() {
         }
         *l = Some(now);
     }
-    if !evict_cold_on() || !super::pagetable::made() || DEVICE_LOST.load(Ordering::Relaxed) {
+    if !evict_cold_on() || DEVICE_LOST.load(Ordering::Relaxed) {
+        return;
+    }
+    // (Without the guest page table (Metal) nothing reads a window through it and a drop only
+    // buries the window, as a remap's does; there only the trim (`DS_IMPORT_TRIM`) drops, the
+    // budget and count paths staying as they were.)
+    let table = super::pagetable::made();
+    if !table && import_trim_flips() == 0 {
         return;
     }
     let Some((heap_used, budget)) = hal::host_budget() else { return };
-    super::fe2::fallback_reserve(budget);
+    if table {
+        super::fe2::fallback_reserve(budget);
+    }
     // (Dropped imports waiting to be freed leave the heap soon on their own.)
     let pending: u64 = GRAVEYARD.lock().iter().map(|d| d.span.end - d.span.start).sum();
     let used = heap_used.saturating_sub(pending);
@@ -3226,12 +3278,14 @@ fn evict_cold_imports() {
     let listed = if cap != 0 { spans_read().iter().filter(|s| s.valid).count() } else { 0 };
     let over_count = if cap != 0 && listed > cap { listed - cap * 3 / 4 } else { 0 };
     let short = used.saturating_add(HOST_ROOM) > budget;
-    if !short && over_count == 0 {
+    let trim = import_trim_flips();
+    let trimming = !short && over_count == 0 && trim != 0;
+    if !short && over_count == 0 && !trimming || !table && !trimming {
         return;
     }
-    // (What to drop: down to the target.)
+    // (What to drop: down to the target; trimming, every one unused for `trim` flips.)
     let excess = if short { used.saturating_add(HOST_TARGET).saturating_sub(budget) } else { 0 };
-    let flips = if used.saturating_add(HOST_URGENT) > budget { EVICT_MIN_FLIPS } else { EVICT_COLD_FLIPS };
+    let flips = if trimming { trim } else if used.saturating_add(HOST_URGENT) > budget { EVICT_MIN_FLIPS } else { EVICT_COLD_FLIPS };
     // (A new generation each pass: windows used before it and batches begun after it then
     // differ, as they do after any burial, so a window cold now is droppable at the next pass
     // once the batches open now are submitted.)
@@ -3255,7 +3309,7 @@ fn evict_cold_imports() {
     let mut chosen: Vec<usize> = Vec::new();
     let mut sum = 0u64;
     for &(_, i) in &cand {
-        if sum >= excess && chosen.len() >= over_count {
+        if !trimming && sum >= excess && chosen.len() >= over_count {
             break;
         }
         sum += g[i].end - g[i].start;
@@ -3281,11 +3335,18 @@ fn evict_cold_imports() {
     drop(g);
     let bytes: u64 = dead.iter().map(|d| d.end - d.start).sum();
     let n = dead.len() as u64;
-    let counters = if short { &COLD_EVICTED } else { &COUNT_EVICTED };
+    let counters = if short { &COLD_EVICTED } else if trimming { &TRIM_EVICTED } else { &COUNT_EVICTED };
+    if trimming {
+        TRIMMED.lock().extend(dead.iter().map(|d| (d.start, d.end)));
+    }
     let passes = counters[2].fetch_add(1, Ordering::Relaxed);
     counters[0].fetch_add(n, Ordering::Relaxed);
     counters[1].fetch_add(bytes, Ordering::Relaxed);
-    if !short && (passes < 10 || passes % 100 == 0) {
+    if trimming {
+        if passes < 10 || passes % 100 == 0 {
+            crate::info!("gpu: {n} imports dropped unused for {flips}+ flips ({} MiB; DS_IMPORT_TRIM; pass {}, {} MiB in all)", bytes >> 20, passes + 1, TRIM_EVICTED[1].load(Ordering::Relaxed) >> 20);
+        }
+    } else if !short && (passes < 10 || passes % 100 == 0) {
         crate::info!("gpu: {n} cold imports dropped for their number ({listed} listed, at most {cap}; the coldest of {} unused {flips}+ flips, {} MiB; pass {})", cand.len(), bytes >> 20, passes + 1);
     } else if passes < 10 || passes % 100 == 0 {
         crate::info!("gpu: {n} cold imports dropped ({} MiB of {} wanted, the coldest of {} unused {flips}+ flips): the host heap's use {} MiB ({} of it dropped, waiting to be freed) of a budget of {} (pass {})", bytes >> 20, excess >> 20, cand.len(), heap_used >> 20, pending >> 20, budget >> 20, passes + 1);
@@ -3376,12 +3437,25 @@ fn import_age_census() {
     }
     drop(g);
     crate::info!(
-        "gpu: live imports by their windows' last use: {} MiB within 60 flips, {} within 600, {} within 3600, {} older, {} never or long ago (at flip {now})",
+        "gpu: live imports by their windows' last use: {} MiB within 60 flips, {} within 600, {} within 3600, {} older, {} never or long ago (at flip {now}){}",
         buckets[0] >> 20,
         buckets[1] >> 20,
         buckets[2] >> 20,
         buckets[3] >> 20,
-        buckets[4] >> 20
+        buckets[4] >> 20,
+        if import_trim_flips() != 0 {
+            format!(
+                "; trimmed {} ({} MiB, {} passes), imported again {} ({:.1} ms in all, longest {:.2} ms)",
+                TRIM_EVICTED[0].load(Ordering::Relaxed),
+                TRIM_EVICTED[1].load(Ordering::Relaxed) >> 20,
+                TRIM_EVICTED[2].load(Ordering::Relaxed),
+                TRIM_REIMPORTS[0].load(Ordering::Relaxed),
+                TRIM_REIMPORTS[1].load(Ordering::Relaxed) as f64 / 1e6,
+                TRIM_REIMPORTS[2].load(Ordering::Relaxed) as f64 / 1e6
+            )
+        } else {
+            String::new()
+        }
     );
 }
 
@@ -6672,6 +6746,81 @@ fn cull_census(p: &Prepared) {
         c.window_items = 0;
         c.window_changed = [0; 4];
     }
+}
+
+/// The samplers of a stage's views whose first levels hold no memory (`images::view_floor`,
+/// textures made without their top levels where views have no least level of detail): each
+/// sampler its instructions pair with such a view (`Output::sampler_images`) is bound as one whose
+/// least level of detail keeps off those levels (the most any of its views needs), from this
+/// thread's memo without `im`. False: one was not there, or a view of such a texture is read
+/// outside a sampler's clamp (`Output::lod_free`, made whole the long way).
+fn floor_samplers(out: &rdna::translate::Output, resources: &[super::shaders::Resolved], bound: &mut Bound, mut im: Option<&mut super::images::Images>) -> Result<bool, String> {
+    use rdna::translate::BindingKind;
+    // (The bindings of such views first: most stages bind none, and stop here.)
+    let mut floors: Vec<(u32, u8)> = Vec::new();
+    for e in &bound.imgs {
+        if e.1 == hal::DescKind::SampledImage {
+            let f = super::images::view_floor(hal::binding_view(&e.2));
+            if f > 0 {
+                floors.push((e.0, f));
+            }
+        }
+    }
+    for e in &bound.img_arrays {
+        if e.1 == hal::DescKind::SampledImage {
+            let f = e.2.iter().map(|b| super::images::view_floor(hal::binding_view(b))).max().unwrap_or(0);
+            if f > 0 {
+                floors.push((e.0, f));
+            }
+        }
+    }
+    if floors.is_empty() {
+        return Ok(true);
+    }
+    let floor_of_res = |res: usize| -> u8 {
+        out.bindings
+            .iter()
+            .filter(|b| matches!(b.kind, BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::ImageArray(i) if i == res))
+            .filter_map(|b| floors.iter().find(|f| f.0 == b.binding).map(|f| f.1))
+            .max()
+            .unwrap_or(0)
+    };
+    if im.is_none() && out.lod_free != 0 {
+        for i in 0..64usize {
+            if out.lod_free & (1 << i) != 0 && floor_of_res(i) > 0 {
+                return Ok(false);
+            }
+        }
+    }
+    for (k, &(si, _)) in out.sampler_images.iter().enumerate() {
+        let si = si as usize;
+        if out.sampler_images[..k].iter().any(|p| p.0 as usize == si) {
+            continue;
+        }
+        let floor = out.sampler_images.iter().filter(|p| p.0 as usize == si).map(|p| floor_of_res(p.1 as usize)).max().unwrap_or(0);
+        if floor == 0 {
+            continue;
+        }
+        let Some(super::shaders::Resolved::Sampler(sm)) = resources.get(si) else { continue };
+        for sb in &out.bindings {
+            let compare = match sb.kind {
+                BindingKind::Sampler(i) if i == si => false,
+                BindingKind::CompareSampler(i) if i == si => true,
+                _ => continue,
+            };
+            let smp = match im.as_deref_mut() {
+                Some(im) => im.sampler_floored(*sm, compare, floor)?,
+                None => match super::images::sampler_hit_floored(*sm, compare, floor) {
+                    Some(v) => v,
+                    None => return Ok(false),
+                },
+            };
+            for e in bound.imgs.iter_mut().filter(|e| e.0 == sb.binding) {
+                e.2 = hal::sampler_binding(smp);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Descriptor writes of one shader stage.
@@ -21390,7 +21539,9 @@ impl Exec {
                     _ => {}
                 }
             }
-            all
+            // (Textures without their top levels, `images::dropped`: their samplers keep off those
+            // levels; a texel read of one goes the long way, which makes it whole.)
+            all && (!super::images::dropping() || floor_samplers(&found.tr.out, &found.resources, &mut bound, None).unwrap_or(false))
         };
         self.bind_note = Some((gens, memo));
         if memo {
@@ -21425,6 +21576,11 @@ impl Exec {
                             Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2, .. }) if t.ty == 13 => Some(hal::ViewDim::D2),
                             _ => None,
                         } };
+                        // (A texture without its top levels read outside a sampler's clamp: made
+                        // whole first, `images::dropped`.)
+                        if !storage && super::images::dropping() && b.kind_resource().is_some_and(|i| i < 64 && found.tr.out.lod_free & (1 << i) != 0) {
+                            im.whole_for_texels(t);
+                        }
                         let (view, image) = im.view_as(t, storage, frame, want)?;
                         let ty = if storage { hal::DescKind::StorageImage } else { hal::DescKind::SampledImage };
                         bound.imgs.push((b.binding, ty, hal::image_binding(view)));
@@ -21497,6 +21653,9 @@ impl Exec {
                     (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_), _) => return Err("binding/resource mismatch".into()),
                     _ => {}
                 }
+            }
+            if super::images::dropping() {
+                floor_samplers(&found.tr.out, &found.resources, &mut bound, Some(&mut *im))?;
             }
             Ok(())
         });

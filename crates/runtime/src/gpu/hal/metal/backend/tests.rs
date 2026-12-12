@@ -671,3 +671,111 @@ fn purgeable_round_trip() {
     assert!(resident(tex.as_ref()), "kept again: back in the residency set");
     Metal::destroy_image(image, mem);
 }
+
+/// A placement-sparse texture with its top level unmapped (`TextureMemory`'s dropped mips): the
+/// levels below it and the mip tail mapped from a placement heap take uploads, and a sampler whose
+/// least level of detail is 1 never reads the top level, explicit levels included; size queries
+/// stay the whole texture's.
+#[test]
+fn sparse_texture_without_its_top_level() {
+    use objc2_metal::{MTL4UpdateSparseTextureMappingOperation as Op, MTLPixelFormat, MTLRegion, MTLSparsePageSize, MTLSparseTextureMappingMode as Mode, MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+    const W: usize = 1024;
+    let levels = 11usize;
+    let d = device();
+    let td = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::RGBA8Unorm, W, W, true) };
+    td.setStorageMode(MTLStorageMode::Private);
+    td.setUsage(MTLTextureUsage::ShaderRead);
+    td.setPlacementSparsePageSize(MTLSparsePageSize::Size64);
+    let tex = d.dev.newTextureWithDescriptor(&td).expect("a placement-sparse texture");
+    assert!(tex.isSparse());
+    let tile = unsafe { d.dev.sparseTileSizeWithTextureType_pixelFormat_sampleCount_sparsePageSize(MTLTextureType::Type2D, MTLPixelFormat::RGBA8Unorm, 1, MTLSparsePageSize::Size64) };
+    let tail = tex.firstMipmapInTail();
+    let tail_tiles = (tex.tailSizeInBytes() as u64).div_ceil(SPARSE_PAGE) as usize;
+    eprintln!("tile {}x{}, tail from level {tail}, {} bytes", tile.width, tile.height, tex.tailSizeInBytes());
+    let mut ops = Vec::new();
+    let mut at = 0usize;
+    for l in 1..tail.min(levels) {
+        let (w, h) = ((W >> l).max(1).div_ceil(tile.width), (W >> l).max(1).div_ceil(tile.height));
+        ops.push(Op { mode: Mode::Map, textureRegion: MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } }, textureLevel: l, textureSlice: 0, heapOffset: at });
+        at += w * h;
+    }
+    if tail < levels {
+        ops.push(Op { mode: Mode::Map, textureRegion: MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: tail_tiles, height: 1, depth: 1 } }, textureLevel: tail, textureSlice: 0, heapOffset: at });
+        at += tail_tiles;
+    }
+    let whole = d.dev.heapTextureSizeAndAlignWithDescriptor(&td).size as u64;
+    eprintln!("mapped {} KiB of {} KiB", at as u64 * SPARSE_PAGE >> 10, whole >> 10);
+    let block = sparse_block(at as u64 * SPARSE_PAGE).unwrap_or_else(|e| panic!("{e}"));
+    super::gpu::sparse_texture_map(&tex, block, &ops).unwrap_or_else(|e| panic!("{e}"));
+    super::resident_add(tex.as_ref());
+    // Level l holds (20 l, 0, 0, 255).
+    let staging = Metal::create_buffer((W * W * 4) as u64, BufUsage::STORAGE | BufUsage::ADDRESS, Placement::Host).expect("buffer");
+    let sb = alloc_of_buffer(staging.buffer);
+    let out = Metal::create_buffer(256, BufUsage::STORAGE | BufUsage::ADDRESS, Placement::Host).expect("buffer");
+    let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k(device float4* o [[buffer(0)]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], uint i [[thread_position_in_grid]]) {\n float2 uv = float2(0.5);\n if (i == 0) o[0] = t.sample(s, uv, level(0.0));\n if (i == 1) o[1] = t.sample(s, uv, level(3.0));\n if (i == 2) o[2] = t.sample(s, uv, gradient2d(float2(0.0), float2(0.0)));\n if (i == 3) o[3] = t.sample(s, uv, level(0.4));\n if (i == 4) o[4] = float4(t.get_width(0), t.get_height(0), t.get_num_mip_levels(), t.get_width(1));\n}";
+    let ps = kernel(src, "k");
+    let s = Metal::create_sampler(&SamplerDesc { mag: Filter::Nearest, min: Filter::Nearest, mip: Filter::Nearest, address: [AddressMode::ClampToEdge; 3], lod_bias: 0.0, min_lod: 1.0, max_lod: 16.0, anisotropy: None, compare: None, border: BorderColor::TransparentBlack }).unwrap();
+    let atd = MTL4ArgumentTableDescriptor::new();
+    atd.setMaxBufferBindCount(1);
+    atd.setMaxTextureBindCount(1);
+    atd.setMaxSamplerStateBindCount(1);
+    let t = d.dev.newArgumentTableWithDescriptor_error(&atd).expect("argument table");
+    unsafe { t.setAddress_atIndex(out.address, 0) };
+    unsafe { t.setTexture_atIndex(tex.gpuResourceID(), 0) };
+    unsafe { t.setSamplerState_atIndex(objc2_metal::MTLResourceID::from_raw(sampler_resource_id(s)), 0) };
+    let px = unsafe { std::slice::from_raw_parts_mut(staging.ptr as *mut u32, W * W) };
+    for l in 1..levels {
+        let w = (W >> l).max(1);
+        px[..w * w].fill(0xff00_0000 | (20 * l as u32));
+        run(
+            |_| {},
+            |enc| unsafe {
+                enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(&sb, 0, w * 4, w * w * 4, MTLSize { width: w, height: w, depth: 1 }, &tex, 0, l, MTLOrigin { x: 0, y: 0, z: 0 });
+            },
+        );
+    }
+    run(
+        |_| {},
+        |enc| {
+            enc.setComputePipelineState(&ps);
+            enc.setArgumentTable(Some(&t));
+            enc.dispatchThreads_threadsPerThreadgroup(MTLSize { width: 5, height: 1, depth: 1 }, MTLSize { width: 8, height: 1, depth: 1 });
+        },
+    );
+    let o = unsafe { std::slice::from_raw_parts(out.ptr as *const [f32; 4], 5) };
+    eprintln!("{o:?}");
+    let lv = |v: [f32; 4]| (v[0] * 255.0 / 20.0).round() as u32;
+    assert_eq!(lv(o[0]), 1, "level(0) clamped to 1");
+    assert_eq!(lv(o[1]), 3, "level(3)");
+    assert_eq!(lv(o[2]), 1, "zero gradients clamped to 1");
+    assert_eq!(lv(o[3]), 1, "level(0.4) clamped to 1");
+    assert_eq!(o[4], [W as f32, W as f32, levels as f32, (W / 2) as f32], "the whole texture's sizes");
+    Metal::destroy_sampler(s);
+    Metal::destroy_buffer(staging);
+    Metal::destroy_buffer(out);
+    super::resident_remove(ProtocolObject::from_retained(tex));
+    sparse_free_block(block);
+    flush_new_images();
+}
+
+/// `create_image_without_top` for the formats and shapes the title's large textures take: a
+/// quarter of the memory without one level, a sixteenth without two, views of it made as of a
+/// whole image's.
+#[test]
+fn images_without_their_top_levels() {
+    for (format, layers) in [(Format::BC7_SRGB_BLOCK, 1), (Format::BC1_RGBA_UNORM_BLOCK, 1), (Format::BC3_UNORM_BLOCK, 4), (Format::R8G8B8A8_UNORM, 1)] {
+        let d = img(format, ImageDim::D2, 2048, 2048, layers, 12, ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST | ImageUsage::TRANSFER_SRC, false, false);
+        let d = ImageDesc { mutable_format: true, ..d };
+        let (_, _, whole) = Metal::create_image(&d, false).map(|(i, m, b)| { Metal::destroy_image(i, m); (i, m, b) }).unwrap();
+        for drop in [1u32, 2] {
+            let (image, mem, bytes, sparse_whole) = super::create_image_without_top(&d, drop).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("{format:?} x{layers} without {drop}"));
+            eprintln!("{format:?} x{layers} without {drop}: {} of {} KiB (whole image {} KiB)", bytes >> 10, sparse_whole >> 10, whole >> 10);
+            let share = bytes as f64 / whole as f64;
+            assert!(share < if drop == 1 { 0.30 } else { 0.10 }, "{format:?} without {drop}: {share}");
+            let v = Metal::create_view(image, &view(format, if layers > 1 { ViewDim::D2Array } else { ViewDim::D2 }, Aspects::COLOR, (0, 12), (0, layers), ViewUsage::Sampled, RGBA)).unwrap();
+            Metal::destroy_view(v);
+            Metal::destroy_image(image, mem);
+        }
+    }
+    flush_new_images();
+}

@@ -962,6 +962,13 @@ pub struct Output {
     /// The input Locations the stage declares (bit n = Location n; a pixel
     /// stage's: a rect-list draw's geometry shader outputs each of them).
     pub in_mask: u32,
+    /// (sampler resource, image resource) pairs its instructions sample with: a texture bound
+    /// without its top levels (the runtime's `images::dropped`) is sampled through samplers whose
+    /// least level of detail keeps off them where views have none (Metal).
+    pub sampler_images: Vec<(u32, u32)>,
+    /// Image resources (bit n: resource n) read outside a sampler's level-of-detail clamp
+    /// (texel loads, gathers): a texture without its top levels is made whole for them.
+    pub lod_free: u64,
     /// A pixel stage translated with `Spec::bary_gs` that reads per vertex:
     /// the locations its geometry shader writes (`gs::bary_gs`).
     pub bary_gs: Option<gs::BaryIo>,
@@ -3079,6 +3086,29 @@ pub fn translate_forms(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_votes: 
     translate_with(code, plan, spec, subgroup_votes)
 }
 
+/// `Output::sampler_images` and `Output::lod_free` of `code` (also for a translation kept across
+/// runs, whose store holds neither).
+pub fn sampled_images(code: &[Inst], plan: &Plan) -> (Vec<(u32, u32)>, u64) {
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut free = 0u64;
+    for ins in code {
+        let name = ins.name().unwrap_or("");
+        if !name.starts_with("image_") {
+            continue;
+        }
+        let Some(&(ri, si)) = plan.inst_res.get(&ins.pc) else { continue };
+        if let Some(s) = si {
+            if !pairs.contains(&(s as u32, ri as u32)) {
+                pairs.push((s as u32, ri as u32));
+            }
+        }
+        if (name.starts_with("image_load") || name.starts_with("image_gather4")) && ri < 64 {
+            free |= 1 << ri;
+        }
+    }
+    (pairs, free)
+}
+
 fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
@@ -3880,12 +3910,13 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         tr.b.module_processed(WAVE_SUBGROUPS_MARK);
     }
     let spirv = tr.b.module().assemble();
+    let (sampler_images, lod_free) = sampled_images(code, plan);
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
     // Batched translations bind the whole ring as their SGPR data (their
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, sampler_images, lod_free })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
