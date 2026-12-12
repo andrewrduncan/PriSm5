@@ -193,6 +193,9 @@ pub struct Translation {
     pub subgroup_partitioned: bool,
     /// The subgroup modes were checked on this device (`vk::subgroup_modes_checked`).
     pub subgroup_modes_checked: bool,
+    /// Compute pipelines can run in subgroups of 64 lanes, each a wave, with maximal
+    /// reconvergence (`rdna::translate::Spec::wave_sg64`).
+    pub wave64_compute: bool,
 }
 
 impl Translation {

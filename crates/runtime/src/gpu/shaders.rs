@@ -2356,6 +2356,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        wave_sg64: false,
         outlier: None,
         pos_xform: 0,
     };
@@ -2488,6 +2489,9 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     }
     spec.sg_waves = sg_wave_program(code_hash) && !plain_modes();
     spec.sg_appends = append_program(code_hash) && !plain_modes();
+    // A single wave64 whose divergent cross-lane operations subgroups of 64 make exact leaves
+    // lockstep where the device gives them (the translator decides per program).
+    spec.wave_sg64 = spec.stage == rdna::translate::Stage::Compute && spec.wave64 && crate::gpu::hal::translation().wave64_compute;
 }
 
 /// Whether every compute program runs in the mode the translator picks from its code alone, the
@@ -3062,6 +3066,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        wave_sg64: false,
         outlier: None,
         pos_xform: 0,
     };
@@ -3435,6 +3440,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        wave_sg64: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
     };
@@ -4573,6 +4579,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        wave_sg64: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
     })
@@ -4636,6 +4643,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        wave_sg64: false,
         outlier: None,
         pos_xform: 0,
     }
@@ -4718,6 +4726,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        wave_sg64: false,
         outlier: None,
         pos_xform: 0,
     };

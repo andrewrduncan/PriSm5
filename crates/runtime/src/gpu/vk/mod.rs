@@ -86,6 +86,11 @@ pub struct Ctx {
     /// `rdna::translate::asks_wave_subgroups`) get subgroups of 64 lanes: the device lets a
     /// fragment stage be given that size (AMD RDNA3 and 4). `DS_WAVE_SUBGROUPS=0`: 32 as others.
     pub wave64_fragment: bool,
+    /// Compute modules that ask for subgroups holding their whole wave (a single wave64 left
+    /// out of lockstep, `rdna::translate::Spec::wave_sg64`) get subgroups of 64 lanes: the
+    /// device lets a compute stage be given that size, with maximal reconvergence and subgroup
+    /// arithmetic (AMD RDNA). `DS_WAVE_SG64=0`: never.
+    pub wave64_compute: bool,
     /// VK_EXT_calibrated_timestamps with the device and performance-counter
     /// time domains (`gpu::timeline`: GPU timestamps on the CPU clock).
     pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
@@ -872,7 +877,7 @@ fn init_inner() -> Result<(), String> {
         // differs (AMD 64, Intel 8 to 32), the stages it lets a pipeline give a size get 32
         // (subgroupSizeControl, Vulkan 1.3); `DS_SUBGROUP32=1` does so on any device (a test
         // of the path), `=0` never.
-        let (subgroup_size, subgroup32, wave64_fragment, sg_note) = {
+        let (subgroup_size, subgroup32, wave64_fragment, wave64_compute, sg_note) = {
             let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
             let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
@@ -891,6 +896,16 @@ fn init_inner() -> Result<(), String> {
             let stages = if wanted && control { allowed } else { vk::ShaderStageFlags::empty() };
             // (Fragment stages already given a size, so the feature is on.)
             let wave64 = stages.contains(vk::ShaderStageFlags::FRAGMENT) && p13.min_subgroup_size <= 64 && p13.max_subgroup_size >= 64 && std::env::var("DS_WAVE_SUBGROUPS").ok().as_deref() != Some("0");
+            // (Compute in subgroups of 64: the lanes a block runs together must be the wave's
+            // EXEC, so only with maximal reconvergence; the reductions need arithmetic.)
+            let arith = p11.subgroup_supported_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::SHUFFLE)
+                && p11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE);
+            let wave64c = stages.contains(vk::ShaderStageFlags::COMPUTE)
+                && p13.min_subgroup_size <= 64
+                && p13.max_subgroup_size >= 64
+                && max_reconv
+                && arith
+                && std::env::var("DS_WAVE_SG64").ok().as_deref() != Some("0");
             let note = format!(
                 "Vulkan subgroups: default {} lanes (sizes {}-{}; a size can be required for {:?}{}); 32 required for {:?}{}",
                 p11.subgroup_size,
@@ -900,8 +915,8 @@ fn init_inner() -> Result<(), String> {
                 if f13s.subgroup_size_control != 0 { "" } else { ", subgroupSizeControl unsupported" },
                 stages,
                 if wave64 { "; 64 for wave64 pixel programs reading lanes across the wave" } else { "" }
-            );
-            (p11.subgroup_size, stages, wave64, note)
+            ) + if wave64c { "; 64 for single compute waves left out of lockstep (DS_WAVE_SG64=0: never)" } else { "" };
+            (p11.subgroup_size, stages, wave64, wave64c, note)
         };
         crate::info!("{sg_note}");
         // (What the driver lets a module declare about denormals, signed zeros, infinities, NaNs and
@@ -1403,6 +1418,7 @@ fn init_inner() -> Result<(), String> {
             subgroup_size,
             subgroup32,
             wave64_fragment,
+            wave64_compute,
         };
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}; {driver_desc})", ctx.device_name, validation);
         if let Some(v) = gpu_compat() {
@@ -2180,6 +2196,12 @@ pub mod mark {
 /// -2.8% at Doran, frames +1.1-1.2%: FINDINGS.md 2026-11-06).
 pub fn subgroup_partitioned() -> bool {
     try_ctx().is_some_and(|c| c.partitioned)
+}
+
+/// Compute pipelines can be given subgroups of 64 lanes with maximal reconvergence
+/// (`Ctx::wave64_compute`).
+pub fn wave64_compute() -> bool {
+    try_ctx().is_some_and(|c| c.wave64_compute)
 }
 
 /// Command labels are recorded (DS_GPU_LABELS=1, `Exec::label`).

@@ -1108,6 +1108,12 @@ mod probe_all {
             let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             let Ok(code) = crate::decode_program(&w) else { continue };
             for s in super::find(&code, true) {
+                if std::env::var_os("WAVERED_RESULTS").is_some() {
+                    let n = 6.min(code.len() - s.result - 1);
+                    let after: Vec<String> = code[s.result + 1..s.result + 1 + n].iter().map(|i| i.base_name().unwrap_or("?").to_string()).collect();
+                    println!("result {} then {}", code[s.result].base_name().unwrap_or("?"), after.join(" "));
+                    continue;
+                }
                 if let Some(pc) = super::partials_live_at(&code, &s) {
                     let d = code.iter().find(|i| i.pc == pc).map(crate::disasm).unwrap_or_default();
                     println!("{} {:#x}: {}", e.path().file_stem().unwrap().to_string_lossy(), pc, d);

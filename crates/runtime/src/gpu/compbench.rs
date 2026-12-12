@@ -1437,6 +1437,11 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
             spec.lockstep_off = true;
         }
         // DS_CB_SG_WAVES=1: as subgroup waves (`Spec::sg_waves`).
+        // DS_CB_WAVE_SG64=1: as on a device with compute subgroups of 64 and maximal
+        // reconvergence (`Spec::wave_sg64`).
+        if std::env::var("DS_CB_WAVE_SG64").ok().as_deref() == Some("1") {
+            spec.wave_sg64 = true;
+        }
         if std::env::var("DS_CB_SG_WAVES").ok().as_deref() == Some("1") {
             spec.sg_waves = true;
         }
