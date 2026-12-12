@@ -1072,8 +1072,10 @@ pub fn img_layout(fmt: u16) -> Option<HostLayout> {
         135 => L::moved(F::R5G5B5A1_UNORM_PACK16, [3, 2, 1, 0]),
         // 4_4_4_4: X 0-3 .. W 12-15: R4G4B4A4 reversed.
         136 => L::moved(F::R4G4B4A4_UNORM_PACK16, [3, 2, 1, 0]),
-        // (32_32_32, 72-74: 96-bit textures are linear only, and linear textures are not
-        // uploaded yet: `choose_2d`.)
+        // 32_32_32: no 96-bit host format; RGBA32 with W 1, expanded on upload (`upload_rgb32`).
+        72 => L::same(F::R32G32B32A32_UINT),
+        73 => L::same(F::R32G32B32A32_SINT),
+        74 => L::same(F::R32G32B32A32_SFLOAT),
         _ => return None,
     })
 }
@@ -1101,6 +1103,9 @@ pub fn vk_format(fmt: u16) -> Option<hal::Format> {
 /// its format and swizzle mode are known.
 pub fn guest_size(t: &Tsharp) -> Option<u64> {
     let key = Images::key_of(t)?;
+    if is_rgb32(t.format) {
+        return (!key.ty3d && t.sw_mode == 0).then(|| tiling::linear_96(key.width, key.height, key.levels).1 * key.layers.max(1) as u64);
+    }
     let el = elem_log2(t.format)?;
     if key.ty3d {
         return tiling::layout_3d_mips(t.sw_mode, el, key.width, key.height, key.layers, key.levels).map(|l| l[0].size());
@@ -1308,6 +1313,11 @@ fn channel_nan_inf_counts(f: ash::vk::Format, bytes: &[u8]) -> (Vec<u64>, Vec<u6
 pub fn elem_log2(fmt: u16) -> Option<u32> {
     let f = rdna::format::gfx10(fmt)?;
     Some(f.bytes().trailing_zeros())
+}
+
+/// 32_32_32 formats (96-bit texels: linear only, RGBA32 on the host).
+fn is_rgb32(fmt: u16) -> bool {
+    (72..=74).contains(&fmt)
 }
 
 fn is_block(fmt: u16) -> bool {
@@ -1569,7 +1579,8 @@ mod layout_tests {
         let mut checked = 0;
         for fmt in 0..169u16 {
             let Some(l) = img_layout(fmt) else { continue };
-            if l.format.is_depth() || matches!(l.format, F::E5B9G9R9_UFLOAT_PACK32) {
+            // (32_32_32 is expanded to RGBA32 on upload: `upload_rgb32`.)
+            if l.format.is_depth() || matches!(l.format, F::E5B9G9R9_UFLOAT_PACK32) || is_rgb32(fmt) {
                 continue;
             }
             let g = rdna::format::gfx10(fmt).unwrap();
@@ -1583,7 +1594,7 @@ mod layout_tests {
             checked += 1;
         }
         assert_eq!(checked, 49);
-        for fmt in [43, 44, 48, 133, 134, 135, 136] {
+        for fmt in [43, 44, 48, 72, 73, 74, 133, 134, 135, 136] {
             assert!(img_layout(fmt).is_some(), "format {fmt}");
         }
         // The rotation: a 10_10_10_2 texel of X=1, Y=0x3FF, Z=0, W=0x155 as A2B10G10R10.
@@ -4229,7 +4240,7 @@ static FIRST_OUT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic
 /// buffer the uploads share, as one left for after the lock does: 2D,
 /// smaller than `tune gpu_detile` MiB, `tune upload_batch`.
 fn reupload_on_cpu(key: &ImageKey, t: &Tsharp) -> bool {
-    if key.ty3d || !super::tune::upload_batch() {
+    if key.ty3d || is_rgb32(t.format) || !super::tune::upload_batch() {
         return false;
     }
     let Some(el) = elem_log2(t.format) else { return false };
@@ -5698,6 +5709,9 @@ impl Images {
         if key.ty3d {
             return self.upload_3d(image, key, t, first);
         }
+        if is_rgb32(t.format) {
+            return self.upload_rgb32(image, key, t, first);
+        }
         let mut notes = Vec::new();
         let keep = self.map.get(&key).map(|i| i.gpu_parts.clone()).unwrap_or_default();
         let chose = choose_2d(key, t, only, all, first, region, true, &keep, &mut notes);
@@ -5909,6 +5923,64 @@ impl Images {
                 ms(t_free, now)
             );
         }
+        self.uploads += 1;
+        Ok((t.base, size))
+    }
+
+    /// Uploads a 32_32_32 texture (`tiling::linear_96`, every mip and layer): each texel's three
+    /// dwords and a W of 1 (1.0 for the float format) into the RGBA32 image.
+    fn upload_rgb32(&mut self, image: hal::Image, key: ImageKey, t: &Tsharp, first: bool) -> Result<(u64, u64), String> {
+        if t.sw_mode != 0 {
+            return Err(format!("32_32_32 texture with swizzle mode {} (96-bit textures are linear)", t.sw_mode));
+        }
+        let (mips, slice) = tiling::linear_96(key.width, key.height, key.levels);
+        let layers = key.layers.max(1);
+        let size = slice * layers as u64;
+        let readers = crate::mem::guest_readers();
+        if !(super::cp::valid(t.base, size) && crate::mem::os_readable(t.base, size)) {
+            return Err(format!("32_32_32 texture {:#x}+{size:#x} not mapped", t.base));
+        }
+        let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, size as usize) };
+        let one = if t.format == 74 { 1f32.to_bits() } else { 1 };
+        let mut regions = Vec::new();
+        let mut len = 0usize;
+        for layer in 0..layers {
+            for (i, m) in mips.iter().enumerate() {
+                regions.push(
+                    hal::BufferImageCopy::default()
+                        .buffer_offset(len as u64)
+                        .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: i as u32, base_array_layer: layer, layer_count: 1 })
+                        .image_extent(hal::Extent3D { width: m.width, height: m.height, depth: 1 }),
+                );
+                len += m.width as usize * m.height as usize * 16;
+            }
+        }
+        let (buf, mem, ptr) = hal::host_buffer(len.max(16) as u64, hal::BufUsage::TRANSFER_SRC)?;
+        let out = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        let mut o = 0usize;
+        for layer in 0..layers as u64 {
+            for m in &mips {
+                for y in 0..m.height as u64 {
+                    let row = (layer * slice + m.offset + y * m.row_bytes as u64) as usize;
+                    for x in 0..m.width as usize {
+                        let a = row + 12 * x;
+                        out[o..o + 12].copy_from_slice(&src[a..a + 12]);
+                        out[o + 12..o + 16].copy_from_slice(&one.to_le_bytes());
+                        o += 16;
+                    }
+                }
+            }
+        }
+        drop(readers);
+        let base = t.base;
+        self.one_shot(|cmd| {
+            hal::checkpoint(cmd, hal::mark::UPLOAD, base);
+            upload_barrier(cmd, image, first);
+            hal::Cmd::raw(cmd).copy_buffer_to_image(buf, image, hal::Layout::General, &regions);
+            let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
+        });
+        hal::free_buffer(buf, mem);
         self.uploads += 1;
         Ok((t.base, size))
     }

@@ -501,24 +501,61 @@ pub fn layout(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, 
     Some(Layout { sw, elem_log2, block_w: bw, block_h: bh, block_log2, slice_size, mips, xs, ys })
 }
 
-/// SW_LINEAR (gfx10 addrlib): rows of a mip one after another, each row's pitch aligned to 256
-/// bytes, no height padding; the mips follow each other from mip 0 up, and the array slices each
-/// whole chain. Expressed as blocks of one 256-byte row piece (`block_w` elements by 1), so the
-/// tiled paths read it unchanged.
+/// SW_LINEAR (gfx10 addrlib, `Gfx10Lib::HwlComputeSurfaceInfoLinear`): rows of a mip one after
+/// another, each row's pitch aligned to 256 bytes, no height padding; the mips follow each other
+/// from the smallest up (mip 0 last, as Kyty's linear layout has it too), and the array slices
+/// each whole chain. Expressed as blocks of one 256-byte row piece (`block_w` elements by 1), so
+/// the tiled paths read it unchanged. (Until 2026-12-11 mip 0 came first.)
 fn linear(elem_log2: u32, width: u32, height: u32, texel_w: u32, texel_h: u32, levels: u32, logical: &dyn Fn(u32) -> (u32, u32, u32, u32)) -> Layout {
     let block_log2 = 8;
     let bw = 1u32 << (block_log2 - elem_log2.min(block_log2));
     let mut mips = Vec::new();
-    let mut offset = 0u64;
     for i in 0..levels.max(1) {
         let (w, h) = (shift_ceil(width.max(1), i).max(1), shift_ceil(height.max(1), i).max(1));
         let pitch = w.next_multiple_of(bw);
         let (lw, lh, tw, th) = if levels > 1 { logical(i) } else { (width.max(1), height.max(1), texel_w.max(1), texel_h.max(1)) };
-        mips.push(MipLayout { width: lw, height: lh, texel_w: tw, texel_h: th, pitch, padded_height: h, offset, tail: None });
-        offset += pitch as u64 * h as u64 * (1u64 << elem_log2);
+        mips.push(MipLayout { width: lw, height: lh, texel_w: tw, texel_h: th, pitch, padded_height: h, offset: 0, tail: None });
+    }
+    let mut offset = 0u64;
+    for m in mips.iter_mut().rev() {
+        m.offset = offset;
+        offset += m.pitch as u64 * m.padded_height as u64 * (1u64 << elem_log2);
     }
     let xs = (0..bw).map(|x| x << elem_log2).collect();
     Layout { sw: 0, elem_log2, block_w: bw, block_h: 1, block_log2, slice_size: offset, mips, xs, ys: vec![0] }
+}
+
+/// One mip of a 96-bit (32_32_32) texture (`linear_96`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mip96 {
+    /// Byte offset within an array slice.
+    pub offset: u64,
+    /// Bytes from one row to the next.
+    pub row_bytes: u32,
+    /// Logical size in texels.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The layout of a 96-bit texture: linear only (addrlib's `Gfx10Lib::ValidateSwModeParams`
+/// refuses other swizzle modes for 96 bpp), laid out as PAL makes such a surface, a 32-bit
+/// linear one three times as wide: a row is its dwords padded to 64 (256 bytes); the mips from
+/// the smallest up as other linear chains. The mips and the bytes of an array slice.
+pub fn linear_96(width: u32, height: u32, levels: u32) -> (Vec<Mip96>, u64) {
+    let (width, height) = (width.max(1), height.max(1));
+    let mut mips: Vec<Mip96> = (0..levels.max(1))
+        .map(|i| {
+            let dwords = shift_ceil(3 * width, i).max(1).next_multiple_of(64);
+            let (w, h) = if levels > 1 { ((width >> i).max(1), (height >> i).max(1)) } else { (width, height) };
+            Mip96 { offset: 0, row_bytes: dwords * 4, width: w, height: h }
+        })
+        .collect();
+    let mut offset = 0u64;
+    for (i, m) in mips.iter_mut().enumerate().rev() {
+        m.offset = offset;
+        offset += m.row_bytes as u64 * shift_ceil(height, i as u32).max(1) as u64;
+    }
+    (mips, offset)
 }
 
 impl Layout {
@@ -939,6 +976,23 @@ mod tests {
             }
         }
         assert!(covered >= 40, "{covered} layouts covered");
+    }
+
+    #[test]
+    fn linear_chains_start_with_the_smallest_mip() {
+        // RGBA8 64x16, 3 mips: rows of 64 texels (256 bytes); mip 2 (16x4) at 0, mip 1 (32x8)
+        // after it, mip 0 last (addrlib Gfx10Lib::HwlComputeSurfaceInfoLinear).
+        let l = layout(0, 2, 64, 16, 3, false).unwrap();
+        let offs: Vec<u64> = l.mips.iter().map(|m| m.offset).collect();
+        assert_eq!(offs, [256 * 4 + 256 * 8, 256 * 4, 0]);
+        assert_eq!(l.slice_size, 256 * 4 + 256 * 8 + 256 * 16);
+        // 96-bit: 100 texels are 300 dwords, padded to 320 (1280 bytes a row).
+        let (m, size) = linear_96(100, 10, 1);
+        assert_eq!((m[0].row_bytes, m[0].offset, size), (1280, 0, 12800));
+        let (m, size) = linear_96(100, 10, 2);
+        // Mip 1: 150 dwords -> 192 (768 bytes) by 5 rows, first.
+        assert_eq!((m[1].offset, m[1].row_bytes, m[0].offset), (0, 768, 768 * 5));
+        assert_eq!(size, 768 * 5 + 12800);
     }
 
     #[test]
