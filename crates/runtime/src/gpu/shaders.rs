@@ -364,20 +364,49 @@ pub(crate) fn hash_words(w: &[u32]) -> u64 {
 
 /// Program words at `addr`: the Agc shader object's code size when known,
 /// else up to the first s_endpgm (at most 256 KiB).
+/// The size in bytes of a program no shader object describes: up to the
+/// `s_endpgm` that ends it, the first one no branch before it jumps past (an
+/// early exit's `s_endpgm` is followed by the blocks a branch reaches past it,
+/// as `rdna::decode_program` has it). Kept per address while its words are
+/// unchanged.
+fn unregistered_code_size(addr: u64) -> usize {
+    const LIMIT: usize = 0x40000;
+    static SIZES: Mutex<Option<HashMap<u64, (usize, u64)>>> = Mutex::new(None);
+    let readable = |n: usize| super::cp::guest_readable(addr + n as u64, 4);
+    let words = |n: usize| unsafe { std::slice::from_raw_parts(addr as *const u32, n / 4) };
+    if let Some(&(n, h)) = SIZES.lock().as_ref().and_then(|m| m.get(&addr)) {
+        if super::cp::guest_readable(addr, n as u64) && hash_words(words(n)) == h {
+            return n;
+        }
+    }
+    let mut n = 0usize;
+    loop {
+        while n < LIMIT && readable(n) {
+            let w = unsafe { std::ptr::read_volatile((addr + n as u64) as *const u32) };
+            n += 4;
+            if w == 0xBF81_0000 {
+                break;
+            }
+        }
+        if n >= LIMIT || !readable(n) {
+            break;
+        }
+        // A branch past this s_endpgm: the program goes on.
+        let past = rdna::decode_program(words(n)).is_ok_and(|insts| insts.iter().any(|i| i.branch_target().is_some_and(|t| t as usize >= n)));
+        if !past {
+            break;
+        }
+    }
+    if n >= 4 && super::cp::guest_readable(addr, n as u64) {
+        SIZES.lock().get_or_insert_with(HashMap::new).insert(addr, (n, hash_words(words(n))));
+    }
+    n
+}
+
 fn code_slice(addr: u64) -> Option<&'static [u32]> {
     let size = match crate::hle::libs::agc::shader_code_size(addr) {
         Some(n) => n,
-        None => {
-            let mut n = 0usize;
-            while n < 0x40000 && super::cp::guest_readable(addr + n as u64, 4) {
-                let w = unsafe { std::ptr::read_volatile((addr + n as u64) as *const u32) };
-                n += 4;
-                if w == 0xBF81_0000 {
-                    break;
-                }
-            }
-            n
-        }
+        None => unregistered_code_size(addr),
     };
     if size < 4 || !super::cp::guest_readable(addr, size as u64) {
         return None;
