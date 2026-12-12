@@ -1514,7 +1514,13 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: &str) -> R<Option<Word>> {
         "eq" => e(tr.b.f_ord_equal(bt, None, a, b))?,
         "le" => e(tr.b.f_ord_less_than_equal(bt, None, a, b))?,
         "gt" => e(tr.b.f_ord_greater_than(bt, None, a, b))?,
-        "lg" => e(tr.b.f_ord_not_equal(bt, None, a, b))?,
+        // Ordered not-equal as less-or-greater (the same for every input, NaN and +-0
+        // included): SPIRV-Cross writes OpFOrdNotEqual as MSL's `!=`, true for a NaN.
+        "lg" => {
+            let lt = e(tr.b.f_ord_less_than(bt, None, a, b))?;
+            let gt = e(tr.b.f_ord_greater_than(bt, None, a, b))?;
+            e(tr.b.logical_or(bt, None, lt, gt))?
+        }
         "ge" => e(tr.b.f_ord_greater_than_equal(bt, None, a, b))?,
         // (Ordered / unordered from the bits, `nan_bits`: v_cmp_u x, x is the title's NaN test,
         // and `OpUnordered` may be folded as `OpIsNan` may.)
