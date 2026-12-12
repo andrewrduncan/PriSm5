@@ -33,8 +33,24 @@ line). The pages are the Win32 launcher's pages, kept so that players and docs c
    `display.txt`, `controls.txt`). Next: the Display choices for the next start, choices
    suggested for this computer (resolution and render scale from the display and the
    card's memory; on a Mac the Metal backend's own choices), and **Reset settings**.
-3. **Shaders.** Preparation ahead with progress, stop and continue, and "prepare at the first
-   Play". Next: the Win32 page's logic moved here (below).
+3. **Shaders.** **Prepare shaders** runs the game's own preparation in the background
+   (`setup_core::shaders`), the same for every game: it compiles every shader the game's
+   translation store knows (the shader files' compute programs, the specs and recipes earlier
+   sessions learned; already prepared ones are skipped). Linux and macOS run `prism5
+   --prepare-shaders <threads> --prepare-seconds 14400 --prepare-root <cache>/prepare/<title id>`
+   (macOS fills the Metal store's binary archives, Linux the Vulkan pipeline store); Windows runs
+   `prism5.exe --precompile-all <threads> --progress <shaders>/setup-prepare.progress`. A progress
+   bar with the counts, the stage and the time left (from the last minute's rate); **Stop** pauses
+   (SIGTERM, or the stop file on Windows) and **Resume preparing** goes on (finished tour stages
+   are kept; the store skips what it holds). Compiler threads default to the CPU count less two.
+   **Extra: the level tour** (`--prepare-tour`: an isolated new game and the level walk) is offered
+   only when the game's profile has one (`Profile::prepare_tour`; Linux and macOS for now; the
+   Win32 launcher keeps Windows' tour). **Prepare automatically after an update** (off by
+   default) starts it when the app opens and the game's program changed since the last completed
+   preparation. The result (prepared, skipped, failed, from the runtime's `prepared.txt`) and the
+   last run's time are shown. Choices and the last run are kept in `setup.txt` in the settings
+   folder. Play waits while it runs. `prism5-setup --prepare [--threads N] [--tour]` does the same
+   without the window.
 4. **Saves.** The save folder, the backups the game makes, restore, import of saves made
    elsewhere, the PS5 Saves folder (`dsconfig::saves` already holds the import logic).
 5. The bar: **Play** (enabled once the game passed its check and the game's program is
@@ -42,8 +58,7 @@ line). The pages are the Win32 launcher's pages, kept so that players and docs c
    manager). When the game stops with an error, its log's last error lines are shown.
    Next: **Update** beside Play (below).
 
-Today the Game page, Install, Settings, Saves, Play and Open logs work; Shaders shows its folder with
-an Open button. **Settings** (`setup_core::settings`) sets the game's defaults for the
+Today the Game page, Install, Settings, Shaders, Saves, Play and Open logs work. **Settings** (`setup_core::settings`) sets the game's defaults for the
 next start, written to `pcsettings.txt` and `display.txt` as soon as a choice changes (the
 runtime's keys: `Setting_PC_WindowMode`, `RenderScale`, `AntiAliasing`, `UpscaleMode`,
 `FrameRateLimit`; display.txt's `resolution` and `refresh`): window mode, output resolution

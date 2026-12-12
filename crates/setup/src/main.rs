@@ -8,12 +8,16 @@
 //! - Install: the game made an app of this system, with its own icon (`setup_core::install`).
 //! - Settings: the game's defaults for the next start (`setup_core::settings`).
 //! - Saves: the saves, their backups, restore and import (`setup_core::saves`).
-//! - Shaders: the shaders prepared ahead (being moved here from the Windows launcher).
+//! - Shaders: Prepare shaders (the game's own preparation in the background: progress, time
+//!   left, Stop and resume, compiler threads, the level tour where the game's profile has one,
+//!   "Prepare automatically after an update", the last run's result; `setup_core::shaders`).
 //! - Play, Open logs.
 //!
 //! `prism5-setup --check <folder>` checks a game folder without the window (exit 0 when it
 //! passes); `--shot <file.png>` writes the app's own window to a PNG once it has drawn, then
 //! closes (layout checks); `--page <name>` shows that page first; `--version`.
+//! `prism5-setup --prepare [--threads N] [--tour]` prepares the chosen game's shaders without the
+//! window, as the Shaders page does (its progress printed; its result kept for the page).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -23,6 +27,7 @@ mod install_page;
 mod pages;
 mod saves_page;
 mod settings_page;
+mod shaders_page;
 
 use std::path::PathBuf;
 
@@ -48,6 +53,7 @@ fn main() -> std::process::ExitCode {
                 println!("{}", c.text);
                 return if c.ok() { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE };
             }
+            Some("--prepare") => return prepare(args.collect()),
             Some("--shot") => shot = args.next().map(PathBuf::from),
             Some("--page") => match args.next().and_then(|p| p.to_str().and_then(app::Page::from_name)) {
                 Some(p) => page = p,
@@ -57,7 +63,7 @@ fn main() -> std::process::ExitCode {
                 }
             },
             _ => {
-                eprintln!("usage: prism5-setup [--check <game folder>] [--shot <file.png>] [--page <game|install|settings|shaders|saves>] [--version]");
+                eprintln!("usage: prism5-setup [--check <game folder>] [--prepare [--threads N] [--tour]] [--shot <file.png>] [--page <game|install|settings|shaders|saves>] [--version]");
                 return std::process::ExitCode::from(2);
             }
         }
@@ -72,5 +78,84 @@ fn main() -> std::process::ExitCode {
             eprintln!("The setup app could not open its window: {e}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+/// `--prepare [--threads N] [--tour]`: the Shaders page's preparation without the window, for the
+/// chosen game (game.txt), with the page's choices unless given; exit 0 prepared, 12 stopped
+/// (Ctrl+C pauses; run again to resume), 1 failed.
+fn prepare(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
+    use setup_core::shaders as sh;
+    let paths = dsconfig::paths::Paths::current();
+    let mut options = sh::Options::load(&paths);
+    let mut it = args.iter().map(|a| a.to_string_lossy().into_owned());
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--threads" => match it.next().and_then(|n| n.parse().ok()).filter(|n| (1..=64).contains(n)) {
+                Some(n) => options.threads = Some(n),
+                None => {
+                    eprintln!("--threads needs 1..64");
+                    return std::process::ExitCode::from(2);
+                }
+            },
+            "--tour" => options.tour = true,
+            _ => {
+                eprintln!("usage: prism5-setup --prepare [--threads N] [--tour]");
+                return std::process::ExitCode::from(2);
+            }
+        }
+    }
+    let Some(dir) = paths.chosen_game() else {
+        eprintln!("No game is chosen: choose one on the Game page first.");
+        return std::process::ExitCode::FAILURE;
+    };
+    let checked = setup_core::game::check(&dir);
+    let game = match checked.game {
+        Ok(g) => g,
+        Err(_) => {
+            eprintln!("{}", checked.text);
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    if options.tour && !sh::tour_offered(&game) {
+        eprintln!("This game has no level tour here; preparing without it.");
+    }
+    let request = sh::Request { app: game.app.clone(), title_id: game.id.clone(), threads: options.threads_for(setup_core::pc::threads()), tour: options.tour && sh::tour_offered(&game) };
+    println!("Preparing shaders for {} with {} threads{}.", game.id, request.threads, if request.tour { " and the level tour" } else { "" });
+    let job = match sh::Job::start(&paths, request, || {}) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("Could not start preparing: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let (mut eta, mut stage, mut last_line) = (sh::Eta::default(), String::new(), String::new());
+    let (code, stderr) = loop {
+        if let Some(end) = job.ended() {
+            break end;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let Some(p) = sh::read_progress(&paths, &job.request.title_id) else { continue };
+        let (done, all) = p.measure.filter(|m| m.1 > 0).unwrap_or((p.done, p.all));
+        if p.stage != stage {
+            eta = sh::Eta::default();
+            stage = p.stage.clone();
+        }
+        let t = job.started.elapsed().as_secs_f64();
+        eta.push(t, done, all);
+        let left = eta.left().map_or(String::new(), |s| format!(", about {} left", sh::duration_text(s)));
+        let line = format!("{} (step {} of {}): {} of {}, {:.0}%{left}", sh::stage_text(&p.stage), p.step, p.steps, p.done, p.all, 100.0 * p.fraction());
+        if line != last_line {
+            println!("[{}] {line}", sh::duration_text(t));
+            last_line = line;
+        }
+    };
+    let run = job.finish(&paths, code, &stderr);
+    let _ = run.save(&paths, &sh::build_stamp(&paths));
+    println!("{}", run.text());
+    match run.result {
+        sh::Result_::Prepared => std::process::ExitCode::SUCCESS,
+        sh::Result_::Stopped => std::process::ExitCode::from(12),
+        sh::Result_::Failed(_) => std::process::ExitCode::FAILURE,
     }
 }

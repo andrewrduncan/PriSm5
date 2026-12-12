@@ -46,6 +46,7 @@ pub struct App {
     pub settings: crate::settings_page::SettingsPage,
     pub saves: crate::saves_page::SavesPage,
     pub install: crate::install_page::InstallPage,
+    pub shaders: crate::shaders_page::ShadersPage,
     pub pc: setup_core::pc::Pc,
     /// One line under the page: what just happened.
     pub status: String,
@@ -64,7 +65,8 @@ impl App {
         let settings = crate::settings_page::SettingsPage::new(&paths);
         let saves = crate::saves_page::SavesPage::new(&paths);
         let install = crate::install_page::InstallPage::new(&paths);
-        App { paths, page, game, settings, saves, install, pc, status: String::new(), running: None, shot, frames: 0 }
+        let shaders = crate::shaders_page::ShadersPage::new(&paths);
+        App { paths, page, game, settings, saves, install, shaders, pc, status: String::new(), running: None, shot, frames: 0 }
     }
 
     /// The game started from here is running (it owns the settings and saves then).
@@ -162,6 +164,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// A preparation still running is stopped where it is (Prepare shaders goes on from there).
+    fn on_exit(&mut self) {
+        self.stop_shaders_on_exit();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(s) = self.game.poll() {
@@ -171,6 +178,7 @@ impl eframe::App for App {
             self.status = s;
         }
         self.poll_game();
+        self.poll_shaders(&ctx);
         if self.shot.is_some() {
             self.take_shot(&ctx);
             ctx.request_repaint();
@@ -202,10 +210,13 @@ impl eframe::App for App {
                 let playing = self.running.is_some();
                 // (The game's program ships beside this app: missing in a build of the app alone.)
                 let program = setup_core::launch::game_program(&self.paths).is_file();
-                let can_play = program && self.game.ok() && !self.game.busy() && !playing;
+                let preparing = self.shaders.running();
+                let can_play = program && self.game.ok() && !self.game.busy() && !playing && !preparing;
                 let mut play = ui.add_enabled(can_play, egui::Button::new(egui::RichText::new(if playing { "Playing..." } else { "Play" }).strong()).min_size(egui::vec2(96.0, 30.0)));
                 let why = if playing {
                     "The game is running.".to_string()
+                } else if preparing {
+                    "Shaders are being prepared (Stop is on the Shaders page).".to_string()
                 } else if self.game.busy() {
                     "The game is being checked.".to_string()
                 } else if !self.game.ok() {
@@ -238,7 +249,7 @@ impl eframe::App for App {
                 Page::Game => crate::game_page::show(self, ui),
                 Page::Install => crate::install_page::show(self, ui),
                 Page::Settings => crate::settings_page::show(self, ui),
-                Page::Shaders => crate::pages::shaders(self, ui),
+                Page::Shaders => crate::shaders_page::show(self, ui),
                 Page::Saves => crate::saves_page::show(self, ui),
             });
         });
