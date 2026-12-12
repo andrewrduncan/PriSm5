@@ -1460,6 +1460,23 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
                 }
             }
         }
+        // DS_CB_LOCKSTEP_CENSUS=1: why each program runs in lockstep mode (`rdna::translate::
+        // lockstep_census`), one line per program; no translation or compile.
+        if matches!(std::env::var("DS_CB_LOCKSTEP_CENSUS").ok().as_deref(), Some("1" | "2")) {
+            if let Ok(insts) = rdna::decode_program(code) {
+                crate::info!("lockstep census: {h:016x} {n} instructions {}", rdna::translate::lockstep_census(&spec, &insts));
+                // (=2: each divergent cross-lane operation with the instructions around it.)
+                if std::env::var("DS_CB_LOCKSTEP_CENSUS").ok().as_deref() == Some("2") {
+                    for pc in rdna::translate::divergent_lane_ops(&insts) {
+                        let Some(k) = insts.iter().position(|i| i.pc == pc) else { continue };
+                        for i in &insts[k.saturating_sub(10)..(k + 4).min(insts.len())] {
+                            crate::info!("lockstep census: {h:016x}   {}{:#06x}: {}", if i.pc == pc { ">" } else { " " }, i.pc, rdna::disasm(i));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         // (Its translation's warnings follow, logged for shader 0x0: `DS_BARRIER_CENSUS` reads them
         // by this line.)
         crate::info!("compile bench: translating {h:#018x} ({n} instructions, wave64 {}, local size {:?})", spec.wave64, spec.cs_local_size);
