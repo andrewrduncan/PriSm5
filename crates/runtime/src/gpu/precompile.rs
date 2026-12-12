@@ -93,12 +93,14 @@ struct StageSeen {
     /// the shader and it keeps them; the other draws' variant has none).
     lod_measure: bool,
     resources: Vec<ResSpec>,
+    /// Vertex stage: `Spec::pos_xform` (token `x<n>`, written only when set).
+    pos_xform: u8,
 }
 
 impl StageSeen {
     fn of(s: &Spec) -> StageSeen {
         let lod_measure = s.stage == rdna::translate::Stage::Fragment && s.lod_stats && !s.batched && !s.early_tests && !s.early_ok && super::shaders::lod_per_draw();
-        StageSeen { user_sgprs: s.user_sgprs, wave64: s.wave64, base_instance: s.base_instance_sgpr, ps_input_addr: s.ps_input_addr, ps_inputs: s.ps_inputs.clone(), mrt: s.mrt, early_tests: s.early_tests, early_ok: s.early_ok, lod_measure, resources: s.resources.clone() }
+        StageSeen { user_sgprs: s.user_sgprs, wave64: s.wave64, base_instance: s.base_instance_sgpr, ps_input_addr: s.ps_input_addr, ps_inputs: s.ps_inputs.clone(), mrt: s.mrt, early_tests: s.early_tests, early_ok: s.early_ok, lod_measure, resources: s.resources.clone(), pos_xform: s.pos_xform }
     }
 }
 
@@ -936,7 +938,7 @@ fn run_gfx(i: usize, keep_ok: bool) {
     let t = std::time::Instant::now();
     let made = (|| -> Result<Option<bool>, String> {
         let v = &r.vs_seen;
-        let Some(vs_spec) = super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone()) else { return Ok(None) };
+        let Some(vs_spec) = super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform) else { return Ok(None) };
         let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
         let ps_spec = |p: &StageSeen, measure: bool| super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.resources.clone(), measure);
         let ps_tr = match &r.ps_seen {
@@ -1439,6 +1441,9 @@ fn format_stage(s: &StageSeen) -> String {
     let mut t = vec![s.user_sgprs.to_string(), (s.wave64 as u8).to_string(), s.base_instance.map_or("-".to_string(), |b| b.to_string()), format!("{:x}", s.ps_input_addr), (s.early_tests as u8 | (s.early_ok as u8) << 1 | (s.lod_measure as u8) << 2).to_string(), format!("m{}", mrt.join("/"))];
     t.extend(inputs);
     t.extend(res_tokens(&s.resources));
+    if s.pos_xform != 0 {
+        t.push(format!("x{}", s.pos_xform));
+    }
     t.join(" ")
 }
 
@@ -1459,16 +1464,19 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
     }
     let mrt: [MrtSpec; 8] = std::array::from_fn(|k| MrtSpec { export_format: m[2 * k], class: m[2 * k + 1], swizzle: m.get(16 + k).copied().unwrap_or(0) });
     let (mut ps_inputs, mut resources) = (Vec::new(), Vec::new());
+    let mut pos_xform = 0;
     for t in it {
         if let Some(p) = t.strip_prefix('p') {
             let v: Vec<u8> = p.split('/').map(|x| x.parse().ok()).collect::<Option<Vec<u8>>>()?;
             let [param, flat, default] = v.as_slice() else { return None };
             ps_inputs.push(PsInput { param: *param, flat: *flat != 0, default: (*default != 9).then_some(*default) });
+        } else if let Some(x) = t.strip_prefix('x') {
+            pos_xform = x.parse().ok()?;
         } else {
             resources.push(res_token(t)?);
         }
     }
-    Some(StageSeen { user_sgprs, wave64, base_instance, ps_input_addr, ps_inputs, mrt, early_tests, early_ok, lod_measure, resources })
+    Some(StageSeen { user_sgprs, wave64, base_instance, ps_input_addr, ps_inputs, mrt, early_tests, early_ok, lod_measure, resources, pos_xform })
 }
 
 /// `G <vs hash> <ps hash> ; <vertex stage> ; <pixel stage | -> ; <state>`;
@@ -1755,6 +1763,7 @@ mod tests {
             early_ok: ps,
             lod_measure: ps,
             resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Sampler],
+            pos_xform: if ps { 0 } else { 5 },
         };
         let r = GfxRecipe {
             vs: 0x1111,

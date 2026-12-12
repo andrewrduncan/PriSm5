@@ -516,7 +516,32 @@ pub struct Spec {
     /// in the debug binding's slot of the hash ([`outlier_slot`], [`OUTLIER_STRIDE`]): the
     /// hash, a count, the largest magnitude and a sample position.
     pub outlier: Option<(u32, u64)>,
+    /// Vertex stage: what the console's clipper and viewport transform do with the exported
+    /// position that the host's fixed ones do not, applied to the position (`POS_*` bits; 0
+    /// none). The draw sets the host viewport to match (`gpu::exec::draw::window_transform`).
+    pub pos_xform: u8,
 }
+
+/// `Spec::pos_xform`: clip-space z from -w to w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF clear) moved
+/// to the host's 0..w: z' = (z + w) / 2. The viewport's depth range then spans
+/// [offset - scale, offset + scale].
+pub const POS_GL_Z: u8 = 1;
+/// `Spec::pos_xform`: a negative viewport X scale (a mirrored viewport; host viewports have
+/// positive widths): x' = -x, the viewport then |scale| wide. The mirrored screen-space winding
+/// is the console's.
+pub const POS_NEG_X: u8 = 2;
+/// `Spec::pos_xform`: pre-transformed X and Y (PA_CL_VTE_CNTL without the X and Y scale and
+/// offset): x / w and y / w are already screen coordinates. The host viewport is
+/// [`SCREEN_EXTENT`] square from the origin: x' = 2x / SCREEN_EXTENT - w.
+pub const POS_SCREEN: u8 = 4;
+/// `Spec::pos_xform` with [`POS_SCREEN`]: VTX_XY_FMT, X and Y not divided by w either:
+/// x' = w (2x / SCREEN_EXTENT - 1).
+pub const POS_XY_RAW: u8 = 8;
+/// `Spec::pos_xform`: VTX_Z_FMT, z not divided by w: z' = z w (before [`POS_GL_Z`]).
+pub const POS_Z_RAW: u8 = 16;
+/// The host viewport's side for [`POS_SCREEN`] (a power of two: the scaling is exact; at least
+/// any target's size, so the host's viewport clipping cuts nothing a target holds).
+pub const SCREEN_EXTENT: f32 = 16384.0;
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
 /// `gpu_res`): per 4 KiB page of [PT_BASE, PT_END) a u64, the device address
@@ -668,6 +693,10 @@ impl std::hash::Hash for Spec {
         }
         if no_per_vertex() {
             if pv_derivatives() { 0x9e7b_0a12_u32 } else { 0x9e7b_0a14_u32 }.hash(state);
+        }
+        // (Only when set: translations without one keep their keys.)
+        if self.pos_xform != 0 {
+            (0x7057_0000_u32 | self.pos_xform as u32).hash(state);
         }
         self.stage.hash(state);
         self.user_sgprs.hash(state);
@@ -5397,6 +5426,7 @@ impl Spec {
             gpu_res,
             pt_linear,
             outlier,
+            pos_xform,
         } = self;
         let flags = [
             *wave64,
@@ -5496,6 +5526,10 @@ impl Spec {
                 .collect::<Vec<_>>()
                 .join(",")
         });
+        // (Only when set, after the rest: words written before it existed read the same.)
+        if *pos_xform != 0 {
+            w.push(format!("x{pos_xform}"));
+        }
         w.join(" ")
     }
 
@@ -5639,6 +5673,10 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
+        let pos_xform = match t.next() {
+            Some(x) => x.strip_prefix('x')?.parse().ok()?,
+            None => 0,
+        };
         if t.next().is_some() {
             return None;
         }
@@ -5694,6 +5732,7 @@ impl Spec {
             gpu_res,
             pt_linear: f(31),
             outlier,
+            pos_xform,
         })
     }
 }
@@ -5768,6 +5807,7 @@ mod tests {
         s.gpu_res = 0x55;
         s.pt_linear = b();
         s.outlier = Some((11, 0xabc));
+        s.pos_xform = POS_GL_Z | POS_NEG_X;
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5952,6 +5992,7 @@ mod tests {
             gpu_res: 0,
             pt_linear: false,
             outlier: None,
+            pos_xform: 0,
         }
     }
 
@@ -6529,6 +6570,123 @@ mod tests {
         }
         let var = outputs.into_iter().find(|v| var_loc.get(v) == Some(&loc)).expect("output at the location");
         stores.iter().filter(|s| s.0 == var).filter_map(|s| composites.get(&s.1).cloned()).collect()
+    }
+
+    /// The values a vertex program stores to its position: each stored component's expression
+    /// evaluated with `leaf` giving the values of the ids it bottoms out in (the exported
+    /// registers), the NaN guard's select taken as finite.
+    fn stored_position(spirv: &[u32], leaf: &dyn Fn(u32) -> Option<f32>) -> Vec<[f32; 4]> {
+        let (mut defs, mut builtin, mut stores, mut outputs) = (HashMap::default(), HashMap::default(), Vec::new(), Vec::new());
+        let mut i = 5;
+        while i < spirv.len() {
+            let (op, n) = (spirv[i] & 0xFFFF, (spirv[i] >> 16) as usize);
+            let a = spirv[i + 1..i + n].to_vec();
+            match op {
+                71 if a[1] == 11 => {
+                    builtin.insert(a[0], a[2]);
+                }
+                59 if a[2] == 3 => outputs.push(a[1]),
+                62 => stores.push((a[0], a[1])),
+                43 | 80 | 127 | 129 | 131 | 133 | 169 => {
+                    defs.insert(a[1], (op, a[2..].to_vec()));
+                }
+                _ => {}
+            }
+            i += n.max(1);
+        }
+        fn eval(id: u32, defs: &HashMap<u32, (u32, Vec<u32>)>, leaf: &dyn Fn(u32) -> Option<f32>) -> f32 {
+            if let Some(v) = leaf(id) {
+                return v;
+            }
+            let (op, a) = defs.get(&id).unwrap_or_else(|| panic!("id {id} is no leaf and not evaluated"));
+            let v = |k: usize| eval(a[k], defs, leaf);
+            match op {
+                43 => f32::from_bits(a[0]),
+                127 => -v(0),
+                129 => v(0) + v(1),
+                131 => v(0) - v(1),
+                133 => v(0) * v(1),
+                169 => v(2),
+                _ => panic!("op {op}"),
+            }
+        }
+        let pos = outputs.into_iter().find(|v| builtin.get(v) == Some(&0)).expect("a position output");
+        stores
+            .iter()
+            .filter(|s| s.0 == pos)
+            .map(|s| {
+                let (op, a) = &defs[&s.1];
+                assert_eq!(*op, 80);
+                std::array::from_fn(|k| eval(a[k], &defs, leaf))
+            })
+            .collect()
+    }
+
+    /// `Spec::pos_xform`: the console's clip space and window transform where the host's
+    /// differ. A vertex exporting (x, y, z, w) = (1, 2, 0.5, 4) stores the host position that
+    /// lands where the console's would: -1..1 z moved to 0..w, a mirrored X negated, screen
+    /// coordinates scaled to the SCREEN_EXTENT viewport (divided by w or not).
+    #[test]
+    fn position_follows_the_window_transform() {
+        // v_mov_b32 v0, 1.0; v_mov_b32 v1, 2.0; v_mov_b32 v2, 0.5; v_mov_b32 v3, 4.0;
+        // exp pos0 v0, v1, v2, v3 done; s_endpgm
+        let words = [0x7e0002f2, 0x7e0202f4, 0x7e0402f0, 0x7e0602f6, 0xf80008cf, 0x03020100, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([1, 1, 1]);
+        spec.stage = Stage::Vertex;
+        // The plain program's stored components: whatever they bottom out in is the export.
+        let plain = translate(&code, &plan, &spec).unwrap().spirv;
+        let mut leaves: HashMap<u32, f32> = HashMap::default();
+        {
+            let exported = [1.0f32, 2.0, 0.5, 4.0];
+            // (The NaN guard selects between the export and a fixed point: its operand.)
+            let mut i = 5;
+            let mut stores = Vec::new();
+            let mut defs: HashMap<u32, (u32, Vec<u32>)> = HashMap::default();
+            while i < plain.len() {
+                let (op, n) = (plain[i] & 0xFFFF, (plain[i] >> 16) as usize);
+                let a = plain[i + 1..i + n].to_vec();
+                if op == 62 {
+                    stores.push(a[1]);
+                }
+                if matches!(op, 80 | 169) {
+                    defs.insert(a[1], (op, a[2..].to_vec()));
+                }
+                i += n.max(1);
+            }
+            let composite = stores.iter().find_map(|v| defs.get(v).filter(|d| d.0 == 80 && d.1.len() == 4)).expect("the position composite").1.clone();
+            for (k, id) in composite.iter().enumerate() {
+                let (op, a) = &defs[id];
+                assert_eq!(*op, 169, "the NaN guard's select");
+                leaves.insert(a[2], exported[k]);
+            }
+        }
+        let leaf = |id: u32| leaves.get(&id).copied();
+        let at = |x: u8| {
+            let mut s = spec.clone();
+            s.pos_xform = x;
+            let out = stored_position(&translate(&code, &plan, &s).unwrap().spirv, &leaf);
+            assert_eq!(out.len(), 1, "pos_xform {x}");
+            out[0]
+        };
+        assert_eq!(at(0), [1.0, 2.0, 0.5, 4.0]);
+        // z' = (z + w) / 2: z/w from -1..1 to 0..1.
+        assert_eq!(at(POS_GL_Z), [1.0, 2.0, 2.25, 4.0]);
+        assert_eq!(at(POS_NEG_X), [-1.0, 2.0, 0.5, 4.0]);
+        assert_eq!(at(POS_Z_RAW | POS_GL_Z), [1.0, 2.0, 3.0, 4.0]);
+        // Screen coordinates x/w = 0.25: host x'/w' = 2 * 0.25 / E - 1 (E = SCREEN_EXTENT), so
+        // the E-wide viewport maps it back to 0.25.
+        let e = SCREEN_EXTENT;
+        let s = at(POS_SCREEN);
+        assert_eq!(s[..2], [2.0 / e - 4.0, 4.0 / e - 4.0]);
+        assert!(((s[0] / s[3] + 1.0) * e / 2.0 - 0.25).abs() < 1e-3);
+        // Not divided by w: x itself (1.0) is the screen coordinate.
+        let r = at(POS_SCREEN | POS_XY_RAW);
+        assert_eq!(r[..2], [(2.0 / e - 1.0) * 4.0, (4.0 / e - 1.0) * 4.0]);
+        assert!(((r[0] / r[3] + 1.0) * e / 2.0 - 1.0).abs() < 1e-3);
+        // Screen coordinates take no mirroring (their scale is disabled).
+        assert_eq!(at(POS_SCREEN | POS_NEG_X), s);
     }
 
     /// A target's channel order (`MrtSpec::swizzle`) reorders the exported components: output

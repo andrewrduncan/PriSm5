@@ -1280,6 +1280,7 @@ fn subgroup_votes_match_workgroup_votes() {
         gpu_res: 0,
         pt_linear: false,
         outlier: None,
+        pos_xform: 0,
     };
     // OpControlBarriers (the subgroup form decides with OpGroupNonUniformAny instead).
     let barriers = |w: &[u32]| {
