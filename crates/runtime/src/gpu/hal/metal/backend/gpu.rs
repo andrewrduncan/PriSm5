@@ -1953,7 +1953,9 @@ impl GpuBackend for Metal {
         false
     }
     fn sparse_images() -> bool {
-        false
+        // (Placement-sparse textures, `create_image_without_top`: Apple GPUs of Metal 4 all take
+        // them; one a format refuses is made whole.)
+        true
     }
     fn memory_lines() -> [String; 4] {
         let d = &device().dev;
@@ -2112,7 +2114,7 @@ fn dump_failure<'a>(kind: char, stages: impl Iterator<Item = &'a [u32]>, e: &str
 
 /// Images made since the last submission, to clear before it (`zero_later`): the texture, its
 /// format and its slices.
-static ZEROING: Mutex<Vec<(Shared<Mtl<dyn MTLTexture>>, Format, u32)>> = Mutex::new(Vec::new());
+static ZEROING: Mutex<Vec<(Shared<Mtl<dyn MTLTexture>>, Format, u32, u32)>> = Mutex::new(Vec::new());
 
 struct Shared<T>(T);
 unsafe impl<T> Send for Shared<T> {}
@@ -2126,8 +2128,13 @@ const ZEROS: usize = 4 << 20;
 /// Every format the same way, by copies from a buffer of zeros (compressed formats in blocks,
 /// both planes of depth-stencil ones): no image usage is needed and the values are exact.
 pub(super) fn zero_later(tex: &ProtocolObject<dyn MTLTexture>, format: Format, slices: u32) {
+    zero_later_from(tex, format, slices, 0);
+}
+
+/// `zero_later` of the levels from `first` on (a texture without its top levels holds no others).
+pub(super) fn zero_later_from(tex: &ProtocolObject<dyn MTLTexture>, format: Format, slices: u32, first: u32) {
     use objc2::Message;
-    ZEROING.lock().unwrap().push((Shared(tex.retain()), format, slices));
+    ZEROING.lock().unwrap().push((Shared(tex.retain()), format, slices, first));
 }
 
 /// The clears `zero_later` queued, in a command buffer committed now; the queue waits for them
@@ -2154,7 +2161,9 @@ fn flush_zeroing() -> Option<(Mtl<dyn MTLSharedEvent>, u64)> {
             unsafe { zeros.contents().as_ptr().cast::<u8>().write_bytes(0, ZEROS) };
             resident_add(zeros.as_ref());
             commit_residency();
-            Shared(Zeroer { zeros, done: d.dev.newSharedEvent().expect("Metal: shared event"), n: 0, flights: Vec::new() })
+            let done = d.dev.newSharedEvent().expect("Metal: shared event");
+            let _ = ZERO_DONE.set(Shared(done.clone()));
+            Shared(Zeroer { zeros, done, n: 0, flights: Vec::new() })
         })
         .0;
     let reached = z.done.signaledValue();
@@ -2163,13 +2172,14 @@ fn flush_zeroing() -> Option<(Mtl<dyn MTLSharedEvent>, u64)> {
     let cb = d.dev.newCommandBuffer().expect("Metal: command buffer");
     cb.beginCommandBufferWithAllocator(&alloc);
     let e = encoder(|| cb.computeCommandEncoder()).expect("Metal: compute encoder");
-    for (t, f, slices) in &pending {
-        zero_texture(&e, &z.zeros, &t.0, *f, *slices);
+    for (t, f, slices, first) in &pending {
+        zero_texture(&e, &z.zeros, &t.0, *f, *slices, *first);
     }
     e.endEncoding();
     cb.endCommandBuffer();
     z.n += 1;
     let n = z.n;
+    ZERO_N.store(n, Ordering::Release);
     commit(std::slice::from_ref(&cb), 0, " zeroing");
     let ev: &ProtocolObject<dyn objc2_metal::MTLEvent> = z.done.as_ref();
     d.queue.signalEvent_value(ev, n);
@@ -2177,6 +2187,22 @@ fn flush_zeroing() -> Option<(Mtl<dyn MTLSharedEvent>, u64)> {
     ZEROED.fetch_add(pending.len() as u64, Ordering::Relaxed);
     z.flights.push((n, alloc, cb, pending.into_iter().map(|p| p.0).collect()));
     Some((z.done.clone(), n))
+}
+
+/// The zeroing's event and the last value a committed clear signals (`forget_zeroing`).
+static ZERO_DONE: OnceLock<Shared<Mtl<dyn MTLSharedEvent>>> = OnceLock::new();
+static ZERO_N: AtomicU64 = AtomicU64::new(0);
+
+/// Before `tex`'s memory goes (a texture without its top levels frees its heap with it): its
+/// clear dropped if not committed yet, and the clears committed so far waited for.
+pub(super) fn forget_zeroing(tex: &ProtocolObject<dyn MTLTexture>) {
+    ZEROING.lock().unwrap().retain(|p| !std::ptr::eq(&*p.0 .0 as *const _ as *const u8, tex as *const _ as *const u8));
+    let n = ZERO_N.load(Ordering::Acquire);
+    if let (Some(ev), true) = (ZERO_DONE.get(), n > 0) {
+        if ev.0.signaledValue() < n {
+            let _ = wait_event(&ev.0, n, 10_000_000_000);
+        }
+    }
 }
 
 /// Clears of new images queued so far, committed now (for work committed outside `submit`: the
@@ -2191,7 +2217,7 @@ pub fn flush_new_images() {
 pub static ZEROED: AtomicU64 = AtomicU64::new(0);
 
 /// Copies zeros into every level and slice of `t` (each plane of a depth-stencil format).
-fn zero_texture(e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, zeros: &ProtocolObject<dyn MTLBuffer>, t: &ProtocolObject<dyn MTLTexture>, f: Format, slices: u32) {
+fn zero_texture(e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, zeros: &ProtocolObject<dyn MTLBuffer>, t: &ProtocolObject<dyn MTLTexture>, f: Format, slices: u32, first: u32) {
     let pf = t.pixelFormat();
     let planes: &[(u32, MTLBlitOption)] = match pf {
         MTLPixelFormat::Depth32Float_Stencil8 => &[(4, MTLBlitOption::DepthFromDepthStencil), (1, MTLBlitOption::StencilFromDepthStencil)],
@@ -2211,7 +2237,7 @@ fn zero_texture(e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, zeros: &Proto
         if texel == 0 {
             continue;
         }
-        for level in 0..t.mipmapLevelCount() {
+        for level in first as usize..t.mipmapLevelCount() {
             let (w, h) = ((t.width() >> level).max(1), (t.height() >> level).max(1));
             let depth = if is3d { (t.depth() >> level).max(1) } else { 1 };
             let bpr = w.div_ceil(block) * texel;
@@ -2715,13 +2741,7 @@ pub fn sparse_update(b: Buffer, ops: &[SparseOp]) -> Result<(), String> {
             _ => groups.push((o.block, vec![op])),
         }
     }
-    static EV: OnceLock<Shared<(Mtl<dyn MTLSharedEvent>, AtomicU64)>> = OnceLock::new();
-    let ev = EV.get_or_init(|| Shared((device().dev.newSharedEvent().expect("Metal: shared event"), AtomicU64::new(0))));
-    let v = {
-        let _q = SUBMIT.lock().unwrap();
-        commit_residency();
-        let heaps = SPARSE_HEAPS.lock().unwrap();
-        let q = &device().queue;
+    mapping_update(|q, heaps| {
         for (h, v) in &groups {
             let heap = if *h == 0 {
                 None
@@ -2730,6 +2750,21 @@ pub fn sparse_update(b: Buffer, ops: &[SparseOp]) -> Result<(), String> {
             };
             unsafe { q.updateBufferMappings_heap_operations_count(buf, heap, NonNull::new(v.as_ptr() as *mut Op).unwrap(), v.len()) };
         }
+        Ok(())
+    })
+}
+
+/// Makes `update`'s mapping changes on the main queue, ordered with the work committed around
+/// them, and waits until the GPU has made them.
+fn mapping_update(update: impl FnOnce(&ProtocolObject<dyn objc2_metal::MTL4CommandQueue>, &(u64, Vec<(u64, Shared<Mtl<dyn objc2_metal::MTLHeap>>)>)) -> Result<(), String>) -> Result<(), String> {
+    static EV: OnceLock<Shared<(Mtl<dyn MTLSharedEvent>, AtomicU64)>> = OnceLock::new();
+    let ev = EV.get_or_init(|| Shared((device().dev.newSharedEvent().expect("Metal: shared event"), AtomicU64::new(0))));
+    let v = {
+        let _q = SUBMIT.lock().unwrap();
+        commit_residency();
+        let heaps = SPARSE_HEAPS.lock().unwrap();
+        let q = &device().queue;
+        update(q, &heaps)?;
         let v = ev.0 .1.fetch_add(1, Ordering::AcqRel) + 1;
         let e: &ProtocolObject<dyn objc2_metal::MTLEvent> = ev.0 .0.as_ref();
         q.signalEvent_value(e, v);
@@ -2739,4 +2774,17 @@ pub fn sparse_update(b: Buffer, ops: &[SparseOp]) -> Result<(), String> {
         true => Ok(()),
         false => Err("sparse mapping update not done after 10 s".into()),
     }
+}
+
+/// Maps `ops`' tiles of placement-sparse texture `tex` to heap `block` (`sparse_block`) and waits
+/// until the GPU has made them.
+pub fn sparse_texture_map(tex: &ProtocolObject<dyn MTLTexture>, block: u64, ops: &[objc2_metal::MTL4UpdateSparseTextureMappingOperation]) -> Result<(), String> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    mapping_update(|q, heaps| {
+        let heap = heaps.1.iter().find(|x| x.0 == block).map(|x| &*x.1 .0).ok_or_else(|| format!("sparse texture mapping with no heap {block}"))?;
+        unsafe { q.updateTextureMappings_heap_operations_count(tex, Some(heap), NonNull::new(ops.as_ptr() as *mut objc2_metal::MTL4UpdateSparseTextureMappingOperation).unwrap(), ops.len()) };
+        Ok(())
+    })
 }

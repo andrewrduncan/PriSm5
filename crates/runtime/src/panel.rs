@@ -992,8 +992,8 @@ mod tests {
         let linux = PanelHost { platform: Platform::Linux, upscaler: false };
         let win = PanelHost { platform: Platform::Windows, upscaler: true };
         let offered = |h: PanelHost| crate::pcsettings::PANEL_IDS.iter().filter(|id| panel_offers(id, 3, h)).copied().collect::<Vec<_>>();
-        assert_eq!(offered(mac), ["FrameRateLimit", "RenderScale", "WindowMode", "AntiAliasing", "UpscaleMode", "Sharpness"]);
-        assert_eq!(offered(linux), ["FrameRateLimit", "RenderScale", "WindowMode", "AntiAliasing", "Sharpness"]);
+        assert_eq!(offered(mac), ["FrameRateLimit", "RenderScale", "WindowMode", "AntiAliasing", "UpscaleMode", "Sharpness", "TextureMemory"]);
+        assert_eq!(offered(linux), ["FrameRateLimit", "RenderScale", "WindowMode", "AntiAliasing", "Sharpness", "TextureMemory"]);
         assert_eq!(offered(win), crate::pcsettings::PANEL_IDS);
         // (A monitor list of one: no row.)
         assert!(!panel_offers("Monitor", 1, win));

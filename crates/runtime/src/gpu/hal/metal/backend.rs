@@ -707,8 +707,17 @@ impl Backend for Metal {
     }
 
     fn destroy_image(image: Image, _memory: NoMemory) {
+        // (A texture without its top levels: its heap goes with it, once no clear can still
+        // write it.)
+        let block = SPARSE_IMAGE_BLOCKS.lock().remove(&image.0);
         if let Some(tex) = IMAGES.remove(image.0) {
+            if block.is_some() {
+                gpu::forget_zeroing(&tex);
+            }
             resident_remove(ProtocolObject::from_retained(tex));
+        }
+        if let Some(block) = block {
+            gpu::sparse_free_block(block);
         }
     }
 
@@ -761,6 +770,110 @@ impl Backend for Metal {
     fn destroy_sampler(s: Sampler) {
         drop(SAMPLERS.remove(s.0));
     }
+}
+
+/// The placement heaps (`gpu::sparse_block`) of the textures made without their top levels
+/// (`create_image_without_top`), by image id: freed with the image.
+static SPARSE_IMAGE_BLOCKS: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// A 2D texture of `d` (one layer or an array, not a cube) without the memory of its first `drop`
+/// levels: a placement-sparse texture whose levels from `drop` on (whole tiles per slice, then the
+/// mip tail) are mapped to a placement heap of its own. Its size, levels and coordinates are the
+/// whole texture's; the levels left out read as zero (sparse tier 1 or more: unbacked regions
+/// read zero and take no writes), so samplers keep off them (`images::dropped`). Sampled and
+/// copied only: an image the GPU is to write is made whole (`images::make_whole`). Returns it, its
+/// memory's bytes and the whole texture's; None when the format takes no sparse textures or the
+/// levels kept all sit in the mip tail (nothing to leave out).
+pub(crate) fn create_image_without_top(d: &ImageDesc, drop: u32) -> Result<Option<(Image, NoMemory, u64, u64)>, String> {
+    use objc2_metal::{MTL4UpdateSparseTextureMappingOperation as Op, MTLOrigin, MTLRegion, MTLSize, MTLSparsePageSize, MTLSparseTextureMappingMode as Mode};
+    let levels = d.levels.max(1);
+    if d.dim != ImageDim::D2 || d.cube || drop == 0 || drop >= levels {
+        return Ok(None);
+    }
+    let (pf, _) = pixel_format(d.format).ok_or_else(|| format!("image format {:?} has no Metal format", d.format))?;
+    if is_depth_stencil(pf) {
+        return Ok(None);
+    }
+    let layers = d.depth_or_layers.max(1);
+    let ty = if layers > 1 { MTLTextureType::Type2DArray } else { MTLTextureType::Type2D };
+    let dev = &device().dev;
+    let tile = unsafe { dev.sparseTileSizeWithTextureType_pixelFormat_sampleCount_sparsePageSize(ty, pf, 1, MTLSparsePageSize::Size64) };
+    if tile.width == 0 || tile.height == 0 {
+        return Ok(None);
+    }
+    let td = MTLTextureDescriptor::new();
+    td.setTextureType(ty);
+    td.setPixelFormat(pf);
+    unsafe {
+        td.setWidth(d.width.max(1) as usize);
+        td.setHeight(d.height.max(1) as usize);
+        td.setArrayLength(layers as usize);
+        td.setMipmapLevelCount(levels as usize);
+    }
+    let mut usage = MTLTextureUsage::ShaderRead;
+    let srgb = d.format.name().is_some_and(|n| n.contains("SRGB"));
+    if d.mutable_format || srgb {
+        usage |= MTLTextureUsage::PixelFormatView;
+    }
+    td.setUsage(usage);
+    td.setStorageMode(MTLStorageMode::Private);
+    td.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+    td.setPlacementSparsePageSize(MTLSparsePageSize::Size64);
+    let Some(tex) = dev.newTextureWithDescriptor(&td) else { return Ok(None) };
+    if tex.sparseTextureTier() == objc2_metal::MTLTextureSparseTier::TierNone {
+        return Ok(None);
+    }
+    let tail = (tex.firstMipmapInTail() as u32).min(levels);
+    if tail <= drop {
+        return Ok(None);
+    }
+    let page = gpu::SPARSE_PAGE;
+    let tail_tiles = (tex.tailSizeInBytes() as u64).div_ceil(page) as usize;
+    let mut ops = Vec::new();
+    let mut at = 0usize;
+    for slice in 0..layers as usize {
+        for l in drop..tail {
+            let (w, h) = ((d.width >> l).max(1) as usize, (d.height >> l).max(1) as usize);
+            let (tw, th) = (w.div_ceil(tile.width), h.div_ceil(tile.height));
+            ops.push(Op { mode: Mode::Map, textureRegion: MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: tw, height: th, depth: 1 } }, textureLevel: l as usize, textureSlice: slice, heapOffset: at });
+            at += tw * th;
+        }
+        if tail < levels && tail_tiles > 0 {
+            ops.push(Op { mode: Mode::Map, textureRegion: MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: tail_tiles, height: 1, depth: 1 } }, textureLevel: tail as usize, textureSlice: slice, heapOffset: at });
+            at += tail_tiles;
+        }
+    }
+    let bytes = at as u64 * page;
+    let whole = dev.heapTextureSizeAndAlignWithDescriptor(&td).size as u64;
+    if bytes == 0 || bytes >= whole {
+        return Ok(None);
+    }
+    let block = gpu::sparse_block(bytes)?;
+    if let Err(e) = gpu::sparse_texture_map(&tex, block, &ops) {
+        drop_tex_and_block(tex, block);
+        return Err(e);
+    }
+    let info = ImageInfo { format: d.format, ty, levels, layers };
+    let rid = tex.gpuResourceID().to_raw();
+    resident_add(tex.as_ref());
+    // (The levels it holds read as zero until written, as a whole image's.)
+    gpu::zero_later_from(&tex, d.format, layers, drop);
+    match IMAGES.insert(tex, [rid, info.pack()]) {
+        Ok(id) => {
+            SPARSE_IMAGE_BLOCKS.lock().insert(id, block);
+            Ok(Some((Image(id), NoMemory, bytes, whole)))
+        }
+        Err(tex) => {
+            resident_remove(ProtocolObject::from_retained(tex));
+            gpu::sparse_free_block(block);
+            Err("too many images".into())
+        }
+    }
+}
+
+fn drop_tex_and_block(tex: Retained<ProtocolObject<dyn MTLTexture>>, block: u64) {
+    drop(tex);
+    gpu::sparse_free_block(block);
 }
 
 /// Every buffer's slot keeps its GPU address (bindings need it); the low bit of the mapping word

@@ -810,8 +810,26 @@ fn note_title_bias(bias: f32) {
 
 /// `Images::sampler` from this thread's memo.
 pub fn sampler_hit(s: [u32; 4], compare: bool) -> Option<hal::Sampler> {
-    let extra = sampler_key_extra();
+    sampler_hit_floored(s, compare, 0)
+}
+
+/// `Images::sampler_floored` from this thread's memo.
+pub fn sampler_hit_floored(s: [u32; 4], compare: bool, floor: u8) -> Option<hal::Sampler> {
+    let extra = sampler_key_extra() | (floor as u32) << 24;
     tls(|m| m.samplers.get(&(s, compare, extra)).copied())
+}
+
+/// Views of textures made without their top levels (`dropped`) where views have no least level
+/// of detail (Metal): the levels from the view's first that hold no memory. The samplers they
+/// are sampled with keep off them (`Images::sampler_floored`, `exec`'s bindings).
+static VIEW_FLOOR: parking_lot::RwLock<Option<HashMap<hal::ImageView, u8>>> = parking_lot::RwLock::new(None);
+
+/// The levels from `v`'s first its sampling must keep off (`VIEW_FLOOR`; 0: none).
+pub fn view_floor(v: hal::ImageView) -> u8 {
+    if !dropping() {
+        return 0;
+    }
+    VIEW_FLOOR.read().as_ref().and_then(|m| m.get(&v).copied()).unwrap_or(0)
 }
 
 /// `Images::resolved_key` from this thread's memo (None: not memoized).
@@ -1921,7 +1939,9 @@ fn big_on_small_card(key: &ImageKey) -> bool {
 /// about a quarter of its memory; it is drawn at half its resolution where its top level would
 /// show. One the GPU is to write is made again whole (`image_for`, `take_block_copies`).
 /// `DS_TOP_OUT=0` never, `1` on any card (a test).
-static TOP_OUT: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
+/// The same sparse images serve `TextureMemory` (`mip_drop`): there a texture leaves out its first
+/// one or two levels on any card, by the player's choice. By key: the levels left out.
+static TOP_OUT: Mutex<Option<HashMap<ImageKey, u32>>> = Mutex::new(None);
 /// Keys made again whole after the GPU wrote them: never made without their top level again.
 static KEEP_WHOLE: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
 /// [made so, bytes of memory they took, bytes they left out, made again whole, made whole for a
@@ -1960,33 +1980,79 @@ pub fn past_budget_to_system() -> bool {
 
 /// Whether the cached image of `key` was made without its top level (`TOP_OUT`).
 pub fn top_out(key: &ImageKey) -> bool {
-    TOP_OUT.lock().as_ref().is_some_and(|s| s.contains(key))
+    dropped(key) > 0
 }
 
-fn set_top_out(key: ImageKey, on: bool) {
+/// The levels the cached image of `key` was made without (`TOP_OUT`; 0: whole).
+pub fn dropped(key: &ImageKey) -> u32 {
+    if !DROPPING.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
+    TOP_OUT.lock().as_ref().and_then(|s| s.get(key).copied()).unwrap_or(0)
+}
+
+/// Some texture was made without its top levels this session (`TOP_OUT`): until then no binding
+/// looks for them.
+static DROPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any texture was made without its top levels (`dropped`).
+pub fn dropping() -> bool {
+    DROPPING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_top_out(key: ImageKey, levels: u32) {
     let mut g = TOP_OUT.lock();
-    if on {
-        g.get_or_insert_with(Default::default).insert(key);
+    if levels > 0 {
+        DROPPING.store(true, std::sync::atomic::Ordering::Relaxed);
+        g.get_or_insert_with(Default::default).insert(key, levels);
     } else if let Some(s) = g.as_mut() {
         s.remove(&key);
     }
 }
 
-/// Whether a texture of `key` is to be made without its top level (`TOP_OUT`).
-fn top_out_wanted(key: &ImageKey) -> bool {
+/// `TextureMemory` (pcsettings, `apply`): 0 Full, 1 Reduced, 2 Low; the levels a large texture
+/// leaves out (`mip_drop`).
+pub static MIP_DROP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The least side of a texture `TextureMemory` makes without its top levels.
+const MIP_DROP_MIN: u32 = 2048;
+
+/// The levels textures of `TOP_OUT`'s kind leave out by the player's choice: Texture Memory
+/// (`MIP_DROP`), or `DS_TEX_MIP_DROP=0/1/2` over it. Read at each texture's creation: a change
+/// reaches the textures made after it.
+fn mip_drop() -> u32 {
+    static ENV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("DS_TEX_MIP_DROP").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|v| v.min(2)))
+        .unwrap_or_else(|| MIP_DROP.load(std::sync::atomic::Ordering::Relaxed).min(2))
+}
+
+/// How many levels a texture of `key` is to be made without (`TOP_OUT`; 0: whole). By the
+/// player's choice (`mip_drop`): a 2D texture (one layer or an array) the title uploads, of
+/// `MIP_DROP_MIN` texels or more a side with its whole mip chain, where sampling can keep off the
+/// levels left out (a view's least level of detail, or Metal's samplers: `sampler_floor`). On a
+/// small card (issue #27): its first level, for a block-compressed one of `TOP_OUT_MIN` or more.
+/// Never one made again whole (`KEEP_WHOLE`).
+fn top_out_wanted(key: &ImageKey) -> u32 {
+    if !hal::sparse_images() || key.ty3d || key.cube || is_depth(key.format) || KEEP_WHOLE.lock().as_ref().is_some_and(|s| s.contains(key)) {
+        return 0;
+    }
+    let k = mip_drop();
+    let side = key.width.max(key.height);
+    if k > 0 && side >= MIP_DROP_MIN && key.levels == 32 - side.leading_zeros() && key.levels > k {
+        return k;
+    }
     static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| match std::env::var("DS_TOP_OUT").ok().as_deref().map(str::trim) {
         Some("0") => Some(false),
         Some("1") => Some(true),
         _ => None,
     });
-    if mode == Some(false) || !hal::sparse_images() || !hal::system_fallback() {
-        return false;
+    if mode == Some(false) || !hal::system_fallback() {
+        return 0;
     }
     if mode != Some(true) && hal::card_room() >= SMALL_CARD {
-        return false;
+        return 0;
     }
-    is_compressed(key.format) && !key.ty3d && key.levels >= 2 && key.width.max(key.height) >= TOP_OUT_MIN && !KEEP_WHOLE.lock().as_ref().is_some_and(|s| s.contains(key))
+    (is_compressed(key.format) && key.levels >= 2 && side >= TOP_OUT_MIN) as u32
 }
 
 /// The status line's part (`pressure_line`): textures made without their top level.
@@ -3376,9 +3442,9 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     let table_whole = super::cp::valid(t.base, size) && crate::mem::host_readable(t.base, size);
     let n_parts = key.levels as usize * layers as usize;
     // (A texture without its top level (`TOP_OUT`): that level is never uploaded.)
-    let no_top = top_out(&key);
+    let no_top = dropped(&key) as usize;
     let candidate = |mip: usize, layer: u32| -> bool {
-        if no_top && mip == 0 {
+        if mip < no_top {
             return false;
         }
         if !precise {
@@ -4302,10 +4368,11 @@ impl Images {
         let _texture = TextureAlloc::new();
         let pressure = !storage && (under_pressure() || OVER_HIGH.load(std::sync::atomic::Ordering::Relaxed));
         // Without its top level on a small card (`TOP_OUT`); whole when that cannot be made.
-        if !storage && top_out_wanted(&key) {
-            match self.create_top_out(key, pressure) {
+        let drop = if storage { 0 } else { top_out_wanted(&key) };
+        if drop > 0 {
+            match self.create_top_out(key, pressure, drop) {
                 Ok(Some(r)) => {
-                    set_top_out(key, true);
+                    set_top_out(key, drop);
                     return Ok(r);
                 }
                 Ok(None) => {}
@@ -4315,7 +4382,7 @@ impl Images {
                 }
             }
         }
-        set_top_out(key, false);
+        set_top_out(key, 0);
         self.create_in(key, big_on_small_card(&key) || pressure)
     }
 
@@ -4326,7 +4393,7 @@ impl Images {
     /// when the format takes no sparse images or every level sits in the mip tail (nothing to
     /// leave out).
     #[cfg(gpu_vulkan)]
-    fn create_top_out(&mut self, key: ImageKey, pressure: bool) -> Result<Option<(hal::Image, hal::ImageMemory, u64)>, String> {
+    fn create_top_out(&mut self, key: ImageKey, pressure: bool, drop: u32) -> Result<Option<(hal::Image, hal::ImageMemory, u64)>, String> {
         let c = ctx();
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED;
         unsafe {
@@ -4360,7 +4427,7 @@ impl Images {
                 return Ok(None);
             };
             let tail_first = r.image_mip_tail_first_lod.min(key.levels);
-            if tail_first == 0 || req.alignment == 0 {
+            if tail_first <= drop || req.alignment == 0 {
                 c.device.destroy_image(image, None);
                 return Ok(None);
             }
@@ -4369,7 +4436,7 @@ impl Images {
             let mut binds: Vec<vk::SparseImageMemoryBind> = Vec::new();
             let mut at = 0u64;
             for layer in 0..layers {
-                for level in 1..tail_first {
+                for level in drop..tail_first {
                     let (w, h) = ((key.width >> level).max(1), (key.height >> level).max(1));
                     let blocks = w.div_ceil(g.width.max(1)) as u64 * h.div_ceil(g.height.max(1)) as u64;
                     binds.push(vk::SparseImageMemoryBind {
@@ -4449,7 +4516,7 @@ impl Images {
             use std::sync::atomic::Ordering::Relaxed;
             if TOP_OUT_STATS[0].fetch_add(1, Relaxed) == 0 {
                 crate::info!(
-                    "images: this card's room ({} MiB) is small: block-compressed textures of {TOP_OUT_MIN} texels or more a side are made without their top level, drawn from their second (issue #27; the first: {}x{}x{} {:?}, {} of {} KiB)",
+                    "images: textures made without their first levels (Texture Memory, or a small card's room: {} MiB; the first: {}x{}x{} {:?} without {drop}, {} of {} KiB)",
                     hal::card_room() >> 20,
                     key.width,
                     key.height,
@@ -4467,9 +4534,40 @@ impl Images {
         }
     }
 
+    /// Metal's (`hal::metal::backend::create_image_without_top`): a placement-sparse texture whose
+    /// first `drop` levels have no memory; sampled through samplers that keep off them
+    /// (`sampler_floor`). Unified memory: `pressure` changes nothing.
     #[cfg(gpu_metal)]
-    fn create_top_out(&mut self, _key: ImageKey, _pressure: bool) -> Result<Option<(hal::Image, hal::ImageMemory, u64)>, String> {
-        Ok(None)
+    fn create_top_out(&mut self, key: ImageKey, _pressure: bool, drop: u32) -> Result<Option<(hal::Image, hal::ImageMemory, u64)>, String> {
+        let d = hal::ImageDesc {
+            format: key.format,
+            dim: hal::ImageDim::D2,
+            width: key.width,
+            height: key.height,
+            depth_or_layers: key.layers,
+            levels: key.levels,
+            usage: hal::ImageUsage::SAMPLED | hal::ImageUsage::TRANSFER_DST | hal::ImageUsage::TRANSFER_SRC,
+            cube: false,
+            mutable_format: true,
+        };
+        let t0 = std::time::Instant::now();
+        let Some((image, mem, at, whole)) = hal::metal::backend::create_image_without_top(&d, drop)? else { return Ok(None) };
+        use std::sync::atomic::Ordering::Relaxed;
+        if TOP_OUT_STATS[0].fetch_add(1, Relaxed) == 0 {
+            crate::info!(
+                "images: textures of {MIP_DROP_MIN} texels or more a side made without their first {drop} level(s) (Texture Memory; the first: {}x{}x{} {:?}, {} of {} KiB)",
+                key.width,
+                key.height,
+                key.layers,
+                key.format,
+                at >> 10,
+                whole >> 10
+            );
+        }
+        TOP_OUT_STATS[1].fetch_add(at, Relaxed);
+        TOP_OUT_STATS[2].fetch_add(whole.saturating_sub(at), Relaxed);
+        super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("sparse mapping of a texture without its first levels {}x{} ({} KiB)", key.width, key.height, at >> 10));
+        Ok(Some((image, mem, at)))
     }
 
     fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
@@ -6080,7 +6178,7 @@ impl Images {
         // (GPU work writes a texture without its top level (`TOP_OUT`) there: these copies go to
         // the image as it is, the levels it holds; it is made again whole at its next use, whose
         // block copies then write that level too.)
-        let whole: Vec<ImageKey> = out.iter().filter(|c| c.mips.contains(&0) && top_out(&c.key)).map(|c| c.key).collect();
+        let whole: Vec<ImageKey> = out.iter().filter(|c| { let d = dropped(&c.key); d > 0 && c.mips.iter().any(|&m| (m as u32) < d) }).map(|c| c.key).collect();
         for c in &out {
             let parts = Self::block_copy_parts(c, self.map.get(&c.key).and_then(|i| i.layout));
             if let Some(i) = self.map.get_mut(&c.key) {
@@ -6094,7 +6192,7 @@ impl Images {
             }
         }
         for k in &whole {
-            self.make_whole(k);
+            self.make_whole(k, "a block copy reaches its dropped levels");
         }
         out
     }
@@ -6680,7 +6778,7 @@ impl Images {
         // A texture without its top level (`TOP_OUT`) that the GPU is to write: made again whole
         // below (its top level then uploaded too).
         if storage && top_out(&key) {
-            self.make_whole(&key);
+            self.make_whole(&key, "the GPU writes it");
         }
         let timed = || holds_on().then(std::time::Instant::now);
         if let Some((k, how)) = self.lookup(&key, storage) {
@@ -7192,13 +7290,25 @@ impl Images {
 
     /// A texture without its top level (`TOP_OUT`) dropped from the cache, to be made again whole
     /// at its next lookup (`KEEP_WHOLE`): the GPU is to write it.
-    fn make_whole(&mut self, k: &ImageKey) {
-        set_top_out(*k, false);
+    /// A texture without its top levels (`dropped`) that `t` names, read outside a sampler's
+    /// level-of-detail clamp (texel loads, gathers: `Output::lod_free`): made again whole, its
+    /// levels all uploaded at its next lookup.
+    pub fn whole_for_texels(&mut self, t: &Tsharp) {
+        let Some(key) = Self::key_of(t) else { return };
+        if let Some((k, _)) = self.lookup(&key, false) {
+            if dropped(&k) > 0 {
+                self.make_whole(&k, "texel loads or gathers read it");
+            }
+        }
+    }
+
+    fn make_whole(&mut self, k: &ImageKey, why: &str) {
+        set_top_out(*k, 0);
         KEEP_WHOLE.lock().get_or_insert_with(Default::default).insert(*k);
         if let Some((e, _, _)) = self.drop_image(k) {
             super::exec::bury_images(vec![e]);
             TOP_OUT_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            crate::info!("images: {:#x} {}x{} {:?} made again whole: the GPU writes it (issue #27's textures without their top level)", k.base, k.width, k.height, k.format);
+            crate::info!("images: {:#x} {}x{} {:?} made again whole: {why} (textures without their top levels)", k.base, k.width, k.height, k.format);
         }
     }
 
@@ -8818,8 +8928,8 @@ impl Images {
         // (A view of the top level alone of a texture made without it (`TOP_OUT`): made whole and
         // looked up again, as that level holds no memory and a least level of detail past a
         // view's last level is not allowed; the review of 2026-12-02.)
-        if !storage && t.base_level == 0 && t.last_level == 0 && top_out(&key) {
-            self.make_whole(&key);
+        if !storage && t.last_level < dropped(&key) {
+            self.make_whole(&key, "a view of its dropped levels alone");
             key = self.image_for(t, frame, storage)?;
         }
         let req = vk_format(t.format).unwrap();
@@ -8908,9 +9018,11 @@ impl Images {
         // (Clamped within the view's levels: a MIN_LOD past its last level would leave nothing.)
         // (A texture without its top level, `TOP_OUT`: sampled from the second level on, its
         // sizes and coordinates the title's: at least 1.0.)
-        let no_top = !storage && base_level == 0 && levels.saturating_sub(base_level) >= 2 && top_out(&img.key);
+        let gone = if storage { 0 } else { dropped(&img.key) };
+        let no_top = gone > base_level && levels > gone;
         let lod = (min_lod as f32 / 256.0).min((levels_avail - 1) as f32);
-        let lod = if no_top { lod.max(1.0) } else { lod };
+        // (A least level of detail is the image's level, not the view's: Vulkan's views.)
+        let lod = if no_top { lod.max(gone as f32) } else { lod };
         if min_lod != 0 {
             VIEW_MIN_LOD_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -8933,15 +9045,24 @@ impl Images {
             hal::B::create_view(img.image, &d).map_err(|e| format!("{e} ({vkey:?})"))?
         };
         img.views.insert(vkey, v);
+        if no_top && !hal::caps().view_min_lod {
+            VIEW_FLOOR.write().get_or_insert_with(Default::default).insert(v, (gone - base_level) as u8);
+        }
         Ok((v, img.image, img.used))
     }
 
     /// Sampler of an S#; `compare`: used by depth-compare instructions (the
     /// S# compare function applies only to those).
     pub fn sampler(&mut self, s: [u32; 4], compare_use: bool) -> Result<hal::Sampler, String> {
+        self.sampler_floored(s, compare_use, 0)
+    }
+
+    /// `sampler` whose least level of detail is at least `floor`: for views whose first `floor`
+    /// levels hold no memory (`view_floor`). Its key's top byte.
+    pub fn sampler_floored(&mut self, s: [u32; 4], compare_use: bool, floor: u8) -> Result<hal::Sampler, String> {
         // The PC filtering and the surfaces' extra level-of-detail bias below the title's own
         // render size (`sampler_key_extra`), read once: the key and the sampler agree.
-        let extra = sampler_key_extra();
+        let extra = sampler_key_extra() | (floor as u32) << 24;
         let aniso_pc = (extra & 0xff) as u8;
         let bias16 = ((extra >> 8) & 0xff) as u8 as i8 as i32;
         let key = (s, compare_use, extra);
@@ -9003,8 +9124,8 @@ impl Images {
                 7 => hal::CompareOp::Always,
                 _ => hal::CompareOp::Never,
             }),
-            min_lod,
-            max_lod: if mip == 0 { min_lod + 0.25 } else { max_lod.max(min_lod) },
+            min_lod: min_lod.max(floor as f32),
+            max_lod: if mip == 0 { min_lod.max(floor as f32) + 0.25 } else { max_lod.max(min_lod).max(floor as f32) },
             border,
         };
         let v = <hal::B as hal::Backend>::create_sampler(&desc)?;

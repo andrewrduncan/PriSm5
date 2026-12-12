@@ -3934,6 +3934,8 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
                     Err(e) => crate::warn!("translation store: {:?} shader {addr:#x} no longer translates ({e})", spec.stage),
                 }
             }
+            let mut o = o;
+            (o.sampler_images, o.lod_free) = translate::sampled_images(insts, plan);
             o
         }
         None => {
