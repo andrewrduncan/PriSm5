@@ -8207,6 +8207,14 @@ impl Images {
             }
             key
         };
+        if traced_image(k.base) {
+            // (Once a frame: the frames it is drawn into.)
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let f = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            if LAST.swap(f, std::sync::atomic::Ordering::Relaxed) != f {
+                trace_image_event(&k, format_args!("bound as a render target (surface {}x{} {:?})", s.width, s.height, s.format));
+            }
+        }
         let img = self.map.get_mut(&k).unwrap();
         if !img.gpu_written {
             crate::info!("images: {:#x} {}x{} {:?} becomes a render target", k.base, k.width, k.height, k.format);
