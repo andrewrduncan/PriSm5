@@ -188,6 +188,11 @@ sysv! {
         }
         sce(ENOENT)
     }
+    /// MapDirectMemory with a memory type (not used: direct memory keeps the type it was
+    /// allocated with).
+    fn sceKernelMapDirectMemory2(addr: *mut u64, len: u64, _mtype: i32, prot: i32, flags: i32, phys: i64, align: u64) -> i32 {
+        map_common(addr, len, prot, flags, VmaKind::Direct, phys as u64, align, "dmem")
+    }
     fn sceKernelMapDirectMemory(addr: *mut u64, len: u64, prot: i32, flags: i32, phys: i64, align: u64) -> i32 {
         map_common(addr, len, prot, flags, VmaKind::Direct, phys as u64, align, "dmem")
     }
@@ -323,7 +328,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
         sceKernelGetDirectMemorySize, sceKernelAllocateDirectMemory, sceKernelAllocateMainDirectMemory,
         sceKernelReleaseDirectMemory, sceKernelCheckedReleaseDirectMemory, sceKernelAvailableDirectMemorySize,
-        sceKernelGetDirectMemoryType, sceKernelMapDirectMemory, sceKernelMapNamedDirectMemory,
+        sceKernelGetDirectMemoryType, sceKernelMapDirectMemory, sceKernelMapDirectMemory2, sceKernelMapNamedDirectMemory,
         sceKernelMapFlexibleMemory, sceKernelMapNamedFlexibleMemory, sceKernelMapNamedSystemFlexibleMemory,
         sceKernelReleaseFlexibleMemory, sceKernelAvailableFlexibleMemorySize, sceKernelConfiguredFlexibleMemorySize, sceKernelMunmap, sceKernelMprotect,
         sceKernelMtypeprotect, sceKernelReserveVirtualRange, sceKernelSetVirtualRangeName, sceKernelClearVirtualRangeName,

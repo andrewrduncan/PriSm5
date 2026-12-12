@@ -865,3 +865,14 @@ pub fn register(r: &mut Registry) {
         sem_timedwait, sem_trywait, sem_post, sem_getvalue,
     ]);
 }
+
+/// scePthreadCondBroadcast for other modules (scePthreadCondSignalto).
+pub fn cond_broadcast(c: *mut u64) -> i32 {
+    match unsafe { cond_from(c) } {
+        Ok(c) => {
+            c.broadcast();
+            0
+        }
+        Err(e) => sce(e),
+    }
+}
