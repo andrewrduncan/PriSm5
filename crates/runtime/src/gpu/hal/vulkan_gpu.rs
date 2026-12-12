@@ -844,7 +844,14 @@ fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout
             2 if crate::gpu::vk::FILL_NON_SOLID.load(std::sync::atomic::Ordering::Relaxed) => vk::PolygonMode::POINT,
             _ => vk::PolygonMode::FILL,
         };
-        let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(b.depth_clamp).polygon_mode(polygon).line_width(1.0);
+        // (`viewport_clamp`: clamped to the viewport's range and clipped as well, through
+        // VK_EXT_depth_clip_enable; `depth_clamp`: clamped instead of clipped.)
+        let range_clamp = b.viewport_clamp && !b.depth_clamp && crate::gpu::vk::ctx().depth_clip_control;
+        let mut clip_state = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default().depth_clip_enable(true);
+        let mut rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(b.depth_clamp || range_clamp).polygon_mode(polygon).line_width(1.0);
+        if range_clamp {
+            rs = rs.push_next(&mut clip_state);
+        }
         let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let ds = vk::PipelineDepthStencilStateCreateInfo::default();
         let atts: Vec<vk::PipelineColorBlendAttachmentState> = b

@@ -73,6 +73,9 @@ pub struct Ctx {
     pub bary_gs: bool,
     /// `bary_gs` through generated tessellation stages instead of a geometry shader (Metal).
     pub bary_tess: bool,
+    /// VK_EXT_depth_clip_enable with its feature: pipelines clamp fragment depth to the
+    /// viewport's range while still clipping (`hal::GfxBuild::viewport_clamp`).
+    pub depth_clip_control: bool,
     /// VK_NV_shader_subgroup_partitioned enabled (`subgroup_partitioned`).
     pub partitioned: bool,
     /// VK_EXT_memory_budget enabled (`heap_report`).
@@ -1157,6 +1160,24 @@ fn init_inner() -> Result<(), String> {
             qci.iter().map(|q| format!("family {} count {}", q.queue_family_index, q.queue_count)).collect::<Vec<_>>().join(", "));
         crate::info!("Vulkan renderer paths: push descriptors; device-local images and FE2 sparse mirror; host imports feed mirror uploads. Descriptor buffer, host image copy and pageable device-local memory are not renderer paths on either platform.");
         let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
+        // VK_EXT_depth_clip_enable: depth clamped to the viewport's range with clipping still on,
+        // as the console's depth block does (`exec::draw::depth_mode_of`); without it a pipeline
+        // clamps only where the title turned z clipping off. `DS_VIEWPORT_CLAMP=0` leaves it
+        // off. (Before the compatibility identity: it changes the pipelines made.)
+        let depth_clip_control = std::env::var("DS_VIEWPORT_CLAMP").ok().as_deref() != Some("0")
+            && core.depth_clamp != 0
+            && dev_has(ash::ext::depth_clip_enable::NAME)
+            && {
+                let mut f = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+                instance.get_physical_device_features2(pdev, &mut f2);
+                f.depth_clip_enable != 0
+            };
+        let mut dce_f = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(true);
+        if depth_clip_control {
+            dexts.push(ash::ext::depth_clip_enable::NAME.as_ptr());
+        }
+        crate::info!("Vulkan depth clamped to the viewport range while clipping (VK_EXT_depth_clip_enable): {depth_clip_control}");
         // Value-only compatibility identity, before push_next links these feature structs.
         // Driver UUID/version alone does not distinguish enabled robustness/subgroup features.
         let mut binary_extensions: Vec<_> = dexts.iter().map(|&p| CStr::from_ptr(p).to_string_lossy().into_owned()).collect();
@@ -1244,6 +1265,9 @@ fn init_inner() -> Result<(), String> {
         }
         if eds {
             dci = dci.push_next(&mut eds_f);
+        }
+        if depth_clip_control {
+            dci = dci.push_next(&mut dce_f);
         }
         if has_stats {
             dci = dci.push_next(&mut stats_f);
@@ -1398,6 +1422,7 @@ fn init_inner() -> Result<(), String> {
             barycentric,
             bary_gs,
             bary_tess,
+            depth_clip_control,
             partitioned,
             memory_budget,
             subgroup_size,

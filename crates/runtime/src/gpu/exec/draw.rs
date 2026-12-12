@@ -1157,6 +1157,31 @@ pub(crate) fn depth_clamp_of(clip: u32) -> bool {
     clip & (3 << 26 | 1 << 16) != 0
 }
 
+/// `GfxKey::depth_clamp`: primitives are not clipped at the near and far planes (fragment
+/// depth clamped instead, `depth_clamp_of`).
+pub(crate) const DEPTH_NO_CLIP: u8 = 1;
+/// `GfxKey::depth_clamp`: primitives are clipped and fragment depth is also clamped to the
+/// viewport's depth range before the depth test.
+pub(crate) const DEPTH_RANGE_CLAMP: u8 = 2;
+
+/// The host's depth clipping and clamping (`GfxKey::depth_clamp`) for PA_CL_CLIP_CNTL `clip`
+/// and DB_RENDER_OVERRIDE `over`, on a host that can clamp without turning clipping off
+/// (`viewport_clamp`, `hal::Caps::viewport_clamp`). The console's depth block clamps every
+/// fragment's depth to the viewport's range (PA_SC_VPORT_ZMIN/ZMAX) unless
+/// DISABLE_VIEWPORT_CLAMP (bit 16) is set, whether or not primitives were clipped; a Vulkan
+/// pipeline clamps only with depth clamp on. Without the clamp, a surface drawn at the far
+/// plane (z == w, as sky domes are) can land a rounding step past 1.0 and fail a LEQUAL test
+/// against a depth cleared to 1.0, where the console clamps it to 1.0 and passes.
+pub(crate) fn depth_mode_of(clip: u32, over: u32, viewport_clamp: bool) -> u8 {
+    if depth_clamp_of(clip) {
+        DEPTH_NO_CLIP
+    } else if viewport_clamp && over & (1 << 16) == 0 {
+        DEPTH_RANGE_CLAMP
+    } else {
+        0
+    }
+}
+
 /// The host polygon fill mode (`hal::GfxBuild::fill`: 0 fill, 1 lines, 2 points) of
 /// PA_SU_SC_MODE_CNTL `mode`: with POLY_MODE (bits 3-4) set, triangles are drawn as the
 /// POLYMODE_FRONT_PTYPE (bits 5-7) or POLYMODE_BACK_PTYPE (bits 8-10) primitive (0 points,
@@ -1244,7 +1269,8 @@ struct GfxKey {
     masks: [u8; MAX_RT],
     depth: i32,
     topology_class: u8,
-    depth_clamp: bool,
+    /// `DEPTH_NO_CLIP` / `DEPTH_RANGE_CLAMP` (`depth_mode_of`).
+    depth_clamp: u8,
     fill: u8,
 }
 
@@ -1263,7 +1289,8 @@ pub(crate) struct GfxState {
     pub masks: [u8; MAX_RT],
     pub depth: i32,
     pub topology_class: u8,
-    pub depth_clamp: bool,
+    /// `DEPTH_NO_CLIP` / `DEPTH_RANGE_CLAMP` (`depth_mode_of`).
+    pub depth_clamp: u8,
     /// Polygon fill mode (`fill_of`).
     pub fill: u8,
 }
@@ -1350,6 +1377,8 @@ fn gfx_known(hkey: u64) -> bool {
 pub(crate) struct GfxRegs {
     cb_color_control: u32,
     clip: u32,
+    /// DB_RENDER_OVERRIDE.
+    db_override: u32,
     su_mode: u32,
     col_format: u32,
     target_mask: u32,
@@ -1376,6 +1405,7 @@ impl GfxRegs {
         GfxRegs {
             cb_color_control: ctx(0x28808),
             clip: ctx(0x28810),
+            db_override: ctx(0x2800C),
             su_mode: ctx(0x28814),
             col_format: ctx(0x28714),
             target_mask: ctx(0x28238) & ctx(0x2823C),
@@ -1483,7 +1513,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         masks,
         depth: depth.map(|d| d.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
         topology_class: class,
-        depth_clamp: depth_clamp_of(g.clip),
+        depth_clamp: depth_mode_of(g.clip, g.db_override, hal::caps().viewport_clamp),
         fill: if class == 2 { fill_of(g.su_mode) } else { 0 },
     };
     let push_mode = match ps {
@@ -1898,7 +1928,7 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
 /// descriptor layout if it fits, the backend's `build_compute`/`build_graphics`), through the pipeline cache
 /// file of `hkey`.
 /// Shader pairs graphics pipelines were created for (`GFX_REPEAT_PAIRS`).
-static GFX_PAIRS: parking_lot::Mutex<std::collections::BTreeSet<(u64, u64, Option<u32>, bool)>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+static GFX_PAIRS: parking_lot::Mutex<std::collections::BTreeSet<(u64, u64, Option<u32>, u8)>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
 /// Graphics pipelines created for a shader pair already seen with other
 /// render state, and their nanoseconds (status).
 pub static GFX_REPEAT_PAIRS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2071,7 +2101,8 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         push_constants,
         topology_class,
         patches: tess,
-        depth_clamp: key.depth_clamp,
+        depth_clamp: key.depth_clamp & DEPTH_NO_CLIP != 0,
+        viewport_clamp: key.depth_clamp & DEPTH_RANGE_CLAMP != 0,
         fill: key.fill,
         colors: &formats,
         blend: &blend,
@@ -3403,7 +3434,7 @@ impl Exec {
                     return Ok(false);
                 }
                 // Pipeline.
-                let depth_clamp = depth_clamp_of(clip);
+                let depth_clamp = depth_mode_of(clip, reg(0x2800C), hal::caps().viewport_clamp);
                 let key = GfxKey {
                     vs: vs.tr.key,
                     ps: ps.as_ref().map(|p| p.tr.key).unwrap_or(0),
@@ -5430,6 +5461,13 @@ mod window_tests {
         let r = [(0x28200, 10 | 20 << 16), (0x28204, tl(0, 0) | 1 << 31), (0x28208, tl(100, 100))];
         assert_eq!(scissor_of(&regs(&r), (1000, 1000)), (0, 0, 100, 100));
         assert!(depth_clamp_of(1 << 16) && depth_clamp_of(1 << 26) && !depth_clamp_of(DX));
+        // The console clamps fragment depth to the viewport's range unless DB_RENDER_OVERRIDE
+        // bit 16 says not to; z clipping off is clamping already; a host that cannot clamp
+        // while clipping keeps clipping only.
+        assert_eq!(depth_mode_of(DX, 0, true), DEPTH_RANGE_CLAMP);
+        assert_eq!(depth_mode_of(DX, 1 << 16, true), 0);
+        assert_eq!(depth_mode_of(DX | 1 << 27, 0, true), DEPTH_NO_CLIP);
+        assert_eq!(depth_mode_of(DX, 0, false), 0);
         // POLY_MODE off: filled; dual mode: the front type (lines), or the back's (points) when
         // front faces are culled; triangles as triangles: filled.
         assert_eq!(fill_of(1 << 5), 0);
