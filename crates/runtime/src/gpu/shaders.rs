@@ -4038,11 +4038,12 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     static STATS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let stats = *STATS.get_or_init(|| std::env::var("DS_TRANSLATE_STATS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
     if stats >= 2 {
-        if super::capture::save_program(addr).is_some() {
-            if let Some(dir) = crate::run_dir() {
-                let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
-                let _ = std::fs::write(dir.join("shaders").join(format!("{addr:012x}-{spec_hash:016x}.spv")), bytes);
-            }
+        // (The SPIR-V also for programs no shader object holds: run-dispatch tests.)
+        let _ = super::capture::save_program(addr);
+        if let Some(dir) = crate::run_dir() {
+            let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::create_dir_all(dir.join("shaders"));
+            let _ = std::fs::write(dir.join("shaders").join(format!("{addr:012x}-{spec_hash:016x}.spv")), bytes);
         }
     }
     // (A program's further specs: which fields split its pipelines.)
