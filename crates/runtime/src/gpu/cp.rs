@@ -6893,6 +6893,9 @@ impl Cp {
             // after earlier work: GPU work is already ordered by barriers, so
             // only a following CP memory write has to wait (see `fence`).
             op::EVENT_WRITE | op::ACQUIRE_MEM => {
+                if opcode == op::EVENT_WRITE && p(0) & 0x3F == ZPASS_DONE && n >= 3 {
+                    zpass_dump(addr64(p(1) & !7, p(2)));
+                }
                 self.fence_pending = true;
                 self.fence_kind = if opcode == op::ACQUIRE_MEM { 64 } else { (p(0) & 0x3F) as u8 };
                 if let Some(e) = self.exec.as_mut() {
@@ -6907,12 +6910,17 @@ impl Cp {
                 let base = addr64(p(1), p(2));
                 if p(0) == 2 { self.dispatch_indirect_base = base } else { self.draw_indirect_base = base }
             }
+            _ if h & 1 != 0 && matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO | op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && matches!(self.pred_value(), Some((false, _))) => {
+                // Predicated and the predicate says skip (SET_PREDICATION; occlusion results
+                // from `zpass_dump` always read visible, so only memory predicates skip).
+                PRED_SKIPS.fetch_add(1, Ordering::Relaxed);
+                self.note("a predicated draw or dispatch skipped");
+            }
             op::SET_PREDICATION => {
                 let ctl = p(0);
                 let pop = (ctl >> 16) & 7;
                 let addr = addr64(p(1), p(2));
                 self.pred = (pop != 0).then_some(Pred { op: pop, cond: (ctl >> 8) & 1, addr, count: if n >= 4 { p(3) } else { 0 } });
-                self.note("SET_PREDICATION recorded but not applied");
                 if super::capture::capturing() {
                     let what = self.pred_value().map(|(d, w)| format!("{w} -> {}", if d { "draw" } else { "skip" })).unwrap_or_else(|| "clear".into());
                     super::capture::packet(self, &format!("SET_PREDICATION op {pop} cond {} wait {} addr {addr:#x} count {}: {what}", (ctl >> 8) & 1, (ctl >> 12) & 1, if n >= 4 { p(3) } else { 0 }));
@@ -8370,6 +8378,28 @@ impl Cp {
         }
         Flow::Next
     }
+}
+
+/// EVENT_WRITE event type ZPASS_DONE: the render backends store their occlusion counters.
+const ZPASS_DONE: u32 = 0x15;
+
+/// Draws and dispatches predication skipped.
+static PRED_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// An occlusion-counter dump (ZPASS_DONE) at `a`: each of 16 render backends' 64-bit counter
+/// (bit 63 valid) at 16-byte steps. The samples drawn are not counted; the counter only grows
+/// (by a large step per dump), so every begin/end pair reads "visible": queries never hide
+/// geometry, and predication on them always draws.
+fn zpass_dump(a: u64) {
+    static COUNT: AtomicU64 = AtomicU64::new(1 << 20);
+    if !valid(a, 16 * 16) {
+        return;
+    }
+    let v = COUNT.fetch_add(1 << 20, Ordering::Relaxed) | 1 << 63;
+    for rb in 0..16u64 {
+        unsafe { ((a + 16 * rb) as *mut u64).write_unaligned(v) };
+    }
+    super::replay::note_cp_write(a, 16 * 16);
 }
 
 enum Flow {
