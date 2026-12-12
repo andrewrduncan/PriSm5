@@ -3648,8 +3648,10 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     let c4_ms = t_c4.elapsed().as_secs_f64() * 1e3;
     // GPU detiling for textures of at least `tune gpu_detile` MiB.
     // (Not for layouts the host holds rotated: `HostLayout::rotate`, converted on the CPU.)
+    // (Not for layouts without a swizzle pattern: linear rows, copied on the CPU.)
     let gpu = allow_gpu
         && host_bits_same(t.format)
+        && tiling::pattern(lay.sw, lay.elem_log2).is_some()
         && match super::tune::gpu_detile() {
             0 => false,
             n => size >= n << 20,
@@ -4247,7 +4249,7 @@ fn reupload_on_cpu(key: &ImageKey, t: &Tsharp) -> bool {
     let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { return false };
     match super::tune::gpu_detile() {
         0 => true,
-        n => lay.size(key.layers) < n << 20,
+        n => lay.size(key.layers) < n << 20 || tiling::pattern(lay.sw, lay.elem_log2).is_none(),
     }
 }
 
@@ -5985,9 +5987,9 @@ impl Images {
         Ok((t.base, size))
     }
 
-    /// Uploads a 3D texture (thick standard swizzle, every mip).
+    /// Uploads a 3D texture (thick standard swizzle or linear, every mip).
     fn upload_3d(&mut self, image: hal::Image, key: ImageKey, t: &Tsharp, first: bool) -> Result<(u64, u64), String> {
-        if !tiling::is_thick_3d(t.sw_mode) || is_block(t.format) {
+        if !(tiling::is_thick_3d(t.sw_mode) || t.sw_mode == 0) || is_block(t.format) {
             return Err(format!("3D texture layout not implemented (swizzle mode {}, {} mips)", t.sw_mode, key.levels));
         }
         let el = elem_log2(t.format).ok_or("unknown element size")?;

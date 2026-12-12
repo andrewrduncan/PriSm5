@@ -674,10 +674,19 @@ pub fn decode_program(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
     let mut out: Vec<Inst> = Vec::new();
     let mut i = 0usize;
     let mut max_target = 0usize;
+    // The last unconditional jump (s_branch, s_setpc_b64) that no earlier branch passes: the
+    // words after it are reachable only through a computed jump (a swappc callee, a jump
+    // table), so a word that does not decode after it is the program's data (its metadata
+    // block, constants), which can decode as valid instructions for a while first ("sl00..."
+    // after a returning s_setpc, 0x5007d1700 in Astro Bot). The program ends at that jump.
+    let mut data_from: Option<usize> = None;
     while i < code.len() {
         let inst = match decode(code, i) {
             Ok(inst) => inst,
-            Err(_) if i > max_target && out.last().is_some_and(|l| matches!(l.name(), Some("s_branch" | "s_setpc_b64"))) => break,
+            Err(_) if data_from.is_some() => {
+                out.truncate(data_from.unwrap_or(0));
+                break;
+            }
             Err(e) => return Err(e),
         };
         i += inst.len as usize;
@@ -692,7 +701,11 @@ pub fn decode_program(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
             max_target = max_target.max(t);
         }
         let end = inst.enc == Enc::Sopp && matches!(name, Some("s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end"));
+        let jump = matches!(name, Some("s_branch" | "s_setpc_b64"));
         out.push(inst);
+        if jump && i > max_target {
+            data_from = Some(out.len());
+        }
         if end && i > max_target {
             break;
         }
@@ -979,5 +992,12 @@ mod name_tests {
         assert_eq!(p.len(), 1);
         // Data inside the branch range is still an error.
         assert!(decode_program(&[0xBF82_0001, 0xFFFF_FFFF, 0xBF81_0000]).is_err());
+        // Data that decodes as instructions for a while after the return (Astro Bot's
+        // 0x5007d1700: s_setpc_b64 s[6:7], then its "sl00" metadata block; 0xC198FBEE does
+        // not decode): the program ends at the return.
+        let words = [0xBF8C_C07F, 0xBE80_2006, 0x3030_6C73, 0x0000_0048, 0x0000_0061, 0xC198_FBEE, 0x0000_000B];
+        let p = decode_program(&words).unwrap();
+        let names: Vec<_> = p.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names, ["s_waitcnt", "s_setpc_b64"]);
     }
 }
