@@ -167,6 +167,14 @@ pub fn graphics_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("As Original"), s("8x Anisotropic"), s("16x Anisotropic")], 0),
         },
         Item {
+            id: s("TextureMemory"),
+            label: s("Texture Memory"),
+            // (`gpu::images::MIP_DROP`: large textures made without their first one or two
+            // levels, which then never draw sharper than the next. Textures loaded after a change.)
+            tooltip: s("Less memory for large textures, for computers with 16 GB of memory. Reduced (about 1.6 GB less) and Low (about 2 GB less) draw them a little softer up close and cost up to about 1 fps. Applies to textures loaded from now on."),
+            kind: ItemKind::Choice(vec![s("Full"), s("Reduced"), s("Low")], 0),
+        },
+        Item {
             id: s("Sharpness"),
             label: s("Sharpening"),
             tooltip: s("Sharpens the image. Off is the original."),
@@ -249,7 +257,7 @@ pub fn graphics_items() -> Vec<Item> {
 /// the upscaler and its mode, sharpening). The game's own settings and the key and button
 /// bindings are not in it. `panel_items` takes these from the catalog and keeps those this
 /// platform has (`panel_offers`).
-pub const PANEL_IDS: [&str; 9] = ["FrameRateLimit", "RenderScale", "WindowMode", "Monitor", "Resolution", "RefreshRate", "AntiAliasing", "UpscaleMode", "Sharpness"];
+pub const PANEL_IDS: [&str; 10] = ["FrameRateLimit", "RenderScale", "WindowMode", "Monitor", "Resolution", "RefreshRate", "AntiAliasing", "UpscaleMode", "Sharpness", "TextureMemory"];
 
 /// The platforms the panel tells apart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -398,6 +406,8 @@ pub fn apply() {
         _ => 0,
     };
     crate::gpu::images::ANISO.store(aniso, std::sync::atomic::Ordering::Relaxed);
+    // Texture Memory: Full, Reduced (large textures without their first level), Low (two).
+    crate::gpu::images::MIP_DROP.store(get("TextureMemory").unwrap_or(0).min(2), std::sync::atomic::Ordering::Relaxed);
     // Sharpening: the presenter's pass (amount x2: 1.00 moves a pixel twice its difference
     // from its neighbours' mean, within their range).
     let sharpen = SHARPNESS.get(get("Sharpness").unwrap_or(0) as usize).copied().unwrap_or(0.0);

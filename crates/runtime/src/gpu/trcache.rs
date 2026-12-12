@@ -438,6 +438,9 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         in_mask,
         bary_gs,
         guest_reads,
+        // (Not stored: from the code and its plan at the load, `shaders::translate_kept`.)
+        sampler_images: Vec::new(),
+        lod_free: 0,
     })
 }
 
@@ -467,6 +470,8 @@ mod tests {
             in_mask: 0b1011,
             bary_gs: Some(rdna::translate::gs::BaryIo { per_vertex: vec![(1, [4, 5])], bary: [6, 7] }),
             guest_reads: true,
+            sampler_images: Vec::new(),
+            lod_free: 0,
         };
         let b = encode(&o, 0x1234, 0x5678);
         let d = decode(&b, 0x1234, 0x5678).expect("decodes");
