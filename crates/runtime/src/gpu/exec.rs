@@ -1851,6 +1851,29 @@ fn start_gds_poll(p: *mut u8) {
     });
 }
 
+/// Device-memory LDS (`rdna::translate::BindingKind::LdsSlices`), made when a program first needs
+/// it: the slot bitmap zeroed (every slot free), the slices as they come.
+fn lds_slices() -> hal::Buffer {
+    static SLICES: std::sync::OnceLock<hal::Buffer> = std::sync::OnceLock::new();
+    *SLICES.get_or_init(|| {
+        let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST;
+        let (buf, _) = hal::device_buffer(rdna::translate::LDS_SLICES_BYTES, usage).expect("LDS slices buffer");
+        let pool = hal::create_cmd_pool(hal::Queue::Main, false).expect("pool");
+        let cmd = hal::allocate_cmds(pool, 1).expect("cmd")[0];
+        let fence = hal::create_fence(false).expect("fence");
+        hal::begin(cmd, true).ok();
+        hal::Cmd::raw(cmd).fill_buffer(buf, 0, rdna::translate::LDS_SLOT_HEADER as u64 * 4, 0);
+        hal::end(cmd).ok();
+        if hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() {
+            hal::wait_fence_done(fence, u64::MAX).ok();
+        }
+        hal::destroy_fence(fence);
+        hal::destroy_cmd_pool(pool);
+        crate::info!("device-memory LDS: {} slots of {} KiB", rdna::translate::LDS_SLOTS, rdna::translate::LDS_SLICE_DWORDS / 256);
+        buf
+    })
+}
+
 fn fixed() -> &'static Fixed {
     FIXED.get_or_init(|| {
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
@@ -5082,7 +5105,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
 
 fn descriptor_type(k: BindingKind) -> hal::DescKind {
     match k {
-        BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Address(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => hal::DescKind::StorageBuffer,
+        BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Address(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks | BindingKind::LdsSlices => hal::DescKind::StorageBuffer,
         BindingKind::SgprUniform => hal::DescKind::UniformBuffer,
         BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::ImageArray(_) => hal::DescKind::SampledImage,
         BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) => hal::DescKind::StorageImage,
@@ -21363,6 +21386,7 @@ impl Exec {
                         bound.gds = true;
                         bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.gds, offset: 0, range: rdna::translate::GDS_BYTES as u64 }))
                     }
+                    BindingKind::LdsSlices => bound.bufs.push((b.binding, hal::BufferRange { buffer: lds_slices(), offset: 0, range: rdna::translate::LDS_SLICES_BYTES })),
                     BindingKind::Debug => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.debug, offset: 0, range: rdna::translate::DUMP_DWORDS as u64 * 4 })),
                     BindingKind::Watchdog => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.watchdog, offset: 0, range: rdna::translate::WATCHDOG_DWORDS as u64 * 4 })),
                     BindingKind::LodStats => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.lodstats, offset: 0, range: super::lodstats::SLOT_BYTES })),

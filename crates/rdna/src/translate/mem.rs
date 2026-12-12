@@ -170,7 +170,12 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, km))?);
             }
             let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * 128;
-            if lds_dwords > 0 {
+            if lds_dwords > 0 && tr.spec.lds_device {
+                if lds_dwords > super::LDS_SLICE_DWORDS {
+                    tr.warn(format!("LDS of {lds_dwords} dwords: slices hold {}", super::LDS_SLICE_DWORDS));
+                }
+                super::lds_device_setup(tr, idx, w)?;
+            } else if lds_dwords > 0 {
                 let n = lds_dwords.min(12288);
                 if n < lds_dwords {
                     tr.warn(format!("LDS of {lds_dwords} dwords clamped to {n}"));
@@ -1952,8 +1957,8 @@ fn buffer_load_lds(tr: &mut T, ins: &Inst) -> R<()> {
     let a = e(tr.b.i_add(u, None, a, t))?;
     let two = tr.u(2);
     let i = e(tr.b.shift_right_logical(u, None, a, two))?;
-    let p_wg = tr.b.type_pointer(None, StorageClass::Workgroup, u);
-    let p = e(tr.b.access_chain(p_wg, None, lds, [i]))?;
+    let _ = lds;
+    let p = tr.lds_ptr(i)?;
     let act = tr.active()?;
     tr.guarded(act, &mut |tr| ok(tr.b.store(p, val, None, [])))
 }
@@ -4602,9 +4607,10 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         addr = e(tr.b.i_add(u, None, m0, t))?;
     }
     let two = tr.u(2);
+    let _ = (p_wg, lds);
     let elem = |tr: &mut T, byte: Word| -> R<Word> {
         let i = e(tr.b.shift_right_logical(u, None, byte, two))?;
-        e(tr.b.access_chain(p_wg, None, lds, [i]))
+        tr.lds_ptr(i)
     };
     let add = |tr: &mut T, a: Word, k: u32| -> R<Word> {
         let kk = tr.u(k);
