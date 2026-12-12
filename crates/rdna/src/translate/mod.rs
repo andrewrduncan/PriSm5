@@ -7553,6 +7553,31 @@ mod tests {
         gaps_dump("f16.spv", &out);
     }
 
+    /// v_fma_mix_f32 v21, 1.0, v14, -v10 op_sel:[0,1,1] op_sel_hi:[1,1,1] (Astro Bot's terrain
+    /// splat weights, P10 - P0 of f16 halves): the f16 source 1.0 is the constant 1.0, not the
+    /// low half (0) of its f32 encoding.
+    #[test]
+    fn fma_mix_inline_constant_is_f16_value() {
+        let words = [0xcc20_7015, 0x9c2a_1cf2, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        let sp = &out.spirv;
+        let (mut i, mut one, mut fma_a) = (5, None, Vec::new());
+        while i < sp.len() {
+            let (op, n) = (sp[i] & 0xFFFF, (sp[i] >> 16) as usize);
+            // OpConstant %float 1.0 / OpExtInst %float GLSL.std.450 Fma a b c
+            if op == 43 && n == 4 && sp[i + 3] == 1.0f32.to_bits() {
+                one.get_or_insert(sp[i + 2]);
+            }
+            if op == 12 && sp[i + 4] == 50 {
+                fma_a.push(sp[i + 5]);
+            }
+            i += n;
+        }
+        assert!(one.is_some_and(|c| fma_a.contains(&c)), "Fma operands {fma_a:?}, 1.0 = {one:?}");
+    }
+
     /// f16 and packed f16 arithmetic translate without "unsupported" warnings.
     #[test]
     fn f16_and_packed_f16_arithmetic_translate() {

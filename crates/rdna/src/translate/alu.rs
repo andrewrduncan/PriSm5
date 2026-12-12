@@ -1269,6 +1269,14 @@ fn fsrc16(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
     Ok(x)
 }
 
+/// The value of inline float constant operand `op` (240-248: 0.5, -0.5, 1.0, -1.0, 2.0,
+/// -2.0, 4.0, -4.0, 1/(2*pi)) where an instruction reads it as f16: the constant itself, not
+/// a half of its f32 encoding (VOP3P mix and packed sources).
+pub(crate) fn mix_half_const(op: u16) -> Option<f32> {
+    const C: [f32; 9] = [0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 0.159_154_94];
+    (240..=248).contains(&op).then(|| C[(op - 240) as usize])
+}
+
 /// Packed-math source `k`'s low or high f16 half as f32: the half op_sel (low result) or
 /// op_sel_hi (high result) picks (VOP3P; VOP2 takes each source's matching half), negated by
 /// neg / neg_hi. An inline constant is its f16 value in both halves.
@@ -2339,8 +2347,17 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             // picks the half); neg_hi acts as abs.
             let mut s = [0; 3];
             for (k, sk) in s.iter_mut().enumerate() {
-                let raw = tr.operand(ins, v.src[k])?;
-                let mut x = if v.opsel_hi >> k & 1 != 0 { half_to_f(tr, raw, v.opsel >> k & 1 != 0)? } else { tr.to_f(raw)? };
+                let f16_src = v.opsel_hi >> k & 1 != 0;
+                let mut x = match mix_half_const(v.src[k]) {
+                    // An inline float constant in an f16 source is its f16 value (the low
+                    // half of the f32 encoding is 0: 1.0 read as 0.0 made the terrain's
+                    // splat weights P0 * (1 - i - j), faceted per triangle).
+                    Some(c) if f16_src => tr.f(c),
+                    _ => {
+                        let raw = tr.operand(ins, v.src[k])?;
+                        if f16_src { half_to_f(tr, raw, v.opsel >> k & 1 != 0)? } else { tr.to_f(raw)? }
+                    }
+                };
                 if v.neg_hi >> k & 1 != 0 {
                     x = tr.glsl1(f, GLOp::FAbs, x)?;
                 }
