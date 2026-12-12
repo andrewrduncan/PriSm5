@@ -186,6 +186,14 @@ pub fn save_program(a: u64) -> Option<std::path::PathBuf> {
 
 /// Saves `n` guest bytes at `a` as `buffers/<address>.bin` in the run folder,
 /// once per address (`DS_CAPTURE_BUFFERS`).
+/// `DS_CAPTURE_INDICES=1`: a captured indexed draw's indices (`buffers/<addr>.bin`).
+pub fn save_indices(a: u64, n: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS_CAPTURE_INDICES").ok().as_deref() == Some("1")) && n > 0 && n <= 1 << 24 {
+        let _ = save_buffer(a, n);
+    }
+}
+
 fn save_buffer(a: u64, n: u64) -> Option<std::path::PathBuf> {
     static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
     if !SAVED.lock().get_or_insert_with(Default::default).insert(a) || !crate::gpu::cp::guest_readable(a, n) {
@@ -340,6 +348,16 @@ pub fn set_draw_ps(list: Vec<u64>) {
 }
 
 fn ps_listed(cp: &Cp) -> bool {
+    // `DS_CAPTURE_PS=<hex>[,<hex>...]`: the same list from the start (batch runs).
+    static ENV: std::sync::Once = std::sync::Once::new();
+    ENV.call_once(|| {
+        if let Ok(v) = std::env::var("DS_CAPTURE_PS") {
+            let l: Vec<u64> = v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect();
+            if !l.is_empty() && DRAW_PS.lock().is_none() {
+                set_draw_ps(l);
+            }
+        }
+    });
     DRAW_PS.lock().as_ref().is_some_and(|l| l.contains(&super::shaders::ps_addr(cp)))
 }
 
@@ -688,6 +706,28 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
                     Some((x, y, None, a)) => format!("{ch}; z({x},{y}) {a}"),
                     _ => ch,
                 };
+                // 32-bit depth: how many texels hold exactly 1.0 (a cleared far plane), the
+                // range, and the top-middle texel's bits; with DS_CAPTURE_DRAWS_PNG the raw
+                // floats as draws/<event>_<base>_depth.f32.
+                let ch = if texel == 4 {
+                    let zs = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    let (mut ones, mut lo, mut hi) = (0usize, f32::INFINITY, f32::NEG_INFINITY);
+                    for z in zs {
+                        ones += (z == 1.0) as usize;
+                        lo = lo.min(z);
+                        hi = hi.max(z);
+                    }
+                    let o = (d.width as usize / 2) * 4 + (d.height as usize / 10) * d.width as usize * 4;
+                    let top = raw.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0);
+                    if std::env::var("DS_CAPTURE_DRAWS_PNG").ok().as_deref() == Some("1") {
+                        if let Some(dir) = crate::run_dir().map(|r| r.join("draws")) {
+                            let _ = std::fs::write(dir.join(format!("{event:04}_{:010x}_depth.f32", d.base)), &raw);
+                        }
+                    }
+                    format!("{ch}; z == 1.0 at {ones} px, z {lo}..{hi}, top-middle {top:#010x}")
+                } else {
+                    ch
+                };
                 out.push(format!("depth {ch}"));
             }
             Err(e) => out.push(format!("depth dump failed: {e}")),
@@ -902,12 +942,12 @@ pub fn draw(cp: &Cp, what: &str) {
     let _ = writeln!(
         s,
         "    viewport scale ({}, {}, {}) offset ({}, {}, {}) scissor {:#x}..{:#x} col_format {:#x} shader_mask {:#x} cb_control {:#x} blend0 {:#x} ps_input {:#x}/{:#x}",
-        f(ctx(0x2843C)),
-        f(ctx(0x28444)),
-        f(ctx(0x2844C)),
-        f(ctx(0x28440)),
-        f(ctx(0x28448)),
-        f(ctx(0x28450)),
+        f(0x2843C),
+        f(0x28444),
+        f(0x2844C),
+        f(0x28440),
+        f(0x28448),
+        f(0x28450),
         ctx(0x28204),
         ctx(0x28208),
         ctx(0x28714),
@@ -936,8 +976,8 @@ pub fn draw(cp: &Cp, what: &str) {
         ctx(0x28244),
         ctx(0x28250),
         ctx(0x28254),
-        f(ctx(0x282D0)),
-        f(ctx(0x282D4)),
+        f(0x282D0),
+        f(0x282D4),
         ctx(0x28000),
         ctx(0x2880C),
         ctx(0x28B70),
@@ -948,15 +988,15 @@ pub fn draw(cp: &Cp, what: &str) {
         ((ctx(0x28048) as u64) << 8) | ((ctx(0x28068) as u64 & 0xFF) << 40),
         ctx(0x28044),
         blends.join(" "),
-        f(ctx(0x28414)),
-        f(ctx(0x28418)),
-        f(ctx(0x2841C)),
-        f(ctx(0x28420)),
+        f(0x28414),
+        f(0x28418),
+        f(0x2841C),
+        f(0x28420),
         cp.reg(Space::Uc, 0x243),
         cp.num_instances(),
         ctx(0x28A94),
-        f(ctx(0x28BE8)),
-        f(ctx(0x28BF0))
+        f(0x28BE8),
+        f(0x28BF0)
     );
     c.text.push_str(&s);
 }

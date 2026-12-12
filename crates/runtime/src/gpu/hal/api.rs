@@ -178,6 +178,9 @@ pub struct Caps {
     /// The most workgroup (threadgroup) memory a compute program declares, bytes: programs
     /// whose LDS is over it hold LDS in device memory (`rdna::translate::Spec::lds_device`).
     pub max_workgroup_bytes: u64,
+    /// Pipelines clamp fragment depth to the viewport's range while still clipping at the near
+    /// and far planes (`GfxBuild::viewport_clamp`; Vulkan: VK_EXT_depth_clip_enable).
+    pub viewport_clamp: bool,
 }
 
 /// How shaders are translated for the device (chosen when it opened; readable before that, as

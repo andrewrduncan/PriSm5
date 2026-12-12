@@ -1501,7 +1501,7 @@ fn format_gfx(r: &GfxRecipe) -> String {
         join(st.masks.iter().map(|m| m.to_string()).collect()),
         st.depth,
         st.topology_class,
-        st.depth_clamp as u8,
+        st.depth_clamp,
         st.fill
     )
 }
@@ -1521,7 +1521,8 @@ fn parse_gfx(text: &str) -> Option<GfxRecipe> {
     let masks: Vec<u8> = it.next()?.split('/').map(|x| x.parse().ok()).collect::<Option<Vec<u8>>>()?;
     let depth = it.next()?.parse().ok()?;
     let topology_class = it.next()?.parse().ok()?;
-    let depth_clamp = it.next()? == "1";
+    // (`exec::draw::depth_mode_of` bits; recipes written before the viewport clamp hold 0 or 1.)
+    let depth_clamp = it.next()?.parse().ok()?;
     // (Recipes written before the fill mode was kept: filled.)
     let fill = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let state = super::exec::GfxState { rect, colors: colors.try_into().ok()?, blend: blend.try_into().ok()?, masks: masks.try_into().ok()?, depth, topology_class, depth_clamp, fill };
@@ -1777,7 +1778,7 @@ mod tests {
             vs_seen: stage(false),
             ps: 0x2222,
             ps_seen: Some(stage(true)),
-            state: super::super::exec::GfxState { rect: true, colors: [44, 37, 0, 0, 0, 0, 0, 0], blend: [0x4000_0123, 0, 0, 0, 0, 0, 0, 0], masks: [15, 7, 0, 0, 0, 0, 0, 0], depth: 130, topology_class: 2, depth_clamp: true, fill: 1 },
+            state: super::super::exec::GfxState { rect: true, colors: [44, 37, 0, 0, 0, 0, 0, 0], blend: [0x4000_0123, 0, 0, 0, 0, 0, 0, 0], masks: [15, 7, 0, 0, 0, 0, 0, 0], depth: 130, topology_class: 2, depth_clamp: 1, fill: 1 },
         };
         let line = format_gfx(&r);
         let back = parse_gfx(line.trim_end().strip_prefix("G ").unwrap()).unwrap();

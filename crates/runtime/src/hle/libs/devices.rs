@@ -277,7 +277,7 @@ fn touch_of(buttons: u32) -> [u8; 24] {
 fn read_pad() -> PadData {
     let mut d: PadData = unsafe { std::mem::zeroed() };
     let st = crate::input::pad_state();
-    d.buttons = st.buttons & !crate::input::TOUCH_SIDES;
+    d.buttons = st.buttons & !(crate::input::TOUCH_SIDES | crate::input::SHAKE);
     d.touch = touch_of(st.buttons);
     d.lx = st.lx;
     d.ly = st.ly;
@@ -286,12 +286,22 @@ fn read_pad() -> PadData {
     d.l2 = st.l2;
     d.r2 = st.r2;
     d.orientation = [0.0, 0.0, 0.0, 1.0];
-    // In g, as the pad reports it (resting flat: 1 g up).
-    d.acceleration = [0.0, 1.0, 0.0];
+    d.timestamp = crate::hle::kernel::time::process_time_us();
+    (d.acceleration, d.angular_velocity) = motion_of(st.buttons & crate::input::SHAKE != 0, d.timestamp);
     d.connected = 1;
     d.connected_count = 1;
-    d.timestamp = crate::hle::kernel::time::process_time_us();
     d
+}
+
+/// The motion sensors' acceleration (in g, as the pad reports it) and angular velocity (radians a
+/// second) at `t_us`: resting flat (1 g up, still), or shaken (`input::SHAKE`): a side to side
+/// swing of 2.5 g at 6 Hz with the matching twist, as a hand shakes a DualSense.
+fn motion_of(shake: bool, t_us: u64) -> ([f32; 3], [f32; 3]) {
+    if !shake {
+        return ([0.0, 1.0, 0.0], [0.0; 3]);
+    }
+    let s = (t_us as f64 * 1e-6 * 6.0 * std::f64::consts::TAU).sin() as f32;
+    ([2.5 * s, 1.0, 0.0], [0.0, 0.0, 6.0 * s])
 }
 
 sysv! {
@@ -463,4 +473,19 @@ pub fn register(r: &mut Registry) {
         sceVoiceConnectIPortToOPort, sceVoiceDisconnectIPortFromOPort, sceVoiceGetPortInfo, sceVoiceReadFromOPort,
         sceVoiceWriteToIPort,
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::motion_of;
+
+    #[test]
+    fn a_shaken_pad_swings_and_a_resting_one_reads_one_g_up() {
+        assert_eq!(motion_of(false, 123_456), ([0.0, 1.0, 0.0], [0.0; 3]));
+        // A quarter of a 6 Hz period in: the swing's peak, 2.5 g to the side.
+        let (a, w) = motion_of(true, 1_000_000 / 24);
+        assert!((a[0] - 2.5).abs() < 1e-3 && a[1] == 1.0 && (w[2] - 6.0).abs() < 1e-3);
+        // Three quarters in: the other way.
+        assert!((motion_of(true, 3 * 1_000_000 / 24).0[0] + 2.5).abs() < 1e-3);
+    }
 }

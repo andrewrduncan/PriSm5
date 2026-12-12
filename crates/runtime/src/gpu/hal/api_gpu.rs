@@ -354,7 +354,12 @@ pub struct GfxBuild<'a> {
     pub topology_class: Topology,
     /// Three-control-point patches (tessellation stages).
     pub patches: bool,
+    /// No clipping at the near and far planes: fragment depth is clamped to the viewport's
+    /// range instead.
     pub depth_clamp: bool,
+    /// Clipping at the near and far planes, and fragment depth clamped to the viewport's range
+    /// as well (the console's depth block does both; `Caps::viewport_clamp`, else ignored).
+    pub viewport_clamp: bool,
     /// Triangles filled (0), as lines (1) or as points (2) (PA_SU_SC_MODE_CNTL POLY_MODE).
     pub fill: u8,
     pub colors: &'a [Format],

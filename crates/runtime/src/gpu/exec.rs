@@ -1369,6 +1369,24 @@ fn note_submit_hazards(name: &str, ups: &[(u64, u64)]) {
 /// A/B at the vista: x1.001 (level).
 const TINY_SNAP_BYTES: u64 = 256;
 
+/// Read-only buffer bindings (V#) of at most this many bytes that would be copied at their
+/// batch's start (`Exec::pre_copy`) are copied from guest memory when the command is recorded
+/// instead (`snapshot_as`, reused within the batch). The command processor signals the title's
+/// labels as it records, so the title's CPU may write its next frame's constants into the same
+/// per-frame memory before the batch executes: the batch-start copy then held the next frame's
+/// camera or the zeros of the reset allocator (race checks: 576-byte camera constants changed
+/// between recording and the end of their batch, "no CP or GPU write found"; the sky dome's
+/// vertices all at the origin). The title's large per-frame constants (17,904 bytes: the sky's
+/// atmosphere parameters) are among them; 64 KiB as data loads' snapshots (`snapshot_exact`).
+/// `DS_CPU_SNAP=0` turns it off.
+const CPU_SNAP_BYTES: u64 = 65536;
+
+/// A binding `cpu_snap` takes: a sized buffer of at most `CPU_SNAP_BYTES` (`DS_CPU_SNAP=0`: none).
+fn cpu_snap_fits(size: u64, buffer: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    buffer && size > 0 && size <= CPU_SNAP_BYTES && *ON.get_or_init(|| std::env::var("DS_CPU_SNAP").ok().as_deref() != Some("0"))
+}
+
 /// The title's immediate-mode vertex program (code hash): the engine's 2D primitives,
 /// positions already in clip space (w 1) and a colour per vertex, ~106 non-indexed draws of 4-6
 /// vertices a frame (HUD and overlay quads). The CPU writes their vertices into a block of a
@@ -7747,6 +7765,20 @@ pub const MAX_SLOTS: usize = 8;
 /// Graphics can opt into the same depth its held recording already supports.
 fn rotation_limit(name: &str) -> usize {
     if name == "gpu-gfx" { HELD_SLOTS } else { MAX_SLOTS }
+}
+
+#[cfg(test)]
+#[test]
+fn small_buffers_are_snapshotted_when_recorded() {
+    // A 576-byte camera constant buffer and the 17,904-byte per-frame constants are taken when
+    // recorded, not at their batch's start.
+    assert!(cpu_snap_fits(576, true));
+    assert!(cpu_snap_fits(1119 * 16, true));
+    assert!(cpu_snap_fits(CPU_SNAP_BYTES, true));
+    assert!(!cpu_snap_fits(CPU_SNAP_BYTES + 16, true));
+    // Pointers (unsized or data loads) and empty bindings keep their own placement.
+    assert!(!cpu_snap_fits(576, false));
+    assert!(!cpu_snap_fits(0, true));
 }
 
 #[cfg(test)]
@@ -21229,6 +21261,15 @@ impl Exec {
                         BindClock::mark(&mut clk, 4);
                         // Other read-only buffers: a copy made at the batch's start
                         // (dispatches only with `tune pre_cs`).
+                        // Small buffers first as a snapshot taken now (`CPU_SNAP_BYTES`): a
+                        // batch-start copy reads them when the batch executes, after the
+                        // title's CPU may have written its next frame's constants there.
+                        let cpu_snap = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) && cpu_snap_fits(size, matches!(*res_i, Resolved::Buffer(_))) {
+                            self.snapshot_as(base, size, CPU_SNAP_BYTES, true, false)
+                        } else {
+                            None
+                        };
+                        let snap = snap.or(cpu_snap);
                         let pre = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) { self.pre_copy(base, size) } else { None };
                         if pre.is_some() {
                             placement = Placement::PreCopy;

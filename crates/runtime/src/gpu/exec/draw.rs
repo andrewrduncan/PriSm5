@@ -1016,6 +1016,18 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
     );
 }
 
+/// DS_ZTEST_ALWAYS_PS=<hex>[,..] (diagnosis): draws with those pixel programs pass the depth
+/// test always (do their fragments reach the depth test at all?); Some(true) with
+/// DS_ZTEST_ALWAYS_WRITE=1: they also write depth (what depth do they make?).
+fn ztest_always(ps: u64) -> Option<bool> {
+    static PS: std::sync::OnceLock<(Vec<u64>, bool)> = std::sync::OnceLock::new();
+    let (l, w) = PS.get_or_init(|| {
+        let l = std::env::var("DS_ZTEST_ALWAYS_PS").map(|v| v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+        (l, std::env::var("DS_ZTEST_ALWAYS_WRITE").ok().as_deref() == Some("1"))
+    });
+    (!l.is_empty() && l.contains(&ps)).then_some(*w)
+}
+
 fn equal_bias() -> Option<f32> {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -1157,6 +1169,31 @@ pub(crate) fn depth_clamp_of(clip: u32) -> bool {
     clip & (3 << 26 | 1 << 16) != 0
 }
 
+/// `GfxKey::depth_clamp`: primitives are not clipped at the near and far planes (fragment
+/// depth clamped instead, `depth_clamp_of`).
+pub(crate) const DEPTH_NO_CLIP: u8 = 1;
+/// `GfxKey::depth_clamp`: primitives are clipped and fragment depth is also clamped to the
+/// viewport's depth range before the depth test.
+pub(crate) const DEPTH_RANGE_CLAMP: u8 = 2;
+
+/// The host's depth clipping and clamping (`GfxKey::depth_clamp`) for PA_CL_CLIP_CNTL `clip`
+/// and DB_RENDER_OVERRIDE `over`, on a host that can clamp without turning clipping off
+/// (`viewport_clamp`, `hal::Caps::viewport_clamp`). The console's depth block clamps every
+/// fragment's depth to the viewport's range (PA_SC_VPORT_ZMIN/ZMAX) unless
+/// DISABLE_VIEWPORT_CLAMP (bit 16) is set, whether or not primitives were clipped; a Vulkan
+/// pipeline clamps only with depth clamp on. Without the clamp, a surface drawn at the far
+/// plane (z == w, as sky domes are) can land a rounding step past 1.0 and fail a LEQUAL test
+/// against a depth cleared to 1.0, where the console clamps it to 1.0 and passes.
+pub(crate) fn depth_mode_of(clip: u32, over: u32, viewport_clamp: bool) -> u8 {
+    if depth_clamp_of(clip) {
+        DEPTH_NO_CLIP
+    } else if viewport_clamp && over & (1 << 16) == 0 {
+        DEPTH_RANGE_CLAMP
+    } else {
+        0
+    }
+}
+
 /// The host polygon fill mode (`hal::GfxBuild::fill`: 0 fill, 1 lines, 2 points) of
 /// PA_SU_SC_MODE_CNTL `mode`: with POLY_MODE (bits 3-4) set, triangles are drawn as the
 /// POLYMODE_FRONT_PTYPE (bits 5-7) or POLYMODE_BACK_PTYPE (bits 8-10) primitive (0 points,
@@ -1244,7 +1281,8 @@ struct GfxKey {
     masks: [u8; MAX_RT],
     depth: i32,
     topology_class: u8,
-    depth_clamp: bool,
+    /// `DEPTH_NO_CLIP` / `DEPTH_RANGE_CLAMP` (`depth_mode_of`).
+    depth_clamp: u8,
     fill: u8,
 }
 
@@ -1263,7 +1301,8 @@ pub(crate) struct GfxState {
     pub masks: [u8; MAX_RT],
     pub depth: i32,
     pub topology_class: u8,
-    pub depth_clamp: bool,
+    /// `DEPTH_NO_CLIP` / `DEPTH_RANGE_CLAMP` (`depth_mode_of`).
+    pub depth_clamp: u8,
     /// Polygon fill mode (`fill_of`).
     pub fill: u8,
 }
@@ -1350,6 +1389,8 @@ fn gfx_known(hkey: u64) -> bool {
 pub(crate) struct GfxRegs {
     cb_color_control: u32,
     clip: u32,
+    /// DB_RENDER_OVERRIDE.
+    db_override: u32,
     su_mode: u32,
     col_format: u32,
     target_mask: u32,
@@ -1376,6 +1417,7 @@ impl GfxRegs {
         GfxRegs {
             cb_color_control: ctx(0x28808),
             clip: ctx(0x28810),
+            db_override: ctx(0x2800C),
             su_mode: ctx(0x28814),
             col_format: ctx(0x28714),
             target_mask: ctx(0x28238) & ctx(0x2823C),
@@ -1483,7 +1525,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         masks,
         depth: depth.map(|d| d.as_raw()).unwrap_or(hal::Format::UNDEFINED.as_raw()),
         topology_class: class,
-        depth_clamp: depth_clamp_of(g.clip),
+        depth_clamp: depth_mode_of(g.clip, g.db_override, hal::caps().viewport_clamp),
         fill: if class == 2 { fill_of(g.su_mode) } else { 0 },
     };
     let push_mode = match ps {
@@ -2037,7 +2079,7 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
 /// descriptor layout if it fits, the backend's `build_compute`/`build_graphics`), through the pipeline cache
 /// file of `hkey`.
 /// Shader pairs graphics pipelines were created for (`GFX_REPEAT_PAIRS`).
-static GFX_PAIRS: parking_lot::Mutex<std::collections::BTreeSet<(u64, u64, Option<u32>, bool)>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+static GFX_PAIRS: parking_lot::Mutex<std::collections::BTreeSet<(u64, u64, Option<u32>, u8)>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
 /// Graphics pipelines created for a shader pair already seen with other
 /// render state, and their nanoseconds (status).
 pub static GFX_REPEAT_PAIRS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2210,7 +2252,8 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         push_constants,
         topology_class,
         patches: tess,
-        depth_clamp: key.depth_clamp,
+        depth_clamp: key.depth_clamp & DEPTH_NO_CLIP != 0,
+        viewport_clamp: key.depth_clamp & DEPTH_RANGE_CLAMP != 0,
         fill: key.fill,
         colors: &formats,
         blend: &blend,
@@ -3481,7 +3524,7 @@ impl Exec {
                     None => (false, false),
                 };
                 let z_test = has_z && dctl & 2 != 0;
-                let z_write = z_test && dctl & 4 != 0;
+                let z_write = z_test && (dctl & 4 != 0 || ztest_always(ps.as_ref().map_or(0, |p| p.addr)) == Some(true));
                 let s_test = has_s && dctl & 1 != 0;
                 let sctl = reg(0x2842C);
                 let refm = reg(0x28430);
@@ -3542,7 +3585,7 @@ impl Exec {
                     return Ok(false);
                 }
                 // Pipeline.
-                let depth_clamp = depth_clamp_of(clip);
+                let depth_clamp = depth_mode_of(clip, reg(0x2800C), hal::caps().viewport_clamp);
                 let key = GfxKey {
                     vs: vs.tr.key,
                     ps: ps.as_ref().map(|p| p.tr.key).unwrap_or(0),
@@ -4107,7 +4150,9 @@ impl Exec {
                 // always pass (do the draw's fragments exist at all?).
                 let eq_bias = equal_bias().filter(|_| z_test && !z_write && (dctl >> 4) & 7 == 2);
                 let reversed = f32r(reg(0x2802C)) == 0.0;
+                let z_always = z_test && ztest_always(ps_addr).is_some();
                 let zop = match eq_bias {
+                    _ if z_always => hal::CompareOp::Always,
                     Some(b) if b.is_infinite() => hal::CompareOp::Always,
                     Some(_) => {
                         if reversed {
@@ -4148,21 +4193,25 @@ impl Exec {
                 // depth surface, with their depth, cull, polygon offset, clip, clamp and
                 // conservative rasterization registers.
                 {
-                    // (`<hex base>[;<hex base>..]:<flip>`: from that flip on.)
-                    static WANT: std::sync::OnceLock<Option<(Vec<u64>, u64)>> = std::sync::OnceLock::new();
+                    // (`<hex base>[;<hex base>..]:<flip>`: from that flip on; `:<flip>:<hex mode>`: only
+                    // draws whose PA_SU_SC_MODE_CNTL is that value.)
+                    static WANT: std::sync::OnceLock<Option<(Vec<u64>, u64, Option<u32>)>> = std::sync::OnceLock::new();
                     static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     let want = WANT.get_or_init(|| {
                         let v = std::env::var("DS_TRACE_DEPTH_DRAWS").ok()?;
-                        let (b, f) = v.split_once(':').unwrap_or((v.as_str(), "0"));
+                        let mut it = v.split(':');
+                        let b = it.next().unwrap_or("");
+                        let f = it.next().unwrap_or("0");
+                        let m = it.next().and_then(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
                         let bases: Vec<u64> = b.split([';', ',']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect();
-                        (!bases.is_empty()).then(|| (bases, f.trim().parse().unwrap_or(0)))
+                        (!bases.is_empty()).then(|| (bases, f.trim().parse().unwrap_or(0), m))
                     });
                     let flip_now = || crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1;
-                    if let Some((ws, s)) = want.as_ref().filter(|(_, f)| flip_now() >= *f).and_then(|(ws, _)| Some((ws, depth_surface(cp)?))) {
+                    if let Some((ws, s)) = want.as_ref().filter(|(_, f, m)| flip_now() >= *f && m.is_none_or(|m| m == mode)).and_then(|(ws, _, _)| Some((ws, depth_surface(cp)?))) {
                         let db_render = reg(0x28000);
                         if ws.contains(&s.base) && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
                             crate::info!(
-                                "depth draw {:#x} flip {}: vs {vs_addr:#x} count {} instances {} indexed {} | depth control {dctl:#x} (test {z_test} write {z_write} func {}) clear {} | mode {mode:#x} (cull {:?} front {}) poly offset db fmt {:#x} clamp {} front {} x16 + {} back {} x16 + {} | clip {:#x} | db render {db_render:#x} override {:#x} override2 {:#x} | vport z [{}, {}] x {} {} y {} {} z scale {} offset {} vte {:#x} | cons raster {:#x} | aa config {:#x} | sc mode {:#x}",
+                                "depth draw {:#x} flip {}: vs {vs_addr:#x} count {} instances {} indexed {} | depth control {dctl:#x} (test {z_test} write {z_write} func {}) clear {} | mode {mode:#x} (cull {:?} front {}) poly offset db fmt {:#x} clamp {} front {} x16 + {} back {} x16 + {} | clip {:#x} | db render {db_render:#x} override {:#x} override2 {:#x} | vport z [{}, {}] x {} {} y {} {} z scale {} offset {} vte {:#x} | cons raster {:#x} | aa config {:#x} | sc mode {:#x} | host viewport {:?} scissor {:?}",
                                 s.base,
                                 crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1,
                                 a.count,
@@ -4193,6 +4242,8 @@ impl Exec {
                                 reg(0x28C54),
                                 reg(0x28BE0),
                                 reg(0x28A48),
+                                vp,
+                                sc,
                             );
                         }
                     }
@@ -5582,6 +5633,13 @@ mod window_tests {
         let r = [(0x28200, 10 | 20 << 16), (0x28204, tl(0, 0) | 1 << 31), (0x28208, tl(100, 100))];
         assert_eq!(scissor_of(&regs(&r), (1000, 1000)), (0, 0, 100, 100));
         assert!(depth_clamp_of(1 << 16) && depth_clamp_of(1 << 26) && !depth_clamp_of(DX));
+        // The console clamps fragment depth to the viewport's range unless DB_RENDER_OVERRIDE
+        // bit 16 says not to; z clipping off is clamping already; a host that cannot clamp
+        // while clipping keeps clipping only.
+        assert_eq!(depth_mode_of(DX, 0, true), DEPTH_RANGE_CLAMP);
+        assert_eq!(depth_mode_of(DX, 1 << 16, true), 0);
+        assert_eq!(depth_mode_of(DX | 1 << 27, 0, true), DEPTH_NO_CLIP);
+        assert_eq!(depth_mode_of(DX, 0, false), 0);
         // POLY_MODE off: filled; dual mode: the front type (lines), or the back's (points) when
         // front faces are culled; triangles as triangles: filled.
         assert_eq!(fill_of(1 << 5), 0);

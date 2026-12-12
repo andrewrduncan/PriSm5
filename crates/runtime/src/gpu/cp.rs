@@ -7072,6 +7072,12 @@ impl Cp {
                         None => what,
                     };
                     super::capture::draw(self, &what);
+                    // DS_CAPTURE_INDICES=1: an indexed draw's indices go to buffers/<addr>.bin.
+                    if opcode == op::DRAW_INDEX_OFFSET_2 {
+                        if let Some(sz) = self.index_size() {
+                            super::capture::save_indices(self.index_base + p(1) as u64 * sz as u64, p(2) as u64 * sz as u64);
+                        }
+                    }
                 }
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {

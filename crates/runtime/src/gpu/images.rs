@@ -92,6 +92,18 @@ static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// `DS_TRACE_CLEARS=1` (diagnosis): fast clears made pending and applied, with the flip and
 /// thread (`trace clears` lines).
 pub(crate) static CLEAR_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// DS_TRACE_IMAGE=<hex base> (diagnosis): the base whose host images' making,
+/// copies into, overwrites, reloads and drops are logged.
+fn traced_image(base: u64) -> bool {
+    static WATCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let w = *WATCH.get_or_init(|| std::env::var("DS_TRACE_IMAGE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    w != 0 && base == w
+}
+
+fn trace_image_event(k: &ImageKey, what: std::fmt::Arguments) {
+    crate::info!("images: trace {:#x} ({}x{}x{} {:?}): {what} at frame {} [{}]", k.base, k.width, k.height, k.layers, k.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::thread::current().name().unwrap_or("?"));
+}
+
 pub fn trace_clears() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static FLIPS: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
@@ -6501,6 +6513,9 @@ impl Images {
         // block copies then write that level too.)
         let whole: Vec<ImageKey> = out.iter().filter(|c| c.mips.contains(&0) && top_out(&c.key)).map(|c| c.key).collect();
         for c in &out {
+            if traced_image(c.key.base) {
+                trace_image_event(&c.key, format_args!("block copy into it, mips {:?} layers {}", c.mips, c.layers));
+            }
             let parts = Self::block_copy_parts(c, self.map.get(&c.key).and_then(|i| i.layout));
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = c.seq;
@@ -6596,6 +6611,9 @@ impl Images {
     pub fn take_depth_copies(&mut self, keys: &[ImageKey]) -> Vec<DepthCopy> {
         let out = self.depth_copies(keys);
         for c in &out {
+            if traced_image(c.key.base) {
+                trace_image_event(&c.key, format_args!("depth copy into it"));
+            }
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = c.seq;
             }
@@ -7049,6 +7067,9 @@ impl Images {
             if out.iter().any(|c: &FastClear| c.key == *k) {
                 continue;
             }
+            if traced_image(k.base) {
+                trace_image_event(k, format_args!("fast clear from metadata {meta:#x} to {clear:08x?}"));
+            }
             out.push(FastClear { key: *k, image: img.image, meta, clear, known, kept, layers });
         }
         out
@@ -7270,6 +7291,9 @@ impl Images {
                 // Covering it, and not a much larger range that happens to
                 // contain it (a pool or heap binding).
                 if b <= k.base && k.base + span <= end && n <= 2 * span + (64 << 10) {
+                    if traced_image(k.base) {
+                        trace_image_event(&k, format_args!("GPU buffer write {b:#x}+{n:#x} covers it (overwritten {})", img.overwritten));
+                    }
                     if !img.overwritten {
                         img.overwritten = true;
                         self.overwritten_keys.insert(k);
@@ -7624,6 +7648,9 @@ impl Images {
     /// Removes an image from the cache and every index naming it: (the
     /// image to destroy, its bytes, whether GPU-written).
     fn drop_image(&mut self, k: &ImageKey) -> Option<(Evicted, u64, bool)> {
+        if traced_image(k.base) && self.map.contains_key(k) {
+            trace_image_event(k, format_args!("dropped"));
+        }
         let img = self.map_remove(k)?;
         if let Some(v) = self.owned.get_mut(&k.base) {
             v.retain(|x| x != k);
@@ -7725,6 +7752,9 @@ impl Images {
             let Some(img) = self.map.get_mut(k) else { continue };
             if !img.overwritten {
                 continue;
+            }
+            if traced_image(k.base) {
+                trace_image_event(k, format_args!("reloaded from guest memory (overwritten)"));
             }
             img.overwritten = false;
             self.overwritten_keys.remove(k);
@@ -8081,6 +8111,19 @@ impl Images {
 
     /// Adds an image (keeps the by-address index).
     fn map_insert(&mut self, key: ImageKey, img: Image) {
+        // DS_TRACE_IMAGE=<hex base> (diagnosis): each host image made at that base, how
+        // (GPU-written target or texture from guest memory) and by which program's binding.
+        {
+            if traced_image(key.base) {
+                crate::info!(
+                    "images: trace {:#x}: made {}x{}x{} {:?} levels {} ({}, from guest memory {}) at frame {} binding program {:#x} [{}]",
+                    key.base, key.width, key.height, key.layers, key.format, key.levels,
+                    if img.gpu_written { "GPU-written" } else { "texture" }, img.source.is_some(),
+                    super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), BINDING_SHADER.with(|s| s.get()),
+                    std::thread::current().name().unwrap_or("?")
+                );
+            }
+        }
         if let Some(p) = self.parked.remove(&key) {
             self.unpark_drop(p, 4);
         }
@@ -8092,6 +8135,9 @@ impl Images {
         match self.map.insert(key, img) {
             None => self.by_base.entry(key.base).or_default().push(key),
             Some(old) => {
+                if traced_image(key.base) {
+                    trace_image_event(&key, format_args!("replaced (the previous image is buried)"));
+                }
                 // Replaced: destroyed once no batch can name it.
                 IMAGE_BYTES.fetch_sub(old.bytes, std::sync::atomic::Ordering::Relaxed);
                 super::exec::bury_images(vec![Evicted { image: old.image, mem: old.mem, views: old.views.values().copied().collect(), bytes: old.bytes }]);
@@ -8161,6 +8207,14 @@ impl Images {
             }
             key
         };
+        if traced_image(k.base) {
+            // (Once a frame: the frames it is drawn into.)
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let f = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            if LAST.swap(f, std::sync::atomic::Ordering::Relaxed) != f {
+                trace_image_event(&k, format_args!("bound as a render target (surface {}x{} {:?})", s.width, s.height, s.format));
+            }
+        }
         let img = self.map.get_mut(&k).unwrap();
         if !img.gpu_written {
             crate::info!("images: {:#x} {}x{} {:?} becomes a render target", k.base, k.width, k.height, k.format);
