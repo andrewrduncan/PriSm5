@@ -1387,7 +1387,14 @@ fn pack_component(tr: &mut T, v: Word, bits_: u32, num: Num) -> R<Word> {
     let f = tr.t.f32;
     let mask = tr.u(if bits_ >= 32 { u32::MAX } else { (1u32 << bits_) - 1 });
     let r = match num {
-        Num::Unorm | Num::Srgb | Num::Snorm => {
+        // (USCALED / SSCALED store as UNORM / SNORM do: 1.0 is the largest value, on the
+        // hardware as AnyPS5's FormattedStore execution test has it.)
+        Num::Unorm | Num::Srgb | Num::Snorm | Num::Uscaled | Num::Sscaled => {
+            let num = match num {
+                Num::Uscaled => Num::Unorm,
+                Num::Sscaled => Num::Snorm,
+                n => n,
+            };
             let x = tr.to_f(v)?;
             let (lo, k) = if num == Num::Snorm { (-1.0, ((1u64 << (bits_ - 1)) - 1) as f32) } else { (0.0, ((1u64 << bits_) - 1) as f32) };
             let lo = tr.f(lo);
@@ -1408,14 +1415,15 @@ fn pack_component(tr: &mut T, v: Word, bits_: u32, num: Num) -> R<Word> {
             let i = e(tr.b.convert_f_to_s(tr.t.i32, None, rn))?;
             tr.to_u(i)?
         }
-        Num::Uscaled => {
-            let x = tr.to_f(v)?;
-            e(tr.b.convert_f_to_u(u, None, x))?
-        }
-        Num::Sscaled => {
-            let x = tr.to_f(v)?;
-            let i = e(tr.b.convert_f_to_s(tr.t.i32, None, x))?;
-            tr.to_u(i)?
+        // Integers saturate to the width (unsigned / signed).
+        Num::Uint if bits_ < 32 => tr.glsl2(u, GLOp::UMin, v, mask)?,
+        Num::Sint if bits_ < 32 => {
+            let i32t = tr.t.i32;
+            let vi = tr.to_i(v)?;
+            let hi = tr.i(((1i64 << (bits_ - 1)) - 1) as i32);
+            let lo = tr.i((-(1i64 << (bits_ - 1))) as i32);
+            let si = tr.glsl3(i32t, GLOp::SClamp, vi, lo, hi)?;
+            tr.to_u(si)?
         }
         Num::Uint | Num::Sint => v,
         Num::Float => match bits_ {
@@ -1538,16 +1546,23 @@ fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word], r: usize
         let sn = tr.glsl1(f, GLOp::RoundEven, sn)?;
         let sn = e(tr.b.convert_f_to_s(i32t, None, sn))?;
         let sn = tr.to_u(sn)?;
-        let us = e(tr.b.convert_f_to_u(u, None, x))?;
-        let ss = e(tr.b.convert_f_to_s(i32t, None, x))?;
-        let ss = tr.to_u(ss)?;
+        // UINT / SINT saturate to the width (unsigned / signed); USCALED / SSCALED store as
+        // UNORM / SNORM do (`pack_component`).
+        let ui = tr.glsl2(u, GLOp::UMin, v, mask)?;
+        let vi = tr.to_i(v)?;
+        let shi = tr.to_i(half)?;
+        let slo = e(tr.b.s_negate(i32t, None, shi))?;
+        let km1 = tr.i(-1);
+        let slo = e(tr.b.i_add(i32t, None, slo, km1))?;
+        let si = tr.glsl3(i32t, GLOp::SClamp, vi, slo, shi)?;
+        let si = tr.to_u(si)?;
         let h = super::alu::f_to_half_sat(tr, x)?;
         let is16 = e(tr.b.i_equal(bt, None, wk, k16))?;
         let fl = e(tr.b.select(u, None, is16, h, v))?;
         // By the class (0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5
         // SINT, 6 FLOAT).
         let mut raw = v;
-        for (kc, val) in [(0usize, un), (1, sn), (2, us), (3, ss), (6, fl)] {
+        for (kc, val) in [(0usize, un), (1, sn), (2, un), (3, sn), (4, ui), (5, si), (6, fl)] {
             raw = e(tr.b.select(u, None, cl[kc], val, raw))?;
         }
         let raw = e(tr.b.bitwise_and(u, None, raw, mask))?;

@@ -274,17 +274,19 @@ fn from_component(raw: u32, w: u32, num: Num) -> u32 {
 fn to_component(v: u32, w: u32, num: Num) -> u32 {
     let mask = if w >= 32 { u32::MAX } else { (1u32 << w) - 1 };
     let r = match num {
+        // Integers saturate to the width; scaled formats store as normalized ones (1.0 the
+        // largest value), as the translator's `pack_component`.
+        Num::Uint if w < 32 => v.min(mask),
+        Num::Sint if w < 32 => (v as i32).clamp(-(1i32 << (w - 1)), (1i32 << (w - 1)) - 1) as u32,
         Num::Uint | Num::Sint => v,
-        Num::Unorm | Num::Srgb => {
+        Num::Unorm | Num::Srgb | Num::Uscaled => {
             let k = ((1u64 << w) - 1) as f32;
             (f(v).clamp(0.0, 1.0) * k).round_ties_even() as u32
         }
-        Num::Snorm => {
+        Num::Snorm | Num::Sscaled => {
             let k = ((1u64 << (w - 1)) - 1) as f32;
             (f(v).clamp(-1.0, 1.0) * k).round_ties_even() as i32 as u32
         }
-        Num::Uscaled => f(v) as u32,
-        Num::Sscaled => f(v) as i32 as u32,
         Num::Float => match w {
             32 => v,
             16 => f32_to_half(f(v)) as u32,
