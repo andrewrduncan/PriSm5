@@ -23,7 +23,13 @@
 //! records the flip into a command buffer, `sceVideoOutSubmitFlip`). Once a title called
 //! `sceAgcSuspendPoint`, flips are not boundaries.
 //!
-//! `DS_PACE_MS=<ms>` (also `DS_SUSPEND_THROTTLE=<ms>`): the bound, 50 ms by default; `=0` turns it off. The summary
+//! `DS_PACE_MS=<ms>` (also `DS_SUSPEND_THROTTLE=<ms>`): the bound, 1000 ms by default; `=0` turns it off.
+//! The bound is a safety timeout, not a pacing window: a wait that times out lets the title past a
+//! boundary while our CP still lags, which is the race the rule exists to stop. Astro (2026-12-12,
+//! 150 s): with 50 ms, 34 of 6600 boundaries timed out (CP lag up to 129 ms) and the tiled-lighting
+//! ray-march loops read a reused constant block's float (1.3) as their step count (loop watchdog
+//! stops on 0x500a9c400, 0x500ac0c00); with 1000 ms none timed out, no stops, the same 20 ms mean
+//! wait and the same progress. The summary
 //! (every 600 boundaries, also when off) gives the waits and how long after a submission was made
 //! the graphics CP starts it (its lag).
 
@@ -40,7 +46,7 @@ fn max_wait() -> Option<Duration> {
     static MAX: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         let v = std::env::var("DS_PACE_MS").or_else(|_| std::env::var("DS_SUSPEND_THROTTLE")).ok();
-        let ms = v.and_then(|v| v.parse::<u64>().ok()).unwrap_or(50);
+        let ms = v.and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000);
         (ms > 0).then(|| Duration::from_millis(ms))
     })
 }
