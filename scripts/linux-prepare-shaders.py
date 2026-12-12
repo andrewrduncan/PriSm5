@@ -33,7 +33,7 @@ def command(repo, game, seconds, env):
     if not 1 <= workers <= 64: raise ValueError('DS_COMPILE_WORKERS must be 1..64')
     if not 1 <= seconds <= 86400: raise ValueError('--seconds must be 1..86400')
     return ['timeout', '-k', '10s', str(seconds + 30), str(repo/'target/release/prism5'),
-            '--app', str(game), '--prepare-shaders', str(workers), '--prepare-seconds', str(seconds)]
+            '--app', str(game), '--prepare-tour', '--prepare-shaders', str(workers), '--prepare-seconds', str(seconds)]
 
 
 def main():
