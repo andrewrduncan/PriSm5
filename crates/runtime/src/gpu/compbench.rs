@@ -1450,6 +1450,11 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
             spec.lockstep_off = true;
         }
         // DS_CB_SG_WAVES=1: as subgroup waves (`Spec::sg_waves`).
+        // DS_CB_WAVE_SG64=1: as on a device with compute subgroups of 64 and maximal
+        // reconvergence (`Spec::wave_sg64`).
+        if std::env::var("DS_CB_WAVE_SG64").ok().as_deref() == Some("1") {
+            spec.wave_sg64 = true;
+        }
         if std::env::var("DS_CB_SG_WAVES").ok().as_deref() == Some("1") {
             spec.sg_waves = true;
         }
@@ -1472,6 +1477,28 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
                     }
                 }
             }
+        }
+        // DS_CB_LOCKSTEP_CENSUS=1: why each program runs in lockstep mode (`rdna::translate::
+        // lockstep_census`), one line per program; no translation or compile.
+        if matches!(std::env::var("DS_CB_LOCKSTEP_CENSUS").ok().as_deref(), Some("1" | "2")) {
+            if let Ok(insts) = rdna::decode_program(code) {
+                crate::info!("lockstep census: {h:016x} {n} instructions {}", rdna::translate::lockstep_census(&spec, &insts));
+                // (`DS_CB_CODE_DIR=<dir>`: each program's words as <hash>.bin, for offline analysis.)
+                if let Ok(dir) = std::env::var("DS_CB_CODE_DIR") {
+                    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let _ = std::fs::write(format!("{dir}/{h:016x}.bin"), bytes);
+                }
+                // (=2: each divergent cross-lane operation with the instructions around it.)
+                if std::env::var("DS_CB_LOCKSTEP_CENSUS").ok().as_deref() == Some("2") {
+                    for pc in rdna::translate::divergent_lane_ops(&insts) {
+                        let Some(k) = insts.iter().position(|i| i.pc == pc) else { continue };
+                        for i in &insts[k.saturating_sub(10)..(k + 4).min(insts.len())] {
+                            crate::info!("lockstep census: {h:016x}   {}{:#06x}: {}", if i.pc == pc { ">" } else { " " }, i.pc, rdna::disasm(i));
+                        }
+                    }
+                }
+            }
+            continue;
         }
         // (Its translation's warnings follow, logged for shader 0x0: `DS_BARRIER_CENSUS` reads them
         // by this line.)

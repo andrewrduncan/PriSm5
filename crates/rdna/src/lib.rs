@@ -24,6 +24,7 @@ pub mod tables;
 pub mod subvote;
 pub mod uniform;
 pub mod wavemask;
+pub mod wavered;
 
 use std::fmt::Write;
 
