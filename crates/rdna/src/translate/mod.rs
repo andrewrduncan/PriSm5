@@ -3329,7 +3329,7 @@ fn vgpr_def(p: &Inst, v: u16) -> Option<bool> {
 }
 
 /// Splits the program into basic blocks: returns block start pcs.
-fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
+pub(crate) fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     let mut s = BTreeSet::new();
     s.insert(code[0].pc);
     // Calls, returns and computed jumps (`crate::pcflow`).
@@ -4350,7 +4350,70 @@ pub fn lockstep_census(spec: &Spec, code: &[Inst]) -> String {
         *kinds.entry(k).or_default() += 1;
     }
     let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{k}={n}")).collect();
-    format!("lockstep={} one_wave={one_wave} wave64={} lds={uses_lds} mask_values={mask_values} divergent=[{}]", lockstep as u8, spec.wave64 as u8, kinds.join(" "))
+    // What a device with subgroups of 64 (each the whole wave) would still leave in lockstep:
+    // the divergent ops that are neither steps of a whole-wave reduction ([`crate::wavered`])
+    // nor exact over the invocations present (DPP without fetch-inactive and first-lane reads,
+    // outside whole-wave code).
+    let secs = crate::wavered::find(code, spec.wave64);
+    let in_sec: crate::HashSet<u32> = secs.iter().flat_map(|s| s.steps.iter().map(|&k| code[k].pc)).collect();
+    let wide = whole_wave_pcs(code);
+    let mut left: std::collections::BTreeMap<&str, usize> = Default::default();
+    for i in code.iter().filter(|i| ops.contains(&i.pc) && !in_sec.contains(&i.pc)) {
+        let present_exact = !wide.contains(&i.pc)
+            && match (i.base_name(), &i.ext) {
+                (_, crate::Ext::Dpp16(d)) => crate::bits(*d, 18, 1) == 0,
+                (_, crate::Ext::Dpp8(_, fi)) => !fi,
+                (Some("v_readfirstlane_b32"), _) => true,
+                _ => false,
+            };
+        if !present_exact {
+            let k = match (i.base_name(), &i.ext) {
+                (_, crate::Ext::Dpp16(_) | crate::Ext::Dpp8(..)) => if wide.contains(&i.pc) { "dpp-wide" } else { "dpp-fi" },
+                (Some(n), _) => n,
+                _ => "?",
+            };
+            *left.entry(k).or_default() += 1;
+        }
+    }
+    let left: Vec<String> = left.iter().map(|(k, n)| format!("{k}={n}")).collect();
+    format!(
+        "lockstep={} one_wave={one_wave} wave64={} lds={uses_lds} mask_values={mask_values} divergent=[{}] sections={} sg64_left=[{}]",
+        lockstep as u8,
+        spec.wave64 as u8,
+        kinds.join(" "),
+        secs.len(),
+        left.join(" ")
+    ) + &crate::wavered::refusals(code, spec.wave64).iter().map(|(w, at, why)| format!(" refused@{w:#x}:{at:#x}:{}", why.replace(' ', "_"))).collect::<String>()
+}
+
+/// Pcs of instructions that may run with EXEC widened past the lanes that reached them: from an
+/// EXEC write that may turn lanes on (any but the narrowing saveexec forms and v_cmpx) to the
+/// end of its block, unless a move restores EXEC first.
+fn whole_wave_pcs(code: &[Inst]) -> crate::HashSet<u32> {
+    let starts = block_starts(code);
+    let mut out = crate::HashSet::default();
+    let mut wide = false;
+    for i in code {
+        if starts.contains(&i.pc) {
+            wide = false;
+        }
+        if wide {
+            out.insert(i.pc);
+        }
+        let n = i.base_name().unwrap_or("");
+        let writes_exec = matches!(i.enc, Enc::Sop1 | Enc::Sop2) && i.sdst() == crate::OP_EXEC_LO;
+        if writes_exec || n.contains("saveexec") {
+            let narrows = matches!(n, "s_and_saveexec_b64" | "s_and_saveexec_b32" | "s_andn2_b64" | "s_and_b64" | "s_andn2_saveexec_b64" | "s_andn1_saveexec_b64");
+            // (A move back from an SGPR: the saved EXEC, as the sections restore it.)
+            let restores = matches!(n, "s_mov_b64" | "s_mov_b32") && i.ssrc0() < 106;
+            if restores {
+                wide = false;
+            } else if !narrows {
+                wide = true;
+            }
+        }
+    }
+    out
 }
 
 /// Lockstep mode, and whether the workgroup is a single wave (see the
@@ -4395,9 +4458,11 @@ pub fn divergent_lane_ops(code: &[Inst]) -> Vec<u32> {
     }
     let u = crate::uniform::analyze(code);
     let starts = block_starts(code);
+    // (`DS_SPILL_LANES=0`: spill-slot reads count, as before 2026-12-12.)
+    let slots = if std::env::var("DS_SPILL_LANES").ok().as_deref() == Some("0") { Default::default() } else { crate::wavered::slot_reads(code) };
     code.iter()
         .enumerate()
-        .filter(|(k, i)| crate::cross_lane(i) && !u.is_uniform(i.pc) && !uniform_lane_read(code, &starts, *k) && !waterfall_read(code, &starts, *k))
+        .filter(|(k, i)| crate::cross_lane(i) && !u.is_uniform(i.pc) && !uniform_lane_read(code, &starts, *k) && !waterfall_read(code, &starts, *k) && !slots.contains(&i.pc))
         .map(|(_, i)| i.pc)
         .collect()
 }
@@ -4477,7 +4542,7 @@ fn eq_compare(i: &Inst) -> Option<(u16, u16, u16)> {
 
 /// Whether `i` may write SGPR `r` (or the pair it begins or ends): scalar destinations,
 /// compare masks, carry-outs, lane reads; unknown writers count.
-fn may_write_sgpr(i: &Inst, r: u16) -> bool {
+pub(crate) fn may_write_sgpr(i: &Inst, r: u16) -> bool {
     let hits = |d: u16, n: u16| d <= r && r < d + n || d == r + 1;
     let name = i.base_name().unwrap_or("");
     let wide = |n: &str| if n.ends_with("_b64") || n.ends_with("_u64") || n.ends_with("_i64") { 2 } else { 1 };
@@ -4503,7 +4568,7 @@ fn may_write_sgpr(i: &Inst, r: u16) -> bool {
 
 /// Whether `i` may write VGPR `v`: any vector instruction whose destination range (up to four
 /// registers, eight for 64-bit forms) covers it; scalar instructions do not.
-fn may_write_vgpr(i: &Inst, v: u16) -> bool {
+pub(crate) fn may_write_vgpr(i: &Inst, v: u16) -> bool {
     match i.enc {
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem | Enc::Vopc | Enc::Exp => false,
         Enc::Vop1 if i.base_name() == Some("v_readfirstlane_b32") => false,

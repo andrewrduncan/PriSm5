@@ -1465,6 +1465,11 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         if matches!(std::env::var("DS_CB_LOCKSTEP_CENSUS").ok().as_deref(), Some("1" | "2")) {
             if let Ok(insts) = rdna::decode_program(code) {
                 crate::info!("lockstep census: {h:016x} {n} instructions {}", rdna::translate::lockstep_census(&spec, &insts));
+                // (`DS_CB_CODE_DIR=<dir>`: each program's words as <hash>.bin, for offline analysis.)
+                if let Ok(dir) = std::env::var("DS_CB_CODE_DIR") {
+                    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let _ = std::fs::write(format!("{dir}/{h:016x}.bin"), bytes);
+                }
                 // (=2: each divergent cross-lane operation with the instructions around it.)
                 if std::env::var("DS_CB_LOCKSTEP_CENSUS").ok().as_deref() == Some("2") {
                     for pc in rdna::translate::divergent_lane_ops(&insts) {
