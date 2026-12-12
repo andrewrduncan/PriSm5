@@ -3284,7 +3284,7 @@ pub fn guest_access(code: &[Inst], plan: &Plan) -> bool {
     code.iter().any(|i| match i.enc {
         Enc::Global => !plan.inst_res.contains_key(&i.pc),
         Enc::Flat => true,
-        Enc::Smem => i.name().is_some_and(|n| n.starts_with("s_load_dword")) && !plan.inst_load.contains_key(&i.pc) && !plan.inst_res.contains_key(&i.pc),
+        Enc::Smem => i.name().is_some_and(|n| n.starts_with("s_load_dword")) && !plan.inst_load.contains_key(&i.pc) && !plan.inst_res.contains_key(&i.pc) || i.name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) && !plan.inst_res.contains_key(&i.pc),
         _ => false,
     })
 }
@@ -6902,6 +6902,76 @@ mod tests {
         if let Ok(dir) = std::env::var("RDNA_GS_DUMP") {
             let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
             std::fs::write(format!("{dir}/atomics.spv"), bytes).unwrap();
+        }
+    }
+
+    /// An s_buffer_load through a V# built when the program runs (from a lane's value) gets no
+    /// binding: it reads through the guest page table (`Output::guest_reads`), no warnings.
+    #[test]
+    fn runtime_vsharp_scalar_loads_go_through_the_page_table() {
+        // v_readfirstlane_b32 s4, v0; v_readfirstlane_b32 s5, v1; s_mov_b32 s6, 0x100;
+        // s_mov_b32 s7, 0x16204; s_buffer_load_dwordx2 s[8:9], s[4:7], 0x10; s_endpgm
+        let words = [0x7e080500, 0x7e0a0501, 0xbe8603ff, 0x00000100, 0xbe8703ff, 0x00016204, 0xf4240202, 0xfa000010, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names[4], "s_buffer_load_dwordx2", "{names:?}");
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(plan.resources.is_empty(), "{:?}", plan.resources);
+        assert!(guest_access(&code, &plan));
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(out.guest_reads);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        if let Ok(dir) = std::env::var("RDNA_GS_DUMP") {
+            let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/rt_vsharp.spv"), bytes).unwrap();
+        }
+    }
+
+    /// `RDNA_TRY_DIR=<dir>` (development): every compute program `*.bin` there analysed with
+    /// `RDNA_TRY_USER` user SGPRs (default 16) and translated with default resource specs; the
+    /// modules written beside them as `.spv` (for spirv-val), the failures listed.
+    #[test]
+    fn try_saved_compute_programs() {
+        let Ok(dir) = std::env::var("RDNA_TRY_DIR") else { return };
+        let users: u16 = std::env::var("RDNA_TRY_USER").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let mut bad = Vec::new();
+        for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = f.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("bin") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let Ok(code) = crate::decode_program(&words) else { bad.push(format!("{}: decode", path.display())); continue };
+            let plan = crate::analysis::analyze(&code, users, 0);
+            if !plan.errors.is_empty() {
+                bad.push(format!("{}: plan {:?}", path.display(), plan.errors));
+                continue;
+            }
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = users;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+                    ResKind::Sampler => ResSpec::Sampler,
+                    ResKind::Global => ResSpec::Global,
+                    _ => ResSpec::Buffer { format: 0, dst_sel: 0xFAC },
+                })
+                .collect();
+            match translate(&code, &plan, &spec) {
+                Ok(out) => {
+                    let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    std::fs::write(path.with_extension("spv"), bytes).unwrap();
+                    eprintln!("{}: ok, guest reads {}, {} warnings {:?}", path.display(), out.guest_reads, out.warnings.len(), out.warnings.iter().take(3).collect::<Vec<_>>());
+                }
+                Err(e) => bad.push(format!("{}: translate {e}", path.display())),
+            }
+        }
+        for b in &bad {
+            eprintln!("FAILED {b}");
         }
     }
 

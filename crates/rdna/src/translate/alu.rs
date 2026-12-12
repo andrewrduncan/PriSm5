@@ -749,7 +749,20 @@ fn sop2(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             let k64 = tr.u(64);
             let room = e(tr.b.i_sub(u, None, k64, off))?;
             let w = tr.glsl2(u, GLOp::UMin, w, room)?;
-            let r = if name == "s_bfe_u64" { e(tr.b.bit_field_u_extract(tr.t.u64, None, a, off, w))? } else { e(tr.b.bit_field_s_extract(tr.t.u64, None, a, off, w))? };
+            // (Shifts, not a 64-bit OpBitField*Extract, which Vulkan allows only with
+            // maintenance9: the field moved to the top, then down by 64 - width; both shifts
+            // below 64 for widths of 1 or more, width 0 gives 0.)
+            let u64t = tr.t.u64;
+            let up = e(tr.b.i_sub(u, None, room, w))?;
+            let top = e(tr.b.shift_left_logical(u64t, None, a, up))?;
+            let down = e(tr.b.i_sub(u, None, k64, w))?;
+            let k63b = tr.u(63);
+            let down = tr.glsl2(u, GLOp::UMin, down, k63b)?;
+            let r = if name == "s_bfe_u64" { e(tr.b.shift_right_logical(u64t, None, top, down))? } else { e(tr.b.shift_right_arithmetic(u64t, None, top, down))? };
+            let z0 = tr.u(0);
+            let wz = e(tr.b.i_equal(tr.t.bool_, None, w, z0))?;
+            let zero64 = tr.u64c(0);
+            let r = e(tr.b.select(u64t, None, wz, zero64, r))?;
             let (l, h) = from64(tr, r)?;
             let nz = nonzero64(tr, l, h)?;
             tr.set_scc(nz)?;

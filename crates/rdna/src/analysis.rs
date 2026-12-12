@@ -960,7 +960,10 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                         }
                     }
                     _ => {
-                        plan.errors.push(format!("{:#x}: s_load with unresolvable address", ins.pc));
+                        // An address only known when the program runs (a pointer read from data:
+                        // BVH instance nodes, linked lists): the shader reads it itself through
+                        // the guest page table (`translate::guest_access`, `mem::gpu_smem`);
+                        // pages the table does not map read 0.
                         for k in 0..n {
                             st.set(d + k as u16, Prov::Unknown);
                         }
@@ -971,8 +974,13 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                 // time: a T# loaded this way is a table entry (ImageTable).
                 let dwords: Vec<Prov> = (0..4).map(|k| st.get(ins.smem_sbase() + k)).collect();
                 plan.table_loads.insert(ins.pc, dwords.clone());
-                let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None });
-                plan.inst_res.insert(ins.pc, (r, None));
+                // A V# the CPU cannot resolve (built from data when the program runs, e.g. from
+                // a BVH node's address): no binding; the shader reads it from the SGPRs and
+                // the words through the guest page table (`translate::mem::gpu_sbuf`).
+                if !dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))) {
+                    let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None });
+                    plan.inst_res.insert(ins.pc, (r, None));
+                }
                 for k in 0..n {
                     st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
                 }
@@ -991,6 +999,10 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
             let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None });
             plan.inst_res.insert(ins.pc, (r, None));
         }
+        // Ray intersection: its descriptor (a BVH's address and size, often built from node
+        // data when the program runs) is not a binding: the translation reads what it needs
+        // from the SGPRs (`translate::mem::image`).
+        Enc::Mimg if name.starts_with("image_bvh") => {}
         Enc::Mimg => {
             let base = ins.mem_srsrc();
             let dwords: Vec<Prov> = (0..8).map(|k| st.get(base + k)).collect();
