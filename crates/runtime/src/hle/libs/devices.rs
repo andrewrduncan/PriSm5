@@ -286,7 +286,8 @@ fn read_pad() -> PadData {
     d.l2 = st.l2;
     d.r2 = st.r2;
     d.orientation = [0.0, 0.0, 0.0, 1.0];
-    d.acceleration = [0.0, 9.8, 0.0];
+    // In g, as the pad reports it (resting flat: 1 g up).
+    d.acceleration = [0.0, 1.0, 0.0];
     d.connected = 1;
     d.connected_count = 1;
     d.timestamp = crate::hle::kernel::time::process_time_us();
@@ -388,7 +389,14 @@ sysv! {
     fn scePadSetTriggerEffect(h: i32, param: *const u8) -> i32 { crate::hle::stub_log("scePadSetTriggerEffect (no adaptive triggers on the host pad)", 0); 0 }
     /// No adaptive triggers on the host pad, so no effect is ever running. The state's layout is
     /// not public; it is left as the caller set it (what the lenient import did, without harm).
-    fn scePadGetTriggerEffectState(h: i32, state: *mut u8) -> i32 { crate::hle::stub_log("scePadGetTriggerEffectState (no adaptive triggers on the host pad)", 0); 0 }
+    /// Both triggers' effect state: none running (0 for L2 and R2), written so callers do not
+    /// read what they left there.
+    fn scePadGetTriggerEffectState(h: i32, state: *mut u8) -> i32 {
+        crate::hle::stub_log("scePadGetTriggerEffectState (no adaptive triggers on the host pad: none running)", 0);
+        if state.is_null() { return 0x8092_0001u32 as i32; }
+        std::ptr::write_bytes(state, 0, 8);
+        0
+    }
     fn scePadSetMotionSensorState(h: i32, enable: i32) -> i32 { crate::hle::stub_log("scePadSetMotionSensorState (no motion sensors mapped)", 0); 0 }
     fn scePadGetControllerInformation(h: i32, info: *mut u8) -> i32 {
         if info.is_null() { return 0x80920001u32 as i32; }
