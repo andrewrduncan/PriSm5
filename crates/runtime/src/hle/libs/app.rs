@@ -234,14 +234,14 @@ sysv! {
         0
     }
     /// The HDR tone-map luminances of the system's HDR adjustment: {f32 max full-frame, f32 max,
-    /// f32 min} in nits. Not adjusted here: the 1000-nit peak the HDR output's metadata declares
-    /// (`gpu::vk::present`) for both maxima, 0 for the minimum. (The layout is the SDK's
+    /// f32 min} in nits (`tone_map_luminance`). (The layout is the SDK's
     /// SceSystemServiceHdrToneMapLuminance as public research has it; unconfirmed.)
     fn sceSystemServiceGetHdrToneMapLuminance(out: *mut f32) -> i32 {
         if out.is_null() { return 0x80A1_0002u32 as i32; }
-        *out = 1000.0;
-        *out.add(1) = 1000.0;
-        *out.add(2) = 0.0;
+        let l = tone_map_luminance(crate::hle::libs::videoout::dynamic_range());
+        for (i, v) in l.into_iter().enumerate() {
+            *out.add(i) = v;
+        }
         0
     }
     /// System setting to skip notice screens: off, so the title shows its
@@ -370,4 +370,20 @@ fn safe_area_ratio() -> f32 {
         return v.clamp(0.5, 1.0);
     }
     crate::platform::loader_hooks::safe_area().unwrap_or(1.0)
+}
+
+/// The tone-map luminances the system reports for an output dynamic range (1 SDR, 2 HDR): with
+/// an SDR output its 100-nit reference white for both maxima; with HDR the 1000-nit peak the
+/// HDR output's metadata declares (`gpu::vk::present`). The minimum is 0.
+pub fn tone_map_luminance(range: u32) -> [f32; 3] {
+    if range == 2 { [1000.0, 1000.0, 0.0] } else { [100.0, 100.0, 0.0] }
+}
+
+#[cfg(test)]
+mod tone_map_tests {
+    #[test]
+    fn sdr_reports_reference_white() {
+        assert_eq!(super::tone_map_luminance(1), [100.0, 100.0, 0.0]);
+        assert_eq!(super::tone_map_luminance(2), [1000.0, 1000.0, 0.0]);
+    }
 }
