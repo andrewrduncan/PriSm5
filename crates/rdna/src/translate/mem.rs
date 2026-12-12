@@ -508,6 +508,58 @@ fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     Ok(())
 }
 
+/// An s_buffer_load through a V# only known when the program runs (`Output::guest_reads`): the
+/// V#'s base, stride and record count from its SGPRs, `n` dwords at the instruction's offsets
+/// through the guest page table; dwords past the V#'s range (records, times the stride when it
+/// has one) and on pages the table does not map read 0.
+fn gpu_sbuf(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let sb = ins.smem_sbase() as u32;
+    let w0 = tr.sreg(sb)?;
+    let w1 = tr.sreg(sb + 1)?;
+    let w2 = tr.sreg(sb + 2)?;
+    let m16 = tr.u(0xFFFF);
+    let hi = e(tr.b.bitwise_and(u, None, w1, m16))?;
+    let base = u64_of(tr, w0, hi)?;
+    let k16 = tr.u(16);
+    let stride = e(tr.b.shift_right_logical(u, None, w1, k16))?;
+    let m14 = tr.u(0x3FFF);
+    let stride = e(tr.b.bitwise_and(u, None, stride, m14))?;
+    let zero = tr.u(0);
+    let strided = e(tr.b.i_not_equal(b, None, stride, zero))?;
+    let rs = e(tr.b.u_convert(u64t, None, stride))?;
+    let rn = e(tr.b.u_convert(u64t, None, w2))?;
+    let rbytes = e(tr.b.i_mul(u64t, None, rs, rn))?;
+    let limit = e(tr.b.select(u64t, None, strided, rbytes, rn))?;
+    let mut off = tr.u(ins.smem_offset() as u32);
+    if ins.smem_soffset() != crate::OP_NULL {
+        let so = tr.operand(ins, ins.smem_soffset())?;
+        off = e(tr.b.i_add(u, None, off, so))?;
+    }
+    let km = tr.u(!3);
+    let off = e(tr.b.bitwise_and(u, None, off, km))?;
+    let z = zero_page(tr)?;
+    let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    for j in 0..n {
+        let kj = tr.u(4 * j);
+        let o = e(tr.b.i_add(u, None, off, kj))?;
+        let o64 = e(tr.b.u_convert(u64t, None, o))?;
+        let four = tr.u64c(4);
+        let end = e(tr.b.i_add(u64t, None, o64, four))?;
+        let inr = e(tr.b.u_less_than_equal(b, None, end, limit))?;
+        let a = e(tr.b.i_add(u64t, None, base, o64))?;
+        let (dev, mapped) = pt_translate(tr, a, None)?;
+        let ok_ = e(tr.b.logical_and(b, None, inr, mapped))?;
+        let dev = e(tr.b.select(u64t, None, ok_, dev, z))?;
+        let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
+        let (ma, ops) = aligned(4);
+        let v = e(tr.b.load(u, None, p, ma, ops))?;
+        let v = e(tr.b.select(u, None, ok_, v, zero))?;
+        tr.set_sreg(d + j, v)?;
+    }
+    Ok(())
+}
+
 /// Loads the address-mode resources' addresses and ranges and the zero
 /// page's address (`T::addr_vals`); call in the entry block, after the SGPR
 /// data's base is known.
@@ -870,7 +922,10 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
     }
     if name.starts_with("s_buffer_load_dword") || dynamic_load {
         let n = smem_dwords(name);
-        let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: s_buffer_load without resource", ins.pc)) };
+        let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else {
+            // (A V# only known when the program runs: `gpu_sbuf`.)
+            return gpu_sbuf(tr, ins, d, n);
+        };
         let var = tr.buffers[&r];
         let mut off = tr.u(ins.smem_offset() as u32);
         let mut dynamic = None;
