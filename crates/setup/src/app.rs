@@ -51,13 +51,15 @@ pub struct App {
     /// One line under the page: what just happened.
     pub status: String,
     running: Option<Running>,
-    /// `--shot <file>`: the window written there after a few frames, then closed.
-    shot: Option<PathBuf>,
+    /// `--shot <file>`: the window written there after a few frames, then closed; not before
+    /// `--shot-after` from the start.
+    shot: Option<(PathBuf, std::time::Duration)>,
+    started: std::time::Instant,
     frames: u32,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, page: Page) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<(PathBuf, std::time::Duration)>, page: Page) -> App {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let paths = Paths::current();
         let pc = setup_core::pc::read();
@@ -66,7 +68,7 @@ impl App {
         let saves = crate::saves_page::SavesPage::new(&paths);
         let install = crate::install_page::InstallPage::new(&paths);
         let shaders = crate::shaders_page::ShadersPage::new(&paths);
-        App { paths, page, game, settings, saves, install, shaders, pc, status: String::new(), running: None, shot, frames: 0 }
+        App { paths, page, game, settings, saves, install, shaders, pc, status: String::new(), running: None, shot, started: std::time::Instant::now(), frames: 0 }
     }
 
     /// The game started from here is running (it owns the settings and saves then).
@@ -143,14 +145,14 @@ impl App {
 
     fn take_shot(&mut self, ctx: &egui::Context) {
         // (A few frames after the game's check: the first ones lay the page out.)
-        if self.game.busy() || self.install.measuring() {
+        if self.game.busy() || self.install.measuring() || self.shot.as_ref().is_some_and(|(_, after)| self.started.elapsed() < *after) {
             return;
         }
         self.frames += 1;
         if self.frames != 5 {
             return;
         }
-        let Some(file) = self.shot.clone() else { return };
+        let Some((file, _)) = self.shot.clone() else { return };
         let ctx2 = ctx.clone();
         ctx.request_screenshot(move |img| {
             let [w, h] = img.resolution();

@@ -193,7 +193,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             Some(p) => {
                 let step = if p.steps > 1 { format!(" (step {} of {})", p.step, p.steps) } else { String::new() };
                 ui.label(format!("{}{step}", sh::stage_text(&p.stage)));
-                let counts = if p.all > 0 { format!("{} of {}", p.done, p.all) } else { "...".into() };
+                let unit = if p.stage == "compile" { "programs" } else { "steps" };
+                let counts = if p.all > 0 { format!("{} of {} {unit}", p.done, p.all) } else { "...".into() };
                 ui.add(egui::ProgressBar::new(p.fraction()).text(counts).desired_width(420.0));
                 let left = app.shaders.eta.left().map_or("estimating the time left".to_string(), |s| format!("about {} left in this step", sh::duration_text(s)));
                 ui.label(egui::RichText::new(format!("{elapsed} so far, {left}.")).weak());
