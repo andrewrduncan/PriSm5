@@ -340,6 +340,16 @@ pub fn set_draw_ps(list: Vec<u64>) {
 }
 
 fn ps_listed(cp: &Cp) -> bool {
+    // `DS_CAPTURE_PS=<hex>[,<hex>...]`: the same list from the start (batch runs).
+    static ENV: std::sync::Once = std::sync::Once::new();
+    ENV.call_once(|| {
+        if let Ok(v) = std::env::var("DS_CAPTURE_PS") {
+            let l: Vec<u64> = v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect();
+            if !l.is_empty() && DRAW_PS.lock().is_none() {
+                set_draw_ps(l);
+            }
+        }
+    });
     DRAW_PS.lock().as_ref().is_some_and(|l| l.contains(&super::shaders::ps_addr(cp)))
 }
 
