@@ -363,6 +363,10 @@ fn run_in(app: &Path, threads: u32, seconds: u64, root: Option<&Path>, tour: boo
                 .env("XDG_CACHE_HOME", root.join("xdg-cache")).env("XDG_DATA_HOME", root.join("xdg-data"))
                 .env("XDG_CONFIG_HOME", root.join("xdg-config")).env("XDG_STATE_HOME", root.join("xdg-state"))
                 .stdin(Stdio::null()).stderr(log.try_clone().map_err(|e| e.to_string())?).stdout(log);
+            // The children never show a window, so they need no compositor: SDL's offscreen
+            // driver (Vulkan through VK_EXT_headless_surface) lets preparation run from a
+            // session without a display (ssh, a service). A caller's explicit choice stands.
+            if std::env::var_os("SDL_VIDEO_DRIVER").is_none() { cmd.env("SDL_VIDEO_DRIVER", "offscreen"); }
             if let Some(phase) = stage.strip_prefix("check-") { cmd.args(["--pb-check", phase]); }
             else if stage == "compile" { cmd.args(["--precompile-all", &threads.to_string()]).arg("--progress").arg(&progress); }
             else {
