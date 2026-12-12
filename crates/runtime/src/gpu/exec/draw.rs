@@ -4085,7 +4085,10 @@ impl Exec {
                     }
                 });
                 let mode = reg(0x28814);
-                let cull = hal::CullMode::new(mode & 1 != 0 && !rect, mode & 2 != 0 && !rect);
+                // DS_NO_CULL=1 (diagnosis): no face culling.
+                static NO_CULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let no_cull = *NO_CULL.get_or_init(|| std::env::var("DS_NO_CULL").ok().as_deref() == Some("1"));
+                let cull = hal::CullMode::new(mode & 1 != 0 && !rect && !no_cull, mode & 2 != 0 && !rect && !no_cull);
                 let front = if mode & 4 != 0 { hal::FrontFace::Clockwise } else { hal::FrontFace::CounterClockwise };
                 // (A tessellation pipeline's draws are patches, `TESS_PIPELINES`.)
                 let tess = c.bary_tess && TESS_PIPELINES.lock().contains(&hal::AsRaw::as_raw(pipeline));

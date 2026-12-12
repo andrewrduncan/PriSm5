@@ -795,9 +795,22 @@ pub fn disasm(inst: &Inst) -> String {
             if inst.enc != Enc::Vopc {
                 parts.push(format!("v{}", inst.vdst()));
             }
-            parts.push(lit(inst.src(0)));
-            if inst.enc != Enc::Vop1 {
-                parts.push(operand_name(inst.src(1)));
+            if let Ext::Sdwa(d) = inst.ext {
+                // SDWA: the real sources are in the extension word; its S bits
+                // put either one in the scalar/constant space.
+                let src = |code: u32, scalar: bool| operand_name(code as u16 + if scalar { 0 } else { OP_VGPR0 });
+                if inst.enc == Enc::Vopc {
+                    parts.push(inst.sdwa_sdst().map(operand_name).unwrap_or_else(|| if name.starts_with("v_cmpx") { "exec" } else { "vcc" }.into()));
+                }
+                parts.push(src(bits(d, 0, 8), bits(d, 23, 1) != 0));
+                if inst.enc != Enc::Vop1 {
+                    parts.push(src(bits(inst.w0, 9, 8), bits(d, 31, 1) != 0));
+                }
+            } else {
+                parts.push(lit(inst.src(0)));
+                if inst.enc != Enc::Vop1 {
+                    parts.push(operand_name(inst.src(1)));
+                }
             }
             if inst.enc == Enc::Vop2 && name.contains("mk_") {
                 parts.insert(2, inst.lit.map(|l| format!("{l:#x}")).unwrap_or_default());
@@ -813,7 +826,28 @@ pub fn disasm(inst: &Inst) -> String {
                     let _ = write!(s, " dpp8(src v{}, sel {:#x}{})", bits(d, 0, 8), d >> 8, if fi { ", fi" } else { "" });
                 }
                 Ext::Sdwa(d) => {
-                    let _ = write!(s, " sdwa(src0 {}, {:#x})", operand_name(bits(d, 0, 8) as u16 + if bits(d, 23, 1) != 0 { 0 } else { OP_VGPR0 }), d);
+                    let sel = |v: u32| ["b0", "b1", "b2", "b3", "w0", "w1", "dword", "?"][v as usize & 7];
+                    let _ = write!(s, " sdwa({:#x}", d);
+                    if inst.enc != Enc::Vopc && (bits(d, 8, 3) != 6 || bits(d, 11, 2) != 0) {
+                        let _ = write!(s, " dst {} unused {}", sel(bits(d, 8, 3)), bits(d, 11, 2));
+                    }
+                    if bits(d, 16, 3) != 6 {
+                        let _ = write!(s, " src0 {}{}", sel(bits(d, 16, 3)), if bits(d, 19, 1) != 0 { " sext" } else { "" });
+                    }
+                    if inst.enc != Enc::Vop1 && bits(d, 24, 3) != 6 {
+                        let _ = write!(s, " src1 {}{}", sel(bits(d, 24, 3)), if bits(d, 27, 1) != 0 { " sext" } else { "" });
+                    }
+                    for (k, (n, a)) in [(20, 21), (28, 29)].into_iter().enumerate() {
+                        if bits(d, n, 1) != 0 { let _ = write!(s, " neg{k}"); }
+                        if bits(d, a, 1) != 0 { let _ = write!(s, " abs{k}"); }
+                    }
+                    if inst.enc != Enc::Vopc && bits(d, 13, 1) != 0 {
+                        s.push_str(" clamp");
+                    }
+                    if inst.enc != Enc::Vopc && bits(d, 14, 2) != 0 {
+                        let _ = write!(s, " omod {}", bits(d, 14, 2));
+                    }
+                    s.push(')');
                 }
                 Ext::None => {}
             }
@@ -963,6 +997,20 @@ pub(crate) fn title_words(name: &str) -> Option<Vec<u32>> {
 #[cfg(test)]
 mod name_tests {
     use super::*;
+
+    /// SDWA text shows the sources the extension word names: its S bits put
+    /// either source in the scalar/constant space, a compare's SD field names
+    /// its SGPR destination, and the clamp bit is shown.
+    #[test]
+    fn sdwa_operands_print_as_executed() {
+        let text = |w: [u32; 2]| disasm(&decode(&w, 0).unwrap()).split_once(": ").unwrap().1.to_string();
+        // v_mul_f32 v0, s33, s35 (src1 field 35 with S1 set)
+        assert_eq!(text([0x1000_46f9, 0x8686_0621]), "v_mul_f32 v0, s33, s35 sdwa(0x86860621)");
+        // v_cmp_gt_f32 s[2:3], s24, 0 (SD = 1, sdst 2; src1 128 with S1 = inline 0)
+        assert_eq!(text([0x7c09_00f9, 0x8686_8218]), "v_cmp_gt_f32 s2, s24, 0 sdwa(0x86868218)");
+        // v_max_f32 v1, 0, v8 clamp
+        assert_eq!(text([0x2002_10f9, 0x0686_2680]), "v_max_f32 v1, 0, v8 sdwa(0x6862680 clamp)");
+    }
 
     /// `NAMES` is indexed by `Enc`'s discriminants and agrees with the
     /// tables for every opcode it holds.

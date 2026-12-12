@@ -380,6 +380,23 @@ unsafe fn interpolant_mapping(regs: u64, gs: u64, ps: u64) -> i32 {
         let ins = if ps != 0 { rd64(ps + INPUT_SEMANTICS) } else { 0 };
         let n_out = if gs != 0 { *((gs + 0x56) as *const u16) as u64 } else { 0 };
         let outs = if gs != 0 { rd64(gs + OUTPUT_SEMANTICS) } else { 0 };
+        // Custom-interpolated 32-bit inputs (semantic bit 24, no f16 halves): the program
+        // interpolates them itself (`rdna::translate::PsInput::custom`).
+        if ps != 0 && ins != 0 {
+            let custom = (0..n_in.min(32)).filter(|&i| {
+                let p = rd32(ins + 4 * i as u64);
+                (p >> 24) & 1 != 0 && (p >> 20) & 3 == 0
+            });
+            let mask = custom.fold(0u32, |m, i| m | 1 << i);
+            crate::gpu::shaders::note_custom_inputs(rd64(ps + CODE), mask);
+            // `DS_LOG_SEMANTICS=1`: each pixel program's input semantic words, once.
+            static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("DS_LOG_SEMANTICS").ok().as_deref() == Some("1"));
+            static SEEN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<u64>>> = std::sync::LazyLock::new(Default::default);
+            if *LOG && SEEN.lock().insert(rd64(ps + CODE)) {
+                let words: Vec<String> = (0..n_in.min(32)).map(|i| format!("{:08x}", rd32(ins + 4 * i as u64))).collect();
+                crate::info!("agc: pixel program {:#x} input semantics [{}]", rd64(ps + CODE), words.join(" "));
+            }
+        }
         for i in 0..32u32 {
             let value = if i < n_in && ins != 0 {
                 let p = rd32(ins + 4 * i as u64);

@@ -75,7 +75,7 @@ use crate::{Enc, Inst};
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
 use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -183,6 +183,13 @@ pub struct PsInput {
     pub flat: bool,
     /// Use a constant default instead of a vertex output (0..3 per DEFAULT_VAL).
     pub default: Option<u8>,
+    /// A custom-interpolated input (32-bit, semantic bit 24, `sceAgcCreateInterpolantMapping`):
+    /// the program interpolates it itself, so v_interp_mov reads each vertex's raw value (as
+    /// for a flat-shaded input) while v_interp_p1/p2 interpolate it (it is never flat-shaded;
+    /// KytyPS5's custom interpolation: per-triangle constant normals otherwise, Astro Bot's
+    /// desert). Not a register field: the runtime takes it from the pixel program's
+    /// semantics.
+    pub custom: bool,
 }
 
 /// `ResSpec::Buffer` format: the V#'s FORMAT and DST_SEL are read from its
@@ -1243,6 +1250,11 @@ pub(crate) struct T<'a> {
     /// `Spec::barycentric`), and their per-vertex input arrays.
     pub per_vertex_locs: BTreeSet<u32>,
     pub per_vertex_in: HashMap<u32, Word>,
+    /// Pixel stage: the v_interp_p1/p2 (by pc) whose barycentric operand is a LINEAR_* (i, j)
+    /// pair, and the locations only such reads interpolate (declared NoPerspective;
+    /// `linear_interps`).
+    pub linear_pcs: BTreeSet<u32>,
+    pub linear_locs: BTreeSet<u32>,
     /// `NO_PER_VERTEX`: the flat copies of per-vertex locations a pixel stage reads exactly
     /// (location L's at `FLAT_COPY_BASE + L`), and whether a vertex stage writes them.
     pub per_vertex_flat: HashMap<u32, Word>,
@@ -3133,6 +3145,85 @@ pub fn subgroup_appends(code: &[Inst], spec: &Spec) -> Result<Appends, &'static 
     Ok(out)
 }
 
+/// Pixel stage: which v_interp_p1/p2 read their barycentric (i or j) from a LINEAR_* pair of
+/// the hardware's input VGPRs (SPI_PS_INPUT_ADDR's layout) rather than a PERSP_* one. The host
+/// interpolates the attributes, so their interpolation must follow the pair the guest chose
+/// (as KytyPS5's `KYTY_INTERP_MODES` does): screen-space values interpolated perspective-correct
+/// do not meet along triangle edges. Each VGPR's origin (an input VGPR, through v_mov_b32
+/// copies) is followed in program order up to the first backward branch; any other write ends
+/// it (a read of an unknown origin counts as perspective, as before). Returns the linear reads'
+/// pcs, the non-flat locations read only linearly, and those read both ways.
+fn linear_interps(code: &[Inst], spec: &Spec) -> (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<u32>) {
+    let addr = if spec.ps_input_addr == 0 { 0x2 } else { spec.ps_input_addr };
+    // The address bit each input VGPR belongs to.
+    let mut bit_of: Vec<u32> = Vec::new();
+    for bit in 0..16u32 {
+        if addr & (1 << bit) != 0 {
+            for _ in 0..PS_INPUT_VGPR_COUNTS[bit as usize] {
+                bit_of.push(bit);
+            }
+        }
+    }
+    let (mut pcs, mut kinds) = (BTreeSet::new(), BTreeMap::<u32, (bool, bool)>::new());
+    if addr & 0x70 == 0 {
+        return (pcs, BTreeSet::new(), BTreeSet::new());
+    }
+    let mut origin: [Option<u8>; 256] = [None; 256];
+    for (v, o) in origin.iter_mut().enumerate().take(bit_of.len()) {
+        *o = Some(v as u8);
+    }
+    let kill = |origin: &mut [Option<u8>; 256], v: u16, n: u16| {
+        for k in 0..n {
+            origin[((v + k) & 255) as usize] = None;
+        }
+    };
+    for ins in code {
+        if ins.branch_target().is_some_and(|t| t <= ins.pc) {
+            break;
+        }
+        let name = ins.base_name().unwrap_or("");
+        match ins.enc {
+            Enc::Vintrp => {
+                if name == "v_interp_p1_f32" || name == "v_interp_p2_f32" {
+                    let linear = origin[ins.intrp_vsrc() as usize].map(|o| bit_of[o as usize]).is_some_and(|b| (4..=6).contains(&b));
+                    if let Some((loc, flat)) = attr_location(spec, ins.intrp_attr())
+                        && !flat
+                    {
+                        let k = kinds.entry(loc).or_default();
+                        if linear {
+                            k.1 = true;
+                        } else {
+                            k.0 = true;
+                        }
+                    }
+                    if linear {
+                        pcs.insert(ins.pc);
+                    }
+                }
+                kill(&mut origin, ins.vdst(), 1);
+            }
+            Enc::Vop1 if name == "v_mov_b32" && ins.src(0) >= 256 => {
+                origin[ins.vdst() as usize] = origin[(ins.src(0) - 256) as usize];
+            }
+            Enc::Vopc => {}
+            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => {
+                if !(name.starts_with("v_cmp") || name.starts_with("v_readlane") || name.starts_with("v_readfirstlane")) {
+                    // (Two VGPRs for 64-bit results: any "64" in the name, conservatively.)
+                    kill(&mut origin, ins.vdst(), 1 + name.contains("64") as u16);
+                }
+            }
+            Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch => kill(&mut origin, ins.vdst(), 5),
+            _ => {}
+        }
+    }
+    let only = kinds.iter().filter(|(_, k)| k.1 && !k.0).map(|(l, _)| *l).collect();
+    let mixed = kinds.iter().filter(|(_, k)| k.1 && k.0).map(|(l, _)| *l).collect();
+    (pcs, only, mixed)
+}
+
+/// VGPRs of each SPI_PS_INPUT_ADDR bit (the hardware's input VGPR layout).
+const PS_INPUT_VGPR_COUNTS: [u32; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+
 /// Attributes that v_interp_mov_f32 reads as P10 or P20: the title
 /// interpolates packed 16-bit attributes itself (flat-shaded inputs whose
 /// parameter cache holds each vertex's value, combined with the barycentric
@@ -3407,6 +3498,20 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     let bary_io = if spec.bary_gs && !spec.barycentric && !pv_locs.is_empty() { bary_gs_io(code, spec, &pv_locs) } else { None };
     // (Too few free locations for the geometry shader: vertex 0's values.)
     let pv_locs = if spec.barycentric || bary_io.is_some() { pv_locs } else { BTreeSet::new() };
+    // Linear (screen-space) interpolation: the reads whose (i, j) are a LINEAR pair; a location
+    // read both ways is read per vertex (each read with its own barycentrics) when the device
+    // gives them, else perspective-correct as before (the geometry shader's per-vertex
+    // locations, `bary_gs_io`, are chosen above).
+    let (linear_pcs, linear_locs, pv_locs) = if spec.stage == Stage::Fragment {
+        let (pcs, only, mixed) = linear_interps(code, spec);
+        let mut pv = pv_locs;
+        if spec.barycentric {
+            pv.extend(mixed);
+        }
+        (pcs, only.into_iter().filter(|l| !pv.contains(l)).collect(), pv)
+    } else {
+        (BTreeSet::new(), BTreeSet::new(), pv_locs)
+    };
     let mut tr = T {
         b,
         t,
@@ -3445,6 +3550,8 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
         per_vertex_in: HashMap::default(),
+        linear_pcs,
+        linear_locs,
         per_vertex_flat: HashMap::default(),
         flat_copy: spec.stage == Stage::Vertex && no_per_vertex() && flat_copy_fits(code),
         bary_io,
@@ -5825,7 +5932,7 @@ impl Spec {
         w.push(if ps_inputs.is_empty() {
             "-".into()
         } else {
-            ps_inputs.iter().map(|i| format!("{}.{}.{}", i.param, i.flat as u8, i.default.map_or("-".into(), |d| d.to_string()))).collect::<Vec<_>>().join(",")
+            ps_inputs.iter().map(|i| format!("{}.{}.{}{}", i.param, i.flat as u8, i.default.map_or("-".into(), |d| d.to_string()), if i.custom { ".c" } else { "" })).collect::<Vec<_>>().join(",")
         });
         let dim = |d: ImageDim| match d {
             ImageDim::D1 => 0,
@@ -5952,7 +6059,8 @@ impl Spec {
                     let flat = p.next()? == "1";
                     let d = p.next()?;
                     let default = if d == "-" { None } else { Some(d.parse::<u8>().ok()?) };
-                    Some(PsInput { param, flat, default })
+                    let custom = p.next() == Some("c");
+                    Some(PsInput { param, flat, default, custom })
                 })
                 .collect::<Option<Vec<_>>>()?
         };
@@ -6089,7 +6197,7 @@ mod tests {
         s.code_base = 0x10_0889_a200;
         s.wave64 = b();
         s.ps_input_addr = 0x7f;
-        s.ps_inputs = vec![PsInput { param: 3, flat: true, default: None }, PsInput { param: 7, flat: false, default: Some(2) }];
+        s.ps_inputs = vec![PsInput { param: 3, flat: true, default: None, custom: false }, PsInput { param: 7, flat: false, default: Some(2), custom: true }];
         s.barycentric = b();
         s.bary_gs = b();
         s.mrt[0] = MrtSpec { export_format: 4, class: 2, swizzle: 0 };
@@ -6273,7 +6381,7 @@ mod tests {
         }
     }
 
-    fn cs_spec(local: [u32; 3]) -> Spec {
+    pub(crate) fn cs_spec(local: [u32; 3]) -> Spec {
         Spec {
             stage: Stage::Compute,
             user_sgprs: 2,
@@ -6850,7 +6958,7 @@ mod tests {
         s.stage = Stage::Fragment;
         s.barycentric = true;
         s.ps_input_addr = 0x2;
-        s.ps_inputs = inputs.iter().map(|&(param, flat)| PsInput { param, flat, default: None }).collect();
+        s.ps_inputs = inputs.iter().map(|&(param, flat)| PsInput { param, flat, default: None, custom: false }).collect();
         s
     }
 
@@ -7193,6 +7301,79 @@ mod tests {
         assert_eq!(input_locations(&out.spirv), vec![(0, false, false), (1, true, false), (2, true, false)]);
     }
 
+    /// Custom-interpolated inputs (`PsInput::custom`): v_interp_p1/p2 interpolate them (no Flat
+    /// input; per-triangle constant normals otherwise), and v_interp_mov reads raw vertex values
+    /// (no subtraction of vertex 0's).
+    #[test]
+    fn custom_inputs_interpolate_and_move_raw() {
+        // v_interp_p1/p2_f32 v4, v0/v1, attr0.x ; exp mrt0 v4, v4, v4, v4 done vm ; s_endpgm
+        let words = [0xc8100000, 0xc8110001, 0xf800180f, 0x04040404, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = ps_spec(&[(0, false)]);
+        spec.ps_inputs[0].custom = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&out.spirv), vec![(0, false, false)]);
+        // v_interp_mov_f32 v4, p10, attr0.x ; v_interp_mov_f32 v5, p0, attr0.x ; exp ; s_endpgm
+        let words = [0xc8120000, 0xc8160002, 0xf800180f, 0x05050404, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let sub_count = |spirv: &[u32]| {
+            let (mut i, mut n) = (5, 0);
+            while i < spirv.len() {
+                n += (spirv[i] & 0xFFFF == 131) as u32; // OpFSub
+                i += (spirv[i] >> 16) as usize;
+            }
+            n
+        };
+        let plain = translate(&code, &plan, &ps_spec(&[(0, false)])).unwrap();
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&out.spirv), vec![(0, true, false)]);
+        assert!(sub_count(&plain.spirv) > sub_count(&out.spirv), "custom P10 is the raw vertex 1 value");
+    }
+
+    /// Interpolation with LINEAR_CENTER (i, j) (SPI_PS_INPUT_ADDR 0x22: PERSP_CENTER in v0-v1,
+    /// LINEAR_CENTER in v2-v3): attributes read only linearly are declared NoPerspective (also
+    /// through v_mov_b32 copies of the pair), one read both ways is read per vertex.
+    #[test]
+    fn linear_center_reads_are_noperspective() {
+        // v_interp_p1/p2_f32 v4, v2/v3, attr0.x; v_interp_p1/p2_f32 v5, v0/v1, attr1.x;
+        // v_mov_b32 v6, v2; v_mov_b32 v7, v3; v_interp_p1/p2_f32 v8, v6/v7, attr2.x;
+        // v_interp_p1/p2_f32 v9, v6/v7, attr1.x; exp mrt0 v4, v5, v8, v9 done vm; s_endpgm
+        let words = [
+            0xc8100002, 0xc8110003, 0xc8140400, 0xc8150401, 0x7e0c0302, 0x7e0e0303, 0xc8200806, 0xc8210807, 0xc8240406, 0xc8250407, 0xf800180f,
+            0x09080504, 0xbf810000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let mut spec = ps_spec(&[(0, false), (1, false), (2, false)]);
+        spec.ps_input_addr = 0x22;
+        let (pcs, only, mixed) = linear_interps(&code, &spec);
+        assert_eq!(pcs.into_iter().collect::<Vec<_>>(), vec![0, 4, 24, 28, 32, 36]);
+        assert_eq!(only.into_iter().collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(mixed.into_iter().collect::<Vec<_>>(), vec![1]);
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(input_locations(&out.spirv), vec![(0, false, false), (1, true, false), (2, false, false)]);
+        // OpDecorate _ NoPerspective (13): attr0's and attr2's inputs, and BaryCoordNoPerspKHR
+        // is a builtin (not decorated).
+        let (mut i, mut noper) = (5, 0);
+        while i < out.spirv.len() {
+            let (op, n) = (out.spirv[i] & 0xFFFF, (out.spirv[i] >> 16) as usize);
+            noper += (op == 71 && out.spirv[i + 2] == 13) as u32;
+            i += n;
+        }
+        assert_eq!(noper, 2);
+        // A write ends a VGPR's origin: after v_add_f32 v2, v2, v2 the p1 reads (of v2, or its
+        // copy v6) are perspective, the p2 ones (v3, v7) still linear: every location mixed.
+        let mut w2 = words.to_vec();
+        w2.insert(0, 0x06040502);
+        let code2 = crate::decode_program(&w2).unwrap();
+        let (_, only2, mixed2) = linear_interps(&code2, &spec);
+        assert!(only2.is_empty());
+        assert_eq!(mixed2.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
     /// The same program without fragment barycentrics (`Spec::bary_gs`): each
     /// per-vertex location's three values as flat inputs (vertex 0's at the
     /// location, 1's and 2's at free ones), then the barycentrics.
@@ -7370,6 +7551,50 @@ mod tests {
         let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
         assert!(!out.warnings.iter().any(|w| w.contains("unsupported")), "{:?}", out.warnings);
         gaps_dump("f16.spv", &out);
+    }
+
+    /// v_fma_mix_f32 v21, 1.0, v14, -v10 op_sel:[0,1,1] op_sel_hi:[1,1,1] (Astro Bot's terrain
+    /// splat weights, P10 - P0 of f16 halves): the f16 source 1.0 is the constant 1.0, not the
+    /// low half (0) of its f32 encoding.
+    #[test]
+    fn fma_mix_inline_constant_is_f16_value() {
+        let words = [0xcc20_7015, 0x9c2a_1cf2, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        let sp = &out.spirv;
+        let (mut i, mut one, mut fma_a) = (5, None, Vec::new());
+        while i < sp.len() {
+            let (op, n) = (sp[i] & 0xFFFF, (sp[i] >> 16) as usize);
+            // OpConstant %float 1.0 / OpExtInst %float GLSL.std.450 Fma a b c
+            if op == 43 && n == 4 && sp[i + 3] == 1.0f32.to_bits() {
+                one.get_or_insert(sp[i + 2]);
+            }
+            if op == 12 && sp[i + 4] == 50 {
+                fma_a.push(sp[i + 5]);
+            }
+            i += n;
+        }
+        assert!(one.is_some_and(|c| fma_a.contains(&c)), "Fma operands {fma_a:?}, 1.0 = {one:?}");
+    }
+
+    /// f16 and packed f16 arithmetic translate without "unsupported" warnings.
+    #[test]
+    fn f16_and_packed_f16_arithmetic_translate() {
+        // v_add_f16 v1, v2, v3 ; v_mul_f16 ; v_fmac_f16 ; v_fma_f16 v1, v2, v3, v4 ;
+        // v_pk_add_f16 v1, v2, v3 ; v_pk_mul_f16 ; v_pk_fma_f16 v1, v2, v3, v4 ; v_pk_fmac_f16 v1, v2, v3 ;
+        // v_pk_add_f16 v1, 1.0, v3 op_sel:[1,0] neg_hi:[0,1] ; s_endpgm
+        let w1 = 0x0412_0702;
+        let words = [
+            0x6402_0702, 0x6A02_0702, 0x6C02_0702, 0xD74B_0001, w1, 0xCC0F_4001, 0x1802_0702, 0xCC10_4001, 0x1802_0702, 0xCC0E_4001, 0x1C12_0702,
+            0x7802_0702, 0xCC0F_4A01, 0x1802_06F2, 0xBF81_0000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(&names[..9], ["v_add_f16", "v_mul_f16", "v_fmac_f16", "v_fma_f16", "v_pk_add_f16", "v_pk_mul_f16", "v_pk_fma_f16", "v_pk_fmac_f16", "v_pk_add_f16"]);
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("unsupported")), "{:?}", out.warnings);
     }
 
     /// image_atomic_add / swap / cmpswap on a 2D storage image: a texel pointer on an R32ui
@@ -7562,5 +7787,59 @@ mod tests {
         cs.wave64 = true;
         assert!(!wants_wave_subgroups(&code, &cs));
         assert!(!asks_wave_subgroups(&[]));
+    }
+}
+
+/// Unsupported instructions across a directory of raw programs (`CENSUS_DIR`, e.g. a shader
+/// store's `<codehash>.bin` files): `CENSUS_DIR=... cargo test --release -p rdna
+/// unsupported_census -- --ignored --nocapture`. The stage is guessed from the program
+/// (v_interp: pixel, exp: vertex, else compute) and every resource is a 2D float image.
+#[cfg(test)]
+mod census {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn unsupported_census() {
+        let dir = std::env::var("CENSUS_DIR").unwrap();
+        let mut counts: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+        for ent in std::fs::read_dir(dir).unwrap() {
+            let p = ent.unwrap().path();
+            let bytes = std::fs::read(&p).unwrap();
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let Ok(code) = crate::decode_program(&words) else { continue };
+            let has_exp = code.iter().any(|i| i.enc == Enc::Exp);
+            let has_interp = code.iter().any(|i| i.enc == Enc::Vintrp);
+            let mut spec = tests_spec();
+            spec.stage = if has_interp { Stage::Fragment } else if has_exp { Stage::Vertex } else { Stage::Compute };
+            if spec.stage == Stage::Fragment {
+                spec.ps_input_addr = 0x7f;
+                spec.ps_inputs = (0..32).map(|k| PsInput { param: k, flat: false, default: None, custom: false }).collect();
+            }
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let mut seen = BTreeSet::new();
+            let r = std::panic::catch_unwind(|| translate(&code, &plan, &spec));
+            match r {
+                Ok(Ok(out)) => {
+                    for w in &out.warnings {
+                        if let Some(i) = w.find("unsupported ") {
+                            let n = w[i + 12..].split_whitespace().next().unwrap_or("").to_string();
+                            if seen.insert(n.clone()) {
+                                counts.entry(n).or_default().0 += 1;
+                            }
+                        }
+                    }
+                }
+                Ok(Err(e)) => counts.entry(format!("ERR {}", e.to_string().chars().take(60).collect::<String>())).or_default().1 += 1,
+                Err(_) => counts.entry("PANIC".into()).or_default().1 += 1,
+            }
+        }
+        for (k, v) in counts {
+            println!("CENSUS {k} programs={} failed={}", v.0, v.1);
+        }
+    }
+    fn tests_spec() -> Spec {
+        let mut s = super::tests::cs_spec([64, 1, 1]);
+        s.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }; 64];
+        s
     }
 }
