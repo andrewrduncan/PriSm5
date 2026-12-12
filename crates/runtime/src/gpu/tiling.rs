@@ -5,8 +5,9 @@
 //! `Gfx10Lib::ComputeSurfaceInfoMacroTiled`, `GetSwizzlePatternInfo`
 //! (non-RB+ tables, as on gfx10.1 parts), `Lib::ComputeThinBlockDimension`,
 //! `Lib::ComputeOffsetFromSwizzlePattern`. Thin (2D, array, cube) surfaces,
-//! and thick 3D surfaces with standard swizzles and one mip
-//! (`Lib::ComputeThickBlockDimension`, `ComputeSurfaceAddrFromCoordMacroTiled`).
+//! and thick 3D surfaces with standard swizzles and their mip chains
+//! (`Lib::ComputeThickBlockDimension`, `Lib::GetMipTailDim`,
+//! `Gfx10Lib::GetMaxNumMipsInTail`, `ComputeSurfaceAddrFromCoordMacroTiled`).
 
 use super::swizzle_tables as t;
 
@@ -99,7 +100,9 @@ pub fn is_thick_3d(sw: u32) -> bool {
 }
 
 /// Thick 3D layout of one mip: blocks of bw x bh x bd elements; the surface
-/// is a stack of slabs of bd slices.
+/// is a stack of slabs of bd slices. With several mips each slab holds the
+/// whole chain for its slices (the mip-tail block first, then the mips from
+/// the smallest up), so a mip's slab k lies at `k * stride + base`.
 #[derive(Clone, Debug)]
 pub struct Layout3d {
     pub elem_log2: u32,
@@ -113,10 +116,20 @@ pub struct Layout3d {
     pub pitch: u32,
     pub padded_height: u32,
     pub padded_depth: u32,
+    /// Bytes from one slab of the mip chain to the next (the slab size when
+    /// there is one mip).
+    pub stride: u64,
+    /// The mip's byte offset within a slab of the chain
+    /// (addrlib's `macroBlockOffset`).
+    pub base: u64,
+    /// Element coordinates inside the mip-tail block (mips in the tail).
+    pub tail: Option<(u32, u32)>,
+    /// Slabs of the whole surface (mip 0's).
+    pub slabs: u32,
     p: [u64; 20],
     /// Per-axis offset tables over the whole (padded) extent: the in-block
     /// offset is xs[x] ^ ys[y] ^ zs[z] (XOR swizzles take coordinate bits
-    /// above the block's).
+    /// above the block's; a tail mip's x and y tables include its position).
     xs: Vec<u32>,
     ys: Vec<u32>,
     zs: Vec<u32>,
@@ -124,6 +137,16 @@ pub struct Layout3d {
 
 /// Single-mip thick 3D layout (standard swizzles), or None.
 pub fn layout_3d(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32) -> Option<Layout3d> {
+    layout_3d_mips(sw, elem_log2, width, height, depth, 1)?.pop()
+}
+
+/// Thick 3D layouts of every mip of a `levels`-mip chain (standard swizzles),
+/// or None. Follows addrlib's `Gfx10Lib::ComputeSurfaceInfoMacroTiled` and
+/// `ComputeSurfaceAddrFromCoordMacroTiled` (MIT): the tail holds the mips
+/// from the first whose (ceil-shifted) width and height fit the tail
+/// dimensions, while no more remain than the tail can hold; a slab of the
+/// chain is the tail block, then the other mips' slabs from the smallest up.
+pub fn layout_3d_mips(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32, levels: u32) -> Option<Vec<Layout3d>> {
     let block_log2 = block_log2(sw)?;
     let table = pattern_table_3d(sw)?;
     let index = if is_xor(sw) { pipes_log2() * 5 + elem_log2 } else { elem_log2 } as usize;
@@ -136,31 +159,101 @@ pub fn layout_3d(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32) -
     // Lib::ComputeThickBlockDimension: 1 KiB blocks per element size, grown
     // evenly over the three dimensions (depth first, then height).
     const BLOCK_1K_3D: [(u32, u32, u32); 5] = [(16, 8, 8), (8, 8, 8), (8, 8, 4), (8, 4, 4), (4, 4, 4)];
+    // Gfx10Lib::Block256_3d: the tail's mip positions are in these units.
+    const BLOCK_256_3D: [(u32, u32); 5] = [(8, 4), (4, 4), (4, 4), (4, 2), (2, 2)];
     let (w0, h0, d0) = *BLOCK_1K_3D.get(elem_log2 as usize)?;
     let in_1k = block_log2.checked_sub(10)?;
     let (avg, rest) = (in_1k / 3, in_1k % 3);
     let (bw, bh, bd) = (w0 << avg, h0 << (avg + rest / 2), d0 << (avg + u32::from(rest != 0)));
     let (width, height, depth) = (width.max(1), height.max(1), depth.max(1));
-    let xs = (0..width.next_multiple_of(bw)).map(|x| field_offset(&p, block_log2, 0, x)).collect();
-    let ys = (0..height.next_multiple_of(bh)).map(|y| field_offset(&p, block_log2, 1, y)).collect();
-    let zs = (0..depth.next_multiple_of(bd)).map(|z| field_offset(&p, block_log2, 2, z)).collect();
-    Some(Layout3d {
-        elem_log2,
-        width,
-        height,
-        depth,
-        block_w: bw,
-        block_h: bh,
-        block_d: bd,
-        block_log2,
-        pitch: width.next_multiple_of(bw),
-        padded_height: height.next_multiple_of(bh),
-        padded_depth: depth.next_multiple_of(bd),
-        p,
-        xs,
-        ys,
-        zs,
-    })
+    let levels = levels.max(1);
+    let e = 1u64 << elem_log2;
+    let block = 1u64 << block_log2;
+    // Lib::GetMipTailDim (thick): the block halved along one axis by the
+    // block size's log2 mod 3; Gfx10Lib::GetMaxNumMipsInTail (thick).
+    let (tail_w, tail_h) = match block_log2 % 3 {
+        0 => (bw, bh >> 1),
+        1 => (bw >> 1, bh),
+        _ => (bw, bh),
+    };
+    let eff = block_log2 - (block_log2 - 8) / 3;
+    let max_in_tail = if eff <= 11 { 1 + (1 << (eff - 9)) } else { eff - 4 };
+    let mut first_tail = levels;
+    if levels > 1 {
+        for i in 0..levels {
+            if shift_ceil(width, i) <= tail_w && shift_ceil(height, i) <= tail_h && levels - i <= max_in_tail {
+                first_tail = i;
+                break;
+            }
+        }
+    }
+    // Per slab: each mip outside the tail takes pitch x padded height x bd.
+    let mip_slab = |i: u32| shift_ceil(width, i).next_multiple_of(bw) as u64 * shift_ceil(height, i).next_multiple_of(bh) as u64 * bd as u64 * e;
+    let mut bases = vec![0u64; levels as usize];
+    let mut stride = if first_tail < levels { block } else { 0 };
+    for i in (0..first_tail).rev() {
+        bases[i as usize] = stride;
+        stride += mip_slab(i);
+    }
+    let slabs = depth.next_multiple_of(bd) / bd;
+    let mut out = Vec::with_capacity(levels as usize);
+    let (ew, eh) = BLOCK_256_3D[elem_log2.min(4) as usize];
+    let (mut tail_pitch, mut tail_ph) = (tail_w, tail_h);
+    for i in 0..levels {
+        // Logical sizes are max(1, size >> mip); padding uses the ceil-shifted ones.
+        let (lw, lh, ld) = if levels > 1 { ((width >> i).max(1), (height >> i).max(1), (depth >> i).max(1)) } else { (width, height, depth) };
+        let (pw, ph, pd) = (shift_ceil(width, i), shift_ceil(height, i), shift_ceil(depth, i));
+        let (tail, pitch, padded_height) = if i >= first_tail {
+            let m = max_in_tail - 1 - (i - first_tail);
+            let off = if m > 6 { 16u32 << m } else { m << 8 };
+            let mut mx = ((off >> 9) & 1) | ((off >> 10) & 2) | ((off >> 11) & 4) | ((off >> 12) & 8) | ((off >> 13) & 16) | ((off >> 14) & 32);
+            let mut my = ((off >> 8) & 1) | ((off >> 9) & 2) | ((off >> 10) & 4) | ((off >> 11) & 8) | ((off >> 12) & 16) | ((off >> 13) & 32);
+            if block_log2 & 1 != 0 {
+                std::mem::swap(&mut mx, &mut my);
+                if elem_log2 & 1 != 0 {
+                    my = (my << 1) | (mx & 1);
+                    mx >>= 1;
+                }
+            }
+            let r = (Some((mx * ew, my * eh)), tail_pitch, tail_ph);
+            tail_pitch = (tail_pitch >> 1).max(ew);
+            tail_ph = (tail_ph >> 1).max(eh);
+            r
+        } else {
+            (None, pw.next_multiple_of(bw), ph.next_multiple_of(bh))
+        };
+        let (tx, ty) = tail.unwrap_or((0, 0));
+        let xs = (0..lw.next_multiple_of(bw)).map(|x| field_offset(&p, block_log2, 0, x + tx)).collect();
+        let ys = (0..lh.next_multiple_of(bh)).map(|y| field_offset(&p, block_log2, 1, y + ty)).collect();
+        let padded_depth = pd.next_multiple_of(bd);
+        let zs = (0..padded_depth).map(|z| field_offset(&p, block_log2, 2, z)).collect();
+        let mut l = Layout3d {
+            elem_log2,
+            width: lw,
+            height: lh,
+            depth: ld,
+            block_w: bw,
+            block_h: bh,
+            block_d: bd,
+            block_log2,
+            pitch,
+            padded_height,
+            padded_depth,
+            stride,
+            base: bases[i as usize],
+            tail,
+            slabs,
+            p,
+            xs,
+            ys,
+            zs,
+        };
+        if levels == 1 {
+            l.stride = l.slab_size();
+        }
+        out.push(l);
+    }
+    Some(out)
 }
 
 impl Layout3d {
@@ -170,7 +263,7 @@ impl Layout3d {
     /// part (a pipe XOR swizzle) or its blocks have more than 16 address bits: the CPU detiles
     /// those. A slice's depth part is `slice_xor`, its slab's offset `slab_offset`.
     pub fn gpu_masks(&self) -> Option<[u32; 16]> {
-        if self.block_log2 > 16 {
+        if self.block_log2 > 16 || self.tail.is_some() {
             return None;
         }
         let (lw, lh) = (self.block_w.trailing_zeros(), self.block_h.trailing_zeros());
@@ -192,7 +285,7 @@ impl Layout3d {
 
     /// The byte offset of slice z's slab.
     pub fn slab_offset(&self, z: u32) -> u64 {
-        (z / self.block_d) as u64 * self.slab_size()
+        (z / self.block_d) as u64 * self.stride + self.base
     }
 
     /// Blocks in a row.
@@ -213,17 +306,18 @@ impl Layout3d {
         self.pitch as u64 * self.padded_height as u64 * self.block_d as u64 * (1u64 << self.elem_log2)
     }
 
-    /// Total bytes.
+    /// Total bytes of the surface (the whole mip chain).
     pub fn size(&self) -> u64 {
-        self.slab_size() * (self.padded_depth / self.block_d) as u64
+        self.stride * self.slabs as u64
     }
 
-    /// Byte offset of element (x, y, z).
+    /// Byte offset of element (x, y, z) of this mip.
     pub fn offset(&self, x: u32, y: u32, z: u32) -> u64 {
-        let pb = (self.pitch / self.block_w) as u64;
+        let pb = (self.pitch / self.block_w).max(1) as u64;
         let blk = (y / self.block_h) as u64 * pb + (x / self.block_w) as u64;
-        let inner = field_offset(&self.p, self.block_log2, 0, x) ^ field_offset(&self.p, self.block_log2, 1, y) ^ field_offset(&self.p, self.block_log2, 2, z);
-        (z / self.block_d) as u64 * self.slab_size() + (blk << self.block_log2) + inner as u64
+        let (tx, ty) = self.tail.unwrap_or((0, 0));
+        let inner = field_offset(&self.p, self.block_log2, 0, x + tx) ^ field_offset(&self.p, self.block_log2, 1, y + ty) ^ field_offset(&self.p, self.block_log2, 2, z);
+        self.slab_offset(z) + (blk << self.block_log2) + inner as u64
     }
 
     /// The whole volume as tightly packed rows and slices.
@@ -271,12 +365,11 @@ impl Layout3d {
         let (w, h) = (self.width as usize, self.height as usize);
         let (lw, lh, ld) = (self.block_w.trailing_zeros(), self.block_h.trailing_zeros(), self.block_d.trailing_zeros());
         let pitch_blocks = (self.pitch / self.block_w).max(1) as u64;
-        let slab = self.slab_size();
         for (r, orow) in out.chunks_exact_mut(w * N).enumerate() {
             let z = z0 + r / h;
             let y = r % h;
             let zy = self.zs[z] ^ self.ys[y];
-            let rb = (z >> ld) as u64 * slab + (((y >> lh) as u64 * pitch_blocks) << self.block_log2);
+            let rb = (z >> ld) as u64 * self.stride + self.base + (((y >> lh) as u64 * pitch_blocks) << self.block_log2);
             for x in 0..w {
                 let o = (rb + (((x >> lw) as u64) << self.block_log2) + (self.xs[x] ^ zy) as u64) as usize;
                 if o + N <= src.len() {
@@ -694,6 +787,90 @@ mod tests {
                 assert_eq!(o % 4, 0);
                 assert!(!seen[o / 4]);
                 seen[o / 4] = true;
+            }
+        }
+    }
+
+    #[test]
+    fn thick_3d_mip_chain() {
+        // addrlib (Gfx10Lib::ComputeSurfaceInfoMacroTiled) for RGBA8 in 64 KiB
+        // thick blocks (32x32x16), 128x128x64 with 8 mips: the tail is
+        // 16x32 (GetMipTailDim halves the width, log2 16 % 3 == 1) and holds
+        // up to 10 mips, so mip 3 (16x16) starts it. A slab of the chain is the
+        // tail block, mip 2 (64 KiB), mip 1 (256 KiB), mip 0 (1 MiB).
+        let ls = layout_3d_mips(9, 2, 128, 128, 64, 8).unwrap();
+        assert_eq!(ls.len(), 8);
+        let stride = 0x10000 + 0x10000 + 0x40000 + 0x100000;
+        for l in &ls {
+            assert_eq!((l.stride, l.slabs), (stride, 4));
+            assert_eq!(l.size(), stride * 4);
+        }
+        let bases: Vec<u64> = ls.iter().map(|l| l.base).collect();
+        assert_eq!(bases, [0x60000, 0x20000, 0x10000, 0, 0, 0, 0, 0]);
+        assert!(ls[..3].iter().all(|l| l.tail.is_none()));
+        // Tail positions: mipOffset 16 << 9 for mip 3 -> x bit 2 of the
+        // Block256_3d units (4x4), 16 << 8 for mip 4 -> y bit 2, then m << 8.
+        assert_eq!(ls[3].tail, Some((16, 0)));
+        assert_eq!(ls[4].tail, Some((0, 16)));
+        assert_eq!((ls[1].width, ls[1].height, ls[1].depth), (64, 64, 32));
+        assert_eq!((ls[7].width, ls[7].height, ls[7].depth), (1, 1, 1));
+        // An element of mip 1 in slab 1: the chain's slab, the mip's base, then
+        // block (1, 1) of its 2-block rows.
+        let l = &ls[1];
+        let inner = field_offset(&l.p, 16, 0, 40) ^ field_offset(&l.p, 16, 1, 33) ^ field_offset(&l.p, 16, 2, 17);
+        assert_eq!(l.offset(40, 33, 17), stride + 0x20000 + (3 << 16) + inner as u64);
+        // Tail mips: inside slab k's tail block at their position.
+        let l = &ls[4];
+        let inner = field_offset(&l.p, 16, 0, 3) ^ field_offset(&l.p, 16, 1, 16 + 2) ^ field_offset(&l.p, 16, 2, 1);
+        assert_eq!(l.offset(3, 2, 1), inner as u64);
+        // Every mip's elements land in distinct bytes inside the surface.
+        let mut seen = vec![false; (stride * 4 / 4) as usize];
+        for l in &ls {
+            for z in 0..l.depth {
+                for y in 0..l.height {
+                    for x in 0..l.width {
+                        let o = l.offset(x, y, z) as usize;
+                        assert!(o % 4 == 0 && o < seen.len() * 4 && !seen[o / 4], "{x},{y},{z} of {}x{}x{}", l.width, l.height, l.depth);
+                        seen[o / 4] = true;
+                    }
+                }
+            }
+        }
+        // 4 KiB RGBA8 blocks (8x16x8): the tail is 8x8 (log2 12 % 3 == 0
+        // halves the height) and holds up to 5 mips.
+        let ls = layout_3d_mips(5, 2, 64, 64, 64, 7).unwrap();
+        let first_tail = ls.iter().position(|l| l.tail.is_some()).unwrap();
+        assert_eq!(first_tail, 3);
+        assert_eq!(ls[0].stride, 0x1000 + 16 * 16 * 8 * 4 + 32 * 32 * 8 * 4 + 64 * 64 * 8 * 4);
+        // One mip: the single-mip layout unchanged.
+        let one = layout_3d_mips(9, 2, 100, 70, 9, 1).unwrap();
+        assert_eq!((one[0].stride, one[0].base), (one[0].slab_size(), 0));
+    }
+
+    #[test]
+    fn fast_detile_3d_mips_match_offsets() {
+        for sw in [5u32, 9, 17, 21, 25] {
+            for el in 0..5u32 {
+                for (w, h, d, n) in [(64u32, 32u32, 16u32, 7u32), (100, 70, 9, 4), (33, 17, 40, 6)] {
+                    let Some(ls) = layout_3d_mips(sw, el, w, h, d, n) else { continue };
+                    let size = ls[0].size() as usize;
+                    let src: Vec<u8> = (0..size).map(|i| (i * 2654435761usize >> 9) as u8).collect();
+                    let e = 1usize << el;
+                    for (i, l) in ls.iter().enumerate() {
+                        let mut want = Vec::new();
+                        for z in 0..l.depth {
+                            for y in 0..l.height {
+                                for x in 0..l.width {
+                                    let o = l.offset(x, y, z) as usize;
+                                    want.extend_from_slice(&src[o..o + e]);
+                                }
+                            }
+                        }
+                        let mut got = Vec::new();
+                        l.detile(&src, &mut got);
+                        assert!(got == want, "sw {sw} elem {el} {w}x{h}x{d} mip {i}");
+                    }
+                }
             }
         }
     }
