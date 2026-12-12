@@ -479,11 +479,15 @@ pub struct GSema {
     cancels: std::sync::atomic::AtomicU32,
     /// DeleteSema ran: waiters leave with EACCES.
     deleted: std::sync::atomic::AtomicBool,
+    /// Waiting threads' tickets in arrival order (locked under `count`): signalled tokens go
+    /// to the first waiter, so a later waiter or a poller cannot take them first.
+    queue: Mutex<std::collections::VecDeque<u64>>,
+    next_ticket: AtomicU64,
 }
 
 impl GSema {
     fn new(name: String, init: i32, max: i32) -> GSema {
-        GSema { magic: SEMA_MAGIC, name, count: Mutex::new(init), max, cv: Condvar::new(), init, waiters: Default::default(), cancels: Default::default(), deleted: Default::default() }
+        GSema { magic: SEMA_MAGIC, name, count: Mutex::new(init), max, cv: Condvar::new(), init, waiters: Default::default(), cancels: Default::default(), deleted: Default::default(), queue: Mutex::new(Default::default()), next_ticket: AtomicU64::new(0) }
     }
 }
 
@@ -734,10 +738,22 @@ sysv! {
             fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
         }
         let _leave = Leave(&s.waiters);
-        while *c < need {
+        // FIFO handoff: wait for enough tokens and for this thread's turn.
+        let ticket = s.next_ticket.fetch_add(1, Ordering::Relaxed);
+        s.queue.lock().push_back(ticket);
+        struct Dequeue<'a>(&'a GSema, u64);
+        impl Drop for Dequeue<'_> {
+            fn drop(&mut self) {
+                self.0.queue.lock().retain(|&t| t != self.1);
+                self.0.cv.notify_all();
+            }
+        }
+        let _dq = Dequeue(s, ticket);
+        let turn = |s: &GSema| s.queue.lock().front() == Some(&ticket);
+        while *c < need || !turn(s) {
             match deadline {
                 Some(d) => {
-                    if s.cv.wait_until(&mut c, d).timed_out() && *c < need {
+                    if s.cv.wait_until(&mut c, d).timed_out() && (*c < need || !turn(s)) {
                         super::note_timeout("sema", h, &s.name, *timeout as u64);
                         *timeout = 0;
                         return sce(ETIMEDOUT);
@@ -758,7 +774,8 @@ sysv! {
     fn sceKernelPollSema(h: u64, need: i32) -> i32 {
         let Some(s) = sema_from(h) else { return sce(ESRCH) };
         let mut c = s.count.lock();
-        if *c < need { return sce(EBUSY); }
+        // (Tokens are reserved for queued waiters.)
+        if *c < need || !s.queue.lock().is_empty() { return sce(EBUSY); }
         *c -= need;
         0
     }
