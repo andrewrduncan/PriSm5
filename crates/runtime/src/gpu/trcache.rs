@@ -324,6 +324,10 @@ fn encode(o: &Output, plan_key: u64, spec_hash: u64) -> Vec<u8> {
         }
         None => w.push(0),
     }
+    // (`Output::guest_reads`, only when set: entries written before it read the same.)
+    if o.guest_reads {
+        w.push(1);
+    }
     let h = fnv(&w);
     w.extend_from_slice(&h.to_le_bytes());
     w
@@ -405,6 +409,7 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
     } else {
         None
     };
+    let guest_reads = !r.0.is_empty() && r.u8()? != 0;
     if !r.0.is_empty() {
         return None;
     }
@@ -427,6 +432,7 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         unchecked_res,
         in_mask,
         bary_gs,
+        guest_reads,
     })
 }
 
@@ -455,12 +461,17 @@ mod tests {
             unchecked_res: 0b101,
             in_mask: 0b1011,
             bary_gs: Some(rdna::translate::gs::BaryIo { per_vertex: vec![(1, [4, 5])], bary: [6, 7] }),
+            guest_reads: true,
         };
         let b = encode(&o, 0x1234, 0x5678);
         let d = decode(&b, 0x1234, 0x5678).expect("decodes");
         assert_eq!(encode(&d, 0x1234, 0x5678), b);
         assert_eq!(d.in_mask, 0b1011);
         assert_eq!(d.bary_gs, o.bary_gs);
+        assert!(d.guest_reads);
+        // An entry without the flag (as written before it existed) reads as false.
+        let plain = encode(&Output { guest_reads: false, ..d.clone() }, 0x1234, 0x5678);
+        assert!(!decode(&plain, 0x1234, 0x5678).expect("decodes").guest_reads);
         assert!(decode(&b, 0x1234, 0x5679).is_none());
         let mut bad = b.clone();
         bad[20] ^= 1;

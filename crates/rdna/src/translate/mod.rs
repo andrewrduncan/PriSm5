@@ -1033,6 +1033,11 @@ pub struct Output {
     /// A pixel stage translated with `Spec::bary_gs` that reads per vertex:
     /// the locations its geometry shader writes (`gs::bary_gs`).
     pub bary_gs: Option<gs::BaryIo>,
+    /// The program reads or writes guest memory at addresses it computes (GLOBAL/FLAT with a
+    /// 64-bit VGPR address, s_load from an address the plan could not resolve) through the guest
+    /// page table: the runtime fills the address block's header (the zero page, the table's
+    /// device address) for it. Pages the table does not map read 0 and count as misses.
+    pub guest_reads: bool,
 }
 
 /// Dwords of user data at the start of the SGPR data buffer.
@@ -1185,6 +1190,8 @@ pub(crate) struct T<'a> {
     pub out_pos: Option<Word>,
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
+    /// `Output::guest_reads`: decided from the code before translation ([`guest_access`]).
+    pub guest_access: bool,
     pub out_depth: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
@@ -3172,6 +3179,18 @@ pub fn translate_forms(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_votes: 
     translate_with(code, plan, spec, subgroup_votes)
 }
 
+/// Whether the program reaches guest memory at addresses only known when it runs
+/// (`Output::guest_reads`): GLOBAL without an SGPR base the plan bound, FLAT, or an s_load whose
+/// address the plan could not resolve.
+pub fn guest_access(code: &[Inst], plan: &Plan) -> bool {
+    code.iter().any(|i| match i.enc {
+        Enc::Global => !plan.inst_res.contains_key(&i.pc),
+        Enc::Flat => true,
+        Enc::Smem => i.name().is_some_and(|n| n.starts_with("s_load_dword")) && !plan.inst_load.contains_key(&i.pc) && !plan.inst_res.contains_key(&i.pc),
+        _ => false,
+    })
+}
+
 fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
@@ -3195,12 +3214,13 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     b.capability(Capability::ImageCubeArray);
     b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
-    if spec.addresses {
+    let guest_access = guest_access(code, plan);
+    if spec.addresses || guest_access {
         b.capability(Capability::PhysicalStorageBufferAddresses);
         b.extension("SPV_KHR_physical_storage_buffer");
     }
     let glsl = b.ext_inst_import("GLSL.std.450");
-    let addressing = if spec.addresses { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
+    let addressing = if spec.addresses || guest_access { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
     b.memory_model(addressing, spirv::MemoryModel::GLSL450);
     let void = b.type_void();
     let bool_ = b.type_bool();
@@ -3310,6 +3330,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         out_pos: None,
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
+        guest_access,
         out_depth: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
@@ -3981,7 +4002,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, guest_reads: tr.guest_access })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -5358,7 +5379,8 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
         Enc::Exp => mem::export(tr, ins),
         Enc::Ds => mem::ds(tr, ins),
         Enc::Global => mem::global(tr, ins),
-        Enc::Flat | Enc::Scratch => {
+        Enc::Flat => mem::guest_global(tr, ins),
+        Enc::Scratch => {
             tr.warn(format!("{:#x}: {} unsupported", ins.pc, ins.name().unwrap_or("flat/scratch")));
             Ok(())
         }
@@ -6570,6 +6592,41 @@ mod tests {
         }
         let var = outputs.into_iter().find(|v| var_loc.get(v) == Some(&loc)).expect("output at the location");
         stores.iter().filter(|s| s.0 == var).filter_map(|s| composites.get(&s.1).cloned()).collect()
+    }
+
+    /// GLOBAL with a 64-bit VGPR address (SADDR off) and an s_load from an address only known when
+    /// the program runs: read and written through the guest page table (`Output::guest_reads`,
+    /// device addresses declared), no warnings. `RDNA_GS_DUMP=<dir>` writes the module for
+    /// spirv-val.
+    #[test]
+    fn guest_addresses_go_through_the_page_table() {
+        // global_load_dword v2, v[0:1], off offset:16; global_store_dword v[0:1], v2, off;
+        // global_load_ubyte v3, v[0:1], off; global_atomic_add v4, v[0:1], v2, off glc;
+        // v_readfirstlane_b32 s4, v0; v_readfirstlane_b32 s5, v1; s_load_dword s6, s[4:5], 0x8;
+        // s_endpgm
+        let words = [
+            0xdc308010, 0x027d0000, 0xdc708000, 0x007d0200, 0xdc208000, 0x037d0000, 0xdcc98000, 0x047d0200, 0x7e080500, 0x7e0a0501, 0xf4000182, 0xfa000008, 0xbf810000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(&names[..4], ["global_load_dword", "global_store_dword", "global_load_ubyte", "global_atomic_add"], "{names:?}");
+        assert_eq!(names[6], "s_load_dword", "{names:?}");
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        assert!(guest_access(&code, &plan));
+        let spec = cs_spec([64, 1, 1]);
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.guest_reads);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // OpCapability PhysicalStorageBufferAddresses (5347), OpConvertUToPtr (120).
+        assert!(out.spirv.windows(2).any(|w| w[0] == (2 << 16 | 17) && w[1] == 5347));
+        assert!(out.spirv.iter().any(|&w| w & 0xFFFF == 120));
+        if let Ok(dir) = std::env::var("RDNA_GS_DUMP") {
+            let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/guest_global.spv"), bytes).unwrap();
+        }
+        // A program without such accesses keeps the logical addressing model.
+        let plain = crate::decode_program(&[0x7e0002f2, 0xbf810000]).unwrap();
+        assert!(!guest_access(&plain, &crate::analysis::analyze(&plain, 0, 0)));
     }
 
     /// The values a vertex program stores to its position: each stored component's expression

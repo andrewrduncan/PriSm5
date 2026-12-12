@@ -32,6 +32,7 @@ pub fn note_flip(n: u64, us: u64) {
     crate::perfhud::note_flip(us);
     super::hitch::flip(n, us);
     super::fe2::census_sample();
+    super::pagetable::page_in_misses();
 }
 
 /// The window's statistics (one line), and a new window.

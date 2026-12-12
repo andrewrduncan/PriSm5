@@ -849,12 +849,9 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
     if name.starts_with("s_load_dword") && !dynamic_load {
         let n = smem_dwords(name);
         let Some(&k) = tr.plan.inst_load.get(&ins.pc) else {
-            tr.warn(format!("{:#x}: s_load without resolved address (zero)", ins.pc));
-            for j in 0..n {
-                let z = tr.u(0);
-                tr.set_sreg(d + j, z)?;
-            }
-            return Ok(());
+            // (An address only known when the program runs: read through the guest page table,
+            // `Output::guest_reads`.)
+            return gpu_smem(tr, ins, d, n);
         };
         if k < 64 && tr.spec.gpu_loads & (1u64 << k) != 0 {
             return gpu_smem(tr, ins, d, n);
@@ -1764,12 +1761,191 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     res
 }
 
+/// The guest address a GLOBAL/FLAT instruction's lanes reach: VADDR's 64-bit pair, or with an
+/// SADDR the SGPR pair plus VADDR's 32-bit offset, plus the instruction offset.
+fn guest_address(tr: &mut T, ins: &Inst) -> R<Word> {
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let va = ins.flat_addr() as u32;
+    let sa = ins.flat_saddr();
+    let base = if ins.enc == Enc::Global && sa < crate::OP_NULL {
+        let lo = tr.sreg(sa as u32)?;
+        let hi = tr.sreg(sa as u32 + 1)?;
+        let b = u64_of(tr, lo, hi)?;
+        let o = tr.vreg(va)?;
+        let o = e(tr.b.u_convert(u64t, None, o))?;
+        e(tr.b.i_add(u64t, None, b, o))?
+    } else {
+        let lo = tr.vreg(va)?;
+        let hi = tr.vreg(va + 1)?;
+        u64_of(tr, lo, hi)?
+    };
+    let _ = u;
+    let k = tr.u64c(ins.flat_offset() as i64 as u64);
+    e(tr.b.i_add(u64t, None, base, k))
+}
+
+/// A u32 device pointer for guest address `a` (dword aligned) and whether the page table maps
+/// it; unmapped, the pointer is the zero page's (loads read 0, writes are skipped by callers).
+fn guest_dword_ptr(tr: &mut T, a: Word) -> R<(Word, Word)> {
+    let u64t = tr.t.u64;
+    let (dev, ok_) = pt_translate(tr, a, None)?;
+    let z = zero_page(tr)?;
+    let d = e(tr.b.select(u64t, None, ok_, dev, z))?;
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, tr.t.u32);
+    Ok((e(tr.b.convert_u_to_ptr(pt, None, d))?, ok_))
+}
+
+/// GLOBAL with a 64-bit VGPR address (or an SGPR base the plan did not bind) and FLAT: each
+/// lane's guest address through the guest page table (`Output::guest_reads`). Loads from pages
+/// it does not map read 0 and count as misses (`report_miss`, the last such address kept);
+/// stores and atomics there are dropped. FLAT addresses in the LDS or scratch apertures are
+/// not told apart from global ones.
+pub fn guest_global(tr: &mut T, ins: &Inst) -> R<()> {
+    let name = ins.name().unwrap_or("");
+    let kind = name.strip_prefix("global_").or_else(|| name.strip_prefix("flat_")).unwrap_or(name);
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let a = guest_address(tr, ins)?;
+    let m3 = tr.u64c(!3u64);
+    let a4 = e(tr.b.bitwise_and(u64t, None, a, m3))?;
+    let lowb = {
+        let l = e(tr.b.u_convert(u, None, a))?;
+        let k3 = tr.u(3);
+        e(tr.b.bitwise_and(u, None, l, k3))?
+    };
+    let at = |tr: &mut T, j: u32| -> R<Word> {
+        let k = tr.u64c(4 * j as u64);
+        e(tr.b.i_add(tr.t.u64, None, a4, k))
+    };
+    let act = tr.active()?;
+    let (ma, ops) = aligned(4);
+    let dwords = |k: &str| match k {
+        "dword" => Some(1),
+        "dwordx2" => Some(2),
+        "dwordx3" => Some(3),
+        "dwordx4" => Some(4),
+        _ => None,
+    };
+    if let Some(k) = kind.strip_prefix("load_") {
+        let rdst = ins.vdst() as u32;
+        if let Some(n) = dwords(k) {
+            let mut miss = tr.bool_c(false);
+            let mut vals = Vec::new();
+            for j in 0..n {
+                let aj = at(tr, j)?;
+                let (p, ok_) = guest_dword_ptr(tr, aj)?;
+                let nok = e(tr.b.logical_not(b, None, ok_))?;
+                miss = e(tr.b.logical_or(b, None, miss, nok))?;
+                vals.push(e(tr.b.load(u, None, p, ma, ops.clone()))?);
+            }
+            for (j, v) in vals.into_iter().enumerate() {
+                tr.set_vreg(rdst + j as u32, v)?;
+            }
+            let miss = e(tr.b.logical_and(b, None, miss, act))?;
+            return report_miss(tr, miss, a);
+        }
+        let nb = match k {
+            "ubyte" | "sbyte" => 1,
+            "ushort" | "sshort" => 2,
+            _ => {
+                tr.warn(format!("{:#x}: {name} through the guest page table unsupported", ins.pc));
+                return Ok(());
+            }
+        };
+        let (p, ok_) = guest_dword_ptr(tr, a4)?;
+        let w = e(tr.b.load(u, None, p, ma, ops))?;
+        let k8 = tr.u(8);
+        let sh = e(tr.b.i_mul(u, None, lowb, k8))?;
+        let width = tr.u(nb * 8);
+        let v = if k.starts_with('s') { e(tr.b.bit_field_s_extract(u, None, w, sh, width))? } else { e(tr.b.bit_field_u_extract(u, None, w, sh, width))? };
+        tr.set_vreg(rdst, v)?;
+        let nok = e(tr.b.logical_not(b, None, ok_))?;
+        let miss = e(tr.b.logical_and(b, None, nok, act))?;
+        return report_miss(tr, miss, a);
+    }
+    let vd = ins.flat_data() as u32;
+    if let Some(k) = kind.strip_prefix("store_") {
+        if let Some(n) = dwords(k) {
+            let mut vals = Vec::new();
+            for j in 0..n {
+                vals.push(tr.store_vreg(vd + j)?);
+            }
+            for (j, v) in vals.into_iter().enumerate() {
+                let aj = at(tr, j as u32)?;
+                let (p, ok_) = guest_dword_ptr(tr, aj)?;
+                let go = e(tr.b.logical_and(b, None, act, ok_))?;
+                tr.guarded(go, &mut |tr| {
+                    let (ma, ops) = aligned(4);
+                    ok(tr.b.store(p, v, ma, ops))
+                })?;
+            }
+            return Ok(());
+        }
+        // Bytes and shorts: their bits of the dword, set by two atomics (other lanes may write
+        // the dword's other bytes at the same time).
+        let (nb, hi) = match k {
+            "byte" => (1, false),
+            "byte_d16_hi" => (1, true),
+            "short" => (2, false),
+            "short_d16_hi" => (2, true),
+            _ => {
+                tr.warn(format!("{:#x}: {name} through the guest page table unsupported", ins.pc));
+                return Ok(());
+            }
+        };
+        let v = tr.store_vreg(vd)?;
+        let v = if hi {
+            let k16 = tr.u(16);
+            e(tr.b.shift_right_logical(u, None, v, k16))?
+        } else {
+            v
+        };
+        let fm = tr.u(if nb == 1 { 0xFF } else { 0xFFFF });
+        let v = e(tr.b.bitwise_and(u, None, v, fm))?;
+        let k8 = tr.u(8);
+        let sh = e(tr.b.i_mul(u, None, lowb, k8))?;
+        let bits_ = e(tr.b.shift_left_logical(u, None, v, sh))?;
+        let mask = e(tr.b.shift_left_logical(u, None, fm, sh))?;
+        let keep = e(tr.b.not(u, None, mask))?;
+        let (p, ok_) = guest_dword_ptr(tr, a4)?;
+        let go = e(tr.b.logical_and(b, None, act, ok_))?;
+        return tr.guarded(go, &mut |tr| {
+            let scope = tr.u(spirv::Scope::Device as u32);
+            let sem = tr.u(0);
+            e(tr.b.atomic_and(u, None, p, scope, sem, keep))?;
+            e(tr.b.atomic_or(u, None, p, scope, sem, bits_))?;
+            Ok(())
+        });
+    }
+    if let Some(op) = kind.strip_prefix("atomic_") {
+        if op.ends_with("_x2") || op.starts_with('f') || op == "csub" || op == "inc" || op == "dec" {
+            tr.warn(format!("{:#x}: {name} through the guest page table unsupported", ins.pc));
+            return Ok(());
+        }
+        let v = tr.vreg(vd)?;
+        let cmp = if op == "cmpswap" { Some(tr.vreg(vd + 1)?) } else { None };
+        let glc = bits(ins.w0, 16, 1) != 0;
+        let rdst = ins.vdst() as u32;
+        let (p, ok_) = guest_dword_ptr(tr, a4)?;
+        let go = e(tr.b.logical_and(b, None, act, ok_))?;
+        let op = op.to_string();
+        return tr.guarded(go, &mut |tr| {
+            if let Some(old) = atomic_op(tr, &op, p, spirv::Scope::Device, v, cmp)? {
+                if glc {
+                    tr.set_vreg_raw(rdst, old)?;
+                }
+            }
+            Ok(())
+        });
+    }
+    tr.warn(format!("{:#x}: {name} through the guest page table unsupported", ins.pc));
+    Ok(())
+}
+
 /// GLOBAL instructions with an SGPR base: the base is a bound resource.
 pub fn global(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else {
-        tr.warn(format!("{:#x}: {name} with a 64-bit VGPR address unsupported", ins.pc));
-        return Ok(());
+        return guest_global(tr, ins);
     };
     let u = tr.t.u32;
     let var = tr.buffers[&r];
