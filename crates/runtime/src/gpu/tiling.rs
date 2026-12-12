@@ -503,7 +503,24 @@ pub fn layout(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, 
     let levels = levels.max(1);
     let mut mips: Vec<MipLayout> = Vec::new();
     let slice_size;
-    if levels > 1 {
+    if levels > 1 && block_log2 == 8 {
+        // 256-byte blocks (SW_256B_*): addrlib's `Gfx10Lib::ComputeSurfaceInfoMicroTiled`, no mip
+        // tail: each mip's pitch and height aligned to the block, the mips one after another
+        // from the smallest up (mip 0 last). (Until 2026-12-12 these took the macro-tiled chain
+        // with its tail block; KytyPS5's layout agrees with addrlib.)
+        let mut offset = 0u64;
+        let mut chain = Vec::with_capacity(levels as usize);
+        for i in (0..levels).rev() {
+            let (w, h) = (shift_ceil(width.max(1), i).max(1), shift_ceil(height.max(1), i).max(1));
+            let (pitch, ph) = (w.next_multiple_of(bw), h.next_multiple_of(bh));
+            let (lw, lh, tw, th) = logical(i);
+            chain.push(MipLayout { width: lw, height: lh, texel_w: tw, texel_h: th, pitch, padded_height: ph, offset, tail: None });
+            offset += pitch as u64 * ph as u64 * (1u64 << elem_log2);
+        }
+        chain.reverse();
+        mips = chain;
+        slice_size = offset;
+    } else if levels > 1 {
         // Mip tail: blocks of half the width (thin), the last mips stored at
         // fixed offsets inside one block at the start of the slice.
         let (tail_w, tail_h) = (bw >> 1, bh);
@@ -1157,6 +1174,24 @@ mod block_xor_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// SW_256B_S mip chains have no tail (addrlib's micro-tiled path): every mip padded to the
+    /// 256-byte block, from the smallest up. Offsets and slice sizes as KytyPS5's layout gives
+    /// them (2 bytes and 16 bytes per element, and BC1 blocks).
+    #[test]
+    fn block_256b_mips_have_no_tail() {
+        for (el, block, w, h, slice, offs) in [
+            (1u32, false, 64u32, 64u32, 11776u64, &[3584u64, 1536, 1024, 768, 512, 256, 0][..]),
+            (1, false, 100, 60, 20480, &[6144, 2048, 1024, 768, 512, 256, 0][..]),
+            (4, false, 100, 60, 132864, &[36864, 10240, 3072, 1024, 512, 256, 0][..]),
+            (3, true, 64, 64, 3840, &[1792, 1280, 1024, 768, 512, 256, 0][..]),
+        ] {
+            let l = super::layout(1, el, w, h, 7, block).unwrap();
+            assert_eq!(l.slice_size, slice, "element 2^{el} {w}x{h}");
+            assert!(l.mips.iter().all(|m| m.tail.is_none()));
+            assert_eq!(l.mips.iter().map(|m| m.offset).collect::<Vec<_>>(), offs, "element 2^{el} {w}x{h}");
         }
     }
 }
