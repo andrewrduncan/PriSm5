@@ -1022,6 +1022,9 @@ fn attr_input(tr: &mut T, attr: u32) -> R<Option<Word>> {
     let v = tr.input(tr.t.v4f, None, Some(loc));
     if flat {
         tr.b.decorate(v, Decoration::Flat, []);
+    } else if tr.linear_locs.contains(&loc) {
+        // Read only with LINEAR_* (i, j): interpolated in screen space.
+        tr.b.decorate(v, Decoration::NoPerspective, []);
     }
     tr.in_attrs.insert(loc, v);
     Ok(Some(v))
@@ -1220,7 +1223,9 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
     } else if flat {
         vert(tr, 0)?
     } else {
-        let (pv, _) = tr.bary.ok_or("per-vertex attribute without barycentrics")?;
+        // (The pair the guest's (i, j) came from: LINEAR_* reads, `linear_interps`.)
+        let (pv, lv) = tr.bary.ok_or("per-vertex attribute without barycentrics")?;
+        let pv = if tr.linear_pcs.contains(&ins.pc) { lv } else { pv };
         let mut acc = tr.f(0.0);
         for k in 0..3 {
             let w = e(tr.b.composite_extract(f, None, pv, [k]))?;
