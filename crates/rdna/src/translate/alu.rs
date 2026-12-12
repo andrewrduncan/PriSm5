@@ -1926,8 +1926,9 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     if let Some(&var) = tr.lane_slots.get(&(g as u32, l)) {
                         ok(tr.b.store(var, a, None, []))?;
                     }
+                    // (The lane select wraps at the wave's size: lane 37 of a wave32 is lane 5.)
                     let lid = tr.lane()?;
-                    let kl = tr.u(l);
+                    let kl = tr.u(l & if tr.spec.wave64 { 63 } else { 31 });
                     let here = e(tr.b.i_equal(bt, None, lid, kl))?;
                     let old = tr.vreg(v.dst as u32)?;
                     let nv = e(tr.b.select(u, None, here, a, old))?;
@@ -1936,8 +1937,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 None => {
                     let l = tr.operand(ins, v.src[1])?;
                     let lid = tr.lane()?;
-                    let k63 = tr.u(63);
-                    let l = e(tr.b.bitwise_and(u, None, l, k63))?;
+                    let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
+                    let l = e(tr.b.bitwise_and(u, None, l, km))?;
                     let here = e(tr.b.i_equal(bt, None, lid, l))?;
                     let old = tr.vreg(v.dst as u32)?;
                     let nv = e(tr.b.select(u, None, here, a, old))?;
