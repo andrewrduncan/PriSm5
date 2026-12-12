@@ -31,7 +31,19 @@ pub const EXIT_PAUSED: i32 = 12;
 /// Windows `--precompile-all`'s exit when stopped through its stop file.
 pub const EXIT_PRECOMPILE_STOPPED: i32 = 4;
 /// Windows: a game session runs with this data folder (the runtime's `EXIT_RUNNING`).
-pub const EXIT_GAME_RUNNING: i32 = 3;
+pub const EXIT_GAME_RUNNING: i32 = 9;
+
+/// What the runtime's other exits mean (`EXIT_DEVICE_LOST`, `EXIT_NO_GPU`, `prepplay::EXIT_*`).
+fn exit_meaning(code: i32) -> Option<&'static str> {
+    Some(match code {
+        5 => "the graphics device was lost; Prepare shaders goes on from there",
+        11 => "no usable graphics card was found",
+        14 => "a shader compile did not return (the graphics driver); Prepare shaders goes on from there",
+        15 => "the drive of the shaders folder is full",
+        16 => "the shaders folder refuses writes",
+        _ => return None,
+    })
+}
 /// One invocation's bound (`--prepare-seconds`); Prepare again resumes after it.
 pub const SECONDS: u64 = 14400;
 
@@ -484,7 +496,7 @@ pub fn result_of(code: i32, stop_asked: bool, status_error: Option<String>, stde
     if cfg!(windows) && code == EXIT_GAME_RUNNING {
         return Result_::Failed("the game is running; preparing waits until it ends".into());
     }
-    let why = status_error.or_else(|| stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(|l| l.trim_start_matches("Linux bootstrap: ").to_string()));
+    let why = status_error.or_else(|| exit_meaning(code).map(str::to_string)).or_else(|| stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(|l| l.trim_start_matches("Linux bootstrap: ").to_string()));
     Result_::Failed(why.unwrap_or_else(|| format!("it ended with code {code}; Open logs shows its log")))
 }
 
@@ -744,6 +756,7 @@ mod tests {
         assert_eq!(result_of(EXIT_PAUSED, false, None, ""), Result_::Stopped);
         assert_eq!(result_of(1, false, Some("no gpu".into()), "x"), Result_::Failed("no gpu".into()));
         assert_eq!(result_of(1, false, None, "Linux bootstrap: bad\n\n"), Result_::Failed("bad".into()));
+        assert_eq!(result_of(15, false, None, ""), Result_::Failed("the drive of the shaders folder is full".into()));
     }
 
     #[test]
