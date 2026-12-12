@@ -57,6 +57,7 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
                 return 0;
             }
             let reserved = rd32(buf + cb::RESERVED_DW) as u64;
+            out_of_space_census(buf, n);
             let ok = crate::hle::call_guest(callback, &[buf, n as u64 + reserved, rd64(buf + cb::USER_DATA)]) & 0xFF != 0;
             if !ok || (n as u64) > avail(buf) {
                 crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");
@@ -67,6 +68,53 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
         wr64(buf + cb::CURSOR_UP, p + n as u64 * 4);
         p
     }
+}
+
+/// What filled a command buffer whose grow callback is about to run (the first 8 times): its
+/// size, the dwords below the upward cursor by packet opcode (and by private operation for
+/// this runtime's own NOP packets), and the dwords the title took from the top.
+fn out_of_space_census(buf: u64, n: u32) {
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let (bottom, top, up, down) = unsafe { (rd64(buf + cb::BOTTOM), rd64(buf + cb::TOP), rd64(buf + cb::CURSOR_UP), rd64(buf + cb::CURSOR_DOWN)) };
+    let mut by: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+    let mut a = bottom;
+    let mut bad = 0u64;
+    while a + 4 <= up && crate::gpu::cp::guest_readable(a, 4) {
+        let h = unsafe { rd32(a) };
+        let size = if h >> 30 == 3 { ((h >> 16) & 0x3FFF) as u64 + 2 } else { 1 };
+        let key = if h >> 30 != 3 {
+            bad += 1;
+            "type-2/0".to_string()
+        } else {
+            let op = (h >> 8) & 0xFF;
+            if op == 0x10 && size >= 3 && unsafe { rd32(a + 4) } == crate::hle::libs::agc_cmd::DS_MAGIC {
+                format!("NOP private {:#x}", unsafe { rd32(a + 8) })
+            } else if op == 0x10 {
+                format!("NOP custom {:#x}", (h >> 2) & 0x3F)
+            } else {
+                format!("op {op:#04x}")
+            }
+        };
+        let e = by.entry(key).or_default();
+        e.0 += 1;
+        e.1 += size;
+        a += size * 4;
+    }
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by(|x, y| y.1.1.cmp(&x.1.1));
+    let list: Vec<String> = v.iter().take(24).map(|(k, (c, d))| format!("{k}: {c} packets {d} dw")).collect();
+    crate::error!(
+        "agc: command buffer {buf:#x} out of space for {n} dwords: {} dw total, {} dw written up, {} dw taken from the top, {} unparsed words; by packet: {}; by {}",
+        (top.wrapping_sub(bottom)) / 4,
+        (up.wrapping_sub(bottom)) / 4,
+        (top.wrapping_sub(down)) / 4,
+        bad,
+        list.join(", "),
+        crate::platform::loader_hooks::current_guest_frames(8).join(" <- ")
+    );
 }
 
 /// PM4 type-3 header: `count` = dwords following the header.
