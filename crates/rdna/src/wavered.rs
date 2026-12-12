@@ -206,6 +206,233 @@ pub fn find(code: &[Inst], wave64: bool) -> Vec<Section> {
     out
 }
 
+/// Whether the partial values section `s` leaves (its VGPRs and SGPRs but the result) are dead
+/// after it for every invocation that ran it with its lane on: for each instruction that may
+/// read one, every path back from it meets a write of it before the section, a vector write
+/// only where the lane that reads was on as well (followed back through EXEC narrowing,
+/// restores from saved copies and the saves themselves), or reaches the program's start
+/// without the section. A translation that computes only the result exactly then runs the
+/// same program. (Lanes EXEC had off before the section keep there what the section left on
+/// the hardware too: partial values of the steps, which no program reads.)
+pub fn partials_dead(code: &[Inst], s: &Section) -> bool {
+    partials_live_at(code, s).is_none()
+}
+
+/// Where [`partials_dead`] finds a partial value read (or gives up), if it does.
+pub fn partials_live_at(code: &[Inst], s: &Section) -> Option<u32> {
+    let cfg = crate::uniform::Cfg::new(code);
+    let nb = cfg.starts.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    for (b, ss) in cfg.succ.iter().enumerate() {
+        for &t in ss.iter().filter(|&&t| t < nb) {
+            preds[t].push(b);
+        }
+    }
+    let block_of = |k: usize| cfg.starts.partition_point(|&x| x <= k) - 1;
+    let mut vs: Vec<u16> = s.vgprs.clone();
+    vs.sort_unstable();
+    vs.dedup();
+    let mut ss: Vec<u16> = s.sgprs.iter().copied().filter(|&r| r != s.dst).collect();
+    ss.sort_unstable();
+    ss.dedup();
+    let in_section = |k: usize| k >= s.widen && k <= s.result;
+    // (A section's input reads its VGPR only in the lanes the saved EXEC has on: as if before
+    // the widening. Walks from such reads start there.)
+    let inputs: crate::HashMap<usize, usize> = find(code, true).iter().chain(find(code, false).iter()).map(|x| (x.input, x.widen)).collect();
+    // (Instructions between a widening and its restore, in its block: every lane on.)
+    let starts = crate::translate::block_starts(code);
+    let mut all_on = vec![false; code.len()];
+    for k in 0..code.len() {
+        let Some(saved) = widens(code, k) else { continue };
+        let mut m = k + 1;
+        while m < code.len() && !starts.contains(&code[m].pc) {
+            let x = &code[m];
+            if x.enc == Enc::Sop1 && x.base_name() == Some("s_mov_b64") && x.sdst() == OP_EXEC_LO && x.ssrc0() == saved {
+                break;
+            }
+            if crate::translate::may_write_sgpr(x, OP_EXEC_LO) || crate::translate::may_write_sgpr(x, saved) {
+                break;
+            }
+            all_on[m] = true;
+            m += 1;
+        }
+    }
+    for (j, i) in code.iter().enumerate() {
+        if in_section(j) {
+            continue;
+        }
+        let j = inputs.get(&j).copied().unwrap_or(j);
+        let reads_v: Vec<u16> = vs.iter().copied().filter(|&v| vgpr_read(i, v)).collect();
+        let reads_s: Vec<u16> = ss.iter().copied().filter(|&r| reads_sgpr(i, r)).collect();
+        for v in reads_v {
+            if !written_back(code, &cfg, &preds, &block_of, &all_on, j, s.result, Some(v), None) {
+                if std::env::var_os("WAVERED_DEBUG").is_some() {
+                    eprintln!("v{v} live at {:#x}: {}", i.pc, crate::disasm(i));
+                }
+                return Some(i.pc);
+            }
+        }
+        for r in reads_s {
+            if !written_back(code, &cfg, &preds, &block_of, &all_on, j, s.result, None, Some(r)) {
+                if std::env::var_os("WAVERED_DEBUG").is_some() {
+                    eprintln!("s{r} live at {:#x}: {}", i.pc, crate::disasm(i));
+                }
+                return Some(i.pc);
+            }
+        }
+    }
+    None
+}
+
+/// Whether every path back from `code[j]` (a read of VGPR `v` or SGPR `sr`, its lane on) meets a
+/// write of it before instruction `result`, or reaches the program's start ([`partials_dead`]).
+#[allow(clippy::too_many_arguments)]
+fn written_back(code: &[Inst], cfg: &crate::uniform::Cfg, preds: &[Vec<usize>], block_of: &dyn Fn(usize) -> usize, all_on: &[bool], j: usize, result: usize, v: Option<u16>, sr: Option<u16>) -> bool {
+    // (Position: the instruction before which the walk stands; lane known on there; SGPR pairs
+    // known to hold the lane's bit.)
+    type St = (usize, bool, Vec<u16>);
+    let mut work: Vec<St> = vec![(j, true, Vec::new())];
+    let mut seen: crate::HashSet<St> = Default::default();
+    let mut steps = 0usize;
+    while let Some((mut k, mut on, mut bits)) = work.pop() {
+        loop {
+            steps += 1;
+            if steps > 400_000 {
+                return false;
+            }
+            let b = block_of(k);
+            if k == cfg.starts[b] {
+                if b == 0 {
+                    // (The program's start: the section never ran on this path.)
+                    break;
+                }
+                for &p in &preds[b] {
+                    if std::env::var_os("WAVERED_TRACE").is_some() {
+                        eprintln!("  {:#x} <- block at {:#x}..{:#x}", code[cfg.starts[b]].pc, code[cfg.starts[p]].pc, code[cfg.end(p) - 1].pc);
+                    }
+                    let st = (cfg.end(p), on, bits.clone());
+                    if seen.insert(st.clone()) {
+                        work.push(st);
+                    }
+                }
+                break;
+            }
+            k -= 1;
+            if k == result {
+                if std::env::var_os("WAVERED_TRACE").is_some() {
+                    eprintln!("  reached the result from {:#x} (on {on}, bits {bits:?})", code[j].pc);
+                }
+                return false;
+            }
+            let i = &code[k];
+            if let Some(v) = v {
+                // (A write where the lane may have been off: the value may be older; on.)
+                if vgpr_written(i, v) && (on || all_on[k]) {
+                    break;
+                }
+            }
+            if let Some(r) = sr {
+                if crate::translate::may_write_sgpr(i, r) {
+                    break;
+                }
+            }
+            // EXEC, followed back: the lane on after `i` says what about before it.
+            let n = i.base_name().unwrap_or("");
+            let writes_exec = crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1) || n.starts_with("v_cmpx");
+            // (A save of EXEC into a pair known to hold the lane's bit: on before.)
+            let save = (i.enc == Enc::Sop1 && n == "s_mov_b64" && i.ssrc0() == OP_EXEC_LO).then(|| i.sdst()).or_else(|| n.contains("saveexec").then(|| i.sdst()));
+            if writes_exec {
+                if narrows_exec(i) {
+                    // (On after: on before.)
+                } else if i.enc == Enc::Sop1 && n == "s_mov_b64" && i.sdst() == OP_EXEC_LO && i.ssrc0() < 106 {
+                    if on && !bits.contains(&i.ssrc0()) {
+                        bits.push(i.ssrc0());
+                        bits.sort_unstable();
+                    }
+                    on = false;
+                } else {
+                    on = false;
+                }
+            }
+            if let Some(d) = save {
+                if d != OP_EXEC_LO && bits.contains(&d) {
+                    on = true;
+                }
+            }
+            // Pairs written otherwise no longer tell.
+            bits.retain(|&p| save == Some(p) || !(crate::translate::may_write_sgpr(i, p) || crate::translate::may_write_sgpr(i, p + 1)));
+            if save.is_some_and(|d| bits.contains(&d)) {
+                bits.retain(|&p| Some(p) != save);
+            }
+        }
+    }
+    true
+}
+
+/// Whether EXEC after `i` is a subset of EXEC before it: v_cmpx, s_and_saveexec, and AND /
+/// ANDN2 of EXEC into EXEC.
+fn narrows_exec(i: &Inst) -> bool {
+    let Some(n) = i.base_name() else { return false };
+    n.starts_with("v_cmpx")
+        || matches!(n, "s_and_saveexec_b64" | "s_and_saveexec_b32")
+        || matches!(n, "s_and_b64" | "s_and_b32") && i.sdst() == OP_EXEC_LO && (i.ssrc0() == OP_EXEC_LO || i.ssrc1() == OP_EXEC_LO)
+        || matches!(n, "s_andn2_b64" | "s_andn2_b32") && i.sdst() == OP_EXEC_LO && i.ssrc0() == OP_EXEC_LO
+}
+
+/// Whether `i` may read VGPR `v` (any encoding).
+fn vgpr_read(i: &Inst, v: u16) -> bool {
+    match i.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => false,
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => reads_vgpr(i, v),
+        _ => mem_vgpr_rw(i, v).0,
+    }
+}
+
+/// Whether `i` surely writes VGPR `v` in the lanes it runs (any encoding; a v_writelane only
+/// one lane: no).
+fn vgpr_written(i: &Inst, v: u16) -> bool {
+    match i.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => false,
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => i.const_lane_op().is_none() && i.base_name().is_some_and(|n| !n.contains("writelane")) && i.vdst() == v && writes_vgpr(i, v) && !matches!(i.ext, Ext::Sdwa(_) | Ext::Dpp16(_) | Ext::Dpp8(..)),
+        _ => load_dsts(i).is_some_and(|(d, n)| d <= v && v < d + n),
+    }
+}
+
+/// The VGPRs a load or sample surely writes (in the lanes it runs): (first, count); None for
+/// other memory instructions.
+fn load_dsts(i: &Inst) -> Option<(u16, u16)> {
+    let n = i.base_name()?;
+    let d16 = n.contains("d16") || i.enc == Enc::Mimg && i.mimg_d16();
+    let half = |k: u16| if d16 { k.div_ceil(2) } else { k };
+    match i.enc {
+        Enc::Mimg if n.starts_with("image_sample") || n.starts_with("image_gather") || n.starts_with("image_load") => {
+            let k = if n.starts_with("image_gather") { 4 } else { i.mimg_dmask().count_ones() as u16 };
+            Some((i.vdst(), half(k)))
+        }
+        Enc::Mubuf | Enc::Mtbuf | Enc::Global | Enc::Flat | Enc::Scratch | Enc::Ds if n.contains("load") || n.starts_with("ds_read") => {
+            if n.contains("atomic") || n.contains("lds") {
+                return None;
+            }
+            let k: u16 = if n.contains("x4") || n.contains("b128") || n.contains("xyzw") {
+                4
+            } else if n.contains("x3") || n.contains("b96") || n.contains("xyz") {
+                3
+            } else if n.contains("x2") || n.contains("b64") || n.contains("_xy") {
+                2
+            } else {
+                1
+            };
+            let k = if n.contains("read2") { 2 * k } else { k };
+            // (Byte and short loads write a whole dword, d16 ones only half of it: none.)
+            if d16 && (n.contains("ubyte") || n.contains("sbyte") || n.contains("short")) {
+                return None;
+            }
+            Some((i.vdst(), half(k)))
+        }
+        _ => None,
+    }
+}
+
 /// Each EXEC widening of `code` that is no whole-wave reduction: its pc, and the pc and
 /// reason where the section's run stopped (diagnosis).
 pub fn refusals(code: &[Inst], wave64: bool) -> Vec<(u32, u32, &'static str)> {
@@ -370,21 +597,92 @@ fn touches(i: &Inst, sim: &Sim, saved: u16) -> bool {
 /// Conservative: whether `i` may read SGPR `r` (any scalar source field naming it or a range
 /// from it).
 fn reads_sgpr(i: &Inst, r: u16) -> bool {
-    let near = |o: u16| o <= r && r < o.saturating_add(16);
+    // (Operands of 64-bit forms span two SGPRs; M0-relative moves read any.)
+    let n = i.base_name().unwrap_or("");
+    if n.is_empty() || n.contains("movrel") {
+        return true;
+    }
+    let w: u16 = if n.contains("64") { 2 } else { 1 };
+    let near = |o: u16| o <= r && r < o.saturating_add(w);
     match i.enc {
         Enc::Sop1 | Enc::Sopc => near(i.ssrc0()) || i.enc == Enc::Sopc && near(i.ssrc1()),
         Enc::Sop2 => near(i.ssrc0()) || near(i.ssrc1()),
-        Enc::Sopk | Enc::Sopp => true,
+        // (SOPP: branches on VCC or EXEC read them; SOPK: the SDST field is a source but for s_movk.)
+        Enc::Sopp => match i.base_name() {
+            Some("s_cbranch_vccz" | "s_cbranch_vccnz") => r == OP_VCC_LO || r == OP_VCC_LO + 1,
+            Some("s_cbranch_execz" | "s_cbranch_execnz") => r == OP_EXEC_LO || r == OP_EXEC_LO + 1,
+            Some(n) => n.starts_with("s_setpc") || n.starts_with("s_sendmsg") && r == crate::OP_M0,
+            None => true,
+        },
+        Enc::Sopk => i.base_name() != Some("s_movk_i32") && (i.sdst() == r || i.base_name().is_none_or(|n| n.contains("setreg") || n.contains("call"))),
         // (Base pair and offset SGPR; s_store_* data too.)
         Enc::Smem => r == i.smem_sbase() || r == i.smem_sbase() + 1 || r == i.smem_soffset() || i.base_name().is_none_or(|n| !n.contains("load")),
-        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => (0..3).any(|n| near(i.src(n))) || r == OP_VCC_LO || r == OP_VCC_LO + 1 || r >= OP_EXEC_LO,
-        _ => true,
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+            let implicit_vcc = i.enc == Enc::Vop2 && (n.starts_with("v_cndmask") || n.contains("_co_ci") || n.contains("addc") || n.contains("subb"));
+            (0..valu_sources(i)).any(|k| near(i.src(k)))
+                || matches!(i.ext, Ext::Sdwa(d) if crate::bits(d, 23, 1) != 0 && near(crate::bits(d, 0, 8) as u16))
+                || implicit_vcc && (r == OP_VCC_LO || r == OP_VCC_LO + 1)
+                || r == OP_EXEC_LO
+                || r == OP_EXEC_LO + 1
+        }
+        // (Resource, sampler, offset and base SGPRs.)
+        Enc::Mubuf | Enc::Mtbuf => {
+            let rs = (crate::bits(i.w1, 16, 5) * 4) as u16;
+            rs <= r && r < rs + 4 || r == crate::bits(i.w1, 24, 8) as u16
+        }
+        Enc::Mimg => {
+            let (rs, sa) = (i.mimg_srsrc(), i.mimg_ssamp());
+            rs <= r && r < rs + 8 || sa <= r && r < sa + 4
+        }
+        Enc::Global | Enc::Scratch => {
+            let sa = crate::bits(i.w1, 16, 7) as u16;
+            sa <= r && r < sa + 2
+        }
+        Enc::Ds => r == crate::OP_M0,
+        Enc::Flat | Enc::Exp | Enc::Vintrp => r == crate::OP_M0 || r >= OP_EXEC_LO,
+    }
+}
+
+/// Source operands a vector ALU instruction reads (its fields past them are unused).
+fn valu_sources(i: &Inst) -> usize {
+    match i.enc {
+        Enc::Vop1 => 1,
+        Enc::Vop2 | Enc::Vopc => 2,
+        Enc::Vop3 => match crate::vop3_kind(i.op) {
+            crate::Vop3Kind::FromVop1 => 1,
+            crate::Vop3Kind::FromVop2 => {
+                let n = i.base_name().unwrap_or("");
+                if n.starts_with("v_cndmask") || n.contains("_co_ci") || n.contains("addc") || n.contains("subb") {
+                    3
+                } else {
+                    2
+                }
+            }
+            crate::Vop3Kind::FromVopc => 2,
+            _ => {
+                let n = i.base_name().unwrap_or("");
+                if n.is_empty() {
+                    3
+                } else if crate::wavemask::vop3_two_sources(n) || matches!(n, "v_readlane_b32" | "v_writelane_b32") {
+                    2
+                } else {
+                    3
+                }
+            }
+        },
+        _ => 3,
     }
 }
 
 /// Conservative: whether `i` may read or write VGPR `v` through a memory, export or
 /// interpolation operand (address, data, destination; ranges as wide as the encodings allow).
 fn mem_vgpr(i: &Inst, v: u16) -> bool {
+    let (r, w) = mem_vgpr_rw(i, v);
+    r || w
+}
+
+/// [`mem_vgpr`] split: (may read `v`, may write `v`).
+fn mem_vgpr_rw(i: &Inst, v: u16) -> (bool, bool) {
     let at = |base: u32, n: u16| {
         let b = base as u16;
         b <= v && v < b + n
@@ -411,23 +709,41 @@ fn mem_vgpr(i: &Inst, v: u16) -> bool {
         data *= 2;
     }
     let pair = if n.contains("read2") { 2 } else { 1 };
+    // (Stores and atomics read their data; loads, samples and returning atomics write theirs.)
+    let stores = n.contains("store") || n.contains("write") || n.contains("atomic") || n.is_empty();
+    let returns = !(n.contains("store") || n.contains("write") && i.enc == Enc::Ds) || n.contains("_rtn") || i.glc() && n.contains("atomic") || n.is_empty();
     match i.enc {
         Enc::Mubuf | Enc::Mtbuf => {
             let tfe = crate::bits(i.w1, 23, 1) as u16;
-            at(w1(0), 2) || at(w1(8), data + tfe)
+            let d = at(w1(8), data + tfe);
+            // (Address VGPRs: an offset and an index, as OFFEN and IDXEN say.)
+            let addrs = (crate::bits(i.w0, 12, 1) + crate::bits(i.w0, 13, 1)) as u16;
+            (at(w1(0), addrs) || stores && d, returns && d)
         }
-        Enc::Flat | Enc::Global | Enc::Scratch => at(w1(0), 2) || at(w1(8), data) || at(w1(24), data),
-        Enc::Ds => at(w1(0), 1) || at(w1(8), data) || at(w1(16), data) || at(w1(24), data * pair),
+        Enc::Flat | Enc::Global | Enc::Scratch => {
+            // (A 64-bit address, or a 32-bit offset beside an SGPR base: SADDR not off.)
+            let saddr = crate::bits(i.w1, 16, 7);
+            let addrs = if i.enc != Enc::Flat && saddr != 0x7D && saddr != 0x7F { 1 } else { 2 };
+            (at(w1(0), addrs) || stores && at(w1(8), data), returns && at(w1(24), data))
+        }
+        Enc::Ds => {
+            // (addtid forms address by the lane: no address VGPR; reads and appends take no data.)
+            let addr = !n.contains("addtid") && !n.contains("append") && !n.contains("consume") && !n.contains("gws") && !n.contains("swizzle_b32") || n.is_empty();
+            let reads_data = !(n.starts_with("ds_read") || n.contains("append") || n.contains("consume")) || n.is_empty();
+            let two = n.contains("2") || n.contains("cmpst") || n.contains("mskor") || n.contains("wrap") || n.is_empty();
+            (addr && at(w1(0), 1) || reads_data && at(w1(8), data) || reads_data && two && at(w1(16), data), returns && at(w1(24), data * pair))
+        }
         Enc::Mimg => {
             let lanes = (i.mimg_dmask().count_ones().max(1) as u16).max(if n.contains("gather4") { 4 } else { 1 });
             // (NSA: each address a VGPR of its own, the first in the usual field.)
             let nsa = crate::bits(i.w0, 1, 2) as usize * 4;
             let first = if nsa > 0 { 1 } else { mimg_addresses(i) };
-            at(w1(0), first) || i.nsa[..nsa.min(12)].iter().any(|&a| at(a as u32, 1)) || at(w1(8), lanes + i.mimg_tfe_lwe().min(1) as u16 + if n.contains("cmpswap") { lanes } else { 0 })
+            let d = at(w1(8), lanes + i.mimg_tfe_lwe().min(1) as u16 + if n.contains("cmpswap") { lanes } else { 0 });
+            (at(w1(0), first) || i.nsa[..nsa.min(12)].iter().any(|&a| at(a as u32, 1)) || stores && d, returns && d)
         }
-        Enc::Exp => (0..4).any(|k| at(w1(8 * k), 1)),
-        Enc::Vintrp => at(crate::bits(i.w0, 0, 8), 1) || at(crate::bits(i.w0, 18, 8), 1),
-        _ => true,
+        Enc::Exp => ((0..4).any(|k| at(w1(8 * k), 1)), false),
+        Enc::Vintrp => (at(crate::bits(i.w0, 0, 8), 1), at(crate::bits(i.w0, 18, 8), 1)),
+        _ => (true, true),
     }
 }
 
@@ -569,10 +885,10 @@ fn reads_vgpr(i: &Inst, v: u16) -> bool {
             // (Multiply-accumulate forms read their destination too; wide operands span 2.)
             // (Operands of 64-bit forms span two VGPRs; others one.)
             let w = if i.base_name().is_none_or(|n| n.contains("64")) { 2 } else { 1 };
-            (0..3).any(|n| {
+            (0..valu_sources(i)).any(|n| {
                 let o = i.src(n);
                 o >= OP_VGPR0 && o - OP_VGPR0 <= v && v < o - OP_VGPR0 + w
-            }) || ext_src.is_some_and(|s| s <= v && v < s + 2)
+            }) || ext_src.is_some_and(|s| s <= v && v < s + w)
                 || accumulates(i) && i.vdst() <= v && v < i.vdst() + w
         }
         _ => true,
@@ -717,6 +1033,7 @@ mod tests {
         let s = &secs[0];
         assert_eq!((s.op, s.dst, code[s.result].base_name()), (RedOp::Or, 0, Some("s_or_b32")));
         assert_eq!(code[s.input].src(1), OP_VGPR0);
+        assert!(partials_dead(&code, s), "{s:?}");
         // Without the permlane the rows' ORs never meet: no section.
         let mut w2 = words.to_vec();
         let k = code.iter().position(|i| i.base_name() == Some("v_permlanex16_b32")).unwrap();
@@ -745,6 +1062,9 @@ mod slot_tests {
             0xBF81_0000,
         ];
         let code = crate::decode_program(&words).unwrap();
+        for s in super::find(&code, true) {
+            println!("section {:#x}..{:#x} live at {:x?} ({:?} {:?})", code[s.widen].pc, code[s.result].pc, super::partials_live_at(&code, &s), s.vgprs, s.sgprs);
+        }
         let reads = super::slot_reads(&code);
         let pcs: Vec<u32> = code.iter().filter(|i| i.base_name() == Some("v_readlane_b32")).map(|i| i.pc).collect();
         assert_eq!(pcs.iter().map(|pc| reads.contains(pc)).collect::<Vec<_>>(), [true, true, false]);
@@ -766,9 +1086,33 @@ mod probe {
         for i in code.iter().filter(|i| i.const_lane_op().is_none() && super::touches_vgpr(i, v)) {
             println!("{:#x}: {}", i.pc, crate::disasm(i));
         }
+        for s in super::find(&code, true) {
+            println!("section {:#x}..{:#x} live at {:x?} ({:?} {:?})", code[s.widen].pc, code[s.result].pc, super::partials_live_at(&code, &s), s.vgprs, s.sgprs);
+        }
         let reads = super::slot_reads(&code);
         for i in code.iter().filter(|i| i.const_lane_op().is_some_and(|(w, x, _)| !w && x == v)) {
             println!("{:#x}: slot read {}", i.pc, reads.contains(&i.pc));
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe_all {
+    /// (Diagnosis: `WAVERED_DIR=<dir of program .bin>`: each section's live partial values.)
+    #[test]
+    #[ignore]
+    fn live_partials() {
+        let Ok(dir) = std::env::var("WAVERED_DIR") else { return };
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let b = std::fs::read(e.path()).unwrap();
+            let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let Ok(code) = crate::decode_program(&w) else { continue };
+            for s in super::find(&code, true) {
+                if let Some(pc) = super::partials_live_at(&code, &s) {
+                    let d = code.iter().find(|i| i.pc == pc).map(crate::disasm).unwrap_or_default();
+                    println!("{} {:#x}: {}", e.path().file_stem().unwrap().to_string_lossy(), pc, d);
+                }
+            }
         }
     }
 }
