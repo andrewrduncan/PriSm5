@@ -688,6 +688,28 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
                     Some((x, y, None, a)) => format!("{ch}; z({x},{y}) {a}"),
                     _ => ch,
                 };
+                // 32-bit depth: how many texels hold exactly 1.0 (a cleared far plane), the
+                // range, and the top-middle texel's bits; with DS_CAPTURE_DRAWS_PNG the raw
+                // floats as draws/<event>_<base>_depth.f32.
+                let ch = if texel == 4 {
+                    let zs = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    let (mut ones, mut lo, mut hi) = (0usize, f32::INFINITY, f32::NEG_INFINITY);
+                    for z in zs {
+                        ones += (z == 1.0) as usize;
+                        lo = lo.min(z);
+                        hi = hi.max(z);
+                    }
+                    let o = (d.width as usize / 2) * 4 + (d.height as usize / 10) * d.width as usize * 4;
+                    let top = raw.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0);
+                    if std::env::var("DS_CAPTURE_DRAWS_PNG").ok().as_deref() == Some("1") {
+                        if let Some(dir) = crate::run_dir().map(|r| r.join("draws")) {
+                            let _ = std::fs::write(dir.join(format!("{event:04}_{:010x}_depth.f32", d.base)), &raw);
+                        }
+                    }
+                    format!("{ch}; z == 1.0 at {ones} px, z {lo}..{hi}, top-middle {top:#010x}")
+                } else {
+                    ch
+                };
                 out.push(format!("depth {ch}"));
             }
             Err(e) => out.push(format!("depth dump failed: {e}")),
