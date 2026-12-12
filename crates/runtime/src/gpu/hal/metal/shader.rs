@@ -482,10 +482,22 @@ pub fn inline_precise() -> bool {
     *ON.get_or_init(|| std::env::var("DS_MSL_INLINE_PRECISE").ok().as_deref() != Some("0"))
 }
 
+/// Every SPIR-V result as its own MSL statement (SPIRV-Cross's `force_temporary`;
+/// `DS_MSL_FORCE_TEMPORARY=0` leaves them forwarded). Forwarded, a result used once is folded
+/// into the expression that uses it, and an `OpSelect` becomes a `?:` (or an `OpLogicalAnd` a
+/// `&&`) that evaluates only the operand it picks: a subgroup shuffle or ballot folded into
+/// one ran only in the lanes that took that branch, and a lane reading a lane that skipped it
+/// got an undefined value (an inactive DPP8 source read its live value instead of 0; AnyPS5's
+/// Dpp8 / Permlane16 execution tests through `--run-dispatch`). SPIR-V computes both operands.
+pub fn force_temporary() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MSL_FORCE_TEMPORARY").ok().as_deref() != Some("0"))
+}
+
 /// What besides the SPIR-V shapes the MSL (the MSL store's key): 2 with the inlined helpers and
-/// the contraction pragma.
+/// the contraction pragma, 4 with every result a statement (`force_temporary`).
 pub fn msl_variant() -> u32 {
-    if inline_precise() { 2 } else { 0 }
+    (if inline_precise() { 2 } else { 0 }) | (if force_temporary() { 4 } else { 0 })
 }
 
 /// SPIR-V's `OpMemoryBarrier` (the translator's memory-only barriers: LDS ordering in divergent
@@ -628,6 +640,7 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     o.argument_buffers = true;
     o.argument_buffers_tier = ArgumentBuffersTier::Tier2;
     o.force_active_argument_buffer_resources = true;
+    o.common.force_temporary = force_temporary();
     if dispatch_base && stage == Stage::Compute {
         o.dispatch_base = true;
         o.indirect_params_buffer_index = DISPATCH_BASE_INDEX;
