@@ -668,26 +668,23 @@ fn with_cache_mode<T>(kind: char, key: u64, probe: bool, create: impl FnOnce(vk:
 }
 
 /// Whether the store holds what makes the pipeline of `key` without a
-/// compile in this session's mode: its binaries with pipeline binaries on,
-/// else its cache file.
+/// compile in this session's mode: its binaries with pipeline binaries on
+/// (a record made under this driver and device contract: its header; one of
+/// another is refused and made from code, which a first draw must not do
+/// inline, `exec::draw`), else its cache file. Asked at a pipeline's first use only.
 pub fn stored_cheap(kind: char, key: u64) -> bool {
-    if ctx().pbin.is_some() {
-        BIN_DIR.get().is_some_and(|dir| dir.join(format!("{kind}{key:016x}.pb")).exists())
+    if let Some(pb) = &ctx().pbin {
+        BIN_DIR.get().is_some_and(|dir| {
+            std::fs::File::open(dir.join(format!("{kind}{key:016x}.pb"))).is_ok_and(|file| compatible_pb_header(file, &pb.global))
+        })
     } else {
         DIR.get().is_some_and(|dir| dir.join(format!("{kind}{key:016x}.bin")).exists())
     }
 }
 
-/// Preparation can refresh binaries left by another driver before the first draw or dispatch.
+/// Preparation skips what the store holds for this driver and contract (`stored_cheap`),
+/// and makes again binaries left by another.
 pub(super) fn stored_for_precompile(kind: char, key: u64) -> bool {
-    static CHECK_HEADER: OnceLock<bool> = OnceLock::new();
-    if *CHECK_HEADER.get_or_init(|| std::env::var("DS_PRECOMPILE_CHECK_HEADER").as_deref() == Ok("1")) {
-        if let Some(pb) = &ctx().pbin {
-            let Some(dir) = BIN_DIR.get() else { return false };
-            let path = dir.join(format!("{kind}{key:016x}.pb"));
-            return std::fs::File::open(path).is_ok_and(|file| compatible_pb_header(file, &pb.global));
-        }
-    }
     stored_cheap(kind, key)
 }
 

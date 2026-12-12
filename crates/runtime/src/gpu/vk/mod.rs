@@ -189,6 +189,10 @@ pub struct CopyQueue {
     pub copied: vk::Semaphore,
 }
 
+/// Device extensions only presentation uses, left out of the pipeline binaries' compatibility
+/// identity (`binary_compatibility`): whether a session has them (a display, `DS_PRESENT_STATS`,
+/// HDR output, exclusive fullscreen) changes nothing a pipeline is made from.
+const PRESENTATION_EXTENSIONS: [&str; 6] = ["VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait", "VK_EXT_hdr_metadata", "VK_EXT_full_screen_exclusive", "VK_EXT_swapchain_maintenance1"];
 static CTX: OnceLock<Ctx> = OnceLock::new();
 
 /// The chosen device is one the translation's subgroup modes were checked on
@@ -1159,12 +1163,16 @@ fn init_inner() -> Result<(), String> {
         let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
         // Value-only compatibility identity, before push_next links these feature structs.
         // Driver UUID/version alone does not distinguish enabled robustness/subgroup features.
-        let mut binary_extensions: Vec<_> = dexts.iter().map(|&p| CStr::from_ptr(p).to_string_lossy().into_owned()).collect();
+        // Presentation's extensions are left out: nothing a pipeline is made from. (They differ
+        // between a session with a display and the shader preparation, offscreen: with them in,
+        // every prepared binary was refused in play as `other_device_contract` and made from
+        // its code at its first draw, ~24 ms each on RADV, 2026-12-12.)
+        let mut binary_extensions: Vec<_> = dexts.iter().map(|&p| CStr::from_ptr(p).to_string_lossy().into_owned())
+            .filter(|e| !PRESENTATION_EXTENSIONS.contains(&e.as_str())).collect();
         binary_extensions.sort();
-        let binary_present_wait = has_pw;
-        let binary_features = format!("{features:?}|{f11:?}|{f12:?}|{f13:?}|{}|{:?}|{barycentric}|{max_reconv}|{}|{pbins}|{binary_present_wait}|{has_fault}|{has_stats}",
+        let binary_features = format!("{features:?}|{f11:?}|{f12:?}|{f13:?}|{}|{:?}|{barycentric}|{max_reconv}|{}|{pbins}|{has_fault}|{has_stats}",
             has_robust2, if has_robust2 { Some(r2) } else { None }, up_dev.mutable_descriptor);
-        let binary_compatibility = format!("contract1|{binary_extensions:?}|{binary_features}");
+        let binary_compatibility = format!("contract2|{binary_extensions:?}|{binary_features}");
         crate::info!("Vulkan pipeline compatibility: {binary_compatibility}");
         // Image views clamped to the T#'s MIN_LOD (`images`): the title's streaming sets it to
         // its finest resident mip, and the mips below stay unmapped (zero-filled here, black).
