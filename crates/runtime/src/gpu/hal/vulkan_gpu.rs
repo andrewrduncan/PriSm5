@@ -838,7 +838,13 @@ fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology(if b.patches { Topology::PatchList } else { b.topology_class }));
         let tsi = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
         let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(b.depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
+        // (Lines and points need fillModeNonSolid; without it, filled.)
+        let polygon = match b.fill {
+            1 if crate::gpu::vk::FILL_NON_SOLID.load(std::sync::atomic::Ordering::Relaxed) => vk::PolygonMode::LINE,
+            2 if crate::gpu::vk::FILL_NON_SOLID.load(std::sync::atomic::Ordering::Relaxed) => vk::PolygonMode::POINT,
+            _ => vk::PolygonMode::FILL,
+        };
+        let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(b.depth_clamp).polygon_mode(polygon).line_width(1.0);
         let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let ds = vk::PipelineDepthStencilStateCreateInfo::default();
         let atts: Vec<vk::PipelineColorBlendAttachmentState> = b

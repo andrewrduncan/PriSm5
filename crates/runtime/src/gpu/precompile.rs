@@ -1486,7 +1486,7 @@ fn format_gfx(r: &GfxRecipe) -> String {
     let st = &r.state;
     let join = |v: Vec<String>| v.join("/");
     format!(
-        "G {:016x} {:016x} ; {} ; {} ; {} {} {} {} {} {} {}\n",
+        "G {:016x} {:016x} ; {} ; {} ; {} {} {} {} {} {} {} {}\n",
         r.vs,
         r.ps,
         format_stage(&r.vs_seen),
@@ -1497,7 +1497,8 @@ fn format_gfx(r: &GfxRecipe) -> String {
         join(st.masks.iter().map(|m| m.to_string()).collect()),
         st.depth,
         st.topology_class,
-        st.depth_clamp as u8
+        st.depth_clamp as u8,
+        st.fill
     )
 }
 
@@ -1517,7 +1518,9 @@ fn parse_gfx(text: &str) -> Option<GfxRecipe> {
     let depth = it.next()?.parse().ok()?;
     let topology_class = it.next()?.parse().ok()?;
     let depth_clamp = it.next()? == "1";
-    let state = super::exec::GfxState { rect, colors: colors.try_into().ok()?, blend: blend.try_into().ok()?, masks: masks.try_into().ok()?, depth, topology_class, depth_clamp };
+    // (Recipes written before the fill mode was kept: filled.)
+    let fill = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
+    let state = super::exec::GfxState { rect, colors: colors.try_into().ok()?, blend: blend.try_into().ok()?, masks: masks.try_into().ok()?, depth, topology_class, depth_clamp, fill };
     Some(GfxRecipe { vs: vs_hash, vs_seen, ps: ps_hash, ps_seen, state })
 }
 
@@ -1770,7 +1773,7 @@ mod tests {
             vs_seen: stage(false),
             ps: 0x2222,
             ps_seen: Some(stage(true)),
-            state: super::super::exec::GfxState { rect: true, colors: [44, 37, 0, 0, 0, 0, 0, 0], blend: [0x4000_0123, 0, 0, 0, 0, 0, 0, 0], masks: [15, 7, 0, 0, 0, 0, 0, 0], depth: 130, topology_class: 2, depth_clamp: true },
+            state: super::super::exec::GfxState { rect: true, colors: [44, 37, 0, 0, 0, 0, 0, 0], blend: [0x4000_0123, 0, 0, 0, 0, 0, 0, 0], masks: [15, 7, 0, 0, 0, 0, 0, 0], depth: 130, topology_class: 2, depth_clamp: true, fill: 1 },
         };
         let line = format_gfx(&r);
         let back = parse_gfx(line.trim_end().strip_prefix("G ").unwrap()).unwrap();

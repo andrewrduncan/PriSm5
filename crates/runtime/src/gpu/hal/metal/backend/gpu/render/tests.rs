@@ -104,7 +104,7 @@ fn gfx(stages: &[(StageKind, &[u32])], colors: &[Format], blend: &[BlendState], 
         push_constants: if push > 0 { &pc } else { &[] },
         topology_class: Topology::TriangleList,
         patches: false,
-        depth_clamp: false,
+        depth_clamp: false, fill: 0,
         colors,
         blend,
         depth,
@@ -634,7 +634,7 @@ fn title_graphics_stages() {
         let r = match stage {
             shader::Stage::Vertex => (|| {
                 let st = [GfxStage { kind: StageKind::Vertex, spirv: &w, name: name.clone() }];
-                let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() };
+                let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() };
                 compile(&b)?;
                 vs_ok += 1;
                 let spec = rdna::translate::mesh::MeshSpec { io: &io, ps_in_mask: 1 | (1 << 20) | (1 << 21) | (1 << 24) | (1 << 25), batch: false, draw_binding: 60 };
@@ -677,7 +677,7 @@ fn refusals() {
     let vs = words(DRAW_VS);
     for kind in [StageKind::TessControl, StageKind::Mesh] {
         let st = [GfxStage { kind: StageKind::Vertex, spirv: &vs, name: "vs".into() }, GfxStage { kind, spirv: &vs, name: "x".into() }];
-        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| "refused".into() };
+        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| "refused".into() };
         assert!(M::build_graphics(&b).is_err(), "{kind:?}");
     }
     assert!(lost().is_ok());

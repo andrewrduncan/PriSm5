@@ -38,7 +38,7 @@
 use super::*;
 use crate::gpu::hal::{BlendState, LoadOp};
 use objc2_metal::{
-    MTLColorWriteMask, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLIndexType, MTLMeshRenderPipelineDescriptor,
+    MTLColorWriteMask, MTLCullMode, MTLDepthClipMode, MTLTriangleFillMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLIndexType, MTLMeshRenderPipelineDescriptor,
     MTLPrimitiveTopologyClass, MTLScissorRect, MTLStencilDescriptor,
 };
 use objc2::Message;
@@ -74,6 +74,8 @@ pub(super) struct Gfx {
     fpush: bool,
     class: Topology,
     depth_clamp: bool,
+    /// Triangle fill (`GfxBuild::fill`), applied with the pipeline (`setTriangleFillMode`).
+    fill: u8,
 }
 unsafe impl Send for Gfx {}
 unsafe impl Sync for Gfx {}
@@ -302,7 +304,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         s.kind.hash(&mut h);
         s.spirv.hash(&mut h);
     }
-    (b.colors, b.blend, b.depth, b.topology_class, b.depth_clamp, b.patches).hash(&mut h);
+    (b.colors, b.blend, b.depth, b.topology_class, b.depth_clamp, b.patches, b.fill).hash(&mut h);
     let key = h.finish();
     if let Some(c) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return Ok(c.0.clone());
@@ -407,7 +409,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
         }
     };
     let (flayout, fpush) = fmsl.map_or((shader::Layout::default(), false), |m| (m.layout, m.push_constants));
-    let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp });
+    let g = Arc::new(Gfx { state, route, vlayout: vmsl.layout, vpush: vmsl.push_constants, flayout, fpush, class: b.topology_class, depth_clamp: b.depth_clamp, fill: b.fill });
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Cached(g.clone()));
     Ok(g)
 }
@@ -511,6 +513,7 @@ pub(super) struct GfxState {
 pub(super) struct Applied {
     pipeline: *const Gfx,
     clamp: bool,
+    fill: u8,
     cull: CullMode,
     front: FrontFace,
     viewport: (f64, f64, f64, f64, f64, f64),
@@ -584,6 +587,7 @@ fn apply(r: &mut Rec, e: &ProtocolObject<dyn MTL4RenderCommandEncoder>, g: &Gfx)
     let now = Applied {
         pipeline: g as *const Gfx,
         clamp: g.depth_clamp,
+        fill: g.fill,
         cull: s.cull,
         front: s.front,
         viewport: (vp.originX, vp.originY, vp.width, vp.height, vp.znear, vp.zfar),
@@ -602,6 +606,10 @@ fn apply(r: &mut Rec, e: &ProtocolObject<dyn MTL4RenderCommandEncoder>, g: &Gfx)
     }
     if changed(&|o| o.clamp != now.clamp) {
         e.setDepthClipMode(if now.clamp { MTLDepthClipMode::Clamp } else { MTLDepthClipMode::Clip });
+    }
+    if changed(&|o| o.fill != now.fill) {
+        // (Metal has no point fill: points are drawn as lines.)
+        e.setTriangleFillMode(if now.fill == 0 { MTLTriangleFillMode::Fill } else { MTLTriangleFillMode::Lines });
     }
     if changed(&|o| o.cull != now.cull) {
         e.setCullMode(state::cull(now.cull).unwrap_or(MTLCullMode::None));
@@ -976,6 +984,7 @@ fn clear_quads(r: &mut Rec, e: &ProtocolObject<dyn MTL4RenderCommandEncoder>, cl
     e.setCullMode(MTLCullMode::None);
     e.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
     e.setDepthClipMode(MTLDepthClipMode::Clamp);
+    e.setTriangleFillMode(MTLTriangleFillMode::Fill);
     for rc in rects {
         let sc = scissor(rc, w, h);
         if sc.width == 0 || sc.height == 0 {
