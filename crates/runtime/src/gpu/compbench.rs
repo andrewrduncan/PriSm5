@@ -795,7 +795,12 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         let _ = std::fs::write(p, format!("{} {}\n{} {}\n", all, all, total_words, total_words));
     }
     if let Some(m) = marker {
-        write_marker(src, m, all, all, failed.load(Relaxed), t_all.elapsed().as_secs_f64());
+        // (The marker counts what the store holds now: those the list left out as held are
+        // programs prepared before, as `work_item`'s own skips. Without them a resumed
+        // preparation said "0 skipped" after an earlier run had made half the list.)
+        let held = LISTED_HELD.load(Relaxed);
+        STORED_SKIPS.fetch_add(held as u64, Relaxed);
+        write_marker(src, m, all + held, all + held, failed.load(Relaxed), t_all.elapsed().as_secs_f64());
     }
     0
 }
@@ -838,6 +843,9 @@ pub fn write_marker(src: &dsconfig::zar::Source, m: &std::path::Path, done: usiz
 
 /// A compute program's variant to prepare: (code hash, code, spec, code words).
 type Prog = (u64, std::sync::Arc<Vec<u32>>, rdna::translate::Spec, usize);
+
+/// Listed compute programs `work_list` left out because the store held them already.
+static LISTED_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Work items the store held already (their translation skipped).
 pub static STORED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1129,6 +1137,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         progs.retain(|(h, _, spec, _)| !super::exec::compute_key_prepared(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1)));
     }
     let held = listed - progs.len();
+    LISTED_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
     let gfx_words: usize = recipes.iter().map(|r| r.1).sum();
     let total_words: usize = progs.iter().map(|p| p.3).sum::<usize>() + gfx_words;
     crate::info!(

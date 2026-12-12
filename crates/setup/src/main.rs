@@ -131,7 +131,8 @@ fn prepare(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     }
     let request = sh::Request { app: game.app.clone(), title_id: game.id.clone(), threads: options.threads_for(setup_core::pc::threads()), tour: options.tour && sh::tour_offered(&game) };
     println!("Preparing shaders for {} with {} threads{}.", game.id, request.threads, if request.tour { " and the level tour" } else { "" });
-    let job = match sh::Job::start(&paths, request, || {}) {
+    let stop_asked = sh::stop_on_signals();
+    let mut job = match sh::Job::start(&paths, request, || {}) {
         Ok(j) => j,
         Err(e) => {
             eprintln!("Could not start preparing: {e}");
@@ -139,11 +140,21 @@ fn prepare(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
         }
     };
     let (mut eta, mut stage, mut last_line) = (sh::Eta::default(), String::new(), String::new());
+    let mut tick = std::time::Instant::now();
     let (code, stderr) = loop {
         if let Some(end) = job.ended() {
             break end;
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        if stop_asked.load(std::sync::atomic::Ordering::Relaxed) && !job.stopping() {
+            println!("Stopping: the programs being compiled finish; preparing again resumes.");
+            job.stop(&paths);
+        }
+        // (A quarter-second wait for a stop, a line every two seconds.)
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if tick.elapsed().as_secs() < 2 {
+            continue;
+        }
+        tick = std::time::Instant::now();
         let Some(p) = sh::read_progress(&paths, &job.request.title_id) else { continue };
         let (done, all) = p.measure.filter(|m| m.1 > 0).unwrap_or((p.done, p.all));
         if p.stage != stage {
