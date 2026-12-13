@@ -377,7 +377,8 @@ def write(intro, sections):
     out = [intro]
     for n, (title, body) in enumerate(sections, 1):
         out.append(f"\n{'-' * WIDTH}\n{n}. {title}\n{'-' * WIDTH}\n\n{body}")
-    OUT.write_text(''.join(out), encoding='utf-8', newline='\n')
+    with open(OUT, 'w', encoding='utf-8', newline='\n') as f:  # (Path.write_text's newline= needs 3.10; macOS has 3.9)
+        f.write(''.join(out))
     print(f'{OUT.name}: {OUT.stat().st_size} bytes')
 
 
