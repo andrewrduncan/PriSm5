@@ -1873,6 +1873,49 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 "v_movreld_b32" => (None, Some(m0)),
                 _ => (Some(m0), Some(m0)),
             };
+            // M0 of few known values (`relative::m0_sets`): a select among the candidate
+            // registers, each a variable of its own.
+            if let Some(vals) = tr.m0_sets.get(&ins.pc).cloned() {
+                let split = |m: u32| -> (u32, u32) {
+                    match name {
+                        "v_movrelsd_2_b32" => (m & 0x3FF, (m >> 16) & 0x3FF),
+                        _ => (m, m),
+                    }
+                };
+                let val = match v.src[0] {
+                    sv if sv >= 256 && name != "v_movreld_b32" => {
+                        let mut acc: Option<Word> = None;
+                        for &m in &vals {
+                            let r = tr.vreg(((sv - 256) as u32).wrapping_add(split(m).0) & 255)?;
+                            acc = Some(match acc {
+                                None => r,
+                                Some(prev) => {
+                                    let km = tr.u(m);
+                                    let hit = e(tr.b.i_equal(tr.t.bool_, None, m0, km))?;
+                                    e(tr.b.select(u, None, hit, r, prev))?
+                                }
+                            });
+                        }
+                        acc.ok_or("relative move without M0 values")?
+                    }
+                    _ => bsrc(tr, ins, &v, 0)?,
+                };
+                if doff.is_some() {
+                    let act = tr.active()?;
+                    for &m in &vals {
+                        let idx = (v.dst as u32).wrapping_add(split(m).1) & 255;
+                        let km = tr.u(m);
+                        let hit = e(tr.b.i_equal(tr.t.bool_, None, m0, km))?;
+                        let hit = e(tr.b.logical_and(tr.t.bool_, None, hit, act))?;
+                        let old = tr.vreg(idx)?;
+                        let nv = e(tr.b.select(u, None, hit, val, old))?;
+                        tr.set_vreg_raw(idx, nv)?;
+                    }
+                } else {
+                    uout(tr, &v, val)?;
+                }
+                return Ok(());
+            }
             let pt = tr.t.fn_u32;
             let k255 = tr.u(255);
             let val = match (soff, v.src[0]) {

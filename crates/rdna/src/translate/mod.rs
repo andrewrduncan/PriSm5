@@ -69,6 +69,7 @@ pub mod gs;
 pub mod mesh;
 mod mem;
 pub mod native;
+mod relative;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -1230,6 +1231,9 @@ pub(crate) struct T<'a> {
     /// the arrays made about a third of the translated modules' words).
     pub sregs: Vec<Word>,
     pub vregs: Vec<Word>,
+    /// The values M0 takes at each VGPR relative move (by pc) where the register files stay
+    /// variables of their own (`relative::m0_sets`): each move selects among its candidates.
+    pub m0_sets: std::collections::HashMap<u32, Vec<u32>>,
     /// This lane's EXEC bit as computed in a block (function, block): reused
     /// there until EXEC is written (it was recomputed for every VGPR write).
     active_cache: Option<((usize, usize), Word)>,
@@ -3605,6 +3609,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         vgpr: 0,
         sregs: Vec::new(),
         vregs: Vec::new(),
+        m0_sets: Default::default(),
         active_cache: None,
         scc: 0,
         consts: HashMap::default(),
@@ -3948,13 +3953,17 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     // Relative register addressing needs the files as arrays; otherwise
     // one variable per register (zero).
     let relative = code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("s_movrel") || n.starts_with("v_movrel")));
-    if relative || !spec.reg_vars {
+    // (Unless each relative move's M0 has few known values: then they select among their
+    // candidate registers, `relative::m0_sets`; arrays went to scratch memory.)
+    let sets = if relative && spec.reg_vars { relative::m0_sets(code) } else { None };
+    if (relative && sets.is_none()) || !spec.reg_vars {
         tr.sgpr = tr.b.variable(p_arr_s, None, StorageClass::Function, None);
         tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
     } else {
         let z = tr.u(0);
         tr.sregs = (0..128).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
         tr.vregs = (0..256).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
+        tr.m0_sets = sets.unwrap_or_default();
     }
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
