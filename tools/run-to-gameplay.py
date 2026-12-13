@@ -51,6 +51,8 @@ def main():
     p.add_argument('--measure', type=float, default=20.0)
     p.add_argument('--timeout', type=float, default=240.0, help='give up without gameplay after this')
     p.add_argument('--shot', default='fm')
+    p.add_argument('--cmd', action='append', default=[], help='a control command sent after the measurement (repeatable; e.g. "timeline 120")')
+    p.add_argument('--cmd-wait', type=float, default=12.0, help='s after each --cmd')
     a = p.parse_args()
 
     if a.pristine and a.home:
@@ -136,6 +138,9 @@ def main():
     end = hb[-1]
     secs, flips = end[0] - start[0], end[1] - start[1]
     fps = flips / secs if secs else 0.0
+    for c in a.cmd:
+        say(c)
+        time.sleep(a.cmd_wait)
     shot = run / f'{a.shot}.png'
     shot.unlink(missing_ok=True)
     say(f'shot {a.shot}')
