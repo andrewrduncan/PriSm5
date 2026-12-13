@@ -98,6 +98,13 @@ pub const COMMANDS: &[&str] = &[
 fn dispatch(line: &str, flip: u64) -> Result<(), String> {
     let mut parts = line.split_whitespace();
     let cmd = parts.next().unwrap_or("");
+    // (Split mode: commands about the GPU's own state run in the GPU process, `split`; their
+    // results are in its log, prism5-gpu.log.)
+    if crate::split::is_game() && matches!(cmd, "timeline" | "replay" | "gpucapture" | "labels" | "csdump" | "vsdump" | "vslist" | "skipcs" | "skipvs") {
+        crate::split::control(line);
+        info!("split: '{line}' sent to the GPU process");
+        return Ok(());
+    }
     {
         let result = match cmd {
             "press" => {

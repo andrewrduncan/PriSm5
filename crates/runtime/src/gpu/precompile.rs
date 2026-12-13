@@ -677,6 +677,11 @@ fn store_line(line: &str) {
 
 /// The title created a compute shader object for the program at `addr`.
 pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
+    // (Split mode: the GPU process makes the pipelines, `split`.)
+    if crate::split::is_game() {
+        crate::split::created(addr, Some((rsrc2, local, modifier)));
+        return;
+    }
     STATS[OBJECTS].fetch_add(1, Ordering::Relaxed);
     // (`DS_COMPILE_TRACE=1`: when, against the program's first dispatch,
     // the lead a pipeline made from the object would have.)
@@ -701,6 +706,10 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
 /// at `addr`: learned graphics pipelines of its program are made once the
 /// other stage's program has an object too.
 pub fn created_graphics(addr: u64) {
+    if crate::split::is_game() {
+        crate::split::created(addr, None);
+        return;
+    }
     if super::tune::precompile() >= 2 {
         QUEUE.lock().fresh.push_back(addr);
         CV.notify_one();

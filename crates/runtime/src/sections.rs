@@ -151,6 +151,28 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Alias views no longer referenced but possibly imported: (slot, guest start).
 static DEFERRED: Mutex<Vec<(u8, u64)>> = Mutex::new(Vec::new());
 
+/// The section files' descriptors (direct, anonymous): Unix handles are a descriptor + 1
+/// (`split`: the GPU process maps the same files).
+#[cfg(unix)]
+pub fn fds() -> Option<(i32, i32)> {
+    STATE.lock().as_ref().map(|s| (s.dmem as i32 - 1, s.anon as i32 - 1))
+}
+
+/// The title's process's section files in place of this process's own (the GPU process of
+/// `split`, before any view of them is mapped).
+#[cfg(unix)]
+pub fn adopt(dmem: i32, anon: i32) {
+    if let Some(s) = STATE.lock().as_mut() {
+        unsafe {
+            libc::close(s.dmem as i32 - 1);
+            libc::close(s.anon as i32 - 1);
+        }
+        s.dmem = (dmem as usize + 1) as HANDLE;
+        s.anon = (anon as usize + 1) as HANDLE;
+        crate::info!("split: the title's section files adopted");
+    }
+}
+
 /// Section-backed guest memory is on (set by `reserve`).
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)

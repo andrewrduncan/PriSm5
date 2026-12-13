@@ -371,7 +371,7 @@ fn unregistered_code_size(addr: u64) -> usize {
     const LIMIT: usize = 0x40000;
     static SIZES: Mutex<Option<HashMap<u64, (usize, u64)>>> = Mutex::new(None);
     let readable = |n: usize| super::cp::guest_readable(addr + n as u64, 4);
-    let words = |n: usize| unsafe { std::slice::from_raw_parts(addr as *const u32, n / 4) };
+    let words = |n: usize| unsafe { std::slice::from_raw_parts(crate::split::host_addr(addr) as *const u32, n / 4) };
     if let Some(&(n, h)) = SIZES.lock().as_ref().and_then(|m| m.get(&addr)) {
         if super::cp::guest_readable(addr, n as u64) && hash_words(words(n)) == h {
             return n;
@@ -380,7 +380,7 @@ fn unregistered_code_size(addr: u64) -> usize {
     let mut n = 0usize;
     loop {
         while n < LIMIT && readable(n) {
-            let w = unsafe { std::ptr::read_volatile((addr + n as u64) as *const u32) };
+            let w = unsafe { std::ptr::read_volatile(crate::split::host_addr(addr + n as u64) as *const u32) };
             n += 4;
             if w == 0xBF81_0000 {
                 break;
@@ -411,7 +411,7 @@ fn code_slice(addr: u64) -> Option<&'static [u32]> {
     if size < 4 || !super::cp::guest_readable(addr, size as u64) {
         return None;
     }
-    Some(unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) })
+    Some(unsafe { std::slice::from_raw_parts(crate::split::host_addr(addr) as *const u32, size / 4) })
 }
 
 /// Decodes (and caches) the program at `addr`; returns it and its hash.
@@ -2996,6 +2996,10 @@ static PS_CUSTOM_INPUTS: std::sync::LazyLock<parking_lot::RwLock<HashMap<u64, u3
 
 /// Records pixel program `code`'s custom-interpolated inputs (`PS_CUSTOM_INPUTS`).
 pub fn note_custom_inputs(code: u64, mask: u32) {
+    if crate::split::is_game() {
+        crate::split::custom_inputs(code, mask);
+        return;
+    }
     if PS_CUSTOM_INPUTS.read().get(&code) != Some(&mask) {
         let n = {
             let mut m = PS_CUSTOM_INPUTS.write();

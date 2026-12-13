@@ -3,7 +3,7 @@
 use parking_lot::Mutex;
 use sdl3::gamepad::{Axis, Button};
 use std::collections::{HashMap, HashSet};
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct XINPUT_GAMEPAD {
     pub wButtons: u16,
     pub bLeftTrigger: u8,
@@ -71,6 +71,26 @@ pub fn publish(connected: bool, buttons: &HashSet<Button>, axes: &HashMap<Axis, 
         dwPacketNumber: n,
         Gamepad: p,
     });
+}
+/// The pad's state and prompt style (the GPU process of `split` sends them).
+pub fn snapshot() -> (Option<XINPUT_GAMEPAD>, u8) {
+    (STATE.lock().map(|s| s.Gamepad), prompt_style())
+}
+
+/// The GPU process's pad (the title's process of `split`): a new packet when it changed.
+pub fn set_remote(pad: Option<XINPUT_GAMEPAD>, style: u8) {
+    PROMPT_STYLE.store(style, std::sync::atomic::Ordering::Relaxed);
+    let mut state = STATE.lock();
+    match pad {
+        None => *state = None,
+        Some(p) => {
+            if state.is_some_and(|s| s.Gamepad == p) {
+                return;
+            }
+            let n = state.map_or(0, |s| s.dwPacketNumber).wrapping_add(1);
+            *state = Some(XINPUT_STATE { dwPacketNumber: n, Gamepad: p });
+        }
+    }
 }
 pub unsafe fn XInputGetState(index: u32, out: *mut XINPUT_STATE) -> u32 {
     if index != 0 || out.is_null() {

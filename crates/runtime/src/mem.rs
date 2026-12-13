@@ -361,6 +361,9 @@ fn bump_gen(start: u64, end: u64) {
     }
     c.push_back((generation, start, end));
     drop(c);
+    if crate::split::is_game() {
+        crate::split::table_changed(start, end);
+    }
     if let Some(p) = crate::gpu::fe2::traced(start, end) {
         crate::gpu::fe2::trace_event(p, &format!("a mapping change over it: {start:#x}..{end:#x} (generation {generation})"));
     }
@@ -1516,7 +1519,7 @@ const MAX_HOLE_WINDOWS: usize = 64;
 const HOST_HOLE_NAME: &str = "held by the host at the start";
 /// The main module's fixed place (`MODULE_BASE`, its image and trampolines): a held window there
 /// fails the reservation as before (status 10 naming the region) instead of the module's load.
-const MODULE_SPAN: u64 = 256 << 20;
+pub const MODULE_SPAN: u64 = 256 << 20;
 
 /// `HOLE_OCC`'s type for the windows the host refused (`probe_refused`); their base is 0 and
 /// their size the refused windows' total.
@@ -3877,6 +3880,9 @@ impl MemState {
             return None;
         }
         self.dmem.insert(cand, DmemBlock { size: len, mtype });
+        if crate::split::is_game() {
+            crate::split::dmem_changed();
+        }
         if crate::sections::on() || (mixed() && crate::sections::ready()) {
             crate::sections::dmem_allocated(cand, len);
         }
@@ -3884,6 +3890,9 @@ impl MemState {
     }
 
     pub fn dmem_release(&mut self, start: u64, len: u64) {
+        if crate::split::is_game() {
+            crate::split::dmem_changed();
+        }
         let end = start + len;
         let keys: Vec<u64> = self.dmem.range(..end).filter(|(s, b)| **s + b.size > start).map(|(s, _)| *s).collect();
         for s in keys {
@@ -4065,4 +4074,132 @@ mod tests {
         }
         assert_eq!(vma_bounds(a + 0x123), None, "unmapped");
     }
+}
+
+// ---- split mode: the GPU process's copy of the table (`split`) -------------------------------
+
+/// `v` cut to [lo, hi) (its backing offset moved with its start).
+fn vma_clip(v: &Vma, lo: u64, hi: u64) -> Option<Vma> {
+    let (s, e) = (v.start.max(lo), v.end().min(hi));
+    if s >= e {
+        return None;
+    }
+    let mut c = v.clone();
+    let d = s - v.start;
+    if c.kind == VmaKind::Direct {
+        c.phys += d;
+    } else {
+        c.off += d;
+    }
+    c.start = s;
+    c.size = e - s;
+    Some(c)
+}
+
+/// The mappings over each range, cut to it, and the direct memory blocks when `dmem` (the
+/// title's side of `split::flush_table`; not under the memory lock).
+pub fn mirror_snapshot(ranges: &[(u64, u64)], dmem: bool) -> (Vec<(u64, u64, Vec<Vma>)>, Option<Vec<(u64, u64, i32)>>) {
+    let m = MEM.lock();
+    let pieces = ranges.iter().map(|&(lo, hi)| (lo, hi, m.overlapping(lo, hi).iter().filter_map(|v| vma_clip(v, lo, hi)).collect())).collect();
+    let blocks = dmem.then(|| m.dmem.iter().map(|(s, b)| (*s, b.size, b.mtype)).collect());
+    (pieces, blocks)
+}
+
+pub fn encode_vma(w: &mut crate::split::W, v: &Vma) {
+    let kind = match v.kind {
+        VmaKind::Reserved => 0,
+        VmaKind::Direct => 1,
+        VmaKind::Flexible => 2,
+        VmaKind::Module => 3,
+        VmaKind::Internal => 4,
+    };
+    w.u64(v.start).u64(v.size).u8(kind).u32(v.prot).u64(v.phys).u32(v.mtype as u32).str(&v.name).u64(v.off).u64(v.born);
+}
+
+pub fn decode_vma(r: &mut crate::split::R) -> Vma {
+    let (start, size) = (r.u64(), r.u64());
+    let kind = match r.u8() {
+        1 => VmaKind::Direct,
+        2 => VmaKind::Flexible,
+        3 => VmaKind::Module,
+        4 => VmaKind::Internal,
+        _ => VmaKind::Reserved,
+    };
+    let (prot, phys, mtype, name, off, born) = (r.u32(), r.u64(), r.u32() as i32, r.str(), r.u64(), r.u64());
+    Vma { start, size, kind, prot, phys, mtype, name, slots: 0, off, born }
+}
+
+/// The table's split at `addr` without touching views (the GPU process's copy: its views follow
+/// the title's process's, `split`).
+fn table_split(st: &mut MemState, addr: u64) {
+    let Some(v) = st.vmas.range(..addr).next_back().map(|(_, v)| v.clone()) else { return };
+    if addr > v.start && addr < v.end() {
+        let (lo, hi) = (vma_clip(&v, v.start, addr).unwrap(), vma_clip(&v, addr, v.end()).unwrap());
+        st.vmas.insert(lo.start, lo);
+        st.vmas.insert(hi.start, hi);
+    }
+}
+
+/// The title's mappings over [lo, hi) replace this process's (GPU side of `split`). A mapping
+/// kept as it was (same place, kind and backing) keeps this process's alias slots; the aliases
+/// of the others are let go (`sections::alias_unref`, deferred while imports cover them).
+pub static MIRROR_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub fn mirror_apply(lo: u64, hi: u64, vmas: Vec<Vma>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut gone: Vec<(u64, u64, u8)> = Vec::new();
+    let op;
+    {
+        let mut st = MEM.lock();
+        table_split(&mut st, lo);
+        table_split(&mut st, hi);
+        let same = |a: &Vma, b: &Vma| a.start == b.start && a.size == b.size && a.kind == b.kind && a.phys == b.phys && a.off == b.off;
+        // (Unchanged, or only protections changed: what the title's process told its own GPU
+        // side, `track::remapped`'s operation, and nothing for an unchanged range.)
+        let unchanged_backing = {
+            let cur: Vec<&Vma> = st.vmas.range(lo..hi).map(|(_, v)| v).collect();
+            cur.len() == vmas.len() && cur.iter().zip(&vmas).all(|(a, b)| same(a, b))
+        };
+        let unchanged = unchanged_backing && st.vmas.range(lo..hi).map(|(_, v)| v).zip(&vmas).all(|(a, b)| a.prot == b.prot && a.name == b.name && a.mtype == b.mtype);
+        if unchanged {
+            MIRROR_STATS[0].fetch_add(1, Relaxed);
+            return;
+        }
+        op = if unchanged_backing {
+            MIRROR_STATS[1].fetch_add(1, Relaxed);
+            crate::gpu::track::REMAP_PROTECT
+        } else {
+            MIRROR_STATS[2].fetch_add(1, Relaxed);
+            if vmas.is_empty() { crate::gpu::track::REMAP_DECOMMIT } else { crate::gpu::track::REMAP_COMMIT }
+        };
+        let keys: Vec<u64> = st.vmas.range(lo..hi).map(|(k, _)| *k).collect();
+        let old: Vec<Vma> = keys.iter().filter_map(|k| st.vmas.remove(k)).collect();
+        for mut v in vmas {
+            if let Some(o) = old.iter().find(|o| same(o, &v)) {
+                v.slots = o.slots;
+            }
+            st.vmas.insert(v.start, v);
+        }
+        for o in &old {
+            if o.slots != 0 && !st.vmas.get(&o.start).is_some_and(|v| same(o, v)) {
+                for slot in 0..8u8 {
+                    if o.slots >> slot & 1 != 0 {
+                        gone.push((o.start, o.size, slot));
+                    }
+                }
+            }
+        }
+        rg_clear(lo, hi);
+        bump_gen(lo, hi);
+    }
+    for (s, n, slot) in gone {
+        crate::sections::alias_unref(s, n, slot, crate::gpu::imports_may_cover);
+    }
+    crate::gpu::track::remapped(lo, hi - lo, op);
+}
+
+/// The title's direct memory blocks (GPU side of `split`).
+pub fn mirror_dmem(blocks: Vec<(u64, u64, i32)>) {
+    let mut st = MEM.lock();
+    st.dmem = blocks.into_iter().map(|(s, size, mtype)| (s, DmemBlock { size, mtype })).collect();
 }

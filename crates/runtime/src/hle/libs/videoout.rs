@@ -512,6 +512,9 @@ pub static QUEUED_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// Queues a flip of `index` (-1 = blank). Used by sceVideoOutSubmitFlip and by
 /// GPU flips (sceAgcDcbSetFlip) when the command processor reaches them.
 pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
+    if crate::split::is_gpu() {
+        return crate::split::call2(crate::split::call::SUBMIT_FLIP, handle as i64, index as i64, arg).0 as i32;
+    }
     port(handle, |p| {
         if index >= 16 || (index >= 0 && p.buffers[index as usize].is_none()) {
             return ERR_INVALID_INDEX;
@@ -532,6 +535,10 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
 /// still running). It counts towards the queue's limit and keeps its buffer
 /// busy at once. Ok(ticket), or the error `submit_flip` would give.
 pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
+    if crate::split::is_gpu() {
+        let (ticket, err) = crate::split::call2(crate::split::call::RESERVE_FLIP, handle as i64, index as i64, arg);
+        return if err != 0 { Err(err as i32) } else { Ok(ticket as u64) };
+    }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     port(handle, |p| {
         if index >= 16 || (index >= 0 && p.buffers[index as usize].is_none()) {
@@ -550,6 +557,10 @@ pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
 
 /// The GPU work before a reserved flip completed: it may be shown.
 pub fn commit_flip(ticket: u64) {
+    if crate::split::is_gpu() {
+        crate::split::call2(crate::split::call::COMMIT_FLIP, ticket as i64, 0, 0);
+        return;
+    }
     latency::mark(1);
     let mut g = PORT.lock();
     if let Some(p) = g.as_mut() {
@@ -563,7 +574,20 @@ pub fn commit_flip(ticket: u64) {
 /// Whether display buffer `index` is scanned out or waiting in the flip
 /// queue (GPU `WaitUntilSafeForRendering` waits until it is neither).
 pub fn buffer_busy(handle: i32, index: i32) -> bool {
+    if crate::split::is_gpu() {
+        return crate::split::call2(crate::split::call::BUFFER_BUSY, handle as i64, index as i64, 0).0 != 0;
+    }
     port(handle, |p| p.current == index || p.pending.iter().any(|f| f.index == index)).unwrap_or(false)
+}
+
+/// The registered display buffers' addresses (the GPU process of `split` asks the title's).
+pub fn display_buffer_addrs() -> Vec<u64> {
+    if crate::split::is_gpu() {
+        let r = crate::split::call(crate::split::call::DISPLAY_ADDRS, 0, 0, 0);
+        let n = u64::from_le_bytes(r[..8].try_into().unwrap()) as usize;
+        return (0..n).map(|k| u64::from_le_bytes(r[16 + 8 * k..24 + 8 * k].try_into().unwrap())).collect();
+    }
+    (0..16).filter_map(|i| display_buffer(i).map(|(d, _)| d.addr)).collect()
 }
 
 pub fn display_buffer(index: i32) -> Option<(DisplayBuffer, BufferAttr)> {
@@ -786,11 +810,73 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
 fn present_buffer(b: &DisplayBuffer) {
+    let (n, attr) = PORT.lock().as_ref().map(|p| (p.count, p.sets.get(b.set as usize).copied().flatten())).unwrap_or((0, None));
+    let req = PresentReq {
+        flip: n as u64,
+        addr: b.addr,
+        size: attr.map(|a| (a.width, a.height)),
+        hdr: attr.is_some_and(|a| is_hdr_format(a.pixel_format)),
+        queued: QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed),
+    };
+    if crate::split::is_game() {
+        crate::split::present(&req);
+    } else {
+        req.present();
+    }
+}
+
+/// A flipped buffer to present: where the GPU process of `split` presents it, or this process.
+pub struct PresentReq {
+    pub flip: u64,
+    pub addr: u64,
+    /// The size it was registered with.
+    pub size: Option<(u32, u32)>,
+    pub hdr: bool,
+    /// `QUEUED_FLIP` (the window's frame rate is counted from it).
+    pub queued: u64,
+}
+
+impl PresentReq {
+    pub fn encode(&self, w: &mut crate::split::W) {
+        let (sw, sh) = self.size.unwrap_or((0, 0));
+        w.u64(self.flip).u64(self.addr).u32(sw).u32(sh).u8(self.hdr as u8).u64(self.queued);
+    }
+
+    pub fn decode(r: &mut crate::split::R) -> PresentReq {
+        let (flip, addr, sw, sh, hdr, queued) = (r.u64(), r.u64(), r.u32(), r.u32(), r.u8() != 0, r.u64());
+        PresentReq { flip, addr, size: (sw != 0).then_some((sw, sh)), hdr, queued }
+    }
+
+    /// In the GPU process: what the display thread does there for a shown flip, then the present.
+    pub fn show(&self) {
+        crate::gpu::FRAMES.store(self.flip, std::sync::atomic::Ordering::Relaxed);
+        QUEUED_FLIP.fetch_max(self.queued, std::sync::atomic::Ordering::Relaxed);
+        crate::gpu::timeline::flipped(self.flip);
+        crate::gpu::upscale::free_retired();
+        if let Some((w, h)) = self.size {
+            crate::gpu::capture::note_display_size(w, h);
+        }
+        #[cfg(windows)]
+        crate::gpu::present::shown_flip(self.flip);
+        #[cfg(unix)]
+        if !crate::gpu::framegen::adaptive_mode() {
+            crate::gpu::present::shown_flip(self.flip);
+        }
+        self.present();
+    }
+
+    fn present(&self) {
+        present_at(self.addr, self.size, self.hdr);
+    }
+}
+
+/// Presents what was rendered at display buffer address `addr`.
+fn present_at(addr: u64, size: Option<(u32, u32)>, hdr: bool) {
     if !crate::gpu::present::ready() {
         return;
     }
     if crate::gpu::exec::enabled() {
-        let size = registered_size(b);
+        let b = DisplayBuffer { addr, metadata: 0, set: 0 };
         if let Some((image, format, width, height)) = crate::gpu::images::with(|im| im.rendered_at(b.addr, size)) {
             // Diagnosis: the image each buffer presents, logged when it changes.
             static LAST: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -815,17 +901,11 @@ fn present_buffer(b: &DisplayBuffer) {
             }
             // HDR display buffers: the format's color space bits (0x0704: PQ-encoded BT.2020, what
             // the title registers while the output is reported as HDR; SDR has none).
-            let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
             crate::gpu::present::image(image, format, width, height, hdr, b.addr);
             return;
         }
     }
-    let (w, h) = PORT
-        .lock()
-        .as_ref()
-        .and_then(|p| p.sets.get(b.set as usize).copied().flatten())
-        .map(|a| (a.width.clamp(1, 8192), a.height.clamp(1, 8192)))
-        .unwrap_or((1920, 1080));
+    let (w, h) = size.map(|(w, h)| (w.clamp(1, 8192), h.clamp(1, 8192))).unwrap_or((1920, 1080));
     let data = vec![0u8; (w * h * 4) as usize];
     crate::gpu::present::pixels(data, w, h);
 }
@@ -1031,53 +1111,94 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     if requested.is_none() && !listed {
         return;
     }
-    let pending = pending.unwrap_or_else(PendingShot::new);
-    // The buffer is read back here (as flipped); its conversion, PNG encoding
-    // and write run on a thread of their own: on this thread they held the
-    // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
-    // night).
-    let read = || -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32, std::path::PathBuf), String> {
-        if !crate::gpu::present::ready() || !crate::gpu::exec::enabled() {
-            return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
-        }
-        let (raw, format, w, h) = crate::gpu::images::with(|im| -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32), String> {
-            let (image, format, w, h) = im.rendered_at(b.addr, registered_size(b)).ok_or("nothing was rendered to the buffer")?;
-            Ok((im.read_back(image, format, w, h)?, format, w, h))
-        })?;
-        let dir = crate::run_dir().ok_or("no run directory")?;
-        let name = match &requested {
-            Some(n) if !n.is_empty() => format!("{n}.png"),
-            _ => format!("screenshot-{flip}.png"),
-        };
-        Ok((raw, format, w, h, dir.join(name)))
+    let name = match &requested {
+        Some(n) if !n.is_empty() => format!("{n}.png"),
+        _ => format!("screenshot-{flip}.png"),
     };
-    let addr = b.addr;
-    match read() {
-        Ok((raw, format, w, h, path)) => {
-            let write = move || {
-                let _pending = pending;
-                let r = crate::gpu::images::to_rgba8(format, &raw).ok_or_else(|| format!("no RGBA8 conversion for {format:?}")).and_then(|rgba| {
-                    if let Some(n) = path.file_name().and_then(|n| n.to_str()).filter(|n| n.starts_with("elapsed-")) {
-                        crate::gpu::images::picture_channel_check(n, &rgba, w, h);
-                    }
-                    let (rgba, w, h) = match crop {
-                        Some(c) => crop_rgba(&rgba, w, h, c),
-                        None => (rgba, w, h),
-                    };
-                    let (rgba, w, h) = if half { half_rgba(&rgba, w, h) } else { (rgba, w, h) };
-                    let (rgba, w, h) = if reduce > 1 { reduce_rgba(&rgba, w, h, reduce) } else { (rgba, w, h) };
-                    std::fs::write(&path, crate::gpu::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
-                });
-                match r {
-                    Ok(()) => crate::info!("screenshot of flip {flip} (buffer {addr:#x}): {}", path.display()),
-                    Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
-                }
-            };
-            if let Err(e) = std::thread::Builder::new().name("shot-write".into()).spawn(write) {
-                crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: no writer thread ({e})");
+    let req = ShotReq { flip, addr: b.addr, size: registered_size(b), name, crop, half, reduce };
+    if crate::split::is_game() {
+        crate::split::shot(&req);
+        return;
+    }
+    req.take_with(pending.unwrap_or_else(PendingShot::new));
+}
+
+/// A screenshot of a flipped buffer: taken where the GPU is (the GPU process of `split`).
+pub struct ShotReq {
+    pub flip: u64,
+    pub addr: u64,
+    pub size: Option<(u32, u32)>,
+    /// The file's name in the run directory.
+    pub name: String,
+    pub crop: Option<(u32, u32, u32, u32)>,
+    pub half: bool,
+    pub reduce: u32,
+}
+
+impl ShotReq {
+    pub fn encode(&self, w: &mut crate::split::W) {
+        let (sw, sh) = self.size.unwrap_or((0, 0));
+        let c = self.crop.unwrap_or((0, 0, 0, 0));
+        w.u64(self.flip).u64(self.addr).u32(sw).u32(sh).str(&self.name).u8(self.crop.is_some() as u8).u32(c.0).u32(c.1).u32(c.2).u32(c.3).u8(self.half as u8).u32(self.reduce);
+    }
+
+    pub fn decode(r: &mut crate::split::R) -> ShotReq {
+        let (flip, addr, sw, sh, name) = (r.u64(), r.u64(), r.u32(), r.u32(), r.str());
+        let has = r.u8() != 0;
+        let c = (r.u32(), r.u32(), r.u32(), r.u32());
+        let (half, reduce) = (r.u8() != 0, r.u32());
+        ShotReq { flip, addr, size: (sw != 0).then_some((sw, sh)), name, crop: has.then_some(c), half, reduce }
+    }
+
+    /// In the GPU process.
+    pub fn take(self) {
+        self.take_with(PendingShot::new());
+    }
+
+    fn take_with(self, pending: PendingShot) {
+        let ShotReq { flip, addr, size, name, crop, half, reduce } = self;
+        // The buffer is read back here (as flipped); its conversion, PNG encoding
+        // and write run on a thread of their own: on this thread they held the
+        // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
+        // night).
+        let read = || -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32, std::path::PathBuf), String> {
+            if !crate::gpu::present::ready() || !crate::gpu::exec::enabled() {
+                return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
             }
+            let (raw, format, w, h) = crate::gpu::images::with(|im| -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32), String> {
+                let (image, format, w, h) = im.rendered_at(addr, size).ok_or("nothing was rendered to the buffer")?;
+                Ok((im.read_back(image, format, w, h)?, format, w, h))
+            })?;
+            let dir = crate::run_dir().ok_or("no run directory")?;
+            Ok((raw, format, w, h, dir.join(&name)))
+        };
+        match read() {
+            Ok((raw, format, w, h, path)) => {
+                let write = move || {
+                    let _pending = pending;
+                    let r = crate::gpu::images::to_rgba8(format, &raw).ok_or_else(|| format!("no RGBA8 conversion for {format:?}")).and_then(|rgba| {
+                        if let Some(n) = path.file_name().and_then(|n| n.to_str()).filter(|n| n.starts_with("elapsed-")) {
+                            crate::gpu::images::picture_channel_check(n, &rgba, w, h);
+                        }
+                        let (rgba, w, h) = match crop {
+                            Some(c) => crop_rgba(&rgba, w, h, c),
+                            None => (rgba, w, h),
+                        };
+                        let (rgba, w, h) = if half { half_rgba(&rgba, w, h) } else { (rgba, w, h) };
+                        let (rgba, w, h) = if reduce > 1 { reduce_rgba(&rgba, w, h, reduce) } else { (rgba, w, h) };
+                        std::fs::write(&path, crate::gpu::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
+                    });
+                    match r {
+                        Ok(()) => crate::info!("screenshot of flip {flip} (buffer {addr:#x}): {}", path.display()),
+                        Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
+                    }
+                };
+                if let Err(e) = std::thread::Builder::new().name("shot-write".into()).spawn(write) {
+                    crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: no writer thread ({e})");
+                }
+            }
+            Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
         }
-        Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
     }
 }
 

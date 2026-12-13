@@ -2164,8 +2164,18 @@ pub mod tune {
         ALL.iter().position(|t| t.name == name).map(get)
     }
 
-    /// Sets a switch by name; false if unknown.
+    /// Sets a switch by name; false if unknown. Split mode (`split`): the other process gets it
+    /// too.
     pub fn set(name: &str, v: u64) -> bool {
+        let known = set_local(name, v);
+        if known && crate::split::on() {
+            crate::split::tune(name, v);
+        }
+        known
+    }
+
+    /// `set` in this process only (a switch the other process of a split set).
+    pub fn set_local(name: &str, v: u64) -> bool {
         match ALL.iter().find(|t| t.name == name) {
             Some(t) => {
                 t.value.store(v, Ordering::Relaxed);
@@ -2185,6 +2195,9 @@ pub mod tune {
                 if std::env::var_os(t.env).is_none() {
                     t.value.store(v, Ordering::Relaxed);
                     GEN.fetch_add(1, Ordering::AcqRel);
+                    if crate::split::on() {
+                        crate::split::tune(name, v);
+                    }
                 }
                 true
             }
@@ -2912,6 +2925,14 @@ fn queue(id: u32) -> &'static Queue {
     q
 }
 
+/// Submissions of queue `id` the GPU process completed (the title's process of `split`).
+pub fn split_done(id: u32, done: u64) {
+    let q = queue(id);
+    let _g = q.pending.lock();
+    q.done.fetch_max(done, Ordering::SeqCst);
+    q.done_cv.notify_all();
+}
+
 fn worker(q: &'static Queue, name: &str) {
     crate::log::set_thread_name(name);
     q.tid.store(unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
@@ -3064,6 +3085,9 @@ fn worker(q: &'static Queue, name: &str) {
         let _g = q.pending.lock();
         let d = q.done.fetch_add(1, Ordering::SeqCst) + 1;
         q.done_cv.notify_all();
+        if crate::split::is_gpu() {
+            crate::split::done(q.id, d);
+        }
         if trace_submit() {
             crate::info!("submit trace: queue {:#x} #{d} completed ({} ms after submission)", q.id, batch.at.elapsed().as_millis());
         }
@@ -3324,6 +3348,15 @@ mod fe3_probe {
 pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     crate::engine::on_submit();
     if buffers.is_empty() {
+        return;
+    }
+    // (Split mode: the GPU process's command processors run it, `split`.)
+    if crate::split::is_game() {
+        SUBMITS.fetch_add(1, Ordering::Relaxed);
+        let q = queue(queue_id);
+        let _g = q.pending.lock();
+        q.submitted.fetch_add(1, Ordering::SeqCst);
+        crate::split::submit(queue_id, &buffers);
         return;
     }
     if tune::fe3_scan() != 0 && fe2::on() {

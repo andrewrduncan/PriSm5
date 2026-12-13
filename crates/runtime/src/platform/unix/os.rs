@@ -564,7 +564,83 @@ pub unsafe fn MapViewOfFile3(
             backing,
         },
     );
+    if crate::split::is_game() {
+        crate::split::view(s as u64, size as u64, section as i32 - 1, off);
+    }
     MEMORY_MAPPED_VIEW_ADDRESS { Value: p }
+}
+
+/// The views mapped now: (address, length, section file, offset) (`split`).
+pub fn views_snapshot() -> Vec<(u64, u64, i32, u64)> {
+    use std::os::fd::AsRawFd;
+    let maps = MAPS.lock();
+    maps.regions
+        .iter()
+        .filter(|(_, r)| r.mapped)
+        .filter_map(|(&s, r)| r.backing.as_ref().map(|b| (s as u64, (r.end - s) as u64, b.fd.as_raw_fd(), b.off + (s - b.base) as u64)))
+        .collect()
+}
+
+/// Maps section file `fd` at [va, va + len) read-write, over whatever this process has there
+/// (the GPU process of `split`: the title's process's view).
+pub fn mirror_view(va: u64, len: u64, fd: i32, off: u64) -> bool {
+    let (s, e) = (va as usize, (va + len) as usize);
+    let mut maps = MAPS.lock();
+    // (Only inside this process's own reservation: elsewhere the host's allocator may hold the
+    // range, `mem::reserve_guest_around_refused`.)
+    if s % PAGE != 0 || e % PAGE != 0 || off as usize % PAGE != 0 || !maps.owns(s, e) {
+        return false;
+    }
+    let p = unsafe { libc::mmap(s as _, e - s, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd, off as i64) };
+    if p == libc::MAP_FAILED {
+        return false;
+    }
+    let backing = unsafe {
+        let d = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
+        (d >= 0).then(|| Backing { fd: std::sync::Arc::new(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(d)), base: s, off })
+    };
+    maps.remove(s, e);
+    maps.regions.insert(s, Region { end: e, allocation: s, protection: PAGE_READWRITE, committed: true, mapped: true, watch: false, backing });
+    true
+}
+
+/// [s, e) is all inside this process's reservations.
+pub fn reserved_here(s: u64, e: u64) -> bool {
+    MAPS.lock().owns(s as usize, e as usize)
+}
+
+/// Private memory holding `bytes` at `va` (the GPU process of `split`: the title's loaded
+/// modules, which its process keeps in private memory).
+pub fn mirror_private(va: u64, bytes: &[u8]) -> bool {
+    let s = va as usize & !(PAGE - 1);
+    let e = (va as usize + bytes.len() + PAGE - 1) & !(PAGE - 1);
+    let mut maps = MAPS.lock();
+    if !maps.owns(s, e) {
+        return false;
+    }
+    let p = unsafe { libc::mmap(s as _, e - s, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0) };
+    if p == libc::MAP_FAILED {
+        return false;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), va as *mut u8, bytes.len()) };
+    maps.remove(s, e);
+    maps.regions.insert(s, Region { end: e, allocation: s, protection: PAGE_READWRITE, committed: true, mapped: false, watch: false, backing: None });
+    true
+}
+
+/// [va, va + len) back to a placeholder (the GPU process of `split`).
+pub fn mirror_unview(va: u64, len: u64) {
+    let (s, e) = (va as usize, (va + len) as usize);
+    let mut maps = MAPS.lock();
+    if s % PAGE != 0 || e % PAGE != 0 || !maps.owns(s, e) {
+        return;
+    }
+    let p = unsafe { libc::mmap(s as _, e - s, 0, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE, -1, 0) };
+    if p == libc::MAP_FAILED {
+        return;
+    }
+    maps.remove(s, e);
+    maps.regions.insert(s, Region { end: e, allocation: s, protection: PAGE_NOACCESS, committed: false, mapped: false, watch: false, backing: None });
 }
 /// One contiguous piece of section memory behind a guest range: the section's
 /// file, the offset of the piece in it, and its length.
@@ -665,12 +741,18 @@ pub unsafe fn UnmapViewOfFile2(
                 ..r
             },
         );
+        if crate::split::is_game() {
+            crate::split::unview(a as u64, (r.end - a) as u64);
+        }
         1
     } else {
         if unsafe { libc::munmap(view.Value, r.end - a) } != 0 {
             return 0;
         }
         maps.remove(a, r.end);
+        if crate::split::is_game() {
+            crate::split::unview(a as u64, (r.end - a) as u64);
+        }
         1
     }
 }

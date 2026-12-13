@@ -42,6 +42,11 @@ mod pspad;
 mod pspad;
 mod mem;
 mod sections;
+#[cfg(unix)]
+mod split;
+#[cfg(not(unix))]
+#[path = "split_stub.rs"]
+mod split;
 mod spatial;
 mod patch;
 mod pcsettings;

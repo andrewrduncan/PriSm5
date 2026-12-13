@@ -10,6 +10,8 @@ fn utc_stamp() -> String { dsconfig::utc_stamp() }
 const EXIT_CPU: u32 = 8;
 fn player_error(message: &str) { eprintln!("{message}"); }
 fn shutdown(code: i32) -> ! {
+    // (Split mode: the GPU process's screenshots and caches written first.)
+    if split::is_game() { split::quit(); }
     crate::bench::save_on_exit();
     control::rpc::stop();
     gpu::framegen::stop_presenter();
@@ -200,6 +202,9 @@ fn run() -> Result<(), String> {
     if (run_dispatch.is_some() || conformance || replay_frame.is_some()) && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some()) { return Err("--run-dispatch, --conformance and --replay-frame require the GPU and run alone".into()); }
     if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || replay_frame.is_some() { offscreen = true; }
     if offscreen && headless { return Err("--offscreen and --headless are mutually exclusive".into()); }
+    // Split mode (macOS, `DS_SPLIT=1`): this process runs the title, a native one the GPU.
+    split::init_role(headless || load_only || relay || prepare_stage.is_some() || offscreen && precompile.is_some()
+        || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || replay_frame.is_some());
     if offscreen { unsafe { std::env::set_var("DS_LINUX_HIDDEN", "1"); } }
     if relay {
         if run_seconds.is_none() { return Err("--relay-newgame/--relay-continue requires --run-seconds".into()); }
@@ -231,9 +236,12 @@ fn run() -> Result<(), String> {
         platform::prepare::validate_child(prepare_root.as_deref().ok_or("missing --prepare-root")?, paths)?;
     }
     // (Older runs pruned first: their count, and their interval screenshots' size.)
-    crate::runs::prune(&cache.join("linux-runs"), paths.logs_kept());
-    crate::runs::prune_shots(&cache.join("linux-runs"), crate::runs::shot_budget());
-    let run_dir = cache.join("linux-runs").join(format!("{}-{}", dsconfig::utc_stamp(), std::process::id()));
+    let split_dir = split::is_gpu().then(|| std::env::var_os("DS_SPLIT_RUN_DIR").map(PathBuf::from)).flatten();
+    if split_dir.is_none() {
+        crate::runs::prune(&cache.join("linux-runs"), paths.logs_kept());
+        crate::runs::prune_shots(&cache.join("linux-runs"), crate::runs::shot_budget());
+    }
+    let run_dir = split_dir.unwrap_or_else(|| cache.join("linux-runs").join(format!("{}-{}", dsconfig::utc_stamp(), std::process::id())));
     let run_dir = platform::files::output_path(&run_dir, &[&game.app]).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
     // Environment-backed setup must precede log::init, which starts a flush thread.
@@ -249,9 +257,9 @@ fn run() -> Result<(), String> {
         if progress.as_ref() != Some(&expected) { return Err("preparation progress must stay in its owned directory".into()); }
         prepplay::setup_linux(stage, paths, &shaders, expected, prepare_threads, prepare_chunk)?;
     }
-    log::init(&run_dir.join("prism5.log")).map_err(|e| e.to_string())?;
+    log::init(&run_dir.join(if split::is_gpu() { "prism5-gpu.log" } else { "prism5.log" })).map_err(|e| e.to_string())?;
     RUN_DIR.set(run_dir.clone()).ok();
-    std::fs::write(cache.join("active-pid"), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?;
+    if !split::is_gpu() { std::fs::write(cache.join("active-pid"), format!("{}\n", std::process::id())).map_err(|e| e.to_string())?; }
     log::set_thread_name("linux-bootstrap");
     // `DS_TRACE_HLE=1` (diagnosis): every HLE call logged with its arguments (and the log at the
     // debug level), as the Windows build's trace flag; `DS_LENIENT_IMPORTS=1`: an unimplemented
@@ -289,6 +297,11 @@ fn run() -> Result<(), String> {
     mem::reserve_guest_range()?;
     // (Spans of the guest range the host refused, macOS's own reservation: entered as taken.)
     mem::note_host_holes();
+    // (Split mode: the GPU process starts with the guest range reserved, and maps the title's
+    // views from here on.)
+    let mut split_rx = None;
+    if split::is_game() { split::start_game_side()?; }
+    if split::is_gpu() { split::ensure_module_region(); let mut rx = split::start_gpu_side(); split::adopt(&mut rx); split_rx = Some(rx); }
     gpu::resident::init_linux_faults();
     hosted::init();
     tls::init_slot()?;
@@ -299,18 +312,20 @@ fn run() -> Result<(), String> {
     for name in ["temp0", "data", "download0", "devlog", "devlog/logs"] {
         platform::files::output_path(&runtime.join(name), &[&game.app]).map_err(|e| e.to_string())?;
     }
-    boot::mount_filesystems(&game.source, &runtime);
-    let trophies = platform::files::output_path(&user.join("achievements.json"), &[&game.app]).map_err(|e| e.to_string())?;
-    achievements::init(&game.source, trophies, "en-GB");
+    if !split::is_gpu() {
+        boot::mount_filesystems(&game.source, &runtime);
+        let trophies = platform::files::output_path(&user.join("achievements.json"), &[&game.app]).map_err(|e| e.to_string())?;
+        achievements::init(&game.source, trophies, "en-GB");
+    }
     input::init(&paths.controls_file());
     display::init(paths.display_file());
-    if !headless && !offscreen && !load_only {
+    if !headless && !offscreen && !load_only && !split::is_gpu() {
         if let Err(e) = audio::initialize() { warn!("audio initialization: {e}; paced null output will be used"); }
     }
 
     pcsettings::init(paths.settings_file(), false);
     crate::gpu::window::placement::set_file(paths.settings_file().with_file_name("window.txt"));
-    hle::libs::savedata::init(pcsettings::saves::start(paths, &game.id));
+    if !split::is_gpu() { hle::libs::savedata::init(pcsettings::saves::start(paths, &game.id)); }
 
     if pb_check.as_deref() == Some("probe") { gpu::pcache::set_read_only(); }
     gpu::pcache::set_dir(shaders.join("pipelines"));
@@ -320,7 +335,7 @@ fn run() -> Result<(), String> {
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
     info!("Linux recording quick wins: tsc={} static_bind={}", gpu::record_opts::tsc(), gpu::record_opts::static_bind());
     if offscreen { gpu::tune::set("headless_present", 0); }
-    if !headless && !load_only {
+    if !headless && !load_only && !split::is_game() {
         // SDL instance extensions and surfaces must be obtained on this thread, before HLE
         // workers can initialize Vulkan. Offscreen flips use the same GPU image readback as
         // Windows captures; they never acquire a hidden Wayland swapchain image.
@@ -344,6 +359,11 @@ fn run() -> Result<(), String> {
         }
         gpu::particles::start(game.source.clone());
         gpu::start_profiler();
+    }
+    if let Some(rx) = split_rx.take() {
+        split::set_shutdown(shutdown);
+        split::ready(rx);
+        split::gpu_main_loop();
     }
     if let Some(phase) = pb_check { shutdown(gpu::pcache::pb_check(&phase)); }
     // `--compile-bench <min instructions> <max programs>` (`gpu::compbench::run`, with its
@@ -384,6 +404,7 @@ fn run() -> Result<(), String> {
         info!("{}: linked {stats:?}", m.name);
         let patched = loader::finalize(m)?;
         loader::report_patch(m, &patched);
+        if split::is_game() { split::private_copy(m.base, m.size); }
         if !patched.fs_unknown.is_empty() {
             return Err(format!("{} has {} unpatched FS instructions; refusing execution with host FS active", m.name, patched.fs_unknown.len()));
         }
@@ -561,7 +582,9 @@ fn run() -> Result<(), String> {
             hle::libs::videoout::wait_shots();
             shutdown(0);
         }
-        if !headless && !gpu::window::poll() { info!("SDL window-close received; flushing completed saves"); quit::wait_for_saves(); shutdown(0); }
+        if split::is_game() {
+            if split::CLOSED.load(std::sync::atomic::Ordering::Acquire) { info!("split: window closed; flushing completed saves"); quit::wait_for_saves(); shutdown(0); }
+        } else if !headless && !gpu::window::poll() { info!("SDL window-close received; flushing completed saves"); quit::wait_for_saves(); shutdown(0); }
         if quit::REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
             info!("quit: the session ends (the player's Exit Game)");
             quit::wait_for_saves();

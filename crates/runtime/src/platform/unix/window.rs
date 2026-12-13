@@ -678,6 +678,50 @@ fn publish(input: &Input, connected: bool) {
         );
     }
     crate::platform::controller::publish(connected, &input.pad_buttons, &input.pad_axes);
+    // (Split mode: the title's process reads the input, `split`.)
+    if crate::split::is_gpu() {
+        let mut bits = [0u8; 32];
+        for (k, v) in KEYS.iter().enumerate() {
+            if v.load(Ordering::Relaxed) {
+                bits[k / 8] |= 1 << (k % 8);
+            }
+        }
+        let (pad, style) = crate::platform::controller::snapshot();
+        let mut w = crate::split::W::default();
+        w.bytes(&bits).u8(style).u8(pad.is_some() as u8);
+        let p = pad.unwrap_or_default();
+        w.u32(p.wButtons as u32).u8(p.bLeftTrigger).u8(p.bRightTrigger);
+        for v in [p.sThumbLX, p.sThumbLY, p.sThumbRX, p.sThumbRY] {
+            w.u32(v as u16 as u32);
+        }
+        // (Sent when it changes.)
+        static LAST: parking_lot::Mutex<Vec<u8>> = parking_lot::Mutex::new(Vec::new());
+        let mut last = LAST.lock();
+        if *last != w.0 {
+            crate::split::input(|out| {
+                out.0.extend_from_slice(&w.0);
+            });
+            *last = w.0;
+        }
+    }
+}
+
+/// The GPU process's input (the title's process of `split`).
+pub fn apply_remote_input(r: &mut crate::split::R) {
+    let bits = r.bytes();
+    for (k, v) in KEYS.iter().enumerate() {
+        v.store(bits.get(k / 8).is_some_and(|b| b >> (k % 8) & 1 != 0), Ordering::Relaxed);
+    }
+    let (style, connected) = (r.u8(), r.u8() != 0);
+    let mut p = crate::platform::controller::XINPUT_GAMEPAD::default();
+    p.wButtons = r.u32() as u16;
+    p.bLeftTrigger = r.u8();
+    p.bRightTrigger = r.u8();
+    p.sThumbLX = r.u32() as u16 as i16;
+    p.sThumbLY = r.u32() as u16 as i16;
+    p.sThumbRX = r.u32() as u16 as i16;
+    p.sThumbRY = r.u32() as u16 as i16;
+    crate::platform::controller::set_remote(connected.then_some(p), style);
 }
 
 #[cfg(gpu_vulkan)]

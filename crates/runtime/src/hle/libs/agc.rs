@@ -262,6 +262,17 @@ pub fn instance_offset_slot(addr: u64) -> Option<u32> {
     v
 }
 
+/// A shader object's program at `addr` (`sceAgcCreateShader`; split mode: the GPU process gets
+/// it too, `split`).
+pub fn note_program(addr: u64, stage: u8, size: usize, slot: Option<u8>) {
+    let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    SHADERS.lock().insert(addr, (stage, size, slot, r));
+    SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if crate::split::is_game() {
+        crate::split::program(addr, stage, size, slot);
+    }
+}
+
 /// How many shader objects have been created (changes with every creation).
 pub fn shader_registrations() -> u64 {
     REGISTRATIONS.load(std::sync::atomic::Ordering::Acquire)
@@ -559,9 +570,7 @@ sysv! {
                 if rd32(e) == lo_reg {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
                     let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr);
-                    let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                    SHADERS.lock().insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
-                    SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    note_program(addr, stage, size as usize, instance_offset_slot_of(h, stage));
                     if matches!(stage, 1 | 2) && crate::platform::graphics::precompile() > 0 {
                         crate::platform::graphics::created_graphics(addr);
                     }

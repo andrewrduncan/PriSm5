@@ -42,6 +42,11 @@ const ERR_EBADF: i32 = 0x8002_0009u32 as i32;
 /// the graphics queue's (its handler recycles labels the other queues have
 /// yet to wait on). With no event under that id, every event is triggered.
 pub fn raise_eop(ctx: u32, source: u32) {
+    // (Split mode: the title's process raises it, `split`.)
+    if crate::split::is_gpu() {
+        crate::split::eop(ctx, source);
+        return;
+    }
     let list = EQ_EVENTS.lock().clone();
     let routed = list.iter().any(|(_, id, _)| *id as u32 == source);
     for (eq, id, _) in list {

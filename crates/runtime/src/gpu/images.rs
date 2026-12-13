@@ -2170,7 +2170,7 @@ fn free_left_targets(frame: u64) {
     }
     // (The display buffers are the output's own and stay whatever their use; read before the
     // images' lock, which the display's code never takes after its own.)
-    let displays: Vec<u64> = (0..16).filter_map(|i| crate::hle::libs::videoout::display_buffer(i).map(|(d, _)| d.addr)).collect();
+    let displays: Vec<u64> = crate::hle::libs::videoout::display_buffer_addrs();
     let Some(mut g) = IMAGES.try_lock() else {
         LEFT_SIZES.lock().extend(due);
         return;
