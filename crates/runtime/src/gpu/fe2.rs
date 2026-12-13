@@ -1197,13 +1197,20 @@ fn note_range_fine(lo: u64, hi: u64, gens: [u32; FINE_CHUNKS], host: [u64; FINE_
 static TABLE: [AtomicPtr<Chunk>; CHUNKS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// Front end 2 wanted: the default since 2026-10-30 (the user's direction);
-/// `DS_FE2=0` runs the old front end, kept as a fallback only. Read once:
-/// shader specs follow it, so the pipelines precompiled at a session's start
+/// Front end 2 wanted: the default since 2026-10-30 (the user's direction) where the platform
+/// tracks guest writes (Windows' host, Linux's userfaultfd write watch). macOS has no write
+/// tracking (`platform::macos::write_watch`): front end 2 cannot learn which pages stayed clean
+/// and copies them again (Demon's Souls on Metal: ~2.9 TB uploaded in 110 s, median frame 63 ms
+/// against 36 ms without it), so there the old front end is the default. `DS_FE2=0` / `=1`
+/// chooses. Read once: shader specs follow it, so the pipelines precompiled at a session's start
 /// match.
 pub fn wanted() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *W.get_or_init(|| std::env::var("DS_FE2").ok().as_deref() != Some("0"))
+    *W.get_or_init(|| match std::env::var("DS_FE2").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => cfg!(not(target_os = "macos")),
+    })
 }
 
 /// Pages GPU work writes are armed like others (GPU writes reach guest

@@ -250,6 +250,7 @@ fn main() {
             group: [0, 0, z],
             lds_bytes: 32768,
             code_base: spec.code_base,
+            float_mode: 0xC0,
             probe: None,
         };
         let mut g = Group::new(&code, &mut env, launch);
@@ -296,7 +297,7 @@ fn main() {
     cmp.w0 = (cmp.w0 & !(255 << 17)) | (15 << 17);
     env.stores.clear();
     env.missing.clear();
-    let launch = Launch { wave64: true, local_size: [8, 8, 1], rsrc2: spec.cs_rsrc2, user: user.clone(), group: [0, 0, 0], lds_bytes: 32768, code_base: spec.code_base, probe: None };
+    let launch = Launch { wave64: true, local_size: [8, 8, 1], rsrc2: spec.cs_rsrc2, user: user.clone(), group: [0, 0, 0], lds_bytes: 32768, code_base: spec.code_base, float_mode: 0xC0, probe: None };
     let trace = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let t = trace.clone();
     let mut g = Group::new(&accept_nan, &mut env, launch);
@@ -338,6 +339,7 @@ fn main() {
                 group: [0, 0, z],
                 lds_bytes: 32768,
                 code_base: spec.code_base,
+                float_mode: 0xC0,
                 probe: None,
             };
             Group::new(&code, &mut env, launch).run(100_000).unwrap();

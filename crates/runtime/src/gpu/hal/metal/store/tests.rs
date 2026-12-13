@@ -90,7 +90,7 @@ fn unreadable_files_are_ignored() {
     let dir = temp_dir("corrupt");
     // The store's own directory, made by opening it once, then spoiled.
     let sdir = Store::open(Some(&dir), false).dir().unwrap().to_path_buf();
-    let key = hash(&[&vs, &[0, shader::MSL_VERSION.0, shader::MSL_VERSION.1, shader::msl_variant()]]);
+    let key = hash(&[&vs, &[0, shader::MSL_VERSION.0, shader::MSL_VERSION.1, shader::msl_variant(&vs)]]);
     std::fs::write(sdir.join("pipelines.archive"), b"not an archive at all").unwrap();
     std::fs::write(sdir.join("keys"), b"torn").unwrap();
     std::fs::write(sdir.join("msl").join(format!("{key:016x}")), b"RXMSL\0\0\x01 and then nonsense").unwrap();

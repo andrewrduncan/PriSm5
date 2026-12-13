@@ -242,12 +242,20 @@ pub fn conformance() -> i32 {
                 (c::OUTPUT_BASE, vec![c::UNWRITTEN; case.expect.len()].iter().flat_map(|w| w.to_le_bytes()).collect()),
             ],
         };
-        let got = d.run().map(|b| words(&b[1]));
-        match got.and_then(|o| c::check(case, &o)) {
-            Ok(()) => println!("PASS {}", case.name),
+        // (Per case: PASS, or FAIL and each differing instruction with its count and first
+        // difference.)
+        match d.run().map(|b| c::summary(case, &words(&b[1]))) {
+            Ok(diffs) if diffs.is_empty() => println!("PASS {}", case.name),
+            Ok(diffs) => {
+                failed += 1;
+                println!("FAIL {}", case.name);
+                for x in diffs {
+                    println!("  {x}");
+                }
+            }
             Err(e) => {
                 failed += 1;
-                println!("FAIL {e}");
+                println!("FAIL {}: {e}", case.name);
             }
         }
     }

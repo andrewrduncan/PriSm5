@@ -41,9 +41,17 @@ pub struct Launch {
     pub lds_bytes: u32,
     /// Address of the program (s_getpc_b64).
     pub code_base: u64,
+    /// COMPUTE_PGM_RSRC1's FLOAT_MODE (the titles' 0xC0: f32 denormals flushed in inputs and
+    /// results, f16 / f64 kept). Bits [5:4], the f32 denormal mode: 0 flushes both, 3 keeps both.
+    pub float_mode: u32,
     /// Debugging, as `translate::Spec::probe`: (pc, vgpr): the VGPR's value
     /// after the instruction at pc replaces the data of every store.
     pub probe: Option<(u32, u32)>,
+}
+
+/// `x` with a denormal flushed to a zero of its sign when `flush`.
+fn ftz(flush: bool, x: f32) -> f32 {
+    if flush && x.is_subnormal() { f32::from_bits(x.to_bits() & 0x8000_0000) } else { x }
 }
 
 const VCC: usize = 106;
@@ -103,6 +111,8 @@ struct Vop {
     /// DPP16 control dword / DPP8 selects.
     dpp16: Option<u32>,
     dpp8: Option<(u32, bool)>,
+    /// f32 denormals flushed in inputs and results (`Launch::float_mode`).
+    ftz: bool,
 }
 
 pub struct Group<'a, E: Env> {
@@ -1033,7 +1043,7 @@ impl<'a, E: Env> Group<'a, E> {
         if !matches!(name, "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
             return Err(format!("{:#x}: {name} (Vop3p) not emulated", ins.pc));
         }
-        let v = Vop { dst: ins.vdst(), src: [ins.src(0), ins.src(1), ins.src(2)], abs: 0, neg: 0, clamp: false, omod: 0, opsel: 0, sdst: VCC as u16, vop3: true, sdwa: None, dpp16: None, dpp8: None };
+        let v = Vop { dst: ins.vdst(), src: [ins.src(0), ins.src(1), ins.src(2)], abs: 0, neg: 0, clamp: false, omod: 0, opsel: 0, sdst: VCC as u16, vop3: true, sdwa: None, dpp16: None, dpp8: None, ftz: self.f32_flush() };
         let neg = bits(ins.w1, 29, 3);
         let neg_hi = bits(ins.w0, 8, 3);
         let opsel = bits(ins.w0, 11, 3);
@@ -1107,7 +1117,7 @@ impl<'a, E: Env> Group<'a, E> {
     }
 
     fn vop(&self, ins: &Inst) -> Vop {
-        let mut v = Vop { dst: ins.vdst(), src: [ins.src(0), ins.src(1), 0], abs: 0, neg: 0, clamp: false, omod: 0, opsel: 0, sdst: VCC as u16, vop3: false, sdwa: None, dpp16: None, dpp8: None };
+        let mut v = Vop { dst: ins.vdst(), src: [ins.src(0), ins.src(1), 0], abs: 0, neg: 0, clamp: false, omod: 0, opsel: 0, sdst: VCC as u16, vop3: false, sdwa: None, dpp16: None, dpp8: None, ftz: self.f32_flush() };
         match ins.enc {
             Enc::Vop3 => {
                 v.vop3 = true;
@@ -1265,8 +1275,13 @@ impl<'a, E: Env> Group<'a, E> {
         Ok(x)
     }
 
+    /// Whether f32 denormals are flushed (FLOAT_MODE's f32 denormal mode not "keep both").
+    fn f32_flush(&self) -> bool {
+        (self.launch.float_mode >> 4) & 3 != 3
+    }
+
     fn fsrc(&self, w: usize, ins: &Inst, v: &Vop, k: usize, l: usize) -> R<f32> {
-        let mut x = f(self.vsrc(w, ins, v, k, l)?);
+        let mut x = ftz(v.ftz, f(self.vsrc(w, ins, v, k, l)?));
         if v.abs >> k & 1 != 0 {
             x = x.abs();
         }
@@ -1286,7 +1301,7 @@ impl<'a, E: Env> Group<'a, E> {
         if v.clamp {
             x = if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
         }
-        u(x)
+        u(ftz(v.ftz, x))
     }
 
     /// Writes a 32-bit result to lane `l` of the VGPR destination (SDWA dst).
@@ -1439,23 +1454,23 @@ impl<'a, E: Env> Group<'a, E> {
                     Self::fres(&v, if a == 0.0 || b == 0.0 { 0.0 } else { a * b })
                 }
                 "v_mac_f32" | "v_fmac_f32" => {
-                    let c = f(self.waves[w].v[(v.dst & 255) as usize][l]);
+                    let c = ftz(v.ftz, f(self.waves[w].v[(v.dst & 255) as usize][l]));
                     let (a, b) = (fs(0)?, fs(1)?);
-                    Self::fres(&v, if name == "v_fmac_f32" { a.mul_add(b, c) } else { a * b + c })
+                    Self::fres(&v, if name == "v_fmac_f32" { a.mul_add(b, c) } else { ftz(v.ftz, a * b) + c })
                 }
                 "v_mad_f32" | "v_fma_f32" => {
                     let (a, b, c) = (fs(0)?, fs(1)?, fs(2)?);
-                    Self::fres(&v, if name == "v_fma_f32" { a.mul_add(b, c) } else { a * b + c })
+                    Self::fres(&v, if name == "v_fma_f32" { a.mul_add(b, c) } else { ftz(v.ftz, a * b) + c })
                 }
                 "v_madmk_f32" | "v_fmamk_f32" => {
-                    let k = f(self.lit(ins));
+                    let k = ftz(v.ftz, f(self.lit(ins)));
                     let (a, b) = (fs(0)?, fs(1)?);
-                    Self::fres(&v, if name == "v_fmamk_f32" { a.mul_add(k, b) } else { a * k + b })
+                    Self::fres(&v, if name == "v_fmamk_f32" { a.mul_add(k, b) } else { ftz(v.ftz, a * k) + b })
                 }
                 "v_madak_f32" | "v_fmaak_f32" => {
-                    let k = f(self.lit(ins));
+                    let k = ftz(v.ftz, f(self.lit(ins)));
                     let (a, b) = (fs(0)?, fs(1)?);
-                    Self::fres(&v, if name == "v_fmaak_f32" { a.mul_add(b, k) } else { a * b + k })
+                    Self::fres(&v, if name == "v_fmaak_f32" { a.mul_add(b, k) } else { ftz(v.ftz, a * b) + k })
                 }
                 "v_min_f32" => Self::fres(&v, fmin(fs(0)?, fs(1)?)),
                 "v_max_f32" => Self::fres(&v, fmax(fs(0)?, fs(1)?)),
@@ -1607,8 +1622,10 @@ impl<'a, E: Env> Group<'a, E> {
                     (us(2)? & !(0xFF << byte)) | (q << byte)
                 }
                 "v_fract_f32" => {
+                    // Below 1.0 (a tiny negative x would round to 1.0); an infinity gives NaN.
                     let x = fs(0)?;
-                    Self::fres(&v, (x - x.floor()).min(f32::from_bits(0x3F7F_FFFF)))
+                    let d = x - x.floor();
+                    Self::fres(&v, if d >= 1.0 { f32::from_bits(0x3F7F_FFFF) } else { d })
                 }
                 "v_trunc_f32" => Self::fres(&v, fs(0)?.trunc()),
                 "v_ceil_f32" => Self::fres(&v, fs(0)?.ceil()),
@@ -1642,6 +1659,15 @@ impl<'a, E: Env> Group<'a, E> {
                     r
                 }
                 "v_sad_u32" => us(0)?.abs_diff(us(1)?).wrapping_add(us(2)?),
+                // Sums of the byte (half) differences plus c; sad_hi_u8 adds the sum at bit 16.
+                "v_sad_u8" | "v_sad_hi_u8" | "v_sad_u16" | "v_msad_u8" => {
+                    let (x, y, c) = (us(0)?, us(1)?, us(2)?);
+                    let (w, n) = if name == "v_sad_u16" { (16, 2) } else { (8, 4) };
+                    let m = (1u32 << w) - 1;
+                    // (msad_u8: bytes whose src1 byte is 0 do not count.)
+                    let sum: u32 = (0..n).map(|i| ((x >> (w * i)) & m, (y >> (w * i)) & m)).filter(|&(_, y)| name != "v_msad_u8" || y != 0).map(|(x, y)| x.abs_diff(y)).sum();
+                    if name == "v_sad_hi_u8" { (sum << 16).wrapping_add(c) } else { sum.wrapping_add(c) }
+                }
                 "v_movrels_b32" => {
                     let m0 = self.waves[w].s[M0];
                     let src = ((v.src[0] - 256) as u32 + m0) as usize & 255;
@@ -2585,6 +2611,7 @@ mod volume_tests {
             group: [0; 3],
             lds_bytes: 1024,
             code_base: 0,
+            float_mode: 0xC0,
             probe: None,
         }
     }
@@ -2730,7 +2757,7 @@ mod gds_tests {
         fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
     }
     fn launch() -> Launch {
-        Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], lds_bytes: 0, code_base: 0, probe: None }
+        Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], lds_bytes: 0, code_base: 0, float_mode: 0xC0, probe: None }
     }
     /// A GDS DS instruction: offset, VGPR address, data, destination.
     fn gds_ins(off: u32, addr: u32, data: u32, vdst: u32) -> Inst {

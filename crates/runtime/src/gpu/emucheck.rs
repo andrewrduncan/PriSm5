@@ -305,6 +305,7 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         group: [0; 3],
         lds_bytes: ((rsrc2 >> 15) & 0x1FF) * 512,
         code_base: addr,
+        float_mode: (sh(0x212) >> 12) & 0xFF,
         probe: super::shaders::probe_for(addr),
     };
     let n = (c.groups as u64).min(total).max(1);

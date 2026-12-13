@@ -5,6 +5,9 @@
 # - No pull_request trigger: the repository is public. Push and by hand only.
 # - cargo check (no linking, no packaging), with the registry and target cached.
 # - macOS is not here: the game's Mac build runs on the self-hosted Mac (release.yml).
+# The shader translator's tests (package rdna: decoder, translator, interpreter and the
+# conformance cases of rdna::conformance on the interpreter) run here too; their GPU run is
+# `prism5 --conformance` on the Mac and the rig.
 name: Runtime check
 
 on:
@@ -54,3 +57,24 @@ jobs:
       - name: cargo check -p prism5
         shell: bash
         run: cargo check --locked -p prism5
+
+  translator:
+    name: translator tests (rdna)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: rdna-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rdna-${{ runner.os }}-
+      - name: cargo test -p rdna
+        run: cargo test --locked --release -p rdna

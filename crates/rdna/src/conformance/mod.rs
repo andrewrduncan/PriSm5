@@ -1,0 +1,246 @@
+//! Conformance cases: small compute programs with inputs and the outputs the hardware gives.
+//!
+//! Each case runs one workgroup of one wave (32 or 64 lanes). User SGPRs s[0:3] hold the V# of the
+//! input buffer and s[4:7] the V# of the output buffer (raw dword buffers); v0 is the lane. The
+//! output starts filled with `UNWRITTEN`. Outputs are laid out by slot: dword `slot * lanes + lane`.
+//!
+//! The expected outputs come from reference rules (each documented with what the hardware does),
+//! not from running the translator or the interpreter: the interpreter (`run_emu`, the unit tests
+//! below) and the GPU path (`prism5 --conformance`, `gpu::rundispatch`) are both checked against
+//! them. Every case runs as the titles' programs do (FLOAT_MODE 0xC0: f32 denormals flushed,
+//! f16 / f64 kept; DX10_CLAMP; IEEE_MODE off).
+//!
+//! - `cases`: hand-written cases, one behaviour each.
+//! - `valu`: per-instruction cases generated from reference models over edge-value grids.
+
+mod cases;
+pub mod valu;
+
+use crate::emu::{Env, Group, Launch};
+
+/// The float mode every case runs with: the titles' (PGM_RSRC1 FLOAT_MODE).
+pub const FLOAT_MODE: u32 = 0xC0;
+
+/// What an output dword holds before the program runs.
+pub const UNWRITTEN: u32 = 0xDEAD_BEEF;
+
+/// Where the runners place the buffers (any addresses work: user data carries them).
+pub const INPUT_BASE: u64 = 0x1_0000_0000;
+pub const OUTPUT_BASE: u64 = 0x2_0000_0000;
+
+pub struct Case {
+    pub name: String,
+    pub wave64: bool,
+    pub code: Vec<u32>,
+    pub input: Vec<u32>,
+    /// The expected output buffer (its length is the output's).
+    pub expect: Vec<u32>,
+    /// What each output slot holds, when they differ (a generated case's instruction per slot);
+    /// a slot past the list is exact and named by its number.
+    pub slots: Vec<Slot>,
+}
+
+/// An output slot: its name (an instruction and its inputs' round) and how close a result must be.
+#[derive(Clone, Debug, Default)]
+pub struct Slot {
+    pub name: String,
+    /// The result may differ by this many units in the last place (the hardware's
+    /// approximations: rcp, rsq, sqrt, exp, log, sin, cos).
+    pub ulp: u32,
+    /// Integers: no NaN leniency.
+    pub int: bool,
+    /// A generated case's operands: (the first operand's dword in the input for lane 0, count);
+    /// operand k of lane l is at `first + k * lanes + l`.
+    pub args: Option<(usize, usize)>,
+}
+
+impl Case {
+    pub fn lanes(&self) -> u32 {
+        if self.wave64 { 64 } else { 32 }
+    }
+
+    /// COMPUTE_PGM_RSRC2: 8 user SGPRs, lane ids in v0 only.
+    pub fn rsrc2(&self) -> u32 {
+        8 << 1
+    }
+
+    /// The user data for buffers at `input` and `output`.
+    pub fn user_data(&self, input: u64, output: u64) -> Vec<u32> {
+        let mut u = raw_buffer(input, self.input.len() as u32 * 4).to_vec();
+        u.extend(raw_buffer(output, self.expect.len() as u32 * 4));
+        u
+    }
+}
+
+/// A raw dword buffer's V#: base, no stride, `bytes` records, DST_SEL XYZW, FORMAT 32_FLOAT,
+/// RESOURCE_LEVEL 1, OOB_SELECT 3 (raw: out-of-range bytes by offset).
+pub fn raw_buffer(base: u64, bytes: u32) -> [u32; 4] {
+    let dst_sel = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    [base as u32, (base >> 32) as u32 & 0xFFFF, bytes, dst_sel | 22 << 12 | 1 << 24 | 3 << 28]
+}
+
+/// Every case.
+pub fn cases() -> Vec<Case> {
+    let mut v = cases::all();
+    v.extend(valu::cases());
+    v
+}
+
+/// The interpreter's run of `case`: the output buffer.
+pub fn run_emu(case: &Case) -> Result<Vec<u32>, String> {
+    struct Mem {
+        input: Vec<u8>,
+        output: Vec<u8>,
+    }
+    impl Mem {
+        fn at(&mut self, addr: u64, len: usize) -> Option<&mut [u8]> {
+            for (base, buf) in [(INPUT_BASE, &mut self.input), (OUTPUT_BASE, &mut self.output)] {
+                if addr >= base && addr + len as u64 <= base + buf.len() as u64 {
+                    let o = (addr - base) as usize;
+                    return Some(&mut buf[o..o + len]);
+                }
+            }
+            None
+        }
+    }
+    impl Env for Mem {
+        fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
+            match self.at(addr, out.len()) {
+                Some(b) => {
+                    out.copy_from_slice(b);
+                    true
+                }
+                None => false,
+            }
+        }
+        fn write(&mut self, addr: u64, data: &[u8]) {
+            if let Some(b) = self.at(addr, data.len()) {
+                b.copy_from_slice(data);
+            }
+        }
+        fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+            None
+        }
+        fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+    }
+    let bytes = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let mut mem = Mem { input: bytes(&case.input), output: bytes(&vec![UNWRITTEN; case.expect.len()]) };
+    let prog = crate::decode_program(&case.code).map_err(|e| e.0)?;
+    let launch = Launch {
+        wave64: case.wave64,
+        local_size: [case.lanes(), 1, 1],
+        rsrc2: case.rsrc2(),
+        user: case.user_data(INPUT_BASE, OUTPUT_BASE),
+        group: [0; 3],
+        lds_bytes: 0,
+        code_base: 0,
+        float_mode: FLOAT_MODE,
+        probe: None,
+    };
+    Group::new(&prog, &mut mem, launch).run(1_000_000)?;
+    Ok(mem.output.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+/// Whether `got` passes for `want` under `slot`'s rule: the same bits; for floats any NaN for a
+/// NaN (payloads are their own cases) and `ulp` units in the last place.
+pub fn matches(slot: &Slot, want: u32, got: u32) -> bool {
+    if want == got || slot.int {
+        return want == got;
+    }
+    let (w, g) = (f32::from_bits(want), f32::from_bits(got));
+    if w.is_nan() || g.is_nan() {
+        return w.is_nan() && g.is_nan();
+    }
+    // A zero for the min normal of its sign: the result just below it flushed before rounding
+    // (Apple GPUs) rather than rounded up to it, a neighbour on the flushed number line. Exact
+    // rounding there would cost every multiply and add a check.
+    if got << 1 == 0 && want & 0x7FFF_FFFF == 0x0080_0000 && want >> 31 == got >> 31 {
+        return true;
+    }
+    // (Units in the last place between same-signed values; +0 and -0 differ.)
+    (want >> 31 == got >> 31) && want.abs_diff(got) <= slot.ulp
+}
+
+/// Every difference between `got` and the case's expected output, as messages (at most `max`).
+pub fn check(case: &Case, got: &[u32], max: usize) -> Vec<String> {
+    let lanes = case.lanes() as usize;
+    if got.len() != case.expect.len() {
+        return vec![format!("{}: {} output dwords, expected {}", case.name, got.len(), case.expect.len())];
+    }
+    let exact = Slot::default();
+    let mut out = Vec::new();
+    for (i, (&w, &g)) in case.expect.iter().zip(got).enumerate() {
+        let (s, l) = (i / lanes, i % lanes);
+        let slot = case.slots.get(s).unwrap_or(&exact);
+        if !matches(slot, w, g) {
+            if out.len() == max {
+                out.push(format!("{}: ... more", case.name));
+                break;
+            }
+            let at = if slot.name.is_empty() { format!("slot {s}") } else { slot.name.clone() };
+            out.push(format!("{}: {at} lane {l}{} is {g:#010x}, expected {w:#010x}", case.name, inputs(case, s, l)));
+        }
+    }
+    out
+}
+
+/// A generated case's operands of slot `s`, lane `l` (" (a, b, c)"); empty for hand cases.
+fn inputs(case: &Case, s: usize, l: usize) -> String {
+    let Some((first, n)) = case.slots.get(s).and_then(|s| s.args) else { return String::new() };
+    let lanes = case.lanes() as usize;
+    let v: Vec<String> = (0..n).map(|k| format!("{:#010x}", case.input[first + k * lanes + l])).collect();
+    format!(" ({})", v.join(", "))
+}
+
+/// The differences grouped by instruction: per slot name (rounds merged) its count and first
+/// message.
+pub fn summary(case: &Case, got: &[u32]) -> Vec<String> {
+    let mut by: Vec<(String, usize, String)> = Vec::new();
+    for msg in check(case, got, usize::MAX) {
+        let key = msg.split(" round ").next().unwrap_or(&msg).split(" lane ").next().unwrap_or(&msg).to_string();
+        match by.iter_mut().find(|e| e.0 == key) {
+            Some(e) => e.1 += 1,
+            None => by.push((key, 1, msg)),
+        }
+    }
+    by.into_iter().map(|(_, n, first)| format!("{n:>5} x {first}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn interpreter_conforms() {
+        let mut failures = Vec::new();
+        for c in super::cases() {
+            match super::run_emu(&c) {
+                Ok(o) => failures.extend(super::summary(&c, &o)),
+                Err(e) => failures.push(format!("{}: {e}", c.name)),
+            }
+        }
+        assert!(failures.is_empty(), "{} instructions differ:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    /// Every case translates (no instruction the translator lacks) to valid SPIR-V (spirv-val,
+    /// when installed): what the GPU runs, checked without a GPU.
+    #[test]
+    fn cases_translate() {
+        let mut failures = Vec::new();
+        for c in super::cases() {
+            let code = crate::decode_program(&c.code).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = crate::translate::tests::cs_spec([c.lanes(), 1, 1]);
+            spec.user_sgprs = 8;
+            spec.wave64 = c.wave64;
+            spec.cs_rsrc2 = c.rsrc2();
+            match crate::translate::translate(&code, &plan, &spec) {
+                Err(e) => failures.push(format!("{}: {e}", c.name)),
+                Ok(out) => {
+                    if let Err(e) = crate::translate::tests::spirv_val(&out.spirv) {
+                        failures.push(format!("{}: spirv-val: {e}", c.name));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+}

@@ -482,22 +482,138 @@ pub fn inline_precise() -> bool {
     *ON.get_or_init(|| std::env::var("DS_MSL_INLINE_PRECISE").ok().as_deref() != Some("0"))
 }
 
-/// Every SPIR-V result as its own MSL statement (SPIRV-Cross's `force_temporary`;
-/// `DS_MSL_FORCE_TEMPORARY=0` leaves them forwarded). Forwarded, a result used once is folded
-/// into the expression that uses it, and an `OpSelect` becomes a `?:` (or an `OpLogicalAnd` a
-/// `&&`) that evaluates only the operand it picks: a subgroup shuffle or ballot folded into
-/// one ran only in the lanes that took that branch, and a lane reading a lane that skipped it
-/// got an undefined value (an inactive DPP8 source read its live value instead of 0; AnyPS5's
-/// Dpp8 / Permlane16 execution tests through `--run-dispatch`). SPIR-V computes both operands.
-pub fn force_temporary() -> bool {
+/// Whether cross-lane results are pinned (`pin_cross_lane`; `DS_MSL_PIN_CROSS_LANE=0` leaves them
+/// forwarded).
+pub fn pin_cross_lane_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_MSL_FORCE_TEMPORARY").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| std::env::var("DS_MSL_PIN_CROSS_LANE").ok().as_deref() != Some("0"))
 }
 
-/// What besides the SPIR-V shapes the MSL (the MSL store's key): 2 with the inlined helpers and
-/// the contraction pragma, 4 with every result a statement (`force_temporary`).
-pub fn msl_variant() -> u32 {
-    (if inline_precise() { 2 } else { 0 }) | (if force_temporary() { 4 } else { 0 })
+/// Whether `op` is a cross-lane operation: OpGroupNonUniform* (333-366) or a KHR subgroup
+/// instruction (4421-4432). Each has a result type and id.
+fn cross_lane(op: u32) -> bool {
+    (333..=366).contains(&op) || (4421..=4432).contains(&op)
+}
+
+/// Whether a SPIR-V module has cross-lane operations.
+pub fn has_cross_lane_ops(words: &[u32]) -> bool {
+    let mut i = 5;
+    while i < words.len() {
+        let (n, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+        if cross_lane(op) {
+            return true;
+        }
+        i += n.max(1);
+    }
+    false
+}
+
+/// Every cross-lane result through a function variable, so SPIRV-Cross writes the operation as
+/// its own statement: `%r = OpGroupNonUniformShuffle ..` becomes `%t = ..; OpStore %v %t;
+/// %r = OpLoad %v` (uses of %r unchanged). Forwarded, SPIRV-Cross folds a result used once into
+/// the expression that uses it, and an `OpSelect` becomes a `?:` (an `OpLogicalAnd` a `&&`) that
+/// evaluates only the operand it picks: a shuffle or ballot folded into one ran only in the lanes
+/// that took that side, and a lane reading a lane that skipped it got an undefined value (an
+/// inactive DPP8 source read its live value instead of 0: AnyPS5's Dpp8 / Permlane16 execution
+/// tests). SPIR-V computes both operands. (SPIRV-Cross's `force_temporary` does this for every
+/// result: Demon's Souls' frames went from 36 ms to 134, Metal's compiler doing far worse with
+/// it.) None when the module has no cross-lane operation.
+pub fn pin_cross_lane(words: &[u32]) -> Option<Vec<u32>> {
+    use std::collections::HashMap;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_VARIABLE: u32 = 59;
+    const OP_LOAD: u32 = 61;
+    const OP_STORE: u32 = 62;
+    const OP_FUNCTION: u32 = 54;
+    const OP_LABEL: u32 = 248;
+    const FUNCTION_CLASS: u32 = 7;
+    if words.len() < 5 || !has_cross_lane_ops(words) {
+        return None;
+    }
+    let mut bound = words[3];
+    // Pointer types to Function storage already declared, by pointee.
+    let mut ptr: HashMap<u32, u32> = HashMap::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = ((words[i] >> 16) as usize).max(1);
+        if words[i] & 0xFFFF == OP_TYPE_POINTER && n == 4 && words[i + 2] == FUNCTION_CLASS {
+            ptr.entry(words[i + 3]).or_insert(words[i + 1]);
+        }
+        i += n;
+    }
+    // Per function (by its OpFunction's index): its pinned results' (type, variable).
+    let mut vars: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
+    let mut new_ptrs: Vec<(u32, u32)> = Vec::new();
+    let mut body = Vec::with_capacity(words.len() + 64);
+    let mut first_fn = None;
+    let mut i = 5;
+    while i < words.len() {
+        let n = ((words[i] >> 16) as usize).max(1);
+        let w = &words[i..(i + n).min(words.len())];
+        let op = w[0] & 0xFFFF;
+        if op == OP_FUNCTION {
+            first_fn.get_or_insert(i);
+            vars.push((body.len(), Vec::new()));
+        }
+        if cross_lane(op) && w.len() >= 3 && !vars.is_empty() {
+            let (ty, r) = (w[1], w[2]);
+            let p = match ptr.get(&ty) {
+                Some(&p) => p,
+                None => {
+                    let p = bound;
+                    bound += 1;
+                    new_ptrs.push((p, ty));
+                    ptr.insert(ty, p);
+                    p
+                }
+            };
+            let (t, v) = (bound, bound + 1);
+            bound += 2;
+            vars.last_mut().unwrap().1.push((p, v));
+            body.extend_from_slice(w);
+            let at = body.len() - w.len();
+            body[at + 2] = t;
+            body.extend([(3 << 16) | OP_STORE, v, t, (4 << 16) | OP_LOAD, ty, r, v]);
+        } else {
+            body.extend_from_slice(w);
+        }
+        i += n;
+    }
+    let first_fn = first_fn?;
+    // Globals (with the new pointer types before the first function), then each function with
+    // its variables first in its first block.
+    let mut out = words[..5].to_vec();
+    out[3] = bound;
+    out.extend_from_slice(&words[5..first_fn]);
+    for (p, ty) in new_ptrs {
+        out.extend([(4 << 16) | OP_TYPE_POINTER, p, FUNCTION_CLASS, ty]);
+    }
+    let body = &body[first_fn - 5..];
+    let starts: Vec<usize> = vars.iter().map(|(s, _)| s - (first_fn - 5)).chain([body.len()]).collect();
+    for (k, (_, fv)) in vars.iter().enumerate() {
+        let f = &body[starts[k]..starts[k + 1]];
+        let mut j = 0;
+        let mut placed = false;
+        while j < f.len() {
+            let n = ((f[j] >> 16) as usize).max(1);
+            out.extend_from_slice(&f[j..(j + n).min(f.len())]);
+            if !placed && f[j] & 0xFFFF == OP_LABEL {
+                for &(p, v) in fv {
+                    out.extend([(4 << 16) | OP_VARIABLE, p, v, FUNCTION_CLASS]);
+                }
+                placed = true;
+            }
+            j += n;
+        }
+    }
+    Some(out)
+}
+
+/// What besides the SPIR-V shapes a module's MSL (the MSL store's key): 2 with the inlined helpers
+/// and the contraction pragma, 8 with cross-lane results pinned (`pin_cross_lane`), 16 for the
+/// signed-zero multiply helper (always).
+pub fn msl_variant(words: &[u32]) -> u32 {
+    (if inline_precise() { 2 } else { 0 }) | (if pin_cross_lane_on() && has_cross_lane_ops(words) { 8 } else { 0 }) | 16
 }
 
 /// SPIR-V's `OpMemoryBarrier` (the translator's memory-only barriers: LDS ordering in divergent
@@ -614,6 +730,8 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     let words = unaliased.as_deref().unwrap_or(words);
     let fixed = fix_images(words)?;
     let words = fixed.as_deref().unwrap_or(words);
+    let pinned = if pin_cross_lane_on() { pin_cross_lane(words) } else { None };
+    let words = pinned.as_deref().unwrap_or(words);
     let local_size = if stage == Stage::Compute { local_size(words)? } else { [1, 1, 1] };
     let model = match stage {
         Stage::Vertex => spirv_cross2::spirv::ExecutionModel::Vertex,
@@ -640,12 +758,14 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     o.argument_buffers = true;
     o.argument_buffers_tier = ArgumentBuffersTier::Tier2;
     o.force_active_argument_buffer_resources = true;
-    o.common.force_temporary = force_temporary();
     if dispatch_base && stage == Stage::Compute {
         o.dispatch_base = true;
         o.indirect_params_buffer_index = DISPATCH_BASE_INDEX;
     }
-    let mut source = c.compile(&o).map_err(err)?.to_string();
+    // SPIRV-Cross's precise multiply is fma(l, r, +0), which makes a -0 product +0 (-0 + +0): a
+    // plain multiply, which nothing contracts (the helpers are out of line, or under
+    // `fp contract(off)`).
+    let mut source = c.compile(&o).map_err(err)?.to_string().replace("return fma(l, r, T(0));", "return l * r;");
     if inline_precise() {
         // SPIRV-Cross's helpers for NoContraction (spvFMul: fma(l, r, 0); spvFAdd: fma(1, l, r))
         // are `[[clang::optnone]]`, which also keeps them out of line: a call per float multiply
@@ -669,8 +789,42 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
 mod tests {
     use objc2_foundation::NSString;
 
-    /// A memory-only barrier becomes MSL 3.2's fence (never an execution barrier), and the
-    /// source asks for MSL 3.2; without fences the barrier is dropped.
+    /// Cross-lane operations are found by opcode, past other instructions' operands.
+    #[test]
+    fn cross_lane_ops_by_opcode() {
+        let header = [0x0723_0203, 0x0001_0500, 0, 10, 0];
+        // OpNop (1 word), then an instruction whose operand word looks like opcode 345.
+        let mut w = header.to_vec();
+        w.extend([1 << 16, (3 << 16) | 62, 345, 7]);
+        assert!(!super::has_cross_lane_ops(&w));
+        // OpGroupNonUniformShuffle (345): result type, id, scope, value, lane.
+        w.extend([(6 << 16) | 345, 1, 2, 3, 4, 5]);
+        assert!(super::has_cross_lane_ops(&w));
+    }
+
+    /// Pinned cross-lane results stay valid SPIR-V (spirv-val, when installed) and become MSL
+    /// statements of their own: no subgroup call inside a `?:`.
+    #[test]
+    fn cross_lane_results_pinned() {
+        for f in ["divergent_lds.spv", "guest_global.spv"] {
+            let path = format!("{}/../rdna/tests/data/{f}", env!("CARGO_MANIFEST_DIR"));
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let pinned = super::pin_cross_lane(&words).expect("cross-lane ops");
+            if let Ok(out) = std::process::Command::new("spirv-val").arg("--target-env").arg("vulkan1.2").arg("-").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().and_then(|mut c| {
+                use std::io::Write;
+                c.stdin.take().unwrap().write_all(&pinned.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
+                c.wait_with_output()
+            }) {
+                assert!(out.status.success(), "{f}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            let msl = super::to_msl(&words).unwrap();
+            for line in msl.source.lines().filter(|l| l.contains("simd_")) {
+                assert!(!line.contains('?'), "{f}: a subgroup call in a conditional: {line}");
+            }
+        }
+    }
+
     /// A program reaching guest memory through the guest page table (device addresses,
     /// `rdna::translate::Output::guest_reads`; the rdna test's module) converts and compiles.
     #[test]
@@ -684,6 +838,8 @@ mod tests {
         dev.newLibraryWithSource_options_error(&NSString::from_str(&m.source), Some(&opts)).unwrap_or_else(|e| panic!("{e:?}\n{}", m.source));
     }
 
+    /// A memory-only barrier becomes MSL 3.2's fence (never an execution barrier), and the
+    /// source asks for MSL 3.2; without fences the barrier is dropped.
     #[test]
     fn memory_barriers_become_fences() {
         let Ok(bytes) = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../rdna/tests/data/divergent_lds.spv")) else { return };

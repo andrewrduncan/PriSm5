@@ -6639,7 +6639,7 @@ impl Spec {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `Spec::to_words` and `from_words`: every field away from its default comes back.
@@ -6769,7 +6769,7 @@ mod tests {
                 fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
             }
             let mut env = NoMem;
-            let launch = crate::emu::Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], lds_bytes: 0, code_base: 0, probe: None };
+            let launch = crate::emu::Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], lds_bytes: 0, code_base: 0, float_mode: 0xC0, probe: None };
             let mut g = crate::emu::Group::new(&code, &mut env, launch);
             g.run(1000).unwrap();
             let dw = |a: usize| u32::from_le_bytes(g.gds[a..a + 4].try_into().unwrap());
@@ -6840,6 +6840,16 @@ mod tests {
             let dir = std::path::PathBuf::from(dir);
             std::fs::write(dir.join("med3.spv"), out.spirv.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).expect("written");
         }
+    }
+
+    /// `spirv-val` of a module (Vulkan 1.2 rules); Ok when the tool is not installed.
+    pub(crate) fn spirv_val(words: &[u32]) -> Result<(), String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let Ok(mut c) = Command::new("spirv-val").args(["--target-env", "vulkan1.2", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else { return Ok(()) };
+        c.stdin.take().unwrap().write_all(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| e.to_string())?;
+        let out = c.wait_with_output().map_err(|e| e.to_string())?;
+        if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).into_owned()) }
     }
 
     pub(crate) fn cs_spec(local: [u32; 3]) -> Spec {

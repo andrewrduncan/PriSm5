@@ -1719,13 +1719,39 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
 /// The median of NMin/NMax alone gave the first input's partner (a NaN first or second) or the
 /// larger of the first two (a NaN third): the fog's slice clamp med3(71.0, x, 0) made a NaN x
 /// slice 71 where the console makes it 0.
+/// An f32 min / max input: a denormal flushed to a zero of its sign (the hardware flushes min /
+/// max / med3 inputs under the titles' FLOAT_MODE; Metal's min and max keep them).
+fn flush_in(tr: &mut T, x: Word) -> R<Word> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let bits = tr.to_u(x)?;
+    let (ke, ks, z) = (tr.u(0x7F80_0000), tr.u(0x8000_0000), tr.u(0));
+    let exp = e(tr.b.bitwise_and(u, None, bits, ke))?;
+    let den = e(tr.b.i_equal(bt, None, exp, z))?;
+    let sign = e(tr.b.bitwise_and(u, None, bits, ks))?;
+    let r = e(tr.b.select(u, None, den, sign, bits))?;
+    tr.to_f(r)
+}
+
+/// f32 min (`max` false) / max as the hardware orders them: a NaN operand gives the other
+/// (IEEE_MODE off), and -0 is below +0 (GLSL's NMin / NMax may return either zero): equal
+/// operands give the OR (min) / AND (max) of their bits.
+fn fminmax(tr: &mut T, a: Word, b: Word, max: bool) -> R<Word> {
+    let (f, u, bt) = (tr.t.f32, tr.t.u32, tr.t.bool_);
+    let m = tr.glsl2(f, if max { GLOp::NMax } else { GLOp::NMin }, a, b)?;
+    let eq = e(tr.b.f_ord_equal(bt, None, a, b))?;
+    let (ab, bb) = (tr.to_u(a)?, tr.to_u(b)?);
+    let z = if max { e(tr.b.bitwise_and(u, None, ab, bb))? } else { e(tr.b.bitwise_or(u, None, ab, bb))? };
+    let z = tr.to_f(z)?;
+    e(tr.b.select(f, None, eq, z, m))
+}
+
 fn fmed3(tr: &mut T, a: Word, b: Word, c: Word) -> R<Word> {
     let f = tr.t.f32;
-    let mn = tr.glsl2(f, GLOp::NMin, a, b)?;
-    let mx = tr.glsl2(f, GLOp::NMax, a, b)?;
-    let m2 = tr.glsl2(f, GLOp::NMin, mx, c)?;
-    let med = tr.glsl2(f, GLOp::NMax, mn, m2)?;
-    let min3 = tr.glsl2(f, GLOp::NMin, mn, c)?;
+    let mn = fminmax(tr, a, b, false)?;
+    let mx = fminmax(tr, a, b, true)?;
+    let m2 = fminmax(tr, mx, c, false)?;
+    let med = fminmax(tr, mn, m2, true)?;
+    let min3 = fminmax(tr, mn, c, false)?;
     let bt = tr.t.bool_;
     let na = nan_bits(tr, a)?;
     let nb = nan_bits(tr, b)?;
@@ -2017,8 +2043,11 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     "v_subrev_f32" => e(tr.b.f_sub(f, None, b, a))?,
                     "v_mul_f32" => e(tr.b.f_mul(f, None, a, b))?,
                     "v_mul_legacy_f32" => legacy_mul(tr, a, b)?,
-                    "v_min_f32" => tr.glsl2(f, GLOp::NMin, a, b)?,
-                    _ => tr.glsl2(f, GLOp::NMax, a, b)?,
+                    "v_min_f32" | "v_max_f32" => {
+                        let (a, b) = (flush_in(tr, a)?, flush_in(tr, b)?);
+                        fminmax(tr, a, b, name == "v_max_f32")?
+                    }
+                    _ => unreachable!(),
                 }
             };
             fout(tr, &v, r)?;
@@ -2029,7 +2058,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let dv = tr.vreg(v.dst as u32)?;
             let d = tr.to_f(dv)?;
             let r = match name {
-                "v_fmac_f32" => tr.glsl3(f, GLOp::Fma, a, b, d)?,
+                "v_fmac_f32" => {
+                    let (a, b, d) = (flush_in(tr, a)?, flush_in(tr, b)?, flush_in(tr, d)?);
+                    tr.glsl3(f, GLOp::Fma, a, b, d)?
+                }
                 "v_mac_f32" => {
                     let m = e(tr.b.f_mul(f, None, a, b))?;
                     e(tr.b.f_add(f, None, m, d))?
@@ -2063,7 +2095,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let m = e(tr.b.f_mul(f, None, a, b))?;
                     e(tr.b.f_add(f, None, m, c))?
                 }
-                "v_fma_f32" | "v_div_fmas_f32" => tr.glsl3(f, GLOp::Fma, a, b, c)?,
+                // Denormal inputs flushed (Metal's fma keeps them; its multiply and add do not).
+                "v_fma_f32" => {
+                    let (a, b, c) = (flush_in(tr, a)?, flush_in(tr, b)?, flush_in(tr, c)?);
+                    tr.glsl3(f, GLOp::Fma, a, b, c)?
+                }
+                "v_div_fmas_f32" => tr.glsl3(f, GLOp::Fma, a, b, c)?,
                 _ => {
                     let m = legacy_mul(tr, a, b)?;
                     e(tr.b.f_add(f, None, m, c))?
@@ -2075,14 +2112,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let a = fsrc(tr, ins, &v, 0)?;
             let b = fsrc(tr, ins, &v, 1)?;
             let c = fsrc(tr, ins, &v, 2)?;
+            let (a, b, c) = (flush_in(tr, a)?, flush_in(tr, b)?, flush_in(tr, c)?);
             let r = match name {
-                "v_min3_f32" => {
-                    let m = tr.glsl2(f, GLOp::NMin, a, b)?;
-                    tr.glsl2(f, GLOp::NMin, m, c)?
-                }
-                "v_max3_f32" => {
-                    let m = tr.glsl2(f, GLOp::NMax, a, b)?;
-                    tr.glsl2(f, GLOp::NMax, m, c)?
+                "v_min3_f32" | "v_max3_f32" => {
+                    let max = name == "v_max3_f32";
+                    let m = fminmax(tr, a, b, max)?;
+                    fminmax(tr, m, c, max)?
                 }
                 _ => fmed3(tr, a, b, c)?,
             };
@@ -2269,7 +2304,16 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         "v_fract_f32" | "v_trunc_f32" | "v_ceil_f32" | "v_rndne_f32" | "v_floor_f32" | "v_exp_f32" | "v_log_f32" | "v_rcp_f32" | "v_rcp_iflag_f32" | "v_rsq_f32" | "v_sqrt_f32" | "v_sin_f32" | "v_cos_f32" | "v_frexp_mant_f32" => {
             let a = fsrc(tr, ins, &v, 0)?;
             let r = match name {
-                "v_fract_f32" => tr.glsl1(f, GLOp::Fract, a)?,
+                // x - floor(x), below 1.0 (a tiny negative x would give 1.0); an infinity gives
+                // NaN (inf - inf), which the ordered compare passes through.
+                "v_fract_f32" => {
+                    let fl = tr.glsl1(f, GLOp::Floor, a)?;
+                    let d = e(tr.b.f_sub(f, None, a, fl))?;
+                    let one = tr.f(1.0);
+                    let big = e(tr.b.f_ord_greater_than_equal(tr.t.bool_, None, d, one))?;
+                    let below = tr.f(f32::from_bits(0x3F7F_FFFF));
+                    e(tr.b.select(f, None, big, below, d))?
+                }
                 "v_trunc_f32" => tr.glsl1(f, GLOp::Trunc, a)?,
                 "v_ceil_f32" => tr.glsl1(f, GLOp::Ceil, a)?,
                 "v_rndne_f32" => tr.glsl1(f, GLOp::RoundEven, a)?,
@@ -2917,6 +2961,63 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let off = e(tr.b.bitwise_and(u, None, b, k31))?;
             let w = e(tr.b.bitwise_and(u, None, c, k31))?;
             let r = bfe(tr, a, off, w, name == "v_bfe_i32")?;
+            uout(tr, &v, r)?;
+        }
+        // Sums of absolute differences: of the bytes (sad_u8; sad_hi_u8 the sum at bit 16; msad_u8
+        // skipping bytes whose src1 byte is 0), the halves (sad_u16) or the dwords (sad_u32), plus
+        // src2.
+        "v_sad_u8" | "v_sad_hi_u8" | "v_sad_u16" | "v_sad_u32" | "v_msad_u8" => {
+            let a = usrc(tr, ins, &v, 0)?;
+            let b = usrc(tr, ins, &v, 1)?;
+            let c = usrc(tr, ins, &v, 2)?;
+            let (w, n) = match name {
+                "v_sad_u16" => (16, 2),
+                "v_sad_u32" => (32, 1),
+                _ => (8, 4),
+            };
+            let bt = tr.t.bool_;
+            let mut sum = tr.u(0);
+            for k in 0..n {
+                let (x, y) = if w == 32 {
+                    (a, b)
+                } else {
+                    let (ko, kw) = (tr.u(k * w), tr.u(w));
+                    (e(tr.b.bit_field_u_extract(u, None, a, ko, kw))?, e(tr.b.bit_field_u_extract(u, None, b, ko, kw))?)
+                };
+                let hi = tr.glsl2(u, GLOp::UMax, x, y)?;
+                let lo = tr.glsl2(u, GLOp::UMin, x, y)?;
+                let mut d = e(tr.b.i_sub(u, None, hi, lo))?;
+                if name == "v_msad_u8" {
+                    let z = tr.u(0);
+                    let live = e(tr.b.i_not_equal(bt, None, y, z))?;
+                    d = e(tr.b.select(u, None, live, d, z))?;
+                }
+                sum = e(tr.b.i_add(u, None, sum, d))?;
+            }
+            if name == "v_sad_hi_u8" {
+                let k16 = tr.u(16);
+                sum = e(tr.b.shift_left_logical(u, None, sum, k16))?;
+            }
+            let r = e(tr.b.i_add(u, None, sum, c))?;
+            uout(tr, &v, r)?;
+        }
+        // Per byte, the rounded average: (src0 + src1 + src2's bit 0 of that byte) >> 1.
+        "v_lerp_u8" => {
+            let a = usrc(tr, ins, &v, 0)?;
+            let b = usrc(tr, ins, &v, 1)?;
+            let c = usrc(tr, ins, &v, 2)?;
+            let mut r = tr.u(0);
+            for k in 0..4u32 {
+                let (ko, k8, k1) = (tr.u(8 * k), tr.u(8), tr.u(1));
+                let x = e(tr.b.bit_field_u_extract(u, None, a, ko, k8))?;
+                let y = e(tr.b.bit_field_u_extract(u, None, b, ko, k8))?;
+                let z = e(tr.b.bit_field_u_extract(u, None, c, ko, k1))?;
+                let s = e(tr.b.i_add(u, None, x, y))?;
+                let s = e(tr.b.i_add(u, None, s, z))?;
+                let s = e(tr.b.shift_right_logical(u, None, s, k1))?;
+                let s = e(tr.b.shift_left_logical(u, None, s, ko))?;
+                r = e(tr.b.bitwise_or(u, None, r, s))?;
+            }
             uout(tr, &v, r)?;
         }
         "v_bfi_b32" => {
