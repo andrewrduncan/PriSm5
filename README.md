@@ -22,13 +22,13 @@ PriSm5 is not affiliated with, endorsed or sponsored by Sony Interactive Enterta
 
 ## Platform status
 
-PriSm5 is early. The platforms, from furthest along (with Demon's Souls):
+PriSm5 is early. Linux is where the work is focused: the aim is for every game to run there first. The platforms, from furthest along (with Demon's Souls):
 
 | Platform | Graphics | Status |
 |---|---|---|
 | Linux (x86-64) | Vulkan | Furthest along: plays through, the main platform of PriSm5's own work |
 | Windows (x86-64) | Vulkan | Inherited from Regaliant and built by CI; PriSm5's changes are not yet tested on Windows hardware |
-| macOS (Apple silicon) | Metal | Earliest: plays, at low frame rates |
+| macOS (Apple silicon) | Metal | Experimental: Demon's Souls plays at low frame rates; other games are blocked (below) |
 
 ### Linux (Vulkan)
 
@@ -53,9 +53,16 @@ In progress:
 
 The Windows build comes from Regaliant's mature Windows port: a launcher, NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change, but PriSm5's own changes (the shared core, the renamed folders, the removed in-game PC tab) have not been tested on a Windows PC yet. The launcher's update check is off until PriSm5's releases are signed with a key of their own.
 
-### macOS (Metal)
+### macOS (Metal): experimental
 
-A native Metal backend: the game's x86-64 code runs under Rosetta 2, and its graphics go straight to Metal, with no MoltenVK. It renders the game correctly, with MetalFX upscaling and frame generation, and builds into an app with the setup app. On an Apple M4 Max it plays at about 25 fps at 2560x1440. The limit is latency between the GPU's queues, not raw GPU work, and that is the focus of the Mac work.
+A native Metal backend: the game's x86-64 code runs under Rosetta 2, and its graphics go straight to Metal, with no MoltenVK. With Demon's Souls it renders correctly, with MetalFX upscaling and frame generation, and builds into an app with the setup app, but at about 25 fps at 2560x1440 on an Apple M4 Max. Mac support is experimental and comes second to Linux for now.
+
+The Mac is harder than a PC in ways that do not go away with tuning:
+
+- **Rosetta translates the game's code.** A PS5 game is x86-64 code built for an AMD processor. On a PC it runs directly; on Apple silicon Rosetta translates it, which costs processor time, and the game's code and PriSm5's own share that budget.
+- **Instructions Rosetta does not have.** PS5 games may use AMD-only instructions (SSE4A's `extrq` and `insertq`). Rosetta does not translate them, so PriSm5 has to rewrite each one before the game reaches it. Astro Bot uses them; Demon's Souls does not.
+- **Fixed memory addresses.** Some games place their memory at fixed addresses. Under Rosetta, macOS keeps the program's main stack at one of them (12 GiB, where the PS5's own C library puts its heap), so those games cannot start yet.
+- **A different GPU model.** The PS5's GPU is an AMD design and its command streams map closely onto Vulkan. Metal works differently, especially in how work on separate GPU queues waits for each other, and those waits, not raw GPU power, set the Mac's frame rate today.
 
 ## Features
 
@@ -98,7 +105,9 @@ On Windows (from Regaliant's testing):
 
 On macOS:
 
+- macOS support is experimental (see [macOS (Metal)](#macos-metal-experimental)).
 - Games other than Demon's Souls that map memory at 12 GiB (as the PS5's own C library does for its heap) cannot run yet: under Rosetta, macOS puts the program's main stack there. Demon's Souls does not map there and is unaffected.
+- Games that use AMD's SSE4A instructions (`extrq`, `insertq`) stop when they reach them: Rosetta does not translate them, and PriSm5 does not rewrite them yet. Astro Bot is one.
 
 See [all known issues](docs/known-issues.md). Found a bug? Here is [how to report a bug](docs/report-a-bug.md).
 
@@ -108,8 +117,8 @@ Goals, roughly in order. They are aims, not promises or dates.
 
 - A steady 60 fps everywhere, the busiest places included, then higher frame rates for high-refresh screens.
 - Shorter shader preparation, then none. Shaders get compiled in the background while you play, without stutter.
-- Linux: a steady frame rate in the busiest places, no graphical glitches, and testing on more graphics cards.
-- macOS: playable frame rates on Apple silicon, then the setup app as the Mac's installer.
+- Linux first: every game running, a steady frame rate in the busiest places, no graphical glitches, and testing on more graphics cards.
+- macOS (experimental, after Linux): games that use fixed memory addresses and AMD-only instructions running, then playable frame rates on Apple silicon, then the setup app as the Mac's installer.
 - Windows: PriSm5's changes tested on Windows hardware, and signed PriSm5 releases.
 - The Advanced Settings panel tried on Windows and Linux as it was on macOS, and drawn there as it is on macOS.
 - More games: each new dump played, its problems fixed in the shared layer where possible, and given a profile.
