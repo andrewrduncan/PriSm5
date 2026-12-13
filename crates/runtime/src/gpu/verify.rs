@@ -187,7 +187,8 @@ fn is_fill(p: &Prepared) -> bool {
 }
 
 /// A dispatch of the fill kernel storing one value in every component
-/// (s4..s7 equal, 0 or all ones: the same 32-bit words in any format): its
+/// (s4..s7 equal; 0 or all ones, the same 32-bit words in any format, or any
+/// word through a format that stores it unchanged): its
 /// destination range and that word. The title clears DCC and HTILE metadata
 /// this way (cs 0x80271be00 in the executable), so the value a fast clear
 /// reads back is known when the dispatch is recorded.
@@ -196,10 +197,16 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
         return None;
     }
     let v = p.user[4];
-    if !(v == 0 || v == u32::MAX) || p.user[5..8].iter().any(|&w| w != v) {
+    if p.user[5..8].iter().any(|&w| w != v) {
         return None;
     }
     let d = Vsharp::decode(&p.user[0..4]);
+    // Another word lands unchanged only through a format of 32-bit components that fill the
+    // stride, unswizzled (Astro Bot clears HTILE to 0xfffffff0 and DCC to 0x20202020 or
+    // 0x40404040 so: read back after a GPU drain, ~6 ms a frame, while not known).
+    if !(v == 0 || v == u32::MAX) && !(d.dst_sel == 0xFAC && dword_components(d.format).is_some_and(|n| d.stride == 4 * n)) {
+        return None;
+    }
     Some(((d.base, d.num_records as u64 * d.stride.max(1) as u64), v))
 }
 
