@@ -197,7 +197,11 @@ Two workflows in `.github/workflows`:
   artifacts. A tag builds the player profile (`dist`) with complete notices and makes a
   **draft** release with the three packages and `SHA256SUMS.txt`; a person signs the Windows
   zip for updates (`docs/UPDATES.md`; the key never goes to CI), checks the packages and
-  publishes it.
+  publishes it. Instead of pushing the tag, a release can be started by hand: Actions >
+  Release packages > Run workflow, with **tag** `v<version>` (it must match the workspace
+  version in `Cargo.toml` at that commit; bump it first) and **ref**, the commit, branch or tag
+  to build (default `main`). The run makes the tag on that commit only after all three packages
+  built, then the same draft release. An empty tag gives development packages.
 
 **The self-hosted Mac and a public repository.** Anyone can open a pull request on a public
 repository, and a workflow that runs it on a self-hosted runner runs their code on that
