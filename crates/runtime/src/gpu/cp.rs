@@ -526,6 +526,43 @@ pub struct ChunkState {
     dispatch_indirect_base: u64,
 }
 
+impl ChunkState {
+    /// As dwords, for a frame replay kept on disk (`replay::save`): the scalar fields, then each
+    /// register space's length and values.
+    pub fn to_words(&self) -> Vec<u32> {
+        let mut w = Vec::with_capacity(16 + self.regs.ctx.len() + self.regs.sh.len() + self.regs.uc.len());
+        for v in [self.index_base, self.draw_indirect_base, self.dispatch_indirect_base] {
+            w.extend([v as u32, (v >> 32) as u32]);
+        }
+        w.extend([self.index_count, self.num_instances]);
+        for r in [&self.regs.ctx, &self.regs.sh, &self.regs.uc] {
+            w.push(r.len() as u32);
+            w.extend_from_slice(r);
+        }
+        w
+    }
+
+    /// `to_words` read back (None: too short).
+    pub fn from_words(w: &[u32]) -> Option<ChunkState> {
+        let mut i = 0usize;
+        let mut take = |n: usize| -> Option<Vec<u32>> {
+            let s = w.get(i..i + n)?.to_vec();
+            i += n;
+            Some(s)
+        };
+        let s = take(8)?;
+        let wide = |k: usize| s[k] as u64 | (s[k + 1] as u64) << 32;
+        let (index_base, draw_indirect_base, dispatch_indirect_base) = (wide(0), wide(2), wide(4));
+        let (index_count, num_instances) = (s[6], s[7]);
+        let mut space = || -> Option<Vec<u32>> {
+            let n = take(1)?[0] as usize;
+            take(n)
+        };
+        let (ctx, sh, uc) = (space()?, space()?, space()?);
+        Some(ChunkState { regs: Regs { ctx, sh, uc }, index_base, index_count, num_instances, draw_indirect_base, dispatch_indirect_base })
+    }
+}
+
 /// A parallel run in progress: chunk i + 1 starts at `starts[i]` and is
 /// chunk i of `run` (the workers'); it ends where the next starts (the last
 /// at `end`). `next`: the chunk to collect next.

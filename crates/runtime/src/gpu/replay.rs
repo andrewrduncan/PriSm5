@@ -342,7 +342,7 @@ impl Run {
 }
 
 /// Arms a replay of `iterations` iterations (see the module documentation).
-pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> Result<(), String> {
+pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32, save: Option<std::path::PathBuf>) -> Result<(), String> {
     if !super::exec::enabled() {
         return Err("GPU execution is off".into());
     }
@@ -365,7 +365,7 @@ pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> 
         1 << 20,
         Box::new(move || {
             crate::log::set_thread_name("gpu-replay");
-            drive(iterations, ab, timeline.min(iterations));
+            drive(iterations, ab, timeline.min(iterations), save);
             RECORDING.store(false, Ordering::SeqCst);
             REPLAYING.store(false, Ordering::SeqCst);
             set_phase(Phase::Off);
@@ -419,7 +419,7 @@ fn record() -> bool {
     false
 }
 
-fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
+fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32, save_to: Option<std::path::PathBuf>) {
     crate::info!("replay: armed for {iterations} iteration(s){}", ab.as_ref().map(|(n, a, b)| format!(", {n} alternating {a} / {b}")).unwrap_or_default());
     if !record() {
         return;
@@ -454,7 +454,26 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         before.len(),
         UNRESTORED.load(Ordering::Relaxed)
     );
-    let orig = ab.as_ref().and_then(|(n, _, _)| super::tune::value(n));
+    if let Some(dir) = &save_to {
+        match save(dir, &frame, &before, &bufs_rec) {
+            Ok(text) => crate::info!("replay: frame kept in {}: {text}", dir.display()),
+            Err(e) => crate::warn!("replay: the frame was not kept in {}: {e}", dir.display()),
+        }
+    }
+    let runs = iterate(&frame, &before, &bufs_rec, iterations, ab.as_ref(), timeline);
+    // The title's view as at the hold.
+    write_back(&bufs_end);
+    write_back(&end);
+    to_queues(Ctl::Restore(1));
+    wait_idle(QUIET);
+    report_waits();
+    summary(&runs, ab.as_ref().map(|x| x.0.as_str()));
+}
+
+/// The frame's iterations (step 3), from its start's state each: the runs. A switch alternated
+/// gets its value of before back.
+fn iterate(frame: &[(u32, Vec<(u64, u32)>, Vec<Vec<u8>>)], before: &[(u64, Vec<u8>)], bufs_rec: &[(u64, Vec<u8>)], iterations: u32, ab: Option<&(String, u64, u64)>, timeline: u32) -> Vec<Run> {
+    let orig = ab.and_then(|(n, _, _)| super::tune::value(n));
     FORCED.lock().clear();
     CPU_PASSED.lock().clear();
     *RESTORED.lock() = Some(before.iter().flat_map(|(a, b)| (*a & !7..*a + b.len() as u64).step_by(8)).collect());
@@ -462,13 +481,13 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     super::shaders::prep_memo_clear();
     REPLAYING.store(true, Ordering::SeqCst);
     for i in 0..iterations {
-        let value = ab.as_ref().map(|(name, a, b)| {
+        let value = ab.map(|(name, a, b)| {
             let v = if i % 2 == 0 { *a } else { *b };
             super::tune::set(name, v);
             v
         });
-        write_back(&bufs_rec);
-        write_back(&before);
+        write_back(bufs_rec);
+        write_back(before);
         to_queues(Ctl::Restore(0));
         if timeline > 0 && i == iterations - timeline {
             if let Err(e) = super::timeline::start(timeline) {
@@ -476,7 +495,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
             }
         }
         let s0 = sample();
-        for (q, bufs, _) in &frame {
+        for (q, bufs, _) in frame {
             super::enqueue(*q, bufs.clone(), None);
         }
         let done = quiesce(Duration::from_secs(60));
@@ -501,7 +520,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         crate::info!(
             "replay {}/{iterations}{}: {:.1} ms; thread CPU ms {} (all {:.1}; {:.2} us per command); {draws} draws, {dispatches} dispatches, {} packets{}{}",
             i + 1,
-            value.map(|v| format!(" ({}={v})", ab.as_ref().unwrap().0)).unwrap_or_default(),
+            value.map(|v| format!(" ({}={v})", ab.unwrap().0)).unwrap_or_default(),
             r.wall_ms,
             kinds.join(", "),
             r.cpu_all(),
@@ -513,14 +532,14 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         runs.push(r);
     }
     REPLAYING.store(false, Ordering::SeqCst);
-    // The title's view as at the hold.
-    write_back(&bufs_end);
-    write_back(&end);
-    to_queues(Ctl::Restore(1));
-    wait_idle(QUIET);
-    if let (Some((name, _, _)), Some(v)) = (&ab, orig) {
+    if let (Some((name, _, _)), Some(v)) = (ab, orig) {
         super::tune::set(name, v);
     }
+    runs
+}
+
+/// The waits the iterations forced or passed (listed once).
+fn report_waits() {
     for (at, what) in FORCED.lock().iter() {
         crate::info!("replay: forced wait at packet {at:#x}: {what}");
     }
@@ -529,7 +548,6 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         crate::info!("replay: waits passed on labels no CP write of the frame targets: {}", cpu.join(", "));
     }
     *RESTORED.lock() = None;
-    summary(&runs, ab.as_ref().map(|x| x.0.as_str()));
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -582,4 +600,340 @@ fn summary(runs: &[Run], name: Option<&str>) {
             if a.3 > 0.0 { format!(", GPU in batches {:.3}", b.3 / a.3) } else { String::new() }
         );
     }
+}
+
+// ---- a frame kept on disk ----------------------------------------------------------------
+//
+// `replay <n> save=<dir>` keeps the recorded frame in <dir>; `--replay-frame <dir>` replays it
+// in a process that runs no title (the native ARM build's front end against the x86 one's, on
+// the same frame). Kept: each queue's register state at the frame's start, the frame's
+// submissions with their command buffers' contents at submission, the CP-written locations'
+// contents at the start, the guest memory map (direct memory blocks and mappings) and the
+// contents of all CPU-readable guest memory as at the hold after the frame (the GPU-only memory
+// the frame reads before writing it is not kept: counted). Little-endian files, one per part.
+
+/// Register states handed over by the queues (`Ctl::Publish`) or to them (`Ctl::Adopt`).
+static STATES: Mutex<Vec<(u32, Option<super::cp::ChunkState>)>> = Mutex::new(Vec::new());
+
+pub(super) fn published(queue: u32, s: Option<super::cp::ChunkState>) {
+    STATES.lock().push((queue, s));
+}
+
+pub(super) fn adopted(queue: u32) -> Option<super::cp::ChunkState> {
+    STATES.lock().iter().find(|x| x.0 == queue).and_then(|x| x.1.clone())
+}
+
+const MAGIC: &[u8; 8] = b"PS5FRM01";
+/// Memory is kept in chunks of this size, all-zero ones left out.
+const CHUNK: u64 = 64 << 10;
+
+struct Out(std::io::BufWriter<std::fs::File>);
+
+impl Out {
+    fn create(dir: &std::path::Path, name: &str) -> Result<Out, String> {
+        let f = std::fs::File::create(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        let mut o = Out(std::io::BufWriter::with_capacity(1 << 20, f));
+        o.bytes(MAGIC)?;
+        Ok(o)
+    }
+    fn bytes(&mut self, b: &[u8]) -> Result<(), String> {
+        std::io::Write::write_all(&mut self.0, b).map_err(|e| e.to_string())
+    }
+    fn u32(&mut self, v: u32) -> Result<(), String> {
+        self.bytes(&v.to_le_bytes())
+    }
+    fn u64(&mut self, v: u64) -> Result<(), String> {
+        self.bytes(&v.to_le_bytes())
+    }
+    fn blob(&mut self, b: &[u8]) -> Result<(), String> {
+        self.u64(b.len() as u64)?;
+        self.bytes(b)
+    }
+    fn done(mut self) -> Result<(), String> {
+        std::io::Write::flush(&mut self.0).map_err(|e| e.to_string())
+    }
+}
+
+struct In {
+    b: Vec<u8>,
+    i: usize,
+}
+
+impl In {
+    fn open(dir: &std::path::Path, name: &str) -> Result<In, String> {
+        let b = std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        if b.get(..8) != Some(&MAGIC[..]) {
+            return Err(format!("{name}: not a kept frame (or another version)"));
+        }
+        Ok(In { b, i: 8 })
+    }
+    fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        let s = self.b.get(self.i..self.i + n).ok_or("a kept frame's file ends early")?;
+        self.i += n;
+        Ok(s)
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn blob(&mut self) -> Result<Vec<u8>, String> {
+        let n = self.u64()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn at_end(&self) -> bool {
+        self.i >= self.b.len()
+    }
+}
+
+fn kind_code(k: crate::mem::VmaKind) -> u32 {
+    use crate::mem::VmaKind::*;
+    match k {
+        Reserved => 0,
+        Direct => 1,
+        Flexible => 2,
+        Module => 3,
+        Internal => 4,
+    }
+}
+
+fn kind_of(c: u32) -> crate::mem::VmaKind {
+    use crate::mem::VmaKind::*;
+    match c {
+        1 => Direct,
+        2 => Flexible,
+        3 => Module,
+        4 => Internal,
+        _ => Reserved,
+    }
+}
+
+/// Keeps the recorded frame in `dir` (the title held, the queues idle): a summary.
+fn save(dir: &std::path::Path, frame: &[(u32, Vec<(u64, u32)>, Vec<Vec<u8>>)], before: &[(u64, Vec<u8>)], bufs_rec: &[(u64, Vec<u8>)]) -> Result<String, String> {
+    let t0 = Instant::now();
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // Register states at the frame's start (slot 0).
+    STATES.lock().clear();
+    to_queues(Ctl::Publish(0));
+    if !wait_idle(QUIET) {
+        return Err("the queues did not hand over their register states".into());
+    }
+    let mut o = Out::create(dir, "states.bin")?;
+    for (q, s) in STATES.lock().iter() {
+        let w = s.as_ref().map(|s| s.to_words()).unwrap_or_default();
+        o.u32(*q)?;
+        o.u32(w.len() as u32)?;
+        for v in w {
+            o.u32(v)?;
+        }
+    }
+    o.done()?;
+    let mut o = Out::create(dir, "frame.bin")?;
+    for (q, bufs, copies) in frame {
+        o.u32(*q)?;
+        o.u32(bufs.len() as u32)?;
+        for (&(a, n), c) in bufs.iter().zip(copies) {
+            o.u64(a)?;
+            o.u32(n)?;
+            o.blob(c)?;
+        }
+    }
+    o.done()?;
+    let mut o = Out::create(dir, "before.bin")?;
+    for (a, b) in before {
+        o.u64(*a)?;
+        o.blob(b)?;
+    }
+    o.done()?;
+    let (vmas, dmem) = {
+        let m = crate::mem::MEM.lock();
+        (m.vmas.values().cloned().collect::<Vec<_>>(), m.dmem.iter().map(|(s, b)| (*s, b.size, b.mtype)).collect::<Vec<_>>())
+    };
+    let mut o = Out::create(dir, "map.bin")?;
+    o.u32(dmem.len() as u32)?;
+    for (s, n, t) in &dmem {
+        o.u64(*s)?;
+        o.u64(*n)?;
+        o.u32(*t as u32)?;
+    }
+    for v in &vmas {
+        o.u64(v.start)?;
+        o.u64(v.size)?;
+        o.u32(kind_code(v.kind))?;
+        o.u32(v.prot)?;
+        o.u64(v.phys)?;
+        o.u32(v.mtype as u32)?;
+        o.blob(v.name.as_bytes())?;
+    }
+    o.done()?;
+    // Contents: CPU-readable runs of every mapping, non-zero chunks.
+    let mut o = Out::create(dir, "memory.bin")?;
+    let (mut kept, mut zero, mut unreadable) = (0u64, 0u64, 0u64);
+    for v in vmas.iter().filter(|v| v.kind != crate::mem::VmaKind::Reserved) {
+        let mut a = v.start;
+        while a < v.end() {
+            let Some((_, hi)) = crate::mem::readable_span(a) else {
+                let next = (a + crate::mem::PAGE).min(v.end());
+                unreadable += next - a;
+                a = next;
+                continue;
+            };
+            let e = hi.min(v.end());
+            while a < e {
+                let n = (CHUNK - a % CHUNK).min(e - a);
+                let b = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+                if b.iter().all(|&x| x == 0) {
+                    zero += n;
+                } else {
+                    o.u64(a)?;
+                    o.blob(b)?;
+                    kept += n;
+                }
+                a += n;
+            }
+        }
+    }
+    o.done()?;
+    let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
+    let mut t = std::fs::File::create(dir.join("frame.txt")).map_err(|e| e.to_string())?;
+    let text = format!(
+        "flip {}, {} submissions, {} locations restored, {} queue states, {} mappings, {} direct memory blocks; memory kept {:.2} GiB, all-zero {:.2} GiB, not CPU-readable {:.2} GiB (not kept); command buffers {} KiB; {:.1} s",
+        super::FRAMES.load(Ordering::Relaxed),
+        frame.len(),
+        before.len(),
+        STATES.lock().len(),
+        vmas.len(),
+        dmem.len(),
+        gib(kept),
+        gib(zero),
+        gib(unreadable),
+        bufs_rec.iter().map(|b| b.1.len()).sum::<usize>() >> 10,
+        t0.elapsed().as_secs_f64()
+    );
+    std::io::Write::write_all(&mut t, text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
+/// `--replay-frame <dir>`: replays a kept frame `DS_REPLAY_ITERATIONS` times (default 60) in
+/// this process, which runs no title: the exit code.
+pub fn from_disk(dir: &std::path::Path) -> i32 {
+    match load_and_run(dir) {
+        Ok(()) => 0,
+        Err(e) => {
+            crate::error!("replay-frame: {e}");
+            1
+        }
+    }
+}
+
+fn load_and_run(dir: &std::path::Path) -> Result<(), String> {
+    use crate::mem::{MEM, PAGE, PROT_CPU_READ, PROT_CPU_WRITE};
+    if !super::exec::enabled() {
+        return Err("GPU execution is off".into());
+    }
+    let iterations = std::env::var("DS_REPLAY_ITERATIONS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=2000).contains(n)).unwrap_or(60);
+    let t0 = Instant::now();
+    // The memory map: direct memory blocks at their offsets, then the mappings, writable while
+    // their contents are put back.
+    let mut r = In::open(dir, "map.bin")?;
+    let mut failed: Vec<String> = Vec::new();
+    {
+        let mut m = MEM.lock();
+        for _ in 0..r.u32()? {
+            let (s, n, t) = (r.u64()?, r.u64()?, r.u32()? as i32);
+            if m.dmem_allocate(s, s + n, n, PAGE, t) != Some(s) {
+                failed.push(format!("direct memory {s:#x}+{n:#x}"));
+            }
+        }
+    }
+    let mut mapped: Vec<(u64, u64, u32)> = Vec::new();
+    while !r.at_end() {
+        let (start, size, kind, prot, phys, mtype) = (r.u64()?, r.u64()?, kind_of(r.u32()?), r.u32()?, r.u64()?, r.u32()? as i32);
+        let name = String::from_utf8_lossy(&r.blob()?).into_owned();
+        if kind == crate::mem::VmaKind::Reserved {
+            continue;
+        }
+        // (Modules and runtime-owned memory as flexible memory: nothing runs from them here.)
+        let k = if kind == crate::mem::VmaKind::Direct { kind } else { crate::mem::VmaKind::Flexible };
+        match MEM.lock().map(start, size, k, prot | PROT_CPU_READ | PROT_CPU_WRITE, phys, mtype, &name) {
+            Ok(_) => mapped.push((start, size, prot)),
+            Err(e) => failed.push(format!("{start:#x}+{size:#x} {name} ({e:?})")),
+        }
+    }
+    let mut r = In::open(dir, "memory.bin")?;
+    let (mut put, mut lost) = (0u64, 0u64);
+    while !r.at_end() {
+        let a = r.u64()?;
+        let b = r.blob()?;
+        let inside = mapped.iter().any(|&(s, n, _)| a >= s && a + b.len() as u64 <= s + n);
+        if inside {
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), a as *mut u8, b.len()) };
+            put += b.len() as u64;
+        } else {
+            lost += b.len() as u64;
+        }
+    }
+    for &(s, n, prot) in &mapped {
+        if prot & (PROT_CPU_READ | PROT_CPU_WRITE) != PROT_CPU_READ | PROT_CPU_WRITE {
+            let _ = MEM.lock().protect(s, s + n, prot);
+        }
+    }
+    let mut r = In::open(dir, "before.bin")?;
+    let mut before = Vec::new();
+    while !r.at_end() {
+        before.push((r.u64()?, r.blob()?));
+    }
+    let mut r = In::open(dir, "frame.bin")?;
+    let mut frame = Vec::new();
+    while !r.at_end() {
+        let q = r.u32()?;
+        let n = r.u32()? as usize;
+        let (mut bufs, mut copies) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for _ in 0..n {
+            bufs.push((r.u64()?, r.u32()?));
+            copies.push(r.blob()?);
+        }
+        frame.push((q, bufs, copies));
+    }
+    let mut r = In::open(dir, "states.bin")?;
+    let mut states = Vec::new();
+    while !r.at_end() {
+        let q = r.u32()?;
+        let n = r.u32()? as usize;
+        let w: Vec<u32> = (0..n).map(|_| r.u32()).collect::<Result<_, _>>()?;
+        states.push((q, if w.is_empty() { None } else { Some(super::cp::ChunkState::from_words(&w).ok_or("a queue's register state is cut short")?) }));
+    }
+    let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
+    crate::info!(
+        "replay-frame: {} read in {:.1} s: {} submissions, {} mappings ({} not made), memory {:.2} GiB put back, {:.2} GiB outside the mappings made",
+        dir.display(),
+        t0.elapsed().as_secs_f64(),
+        frame.len(),
+        mapped.len(),
+        failed.len(),
+        gib(put),
+        gib(lost)
+    );
+    for f in failed.iter().take(16) {
+        crate::warn!("replay-frame: not made: {f}");
+    }
+    // Each queue of the frame adopts its state into slot 0 (the queues start here).
+    *STATES.lock() = states;
+    let ids: Vec<u32> = STATES.lock().iter().map(|x| x.0).collect();
+    for q in ids {
+        super::enqueue(q, Vec::new(), Some(Ctl::Adopt(0)));
+    }
+    if !wait_idle(QUIET) {
+        return Err("the queues did not take their register states".into());
+    }
+    let bufs_rec = buffers(&frame, false);
+    crate::info!("replay-frame: {iterations} iteration(s)");
+    let runs = iterate(&frame, &before, &bufs_rec, iterations, None, 0);
+    report_waits();
+    summary(&runs, None);
+    if runs.len() < iterations as usize {
+        return Err(format!("{} of {iterations} iterations completed", runs.len()));
+    }
+    Ok(())
 }

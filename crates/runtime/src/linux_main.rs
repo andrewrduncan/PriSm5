@@ -88,6 +88,8 @@ fn run() -> Result<(), String> {
     let mut precompile = None;
     let mut compile_bench: Option<Vec<String>> = None;
     let mut run_dispatch: Option<PathBuf> = None;
+    // `--replay-frame <dir>`: a frame kept by `replay <n> save=<dir>` replayed with no title.
+    let mut replay_frame: Option<PathBuf> = None;
     let mut conformance = false;
     let mut prepare = None;
     let mut prepare_seconds = None;
@@ -114,6 +116,7 @@ fn run() -> Result<(), String> {
             }
             Some("--conformance") => conformance = true,
             Some("--run-dispatch") => run_dispatch = Some(PathBuf::from(args.next().ok_or("--run-dispatch needs a request directory")?)),
+            Some("--replay-frame") => replay_frame = Some(PathBuf::from(args.next().ok_or("--replay-frame needs a kept frame's directory")?)),
             Some("--prepare-shaders") => prepare = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())).filter(|&n| n > 0 && n <= 64).ok_or("--prepare-shaders needs 1..64 compiler threads")?),
             Some("--prepare-seconds") => prepare_seconds = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u64>().ok())).filter(|&n| n > 0 && n <= 86400).ok_or("--prepare-seconds needs 1..86400")?),
             Some("--prepare-play") => prepare_stage = Some(args.next().and_then(|s| s.to_str().and_then(prepplay::Stage::parse)).ok_or("--prepare-play needs newgame or tour")?),
@@ -194,8 +197,8 @@ fn run() -> Result<(), String> {
     if audio_check { audio::smoke_test()?; println!("SDL audio silence queue consumed"); return Ok(()); }
     if precompile.is_some() && (headless || load_only || relay) { return Err("--precompile-all requires the GPU and cannot be combined with --headless, --load-only or --relay-newgame".into()); }
     if compile_bench.is_some() && (headless || load_only || relay || precompile.is_some()) { return Err("--compile-bench requires the GPU and runs alone".into()); }
-    if (run_dispatch.is_some() || conformance) && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some()) { return Err("--run-dispatch and --conformance require the GPU and run alone".into()); }
-    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance { offscreen = true; }
+    if (run_dispatch.is_some() || conformance || replay_frame.is_some()) && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some()) { return Err("--run-dispatch, --conformance and --replay-frame require the GPU and run alone".into()); }
+    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || replay_frame.is_some() { offscreen = true; }
     if offscreen && headless { return Err("--offscreen and --headless are mutually exclusive".into()); }
     if offscreen { unsafe { std::env::set_var("DS_LINUX_HIDDEN", "1"); } }
     if relay {
@@ -356,6 +359,9 @@ fn run() -> Result<(), String> {
     }
     if conformance {
         shutdown(gpu::rundispatch::conformance());
+    }
+    if let Some(dir) = &replay_frame {
+        shutdown(gpu::replay::from_disk(dir));
     }
     if let Some(threads) = precompile {
         gpu::pcache::background_process();

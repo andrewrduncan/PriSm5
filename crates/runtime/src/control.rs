@@ -646,15 +646,23 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
             }
             "replay" => {
-                // `replay <iterations> [<switch> <a> <b>] [timeline=<k>]`: one
+                // `replay <iterations> [<switch> <a> <b>] [timeline=<k>] [save=<dir>]`: one
                 // frame of the title replayed through the GPU front end with
                 // the title held, optionally alternating a `tune` switch, and
                 // the timeline of the last k iterations (`gpu::replay`).
                 let n = parts.next().and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=200).contains(n));
                 let mut rest: Vec<&str> = parts.by_ref().collect();
                 let mut timeline = 0u32;
-                if let Some(k) = rest.last().and_then(|t| t.strip_prefix("timeline=")).and_then(|k| k.parse().ok()) {
-                    timeline = k;
+                // (`save=<dir>`: the recorded frame kept there, for `--replay-frame`.)
+                let mut save = None;
+                while let Some(&t) = rest.last() {
+                    if let Some(k) = t.strip_prefix("timeline=").and_then(|k| k.parse().ok()) {
+                        timeline = k;
+                    } else if let Some(d) = t.strip_prefix("save=").filter(|d| !d.is_empty()) {
+                        save = Some(std::path::PathBuf::from(d));
+                    } else {
+                        break;
+                    }
                     rest.pop();
                 }
                 let ab = match rest.as_slice() {
@@ -666,8 +674,8 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     _ => Err(()),
                 };
                 match (n, ab) {
-                    (Some(n), Ok(ab)) => gpu::replay::start(n, ab, timeline),
-                    _ => Err("usage: replay <iterations 1-200> [<switch> <a> <b>] [timeline=<k>]".into()),
+                    (Some(n), Ok(ab)) => gpu::replay::start(n, ab, timeline, save),
+                    _ => Err("usage: replay <iterations 1-200> [<switch> <a> <b>] [timeline=<k>] [save=<dir>]".into()),
                 }
             }
             "timeline" => {

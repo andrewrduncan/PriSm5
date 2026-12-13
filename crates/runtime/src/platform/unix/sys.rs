@@ -478,6 +478,36 @@ pub unsafe fn gregs<'a>(uc: *const libc::ucontext_t) -> &'a mut [i64] {
     }
 }
 
+/// A signal context's instruction pointer, stack pointer, frame pointer and four registers kept
+/// in fault reports (x86-64: rbx, rsi, rdi, rsp; ARM: x0-x2, sp): what the fault path and the
+/// hang sampler read in either build (`gregs`, x86-64 indexed, is the title code's).
+#[derive(Clone, Copy)]
+pub struct ContextRegs {
+    pub pc: u64,
+    pub sp: u64,
+    pub fp: u64,
+    pub pointers: [u64; 4],
+}
+
+#[inline]
+pub unsafe fn context_regs(uc: *const libc::ucontext_t) -> ContextRegs {
+    #[cfg(any(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let g = unsafe { gregs(uc) };
+        ContextRegs {
+            pc: g[REG_RIP] as u64,
+            sp: g[REG_RSP] as u64,
+            fp: g[REG_RBP] as u64,
+            pointers: [REG_RBX, REG_RSI, REG_RDI, REG_RSP].map(|r| g[r] as u64),
+        }
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "x86_64")))]
+    {
+        let ss = unsafe { &(*(*uc).uc_mcontext).__ss };
+        ContextRegs { pc: ss.__pc, sp: ss.__sp, fp: ss.__fp, pointers: [ss.__x[0], ss.__x[1], ss.__x[2], ss.__sp] }
+    }
+}
+
 /// The page-fault error code of a SIGSEGV/SIGBUS context (bit 1: a write; 16/32/64: an
 /// instruction fetch, protection keys, shadow stack).
 #[inline]
@@ -503,4 +533,109 @@ pub unsafe fn page_error(uc: *const libc::ucontext_t) -> u64 {
 #[inline]
 pub fn is_access_fault(signal: i32) -> bool {
     signal == libc::SIGSEGV || (cfg!(target_os = "macos") && signal == libc::SIGBUS)
+}
+
+/// CPU time (user and system) in nanoseconds of this process's thread `tid` (`gettid`'s id), for
+/// per-thread accounting (`gpu::threadcpu`). Linux: the thread's CPU clock; macOS: the Mach
+/// thread's times (microsecond resolution), its port found by thread id (kept). Not for signal
+/// handlers: takes a lock on macOS.
+pub fn thread_cpu_ns(tid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        // MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED): a per-thread clock id.
+        let clock = ((!(tid as i32)) << 3) | 6;
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        (unsafe { libc::clock_gettime(clock as libc::clockid_t, &mut ts) } == 0).then(|| ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mach_threads::cpu_ns(tid)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mach_threads {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+
+    type Port = u32;
+    const THREAD_BASIC_INFO: i32 = 3;
+    const THREAD_IDENTIFIER_INFO: i32 = 4;
+    #[repr(C)]
+    #[derive(Default)]
+    struct TimeValue {
+        seconds: i32,
+        microseconds: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicInfo {
+        user_time: TimeValue,
+        system_time: TimeValue,
+        cpu_usage: i32,
+        policy: i32,
+        run_state: i32,
+        flags: i32,
+        suspend_count: i32,
+        sleep_time: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct IdentifierInfo {
+        thread_id: u64,
+        thread_handle: u64,
+        dispatch_qaddr: u64,
+    }
+    unsafe extern "C" {
+        static mach_task_self_: Port;
+        fn task_threads(task: Port, list: *mut *mut Port, count: *mut u32) -> i32;
+        fn thread_info(thread: Port, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+        fn mach_port_deallocate(task: Port, name: Port) -> i32;
+        fn vm_deallocate(task: Port, address: usize, size: usize) -> i32;
+    }
+
+    /// Ports by (truncated) thread id, and when the threads were last enumerated (an id not
+    /// found, a thread gone, enumerates again at most once a second).
+    static PORTS: Mutex<Option<(HashMap<u32, Port>, Option<std::time::Instant>)>> = Mutex::new(None);
+
+    fn info<T: Default>(port: Port, flavor: i32) -> Option<T> {
+        let mut v = T::default();
+        let mut n = (std::mem::size_of::<T>() / 4) as u32;
+        (unsafe { thread_info(port, flavor, &mut v as *mut T as *mut i32, &mut n) } == 0).then_some(v)
+    }
+
+    /// Enumerates the task's threads, keeping the port of each new one.
+    fn refresh(map: &mut HashMap<u32, Port>) {
+        let (mut list, mut count) = (std::ptr::null_mut(), 0u32);
+        let task = unsafe { mach_task_self_ };
+        if unsafe { task_threads(task, &mut list, &mut count) } != 0 {
+            return;
+        }
+        let ports = unsafe { std::slice::from_raw_parts(list, count as usize) };
+        for &p in ports {
+            let id = info::<IdentifierInfo>(p, THREAD_IDENTIFIER_INFO).map(|i| i.thread_id as u32);
+            match id {
+                Some(id) if !map.contains_key(&id) => {
+                    map.insert(id, p);
+                }
+                // (A port already kept or a thread gone: this send right is not needed.)
+                _ => unsafe {
+                    mach_port_deallocate(task, p);
+                },
+            }
+        }
+        unsafe { vm_deallocate(task, list as usize, count as usize * std::mem::size_of::<Port>()) };
+    }
+
+    pub fn cpu_ns(tid: u32) -> Option<u64> {
+        let mut g = PORTS.lock();
+        let (map, last) = g.get_or_insert_with(|| (HashMap::new(), None));
+        if !map.contains_key(&tid) && last.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+            refresh(map);
+            *last = Some(std::time::Instant::now());
+        }
+        let b = info::<BasicInfo>(*map.get(&tid)?, THREAD_BASIC_INFO)?;
+        let us = |t: &TimeValue| t.seconds as u64 * 1_000_000 + t.microseconds as u64;
+        Some((us(&b.user_time) + us(&b.system_time)) * 1000)
+    }
 }

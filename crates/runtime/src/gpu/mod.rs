@@ -2409,6 +2409,12 @@ pub(crate) enum Ctl {
     Save(usize),
     /// Restores the register state kept in that slot.
     Restore(usize),
+    /// Hands the state kept in that slot to the replay (`replay::published`: a frame kept on
+    /// disk).
+    Publish(usize),
+    /// Keeps the replay's state for this queue in that slot (`replay::adopted`: a frame read
+    /// from disk).
+    Adopt(usize),
 }
 
 /// Queues work for a queue's command processor outside the title's
@@ -2965,6 +2971,8 @@ fn worker(q: &'static Queue, name: &str) {
                         cp.set_chunk_state(s);
                     }
                 }
+                Ctl::Publish(k) => replay::published(q.id, saved[k].clone()),
+                Ctl::Adopt(k) => saved[k] = replay::adopted(q.id),
             }
             let _g = q.pending.lock();
             q.done.fetch_add(1, Ordering::SeqCst);

@@ -18,8 +18,15 @@ pub const KINDS: [&str; 8] = ["gfx", "acb", "par", "prep", "submit", "complete",
 
 /// Thread handles by host thread id, kept open (the threads live as long as
 /// the process).
+#[cfg(not(unix))]
 static HANDLES: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
 
+#[cfg(unix)]
+fn thread_cycles(tid: u32) -> Option<u64> {
+    // (Unix: the thread's CPU time, in time-stamp counter cycles like Windows's count.)
+    crate::platform::sys::thread_cpu_ns(tid).map(|ns| (ns as f64 * tsc_hz() / 1e9) as u64)
+}
+#[cfg(not(unix))]
 fn thread_cycles(tid: u32) -> Option<u64> {
     use crate::platform::os::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
     use crate::platform::os::Win32::System::WindowsProgramming::QueryThreadCycleTime;

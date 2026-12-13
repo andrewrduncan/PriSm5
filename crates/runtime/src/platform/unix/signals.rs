@@ -95,7 +95,7 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
         // An armed page (`hosted`, Linux page arming): a data access (an armed page never
         // touched yet faults as not present, so the present bit is not asked for).
         if error & (16 | 32 | 64) == 0
-            && crate::hosted::linux_fault(unsafe { (*info).si_addr() } as u64, error & 2 != 0, unsafe { crate::platform::sys::gregs(uc)[crate::platform::sys::REG_RIP] } as u64)
+            && crate::hosted::linux_fault(unsafe { (*info).si_addr() } as u64, error & 2 != 0, unsafe { crate::platform::sys::context_regs(uc) }.pc)
         {
             unsafe {
                 *errno = saved_errno;
@@ -139,8 +139,7 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
     line.text(b"FATAL Linux signal ");
     line.hex(signal as u64);
     let uc = unsafe { &*(context as *const libc::ucontext_t) };
-    let g = unsafe { crate::platform::sys::gregs(uc) };
-    let rip = g[crate::platform::sys::REG_RIP as usize] as u64;
+    let rip = unsafe { crate::platform::sys::context_regs(uc) }.pc;
     line.text(b" rip=");
     line.hex(rip);
     if let Some(mods) = MODULES.get() {
@@ -178,6 +177,16 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
     line.hex(unsafe { (*info).si_addr() } as u64);
     line.text(b" code=");
     line.hex(unsafe { (*info).si_code } as u64);
+    let regs = unsafe { crate::platform::sys::context_regs(uc) };
+    // (ARM build: no title code; the host registers a report needs.)
+    #[cfg(not(any(target_os = "linux", target_arch = "x86_64")))]
+    for (name, v) in [(b"\nsp=".as_slice(), regs.sp), (b" fp=", regs.fp), (b" x0=", regs.pointers[0]), (b" x1=", regs.pointers[1]), (b" x2=", regs.pointers[2])] {
+        line.text(name);
+        line.hex(v);
+    }
+    #[cfg(any(target_os = "linux", target_arch = "x86_64"))]
+    let g = unsafe { crate::platform::sys::gregs(uc) };
+    #[cfg(any(target_os = "linux", target_arch = "x86_64"))]
     for (name, reg) in [
         (b"\nrsp=".as_slice(), crate::platform::sys::REG_RSP),
         (b" rbp=", crate::platform::sys::REG_RBP),
@@ -204,7 +213,7 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
     line.hex(unsafe { crate::platform::sys::page_error(uc) });
     line.text(b"\nstack words (rsp):");
     let mut words = [0u64; 24];
-    let n = unsafe { crate::platform::sys::read_memory(g[crate::platform::sys::REG_RSP] as u64, words.as_mut_ptr().cast(), std::mem::size_of_val(&words)) };
+    let n = unsafe { crate::platform::sys::read_memory(regs.sp, words.as_mut_ptr().cast(), std::mem::size_of_val(&words)) };
     for word in words.iter().take(n.max(0) as usize / 8) {
         line.text(b" ");
         line.hex(*word);
@@ -239,7 +248,7 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
         if fd >= 0 {
             line.write(fd);
         }
-        report::fatal(rip, g[crate::platform::sys::REG_RSI as usize] as u64, &words[..n.max(0) as usize / 8], fd);
+        report::fatal(rip, regs.pointers[1], &words[..n.max(0) as usize / 8], fd);
         libc::_exit(128 + signal);
     }
 }
@@ -523,8 +532,8 @@ struct Request {
 
 // Only raw syscalls, fixed stack storage and lock-free atomics run in signal context.
 unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool {
-    let registers = unsafe { crate::platform::sys::gregs(context) };
-    let rip = registers[crate::platform::sys::REG_RIP as usize] as u64;
+    let registers = unsafe { crate::platform::sys::context_regs(context) };
+    let rip = registers.pc;
     let fd = REQUEST_FD.load(Ordering::Acquire);
     if fd < 0
         || unsafe { (crate::platform::sys::gettid() as i64) } as i32 == SERVICE_TID.load(Ordering::Relaxed)
@@ -535,8 +544,7 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
         address,
         write,
         rip,
-        pointers: [crate::platform::sys::REG_RBX, crate::platform::sys::REG_RSI, crate::platform::sys::REG_RDI, crate::platform::sys::REG_RSP]
-            .map(|r| registers[r as usize] as u64),
+        pointers: registers.pointers,
         done: AtomicI32::new(0),
     };
     let pointer = &request as *const Request as usize;

@@ -31,15 +31,15 @@ unsafe fn read(at: u64, words: &mut [u64]) -> usize {
 }
 // Called only with the kernel-supplied machine context on the interrupted thread.
 unsafe fn capture(s: &Sample, context: *mut libc::c_void, stack_only: bool, read_words: impl Fn(u64, &mut [u64]) -> usize) {
-    let g = unsafe { crate::platform::sys::gregs(context as *const libc::ucontext_t) };
-    for (v, r) in s.registers.iter().zip([crate::platform::sys::REG_RIP, crate::platform::sys::REG_RSP, crate::platform::sys::REG_RBP]) {
-        v.store(g[r as usize] as u64, Relaxed);
+    let g = unsafe { crate::platform::sys::context_regs(context as *const libc::ucontext_t) };
+    for (v, r) in s.registers.iter().zip([g.pc, g.sp, g.fp]) {
+        v.store(r, Relaxed);
     }
     let mut words = [0; 64];
-    let sp = g[crate::platform::sys::REG_RSP as usize] as u64;
+    let sp = g.sp;
     let n = read_words(sp, &mut words);
     for (v, w) in s.stack.iter().zip(&words[..n]) { v.store(*w, Relaxed); }
-    let mut bp = g[crate::platform::sys::REG_RBP as usize] as u64;
+    let mut bp = g.fp;
     for v in &s.returns {
         let mut pair = [0; 2];
         if stack_only && (bp < sp || bp - sp > 16 * 1024 * 1024 || bp % 8 != 0) { break; }
