@@ -18,8 +18,24 @@ pub const KINDS: [&str; 8] = ["gfx", "acb", "par", "prep", "submit", "complete",
 
 /// Thread handles by host thread id, kept open (the threads live as long as
 /// the process).
+#[cfg(not(target_os = "linux"))]
 static HANDLES: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
 
+/// Linux: the thread's CPU clock (another thread's of this process, by its id: the kernel's
+/// per-thread scheduler clock id, `(~tid << 3) | 6`), in time-stamp counter cycles like
+/// Windows's count. (Through the Windows calls' stand-ins every thread read 0.)
+#[cfg(target_os = "linux")]
+fn thread_cycles(tid: u32) -> Option<u64> {
+    let clock = ((!(tid as libc::clockid_t)) << 3) | 6;
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+        return None;
+    }
+    let ns = ts.tv_sec as f64 * 1e9 + ts.tv_nsec as f64;
+    Some((ns * tsc_hz() / 1e9) as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn thread_cycles(tid: u32) -> Option<u64> {
     use crate::platform::os::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
     use crate::platform::os::Win32::System::WindowsProgramming::QueryThreadCycleTime;
