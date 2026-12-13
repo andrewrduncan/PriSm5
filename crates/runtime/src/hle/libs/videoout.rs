@@ -38,7 +38,7 @@ const RANGE_SDR: u32 = 1;
 const RANGE_HDR: u32 = 2;
 
 /// The dynamic range reported to the title: HDR while the window's monitor is in Windows' HDR
-/// mode (checked at most every 2 s), else SDR; `DS_HDR_STATUS=<n>` reports `n` (tests).
+/// mode, or (Linux) while the compositor drives the screen in HDR (checked at most every 2 s), else SDR; `DS_HDR_STATUS=<n>` reports `n` (tests).
 pub fn dynamic_range() -> u32 {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     static FORCED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -53,7 +53,13 @@ pub fn dynamic_range() -> u32 {
     if at == 0 || now.saturating_sub(at) >= 2000 {
         CHECKED_MS.store(now.max(1), Ordering::Relaxed);
         let monitor = crate::gpu::window::current_monitor();
-        let hdr = crate::pcsettings::hdr_allowed() && monitor.as_ref().and_then(|(_, dev)| crate::display::hdr_now(dev)).is_some();
+        // (Where no monitor query says, Linux: the compositor drives the screen in HDR and the
+        // window's surface offers HDR10, `display::os_hdr_by_surface`.)
+        let os_hdr = match monitor.as_ref() {
+            Some((_, dev)) => crate::display::hdr_now(dev).is_some(),
+            None => crate::display::os_hdr_by_surface(),
+        };
+        let hdr = crate::pcsettings::hdr_allowed() && os_hdr;
         let v = if hdr { RANGE_HDR } else { RANGE_SDR };
         // The monitor's signal as Windows drives it, logged when it changes (a washed-out
         // picture can be a YCbCr or limited signal the driver chose for a mode).

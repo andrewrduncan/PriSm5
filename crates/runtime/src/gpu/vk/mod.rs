@@ -451,7 +451,7 @@ fn init_inner() -> Result<(), String> {
         if surface_caps2 {
             exts.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
         }
-        let colorspaces = cfg!(windows) && inst_has(ash::ext::swapchain_colorspace::NAME);
+        let colorspaces = inst_has(ash::ext::swapchain_colorspace::NAME);
         if colorspaces {
             exts.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
         }

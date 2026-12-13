@@ -213,10 +213,18 @@ For scripted or agent-driven runs, `--control <file>` and `--rpc <socket>` take 
 (buttons, sticks, screenshots, counters), and `tools/prism5-mcp` exposes the socket over
 MCP. See [linux-control.md](linux-control.md).
 
+## HDR
+
+The game is told the output is HDR while the compositor drives the screen in HDR (KDE Plasma's
+HDR setting, or SteamOS Gaming Mode with HDR on: the kernel connector's HDR metadata names the
+PQ transfer function) and the game window's Vulkan surface offers HDR10; it then renders its
+own HDR picture, presented through an HDR10 swapchain. The PC tab's HDR Off keeps SDR. The
+check runs every 2 s; a game may read the status only at its start.
+
 ## Unsupported or pending
 
 - Windows graphical launcher and archive-creation UI; use the Linux CLI.
-- DLSS, XeSS, Streamline and FSR **upscaling**, HDR, exclusive display modes and compositor VRR
+- DLSS, XeSS, Streamline and FSR **upscaling**, exclusive display modes and compositor VRR
   control. Native FSR3 **frame generation** is a separate experimental feature.
 - WDDM cross-process VRAM/process accounting. Image eviction still uses Vulkan memory budgets.
 - Windows Sonic, endpoint form-factor detection, Windows priority/power controls, cycle counters,

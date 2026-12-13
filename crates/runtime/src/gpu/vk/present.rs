@@ -556,6 +556,9 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
         }
         let caps = c.surface_i.get_physical_device_surface_capabilities(c.pdev, p.surface).map_err(|e| format!("surface caps: {e}"))?;
         let formats = c.surface_i.get_physical_device_surface_formats(c.pdev, p.surface).map_err(|e| format!("surface formats: {e}"))?;
+        // (The OS's HDR as the surface shows it: reported to the title where no monitor query
+        // says, `display::surface_hdr10`.)
+        crate::display::note_surface_hdr10(c.colorspaces && formats.iter().any(|f| f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT && matches!(f.format, vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32)));
         {
             // (Once: the formats and color spaces the display offers; HDR10's appear while
             // Windows' HDR is on for it.)

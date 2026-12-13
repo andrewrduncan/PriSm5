@@ -19,6 +19,38 @@ use dsconfig::display::registry_mode;
 mod host;
 pub use host::{set_mode, restore, restore_on_exit, hdr_now};
 
+/// Whether the game window's surface offers an HDR10 output (ST 2084 PQ, BT.2020, 10 bits),
+/// which an HDR10 swapchain needs (`os_hdr_by_surface`). Noted at each swapchain's making
+/// (`gpu::vk::present`); read for the output status the title is told (`videoout`).
+static SURFACE_HDR10: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes what the window's surface offers (`SURFACE_HDR10`), logged when it changes.
+pub fn note_surface_hdr10(on: bool) {
+    if SURFACE_HDR10.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        crate::info!("display: the window's surface {} an HDR10 output", if on { "offers" } else { "no longer offers" });
+    }
+}
+
+/// Whether the window's surface offers an HDR10 output (`SURFACE_HDR10`).
+pub fn surface_hdr10() -> bool {
+    SURFACE_HDR10.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The OS's HDR where no monitor query says (Linux): the window's surface offers HDR10 and
+/// the compositor drives a screen in HDR (`host::drm_hdr`). The surface alone does not tell:
+/// KWin's offers HDR10 with HDR off too (it tone-maps), and the title then sent HDR to an SDR
+/// screen.
+pub fn os_hdr_by_surface() -> bool {
+    #[cfg(unix)]
+    {
+        surface_hdr10() && host::drm_hdr() == Some(true)
+    }
+    #[cfg(not(unix))]
+    {
+        surface_hdr10()
+    }
+}
+
 #[derive(Default)]
 struct Choice {
     monitor: String,
