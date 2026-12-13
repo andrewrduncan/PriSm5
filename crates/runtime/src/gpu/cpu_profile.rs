@@ -56,7 +56,7 @@ mod linux {
         static LOCAL: RefCell<Tally> = RefCell::new(Tally::default());
     }
     #[inline]
-    fn ticks() -> u64 { unsafe { core::arch::x86_64::_mm_lfence(); let t=core::arch::x86_64::_rdtsc(); core::arch::x86_64::_mm_lfence(); t } }
+    fn ticks() -> u64 { crate::hostarch::cycles_ordered() }
     fn cpu_ns() -> u64 {
         let mut t: libc::timespec = unsafe { std::mem::zeroed() };
         unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t); }

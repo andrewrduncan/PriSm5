@@ -522,7 +522,7 @@ mod linux_tests {
         tcb[0] = tp;
         let previous = tls::get(0);
         tls::set(0, tp);
-        let f: unsafe extern "sysv64" fn() -> u64 = unsafe { std::mem::transmute(area.base()) };
+        let f: guest_ty!(unsafe fn() -> u64) = unsafe { std::mem::transmute(area.base()) };
         let result = unsafe { f() };
         tls::set(0, previous);
         assert_eq!(result, tp);

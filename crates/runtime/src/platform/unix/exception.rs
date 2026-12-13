@@ -43,10 +43,7 @@ pub fn race_unwatch() -> Vec<String> {
     Vec::new()
 }
 pub fn current_guest_returns(depth: usize, readable: &dyn Fn(u64) -> bool) -> Vec<u64> {
-    let mut rbp: u64;
-    unsafe {
-        std::arch::asm!("mov {}, rbp",out(reg)rbp,options(nostack,nomem,preserves_flags));
-    }
+    let mut rbp = crate::hostarch::frame_pointer();
     let mut out = Vec::new();
     for _ in 0..depth.min(128) {
         let mut frame = [0u64; 2];

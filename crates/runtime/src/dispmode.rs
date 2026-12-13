@@ -353,11 +353,14 @@ fn hold(regs: *const u64, reg: usize) {
     HELD.fetch_add(1, Ordering::Relaxed);
 }
 
+guest! {
 /// eboot+0xb2606e (the effective mode, +0xD28).
 pub extern "sysv64" fn hook_rax(regs: *const u64, _arg: u32) {
     hold(regs, 0);
 }
+}
 
+guest! {
 /// eboot+0x9fe6a8 (the display mode call; eax the options' mode): the title's mode noted, the
 /// held one given, a pulse counted down.
 pub extern "sysv64" fn hook_display(regs: *const u64, _arg: u32) {
@@ -370,6 +373,7 @@ pub extern "sysv64" fn hook_display(regs: *const u64, _arg: u32) {
     if left > 0 {
         PULSE_LEFT.store(left - 1, Ordering::Relaxed);
     }
+}
 }
 
 /// The render size for a window area of `w`x`h` at `pct` percent: the output's shape, the height
@@ -535,9 +539,11 @@ pub fn tick() {
     }
 }
 
+guest! {
 /// eboot+0xde88c0 (the UI's 4K output test).
 pub extern "sysv64" fn hook_r15(regs: *const u64, _arg: u32) {
     hold(regs, 15);
+}
 }
 
 /// The packed size at `at` (two u32) becomes the chosen output size where it
@@ -559,6 +565,7 @@ fn swap_output(at: u64, site: usize) {
     }
 }
 
+guest! {
 /// eboot+0x90a6fc, in set display mode after it built the sizes it hands the
 /// render resolution manager (eboot+0x90c430): the render size at
 /// [rbp-0x4C] (width) and [rbp-0x48] (height) becomes the chosen one; the
@@ -601,7 +608,9 @@ pub extern "sysv64" fn hook_render_size(regs: *const u64, _arg: u32) {
         crate::info!("render size {w}x{h} set (the mode's was {}x{})", old.0, old.1);
     }
 }
+}
 
+guest! {
 /// eboot+0x90b278, in the video-out constructor before it hands its size
 /// block (r15) to eboot+0x91c680 and the render resolution manager: the
 /// output size (+0x14).
@@ -609,7 +618,9 @@ pub extern "sysv64" fn hook_ctor_sizes(regs: *const u64, _arg: u32) {
     let r15 = unsafe { *regs.add(15) };
     swap_output(r15.wrapping_add(0x14), 1);
 }
+}
 
+guest! {
 /// eboot+0x90af7e and eboot+0x90b06b, the constructor's display targets
 /// (edi width, esi height): the chosen output size.
 pub extern "sysv64" fn hook_targets(regs: *const u64, _arg: u32) {
@@ -626,7 +637,9 @@ pub extern "sysv64" fn hook_targets(regs: *const u64, _arg: u32) {
         crate::info!("output size {}x{} set (display target)", o >> 32, o as u32);
     }
 }
+}
 
+guest! {
 /// eboot+0x90ac57, in the current mode's size getter (eboot+0x90ab90)
 /// before it stores the output size (r9d width, r10d height).
 pub extern "sysv64" fn hook_size_getter(regs: *const u64, _arg: u32) {
@@ -673,7 +686,9 @@ pub extern "sysv64" fn hook_size_getter(regs: *const u64, _arg: u32) {
         crate::info!("output size {}x{} set (size getter)", o >> 32, o as u32);
     }
 }
+}
 
+guest! {
 /// eboot+0xde85db, the UI's canvas size (two f32 at [rbp-0x30]) before its
 /// layout pass: the chosen output size where it is 3840x2160.
 pub extern "sysv64" fn hook_ui_canvas(regs: *const u64, _arg: u32) {
@@ -692,7 +707,9 @@ pub extern "sysv64" fn hook_ui_canvas(regs: *const u64, _arg: u32) {
         }
     }
 }
+}
 
+guest! {
 /// eboot+0xa4f2e9, after the frame's copy of the settings (memcpy of 0xD8A
 /// bytes to r14+0x390): the copy's option (+0xD30) becomes the chosen mode.
 pub extern "sysv64" fn hook_snapshot(regs: *const u64, _arg: u32) {
@@ -704,6 +721,7 @@ pub extern "sysv64" fn hook_snapshot(regs: *const u64, _arg: u32) {
     if r14 != 0 {
         unsafe { ((r14 + 0x390 + 0xD30) as *mut u32).write_volatile(m) };
     }
+}
 }
 
 /// Status line.

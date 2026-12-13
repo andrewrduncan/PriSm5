@@ -133,6 +133,7 @@ pub fn text_reset() {
     }
 }
 
+guest! {
 extern "sysv64" fn text_hook_entry(regs: *const u64, index: u32) {
     let Some((ptr, len)) = TEXT_HOOKS.get().and_then(|h| h.get(index as usize)) else { return };
     let r = unsafe { std::slice::from_raw_parts(regs, 16) };
@@ -148,5 +149,6 @@ extern "sysv64" fn text_hook_entry(regs: *const u64, index: u32) {
         s = s.chars().take(n as usize).collect();
     }
     crate::log::write(crate::log::Level::Info, format_args!("text: {s}"));
+}
 }
 

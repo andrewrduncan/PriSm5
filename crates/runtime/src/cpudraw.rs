@@ -37,10 +37,12 @@ static AT_BAKE: Mutex<Option<HashMap<u64, Box<[u64; 64]>>>> = Mutex::new(None);
 static HANDED_ITEMS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static ADDED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
+guest! {
 /// At eboot+0xabac10's entry: the item in rdi.
 pub extern "sysv64" fn added_hook(regs: *const u64, _arg: u32) {
     let item = unsafe { *regs.add(7) };
     ADDED.lock().get_or_insert_with(HashSet::new).insert(item);
+}
 }
 
 /// Models the CPU path walked: [eboot+0xab4210 (a chosen LOD), eboot+0xab4040 (whole),
@@ -115,6 +117,7 @@ fn stand_part() -> u64 {
 /// modes 3 and 4: items handed off whose bit 0 was cleared, records given no pass.
 static KEPT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+guest! {
 /// At eboot+0xa222a8 (FUN_00a21e10's epilogue, `add rsp,68h; pop rbx`; the item at [rbp-0x70],
 /// the collector at [rbp-0x30] with its records' vector at +0x58..+0x60, a record's item at
 /// +0x18 and its pass mask at +0x38): modes 3 and 4 clear bit 0 of an item this call handed
@@ -153,7 +156,9 @@ pub extern "sysv64" fn epilogue_hook(regs: *const u64, _arg: u32) {
         KEPT[2].fetch_add(1, Ordering::Relaxed);
     }
 }
+}
 
+guest! {
 /// At eboot+0xa21e6c (the hand-off's program check, `mov rax,[rbx+20h]; cmp dword ptr
 /// [rax+3D8h],4`, then `jne` to the epilogue; rbx the item's mesh part, popped there): an item
 /// the hand-off takes (its program of kind 4 at +0x3d8, nothing at +0x60, no flag 0x10 at
@@ -196,6 +201,7 @@ pub extern "sysv64" fn handoff_hook(regs: *const u64, _arg: u32) {
         AT_BAKE.lock().get_or_insert_with(HashMap::new).insert(model, w);
     }
 }
+}
 
 /// Per model: the pass kinds whose list held it (bit = kind, `listed_hook`) and the LODs
 /// eboot+0xab4210 was asked for (bit = LOD index, `lod_hook`).
@@ -229,6 +235,7 @@ fn watch_model(model: u64) {
     crate::info!("cpu draw census: watching the LOD count of model {model:#x} (+0x14a = {:#x}, center {:.1} {:.1} {:.1}) for writes on {n} other threads and this one", rd16(model + 0x14a).unwrap_or(0), c[0], c[1], c[2]);
 }
 
+guest! {
 /// At eboot+0xab4210's entry: the model in rsi, the LOD index in edx. (Its per-item test
 /// is eboot+0x99c770 on the item's world box at +0x18, which eboot+0xabaca0 writes from its
 /// local box and a transform; then bit 0.)
@@ -238,7 +245,9 @@ pub extern "sysv64" fn lod_hook(regs: *const u64, _arg: u32) {
     WALKED[0].lock().get_or_insert_with(HashSet::new).insert(model);
     KINDS.lock().get_or_insert_with(HashMap::new).entry(model).or_insert((0, 0)).1 |= 1 << lod.min(31);
 }
+}
 
+guest! {
 /// At eboot+0xab4e7d (FUN_00ab4df0's loop over a pass's model list, before its pass checks of
 /// the model's flags at +0x198: pass kind 4 bit 7, kind 3 bit 6, kinds 1-2 bit 1, others bit
 /// 0, while the title's settings bytes there are zero): the model at [r13].
@@ -250,12 +259,15 @@ pub extern "sysv64" fn listed_hook(regs: *const u64, _arg: u32) {
     let kind = rd64(r15 + 0x70).and_then(|v| rd16(v + 0x30)).unwrap_or(31) as u32;
     KINDS.lock().get_or_insert_with(HashMap::new).entry(model).or_insert((0, 0)).0 |= 1 << kind.min(31);
 }
+}
 
+guest! {
 /// At eboot+0xab4040's entry: the model in rdi.
 pub extern "sysv64" fn whole_hook(regs: *const u64, _arg: u32) {
     let model = unsafe { *regs.add(7) };
     CALLS[2].fetch_add(1, Ordering::Relaxed);
     WALKED[1].lock().get_or_insert_with(HashSet::new).insert(model);
+}
 }
 
 /// Whether `model` still holds `item` in one of its LOD entries (table at +0x130, 0x48 bytes

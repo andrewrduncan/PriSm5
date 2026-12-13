@@ -71,6 +71,7 @@ mod tests {
     fn native_guest_thread_tls_join_and_exit() {
         use crate::thread;
         use std::sync::atomic::Ordering;
+        guest! {
         unsafe extern "sysv64" fn entry(value: u64, _unused: u64) -> u64 {
             let tp: u64;
             unsafe { std::arch::asm!("mov {}, gs:[0x1480]", out(reg) tp, options(nostack, readonly, preserves_flags)); }
@@ -80,6 +81,7 @@ mod tests {
             let host = vec![value; 64];
             if value & 1 != 0 { thread::exit_current(host[31] + 1); }
             host[31] + 1
+        }
         }
         crate::tls::init_slot().unwrap();
         let threads: Vec<_> = (40..48).map(|value| {

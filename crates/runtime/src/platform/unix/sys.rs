@@ -465,10 +465,16 @@ pub unsafe fn gregs<'a>(uc: *const libc::ucontext_t) -> &'a mut [i64] {
         let gregs = unsafe { &mut (*(uc as *mut libc::ucontext_t)).uc_mcontext.gregs };
         &mut gregs[..]
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
         let ss = unsafe { &mut (*(*uc).uc_mcontext).__ss } as *mut libc::__darwin_x86_thread_state64;
         unsafe { std::slice::from_raw_parts_mut(ss.cast::<i64>(), 21) }
+    }
+    // (The `REG_*` indices are x86-64's: only title code faults read them.)
+    #[cfg(all(target_os = "macos", not(target_arch = "x86_64")))]
+    {
+        let _ = uc;
+        crate::hostarch::no_title_code("the x86-64 registers of a signal context")
     }
 }
 
@@ -480,9 +486,15 @@ pub unsafe fn page_error(uc: *const libc::ucontext_t) -> u64 {
     {
         unsafe { (*uc).uc_mcontext.gregs[libc::REG_ERR as usize] as u64 }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
         unsafe { (*(*uc).uc_mcontext).__es.__err as u64 }
+    }
+    // (ARM: the exception syndrome's WnR bit, 6, as the x86-64 error code's write bit.)
+    #[cfg(all(target_os = "macos", not(target_arch = "x86_64")))]
+    {
+        let esr = unsafe { (*(*uc).uc_mcontext).__es.__esr } as u64;
+        (esr >> 6 & 1) << 1
     }
 }
 

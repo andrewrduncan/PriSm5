@@ -98,9 +98,9 @@ pub fn idle_census() -> bool {
 pub fn tsc_hz() -> f64 {
     static HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *HZ.get_or_init(|| {
-        let (c0, t0) = (unsafe { core::arch::x86_64::_rdtsc() }, Instant::now());
+        let (c0, t0) = (crate::hostarch::cycles(), Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let c1 = unsafe { core::arch::x86_64::_rdtsc() };
+        let c1 = crate::hostarch::cycles();
         (c1.wrapping_sub(c0)) as f64 / t0.elapsed().as_secs_f64()
     })
 }

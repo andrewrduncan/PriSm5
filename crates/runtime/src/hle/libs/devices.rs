@@ -69,6 +69,7 @@ unsafe fn to_stereo(p: &Port, ptr: *const u8) -> Vec<f32> {
 
 static PORTS: Mutex<Vec<Option<Port>>> = Mutex::new(Vec::new());
 
+guest! {
 /// RAD's speaker-gain setter (`titlefix` "stereo movie sound on both front speakers",
 /// eboot+0x1e4b340; rdi the voice (its channel count at +0x38), rsi a speaker-by-channel gain
 /// matrix (speaker s, channel c at 2s + c for a stereo voice), edx the speaker count). The
@@ -103,6 +104,7 @@ pub extern "sysv64" fn rad_speaker_hook(regs: *const u64, _arg: u32) {
             crate::platform::loader_hooks::current_guest_frames(3).join(" <- ")
         );
     }
+}
 }
 
 /// A raw capture of the AudioOut ports (`start_raw_capture`): per port its

@@ -117,6 +117,7 @@ pub struct Unresolved {
 pub static UNRESOLVED: RwLock<Vec<Unresolved>> = RwLock::new(Vec::new());
 pub static LENIENT_IMPORTS: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     ".globl ds_unresolved_entry",
     "ds_unresolved_entry:",
@@ -140,11 +141,18 @@ std::arch::global_asm!(
     handler = sym unresolved_handler,
 );
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     #[cfg_attr(target_os = "macos", link_name = "\x01ds_unresolved_entry")]
     fn ds_unresolved_entry();
 }
+// (No title imports without title code: x86-64 only.)
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "C" fn ds_unresolved_entry() {
+    crate::hostarch::no_title_code("an unresolved title import")
+}
 
+guest! {
 extern "sysv64" fn unresolved_handler(index: u64, args: *const u64, ret: u64) -> u64 {
     let info = UNRESOLVED.read().get(index as usize).cloned();
     let a = unsafe { std::slice::from_raw_parts(args, 6) };
@@ -173,6 +181,7 @@ extern "sysv64" fn unresolved_handler(index: u64, args: *const u64, ret: u64) ->
         a[5]
     );
     crate::fatal_exit(0xD530, "unimplemented import called");
+}
 }
 
 /// Builds a 24-byte trap stub: `mov rax, index; jmp [rip+0]; dq ds_unresolved_entry`.

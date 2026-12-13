@@ -44,6 +44,7 @@ const ERR_PERMISSION: i32 = 0x8059_0005u32 as i32;
 const ERR_STATE: i32 = 0x8059_0006u32 as i32;
 
 #[cfg(not(target_os = "macos"))]
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     // void ds_fiber_switch(u64* save_rsp [rdi], u64 new_rsp [rsi],
     //                      u64* busy [rdx] (0: none))  [sysv64]
@@ -93,6 +94,7 @@ std::arch::global_asm!(
 );
 // macOS: the same switch without the TEB stack bounds (GS is the thread's pthread TSD there).
 #[cfg(target_os = "macos")]
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     // void ds_fiber_switch(u64* save_rsp [rdi], u64 new_rsp [rsi],
     //                      u64* busy [rdx] (0: none))  [sysv64]
@@ -142,6 +144,7 @@ std::arch::global_asm!(
 );
 
 #[cfg(windows)]
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     // void ds_call_on_stack(u64 top [rcx], void (*f)(void*) [rdx], void* arg [r8],
     //                       u64 limit [r9])  [win64]
@@ -176,6 +179,7 @@ std::arch::global_asm!(
 );
 
 #[cfg(target_os = "linux")]
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     ".globl ds_call_on_stack",
     ".type ds_call_on_stack,@function",
@@ -208,6 +212,7 @@ std::arch::global_asm!(
 );
 
 #[cfg(target_os = "macos")]
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     ".globl ds_call_on_stack",
     "ds_call_on_stack:",
@@ -231,6 +236,7 @@ std::arch::global_asm!(
     ".cfi_endproc",
 );
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "sysv64" {
     #[cfg_attr(target_os = "macos", link_name = "\x01ds_fiber_switch")]
     fn ds_fiber_switch(save_rsp: *mut u64, new_rsp: u64, busy: *mut u64);
@@ -238,16 +244,29 @@ unsafe extern "sysv64" {
     fn ds_fiber_start();
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     #[cfg_attr(target_os = "macos", link_name = "\x01ds_call_on_stack")]
     fn ds_call_on_stack(top: u64, f: unsafe extern "C" fn(*mut u8), arg: *mut u8, limit: u64);
 }
 
+// (No fibers without title code: x86-64 only.)
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn ds_fiber_switch(_save_rsp: *mut u64, _new_rsp: u64, _busy: *mut u64) {
+    crate::hostarch::no_title_code("a fiber switch")
+}
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "C" fn ds_fiber_start() {
+    crate::hostarch::no_title_code("a fiber start")
+}
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn ds_call_on_stack(_top: u64, _f: unsafe extern "C" fn(*mut u8), _arg: *mut u8, _limit: u64) {
+    crate::hostarch::no_title_code("a call on a fiber's stack")
+}
+
 #[inline(always)]
 fn current_rsp() -> u64 {
-    let rsp: u64;
-    unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
-    rsp
+    crate::hostarch::stack_pointer()
 }
 
 /// Runs `f` on the stack ending at `top` (TEB bounds [limit, top)).
@@ -265,10 +284,12 @@ unsafe fn call_on_stack<R, F: FnOnce() -> R>(top: u64, limit: u64, f: F) -> R {
     c.r.unwrap()
 }
 
+guest! {
 extern "sysv64" fn fiber_entry_returned() -> ! {
     let f = CURRENT.with(|c| c.get());
     crate::error!("fiber {f:#x} returned from its entry function (not allowed)");
     crate::fatal_exit(0xD520, "fiber entry returned");
+}
 }
 
 /// Saved stack pointer of a suspended fiber, kept in the title's SceFiber
@@ -461,6 +482,12 @@ thread_local! {
     static THREAD_BOUNDS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn teb_bounds() -> (u64, u64) {
+    crate::hostarch::no_title_code("a title thread's stack bounds")
+}
+
+#[cfg(target_arch = "x86_64")]
 fn teb_bounds() -> (u64, u64) {
     let (base, limit): (u64, u64);
     unsafe {
@@ -475,9 +502,12 @@ pub fn leave_fibers() {
     if CURRENT.with(|c| c.get()) != 0 {
         let (base, limit) = THREAD_BOUNDS.with(|c| c.get());
         if base != 0 {
+            #[cfg(target_arch = "x86_64")]
             unsafe {
                 std::arch::asm!("mov qword ptr gs:[8], {}", "mov qword ptr gs:[0x10], {}", in(reg) base, in(reg) limit, options(nostack, preserves_flags));
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            crate::hostarch::no_title_code("a title thread's stack bounds");
         }
         CURRENT.with(|c| c.set(0));
         set_stack(0, 0);
@@ -692,6 +722,7 @@ pub fn register(r: &mut Registry) {
 mod linux_tests {
     use super::*;
 
+    guest! {
     unsafe extern "sysv64" fn entry(initial: u64, arg: u64) {
         assert_eq!(initial, 17);
         assert_eq!(arg, 23);
@@ -709,6 +740,7 @@ mod linux_tests {
         assert_eq!(resumed, 71);
         unsafe { sceFiberReturnToThread(99, std::ptr::null_mut()) };
         unreachable!("test fiber must remain suspended");
+    }
     }
 
     #[test]

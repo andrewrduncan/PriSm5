@@ -19,9 +19,9 @@ static CLOCK: OnceLock<Clock> = OnceLock::new();
 pub fn init() {
     CLOCK.get_or_init(|| {
         let t0 = Instant::now();
-        let c0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let c0 = crate::hostarch::cycles();
         std::thread::sleep(Duration::from_millis(100));
-        let c1 = unsafe { core::arch::x86_64::_rdtsc() };
+        let c1 = crate::hostarch::cycles();
         let dt = t0.elapsed().as_secs_f64();
         let hz = ((c1 - c0) as f64 / dt) as u64;
         crate::info!("TSC frequency calibrated at {:.3} MHz", hz as f64 / 1e6);
@@ -126,9 +126,9 @@ sysv! {
         0
     }
     fn sceKernelGetProcessTime() -> u64 { process_time_us() }
-    fn sceKernelGetProcessTimeCounter() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+    fn sceKernelGetProcessTimeCounter() -> u64 { crate::hostarch::cycles() }
     fn sceKernelGetProcessTimeCounterFrequency() -> u64 { tsc_hz() }
-    fn sceKernelReadTsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+    fn sceKernelReadTsc() -> u64 { crate::hostarch::cycles() }
     fn sceKernelGetTscFrequency() -> u64 { tsc_hz() }
     fn sceKernelUsleep(us: u32) -> i32 { sleep_us(us as u64); 0 }
     fn sceKernelSleep(s: u32) -> i32 { std::thread::sleep(Duration::from_secs(s as u64)); 0 }

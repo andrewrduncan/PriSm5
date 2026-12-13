@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 #[macro_export]
 macro_rules! sysv {
     ( $( $(#[$m:meta])* fn $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) $( -> $ret:ty )? $body:block )* ) => {
-        $(
+        $( guest! {
             $(#[$m])*
             #[allow(non_snake_case, unused_variables, unused_unsafe, clippy::missing_safety_doc)]
             pub unsafe extern "sysv64" fn $name( $( $arg : $ty ),* ) $( -> $ret )? {
@@ -20,7 +20,7 @@ macro_rules! sysv {
                     None => __body(),
                 }
             }
-        )*
+        } )*
     };
 }
 
@@ -29,7 +29,7 @@ macro_rules! sysv {
 #[macro_export]
 macro_rules! sysv_on_guest_stack {
     ( $( $(#[$m:meta])* fn $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) $( -> $ret:ty )? $body:block )* ) => {
-        $(
+        $( guest! {
             $(#[$m])*
             #[allow(non_snake_case, unused_variables, unused_unsafe, clippy::missing_safety_doc)]
             pub unsafe extern "sysv64" fn $name( $( $arg : $ty ),* ) $( -> $ret )? {
@@ -38,7 +38,7 @@ macro_rules! sysv_on_guest_stack {
                 }
                 unsafe { $body }
             }
-        )*
+        } )*
     };
 }
 
@@ -60,8 +60,7 @@ const STACK_WARN: u64 = 4 << 10;
 pub fn stack_check(name: &'static str) {
     let lo = libs::fiber::stack_lo();
     if lo != 0 {
-        let rsp: u64;
-        unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+        let rsp = crate::hostarch::stack_pointer();
         let room = rsp.wrapping_sub(lo);
         if room < STACK_WARN {
             stack_low(name, room, lo);
@@ -137,7 +136,7 @@ pub fn set_trace_filter(list: &str) {
 /// Calls a guest function with up to 6 integer arguments (System V ABI).
 pub unsafe fn call_guest(addr: u64, args: &[u64]) -> u64 {
     unsafe {
-        type F6 = unsafe extern "sysv64" fn(u64, u64, u64, u64, u64, u64) -> u64;
+        type F6 = guest_ty!(unsafe fn(u64, u64, u64, u64, u64, u64) -> u64);
         let f: F6 = std::mem::transmute(addr as usize);
         let g = |i: usize| args.get(i).copied().unwrap_or(0);
         libs::fiber::guest_callback(|| f(g(0), g(1), g(2), g(3), g(4), g(5)))
@@ -185,13 +184,13 @@ pub fn stub_log(name: &'static str, ret: i64) {
 #[macro_export]
 macro_rules! fixed {
     ( $( $name:ident => $ret:expr ),* $(,)? ) => {
-        $(
+        $( guest! {
             #[allow(non_snake_case)]
             pub extern "sysv64" fn $name() -> i64 {
                 let r = ($ret) as i64;
                 $crate::hle::stub_log(stringify!($name), r);
                 r
             }
-        )*
+        } )*
     };
 }

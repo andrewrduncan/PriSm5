@@ -624,7 +624,7 @@ fn execute(s: &Submission) -> (i32, u32) {
                     let v = u64::from_le_bytes(rec[16..24].try_into().unwrap());
                     let value = match opc {
                         op::WRITE_ADDR => v,
-                        op::WRITE_ADDR_TIME => unsafe { core::arch::x86_64::_rdtsc() },
+                        op::WRITE_ADDR_TIME => crate::hostarch::cycles(),
                         op::WRITE_ADDR_COUNTER => COUNTERS[rec[1] as usize].load(Ordering::Acquire) as u64,
                         _ => {
                             let lo = COUNTERS[rec[1] as usize].load(Ordering::Acquire) as u64;

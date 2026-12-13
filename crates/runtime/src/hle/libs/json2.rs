@@ -644,7 +644,7 @@ mod tests {
             assert_eq!(json_string_length(st), 3);
             assert_eq!(json_string_eq_cstr(st, c("\"s\"").as_ptr() as _), 1);
 
-            for (o, d) in [(v, json_value_dtor as unsafe extern "sysv64" fn(u64)), (st, json_string_dtor), (ob, json_object_dtor),
+            for (o, d) in [(v, json_value_dtor as guest_ty!(unsafe fn(u64))), (st, json_string_dtor), (ob, json_object_dtor),
                 (k, json_string_dtor), (five, json_value_dtor), (ar, json_array_dtor), (av, json_value_dtor), (w, json_value_dtor)] {
                 d(o);
             }

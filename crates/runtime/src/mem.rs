@@ -1565,7 +1565,10 @@ pub fn reserve_guest_around_refused(placeholder: bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let (win, shift) = (mixed_window(), mixed_shift());
     let mut refused = 0usize;
-    if !probe_refused_as(GUEST_BASE, GUEST_END, win, shift, &mut refused, placeholder) || refused == 0 || mixed_hole(MODULE_BASE) {
+    // (Native ARM macOS: the allocator holds two ~12 GiB ranges at random in ~20-62 GiB, often over
+    // `MODULE_BASE`; that build runs no title code, so loads no module: `hostarch`.)
+    let module_needed = cfg!(target_arch = "x86_64");
+    if !probe_refused_as(GUEST_BASE, GUEST_END, win, shift, &mut refused, placeholder) || refused == 0 || (module_needed && mixed_hole(MODULE_BASE)) {
         MIXED_HOLES.iter().for_each(|b| b.store(0, Relaxed));
         return false;
     }

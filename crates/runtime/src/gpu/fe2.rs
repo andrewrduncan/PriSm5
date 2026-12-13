@@ -731,7 +731,7 @@ const C_REP_CYCLES: usize = 24;
 #[inline]
 fn tsc() -> u64 {
     if callers_on() {
-        unsafe { core::arch::x86_64::_rdtsc() }
+        crate::hostarch::cycles()
     } else {
         0
     }
@@ -741,7 +741,7 @@ fn tsc() -> u64 {
 #[inline]
 fn caller_since(what: usize, t0: u64) {
     if t0 != 0 {
-        caller_count(what, unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        caller_count(what, crate::hostarch::cycles().wrapping_sub(t0));
     }
 }
 
@@ -1789,11 +1789,11 @@ pub fn ensure(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &dyn
     if !callers_on() {
         return ensure_inner(lo, hi, want, ep, gpu_writes, mine, mine_any, upload, armable);
     }
-    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let t0 = crate::hostarch::cycles();
     caller_count(C_CHECKS, 1);
     source_count(B_CHECKS, 1);
     let r = ensure_inner(lo, hi, want, ep, gpu_writes, mine, mine_any, upload, armable);
-    let cycles = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+    let cycles = crate::hostarch::cycles().wrapping_sub(t0);
     caller_count(C_CYCLES, cycles);
     source_count(B_CYCLES, cycles);
     r
@@ -2075,7 +2075,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
         }
         let t0 = std::time::Instant::now();
         let wl = work_laps();
-        let rd = || if wl { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
+        let rd = || if wl { crate::hostarch::cycles() } else { 0 };
         let w0 = rd();
         let frame = super::FRAMES.load(Ordering::Relaxed);
         let pon = slow_place_us() != 0;

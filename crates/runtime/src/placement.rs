@@ -78,7 +78,7 @@ fn sample(name: &dyn Fn() -> String) {
         return;
     }
     let cpu = (unsafe { crate::platform::os::Win32::System::Threading::GetCurrentProcessorNumber() } as usize).min(MAX_CPUS - 1);
-    let now = unsafe { core::arch::x86_64::_rdtsc() } & TSC_MASK;
+    let now = crate::hostarch::cycles() & TSC_MASK;
     COUNTS[slot][cpu].fetch_add(1, Ordering::Relaxed);
     LAST[slot].store(((cpu as u64 + 1) << 56) | now, Ordering::Relaxed);
     let window = crate::hle::kernel::time::tsc_hz() / 1_000_000 * SHARED_US;
