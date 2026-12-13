@@ -104,6 +104,18 @@ pub mod mp4 {
         pub frames: u64,
         pub duration_us: u64,
         pub language: [u8; 4],
+        /// H.264 in a sample table (`avc1` with `avcC`): what the decoder reads (`decode`).
+        pub avc: Option<std::sync::Arc<Avc>>,
+    }
+
+    /// An H.264 track's decoding data: its parameter sets as Annex B NAL units, the length of
+    /// each NAL unit's size field in the samples, and the samples in decoding order (file offset,
+    /// bytes).
+    #[derive(Debug, PartialEq)]
+    pub struct Avc {
+        pub headers: Vec<u8>,
+        pub nal_len: u8,
+        pub samples: Vec<(u64, u32)>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -125,7 +137,7 @@ pub mod mp4 {
     /// What a source plays when its header cannot be read: 5 s of 1920x1080 video at 30 fps.
     pub fn fallback() -> Media {
         Media {
-            video: Some(Video { width: 1920, height: 1080, frames: 150, duration_us: 5_000_000, language: [0; 4] }),
+            video: Some(Video { width: 1920, height: 1080, frames: 150, duration_us: 5_000_000, language: [0; 4], avc: None }),
             audio: None,
             duration_us: 5_000_000,
         }
@@ -202,6 +214,49 @@ pub mod mp4 {
         samples: u64,
         ticks: u64,
         default_duration: u32,
+        /// `avcC` (a video track's first sample entry), and the sample table: sizes (`stsz`),
+        /// chunk offsets (`stco`/`co64`), samples per chunk (`stsc`: first chunk, count).
+        avcc: Option<Vec<u8>>,
+        sizes: Vec<u32>,
+        chunks: Vec<u64>,
+        per_chunk: Vec<(u32, u32)>,
+    }
+
+    /// The `avcC` record as Annex B parameter sets and the NAL size length.
+    fn avc_headers(c: &[u8]) -> R<(Vec<u8>, u8)> {
+        let nal_len = (c.get(4).ok_or("short avcC")? & 3) + 1;
+        let mut out = Vec::new();
+        let mut o = 5;
+        for _ in 0..2 {
+            let n = *c.get(o).ok_or("short avcC")? as usize & if out.is_empty() { 0x1F } else { 0xFF };
+            o += 1;
+            for _ in 0..n {
+                let len = be16(c, o)? as usize;
+                let nal = c.get(o + 2..o + 2 + len).ok_or("short avcC")?;
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(nal);
+                o += 2 + len;
+            }
+        }
+        Ok((out, nal_len))
+    }
+
+    /// The track's samples (file offset, bytes) from its sample table.
+    fn sample_places(t: &Track) -> Option<Vec<(u64, u32)>> {
+        let mut out = Vec::with_capacity(t.sizes.len());
+        let mut next = 0usize;
+        for (ci, &base) in t.chunks.iter().enumerate() {
+            let chunk = ci as u32 + 1;
+            let per = t.per_chunk.iter().rev().find(|&&(first, _)| first <= chunk)?.1;
+            let mut off = base;
+            for _ in 0..per {
+                let &size = t.sizes.get(next)?;
+                out.push((off, size));
+                off += size as u64;
+                next += 1;
+            }
+        }
+        (next == t.sizes.len() && !out.is_empty()).then_some(out)
     }
 
     fn track(trak: &[u8]) -> R<Track> {
@@ -239,6 +294,12 @@ pub mod mp4 {
                         if w != 0 && h != 0 {
                             (t.width, t.height) = (w, h);
                         }
+                        // (The visual sample entry's fields take 78 bytes; its boxes follow.)
+                        if &p[8..12] == b"avc1" || &p[8..12] == b"avc3" {
+                            if let Some(rest) = e.get(78..) {
+                                t.avcc = child(rest, b"avcC").ok().flatten().map(|c| c.to_vec());
+                            }
+                        }
                     }
                     b"soun" => {
                         t.channels = be16(e, 16)?;
@@ -246,6 +307,24 @@ pub mod mp4 {
                     }
                     _ => {}
                 }
+            }
+        }
+        if &t.handler == b"vide" && t.avcc.is_some() {
+            if let Some(stsz) = child(stbl, b"stsz")? {
+                let (_, _, p) = full(stsz)?;
+                let (fixed, n) = (be32(p, 0)?, be32(p, 4)? as usize);
+                t.sizes = if fixed != 0 { vec![fixed; n] } else { (0..n).map(|i| be32(p, 8 + 4 * i)).collect::<R<_>>()? };
+            }
+            if let Some(stco) = child(stbl, b"stco")? {
+                let (_, _, p) = full(stco)?;
+                t.chunks = (0..be32(p, 0)? as usize).map(|i| be32(p, 4 + 4 * i).map(u64::from)).collect::<R<_>>()?;
+            } else if let Some(co64) = child(stbl, b"co64")? {
+                let (_, _, p) = full(co64)?;
+                t.chunks = (0..be32(p, 0)? as usize).map(|i| be64(p, 4 + 8 * i)).collect::<R<_>>()?;
+            }
+            if let Some(stsc) = child(stbl, b"stsc")? {
+                let (_, _, p) = full(stsc)?;
+                t.per_chunk = (0..be32(p, 0)? as usize).map(|i| Ok((be32(p, 4 + 12 * i)?, be32(p, 8 + 12 * i)?))).collect::<R<_>>()?;
             }
         }
         if let Some(stts) = child(stbl, b"stts")? {
@@ -393,7 +472,9 @@ pub mod mp4 {
                     return Err("video track without a duration".into());
                 }
                 let frames = if t.samples > 0 { t.samples } else { (d * DEFAULT_FPS).div_ceil(1_000_000).max(1) };
-                Some(Video { width: t.width, height: t.height, frames, duration_us: d, language: t.language })
+                // (Undecodable or inconsistent: played black, as before.)
+                let avc = t.avcc.as_deref().and_then(|c| avc_headers(c).ok()).zip(sample_places(t)).map(|((headers, nal_len), samples)| std::sync::Arc::new(Avc { headers, nal_len, samples }));
+                Some(Video { width: t.width, height: t.height, frames, duration_us: d, language: t.language, avc })
             }
         };
         let audio = match tracks.iter().find(|t| &t.handler == b"soun") {
@@ -540,6 +621,10 @@ struct Inner {
     clock: Clock,
     next: [u64; 2],
     bufs: Buffers,
+    /// The source's bytes for the decoder (None: not found among the game's files).
+    data: Option<(String, Data)>,
+    /// The video's decoder while playing.
+    dec: Option<Arc<decode::Stream>>,
 }
 
 struct Player {
@@ -673,6 +758,13 @@ impl Player {
         let bufs = self.allocate(&media, enabled);
         let old = {
             let mut g = self.inner.lock().unwrap();
+            g.dec = match (&media.video, &g.data, enabled[0]) {
+                (Some(v), Some((name, data)), true) => v.avc.as_ref().map(|avc| {
+                    let (pitch, _, h, _) = Self::layout(v);
+                    Arc::new(decode::Stream::start(name.clone(), data.clone(), avc.clone(), v.width, pitch, h))
+                }),
+                _ => None,
+            };
             g.state = State::Playing;
             g.clock = Clock::start(now_us());
             g.next = [0, 0];
@@ -691,6 +783,7 @@ impl Player {
                 return;
             }
             g.state = to;
+            g.dec = None;
             self.post(&mut g, &[STATE_STOP]);
             std::mem::take(&mut g.bufs)
         };
@@ -698,7 +791,7 @@ impl Player {
     }
 
     /// The next frame of stream `kind` due now, with its buffer: (buffer, time stamp µs).
-    fn frame(&self, kind: usize) -> Option<(u64, u64, mp4::Media)> {
+    fn frame(&self, kind: usize) -> Option<(u64, u64, mp4::Media, u64)> {
         let mut g = self.inner.lock().unwrap();
         if g.state != State::Playing || !g.enabled[kind] {
             return None;
@@ -722,7 +815,7 @@ impl Player {
         let turn = g.bufs.turn[kind];
         g.bufs.turn[kind] = (turn + 1) % n;
         let buf = if kind == 0 { g.bufs.video[turn] } else { g.bufs.audio[turn] };
-        Some((buf, s.stamp(k), media))
+        Some((buf, s.stamp(k), media, k))
     }
 }
 
@@ -767,6 +860,22 @@ unsafe extern "sysv64" fn event_thread(arg: u64, _unused: u64) -> u64 {
             None => p.stop(State::Ended, "end of stream"),
         }
     }
+}
+
+/// Where a source's bytes are among the game's files, for the decoder: the path as given, else
+/// under /app0 (titles name sources relative to their package, and read them through their own
+/// file callbacks).
+fn source_data(path: &str) -> Option<Data> {
+    use crate::hle::kernel::fs::{guest_meta, Found};
+    let mut tries = vec![path.to_string()];
+    if !path.starts_with('/') {
+        tries.push(format!("/app0/{path}"));
+    }
+    tries.into_iter().find_map(|t| match guest_meta(&t) {
+        Some((Found::Host(h), m)) if !m.is_dir => Some(Data::Host(h)),
+        Some((Found::Zar(a, node), m)) if !m.is_dir => Some(Data::Zar(a, node)),
+        _ => None,
+    })
 }
 
 /// The source's header, through the title's file callbacks when it gave them, else the game's
@@ -907,8 +1016,14 @@ fn get_video(h: u64, info: *mut u8, ex: bool) -> bool {
         return false;
     }
     let Some(p) = player(h) else { return false };
-    let Some((buf, stamp, media)) = p.frame(0) else { return false };
+    let Some((buf, stamp, media, k)) = p.frame(0) else { return false };
     let Some(v) = &media.video else { return false };
+    // (A frame not decoded in time: the newest earlier one, so the picture never steps back.)
+    let dec = p.inner.lock().unwrap().dec.clone();
+    if let Some(f) = dec.and_then(|d| d.frame(k, std::time::Duration::from_millis(25))) {
+        let size = Player::layout(v).3 as usize;
+        unsafe { std::ptr::copy_nonoverlapping(f.as_ptr(), buf as *mut u8, size.min(f.len())) };
+    }
     unsafe { video_info(info, ex, buf, stamp, v) };
     true
 }
@@ -938,6 +1053,8 @@ sysv! {
                 clock: Clock::default(),
                 next: [0; 2],
                 bufs: Buffers::default(),
+                data: None,
+                dec: None,
             }),
             cv: Condvar::new(),
         });
@@ -955,7 +1072,7 @@ sysv! {
         }
         // An opaque, unique, never-dereferenced block per player.
         let h = Box::leak(Box::new([0u64; 4])) as *mut [u64; 4] as u64;
-        crate::info!("avplayer: player {h:#x} (no decoder: video black, audio silent; events to {:#x}, auto start {}, {} frame buffers, {} file callbacks)",
+        crate::info!("avplayer: player {h:#x} (H.264 video decoded, audio silent; events to {:#x}, auto start {}, {} frame buffers, {} file callbacks)",
             p.callback, p.auto_start, p.framebuffers, if p.file[1] != 0 { "title" } else { "no" });
         PLAYERS.lock().unwrap().push((h, p));
         h
@@ -972,12 +1089,22 @@ sysv! {
         if SOURCES.lock().unwrap().get_or_insert_with(HashSet::new).insert(s.clone()) {
             let v = media.video.as_ref().map(|v| format!("{}x{} {} frames", v.width, v.height, v.frames)).unwrap_or("no video".into());
             let a = media.audio.as_ref().map(|a| format!("{} ch {} Hz", a.channels, a.sample_rate)).unwrap_or("no audio".into());
-            crate::info!("avplayer: source '{s}': {:.3} s, {v}, {a} (no decoder: black and silent)", media.duration_us as f64 / 1e6);
+            let d = match media.video.as_ref().map(|v| v.avc.is_some()) {
+                Some(true) => "H.264 video decoded, audio silent",
+                Some(false) => "video not H.264 in a sample table: black; audio silent",
+                None => "audio silent",
+            };
+            crate::info!("avplayer: source '{s}': {:.3} s, {v}, {a} ({d})", media.duration_us as f64 / 1e6);
+        }
+        let data = source_data(&s).map(|d| (s.clone(), d));
+        if data.is_none() && media.video.as_ref().is_some_and(|v| v.avc.is_some()) {
+            crate::warn!("avplayer: '{s}' not found among the game's files: its video plays black");
         }
         p.stop(State::Idle, "new source");
         let auto = {
             let mut g = p.inner.lock().unwrap();
             g.media = Some(media.clone());
+            g.data = data;
             g.enabled = [false; 2];
             g.state = State::Ready;
             p.post(&mut g, &[STATE_READY]);
@@ -1006,6 +1133,7 @@ sysv! {
             // The event thread exits; not joined (Close may come from inside the callback).
             g.queue = None;
             g.state = State::Idle;
+            g.dec = None;
             p.cv.notify_one();
             std::mem::take(&mut g.bufs)
         };
@@ -1021,7 +1149,7 @@ sysv! {
     fn sceAvPlayerGetAudioData(h: u64, info: *mut u8) -> bool {
         if info.is_null() { return false; }
         let Some(p) = player(h) else { return false };
-        let Some((buf, stamp, media)) = p.frame(1) else { return false };
+        let Some((buf, stamp, media, _)) = p.frame(1) else { return false };
         let Some(a) = &media.audio else { return false };
         unsafe {
             std::ptr::write_bytes(info, 0, 0x28);
@@ -1134,6 +1262,249 @@ pub fn register(r: &mut Registry) {
     ]);
 }
 
+// ---------------------------------------------------------------------------
+// H.264 decoding (OpenH264, compiled in)
+
+/// Where a source's bytes are, for the decoder's own thread (not the title's file callbacks,
+/// which run guest code).
+#[derive(Clone)]
+pub enum Data {
+    Host(std::path::PathBuf),
+    Zar(Arc<dsconfig::zar::Archive>, u32),
+}
+
+pub mod decode {
+    use super::{mp4, Data};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Frames decoded ahead of the one the title last took.
+    const AHEAD: usize = 8;
+
+    struct Q {
+        /// Frames decoded, by frame number (counting on across loops), oldest first.
+        ready: VecDeque<(u64, Arc<Vec<u8>>)>,
+        /// The next frame number the decoder makes.
+        pos: u64,
+        /// The frame the title asks for next: the decoder runs up to `AHEAD` past it.
+        want: u64,
+        /// Start again from the first frame (a jump back).
+        restart: bool,
+        stop: bool,
+        /// The newest frame handed out, shown again while a later one is late.
+        last: Option<(u64, Arc<Vec<u8>>)>,
+        failed: bool,
+    }
+
+    /// One playing video's decoder thread; stops when dropped.
+    pub struct Stream {
+        q: Arc<(Mutex<Q>, Condvar)>,
+    }
+
+    /// [frames decoded, ns decoding, frames late to the title, frames handed out]
+    pub static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+    impl Stream {
+        /// Decodes `avc` from `data` into NV12 frames of `pitch` x `height` (aligned) luma rows.
+        pub fn start(name: String, data: Data, avc: Arc<mp4::Avc>, width: u32, pitch: u32, height: u32) -> Stream {
+            let q = Arc::new((Mutex::new(Q { ready: VecDeque::new(), pos: 0, want: 0, restart: false, stop: false, last: None, failed: false }), Condvar::new()));
+            let q2 = q.clone();
+            let _ = std::thread::Builder::new().name("avplayer-decode".into()).spawn(move || {
+                if let Err(e) = run(&q2, &data, &avc, width, pitch, height) {
+                    crate::warn!("avplayer: decoding '{name}' stopped: {e}; black frames from here");
+                    q2.0.lock().unwrap().failed = true;
+                    q2.1.notify_all();
+                }
+            });
+            Stream { q }
+        }
+
+        /// Frame `k`'s pixels: waits up to `wait` for it; then the newest earlier frame (None:
+        /// none yet, or the decoder failed).
+        pub fn frame(&self, k: u64, wait: Duration) -> Option<Arc<Vec<u8>>> {
+            use std::sync::atomic::Ordering::Relaxed;
+            let (m, cv) = &*self.q;
+            let mut g = m.lock().unwrap();
+            if k < g.last.as_ref().map_or(0, |l| l.0) || k + 1 < g.pos.saturating_sub(g.ready.len() as u64) && !g.ready.iter().any(|f| f.0 == k) {
+                // A jump back: from the first frame again.
+                g.restart = true;
+                g.ready.clear();
+                g.last = None;
+            }
+            g.want = k + 1;
+            cv.notify_all();
+            let deadline = Instant::now() + wait;
+            loop {
+                while g.ready.front().is_some_and(|f| f.0 <= k) {
+                    g.last = g.ready.pop_front();
+                }
+                if g.last.as_ref().is_some_and(|l| l.0 == k) || g.failed || g.stop {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    STATS[2].fetch_add(1, Relaxed);
+                    break;
+                }
+                g = cv.wait_timeout(g, deadline - now).unwrap().0;
+            }
+            cv.notify_all();
+            STATS[3].fetch_add(1, Relaxed);
+            g.last.as_ref().map(|l| l.1.clone())
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.q.0.lock().unwrap().stop = true;
+            self.q.1.notify_all();
+            let [n, ns, late, out] = [0, 1, 2, 3].map(|i| STATS[i].load(Relaxed));
+            crate::info!("avplayer: decoding stopped; so far {n} frames decoded, {:.1} ms each, {out} handed out, {late} of them late (an earlier frame shown)", ns as f64 / 1e6 / n.max(1) as f64);
+        }
+    }
+
+    fn read(data: &Data, file: &mut Option<std::fs::File>, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        match data {
+            Data::Host(p) => {
+                use std::io::{Read, Seek, SeekFrom};
+                if file.is_none() {
+                    *file = Some(std::fs::File::open(p).map_err(|e| format!("open {}: {e}", p.display()))?);
+                }
+                let f = file.as_mut().unwrap();
+                f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(buf)).map_err(|e| format!("read {}: {e}", p.display()))
+            }
+            Data::Zar(a, node) => match a.read_at(*node, off, buf) {
+                Ok(n) if n == buf.len() => Ok(()),
+                Ok(n) => Err(format!("read: {n} of {} bytes", buf.len())),
+                Err(e) => Err(format!("read: {e}")),
+            },
+        }
+    }
+
+    /// A sample's NAL units with start codes in place of their size fields.
+    fn annex_b(sample: &[u8], nal_len: usize, out: &mut Vec<u8>) {
+        out.clear();
+        let mut o = 0;
+        while o + nal_len <= sample.len() {
+            let n = sample[o..o + nal_len].iter().fold(0usize, |a, &b| a << 8 | b as usize);
+            o += nal_len;
+            let end = (o + n).min(sample.len());
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(&sample[o..end]);
+            o = end;
+        }
+    }
+
+    /// I420 planes into an NV12 frame of `pitch` x `height` luma rows (black past the picture),
+    /// in bands on a few threads (a 4K frame is 12 MiB: on one thread a good part of a 60 fps
+    /// frame's time).
+    fn nv12(yuv: &impl openh264::formats::YUVSource, width: u32, pitch: u32, height: u32) -> Vec<u8> {
+        let (pitch, height) = (pitch as usize, height as usize);
+        let mut out = vec![16u8; pitch * height];
+        out.resize(pitch * height * 3 / 2, 128);
+        let (w, h) = yuv.dimensions();
+        let (w, h) = (w.min(width as usize).min(pitch), h.min(height));
+        let (sy, su, sv) = yuv.strides();
+        let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
+        let (luma, chroma) = out.split_at_mut(pitch * height);
+        // Bands of luma rows (an even count, so each band's chroma rows are its own).
+        let bands = if w * h >= 1 << 20 { 4 } else { 1 };
+        let rows = h.div_ceil(bands).next_multiple_of(2).max(2);
+        std::thread::scope(|scope| {
+            for (b, (lb, cb)) in luma.chunks_mut(rows * pitch).zip(chroma.chunks_mut(rows / 2 * pitch)).enumerate() {
+                let r0 = b * rows;
+                if r0 >= h {
+                    break;
+                }
+                let mut work = move || {
+                    for r in r0..(r0 + rows).min(h) {
+                        let o = (r - r0) * pitch;
+                        lb[o..o + w].copy_from_slice(&y[r * sy..r * sy + w]);
+                    }
+                    for r in r0 / 2..((r0 + rows).min(h)).div_ceil(2) {
+                        let o = (r - r0 / 2) * pitch;
+                        let row = &mut cb[o..o + w.div_ceil(2) * 2];
+                        let (ur, vr) = (&u[r * su..], &v[r * sv..]);
+                        for (c, px) in row.chunks_exact_mut(2).enumerate() {
+                            px[0] = ur[c];
+                            px[1] = vr[c];
+                        }
+                    }
+                };
+                if bands == 1 {
+                    work();
+                } else {
+                    scope.spawn(work);
+                }
+            }
+        });
+        out
+    }
+
+    fn run(q: &(Mutex<Q>, Condvar), data: &Data, avc: &mp4::Avc, width: u32, pitch: u32, height: u32) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (m, cv) = q;
+        let new_decoder = || -> Result<openh264::decoder::Decoder, String> {
+            let mut d = openh264::decoder::Decoder::new().map_err(|e| format!("decoder: {e}"))?;
+            d.decode(&avc.headers).map_err(|e| format!("parameter sets: {e}"))?;
+            Ok(d)
+        };
+        let mut dec = new_decoder()?;
+        let (mut file, mut sample, mut nal) = (None, Vec::new(), Vec::new());
+        let n = avc.samples.len() as u64;
+        let mut pos = 0u64;
+        loop {
+            {
+                let mut g = m.lock().unwrap();
+                loop {
+                    if g.stop {
+                        return Ok(());
+                    }
+                    if g.restart {
+                        g.restart = false;
+                        g.ready.clear();
+                        // (Frame numbers count on across loops: back to this loop's first frame.)
+                        pos = g.want.saturating_sub(1) / n * n;
+                        g.pos = pos;
+                        dec = new_decoder()?;
+                    }
+                    if g.ready.len() < AHEAD && pos < g.want + AHEAD as u64 {
+                        break;
+                    }
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            let (off, len) = avc.samples[(pos % n) as usize];
+            sample.resize(len as usize, 0);
+            read(data, &mut file, off, &mut sample)?;
+            annex_b(&sample, avc.nal_len as usize, &mut nal);
+            let t = Instant::now();
+            let frame = match dec.decode(&nal) {
+                Ok(Some(yuv)) => Some(nv12(&yuv, width, pitch, height)),
+                Ok(None) => None,
+                Err(e) => {
+                    crate::debug!("avplayer: frame {pos}: {e}");
+                    None
+                }
+            };
+            STATS[0].fetch_add(1, Relaxed);
+            STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            let mut g = m.lock().unwrap();
+            if g.restart || g.stop {
+                continue;
+            }
+            if let Some(f) = frame {
+                g.ready.push_back((pos, Arc::new(f)));
+            }
+            pos += 1;
+            g.pos = pos;
+            cv.notify_all();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::mp4::{self, Media};
@@ -1229,6 +1600,39 @@ mod tests {
         let a = m.audio.as_ref().unwrap();
         assert_eq!((a.channels, a.sample_rate, a.duration_us), (2, 48000, 10_000_000));
         assert_eq!(m.duration_us, 10_000_000);
+    }
+
+    /// `DS_TEST_MP4=<file.mp4> [DS_TEST_MP4_SHOT=<out.pgm>] cargo test ... decodes_a_file -- --ignored`:
+    /// decodes a real H.264 file through the player's decoder thread, as fast as it goes, and
+    /// reports the rate; the shot is frame 60's luma (a PGM picture).
+    #[test]
+    #[ignore]
+    fn decodes_a_file() {
+        let path = std::env::var("DS_TEST_MP4").expect("DS_TEST_MP4");
+        let bytes = std::fs::read(&path).unwrap();
+        let m = parse(&bytes).unwrap();
+        let v = m.video.clone().unwrap();
+        let avc = v.avc.clone().expect("H.264 in a sample table");
+        let (pitch, _, h, _) = super::Player::layout(&v);
+        let s = super::decode::Stream::start(path.clone(), super::Data::Host(path.into()), avc.clone(), v.width, pitch, h);
+        let t = std::time::Instant::now();
+        let n = avc.samples.len() as u64;
+        let mut got = 0;
+        for k in 0..n {
+            if let Some(f) = s.frame(k, std::time::Duration::from_secs(5)) {
+                got += 1;
+                if k == 60.min(n - 1) {
+                    if let Ok(out) = std::env::var("DS_TEST_MP4_SHOT") {
+                        let mut pgm = format!("P5 {pitch} {h} 255\n").into_bytes();
+                        pgm.extend_from_slice(&f[..(pitch * h) as usize]);
+                        std::fs::write(out, pgm).unwrap();
+                    }
+                }
+            }
+        }
+        let secs = t.elapsed().as_secs_f64();
+        eprintln!("{}x{}: {got} of {n} frames in {secs:.2} s: {:.1} fps", v.width, v.height, n as f64 / secs);
+        assert_eq!(got, n);
     }
 
     #[test]
