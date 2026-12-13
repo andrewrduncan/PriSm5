@@ -23,6 +23,7 @@ metal = []
 sce-elf = { path = "../sce-elf" }
 dsconfig = { path = "../dsconfig" }
 rdna = { path = "../rdna" }
+getrandom = "0.4"
 rspirv = "0.13"
 parking_lot = "0.12"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }

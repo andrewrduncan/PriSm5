@@ -1,0 +1,124 @@
+//! Modules the game loads while it runs (sceKernelLoadStartModule and kin): PRX files of its
+//! own (Ratchet & Clank: Rift Apart's UI middleware libcohtml.Prospero.prx and its scripting
+//! engine) loaded, linked, patched and started as the boot modules are, and the imports of
+//! the modules already running pointed at their exports (`loader::rebind`).
+
+use super::errno::*;
+use super::sce;
+use crate::hle::{Registry, cstr};
+use crate::loader::{self, LoadedModule};
+use crate::{reg, sysv};
+use parking_lot::Mutex;
+use std::sync::Arc;
+
+/// One load at a time (a module's start may load others: re-entrant on its own thread).
+static LOADING: parking_lot::ReentrantMutex<()> = parking_lot::ReentrantMutex::new(());
+
+/// The bytes of the file at guest path `path`.
+fn read_guest(path: &str) -> Result<Vec<u8>, i32> {
+    let r = super::fs::resolve(path).ok_or(ENOENT)?;
+    if let Some((a, rel)) = &r.zar {
+        let n = a.lookup(rel).filter(|&n| a.is_file(n)).ok_or(ENOENT)?;
+        return a.read_all(n).map_err(|_| ENOENT);
+    }
+    r.candidates.iter().find_map(|c| std::fs::read(c).ok()).ok_or(ENOENT)
+}
+
+/// Loads, links and patches the module at `path` (once: a module already loaded is returned).
+/// `started`: whether it was loaded before.
+fn load(path: &str) -> Result<(Arc<LoadedModule>, bool), i32> {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    if let Some(m) = loader::MODULES.read().iter().find(|m| m.file_name.eq_ignore_ascii_case(file)) {
+        return Ok((m.clone(), true));
+    }
+    let bytes = read_guest(path)?;
+    let m = loader::load_bytes(bytes, std::path::Path::new(path), false).map_err(|e| {
+        crate::error!("loading module {path}: {e}");
+        ENOEXEC
+    })?;
+    crate::platform::signals::modules(loader::MODULES.read().iter().map(|m| (m.base, m.base + m.size, m.name.clone())).collect());
+    let stats = loader::relocate(&m).map_err(|e| {
+        crate::error!("linking module {path}: {e}");
+        ENOEXEC
+    })?;
+    crate::info!("{}: linked {stats:?}", m.name);
+    let patched = loader::finalize(&m).map_err(|e| {
+        crate::error!("patching module {path}: {e}");
+        ENOEXEC
+    })?;
+    loader::report_patch(&m, &patched);
+    if !patched.fs_unknown.is_empty() {
+        crate::error!("{} has {} unpatched FS instructions", m.name, patched.fs_unknown.len());
+        return Err(ENOEXEC);
+    }
+    let n = loader::rebind(&m);
+    crate::info!("{}: {n} import slots of the running modules now point at it", m.name);
+    Ok((m, false))
+}
+
+const ENOEXEC: i32 = 8;
+
+sysv! {
+    /// {path, args size, args, flags, options, result of its start}: the module's handle.
+    fn sceKernelLoadStartModule(path: *const u8, argc: u64, argv: u64, flags: u32, opt: u64, res: *mut i32) -> i32 {
+        if path.is_null() { return sce(EFAULT); }
+        let p = cstr(path).to_string();
+        let _g = LOADING.lock();
+        let (m, before) = match load(&p) { Ok(v) => v, Err(e) => {
+            crate::warn!("sceKernelLoadStartModule({p}): errno {e}");
+            return sce(e);
+        } };
+        let mut r = 0i32;
+        let first = STARTED.lock().insert(m.handle);
+        if !before && first && let Some(init) = m.init {
+            crate::info!("starting module {} at {}", m.name, loader::describe_addr(init));
+            r = crate::hle::call_guest(init, &[argc, argv]) as i32;
+            crate::info!("{} start returned {r:#x}", m.name);
+        }
+        if !res.is_null() { *res = r; }
+        m.handle
+    }
+    /// Loads without starting (the start runs at the first sceKernelStartModule).
+    fn sceKernelLoadModule(path: *const u8, flags: u32, opt: u64) -> i32 {
+        if path.is_null() { return sce(EFAULT); }
+        let p = cstr(path).to_string();
+        let _g = LOADING.lock();
+        match load(&p) { Ok((m, _)) => m.handle, Err(e) => sce(e) }
+    }
+    fn sceKernelStartModule(handle: i32, argc: u64, argv: u64, flags: u32, opt: u64, res: *mut i32) -> i32 {
+        let Some(m) = loader::MODULES.read().iter().find(|m| m.handle == handle).cloned() else { return sce(ESRCH) };
+        let mut r = 0i32;
+        let first = STARTED.lock().insert(handle);
+        if first && let Some(init) = m.init {
+            r = crate::hle::call_guest(init, &[argc, argv]) as i32;
+        }
+        if !res.is_null() { *res = r; }
+        0
+    }
+    /// Modules stay loaded (their code may still be referenced); the stop is not run.
+    fn sceKernelStopUnloadModule(handle: i32, argc: u64, argv: u64, flags: u32, opt: u64, res: *mut i32) -> i32 {
+        if !res.is_null() { *res = 0; }
+        if loader::MODULES.read().iter().any(|m| m.handle == handle) { 0 } else { sce(ESRCH) }
+    }
+    /// The address of `name`'s export in the module (any of its libraries).
+    fn sceKernelDlsym(handle: i32, name: *const u8, out: *mut u64) -> i32 {
+        if name.is_null() || out.is_null() { return sce(EFAULT); }
+        let n = cstr(name);
+        let nid = sce_elf::nid::nid_for_name(n);
+        let mods = loader::MODULES.read();
+        let Some(m) = mods.iter().find(|m| m.handle == handle) else { return sce(ESRCH) };
+        match m.exports.iter().find(|((_, k), _)| *k == nid) {
+            Some((_, &a)) => { *out = a; 0 }
+            None => {
+                crate::warn!("sceKernelDlsym({}, {n}): not exported", m.name);
+                sce(EINVAL)
+            }
+        }
+    }
+}
+
+static STARTED: Mutex<std::collections::BTreeSet<i32>> = Mutex::new(std::collections::BTreeSet::new());
+
+pub fn register(r: &mut Registry) {
+    reg!(r, "libkernel", [sceKernelLoadStartModule, sceKernelLoadModule, sceKernelStartModule, sceKernelStopUnloadModule, sceKernelDlsym]);
+}

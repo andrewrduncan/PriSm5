@@ -25,6 +25,7 @@ pub mod libc_internal;
 pub mod missing;
 pub mod online;
 pub mod ps5svc;
+pub mod random;
 pub mod rtc;
 pub mod savedata;
 pub mod sysmodule;
@@ -53,6 +54,7 @@ pub fn register(r: &mut Registry) {
     ajm::register(r);
     acm::register(r);
     rtc::register(r);
+    random::register(r);
     savedata::register(r);
     videoout::register(r);
     missing::register(r);

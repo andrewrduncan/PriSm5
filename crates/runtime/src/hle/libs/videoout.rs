@@ -647,6 +647,31 @@ sysv! {
             0
         }).unwrap_or_else(|e| e)
     }
+    /// Output options: 16 reserved words, all zero.
+    fn sceVideoOutInitializeOutputOptions(opt: *mut u8) -> i32 {
+        if opt.is_null() { return ERR_INVALID_ADDRESS; }
+        std::ptr::write_bytes(opt, 0, OUTPUT_OPTIONS_SIZE);
+        0
+    }
+    /// 1 for the default output mode (the one we present in); 0 for the others (119.88 Hz,
+    /// the VR headset modes): the title keeps the default.
+    fn sceVideoOutIsOutputSupported(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64, reserved: u64) -> i32 {
+        output_mode_check(h, mode, opt, reserved_ptr, reserved)
+    }
+    fn sceVideoOutConfigureOutput(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64, reserved: u64) -> i32 {
+        match output_mode_check(h, mode, opt, reserved_ptr, reserved) {
+            1 => 0,
+            0 => ERR_UNAVAILABLE_OUTPUT_MODE,
+            e => e,
+        }
+    }
+    /// Variable refresh: presentation keeps its fixed rate, so pegging changes nothing.
+    fn sceVideoOutVrrPegToFixedRate(h: i32, a: u64, b: u64) -> i32 { port(h, |_| 0).unwrap_or_else(|e| e) }
+    fn sceVideoOutVrrUnpegFromFixedRate(h: i32) -> i32 { port(h, |_| 0).unwrap_or_else(|e| e) }
+    /// libSceVideoOutVrrStatus export kP2L8t3j-aM (its name is not known): titles call it after
+    /// opening the port, before registering buffers; presentation is at a fixed rate, so there
+    /// is no variable-refresh state to set up.
+    fn videoout_vrr_status_setup() -> i32 { 0 }
     fn sceVideoOutGetOutputStatus(h: i32, st: *mut u8) -> i32 {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         port(h, |_| {
@@ -734,7 +759,9 @@ sysv! {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         let _c = crate::hle::waitcensus::scope(|| "flip status poll".into(), 0);
         port(h, |p| {
-            std::ptr::write_bytes(st, 0, 0x88);
+            // SceVideoOutFlipStatus is 0x80 bytes (seven reserved words end it): a byte more
+            // overran Ratchet & Clank's stack buffer into its stack protector.
+            std::ptr::write_bytes(st, 0, 0x80);
             *(st as *mut u64) = p.count;
             *(st.add(0x08) as *mut u64) = p.process_time;
             *(st.add(0x18) as *mut i64) = p.flip_arg;
@@ -746,16 +773,17 @@ sysv! {
             0
         }).unwrap_or_else(|e| e)
     }
-    /// SceVideoOutVblankStatus {u64 count, u64 processTime, u64 tsc, u8 flags, pad}: the
-    /// port's vblanks so far and the last one's times. Titles time their frame rate with
-    /// it (Astro Bot divides by the count's change over 60 frames: a zero count faulted).
+    /// SceVideoOutVblankStatus (PS5: {u64 count, u64 processTime, u64 reserved, u64
+    /// processTimeCounter, u8 flags, u8 phase, pad} = 0x28 bytes): the port's vblanks so far
+    /// and the last one's times. Titles time their frame rate with it (Astro Bot divides by
+    /// the count's change over 60 frames: a zero count faulted).
     fn sceVideoOutGetVblankStatus(h: i32, st: *mut u8) -> i32 {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         port(h, |p| {
-            std::ptr::write_bytes(st, 0, 0x20);
+            std::ptr::write_bytes(st, 0, 0x28);
             *(st as *mut u64) = p.vblanks;
             *(st.add(0x08) as *mut u64) = p.vblank_time;
-            *(st.add(0x10) as *mut u64) = p.vblank_tsc;
+            *(st.add(0x18) as *mut u64) = p.vblank_tsc;
             0
         }).unwrap_or_else(|e| e)
     }
@@ -767,8 +795,30 @@ sysv! {
     }
 }
 
+const OUTPUT_OPTIONS_SIZE: usize = 64;
+const OUTPUT_MODE_DEFAULT: u64 = 1;
+const ERR_UNSUPPORTED_OUTPUT_MODE: i32 = 0x8029_0016u32 as i32;
+const ERR_UNAVAILABLE_OUTPUT_MODE: i32 = 0x8029_0019u32 as i32;
+const ERR_INVALID_OPTION: i32 = 0x8029_001Au32 as i32;
+/// Output modes a title may ask for: default, 119.88 Hz and the VR headset's 89.91/119.88 Hz.
+const OUTPUT_MODES: [u64; 4] = [OUTPUT_MODE_DEFAULT, 0xF, 0x2000C, 0x2000F];
+
+/// Whether output `mode` is available on port `h` (1/0), or the error for a bad request.
+unsafe fn output_mode_check(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64, reserved: u64) -> i32 {
+    if let Err(e) = port(h, |_| 0) { return e; }
+    if reserved_ptr != 0 || reserved != 0 { return ERR_INVALID_VALUE; }
+    if !opt.is_null() && unsafe { std::slice::from_raw_parts(opt, OUTPUT_OPTIONS_SIZE) }.iter().any(|&b| b != 0) {
+        return ERR_INVALID_OPTION;
+    }
+    if !OUTPUT_MODES.contains(&mode) { return ERR_UNSUPPORTED_OUTPUT_MODE; }
+    (mode == OUTPUT_MODE_DEFAULT) as i32
+}
+
 pub fn register(r: &mut Registry) {
+    r.func_nid("libSceVideoOutVrrStatus", "kP2L8t3j-aM", "VideoOutVrrStatus kP2L8t3j-aM", videoout_vrr_status_setup as *const () as usize as u64);
     reg!(r, "libSceVideoOut", [
+        sceVideoOutInitializeOutputOptions, sceVideoOutIsOutputSupported, sceVideoOutConfigureOutput,
+        sceVideoOutVrrPegToFixedRate, sceVideoOutVrrUnpegFromFixedRate,
         sceVideoOutOpen, sceVideoOutClose, sceVideoOutSetFlipRate, sceVideoOutColorSettingsSetGamma_,
         sceVideoOutAdjustColor_, sceVideoOutGetOutputStatus, sceVideoOutSetBufferAttribute2,
         sceVideoOutRegisterBuffers2, sceVideoOutSubmitChangeBufferAttribute2, sceVideoOutUnregisterBuffers,

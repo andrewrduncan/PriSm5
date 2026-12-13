@@ -49,9 +49,13 @@ unsafe extern "sysv64" {
 pub const THREAD_MAGIC: u64 = 0x4453_5448_5245_4144; // "DSTHREAD"
 pub const PTHREAD_KEYS_MAX: usize = 256;
 
+/// (The handle a title gets is this object's address, and titles read the thread id from its
+/// first 32 bits, as from the console's pthread: Ratchet & Clank's thread wrapper returns it as
+/// the thread, 0 meaning creation failed. So the layout is fixed, the id first.)
+#[repr(C)]
 pub struct GuestThread {
-    pub magic: u64,
     pub id: u64,
+    pub magic: u64,
     pub name: Mutex<String>,
     pub tp: AtomicU64,
     pub entry: u64,

@@ -488,6 +488,54 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
     Ok(stats)
 }
 
+/// Points the imports of the modules loaded before `new` that `new` exports at it (a module
+/// loaded while the game runs: its users were linked to unresolved stubs). Returns the slots
+/// changed. Slots on pages made read-only after linking are written with write access lent
+/// for the store.
+pub fn rebind(new: &LoadedModule) -> usize {
+    if new.exports.is_empty() {
+        return 0;
+    }
+    let mods: Vec<Arc<LoadedModule>> = MODULES.read().iter().filter(|m| m.base != new.base).cloned().collect();
+    let mut changed = 0;
+    for m in &mods {
+        for r in m.dynamic.relas.iter().chain(m.dynamic.plt_relas.iter()) {
+            if !matches!(r.r_type(), reloc::GLOB_DAT | reloc::JUMP_SLOT | reloc::R64) || r.offset >= m.image_size {
+                continue;
+            }
+            let Some(sym) = m.dynamic.symbols.get(r.sym()) else { continue };
+            if sym.is_defined() {
+                continue;
+            }
+            let Some((nid, lib_id, _)) = sce_elf::nid::split_symbol(&sym.name) else { continue };
+            let Some(lib) = m.dynamic.import_lib_by_id(lib_id) else { continue };
+            let Some(&a) = new.exports.get(&(lib.name.clone(), nid.to_string())) else { continue };
+            let value = if r.r_type() == reloc::R64 { a.wrapping_add(r.addend as u64) } else { a };
+            let slot = m.base + r.offset;
+            if unsafe { std::ptr::read_unaligned(slot as *const u64) } == value {
+                continue;
+            }
+            write_slot(slot, value);
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Stores a u64 at `slot`, lending write access to its page(s) when they lack it.
+fn write_slot(slot: u64, value: u64) {
+    let (lo, hi) = (mem::align_down(slot, PAGE), mem::align_up(slot + 8, PAGE));
+    let prot = mem::prot_at(slot).unwrap_or(mem::PROT_CPU_READ | mem::PROT_CPU_WRITE);
+    let lend = prot & mem::PROT_CPU_WRITE == 0;
+    if lend {
+        let _ = MEM.lock().protect(lo, hi, prot | mem::PROT_CPU_WRITE);
+    }
+    unsafe { std::ptr::write_unaligned(slot as *mut u64, value) };
+    if lend {
+        let _ = MEM.lock().protect(lo, hi, prot);
+    }
+}
+
 /// Patches TLS/syscall sites, then applies final protections.
 pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
     let mut stats = PatchStats::default();

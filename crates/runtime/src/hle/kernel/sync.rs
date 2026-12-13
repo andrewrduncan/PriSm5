@@ -78,12 +78,15 @@ impl GMutex {
                     s.1 += 1;
                     0
                 }
-                MUTEX_ERRORCHECK => EDEADLK,
+                // (The console's thread library (FreeBSD's) fails an adaptive mutex's relock by
+                // its owner as an error-checking one does: titles count on it (Star Wars Racer's
+                // engine relocks them).)
+                MUTEX_ERRORCHECK | MUTEX_ADAPTIVE => EDEADLK,
                 _ => {
                     if try_only {
                         EBUSY
                     } else {
-                        crate::error!("self-deadlock on non-recursive mutex '{}'", self.name);
+                        crate::error!("self-deadlock on non-recursive mutex '{}' {:#x} (type {}, thread {})", self.name, self as *const _ as u64, self.kind, crate::thread::current().map(|t| t.name()).unwrap_or_default());
                         EDEADLK
                     }
                 }

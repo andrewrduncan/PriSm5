@@ -208,6 +208,12 @@ sysv! {
     fn sceKernelMapNamedSystemFlexibleMemory(addr: *mut u64, len: u64, prot: i32, flags: i32, name: *const u8) -> i32 {
         flexible(addr, len, prot, flags, cstr(name))
     }
+    /// The flexible-memory map PS5 libc's heap calls (export 4h6F1LLbTiw; its name is
+    /// not known): {addr in/out, len, prot, flags, name}. libc passes flag 0x8000 (a heap
+    /// mapping; nothing to do here) and the 31-byte name of its heap.
+    fn kernel_map_flexible_heap(addr: *mut u64, len: u64, prot: i32, flags: i32, name: *const u8) -> i32 {
+        flexible(addr, len, prot, flags & !0x8000, if name.is_null() { "libc heap" } else { cstr(name) })
+    }
     fn sceKernelReleaseFlexibleMemory(addr: u64, len: u64) -> i32 {
         MEM.lock().unmap_range(addr, addr + mem::align_up(len, PAGE));
         0
@@ -337,4 +343,5 @@ pub fn register(r: &mut Registry) {
         sceKernelIsStack,
     ]);
     reg!(r, "libScePosix", [mmap, munmap, mprotect, msync, madvise, getpagesize]);
+    r.func_nid("libkernel", "4h6F1LLbTiw", "sceKernelMapFlexibleMemory (libc heap form)", kernel_map_flexible_heap as *const () as usize as u64);
 }

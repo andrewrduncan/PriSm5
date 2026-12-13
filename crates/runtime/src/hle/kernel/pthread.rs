@@ -362,6 +362,32 @@ sysv! {
         t.priority.store(*param, Ordering::Relaxed);
         0
     }
+    fn scePthreadSetschedparam(t: u64, policy: i32, param: *const i32) -> i32 {
+        let Some(t) = target(t) else { return sce(ESRCH) };
+        if param.is_null() { return sce(EINVAL); }
+        t.priority.store(*param, Ordering::Relaxed);
+        0
+    }
+    fn pthread_setprio(t: u64, prio: i32) -> i32 {
+        let Some(t) = target(t) else { return ESRCH };
+        t.priority.store(prio, Ordering::Relaxed);
+        0
+    }
+    fn pthread_rename_np(t: u64, name: *const u8) -> i32 {
+        let Some(t) = target(t) else { return ESRCH };
+        if name.is_null() { return EINVAL; }
+        *t.name.lock() = cstr(name).to_string();
+        0
+    }
+    fn pthread_attr_setinheritsched(attr: *mut u64, inherit: i32) -> i32 {
+        match attr_ref(attr) { Some(a) => { a.inherit = inherit; 0 } None => EINVAL }
+    }
+    fn pthread_attr_setguardsize(attr: *mut u64, size: u64) -> i32 {
+        match attr_ref(attr) { Some(a) => { a.guard_size = size; 0 } None => EINVAL }
+    }
+    fn pthread_attr_getguardsize(attr: *mut u64, size: *mut u64) -> i32 {
+        match attr_ref(attr) { Some(a) if !size.is_null() => { *size = a.guard_size; 0 } _ => EINVAL }
+    }
     fn pthread_getschedparam(t: u64, policy: *mut i32, param: *mut i32) -> i32 {
         let Some(t) = target(t) else { return ESRCH };
         if !policy.is_null() { *policy = 2; } // SCHED_OTHER-like default (FIFO=1, OTHER=2, RR=3 on FreeBSD)
@@ -400,10 +426,11 @@ pub fn register(r: &mut Registry) {
         scePthreadSelf, scePthreadEqual, scePthreadYield, scePthreadExit, scePthreadJoin, scePthreadDetach,
         scePthreadRename, scePthreadGetname, scePthreadGetprio, scePthreadSetprio, scePthreadGetaffinity,
         scePthreadSetaffinity, scePthreadGetthreadid, scePthreadOnce, scePthreadKeyCreate, scePthreadKeyDelete,
-        scePthreadGetspecific, scePthreadSetspecific,
+        scePthreadGetspecific, scePthreadSetspecific, scePthreadSetschedparam,
     ]);
     reg!(r, "libScePosix", [
-        pthread_setschedparam, pthread_getschedparam,
+        pthread_setschedparam, pthread_getschedparam, pthread_setprio, pthread_rename_np,
+        pthread_attr_setinheritsched, pthread_attr_setguardsize, pthread_attr_getguardsize,
         pthread_attr_init, pthread_attr_destroy, pthread_attr_setstacksize, pthread_attr_getstacksize,
         pthread_attr_setdetachstate, pthread_attr_setschedparam, pthread_attr_getschedparam,
         pthread_attr_setschedpolicy, pthread_create, pthread_self, pthread_equal, pthread_exit, pthread_join,

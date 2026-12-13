@@ -4,12 +4,35 @@
 use crate::hle::Registry;
 use crate::{reg, sysv};
 
+/// The two system variables the trace info points at (each a zeroed 64-byte cell in
+/// the HLE arena, made once): libc stores into the first unconditionally at
+/// start-up, and links its heap state through the second when tracing is on.
+fn trace_cells() -> (u64, u64) {
+    static CELLS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *CELLS.get_or_init(|| {
+        let p = crate::mem::arena_alloc(128, 16);
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0, 128) };
+        (p, p + 64)
+    })
+}
+
 sysv! {
-    /// libc passes a template {u64 size = 0x20, u32 1, u32 enabled = 0, u64, u64};
-    /// leaving it unchanged reports heap tracing as disabled (no tracing tool
-    /// is attached, which is the console's normal state).
+    /// libc passes a template {u64 size = 0x20, u32 1, u32 enabled = 0, u64 a, u64 b}
+    /// and keeps `a` and `b` as pointers to system variables: it writes through `a`
+    /// even when tracing is off, so they must point at memory (null crashed Ratchet &
+    /// Clank's libc start-up). `enabled` stays 0: no tracing tool is attached, which
+    /// is the console's normal state.
     fn sceLibcHeapGetTraceInfo(info: *mut u8) -> i32 {
         crate::hle::stub_log("sceLibcHeapGetTraceInfo (heap tracing disabled)", 0);
+        if !info.is_null() {
+            let (a, b) = trace_cells();
+            unsafe {
+                if (info as *const u64).read_unaligned() >= 0x20 {
+                    (info.add(0x10) as *mut u64).write_unaligned(a);
+                    (info.add(0x18) as *mut u64).write_unaligned(b);
+                }
+            }
+        }
         0
     }
 }

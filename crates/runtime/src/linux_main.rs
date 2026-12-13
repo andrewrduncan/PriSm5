@@ -387,6 +387,19 @@ fn run() -> Result<(), String> {
     imports.sort();
     std::fs::write(run_dir.join("unresolved.txt"), imports.join("\n") + "\n").map_err(|e| e.to_string())?;
     info!("load/link/patch complete; {} distinct unresolved function imports", imports.len());
+    // `DS_TRAP=<module>+<hex offset>,...` (bring-up diagnosis): a one-shot trap at each code
+    // address ("eboot" for the executable), its registers and frames reported when hit.
+    if let Ok(v) = std::env::var("DS_TRAP") {
+        let mods = loader::MODULES.read();
+        let at: Vec<u64> = v.split(',').filter_map(|t| {
+            let (m, off) = t.trim().split_once('+')?;
+            let off = u64::from_str_radix(off.trim_start_matches("0x"), 16).ok()?;
+            let base = mods.iter().find(|x| (m == "eboot" && x.is_main) || x.name == m || x.file_name == m)?.base;
+            Some(base + off)
+        }).collect();
+        drop(mods);
+        info!("DS_TRAP: {} of {} traps armed", platform::signals::arm_traps(&at), at.len());
+    }
     drop(unresolved);
     log::flush();
     if load_only { log::flush(); return Ok(()); }

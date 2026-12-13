@@ -26,6 +26,15 @@ pub struct Resource {
     pub kind: u32,
 }
 
+/// The tessellation driver state the title set (`sceAgcDriverSetTFRing`, `..SetHsOffchipParam`).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Tessellation {
+    pub tf_ring: (u64, u32),
+    pub hs_offchip: [u64; 3],
+}
+
+pub static TESSELLATION: Mutex<Tessellation> = Mutex::new(Tessellation { tf_ring: (0, 0), hs_offchip: [0; 3] });
+
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 static OWNERS: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
 static RESOURCES: Mutex<BTreeMap<u32, Resource>> = Mutex::new(BTreeMap::new());
@@ -129,6 +138,23 @@ sysv! {
         crate::platform::graphics::submit(crate::platform::graphics::GFX, v);
         0
     }
+    /// The tessellation factor ring (hull shader output, read by the fixed-function tessellator):
+    /// recorded for the tessellation path.
+    fn sceAgcDriverSetTFRing(base: u64, size: u32) -> i32 {
+        TESSELLATION.lock().tf_ring = (base, size);
+        crate::info!("AGC: tessellation factor ring {base:#x}+{size:#x}");
+        0
+    }
+    /// The hull shader off-chip buffer parameters: recorded for the tessellation path.
+    fn sceAgcDriverSetHsOffchipParam(a: u64, b: u64, c: u64) -> i32 {
+        TESSELLATION.lock().hs_offchip = [a, b, c];
+        crate::info!("AGC: hull shader off-chip parameters {a:#x} {b:#x} {c:#x}");
+        0
+    }
+    /// The same submission under its other export (the reference projects call it alike).
+    fn sceAgcDriverAgrSubmitMultiDcbs(addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
+        sceAgcDriverSubmitMultiDcbs(addrs, sizes, count)
+    }
     fn sceAgcDriverSubmitAcb(queue: u32, packet: *const u64) -> i32 {
         if packet.is_null() { return ERR_EINVAL; }
         let addr = *packet;
@@ -185,7 +211,7 @@ pub fn register(r: &mut Registry) {
         sceAgcDriverInitResourceRegistration, sceAgcDriverGetDefaultOwner, sceAgcDriverRegisterOwner,
         sceAgcDriverRegisterResource, sceAgcDriverUnregisterResource, sceAgcDriverUnregisterOwnerAndResources,
         sceAgcDriverGetResourceName, sceAgcDriverGetResourceType, sceAgcDriverIsCaptureInProgress,
-        sceAgcDriverSubmitDcb, sceAgcDriverSubmitMultiDcbs, sceAgcDriverSubmitAcb, sceAgcDriverSubmitMultiAcbs,
+        sceAgcDriverSubmitDcb, sceAgcDriverSubmitMultiDcbs, sceAgcDriverSetTFRing, sceAgcDriverSetHsOffchipParam, sceAgcDriverAgrSubmitMultiDcbs, sceAgcDriverSubmitAcb, sceAgcDriverSubmitMultiAcbs,
         sceAgcDriverAddEqEvent, sceAgcDriverDeleteEqEvent, sceAgcDriverGetEqEventType, sceAgcDriverGetEqContextId,
         sceAgcDriverRegisterWorkloadStream, sceAgcDriverUnregisterWorkloadStream,
     ]);

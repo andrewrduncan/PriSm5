@@ -36,6 +36,8 @@ pub mod missing;
 pub mod online;
 #[path = "libs/ps5svc.rs"]
 pub mod ps5svc;
+#[path = "libs/random.rs"]
+pub mod random;
 #[path = "libs/rtc.rs"]
 pub mod rtc;
 #[path = "libs/savedata.rs"]
@@ -66,6 +68,7 @@ pub fn register(r: &mut super::Registry) {
     ajm::register(r);
     acm::register(r);
     rtc::register(r);
+    random::register(r);
     savedata::register(r);
 }
 

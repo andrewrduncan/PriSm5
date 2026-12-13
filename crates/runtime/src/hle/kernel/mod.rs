@@ -1,9 +1,11 @@
 //! libkernel HLE (threads, synchronization, memory, files, time, events, misc).
 
+pub mod aio;
 pub mod equeue;
 pub mod fs;
 pub mod memory;
 pub mod misc;
+pub mod modules;
 pub mod ps5;
 pub mod pthread;
 pub mod sync;
@@ -101,5 +103,7 @@ pub fn register(r: &mut Registry) {
     time::register(r);
     equeue::register(r);
     misc::register(r);
+    modules::register(r);
+    aio::register(r);
     ps5::register(r);
 }

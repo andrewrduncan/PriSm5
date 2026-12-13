@@ -84,11 +84,108 @@ impl Line {
     }
 }
 
+// ---- One-shot code traps (`DS_TRAP`, bring-up diagnosis)
+
+const MAX_TRAPS: usize = 64;
+static TRAP_AT: [std::sync::atomic::AtomicU64; MAX_TRAPS] = [const { std::sync::atomic::AtomicU64::new(0) }; MAX_TRAPS];
+static TRAP_BYTE: [std::sync::atomic::AtomicU8; MAX_TRAPS] = [const { std::sync::atomic::AtomicU8::new(0) }; MAX_TRAPS];
+
+/// Stores `byte` at code address `at` (its page made writable for the store, then read and
+/// executable again: mprotect is async-signal-safe).
+unsafe fn poke_code(at: u64, byte: u8) -> bool {
+    let page = (at & !0xFFF) as *mut libc::c_void;
+    unsafe {
+        if libc::mprotect(page, 0x2000, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) != 0 {
+            return false;
+        }
+        std::ptr::write_volatile(at as *mut u8, byte);
+        libc::mprotect(page, 0x2000, libc::PROT_READ | libc::PROT_EXEC) == 0
+    }
+}
+
+/// Arms one-shot traps at guest code addresses: an int3 at each; when one is hit, the handler
+/// writes its registers and frames to the report (and stderr), puts the byte back and resumes
+/// at the address. Returns how many were armed.
+pub fn arm_traps(at: &[u64]) -> usize {
+    let mut n = 0;
+    for (i, &a) in at.iter().take(MAX_TRAPS).enumerate() {
+        let orig = unsafe { std::ptr::read_volatile(a as *const u8) };
+        TRAP_BYTE[i].store(orig, Ordering::SeqCst);
+        TRAP_AT[i].store(a, Ordering::SeqCst);
+        if unsafe { poke_code(a, 0xCC) } {
+            n += 1;
+        } else {
+            TRAP_AT[i].store(0, Ordering::SeqCst);
+        }
+    }
+    n
+}
+
+/// A hit trap: reported, its byte restored and rip moved back to it. False: not one of ours.
+unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
+    let uc = context as *const libc::ucontext_t;
+    let g = unsafe { crate::platform::sys::gregs(uc) };
+    let at = (g[crate::platform::sys::REG_RIP] as u64).wrapping_sub(1);
+    let Some(i) = (0..MAX_TRAPS).find(|&i| TRAP_AT[i].load(Ordering::SeqCst) == at) else { return false };
+    TRAP_AT[i].store(0, Ordering::SeqCst);
+    let mut line = Line { bytes: [0; 2048], used: 0 };
+    line.text(b"TRAP at ");
+    line.hex(at);
+    if let Some(mods) = MODULES.get() {
+        if let Some((base, _, name)) = mods.iter().find(|(b, e, _)| at >= *b && at < *e) {
+            line.text(b" ");
+            line.text(name.as_bytes());
+            line.text(b"+");
+            line.hex(at - base);
+        }
+    }
+    use crate::platform::sys as r;
+    for (name, reg) in [
+        (b" rax=" as &[u8], r::REG_RAX), (b" rbx=", r::REG_RBX), (b" rcx=", r::REG_RCX), (b" rdx=", r::REG_RDX),
+        (b"\n rsi=", r::REG_RSI), (b" rdi=", r::REG_RDI), (b" rbp=", r::REG_RBP), (b" rsp=", r::REG_RSP),
+        (b"\n r8=", r::REG_R8), (b" r9=", r::REG_R9), (b" r12=", r::REG_R12), (b" r13=", r::REG_R13),
+        (b" r14=", r::REG_R14), (b" r15=", r::REG_R15), (b" eflags=", r::REG_EFL),
+    ] {
+        line.text(name);
+        line.hex(g[reg as usize] as u64);
+    }
+    let rsp = g[r::REG_RSP] as u64;
+    line.text(b"\n frames:");
+    let mut fp = g[r::REG_RBP] as u64;
+    for _ in 0..12 {
+        if fp < rsp || fp >= rsp + (8 << 20) || fp % 8 != 0 {
+            break;
+        }
+        let (next, ret) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
+        line.text(b" ");
+        line.hex(ret);
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+    line.text(b"\n");
+    unsafe {
+        line.write(libc::STDERR_FILENO);
+        let fd = REPORT_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            line.write(fd);
+        }
+        poke_code(at, TRAP_BYTE[i].load(Ordering::SeqCst));
+    }
+    g[r::REG_RIP] = at as i64;
+    true
+}
+
 unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // POSIX permits saving/restoring errno in a handler. Host FS remains installed, so this
     // libc TLS slot is valid even when the interrupted code is a guest instruction.
     let errno = unsafe { crate::platform::sys::errno() };
     let saved_errno = unsafe { *errno };
+    if signal == libc::SIGTRAP && !context.is_null() && unsafe { trap_hit(context) } {
+        unsafe { *errno = saved_errno };
+        return;
+    }
     if crate::platform::sys::is_access_fault(signal) && !info.is_null() && !context.is_null() {
         let uc = unsafe { &*(context as *const libc::ucontext_t) };
         let error = unsafe { crate::platform::sys::page_error(uc) };
@@ -204,10 +301,36 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
     line.hex(unsafe { crate::platform::sys::page_error(uc) });
     line.text(b"\nstack words (rsp):");
     let mut words = [0u64; 24];
-    let n = unsafe { crate::platform::sys::read_memory(g[crate::platform::sys::REG_RSP] as u64, words.as_mut_ptr().cast(), std::mem::size_of_val(&words)) };
+    let rsp = g[crate::platform::sys::REG_RSP] as u64;
+    let mut n = unsafe { crate::platform::sys::read_memory(rsp, words.as_mut_ptr().cast(), std::mem::size_of_val(&words)) };
+    // (The checked read can be refused (Linux: process_vm_readv on the process itself under a
+    // strict ptrace policy). The faulting thread's stack is mapped: read its words directly,
+    // up to the end of rsp's page and the next one if the stack runs on past it.)
+    if n <= 0 && rsp != 0 && rsp % 8 == 0 {
+        let page_end = (rsp | 0xFFF) + 1;
+        let avail = ((page_end - rsp) as usize).min(std::mem::size_of_val(&words));
+        unsafe { std::ptr::copy_nonoverlapping(rsp as *const u8, words.as_mut_ptr().cast::<u8>(), avail) };
+        n = avail as isize;
+    }
     for word in words.iter().take(n.max(0) as usize / 8) {
         line.text(b" ");
         line.hex(*word);
+    }
+    // The return addresses up the frame-pointer chain (guest code keeps frame pointers): each
+    // frame above the last and within 8 MiB of rsp, so a broken chain ends the walk.
+    line.text(b"\nframes (rbp chain):");
+    let mut fp = g[crate::platform::sys::REG_RBP] as u64;
+    for _ in 0..16 {
+        if fp < rsp || fp >= rsp + (8 << 20) || fp % 8 != 0 {
+            break;
+        }
+        let (next, ret) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
+        line.text(b" ");
+        line.hex(ret);
+        if next <= fp {
+            break;
+        }
+        fp = next;
     }
     line.text(b"\n");
     // (macOS: the stack words that are host code addresses, by library and symbol: a

@@ -2694,6 +2694,7 @@ dependencies = [
  "cc",
  "dsconfig",
  "fontdue",
+ "getrandom",
  "iced-x86",
  "libc",
  "mimalloc",
