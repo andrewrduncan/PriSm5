@@ -42,6 +42,8 @@ struct State {
     pads: HashMap<sdl3::joystick::JoystickId, sdl3::gamepad::Gamepad>,
     gamepads: sdl3::GamepadSubsystem,
     active_pad: Option<sdl3::joystick::JoystickId>,
+    /// When the gamepads SDL lists were last checked for ones not open (`rescan_pads`).
+    pad_scan: std::time::Instant,
     _video: sdl3::VideoSubsystem,
     _sdl: sdl3::Sdl,
     pub input: Input,
@@ -52,13 +54,35 @@ struct State {
 }
 
 impl State {
+    /// Once a second, opens the gamepads SDL lists that are not open. An open at the hotplug
+    /// event can fail: a controller powered off and on again (or a receiver replugged) comes back
+    /// as a new device whose node udev makes readable a moment later, and the game then ignored
+    /// it for the rest of the session (2026-12-13, an 8BitDo on SteamOS).
+    fn rescan_pads(&mut self) {
+        if self.pad_scan.elapsed() < std::time::Duration::from_secs(1) {
+            return;
+        }
+        self.pad_scan = std::time::Instant::now();
+        let Ok(ids) = self.gamepads.gamepads() else { return };
+        for id in ids {
+            if self.pads.contains_key(&id) {
+                continue;
+            }
+            if let Ok(pad) = self.gamepads.open(id) {
+                crate::info!("SDL gamepad opened on a later try: {:?}", pad.name());
+                self.pads.insert(id, pad);
+            }
+        }
+    }
     pub fn new(hidden: bool, title: &str, width: u32, height: u32) -> Result<Self, String> {
         let sdl = sdl3::init().map_err(|e| e.to_string())?;
         let video = sdl.video().map_err(|e| e.to_string())?;
         // SDL's default selects the available compositor backend; SDL_VIDEO_DRIVER can force
         // wayland or x11. No protocol code, mouse grab or focus request lives in this backend.
         // (The window's place and size when it last closed, while it is still on a display.)
-        let placed = if hidden { None } else { placement::restore(&video, width, height) };
+        // (Not in a gamescope session (SteamOS Gaming Mode): the place kept is the desktop's, and
+        // gamescope fits the window to the screen, so a desktop-shaped one shows black bars.)
+        let placed = if hidden || gaming_session() { None } else { placement::restore(&video, width, height) };
         let (width, height) = placed.map_or((width, height), |p| (p.w, p.h));
         // (Opened at the output's aspect: a window kept in another shape (tall and narrow, a
         // user-reported portrait one) takes the output's height for its width. Not a maximized one,
@@ -119,6 +143,7 @@ impl State {
             pads,
             gamepads,
             active_pad: None,
+            pad_scan: std::time::Instant::now(),
             _video: video,
             _sdl: sdl,
             input: Input::default(),
@@ -308,13 +333,18 @@ impl State {
                         crate::hle::libs::savedata::list_wheel((y * 120.0) as i32);
                     }
                 }
-                Event::GamepadAdded { which, .. } => {
-                    if let Ok(pad) = self.gamepads.open(which) {
+                Event::GamepadAdded { which, .. } => match self.gamepads.open(which) {
+                    Ok(pad) => {
+                        crate::info!("SDL gamepad added: {:?}", pad.name());
                         self.pads.insert(which, pad);
                     }
-                }
+                    // (Tried again each second: `rescan_pads`.)
+                    Err(e) => crate::warn!("SDL gamepad added but not opened (tried again): {e}"),
+                },
                 Event::GamepadRemoved { which, .. } => {
-                    self.pads.remove(&which);
+                    if let Some(p) = self.pads.remove(&which) {
+                        crate::info!("SDL gamepad removed: {:?}", p.name());
+                    }
                     self.input.pad_axes.clear();
                     self.input.pad_buttons.clear();
                 }
@@ -353,6 +383,7 @@ impl State {
             self._sdl.mouse().show_cursor(visible);
             self.cursor_visible = visible;
         }
+        self.rescan_pads();
         // SDL's standardized positional mapping works for Xbox and DualSense. Sample
         // one pad, never merge one controller's buttons with another's axes.
         let selected = self.pads.keys().min().copied();
@@ -413,6 +444,10 @@ pub fn create(title: &str, width: u32, height: u32) -> Result<&'static Window, S
             })
             .unwrap_or((width, height));
         let state = State::new(hidden, title, width, height)?;
+        if !hidden && gaming_session() && !MODE_CHOSEN.load(Ordering::Relaxed) {
+            REQUESTED_MODE.store(1, Ordering::Relaxed);
+            crate::info!("gamescope session: fullscreen by default, the desktop's window place not used");
+        }
         note_display(&state.window);
         let (w, h) = state.window.size_in_pixels();
         crate::info!("SDL drawable: logical {:?}, pixels {w}x{h} (high pixel density enabled)", state.window.size());
@@ -578,6 +613,16 @@ pub fn key_down(k: u8) -> bool {
     KEYS[k as usize].load(Ordering::Relaxed)
 }
 static REQUESTED_MODE: AtomicU32 = AtomicU32::new(0);
+/// A window mode was asked for (the PC setting, `DS_FULLSCREEN`, a key): the gamescope default
+/// (`create`) does not override it.
+static MODE_CHOSEN: AtomicBool = AtomicBool::new(false);
+
+/// Running under gamescope (SteamOS Gaming Mode and similar): one window, scaled to fill the
+/// screen, no desktop to keep a window's place on.
+pub fn gaming_session() -> bool {
+    std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.eq_ignore_ascii_case("gamescope"))
+}
 static APPLIED_MODE: AtomicU32 = AtomicU32::new(0);
 pub fn set_fullscreen(on: Option<bool>) {
     set_window_mode(
@@ -589,6 +634,7 @@ pub fn set_fullscreen(on: Option<bool>) {
     );
 }
 pub fn set_window_mode(mode: u32) {
+    MODE_CHOSEN.store(true, Ordering::Relaxed);
     REQUESTED_MODE.store(mode.min(1), Ordering::Relaxed);
 }
 pub fn simulate_activation(_active: bool) {}
@@ -828,7 +874,7 @@ pub mod placement {
     /// Writes the placement when it changed (at most once a second; `now`: at once).
     pub fn save_if_due(window: &sdl3::video::Window, now: bool) {
         static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-        if !DIRTY.load(Ordering::Relaxed) || super::FULLSCREEN.load(Ordering::Relaxed) || window.window_flags() & sdl3::sys::video::SDL_WINDOW_FULLSCREEN != 0 {
+        if !DIRTY.load(Ordering::Relaxed) || super::gaming_session() || super::FULLSCREEN.load(Ordering::Relaxed) || window.window_flags() & sdl3::sys::video::SDL_WINDOW_FULLSCREEN != 0 {
             return;
         }
         let Some(file) = FILE.get() else { return };
