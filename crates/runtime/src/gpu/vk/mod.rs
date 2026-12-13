@@ -1538,9 +1538,10 @@ impl Ctx {
 }
 
 impl Ctx {
-    /// This process's usage of the largest device-local heap and its budget,
-    /// bytes (None without VK_EXT_memory_budget).
-    pub fn device_budget(&self) -> Option<(u64, u64)> {
+    /// The two heaps' usage by this process and budgets, bytes, as the driver reports them
+    /// (VK_EXT_memory_budget): the largest device-local heap (its budget at most `vram_cap` and
+    /// `DS_SIM_VRAM_MIB`) and the largest other one (`DS_SIM_HOST_MIB`); and the heaps' sizes.
+    fn heap_budgets(&self) -> Option<(Option<(u64, u64)>, Option<(u64, u64)>, u64)> {
         if !self.memory_budget {
             return None;
         }
@@ -1548,25 +1549,54 @@ impl Ctx {
         let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
         unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
         let props = p2.memory_properties;
-        let i = (0..props.memory_heap_count as usize).filter(|&i| props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| props.memory_heaps[i].size)?;
+        let n = props.memory_heap_count as usize;
+        let local = |i: &usize| props.memory_heaps[*i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        let d = (0..n).filter(local).max_by_key(|&i| props.memory_heaps[i].size);
+        let h = (0..n).filter(|i| !local(i)).max_by_key(|&i| props.memory_heaps[i].size);
+        let sizes = d.map_or(0, |i| props.memory_heaps[i].size) + h.map_or(0, |i| props.memory_heaps[i].size);
         drop(p2);
-        Some((budget.heap_usage[i].saturating_sub(sim_system_bytes()), budget.heap_budget[i].min(vram_cap()).min(sim_vram_limit().unwrap_or(u64::MAX))))
+        let dev = d.map(|i| (budget.heap_usage[i].saturating_sub(sim_system_bytes()), budget.heap_budget[i].min(vram_cap()).min(sim_vram_limit().unwrap_or(u64::MAX))));
+        let host = h.map(|i| (budget.heap_usage[i], budget.heap_budget[i].min(sim_host_limit().unwrap_or(u64::MAX))));
+        Some((dev, host, sizes))
+    }
+
+    /// Linux: each heap's budget at most what the two heaps leave together, less a margin
+    /// (`combined_margin`). The kernel moves video memory a process overcommits into the GTT (the
+    /// system memory the GPU reaches), and a submission whose memory fits in neither is refused
+    /// ("Not enough memory for command submission"), losing the device. Each heap's budget alone
+    /// never says so: past the card, the video memory's still looks roomy (what the kernel moved
+    /// out no longer counts there) while the GTT's fills with it. A tester's 12 GB RX 6700 XT
+    /// (2026-12-12): video memory at 98.8% and the GTT at 99.2% within a minute, then the device
+    /// lost. Each heap's budget less its usage is its free room (others' use and what was moved
+    /// counted where it is), so the two rooms together are what this process can still place.
+    /// Elsewhere (Windows pages video memory itself; unified memory has one heap) as reported.
+    fn combined(&self, dev: Option<(u64, u64)>, host: Option<(u64, u64)>, sizes: u64) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+        if !cfg!(target_os = "linux") || combined_margin(sizes) == 0 {
+            return (dev, host);
+        }
+        let (Some((du, db)), Some((hu, hb))) = (dev, host) else { return (dev, host) };
+        let free = db.saturating_sub(du) + hb.saturating_sub(hu);
+        let margin = combined_margin(sizes);
+        let room = free.saturating_sub(margin);
+        note_combined(du, db, hu, hb, free, margin);
+        (Some((du, db.min(du + room))), Some((hu, hb.min(hu + room))))
+    }
+
+    /// This process's usage of the largest device-local heap and its budget,
+    /// bytes (None without VK_EXT_memory_budget). Linux: at most what both heaps leave
+    /// (`combined`).
+    pub fn device_budget(&self) -> Option<(u64, u64)> {
+        let (dev, host, sizes) = self.heap_budgets()?;
+        self.combined(dev, host, sizes).0
     }
 
     /// This process's usage of the largest heap that is not device-local (imported guest memory
     /// and the system-memory fallback are there) and its budget, the budget at most
-    /// `DS_SIM_HOST_MIB`, bytes (None without VK_EXT_memory_budget or such a heap).
+    /// `DS_SIM_HOST_MIB`, bytes (None without VK_EXT_memory_budget or such a heap). Linux: at
+    /// most what both heaps leave (`combined`).
     pub fn host_budget(&self) -> Option<(u64, u64)> {
-        if !self.memory_budget {
-            return None;
-        }
-        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
-        let props = p2.memory_properties;
-        let i = (0..props.memory_heap_count as usize).filter(|&i| !props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| props.memory_heaps[i].size)?;
-        drop(p2);
-        Some((budget.heap_usage[i], budget.heap_budget[i].min(sim_host_limit().unwrap_or(u64::MAX))))
+        let (dev, host, sizes) = self.heap_budgets()?;
+        self.combined(dev, host, sizes).1
     }
 
     /// `DS_SIM_VRAM_MIB` (a test, `sim_vram_limit`): whether an allocation of `size` bytes in
@@ -1933,6 +1963,52 @@ pub fn gpu_compat() -> Option<&'static str> {
         }
         None => None,
     })
+}
+
+/// The room kept free across video memory and the GTT together (Linux, `Ctx::combined`), bytes:
+/// `DS_GPU_ROOM_MARGIN_MIB` (0: off), else 5% of the two heaps, 1-2 GiB. What a submission's
+/// memory and the desktop's need beside this process's.
+fn combined_margin(sizes: u64) -> u64 {
+    static ENV: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    match *ENV.get_or_init(|| std::env::var("DS_GPU_ROOM_MARGIN_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok())) {
+        Some(mib) => mib << 20,
+        None => (sizes / 20).clamp(1 << 30, 2 << 30),
+    }
+}
+
+/// The two heaps' room as `Ctx::combined` last saw it, and a warning when it is short (at most
+/// every 10 s): the line a report of a lost device needs.
+static COMBINED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub static COMBINED_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_combined(du: u64, db: u64, hu: u64, hb: u64, free: u64, margin: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for (k, v) in [du, db, hu, hb, free, margin].into_iter().enumerate() {
+        COMBINED[k].store(v, Relaxed);
+    }
+    if free >= margin {
+        return;
+    }
+    COMBINED_SHORT.fetch_add(1, Relaxed);
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = gate_clock_ms();
+    if now >= LAST.load(Relaxed) + 10_000 || LAST.load(Relaxed) == 0 {
+        LAST.store(now.max(1), Relaxed);
+        crate::warn!(
+            "gpu: GPU memory nearly full: {} MiB free across video memory and the GTT (kept free: {} MiB); this process uses {} of {} MiB of video memory and {} of {} MiB of the GTT; textures and imports are given back, new allocations refused",
+            free >> 20, margin >> 20, du >> 20, db >> 20, hu >> 20, hb >> 20
+        );
+    }
+}
+
+/// The combined room's last reading (`Ctx::combined`; Linux), for status lines.
+pub fn combined_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v: Vec<u64> = COMBINED.iter().map(|a| a.load(Relaxed) >> 20).collect();
+    (v[5] != 0).then(|| format!(
+        "GPU memory (video + GTT): {} MiB free, {} kept free; video {}/{} MiB, GTT {}/{} MiB; short {} times",
+        v[4], v[5], v[0], v[1], v[2], v[3], COMBINED_SHORT.load(Relaxed)
+    ))
 }
 
 /// `DS_VRAM_CAP_MIB=<MiB>` (boot; simulation of a smaller GPU): the

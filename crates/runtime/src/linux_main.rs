@@ -408,6 +408,8 @@ fn run() -> Result<(), String> {
                 std::thread::sleep(std::time::Duration::from_secs(15));
                 info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), gpu::resident::status(), gpu::fe2::status(), gpu::present::stats_line());
                 info!("{}", gpu::resident::linux_fault_timing());
+                #[cfg(gpu_vulkan)]
+                if let Some(l) = gpu::vk::combined_line() { info!("{l}"); }
                 if hosted::on() { info!("{}", hosted::status()); }
                 info!("{}", platform::write_watch::status());
                 info!("image views clamped to their T# MIN_LOD: {}", gpu::images::VIEW_MIN_LOD_VIEWS.load(std::sync::atomic::Ordering::Relaxed));

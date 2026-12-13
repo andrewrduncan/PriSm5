@@ -19,7 +19,7 @@ URL=f'https://codeload.github.com/ychwch/FidelityFX-SDK-Linux/tar.gz/{PIN}'
 def adapter_digest(repo):
     h=hashlib.sha256()
     for name in ('framegen_bridge.cpp','framegen_motion.hpp','framegen_motion.comp'):
-        h.update((repo/'crates/runtime/src/platform/linux'/name).read_bytes())
+        h.update((repo/'crates/runtime/src/platform/unix'/name).read_bytes())
     return h.hexdigest()
 
 def main():
@@ -86,11 +86,11 @@ def main():
             shutil.copy2(backend,out/(backend.name+'.tmp'))
             (out/(backend.name+'.tmp')).replace(out/backend.name)
         # The small input adapter is our shader; the SDK shaders remain unmodified.
-        cmd=['glslangValidator','-V','--target-env','vulkan1.1','--vn','prism5_motion_spv',str(repo/'crates/runtime/src/platform/linux/framegen_motion.comp'),'-o',str(root/'framegen_motion.h')]
+        cmd=['glslangValidator','-V','--target-env','vulkan1.1','--vn','prism5_motion_spv',str(repo/'crates/runtime/src/platform/unix/framegen_motion.comp'),'-o',str(root/'framegen_motion.h')]
         with (root/'motion-build.log').open('w') as log:
             code=linux_guard.run(['timeout','120s',*cmd],root/'motion-build',env=env,stdout=log,stderr=log)
         if code: raise ValueError('motion adapter compile failed; see motion-build.log')
-        cmd=['c++','-std=c++20','-O2','-fPIC','-shared','-Wl,-z,defs','-I'+str(source/'sdk/include'),'-I'+str(root),str(repo/'crates/runtime/src/platform/linux/framegen_bridge.cpp'),'-L'+str(out),'-lffx_backend_vk_x64','-lvulkan','-Wl,-rpath,$ORIGIN','-o',str(out/'libprism5_fsrfg.so.tmp')]
+        cmd=['c++','-std=c++20','-O2','-fPIC','-shared','-Wl,-z,defs','-I'+str(source/'sdk/include'),'-I'+str(root),str(repo/'crates/runtime/src/platform/unix/framegen_bridge.cpp'),'-L'+str(out),'-lffx_backend_vk_x64','-lvulkan','-Wl,-rpath,$ORIGIN','-o',str(out/'libprism5_fsrfg.so.tmp')]
         with (root/'bridge-build.log').open('w') as log:
             code=linux_guard.run(['timeout','120s',*cmd],root/'bridge-build',env=env,stdout=log,stderr=log)
         if code: raise ValueError(f'FSR bridge build failed ({code}); see {root}/bridge-build.log')
