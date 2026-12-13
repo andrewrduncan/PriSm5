@@ -309,6 +309,19 @@ impl Paths {
         self.user.join("save-folder.txt")
     }
 
+    /// The folder the player chose for the saves in the setup app (one line; absent: the
+    /// runtime's own choice). The saves are kept in its `saves`, their backups beside them.
+    pub fn save_location_record(&self) -> PathBuf {
+        self.user.join("save-location.txt")
+    }
+
+    /// The saves folder of the player's chosen location (`save_location_record`), if any.
+    pub fn chosen_saves(&self) -> Option<PathBuf> {
+        let s = std::fs::read_to_string(self.save_location_record()).ok()?;
+        let p = PathBuf::from(s.trim());
+        (p.is_absolute()).then(|| p.join("saves"))
+    }
+
     /// One folder per run (log, crash report, screenshots).
     pub fn logs(&self) -> PathBuf {
         match self.layout {

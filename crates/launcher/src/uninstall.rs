@@ -48,7 +48,7 @@ pub(crate) const PACKAGE_FILES: &[&str] = &[
 /// Names in the settings folder kept with the saves (unless the player deletes them), as name
 /// prefixes: the PS5 import folder is renamed "PS5 Saves (imported <time>)" after an import and
 /// holds the player's own decrypted PS5 saves (the review of 2026-11-25 night).
-const SAVE_ENTRIES: &[&str] = &["saves", "save-backups", "PS5 Saves", "achievements.txt", "save-folder.txt"];
+const SAVE_ENTRIES: &[&str] = &["saves", "save-backups", "PS5 Saves", "achievements.txt", "save-folder.txt", "save-location.txt"];
 /// Of those, the ones that hold saves (the question is asked only when one of them has any).
 const SAVE_HOLDERS: &[&str] = &["saves", "save-backups", "PS5 Saves"];
 /// Add-on packages: the player's own, always kept.

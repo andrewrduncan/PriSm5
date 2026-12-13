@@ -1,7 +1,7 @@
 //! The save folder (Game & Controls: Save Folder) and the import of saves made elsewhere, both
 //! applied when the port starts: the title keeps its saves open while it runs.
 //!
-//! A changed folder that holds no saves of the game gets a copy of those in the folder used
+//! A changed folder that holds no saves of this game gets a copy of its saves in the folder used
 //! before (save-folder.txt in the settings' folder names it), so the progress moves along; the
 //! old folder is left as it was. Then the saves a player copied into the save folder in another
 //! layout (another program's `_SaveData`, a title's folder without the user folder above it:
@@ -57,8 +57,9 @@ pub fn folder(option: u32, port: &Path) -> PathBuf {
     }
 }
 
-fn has_saves(saves: &Path) -> bool {
-    !dsconfig::saves::find(saves).is_empty()
+/// Whether a game's folder (`<saves>/<user>/<title>`) holds a save.
+fn has_game_saves(game: &Path) -> bool {
+    std::fs::read_dir(game).is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().to_string_lossy().starts_with('.'))))
 }
 
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
@@ -86,15 +87,23 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
 /// The saves' folder for this start (after `super::init`): the Save Folder setting's, with
 /// the saves of the folder used before copied in when it has none; then a pending import.
 pub fn start(paths: &dsconfig::paths::Paths, title: &str) -> PathBuf {
+    // The folder chosen in the setup app comes first; else the Save Folder setting's.
     let option = super::store::value("Setting_PC_SaveFolder").unwrap_or(0);
-    let dir = crate::platform::file_hooks::save_root(folder(option, &paths.saves()));
+    let dir = crate::platform::file_hooks::save_root(paths.chosen_saves().unwrap_or_else(|| folder(option, &paths.saves())));
     let record = paths.save_folder_record();
     let before = std::fs::read_to_string(&record).ok().map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty());
     if let Some(prev) = before.filter(|p| *p != dir) {
-        if !has_saves(&dir) && has_saves(&prev) {
-            match copy_dir(&prev, &dir) {
-                Ok(n) => crate::info!("saves: the save folder is now {}: {n} files of the saves copied from {}", dir.display(), prev.display()),
-                Err(e) => crate::warn!("saves: copying the saves from {} to {} failed: {e}", prev.display(), dir.display()),
+        // This game's saves only (`<user>/<title>`), and only when the new folder has none of
+        // its own: another game's saves there say nothing about this one's, and nothing is
+        // copied over saves already there.
+        let rel = Path::new(&user()).join(title);
+        let (from, to) = (prev.join(&rel), dir.join(&rel));
+        if !has_game_saves(&to) && has_game_saves(&from) {
+            let bk = |s: &Path| s.parent().unwrap_or(s).join("save-backups").join(&rel);
+            let r = copy_dir(&from, &to).and_then(|n| if bk(&prev).is_dir() && !bk(&dir).exists() { Ok(n + copy_dir(&bk(&prev), &bk(&dir))?) } else { Ok(n) });
+            match r {
+                Ok(n) => crate::info!("saves: the save folder is now {}: {n} files of this game's saves and backups copied from {}", dir.display(), prev.display()),
+                Err(e) => crate::warn!("saves: copying the saves from {} to {} failed: {e}", from.display(), to.display()),
             }
         } else {
             crate::info!("saves: the save folder is now {} (was {})", dir.display(), prev.display());

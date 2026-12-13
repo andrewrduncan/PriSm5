@@ -70,7 +70,7 @@ holds it, else 30), suggestions for this computer
 with **Use suggested**, and **Reset settings** (the files set aside as `.bak`, as the
 launcher's). The settings are global, one set for every game. While the game runs the page
 waits; it reads the files again when the game ends. **Saves** (`setup_core::saves`, the
-Win32 launcher's Saves page calls it too) lists the save folder in use and its saves by game,
+Win32 launcher's Saves page calls it too) lists the save folder in use and its saves by game, changes where the saves are kept (any folder: `<folder>/saves`, the backups beside it; the saves are copied there when it has none; `save-location.txt`, read by the game at its next start, ahead of the PC tab's Save Folder),
 the backups with why each was made, restores one (the save as it is kept as a backup first),
 imports saves made elsewhere for the checked game (`dsconfig::saves::import`), and opens the
 save, backups and PS5 Saves folders; restore and import wait while the game runs.

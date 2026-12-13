@@ -67,6 +67,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     let folder = app.saves.folder.clone();
     open_row(app, ui, "Save folder", &folder);
+    ui.horizontal(|ui| {
+        let r = ui.add_enabled(!playing, egui::Button::new("Change folder..."));
+        let r = r.on_hover_text("Where the saves are kept, for every game: a folder that is backed up or synced, or another drive. Each game's saves and backups are copied there unless it already has saves of that game, which are kept; the old folder is left as it is.");
+        if r.on_disabled_hover_text("Close the game first.").clicked() {
+            if let Some(to) = rfd::FileDialog::new().set_title("Where to keep the saves").pick_folder() {
+                choose_location(app, Some(&to));
+            }
+        }
+        if app.paths.chosen_saves().is_some() {
+            let r = ui.add_enabled(!playing, egui::Button::new("Use PriSm5's folder"));
+            if r.on_disabled_hover_text("Close the game first.").clicked() {
+                choose_location(app, None);
+            }
+        }
+    });
     ui.add_space(6.0);
 
     // The saves.
@@ -173,6 +188,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.saves.confirm.is_some() {
         confirm_restore(app, ui);
     }
+}
+
+fn choose_location(app: &mut App, to: Option<&std::path::Path>) {
+    let names = |ids: &[String]| ids.iter().map(|t| game_name(app, t)).collect::<Vec<_>>().join(", ");
+    app.status = match sv::choose_location(&app.paths, to) {
+        Ok(m) => {
+            let mut t = format!("Saves are kept in {} now.", m.saves.display());
+            if !m.copied.is_empty() {
+                t.push_str(&format!(" Copied there with their backups: {}.", names(&m.copied)));
+            }
+            if !m.kept.is_empty() {
+                t.push_str(&format!(" It already had saves of {}: those are used, and nothing was copied over them.", names(&m.kept)));
+            }
+            t
+        }
+        Err(e) => format!("The save folder is unchanged: {e}."),
+    };
+    app.saves.reload(&app.paths);
 }
 
 fn import(app: &mut App, title: &str) {

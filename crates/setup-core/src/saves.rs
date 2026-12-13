@@ -132,6 +132,68 @@ pub fn backups(saves: &Path) -> Vec<Backup> {
     rows
 }
 
+/// What `choose_location` did.
+#[derive(Debug, PartialEq)]
+pub struct Moved {
+    /// The save folder in use now.
+    pub saves: PathBuf,
+    /// The games (title ids) whose saves were copied from the folder used before, with their
+    /// backups.
+    pub copied: Vec<String>,
+    /// The games the new folder already held saves of: theirs are kept, nothing copied over them.
+    pub kept: Vec<String>,
+    /// Files copied.
+    pub files: u64,
+}
+
+/// Makes `to` the folder that keeps the saves (`<to>/saves`, the backups in
+/// `<to>/save-backups`); `None`: PriSm5's own. Game by game (`<user>/<title id>`), the saves of
+/// the folder used before are copied in with their backups, so the progress moves along, unless
+/// the new folder already holds saves of that game: those are kept and nothing is copied over
+/// them. The old folder is left as it was. The game reads the choice at its next start
+/// (`Paths::chosen_saves`). Not while the game runs: it keeps its saves open.
+pub fn choose_location(paths: &Paths, to: Option<&Path>) -> std::io::Result<Moved> {
+    let old = save_folder(paths);
+    let new = to.map(|p| p.join("saves")).unwrap_or_else(|| paths.saves());
+    if !new.is_absolute() {
+        return Err(std::io::Error::other("the folder is not a full path"));
+    }
+    if new != old && (new.starts_with(&old) || old.starts_with(&new)) {
+        return Err(std::io::Error::other("the new folder is inside the save folder in use, or holds it"));
+    }
+    let mut moved = Moved { saves: new.clone(), copied: Vec::new(), kept: Vec::new(), files: 0 };
+    if new != old {
+        // The games of the old folder: `<user>/<title>` once each.
+        let mut games: Vec<PathBuf> = list(&old).iter().filter_map(|s| s.dir.parent()?.strip_prefix(&old).ok().map(Path::to_path_buf)).collect();
+        games.sort();
+        games.dedup();
+        let (ob, nb) = (backups_root(&old), backups_root(&new));
+        for rel in games {
+            let title = name(&rel);
+            if !subdirs(&new.join(&rel)).is_empty() {
+                moved.kept.push(title);
+                continue;
+            }
+            moved.files += copy_dir(&old.join(&rel), &new.join(&rel))?;
+            if ob.join(&rel).is_dir() && !nb.join(&rel).exists() {
+                moved.files += copy_dir(&ob.join(&rel), &nb.join(&rel))?;
+            }
+            moved.copied.push(title);
+        }
+    }
+    std::fs::create_dir_all(&new)?;
+    // PriSm5's own folder is no choice: the record goes, and the runtime's own choice applies.
+    match to.filter(|_| new != paths.saves()) {
+        Some(p) => std::fs::write(paths.save_location_record(), format!("{}\n", p.display()))?,
+        None => match std::fs::remove_file(paths.save_location_record()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        },
+    }
+    std::fs::write(paths.save_folder_record(), format!("{}\n", new.display()))?;
+    Ok(moved)
+}
+
 /// Copies the folder `from` into `to` (made when missing); the files copied.
 pub fn copy_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
     std::fs::create_dir_all(to)?;
@@ -220,6 +282,48 @@ mod tests {
         std::fs::write(p.save_folder_record(), format!("{}\n", tmp.join("elsewhere").display())).unwrap();
         assert_eq!(save_folder(&p), tmp.join("elsewhere"));
         assert_eq!(import_dir(&p), tmp.join("PS5 Saves"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn choose_location_moves_the_saves_along_game_by_game() {
+        let tmp = std::env::temp_dir().join(format!("setup-core-location-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let user = tmp.join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let p = Paths { layout: dsconfig::paths::Layout::Portable, exe_dir: tmp.clone(), user: user.clone(), cache: tmp.clone(), root: None };
+        let put = |dir: &Path, text: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("USR-DATA"), text).unwrap();
+        };
+        // Two games here, with a backup of the first.
+        put(&p.saves().join("1000/PPSA00001/SAVEDATA00"), "a here");
+        put(&p.saves().join("1000/PPSA00002/SAVEDATA00"), "b here");
+        put(&p.save_backups().join("1000/PPSA00001/SAVEDATA00/20261101-000000"), "a backup");
+        // The new folder already holds saves of the second game.
+        let ext = tmp.join("external");
+        put(&ext.join("saves/1000/PPSA00002/SAVEDATA00"), "b there");
+
+        let m = choose_location(&p, Some(&ext)).unwrap();
+        assert_eq!(m.saves, ext.join("saves"));
+        assert_eq!((m.copied.clone(), m.kept.clone(), m.files), (vec!["PPSA00001".to_string()], vec!["PPSA00002".to_string()], 2));
+        let read = |f: PathBuf| std::fs::read_to_string(f.join("USR-DATA")).unwrap();
+        assert_eq!(read(ext.join("saves/1000/PPSA00001/SAVEDATA00")), "a here");
+        assert_eq!(read(ext.join("saves/1000/PPSA00002/SAVEDATA00")), "b there", "never copied over");
+        assert_eq!(read(ext.join("save-backups/1000/PPSA00001/SAVEDATA00/20261101-000000")), "a backup");
+        assert_eq!(read(p.saves().join("1000/PPSA00001/SAVEDATA00")), "a here", "the old folder is left as it was");
+        assert_eq!(p.chosen_saves(), Some(ext.join("saves")));
+        assert_eq!(save_folder(&p), ext.join("saves"));
+
+        // Back to PriSm5's own: it holds saves of both games, so nothing is copied over them.
+        let m = choose_location(&p, None).unwrap();
+        assert_eq!((m.saves.clone(), m.copied.len(), m.kept.len()), (p.saves(), 0, 2));
+        assert_eq!(read(p.saves().join("1000/PPSA00002/SAVEDATA00")), "b here");
+        assert_eq!(p.chosen_saves(), None);
+        assert_eq!(save_folder(&p), p.saves());
+
+        // A folder inside the one in use is refused.
+        assert!(choose_location(&p, Some(&p.saves().join("u"))).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
