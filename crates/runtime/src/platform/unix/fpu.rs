@@ -13,6 +13,19 @@ pub struct Controls {
 // value on hardware before changing it (physics stability).
 pub const GUEST: Controls = Controls { x87: 0x027f, mxcsr: 0x1f80 };
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn controls() -> Controls {
+    GUEST
+}
+
+/// (No x87 or MXCSR without title code: ARM's FPCR keeps its default.)
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn set(_c: Controls) {}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn enter() {}
+
+#[cfg(target_arch = "x86_64")]
 pub fn controls() -> Controls {
     let mut c = GUEST;
     unsafe { std::arch::asm!("fnstcw [{cw}]", "stmxcsr [{mx}]", cw = in(reg) &mut c.x87, mx = in(reg) &mut c.mxcsr, options(nostack, preserves_flags)); }
@@ -20,10 +33,12 @@ pub fn controls() -> Controls {
 }
 
 /// The supplied controls must mask exceptions and contain only supported MXCSR bits.
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn set(c: Controls) {
     unsafe { std::arch::asm!("fldcw [{cw}]", "ldmxcsr [{mx}]", cw = in(reg) &c.x87, mx = in(reg) &c.mxcsr, options(nostack, preserves_flags)); }
 }
 
+#[cfg(target_arch = "x86_64")]
 pub fn enter() {
     let before = controls();
     crate::info!("Linux guest FP entry: x87 {:#x} MXCSR {:#x} -> x87 {:#x} MXCSR {:#x}", before.x87, before.mxcsr, GUEST.x87, GUEST.mxcsr);

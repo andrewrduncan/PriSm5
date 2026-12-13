@@ -15,7 +15,7 @@ enum Change {
     Insert { at: usize, code: fn(counter: u64) -> Vec<u8> },
     /// A host function called with the registers before the instructions
     /// `at` bytes into `from` (`patch::Patcher::hook`).
-    Hook { at: usize, handler: extern "sysv64" fn(*const u64, u32) },
+    Hook { at: usize, handler: guest_ty!(fn(*const u64, u32)) },
 }
 
 struct Fix {

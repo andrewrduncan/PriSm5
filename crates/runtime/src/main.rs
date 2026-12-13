@@ -5,6 +5,8 @@
 // reaches development tools).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[macro_use]
+mod hostarch;
 mod platform;
 mod boot;
 include!("diagnostics.rs");

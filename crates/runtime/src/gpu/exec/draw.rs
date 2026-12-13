@@ -2950,12 +2950,12 @@ impl Exec {
             s
         });
         let (mut loads, mut bufs, mut reads) = (Vec::new(), Vec::new(), Vec::new());
-        let t = unsafe { core::arch::x86_64::_rdtsc() };
+        let t = crate::hostarch::cycles();
         let mut ok = true;
         for k in 0..2 {
             ok &= shaders::gpu_chain_ranges(st[k].addr, &st[k].tr.plan, &specs[k], &st[k].user, &mut loads, &mut bufs, &mut reads).is_ok();
         }
-        let cycles = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t);
+        let cycles = crate::hostarch::cycles().wrapping_sub(t);
         c[6].fetch_add(1, Ordering::Relaxed);
         c[7].fetch_add(cycles, Ordering::Relaxed);
         if !ok {

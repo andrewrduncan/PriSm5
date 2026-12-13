@@ -3072,7 +3072,7 @@ impl Cp {
         let f = Fetched::new(from, 0);
         let mut cur = from;
         let mut commands = 0u64;
-        let mut last = unsafe { core::arch::x86_64::_rdtsc() };
+        let mut last = crate::hostarch::cycles();
         while cur < to {
             if super::shutting_down() || !valid(cur, 4) {
                 return Some(cur);
@@ -3156,7 +3156,7 @@ impl Cp {
             commands += command as u64;
             if command {
                 if let Some(v) = self.chunk_costs.as_mut() {
-                    let now = unsafe { core::arch::x86_64::_rdtsc() };
+                    let now = crate::hostarch::cycles();
                     v.push(now.wrapping_sub(last).min(u32::MAX as u64) as u32);
                     last = now;
                 }

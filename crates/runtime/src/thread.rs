@@ -5,6 +5,7 @@ use parking_lot::{Condvar, Mutex};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     // u64 ds_guest_thread_call(entry, a0, a1, *mut saved_rsp)  [sysv64]
     ".globl ds_guest_thread_call",
@@ -39,11 +40,22 @@ std::arch::global_asm!(
     "jmp ds_guest_thread_resume",
 );
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "sysv64" {
     #[cfg_attr(target_os = "macos", link_name = "\x01ds_guest_thread_call")]
     fn ds_guest_thread_call(entry: u64, a0: u64, a1: u64, saved_rsp: *mut u64) -> u64;
     #[cfg_attr(target_os = "macos", link_name = "\x01ds_guest_thread_exit")]
     fn ds_guest_thread_exit(saved_rsp: u64, value: u64) -> !;
+}
+
+// (No title threads without title code: x86-64 only.)
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn ds_guest_thread_call(_entry: u64, _a0: u64, _a1: u64, _saved_rsp: *mut u64) -> u64 {
+    crate::hostarch::no_title_code("a title thread")
+}
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn ds_guest_thread_exit(_saved_rsp: u64, _value: u64) -> ! {
+    crate::hostarch::no_title_code("a title thread")
 }
 
 pub const THREAD_MAGIC: u64 = 0x4453_5448_5245_4144; // "DSTHREAD"

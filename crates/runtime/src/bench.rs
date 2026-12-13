@@ -78,6 +78,7 @@ struct Euler {
 
 static ZONE: AtomicU64 = AtomicU64::new(u64::MAX);
 
+guest! {
 /// The area loader update's hook (eboot+0xF0B483, `mov rdi,rax; mov rbx,rax`): r13 the area
 /// loader; its current and pending zones, kept for the frame's record and logged on change
 /// (`DS_BENCH_TRACE`). (It runs only on some frames: the camera is read each frame, `frame`.)
@@ -93,6 +94,7 @@ pub extern "sysv64" fn area_hook(regs: *const u64, _arg: u32) {
     if trace() && LAST_ZONE.swap(z, Relaxed) != z {
         crate::info!("bench: zone {zone:#x} pending {pending:#x} at flip {} (area loader update {call})", crate::gpu::FRAMES.load(Relaxed));
     }
+}
 }
 
 /// Each frame after the title's frame step (`gamestep::after_step`, `app` the application
@@ -110,10 +112,10 @@ pub fn frame(app: u64) {
     if gm < 0x10000 {
         return;
     }
-    let camsys_of: extern "sysv64" fn(u64) -> u64 = unsafe { std::mem::transmute(base + 0xb11620) };
-    let active: extern "sysv64" fn(u64, u64, u32) -> u64 = unsafe { std::mem::transmute(base + 0xb04520) };
-    let get: extern "sysv64" fn(u64) -> u64 = unsafe { std::mem::transmute(base + 0xd21380) };
-    let to_euler: extern "sysv64" fn(*const [f32; 12], u32) -> Euler = unsafe { std::mem::transmute(base + 0x8f1ce0) };
+    let camsys_of: guest_ty!(fn(u64) -> u64) = unsafe { std::mem::transmute(base + 0xb11620) };
+    let active: guest_ty!(fn(u64, u64, u32) -> u64) = unsafe { std::mem::transmute(base + 0xb04520) };
+    let get: guest_ty!(fn(u64) -> u64) = unsafe { std::mem::transmute(base + 0xd21380) };
+    let to_euler: guest_ty!(fn(*const [f32; 12], u32) -> Euler) = unsafe { std::mem::transmute(base + 0x8f1ce0) };
     let camsys = camsys_of(gm);
     if camsys < 0x10000 {
         return;

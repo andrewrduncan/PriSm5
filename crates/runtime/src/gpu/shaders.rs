@@ -1924,7 +1924,7 @@ fn prep_lap_begin(kind: usize) {
             let mut l = l.borrow_mut();
             l.on = true;
             l.kind = kind;
-            l.last = unsafe { core::arch::x86_64::_rdtsc() };
+            l.last = crate::hostarch::cycles();
         });
     }
 }
@@ -1936,7 +1936,7 @@ fn prep_lap(part: usize) {
         PREP_LAPS.with(|l| {
             let mut l = l.borrow_mut();
             if l.on {
-                let now = unsafe { core::arch::x86_64::_rdtsc() };
+                let now = crate::hostarch::cycles();
                 let (k, d) = (l.kind, now.wrapping_sub(l.last));
                 l.acc[k][part] += d;
                 l.last = now;
@@ -2054,9 +2054,9 @@ fn repeat_stats_on() -> bool {
 #[allow(clippy::too_many_arguments)]
 fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64, tkey: u64) -> Result<Prepared, String> {
     if tkey == 0 || !super::tune::lean() || repeat_stats_on() {
-        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let t0 = crate::hostarch::cycles();
         let r = prepare(addr, insts, code_hash, user, spec, tmpl);
-        lean::time(1, unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        lean::time(1, crate::hostarch::cycles().wrapping_sub(t0));
         return r;
     }
     if lean::check_on() {
@@ -2076,9 +2076,9 @@ fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         }
         return b;
     }
-    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let t0 = crate::hostarch::cycles();
     let r = prepare(addr, insts, code_hash, user, spec, tmpl);
-    lean::time(2, unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+    lean::time(2, crate::hostarch::cycles().wrapping_sub(t0));
     if let Ok(p) = &r {
         lean::learn(p, spec, tkey);
     }

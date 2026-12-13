@@ -103,6 +103,7 @@ pub fn note_submitted(seq: u64, writes: &crate::gpu::ranges::Ranges) {
     }
 }
 
+guest! {
 /// The title's read at `r10` when the inline check found the array unknown, another array, or
 /// a batch writing it not completed: waits until the GPU work submitted so far that writes the
 /// array has completed (its write-backs in guest memory), at most 100 ms. The console's GPU has
@@ -128,6 +129,7 @@ pub extern "sysv64" fn read_wait(r10: u64) {
     if !ok {
         READ_WAITS[2].fetch_add(1, Ordering::Relaxed);
     }
+}
 }
 
 /// Status line: the reads' waits and the view masks' walks' waits.
@@ -360,6 +362,7 @@ static DECAL_WAITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// submissions too.
 pub static DECAL_WAIT: AtomicU64 = AtomicU64::new(1);
 
+guest! {
 /// The title's draws of one static section's decals (eboot+0xa20cae, past the walk's early out:
 /// rdi the section, rsi the render context): wait for the GPU's writes of the section's decal mask.
 pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
@@ -401,6 +404,7 @@ pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
     if mask_blank(mask, count as u64) {
         DECAL_WAITS[5].fetch_add(1, Ordering::Relaxed);
     }
+}
 }
 
 /// Whether the `n` bytes at `m` (at most 8 KiB) are all zero, read in place.
@@ -458,6 +462,7 @@ fn diag_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("DS_CULLREAD_DIAG").is_some())
 }
 
+guest! {
 /// The title's index culls of one object set (eboot+0xa1f560, its entry: rdi the set, rsi the
 /// render context, rdx the cull pass's descriptor): the view mask they walk.
 pub extern "sysv64" fn mask_wait_cull(regs: *const u64, _arg: u32) {
@@ -475,7 +480,9 @@ pub extern "sysv64" fn mask_wait_cull(regs: *const u64, _arg: u32) {
         }
     }
 }
+}
 
+guest! {
 /// The title's culling reads of one object set (eboot+0xa1f020, its entry: rdi the set, rsi the
 /// render context, rdx the draw pass's descriptor, whose +8 is the cull pass's): the view mask and
 /// the source pass mask they walk.
@@ -494,7 +501,9 @@ pub extern "sysv64" fn mask_wait_read(regs: *const u64, _arg: u32) {
         }
     }
 }
+}
 
+guest! {
 /// The title's draws of one object set's pass (eboot+0xa1f290, its entry: rdi the set, rsi the
 /// render context, rdx the draw pass's descriptor): the pass's view mask and, with GPU culling,
 /// the cull pass's.
@@ -520,6 +529,7 @@ pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
             }
         }
     }
+}
 }
 
 /// The code inserted before the read (registers kept, flags clobbered: the displaced `cmp`
@@ -692,6 +702,7 @@ fn wait_pending(r10: u64) {
     }
 }
 
+guest! {
 /// Diagnosis: at the read (before it), the hold of `hold_code` (unless mode 0 or 5) and the log.
 pub extern "sysv64" fn read_hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
@@ -840,4 +851,5 @@ pub extern "sysv64" fn read_hook(regs: *const u64, _arg: u32) {
     s[i].1 += 1;
     s[i].2 += (v == 0) as u64;
     s[i].3 += held as u64;
+}
 }
