@@ -1557,6 +1557,12 @@ impl Ctx {
         drop(p2);
         let dev = d.map(|i| (budget.heap_usage[i].saturating_sub(sim_system_bytes()), budget.heap_budget[i].min(vram_cap()).min(sim_vram_limit().unwrap_or(u64::MAX))));
         let host = h.map(|i| (budget.heap_usage[i], budget.heap_budget[i].min(sim_host_limit().unwrap_or(u64::MAX))));
+        // (Linux: within what the card has free for every process, `kernel_free`.)
+        #[cfg(target_os = "linux")]
+        let (dev, host) = match kernel_free(d.map_or(0, |i| props.memory_heaps[i].size)) {
+            Some((vf, gf)) => (dev.map(|(u, b)| (u, b.min(u + vf))), host.map(|(u, b)| (u, b.min(u + gf)))),
+            None => (dev, host),
+        };
         Some((dev, host, sizes))
     }
 
@@ -2063,6 +2069,44 @@ pub fn card_room() -> u64 {
         }
         room
     })
+}
+
+/// Linux, amdgpu: (video memory, GTT) bytes free on the card for every process, from the
+/// kernel's counts (`mem_info_{vram,gtt}_{total,used}` of the card whose video memory is
+/// `vram_heap` bytes, the closest), read at most every 100 ms. RADV's budget for the GTT heap
+/// leaves out what other processes hold there: with 6 GiB of GTT held by another process the
+/// heap's budget still read 15,791 MiB of 15,791 (2026-12-13, RX 9070 XT), so this process could
+/// not see the GTT run out, and a submission found none ("Not enough memory for command
+/// submission", the device lost; the desktop, Steam and gamescope hold GTT too).
+#[cfg(target_os = "linux")]
+fn kernel_free(vram_heap: u64) -> Option<(u64, u64)> {
+    use std::sync::{Mutex, OnceLock};
+    static CARD: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static LAST: Mutex<Option<(std::time::Instant, Option<(u64, u64)>)>> = Mutex::new(None);
+    let num = |p: &std::path::Path, f: &str| std::fs::read_to_string(p.join(f)).ok()?.trim().parse::<u64>().ok();
+    let card = CARD
+        .get_or_init(|| {
+            let dir = std::fs::read_dir("/sys/class/drm").ok()?;
+            dir.filter_map(|e| e.ok().map(|e| e.path().join("device")))
+                .filter_map(|d| Some((num(&d, "mem_info_vram_total")?.abs_diff(vram_heap), d)))
+                .filter(|(_, d)| num(d, "mem_info_gtt_total").is_some())
+                .min_by_key(|(diff, _)| *diff)
+                .map(|(_, d)| d)
+        })
+        .as_ref()?;
+    let mut last = LAST.lock().unwrap();
+    if let Some((t, v)) = *last {
+        if t.elapsed() < std::time::Duration::from_millis(100) {
+            return v;
+        }
+    }
+    let v = (|| {
+        let vram = num(card, "mem_info_vram_total")?.saturating_sub(num(card, "mem_info_vram_used")?);
+        let gtt = num(card, "mem_info_gtt_total")?.saturating_sub(num(card, "mem_info_gtt_used")?);
+        Some((vram, gtt))
+    })();
+    *last = Some((std::time::Instant::now(), v));
+    v
 }
 
 /// `DS_SIM_HOST_MIB=<n>` (a test of a PC with less memory, 2026-11-22): the budget of the heap

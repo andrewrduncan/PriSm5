@@ -629,6 +629,11 @@ pub trait GpuBackend: super::Backend {
     fn bar_room() -> Option<u64>;
     /// (used, budget) of host memory the GPU reaches, when the platform reports it.
     fn host_budget() -> Option<(u64, u64)>;
+    /// When `mem` is shared by several imports (a dma-buf chunk): (an identity, its bytes). Its
+    /// memory is freed only with the last of them.
+    fn shared_memory(_mem: Self::Memory) -> Option<(u64, u64)> {
+        None
+    }
     /// A GPU timestamp and the host's performance counter taken together (calibrated timestamps).
     fn calibrate() -> Option<(u64, i64)>;
     /// The image memory allocator's status line part.

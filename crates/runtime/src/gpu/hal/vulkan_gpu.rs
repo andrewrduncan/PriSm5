@@ -623,6 +623,15 @@ impl GpuBackend for Vulkan {
             system_peak: vk::SYSTEM_PEAK.load(Relaxed),
         }
     }
+    fn shared_memory(mem: vk::DeviceMemory) -> Option<(u64, u64)> {
+        #[cfg(target_os = "linux")]
+        return crate::gpu::vk::hostmem::dmabuf::shared_chunk(mem);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = mem;
+            None
+        }
+    }
     fn host_budget() -> Option<(u64, u64)> {
         ctx().host_budget()
     }

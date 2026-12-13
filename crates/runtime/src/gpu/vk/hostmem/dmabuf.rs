@@ -179,6 +179,16 @@ pub fn release_shared(mem: vk::DeviceMemory) -> bool {
     false
 }
 
+/// The shared chunk `mem` is, as (an identity, its bytes); None when `mem` is not one. Its
+/// memory is freed only with its last window (`release_shared`).
+pub fn shared_chunk(mem: vk::DeviceMemory) -> Option<(u64, u64)> {
+    let raw = vk::Handle::as_raw(mem);
+    let g = CHUNKS.lock();
+    let c = g.as_ref()?;
+    let key = c.by_mem.get(&raw)?;
+    Some((raw, c.by_key.get(key)?.len))
+}
+
 fn udmabuf_list(items: &[(i32, u64, u64)]) -> Result<OwnedFd, String> {
     let dev = device()?;
     let mut words: Vec<u64> = Vec::with_capacity(1 + items.len() * 3);

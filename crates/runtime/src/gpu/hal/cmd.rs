@@ -487,6 +487,9 @@ pub fn bar_room() -> Option<u64> {
 pub fn host_budget() -> Option<(u64, u64)> {
     G::host_budget()
 }
+pub fn shared_memory(mem: Memory) -> Option<(u64, u64)> {
+    G::shared_memory(mem)
+}
 pub fn calibrate() -> Option<(u64, i64)> {
     G::calibrate()
 }

@@ -3215,9 +3215,20 @@ pub static COLD_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// live, and froze the Castlewall arrival for 2.3-7.1 s in four boots of four (0.1 s on the full
 /// card); dropping the coldest down to 2.5 GiB below the budget each second, a target out of
 /// reach, dropped 13.9 GB and froze it for 9.4 s.
+///
+/// The margins grow with the heap (`host_margins`): a tenth of the budget, at least those 1 GiB
+/// (1.5 and 0.5 below). With a 15.5 GiB GTT (32 GB PCs) 1 GiB was not enough: Demon's Souls held
+/// 14.4-15.0 GiB of it for twenty minutes and a submission failed ("Not enough memory for
+/// command submission", the device lost) 790 MiB short of the budget (2026-12-13, RX 9070 XT).
 const HOST_ROOM: u64 = 1 << 30;
 const HOST_TARGET: u64 = 1536 << 20;
 const HOST_URGENT: u64 = 512 << 20;
+
+/// (room, target, urgent) for a host heap budget of `budget` bytes (`HOST_ROOM`).
+fn host_margins(budget: u64) -> (u64, u64, u64) {
+    let room = (budget / 10).max(HOST_ROOM);
+    (room, room + (HOST_TARGET - HOST_ROOM) * room / HOST_ROOM, (HOST_URGENT * room / HOST_ROOM).max(HOST_URGENT))
+}
 
 /// `DS_EVICT_COLD=0` turns `evict_cold_imports` off.
 fn evict_cold_on() -> bool {
@@ -3326,49 +3337,93 @@ fn evict_cold_imports() {
         super::fe2::fallback_reserve(budget);
     }
     // (Dropped imports waiting to be freed leave the heap soon on their own.)
-    let pending: u64 = GRAVEYARD.lock().iter().map(|d| d.span.end - d.span.start).sum();
+    // (Not windows in shared memory: a chunk leaves only with its last window, and counting
+    // each dropped window's bytes as leaving hid a heap at its limit.)
+    let pending: u64 = GRAVEYARD.lock().iter().filter(|d| hal::shared_memory(d.span.mem).is_none()).map(|d| d.span.end - d.span.start).sum();
     let used = heap_used.saturating_sub(pending);
     // (Too many listed, whatever the heap: `import_cap`.)
     let cap = import_cap();
     let listed = if cap != 0 { spans_read().iter().filter(|s| s.valid).count() } else { 0 };
     let over_count = if cap != 0 && listed > cap { listed - cap * 3 / 4 } else { 0 };
-    let short = used.saturating_add(HOST_ROOM) > budget;
+    let (room, target, urgent) = host_margins(budget);
+    let short = used.saturating_add(room) > budget;
     let trim = import_trim_flips();
     let trimming = !short && over_count == 0 && trim != 0;
     if !short && over_count == 0 && !trimming || !table && !trimming {
         return;
     }
     // (What to drop: down to the target; trimming, every one unused for `trim` flips.)
-    let excess = if short { used.saturating_add(HOST_TARGET).saturating_sub(budget) } else { 0 };
-    let flips = if trimming { trim } else if used.saturating_add(HOST_URGENT) > budget { EVICT_MIN_FLIPS } else { EVICT_COLD_FLIPS };
+    let excess = if short { used.saturating_add(target).saturating_sub(budget) } else { 0 };
+    let mut flips = if trimming { trim } else if used.saturating_add(urgent) > budget { EVICT_MIN_FLIPS } else { EVICT_COLD_FLIPS };
     // (A new generation each pass: windows used before it and batches begun after it then
     // differ, as they do after any burial, so a window cold now is droppable at the next pass
     // once the batches open now are submitted.)
     SPAN_GEN.fetch_add(1, Ordering::AcqRel);
     let oldest_open = oldest_open_gen();
-    // (Looked for under the read lock first: the list's write lock stops every lookup.)
-    if !spans_read().iter().any(|s| s.valid && window_cold(s.start, s.end, flips, oldest_open)) {
+    // (Short of room, cold windows that free nothing are no help: see `freeable`. Looked for under
+    // the read lock first: the list's write lock stops every lookup.)
+    let least = if short && !trimming { EVICT_MIN_FLIPS.min(flips) } else { flips };
+    if !spans_read().iter().any(|s| s.valid && window_cold(s.start, s.end, least, oldest_open)) {
         return;
     }
     let importing: Vec<(u64, u64)> = IMPORTING.lock().iter().map(|m| (m.start, m.end)).collect();
     let mut g = SPANS.write();
     // (The cold ones by their windows' last use, the oldest first, up to `excess` bytes; taken out
     // by descending index, so that each `swap_remove` moves only an element not chosen.)
-    let mut cand: Vec<(u32, usize)> = g
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b))
-        .map(|(i, s)| (window_idle(s.start, s.end), i))
-        .collect();
+    let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
+    let mut cand: Vec<(u32, usize)> = g.iter().enumerate().filter(|(_, s)| droppable(s, flips)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
     cand.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     let mut chosen: Vec<usize> = Vec::new();
     let mut sum = 0u64;
-    for &(_, i) in &cand {
-        if !trimming && sum >= excess && chosen.len() >= over_count {
-            break;
+    if short && !trimming {
+        // Short of room: by what dropping frees. Windows bound into one shared memory (a dma-buf
+        // chunk, `hal::shared_memory`) free it only all together: a chunk goes whole, when every
+        // window in it is droppable, its bytes counted once; one window still in use keeps it, and
+        // dropping its cold neighbours would free nothing (2026-12-13: 9.2 GB of windows dropped
+        // in a 20-minute session while the heap stayed within 1 GiB of its budget). When the
+        // coldest (`flips`) free less than wanted, the less cold go too, down to `EVICT_MIN_FLIPS`.
+        let mut groups: std::collections::HashMap<u64, (u64, u32, Vec<usize>, bool)> = std::collections::HashMap::new();
+        let mut steps = vec![flips];
+        if EVICT_MIN_FLIPS < flips {
+            steps.push(EVICT_MIN_FLIPS);
         }
-        sum += g[i].end - g[i].start;
-        chosen.push(i);
+        for &f in &steps {
+            groups.clear();
+            for (i, s) in g.iter().enumerate() {
+                let (key, bytes) = hal::shared_memory(s.mem).unwrap_or((u64::MAX - i as u64, s.end - s.start));
+                let e = groups.entry(key).or_insert((bytes, u32::MAX, Vec::new(), true));
+                if droppable(s, f) {
+                    e.1 = e.1.min(window_idle(s.start, s.end));
+                    e.2.push(i);
+                } else {
+                    e.3 = false;
+                }
+            }
+            let free: u64 = groups.values().filter(|e| e.3 && !e.2.is_empty()).map(|e| e.0).sum();
+            flips = f;
+            if free >= excess {
+                break;
+            }
+        }
+        let mut order: Vec<&(u64, u32, Vec<usize>, bool)> = groups.values().filter(|e| e.3 && !e.2.is_empty()).collect();
+        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        for e in order {
+            if sum >= excess && chosen.len() >= over_count {
+                break;
+            }
+            sum += e.0;
+            chosen.extend_from_slice(&e.2);
+        }
+        // (For the report: the droppable windows at the age it came down to.)
+        cand = g.iter().enumerate().filter(|(_, s)| droppable(s, flips)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
+    } else {
+        for &(_, i) in &cand {
+            if !trimming && sum >= excess && chosen.len() >= over_count {
+                break;
+            }
+            sum += g[i].end - g[i].start;
+            chosen.push(i);
+        }
     }
     chosen.sort_unstable_by(|a, b| b.cmp(a));
     let dead: Vec<Span> = chosen.into_iter().map(|i| g.swap_remove(i)).collect();
@@ -3388,7 +3443,7 @@ fn evict_cold_imports() {
     DROP_GEN.fetch_add(1, Ordering::AcqRel);
     CACHE_GEN.fetch_add(1, Ordering::AcqRel);
     drop(g);
-    let bytes: u64 = dead.iter().map(|d| d.end - d.start).sum();
+    let bytes: u64 = if short && !trimming { sum } else { dead.iter().map(|d| d.end - d.start).sum() };
     let n = dead.len() as u64;
     let counters = if short { &COLD_EVICTED } else if trimming { &TRIM_EVICTED } else { &COUNT_EVICTED };
     if trimming {
