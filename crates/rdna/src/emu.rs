@@ -2531,6 +2531,9 @@ fn fmin(a: f32, b: f32) -> f32 {
         b
     } else if b.is_nan() {
         a
+    } else if a == b {
+        // -0 orders below +0 (as the hardware does); f32::min may return either zero.
+        if a.is_sign_negative() { a } else { b }
     } else {
         a.min(b)
     }
@@ -2541,6 +2544,9 @@ fn fmax(a: f32, b: f32) -> f32 {
         b
     } else if b.is_nan() {
         a
+    } else if a == b {
+        // -0 orders below +0 (as the hardware does); f32::max may return either zero.
+        if a.is_sign_positive() { a } else { b }
     } else {
         a.max(b)
     }
