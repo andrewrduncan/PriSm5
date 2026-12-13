@@ -251,6 +251,10 @@ fn build_merge_many() -> Result<Vec<u32>, rspirv::dr::Error> {
 /// one bit per 4 KiB page of it (pages with marks in the batch running),
 /// then the batch's touched-page list: [count, 1, 1, 0] (an indirect
 /// dispatch's arguments) and up to MARK_LIST_CAP page indices.
+/// (The mirror's span, `MIRROR_END - MIRROR_BASE` on each OS.)
+#[cfg(not(target_os = "macos"))]
+pub const MARK_SPAN_BYTES: u64 = 84 << 30;
+#[cfg(target_os = "macos")]
 pub const MARK_SPAN_BYTES: u64 = 32 << 30;
 pub const MARK_WORDS: u32 = (MARK_SPAN_BYTES / 128) as u32;
 pub const MARK_PAGE_BITS_AT: u32 = MARK_WORDS;

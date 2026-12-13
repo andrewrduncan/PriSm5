@@ -66,10 +66,12 @@ pub const PAGE: u64 = 4096;
 /// Page states per chunk of the table: 64 MiB of guest memory.
 const CHUNK_SHIFT: u32 = 26;
 const CHUNK_PAGES: usize = 1 << (CHUNK_SHIFT - 12);
-/// Guest span the mirror covers (the title's direct memory and the GPU
-/// buffers seen at the courtyard lie in [0x10_0000_0000, 0x15_0000_0000)).
+/// Guest span the mirror covers: all of the guest's mappings from GUEST_BASE
+/// (fixed direct mappings such as 0x4_0000_0000 and 0x5_0000_0000 hold GPU
+/// buffers too, which outside the span were copied in at every batch start).
+/// It is sparse, so only the pages bound cost memory.
 #[cfg(not(target_os = "macos"))]
-pub const MIRROR_BASE: u64 = 0x10_0000_0000;
+pub const MIRROR_BASE: u64 = 0x3_0000_0000;
 #[cfg(not(target_os = "macos"))]
 pub const MIRROR_END: u64 = 0x18_0000_0000;
 /// (On macOS the guest's mappings land from 0x70_0000_0000: the lower range is the host's there;

@@ -568,7 +568,7 @@ pub const SCREEN_EXTENT: f32 = 16384.0;
 /// `gpu_res`): per 4 KiB page of [PT_BASE, PT_END) a u64, the device address
 /// where the page's contents are for the GPU (0: none).
 #[cfg(not(target_os = "macos"))]
-pub const PT_BASE: u64 = 0x10_0000_0000;
+pub const PT_BASE: u64 = 0x3_0000_0000;
 #[cfg(not(target_os = "macos"))]
 pub const PT_END: u64 = 0x18_0000_0000;
 /// (macOS: the guest's mappings land from 0x70_0000_0000, `gpu::resident::MIRROR_BASE`.)
