@@ -3713,7 +3713,9 @@ impl MemState {
         if existing.iter().any(|v| v.kind == VmaKind::Reserved && v.name == HOST_HOLE_NAME) {
             return Err(MemError::Busy);
         }
-        if kind == VmaKind::Direct {
+        // (Section-backed memory keeps contents with the physical pages, as the console does:
+        // nothing to report then.)
+        if kind == VmaKind::Direct && !crate::sections::on() {
             // Diagnostics: contents the console would keep.
             let same = existing
                 .iter()

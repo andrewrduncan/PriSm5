@@ -6897,7 +6897,7 @@ impl Cp {
             // after earlier work: GPU work is already ordered by barriers, so
             // only a following CP memory write has to wait (see `fence`).
             op::EVENT_WRITE | op::ACQUIRE_MEM => {
-                if opcode == op::EVENT_WRITE && p(0) & 0x3F == ZPASS_DONE && n >= 3 {
+                if opcode == op::EVENT_WRITE && matches!(p(0) & 0x3F, ZPASS_DONE | PIXEL_PIPE_STAT_DUMP) && n >= 3 {
                     zpass_dump(addr64(p(1) & !7, p(2)));
                 }
                 self.fence_pending = true;
@@ -8392,11 +8392,15 @@ impl Cp {
 
 /// EVENT_WRITE event type ZPASS_DONE: the render backends store their occlusion counters.
 const ZPASS_DONE: u32 = 0x15;
+/// PIXEL_PIPE_STAT_DUMP: the same dump of the occlusion counters (the form gfx10 titles use,
+/// with PIXEL_PIPE_STAT_CONTROL; Ratchet & Clank: Rift Apart's occlusion queries wait for
+/// every counter's valid bit, and waited forever when only ZPASS_DONE dumped).
+const PIXEL_PIPE_STAT_DUMP: u32 = 0x39;
 
 /// Draws and dispatches predication skipped.
 static PRED_SKIPS: AtomicU64 = AtomicU64::new(0);
 
-/// An occlusion-counter dump (ZPASS_DONE) at `a`: each of 16 render backends' 64-bit counter
+/// An occlusion-counter dump (ZPASS_DONE, PIXEL_PIPE_STAT_DUMP) at `a`: each of 16 render backends' 64-bit counter
 /// (bit 63 valid) at 16-byte steps. The samples drawn are not counted; the counter only grows
 /// (by a large step per dump), so every begin/end pair reads "visible": queries never hide
 /// geometry, and predication on them always draws.

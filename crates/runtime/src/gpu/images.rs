@@ -1354,6 +1354,56 @@ fn is_block(fmt: u16) -> bool {
     (169..=182).contains(&fmt)
 }
 
+/// A store to a linear (SW_LINEAR) 2D image: where its level lies in guest memory.
+#[derive(Clone, Copy, Debug)]
+pub struct LinearStore {
+    pub image: hal::Image,
+    /// The image's guest base, and its level's byte offset and bytes from there.
+    pub base: u64,
+    pub offset: u64,
+    pub bytes: u64,
+    pub level: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Row pitch in texels.
+    pub pitch: u32,
+}
+
+/// The level a storage binding of T# `t` (image `image`) writes, when the image is linear,
+/// 2D, of one layer and of a format with power-of-two texels: GPU-written images live in
+/// device images, never in guest memory, but the console's GPU writes such an image's bytes
+/// where the CPU reads them (Ratchet & Clank: Rift Apart polls a 384x216 R32F one, its
+/// occlusion depth, for a -1.0 sentinel to change), so the executor copies it back to guest
+/// memory after the batch (`Exec::linear_write_back`). Tiled images are left as they are: the
+/// GPU's own layouts, read by GPU work.
+pub fn linear_store(t: &Tsharp, image: hal::Image) -> Option<LinearStore> {
+    if t.sw_mode != 0 {
+        return None;
+    }
+    // (2D, type 9: one layer; the T#'s depth field is not a layer count there.)
+    let refuse = |why: &str| {
+        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(Default::default).insert(t.base) {
+            crate::info!("images: linear storage image {:#x} {}x{} (type {}, format {}) not written back: {why}", t.base, t.width, t.height, t.ty, t.format);
+        }
+        None
+    };
+    if t.ty != 9 {
+        return refuse("not 2D");
+    }
+    if is_block(t.format) || is_rgb32(t.format) {
+        return refuse("block or 96-bit format");
+    }
+    let Some(el) = elem_log2(t.format) else { return refuse("unknown format") };
+    let Some(lay) = tiling::layout(0, el, t.width, t.height, t.last_level + 1, false) else { return refuse("no layout") };
+    let Some(mip) = lay.mips.get(t.base_level as usize) else { return refuse("level past the layout") };
+    if mip.width == 0 || mip.height == 0 {
+        return refuse("empty level");
+    }
+    let bytes = ((mip.pitch as u64) * (mip.height as u64 - 1) + mip.width as u64) << el;
+    Some(LinearStore { image, base: t.base, offset: mip.offset, bytes, level: t.base_level, width: mip.width, height: mip.height, pitch: mip.pitch })
+}
+
 /// Bytes per texel (per 4x4 block for compressed formats); 0 if unknown.
 pub fn texel_bytes(f: hal::Format) -> u32 {
     f.texel_bytes()
@@ -9473,7 +9523,7 @@ impl Images {
             img.mip_gens[m] = seq;
             img.writer = BINDING_SHADER.with(|s| s.get());
             if !img.gpu_written {
-                crate::info!("images: {:#x} {}x{} {:?} becomes a storage image (was uploaded: {}; shader {:#x})", key.base, key.width, key.height, key.format, img.source.is_some(), BINDING_SHADER.with(|s| s.get()));
+                crate::info!("images: {:#x} {}x{} {:?} becomes a storage image (was uploaded: {}; shader {:#x}; swizzle mode {})", key.base, key.width, key.height, key.format, img.source.is_some(), BINDING_SHADER.with(|s| s.get()), t.sw_mode);
             }
             if !img.gpu_written {
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);

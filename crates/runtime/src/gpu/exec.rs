@@ -3810,6 +3810,9 @@ fn staged_readable(claim: &[u64], copy: &[u64]) -> bool {
 
 /// Guest [a, a+n) as pieces of imported buffers: (buffer, offset in it,
 /// guest address, bytes); unmapped parts are left out.
+/// Linear image write-backs (`Exec::linear_write_back`): count, bytes.
+pub static LINEAR_WRITE_BACKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 fn guest_pieces(a: u64, n: u64) -> Vec<(hal::Buffer, u64, u64, u64)> {
     if let Some((buf, start, _)) = span(a, n) {
         return vec![(buf, a - start, a, n)];
@@ -6979,6 +6982,8 @@ struct Bound {
     /// Those it stores to, and those it samples through an R8_UINT view
     /// (the stencil aspect of a depth image; other views of one read depth).
     stored: Vec<hal::Image>,
+    /// Those of `stored` that are linear 2D images (`images::linear_store`).
+    linear_stores: Vec<super::images::LinearStore>,
     stencil_views: Vec<hal::Image>,
     /// Buffers bound through a VRAM shadow (copied in before, out after).
     shadows: Vec<Shadow>,
@@ -13339,6 +13344,9 @@ pub struct Exec {
     /// its end: `record_mirror_writeback`), bytes used in the slot's last
     /// extra staging buffer, and pages copied without a claim.
     owned: Vec<(u64, u64)>,
+    /// Linear images the batch's dispatches store to: copied back to guest memory at its end
+    /// (`linear_write_back`).
+    linear_written: Vec<super::images::LinearStore>,
     /// Lazy mirror mode: the batch's ownership of its written ranges (made
     /// no-access before it is handed over: `resident::own_begin`).
     mm_own: Option<std::sync::Arc<super::resident::Owned>>,
@@ -15050,6 +15058,7 @@ impl Exec {
                 pair_ring_n: 0,
                 census_kind: 0,
                 owned: Vec::new(),
+                linear_written: Vec::new(),
                 mm_own: None,
                 extra_used: 0,
                 mm_copy: Vec::new(),
@@ -15603,6 +15612,9 @@ impl Exec {
                 SEAM_BLOCK[14].fetch_add(1, Ordering::Relaxed);
             }
             super::defer::set_part(self.fe2_run.0, pure);
+        }
+        if !self.linear_written.is_empty() {
+            self.linear_write_back();
         }
         // Mirror mode: pages deferred CP writes changed are copied into the
         // mirror again (those writes were waited for above), and the dwords
@@ -16209,6 +16221,79 @@ impl Exec {
         }
         self.barrier();
         super::homes::WRITE_BACKS.fetch_add(1, Ordering::Relaxed);
+        self.barrier_wanted = false;
+        self.dispatched = false;
+    }
+
+    /// Copies the linear images the batch's dispatches stored to into their guest memory
+    /// (`images::linear_store`), in order after the batch's work, and into the mirror where it
+    /// holds those pages, so the CPU (and later GPU work reading them as buffers) sees what
+    /// the console's GPU would have written there.
+    fn linear_write_back(&mut self) {
+        use super::resident as res;
+        let mut stores = std::mem::take(&mut self.linear_written);
+        // Only images whose memory the CPU wrote (a title preparing what it will read back, as
+        // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
+        // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
+        // every batch).
+        static CPU_SIDE: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+        stores.retain(|ls| {
+            if CPU_SIDE.lock().get_or_insert_with(HashSet::new).contains(&ls.base) {
+                return true;
+            }
+            let mut pages = Vec::new();
+            let r = super::precache::take_written_for(ls.base + ls.offset, ls.bytes, &mut pages, None, 7);
+            if r.is_some() && pages.is_empty() {
+                return false;
+            }
+            CPU_SIDE.lock().get_or_insert_with(HashSet::new).insert(ls.base);
+            crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory ({} pages); written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch, if r.is_some() { pages.len().to_string() } else { "unknown".into() });
+            true
+        });
+        if stores.is_empty() {
+            return;
+        }
+        let cmd = self.cmd();
+        global_barrier(cmd);
+        let mirror = if res::mirror_mode() { res::mirror() } else { None };
+        static SPLIT: AtomicU64 = AtomicU64::new(0);
+        for ls in stores {
+            let a = ls.base + ls.offset;
+            let region = |off: u64| hal::BufferImageCopy {
+                buffer_offset: off,
+                buffer_row_length: ls.pitch,
+                buffer_image_height: 0,
+                image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: ls.level, base_array_layer: 0, layer_count: 1 },
+                image_offset: hal::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: hal::Extent3D { width: ls.width, height: ls.height, depth: 1 },
+            };
+            let pieces = guest_pieces(a, ls.bytes);
+            let [(dst, dst_off, _, len)] = pieces[..] else {
+                if SPLIT.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::info!("gpu[{}]: linear image {:#x} ({}x{}, {} bytes) spans {} guest windows: not written back", self.name, ls.base, ls.width, ls.height, ls.bytes, pieces.len());
+                }
+                continue;
+            };
+            if len < ls.bytes {
+                continue;
+            }
+            // `DS_TRACE_LINEAR=<hex base>` (diagnosis): each write-back of that image.
+            static TRACE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            if *TRACE.get_or_init(|| std::env::var("DS_TRACE_LINEAR").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0)) == ls.base {
+                crate::info!("gpu[{}]: linear write-back of {:#x} at flip {} (batch shaders {:x?})", self.name, ls.base, super::FRAMES.load(Ordering::Relaxed), self.batch_shaders.iter().rev().take(4).collect::<Vec<_>>());
+            }
+            hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, dst, &[region(dst_off)]);
+            super::zk::clear(cmd, a, ls.bytes);
+            if let Some((mbuf, _)) = mirror {
+                if a >= res::MIRROR_BASE && a + ls.bytes <= res::MIRROR_END && res::back(a, ls.bytes).is_ok() {
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, mbuf, &[region(a - res::MIRROR_BASE)]);
+                }
+            }
+            super::precache::invalidate_gpu(a, ls.bytes);
+            LINEAR_WRITE_BACKS[0].fetch_add(1, Ordering::Relaxed);
+            LINEAR_WRITE_BACKS[1].fetch_add(ls.bytes, Ordering::Relaxed);
+        }
+        global_barrier(cmd);
         self.barrier_wanted = false;
         self.dispatched = false;
     }
@@ -17908,6 +17993,7 @@ impl Exec {
         b.sized_writes.clear();
         b.images.clear();
         b.stored.clear();
+        b.linear_stores.clear();
         b.stencil_views.clear();
         b.shadows.clear();
         b.placements.clear();
@@ -21824,6 +21910,7 @@ impl Exec {
         bound.imgs.clear();
         bound.images.clear();
         bound.stored.clear();
+        bound.linear_stores.clear();
         bound.stencil_views.clear();
         // One image-cache lock for all the stage's images and samplers (the
         // re-uploads of textures the title rewrote detiled after it).
@@ -21855,6 +21942,9 @@ impl Exec {
                         bound.images.push(image);
                         if storage {
                             bound.stored.push(image);
+                            if let Some(ls) = super::images::linear_store(t, image) {
+                                bound.linear_stores.push(ls);
+                            }
                         } else if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
                             bound.stencil_views.push(image);
                         }
@@ -23603,6 +23693,11 @@ impl Exec {
         }
         if profiling() || unordered_diag() {
             self.note_since_reads(&bound, indirect);
+        }
+        for ls in &bound.linear_stores {
+            if !self.linear_written.iter().any(|x| x.image == ls.image && x.level == ls.level) {
+                self.linear_written.push(*ls);
+            }
         }
         // Arguments draws read on the GPU since the last barrier, which this
         // dispatch rewrites: the draws read them first.
