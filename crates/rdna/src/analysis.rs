@@ -76,6 +76,9 @@ pub enum BinOp {
     Xor,
     Add,
     Mul,
+    /// The carry out of the 32-bit sum (0 or 1): the high half of a 64-bit
+    /// address sum (`s_add_u32` lo; `s_addc_u32` hi).
+    Carry,
 }
 
 /// Unsigned comparisons of `s_cmp_*_u32` (and the signed forms with a
@@ -174,6 +177,7 @@ impl Expr {
                     BinOp::Xor => x ^ y,
                     BinOp::Add => x.wrapping_add(y),
                     BinOp::Mul => x.wrapping_mul(y),
+                    BinOp::Carry => x.checked_add(y).is_none() as u32,
                 }
             }
             Expr::Bfe(v, spec) => {
@@ -211,7 +215,8 @@ impl Expr {
 /// The expression a provenance stands for (None: no expression covers it).
 fn as_expr(p: &Prov) -> Option<Expr> {
     match p {
-        Prov::User(_) | Prov::Const(_) | Prov::Mem(..) => Some(Expr::Leaf(p.clone())),
+        // (A pointer's halves too: a V#'s address word with stride bits set in place.)
+        Prov::User(_) | Prov::Const(_) | Prov::Mem(..) | Prov::PtrLo(..) | Prov::PtrHi(..) => Some(Expr::Leaf(p.clone())),
         Prov::Expr(e) => Some((**e).clone()),
         _ => None,
     }
@@ -434,6 +439,29 @@ impl State {
     fn set(&mut self, r: u16, p: Prov) {
         if (r as usize) < self.s.len() && r != crate::OP_NULL {
             self.s[r as usize] = p;
+        }
+    }
+    /// The operands of the 32-bit sum SGPR `r` holds (an `s_add_u32` of words that are not
+    /// a pointer and a constant), for the carry into its high half.
+    fn add_lo(&self, r: u16) -> Option<(Expr, Expr)> {
+        match self.get(r) {
+            // (The low word of the pointer, then its bias.)
+            Prov::PtrLo(p, bias) => Some((Expr::Leaf(Prov::PtrLo(p, 0)), Expr::Leaf(Prov::Const(bias)))),
+            Prov::Expr(e) => match *e {
+                Expr::Bin(BinOp::Add, a, b) => Some((*a, *b)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// Whether `hi` is the high word of the pointer whose (biased) low word SGPR `r` holds.
+    fn ptr_hi_matches(&self, r: u16, hi: &Prov) -> bool {
+        match (self.get(r), hi) {
+            (Prov::PtrLo(Ptr::User(a), _), Prov::User(b)) => *b == a + 1,
+            (Prov::PtrLo(Ptr::Mem(p, o), _), Prov::Mem(q, o2)) => *p == *q && *o2 == o + 4,
+            (Prov::PtrLo(p, _), Prov::PtrHi(q, _)) => p == *q,
+            (Prov::PtrLo(Ptr::Pc(_), _), _) => true,
+            _ => false,
         }
     }
     /// Interprets SGPR pair `r` as a pointer.
@@ -812,6 +840,23 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                     let hi = if s < 128 { st.get(s + 1) } else { Prov::Const(0) };
                     st.set(d + 1, hi);
                 }
+                // D.bit[S0] = 1 / 0, the rest kept: a V#'s stride or swizzle bit set in a
+                // loaded address word (`s_bitset1_b32 s29, 20` after s_load_dwordx2 s[28:29]).
+                "s_bitset1_b32" | "s_bitset0_b32" => {
+                    let old = st.get(d);
+                    let v = match src_operand(st, ins, s) {
+                        Prov::Const(b) => {
+                            let m = 1u32 << (b & 31);
+                            let (op, k) = if name == "s_bitset1_b32" { ("s_or_b32", m) } else { ("s_and_b32", !m) };
+                            match &old {
+                                Prov::Const(x) => Prov::Const(if name == "s_bitset1_b32" { x | m } else { x & !m }),
+                                _ => sop2_expr(op, &old, &Prov::Const(k)).map_or(Prov::Unknown, expr_prov),
+                            }
+                        }
+                        _ => Prov::Unknown,
+                    };
+                    st.set(d, v);
+                }
                 _ => {
                     st.set(d, Prov::Unknown);
                     if writes_pair(name) {
@@ -841,13 +886,25 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                     Some((p, bias)) => Prov::PtrLo(p, bias.wrapping_add(*c)),
                     None => Prov::Unknown,
                 },
-                ("s_addc_u32", _, Prov::Const(0)) | ("s_addc_u32", Prov::Const(0), _) => {
+                // (Only with the pointer's own high word: s_add_u32 s12, s3, 0x80; s_addc_u32
+                // s13, s0, 0 pairs s3 with s0, not s4.)
+                ("s_addc_u32", _, Prov::Const(0)) | ("s_addc_u32", Prov::Const(0), _) if matches!(st.get(d.saturating_sub(1)), Prov::PtrLo(..)) && st.ptr_hi_matches(d.saturating_sub(1), if matches!(b, Prov::Const(0)) { &a } else { &b }) => {
                     // s_addc_u32 hi, ptr_hi, 0 following the s_add_u32 above
                     match st.get(d.saturating_sub(1)) {
                         Prov::PtrLo(p, bias) => Prov::PtrHi(p, bias),
                         _ => Prov::Unknown,
                     }
                 }
+                // s_addc_u32 hi, x, y after s_add_u32 lo, a, b (a 64-bit sum of words that are
+                // not a pointer and a constant: a loaded offset added to a user address): x + y
+                // + the carry of a + b.
+                ("s_addc_u32", _, _) => match (st.add_lo(d.saturating_sub(1)), as_expr(&a), as_expr(&b)) {
+                    (Some((la, lb)), Some(x), Some(y)) => {
+                        let bin = |op, x, y| Expr::Bin(op, Box::new(x), Box::new(y));
+                        expr_prov(bin(BinOp::Add, bin(BinOp::Add, x, y), bin(BinOp::Carry, la, lb)))
+                    }
+                    _ => Prov::Unknown,
+                },
                 ("s_add_i32", Prov::Const(x), Prov::Const(y)) => Prov::Const(x.wrapping_add(*y)),
                 ("s_sub_u32" | "s_sub_i32", Prov::Const(x), Prov::Const(y)) => Prov::Const(x.wrapping_sub(*y)),
                 ("s_and_b32", Prov::Const(x), Prov::Const(y)) => Prov::Const(x & y),
@@ -907,6 +964,17 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
             let d = ins.sdst();
             match name {
                 "s_movk_i32" => st.set(d, Prov::Const(ins.simm16() as i16 as i32 as u32)),
+                // D = D + / * the sign-extended constant (an offset scaled and biased in place).
+                "s_addk_i32" | "s_mulk_i32" => {
+                    let k = Prov::Const(ins.simm16() as i16 as i32 as u32);
+                    let old = st.get(d);
+                    let v = match (&old, name) {
+                        (Prov::Const(x), "s_addk_i32") => Prov::Const(x.wrapping_add(ins.simm16() as i16 as i32 as u32)),
+                        (Prov::Const(x), _) => Prov::Const(x.wrapping_mul(ins.simm16() as i16 as i32 as u32)),
+                        _ => sop2_expr(if name == "s_addk_i32" { "s_add_i32" } else { "s_mul_i32" }, &old, &k).map_or(Prov::Unknown, expr_prov),
+                    };
+                    st.set(d, v);
+                }
                 n if n.starts_with("s_cmpk_") => {}
                 "s_setreg_b32" | "s_setreg_imm32_b32" => {}
                 _ => st.set(d, Prov::Unknown),
@@ -1247,6 +1315,28 @@ mod tests {
     /// The draw-time expressions of `fetch_program`: the table entry picked by the format
     /// word (the index) and its dword 3 patched or kept (the format), checked against the
     /// shader's arithmetic done directly, for words that patch and words that keep it.
+    /// A V# whose address words come from memory and whose stride bit is set in place
+    /// (`s_bitset1_b32 s29, 20`, STAR WARS Galactic Racer's culling kernels): resolvable, its
+    /// dword 1 the loaded word with the bit set.
+    #[test]
+    fn descriptor_with_bitset_stride() {
+        let mut w = Vec::new();
+        w.extend(smem("s_load_dwordx2", 28, 0, None, 0x48));
+        w.push(0xbf8c_c07f); // s_waitcnt lgkmcnt(0)
+        w.push(sop1("s_bitset1_b32", 29, 128 + 20));
+        w.extend([sop1("s_mov_b32", 30, LIT), 0x100]);
+        w.extend([sop1("s_mov_b32", 31, LIT), 0x16204]);
+        // buffer_load_format_xyzw v[1:4], v0, s[28:31], 0 idxen
+        w.extend([0xe00c_2000, 0x8007_0100]);
+        w.push(0xbf81_0000);
+        let code = crate::decode_program(&w).unwrap();
+        assert_eq!(code[2].name(), Some("s_bitset1_b32"));
+        let plan = analyze(&code, 4, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let buf = plan.resources.iter().find(|r| r.kind == ResKind::Buffer).unwrap();
+        assert!(!buf.dwords.iter().any(|d| *d == Prov::Unknown), "{:?}", buf.dwords);
+    }
+
     #[test]
     fn descriptor_from_a_per_draw_word() {
         let code = crate::decode_program(&fetch_program()).unwrap();
