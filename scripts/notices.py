@@ -35,7 +35,7 @@ SHIPPED = {'prism5': 'prism5', 'launcher': 'prism5-launcher', 'setup': 'prism5-s
 # The game's (third_party) C code and derived code are in these notices only with prism5.
 EXTRA = []
 # Where a crate offers several licenses, the first of these it offers is used.
-PREFERENCE = ('MIT', 'ISC', 'Zlib', '0BSD', 'Apache-2.0', 'BSD-3-Clause')
+PREFERENCE = ('MIT', 'ISC', 'Zlib', '0BSD', 'Apache-2.0', 'BSD-3-Clause', 'BSD-2-Clause')
 EXT = r'(\.(md|txt))?'
 LICENSE_FILES = {
     'MIT': [rf'licen[cs]e[-_.]?mit{EXT}', rf'mit[-_.]licen[cs]e{EXT}'],
@@ -44,6 +44,7 @@ LICENSE_FILES = {
     '0BSD': [rf'licen[cs]e[-_.]?0bsd{EXT}'],
     'Apache-2.0': [rf'licen[cs]e[-_.]?apache(-2\.0)?{EXT}'],
     'BSD-3-Clause': [rf'licen[cs]e[-_.]?bsd[-_.]?3[-_.]?clause{EXT}'],
+    'BSD-2-Clause': [rf'licen[cs]e[-_.]?bsd[-_.]?2[-_.]?clause{EXT}'],
 }
 # Crates whose license expression joins licenses that all apply: the expression decided on and
 # the crate's files that carry them, all included (a new expression fails, to be decided again).
@@ -55,11 +56,15 @@ BY_HAND = {
 SINGLE_FILES = [rf'licen[cs]e{EXT}', rf'copying{EXT}']
 NOTICE_FILE = rf'notice{EXT}'
 # License texts of crates that ship none: iced's from its repository; rspirv and spirv are
-# Apache-2.0 with no NOTICE file upstream, so the license text itself.
+# Apache-2.0 with no NOTICE file upstream, so the license text itself. openh264-sys2 keeps
+# Cisco's OpenH264 license in upstream/LICENSE; the openh264 wrapper ships none (its README:
+# BSD-2-Clause, Ralf Biedert).
 UPSTREAM_TEXTS = {
     'iced-x86': ('MIT', 'third_party/licenses/iced-x86.txt'),
     'rspirv': ('Apache-2.0', 'third_party/licenses/Apache-2.0.txt'),
     'spirv': ('Apache-2.0', 'third_party/licenses/Apache-2.0.txt'),
+    'openh264': ('BSD-2-Clause', 'third_party/licenses/openh264-rs.txt'),
+    'openh264-sys2': ('BSD-2-Clause', 'third_party/licenses/openh264.txt'),
 }
 WIDTH = 78
 

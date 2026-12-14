@@ -296,6 +296,21 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
+bytemuck 1.25.2 (Zlib OR Apache-2.0 OR MIT)
+License used: MIT
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2019 Daniel "Lokathor" Gee.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice (including the next paragraph) shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
 cfg-if 1.0.5 (MIT OR Apache-2.0)
 License used: MIT
 ------------------------------------------------------------------------------
@@ -379,6 +394,38 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+------------------------------------------------------------------------------
+getrandom 0.4.3 (MIT OR Apache-2.0)
+License used: MIT
+------------------------------------------------------------------------------
+
+Copyright (c) 2018-2026 The rust-random Project Developers
+Copyright (c) 2014 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 iced-x86 1.21.0 (MIT)
@@ -812,6 +859,62 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
+openh264 0.9.10 (BSD-2-Clause)
+License used: BSD-2-Clause
+------------------------------------------------------------------------------
+
+Copyright (c) Ralf Biedert
+
+Redistribution and use in source and binary forms, with or without modification, are
+permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of
+   conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of
+   conditions and the following disclaimer in the documentation and/or other materials
+   provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS
+OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+openh264-sys2 0.9.10 (BSD-2-Clause)
+License used: BSD-2-Clause
+------------------------------------------------------------------------------
+
+Copyright (c) 2013, Cisco Systems
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice, this
+  list of conditions and the following disclaimer in the documentation and/or
+  other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
 rspirv 0.13.0+sdk-1.4.341.0 (Apache-2.0)
 spirv 0.4.0+sdk-1.4.341.0 (Apache-2.0)
 License used: Apache-2.0
@@ -1004,6 +1107,33 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+------------------------------------------------------------------------------
+wide 1.8.0 (Zlib OR Apache-2.0 OR MIT)
+License used: MIT
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2020 Daniel "Lokathor" Gee
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ------------------------------------------------------------------------------
 windows 0.61.3 (MIT OR Apache-2.0)
@@ -1796,13 +1926,21 @@ File/Directory: .
 License: Apache-2.0 OR MIT
 Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
 Exceptions:
+File/Directory: library/core/src/unicode
+License: Unicode-3.0
+Copyright: 1991-2024 Unicode, Inc
+Exceptions:
+File/Directory: mod.rs
+License: Apache-2.0 OR MIT
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
+File/Directory:
+License: Apache-2.0 WITH LLVM-exception AND (Apache-2.0 OR MIT)
+Copyright: 2003-2019 University of Illinois at Urbana-Champaign
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
 File/Directory: library/backtrace
 License: Apache-2.0 OR MIT
 Copyright: 2014 Alex Crichton
 Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
-File/Directory: library/core/src/unicode/unicode_data.rs
-License: Unicode-3.0
-Copyright: 1991-2024 Unicode, Inc
 File/Directory: library/std/src/sync/mpmc
 License: Apache-2.0 OR MIT
 Copyright: 2019 The Crossbeam Project Developers
@@ -1816,14 +1954,17 @@ The out-of-tree components it was built with:
 
 cfg-if-1.0.4 - MIT OR Apache-2.0 (MIT used)
 getopts-0.2.24 - MIT OR Apache-2.0 (MIT used)
+hashbrown-0.12.3 - MIT OR Apache-2.0 (MIT used)
+hashbrown-0.15.5 - MIT OR Apache-2.0 (MIT used)
 hashbrown-0.16.1 - MIT OR Apache-2.0 (MIT used)
-rustc-demangle-0.1.27 - MIT/Apache-2.0 (MIT used)
-rustc-literal-escaper-0.0.7 - Apache-2.0 OR MIT (MIT used)
+hashbrown-0.17.1 - MIT OR Apache-2.0 (MIT used)
+rustc-demangle-0.1.28 - MIT/Apache-2.0 (MIT used)
+rustc-literal-escaper-0.0.8 - Apache-2.0 OR MIT (MIT used)
 windows-link-0.2.1 - MIT OR Apache-2.0 (MIT used)
 
 ------------------------------------------------------------------------------
 cfg-if-1.0.4 (LICENSE-MIT)
-rustc-demangle-0.1.27 (LICENSE-MIT)
+rustc-demangle-0.1.28 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2014 Alex Crichton
@@ -1889,7 +2030,10 @@ DEALINGS IN THE SOFTWARE.
 
 
 ------------------------------------------------------------------------------
+hashbrown-0.12.3 (LICENSE-MIT)
+hashbrown-0.15.5 (LICENSE-MIT)
 hashbrown-0.16.1 (LICENSE-MIT)
+hashbrown-0.17.1 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Copyright (c) 2016 Amanieu d'Antras
@@ -1922,7 +2066,7 @@ DEALINGS IN THE SOFTWARE.
 
 
 ------------------------------------------------------------------------------
-rustc-literal-escaper-0.0.7 (LICENSE-MIT)
+rustc-literal-escaper-0.0.8 (LICENSE-MIT)
 ------------------------------------------------------------------------------
 
 Permission is hereby granted, free of charge, to any
