@@ -4887,8 +4887,9 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
                 }
             }
         }
-        "ds_read_u8" | "ds_read_i8" | "ds_read_u16" | "ds_read_i16" => {
-            let nb = if name.ends_with('8') { 8 } else { 16 };
+        "ds_read_u8" | "ds_read_i8" | "ds_read_u16" | "ds_read_i16" | "ds_read_u8_d16" | "ds_read_u8_d16_hi" | "ds_read_i8_d16" | "ds_read_i8_d16_hi" | "ds_read_u16_d16" | "ds_read_u16_d16_hi" => {
+            let base = name.trim_end_matches("_hi").trim_end_matches("_d16");
+            let nb = if base.ends_with('8') { 8 } else { 16 };
             let a = add(tr, addr, off16)?;
             let p = elem(tr, a)?;
             let w = e(tr.b.load(u, None, p, None, []))?;
@@ -4896,7 +4897,25 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
             let sub = e(tr.b.bitwise_and(u, None, a, k3))?;
             let sh = e(tr.b.shift_left_logical(u, None, sub, k3))?;
             let kw = tr.u(nb);
-            let r = if name.contains("_i") { e(tr.b.bit_field_s_extract(u, None, w, sh, kw))? } else { e(tr.b.bit_field_u_extract(u, None, w, sh, kw))? };
+            let r = if base.contains("_i") { e(tr.b.bit_field_s_extract(u, None, w, sh, kw))? } else { e(tr.b.bit_field_u_extract(u, None, w, sh, kw))? };
+            let r = if name.contains("_d16") {
+                // d16: the value (as 16 bits) replaces the low or high half; the other half stays.
+                let old = tr.vreg(vd)?;
+                let m = tr.u(0xFFFF);
+                let r16 = e(tr.b.bitwise_and(u, None, r, m))?;
+                if name.ends_with("_hi") {
+                    let k16 = tr.u(16);
+                    let hi = e(tr.b.shift_left_logical(u, None, r16, k16))?;
+                    let keep = e(tr.b.bitwise_and(u, None, old, m))?;
+                    e(tr.b.bitwise_or(u, None, keep, hi))?
+                } else {
+                    let mh = tr.u(0xFFFF_0000);
+                    let keep = e(tr.b.bitwise_and(u, None, old, mh))?;
+                    e(tr.b.bitwise_or(u, None, keep, r16))?
+                }
+            } else {
+                r
+            };
             tr.set_vreg(vd, r)?;
         }
         n if n.ends_with("_u32") || n.ends_with("_i32") || n.ends_with("_b32") || matches!(n.trim_start_matches("ds_").replace("_rtn", "").as_str(), "min_f32" | "max_f32" | "add_f32" | "cmpst_f32") => {

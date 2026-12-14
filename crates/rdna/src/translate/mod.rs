@@ -8188,6 +8188,36 @@ pub(crate) mod tests {
         println!("translated {n}, in subgroups of 64: {planned}");
     }
 
+    /// 64-bit s_flbit, packed 16-bit integer math, 16-bit integer min3/max3/med3 and LDS d16
+    /// loads translate without "unsupported" warnings (STAR WARS Galactic Racer's compute
+    /// programs: a bit walk with s_flbit_i32_b64 left untranslated never ended).
+    #[test]
+    fn flbit64_pk_int16_med3_16_ds_d16_translate() {
+        let mut words = vec![0xBE80_1602, 0xBE80_1802];
+        let pk = 0x1906_0702; // v1, v2, v3, v4 with op_sel_hi [1,1,1]
+        for op in 0x0..=0xd_u32 {
+            words.extend([0xCC00_4001 | op << 16, pk]);
+        }
+        for op in [0x352_u32, 0x353, 0x355, 0x356, 0x358, 0x359] {
+            words.extend([0xD400_0001 | op << 16, 0x0412_0702]);
+        }
+        for op in 0xa2..=0xa7_u32 {
+            words.extend([0xD800_0000 | op << 18, 0x0100_0002]);
+        }
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(&names[..2], ["s_flbit_i32_b64", "s_flbit_i32_i64"]);
+        assert_eq!(names[2], "v_pk_mad_i16");
+        assert_eq!(names[16], "v_min3_i16");
+        assert_eq!(names[22], "ds_read_u8_d16");
+        assert_eq!(names[27], "ds_read_u16_d16_hi");
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!out.warnings.iter().any(|w| w.contains("unsupported")), "{:?}", out.warnings);
+        spirv_val(&out.spirv).unwrap();
+    }
+
     /// f16 min/max/min3/max3/med3 and s_trap translate without "unsupported" warnings.
     #[test]
     fn f16_min_max_and_trap_translate() {

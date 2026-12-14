@@ -737,6 +737,11 @@ impl<'a, E: Env> Group<'a, E> {
                 let y = if x < 0 { !x } else { x } as u32;
                 self.waves[w].set_s(d, if x == 0 || x == -1 { u32::MAX } else { y.leading_zeros() });
             }
+            "s_flbit_i32_b64" | "s_flbit_i32_i64" => {
+                let x = self.sop64(w, ins, s)?;
+                let y = if name == "s_flbit_i32_i64" && (x as i64) < 0 { !x } else { x };
+                self.waves[w].set_s(d, if y == 0 { u32::MAX } else { y.leading_zeros() });
+            }
             "s_sext_i32_i8" => {
                 let x = sext(a32()?, 8);
                 self.waves[w].set_s(d, x);

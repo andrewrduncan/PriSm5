@@ -553,6 +553,33 @@ fn sop1(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             let r = e(tr.b.select(u, None, none, neg1, r))?;
             tr.set_sreg(d as u32, r)?;
         }
+        "s_flbit_i32_b64" | "s_flbit_i32_i64" => {
+            // Leading zeros of the 64-bit value (b64), or leading bits equal
+            // to the sign (i64: the b64 count of the value xor its sign);
+            // -1 if no bit qualifies (0, or -1 for i64).
+            let (lo, hi) = s64(tr, ins, s)?;
+            let (lo, hi) = if name == "s_flbit_i32_i64" {
+                let k31 = tr.u(31);
+                let sign = e(tr.b.shift_right_arithmetic(u, None, hi, k31))?;
+                (e(tr.b.bitwise_xor(u, None, lo, sign))?, e(tr.b.bitwise_xor(u, None, hi, sign))?)
+            } else {
+                (lo, hi)
+            };
+            let mh = tr.glsl1(tr.t.i32, GLOp::FindUMsb, hi)?;
+            let ml = tr.glsl1(tr.t.i32, GLOp::FindUMsb, lo)?;
+            let mh = tr.to_u(mh)?;
+            let ml = tr.to_u(ml)?;
+            let k31 = tr.u(31);
+            let k63 = tr.u(63);
+            let rh = e(tr.b.i_sub(u, None, k31, mh))?;
+            let rl = e(tr.b.i_sub(u, None, k63, ml))?;
+            let neg1 = tr.u(u32::MAX);
+            let lnone = e(tr.b.i_equal(bt, None, ml, neg1))?;
+            let rl = e(tr.b.select(u, None, lnone, neg1, rl))?;
+            let hnone = e(tr.b.i_equal(bt, None, mh, neg1))?;
+            let r = e(tr.b.select(u, None, hnone, rl, rh))?;
+            tr.set_sreg(d as u32, r)?;
+        }
         "s_sext_i32_i8" | "s_sext_i32_i16" => {
             let v = tr.operand(ins, s)?;
             let z = tr.u(0);
@@ -1303,6 +1330,27 @@ fn pk_src(tr: &mut T, ins: &Inst, v: &V, k: usize, hi: bool) -> R<Word> {
         x = e(tr.b.f_negate(tr.t.f32, None, x))?;
     }
     Ok(x)
+}
+
+/// Packed-math source `k`'s low or high 16-bit half as a 32-bit integer (zero- or
+/// sign-extended), the half chosen as by [`pk_src`].
+fn pk_isrc(tr: &mut T, ins: &Inst, v: &V, k: usize, hi: bool, signed: bool) -> R<Word> {
+    let u = tr.t.u32;
+    let raw = usrc(tr, ins, v, k)?;
+    let sel = if !v.vop3p {
+        hi
+    } else if hi {
+        v.opsel_hi >> k & 1 != 0
+    } else {
+        v.opsel >> k & 1 != 0
+    };
+    let at = tr.u(if sel { 16 } else { 0 });
+    let w = tr.u(16);
+    if signed {
+        e(tr.b.bit_field_s_extract(u, None, raw, at, w))
+    } else {
+        e(tr.b.bit_field_u_extract(u, None, raw, at, w))
+    }
 }
 
 /// Writes a 16-bit result: the low half of the destination, or the high half
@@ -2225,6 +2273,93 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let hi = e(tr.b.shift_left_logical(u, None, halves[1], k16))?;
             let r = e(tr.b.bitwise_or(u, None, halves[0], hi))?;
             uout(tr, &v, r)?;
+        }
+        // ---- packed 16-bit integers (VOP3P): each half on its own, sources' halves chosen
+        // as for packed f16 (op_sel for the low result, op_sel_hi for the high); clamp
+        // saturates the add/sub forms.
+        "v_pk_add_u16" | "v_pk_add_i16" | "v_pk_sub_u16" | "v_pk_sub_i16" | "v_pk_mul_lo_u16" | "v_pk_lshlrev_b16" | "v_pk_lshrrev_b16" | "v_pk_ashrrev_i16" | "v_pk_max_u16" | "v_pk_max_i16" | "v_pk_min_u16" | "v_pk_min_i16" | "v_pk_mad_u16" | "v_pk_mad_i16" => {
+            let signed = name.ends_with("i16");
+            let mut halves = [0; 2];
+            for (h, out) in halves.iter_mut().enumerate() {
+                let hi = h == 1;
+                let a = pk_isrc(tr, ins, &v, 0, hi, signed)?;
+                let b = pk_isrc(tr, ins, &v, 1, hi, signed || name == "v_pk_ashrrev_i16")?;
+                let k15 = tr.u(15);
+                let r = match name {
+                    "v_pk_add_u16" | "v_pk_add_i16" | "v_pk_sub_u16" | "v_pk_sub_i16" => {
+                        let r = if name.starts_with("v_pk_add") { e(tr.b.i_add(u, None, a, b))? } else { e(tr.b.i_sub(u, None, a, b))? };
+                        if v.clamp {
+                            let (lo, hi) = if signed { (tr.i(-32768), tr.i(32767)) } else { (tr.i(0), tr.i(65535)) };
+                            let ri = tr.to_i(r)?;
+                            let c = tr.glsl3(i, GLOp::SClamp, ri, lo, hi)?;
+                            tr.to_u(c)?
+                        } else {
+                            r
+                        }
+                    }
+                    "v_pk_mul_lo_u16" => e(tr.b.i_mul(u, None, a, b))?,
+                    "v_pk_max_u16" => tr.glsl2(u, GLOp::UMax, a, b)?,
+                    "v_pk_min_u16" => tr.glsl2(u, GLOp::UMin, a, b)?,
+                    "v_pk_max_i16" | "v_pk_min_i16" => {
+                        let (ai, bi) = (tr.to_i(a)?, tr.to_i(b)?);
+                        let r = tr.glsl2(i, if name == "v_pk_max_i16" { GLOp::SMax } else { GLOp::SMin }, ai, bi)?;
+                        tr.to_u(r)?
+                    }
+                    "v_pk_lshlrev_b16" | "v_pk_lshrrev_b16" | "v_pk_ashrrev_i16" => {
+                        let sh = e(tr.b.bitwise_and(u, None, a, k15))?;
+                        match name {
+                            "v_pk_lshlrev_b16" => e(tr.b.shift_left_logical(u, None, b, sh))?,
+                            "v_pk_lshrrev_b16" => e(tr.b.shift_right_logical(u, None, b, sh))?,
+                            _ => e(tr.b.shift_right_arithmetic(u, None, b, sh))?,
+                        }
+                    }
+                    _ => {
+                        let c = pk_isrc(tr, ins, &v, 2, hi, signed)?;
+                        let p = e(tr.b.i_mul(u, None, a, b))?;
+                        let r = e(tr.b.i_add(u, None, p, c))?;
+                        if v.clamp {
+                            let (lo, hi) = if signed { (tr.i(-32768), tr.i(32767)) } else { (tr.i(0), tr.i(65535)) };
+                            let ri = tr.to_i(r)?;
+                            let c = tr.glsl3(i, GLOp::SClamp, ri, lo, hi)?;
+                            tr.to_u(c)?
+                        } else {
+                            r
+                        }
+                    }
+                };
+                let m = tr.u(0xFFFF);
+                *out = e(tr.b.bitwise_and(u, None, r, m))?;
+            }
+            let k16 = tr.u(16);
+            let hi = e(tr.b.shift_left_logical(u, None, halves[1], k16))?;
+            let r = e(tr.b.bitwise_or(u, None, halves[0], hi))?;
+            uout(tr, &v, r)?;
+        }
+        "v_med3_i16" | "v_med3_u16" | "v_min3_i16" | "v_min3_u16" | "v_max3_i16" | "v_max3_u16" if ops16() => {
+            let signed = name.ends_with("i16");
+            let a = isrc16(tr, ins, &v, 0, signed)?;
+            let b = isrc16(tr, ins, &v, 1, signed)?;
+            let c = isrc16(tr, ins, &v, 2, signed)?;
+            let (mn, mx, ty) = if signed { (GLOp::SMin, GLOp::SMax, i) } else { (GLOp::UMin, GLOp::UMax, u) };
+            let (a, b, c) = if signed { (tr.to_i(a)?, tr.to_i(b)?, tr.to_i(c)?) } else { (a, b, c) };
+            let r = match &name[..5] {
+                "v_min" => {
+                    let m = tr.glsl2(ty, mn, a, b)?;
+                    tr.glsl2(ty, mn, m, c)?
+                }
+                "v_max" => {
+                    let m = tr.glsl2(ty, mx, a, b)?;
+                    tr.glsl2(ty, mx, m, c)?
+                }
+                _ => {
+                    let lo = tr.glsl2(ty, mn, a, b)?;
+                    let hi = tr.glsl2(ty, mx, a, b)?;
+                    let m2 = tr.glsl2(ty, mn, hi, c)?;
+                    tr.glsl2(ty, mx, lo, m2)?
+                }
+            };
+            let r = if signed { tr.to_u(r)? } else { r };
+            out16(tr, &v, r)?;
         }
         // ---- f16 min/max (computed on the exact f32 widening, written back as f16 bits)
         "v_min_f16" | "v_max_f16" | "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {

@@ -518,12 +518,14 @@ impl Exec {
     /// packet, programs and arguments; the first 16 a boot).
     #[cold]
     fn note_huge_draw(&self, cp: &Cp, a: &DrawArgs) {
-        if HUGE_DRAWS.fetch_add(1, Ordering::Relaxed) >= 16 {
+        if HUGE_DRAWS.fetch_add(1, Ordering::Relaxed) >= if draw_log_ps().is_some() || huge_draw() != HUGE_DRAW { 32 } else { 16 } {
             return;
         }
-        let ps = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
+        let ps = ps_addr(cp);
+        let scissor = (ctx_reg(cp, 0x28030), ctx_reg(cp, 0x28034));
+        let viewport = (f32::from_bits(ctx_reg(cp, 0x2843c)), f32::from_bits(ctx_reg(cp, 0x28444)));
         crate::warn!(
-            "gpu[{}]: a draw of {} x {} vertex invocations at packet {:#x} (vs {:#x} ps {ps:#x}, index {:?}, base vertex {:?}, first instance {}){}",
+            "gpu[{}]: a draw of {} x {} vertex invocations at packet {:#x} (vs {:#x} ps {ps:#x}, index {:?}, base vertex {:?}, first instance {}, screen scissor {:#x} {:#x}, viewport scale {:?}){}",
             self.name,
             a.count,
             a.instances,
@@ -532,9 +534,35 @@ impl Exec {
             a.index,
             a.base_vertex,
             a.first_instance,
+            scissor.0,
+            scissor.1,
+            viewport,
             if a.count as u64 * a.instances as u64 >= ABSURD_DRAW { ": dropped" } else { "" }
         );
     }
+}
+
+/// The pixel program of the draw being recorded (SPI_SHADER_PGM_LO/HI_PS).
+fn ps_addr(cp: &Cp) -> u64 {
+    ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8
+}
+
+/// `HUGE_DRAW`, or `DS_HUGE_DRAW=<vertex invocations>` (a lower threshold
+/// for finding a draw that holds the GPU; then the first 32 are logged).
+fn huge_draw() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_HUGE_DRAW").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(HUGE_DRAW))
+}
+
+/// `DS_DRAW_LOG_PS=<hex>`: every draw with that pixel program is logged as
+/// `note_huge_draw` logs huge ones (the first 32 a boot): a draw that held
+/// the GPU for seconds without reaching `HUGE_DRAW` vertex invocations.
+fn draw_log_ps() -> Option<u64> {
+    static PS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *PS.get_or_init(|| {
+        let v = std::env::var("DS_DRAW_LOG_PS").ok()?;
+        u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+    })
 }
 
 /// Vertex invocations (count x instances) from which a draw is dropped (`ABSURD_DROPPED`): no frame
@@ -2972,7 +3000,7 @@ impl Exec {
         // A draw of absurd size is logged (the first 16 a boot): 2026-11-06,
         // a 6 s frame at Phalanx's door had the GPU busy throughout on
         // ~20-draw worker batches of 385-487 ms each, unexplained.
-        if a.count as u64 * a.instances as u64 >= HUGE_DRAW {
+        if a.count as u64 * a.instances as u64 >= huge_draw() || draw_log_ps().is_some_and(|ps| ps == ps_addr(cp)) {
             self.note_huge_draw(cp, a);
             if a.count as u64 * a.instances as u64 >= ABSURD_DRAW {
                 ABSURD_DROPPED.fetch_add(1, Ordering::Relaxed);
