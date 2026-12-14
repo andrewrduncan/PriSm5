@@ -362,8 +362,10 @@ scePngEncDelete
 scePngEncEncode
 scePngEncQueryMemorySize
 sceSaveDataCommit
+sceSaveDataConvert
 sceSaveDataCreateTransactionResource
 sceSaveDataDeleteTransactionResource
+sceSaveDataGetConvertProgress
 sceSaveDataPrepare
 sceShareInitialize
 sceShareSetContentParam

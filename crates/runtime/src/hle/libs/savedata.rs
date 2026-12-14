@@ -310,8 +310,12 @@ fn user_root(user: i32, title: *const u8) -> PathBuf {
     crate::platform::file_hooks::save_root(ROOT.get().expect("savedata root").join(format!("{user}")).join(t))
 }
 
+/// A save directory name: letters, digits, '-', '_', '.' and '@' (STAR WARS Galactic Racer's
+/// "GriffinSave.6"; Kyty's rule), under 32 bytes, not starting with '.': this port's own folders
+/// beside the saves (".staging", a transaction's copies) start so, and the directory search
+/// must not offer them as saves.
 fn valid_dir_name(s: &str) -> bool {
-    !s.is_empty() && s.len() < 32 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !s.is_empty() && s.len() < 32 && !s.starts_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
 }
 
 unsafe fn mount_point_index(mp: *const u8) -> Option<usize> {
@@ -585,6 +589,23 @@ sysv! {
         }
         0
     }
+    // ---- Conversion of a save from an older format (PS5; names hash-verified 2026-12-14). Saves
+    // made here are in the current format from the start: there is never one to convert, which
+    // the title learns from NOT_FOUND (STAR WARS Galactic Racer, after its directory search,
+    // skips its "Conversion of saved data in progress" dialog on that code and on 0x809f001e).
+    // Convert's parameter: {i32 user, pad, a pointer @8, ...} in 0x38 zeroed bytes.
+    fn sceSaveDataConvert(param: *const u8) -> i32 {
+        if param.is_null() { return ERR_PARAMETER; }
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::info!("sceSaveDataConvert (user {}): no save in an older format -> not found", *(param as *const i32));
+        }
+        ERR_NOT_FOUND
+    }
+    fn sceSaveDataGetConvertProgress(progress: *mut u8) -> i32 {
+        // (No conversion is ever started: `sceSaveDataConvert`.)
+        ERR_NOT_FOUND
+    }
     fn sceSaveDataSyncSaveDataMemory(sync: *const u8) -> i32 {
         // (Writes go to the file at once; the OS flushes it.)
         0
@@ -600,12 +621,21 @@ sysv! {
         let blocks = *(m.add(16) as *const u64);
         let mode = *(m.add(32) as *const u32);
         let resource = *(m.add(40) as *const i32);
-        if dir.is_null() { return ERR_PARAMETER; }
+        if dir.is_null() {
+            crate::warn!("sceSaveDataMount3: no directory name (user {user}, mode {mode:#x}): parameter error");
+            return ERR_PARAMETER;
+        }
         if user < 0 { return ERR_INVALID_LOGIN_USER; }
         let name = cstr(dir).to_string();
-        if !valid_dir_name(&name) { return ERR_PARAMETER; }
+        if !valid_dir_name(&name) {
+            crate::warn!("sceSaveDataMount3: directory name {name:?} not valid (user {user}, mode {mode:#x}): parameter error");
+            return ERR_PARAMETER;
+        }
         let path = user_root(user, std::ptr::null()).join(&name);
-        if is_mounted(&MOUNTS.lock(), &path) { return ERR_BUSY; }
+        if is_mounted(&MOUNTS.lock(), &path) {
+            crate::warn!("sceSaveDataMount3 '{name}': already mounted");
+            return ERR_BUSY;
+        }
         recover(&path);
         let exists = path.join("sce_sys").exists();
         let mut created = false;
@@ -757,6 +787,7 @@ pub fn register(r: &mut Registry) {
         sceSaveDataCreateTransactionResource, sceSaveDataDeleteTransactionResource, sceSaveDataPrepare, sceSaveDataCommit,
         sceSaveDataGetMountInfo, sceSaveDataSetupSaveDataMemory2, sceSaveDataGetSaveDataMemory2,
         sceSaveDataSetSaveDataMemory2, sceSaveDataSyncSaveDataMemory, sceSaveDataTransferringMount,
+        sceSaveDataConvert, sceSaveDataGetConvertProgress,
     ]);
     reg!(r, "libSceSaveDataDialog", [
         sceSaveDataDialogInitialize, sceSaveDataDialogTerminate, sceSaveDataDialogOpen, sceSaveDataDialogClose,
@@ -1277,6 +1308,17 @@ mod tests {
         }
         v.sort();
         v
+    }
+
+    #[test]
+    fn directory_names() {
+        for ok in ["GriffinSave.6", "SAVE-01_a", "user@slot", "EnhancedInputUserSettings"] {
+            assert!(valid_dir_name(ok), "{ok}");
+        }
+        // (This port's own folders start with '.', and a name is a single path component.)
+        for bad in ["", ".", "..", ".staging", "a/b", "a b", "0123456789012345678901234567890123"] {
+            assert!(!valid_dir_name(bad), "{bad}");
+        }
     }
 
     #[test]
