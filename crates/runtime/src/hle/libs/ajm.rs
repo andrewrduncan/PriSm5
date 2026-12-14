@@ -119,6 +119,10 @@ const OP_INIT: u32 = 1;
 const OP_CLEAR: u32 = 2;
 const OP_GAPLESS: u32 = 3;
 const OP_STATISTICS: u32 = 4;
+/// Resampling parameters (accepted; output stays at the stream's rate).
+const OP_RESAMPLE: u32 = 5;
+/// The resampling state: a ratio of 1.
+const OP_RESAMPLE_INFO: u32 = 6;
 
 enum Decoder {
     At9 { handle: *mut c_void, info: At9Info },
@@ -189,6 +193,33 @@ unsafe fn reserve(info: *mut u64, len: u64) -> Option<u64> {
         *info.add(1) = off + len;
         *info.add(3) = buf + off;
         Some(buf + off)
+    }
+}
+
+/// Appends a run job: the {address, size} descriptor arrays are copied into the batch (titles
+/// build them on the stack and start the batch later); the buffers they describe and the
+/// sideband are used when the batch runs.
+unsafe fn run_split(info: *mut u64, instance: u32, flags: u64, inputs: u64, num_inputs: u64, outputs: u64, num_outputs: u64, sideband: u64, sideband_size: u64) -> i32 {
+    unsafe {
+        if num_inputs > MAX_SPLIT || num_outputs > MAX_SPLIT || (num_inputs != 0 && inputs == 0) || (num_outputs != 0 && outputs == 0) {
+            return ERR_INVALID_PARAMETER;
+        }
+        let Some(p) = reserve(info, run_size(num_inputs, num_outputs)) else { return ERR_JOB_CREATION };
+        *(p as *mut u32) = TAG_RUN;
+        *((p + 4) as *mut u32) = instance;
+        *((p + 8) as *mut u64) = flags;
+        let inline_in = p + RUN_SIZE;
+        let inline_out = inline_in + 16 * num_inputs;
+        std::ptr::copy_nonoverlapping(inputs as *const u8, inline_in as *mut u8, 16 * num_inputs as usize);
+        std::ptr::copy_nonoverlapping(outputs as *const u8, inline_out as *mut u8, 16 * num_outputs as usize);
+        let q = (p + 16) as *mut u64;
+        *q = inline_in;
+        *q.add(1) = num_inputs;
+        *q.add(2) = inline_out;
+        *q.add(3) = num_outputs;
+        *q.add(4) = sideband;
+        *q.add(5) = sideband_size;
+        0
     }
 }
 
@@ -789,6 +820,12 @@ unsafe fn control_job(p: u64) {
                 _ => 0,
             }
         });
+        if op == OP_RESAMPLE_INFO && result != 0 {
+            // Result, then SceAjmSidebandResampleInfo: the ratio first.
+            write_result(result, 8, r);
+            *((result + 8) as *mut f32) = 1.0;
+            return;
+        }
         if op == OP_STATISTICS && result != 0 {
             // SceAjmGetStatisticsResult: result, engine usage (batch + 3 intervals), memory[6].
             std::ptr::write_bytes(result as *mut u8, 0, 8 + 16 + 24);
@@ -867,32 +904,38 @@ sysv! {
     fn sceAjmBatchJobSetGaplessDecode(info: *mut u64, instance: u32, gapless: u64, reset: i32, result: u64) -> i32 {
         control(info, OP_GAPLESS, instance, gapless, reset as u64, result, 0)
     }
+    fn sceAjmBatchJobSetResampleParameters(info: *mut u64, instance: u32, ratio: f32, flags: u32, result: u64) -> i32 {
+        control(info, OP_RESAMPLE, instance, 0, 0, result, 0)
+    }
+    fn sceAjmBatchJobSetResampleParametersEx(info: *mut u64, instance: u32, ratio_start: f32, ratio_change: f32, flags: u32, result: u64) -> i32 {
+        control(info, OP_RESAMPLE, instance, 0, 0, result, 0)
+    }
+    fn sceAjmBatchJobGetResampleInfo(info: *mut u64, instance: u32, result: u64) -> i32 {
+        control(info, OP_RESAMPLE_INFO, instance, 0, 0, result, 0)
+    }
     fn sceAjmBatchJobGetStatistics(info: *mut u64, interval: f32, result: u64) -> i32 {
         control(info, OP_STATISTICS, 0, 0, 0, result, 0)
     }
-    /// The {address, size} descriptor arrays are copied into the batch (titles
-    /// build them on the stack and start the batch later); the buffers they
-    /// describe and the sideband are used when the batch runs.
     fn sceAjmBatchJobRunSplit(info: *mut u64, instance: u32, flags: u64, inputs: u64, num_inputs: u64, outputs: u64, num_outputs: u64, sideband: u64, sideband_size: u64) -> i32 {
-        if num_inputs > MAX_SPLIT || num_outputs > MAX_SPLIT || (num_inputs != 0 && inputs == 0) || (num_outputs != 0 && outputs == 0) {
-            return ERR_INVALID_PARAMETER;
-        }
-        let Some(p) = reserve(info, run_size(num_inputs, num_outputs)) else { return ERR_JOB_CREATION };
-        *(p as *mut u32) = TAG_RUN;
-        *((p + 4) as *mut u32) = instance;
-        *((p + 8) as *mut u64) = flags;
-        let inline_in = p + RUN_SIZE;
-        let inline_out = inline_in + 16 * num_inputs;
-        std::ptr::copy_nonoverlapping(inputs as *const u8, inline_in as *mut u8, 16 * num_inputs as usize);
-        std::ptr::copy_nonoverlapping(outputs as *const u8, inline_out as *mut u8, 16 * num_outputs as usize);
-        let q = (p + 16) as *mut u64;
-        *q = inline_in;
-        *q.add(1) = num_inputs;
-        *q.add(2) = inline_out;
-        *q.add(3) = num_outputs;
-        *q.add(4) = sideband;
-        *q.add(5) = sideband_size;
-        0
+        run_split(info, instance, flags, inputs, num_inputs, outputs, num_outputs, sideband, sideband_size)
+    }
+    /// One input and one output buffer (`RunSplit` with single descriptors).
+    fn sceAjmBatchJobRun(info: *mut u64, instance: u32, flags: u64, input: u64, input_size: u64, output: u64, output_size: u64, sideband: u64, sideband_size: u64) -> i32 {
+        let (i, o) = ([input, input_size], [output, output_size]);
+        run_split(info, instance, flags, i.as_ptr() as u64, 1, o.as_ptr() as u64, 1, sideband, sideband_size)
+    }
+    /// Decoding jobs: runs with the stream sideband (result, stream; and the frame count when
+    /// several frames may be decoded) written to `result`.
+    fn sceAjmBatchJobDecode(info: *mut u64, instance: u32, input: u64, input_size: u64, output: u64, output_size: u64, result: u64) -> i32 {
+        let (i, o) = ([input, input_size], [output, output_size]);
+        run_split(info, instance, FLAG_SIDEBAND_STREAM | FLAG_RUN_MULTIPLE_FRAMES, i.as_ptr() as u64, 1, o.as_ptr() as u64, 1, result, 32)
+    }
+    fn sceAjmBatchJobDecodeSingle(info: *mut u64, instance: u32, input: u64, input_size: u64, output: u64, output_size: u64, result: u64) -> i32 {
+        let (i, o) = ([input, input_size], [output, output_size]);
+        run_split(info, instance, FLAG_SIDEBAND_STREAM, i.as_ptr() as u64, 1, o.as_ptr() as u64, 1, result, 24)
+    }
+    fn sceAjmBatchJobDecodeSplit(info: *mut u64, instance: u32, inputs: u64, num_inputs: u64, outputs: u64, num_outputs: u64, result: u64) -> i32 {
+        run_split(info, instance, FLAG_SIDEBAND_STREAM | FLAG_RUN_MULTIPLE_FRAMES, inputs, num_inputs, outputs, num_outputs, result, 32)
     }
     /// Executes the batch synchronously; BatchWait then returns at once.
     fn sceAjmBatchStart(ctx: u32, info: *const u64, prio: i32, error: *mut u8, batch: *mut u32) -> i32 {
@@ -954,7 +997,7 @@ pub fn register(r: &mut Registry) {
         sceAjmInitialize, sceAjmFinalize, sceAjmMemoryRegister, sceAjmMemoryUnregister, sceAjmModuleRegister,
         sceAjmModuleUnregister, sceAjmInstanceCreate, sceAjmInstanceDestroy, sceAjmBatchInitialize,
         sceAjmBatchJobInitialize, sceAjmBatchJobClearContext, sceAjmBatchJobSetGaplessDecode,
-        sceAjmBatchJobGetStatistics, sceAjmBatchJobRunSplit, sceAjmBatchStart, sceAjmBatchWait,
+        sceAjmBatchJobGetStatistics, sceAjmBatchJobSetResampleParameters, sceAjmBatchJobSetResampleParametersEx, sceAjmBatchJobGetResampleInfo, sceAjmBatchJobRunSplit, sceAjmBatchJobRun, sceAjmBatchJobDecode, sceAjmBatchJobDecodeSingle, sceAjmBatchJobDecodeSplit, sceAjmBatchStart, sceAjmBatchWait,
         sceAjmBatchErrorDump, sceAjmDecAt9ParseConfigData,
     ]);
 }
