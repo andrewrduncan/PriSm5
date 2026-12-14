@@ -23466,8 +23466,12 @@ impl Exec {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| crate::info!("gpu[{}]: fill kernel cs {:#x} stays a dispatch: indirect {}, COMPUTE_NUM_THREAD_X {:#x}, start {:?}", self.name, p.addr, indirect.is_some(), cp.reg(Space::Sh, 0x207), [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)]));
         }
+        if verify::is_pattern_fill(&p) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::info!("gpu[{}]: pattern fill cs {:#x}: plain {plain} (indirect {}), fill_dma {}, fe2 {}, mirror mode {}", self.name, p.addr, indirect.is_some(), super::tune::fill_dma(), super::fe2::on(), super::resident::mirror_mode()));
+        }
         if plain && (super::tune::fill_dma() || super::fe2::on()) && !super::resident::mirror_mode() {
-            if let Some((base, len, v)) = verify::full_fill(&p, groups, local, threads_x) {
+            if let Some((base, len, v)) = verify::full_fill(&p, groups, local, threads_x).or_else(|| verify::pattern_fill(&p, groups, local, threads_x)) {
                 // A zero fill over nothing but GPU-written images it clears
                 // stores nothing into their guest memory (`tune fill_skip`).
                 let skip = v == 0
@@ -23638,6 +23642,7 @@ impl Exec {
         let t_bind = since(t0);
         let set = if push { None } else { Some(self.alloc_set(set_layout)?) };
         lap.mark(8);
+        disasm_once(&p);
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let fill = verify::fill_value(&p);
@@ -24596,4 +24601,27 @@ pub fn status() -> String {
             REAP_NS[2].load(Ordering::Relaxed) / 1_000_000,
             WAIT_EXTENDED.load(Ordering::Relaxed)
         )
+}
+
+/// `DS_DISASM_CS=<hex>[,...]` (diagnosis): the first dispatch of each of those compute programs
+/// logs its instructions and user SGPRs (what a kernel does, as `verify` recognises kernels).
+fn disasm_once(p: &super::shaders::Prepared) {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("DS_DISASM_CS").unwrap_or_default().split([',', ';']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect()
+    });
+    if list.is_empty() || !list.contains(&p.addr) {
+        return;
+    }
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock();
+        if seen.contains(&p.addr) {
+            return;
+        }
+        seen.push(p.addr);
+    }
+    let lines: Vec<String> = p.insts.iter().take(200).map(rdna::disasm).collect();
+    let user: Vec<String> = p.user.iter().map(|w| format!("{w:08x}")).collect();
+    crate::info!("disasm cs {:#x} ({} instructions; user [{}]):\n    {}", p.addr, p.insts.len(), user.join(" "), lines.join("\n    "));
 }

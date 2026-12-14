@@ -236,6 +236,114 @@ pub fn full_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64
     }
 }
 
+/// The pattern fill kernel: element i of the destination (s[4:7]) takes element (i & mask) of the
+/// pattern (s[0:3]), for i below a count; count and mask are the first two dwords of the
+/// constant buffer s[8:11]; i is (workgroup id X << 6) + thread id X.
+const PATTERN_FILL: &[&str] = &[
+    "s_inst_prefetch",
+    "v_lshl_add_u32",
+    "s_buffer_load_dword",
+    "s_waitcnt",
+    "v_cmpx_gt_u32",
+    "s_cbranch_execz",
+    "s_buffer_load_dword",
+    "s_waitcnt",
+    "v_and_b32",
+    "buffer_load_format_x",
+    "s_waitcnt",
+    "buffer_store_format_x",
+    "s_endpgm",
+];
+
+/// A dispatch of the pattern fill kernel whose pattern repeats one 32-bit word, over a whole
+/// range as `full_fill`'s (32-bit components filling the stride, identity swizzle, no thread-id
+/// addressing, indices checked against the records; a one-dimensional dispatch of 64-thread
+/// groups): (base, bytes, word). The count, mask and pattern are read from guest memory when
+/// the dispatch is recorded (constants the title wrote with its commands). Ratchet & Clank:
+/// Rift Apart clears its render targets' memory this way every frame (each one then reloaded
+/// after a GPU drain: ~6 ms each, ~13 a frame, while not known).
+/// Whether a program is the pattern fill kernel (`pattern_fill`).
+pub fn is_pattern_fill(p: &Prepared) -> bool {
+    p.user.len() >= 12 && matches(&p.insts, PATTERN_FILL)
+}
+
+pub fn pattern_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Option<(u64, u64, u32)> {
+    if p.user.len() < 12 || !matches(&p.insts, PATTERN_FILL) {
+        return None;
+    }
+    match pattern_fill_range(p, groups, local, threads_x) {
+        Ok(r) => Some(r),
+        Err(why) => {
+            // Once per reason: a pattern fill that stays a kernel dispatch.
+            static SEEN: parking_lot::Mutex<Vec<&'static str>> = parking_lot::Mutex::new(Vec::new());
+            let mut g = SEEN.lock();
+            if !g.contains(&why) {
+                g.push(why);
+                crate::info!("verify: pattern fill cs {:#x} stays a dispatch: {why} (user {:08x?}, groups {groups:?}, local {local:?})", p.addr, &p.user[0..12]);
+            }
+            None
+        }
+    }
+}
+
+fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Result<(u64, u64, u32), &'static str> {
+    let i = &p.insts;
+    // Operands: the counts from s[8:11] at offsets 0 and 4, the pattern load and the store.
+    let (ld, st) = (&i[9], &i[11]);
+    if i[2].smem_sbase() != 8 || i[6].smem_sbase() != 8 || i[2].smem_offset() != 0 || i[6].smem_offset() != 4 {
+        return Err("counts not s[8:11] at offsets 0 and 4");
+    }
+    if ld.buf_srsrc() != 0 || !ld.buf_idxen() || ld.buf_offen() || ld.buf_offset() != 0 || st.buf_srsrc() != 4 || st.buf_vaddr() != 0 || !st.buf_idxen() || st.buf_offen() || st.buf_offset() != 0 {
+        return Err("pattern load or store operands");
+    }
+    if !matches!(st.buf_soffset(), 128 | rdna::OP_NULL) || !matches!(ld.buf_soffset(), 128 | rdna::OP_NULL) {
+        return Err("load or store offset register");
+    }
+    if local[0].max(1) != 64 || groups[1] > 1 || groups[2] > 1 || local[1] > 1 || local[2] > 1 {
+        return Err("not a one-dimensional dispatch of 64-thread groups");
+    }
+    let rsrc2 = p.tr.spec.cs_rsrc2;
+    if rsrc2 & (1 << 7) == 0 {
+        return Err("no workgroup id X");
+    }
+    let ix = &i[1];
+    if ix.vdst() != 0 || ix.src(0) != ((rsrc2 >> 1) & 0x1F) as u16 || ix.src(1) != 128 + 6 || ix.src(2) != rdna::OP_VGPR0 {
+        return Err("index not (workgroup id X << 6) + thread id X");
+    }
+    let (src, dst, cb) = (Vsharp::decode(&p.user[0..4]), Vsharp::decode(&p.user[4..8]), Vsharp::decode(&p.user[8..12]));
+    if dword_components(dst.format) != Some(1) || dst.dst_sel & 7 != 4 || dst.add_tid || dst.raw[1] >> 30 != 0 || dst.oob_select > 1 || dst.stride != 4 {
+        // (One component stored, `format_x`: its X select alone matters.)
+        return Err("destination not unswizzled 32-bit records");
+    }
+    if dword_components(src.format) != Some(1) || src.stride != 4 || src.add_tid || src.raw[1] >> 30 != 0 || src.dst_sel & 7 != 4 {
+        return Err("pattern not unswizzled 32-bit words");
+    }
+    if (cb.num_records as u64) * (cb.stride.max(1) as u64) < 8 || !super::cp::guest_readable(cb.base, 8) {
+        return Err("counts unreadable");
+    }
+    let rd = |a: u64| unsafe { std::ptr::read_volatile(a as *const u32) };
+    let (count, mask) = (rd(cb.base) as u64, rd(cb.base + 4) as u64);
+    let n = threads_x.min(count).min(dst.num_records as u64);
+    if n == 0 {
+        return Err("nothing to fill");
+    }
+    // The pattern words the fill reads: every one of the first min(mask, n - 1) + 1 may be (out
+    // of the records: 0); a longer pattern (a copy) is not looked at.
+    let used = mask.min(n - 1) + 1;
+    if used > 4096 {
+        return Err("pattern longer than 4096 words");
+    }
+    if !super::cp::guest_readable(src.base, 4 * used.min(src.num_records as u64).max(1)) {
+        return Err("pattern unreadable");
+    }
+    let word = |j: u64| if j < src.num_records as u64 { rd(src.base + 4 * j) } else { 0 };
+    let v = word(0);
+    if (1..used).any(|j| word(j) != v) {
+        return Err("pattern of several words");
+    }
+    Ok((dst.base, n * 4, v))
+}
+
 fn full_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64, v: u32) -> Result<(u64, u64, u32), &'static str> {
     let d = Vsharp::decode(&p.user[0..4]);
     let comps = dword_components(d.format).ok_or("format not of 32-bit components")?;
