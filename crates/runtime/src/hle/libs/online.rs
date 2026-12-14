@@ -83,6 +83,20 @@ sysv! {
     }
 
     fn ds_np_trophy2_destroy(id: i32) -> i32 { 0 }
+    /// Unlock notifications: no trophy unlocks offline, so the callback is never called.
+    fn sceNpTrophy2RegisterUnlockCallback(callback: u64, userdata: u64) -> i32 { 0 }
+    /// No trophy list is read offline: no entries.
+    fn sceNpTrophy2GetTrophyInfoArray(ctx: i32, handle: i32, offset: u32, limit: u32, details: u64, data: u64, count: *mut u32) -> i32 {
+        if count.is_null() { return 0x8055_1604u32 as i32; } // SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT
+        *count = 0;
+        0
+    }
+    /// The console's user has no PSN account (the same answer as sceNpGetState's signed out).
+    fn sceNpHasSignedUp(user: i32, out: *mut u8) -> i32 {
+        if out.is_null() { return 0x8055_0003u32 as i32; } // SCE_NP_ERROR_INVALID_ARGUMENT
+        *out = 0;
+        0
+    }
 
     // ---- libSceNpWebApi / Auth
     fn sceNpWebApiInitialize(http_ctx: i32, pool: u64) -> i32 { next_id() }
@@ -355,6 +369,8 @@ pub fn register(r: &mut Registry) {
     ] {
         r.func("libSceNpTrophy2", name, f as u64);
     }
+    reg!(r, "libSceNpTrophy2", [sceNpTrophy2RegisterUnlockCallback, sceNpTrophy2GetTrophyInfoArray]);
+    reg!(r, "libSceNpManager", [sceNpHasSignedUp]);
     reg!(r, "libSceNpTrophy", [
         sceNpTrophyCreateContext, sceNpTrophyCreateHandle, sceNpTrophyUnlockTrophy, sceNpTrophyGetGameInfo,
         sceNpTrophyGetTrophyInfo, sceNpTrophyRegisterContext,

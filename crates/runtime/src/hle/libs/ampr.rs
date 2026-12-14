@@ -676,14 +676,18 @@ fn execute(s: &Submission) -> (i32, u32) {
                     let data = u64::from_le_bytes(rec[24..32].try_into().unwrap());
                     match unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
                         Some(q) => {
-                            if !q.trigger(id as u64, crate::hle::kernel::equeue::EVFILT_USER, Some(data), None) {
-                                crate::warn!("apr: event queue {eq:#x} has no user event {id}");
+                            use crate::hle::kernel::equeue::{EVFILT_AMPR, EVFILT_USER};
+                            // An AMPR event (sceKernelAddAmprEvent); titles that wait on a user
+                            // event of that id get that instead.
+                            if !q.trigger(id as u64, EVFILT_AMPR, Some(data), None) && !q.trigger(id as u64, EVFILT_USER, Some(data), None) {
+                                crate::warn!("apr: event queue {eq:#x} has no AMPR or user event {id}");
                             }
                         }
                         None => crate::warn!("apr: invalid event queue {eq:#x}"),
                     }
                     Ok(REC_KEVENT)
                 }
+                amm_op::MAP..=amm_op::UNMAP_TO_PRT => amm_execute(opc, &r[pos..]),
                 other => {
                     crate::error!("apr: unknown record opcode {other} at offset {pos:#x} in submission {} (cb {:#x})", s.id, s.cb);
                     Err(EINVAL)
@@ -779,6 +783,363 @@ fn map_rec(cb: u64, direct: bool, va: u64, dmem: u64, size: u64, mtype: i32, pro
     r
 }
 
+// ---------------------------------------------------------------------------
+// AMM: the title's own page table over a virtual range the system sets aside for it.
+//
+// The title asks for the range (`sceAmprAmmGetVirtualAddressRanges`: 256 GiB for its
+// mappings, then 32 GiB for aliases), gives direct memory to a pool (`GiveDirectMemory`,
+// usage 1) and records maps, unmaps, remaps and protection changes in command buffers it
+// submits as raw data (`sceAmprAmmSubmitCommandBuffer*(data, bytes, priority)`). The
+// records run in order on their own queues. Maps without a direct-memory offset take
+// pages from the pool (falling back to free direct memory) and give them back when
+// unmapped; every AMM mapping is direct memory, so remaps and aliases keep its pages.
+// Record contents are this implementation's own; the sizes are those the measure
+// functions report.
+
+const AMM_RANGE: u64 = 256 << 30;
+const AMM_MULTIMAP: u64 = 32 << 30;
+const AMM_ALIGN: u64 = 64 << 30;
+/// Where the search for the range starts: above the title's own (low) reservations.
+const AMM_HINT: u64 = 0x400_0000_0000;
+const REC_AMM: u64 = 0x28;
+const REC_AMM_SHORT: u64 = 0x18;
+const AMM_QUEUE: u32 = 12;
+
+mod amm_op {
+    pub const MAP: u8 = 0x20;
+    pub const MAP_DIRECT: u8 = 0x21;
+    pub const UNMAP: u8 = 0x22;
+    pub const REMAP: u8 = 0x23;
+    pub const MULTIMAP: u8 = 0x24;
+    pub const PROTECT: u8 = 0x25;
+    pub const MTYPE_PROTECT: u8 = 0x26;
+    pub const MAP_AS_PRT: u8 = 0x27;
+    pub const ALLOC_PA_PRT: u8 = 0x28;
+    pub const REMAP_INTO_PRT: u8 = 0x29;
+    pub const UNMAP_TO_PRT: u8 = 0x2A;
+}
+
+struct Amm {
+    base: u64,
+    /// Free pool pages: physical start -> length.
+    pool: std::collections::BTreeMap<u64, u64>,
+    /// Pages AMM mapped from the pool or from free direct memory: va -> (phys, len, pooled).
+    owned: std::collections::BTreeMap<u64, (u64, u64, bool)>,
+}
+
+static AMM: Mutex<Amm> = Mutex::new(Amm { base: 0, pool: std::collections::BTreeMap::new(), owned: std::collections::BTreeMap::new() });
+
+/// The range, reserved on first use.
+fn amm_base(a: &mut Amm) -> Result<u64, i32> {
+    if a.base == 0 {
+        let total = AMM_RANGE + AMM_MULTIMAP;
+        let mut m = MEM.lock();
+        let at = m.find_free(AMM_HINT, total, AMM_ALIGN, mem::TITLE_END).ok_or(ENOMEM)?;
+        m.map(at, total, VmaKind::Reserved, 0, 0, 0, "amm").map_err(|e| {
+            crate::error!("amm: reserving {at:#x}+{total:#x} failed: {e:?}");
+            ENOMEM
+        })?;
+        crate::info!("amm: virtual range {at:#x}..{:#x}, aliases to {:#x}", at + AMM_RANGE, at + total);
+        a.base = at;
+    }
+    Ok(a.base)
+}
+
+fn amm_check(a: &mut Amm, va: u64, size: u64) -> Result<(), i32> {
+    let base = amm_base(a)?;
+    if size == 0 || va % PAGE != 0 || size % PAGE != 0 || va < base || va.checked_add(size).is_none_or(|e| e > base + AMM_RANGE + AMM_MULTIMAP) {
+        crate::warn!("amm: range {va:#x}+{size:#x} outside {base:#x}+{:#x}", AMM_RANGE + AMM_MULTIMAP);
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// The protection the host mapping needs for a guest AMM protection: GPU access is
+/// served from host memory, so GPU-readable pages are host-readable and GPU-writable
+/// pages host-writable (the 0x40/0x100 and 0x80/0x200 bits are further GPU read/write
+/// classes).
+fn amm_prot(p: i32) -> u32 {
+    let p = p as u32;
+    let mut h = p & (mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE);
+    if p & 0x140 != 0 {
+        h |= mem::PROT_GPU_READ;
+    }
+    if p & 0x280 != 0 {
+        h |= mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
+    }
+    if h & (mem::PROT_GPU_READ | mem::PROT_GPU_WRITE | mem::PROT_CPU_WRITE) != 0 {
+        h |= mem::PROT_CPU_READ;
+    }
+    if h & mem::PROT_GPU_WRITE != 0 {
+        h |= mem::PROT_CPU_WRITE;
+    }
+    h
+}
+
+fn pool_return(a: &mut Amm, phys: u64, len: u64) {
+    let (mut s, mut e) = (phys, phys + len);
+    if let Some((&ps, &pl)) = a.pool.range(..=s).next_back()
+        && ps + pl >= s
+    {
+        s = ps;
+        e = e.max(ps + pl);
+        a.pool.remove(&ps);
+    }
+    while let Some((&ns, &nl)) = a.pool.range(s..=e).next() {
+        e = e.max(ns + nl);
+        a.pool.remove(&ns);
+    }
+    a.pool.insert(s, e - s);
+}
+
+/// Pool pages for `size` bytes: one run if one is large enough, else several.
+fn pool_take(a: &mut Amm, size: u64) -> Option<Vec<(u64, u64)>> {
+    if a.pool.values().sum::<u64>() < size {
+        return None;
+    }
+    if let Some((&ps, &pl)) = a.pool.iter().find(|(_, l)| **l >= size) {
+        a.pool.remove(&ps);
+        if pl > size {
+            a.pool.insert(ps + size, pl - size);
+        }
+        return Some(vec![(ps, size)]);
+    }
+    let mut runs = Vec::new();
+    let mut left = size;
+    while left > 0 {
+        let (&ps, &pl) = a.pool.iter().next()?;
+        a.pool.remove(&ps);
+        let n = pl.min(left);
+        if pl > n {
+            a.pool.insert(ps + n, pl - n);
+        }
+        runs.push((ps, n));
+        left -= n;
+    }
+    Some(runs)
+}
+
+/// Removes the owned pages in [va, va+size) from the table (splitting entries at the
+/// edges) and returns them as (va, phys, len, pooled).
+fn owned_take(a: &mut Amm, va: u64, size: u64) -> Vec<(u64, u64, u64, bool)> {
+    let end = va + size;
+    // Entries do not overlap: walking down from `end`, the first one ending at or below
+    // `va` ends the overlap.
+    let keys: Vec<u64> = a.owned.range(..end).rev().take_while(|(k, (_, l, _))| **k + *l > va).map(|(k, _)| *k).collect();
+    let mut out = Vec::new();
+    for k in keys {
+        let (phys, len, pooled) = a.owned.remove(&k).unwrap();
+        let (s, e) = (k.max(va), (k + len).min(end));
+        if k < s {
+            a.owned.insert(k, (phys, s - k, pooled));
+        }
+        if k + len > e {
+            a.owned.insert(e, (phys + (e - k), k + len - e, pooled));
+        }
+        out.push((s, phys + (s - k), e - s, pooled));
+    }
+    out.sort_by_key(|p| p.0);
+    out
+}
+
+fn release_pages(a: &mut Amm, pages: Vec<(u64, u64, u64, bool)>) {
+    for (_, phys, len, pooled) in pages {
+        if pooled {
+            pool_return(a, phys, len);
+        } else {
+            MEM.lock().dmem_release(phys, len);
+        }
+    }
+}
+
+/// Unmaps [va, va+size): its own pages are released, the range is reserved again (or,
+/// for PRT, left readable as zeros).
+fn amm_unmap(a: &mut Amm, va: u64, size: u64, prt: bool) -> Result<(), i32> {
+    let pages = owned_take(a, va, size);
+    release_pages(a, pages);
+    let mut m = MEM.lock();
+    m.unmap_range(va, va + size);
+    let r = if prt {
+        m.map(va, size, VmaKind::Flexible, mem::PROT_CPU_READ | mem::PROT_GPU_READ, 0, 0, "amm-prt")
+    } else {
+        m.map(va, size, VmaKind::Reserved, 0, 0, 0, "amm")
+    };
+    r.map(|_| ()).map_err(|e| {
+        crate::warn!("amm: unmap {va:#x}+{size:#x}: re-reserving failed: {e:?}");
+        ENOMEM
+    })
+}
+
+fn amm_map(a: &mut Amm, va: u64, size: u64, mtype: i32, prot: i32, direct: Option<u64>) -> Result<(), i32> {
+    amm_unmap(a, va, size, false)?;
+    let hp = amm_prot(prot);
+    if let Some(dmem) = direct {
+        return MEM.lock().map(va, size, VmaKind::Direct, hp, dmem, mtype, "amm-direct").map(|_| ()).map_err(|e| {
+            crate::warn!("amm: map {va:#x}+{size:#x} at direct {dmem:#x} failed: {e:?}");
+            ENOMEM
+        });
+    }
+    let (runs, pooled) = match pool_take(a, size) {
+        Some(r) => (r, true),
+        None => match MEM.lock().dmem_allocate(0, mem::DMEM_SIZE, size, PAGE, mtype) {
+            Some(p) => (vec![(p, size)], false),
+            None => {
+                crate::warn!("amm: no pool or direct memory for {va:#x}+{size:#x}");
+                return Err(ENOMEM);
+            }
+        },
+    };
+    let mut at = va;
+    for (phys, len) in runs {
+        if let Err(e) = MEM.lock().map(at, len, VmaKind::Direct, hp, phys, mtype, "amm") {
+            crate::warn!("amm: map {at:#x}+{len:#x} (phys {phys:#x}) failed: {e:?}");
+            if pooled { pool_return(a, phys, len) } else { MEM.lock().dmem_release(phys, len) }
+            return Err(ENOMEM);
+        }
+        a.owned.insert(at, (phys, len, pooled));
+        at += len;
+    }
+    Ok(())
+}
+
+/// The direct-memory pieces of [va, va+size) as (offset in the range, phys, len, mtype).
+fn direct_pieces(va: u64, size: u64) -> Result<Vec<(u64, u64, u64, i32)>, i32> {
+    let m = MEM.lock();
+    let mut out = Vec::new();
+    let mut at = va;
+    for v in m.vmas_over(va, va + size) {
+        let (s, e) = (v.start.max(va), v.end().min(va + size));
+        if s != at || v.kind != VmaKind::Direct {
+            crate::warn!("amm: {va:#x}+{size:#x} is not mapped direct memory at {at:#x} ({:?} '{}')", v.kind, v.name);
+            return Err(EINVAL);
+        }
+        out.push((s - va, v.phys + (s - v.start), e - s, v.mtype));
+        at = e;
+    }
+    if at != va + size {
+        crate::warn!("amm: {va:#x}+{size:#x} is not fully mapped (ends at {at:#x})");
+        return Err(EINVAL);
+    }
+    Ok(out)
+}
+
+/// Remap moves the pages of `src` to `dst`; an alias (MultiMap) maps them at `dst` too.
+fn amm_remap(a: &mut Amm, dst: u64, src: u64, size: u64, prot: i32, alias: bool) -> Result<(), i32> {
+    let pieces = direct_pieces(src, size)?;
+    amm_unmap(a, dst, size, false)?;
+    let hp = amm_prot(prot);
+    for &(off, phys, len, mtype) in &pieces {
+        MEM.lock().map(dst + off, len, VmaKind::Direct, hp, phys, mtype, if alias { "amm-alias" } else { "amm" }).map_err(|e| {
+            crate::warn!("amm: remap {:#x}+{len:#x} failed: {e:?}", dst + off);
+            ENOMEM
+        })?;
+    }
+    if !alias {
+        for (va, phys, len, pooled) in owned_take(a, src, size) {
+            a.owned.insert(dst + (va - src), (phys, len, pooled));
+        }
+        let mut m = MEM.lock();
+        m.unmap_range(src, src + size);
+        let _ = m.map(src, size, VmaKind::Reserved, 0, 0, 0, "amm");
+    }
+    Ok(())
+}
+
+fn amm_protect(va: u64, size: u64, prot: i32, mask: i32) -> Result<(), i32> {
+    let mut m = MEM.lock();
+    let pieces: Vec<(u64, u64, u32)> = m.vmas_over(va, va + size).map(|v| (v.start.max(va), v.end().min(va + size), v.prot)).collect();
+    for (s, e, old) in pieces {
+        let new = (old & !(mask as u32)) | (amm_prot(prot & mask) & mask as u32);
+        m.protect(s, e, amm_prot(new as i32)).map_err(|err| {
+            crate::warn!("amm: protect {s:#x}..{e:#x} failed: {err:?}");
+            EINVAL
+        })?;
+    }
+    Ok(())
+}
+
+/// PRT pages without memory behind them read as zeros; AllocatePaForPrt backs them.
+fn amm_alloc_prt(a: &mut Amm, va: u64, size: u64, mtype: i32, prot: i32) -> Result<(), i32> {
+    let pieces: Vec<(u64, u64, bool)> = MEM.lock().vmas_over(va, va + size).map(|v| (v.start.max(va), v.end().min(va + size), v.kind == VmaKind::Direct)).collect();
+    for (s, e, backed) in pieces {
+        if backed {
+            amm_protect(s, e - s, prot, -1)?;
+        } else {
+            amm_map(a, s, e - s, mtype, prot, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn amm_record(cb: u64, opc: u8, va: u64, second: u64, size: u64, mtype: i32, prot: i32) -> i32 {
+    let mut rec = [0u8; REC_AMM as usize];
+    rec[0] = opc;
+    rec[8..16].copy_from_slice(&va.to_le_bytes());
+    rec[16..24].copy_from_slice(&second.to_le_bytes());
+    rec[24..32].copy_from_slice(&size.to_le_bytes());
+    rec[32..36].copy_from_slice(&mtype.to_le_bytes());
+    rec[36..40].copy_from_slice(&prot.to_le_bytes());
+    append(cb, &rec)
+}
+
+fn amm_record_short(cb: u64, opc: u8, va: u64, size: u64) -> i32 {
+    let mut rec = [0u8; REC_AMM_SHORT as usize];
+    rec[0] = opc;
+    rec[8..16].copy_from_slice(&va.to_le_bytes());
+    rec[16..24].copy_from_slice(&size.to_le_bytes());
+    append(cb, &rec)
+}
+
+fn amm_range_ok(va: u64, size: u64) -> bool {
+    va != 0 && size != 0 && va % PAGE == 0 && size % PAGE == 0 && va.checked_add(size).is_some_and(|e| e <= MAX_ADDRESS)
+}
+
+/// Runs one AMM record; returns its length.
+fn amm_execute(opc: u8, rec: &[u8]) -> Result<u64, i32> {
+    let u = |o: usize| u64::from_le_bytes(rec[o..o + 8].try_into().unwrap());
+    let i = |o: usize| i32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
+    let short = matches!(opc, amm_op::UNMAP | amm_op::MAP_AS_PRT | amm_op::UNMAP_TO_PRT);
+    let len = if short { REC_AMM_SHORT } else { REC_AMM };
+    if (rec.len() as u64) < len {
+        return Err(EINVAL);
+    }
+    let mut a = AMM.lock();
+    let va = u(8);
+    let size = if short { u(16) } else { u(24) };
+    amm_check(&mut a, va, size)?;
+    match opc {
+        amm_op::MAP => amm_map(&mut a, va, size, i(32), i(36), None)?,
+        amm_op::MAP_DIRECT => amm_map(&mut a, va, size, i(32), i(36), Some(u(16)))?,
+        amm_op::UNMAP => amm_unmap(&mut a, va, size, false)?,
+        amm_op::REMAP | amm_op::REMAP_INTO_PRT => amm_remap(&mut a, va, u(16), size, i(36), false)?,
+        amm_op::MULTIMAP => amm_remap(&mut a, va, u(16), size, i(36), true)?,
+        amm_op::PROTECT | amm_op::MTYPE_PROTECT => amm_protect(va, size, i(36), u(16) as i32)?,
+        amm_op::MAP_AS_PRT | amm_op::UNMAP_TO_PRT => amm_unmap(&mut a, va, size, true)?,
+        amm_op::ALLOC_PA_PRT => amm_alloc_prt(&mut a, va, size, i(32), i(36))?,
+        _ => return Err(EINVAL),
+    }
+    Ok(len)
+}
+
+fn amm_submit(data: u64, bytes: u32, prio: u32, result: u64) -> Result<u32, i32> {
+    if data == 0 {
+        return Err(EPERM);
+    }
+    if prio > 2 {
+        return Err(EINVAL);
+    }
+    let records = unsafe { std::slice::from_raw_parts(data as *const u8, bytes as usize).to_vec() };
+    let mut id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    }
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    let q = queue(AMM_QUEUE + prio);
+    q.pending.lock().push_back(Submission { id, cb: data, records, result });
+    q.cv.notify_one();
+    Ok(id)
+}
+
 sysv! {
     // ---- object lifetime / buffer management
     fn sceAmprCommandBufferConstructor(cb: u64) -> i32 {
@@ -825,6 +1186,161 @@ sysv! {
     fn sceAmprCommandBufferGetBufferBaseAddress(cb: u64) -> u64 { if cb == 0 { 0 } else { rd64(cb + OFF_DATA) } }
     fn sceAmprCommandBufferGetNumCommands(cb: u64) -> u32 { if cb == 0 { 0 } else { rd32(cb + OFF_NUM) } }
     fn sceAmprCommandBufferGetCurrentOffset(cb: u64) -> u64 { if cb == 0 { 0 } else { rd32(cb + OFF_OFFSET) as u64 } }
+
+    // ---- AMM
+    fn sceAmprAmmCommandBufferConstructor(cb: u64) -> i32 { 0 }
+    fn sceAmprAmmCommandBufferDestructor(cb: u64) -> i32 { 0 }
+    fn sceAmprAmmCommandBufferMap(cb: u64, va: u64, size: u64, mtype: i32, prot: i32) -> i32 {
+        if !amm_range_ok(va, size) { return sce(EINVAL); }
+        amm_record(cb, amm_op::MAP, va, 0, size, mtype, prot)
+    }
+    fn sceAmprAmmCommandBufferMapWithGpuMaskId(cb: u64, va: u64, size: u64, mtype: i32, prot: i32, mask_id: u8) -> i32 {
+        sceAmprAmmCommandBufferMap(cb, va, size, mtype, prot)
+    }
+    fn sceAmprAmmCommandBufferMapDirect(cb: u64, va: u64, dmem: u64, size: u64, mtype: i32, prot: i32) -> i32 {
+        if !amm_range_ok(va, size) || dmem % PAGE != 0 { return sce(EINVAL); }
+        amm_record(cb, amm_op::MAP_DIRECT, va, dmem, size, mtype, prot)
+    }
+    fn sceAmprAmmCommandBufferMapDirectWithGpuMaskId(cb: u64, va: u64, dmem: u64, size: u64, mtype: i32, prot: i32, mask_id: u8) -> i32 {
+        sceAmprAmmCommandBufferMapDirect(cb, va, dmem, size, mtype, prot)
+    }
+    fn sceAmprAmmCommandBufferUnmap(cb: u64, va: u64, size: u64) -> i32 {
+        if !amm_range_ok(va, size) { return sce(EINVAL); }
+        amm_record_short(cb, amm_op::UNMAP, va, size)
+    }
+    fn sceAmprAmmCommandBufferRemap(cb: u64, va: u64, src: u64, size: u64, prot: i32) -> i32 {
+        if !amm_range_ok(va, size) || !amm_range_ok(src, size) { return sce(EINVAL); }
+        amm_record(cb, amm_op::REMAP, va, src, size, 0, prot)
+    }
+    fn sceAmprAmmCommandBufferRemapWithGpuMaskId(cb: u64, va: u64, src: u64, size: u64, prot: i32, mask_id: u8) -> i32 {
+        sceAmprAmmCommandBufferRemap(cb, va, src, size, prot)
+    }
+    fn sceAmprAmmCommandBufferMultiMap(cb: u64, va: u64, src: u64, size: u64, prot: i32) -> i32 {
+        if !amm_range_ok(va, size) || !amm_range_ok(src, size) { return sce(EINVAL); }
+        amm_record(cb, amm_op::MULTIMAP, va, src, size, 0, prot)
+    }
+    fn sceAmprAmmCommandBufferMultiMapWithGpuMaskId(cb: u64, va: u64, src: u64, size: u64, prot: i32, mask_id: u8) -> i32 {
+        sceAmprAmmCommandBufferMultiMap(cb, va, src, size, prot)
+    }
+    fn sceAmprAmmCommandBufferModifyProtect(cb: u64, va: u64, size: u64, prot: i32, mask: i32) -> i32 {
+        if !amm_range_ok(va, size) { return sce(EINVAL); }
+        amm_record(cb, amm_op::PROTECT, va, mask as u32 as u64, size, 0, prot)
+    }
+    fn sceAmprAmmCommandBufferModifyProtectWithGpuMaskId(cb: u64, va: u64, size: u64, prot: i32, mask: i32, mask_id: u8) -> i32 {
+        sceAmprAmmCommandBufferModifyProtect(cb, va, size, prot, mask)
+    }
+    fn sceAmprAmmCommandBufferModifyMtypeProtect(cb: u64, va: u64, size: u64, mtype: i32, prot: i32, mask: i32) -> i32 {
+        if !amm_range_ok(va, size) { return sce(EINVAL); }
+        amm_record(cb, amm_op::MTYPE_PROTECT, va, mask as u32 as u64, size, mtype, prot)
+    }
+    fn sceAmprAmmCommandBufferModifyMtypeProtectWithGpuMaskId(cb: u64, va: u64, size: u64, mtype: i32, prot: i32, mask: i32, mask_id: u8) -> i32 {
+        sceAmprAmmCommandBufferModifyMtypeProtect(cb, va, size, mtype, prot, mask)
+    }
+    fn sceAmprAmmCommandBufferMapAsPrt(cb: u64, va: u64, size: u64) -> i32 {
+        if !amm_range_ok(va, size) { return sce(EINVAL); }
+        amm_record_short(cb, amm_op::MAP_AS_PRT, va, size)
+    }
+    fn sceAmprAmmCommandBufferAllocatePaForPrt(cb: u64, va: u64, size: u64, mtype: i32, prot: i32) -> i32 {
+        if !amm_range_ok(va, size) { return sce(EINVAL); }
+        amm_record(cb, amm_op::ALLOC_PA_PRT, va, 0, size, mtype, prot)
+    }
+    fn sceAmprAmmCommandBufferRemapIntoPrt(cb: u64, va: u64, src: u64, size: u64, prot: i32, opcode: u32) -> i32 {
+        if !amm_range_ok(va, size) || !amm_range_ok(src, size) { return sce(EINVAL); }
+        amm_record(cb, amm_op::REMAP_INTO_PRT, va, src, size, 0, prot)
+    }
+    fn sceAmprAmmCommandBufferUnmapToPrt(cb: u64, va: u64, size: u64) -> i32 {
+        if !amm_range_ok(va, size) { return sce(EINVAL); }
+        amm_record_short(cb, amm_op::UNMAP_TO_PRT, va, size)
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeMap(va: u64, size: u64, mtype: i32, prot: i32) -> u64 {
+        if amm_range_ok(va, size) { REC_AMM } else { err64(EINVAL) }
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeMapWithGpuMaskId(va: u64, size: u64, mtype: i32, prot: i32, mask_id: u8) -> u64 {
+        sceAmprAmmMeasureAmmCommandSizeMap(va, size, mtype, prot)
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeMapDirect(va: u64, dmem: u64, size: u64, mtype: i32, prot: i32) -> u64 {
+        if amm_range_ok(va, size) && dmem % PAGE == 0 { REC_AMM } else { err64(EINVAL) }
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeMapDirectWithGpuMaskId(va: u64, dmem: u64, size: u64, mtype: i32, prot: i32, mask_id: u8) -> u64 {
+        sceAmprAmmMeasureAmmCommandSizeMapDirect(va, dmem, size, mtype, prot)
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeUnmap(va: u64, size: u64) -> u64 {
+        if amm_range_ok(va, size) { REC_AMM_SHORT } else { err64(EINVAL) }
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeRemap(va: u64, src: u64, size: u64, prot: i32) -> u64 {
+        if amm_range_ok(va, size) && amm_range_ok(src, size) { REC_AMM } else { err64(EINVAL) }
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeRemapWithGpuMaskId(va: u64, src: u64, size: u64, prot: i32, mask_id: u8) -> u64 {
+        sceAmprAmmMeasureAmmCommandSizeRemap(va, src, size, prot)
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeMultiMap(va: u64, src: u64, size: u64, prot: i32) -> u64 {
+        sceAmprAmmMeasureAmmCommandSizeRemap(va, src, size, prot)
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeMultiMapWithGpuMaskId(va: u64, src: u64, size: u64, prot: i32, mask_id: u8) -> u64 {
+        sceAmprAmmMeasureAmmCommandSizeRemap(va, src, size, prot)
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeModifyProtect(va: u64, size: u64, prot: i32, mask: i32) -> u64 {
+        if amm_range_ok(va, size) { REC_AMM } else { err64(EINVAL) }
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeModifyProtectWithGpuMaskId(va: u64, size: u64, prot: i32, mask: i32, mask_id: u8) -> u64 {
+        sceAmprAmmMeasureAmmCommandSizeModifyProtect(va, size, prot, mask)
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeModifyMtypeProtect(va: u64, size: u64, mtype: i32, prot: i32, mask: i32) -> u64 {
+        sceAmprAmmMeasureAmmCommandSizeModifyProtect(va, size, prot, mask)
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeModifyMtypeProtectWithGpuMaskId(va: u64, size: u64, mtype: i32, prot: i32, mask: i32, mask_id: u8) -> u64 {
+        sceAmprAmmMeasureAmmCommandSizeModifyProtect(va, size, prot, mask)
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeMapAsPrt(va: u64, size: u64) -> u64 {
+        if amm_range_ok(va, size) { REC_AMM_SHORT } else { err64(EINVAL) }
+    }
+    fn sceAmprAmmMeasureAmmCommandSizeAllocatePaForPrt(va: u64, size: u64, mtype: i32, prot: i32) -> u64 {
+        if amm_range_ok(va, size) { REC_AMM } else { err64(EINVAL) }
+    }
+    /// Direct memory for the title (usage 0) or for AMM's pool (usage 1, "auto").
+    fn sceAmprAmmGiveDirectMemory(start: i64, end: i64, size: u64, align: u64, usage: i32, out: *mut i64) -> i32 {
+        if out.is_null() || size == 0 || size % PAGE != 0 || !(0..=1).contains(&usage) { return sce(EINVAL); }
+        let Some(p) = MEM.lock().dmem_allocate(start.max(0) as u64, end.max(0) as u64, size, align, 0) else {
+            crate::warn!("amm: no direct memory for {size:#x} bytes in [{start:#x}, {end:#x})");
+            return sce(EAGAIN);
+        };
+        *out = p as i64;
+        crate::info!("amm: direct memory {p:#x}+{size:#x} given ({})", if usage == 1 { "to the pool" } else { "to the title" });
+        if usage == 1 { pool_return(&mut AMM.lock(), p, size); }
+        0
+    }
+    fn sceAmprAmmGetVirtualAddressRanges(start: *mut u64, end: *mut u64, mstart: *mut u64, mend: *mut u64) -> i32 {
+        let base = match amm_base(&mut AMM.lock()) { Ok(b) => b, Err(e) => return sce(e) };
+        if !start.is_null() { *start = base; }
+        if !end.is_null() { *end = base + AMM_RANGE; }
+        if !mstart.is_null() { *mstart = base + AMM_RANGE; }
+        if !mend.is_null() { *mend = base + AMM_RANGE + AMM_MULTIMAP; }
+        0
+    }
+    /// {u64 sizeInBytes, u16 page-table pool entries, u16 allocated, u16 high water, u16, u32 idle rings}
+    fn sceAmprAmmGetUsageStatsData(out: *mut u8) -> i32 {
+        if out.is_null() { return sce(EINVAL); }
+        std::ptr::write_bytes(out, 0, 0x18);
+        let a = AMM.lock();
+        *(out as *mut u64) = a.owned.values().map(|o| o.1).sum();
+        *(out.add(0x10) as *mut u32) = 0x7;
+        0
+    }
+    fn sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(a: u64, b: u64) -> i32 { 0 }
+    fn sceAmprAmmSubmitCommandBuffer(data: u64, bytes: u32, prio: u32) -> i32 {
+        match amm_submit(data, bytes, prio, 0) { Ok(_) => 0, Err(e) => sce(e) }
+    }
+    /// Submit with a result {i32 result, u32 error offset} written on completion.
+    fn sceAmprAmmSubmitCommandBuffer2(data: u64, bytes: u32, prio: u32, result: u64, id_out: *mut u32) -> i32 {
+        if result != 0 { wr32(result, 0); wr32(result + 4, 0); }
+        match amm_submit(data, bytes, prio, result) { Ok(id) => { if !id_out.is_null() { *id_out = id; } 0 } Err(e) => sce(e) }
+    }
+    fn sceAmprAmmSubmitCommandBuffer3(data: u64, bytes: u32, prio: u32, id_out: *mut u32) -> i32 {
+        match amm_submit(data, bytes, prio, 0) { Ok(id) => { if !id_out.is_null() { *id_out = id; } 0 } Err(e) => sce(e) }
+    }
+    fn sceAmprAmmWaitCommandBufferCompletion(id: u32) -> i32 {
+        match wait_done(id) { Ok(_) => 0, Err(e) => sce(e) }
+    }
 
     // ---- generic commands
     fn sceAmprCommandBufferNop(cb: u64, num_u32: u32) -> i32 { noop_len(cb, op::NOP, (num_u32 as u64 * 4).max(4)) }
@@ -1077,6 +1593,23 @@ pub fn register(r: &mut Registry) {
         sceAmprMeasureCommandSizeWriteAddressFromCounter_04_00, sceAmprMeasureCommandSizeWriteAddressFromCounterPair_04_00,
         sceAmprMeasureCommandSizeWriteCounter_04_00, sceAmprMeasureCommandSizeWaitOnAddress_04_00,
         sceAmprMeasureCommandSizeWaitOnCounter_04_00, sceAmprMeasureCommandSizeWriteKernelEventQueue_04_00,
+        sceAmprAmmCommandBufferConstructor, sceAmprAmmCommandBufferDestructor, sceAmprAmmCommandBufferMap,
+        sceAmprAmmCommandBufferMapWithGpuMaskId, sceAmprAmmCommandBufferMapDirect, sceAmprAmmCommandBufferMapDirectWithGpuMaskId,
+        sceAmprAmmCommandBufferUnmap, sceAmprAmmCommandBufferRemap, sceAmprAmmCommandBufferRemapWithGpuMaskId,
+        sceAmprAmmCommandBufferMultiMap, sceAmprAmmCommandBufferMultiMapWithGpuMaskId, sceAmprAmmCommandBufferModifyProtect,
+        sceAmprAmmCommandBufferModifyProtectWithGpuMaskId, sceAmprAmmCommandBufferModifyMtypeProtect,
+        sceAmprAmmCommandBufferModifyMtypeProtectWithGpuMaskId, sceAmprAmmCommandBufferMapAsPrt,
+        sceAmprAmmCommandBufferAllocatePaForPrt, sceAmprAmmCommandBufferRemapIntoPrt, sceAmprAmmCommandBufferUnmapToPrt,
+        sceAmprAmmMeasureAmmCommandSizeMap, sceAmprAmmMeasureAmmCommandSizeMapWithGpuMaskId,
+        sceAmprAmmMeasureAmmCommandSizeMapDirect, sceAmprAmmMeasureAmmCommandSizeMapDirectWithGpuMaskId,
+        sceAmprAmmMeasureAmmCommandSizeUnmap, sceAmprAmmMeasureAmmCommandSizeRemap, sceAmprAmmMeasureAmmCommandSizeRemapWithGpuMaskId,
+        sceAmprAmmMeasureAmmCommandSizeMultiMap, sceAmprAmmMeasureAmmCommandSizeMultiMapWithGpuMaskId,
+        sceAmprAmmMeasureAmmCommandSizeModifyProtect, sceAmprAmmMeasureAmmCommandSizeModifyProtectWithGpuMaskId,
+        sceAmprAmmMeasureAmmCommandSizeModifyMtypeProtect, sceAmprAmmMeasureAmmCommandSizeModifyMtypeProtectWithGpuMaskId,
+        sceAmprAmmMeasureAmmCommandSizeMapAsPrt, sceAmprAmmMeasureAmmCommandSizeAllocatePaForPrt,
+        sceAmprAmmGiveDirectMemory, sceAmprAmmGetVirtualAddressRanges, sceAmprAmmGetUsageStatsData,
+        sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold, sceAmprAmmSubmitCommandBuffer,
+        sceAmprAmmSubmitCommandBuffer2, sceAmprAmmSubmitCommandBuffer3, sceAmprAmmWaitCommandBufferCompletion,
     ]);
     reg!(r, "libkernel", [
         sceKernelAprResolveFilepathsToIds, sceKernelAprResolveFilepathsToIdsAndFileSizes,

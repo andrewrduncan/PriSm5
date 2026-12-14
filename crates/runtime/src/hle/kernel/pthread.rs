@@ -261,6 +261,14 @@ sysv! {
         match attr_ref(attr) {
             Some(a) => {
                 a.stack_size = t.stack_size;
+                // The thread's own stack, as the console reports it (ChakraCore bounds its stack
+                // probes with it); known for the calling thread, whose host stack it runs on.
+                if thread::current().is_some_and(|c| std::ptr::eq(c, t))
+                    && let Some((lo, size)) = thread::current_stack()
+                {
+                    a.stack_addr = lo;
+                    a.stack_size = size;
+                }
                 a.priority = t.priority.load(Ordering::Relaxed);
                 a.affinity = t.affinity.load(Ordering::Relaxed);
                 a.detach = t.detached.load(Ordering::Relaxed) as i32;
@@ -385,6 +393,9 @@ sysv! {
     fn pthread_attr_setguardsize(attr: *mut u64, size: u64) -> i32 {
         match attr_ref(attr) { Some(a) => { a.guard_size = size; 0 } None => EINVAL }
     }
+    fn pthread_attr_getstack(attr: *mut u64, addr: *mut u64, size: *mut u64) -> i32 {
+        match attr_ref(attr) { Some(a) if !addr.is_null() && !size.is_null() => { *addr = a.stack_addr; *size = a.stack_size; 0 } _ => EINVAL }
+    }
     fn pthread_attr_getguardsize(attr: *mut u64, size: *mut u64) -> i32 {
         match attr_ref(attr) { Some(a) if !size.is_null() => { *size = a.guard_size; 0 } _ => EINVAL }
     }
@@ -430,7 +441,7 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libScePosix", [
         pthread_setschedparam, pthread_getschedparam, pthread_setprio, pthread_rename_np,
-        pthread_attr_setinheritsched, pthread_attr_setguardsize, pthread_attr_getguardsize,
+        pthread_attr_setinheritsched, pthread_attr_setguardsize, pthread_attr_getguardsize, pthread_attr_getstack,
         pthread_attr_init, pthread_attr_destroy, pthread_attr_setstacksize, pthread_attr_getstacksize,
         pthread_attr_setdetachstate, pthread_attr_setschedparam, pthread_attr_getschedparam,
         pthread_attr_setschedpolicy, pthread_create, pthread_self, pthread_equal, pthread_exit, pthread_join,

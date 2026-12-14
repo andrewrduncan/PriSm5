@@ -993,6 +993,15 @@ sysv! {
         *(info.add(20) as *mut i16) = 30;
         0
     }
+    /// The system's mastering stage (loudness, limiter): the mix is output as the title
+    /// makes it, so its parameters are accepted and not applied.
+    fn sceAudioOut2MasteringInit(flags: u32) -> i32 { 0 }
+    fn sceAudioOut2MasteringInitEx(flags: u32) -> i32 { 0 }
+    fn sceAudioOut2MasteringTerm() -> i32 { 0 }
+    fn sceAudioOut2MasteringSetParam(param: u64, output: u32, flags: u32) -> i32 {
+        if param == 0 { return ERR_INVALID_PARAM; }
+        0
+    }
     fn sceAudioOut2GetSystemState(st: *mut u8) -> i32 {
         if st.is_null() { return ERR_INVALID_PARAM; }
         std::ptr::write_bytes(st, 0, 64);
@@ -1007,5 +1016,6 @@ pub fn register(r: &mut Registry) {
         sceAudioOut2ContextAdvance, sceAudioOut2ContextPush, sceAudioOut2ContextGetQueueLevel,
         sceAudioOut2UserCreate, sceAudioOut2UserDestroy, sceAudioOut2PortCreate, sceAudioOut2PortDestroy,
         sceAudioOut2PortSetAttributes, sceAudioOut2PortGetState, sceAudioOut2GetSpeakerInfo, sceAudioOut2GetSystemState,
+        sceAudioOut2MasteringInit, sceAudioOut2MasteringInitEx, sceAudioOut2MasteringTerm, sceAudioOut2MasteringSetParam,
     ]);
 }

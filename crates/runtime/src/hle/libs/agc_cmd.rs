@@ -713,6 +713,20 @@ sysv! {
     fn sceAgcDcbCondExecGetSize() -> u64 { 20 }
     fn sceAgcAcbCondExec(cb: u64, addr: u64, n: u32) -> u64 { cond_exec(cb, ACB, addr, n) }
     fn sceAgcAcbCondExecGetSize() -> u64 { 20 }
+    /// A written jump (INDIRECT_BUFFER packet, `jump`) pointed at another target and size.
+    fn sceAgcJumpPatchSetTarget(cmd: u64, target: u64, size: u32) -> i32 {
+        if cmd == 0 || target % 4 != 0 || size > 0xF_FFFF { return ERR_INVALID; }
+        *dw(cmd, 1) = lo(target) & !3;
+        *dw(cmd, 2) = hi(target);
+        *dw(cmd, 3) = (*dw(cmd, 3) & !0xF_FFFF) | size;
+        OK
+    }
+    fn sceAgcJumpPatchSetTarget_0300(cmd: u64, cache_policy: u64, target: u64, size: u32) -> i32 {
+        if cache_policy > 3 { return ERR_INVALID; }
+        let r = sceAgcJumpPatchSetTarget(cmd, target, size);
+        if r == OK { *dw(cmd, 3) = (*dw(cmd, 3) & !(3 << 28)) | ((cache_policy as u32) << 28); }
+        r
+    }
     /// End = first dword after the conditional block.
     fn sceAgcCondExecPatchSetEnd(cmd: u64, end: u64) -> i32 {
         if cmd == 0 || end < cmd + 20 { return ERR_INVALID; }
@@ -895,7 +909,7 @@ pub fn register(r: &mut Registry) {
         sceAgcWriteDataPatchSetDst, sceAgcDcbCopyData, sceAgcDcbCopyDataGetSize, sceAgcAcbCopyData, sceAgcAcbCopyDataGetSize,
         sceAgcDcbDmaData, sceAgcDcbDmaDataGetSize, sceAgcAcbDmaData, sceAgcAcbDmaDataGetSize, sceAgcDmaDataPatchSetDstAddressOrOffset,
         sceAgcDmaDataPatchSetSrcAddressOrOffsetOrImmediate,
-        sceAgcDcbJump, sceAgcDcbJumpGetSize, sceAgcAcbJump, sceAgcAcbJumpGetSize, sceAgcDcbRewind, sceAgcDcbRewindGetSize, sceAgcAcbRewind,
+        sceAgcJumpPatchSetTarget, sceAgcJumpPatchSetTarget_0300, sceAgcDcbJump, sceAgcDcbJumpGetSize, sceAgcAcbJump, sceAgcAcbJumpGetSize, sceAgcDcbRewind, sceAgcDcbRewindGetSize, sceAgcAcbRewind,
         sceAgcAcbRewindGetSize, sceAgcRewindPatchSetRewindState, sceAgcCbBranch, sceAgcCbBranchGetSize, sceAgcCbNop, sceAgcCbNopGetSize,
         sceAgcDcbGetLodStats, sceAgcDcbGetLodStatsGetSize, sceAgcGetPacketSize, sceAgcGetDataPacketPayloadRange, sceAgcSuspendPoint,
         sceAgcDebugRaiseException,

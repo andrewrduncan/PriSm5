@@ -246,6 +246,31 @@ pub fn movie_playing() -> bool {
     MOVIE_THREADS.load(Ordering::Relaxed) != 0
 }
 
+/// The calling thread's stack as (lowest address, size): guest threads run on their host
+/// thread's stack, so this is the stack a title asks its own thread's attributes for.
+pub fn current_stack() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+            return None;
+        }
+        let (mut addr, mut size) = (std::ptr::null_mut(), 0usize);
+        let r = libc::pthread_attr_getstack(&attr, &mut addr, &mut size);
+        libc::pthread_attr_destroy(&mut attr);
+        if r == 0 { Some((addr as u64, size as u64)) } else { None }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let me = libc::pthread_self();
+        let top = libc::pthread_get_stackaddr_np(me) as u64;
+        let size = libc::pthread_get_stacksize_np(me) as u64;
+        Some((top - size, size))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
 /// Starts a host thread that runs a guest thread function.
 pub fn spawn(t: &'static GuestThread) -> std::io::Result<()> {
     let host_stack = (t.stack_size as usize).max(256 << 10) + (1 << 20);

@@ -3923,12 +3923,12 @@ pub fn status_ex(with_stacks: bool) -> String {
     s
 }
 
-/// A title program's address as the port's notes record it (Linux and Windows, where the
-/// guest's mappings start at `mem::MMAP_BASE`, 0x10_0000_0000) at this host's: on macOS they
-/// land from 0x70_0000_0000 (the lower range is the host's; `resident::MIRROR_BASE`). Every
-/// address-keyed title fix and hook goes through this.
+/// A title program's address as the port's notes record it (with the guest's mappings
+/// without an address starting at 0x10_0000_0000) at this host's: on Linux and Windows they
+/// now start at `mem::SYSTEM_MAP_BASE`, on macOS from 0x70_0000_0000 (the lower range is the
+/// host's; `resident::MIRROR_BASE`). Every address-keyed title fix and hook goes through this.
 pub const fn title_va(noted: u64) -> u64 {
-    if cfg!(target_os = "macos") { noted - 0x10_0000_0000 + 0x70_0000_0000 } else { noted }
+    if cfg!(target_os = "macos") { noted - 0x10_0000_0000 + 0x70_0000_0000 } else { noted - 0x10_0000_0000 + crate::mem::SYSTEM_MAP_BASE }
 }
 
 #[cfg(all(unix, gpu_vulkan))]

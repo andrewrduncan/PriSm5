@@ -97,7 +97,7 @@ fn camdump_once(rdi: u64, rsi: u64, frame: u64) {
     let mut followed = Vec::new();
     for off in (0..0x240usize).step_by(8) {
         let p = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap_or_default());
-        if !(0x10_0000_0000..0x800_0000_0000).contains(&p) || p.abs_diff(rdi) < 0x1_0000 || !crate::mem::readable(p, CAMDUMP_BYTES as u64) {
+        if !(crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&p) || p.abs_diff(rdi) < 0x1_0000 || !crate::mem::readable(p, CAMDUMP_BYTES as u64) {
             continue;
         }
         // SAFETY: readable guest memory (checked above).

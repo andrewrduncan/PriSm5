@@ -380,6 +380,7 @@ fn vblank_thread() {
                 p.vblanks += 1;
                 p.vblank_time = crate::hle::kernel::time::process_time_us();
                 p.vblank_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                super::missing::vblank_events(p.vblanks);
             }
             let cap = movie_cap();
             // The frame limit in frames a second (None: uncapped): the title's own flip rate

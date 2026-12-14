@@ -14,14 +14,31 @@ use std::sync::Arc;
 /// One load at a time (a module's start may load others: re-entrant on its own thread).
 static LOADING: parking_lot::ReentrantMutex<()> = parking_lot::ReentrantMutex::new(());
 
-/// The bytes of the file at guest path `path`.
+/// The bytes of the file at guest path `path` (names are case-insensitive, as on the console).
 fn read_guest(path: &str) -> Result<Vec<u8>, i32> {
-    let r = super::fs::resolve(path).ok_or(ENOENT)?;
-    if let Some((a, rel)) = &r.zar {
-        let n = a.lookup(rel).filter(|&n| a.is_file(n)).ok_or(ENOENT)?;
-        return a.read_all(n).map_err(|_| ENOENT);
+    match super::fs::guest_meta(path) {
+        Some((super::fs::Found::Host(p), m)) if !m.is_dir => std::fs::read(p).map_err(|_| ENOENT),
+        Some((super::fs::Found::Zar(a, n), m)) if !m.is_dir => a.read_all(n).map_err(|_| ENOENT),
+        _ => Err(ENOENT),
     }
-    r.candidates.iter().find_map(|c| std::fs::read(c).ok()).ok_or(ENOENT)
+}
+
+/// The file a module name names: a path as given; a bare name (Unreal titles pass one) is
+/// looked for in the application folder, its sce_module folder, then its other folders.
+fn find_module(path: &str) -> Result<(String, Vec<u8>), i32> {
+    if path.contains('/') {
+        return read_guest(path).map(|b| (path.to_string(), b));
+    }
+    let mut dirs = vec!["/app0".to_string(), "/app0/sce_module".to_string()];
+    dirs.extend(super::fs::guest_subdirs("/app0").into_iter().filter(|d| !d.eq_ignore_ascii_case("sce_module")).map(|d| format!("/app0/{d}")));
+    for d in dirs {
+        let p = format!("{d}/{path}");
+        if let Ok(b) = read_guest(&p) {
+            crate::info!("module {path}: found at {p}");
+            return Ok((p, b));
+        }
+    }
+    Err(ENOENT)
 }
 
 /// Loads, links and patches the module at `path` (once: a module already loaded is returned).
@@ -31,7 +48,8 @@ fn load(path: &str) -> Result<(Arc<LoadedModule>, bool), i32> {
     if let Some(m) = loader::MODULES.read().iter().find(|m| m.file_name.eq_ignore_ascii_case(file)) {
         return Ok((m.clone(), true));
     }
-    let bytes = read_guest(path)?;
+    let (path, bytes) = find_module(path)?;
+    let path = path.as_str();
     let m = loader::load_bytes(bytes, std::path::Path::new(path), false).map_err(|e| {
         crate::error!("loading module {path}: {e}");
         ENOEXEC

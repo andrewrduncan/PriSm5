@@ -32,7 +32,53 @@ pub fn flip_events(count: u64) {
     }
 }
 
+/// Equeues registered for vblank events (sceVideoOutAddVblankEvent): equeue handles.
+static VBLANK_QUEUES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+const VIDEO_OUT_EVENT_VBLANK: u64 = 1;
+
+/// At each vblank of the port: every registered queue gets a vblank event (data = the vblank
+/// count). Titles pace their frame loop with it.
+pub fn vblank_events(count: u64) {
+    let qs = VBLANK_QUEUES.lock().clone();
+    for h in qs {
+        if let Some(q) = unsafe { crate::hle::kernel::equeue::from_handle(h as _) } {
+            q.trigger(VIDEO_OUT_EVENT_VBLANK, EVFILT_VIDEO_OUT, Some(count), None);
+        }
+    }
+}
+
 sysv! {
+    /// Registers a vblank event on equeue `eq` (`vblank_events`).
+    fn sceVideoOutAddVblankEvent(eq: u64, _handle: i32, udata: u64) -> i32 {
+        let Some(q) = crate::hle::kernel::equeue::from_handle(eq as _) else { return 0x8029_0001u32 as i32 };
+        q.add(VIDEO_OUT_EVENT_VBLANK, EVFILT_VIDEO_OUT, crate::hle::kernel::equeue::EV_CLEAR, udata);
+        let mut g = VBLANK_QUEUES.lock();
+        if !g.contains(&eq) { g.push(eq); }
+        0
+    }
+    fn sceVideoOutDeleteVblankEvent(eq: u64, _handle: i32) -> i32 {
+        if let Some(q) = crate::hle::kernel::equeue::from_handle(eq as _) { q.remove(VIDEO_OUT_EVENT_VBLANK, EVFILT_VIDEO_OUT); }
+        VBLANK_QUEUES.lock().retain(|&x| x != eq);
+        0
+    }
+    fn sceVideoOutDeleteFlipEvent(eq: u64, _handle: i32) -> i32 {
+        if let Some(q) = crate::hle::kernel::equeue::from_handle(eq as _) { q.remove(VIDEO_OUT_EVENT_FLIP, EVFILT_VIDEO_OUT); }
+        FLIP_QUEUES.lock().retain(|x| x.0 != eq);
+        0
+    }
+    /// A video-out event's kind (its ident: 0 flip, 1 vblank); not a video-out event: error.
+    fn sceVideoOutGetEventId(ev: *const u8) -> i32 {
+        if ev.is_null() { return 0x8029_0001u32 as i32; } // SCE_VIDEO_OUT_ERROR_INVALID_VALUE
+        if *(ev.add(8) as *const i16) != EVFILT_VIDEO_OUT { return 0x8029_0007u32 as i32; } // INVALID_EVENT
+        *(ev as *const u64) as i32
+    }
+    /// A video-out event's data (the flip or vblank count).
+    fn sceVideoOutGetEventData(ev: *const u8, data: *mut i64) -> i32 {
+        if ev.is_null() || data.is_null() { return 0x8029_0001u32 as i32; }
+        if *(ev.add(8) as *const i16) != EVFILT_VIDEO_OUT { return 0x8029_0007u32 as i32; }
+        *data = *(ev.add(16) as *const i64);
+        0
+    }
     /// Registers a flip event on equeue `eq` (one registration per queue; registering again
     /// replaces it). Triggered on every flip (`flip_events`).
     fn sceVideoOutAddFlipEvent(eq: u64, _handle: i32, udata: u64) -> i32 {
@@ -177,6 +223,9 @@ fixed! {
     sceVoiceChatRequestJoinGameSessionVoiceChatChannel => 0,
     sceVoiceChatInitialize => 0,
     sceVoiceChatTerminate => 0,
+    // Voice quality-of-service for chat: no voice chat offline; set up for the title to tear down.
+    sceVoiceQoSInit => 0,
+    sceVoiceQoSEnd => 0,
     sceVoiceChatProcessEvent => 0,
     // Psml (MFSR/PSSR upscaler): unavailable. Init fails, so titles keep their own upscaling;
     // the rest succeed with nothing to do.
@@ -213,7 +262,7 @@ fixed! {
 }
 
 pub fn register(r: &mut Registry) {
-    reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent]);
+    reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData]);
     reg!(r, "libSceOpenPsId", [sceKernelGetOpenPsId]);
     reg!(r, "libkernel", [
         scePthreadCondSignalto, _nanosleep, sceKernelDirectMemoryQuery, sceKernelInternalMemoryGetModuleSegmentInfo,
@@ -252,6 +301,7 @@ pub fn register(r: &mut Registry) {
         sceVoiceChatRequestCreatePlayerSessionVoiceChatChannel, sceVoiceChatRequestJoinGameSessionVoiceChatChannel, sceVoiceChatInitialize,
         sceVoiceChatTerminate, sceVoiceChatProcessEvent,
     ]);
+    reg!(r, "libSceVoiceQoS", [sceVoiceQoSInit, sceVoiceQoSEnd]);
     reg!(r, "libScePsml", [
         scePsmlMfsrInit, scePsmlMfsrGetSharedResourcesInitRequirement, scePsmlMfsrCreateSharedResources, scePsmlMfsrReleaseSharedResources,
         scePsmlMfsrGetContextBufferRequirement800M3_2, scePsmlMfsrCreateContext800M3_2, scePsmlMfsrReleaseContext,

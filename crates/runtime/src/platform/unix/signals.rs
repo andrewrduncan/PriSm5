@@ -121,24 +121,8 @@ pub fn arm_traps(at: &[u64]) -> usize {
     n
 }
 
-/// A hit trap: reported, its byte restored and rip moved back to it. False: not one of ours.
-unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
-    let uc = context as *const libc::ucontext_t;
-    let g = unsafe { crate::platform::sys::gregs(uc) };
-    let at = (g[crate::platform::sys::REG_RIP] as u64).wrapping_sub(1);
-    let Some(i) = (0..MAX_TRAPS).find(|&i| TRAP_AT[i].load(Ordering::SeqCst) == at) else { return false };
-    TRAP_AT[i].store(0, Ordering::SeqCst);
-    let mut line = Line { bytes: [0; 2048], used: 0 };
-    line.text(b"TRAP at ");
-    line.hex(at);
-    if let Some(mods) = MODULES.get() {
-        if let Some((base, _, name)) = mods.iter().find(|(b, e, _)| at >= *b && at < *e) {
-            line.text(b" ");
-            line.text(name.as_bytes());
-            line.text(b"+");
-            line.hex(at - base);
-        }
-    }
+/// Appends a context's registers and frame-pointer chain to a report line.
+unsafe fn report_context(line: &mut Line, g: &[i64]) {
     use crate::platform::sys as r;
     for (name, reg) in [
         (b" rax=" as &[u8], r::REG_RAX), (b" rbx=", r::REG_RBX), (b" rcx=", r::REG_RCX), (b" rdx=", r::REG_RDX),
@@ -164,6 +148,27 @@ unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
         }
         fp = next;
     }
+}
+
+/// A hit trap: reported, its byte restored and rip moved back to it. False: not one of ours.
+unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
+    let uc = context as *const libc::ucontext_t;
+    let g = unsafe { crate::platform::sys::gregs(uc) };
+    let at = (g[crate::platform::sys::REG_RIP] as u64).wrapping_sub(1);
+    let Some(i) = (0..MAX_TRAPS).find(|&i| TRAP_AT[i].load(Ordering::SeqCst) == at) else { return false };
+    TRAP_AT[i].store(0, Ordering::SeqCst);
+    let mut line = Line { bytes: [0; 2048], used: 0 };
+    line.text(b"TRAP at ");
+    line.hex(at);
+    if let Some(mods) = MODULES.get() {
+        if let Some((base, _, name)) = mods.iter().find(|(b, e, _)| at >= *b && at < *e) {
+            line.text(b" ");
+            line.text(name.as_bytes());
+            line.text(b"+");
+            line.hex(at - base);
+        }
+    }
+    unsafe { report_context(&mut line, g) };
     line.text(b"\n");
     unsafe {
         line.write(libc::STDERR_FILENO);
@@ -173,8 +178,175 @@ unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
         }
         poke_code(at, TRAP_BYTE[i].load(Ordering::SeqCst));
     }
-    g[r::REG_RIP] = at as i64;
+    g[crate::platform::sys::REG_RIP] = at as i64;
     true
+}
+
+
+/// Hardware write watchpoints (`DS_WATCH=<hex address>[,...]`, 8 bytes each; reads too with
+/// `DS_WATCH_RW=1`): perf breakpoints that every thread created afterwards inherits, raising
+/// SIGTRAP (TRAP_PERF) after the access. Each hit is reported with the value then at the
+/// address, the thread and its frames (the first `WATCH_MAX` hits).
+const TRAP_PERF: i32 = 6;
+const WATCH_MAX: u32 = 16;
+static WATCH_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WATCH_ADDR: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Arms the watchpoints on the calling thread and the threads it (and they) create. Call it
+/// before any thread that may touch the addresses is started.
+#[cfg(target_os = "linux")]
+pub fn arm_watch(addrs: &[u64], reads: bool) -> Result<usize, String> {
+    #[repr(C)]
+    struct PerfEventAttr {
+        kind: u32,
+        size: u32,
+        config: u64,
+        sample_period: u64,
+        sample_type: u64,
+        read_format: u64,
+        flags: u64,
+        wakeup_events: u32,
+        bp_type: u32,
+        bp_addr: u64,
+        bp_len: u64,
+        branch_sample_type: u64,
+        sample_regs_user: u64,
+        sample_stack_user: u32,
+        clockid: i32,
+        sample_regs_intr: u64,
+        aux_watermark: u32,
+        sample_max_stack: u16,
+        reserved2: u16,
+        aux_sample_size: u32,
+        reserved3: u32,
+        sig_data: u64,
+    }
+    const PERF_TYPE_BREAKPOINT: u32 = 5;
+    const HW_BREAKPOINT_W: u32 = 2;
+    const HW_BREAKPOINT_RW: u32 = 3;
+    // inherit, exclude_kernel, exclude_hv, inherit_thread, remove_on_exec, sigtrap
+    const FLAGS: u64 = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 35) | (1 << 36) | (1 << 37);
+    let mut n = 0;
+    for (i, &a) in addrs.iter().take(4).enumerate() {
+        let attr = PerfEventAttr {
+            kind: PERF_TYPE_BREAKPOINT,
+            size: std::mem::size_of::<PerfEventAttr>() as u32,
+            config: 0,
+            sample_period: 1,
+            sample_type: 0,
+            read_format: 0,
+            flags: FLAGS,
+            wakeup_events: 1,
+            bp_type: if reads { HW_BREAKPOINT_RW } else { HW_BREAKPOINT_W },
+            bp_addr: a,
+            bp_len: 8,
+            branch_sample_type: 0,
+            sample_regs_user: 0,
+            sample_stack_user: 0,
+            clockid: 0,
+            sample_regs_intr: 0,
+            aux_watermark: 0,
+            sample_max_stack: 0,
+            reserved2: 0,
+            aux_sample_size: 0,
+            reserved3: 0,
+            sig_data: a,
+        };
+        let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, &attr as *const PerfEventAttr, 0, -1, -1, 8 /* FD_CLOEXEC */) };
+        if fd < 0 {
+            return Err(format!("perf_event_open for {a:#x}: {}", std::io::Error::last_os_error()));
+        }
+        WATCH_ADDR[i].store(a, Ordering::SeqCst);
+        n += 1;
+    }
+    Ok(n)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn arm_watch(_addrs: &[u64], _reads: bool) -> Result<usize, String> {
+    Err("watchpoints need Linux perf breakpoints".into())
+}
+
+/// A watchpoint hit (SIGTRAP from a perf breakpoint): reported; execution goes on.
+unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> bool {
+    if unsafe { (*info).si_code } != TRAP_PERF {
+        return false;
+    }
+    let hit = WATCH_HITS.fetch_add(1, Ordering::Relaxed);
+    let uc = context as *const libc::ucontext_t;
+    let g = unsafe { crate::platform::sys::gregs(uc) };
+    let rip = g[crate::platform::sys::REG_RIP] as u64;
+    let mut line = Line { bytes: [0; 2048], used: 0 };
+    line.text(b"WATCH hit by ");
+    line.hex(rip);
+    if let Some(mods) = MODULES.get() {
+        if let Some((base, _, name)) = mods.iter().find(|(b, e, _)| rip >= *b && rip < *e) {
+            line.text(b" ");
+            line.text(name.as_bytes());
+            line.text(b"+");
+            line.hex(rip - base);
+        }
+    }
+    for a in WATCH_ADDR.iter().map(|a| a.load(Ordering::SeqCst)).filter(|&a| a != 0) {
+        line.text(b"\n [");
+        line.hex(a);
+        line.text(b"]=");
+        line.hex(unsafe { std::ptr::read_volatile(a as *const u64) });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        line.text(b"\n tid ");
+        line.hex(unsafe { libc::gettid() } as u64);
+    }
+    line.text(b"\n");
+    unsafe { report_context(&mut line, g) };
+    line.text(b"\n");
+    // The first hits are written as they come; all are kept in a ring the crash report ends
+    // with (the last writes before a crash are the ones that matter).
+    let slot = hit as usize % WATCH_RING_N;
+    let n = line.used.min(WATCH_RING_BYTES);
+    unsafe {
+        let dst = (&raw mut WATCH_RING).cast::<u8>().add(slot * WATCH_RING_BYTES);
+        std::ptr::copy_nonoverlapping(line.bytes.as_ptr(), dst, n);
+    }
+    WATCH_RING_LEN[slot].store(n as u32, Ordering::Release);
+    if hit < WATCH_MAX {
+        unsafe {
+            line.write(libc::STDERR_FILENO);
+            let fd = REPORT_FD.load(Ordering::Relaxed);
+            if fd >= 0 {
+                line.write(fd);
+            }
+        }
+    }
+    true
+}
+
+const WATCH_RING_N: usize = 24;
+const WATCH_RING_BYTES: usize = 1024;
+static mut WATCH_RING: [[u8; WATCH_RING_BYTES]; WATCH_RING_N] = [[0; WATCH_RING_BYTES]; WATCH_RING_N];
+static WATCH_RING_LEN: [std::sync::atomic::AtomicU32; WATCH_RING_N] = [const { std::sync::atomic::AtomicU32::new(0) }; WATCH_RING_N];
+
+/// The ring of the last watchpoint hits, oldest first, to `fd`.
+unsafe fn dump_watch_ring(fd: i32) {
+    let hits = WATCH_HITS.load(Ordering::Relaxed) as usize;
+    if hits == 0 {
+        return;
+    }
+    let mut head = Line { bytes: [0; 2048], used: 0 };
+    head.text(b"last watchpoint hits (of ");
+    head.hex(hits as u64);
+    head.text(b"):\n");
+    unsafe { head.write(fd) };
+    let first = hits.saturating_sub(WATCH_RING_N);
+    for h in first..hits {
+        let slot = h % WATCH_RING_N;
+        let n = WATCH_RING_LEN[slot].load(Ordering::Acquire) as usize;
+        unsafe {
+            let src = (&raw const WATCH_RING).cast::<u8>().add(slot * WATCH_RING_BYTES);
+            libc::write(fd, src as *const libc::c_void, n);
+        }
+    }
 }
 
 unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
@@ -182,6 +354,10 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
     // libc TLS slot is valid even when the interrupted code is a guest instruction.
     let errno = unsafe { crate::platform::sys::errno() };
     let saved_errno = unsafe { *errno };
+    if signal == libc::SIGTRAP && !context.is_null() && !info.is_null() && unsafe { watch_hit(info, context) } {
+        unsafe { *errno = saved_errno };
+        return;
+    }
     if signal == libc::SIGTRAP && !context.is_null() && unsafe { trap_hit(context) } {
         unsafe { *errno = saved_errno };
         return;
@@ -233,6 +409,13 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
         bytes: [0; 2048],
         used: 0,
     };
+    unsafe {
+        dump_watch_ring(libc::STDERR_FILENO);
+        let fd = REPORT_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            dump_watch_ring(fd);
+        }
+    }
     line.text(b"FATAL Linux signal ");
     line.hex(signal as u64);
     let uc = unsafe { &*(context as *const libc::ucontext_t) };

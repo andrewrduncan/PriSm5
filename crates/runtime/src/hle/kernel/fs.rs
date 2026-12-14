@@ -277,6 +277,16 @@ fn get_fd(fd: i32) -> Option<Arc<Fd>> {
     FDS.lock().get(fd as usize).and_then(|s| s.clone())
 }
 
+/// The folders directly in guest folder `dir` (names), from the host or the game's archive.
+pub fn guest_subdirs(dir: &str) -> Vec<String> {
+    let Some(r) = resolve(dir) else { return Vec::new() };
+    let entries: Vec<(String, bool)> = match &r.zar {
+        Some((a, rel)) => a.lookup(rel).filter(|&n| a.is_dir(n)).map(|n| a.list(n).into_iter().map(|e| (e.name, e.dir)).collect()).unwrap_or_default(),
+        None => list_dir(&r.candidates),
+    };
+    entries.into_iter().filter(|(n, d)| *d && n != "." && n != "..").map(|(n, _)| n).collect()
+}
+
 fn list_dir(cands: &[PathBuf]) -> Vec<(String, bool)> {
     let mut seen = std::collections::BTreeMap::new();
     for c in cands {
@@ -472,6 +482,14 @@ fn one_frame_movie(p: &std::path::Path) -> Option<Vec<u8>> {
 }
 
 pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
+    // The system's random devices (cohtml seeds from /dev/urandom): the host's.
+    #[cfg(unix)]
+    if matches!(path, "/dev/urandom" | "/dev/random") && flags & O_ACCMODE == 0 {
+        return match File::open("/dev/urandom") {
+            Ok(file) => alloc_fd(Fd { kind: Kind::File { file, writable: false }, pos: Mutex::new(0), path: path.to_string() }),
+            Err(e) => sce(io_errno(&e)),
+        };
+    }
     let Some(r) = resolve(path) else {
         crate::warn!("open '{path}': no mount");
         return sce(ENOENT);

@@ -11,14 +11,15 @@ macro_rules! sysv {
             $(#[$m])*
             #[allow(non_snake_case, unused_variables, unused_unsafe, clippy::missing_safety_doc)]
             pub unsafe extern "sysv64" fn $name( $( $arg : $ty ),* ) $( -> $ret )? {
-                if $crate::log::TRACE_HLE.load(std::sync::atomic::Ordering::Relaxed) {
-                    $crate::hle::trace_call(stringify!($name), &[ $( $crate::hle::ArgFmt::fmt_arg(&$arg) ),* ]);
-                }
+                let __traced = $crate::log::TRACE_HLE.load(std::sync::atomic::Ordering::Relaxed)
+                    && $crate::hle::trace_call(stringify!($name), &[ $( $crate::hle::ArgFmt::fmt_arg(&$arg) ),* ]);
                 let __body = move || $( -> $ret )? { unsafe { $body } };
-                match $crate::hle::libs::fiber::on_fiber_stack() {
+                let __r = match $crate::hle::libs::fiber::on_fiber_stack() {
                     Some(fiber) => unsafe { $crate::hle::libs::fiber::on_host_stack(fiber, __body) },
                     None => __body(),
-                }
+                };
+                if __traced { $crate::hle::trace_return(stringify!($name), &__r); }
+                __r
             }
         )*
     };
@@ -112,15 +113,27 @@ impl<T> ArgFmt for *mut T {
     }
 }
 
-pub fn trace_call(name: &str, args: &[String]) {
+/// Logs a traced call; whether its result is logged too (`DS_TRACE_HLE=<names>`: the named
+/// calls' are, as they are few; every call's would double the full trace).
+pub fn trace_call(name: &str, args: &[String]) -> bool {
     match TRACE_FILTER.get() {
         Some(names) => {
-            if names.iter().any(|n| name.to_ascii_lowercase().contains(n.as_str())) {
+            let on = names.iter().any(|n| name.to_ascii_lowercase().contains(n.as_str()));
+            if on {
                 crate::log::write(crate::log::Level::Info, format_args!("hle {}({})", name, args.join(", ")));
             }
+            on
         }
-        None => crate::log::write(crate::log::Level::Debug, format_args!("hle {}({})", name, args.join(", "))),
+        None => {
+            crate::log::write(crate::log::Level::Debug, format_args!("hle {}({})", name, args.join(", ")));
+            false
+        }
     }
+}
+
+/// Logs a traced call's result (see `trace_call`).
+pub fn trace_return<T: std::fmt::Debug>(name: &str, r: &T) {
+    crate::log::write(crate::log::Level::Info, format_args!("hle {name} -> {r:#x?}"));
 }
 
 /// `DS_TRACE_HLE=<name>,...`: the traced calls' name parts, lower case (none: every call).

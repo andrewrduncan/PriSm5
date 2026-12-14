@@ -14,6 +14,8 @@ pub const EVFILT_USER: i16 = -11;
 pub const EVFILT_DISPLAY: i16 = -13;
 pub const EVFILT_GRAPHICS: i16 = -14;
 pub const EVFILT_HRTIMER: i16 = -15;
+/// Events APR/AMM command buffers raise on completion (sceKernelAddAmprEvent).
+pub const EVFILT_AMPR: i16 = -25;
 
 pub const EV_CLEAR: u16 = 0x20;
 
@@ -172,6 +174,21 @@ sysv! {
         q.add(id as u64, EVFILT_USER, EV_CLEAR, 0);
         0
     }
+    /// An event an APR/AMM command buffer's WriteKernelEventQueue record triggers (data = the
+    /// record's value); cleared when taken.
+    fn sceKernelAddAmprEvent(h: u64, id: i32, udata: u64) -> i32 {
+        if h == 0 { return 0; }
+        let Some(q) = from_handle(h) else { return sce(EBADF) };
+        q.add(id as u64, EVFILT_AMPR, EV_CLEAR, udata);
+        0
+    }
+    fn sceKernelAddAmprSystemEvent(h: u64, id: i32, udata: u64) -> i32 {
+        sceKernelAddAmprEvent(h, id, udata)
+    }
+    fn sceKernelDeleteAmprEvent(h: u64, id: i32) -> i32 {
+        let Some(q) = from_handle(h) else { return sce(EBADF) };
+        if q.remove(id as u64, EVFILT_AMPR) { 0 } else { sce(ENOENT) }
+    }
     fn sceKernelTriggerUserEvent(h: u64, id: i32, udata: u64) -> i32 {
         let Some(q) = from_handle(h) else { return sce(EBADF) };
         if q.trigger(id as u64, EVFILT_USER, None, Some(udata)) { 0 } else { sce(ENOENT) }
@@ -193,6 +210,6 @@ pub fn register(r: &mut Registry) {
         sceKernelCreateEqueue, sceKernelDeleteEqueue, sceKernelWaitEqueue, sceKernelAddUserEvent,
         sceKernelAddUserEventEdge, sceKernelTriggerUserEvent, sceKernelDeleteUserEvent, sceKernelGetEventId,
         sceKernelGetEventFilter, sceKernelGetEventData, sceKernelGetEventUserData, sceKernelGetEventFflags,
-        sceKernelGetEventError,
+        sceKernelGetEventError, sceKernelAddAmprEvent, sceKernelAddAmprSystemEvent, sceKernelDeleteAmprEvent,
     ]);
 }

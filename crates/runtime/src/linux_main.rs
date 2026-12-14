@@ -62,6 +62,16 @@ fn main() {
         let r = crate::platform::sys::disable_transparent_huge_pages();
         THP_DISABLED.store(if r == 0 { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     }
+    // `DS_WATCH=<hex address>,...` (diagnosis): write watchpoints every thread inherits, so
+    // armed before any is started; each hit's thread and frames go to the crash report file
+    // and stderr (`DS_WATCH_RW=1`: reads too).
+    if let Ok(v) = std::env::var("DS_WATCH") {
+        let addrs: Vec<u64> = v.split(',').filter_map(|t| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()).map(|a| a & !7).collect();
+        match crate::platform::signals::arm_watch(&addrs, std::env::var("DS_WATCH_RW").as_deref() == Ok("1")) {
+            Ok(n) => eprintln!("DS_WATCH: {n} watchpoints armed"),
+            Err(e) => eprintln!("DS_WATCH: {e}"),
+        }
+    }
     if let Err(e) = run() {
         eprintln!("Linux bootstrap: {e}");
         log::flush();

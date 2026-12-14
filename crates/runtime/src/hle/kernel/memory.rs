@@ -15,7 +15,7 @@ const MAP_FAILED: u64 = u64::MAX;
 const FLEXIBLE_TOTAL: u64 = 1024 << 20;
 
 /// Picks a virtual address for a new mapping following PS4 hint/fixed rules.
-fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> Result<u64, i32> {
+fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32, kind: VmaKind) -> Result<u64, i32> {
     let align = align.max(PAGE);
     if flags & MAP_FIXED != 0 {
         if hint % PAGE != 0 || hint < mem::GUEST_BASE || hint + size > mem::TITLE_END {
@@ -36,9 +36,37 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> R
         }
         return Ok(hint);
     }
-    let start = if hint >= mem::GUEST_BASE { hint } else { mem::MMAP_BASE };
-    st.find_free(start, size, align, mem::TITLE_END).ok_or(ENOMEM)
+    // A mapping's hint whose whole range lies in the title's own reservation
+    // (sceKernelReserveVirtualRange) is where the mapping goes, as if fixed: titles reserve a
+    // range and then map their heaps in it with hints and no MAP_FIXED, and use the hint
+    // addresses afterwards (Ratchet & Clank: Rift Apart; its heaps otherwise landed elsewhere and
+    // the hint addresses overlapped other memory). Not a reservation's hint: Demon's Souls
+    // reserves again and again with one hint, each beside the last.
+    if kind != VmaKind::Reserved && hint % PAGE == 0 && hint >= mem::GUEST_BASE && hint.checked_add(size).is_some_and(|e| e <= mem::TITLE_END) && in_reservation(st, hint, hint + size) {
+        return Ok(hint);
+    }
+    if hint >= mem::GUEST_BASE {
+        return st.find_free(hint, size, align, mem::TITLE_END).ok_or(ENOMEM);
+    }
+    // No address: the system-managed area first (`mem::SYSTEM_MAP_BASE`).
+    st.find_free(mem::SYSTEM_MAP_BASE, size, align, mem::SYSTEM_MAP_END)
+        .or_else(|| st.find_free(mem::MMAP_BASE, size, align, mem::TITLE_END))
+        .ok_or(ENOMEM)
 }
+
+/// Whether [a, e) lies wholly in ranges the title reserved (and has not mapped since).
+fn in_reservation(st: &MemState, mut a: u64, e: u64) -> bool {
+    while a < e {
+        match st.find(a) {
+            Some(v) if v.kind == VmaKind::Reserved && v.name == RESERVED_NAME => a = v.end(),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The name of the ranges sceKernelReserveVirtualRange reserves.
+const RESERVED_NAME: &str = "reserved";
 
 fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind, phys: u64, align: u64, name: &str) -> i32 {
     if addr_io.is_null() || len == 0 {
@@ -47,7 +75,7 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     let len = mem::align_up(len, PAGE);
     let hint = unsafe { *addr_io };
     let mut st = MEM.lock();
-    let addr = match choose_addr(&st, hint, len, align, flags) {
+    let addr = match choose_addr(&st, hint, len, align, flags, kind) {
         Ok(a) => a,
         Err(e) => {
             let at = if flags & MAP_FIXED != 0 { st.find(hint).map(|v| format!("{:?} {:#x}+{:#x} '{}'", v.kind, v.start, v.size, v.name)) } else { None };
@@ -55,9 +83,29 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
             return sce(e);
         }
     };
+    // A fixed mapping over mappings the title made without an address (diagnosis: titles pick
+    // fixed addresses expecting the area free).
+    if flags & MAP_FIXED != 0 {
+        let over: Vec<String> = st.vmas.range(..addr + len).rev().take_while(|(_, v)| v.end() > addr)
+            .filter(|(_, v)| v.kind != VmaKind::Reserved).map(|(_, v)| format!("{:?} '{}' {:#x}+{:#x}", v.kind, v.name, v.start, v.size)).collect();
+        if !over.is_empty() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                crate::info!("map {kind:?} '{name}' fixed {addr:#x}+{len:#x} replaces {}", over.join(", "));
+            }
+        }
+    }
     match st.map(addr, len, kind, prot as u32, phys, 0, name) {
         Ok(a) => {
             unsafe { *addr_io = a };
+            // A hint the mapping did not take (titles may use the hint address afterwards).
+            if hint >= mem::GUEST_BASE && a != hint && flags & MAP_FIXED == 0 {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                    let at = st.find(hint).map(|v| format!("{:?} '{}' {:#x}+{:#x}", v.kind, v.name, v.start, v.size));
+                    crate::info!("map {kind:?} '{name}' hint {hint:#x}+{len:#x} flags {flags:#x} placed at {a:#x}; at the hint: {}", at.as_deref().unwrap_or("nothing"));
+                }
+            }
             crate::debug!("map {:?} {:#x}+{:#x} prot={:#x} flags={:#x} phys={:#x} '{}'", kind, a, len, prot, flags, phys, name);
             0
         }
@@ -244,7 +292,7 @@ sysv! {
         sceKernelMprotect(addr, len, prot)
     }
     fn sceKernelReserveVirtualRange(addr: *mut u64, len: u64, flags: i32, align: u64) -> i32 {
-        map_common(addr, len, 0, flags, VmaKind::Reserved, 0, align, "reserved")
+        map_common(addr, len, 0, flags, VmaKind::Reserved, 0, align, RESERVED_NAME)
     }
     /// Names a range for the console's memory tools; only logged here.
     fn sceKernelSetVirtualRangeName(addr: u64, len: u64, name: *const u8) -> i32 {
@@ -276,7 +324,29 @@ sysv! {
             None if flags & 1 != 0 => st.vmas.range(addr..).next().map(|(_, v)| v.clone()),
             None => None,
         };
-        let Some(v) = v else { return sce(EACCES) };
+        let Some(v) = v else {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                let below = st.vmas.range(..addr).next_back().map(|(_, v)| format!("{:?} '{}' {:#x}..{:#x}", v.kind, v.name, v.start, v.end()));
+                let above = st.vmas.range(addr..).next().map(|(_, v)| format!("{:?} '{}' {:#x}..{:#x}", v.kind, v.name, v.start, v.end()));
+                // Likely callers: module code addresses between this frame and the caller's `info`
+                // (on its stack, when this runs on the guest's).
+                let local = 0u64;
+                let sp = &raw const local as u64;
+                let mut callers = Vec::new();
+                let top = info as u64;
+                if top > sp && top - sp < 0x4000 {
+                    let mut a = sp & !7;
+                    while a < top && callers.len() < 6 {
+                        let w = std::ptr::read(a as *const u64);
+                        if crate::loader::module_at(w).is_some() { callers.push(crate::loader::describe_addr(w)); }
+                        a += 8;
+                    }
+                }
+                crate::info!("sceKernelVirtualQuery({addr:#x}): nothing mapped (below: {}; above: {}); stack code addresses {:?}", below.as_deref().unwrap_or("-"), above.as_deref().unwrap_or("-"), callers);
+            }
+            return sce(EACCES);
+        };
         let mut q = VirtualQueryInfo { start: v.start, end: v.end(), offset: v.phys, protection: v.prot as i32, memory_type: v.mtype, bits: 0, name: [0; 32] };
         q.bits = match v.kind {
             VmaKind::Flexible => 1 | 0x10,
@@ -326,6 +396,11 @@ sysv! {
     fn mprotect(addr: u64, len: u64, prot: i32) -> i32 { posix_ret(sceKernelMprotect(addr, len, prot)) }
     fn msync(addr: u64, len: u64, flags: i32) -> i32 { 0 }
     fn madvise(addr: u64, len: u64, advice: i32) -> i32 { 0 }
+    /// Guest memory is never paged out by the host on the title's behalf: locking is a no-op.
+    fn mlock(addr: u64, len: u64) -> i32 { 0 }
+    fn munlock(addr: u64, len: u64) -> i32 { 0 }
+    fn mlockall(flags: i32) -> i32 { 0 }
+    fn munlockall() -> i32 { 0 }
     fn getpagesize() -> i32 { PAGE as i32 }
     fn sceKernelIsStack(addr: u64, start: *mut u64, end: *mut u64) -> i32 { sce(EINVAL) }
 }
@@ -339,9 +414,9 @@ pub fn register(r: &mut Registry) {
         sceKernelReleaseFlexibleMemory, sceKernelAvailableFlexibleMemorySize, sceKernelConfiguredFlexibleMemorySize, sceKernelMunmap, sceKernelMprotect,
         sceKernelMtypeprotect, sceKernelReserveVirtualRange, sceKernelSetVirtualRangeName, sceKernelClearVirtualRangeName,
         sceKernelQueryMemoryProtection, sceKernelVirtualQuery,
-        sceKernelBatchMap, sceKernelBatchMap2, sceKernelMmap, mmap, munmap, mprotect, msync, madvise, getpagesize,
+        sceKernelBatchMap, sceKernelBatchMap2, sceKernelMmap, mmap, munmap, mprotect, msync, madvise, getpagesize, mlock, munlock, mlockall, munlockall,
         sceKernelIsStack,
     ]);
-    reg!(r, "libScePosix", [mmap, munmap, mprotect, msync, madvise, getpagesize]);
+    reg!(r, "libScePosix", [mmap, munmap, mprotect, msync, madvise, getpagesize, mlock, munlock, mlockall, munlockall]);
     r.func_nid("libkernel", "4h6F1LLbTiw", "sceKernelMapFlexibleMemory (libc heap form)", kernel_map_flexible_heap as *const () as usize as u64);
 }

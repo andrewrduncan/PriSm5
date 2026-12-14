@@ -39,7 +39,16 @@ pub const GUEST_BASE: u64 = 0x3_0000_0000; // 12 GiB
 pub const GUEST_END: u64 = 0x800_0000_0000; // 8 TiB (the title reserves ~1 TiB for virtual textures)
 pub const MODULE_BASE: u64 = 0x8_0000_0000; // eboot image base (matches reference loaders)
 pub const MODULE_END: u64 = 0x10_0000_0000;
-pub const MMAP_BASE: u64 = 0x10_0000_0000; // default search start for guest mappings
+/// The application area: where a title's fixed and hinted mappings go (from here up).
+pub const MMAP_BASE: u64 = 0x10_0000_0000;
+/// Mappings without an address go first in the system-managed area below the executable, as
+/// on the console ([0x2_0000_0000, 0x7_FFFF_C000) there; from GUEST_BASE here), and only then
+/// in the application area: titles map their own heaps at fixed addresses there with hints and
+/// no MAP_FIXED and use the hint addresses (Ratchet & Clank: Rift Apart's 644 MiB heap at
+/// 0x10_0000_0000, which libc's heap had taken). macOS keeps the application area: its host
+/// holds the lower range.
+pub const SYSTEM_MAP_BASE: u64 = if cfg!(target_os = "macos") { MMAP_BASE } else { GUEST_BASE };
+pub const SYSTEM_MAP_END: u64 = if cfg!(target_os = "macos") { MMAP_BASE } else { 0x7_FFFF_C000 };
 /// Runtime-owned guest-visible memory, [INTERNAL_BASE, GUEST_END): above every address a title
 /// may map (`TITLE_END`).
 pub const INTERNAL_BASE: u64 = 0x7f0_0000_0000;
