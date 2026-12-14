@@ -7185,7 +7185,10 @@ impl Cp {
                             // The GPU reads them instead; launched as read, the ~10^25
                             // groups held the GPU until the device was lost (STAR WARS
                             // Galactic Racer, 0x10000003 0x11000003 0x12000003).
-                            let absurd = g.iter().map(|&x| x as u128).product::<u128>() > 1 << 32 && !super::capture::capturing();
+                            // (Also past what `exec::clamp_indirect` keeps, 2^24 groups, or y or z
+                            // past 65,535: 1027 4430 644, read stale on the CPU, ran 2.9 billion groups
+                            // and lost the device at that title's track load, 2026-12-14.)
+                            let absurd = (g[1] > 0xFFFF || g[2] > 0xFFFF || g.iter().map(|&x| x as u128).product::<u128>() > super::exec::CLAMP_MAX_GROUPS as u128) && !super::capture::capturing();
                             if absurd {
                                 static LOGGED: AtomicU64 = AtomicU64::new(0);
                                 if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {

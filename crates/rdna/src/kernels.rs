@@ -98,6 +98,103 @@ fn build_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
+/// The arguments of an indirect dispatch copied from binding 0 (dword `src`) to binding 1 (dword
+/// `dst`), zeroed when they are past what a dispatch can be: a count over 65,535 in y or z, or more
+/// than `max` workgroups in all (push constants `{src, dst, max, 0}`; one invocation). Guest
+/// memory showed the arguments absurd (pointers, a count in the billions) where the GPU was to
+/// read them: as read, one such dispatch keeps the queue busy past the driver's timeout and the
+/// device is lost (STAR WARS Galactic Racer's track load, 2026-12-14); zeroed, it runs nothing.
+pub fn indirect_clamp() -> Vec<u32> {
+    build_clamp().expect("indirect clamp kernel")
+}
+
+fn build_clamp() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.extension("SPV_KHR_storage_buffer_storage_class");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let rta = b.type_runtime_array(u32t);
+    b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [lit(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let pc = b.type_struct([u32t, u32t, u32t, u32t]);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..4 {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let mut bufs = [0; 2];
+    for (i, v) in bufs.iter_mut().enumerate() {
+        *v = global(&mut b, p_st, StorageClass::StorageBuffer);
+        b.decorate(*v, Decoration::DescriptorSet, [lit(0)]);
+        b.decorate(*v, Decoration::Binding, [lit(i as u32)]);
+    }
+    b.decorate(bufs[0], Decoration::NonWritable, []);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
+    let (c0, c1, c2) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2));
+    let lim = c(&mut b, 65535);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let pcw = |b: &mut Builder, k: Word| -> Result<Word, rspirv::dr::Error> {
+        let p = b.access_chain(p_pcu, None, pcv, [k])?;
+        b.load(u32t, None, p, None, [])
+    };
+    let src = pcw(&mut b, c0)?;
+    let dst = pcw(&mut b, c1)?;
+    let max = pcw(&mut b, c2)?;
+    let mut v = [0; 3];
+    for (k, d) in v.iter_mut().enumerate() {
+        let kk = c(&mut b, k as u32);
+        let i = b.i_add(u32t, None, src, kk)?;
+        let p = b.access_chain(p_u, None, bufs[0], [c0, i])?;
+        *d = b.load(u32t, None, p, None, [])?;
+    }
+    let [x, y, z] = v;
+    let by = b.u_greater_than(bool_, None, y, lim)?;
+    let bz = b.u_greater_than(bool_, None, z, lim)?;
+    let bx = b.u_greater_than(bool_, None, x, max)?;
+    // (y and z at most 65,535 when it matters: their product fits 32 bits.)
+    let yz = b.i_mul(u32t, None, y, z)?;
+    let byz = b.u_greater_than(bool_, None, yz, max)?;
+    let yz0 = b.i_equal(bool_, None, yz, c0)?;
+    let d = b.select(u32t, None, yz0, c1, yz)?;
+    let room = b.u_div(u32t, None, max, d)?;
+    let bxyz = b.u_greater_than(bool_, None, x, room)?;
+    let mut bad = b.logical_or(bool_, None, by, bz)?;
+    for t in [bx, byz, bxyz] {
+        bad = b.logical_or(bool_, None, bad, t)?;
+    }
+    for (k, w) in v.iter().enumerate() {
+        let out = b.select(u32t, None, bad, c0, *w)?;
+        let kk = c(&mut b, k as u32);
+        let i = b.i_add(u32t, None, dst, kk)?;
+        let p = b.access_chain(p_u, None, bufs[1], [c0, i])?;
+        b.store(p, out, None, [])?;
+    }
+    // The fourth dword: 1 where the arguments were zeroed (diagnosis).
+    let flag = b.select(u32t, None, bad, c1, c0)?;
+    let c3 = c(&mut b, 3);
+    let i = b.i_add(u32t, None, dst, c3)?;
+    let p = b.access_chain(p_u, None, bufs[1], [c0, i])?;
+    b.store(p, flag, None, [])?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", []);
+    b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
+    Ok(b.module().assemble())
+}
+
 /// Dwords per entry of `shadow_merge_many`'s table.
 pub const MERGE_ENTRY_DWORDS: u32 = 8;
 /// Entries one `shadow_merge_many` dispatch takes (its search's reach).
@@ -1696,6 +1793,16 @@ fn build_timestamp_many() -> Result<Vec<u32>, rspirv::dr::Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn indirect_clamp_kernel_assembles() {
+        let w = super::indirect_clamp();
+        assert_eq!(w[0], 0x0723_0203);
+        if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("indirect_clamp.spv"), bytes).unwrap();
+        }
+    }
+
     #[test]
     fn sharpen_kernel_assembles() {
         let w = super::sharpen();

@@ -2034,6 +2034,18 @@ fn note_combined(du: u64, db: u64, hu: u64, hb: u64, free: u64, margin: u64) {
     }
 }
 
+/// Whether the two heaps' room was short at its last reading (`Ctx::combined`; Linux): less free
+/// across video memory and the GTT than the margin kept for the desktop and submissions. Past the
+/// budget then, a render target goes to system memory too (`images::past_budget_to_system`):
+/// the driver lets the allocation succeed and evicts others' memory for it, and STAR WARS Galactic
+/// Racer's track load (2026-12-14, 16,439 of 16,304 MiB used) took the compositor's framebuffer
+/// ("Failed to pin framebuffer: -ENOMEM"): the desktop session restarted and the game with it.
+pub fn combined_room_short() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let margin = COMBINED[5].load(Relaxed);
+    margin != 0 && COMBINED[4].load(Relaxed) < margin
+}
+
 /// The combined room's last reading (`Ctx::combined`; Linux), for status lines.
 pub fn combined_line() -> Option<String> {
     use std::sync::atomic::Ordering::Relaxed;

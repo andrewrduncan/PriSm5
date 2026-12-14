@@ -2050,6 +2050,13 @@ impl UseStamp {
         self.0.drawn.store(frame << 16 | (mask & 0xFFFF), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The last frame GPU work wrote the image (draws to it as an attachment, a binding as a
+    /// storage image), if any.
+    pub fn last_drawn(&self) -> Option<u64> {
+        let v = self.0.drawn.load(std::sync::atomic::Ordering::Relaxed);
+        (v != 0).then_some(v >> 16)
+    }
+
     /// In how many of the 4 frames before `frame` draws wrote the image.
     pub fn drawn_before(&self, frame: u64) -> u32 {
         let v = self.0.drawn.load(std::sync::atomic::Ordering::Relaxed);
@@ -2090,6 +2097,9 @@ pub struct Evicted {
 
 /// Video memory of the cached images, bytes.
 static IMAGE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// GPU-written images evicted for another's writes over their memory (`Images::superseded`):
+/// [count, bytes].
+static SUPERSEDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Images evicted: [count, bytes, eviction rounds].
 static EVICTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 /// An uploaded image is evicted under pressure only when unused for this
@@ -2371,9 +2381,21 @@ impl Drop for TextureAlloc {
 /// (`slab::own`): a texture's always, a render target's only on a small card (`SMALL_CARD`). On a
 /// larger card a render target, drawn and read every frame, keeps video memory past the budget as
 /// in 0.1.9 rather than slowing every frame from system memory for its lifetime (the review of
-/// 2026-12-02); textures there have their own fallbacks and the mirror its imports.
+/// 2026-12-02); textures there have their own fallbacks and the mirror its imports. Not while the
+/// GPU's memory as a whole is short (Linux, `vk::combined_room_short`): past that a render target
+/// in video memory is had by evicting the desktop's.
 pub fn past_budget_to_system() -> bool {
-    TEXTURE_ALLOC.with(|t| t.get()) || hal::card_room() < SMALL_CARD
+    TEXTURE_ALLOC.with(|t| t.get()) || hal::card_room() < SMALL_CARD || combined_room_short()
+}
+
+#[cfg(gpu_vulkan)]
+fn combined_room_short() -> bool {
+    super::vk::combined_room_short()
+}
+
+#[cfg(not(gpu_vulkan))]
+fn combined_room_short() -> bool {
+    false
 }
 
 /// Whether the cached image of `key` was made without its top level (`TOP_OUT`).
@@ -2709,6 +2731,7 @@ pub fn maybe_evict() {
         LAST_CENSUS.store(ms, Relaxed);
         let (all, cold) = im.gpu_written_census(frame, 600);
         let (vgw, vtex, vtop) = im.video_census(4);
+        let (gn, gunion, gover, gover_bytes) = im.gpu_written_overlap();
         let (tex, top) = im.texture_census();
         // (Since the last census: placements drawn from zeros, images not made, the last of them.)
         static SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2716,14 +2739,18 @@ pub fn maybe_evict() {
         let (dz, df) = (z - SEEN[0].swap(z, Relaxed), f - SEEN[1].swap(f, Relaxed));
         let last = if df > 0 { LAST_IMAGE_FAIL.lock().map(|k| format!(" (the last {}x{}x{} {:?} at {:#x})", k.width, k.height, k.layers, k.format, k.base)).unwrap_or_default() } else { String::new() };
         crate::info!(
-            "images: GPU-written {} MiB, {} MiB of it unused for 600 flips or more; textures {} MiB, ~{} MiB of it the top mips of large ones; since the last: {dz} placements bound as zeros, {df} images not made{last}; images in system memory now {} MiB; in video memory GPU-written {} MiB, textures {} MiB, the largest {vtop} (at flip {frame})",
+            "images: GPU-written {} MiB, {} MiB of it unused for 600 flips or more; textures {} MiB, ~{} MiB of it the top mips of large ones; since the last: {dz} placements bound as zeros, {df} images not made{last}; images in system memory now {} MiB; in video memory GPU-written {} MiB, textures {} MiB, the largest {vtop}; the {gn} GPU-written images cover {} MiB of guest memory, {gover} of them ({} MiB) over memory another holds; evicted after another's writes there {} ({} MiB) (at flip {frame})",
             all >> 20,
             cold >> 20,
             tex >> 20,
             top >> 20,
             hal::memory_stats().system_bytes >> 20,
             vgw >> 20,
-            vtex >> 20
+            vtex >> 20,
+            gunion >> 20,
+            gover_bytes >> 20,
+            SUPERSEDED[0].load(Relaxed),
+            SUPERSEDED[1].load(Relaxed) >> 20
         );
     }
     // (Textures alone could not bring it under the high mark: the rest is memory images the GPU
@@ -7626,6 +7653,35 @@ impl Images {
         self.map.values().filter(|i| i.gpu_written).fold((0, 0), |(all, cold), i| (all + i.bytes, cold + if frame.saturating_sub(i.used.get()) >= age { i.bytes } else { 0 }))
     }
 
+    /// Images the GPU wrote: (their count, the guest memory their spans cover together (an image
+    /// never seen through a T# counted by its own size), the images whose span overlaps another's,
+    /// those images' bytes). Many over little guest memory
+    /// is a pool of render targets the title places differently shaped targets in (Unreal's
+    /// transient targets): each shape kept for the session though the title holds one at a time.
+    fn gpu_written_overlap(&self) -> (usize, u64, usize, u64) {
+        let mut v: Vec<(u64, u64, u64)> = self.map.iter().filter(|(_, i)| i.gpu_written).map(|(k, i)| (k.base, k.base + if i.span > 0 { i.span } else { i.bytes.max(1) }, i.bytes)).collect();
+        v.sort_unstable();
+        let (mut union, mut cur) = (0u64, (0u64, 0u64));
+        let mut overlapping = vec![false; v.len()];
+        let mut reach = (0u64, usize::MAX);
+        for (j, &(lo, hi, _)) in v.iter().enumerate() {
+            if lo < reach.0 {
+                overlapping[j] = true;
+                if reach.1 != usize::MAX { overlapping[reach.1] = true; }
+            }
+            if hi > reach.0 { reach = (hi, j); }
+            if lo >= cur.1 {
+                union += cur.1 - cur.0;
+                cur = (lo, hi);
+            } else {
+                cur.1 = cur.1.max(hi);
+            }
+        }
+        union += cur.1 - cur.0;
+        let (n, b) = v.iter().zip(&overlapping).filter(|p| *p.1).fold((0, 0), |(n, b), (x, _)| (n + 1, b + x.2));
+        (v.len(), union, n, b)
+    }
+
     /// Bytes in video memory of [images the GPU wrote, textures], and the `n` largest images there
     /// (the over-budget census: what holds video memory on a small card).
     fn video_census(&self, n: usize) -> (u64, u64, String) {
@@ -7800,6 +7856,48 @@ impl Images {
         super::exec::bury_images(vec![Evicted { image: img.image, mem: img.mem, views, bytes: img.bytes }]);
     }
 
+    /// Images the GPU wrote whose guest memory a different GPU-written image has been written
+    /// over since their last use, unused for `EVICT_AGE` flips: (last use, key), eviction
+    /// candidates. On the console that memory now holds the other image's bytes, so such an
+    /// image's contents are gone there too; made again at a later use as any image not cached.
+    /// Unreal's transient render targets place differently shaped targets in one pool's memory
+    /// (STAR WARS Galactic Racer, 2026-12-14: 1,928 GPU-written images over 3,593 MiB of guest
+    /// memory, 1,059 of them, 14,246 MiB, over memory another held): each shape was kept for
+    /// the session, and video memory ran out at a track load. Not an image unused for long
+    /// alone (a level load's data drawn much later, `EVICT_AGE`), not one with GPU-written
+    /// blocks (`gpu_parts`), not one whose overlapping images only read it.
+    fn superseded(&self, frame: u64) -> Vec<(u64, ImageKey)> {
+        let mut v: Vec<(u64, u64, &ImageKey, &Image)> = self
+            .map
+            .iter()
+            .filter(|(_, i)| i.gpu_written)
+            .map(|(k, i)| (k.base, k.base + if i.span > 0 { i.span } else { i.bytes.max(1) }, k, i))
+            .collect();
+        if v.len() < 2 {
+            return Vec::new();
+        }
+        v.sort_unstable_by_key(|x| (x.0, x.1));
+        // The latest write by another image over each one's memory.
+        let mut later = vec![0u64; v.len()];
+        for a in 0..v.len() {
+            let mut b = a + 1;
+            while b < v.len() && v[b].0 < v[a].1 {
+                let (da, db) = (v[a].3.used.last_drawn().unwrap_or(0), v[b].3.used.last_drawn().unwrap_or(0));
+                later[a] = later[a].max(db);
+                later[b] = later[b].max(da);
+                b += 1;
+            }
+        }
+        v.iter()
+            .zip(later)
+            .filter(|((_, _, _, i), w)| {
+                let used = i.used.get();
+                i.gpu_parts.is_empty() && *w > used && frame.saturating_sub(used) >= EVICT_AGE
+            })
+            .map(|((_, _, k, i), _)| (i.used.get(), **k))
+            .collect()
+    }
+
     pub fn evict(&mut self, frame: u64, want: u64) -> (Vec<Evicted>, u64, usize) {
         // (Not a texture holding blocks GPU work wrote through block views (`gpu_parts`): guest
         // memory never holds those, so a re-upload after eviction would lose them, as evicting the
@@ -7812,16 +7910,22 @@ impl Images {
             .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !<hal::B as hal::Backend>::in_system(&i.mem) && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE })
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
+        let superseded = self.superseded(frame);
+        cands.extend(superseded);
         cands.sort_unstable_by_key(|c| c.0);
         let (mut out, mut freed) = (Vec::new(), 0u64);
         for (_, k) in cands {
             if freed >= want {
                 break;
             }
-            if let Some((e, bytes, _)) = self.drop_image(&k) {
+            if let Some((e, bytes, gpu_written)) = self.drop_image(&k) {
                 // (An image in system memory frees none of the video memory wanted.)
                 if !<hal::B as hal::Backend>::in_system(&e.mem) {
                     freed += bytes;
+                }
+                if gpu_written {
+                    SUPERSEDED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    SUPERSEDED[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                 }
                 out.push(e);
             }
@@ -9580,6 +9684,7 @@ impl Images {
         let img = self.map.get_mut(&key).unwrap();
         if storage {
             img.write_gen = seq;
+            img.used.stamp_drawn(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             let m = t.base_level as usize;
             if img.mip_gens.len() <= m {
                 img.mip_gens.resize(m + 1, 0);

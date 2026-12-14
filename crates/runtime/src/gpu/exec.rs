@@ -7874,6 +7874,42 @@ fn merge_pipe() -> Result<&'static MergePipe, String> {
 }
 
 /// Mirror mode's write-back kernel (`rdna::kernels::mirror_gather`).
+fn clamp_pipe() -> Result<&'static MergePipe, String> {
+    static PIPE: std::sync::OnceLock<Result<MergePipe, String>> = std::sync::OnceLock::new();
+    PIPE.get_or_init(|| {
+        let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(2), false).map_err(|e| format!("indirect clamp {e}"))?;
+        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 16 }]).map_err(|e| format!("indirect clamp {e}"))?;
+        let code = rdna::kernels::indirect_clamp();
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: true, dispatch_base: false, store: None }).map_err(|e| format!("indirect clamp {e}"))?;
+        Ok(MergePipe { pipeline, layout, set_layout })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+/// Slots of `Exec::clamp_args` (16 bytes each), used in turn: far more than the indirect dispatches
+/// clamped in the batches a slot's frames have in flight.
+const CLAMP_SLOTS: u32 = 4096;
+/// The most workgroups a clamped indirect dispatch keeps (`rdna::kernels::indirect_clamp`): past
+/// this its arguments are zeroed. 16M groups: far more than any full-screen pass at 4K (130,000
+/// groups of 8x8), and arguments the CPU reads past it go to the GPU to read (`cp`'s `absurd`).
+pub const CLAMP_MAX_GROUPS: u32 = 1 << 24;
+
+/// `DS_INDIRECT_CLAMP`: which indirect dispatches the GPU reads go through
+/// `Exec::clamp_indirect`: `all`, `off`, or (default) those whose arguments guest memory shows
+/// absurd (over `CLAMP_MAX_GROUPS`, or y or z over 65,535) or cannot show.
+fn indirect_clamp_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("DS_INDIRECT_CLAMP").ok().as_deref() {
+        Some("all") => 2,
+        Some("off") | Some("0") => 0,
+        _ => 1,
+    })
+}
+
+/// Clamped indirect dispatches: [recorded, of them over arguments guest memory showed absurd].
+pub static CLAMPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn gather_pipe() -> Result<&'static MergePipe, String> {
     static PIPE: std::sync::OnceLock<Result<MergePipe, String>> = std::sync::OnceLock::new();
     PIPE.get_or_init(|| {
@@ -13390,6 +13426,10 @@ pub struct Exec {
     /// performed write into: the batch is submitted after them, and their
     /// pages those writes changed are copied into the mirror at its close.
     mm_cp: Vec<(u64, u64)>,
+    /// Clamped indirect dispatch arguments (`clamp_indirect`): a device buffer of
+    /// `CLAMP_SLOTS` 16-byte slots, used in turn.
+    clamp_args: Option<(hal::Buffer, hal::Memory)>,
+    clamp_next: u32,
     /// Mirror mode: the placement in progress binds an unbounded pointer
     /// (statistics, `mm_place_line`).
     mm_unsized: bool,
@@ -15092,6 +15132,8 @@ impl Exec {
                 mm_copy: Vec::new(),
                 pre_after: Vec::new(),
                 mm_cp: Vec::new(),
+                clamp_args: None,
+                clamp_next: 0,
                 mm_unsized: false,
                 fe2_unsized: false,
                 eager_action: None,
@@ -17636,6 +17678,45 @@ impl Exec {
             self.actions.insert(0, action);
         }
         Ok(())
+    }
+
+    /// Indirect dispatch arguments at `off` of `buf` (guest address `a`) copied to a slot of
+    /// `clamp_args` by `rdna::kernels::indirect_clamp`, zeroed there when no dispatch has them:
+    /// the slot, for the dispatch to read. A dispatch whose arguments are wrong where the GPU
+    /// reads them then runs nothing instead of holding the queue until the device is lost.
+    fn clamp_indirect(&mut self, buf: hal::Buffer, off: u64) -> Result<(hal::Buffer, u64), String> {
+        if off % 4 != 0 {
+            return Ok((buf, off));
+        }
+        if self.clamp_args.is_none() {
+            let (b, m) = hal::device_buffer(CLAMP_SLOTS as u64 * 16, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT)?;
+            self.clamp_args = Some((b, m));
+        }
+        let (dst, _) = self.clamp_args.expect("made above");
+        let slot = self.clamp_next % CLAMP_SLOTS;
+        self.clamp_next = self.clamp_next.wrapping_add(1);
+        let pipe = clamp_pipe()?;
+        let align = hal::caps().min_storage_align.max(4);
+        let base = off - off % align;
+        let src = ((off - base) / 4) as u32;
+        let set = self.alloc_set(pipe.set_layout)?;
+        let cmd = self.cmd();
+        // (Earlier work of this batch may write the arguments.)
+        global_barrier(cmd);
+        hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+        self.dyncache.cs_pipeline = pipe.pipeline;
+        let writes = [
+            (0u32, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: buf, offset: base, range: (off - base) + 12 }),
+            (1u32, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: dst, offset: 0, range: hal::WHOLE_SIZE }),
+        ];
+        hal::write_set(set, &writes, &[]);
+        hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, pipe.layout, set);
+        let pc: Vec<u8> = [src, slot * 4, CLAMP_MAX_GROUPS, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc);
+        hal::Cmd::raw(cmd).dispatch(1, 1, 1);
+        global_barrier(cmd);
+        CLAMPED[0].fetch_add(1, Ordering::Relaxed);
+        Ok((dst, slot as u64 * 16))
     }
 
     /// The current slot's host buffer `k` (0: records with dwords, 1: mask
@@ -23929,6 +24010,22 @@ impl Exec {
                 Some((buffer, a - base))
             }
             None => None,
+        };
+        // Arguments guest memory shows absurd (or cannot show): clamped on the GPU first.
+        let args = match (args, indirect) {
+            (Some((buffer, off)), Some(a)) if indirect_clamp_mode() != 0 => {
+                let shown = super::cp::guest_readable(a, 12).then(|| unsafe { std::slice::from_raw_parts(a as *const u32, 3).to_vec() });
+                let absurd = shown.as_ref().is_none_or(|g| g[1] > 0xFFFF || g[2] > 0xFFFF || g.iter().map(|&x| x as u128).product::<u128>() > CLAMP_MAX_GROUPS as u128);
+                if absurd || indirect_clamp_mode() == 2 {
+                    if absurd && CLAMPED[1].fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::info!("gpu[{}]: cs {:#x}: indirect arguments at {a:#x} shown as {:?} in guest memory: clamped on the GPU (zeroed past {} groups)", self.name, p.addr, shown, CLAMP_MAX_GROUPS);
+                    }
+                    Some(self.clamp_indirect(buffer, off)?)
+                } else {
+                    Some((buffer, off))
+                }
+            }
+            (x, _) => x,
         };
         // A batched program (`Spec::batched`): appended to the open batched
         // dispatch when nothing was recorded since it and its descriptors
