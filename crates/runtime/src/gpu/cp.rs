@@ -3444,7 +3444,7 @@ impl Cp {
         )
     }
 
-    fn apply_state(st: &mut ChunkState, opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn apply_state(st: &mut ChunkState, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::StateChange);
         let set = |v: &mut Vec<u32>, space: Space, cap: usize, first: u32| {
             for i in 1..n {
@@ -3473,7 +3473,7 @@ impl Cp {
             op::NUM_INSTANCES => st.num_instances = p(0).max(1),
             op::SET_BASE => {
                 let base = addr64(p(1), p(2));
-                if p(0) == 2 {
+                if set_base_dispatch(h, p(0)) {
                     st.dispatch_indirect_base = base
                 } else {
                     st.draw_indirect_base = base
@@ -3706,7 +3706,7 @@ impl Cp {
                     break c;
                 }
             } else if opc == op::SET_BASE {
-                if p(0) == 2 {
+                if set_base_dispatch(h, p(0)) {
                     disp_base = addr64(p(1), p(2));
                 } else {
                     draw_base = addr64(p(1), p(2));
@@ -3813,19 +3813,19 @@ impl Cp {
                     }
                     _ if timing && matches!(opc, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) => {
                         let t = Instant::now();
-                        Self::apply_state(&mut st, opc, n, &|i: u64| f.rd(at + 4 * (1 + i)));
+                        Self::apply_state(&mut st, opc, f.rd(at), n, &|i: u64| f.rd(at + 4 * (1 + i)));
                         PLAN_WALK[1].fetch_add(1, Ordering::Relaxed);
                         PLAN_WALK[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     // (Draws, dispatches, NOPs and events change no chunk state.)
-                    _ if Self::acts_on_state(opc) => Self::apply_state(&mut st, opc, n, &|i: u64| f.rd(at + 4 * (1 + i))),
+                    _ if Self::acts_on_state(opc) => Self::apply_state(&mut st, opc, f.rd(at), n, &|i: u64| f.rd(at + 4 * (1 + i))),
                     _ => {}
                 }
                 if timing {
                     PLAN_WALK[0].fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(st2) = check.as_mut() {
-                    Self::apply_state(st2, opc, n, &|i: u64| f.rd(at + 4 * (1 + i)));
+                    Self::apply_state(st2, opc, f.rd(at), n, &|i: u64| f.rd(at + 4 * (1 + i)));
                 }
                 c += 4 * (n + 1);
             }
@@ -3893,7 +3893,7 @@ impl Cp {
                         }
                     }
                 }
-                Self::apply_state(&mut st, opc, n, &p);
+                Self::apply_state(&mut st, opc, h, n, &p);
                 c += 4 * (n + 1);
             }
             st
@@ -5374,7 +5374,7 @@ impl Cp {
                     }
                 }
                 op::SET_BASE => {
-                    if p(0) != 2 {
+                    if !set_base_dispatch(h, p(0)) {
                         draw_base = addr64(p(1), p(2));
                     }
                 }
@@ -5679,6 +5679,16 @@ impl Cp {
     /// Executes a dispatch (when GPU execution is enabled).
     /// An indirect dispatch with the GPU reading its arguments (see
     /// `Exec::dispatch_gpu_indirect`); false: not taken.
+    fn dispatch_gpu_indirect_forced(&mut self, args: u64, initiator: u32) -> bool {
+        if !super::exec::enabled() || self.exec_failed {
+            return false;
+        }
+        let Some(mut e) = self.exec.take() else { return false };
+        let taken = e.dispatch_gpu_indirect_as(self, args, initiator, true);
+        self.exec = Some(e);
+        taken
+    }
+
     fn dispatch_gpu_indirect(&mut self, args: u64, initiator: u32) -> bool {
         if !super::exec::enabled() || self.exec_failed {
             return false;
@@ -5838,9 +5848,9 @@ impl Cp {
                             w.unknown.push(r);
                         }
                     }
-                    Self::apply_state(&mut w.st, opcode, n, &p);
+                    Self::apply_state(&mut w.st, opcode, h, n, &p);
                 }
-                _ => Self::apply_state(&mut w.st, opcode, n, &p),
+                _ => Self::apply_state(&mut w.st, opcode, h, n, &p),
             }
             cur = at + 4 * (n + 1);
         }
@@ -5947,7 +5957,7 @@ impl Cp {
     /// repeat of that draw stays possible, `tune draw_repeat`): indexed
     /// indirect draws, plain NOPs, and register writes and loads and index
     /// or base settings that only write the values already there.
-    fn keeps_repeat(&self, opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+    fn keeps_repeat(&self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::StateChange);
         let same = |space: Space| {
             let first = p(0) & 0xFFFF;
@@ -5970,7 +5980,7 @@ impl Cp {
             op::INDEX_BASE => self.index_base == addr64(p(0), p(1)),
             op::INDEX_BUFFER_SIZE => self.index_count == p(0),
             op::NUM_INSTANCES => self.num_instances == p(0).max(1),
-            op::SET_BASE => (if p(0) == 2 { self.dispatch_indirect_base } else { self.draw_indirect_base }) == addr64(p(1), p(2)),
+            op::SET_BASE => (if set_base_dispatch(h, p(0)) { self.dispatch_indirect_base } else { self.draw_indirect_base }) == addr64(p(1), p(2)),
             _ => false,
         }
     }
@@ -6873,7 +6883,7 @@ impl Cp {
                 op::INDIRECT_BUFFER => "record: indirect buffer", _ => "record: memory and control packet",
             } });
         crate::placement::note(&|| crate::log::thread_name());
-        if self.repeat_ok && !self.keeps_repeat(opcode, n, p) {
+        if self.repeat_ok && !self.keeps_repeat(opcode, h, n, p) {
             self.repeat_ok = false;
             REPEAT_ENDS[(opcode & 0xFF) as usize].fetch_add(1, Ordering::Relaxed);
         }
@@ -6911,8 +6921,16 @@ impl Cp {
             op::INDEX_BUFFER_SIZE => self.index_count = p(0),
             op::NUM_INSTANCES => self.num_instances = p(0).max(1),
             op::SET_BASE => {
+                // Base index 1 = the indirect-arguments base, of dispatches when the
+                // header's shader type is compute (bit 1; the form Mesa and titles'
+                // own packet writers use), of draws otherwise; our Agc emitter writes
+                // index 2 for dispatches (`sceAgcDcbSetBaseIndirectArgs`).
                 let base = addr64(p(1), p(2));
-                if p(0) == 2 { self.dispatch_indirect_base = base } else { self.draw_indirect_base = base }
+                if set_base_dispatch(h, p(0)) {
+                    self.dispatch_indirect_base = base
+                } else {
+                    self.draw_indirect_base = base
+                }
             }
             _ if h & 1 != 0 && matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO | op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && matches!(self.pred_value(), Some((false, _))) => {
                 // Predicated and the predicate says skip (SET_PREDICATION; occlusion results
@@ -7161,27 +7179,45 @@ impl Cp {
                         }
                         if valid(a, 12) {
                             let g = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8)] };
-                            super::exec::note_cpu_args(self, g);
-                            indirect_groups = Some(g);
-                            // Captures: the two dwords after the group counts
-                            // (titles keep item counts there).
-                            if super::capture::capturing() && valid(a + 12, 8) {
-                                indirect_extra = Some(unsafe { [rd32(a + 12), rd32(a + 16)] });
+                            // Group counts no dispatch has (over 2^32 groups in all): words
+                            // GPU work had not written when guest memory was read (a writer
+                            // the tracking missed, or its values only in the GPU's copy).
+                            // The GPU reads them instead; launched as read, the ~10^25
+                            // groups held the GPU until the device was lost (STAR WARS
+                            // Galactic Racer, 0x10000003 0x11000003 0x12000003).
+                            let absurd = g.iter().map(|&x| x as u128).product::<u128>() > 1 << 32 && !super::capture::capturing();
+                            if absurd {
+                                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                                if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    let near = super::replay::recent_writes_near(a & !0xFFF, 0x1000);
+                                    crate::warn!("gpu[{}]: DISPATCH_INDIRECT arguments at {a:#x} read {} {} {} on the CPU: left to the GPU to read; recent CP writes in its 4 KiB: [{}]", self.name, g[0], g[1], g[2], near.join("; "));
+                                }
                             }
-                            // DS_EMU_CHECK: interpret a sample of the groups first
-                            // (after the earlier work has completed).
-                            let check = if super::exec::enabled() && super::emucheck::wanted(self) {
-                                self.sync();
-                                super::emucheck::prepare(self, g, initiator)
+                            if absurd && self.dispatch_gpu_indirect_forced(a, initiator) {
+                                gpu_read = true;
                             } else {
-                                None
-                            };
-                            super::exec::set_cpu_indirect(true);
-                            self.dispatch(g, initiator);
-                            super::exec::set_cpu_indirect(false);
-                            if let Some(c) = check {
-                                self.sync();
-                                super::emucheck::compare(c);
+                                super::exec::note_cpu_args(self, g);
+                                indirect_groups = Some(g);
+                                // Captures: the two dwords after the group counts
+                                // (titles keep item counts there).
+                                if super::capture::capturing() && valid(a + 12, 8) {
+                                    indirect_extra = Some(unsafe { [rd32(a + 12), rd32(a + 16)] });
+                                }
+                                // DS_EMU_CHECK: interpret a sample of the groups first
+                                // (after the earlier work has completed).
+                                let check = if super::exec::enabled() && super::emucheck::wanted(self) {
+                                    self.sync();
+                                    super::emucheck::prepare(self, g, initiator)
+                                } else {
+                                    None
+                                };
+                                super::exec::set_cpu_indirect(true);
+                                self.dispatch(g, initiator);
+                                super::exec::set_cpu_indirect(false);
+                                if let Some(c) = check {
+                                    self.sync();
+                                    super::emucheck::compare(c);
+                                }
                             }
                         }
                     }
@@ -8376,6 +8412,22 @@ impl Cp {
                 let mask = addr64(a(3), a(4));
                 let reference = addr64(a(5), a(6));
                 let pass = valid(cmp, 8) && compare((ctl >> 8) & 7, unsafe { rd64(cmp) } & mask, reference & mask);
+                {
+                    static LOGGED: AtomicU64 = AtomicU64::new(0);
+                    if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 {
+                        let v = if valid(cmp, 8) { unsafe { rd64(cmp) } } else { 0 };
+                        crate::info!(
+                            "gpu[{}]: BRANCH at {at:#x}: func {} [{cmp:#x}] = {v:#x} & {mask:#x} vs {reference:#x}: {}; then {:#x}/{} else {:#x}/{}",
+                            self.name,
+                            (ctl >> 8) & 7,
+                            if pass { "then" } else { "else" },
+                            addr64(a(7), a(8)),
+                            a(9) & 0xF_FFFF,
+                            addr64(a(10), a(11)),
+                            a(12) & 0xF_FFFF
+                        );
+                    }
+                }
                 let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
                 let target = addr64(lo, hi);
                 let size = s & 0xF_FFFF;
@@ -8401,6 +8453,14 @@ const ZPASS_DONE: u32 = 0x15;
 /// with PIXEL_PIPE_STAT_CONTROL; Ratchet & Clank: Rift Apart's occlusion queries wait for
 /// every counter's valid bit, and waited forever when only ZPASS_DONE dumped).
 const PIXEL_PIPE_STAT_DUMP: u32 = 0x39;
+
+/// Whether a SET_BASE packet (header `h`, first payload word `w0`) sets the
+/// dispatch-indirect base: base index 1 with the header's shader type compute
+/// (bit 1; the hardware form), or index 2 (our Agc emitter's form).
+fn set_base_dispatch(h: u32, w0: u32) -> bool {
+    let index = w0 & 0xF;
+    index == 2 || (index == 1 && h & 2 != 0)
+}
 
 /// Draws and dispatches predication skipped.
 static PRED_SKIPS: AtomicU64 = AtomicU64::new(0);
