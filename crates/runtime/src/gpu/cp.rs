@@ -6489,7 +6489,7 @@ impl Cp {
                     continue;
                 }
                 _ => {
-                    crate::error!("gpu[{}]: bad packet header {h:#010x} at {cur:#x}", self.name);
+                    crate::error!("gpu[{}]: bad packet header {h:#010x} at {cur:#x}{}", self.name, words_around(cur));
                     break;
                 }
             }
@@ -7350,6 +7350,8 @@ impl Cp {
                     return Flow::Skip(skip);
                 }
             }
+            // COND_INDIRECT_BUFFER: the same opcode with 13 payload dwords.
+            op::INDIRECT_BUFFER if n >= 13 => self.branch(at, p),
             op::INDIRECT_BUFFER => {
                 let a = addr64(p(0) & !3, p(1));
                 let c = p(2);
@@ -7377,6 +7379,44 @@ impl Cp {
             }
         }
         Flow::Next
+    }
+
+    /// A conditional branch (COND_INDIRECT_BUFFER, opcode 0x3F with 13 payload dwords, as
+    /// `sceAgcCbBranch` writes it; also our earlier private form): `a(i)` the payload words:
+    /// control (mode | function << 8), compare address, mask, reference (64-bit pairs), then
+    /// target, size | cache policy << 28, else target, size.
+    fn branch(&mut self, at: u64, a: &dyn Fn(u64) -> u32) {
+            self.sync();
+            let ctl = a(0);
+            let cmp = addr64(a(1), a(2));
+            self.sync_reads(&[(cmp, 8)]);
+            let mask = addr64(a(3), a(4));
+            let reference = addr64(a(5), a(6));
+            let pass = valid(cmp, 8) && compare((ctl >> 8) & 7, unsafe { rd64(cmp) } & mask, reference & mask);
+            {
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                static BAD: AtomicU64 = AtomicU64::new(0);
+                if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 || (!valid(cmp, 8) && BAD.fetch_add(1, Ordering::Relaxed) < 6) {
+                    let v = if valid(cmp, 8) { unsafe { rd64(cmp) } } else { 0 };
+                    crate::info!(
+                        "gpu[{}]: BRANCH at {at:#x}: func {} [{cmp:#x}] = {v:#x} & {mask:#x} vs {reference:#x}: {}; then {:#x}/{} else {:#x}/{}{}",
+                        self.name,
+                        (ctl >> 8) & 7,
+                        if pass { "then" } else { "else" },
+                        addr64(a(7), a(8)),
+                        a(9) & 0xF_FFFF,
+                        addr64(a(10), a(11)),
+                        a(12) & 0xF_FFFF,
+                        if valid(cmp, 8) { String::new() } else { words_around(at + 64) }
+                    );
+                }
+            }
+            let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
+            let target = addr64(lo, hi);
+            let size = s & 0xF_FFFF;
+            if target != 0 && size != 0 {
+                self.run(target, size);
+            }
     }
 
     fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
@@ -8411,37 +8451,7 @@ impl Cp {
             pop::POP_MARKER => {
                 self.markers.pop();
             }
-            pop::BRANCH => {
-                self.sync();
-                let ctl = a(0);
-                let cmp = addr64(a(1), a(2));
-                self.sync_reads(&[(cmp, 8)]);
-                let mask = addr64(a(3), a(4));
-                let reference = addr64(a(5), a(6));
-                let pass = valid(cmp, 8) && compare((ctl >> 8) & 7, unsafe { rd64(cmp) } & mask, reference & mask);
-                {
-                    static LOGGED: AtomicU64 = AtomicU64::new(0);
-                    if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 {
-                        let v = if valid(cmp, 8) { unsafe { rd64(cmp) } } else { 0 };
-                        crate::info!(
-                            "gpu[{}]: BRANCH at {at:#x}: func {} [{cmp:#x}] = {v:#x} & {mask:#x} vs {reference:#x}: {}; then {:#x}/{} else {:#x}/{}",
-                            self.name,
-                            (ctl >> 8) & 7,
-                            if pass { "then" } else { "else" },
-                            addr64(a(7), a(8)),
-                            a(9) & 0xF_FFFF,
-                            addr64(a(10), a(11)),
-                            a(12) & 0xF_FFFF
-                        );
-                    }
-                }
-                let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
-                let target = addr64(lo, hi);
-                let size = s & 0xF_FFFF;
-                if target != 0 && size != 0 {
-                    self.run(target, size);
-                }
-            }
+            pop::BRANCH => self.branch(at, &a),
             pop::DRAW_INDEX_MULTI_INSTANCED => {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 self.note("multi-instanced draws are not rendered yet");
@@ -8452,6 +8462,20 @@ impl Cp {
         }
         Flow::Next
     }
+}
+
+/// The command words before and after `at` (the first 6 calls): where a walk lost its packet
+/// framing.
+fn words_around(at: u64) -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 6 {
+        return String::new();
+    }
+    let w: Vec<String> = (0..24u64)
+        .map(|i| at.wrapping_sub(64).wrapping_add(4 * i))
+        .map(|a| if valid(a, 4) { format!("{}{:08x}", if a == at { ">" } else { "" }, unsafe { rd32(a) }) } else { "?".into() })
+        .collect();
+    format!("; words from {:#x}: {}", at.wrapping_sub(64), w.join(" "))
 }
 
 /// EVENT_WRITE event type ZPASS_DONE: the render backends store their occlusion counters.

@@ -827,12 +827,15 @@ sysv! {
     fn sceAgcRewindPatchSetRewindState(cmd: u64, state: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = (state & 1) << 31; OK }
     #[allow(clippy::too_many_arguments)]
     fn sceAgcCbBranch(cb: u64, mode: u32, func: u32, cmp: u64, mask: u64, reference: u64, cp1: u32, b1: u64, s1: u32, cp2: u32, b2: u64, s2: u32) -> u64 {
-        private(cb, DCB, pop::BRANCH, &[
+        // COND_INDIRECT_BUFFER (INDIRECT_BUFFER's opcode, 13 payload dwords): the layout the
+        // patch functions and titles' own packet code use (`sceAgcBranchPatch*`: compare
+        // address at dword 2, then target at 8, else target at 11).
+        emit(cb, &[hdr(op::INDIRECT_BUFFER, 13, DCB),
             (mode & 3) | ((func & 7) << 8), lo(cmp) & !7, hi(cmp), lo(mask), hi(mask), lo(reference), hi(reference),
             lo(b1) & !3, hi(b1), (s1 & 0xF_FFFF) | ((cp1 & 3) << 28), lo(b2) & !3, hi(b2), (s2 & 0xF_FFFF) | ((cp2 & 3) << 28),
         ])
     }
-    fn sceAgcCbBranchGetSize() -> u64 { 16 * 4 }
+    fn sceAgcCbBranchGetSize() -> u64 { 14 * 4 }
     fn sceAgcCbNop(cb: u64, n: u32) -> u64 {
         match n {
             0 => 0,
