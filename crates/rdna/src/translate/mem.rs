@@ -506,7 +506,7 @@ fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
         let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
         let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
         let (ma, ops) = aligned(4);
-        let v = e(tr.b.load(u, None, p, ma, ops))?;
+        let v = e(tr.b.load(u, None, p, vol(tr, ma), ops))?;
         let v = e(tr.b.select(u, None, ok_, v, zero))?;
         tr.set_sreg(d + j, v)?;
     }
@@ -558,7 +558,7 @@ fn gpu_sbuf(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
         let dev = e(tr.b.select(u64t, None, ok_, dev, z))?;
         let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
         let (ma, ops) = aligned(4);
-        let v = e(tr.b.load(u, None, p, ma, ops))?;
+        let v = e(tr.b.load(u, None, p, vol(tr, ma), ops))?;
         let v = e(tr.b.select(u, None, ok_, v, zero))?;
         tr.set_sreg(d + j, v)?;
     }
@@ -619,6 +619,11 @@ fn dword_ref(tr: &mut T, var: Word, idx: Word) -> R<(Word, Option<Word>)> {
     Ok((dword_ptr(tr, var, idx)?, None))
 }
 
+/// `ma` with Volatile added while a glc load is translated (`T::volatile_loads`).
+fn vol(tr: &T, ma: Option<spirv::MemoryAccess>) -> Option<spirv::MemoryAccess> {
+    if tr.volatile_loads { Some(ma.unwrap_or(spirv::MemoryAccess::NONE) | spirv::MemoryAccess::VOLATILE) } else { ma }
+}
+
 /// The Aligned memory operand of a device-pointer access of `n` bytes.
 fn aligned(n: u32) -> (Option<spirv::MemoryAccess>, [Operand; 1]) {
     (Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(n)])
@@ -628,15 +633,15 @@ fn load_dword(tr: &mut T, var: Word, idx: Word) -> R<Word> {
     let (p, inr) = dword_ref(tr, var, idx)?;
     if let (Some(c), None) = (inr, addressed(tr, var)) {
         // Software bounds: the read past the binding gives 0.
-        let v = e(tr.b.load(tr.t.u32, None, p, None, []))?;
+        let v = e(tr.b.load(tr.t.u32, None, p, vol(tr, None), []))?;
         let z = tr.u(0);
         return e(tr.b.select(tr.t.u32, None, c, v, z));
     }
     if inr.is_some() {
         let (ma, ops) = aligned(4);
-        return e(tr.b.load(tr.t.u32, None, p, ma, ops));
+        return e(tr.b.load(tr.t.u32, None, p, vol(tr, ma), ops));
     }
-    e(tr.b.load(tr.t.u32, None, p, None, []))
+    e(tr.b.load(tr.t.u32, None, p, vol(tr, None), []))
 }
 
 fn store_dword(tr: &mut T, var: Word, idx: Word, v: Word) -> R<()> {
@@ -718,11 +723,11 @@ fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool) -> R<Vec<
             let idx = e(tr.b.shift_right_logical(u, None, addr, sh))?;
             let pt = tr.b.type_pointer(None, StorageClass::StorageBuffer, vt);
             let p = e(tr.b.access_chain(pt, None, view, [z, idx]))?;
-            e(tr.b.load(vt, None, p, None, []))?
+            e(tr.b.load(vt, None, p, vol(tr, None), []))?
         }
         VecAccess::Addr(p, _) => {
             let (ma, ops) = aligned(4 * n);
-            e(tr.b.load(vt, None, p, ma, ops))?
+            e(tr.b.load(vt, None, p, vol(tr, ma), ops))?
         }
     };
     let mut va = Vec::new();
@@ -925,6 +930,14 @@ fn smem_dwords(name: &str) -> u32 {
 }
 
 pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
+    // (glc loads: coherent across workgroups, `T::volatile_loads`.)
+    tr.volatile_loads = ins.glc();
+    let r = smem_inner(tr, ins);
+    tr.volatile_loads = false;
+    r
+}
+
+fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let u = tr.t.u32;
     let d = ins.sdst() as u32;
@@ -1979,6 +1992,14 @@ fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
 }
 
 pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
+    // (glc loads: coherent across workgroups, `T::volatile_loads`.)
+    tr.volatile_loads = ins.glc();
+    let r = buffer_inner(tr, ins);
+    tr.volatile_loads = false;
+    r
+}
+
+fn buffer_inner(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
     if name.starts_with("buffer_gl") {
@@ -2131,6 +2152,14 @@ fn guest_dword_ptr(tr: &mut T, a: Word) -> R<(Word, Word)> {
 /// stores and atomics there are dropped. FLAT addresses in the LDS or scratch apertures are
 /// not told apart from global ones.
 pub fn guest_global(tr: &mut T, ins: &Inst) -> R<()> {
+    // (glc loads: coherent across workgroups, `T::volatile_loads`.)
+    tr.volatile_loads = ins.glc();
+    let r = guest_global_inner(tr, ins);
+    tr.volatile_loads = false;
+    r
+}
+
+fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let kind = name.strip_prefix("global_").or_else(|| name.strip_prefix("flat_")).unwrap_or(name);
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
@@ -2276,6 +2305,14 @@ pub fn guest_global(tr: &mut T, ins: &Inst) -> R<()> {
 
 /// GLOBAL instructions with an SGPR base: the base is a bound resource.
 pub fn global(tr: &mut T, ins: &Inst) -> R<()> {
+    // (glc loads: coherent across workgroups, `T::volatile_loads`.)
+    tr.volatile_loads = ins.glc();
+    let r = global_inner(tr, ins);
+    tr.volatile_loads = false;
+    r
+}
+
+fn global_inner(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else {
         return guest_global(tr, ins);

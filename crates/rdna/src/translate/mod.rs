@@ -1287,6 +1287,9 @@ pub(crate) struct T<'a> {
     pub image_alts: HashMap<usize, ImageRes>,
     /// Image resources declared with 64-bit texels (`image_atomic64_res`).
     pub image64: std::collections::HashSet<usize>,
+    /// A glc load is being translated: its memory reads are Volatile (no cache keeps
+    /// another workgroup's writes from it: persistent kernels' work-queue polls).
+    pub volatile_loads: bool,
     pub cube_faces: HashMap<usize, ImageRes>,
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
@@ -3655,6 +3658,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         images: HashMap::default(),
         image_alts: HashMap::default(),
         image64: Default::default(),
+        volatile_loads: false,
         cube_faces: HashMap::default(),
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),

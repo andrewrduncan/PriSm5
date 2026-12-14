@@ -24673,7 +24673,9 @@ fn disasm_once(p: &super::shaders::Prepared) {
     }
     let lines: Vec<String> = p.insts.iter().take(200).map(rdna::disasm).collect();
     let user: Vec<String> = p.user.iter().map(|w| format!("{w:08x}")).collect();
-    crate::info!("disasm cs {:#x} ({} instructions; user [{}]):\n    {}", p.addr, p.insts.len(), user.join(" "), lines.join("\n    "));
+    // (The whole program too, for `rdnadis`: development checkouts or DS_CAPTURE_CODE=1.)
+    let saved = super::capture::save_program(p.addr).map(|f| format!("; saved to {}", f.display())).unwrap_or_default();
+    crate::info!("disasm cs {:#x} ({} instructions; user [{}]{saved}):\n    {}", p.addr, p.insts.len(), user.join(" "), lines.join("\n    "));
 }
 
 /// A dispatch of a batch: program, group counts (direct) or the guest

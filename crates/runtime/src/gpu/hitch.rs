@@ -309,6 +309,26 @@ fn take_pending(s: &mut State) {
                 .take(4)
                 .map(|g| format!("{} #{} {:.1} ms ({} commands{})", s.queues.get(g.queue as usize).map_or("?", |q| q.as_str()), g.seq, (g.end - g.start) as f64 / 1e3, g.cmds, g.what.as_deref().unwrap_or("")))
                 .collect();
+            // The programs of batches over 20 ms saved once (`capture::save_program`: development
+            // checkouts or DS_CAPTURE_CODE=1), for `rdnadis`; named in the batch's "what"
+            // ("<hex address>x<count>").
+            for g in long.iter().take(4).filter(|g| g.end - g.start > 20_000) {
+                for tok in g.what.as_deref().unwrap_or("").split([' ', ';', ',', ':', '(', ')']) {
+                    let Some((a, n)) = tok.split_once('x') else { continue };
+                    if a.len() < 8 || !n.chars().all(|c| c.is_ascii_digit()) || n.is_empty() {
+                        continue;
+                    }
+                    let Ok(addr) = u64::from_str_radix(a, 16) else { continue };
+                    static SAVED: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+                    if SAVED.lock().contains(&addr) {
+                        continue;
+                    }
+                    SAVED.lock().push(addr);
+                    if let Some(f) = super::capture::save_program(addr) {
+                        crate::info!("hitch GPU: program {addr:#x} of a {:.1} ms batch saved to {}", (g.end - g.start) as f64 / 1e3, f.display());
+                    }
+                }
+            }
             crate::info!(
                 "hitch GPU: flip {} took {:.0} ms: GPU busy {:.1} ms of it{} (median frame {:.0} ms, GPU busy {:.1}); above their usual GPU time per frame: {}; longest batches: {}",
                 p.n,
