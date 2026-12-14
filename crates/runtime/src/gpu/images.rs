@@ -6518,6 +6518,56 @@ impl Images {
         at.iter().filter(|k| same(k) && k.layers < layers && self.map.get(k).is_some_and(|i| i.gpu_written)).copied().max_by_key(|k| k.layers)
     }
 
+    /// A GPU-written color image at `key`'s address (size, format, levels) with fewer layers than
+    /// `key`, while an image of `key` itself exists (uploaded from guest memory, or written): two
+    /// images for one array. The title writes an array through a one-layer view and reads it
+    /// whole (Astro Bot's procedural sky table, 10240x320, layer 0 written each frame, layer 1
+    /// written by the CPU): the whole one never saw the GPU's layer 0, and the sky was black.
+    /// `merge_layers` copies the smaller one's layers into it and drops the smaller one, whose
+    /// views then alias the whole image (`lookup`). None while no image of `key` exists: its
+    /// upload (the CPU's layers) comes first, at its first use.
+    pub fn color_to_merge(&self, key: &ImageKey) -> Option<ImageKey> {
+        if key.ty3d || key.layers <= 1 || !Self::depth_family(key.format).is_empty() || !self.map.contains_key(key) {
+            return None;
+        }
+        let same = |k: &ImageKey| k.width == key.width && k.height == key.height && !k.ty3d && k.format == key.format && k.levels == key.levels;
+        let at = self.by_base.get(&key.base)?;
+        at.iter().filter(|k| same(k) && k.layers < key.layers && self.map.get(k).is_some_and(|i| i.gpu_written)).copied().max_by_key(|k| k.layers)
+    }
+
+    /// Copies image `old`'s layers into image `into` (same address, size, format, levels; more
+    /// layers), which becomes GPU-written, and drops `old` (`color_to_merge`). The caller has
+    /// completed the work that used them.
+    pub fn merge_layers(&mut self, old: ImageKey, into: ImageKey) -> Result<(), String> {
+        let Some(dst) = self.map.get(&into).map(|i| i.image) else { return Err("merge_layers: no image to merge into".into()) };
+        let Some(prev) = self.map_remove(&old) else { return Err("merge_layers: image gone".into()) };
+        let aspect = aspects(old.format);
+        self.one_shot(|cmd| {
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+            let regions: Vec<hal::ImageCopy> = (0..old.levels)
+                .map(|m| {
+                    let sub = hal::ImageLayers { aspect_mask: aspect, mip_level: m, base_array_layer: 0, layer_count: old.layers };
+                    hal::ImageCopy { src_subresource: sub, src_offset: hal::Offset3D::default(), dst_subresource: sub, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: (old.width >> m).max(1), height: (old.height >> m).max(1), depth: 1 } }
+                })
+                .collect();
+            hal::Cmd::raw(cmd).copy_image(prev.image, hal::Layout::General, dst, hal::Layout::General, &regions);
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+        });
+        if let Some(i) = self.map.get_mut(&into) {
+            i.gpu_written = true;
+            i.write_gen = i.write_gen.max(prev.write_gen);
+        }
+        self.gpu_bases.insert(into.base);
+        self.note_gen += 1;
+        NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        super::exec::bury_images(vec![Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes }]);
+        crate::info!("images: {:#x} {}x{} {:?}: its {}-layer image merged into the {}-layer one", old.base, old.width, old.height, old.format, old.layers, into.layers);
+        Ok(())
+    }
+
     /// Depth formats a sampled texture of `format` can read (R32 float over
     /// D32, R16 unorm over D16), or a depth surface's own format.
     pub fn depth_family(format: hal::Format) -> &'static [hal::Format] {

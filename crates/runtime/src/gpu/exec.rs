@@ -18470,16 +18470,29 @@ impl Exec {
         }
     }
 
-    /// Grows depth images that the textures of `stages` sample with more
-    /// layers than they have (shadow arrays rendered slice by slice; see
-    /// `Images::depth_to_grow`), after the work that used them.
+    /// Grows depth and color images that the textures of `stages` use with more
+    /// layers than they have (shadow arrays rendered slice by slice, `Images::depth_to_grow`;
+    /// arrays written through one-layer views are merged, `Images::color_to_merge`), after the
+    /// work that used them.
     pub(crate) fn grow_sampled_depth(&mut self, stages: &[&Prepared]) {
         for p in stages {
             for r in p.resources.iter() {
                 let Resolved::Image(t) = r else { continue };
                 let Some(k) = super::images::Images::key_of(t) else { continue };
+                if k.layers <= 1 || k.ty3d {
+                    continue;
+                }
                 let fam = super::images::Images::depth_family(k.format);
-                if fam.is_empty() || k.layers <= 1 || k.ty3d {
+                if fam.is_empty() {
+                    let Some(old) = super::images::with(|im| im.color_to_merge(&k)) else { continue };
+                    self.end_rendering();
+                    self.flush_for("array merge");
+                    if self.stopped {
+                        return;
+                    }
+                    if let Err(e) = super::images::with(|im| im.merge_layers(old, k)) {
+                        self.report(format!("images: merging image {:#x}: {e}", k.base));
+                    }
                     continue;
                 }
                 let Some(old) = super::images::with(|im| im.depth_to_grow(k.base, k.width, k.height, fam, k.layers)) else { continue };

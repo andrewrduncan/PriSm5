@@ -239,6 +239,8 @@ sysv! {
     fn sceSystemServiceGetHdrToneMapLuminance(out: *mut f32) -> i32 {
         if out.is_null() { return 0x80A1_0002u32 as i32; }
         let l = tone_map_luminance(crate::hle::libs::videoout::dynamic_range());
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::info!("sceSystemServiceGetHdrToneMapLuminance -> {l:?} nits"));
         for (i, v) in l.into_iter().enumerate() {
             *out.add(i) = v;
         }
@@ -376,6 +378,16 @@ fn safe_area_ratio() -> f32 {
 /// an SDR output its 100-nit reference white for both maxima; with HDR the 1000-nit peak the
 /// HDR output's metadata declares (`gpu::vk::present`). The minimum is 0.
 pub fn tone_map_luminance(range: u32) -> [f32; 3] {
+    // `DS_HDR_TONEMAP=<max full-frame>,<max>,<min>` (nits) in HDR: diagnosis of a title's HDR
+    // black level and peak.
+    if range == 2 {
+        if let Ok(v) = std::env::var("DS_HDR_TONEMAP") {
+            let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if let [a, b, c] = n[..] {
+                return [a, b, c];
+            }
+        }
+    }
     if range == 2 { [1000.0, 1000.0, 0.0] } else { [100.0, 100.0, 0.0] }
 }
 
