@@ -9413,12 +9413,21 @@ impl Images {
     /// dimension (`shaders::d2_resources`): a 2D texture as a 1-layer 2D-array view, a 2D
     /// array's base slice as a 2D view (what the hardware reads for such addresses).
     pub fn view_as(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>) -> Result<(hal::ImageView, hal::Image), String> {
+        self.view_as_format(t, storage, frame, want, None)
+    }
+
+    /// `view_as` whose view takes `format` (a storage view of the same texel size: the R64
+    /// view 64-bit image atomics use on an R32G32 image) instead of the T#'s.
+    pub fn view_as_format(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>) -> Result<(hal::ImageView, hal::Image), String> {
+        if format.is_some() {
+            return self.view_full(t, storage, frame, want, format).map(|r| (r.0, r.1));
+        }
         // (A view of another type than the T#'s: the full lookup, no memo (keyed by the T#).)
         if want.is_some() {
             KEYED_VIEWS[(want == Some(hal::ViewDim::D2)) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if storage || want.is_some() {
-            return self.view_full(t, storage, frame, want).map(|r| (r.0, r.1));
+            return self.view_full(t, storage, frame, want, None).map(|r| (r.0, r.1));
         }
         // Generations read first, the image's region's too when the image
         // exists: a change during the full lookup (its refresh) makes the
@@ -9447,7 +9456,7 @@ impl Images {
                 return Ok((m.view, m.image));
             }
         }
-        let r = self.view_full(t, storage, frame, None)?;
+        let r = self.view_full(t, storage, frame, None, None)?;
         // The region of the image found (an alias of another format, or a
         // GPU-written image, has none): known before the lookup, or the
         // entry is good for this call only.
@@ -9474,7 +9483,7 @@ impl Images {
         !self.refreshing.is_empty() && self.refreshing.keys().any(|k| self.map.get(k).is_some_and(|m| m.image == image))
     }
 
-    fn view_full(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
+    fn view_full(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
         if storage {
             // DS_TRACE_IMAGE_WRITERS=<hex base> or <w>x<h>x<depth>: each
             // shader that binds such an image for writing, once.
@@ -9519,6 +9528,11 @@ impl Images {
         // Rendered depth is sampled through a view of its depth aspect (the
         // value arrives in R, like the 32-bit float texture the title reads).
         let fmt = if depth { key.format } else if storage { storage_format(req) } else { req };
+        // (An override of the same texel size: else the T#'s.)
+        let fmt = match format {
+            Some(f) if !depth && f.texel_bytes() == fmt.texel_bytes() => f,
+            _ => fmt,
+        };
         let levels = (t.last_level + 1).max(1);
         let _ = levels;
         let (vt, base_layer, layer_count) = if key.ty3d {

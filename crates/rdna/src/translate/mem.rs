@@ -3484,6 +3484,48 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             let act = not_helper(tr, act)?;
             let op = op.to_string();
             let name = name.to_string();
+            // A 64-bit atomic on an image declared R64 (`image_atomic64_res`): the value from
+            // two VGPRs (cmpswap: the new value, then the compare value, two each), the old
+            // value back in two.
+            if tr.image64.contains(&ri) && super::is_image_atomic64(ins) {
+                let signed = class == NumClass::Sint;
+                let ty = tr.b.type_int(64, signed as u32);
+                let u64t = tr.b.type_int(64, 0);
+                let v_hi = tr.vreg(vd + 1)?;
+                let c_raw = if matches!(op.as_str(), "cmpswap") { Some((tr.vreg(vd + 2)?, tr.vreg(vd + 3)?)) } else { None };
+                return tr.guarded(act, &mut |tr| {
+                    let join = |tr: &mut T, lo: Word, hi: Word| -> R<Word> {
+                        let l = e(tr.b.u_convert(u64t, None, lo))?;
+                        let h = e(tr.b.u_convert(u64t, None, hi))?;
+                        let k32 = tr.u(32);
+                        let h = e(tr.b.shift_left_logical(u64t, None, h, k32))?;
+                        let w = e(tr.b.bitwise_or(u64t, None, l, h))?;
+                        if signed { e(tr.b.bitcast(ty, None, w)) } else { Ok(w) }
+                    };
+                    let pt = tr.b.type_pointer(None, StorageClass::Image, ty);
+                    let zero = tr.u(0);
+                    let p = e(tr.b.image_texel_pointer(pt, None, ptr_img, coord, zero))?;
+                    let v = join(tr, v_raw, v_hi)?;
+                    let c = match c_raw {
+                        Some((lo, hi)) => Some(join(tr, lo, hi)?),
+                        None => None,
+                    };
+                    match atomic_op_ty(tr, ty, &op, p, spirv::Scope::Device, v, c)? {
+                        Some(old) if glc => {
+                            let w = if signed { e(tr.b.bitcast(u64t, None, old))? } else { old };
+                            let lo = e(tr.b.u_convert(u, None, w))?;
+                            let k32 = tr.u(32);
+                            let h = e(tr.b.shift_right_logical(u64t, None, w, k32))?;
+                            let hi = e(tr.b.u_convert(u, None, h))?;
+                            tr.set_vreg_raw(vd, lo)?;
+                            tr.set_vreg_raw(vd + 1, hi)?;
+                        }
+                        Some(_) => {}
+                        None => tr.warn(format!("{:#x}: unsupported 64-bit {name}", ins.pc)),
+                    }
+                    Ok(())
+                });
+            }
             tr.guarded(act, &mut |tr| {
                 let pt = tr.b.type_pointer(None, StorageClass::Image, comp_ty);
                 let zero = tr.u(0);

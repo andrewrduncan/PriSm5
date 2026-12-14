@@ -7189,6 +7189,13 @@ impl Cp {
                             if absurd {
                                 static LOGGED: AtomicU64 = AtomicU64::new(0);
                                 if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    // (Diagnosis: the words once this queue's work so far completed.)
+                                    if std::env::var("DS_ABSURD_RESYNC").is_ok() {
+                                        self.sync();
+                                        std::thread::sleep(std::time::Duration::from_millis(20));
+                                        let g2 = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8)] };
+                                        crate::warn!("gpu[{}]: DISPATCH_INDIRECT arguments at {a:#x} after this queue's work: {:#x} {:#x} {:#x} (initiator {initiator:#x}, start {:#x} {:#x} {:#x})", self.name, g2[0], g2[1], g2[2], self.reg(Space::Sh, 0x204), self.reg(Space::Sh, 0x205), self.reg(Space::Sh, 0x206));
+                                    }
                                     let near = super::replay::recent_writes_near(a & !0xFFF, 0x1000);
                                     crate::warn!("gpu[{}]: DISPATCH_INDIRECT arguments at {a:#x} read {} {} {} on the CPU: left to the GPU to read; recent CP writes in its 4 KiB: [{}]", self.name, g[0], g[1], g[2], near.join("; "));
                                 }

@@ -997,6 +997,35 @@ pub const GDS_BYTES: u32 = 64 << 10;
 /// running on a wrong count took ~450 ms of GPU to reach 2^20 blocks (~430
 /// ns a block), a walk's 584 ms frame; level loads (2026-10-12/13) and a
 /// 9-level tour (2026-11-11) at 2^14 stopped nothing.
+/// Whether 64-bit image atomics (dmask 0x3, cmpswap 0xF) translate as such
+/// (`Int64ImageEXT` on an R64 view; the runtime sets it once with the device's
+/// `shaderImageInt64Atomics`); else they act on the texel's low 32 bits.
+static IMAGE_INT64_ATOMICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_image_int64_atomics(on: bool) {
+    IMAGE_INT64_ATOMICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn image_int64_atomics() -> bool {
+    IMAGE_INT64_ATOMICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether image atomic `i` is a 64-bit one (two data dwords; cmpswap four).
+pub fn is_image_atomic64(i: &Inst) -> bool {
+    match i.name() {
+        Some("image_atomic_cmpswap") => i.mimg_dmask() == 0xF,
+        Some(n) if n.starts_with("image_atomic_") => i.mimg_dmask() == 0x3,
+        _ => false,
+    }
+}
+
+/// Image resources (bit n: resource n) that `code`'s 64-bit image atomics use,
+/// declared R64 when [`image_int64_atomics`] (bound through an R64 view).
+pub fn image_atomic64_res(code: &[Inst], plan: &Plan) -> u64 {
+    if !image_int64_atomics() {
+        return 0;
+    }
+    code.iter().filter(|i| is_image_atomic64(i)).filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri)).filter(|&ri| ri < 64).fold(0, |m, ri| m | 1 << ri)
+}
+
 pub const LOOP_LIMIT: u32 = 1 << 16;
 /// The limit translations use: LOOP_LIMIT unless set (`set_loop_limit`;
 /// diagnosis of device losses, `DS_LOOP_LIMIT`: a lower limit names a
@@ -1256,6 +1285,8 @@ pub(crate) struct T<'a> {
     /// `ImageDim::D3OrD2` resources' 2D variables (`images` holds the 3D
     /// one).
     pub image_alts: HashMap<usize, ImageRes>,
+    /// Image resources declared with 64-bit texels (`image_atomic64_res`).
+    pub image64: std::collections::HashSet<usize>,
     pub cube_faces: HashMap<usize, ImageRes>,
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
@@ -3623,6 +3654,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         buffers: HashMap::default(),
         images: HashMap::default(),
         image_alts: HashMap::default(),
+        image64: Default::default(),
         cube_faces: HashMap::default(),
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
@@ -3801,6 +3833,8 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         .filter(|i| matches!(i.name(), Some("image_store_mip" | "image_load_mip")))
         .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
         .collect();
+    // Images with 64-bit atomics: declared R64 (`image_int64_atomics`).
+    let atomic64 = image_atomic64_res(code, plan);
     // Images with atomics: declared R32 (a texel pointer needs a 32-bit format).
     let atomic_res: BTreeSet<usize> = code
         .iter()
@@ -3849,7 +3883,15 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
             }
             (ResKind::Image, Some(ResSpec::Image { dim, class, depth })) => {
                 let (dim, class, depth) = (*dim, *class, *depth);
+                let wide = i < 64 && atomic64 & (1 << i) != 0 && class != NumClass::Float;
                 let sampled_ty = match class {
+                    _ if wide => {
+                        tr.b.extension("SPV_EXT_shader_image_int64");
+                        tr.b.capability(Capability::Int64ImageEXT);
+                        tr.b.capability(Capability::Int64Atomics);
+                        tr.image64.insert(i);
+                        tr.b.type_int(64, (class == NumClass::Sint) as u32)
+                    }
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
@@ -3871,6 +3913,8 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
                 let storage = r.written;
                 let mips = storage && spec.mip_views && mip_res.contains(&i);
                 let format = match (atomic_res.contains(&i), class) {
+                    _ if wide && class == NumClass::Uint => spirv::ImageFormat::R64ui,
+                    _ if wide => spirv::ImageFormat::R64i,
                     (false, _) => spirv::ImageFormat::Unknown,
                     (true, NumClass::Uint) => spirv::ImageFormat::R32ui,
                     (true, NumClass::Sint) => spirv::ImageFormat::R32i,
@@ -8309,6 +8353,45 @@ pub(crate) mod tests {
         }
         assert_eq!(ops.iter().filter(|&&x| x == rspirv::spirv::Op::ImageTexelPointer as u32).count(), 3);
         gaps_dump("image_atomics.spv", &o);
+    }
+
+    /// 64-bit image atomics (umax dmask 0x3, swap, cmpswap dmask 0xF; a visibility buffer's
+    /// depth-and-id max) with `image_int64_atomics`: an R64ui image, 64-bit texel pointers and
+    /// atomics, valid SPIR-V; without it, the 32-bit form as before.
+    #[test]
+    fn image_atomics_64bit_translate() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mimg = |o: u32, dmask: u32| [(0x3C << 26) | (o << 18) | (1 << 13) | (dmask << 8) | (1 << 3), 4 << 8];
+        let mut words = Vec::new();
+        words.extend(mimg(op(MIMG, "image_atomic_umax"), 3));
+        words.extend(mimg(op(MIMG, "image_atomic_swap"), 3));
+        words.extend(mimg(op(MIMG, "image_atomic_cmpswap"), 0xF));
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        assert!(code[..3].iter().all(is_image_atomic64));
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        set_image_int64_atomics(true);
+        let o = translate(&code, &plan, &spec);
+        let mask = image_atomic64_res(&code, &plan);
+        set_image_int64_atomics(false);
+        let o = o.unwrap();
+        assert_ne!(mask, 0);
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        let mut caps = Vec::new();
+        let mut i = 5;
+        while i < o.spirv.len() {
+            if o.spirv[i] & 0xFFFF == rspirv::spirv::Op::Capability as u32 {
+                caps.push(o.spirv[i + 1]);
+            }
+            i += ((o.spirv[i] >> 16) as usize).max(1);
+        }
+        assert!(caps.contains(&(rspirv::spirv::Capability::Int64ImageEXT as u32)));
+        spirv_val(&o.spirv).unwrap();
+        gaps_dump("image_atomics64.spv", &o);
     }
 
     /// Buffer loads with LDS (the dword goes to LDS at M0 + offset + lane * 4) and with TFE (a

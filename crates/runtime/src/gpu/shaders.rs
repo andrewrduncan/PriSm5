@@ -279,6 +279,9 @@ pub struct Translated {
     pub key: u64,
     /// Buffer resources targeted by atomic instructions.
     pub atomic_res: Vec<usize>,
+    /// Image resources (bit n: resource n) declared R64 for 64-bit image atomics
+    /// (`rdna::translate::image_atomic64_res`): bound through an R64 view.
+    pub atomic64_res: u64,
     /// The specialization it was made for (program address zero unless
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
@@ -4118,7 +4121,8 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     let mut out = out;
     let spirv_words = out.spirv.len();
     let packed = pack_spirv(&mut out);
-    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec, packed, spirv_words }
+    let atomic64_res = rdna::translate::image_atomic64_res(insts, plan);
+    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, spec: key_spec, packed, spirv_words }
 }
 
 /// `translate_code_for_spec` keeping neither the translation nor its plan,

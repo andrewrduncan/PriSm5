@@ -21978,7 +21978,15 @@ impl Exec {
                         if !storage && super::images::dropping() && b.kind_resource().is_some_and(|i| i < 64 && found.tr.out.lod_free & (1 << i) != 0) {
                             im.whole_for_texels(t);
                         }
-                        let (view, image) = im.view_as(t, storage, frame, want)?;
+                        // (A 64-bit atomic's image: an R64 view of its 8-byte texels.)
+                        let wide = storage && b.kind_resource().is_some_and(|i| i < 64 && found.tr.atomic64_res & (1 << i) != 0);
+                        let (view, image) = if wide {
+                            let sint = matches!(b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)), Some(rdna::translate::ResSpec::Image { class: rdna::translate::NumClass::Sint, .. }));
+                            let f = if sint { hal::Format::R64_SINT } else { hal::Format::R64_UINT };
+                            im.view_as_format(t, storage, frame, want, Some(f))?
+                        } else {
+                            im.view_as(t, storage, frame, want)?
+                        };
                         let ty = if storage { hal::DescKind::StorageImage } else { hal::DescKind::SampledImage };
                         bound.imgs.push((b.binding, ty, hal::image_binding(view)));
                         bound.images.push(image);

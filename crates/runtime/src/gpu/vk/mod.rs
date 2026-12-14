@@ -774,6 +774,28 @@ fn init_inner() -> Result<(), String> {
         if has_robust2 {
             dexts.push(ash::ext::robustness2::NAME.as_ptr());
         }
+        // 64-bit image atomics (a visibility buffer's depth-and-id max on R32G32 texels): the
+        // translator declares such images R64 and the runtime binds an R64 view
+        // (`rdna::translate::image_int64_atomics`); without the feature they act on the low
+        // 32 bits. DS_IMAGE_INT64=0 keeps them off.
+        let has_img64 = std::env::var("DS_IMAGE_INT64").ok().as_deref() != Some("0")
+            && instance
+                .enumerate_device_extension_properties(pdev)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::shader_image_atomic_int64::NAME);
+        let mut img64_supported = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+        if has_img64 {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut img64_supported);
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let img64 = has_img64 && img64_supported.shader_image_int64_atomics != 0;
+        let mut img64_f = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default().shader_image_int64_atomics(img64);
+        if img64 {
+            dexts.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr());
+        }
+        rdna::translate::set_image_int64_atomics(img64);
+        crate::info!("64-bit image atomics: {img64}");
         // Without robustBufferAccess2 (MoltenVK: Metal has no buffer robustness) a write past a
         // binding lands in whatever memory follows it, where the hardware drops it; the
         // translator then checks each access itself (`rdna::translate::SOFT_BOUNDS`).
@@ -1270,6 +1292,9 @@ fn init_inner() -> Result<(), String> {
         }
         if has_robust2 {
             dci = dci.push_next(&mut r2);
+        }
+        if img64 {
+            dci = dci.push_next(&mut img64_f);
         }
         if has_pw {
             dci = dci.push_next(&mut pid_f).push_next(&mut pw_f);
