@@ -203,7 +203,25 @@ fn finish(t: &'static GuestThread, value: u64) {
     crate::debug!("thread '{}' exited with {:#x}", t.name(), value);
 }
 
+thread_local! {
+    /// The title's thread-exit destructors of this thread (`register_thread_atexit`), in order.
+    static THREAD_ATEXIT: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Registers a destructor the thread's exit calls with `object` (`__cxa_thread_atexit`: the C++
+/// runtime's thread_local destructors), the last registered first.
+pub fn register_thread_atexit(dtor: u64, object: u64) {
+    THREAD_ATEXIT.with(|v| v.borrow_mut().push((dtor, object)));
+}
+
 pub fn run_key_destructors(t: &'static GuestThread) {
+    // thread_local destructors first, as the C++ runtime runs them before the keys'; one may
+    // register another.
+    while let Some((dtor, object)) = THREAD_ATEXIT.with(|v| v.borrow_mut().pop()) {
+        if dtor != 0 {
+            unsafe { crate::hle::call_guest(dtor, &[object]) };
+        }
+    }
     // POSIX: up to PTHREAD_DESTRUCTOR_ITERATIONS rounds.
     for _ in 0..4 {
         let mut any = false;

@@ -39,4 +39,14 @@ sysv! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceLibcInternalExt", [sceLibcHeapGetTraceInfo]);
+    r.func_nid("libSceLibcInternalExt", "qBS714-Jr3g", "__cxa_thread_atexit (qBS714-Jr3g)", cxa_thread_atexit as *const () as u64);
+}
+
+sysv! {
+    /// qBS714-Jr3g: `__cxa_thread_atexit(destructor, object, module)`, the C++ runtime's
+    /// registration of a thread_local's destructor; run at the thread's exit.
+    fn cxa_thread_atexit(dtor: u64, object: u64, module: u64) -> i32 {
+        crate::thread::register_thread_atexit(dtor, object);
+        0
+    }
 }

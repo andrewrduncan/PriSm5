@@ -1038,6 +1038,12 @@ sysv! {
     }
     fn stat(path: *const u8, st: *mut Stat) -> i32 { posix_ret(stat_path(cstr(path), st)) }
     fn fstat(fd: i32, st: *mut Stat) -> i32 { posix_ret(fstat_fd(fd, st)) }
+    /// An advisory lock on an open file: granted (this process is the only one using the
+    /// runtime's files; STAR WARS Galactic Racer's crash reporter takes LOCK_EX | LOCK_NB).
+    fn flock(fd: i32, op: i32) -> i32 {
+        if get_fd(fd).is_none() { super::set_errno(9); return -1; } // EBADF
+        0
+    }
     fn mkdir(path: *const u8, mode: u32) -> i32 { posix_ret(vfs_mkdir(cstr(path))) }
     fn rmdir(path: *const u8) -> i32 { posix_ret(vfs_rmdir(cstr(path))) }
     fn unlink(path: *const u8) -> i32 { posix_ret(vfs_unlink(cstr(path))) }
@@ -1056,7 +1062,7 @@ pub fn register(r: &mut Registry) {
         sceKernelGetdirentries, sceKernelGetdents, sceKernelFtruncate, sceKernelTruncate, sceKernelFsync,
         sceKernelCheckReachability, _open, _close, _read, _write,
     ]);
-    reg!(r, "libScePosix", [open, close, read, write, pread, pwrite, lseek, stat, fstat, mkdir, rmdir, unlink, rename, getdents, fsync]);
+    reg!(r, "libScePosix", [open, close, read, write, pread, pwrite, lseek, stat, fstat, flock, mkdir, rmdir, unlink, rename, getdents, fsync]);
 }
 
 pub fn ensure_dir(p: &Path) {

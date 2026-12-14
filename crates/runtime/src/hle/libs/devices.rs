@@ -421,6 +421,18 @@ sysv! {
         *info.add(12) = 1; // connected
         0
     }
+    /// The vibration mode (compatible or advanced haptics): accepted; rumble stays as it is.
+    fn scePadSetVibrationMode(h: i32, mode: i32) -> i32 {
+        if h != 1 { return 0x80920003u32 as i32; }
+        0
+    }
+    /// Whether the controller is a Remote Play one: no.
+    fn scePadIsRemoteController(h: i32, remote: *mut bool) -> i32 {
+        if h != 1 { return 0x80920003u32 as i32; }
+        if remote.is_null() { return 0x80920001u32 as i32; }
+        *remote = false;
+        0
+    }
     fn scePadSetVibration(h: i32, param: *const u8) -> i32 {
         // (The shader preparation's self-play leaves the player's controller alone.)
         // (Every controller: the XInput ones and the PlayStation ones, `input::rumble`.)
@@ -465,6 +477,7 @@ pub fn register(r: &mut Registry) {
         scePadInit, scePadOpen, scePadClose, scePadReadState, scePadGetControllerInformation, scePadSetVibration,
         scePadRead, scePadGetHandle, scePadSetLightBar, scePadSetTriggerEffect, scePadGetTriggerEffectState, scePadSetMotionSensorState,
         scePadResetOrientation, scePadSetAngularVelocityDeadbandState, scePadSetTiltCorrectionState,
+        scePadSetVibrationMode, scePadIsRemoteController,
     ]);
     reg!(r, "libSceMouse", [sceMouseInit, sceMouseOpen, sceMouseClose, sceMouseRead]);
     reg!(r, "libSceAudioIn", [sceAudioInOpen, sceAudioInClose, sceAudioInInput]);

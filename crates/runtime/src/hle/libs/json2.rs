@@ -441,6 +441,19 @@ sysv! {
         crate::debug!("json2: null-access callback {callback:#x} ({user:#x}) recorded, not called");
         0
     }
+    /// InitParameter2 {allocator*, user data*, u64 file buffer size, u32 special float format,
+    /// reserved [3]}: the constructor clears it; the setters fill their fields (kept for the
+    /// title to read back: values live in host memory, the allocator is not called).
+    fn json_init_param2_ctor(this: *mut u64) -> *mut u64 {
+        if !this.is_null() { std::ptr::write_bytes(this as *mut u8, 0, 40); }
+        this
+    }
+    fn json_init_param2_set_allocator(this: *mut u64, allocator: u64, user: u64) {
+        if !this.is_null() { *this = allocator; *this.add(1) = user; }
+    }
+    fn json_init_param2_set_file_buffer_size(this: *mut u64, size: u64) {
+        if !this.is_null() { *this.add(2) = size; }
+    }
     /// The base constructor: the derived class sets its own vtable after it.
     fn json_mem_allocator_ctor(this: u64) { *(this as *mut u64) = 0; }
 }
@@ -479,6 +492,7 @@ pub fn register(r: &mut Registry) {
     cd("_ZN3sce4Json11InitializerC1Ev", json_nop as _);
     cd("_ZN3sce4Json11InitializerD1Ev", json_nop as _);
     cd("_ZN3sce4Json12MemAllocatorC2Ev", json_mem_allocator_ctor as _);
+    cd("_ZN3sce4Json14InitParameter2C1Ev", json_init_param2_ctor as _);
     cd("_ZN3sce4Json12MemAllocatorD2Ev", json_nop as _);
     drop(cd);
     for (name, addr) in [
@@ -533,6 +547,9 @@ pub fn register(r: &mut Registry) {
         ("_ZN3sce4Json6Object8iteratorppEv", json_iter_inc as _),
         ("_ZNK3sce4Json6Object8iteratordeEv", json_object_iter_deref as _),
         ("_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE", json_initializer_initialize as _),
+        ("_ZN3sce4Json11Initializer10initializeEPKNS0_14InitParameter2E", json_initializer_initialize as _),
+        ("_ZN3sce4Json14InitParameter212setAllocatorEPNS0_12MemAllocatorEPv", json_init_param2_set_allocator as _),
+        ("_ZN3sce4Json14InitParameter217setFileBufferSizeEm", json_init_param2_set_file_buffer_size as _),
         ("_ZN3sce4Json11Initializer9terminateEv", json_initializer_terminate as _),
     ] {
         r.func(L, name, addr as u64);

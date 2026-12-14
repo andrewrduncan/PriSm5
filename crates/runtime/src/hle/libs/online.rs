@@ -91,6 +91,34 @@ sysv! {
         *count = 0;
         0
     }
+    /// The game's trophy totals and unlocks by grade, from the trophies kept here
+    /// (`achievements`): GameDetails {u32 groups, trophies, platinum, gold, silver, bronze,
+    /// char title[128]}, GameData {u32 unlocked, platinum, gold, silver, bronze, percent}.
+    fn sceNpTrophy2GetGameInfo(ctx: i32, handle: i32, details: *mut u32, data: *mut u32) -> i32 {
+        if details.is_null() && data.is_null() { return 0x8055_1604u32 as i32; } // INVALID_ARGUMENT
+        let c: Vec<(u32, u32)> = ['P', 'G', 'S', 'B'].iter().map(|&g| crate::achievements::count(g)).collect();
+        let (unlocked, all) = c.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        if !details.is_null() {
+            std::ptr::write_bytes(details as *mut u8, 0, 24 + 128);
+            *details.add(1) = all;
+            for (k, v) in c.iter().enumerate() { *details.add(2 + k) = v.1; }
+        }
+        if !data.is_null() {
+            *data = unlocked;
+            for (k, v) in c.iter().enumerate() { *data.add(1 + k) = v.0; }
+            *data.add(5) = if all == 0 { 0 } else { unlocked * 100 / all };
+        }
+        0
+    }
+    /// The library's timeout tick: no request is pending offline.
+    fn sceNpWebApi2CheckTimeout() {}
+    /// No authorization code for a signed-out user (as sceNpAuthGetAuthorizationCode); the
+    /// outputs (code 136 bytes, issuer id) cleared.
+    fn sceNpAuthGetAuthorizationCodeV3(req: i32, param: *const u8, code: *mut u8, issuer: *mut i32) -> i32 {
+        if !code.is_null() { std::ptr::write_bytes(code, 0, 136); }
+        if !issuer.is_null() { *issuer = 0; }
+        NP_ERROR_SIGNED_OUT as i32
+    }
     /// The console's user has no PSN account (the same answer as sceNpGetState's signed out).
     fn sceNpHasSignedUp(user: i32, out: *mut u8) -> i32 {
         if out.is_null() { return 0x8055_0003u32 as i32; } // SCE_NP_ERROR_INVALID_ARGUMENT
@@ -369,7 +397,8 @@ pub fn register(r: &mut Registry) {
     ] {
         r.func("libSceNpTrophy2", name, f as u64);
     }
-    reg!(r, "libSceNpTrophy2", [sceNpTrophy2RegisterUnlockCallback, sceNpTrophy2GetTrophyInfoArray]);
+    reg!(r, "libSceNpTrophy2", [sceNpTrophy2RegisterUnlockCallback, sceNpTrophy2GetTrophyInfoArray, sceNpTrophy2GetGameInfo]);
+    reg!(r, "libSceNpWebApi2", [sceNpWebApi2CheckTimeout]);
     reg!(r, "libSceNpManager", [sceNpHasSignedUp]);
     reg!(r, "libSceNpTrophy", [
         sceNpTrophyCreateContext, sceNpTrophyCreateHandle, sceNpTrophyUnlockTrophy, sceNpTrophyGetGameInfo,
@@ -406,7 +435,7 @@ pub fn register(r: &mut Registry) {
         sceNpWebApiAbortRequest, sceNpWebApiSendRequest, sceNpWebApiReadData, sceNpWebApiGetHttpStatusCode,
         sceNpWebApiUtilityParseNpId, sceNpWebApiGetHttpResponseHeaderValueLength, sceNpWebApiGetHttpResponseHeaderValue,
     ]);
-    reg!(r, "libSceNpAuth", [sceNpAuthCreateAsyncRequest, sceNpAuthPollAsync, sceNpAuthGetAuthorizationCode, sceNpAuthDeleteRequest]);
+    reg!(r, "libSceNpAuth", [sceNpAuthCreateAsyncRequest, sceNpAuthPollAsync, sceNpAuthGetAuthorizationCode, sceNpAuthGetAuthorizationCodeV3, sceNpAuthDeleteRequest]);
     reg!(r, "libSceNet", [
         sceNetErrnoLoc, sceNetHtons, sceNetNtohs, sceNetHtonl, sceNetNtohl, sceNetInetPton, sceNetInetNtop,
         sceNetEpollWait, sceNetInit, sceNetTerm, sceNetPoolCreate, sceNetPoolDestroy, sceNetResolverCreate,
@@ -427,7 +456,9 @@ pub fn register(r: &mut Registry) {
         sceHttpDeleteRequest, sceHttpDeleteConnection, sceHttpSendRequest, sceHttpGetStatusCode,
         sceHttpGetResponseContentLength, sceHttpReadData,
     ]);
-    reg!(r, "libSceSsl", [sceSslInit, sceSslTerm]);
+    reg!(r, "libSceSsl", [sceSslInit, sceSslTerm, sceSslGetCaCerts, sceSslFreeCaCerts]);
+    reg!(r, "libScePosix", [socket, bind, listen, accept, connect, getsockname]);
+    reg!(r, "libSceNpManager", [sceNpGetSandboxInfo]);
     reg!(r, "libSceCommonDialog", [sceCommonDialogInitialize]);
     reg!(r, "libSceMsgDialog", [sceMsgDialogInitialize, sceMsgDialogOpen, sceMsgDialogUpdateStatus, sceMsgDialogTerminate]);
     reg!(r, "libSceNpProfileDialog", [
@@ -438,4 +469,38 @@ pub fn register(r: &mut Registry) {
         sceNpCommerceDialogInitialize, sceNpCommerceDialogOpen, sceNpCommerceDialogUpdateStatus,
         sceNpCommerceDialogTerminate,
     ]);
+}
+
+// ---- POSIX sockets and the certificate store of an offline console
+/// FreeBSD errno ENETDOWN.
+const POSIX_ENETDOWN: i32 = 50;
+/// FreeBSD errno EBADF.
+const POSIX_EBADF: i32 = 9;
+
+sysv! {
+    /// No socket is made: the network is down (as `sceNetSocket`). STAR WARS Galactic Racer's
+    /// EOS SDK asks for two (AF_INET stream: a loopback pair).
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 {
+        crate::hle::kernel::set_errno(POSIX_ENETDOWN);
+        -1
+    }
+    fn bind(fd: i32, addr: *const u8, len: u32) -> i32 { crate::hle::kernel::set_errno(POSIX_EBADF); -1 }
+    fn listen(fd: i32, backlog: i32) -> i32 { crate::hle::kernel::set_errno(POSIX_EBADF); -1 }
+    fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32 { crate::hle::kernel::set_errno(POSIX_EBADF); -1 }
+    fn connect(fd: i32, addr: *const u8, len: u32) -> i32 { crate::hle::kernel::set_errno(POSIX_EBADF); -1 }
+    fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32 { crate::hle::kernel::set_errno(POSIX_EBADF); -1 }
+    /// The CA certificates (SceSslCaCerts {certs*, u64 count, pool*}): none, as no TLS
+    /// connection is made.
+    fn sceSslGetCaCerts(ctx: i32, certs: *mut u64) -> i32 {
+        if !certs.is_null() { std::ptr::write_bytes(certs, 0, 3); }
+        0
+    }
+    fn sceSslFreeCaCerts(ctx: i32, certs: *mut u64) -> i32 { 0 }
+    /// ZVZ++68nNI8 (the name hashes to it): the PSN sandbox the console is in, a string in the
+    /// caller's 0x50-byte buffer: the retail one, "NP".
+    fn sceNpGetSandboxInfo(out: *mut u8) -> i32 {
+        if out.is_null() { return 0x8055_0003u32 as i32; } // INVALID_ARGUMENT
+        crate::hle::write_cstr(out, 0x50, "NP");
+        0
+    }
 }

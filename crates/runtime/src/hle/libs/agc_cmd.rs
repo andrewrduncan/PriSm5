@@ -730,6 +730,18 @@ sysv! {
         if r == OK { *dw(cmd, 3) = (*dw(cmd, 3) & !(3 << 28)) | ((cache_policy as u32) << 28); }
         r
     }
+    /// A written branch (`sceAgcCbBranch`) pointed at another then (dwords 8-10) or else (11-13)
+    /// target and size; the _0300 forms also set the target's cache policy (bits 28-29).
+    fn sceAgcBranchPatchSetThenTarget(cmd: u64, target: u64, size: u32) -> i32 { branch_patch(cmd, 8, None, target, size) }
+    fn sceAgcBranchPatchSetElseTarget(cmd: u64, target: u64, size: u32) -> i32 { branch_patch(cmd, 11, None, target, size) }
+    fn ds_agc_branch_patch_then_0300(cmd: u64, cache_policy: u32, target: u64, size: u32) -> i32 { branch_patch(cmd, 8, Some(cache_policy), target, size) }
+    fn ds_agc_branch_patch_else_0300(cmd: u64, cache_policy: u32, target: u64, size: u32) -> i32 { branch_patch(cmd, 11, Some(cache_policy), target, size) }
+    fn sceAgcBranchPatchSetCompareAddress(cmd: u64, addr: u64) -> i32 {
+        if cmd == 0 || addr % 8 != 0 { return ERR_INVALID; }
+        *dw(cmd, 2) = lo(addr);
+        *dw(cmd, 3) = hi(addr);
+        OK
+    }
     /// End = first dword after the conditional block.
     fn sceAgcCondExecPatchSetEnd(cmd: u64, end: u64) -> i32 {
         if cmd == 0 || end < cmd + 20 { return ERR_INVALID; }
@@ -912,11 +924,15 @@ pub fn register(r: &mut Registry) {
         sceAgcWriteDataPatchSetDst, sceAgcDcbCopyData, sceAgcDcbCopyDataGetSize, sceAgcAcbCopyData, sceAgcAcbCopyDataGetSize,
         sceAgcDcbDmaData, sceAgcDcbDmaDataGetSize, sceAgcAcbDmaData, sceAgcAcbDmaDataGetSize, sceAgcDmaDataPatchSetDstAddressOrOffset,
         sceAgcDmaDataPatchSetSrcAddressOrOffsetOrImmediate,
-        sceAgcJumpPatchSetTarget, sceAgcJumpPatchSetTarget_0300, sceAgcDcbJump, sceAgcDcbJumpGetSize, sceAgcAcbJump, sceAgcAcbJumpGetSize, sceAgcDcbRewind, sceAgcDcbRewindGetSize, sceAgcAcbRewind,
+        sceAgcJumpPatchSetTarget, sceAgcJumpPatchSetTarget_0300, sceAgcBranchPatchSetThenTarget, sceAgcBranchPatchSetElseTarget, sceAgcBranchPatchSetCompareAddress, sceAgcDcbJump, sceAgcDcbJumpGetSize, sceAgcAcbJump, sceAgcAcbJumpGetSize, sceAgcDcbRewind, sceAgcDcbRewindGetSize, sceAgcAcbRewind,
         sceAgcAcbRewindGetSize, sceAgcRewindPatchSetRewindState, sceAgcCbBranch, sceAgcCbBranchGetSize, sceAgcCbNop, sceAgcCbNopGetSize,
         sceAgcDcbGetLodStats, sceAgcDcbGetLodStatsGetSize, sceAgcGetPacketSize, sceAgcGetDataPacketPayloadRange, sceAgcSuspendPoint,
         sceAgcDebugRaiseException,
     ]);
+    // (Names from their NIDs, AnyPS5's sceAgcBranchPatchSet{Then,Else}Target_0300; the
+    // (packet, cache policy, target, size) form STAR WARS Galactic Racer calls.)
+    r.func_nid("libSceAgc", "7Wa3aeJgeVU", "sceAgcBranchPatchSetThenTarget_0300 (7Wa3aeJgeVU)", ds_agc_branch_patch_then_0300 as *const () as u64);
+    r.func_nid("libSceAgc", "rP5xLdOf26k", "sceAgcBranchPatchSetElseTarget_0300 (rP5xLdOf26k)", ds_agc_branch_patch_else_0300 as *const () as u64);
     r.func_nid("libSceAgc", "-KRzWekV120", "-KRzWekV120 (unnamed: set VGT_INDEX_TYPE)", ds_agc_dcb_set_index_type as *const () as u64);
     r.func_nid("libSceAgc", "qj7QZpgr9Uw", "qj7QZpgr9Uw (unnamed: context state operation)", ds_agc_dcb_context_state_op as *const () as u64);
     r.func_nid("libSceAgc", "V++UgBtQhn0", "V++UgBtQhn0 (unnamed: data packet payload address)", ds_agc_get_data_packet_payload_address as *const () as u64);
@@ -956,4 +972,20 @@ fn trace_zero_dispatch(x: u32, y: u32, z: u32) {
         let list: Vec<String> = rets.iter().map(|&r| crate::loader::describe_addr(r)).collect();
         crate::info!("agc: dispatch {x}x{y}x{z} built with no work; return addresses {} (stack {rsp:#x})", list.join(" "));
     }
+}
+
+/// Points a branch packet's then (`field` 8) or else (11) target at `target` with `size` dwords,
+/// and its cache policy when given.
+unsafe fn branch_patch(cmd: u64, field: u64, cache_policy: Option<u32>, target: u64, size: u32) -> i32 {
+    if cmd == 0 || target % 4 != 0 || size > 0xF_FFFF || cache_policy.is_some_and(|c| c > 3) {
+        return ERR_INVALID;
+    }
+    *dw(cmd, field) = lo(target);
+    *dw(cmd, field + 1) = hi(target);
+    let mut w = (*dw(cmd, field + 2) & !0xF_FFFF) | size;
+    if let Some(c) = cache_policy {
+        w = (w & !(3 << 28)) | (c << 28);
+    }
+    *dw(cmd, field + 2) = w;
+    OK
 }

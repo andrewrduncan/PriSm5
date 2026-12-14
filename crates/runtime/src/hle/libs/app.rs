@@ -151,6 +151,22 @@ sysv! {
         crate::debug!("sceAppContentAppParamGetInt({id}) = {}", *value);
         0
     }
+    /// The temporary data area: mounted at /temp0 from the start (`boot::mount_filesystems`), its
+    /// mount point written (char[16]).
+    fn sceAppContentTemporaryDataMount2(option: u32, mount_point: *mut u8) -> i32 {
+        if mount_point.is_null() { return 0x80D9_0002u32 as i32; }
+        write_cstr(mount_point, 16, "/temp0");
+        0
+    }
+    /// Free space for downloadable data, KiB: the free space of the host volume holding the
+    /// runtime's directories.
+    fn sceAppContentDownloadDataGetAvailableSpaceKb(mount_point: *const u8, kb: *mut u64) -> i32 {
+        if kb.is_null() { return 0x80D9_0002u32 as i32; }
+        *kb = crate::hle::kernel::fs::resolve("/download0")
+            .and_then(|r| r.candidates.first().and_then(|p| free_kib(p)))
+            .unwrap_or(16 << 20);
+        0
+    }
     fn sceAppContentGetAddcontInfoList(label: u32, list: *mut u8, num: u32, hit: *mut u32) -> i32 {
         if !hit.is_null() { *hit = 0; }
         crate::info!("sceAppContentGetAddcontInfoList: no additional content installed");
@@ -318,6 +334,33 @@ sysv! {
         0
     }
     /// With no list and no entries requested, reports the number of chunks.
+    /// Download progress of chunks (SceProgress {u64 done, u64 total}): all installed.
+    fn scePlayGoGetProgress(handle: i32, ids: *const u16, n: u32, progress: *mut u64) -> i32 {
+        if handle != PLAYGO_HANDLE { return PG_BAD_HANDLE; }
+        if ids.is_null() || progress.is_null() { return PG_BAD_POINTER; }
+        if n == 0 { return PG_BAD_SIZE; }
+        for i in 0..n as usize {
+            if !chunk_defined(*ids.add(i)) { return PG_BAD_CHUNK_ID; }
+        }
+        *progress = n as u64;
+        *progress.add(1) = n as u64;
+        0
+    }
+    /// The chunks installed: every defined one (all are local).
+    fn scePlayGoGetInstallChunkId(handle: i32, out: *mut u16, n: u32, entries: *mut u32) -> i32 {
+        scePlayGoGetChunkId(handle, out, n, entries)
+    }
+    /// The optional chunks supported (type 0 languages, 1 scenarios): all of them.
+    fn scePlayGoGetSupportedOptionalChunk(handle: i32, kind: i32, option: *mut u64) -> i32 {
+        if handle != PLAYGO_HANDLE { return PG_BAD_HANDLE; }
+        if option.is_null() { return PG_BAD_POINTER; }
+        *option = match kind {
+            0 => u64::MAX,
+            1 => 0x1f,
+            _ => return 0x80B2_0024u32 as i32, // BAD_OPTIONAL_TYPE
+        };
+        0
+    }
     fn scePlayGoGetChunkId(handle: i32, out: *mut u16, n: u32, entries: *mut u32) -> i32 {
         if handle != PLAYGO_HANDLE { return PG_BAD_HANDLE; }
         if entries.is_null() || (n != 0 && out.is_null()) { return PG_BAD_POINTER; }
@@ -346,7 +389,10 @@ fixed! {
 }
 
 pub fn register(r: &mut Registry) {
-    reg!(r, "libSceAppContent", [sceAppContentInitialize, sceAppContentAppParamGetInt, sceAppContentGetAddcontInfoList]);
+    reg!(r, "libSceAppContent", [
+        sceAppContentInitialize, sceAppContentAppParamGetInt, sceAppContentGetAddcontInfoList, sceAppContentTemporaryDataMount2,
+        sceAppContentDownloadDataGetAvailableSpaceKb,
+    ]);
     reg!(r, "libSceUserService", [
         sceUserServiceInitialize, sceUserServiceTerminate, sceUserServiceGetInitialUser,
         sceUserServiceGetLoginUserIdList, sceUserServiceGetUserName, sceUserServiceGetEvent, sceUserServiceGetGamePresets,
@@ -360,6 +406,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libScePlayGo", [
         scePlayGoInitialize, scePlayGoOpen, scePlayGoGetLocus, scePlayGoGetChunkId, scePlayGoSetInstallSpeed,
         scePlayGoGetInstallSpeed, scePlayGoGetEta, scePlayGoGetToDoList, scePlayGoPrefetch, scePlayGoClose, scePlayGoTerminate,
+        scePlayGoGetInstallChunkId, scePlayGoGetSupportedOptionalChunk, scePlayGoGetProgress,
     ]);
     reg!(r, "libSceIme", [sceImeKeyboardOpen, sceImeKeyboardClose, sceImeUpdate]);
     let _ = cstr; // shared helper import
@@ -397,5 +444,24 @@ mod tone_map_tests {
     fn sdr_reports_reference_white() {
         assert_eq!(super::tone_map_luminance(1), [100.0, 100.0, 0.0]);
         assert_eq!(super::tone_map_luminance(2), [1000.0, 1000.0, 0.0]);
+    }
+}
+
+/// Free space of the volume holding `path`, KiB (None where it cannot be read).
+fn free_kib(path: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        Some(st.f_bavail as u64 * st.f_frsize as u64 / 1024)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
