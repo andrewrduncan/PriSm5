@@ -281,6 +281,10 @@ unsafe fn new_at9(cfg: [u8; 4]) -> Option<Decoder> {
         let h = unsafe { Atrac9GetHandle() };
         if unsafe { Atrac9InitDecoder(h, c.as_mut_ptr()) } != 0 {
             unsafe { Atrac9ReleaseHandle(h) };
+            static SEEN: Mutex<Option<std::collections::HashSet<[u8; 4]>>> = Mutex::new(None);
+            if SEEN.lock().get_or_insert_with(Default::default).insert(c) {
+                crate::warn!("ajm: ATRAC9 configuration {:02x?} refused by the decoder (channel configuration index {})", c, (c[1] >> 1) & 7);
+            }
             return None;
         }
         let mut info = At9Info::default();
