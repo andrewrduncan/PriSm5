@@ -673,9 +673,12 @@ impl Player {
         }
     }
 
-    /// NV12 layout of the video frames: (pitch, aligned width, aligned height, bytes).
+    /// NV12 layout of the video frames: (pitch, aligned width, aligned height, bytes). The pitch
+    /// is aligned to 256 bytes, a linear texture's row alignment on the GPU: titles read a
+    /// frame as a linear 8-bit texture `pitch` wide, whose rows the GPU takes 256-byte aligned
+    /// (an 880-wide video at a 64-aligned 896 pitch read as rows 1024 apart: a sheared picture).
     fn layout(v: &mp4::Video) -> (u32, u32, u32, u64) {
-        let (pitch, w, h) = (align(v.width, 64), align(v.width, 16), align(v.height, 16));
+        let (pitch, w, h) = (align(v.width, 256), align(v.width, 16), align(v.height, 16));
         (pitch, w, h, pitch as u64 * h as u64 * 3 / 2)
     }
 
