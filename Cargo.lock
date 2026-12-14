@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "launcher"
-version = "0.1.10"
+version = "0.1.0"
 dependencies = [
  "ash",
  "dsconfig",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "setup"
-version = "0.1.10"
+version = "0.1.0"
 dependencies = [
  "dsconfig",
  "eframe",
@@ -3164,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "setup-core"
-version = "0.1.10"
+version = "0.1.0"
 dependencies = [
  "dsconfig",
  "libc",
