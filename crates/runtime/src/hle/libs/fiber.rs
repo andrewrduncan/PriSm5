@@ -294,6 +294,17 @@ fn field(fiber: u64, off: u64) -> *mut u64 {
     (fiber + off) as *mut u64
 }
 
+/// The stack pointer of the HLE call running on this thread's fiber's host stack (where its
+/// guest frames are), when one is (diagnosis: return addresses of the title's calls).
+pub fn guest_rsp_of_host_call() -> Option<u64> {
+    let fiber = CURRENT.with(|c| c.get());
+    if fiber == 0 {
+        return None;
+    }
+    let g = unsafe { *field(fiber, OBJ_GUEST_RSP) };
+    (g != 0).then_some(g)
+}
+
 /// When the fiber running on this thread is on its own stack: that fiber.
 #[inline]
 pub fn on_fiber_stack() -> Option<u64> {

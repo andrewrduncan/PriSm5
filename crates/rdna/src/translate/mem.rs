@@ -16,10 +16,15 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
     match tr.spec.stage {
         Stage::Vertex => {
             // NGG (merged ES/GS) wave: s3 = merged wave info (ES threads in
-            // [7:0], GS threads in [15:8]); v0 = primitive export data,
-            // v5 = vertex id, v8 = instance id.
+            // [7:0], GS threads in [15:8]); s2 = the threadgroup's info (its
+            // vertices in [20:12], its primitives in [30:22]), which programs
+            // (wave32 ones among them) read instead of s3's counts to decide
+            // which lanes export: the same 64 and 64; v0 = primitive export
+            // data, v5 = vertex id, v8 = instance id.
             let k = tr.u(0x4040);
             tr.set_sreg(3, k)?;
+            let tg = tr.u((64 << 22) | (64 << 12));
+            tr.set_sreg(2, tg)?;
             let vid = tr.input(tr.t.i32, Some(BuiltIn::VertexIndex), None);
             let iid = tr.input(tr.t.i32, Some(BuiltIn::InstanceIndex), None);
             let v = e(tr.b.load(tr.t.i32, None, vid, None, []))?;

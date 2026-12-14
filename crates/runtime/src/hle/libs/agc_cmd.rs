@@ -658,6 +658,9 @@ sysv! {
         if emit_census() {
             EMITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        if (x == 0 || y == 0 || z == 0) && std::env::var("DS_TRACE_ZERO_DISPATCH").is_ok_and(|v| v == "1") {
+            trace_zero_dispatch(x, y, z);
+        }
         emit(cb, &[hdr(op::DISPATCH_DIRECT, 4, ACB), x, y, z, dispatch_initiator(modifier)])
     }
     fn sceAgcCbDispatchGetSize() -> u64 { 20 }
@@ -917,4 +920,40 @@ pub fn register(r: &mut Registry) {
     r.func_nid("libSceAgc", "-KRzWekV120", "-KRzWekV120 (unnamed: set VGT_INDEX_TYPE)", ds_agc_dcb_set_index_type as *const () as u64);
     r.func_nid("libSceAgc", "qj7QZpgr9Uw", "qj7QZpgr9Uw (unnamed: context state operation)", ds_agc_dcb_context_state_op as *const () as u64);
     r.func_nid("libSceAgc", "V++UgBtQhn0", "V++UgBtQhn0 (unnamed: data packet payload address)", ds_agc_get_data_packet_payload_address as *const () as u64);
+}
+
+/// `DS_TRACE_ZERO_DISPATCH=1` (diagnosis): a dispatch the title builds with no work (a zero
+/// dimension) logs the return addresses into the title's executable found on its stack, once
+/// per first address: where the size came from.
+fn trace_zero_dispatch(x: u32, y: u32, z: u32) {
+    let rsp = super::fiber::guest_rsp_of_host_call().unwrap_or_else(|| {
+        let r: u64;
+        unsafe { std::arch::asm!("mov {}, rsp", out(reg) r, options(nomem, nostack, preserves_flags)) };
+        r
+    });
+    // (Read without faulting: the stack's end is not known here.)
+    let mut words = vec![0u64; 4096];
+    #[cfg(target_os = "linux")]
+    let got = unsafe {
+        let local = libc::iovec { iov_base: words.as_mut_ptr() as *mut libc::c_void, iov_len: words.len() * 8 };
+        let remote = libc::iovec { iov_base: rsp as *mut libc::c_void, iov_len: words.len() * 8 };
+        libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0).max(0) as usize / 8
+    };
+    #[cfg(not(target_os = "linux"))]
+    let got = 0usize;
+    let mut rets = Vec::new();
+    for &v in &words[..got] {
+        if v > 0x1_0000_0000 && crate::loader::module_at(v).is_some() {
+            rets.push(v);
+            if rets.len() == 10 {
+                break;
+            }
+        }
+    }
+    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u32, u32, u32)>>> = parking_lot::Mutex::new(None);
+    let first = rets.first().copied().unwrap_or(0);
+    if SEEN.lock().get_or_insert_with(Default::default).insert((first, x, y, z)) {
+        let list: Vec<String> = rets.iter().map(|&r| crate::loader::describe_addr(r)).collect();
+        crate::info!("agc: dispatch {x}x{y}x{z} built with no work; return addresses {} (stack {rsp:#x})", list.join(" "));
+    }
 }
