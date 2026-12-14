@@ -8086,6 +8086,25 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
     let progress = || (batch_value(), batch_value_c());
     let t0 = std::time::Instant::now();
     let tl = hal::timelines();
+    // A batch still running after 2 s: its programs logged then, before the kernel's timeout
+    // (~10 s) loses the device and the submission thread may report it first, without them.
+    let first = match if q == 1 { tl.compute } else { Some(tl.batches) } {
+        Some(t) => hal::wait_timeline(t, r.seq, 2_000_000_000),
+        None => Err("no compute queue".to_string()),
+    };
+    if let Ok(true) = first {
+        return (true, String::new());
+    }
+    if let Ok(false) = first {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 2 {
+            let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
+            crate::warn!("gpu[{}]: batch #{} still running after 2 s (shaders {}; {})", r.name, r.seq, list.join(" "), ops_line(&r.ops));
+            for &a in &r.shaders {
+                log_program(a & 0x0000_FFFF_FFFF_FFFF);
+            }
+        }
+    }
     loop {
         let before = progress();
         let res = match if q == 1 { tl.compute } else { Some(tl.batches) } {
@@ -8154,6 +8173,11 @@ fn releaser_thread(q: usize) {
             if !ok && lose_device() {
                 let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
                 crate::error!("gpu[{}]: waiting for GPU work: {why}; GPU execution stops (batch #{}: shaders {}; {}); checkpoints: {}", r.name, r.seq, list.join(" "), ops_line(&r.ops), hal::checkpoint_report());
+                // (The batch's programs as the title wrote them: a program that never ends, a loop
+                // waiting on memory, shows there.)
+                for &a in &r.shaders {
+                    log_program(a & 0x0000_FFFF_FFFF_FFFF);
+                }
                 // (`DS_GPU_CHECKPOINTS=1`: the GPU-resolved runs the checkpoints' run numbers
                 // refer to.)
                 let runs = draw::run_log_report();
@@ -24624,4 +24648,25 @@ fn disasm_once(p: &super::shaders::Prepared) {
     let lines: Vec<String> = p.insts.iter().take(200).map(rdna::disasm).collect();
     let user: Vec<String> = p.user.iter().map(|w| format!("{w:08x}")).collect();
     crate::info!("disasm cs {:#x} ({} instructions; user [{}]):\n    {}", p.addr, p.insts.len(), user.join(" "), lines.join("\n    "));
+}
+
+/// Logs a GPU program's instructions from guest memory (at most 600; diagnosis of a lost device).
+fn log_program(addr: u64) {
+    const WORDS: usize = 8192;
+    let mut n = WORDS;
+    while n > 0 && !super::cp::guest_readable(addr, 4 * n as u64) {
+        n /= 2;
+    }
+    if n == 0 {
+        crate::info!("gpu: program {addr:#x}: not readable");
+        return;
+    }
+    let code = unsafe { std::slice::from_raw_parts(addr as *const u32, n) };
+    match rdna::decode_program(code) {
+        Ok(insts) => {
+            let lines: Vec<String> = insts.iter().take(600).map(rdna::disasm).collect();
+            crate::info!("gpu: program {addr:#x} ({} instructions):\n    {}", insts.len(), lines.join("\n    "));
+        }
+        Err(e) => crate::info!("gpu: program {addr:#x}: {e:?}"),
+    }
 }

@@ -689,6 +689,9 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             }
             "stacks" => {
                 info!("guest thread stacks:\n{}", thread_summary_ex(true));
+                // (Linux: also every thread's registers and stack sample, as Ctrl+F10 writes.)
+                #[cfg(target_os = "linux")]
+                crate::stacks_hotkey();
                 Ok(())
             }
             "status" => {

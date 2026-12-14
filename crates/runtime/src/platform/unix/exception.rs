@@ -24,8 +24,41 @@ pub fn host_symbol(addr: u64) -> String {
 pub fn host_line(_addr: u64) -> Option<String> {
     None
 }
-pub fn sample_thread(_tid: u32, _depth: usize) -> Option<String> {
-    None
+/// A thread of this process blocked in a system call (a guest thread waiting in an HLE call): its
+/// stack pointer from `/proc/self/task/<tid>/syscall`, then the first `depth` words above it that
+/// are addresses in guest modules (likely return addresses: a scan, not an unwind, so a stale
+/// value can appear). Linux only; None for a running thread or elsewhere.
+pub fn sample_thread(tid: u32, depth: usize) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall")).ok()?;
+        // "<nr> <6 args> <sp> <pc>", or "running" / "-1 <sp> <pc>".
+        let f: Vec<&str> = text.split_whitespace().collect();
+        if f.len() < 3 || f[0] == "running" {
+            return None;
+        }
+        let sp = u64::from_str_radix(f[f.len() - 2].trim_start_matches("0x"), 16).ok()?;
+        const WORDS: usize = 8192;
+        let mut buf = vec![0u64; WORDS];
+        let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: WORDS * 8 };
+        let remote = libc::iovec { iov_base: sp as *mut libc::c_void, iov_len: WORDS * 8 };
+        let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        if n <= 0 {
+            return None;
+        }
+        let hits: Vec<String> = buf[..n as usize / 8]
+            .iter()
+            .filter(|&&v| crate::loader::module_at(v).is_some())
+            .take(depth)
+            .map(|&v| crate::loader::describe_addr(v))
+            .collect();
+        return Some(format!("guest (stack scan from {sp:#x}): {}", if hits.is_empty() { "(none)".into() } else { hits.join(" <- ") }));
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (tid, depth);
+        None
+    }
 }
 pub fn sample_frames(_tid: u32, _depth: usize) -> Option<(Vec<u64>, Vec<u64>)> {
     None

@@ -7460,8 +7460,8 @@ impl Cp {
             crate::error!("gpu[{}]: COPY_DATA from {src_v:#x} outside guest memory", self.name);
             return;
         }
-        if !matches!(src, 0 | 1 | 2 | 3 | 5 | 9) {
-            self.note("COPY_DATA from perf counters/atomic returns reads 0");
+        if !matches!(src, 0 | 1 | 2 | 3 | 4 | 5 | 9) {
+            self.note("COPY_DATA from atomic returns reads 0");
         }
         if !matches!(src, 1 | 2 | 5 | 9) || !matches!(dst, 1 | 2 | 5) {
             gds_note(&self.name, self.cur_packet, || format!("COPY_DATA src {src} {src_v:#x} -> dst {dst} {dst_a:#x} (wide {wide})"));
@@ -7476,6 +7476,11 @@ impl Cp {
                 }
                 5 => src_v,
                 9 => gpu_clock(),
+                // A performance counter: free-running on the console, read here as the GPU clock
+                // (a value that moves). Read as 0, STAR WARS Galactic Racer's RHI interrupt
+                // thread waited for good on a block header copied from counter 0 (cs
+                // eboot+0x7eb4b: the header's value equal to the one it last saw).
+                4 => gpu_clock(),
                 _ => 0,
             }
         };
