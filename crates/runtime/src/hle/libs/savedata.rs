@@ -221,6 +221,43 @@ const BACKUPS: usize = 8;
 /// The save directories backed up this session.
 static BACKED_UP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// The system's backup of a save (`sceSaveDataBackup`, `sceSaveDataUmount2` with
+/// UMOUNT_MODE_BACKUP): a copy beside the save root, out of the game's listing, replaced by the
+/// next one.
+fn system_backup(dir: &Path) -> i32 {
+    let Some(root) = ROOT.get() else { return ERR_INTERNAL };
+    let Ok(rel) = dir.strip_prefix(root) else { return ERR_PARAMETER };
+    if !dir.is_dir() { return ERR_NOT_FOUND; }
+    let to = root.parent().unwrap_or(root).join("save-system-backups").join(rel);
+    let _ = std::fs::remove_dir_all(&to);
+    match copy_dir(dir, &to) {
+        Ok(_) => 0,
+        Err(e) => {
+            crate::warn!("savedata: backup of {} failed: {e}", dir.display());
+            ERR_INTERNAL
+        }
+    }
+}
+
+/// Events of finished background work (`sceSaveDataGetEventResult`): SaveDataEvent {u32 type,
+/// i32 error, i32 user @8, pad, title id [16] @16, dir name [32] @32, reserved [40]}, 104 bytes;
+/// at most 20 kept.
+const EVENT_UMOUNT_BACKUP_END: u32 = 1;
+const EVENT_BACKUP_END: u32 = 2;
+static EVENTS: Mutex<std::collections::VecDeque<[u8; 104]>> = Mutex::new(std::collections::VecDeque::new());
+
+unsafe fn queue_event(kind: u32, error: i32, user: i32, title: *const u8, dir: *const u8) {
+    let mut e = [0u8; 104];
+    e[0..4].copy_from_slice(&kind.to_le_bytes());
+    e[4..8].copy_from_slice(&error.to_le_bytes());
+    e[8..12].copy_from_slice(&user.to_le_bytes());
+    if !title.is_null() { std::ptr::copy_nonoverlapping(title, e[16..].as_mut_ptr(), 16); }
+    if !dir.is_null() { std::ptr::copy_nonoverlapping(dir, e[32..].as_mut_ptr(), 32); }
+    let mut q = EVENTS.lock();
+    q.push_back(e);
+    if q.len() > 20 { q.pop_front(); }
+}
+
 /// Copies `dir` as it is before this session's first change to it (a
 /// writable mount, a transaction, a deletion, a save-data memory write) to
 /// local-data/save-backups/<user>/<title>/<dir>/<UTC time>/, the newest
@@ -467,6 +504,20 @@ sysv! {
         if std::fs::write(dir.join("sce_sys").join("icon0.png"), std::slice::from_raw_parts(buf, size)).is_err() { return ERR_INTERNAL; }
         0
     }
+    /// The icon from an image file the title names (a guest path, often in its package):
+    /// its bytes stored as the save's icon, as `sceSaveDataSaveIcon`'s.
+    fn sceSaveDataSaveIconByPath(mp: *const u8, path: *const u8) -> i32 {
+        if mp.is_null() || path.is_null() { return ERR_PARAMETER; }
+        let Some(dir) = mounted_dir(mp) else { return ERR_NOT_MOUNTED };
+        let guest = cstr(path).to_string();
+        let Ok(bytes) = crate::hle::kernel::fs::read_file(&guest) else {
+            crate::warn!("sceSaveDataSaveIconByPath: '{guest}' not readable");
+            return ERR_NOT_FOUND;
+        };
+        let _ = std::fs::create_dir_all(dir.join("sce_sys"));
+        if std::fs::write(dir.join("sce_sys").join("icon0.png"), bytes).is_err() { return ERR_INTERNAL; }
+        0
+    }
     fn sceSaveDataDelete(del: *const u8) -> i32 {
         if del.is_null() { return ERR_PARAMETER; }
         let user = *(del as *const i32);
@@ -581,8 +632,35 @@ sysv! {
     fn sceSaveDataUmount2(mode: u32, mp: *const u8) -> i32 {
         if mp.is_null() { return ERR_PARAMETER; }
         let Some(i) = mount_point_index(mp) else { return ERR_NOT_FOUND };
+        let dir = MOUNTS.lock()[i].as_ref().map(|m| m.dir.clone());
         if !unmount_slot(&mut MOUNTS.lock(), i, cstr(mp)) { return ERR_NOT_FOUND; }
         crate::debug!("sceSaveDataUmount2 {} mode {mode:#x}", cstr(mp));
+        // UMOUNT_MODE_BACKUP (1 << 16): the save backed up as it is unmounted, an event at the end.
+        if mode & (1 << 16) != 0 {
+            let r = dir.map_or(ERR_INTERNAL, |d| system_backup(&d));
+            queue_event(EVENT_UMOUNT_BACKUP_END, r, 0, std::ptr::null(), std::ptr::null());
+        }
+        0
+    }
+    /// SaveDataBackup {i32 user, pad, title id* @8, dir name* @16, fingerprint* @24, reserved}:
+    /// the save copied as the system's backup, an event at the end.
+    fn sceSaveDataBackup(b: *const u8) -> i32 {
+        if b.is_null() { return ERR_PARAMETER; }
+        let user = *(b as *const i32);
+        let title = *(b.add(8) as *const u64) as *const u8;
+        let dir = *(b.add(16) as *const u64) as *const u8;
+        if dir.is_null() { return ERR_PARAMETER; }
+        let name = cstr(dir).to_string();
+        if !valid_dir_name(&name) { return ERR_PARAMETER; }
+        let r = system_backup(&user_root(user, title).join(&name));
+        crate::info!("sceSaveDataBackup '{name}': {r:#x}");
+        queue_event(EVENT_BACKUP_END, r, user, title, dir);
+        0
+    }
+    fn sceSaveDataGetEventResult(_param: *const u8, event: *mut u8) -> i32 {
+        if event.is_null() { return ERR_PARAMETER; }
+        let Some(e) = EVENTS.lock().pop_front() else { return ERR_NOT_FOUND };
+        std::ptr::copy_nonoverlapping(e.as_ptr(), event, e.len());
         0
     }
     /// Mounting a PS4 title's save to transfer it to this one: there are no PS4 saves here, so
@@ -673,7 +751,7 @@ fixed! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceSaveData", [
-        sceSaveDataMount, sceSaveDataUmount, sceSaveDataDirNameSearch, sceSaveDataSetParam, sceSaveDataSaveIcon,
+        sceSaveDataMount, sceSaveDataUmount, sceSaveDataDirNameSearch, sceSaveDataSetParam, sceSaveDataSaveIcon, sceSaveDataSaveIconByPath, sceSaveDataBackup, sceSaveDataGetEventResult,
         sceSaveDataDelete, sceSaveDataSetupSaveDataMemory, sceSaveDataGetSaveDataMemory, sceSaveDataSetSaveDataMemory,
         sceSaveDataInitialize, sceSaveDataInitialize3, sceSaveDataTerminate, sceSaveDataMount3, sceSaveDataUmount2,
         sceSaveDataCreateTransactionResource, sceSaveDataDeleteTransactionResource, sceSaveDataPrepare, sceSaveDataCommit,

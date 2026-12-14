@@ -2004,6 +2004,8 @@ fn note_combined(du: u64, db: u64, hu: u64, hb: u64, free: u64, margin: u64) {
             "gpu: GPU memory nearly full: {} MiB free across video memory and the GTT (kept free: {} MiB); this process uses {} of {} MiB of video memory and {} of {} MiB of the GTT; textures and imports are given back, new allocations refused",
             free >> 20, margin >> 20, du >> 20, db >> 20, hu >> 20, hb >> 20
         );
+        // (Who holds the two heaps then: a lost device's report needs it.)
+        crate::info!("gpu: {}; {}", mem_owners_line(), crate::gpu::hal::memory_status_lines()[2]);
     }
 }
 
