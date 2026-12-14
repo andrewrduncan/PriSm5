@@ -3009,6 +3009,17 @@ impl Exec {
                 return Ok(false);
             }
         }
+        if self.batch_disp.len() < super::BATCH_DISP_MAX {
+            self.batch_disp.push(super::DispNote {
+                cs: ps_addr(cp),
+                groups: [a.count, a.instances, a.first_instance],
+                local: [ctx_reg(cp, 0x28030), ctx_reg(cp, 0x28034), ctx_reg(cp, 0x2843c)],
+                indirect: None,
+                packet: cp.packet_addr(),
+                user: [shaders::ngg_addr(cp) as u32, (shaders::ngg_addr(cp) >> 32) as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                draw: true,
+            });
+        }
         // Phase times (DS_PROFILE_GPU only: a clock read costs ~20 ns).
         let t0 = super::profiling().then(std::time::Instant::now);
         let since = |t0: Option<std::time::Instant>| t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());

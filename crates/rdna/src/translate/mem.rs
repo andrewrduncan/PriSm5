@@ -3457,6 +3457,10 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             // value before the operation comes back in vdata. Through a texel pointer on the
             // storage image, declared R32 (`atomic_res` in `translate`).
             let op = &n["image_atomic_".len()..];
+            // RDNA_SKIP_ATOMIC64=1: 64-bit image atomics (dmask 0x3) left out (diagnosis).
+            if ins.mimg_dmask() == 3 && std::env::var("RDNA_SKIP_ATOMIC64").is_ok_and(|v| v == "1") {
+                return Ok(());
+            }
             if !storage {
                 return Err(format!("{:#x}: {name} on a non-storage image", ins.pc));
             }

@@ -8100,6 +8100,7 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 2 {
             let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
             crate::warn!("gpu[{}]: batch #{} still running after 2 s (shaders {}; {})", r.name, r.seq, list.join(" "), ops_line(&r.ops));
+            log_batch_disp(&r.name, r.seq);
             for &a in &r.shaders {
                 log_program(a & 0x0000_FFFF_FFFF_FFFF);
             }
@@ -13044,6 +13045,8 @@ pub struct Exec {
     ballast_kind: u8,
     /// Shaders recorded in the current batch (slow-batch reports).
     batch_shaders: Vec<u64>,
+    /// The batch's dispatches (`DispNote`), named when it runs for seconds.
+    batch_disp: Vec<DispNote>,
     /// `watchwrites` (diagnosis): this batch's copy-kernel writes into and dispatch reads of
     /// the watched range, logged with its sequence when it is queued.
     watch_tags: Vec<String>,
@@ -14957,6 +14960,7 @@ impl Exec {
                 name: name.to_string(),
                 ballast_kind: ballast_kind(name),
                 batch_shaders: Vec::new(),
+            batch_disp: Vec::new(),
                 watch_tags: Vec::new(),
                 rendering: None,
                 dyncache: Default::default(),
@@ -15795,6 +15799,7 @@ impl Exec {
             let _ = seq;
             Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name })
         });
+        note_batch_disp(&self.name, seq, std::mem::take(&mut self.batch_disp));
         if !self.watch_tags.is_empty() {
             crate::info!("watch batch #{seq} [{}]: {}", self.name, std::mem::take(&mut self.watch_tags).join("; "));
         }
@@ -15927,7 +15932,7 @@ impl Exec {
         self.pending_promises.clear();
         self.shared_pending.clear();
         self.shared_kept.clear();
-        self.batch_shaders.clear();
+        self.batch_shaders.clear(); self.batch_disp.clear();
         self.resident.clear();
         super::resident::dropped(&std::mem::take(&mut self.res_pages));
         self.fe2_up.clear();
@@ -22993,6 +22998,13 @@ impl Exec {
     /// False: not taken (switch off, thread-dimension sizes, a dispatch base,
     /// self-checks, or arguments readable now); the caller reads them.
     pub fn dispatch_gpu_indirect(&mut self, cp: &Cp, args: u64, initiator: u32) -> bool {
+        self.dispatch_gpu_indirect_as(cp, args, initiator, false)
+    }
+
+    /// `dispatch_gpu_indirect`; `force`: taken even with no known writer of
+    /// the arguments still pending (the CPU read group counts no dispatch
+    /// has: words the GPU has not written yet as far as guest memory shows).
+    pub fn dispatch_gpu_indirect_as(&mut self, cp: &Cp, args: u64, initiator: u32, force: bool) -> bool {
         if DEVICE_LOST.load(Ordering::Relaxed) || !super::tune::gpu_indirect() || initiator & (1 << 5) != 0 || verify::enabled() {
             return false;
         }
@@ -23005,7 +23017,7 @@ impl Exec {
         // (not submitted yet, recorded by other threads; flushes inside a
         // run, `cp::par_event`, order them), and the run's planning does
         // not wait for the arguments: the GPU reads them, in order.
-        if !self.deferred && !(self.overlaps_pending(&r) || INFLIGHT.latest(&r).is_some() || CP_WRITES.latest(&r).is_some()) {
+        if !force && !self.deferred && !(self.overlaps_pending(&r) || INFLIGHT.latest(&r).is_some() || CP_WRITES.latest(&r).is_some()) {
             return false;
         }
         // Arguments in a video-memory home: read by the CP after the home's
@@ -23873,6 +23885,12 @@ impl Exec {
         if hal::checkpoints_on() {
             hal::checkpoint(self.cmd(), hal::mark::DISPATCH, p.addr);
         }
+        if self.batch_disp.len() < BATCH_DISP_MAX {
+            self.batch_disp.push(match indirect {
+                Some(a) => DispNote { cs: p.addr, groups: [0; 3], local, indirect: Some(a), packet: cp.packet_addr(), user: user_words(&p), draw: false },
+                None => DispNote { cs: p.addr, groups, local, indirect: None, packet: cp.packet_addr(), user: user_words(&p), draw: false },
+            });
+        }
         let start = [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)];
         let args = match indirect {
             // Still held by a resident shadow (binding and batch changes since
@@ -24648,6 +24666,87 @@ fn disasm_once(p: &super::shaders::Prepared) {
     let lines: Vec<String> = p.insts.iter().take(200).map(rdna::disasm).collect();
     let user: Vec<String> = p.user.iter().map(|w| format!("{w:08x}")).collect();
     crate::info!("disasm cs {:#x} ({} instructions; user [{}]):\n    {}", p.addr, p.insts.len(), user.join(" "), lines.join("\n    "));
+}
+
+/// A dispatch of a batch: program, group counts (direct) or the guest
+/// address of its arguments (indirect), threads per group.
+#[derive(Clone, Copy)]
+pub(super) struct DispNote {
+    pub(super) cs: u64,
+    pub(super) groups: [u32; 3],
+    pub(super) local: [u32; 3],
+    pub(super) indirect: Option<u64>,
+    /// The dispatch packet's guest address.
+    pub(super) packet: u64,
+    /// Its first user SGPRs.
+    pub(super) user: [u32; 16],
+    /// A draw: `cs` its pixel program, `groups` [count, instances, first
+    /// instance], `local` [screen scissor TL, BR, viewport X scale bits].
+    pub(super) draw: bool,
+}
+pub(super) const BATCH_DISP_MAX: usize = 64;
+/// The last batches' dispatches by queue and sequence (a bounded window).
+static BATCH_DISP: Mutex<std::collections::VecDeque<(String, u64, Vec<DispNote>)>> = Mutex::new(std::collections::VecDeque::new());
+
+fn user_words(p: &Prepared) -> [u32; 16] {
+    let mut u = [0; 16];
+    for (k, w) in p.sgpr_data.iter().take(16).enumerate() {
+        u[k] = *w;
+    }
+    u
+}
+
+fn note_batch_disp(queue: &str, seq: u64, d: Vec<DispNote>) {
+    if d.is_empty() {
+        return;
+    }
+    let mut q = BATCH_DISP.lock();
+    if q.len() >= 256 {
+        q.pop_front();
+    }
+    q.push_back((queue.to_string(), seq, d));
+}
+
+/// Logs a batch's dispatches (a batch running for seconds): sizes, and for
+/// indirect ones the arguments' words as guest memory holds them now (the
+/// GPU may read a newer copy).
+fn log_batch_disp(queue: &str, seq: u64) {
+    let d = BATCH_DISP.lock().iter().find(|e| e.0 == queue && e.1 == seq).map(|e| e.2.clone());
+    let Some(d) = d else {
+        crate::info!("gpu[{queue}]: batch #{seq}: no dispatches noted");
+        return;
+    };
+    let lines: Vec<String> = d
+        .iter()
+        .map(|n| match n.indirect {
+            _ if n.draw => format!("draw vs {:#x} ps {:#x}: {} x {} (first instance {}), screen scissor {:#x} {:#x}, viewport x scale {}", n.user[0] as u64 | (n.user[1] as u64) << 32, n.cs, n.groups[0], n.groups[1], n.groups[2], n.local[0], n.local[1], f32::from_bits(n.local[2])),
+            Some(a) if super::cp::guest_readable(a, 12) => {
+                let w = unsafe { std::slice::from_raw_parts(a as *const u32, 3) };
+                format!("cs {:#x} indirect @{a:#x} (guest words {} {} {}) x local {:?}", n.cs, w[0], w[1], w[2], n.local)
+            }
+            Some(a) => format!("cs {:#x} indirect @{a:#x} (unreadable) x local {:?}", n.cs, n.local),
+            None => format!("cs {:#x} groups {:?} x local {:?}", n.cs, n.groups, n.local),
+        })
+        .zip(d.iter())
+        .map(|(l, n)| {
+            let now = if n.packet != 0 && super::cp::guest_readable(n.packet, 20) {
+                let w = unsafe { std::slice::from_raw_parts(n.packet as *const u32, 5) };
+                format!("{:#x} {:#x} {:#x} {:#x} {:#x}", w[0], w[1], w[2], w[3], w[4])
+            } else {
+                "unreadable".to_string()
+            };
+            let user: Vec<String> = n.user.iter().map(|w| format!("{w:#x}")).collect();
+            format!("{l}; packet @{:#x} now [{now}]; user [{}]", n.packet, user.join(" "))
+        })
+        .collect();
+    crate::info!("gpu[{queue}]: batch #{seq} dispatches:\n    {}", lines.join("\n    "));
+    // The draws' vertex programs (the batch lists only the pixel programs).
+    let mut vs: Vec<u64> = d.iter().filter(|n| n.draw).map(|n| n.user[0] as u64 | (n.user[1] as u64) << 32).filter(|&a| a != 0).collect();
+    vs.sort_unstable();
+    vs.dedup();
+    for a in vs.into_iter().take(4) {
+        log_program(a);
+    }
 }
 
 /// Logs a GPU program's instructions from guest memory (at most 600; diagnosis of a lost device).

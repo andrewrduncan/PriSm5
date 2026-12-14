@@ -155,7 +155,33 @@ pub fn note_submitted(queue: u32, bufs: &[(u64, u32)]) {
 
 /// A CP write of `len` bytes at `a` (recorded or performed): while a frame
 /// is recorded, the location's contents before the frame's first write.
+/// The last CP writes (address, bytes, first word after it, queue thread,
+/// when): a window for naming the writer of words a dispatch read wrong
+/// (`recent_writes_near`).
+static RECENT: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, u32, String, std::time::Instant)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+const RECENT_MAX: usize = 4096;
+
+/// The recent CP writes overlapping [a, a + len), newest last.
+pub fn recent_writes_near(a: u64, len: u64) -> Vec<String> {
+    let now = std::time::Instant::now();
+    RECENT
+        .lock()
+        .iter()
+        .filter(|w| w.0 < a + len && a < w.0 + w.1)
+        .map(|w| format!("{:#x}+{} (first word then {:#x}) by {} {} ms ago", w.0, w.1, w.2, w.3, now.duration_since(w.4).as_millis()))
+        .collect()
+}
+
 pub fn note_cp_write(a: u64, len: u64) {
+    {
+        let first = if len >= 4 && super::cp::guest_readable(a, 4) { unsafe { (a as *const u32).read_unaligned() } } else { 0 };
+        let name = std::thread::current().name().unwrap_or("?").to_string();
+        let mut r = RECENT.lock();
+        if r.len() >= RECENT_MAX {
+            r.pop_front();
+        }
+        r.push_back((a, len, first, name, std::time::Instant::now()));
+    }
     if !RECORDING.load(Ordering::Relaxed) {
         return;
     }
