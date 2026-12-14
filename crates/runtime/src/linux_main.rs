@@ -445,9 +445,9 @@ fn run() -> Result<(), String> {
     let (stack, name, priority) = boot::read_proc_param(&eboot);
     let stack = stack.max(16 << 20);
     let guest = thread::new_thread(&name, eboot.entry, 0, stack, priority);
-    // Rust supplies a guarded host stack; guest fibers use their own guarded alternate stacks.
-    let thread = std::thread::Builder::new().name(name).stack_size(stack as usize).spawn(move || {
-        let _signal_stack = platform::signals::SignalStack::new().expect("guest signal stack");
+    // A guarded stack below 1 TiB (`thread::spawn_guest`); guest fibers use their own guarded
+    // alternate stacks.
+    let finished = thread::spawn_guest(&name, stack as usize, Box::new(move || {
         thread::enter(guest);
         log::set_thread_name("guest-main");
         for m in loader::init_order(&eboot, &libs).into_iter().map(|i| &libs[i]) {
@@ -466,7 +466,7 @@ fn run() -> Result<(), String> {
         info!("entering eboot at {}", loader::describe_addr(eboot.entry));
         let result = thread::run_entry(guest, eboot.entry, params, hle::kernel::misc::rtld_exit_fn());
         info!("eboot returned {result:#x}");
-    }).map_err(|e| e.to_string())?;
+    })).map_err(|e| e.to_string())?;
     let started = std::time::Instant::now();
     let mut reported = 0;
     let heartbeat_period = if platform::write_watch::play_telemetry() { 1 } else { 5 };
@@ -479,7 +479,7 @@ fn run() -> Result<(), String> {
     let mut cpu_window: Option<(std::time::Instant, u64, u32)> = None;
     let mut cpu_draining: Option<(u64, u32)> = None;
     let mut cpu_windows = 0u32;
-    while !thread.is_finished() {
+    while !finished.load(std::sync::atomic::Ordering::Acquire) {
         if let Some(dir) = crate::run_dir() {
             let trigger = dir.join("cpu-profile-now");
             if cpu_window.is_none() && cpu_draining.is_none() && trigger.exists() {
@@ -588,7 +588,7 @@ fn run() -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    thread.join().map_err(|_| "guest thread panicked")?;
+    if thread::guest_thread_panicked(&finished) { return Err("guest thread panicked".into()); }
     shutdown(0)
 }
 

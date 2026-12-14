@@ -193,6 +193,19 @@ pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
     }
 }
 
+/// Whether the guest thread with end flag `done` ended in a panic (not tracked on Windows).
+pub fn guest_thread_panicked(_done: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+    false
+}
+
+/// Starts a thread that runs guest code (on Windows on a host stack; see the Unix version).
+pub fn spawn_guest(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) -> std::io::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    spawn_host(name, stack_size, Box::new(move || { f(); d.store(true, std::sync::atomic::Ordering::Release); }))?;
+    Ok(done)
+}
+
 pub fn spawn_host(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
     use windows_sys::Win32::System::Threading::{CreateThread, SetThreadDescription};
     unsafe extern "system" fn proc_(param: *mut std::ffi::c_void) -> u32 {

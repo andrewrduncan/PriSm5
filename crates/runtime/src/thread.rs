@@ -274,7 +274,7 @@ pub fn current_stack() -> Option<(u64, u64)> {
 /// Starts a host thread that runs a guest thread function.
 pub fn spawn(t: &'static GuestThread) -> std::io::Result<()> {
     let host_stack = (t.stack_size as usize).max(256 << 10) + (1 << 20);
-    spawn_host(
+    spawn_guest(
         &t.name(),
         host_stack,
         Box::new(move || {
@@ -295,6 +295,7 @@ pub fn spawn(t: &'static GuestThread) -> std::io::Result<()> {
             finish(t, v);
         }),
     )
+    .map(|_| ())
 }
 
 pub fn join(t: &'static GuestThread) -> u64 {
