@@ -91,7 +91,7 @@ fn over_limit(size: u64) -> String {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
         crate::warn!(
-            "gpu: the kernel allows dma-bufs of {} MiB over guest memory and the title needs {} MiB: such ranges are copied at every use, which is very slow; raise /sys/module/udmabuf/parameters/size_limit_mb (1024 is plenty; docs/linux.md)",
+            "gpu: the kernel allows dma-bufs of {} MiB over guest memory and one of {} MiB was needed: such ranges are copied at every use, which is very slow; raise /sys/module/udmabuf/parameters/size_limit_mb (1024 is plenty; docs/linux.md)",
             limit >> 20,
             size.div_ceil(1 << 20)
         );
@@ -141,6 +141,7 @@ fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
 /// each submission and more pinned memory. 256 since 2026-12-10: against 64 the list went from
 /// 260 to 188 buffers, the kernel's time a submission from 57 to 41 us and the driver's submit
 /// thread from 49% to 35% of a core, at the same fps and RSS (RX 9070 XT, 4K uncapped).
+/// Never over the kernel's limit on one dma-buf (`size_limit`): every chunk would be refused.
 pub fn chunk_bytes() -> u64 {
     static C: OnceLock<u64> = OnceLock::new();
     *C.get_or_init(|| {
@@ -151,9 +152,15 @@ pub fn chunk_bytes() -> u64 {
             }
             0
         } else {
-            mib << 20
+            chunk_within(mib << 20, size_limit())
         }
     })
+}
+
+/// The largest power of two of at most `want` (itself one) within `limit`; 0 under 4 MiB.
+fn chunk_within(want: u64, limit: Option<u64>) -> u64 {
+    let Some(limit) = limit.filter(|&l| l < want) else { return want };
+    if limit < 4 << 20 { 0 } else { 1 << limit.ilog2() }
 }
 
 struct Chunk {
@@ -432,5 +439,21 @@ pub fn import(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags, host: i
             FAILS.fetch_add(1, Ordering::Relaxed);
             Err(format!("{he}; as a dma-buf: {de}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::chunk_within;
+
+    #[test]
+    fn chunks_stay_within_the_kernels_limit() {
+        const M: u64 = 1 << 20;
+        assert_eq!(chunk_within(256 * M, Some(64 * M)), 64 * M);
+        assert_eq!(chunk_within(256 * M, Some(100 * M)), 64 * M);
+        assert_eq!(chunk_within(256 * M, Some(1024 * M)), 256 * M);
+        assert_eq!(chunk_within(256 * M, None), 256 * M);
+        assert_eq!(chunk_within(256 * M, Some(2 * M)), 0);
+        assert_eq!(chunk_within(256 * M, Some(0)), 0);
     }
 }
