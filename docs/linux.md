@@ -37,6 +37,13 @@ NVIDIA is preferred when several GPUs are available. SDL selects Wayland or X11;
   `libSDL3.so.0` in the runtime package put the unversioned link in the development package
   (Ubuntu/Debian: `libsdl3-dev`; Arch's `sdl3` includes it). Install that rather than making
   the link by hand.
+- **Guest memory as dma-bufs (AMD).** The GPU uses the game's memory in place through
+  `/dev/udmabuf`. Your user needs read-write access to it, and the kernel's limit on one
+  dma-buf, 64 MiB by default, must be above the title's largest range (Demon's Souls: 180 MiB
+  and more); otherwise those ranges are copied at every use and gameplay runs at a few frames a
+  second. `echo 1024 | sudo tee /sys/module/udmabuf/parameters/size_limit_mb` raises it until
+  the next boot; a line `w /sys/module/udmabuf/parameters/size_limit_mb - - - - 1024` in
+  `/etc/tmpfiles.d/udmabuf.conf` keeps it.
 - **Memory overcommit.** One RADV system needed `sudo sysctl vm.overcommit_memory=1` (the
   NVIDIA test machine runs with the default, 0). If start-up fails with allocation or mapping
   errors, try it; what fails without it is not known yet.

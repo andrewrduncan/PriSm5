@@ -77,6 +77,28 @@ fn device() -> Result<i32, String> {
     .map_err(Clone::clone)
 }
 
+/// The kernel's limit on one udmabuf (module parameter `size_limit_mb`, 64 by default: less than
+/// titles' larger ranges), in bytes; None when it cannot be read.
+fn size_limit() -> Option<u64> {
+    let mb = std::fs::read_to_string("/sys/module/udmabuf/parameters/size_limit_mb").ok()?;
+    Some(mb.trim().parse::<u64>().ok()? << 20)
+}
+
+/// Why the kernel refused a udmabuf of `size` bytes, when its size limit is the reason; said once
+/// as a warning: every use of such a range copies it, many times a frame.
+fn over_limit(size: u64) -> String {
+    let Some(limit) = size_limit().filter(|&l| size > l) else { return String::new() };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        crate::warn!(
+            "gpu: the kernel allows dma-bufs of {} MiB over guest memory and the title needs {} MiB: such ranges are copied at every use, which is very slow; raise /sys/module/udmabuf/parameters/size_limit_mb (1024 is plenty; docs/linux.md)",
+            limit >> 20,
+            size.div_ceil(1 << 20)
+        );
+    }
+    format!(" (over the kernel's udmabuf size_limit_mb, {})", limit >> 20)
+}
+
 /// A dma-buf over the section pages behind `ptr..ptr+size`.
 fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
     let dev = device()?;
@@ -95,7 +117,7 @@ fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
     let r = unsafe { libc::ioctl(dev, UDMABUF_CREATE_LIST, words.as_mut_ptr()) };
     if r < 0 {
         let e = std::io::Error::last_os_error();
-        return Err(format!("udmabuf over {} piece(s) of {ptr:#x}+{size:#x}: {e}", pieces.len()));
+        return Err(format!("udmabuf over {} piece(s) of {ptr:#x}+{size:#x}: {e}{}", pieces.len(), over_limit(size)));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(r) })
 }
@@ -200,7 +222,8 @@ fn udmabuf_list(items: &[(i32, u64, u64)]) -> Result<OwnedFd, String> {
     }
     let r = unsafe { libc::ioctl(dev, UDMABUF_CREATE_LIST, words.as_mut_ptr()) };
     if r < 0 {
-        return Err(format!("udmabuf over {} piece(s): {}", items.len(), std::io::Error::last_os_error()));
+        let e = std::io::Error::last_os_error();
+        return Err(format!("udmabuf over {} piece(s): {e}{}", items.len(), over_limit(items.iter().map(|i| i.2).sum())));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(r) })
 }
