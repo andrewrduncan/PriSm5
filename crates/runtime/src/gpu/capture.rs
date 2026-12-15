@@ -62,8 +62,10 @@ pub fn arm_scene_probe() {
     arm_next();
 }
 
+/// (Not by trying `ACTIVE`'s lock: it failed while another queue wrote its part of the record, and
+/// the command asking then went unrecorded, as work the GPU reads the arguments of.)
 pub fn capturing() -> bool {
-    ACTIVE.try_lock().is_some_and(|g| g.is_some())
+    CAPTURE_ON.load(Ordering::Acquire)
 }
 
 /// A frame is being captured (set and cleared with `ACTIVE`'s capture):
