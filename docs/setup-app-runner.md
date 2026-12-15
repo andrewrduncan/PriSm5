@@ -59,10 +59,20 @@ can make, so this is done by hand, once.
 - **Build on every push to main:** set the repository variable `MAC_BUILD_ON_MAIN` to `true`
   (Settings > Secrets and variables > Actions > Variables). Without it the Mac builds only for
   tags and runs by hand.
-- **Signing:** packages are signed ad hoc. With a Developer ID Application certificate in the
-  runner account's keychain, set `MACOS_SIGN_IDENTITY` for the job (for example as a
-  repository variable passed in its `env`) to sign with it; notarization (`xcrun notarytool`)
-  then needs an App Store Connect API key stored as a repository secret. Neither is set up yet.
+- **Signing:** a release's package (a v* tag, or a run by hand with a tag) is signed with the
+  Developer ID Application identity and notarized, from a keychain kept on the Mac mini only:
+  `~/Library/Keychains/prism5-signing.keychain-db`, unlocked by the job with the password in
+  `~/.config/prism5-signing/keychain-pass` (mode 600). The keychain holds the identity and the
+  `notarytool` profile `prism5-notary` (an app-specific password of the Apple ID). Nothing of it
+  is in GitHub. Without that keychain, and for development packages, signing is ad hoc.
+  - The certificate (until 2028-01): its key and request were made on the mini
+    (`~/.config/prism5-signing/devid.key`, `devid.csr`); the account holder uploads the request
+    at developer.apple.com (Developer ID Application, G2 Sub-CA). Renewal: the same with a new
+    request; then `security import` the `.cer` into the keychain.
+  - The notarization profile, again (in a terminal on the mini, or `ssh -t`):
+    `security unlock-keychain ~/Library/Keychains/prism5-signing.keychain-db` then
+    `xcrun notarytool store-credentials prism5-notary --apple-id <Apple ID> --team-id 45FSA2UFKC
+    --keychain ~/Library/Keychains/prism5-signing.keychain-db`.
 
 ## Remove
 

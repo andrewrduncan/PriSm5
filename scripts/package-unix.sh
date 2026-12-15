@@ -21,7 +21,11 @@
 # (scripts/notices.py --lenient); a release is built without it.
 # Linux: SDL3 comes from pkg-config (`sdl3`); SDL_LICENSE names its source's LICENSE.txt.
 # macOS signing: ad hoc (`codesign -s -`) unless MACOS_SIGN_IDENTITY names a Developer ID
-# identity in the keychain (docs/setup-app.md: notarization is a step of the user's).
+# Application identity (MACOS_SIGN_KEYCHAIN: the keychain holding it, else the search list).
+# With an identity the programs get the hardened runtime and a secure timestamp (the game its
+# entitlements, scripts/macos/prism5.entitlements), and with MACOS_NOTARY_PROFILE (a
+# `notarytool store-credentials` profile in that keychain) the app and then the disk image are
+# notarized and their tickets stapled, so Gatekeeper opens them without asking.
 set -euo pipefail
 
 os="${1:-}"
@@ -168,14 +172,42 @@ Contents/Resources/THIRD_PARTY_NOTICES.txt"
   [ "$got" = "$expected" ] || { echo "unexpected files in the app: $got"; exit 1; }
   # Signing: the inner programs first, then the bundle (no --deep).
   identity="${MACOS_SIGN_IDENTITY:--}"
-  codesign --force --sign "$identity" --timestamp=none "$app/Contents/MacOS/prism5"
-  codesign --force --sign "$identity" --timestamp=none "$app/Contents/MacOS/prism5-setup"
-  codesign --force --sign "$identity" --timestamp=none "$app"
+  kc=()
+  [ -n "${MACOS_SIGN_KEYCHAIN:-}" ] && kc=(--keychain "$MACOS_SIGN_KEYCHAIN")
+  if [ "$identity" = - ]; then
+    sign=(codesign --force --sign - --timestamp=none)
+    game_sign=("${sign[@]}")
+  else
+    sign=(codesign --force --sign "$identity" ${kc[@]+"${kc[@]}"} --timestamp --options runtime)
+    game_sign=("${sign[@]}" --entitlements scripts/macos/prism5.entitlements)
+  fi
+  "${game_sign[@]}" "$app/Contents/MacOS/prism5"
+  "${sign[@]}" "$app/Contents/MacOS/prism5-setup"
+  "${sign[@]}" "$app"
   codesign --verify --strict "$app"
+  notarize() { # <file>: submitted, waited for, refused unless Apple accepts it
+    xcrun notarytool submit "$1" --keychain-profile "$MACOS_NOTARY_PROFILE" ${kc[@]+"${kc[@]}"} --wait --timeout 1h --output-format json > "$symbols/notary.json"
+    grep -q '"status" *: *"Accepted"' "$symbols/notary.json" || { cat "$symbols/notary.json"; echo "notarization of $1 failed"; exit 1; }
+  }
+  if [ "$identity" != - ] && [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
+    # The app itself, so it opens without asking once it is copied out of the disk image.
+    ditto -c -k --keepParent "$app" "$symbols/PriSm5-notarize.zip"
+    notarize "$symbols/PriSm5-notarize.zip"
+    rm -f "$symbols/PriSm5-notarize.zip"
+    xcrun stapler staple "$app"
+  fi
   ln -s /Applications "$stage/Applications"
   out="$dist/PriSm5-$ver-macos.dmg"
   rm -f "$out"
   hdiutil create -volname "PriSm5 $ver" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$out" >/dev/null
+  if [ "$identity" != - ]; then
+    codesign --force --sign "$identity" ${kc[@]+"${kc[@]}"} --timestamp "$out"
+    if [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
+      notarize "$out"
+      xcrun stapler staple "$out"
+      spctl --assess --type open --context context:primary-signature -v "$out"
+    fi
+  fi
 else
   dir="$stage/PriSm5-$ver"
   mkdir -p "$dir/lib"
