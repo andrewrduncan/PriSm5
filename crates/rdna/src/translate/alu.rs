@@ -1323,14 +1323,14 @@ pub(crate) fn mix_half_const(op: u16) -> Option<f32> {
 
 /// Packed-math source `k`'s low or high f16 half as f32: the half op_sel (low result) or
 /// op_sel_hi (high result) picks (VOP3P; VOP2 takes each source's matching half), negated by
-/// neg / neg_hi. An inline constant is its f16 value in both halves.
+/// neg / neg_hi. An inline constant is its f16 value in the low half and zero in the high one
+/// (compilers clear op_sel_hi to use it twice; UE5's upscaler adds {-2.0, 0} with one).
 fn pk_src(tr: &mut T, ins: &Inst, v: &V, k: usize, hi: bool) -> R<Word> {
     const HALF_CONSTS: [u32; 9] = [0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118];
     let op = v.src[k];
     let raw = match op {
         240..=248 => {
-            let h = HALF_CONSTS[(op - 240) as usize];
-            tr.u(h | h << 16)
+            tr.u(HALF_CONSTS[(op - 240) as usize])
         }
         _ => usrc(tr, ins, v, k)?,
     };

@@ -180,8 +180,24 @@ pub(super) fn early_end() -> Case {
     Case { name: "branch past an early s_endpgm".into(), wave64: false, code, input, expect: vec![2; lanes as usize], slots: vec![] }
 }
 
+/// An inline float constant in packed f16 math: its f16 value in the low half, zero in the high
+/// one; op_sel_hi clear uses the low half for both results.
+fn packed_constant() -> Case {
+    let mut a = Asm::new();
+    prologue(&mut a);
+    // v3 = {1 - 2, 1 + 0}; v4 = {1 - 2, 1 - 2}
+    a.vop3p("v_pk_add_f16", 3, &[V(2), Code(245)], 0, 0b11, 0, 0);
+    a.vop3p("v_pk_add_f16", 4, &[V(2), Code(245)], 0, 0b01, 0, 0);
+    store(&mut a, 3, 0, 32);
+    store(&mut a, 4, 1, 32);
+    a.end();
+    let mut expect = vec![0x3C00_BC00; 32];
+    expect.extend([0xBC00_BC00; 32]);
+    Case { name: "packed inline constant".into(), wave64: false, code: a.words(), input: vec![0x3C00_3C00; 32], expect, slots: Vec::new() }
+}
+
 pub(super) fn all() -> Vec<Case> {
-    vec![swizzle(false), swizzle(true), writelane(), compare_lg(), formatted_store(), early_end(), scratch()]
+    vec![swizzle(false), swizzle(true), writelane(), packed_constant(), compare_lg(), formatted_store(), early_end(), scratch()]
 }
 
 /// SCRATCH memory is each lane's own: dwords, bytes and shorts (signed, D16 into either half)
