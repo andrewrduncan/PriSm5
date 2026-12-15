@@ -196,6 +196,19 @@ static WATCH_ADDR: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// before any thread that may touch the addresses is started.
 #[cfg(target_os = "linux")]
 pub fn arm_watch(addrs: &[u64], reads: bool) -> Result<usize, String> {
+    arm_watch_on(addrs, reads, &[0])
+}
+
+/// `arm_watch` on a running process (the control command `watch`): every thread it has now
+/// (`/proc/self/task`), and those they start later.
+#[cfg(target_os = "linux")]
+pub fn arm_watch_all(addrs: &[u64], reads: bool) -> Result<usize, String> {
+    let tids: Vec<i32> = std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())?.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect();
+    arm_watch_on(addrs, reads, &tids)
+}
+
+#[cfg(target_os = "linux")]
+fn arm_watch_on(addrs: &[u64], reads: bool, tids: &[i32]) -> Result<usize, String> {
     #[repr(C)]
     struct PerfEventAttr {
         kind: u32,
@@ -252,9 +265,12 @@ pub fn arm_watch(addrs: &[u64], reads: bool) -> Result<usize, String> {
             reserved3: 0,
             sig_data: a,
         };
-        let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, &attr as *const PerfEventAttr, 0, -1, -1, 8 /* FD_CLOEXEC */) };
-        if fd < 0 {
-            return Err(format!("perf_event_open for {a:#x}: {}", std::io::Error::last_os_error()));
+        for &tid in tids {
+            let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, &attr as *const PerfEventAttr, tid, -1, -1, 8 /* FD_CLOEXEC */) };
+            // (A thread that ended meanwhile: the others still armed.)
+            if fd < 0 && tids.len() == 1 {
+                return Err(format!("perf_event_open for {a:#x}: {}", std::io::Error::last_os_error()));
+            }
         }
         WATCH_ADDR[i].store(a, Ordering::SeqCst);
         n += 1;

@@ -481,8 +481,21 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let ms = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(200);
                 input::inject_hold(name, Duration::from_millis(ms))
             }
-            #[cfg(not(windows))]
-            "watch" => Err("hardware watchpoints (DR0-3) are Windows-only".into()),
+            #[cfg(target_os = "linux")]
+            "watch" => {
+                // Debug: `watch <hex address>[,<hex address>...] [rw]` (up to 4): perf breakpoints
+                // on every thread, writes (rw: reads too); hits go to stderr and the crash report
+                // (`WATCH hit by`).
+                let addrs: Vec<u64> = parts.next().unwrap_or("").split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).map(|a| a & !7).collect();
+                let reads = parts.next() == Some("rw");
+                if addrs.is_empty() {
+                    Err("usage: watch <hex address>[,...] [rw]".into())
+                } else {
+                    crate::platform::signals::arm_watch_all(&addrs, reads).map(|n| info!("control: watch: {n} watchpoint(s) armed on every thread"))
+                }
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            "watch" => Err("hardware watchpoints need Windows or Linux".into()),
             #[cfg(windows)]
             "watch" => {
                 // Debug: `watch <slot 0-3> <hex address> [w|rw] [1|2|4|8] [all|guest]`
