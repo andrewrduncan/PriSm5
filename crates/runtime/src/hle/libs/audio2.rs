@@ -298,15 +298,16 @@ fn trace_attr(port: u32, port_type: u16, id: u32, value: u64, size: u64) {
     crate::info!("AudioOut2 attr #{n}: port {port} type {port_type:#x} id {id:#x} size {size}: {}", words.join(" "));
 }
 
-/// One-time per-port snapshot (diagnostics).
-fn dump_ports(ctx: u32, n: usize) {
+/// One-time per-port snapshot (diagnostics). Ports of every context, each over its own context's
+/// grain (`Port::grain`): `play` holds no more than that.
+fn dump_ports(ctx: u32) {
     let ports = PORTS.lock();
     let mut s = format!("AudioOut2 context {ctx} ports after 2000 pushes:");
     for (h, p) in ports.as_ref().into_iter().flat_map(|m| m.iter()) {
         let ch = channels(p.format);
         let peak = if p.latched != 0 {
             let float = p.format & 0x7F == 0;
-            (0..n * ch).fold(0f32, |m, i| {
+            (0..p.grain * ch).fold(0f32, |m, i| {
                 let v = if float { unsafe { *(p.latched as *const f32).add(i) } } else { (unsafe { *(p.latched as *const i16).add(i) }) as f32 / 32768.0 };
                 m.max(v.abs())
             })
@@ -895,7 +896,7 @@ sysv! {
         let mut mix = vec![0f32; och * n];
         static PUSHES: AtomicU32 = AtomicU32::new(0);
         if PUSHES.fetch_add(1, Ordering::Relaxed) == 2000 {
-            dump_ports(ctx, n);
+            dump_ports(ctx);
         }
         {
             let ports = PORTS.lock();
