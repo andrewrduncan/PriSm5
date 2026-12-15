@@ -3,7 +3,8 @@
 //! Model (interface facts, see docs/PROVENANCE.md): a context mixes "grains"
 //! of `num_grains` samples (default 512 at 48 kHz). The title points each
 //! port at one grain of PCM with `PortSetAttributes` (attribute 0 = PCM
-//! pointer, 1 = per-channel gains), latches the grain with `ContextAdvance`
+//! pointer, whose samples are taken at that call, 1 = per-channel gains),
+//! latches the grain with `ContextAdvance`
 //! and submits it with `ContextPush`, which blocks while `queue_depth` grains
 //! are queued: that blocking is the title's audio clock.
 //!
@@ -67,13 +68,71 @@ struct Port {
     port_type: u16,
     format: u32,
     pcm: u64,
+    /// Where the grain playing now is: in `play` (`latch`), 0 for none.
     latched: u64,
+    /// Samples a grain of its context holds.
+    grain: usize,
+    /// The grain as it was when the title set it (`take_pcm`), not latched yet while `fresh`,
+    /// and the latched one. (Words: the samples' alignment.)
+    held: Vec<u32>,
+    play: Vec<u32>,
+    fresh: bool,
+    /// Advances since the title last set `pcm` (diagnostics: `note_wild`).
+    pcm_age: u32,
     gains: [f32; 16],
     /// Object ports: the title's attribute 0x8 (0x40 + an index, one per
     /// port) and 0x9 (0 or 1), meaning not known yet (diagnostics).
     attr8: u32,
     attr9: u8,
 }
+
+impl Port {
+    /// Bytes of one grain in the port's format.
+    fn grain_bytes(&self) -> usize {
+        self.grain * channels(self.format) * if self.format & 0x7F == 0 { 4 } else { 2 }
+    }
+
+    /// Copies the grain at `from` into `to`.
+    unsafe fn copy_grain(to: &mut Vec<u32>, from: u64, bytes: usize) {
+        to.clear();
+        to.resize(bytes.div_ceil(4), 0);
+        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to.as_mut_ptr() as *mut u8, bytes) };
+    }
+
+    /// The title sets the port's grain. The samples are taken here, not at the advance or the
+    /// push: the buffer is the title's again once the call returns. (A mixer that renders an
+    /// object's grain into a local array, sets it and returns had its dead stack frame played,
+    /// return addresses and all, as a loud buzz: 2026-12-15.)
+    unsafe fn take_pcm(&mut self, pcm: u64) {
+        self.pcm = pcm;
+        self.pcm_age = 0;
+        self.fresh = pcm != 0;
+        if pcm != 0 {
+            let bytes = self.grain_bytes();
+            unsafe { Self::copy_grain(&mut self.held, pcm, bytes) };
+        }
+    }
+
+    /// The context advances: the grain set since the last advance plays, once. A port not set
+    /// again is silent: its title has no more sound for it (a sound object that ended keeps its
+    /// port for the next one, and its last buffer is long something else).
+    fn latch(&mut self) {
+        if !self.fresh {
+            if self.pcm != 0 {
+                *UNSET.lock().get_or_insert_with(HashMap::new).entry(self.port_type).or_insert(0) += 1;
+            }
+            self.latched = 0;
+            return;
+        }
+        std::mem::swap(&mut self.held, &mut self.play);
+        self.fresh = false;
+        self.latched = self.play.as_ptr() as u64;
+        self.pcm_age = self.pcm_age.saturating_add(1);
+    }
+}
+
+/// Advances that found a port without a new grain after its first (status), by port type.
+static UNSET: Mutex<Option<HashMap<u16, u64>>> = Mutex::new(None);
 
 static NEXT: AtomicU32 = AtomicU32::new(1);
 static CONTEXTS: Mutex<Option<HashMap<u32, Context>>> = Mutex::new(None);
@@ -275,6 +334,12 @@ pub fn status() -> String {
     v.sort_by_key(|e| *e.0);
     let parts: Vec<String> = v.iter().map(|(t, (e, n, gr))| format!("type {:#x}: rms {:.4} ({} grains with signal)", t, (e / (*n).max(1) as f64).sqrt(), gr)).collect();
     let mut out = format!("    AudioOut2 mixed signal by port type: {}\n", parts.join(", "));
+    if let Some(m) = UNSET.lock().as_ref().filter(|m| !m.is_empty()) {
+        let mut v: Vec<_> = m.iter().map(|(t, n)| (*t, *n)).collect();
+        v.sort();
+        let parts: Vec<String> = v.iter().map(|(t, n)| format!("type {t:#x}: {n}")).collect();
+        out.push_str(&format!("    AudioOut2 advances of ports without a new grain (silent): {}\n", parts.join(", ")));
+    }
     if let Some(cs) = CONTEXTS.try_lock() {
         for (h, c) in cs.iter().flat_map(|m| m.iter()).filter(|(_, c)| c.pushes > 0) {
             out.push_str(&format!(
@@ -603,6 +668,24 @@ unsafe fn mix_port_ch(p: &Port, n: usize, out: &mut [f32], och: usize) {
     }
 }
 
+/// Diagnostics: the first grains of a float port holding samples no mixer writes (not finite, or
+/// far past full scale), with where they start, how many there are and their bits.
+unsafe fn note_wild(p: &Port, n: usize, ch: usize) {
+    static NOTED: AtomicU32 = AtomicU32::new(0);
+    let at = |i: usize| unsafe { *(p.latched as *const f32).add(i) };
+    let wild = |v: f32| !v.is_finite() || v.abs() > 64.0;
+    let Some(first) = (0..n * ch).find(|&i| wild(at(i))) else { return };
+    if NOTED.fetch_add(1, Ordering::Relaxed) >= 24 {
+        return;
+    }
+    let count = (0..n * ch).filter(|&i| wild(at(i))).count();
+    let words: Vec<String> = (first..(first + 8).min(n * ch)).map(|i| format!("{:08x}", at(i).to_bits())).collect();
+    crate::warn!(
+        "AudioOut2: wild samples on a port of type {:#x} format {:#x} (attributes {:#x}/{}), PCM at {:#x} set {} advance(s) ago, this thread's stack at {:#x}: {count} of {}, first at frame {} channel {}: {}",
+        p.port_type, p.format, p.attr8, p.attr9, p.pcm, p.pcm_age, &count as *const usize as u64, n * ch, first / ch, first % ch, words.join(" ")
+    );
+}
+
 /// Diagnostics: the signal a port adds, after its gains (the status's levels by port type).
 unsafe fn port_energy(p: &Port, n: usize) {
     if p.latched == 0 {
@@ -611,6 +694,9 @@ unsafe fn port_energy(p: &Port, n: usize) {
     {
         let ch = channels(p.format);
         let float = p.format & 0x7F == 0;
+        if float {
+            note_wild(p, n, ch);
+        }
         let mut e = 0f64;
         for i in 0..n * ch {
             let v = if float { unsafe { *(p.latched as *const f32).add(i) } } else { (unsafe { *(p.latched as *const i16).add(i) }) as f32 / 32768.0 };
@@ -770,7 +856,7 @@ sysv! {
     /// Latches the PCM pointers set for this grain.
     fn sceAudioOut2ContextAdvance(ctx: u32) -> i32 {
         for p in PORTS.lock().get_or_insert_with(HashMap::new).values_mut().filter(|p| p.ctx == ctx) {
-            p.latched = p.pcm;
+            p.latch();
         }
         0
     }
@@ -910,7 +996,8 @@ sysv! {
         }
         if !CONTEXTS.lock().get_or_insert_with(HashMap::new).contains_key(&ctx) { return ERR_INVALID_PARAM; }
         let h = NEXT.fetch_add(1, Ordering::Relaxed);
-        PORTS.lock().get_or_insert_with(HashMap::new).insert(h, Port { ctx, port_type, format, pcm: 0, latched: 0, gains: [1.0; 16], attr8: 0, attr9: 0 });
+        let grain = CONTEXTS.lock().get_or_insert_with(HashMap::new).get(&ctx).map_or(0, |c| c.num_grains as usize);
+        PORTS.lock().get_or_insert_with(HashMap::new).insert(h, Port { ctx, port_type, format, pcm: 0, latched: 0, grain, held: Vec::new(), play: Vec::new(), fresh: false, pcm_age: 0, gains: [1.0; 16], attr8: 0, attr9: 0 });
         crate::debug!("sceAudioOut2PortCreate ctx {ctx} type {port_type:#x} format {format:#x} ({} ch) -> {h}", channels(format));
         *out = h;
         0
@@ -932,7 +1019,7 @@ sysv! {
             note_attr(id, value, size);
             trace_attr(port, p.port_type, id, value, size);
             match id {
-                ATTR_PCM => p.pcm = if value == 0 { 0 } else { *(value as *const u64) },
+                ATTR_PCM => p.take_pcm(if value == 0 { 0 } else { *(value as *const u64) }),
                 ATTR_GAIN if value != 0 => {
                     let n = (size as usize / 4).min(16);
                     for c in 0..n { p.gains[c] = *((value as *const f32).add(c)); }
@@ -1018,4 +1105,41 @@ pub fn register(r: &mut Registry) {
         sceAudioOut2PortSetAttributes, sceAudioOut2PortGetState, sceAudioOut2GetSpeakerInfo, sceAudioOut2GetSystemState,
         sceAudioOut2MasteringInit, sceAudioOut2MasteringInitEx, sceAudioOut2MasteringTerm, sceAudioOut2MasteringSetParam,
     ]);
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    fn port(format: u32, grain: usize) -> Port {
+        Port { ctx: 1, port_type: 0x100, format, pcm: 0, latched: 0, grain, held: Vec::new(), play: Vec::new(), fresh: false, pcm_age: 0, gains: [1.0; 16], attr8: 0, attr9: 0 }
+    }
+
+    /// A grain plays as it was when it was set, whatever its buffer holds at the advance, and
+    /// once: a port not set again is silent, as is one set to nothing.
+    #[test]
+    fn grains_are_taken_when_set() {
+        let mut p = port(0x100, 4);
+        let at = |p: &Port, i: usize| unsafe { *(p.latched as *const f32).add(i) };
+        let mut buf = [0.1f32, 0.2, 0.3, 0.4];
+        unsafe {
+            p.take_pcm(buf.as_ptr() as u64);
+            std::ptr::write_volatile(&mut buf, [9e30; 4]);
+            p.latch();
+        }
+        assert_eq!([at(&p, 0), at(&p, 3)], [0.1, 0.4]);
+        unsafe {
+            p.latch();
+            assert_eq!(p.latched, 0);
+            std::ptr::write_volatile(&mut buf, [0.5; 4]);
+            p.take_pcm(buf.as_ptr() as u64);
+            p.latch();
+            assert_eq!(at(&p, 2), 0.5);
+            p.take_pcm(0);
+            p.latch();
+        }
+        assert_eq!(p.latched, 0);
+        assert_eq!(port(0x881, 256).grain_bytes(), 256 * 8 * 2);
+        assert_eq!(port(0x880, 512).grain_bytes(), 512 * 8 * 4);
+    }
 }

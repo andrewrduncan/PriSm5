@@ -559,10 +559,10 @@ unsafe fn decode(inst: &mut Instance, input: &[u8], out_cap: usize, multiple: bo
                     static NOTED: AtomicU32 = AtomicU32::new(0);
                     if !inst.reported && NOTED.fetch_add(1, Ordering::Relaxed) < 8 {
                         inst.reported = true;
-                        let head: Vec<String> = input.iter().take(16).map(|b| format!("{b:02x}")).collect();
+                        let head: Vec<String> = input.iter().take(1024).map(|b| format!("{b:02x}")).collect();
                         crate::warn!(
-                            "ajm: decode on an uninitialized {} instance (riff {}, control ops {:?}, input {} bytes: {})",
-                            codec_name(inst.codec), inst.parse_riff, inst.ops, input.len(), head.join("")
+                            "ajm: decode on an uninitialized {} instance (riff {}, control ops {:?}, max channels {}, encoding {}, room for {out_cap} bytes, several frames {multiple}, input {} bytes: {})",
+                            codec_name(inst.codec), inst.parse_riff, inst.ops, inst.max_channels, inst.encoding, input.len(), head.join("")
                         );
                     }
                 }
