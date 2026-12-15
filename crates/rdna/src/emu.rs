@@ -88,6 +88,11 @@ impl Wave {
             }
         }
     }
+    /// A lane mask from a compare or a carry: one SGPR in a wave of 32 (the next one is
+    /// another value's), a pair in a wave of 64.
+    fn set_mask(&mut self, r: usize, x: u64, lanes: usize) {
+        if lanes > 32 { self.set_s64(r, x) } else { self.set_s(r, x as u32) }
+    }
     fn set_s(&mut self, r: usize, x: u32) {
         if r < 128 && r != 125 {
             self.s[r] = x;
@@ -1381,7 +1386,7 @@ impl<'a, E: Env> Group<'a, E> {
             if x {
                 wv.set_exec(mask);
             } else {
-                wv.set_s64(v.sdst as usize, mask);
+                wv.set_mask(v.sdst as usize, mask, lanes);
             }
             return Ok(());
         }
@@ -1435,7 +1440,7 @@ impl<'a, E: Env> Group<'a, E> {
                     cout |= 1 << l;
                 }
             }
-            self.waves[w].set_s64(v.sdst as usize, cout);
+            self.waves[w].set_mask(v.sdst as usize, cout, lanes);
             return Ok(());
         }
         let exec = self.waves[w].exec();
@@ -2774,6 +2779,26 @@ mod volume_tests {
         assert_eq!(g.waves[0].v[4][0], 0);
         for l in 1..64 {
             assert_eq!(g.waves[0].v[4][l], l as u32 + 100);
+        }
+    }
+
+    /// A compare in a wave of 32 writes one SGPR; in a wave of 64 the pair.
+    #[test]
+    fn compare_masks_are_as_wide_as_the_wave() {
+        // v_cmp_le_u32 s10, s15, v6 (SDWA); s_endpgm
+        let p = crate::decode_program(&[0x7d860cf9, 0x06868a0f, 0xBF81_0000]).unwrap();
+        for wave64 in [false, true] {
+            let mut e = Volume { nan: false };
+            let mut g = Group::new(&p, &mut e, Launch { wave64, ..launch() });
+            let lanes = if wave64 { 64 } else { 32 };
+            g.waves[0].s[15] = 8;
+            g.waves[0].s[11] = 0x1234;
+            for l in 0..lanes {
+                g.waves[0].v[6][l] = if l == 3 || l == 40 { 9 } else { 1 };
+            }
+            g.waves[0].set_exec(if wave64 { u64::MAX } else { 0xFFFF_FFFF });
+            g.run(100).unwrap();
+            assert_eq!((g.waves[0].s[10], g.waves[0].s[11]), (8, if wave64 { 1 << 8 } else { 0x1234 }));
         }
     }
 

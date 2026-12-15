@@ -3255,22 +3255,31 @@ fn outlier_named(h: u64, addr: u64) -> u64 {
     h
 }
 
-/// `DS_DUMP=<shader>:<pc>:<x>,<y>,<z>` (hex shader address or `ordered`, and pc; decimal
+/// `DS_DUMP=<shader>:<pc>:<x>,<y>,<z>` (hex shader address, `ordered` or `=<hex>`, the hash of
+/// the program's start as `emucheck` takes it, and pc; decimal
 /// workgroup id): that compute shader's workgroup dumps its registers after
 /// the instruction at pc (`DS_EMU_CHECK` compares them with the interpreter).
 pub(crate) fn dump_for(addr: u64) -> Option<(u32, [u32; 3])> {
-    static D: std::sync::OnceLock<Option<(u64, u32, [u32; 3])>> = std::sync::OnceLock::new();
+    static D: std::sync::OnceLock<Option<(u64, u64, u32, [u32; 3])>> = std::sync::OnceLock::new();
     let d = D.get_or_init(|| {
         let v = std::env::var("DS_DUMP").ok()?;
         let mut it = v.split(':');
         // (`ordered`: every program using ds_ordered_count, `uses_ordered_count`; address 0.)
         let a = it.next()?;
-        let a = if a == "ordered" { 0 } else { u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()? };
+        let code = match a.strip_prefix('=') {
+            Some(h) => u64::from_str_radix(h, 16).ok()?,
+            None => 0,
+        };
+        let a = if a == "ordered" || code != 0 { 0 } else { u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()? };
         let pc = u32::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
-        let g: Vec<u32> = it.next()?.split(',').filter_map(|x| x.parse().ok()).collect();
-        Some((a, pc, [g.first().copied().unwrap_or(0), g.get(1).copied().unwrap_or(0), g.get(2).copied().unwrap_or(0)]))
+        // ('.' too: the run scripts split variables at commas.)
+        let g: Vec<u32> = it.next()?.split([',', '.']).filter_map(|x| x.parse().ok()).collect();
+        Some((a, code, pc, [g.first().copied().unwrap_or(0), g.get(1).copied().unwrap_or(0), g.get(2).copied().unwrap_or(0)]))
     });
-    d.and_then(|(a, pc, g)| (a == addr || (a == 0 && uses_ordered_count(addr))).then_some((pc, g)))
+    d.and_then(|(a, code, pc, g)| {
+        let this = if code != 0 { super::emucheck::starts_with_code(addr, &[code]) } else { a == addr || (a == 0 && uses_ordered_count(addr)) };
+        this.then_some((pc, g))
+    })
 }
 
 /// Binding numbers of the pixel stage start here (vertex stage from 0).

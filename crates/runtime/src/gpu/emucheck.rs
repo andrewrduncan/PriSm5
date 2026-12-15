@@ -25,6 +25,23 @@ struct Cfg {
     min_groups: u64,
     /// `ordered` among the shaders: every program using ds_ordered_count.
     ordered: bool,
+    /// `=<hex>` among the shaders: programs whose code starts with the bytes of that hash
+    /// (`code_hash`); a program's address changes from run to run.
+    codes: Vec<u64>,
+}
+
+/// The bytes of a program's start that `=<hex>` names it by, and their FNV-1a hash.
+const CODE_HEAD: usize = 256;
+fn code_hash(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+/// Whether the program at `addr` is one `=<hex>` names (one of `codes`).
+pub(super) fn starts_with_code(addr: u64, codes: &[u64]) -> bool {
+    !codes.is_empty()
+        && super::cp::valid(addr, CODE_HEAD as u64)
+        && crate::mem::os_readable(addr, CODE_HEAD as u64)
+        && codes.contains(&code_hash(unsafe { std::slice::from_raw_parts(addr as *const u8, CODE_HEAD) }))
 }
 
 /// `<shader>[,<shader>...][:<groups>[:<min bytes>[:<min groups>]]]`.
@@ -36,7 +53,8 @@ fn parse(v: &str) -> Option<Cfg> {
     let min_bytes = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
     let min_groups = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
     let ordered = v.split(':').next().is_some_and(|a| a.contains("ordered"));
-    (!addrs.is_empty() || ordered).then_some(Cfg { addrs, groups, min_bytes, min_groups, ordered })
+    let codes: Vec<u64> = v.split(':').next()?.split([',', ';']).filter_map(|a| u64::from_str_radix(a.trim().strip_prefix('=')?, 16).ok()).collect();
+    (!addrs.is_empty() || ordered || !codes.is_empty()).then_some(Cfg { addrs, groups, min_bytes, min_groups, ordered, codes })
 }
 
 /// Sequence of `DS_EMU_RES_DUMP` dumps.
@@ -99,7 +117,7 @@ fn checks_per_shader() -> u32 {
 pub fn wanted(cp: &Cp) -> bool {
     let Some(c) = cfg() else { return false };
     let a = cs_addr(cp);
-    (c.addrs.contains(&a) || (c.ordered && super::shaders::uses_ordered_count(a))) && DONE.lock().unwrap().get_or_insert_with(HashMap::new).get(&a).copied().unwrap_or(0) < checks_per_shader()
+    (c.addrs.contains(&a) || (c.ordered && super::shaders::uses_ordered_count(a)) || starts_with_code(a, &c.codes)) && DONE.lock().unwrap().get_or_insert_with(HashMap::new).get(&a).copied().unwrap_or(0) < checks_per_shader()
 }
 
 /// A CPU copy of an image (mip 0, layer 0) in its Vulkan format.
@@ -366,7 +384,7 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     // VGPRs at the dump's address (the interpreter's values only; it matches the GPU where
     // the dump's own group was compared).
     let dump_all = std::env::var("DS_DUMP_ALL").ok().as_deref() == Some("1");
-    let dump_v: Vec<usize> = std::env::var("DS_DUMP_V").map(|l| l.split(|c| c == ';' || c == ' ').filter_map(|x| x.trim().trim_start_matches('v').parse::<usize>().ok()).collect()).unwrap_or_default();
+    let dump_v: Vec<usize> = std::env::var("DS_DUMP_V").map(|l| l.split([';', ' ', '.']).filter_map(|x| x.trim().trim_start_matches('v').parse::<usize>().ok()).collect()).unwrap_or_default();
     // (`ordered`: one data share through the groups, in launch order when all are interpreted,
     // from the GPU's as the dispatch starts: ordered appends then pack as on the hardware.)
     let mut shared_gds = c.ordered.then(|| unsafe { std::slice::from_raw_parts(super::exec::gds_ptr(), rdna::translate::GDS_BYTES as usize) }.to_vec());
@@ -580,7 +598,7 @@ fn compare_dump(addr: u64, pc: u32, g: [u32; 3], regs: &Dump, lanes: usize) {
         crate::info!("emu check: cs {addr:#x}: interpreter SGPRs of wave 0 after {pc:#x}: {}", words.join(" "));
         // `DS_DUMP_V=<vgpr>[;<vgpr>...]`: those VGPRs of the wave's lanes as well.
         if let Ok(list) = std::env::var("DS_DUMP_V") {
-            for r in list.split(|c| c == ';' || c == ' ').filter_map(|x| x.trim().trim_start_matches('v').parse::<usize>().ok()) {
+            for r in list.split([';', ' ', '.']).filter_map(|x| x.trim().trim_start_matches('v').parse::<usize>().ok()) {
                 if let Some(vals) = v.get(r) {
                     let words: Vec<String> = vals.iter().take(lanes).map(|x| format!("{x:08x}")).collect();
                     crate::info!("emu check: cs {addr:#x}: interpreter v{r} of wave 0 lanes 0-{} after {pc:#x}: {}", lanes - 1, words.join(" "));
