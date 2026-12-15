@@ -18812,11 +18812,48 @@ impl Exec {
         }
         let copies = super::images::with(|im| im.take_depth_copies(keys));
         if !copies.is_empty() {
-            self.xq_image_work();
+            self.copy_depth_planes(&copies, false);
         }
-        if copies.is_empty() {
+    }
+
+    /// Brings the color views of depth planes that `p` (a dispatch) has as storage images up to
+    /// their depth images (`Images::depth_copy_back`), clears waiting for those made first.
+    fn sync_depth_feeds(&mut self, p: &Prepared) {
+        if !super::tune::depth_views() {
             return;
         }
+        for (i, r) in p.resources.iter().enumerate() {
+            let Resolved::Image(t) = r else { continue };
+            if !p.tr.plan.resources.get(i).is_some_and(|x| x.written) || t.base_level != 0 {
+                continue;
+            }
+            let Some(feed) = super::images::Images::key_of(t).filter(|k| !k.ty3d && matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM)) else { continue };
+            let Some((copy, clear)) = super::images::with(|im| im.depth_copy_back(&feed)) else { continue };
+            if self.deferred || self.held {
+                // (In program order, as the copies the other way.)
+                self.stop("depth copy");
+                return;
+            }
+            if self.name != "gpu-gfx" {
+                // (`depth_copy_buffer` is the graphics queue's.)
+                self.report(format!("images: depth plane {:#x} written by compute on {} without its depth surface's contents", feed.base, self.name));
+                continue;
+            }
+            if clear {
+                self.resolve_fast_clears(&[copy.key]);
+                if self.stopped {
+                    return;
+                }
+            }
+            super::images::with(|im| im.depth_copied_back(&copy));
+            self.copy_depth_planes(&[copy], true);
+        }
+    }
+
+    /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`.
+    fn copy_depth_planes(&mut self, copies: &[super::images::DepthCopy], back: bool) {
+        let (from, to) = if back { (hal::Aspects::DEPTH, hal::Aspects::COLOR) } else { (hal::Aspects::COLOR, hal::Aspects::DEPTH) };
+        self.xq_image_work();
         let Some(buf) = depth_copy_buffer() else {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| crate::warn!("images: no buffer for depth-plane copies (depth surfaces written by compute keep stale depth)"));
@@ -18827,7 +18864,7 @@ impl Exec {
         let cmd = self.cmd();
         let transfer = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE | hal::Access::TRANSFER_READ, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
         let mut first = true;
-        for d in &copies {
+        for d in copies {
             let row = d.width as u64 * d.texel as u64;
             let band = ((DEPTH_COPY_BYTES / row.max(1)) as u32).clamp(1, d.height.max(1));
             for layer in 0..d.layers {
@@ -18848,22 +18885,23 @@ impl Exec {
                         image_extent: hal::Extent3D { width: d.width, height: h, depth: 1 },
                     };
                     {
-                        hal::Cmd::raw(cmd).copy_image_to_buffer(d.src, hal::Layout::General, buf, &[region(hal::Aspects::COLOR)]);
+                        hal::Cmd::raw(cmd).copy_image_to_buffer(d.src, hal::Layout::General, buf, &[region(from)]);
                         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
-                        hal::Cmd::raw(cmd).copy_buffer_to_image(buf, d.dst, hal::Layout::General, &[region(hal::Aspects::DEPTH)]);
+                        hal::Cmd::raw(cmd).copy_buffer_to_image(buf, d.dst, hal::Layout::General, &[region(to)]);
                     }
                     y += h;
                 }
             }
             DEPTH_COPIES.fetch_add(1, Ordering::Relaxed);
-            static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
-            if SEEN.lock().get_or_insert_with(HashSet::new).insert(d.key.base) {
+            static SEEN: Mutex<Option<HashSet<(u64, bool)>>> = Mutex::new(None);
+            if SEEN.lock().get_or_insert_with(HashSet::new).insert((d.key.base, back)) {
                 crate::info!(
-                    "images: {:#x} {}x{} {:?}: depth plane copied in from its GPU-written {}-byte color view (logged once; each write of that view)",
+                    "images: {:#x} {}x{} {:?}: depth plane copied {} its GPU-written {}-byte color view (logged once; each write of that view)",
                     d.key.base,
                     d.width,
                     d.height,
                     d.key.format,
+                    if back { "back to" } else { "in from" },
                     d.texel
                 );
             }
@@ -23682,6 +23720,9 @@ impl Exec {
             self.resolve_fast_clears(&keys);
             self.resolve_overwrites(&keys);
             self.sync_block_textures(&keys);
+        }
+        if !self.stopped {
+            self.sync_depth_feeds(&p);
         }
         self.keys_scratch = keys;
         if self.stopped {

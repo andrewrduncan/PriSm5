@@ -7085,6 +7085,45 @@ impl Images {
         out
     }
 
+    /// The depth image whose plane color view `feed` (R32 float, R16 unorm) must take before GPU
+    /// work uses it as a storage image: one at its address and size that is newer. On the
+    /// hardware both are the same memory, so a shader that writes part of the plane leaves the
+    /// rest as the depth surface's clear and draws made it; here the view kept what earlier
+    /// frames stored (Star Wars Galactic Racer's visibility resolve stores only covered pixels:
+    /// old scenery came back as depth where the sky is).
+    /// The depth image is the newer one when it took the view's last writes (`block_gen`: every
+    /// draw that uses it does first), or when a clear of known value waits for it. A pending
+    /// clear of unknown value after the view's writes is those shaders' own update of the HTILE.
+    /// The copy, and whether a clear is to be made first.
+    pub fn depth_copy_back(&self, feed: &ImageKey) -> Option<(DepthCopy, bool)> {
+        if feed.ty3d || !matches!(feed.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) {
+            return None;
+        }
+        let f = self.map.get(feed).filter(|i| i.gpu_written)?;
+        let d = self
+            .by_base
+            .get(&feed.base)
+            .into_iter()
+            .flatten()
+            .filter_map(|k| self.map.get(k))
+            .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(i.key.format) == Some(feed.format) && i.key.width == feed.width && i.key.height == feed.height)
+            .max_by_key(|i| i.block_gen)?;
+        let pending = self.pending_clears.get(&d.key);
+        let known = pending.is_some_and(|p| p.1.is_some());
+        if f.write_gen > d.block_gen && !known {
+            return None;
+        }
+        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, seq: f.write_gen };
+        Some((copy, pending.is_some()))
+    }
+
+    /// `depth_copy_back` of `feed` is being made: the depth image holds nothing older than it.
+    pub fn depth_copied_back(&mut self, c: &DepthCopy) {
+        if let Some(i) = self.map.get_mut(&c.key) {
+            i.block_gen = i.block_gen.max(c.seq);
+        }
+    }
+
     pub fn take_depth_copies(&mut self, keys: &[ImageKey]) -> Vec<DepthCopy> {
         let out = self.depth_copies(keys);
         for c in &out {
