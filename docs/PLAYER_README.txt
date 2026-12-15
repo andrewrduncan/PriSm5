@@ -1,14 +1,14 @@
-PriSm5 {VERSION} - an unofficial PC port of Demon's Souls for Windows (64-bit)
+PriSm5 {VERSION} - runs PS5 games natively on Windows (64-bit)
 =============================================================================
 
-PriSm5 is an unofficial PC port of Demon's Souls (PS5, PPSA01341 or the US release
-PPSA01342). It is not rebuilt from the game's source code. It runs the game's own PS5 program
-from your copy of the game's files. The program's x86-64 code runs directly on your processor.
+PriSm5 runs PS5 games natively on PC and Mac. It is not rebuilt from any game's source code.
+It runs a game's own PS5 program from your copy of the game's files. The first title, and the
+one tested so far, is Demon's Souls (PPSA01341, or the US release PPSA01342). The program's x86-64 code runs directly on your processor.
 The PS5 system libraries it calls are reimplemented for Windows, and its graphics commands and
 shaders are translated to Vulkan. Nothing of the game is included.
 
-Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games,
-FromSoftware or any other rights holder.
+Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment or any game's
+developer, publisher or other rights holder.
 
 This is an early version. Read "Known issues" below before you play.
 

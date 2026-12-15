@@ -108,14 +108,15 @@ readme() {
   local system="Linux x86-64"
   [ "$os" = macos ] && system="macOS on Apple silicon"
   cat <<EOF
-PriSm5 $ver - an unofficial port of Demon's Souls (PS5) for $system
+PriSm5 $ver - runs PS5 games natively, for $system
 
-Start prism5-setup. On its Game page choose your own copy of the game (PPSA01341 or
-PPSA01342, version 01.007.000, with its executable and libraries decrypted): a folder, or a .zar
-archive of it. The setup app checks it and says what is missing; then press Play.
+Start prism5-setup. On its Game page choose your own copy of a PS5 game, with its executable and
+libraries decrypted: a folder, or a .zar archive of it. The setup app checks it and says what is
+missing; then press Play. Tested so far: Demon's Souls (PPSA01341 or PPSA01342, version
+01.007.000); other games run on the shared layer alone and are untested.
 
-Nothing of the game is included. Not affiliated with, endorsed or sponsored by Sony Interactive
-Entertainment, Bluepoint Games, FromSoftware or any other rights holder.
+No game is included. Not affiliated with, endorsed or sponsored by Sony Interactive
+Entertainment or any game's developer, publisher or other rights holder.
 
 Third-party notices: THIRD_PARTY_NOTICES.txt. License: GNU General Public License, version 3 or
 later (LICENSE).
