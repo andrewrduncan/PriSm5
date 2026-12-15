@@ -1076,6 +1076,12 @@ pub fn dispatch(cp: &Cp, what: &str) {
                     if !p.tr.plan.resources[i].written {
                         continue;
                     }
+                    // (`DS_CAPTURE_DISPATCH_MAXW=<texels>`: wider images left out, a shadow map's page
+                    // pool that takes minutes a dump.)
+                    static MAXW: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+                    if t.width > *MAXW.get_or_init(|| std::env::var("DS_CAPTURE_DISPATCH_MAXW").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX)) {
+                        continue;
+                    }
                     if !only.is_empty() && !only.contains(&t.base) {
                         if let Some(w) = watched.and_then(|(x, y)| watch_image(t, x, y, true)) {
                             let _ = writeln!(s, "      image after dispatch: {:#x}{w}", t.base);
