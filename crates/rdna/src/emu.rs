@@ -1622,7 +1622,18 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_cvt_f32_ubyte1" => u(((us(0)? >> 8) & 0xFF) as f32),
                 "v_cvt_f32_ubyte2" => u(((us(0)? >> 16) & 0xFF) as f32),
                 "v_cvt_f32_ubyte3" => u((us(0)? >> 24) as f32),
-                "v_cvt_f16_f32" => f32_to_half(fs(0)?) as u32,
+                // (The other half of the destination is kept.)
+                "v_cvt_f16_f32" => {
+                    let r = f32_to_half(f32::from_bits(Self::fres(&v, fs(0)?))) as u32;
+                    let old = self.waves[w].v[(v.dst & 255) as usize][l];
+                    if v.sdwa.is_some() {
+                        r
+                    } else if v.opsel & 8 != 0 {
+                        (old & 0xFFFF) | (r << 16)
+                    } else {
+                        (old & 0xFFFF_0000) | r
+                    }
+                }
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
                 "v_cvt_pkrtz_f16_f32" => f32_to_half_rtz(fs(0)?) as u32 | ((f32_to_half_rtz(fs(1)?) as u32) << 16),
                 "v_cvt_pk_i16_i32" => {

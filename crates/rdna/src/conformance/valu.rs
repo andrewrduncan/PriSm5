@@ -18,6 +18,8 @@ use crate::asm::{Asm, Mods, Src::*};
 enum Form {
     /// VOP1: d = op(a).
     Vop1,
+    /// VOP1 with a 16-bit result: d = a first, then d = op(a), which keeps d's high half.
+    Half,
     /// VOP2: d = op(a, b).
     Vop2,
     /// VOP2 accumulating into d: d = c first, then d = op(a, b, d).
@@ -33,7 +35,7 @@ enum Form {
 impl Form {
     fn arity(self) -> usize {
         match self {
-            Form::Vop1 => 1,
+            Form::Vop1 | Form::Half => 1,
             Form::Vop2 | Form::Cmp => 2,
             Form::Acc | Form::Cnd => 3,
             Form::Vop3(n) => n,
@@ -216,8 +218,9 @@ fn int_ops() -> Vec<Op> {
         op("v_ffbh_i32", Vop1, |a, _, _| ffbh_i(a)),
         op("v_cvt_f32_i32", Vop1, |a, _, _| fo(a as i32 as f32)),
         op("v_cvt_f32_u32", Vop1, |a, _, _| fo(a as f32)),
-        // f32 -> f16 rounded to nearest even (denormal halves kept, overflow infinite).
-        op("v_cvt_f16_f32", Vop1, |a, _, _| crate::emu::f32_to_half(f32::from_bits(a)) as u32),
+        // f32 -> f16 rounded to nearest even (denormal halves kept, overflow infinite), in the low
+        // half; gfx10 keeps the destination's high half.
+        op("v_cvt_f16_f32", Half, |a, _, _| (a & 0xFFFF_0000) | crate::emu::f32_to_half(f32::from_bits(a)) as u32),
         op("v_cvt_f32_ubyte0", Vop1, |a, _, _| ((a & 0xFF) as f32).to_bits()),
         op("v_cvt_f32_ubyte1", Vop1, |a, _, _| ((a >> 8 & 0xFF) as f32).to_bits()),
         op("v_cvt_f32_ubyte2", Vop1, |a, _, _| ((a >> 16 & 0xFF) as f32).to_bits()),
@@ -371,6 +374,10 @@ fn family(name: &str, grid: &[u32], ops: &[Op], int: bool) -> Case {
             let v = |k: usize| (10 + 3 * r + k) as u16;
             match o.form {
                 Form::Vop1 => a.vop1(o.name, 5, V(v(0))),
+                Form::Half => {
+                    a.vop1("v_mov_b32", 5, V(v(0)));
+                    a.vop1(o.name, 5, V(v(0)));
+                }
                 Form::Vop2 => a.vop2(o.name, 5, V(v(0)), v(1)),
                 Form::Acc => {
                     a.vop1("v_mov_b32", 5, V(v(2)));

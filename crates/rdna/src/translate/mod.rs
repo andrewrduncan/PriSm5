@@ -8544,6 +8544,84 @@ pub(crate) mod tests {
         gaps_dump("image_atomics.spv", &o);
     }
 
+    /// A work item stored, s_waitcnt_vscnt, the atomic that publishes it: a device memory barrier
+    /// between the two.
+    #[test]
+    fn a_store_wait_orders_the_publishing_atomic() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mimg = |o: u32| [(0x3C << 26) | (o << 18) | (1 << 13) | (1 << 8) | (1 << 3), 4 << 8];
+        let mut words = Vec::new();
+        words.extend(mimg(op(MIMG, "image_store")));
+        // s_waitcnt_vscnt null, 0
+        words.push(0xBBFD_0000);
+        words.extend(mimg(op(MIMG, "image_atomic_add")));
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[1].name(), Some("s_waitcnt_vscnt"));
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        let o = translate(&code, &plan, &spec).unwrap();
+        let mut ops = Vec::new();
+        let mut i = 5;
+        while i < o.spirv.len() {
+            ops.push(o.spirv[i] & 0xFFFF);
+            i += ((o.spirv[i] >> 16) as usize).max(1);
+        }
+        use rspirv::spirv::Op;
+        let at = |x: Op| ops.iter().position(|&o| o == x as u32);
+        let (w, b, a) = (at(Op::ImageWrite), at(Op::MemoryBarrier), at(Op::AtomicIAdd));
+        assert!(w.is_some() && w < b && b < a, "{w:?} {b:?} {a:?}");
+    }
+
+    /// v_cvt_f16_f32 writes one half of its destination and keeps the other, in the translation
+    /// (the mask of the kept half is in the module) and in the interpreter.
+    #[test]
+    fn cvt_f16_f32_keeps_the_other_half() {
+        let words = [
+            0x7e02_02ff, 0x1234_5678, // v_mov_b32 v1, 0x12345678
+            0x7e02_14f2,              // v_cvt_f16_f32 v1, 1.0
+            0x7e00_0280,              // v_mov_b32 v0, 0
+            0xd834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            0xbf81_0000,              // s_endpgm
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[1].base_name(), Some("v_cvt_f16_f32"));
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([4, 1, 1]);
+        spec.cs_rsrc2 = 1 << 15;
+        let o = translate(&code, &plan, &spec).unwrap();
+        let mut i = 5;
+        let mut kept = false;
+        while i < o.spirv.len() {
+            let n = ((o.spirv[i] >> 16) as usize).max(1);
+            kept |= o.spirv[i] & 0xFFFF == rspirv::spirv::Op::Constant as u32 && n == 4 && o.spirv[i + 3] == 0xFFFF_0000;
+            i += n;
+        }
+        assert!(kept, "the high half is not kept");
+        struct NoMem;
+        impl crate::emu::Env for NoMem {
+            fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+                false
+            }
+            fn write(&mut self, _: u64, _: &[u8]) {}
+            fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+                None
+            }
+            fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+        }
+        let mut env = NoMem;
+        let launch = crate::emu::Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], lds_bytes: 16, code_base: 0, float_mode: 0xC0, probe: None };
+        let v1 = std::cell::Cell::new(0u32);
+        let mut g = crate::emu::Group::new(&code, &mut env, launch);
+        g.trace = Some(Box::new(|_, _, _, v| v1.set(v[1][0])));
+        g.run(1000).unwrap();
+        drop(g);
+        assert_eq!(v1.get(), 0x1234_3C00);
+    }
+
     /// 64-bit image atomics (umax dmask 0x3, swap, cmpswap dmask 0xF; a visibility buffer's
     /// depth-and-id max) with `image_int64_atomics`: an R64ui image, 64-bit texel pointers and
     /// atomics, loads and stores of 64-bit texels, valid SPIR-V; without it, the 32-bit form as

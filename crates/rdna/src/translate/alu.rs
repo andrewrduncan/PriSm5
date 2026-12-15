@@ -275,7 +275,16 @@ fn sopk(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             tr.set_sreg(d, z)?;
         }
         // Mode/trap registers are not modeled; waits are implicit.
-        "s_setreg_b32" | "s_setreg_imm32_b32" | "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" | "s_version" => {}
+        // The wave waits for its stores to complete: what it writes next (a counter, a queue slot's
+        // ready flag) other workgroups see after them. Without it a driver may have the atomic that
+        // publishes a work item done before the item itself, and its reader takes an empty one
+        // (Unreal's cluster culling: whole clusters of a still scene missing in some frames).
+        "s_waitcnt_vscnt" => {
+            let scope = tr.u(spirv::Scope::Device as u32);
+            let sem = tr.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::UNIFORM_MEMORY | spirv::MemorySemantics::IMAGE_MEMORY).bits());
+            ok(tr.b.memory_barrier(scope, sem))?;
+        }
+        "s_setreg_b32" | "s_setreg_imm32_b32" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" | "s_version" => {}
         _ => unsupported(tr, ins),
     }
     Ok(())
@@ -2716,21 +2725,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let r = e(tr.b.convert_u_to_f(f, None, x))?;
             fout(tr, &v, r)?;
         }
+        // (gfx10: the other half of the destination is kept, as by every 16-bit result. UE5's
+        // temporal upscaler holds one channel in the high halves while it converts another into
+        // the low ones; zeroed, its history was rejected on three of every four rows.)
         "v_cvt_f16_f32" => {
             let a = fsrc(tr, ins, &v, 0)?;
-            let h = f_to_half(tr, a)?;
-            // VOP3 op_sel[3]: write the high half, keep the low half.
-            let r = if v.opsel & 8 != 0 {
-                let k16 = tr.u(16);
-                let hs = e(tr.b.shift_left_logical(u, None, h, k16))?;
-                let old = tr.vreg(v.dst as u32)?;
-                let m = tr.u(0xFFFF);
-                let lo = e(tr.b.bitwise_and(u, None, old, m))?;
-                e(tr.b.bitwise_or(u, None, lo, hs))?
-            } else {
-                h
-            };
-            uout(tr, &v, r)?;
+            fout16(tr, &v, a)?;
         }
         "v_cvt_f32_f16" => {
             let a = usrc(tr, ins, &v, 0)?;
