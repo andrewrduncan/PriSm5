@@ -9836,6 +9836,18 @@ impl Images {
         Ok((raw, key.width, key.height, texel_bytes(key.format)))
     }
 
+    /// Mip 0 of one array layer (absolute) of the cached color image a T# resolves to, and that
+    /// image's key (frame captures).
+    pub fn snapshot_layer(&mut self, t: &Tsharp, layer: u32) -> Result<(ImageKey, Vec<u8>), String> {
+        let want = Self::key_of(t).ok_or("unsupported format")?;
+        let (key, _) = self.lookup(&want, false).ok_or("not cached")?;
+        if key.ty3d || layer >= key.layers || is_depth(key.format) || is_compressed(key.format) || texel_bytes(key.format) == 0 {
+            return Err(format!("layer {layer} of {:?} ({} layers) not read", key.format, key.layers));
+        }
+        let raw = self.read_back_slice(self.map[&key].image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, layer, 1, 1)?;
+        Ok((key, raw))
+    }
+
     /// One texel of the cached image a T# resolves to (mip 0, layer 0; depth
     /// images: the aspect the T# reads), with the image's size and format
     /// (pixel watches of captures).

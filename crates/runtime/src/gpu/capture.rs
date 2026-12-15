@@ -414,7 +414,23 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
     done.push((flip, addr));
     let Some(dir) = crate::run_dir().map(|d| d.join("inputs")) else { return };
     let _ = std::fs::create_dir_all(&dir);
+    // (With `DS_DUMP` on this program: the registers its last dispatch dumped.)
+    if super::shaders::dump_for(addr).is_some() {
+        let bytes: Vec<u8> = super::exec::debug_dump(false).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let _ = std::fs::write(dir.join(format!("{flip}_{event:04}_regs.bin")), bytes);
+    }
     for (i, r) in p.resources.iter().enumerate() {
+        // (Buffers as the program found or left them, for lists as the images name them: a
+        // visibility buffer's cluster numbers.)
+        if let super::shaders::Resolved::Buffer(v) = r {
+            if let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= 16 << 20 && super::cp::guest_readable(v.base, n)) {
+                let name = format!("{flip}_{event:04}_{i:02}_{:010x}_s{}.bin", v.base, v.stride);
+                let bytes = unsafe { std::slice::from_raw_parts(v.base as *const u8, n as usize) };
+                let _ = std::fs::write(dir.join(&name), bytes);
+                let _ = writeln!(s, "      input: {name}");
+            }
+            continue;
+        }
         let super::shaders::Resolved::Image(t) = r else { continue };
         // (A shadow map's page pool takes minutes; a texture atlas once a frame.)
         if t.width > 12288 || p.tr.plan.resources[i].written || (t.width > 4096 && done.contains(&(flip, t.base))) {
@@ -427,6 +443,22 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
             }
         }
         let name = format!("{flip}_{event:04}_{i:02}_{:010x}_f{}", t.base, t.format);
+        // (An array's layers, as the view names them: a temporal upscaler's history is one of a
+        // few, another each frame.)
+        if matches!(t.ty, 13) && t.depth <= 8 {
+            for l in t.base_array as u32..t.depth as u32 {
+                match super::images::with(|im| im.snapshot_layer(t, l)) {
+                    Ok((k, raw)) => {
+                        let _ = std::fs::write(dir.join(format!("{name}_l{l}_{}x{}x{}.raw", k.width, k.height, super::images::texel_bytes(k.format))), raw);
+                        let _ = writeln!(s, "      input: {name}_l{l} from its {}-layer {}-level {:?} image", k.layers, k.levels, k.format);
+                    }
+                    Err(e) => {
+                        let _ = writeln!(s, "      input: {name}_l{l} failed: {e}");
+                    }
+                }
+            }
+            continue;
+        }
         if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw(t)) {
             let _ = std::fs::write(dir.join(format!("{name}_{w}x{h}x{texel}.raw")), raw);
         }
