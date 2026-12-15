@@ -404,6 +404,9 @@ struct State {
     /// SCC as the comparison of an expression with a constant (`s_cmp_*`), for
     /// `s_cselect_b32`; None when unknown.
     scc: Option<(CmpOp, Expr, u32)>,
+    /// SCC as the carry out of an `s_add_u32` of these words, for the `s_addc_u32` taking it
+    /// into a 64-bit sum's high half; None when SCC holds anything else.
+    carry: Option<(Expr, Expr)>,
     /// Lane masks (compare results) are SGPR pairs: false only for a program that
     /// writes EXEC with 32-bit operations alone (wave32, see `wave32_by_code`).
     mask_pairs: bool,
@@ -425,6 +428,10 @@ impl State {
             self.scc = None;
             changed = true;
         }
+        if self.carry.is_some() && self.carry != o.carry {
+            self.carry = None;
+            changed = true;
+        }
         changed || self.lanes.len() != before
     }
     fn get(&self, r: u16) -> Prov {
@@ -439,19 +446,6 @@ impl State {
     fn set(&mut self, r: u16, p: Prov) {
         if (r as usize) < self.s.len() && r != crate::OP_NULL {
             self.s[r as usize] = p;
-        }
-    }
-    /// The operands of the 32-bit sum SGPR `r` holds (an `s_add_u32` of words that are not
-    /// a pointer and a constant), for the carry into its high half.
-    fn add_lo(&self, r: u16) -> Option<(Expr, Expr)> {
-        match self.get(r) {
-            // (The low word of the pointer, then its bias.)
-            Prov::PtrLo(p, bias) => Some((Expr::Leaf(Prov::PtrLo(p, 0)), Expr::Leaf(Prov::Const(bias)))),
-            Prov::Expr(e) => match *e {
-                Expr::Bin(BinOp::Add, a, b) => Some((*a, *b)),
-                _ => None,
-            },
-            _ => None,
         }
     }
     /// Whether `hi` is the high word of the pointer whose (biased) low word SGPR `r` holds.
@@ -600,7 +594,7 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, mask_pairs: !wave32_by_code(code) };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code) };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -778,6 +772,17 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     } else {
         st.scc.clone()
     };
+    // (The carry an s_add_u32 leaves in SCC: kept by the same instructions.)
+    let carry = if matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc) {
+        let keep = matches!(name, "s_mov_b32" | "s_mov_b64" | "s_cselect_b32" | "s_cselect_b64" | "s_movk_i32" | "s_cmovk_i32" | "s_cmov_b32" | "s_cmov_b64");
+        let prev = st.carry.take();
+        if keep {
+            st.carry = prev.clone();
+        }
+        prev
+    } else {
+        st.carry.clone()
+    };
     match ins.enc {
         Enc::Sopc => {
             let cmp = match name.trim_end_matches("_u32").trim_end_matches("_i32") {
@@ -870,6 +875,10 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
             let d = ins.sdst();
             let a = src_operand(st, ins, ins.ssrc0());
             let b = src_operand(st, ins, ins.ssrc1());
+            // (SCC after s_add_u32: the carry out of a + b, for an s_addc_u32 to follow.)
+            if name == "s_add_u32" {
+                st.carry = as_expr(&a).zip(as_expr(&b));
+            }
             let result = match (name, &a, &b) {
                 // s_add_u32 lo, ptr_lo, const (pointer arithmetic, paired with s_addc_u32)
                 ("s_add_u32", _, Prov::Const(c)) => match st.ptr(ins.ssrc0()) {
@@ -898,7 +907,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                 // s_addc_u32 hi, x, y after s_add_u32 lo, a, b (a 64-bit sum of words that are
                 // not a pointer and a constant: a loaded offset added to a user address): x + y
                 // + the carry of a + b.
-                ("s_addc_u32", _, _) => match (st.add_lo(d.saturating_sub(1)), as_expr(&a), as_expr(&b)) {
+                ("s_addc_u32", _, _) => match (carry.clone(), as_expr(&a), as_expr(&b)) {
                     (Some((la, lb)), Some(x), Some(y)) => {
                         let bin = |op, x, y| Expr::Bin(op, Box::new(x), Box::new(y));
                         expr_prov(bin(BinOp::Add, bin(BinOp::Add, x, y), bin(BinOp::Carry, la, lb)))
@@ -1335,6 +1344,38 @@ mod tests {
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         let buf = plan.resources.iter().find(|r| r.kind == ResKind::Buffer).unwrap();
         assert!(!buf.dwords.iter().any(|d| *d == Prov::Unknown), "{:?}", buf.dwords);
+    }
+
+    /// A V# addressed by a 64-bit sum of a user address and a loaded offset (s_add_u32 lo, s3,
+    /// mem; s_addc_u32 hi, s0, 0, Ratchet & Clank: Rift Apart's culling kernels): its high word
+    /// takes the carry of that s_add_u32, and is unknown when an instruction between them
+    /// changed SCC.
+    #[test]
+    fn descriptor_from_a_64_bit_sum() {
+        let program = |clobber: bool| {
+            let mut w = Vec::new();
+            w.extend(smem("s_load_dword", 106, 4, None, 0x9c)); // vcc_lo
+            w.push(0xbf8c_c07f);
+            w.push(sop2("s_add_u32", 8, 3, 106));
+            if clobber {
+                w.push(sopc("s_cmp_eq_u32", 6, 128));
+            }
+            w.push(sop2("s_addc_u32", 9, 0, 128));
+            w.extend([sop1("s_mov_b32", 10, LIT), 0x100]);
+            w.extend([sop1("s_mov_b32", 11, LIT), 0x16204]);
+            // buffer_load_format_xyzw v[1:4], v0, s[8:11], 0 idxen
+            w.extend([0xe00c_2000, 0x8002_0100]);
+            w.push(0xbf81_0000);
+            crate::decode_program(&w).unwrap()
+        };
+        let hi = |code: &[Inst]| analyze(code, 6, 0).resources.iter().find(|r| r.kind == ResKind::Buffer).unwrap().dwords[1].clone();
+        let Prov::Expr(e) = hi(&program(false)) else { panic!("{:?}", hi(&program(false))) };
+        // s3 = 0xffff_ff00 and an offset of 0x200: the sum carries into s0 = 0x11.
+        let user = [0x11, 0, 0, 0xffff_ff00, 0x1000, 0];
+        let mut mem = HashMap::default();
+        mem.insert(0x1000u64 + 0x9c, 0x200u32);
+        assert_eq!(e.eval(&mut Mem { user: &user, mem: &mem }), Some(0x12));
+        assert_eq!(hi(&program(true)), Prov::Unknown);
     }
 
     #[test]

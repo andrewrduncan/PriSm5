@@ -65,6 +65,7 @@
 
 mod active;
 mod alu;
+pub use alu::set_native_f16;
 pub mod gs;
 pub mod mesh;
 mod mem;
@@ -542,6 +543,12 @@ pub struct Spec {
     /// position that the host's fixed ones do not, applied to the position (`POS_*` bits; 0
     /// none). The draw sets the host viewport to match (`gpu::exec::draw::window_transform`).
     pub pos_xform: u8,
+    /// Vertex stage: an NGG primitive shader that makes its own primitives (it asks for its
+    /// output with GS_ALLOC_REQ and exports them), run as a mesh stage ([`mesh::ngg_to_mesh`])
+    /// for point-list draws. The program runs as the console's subgroup does, a workgroup of
+    /// [`mesh::NGG_THREADS`] threads with its LDS in workgroup memory (`cs_rsrc2`'s LDS size,
+    /// [`mesh::ngg_rsrc2`]).
+    pub ngg_mesh: bool,
 }
 
 /// `Spec::pos_xform`: clip-space z from -w to w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF clear) moved
@@ -763,6 +770,9 @@ impl std::hash::Hash for Spec {
         if let Some(s) = self.base_instance_sgpr {
             s.hash(state);
         }
+        if self.ngg_mesh {
+            0x4E47_474Du32.hash(state);
+        }
         if let Some(o) = self.sgpr_pc {
             0x5350_4330u32.hash(state);
             o.hash(state);
@@ -836,6 +846,12 @@ impl std::hash::Hash for Spec {
 /// 128 bytes of LDS address (a spill slot holds a dword per lane, 128 bytes
 /// for wave32 and 256 for wave64), the first 8 KiB.
 pub const SPILL_SLOTS: u32 = 64;
+
+/// Dwords of scratch memory per lane (`T::scratch_var`). A wave's scratch is private to each
+/// lane, so a private array is exact while the program stays within it; the program's real
+/// size (COMPUTE_TMPRING_SIZE) is not in the spec. Compilers spill and keep local arrays
+/// there: hundreds of bytes per lane is usual.
+pub const SCRATCH_DWORDS: u32 = 1024;
 
 /// Entries of an image table bound as one array of sampled images
 /// (`ResKind::ImageTable`); later entries are not reachable.
@@ -1304,6 +1320,10 @@ pub(crate) struct T<'a> {
     pub bindings: Vec<Binding>,
     pub next_binding: u32,
     // stage interface
+    /// `Spec::ngg_mesh`: the private inputs the mesh stage fills (`mesh::NGG_IN`: the
+    /// subgroup's first vertex index, its input points, the instance), the primitive export
+    /// (private) and GS_ALLOC_REQ's M0 (workgroup), named for `mesh::ngg_to_mesh`.
+    pub ngg: Option<[Word; 3]>,
     pub out_pos: Option<Word>,
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
@@ -1341,6 +1361,8 @@ pub(crate) struct T<'a> {
     pub lds_dev: Option<LdsDevice>,
     /// Register spills of stages without LDS (`spill_var`).
     pub spill: Option<Word>,
+    /// Per-lane scratch memory (`scratch_var`).
+    pub scratch: Option<Word>,
     /// GDS storage buffer (when the program uses GDS instructions).
     pub gds: Option<Word>,
     /// The written-bit map binding (`Spec::write_marks`, programs with
@@ -1899,6 +1921,21 @@ impl<'a> T<'a> {
         let pt = self.b.type_pointer(None, StorageClass::Private, arr);
         let v = self.global_var(pt, StorageClass::Private);
         self.spill = Some(v);
+        v
+    }
+
+    /// Per-lane scratch memory of the SCRATCH instructions (`mem::scratch`): a private array
+    /// of [`SCRATCH_DWORDS`] dwords per invocation, and one more past them that accesses out
+    /// of range go to. Made at its first use.
+    pub fn scratch_var(&mut self) -> Word {
+        if let Some(v) = self.scratch {
+            return v;
+        }
+        let n = self.u(SCRATCH_DWORDS + 1);
+        let arr = self.b.type_array(self.t.u32, n);
+        let pt = self.b.type_pointer(None, StorageClass::Private, arr);
+        let v = self.global_var(pt, StorageClass::Private);
+        self.scratch = Some(v);
         v
     }
 
@@ -3145,7 +3182,7 @@ pub fn subgroup_appends(code: &[Inst], spec: &Spec) -> Result<Appends, &'static 
         return Err("not a compute program");
     }
     let wave64 = spec.wave64;
-    let u = crate::uniform::analyze(code);
+    let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec));
     let starts = block_starts(code);
     // Whether code[i..j] lies in one block.
     let one_block = |i: usize, j: usize| code[i + 1..=j].iter().all(|p| !starts.contains(&p.pc));
@@ -3452,7 +3489,83 @@ fn has_pc_ops(code: &[Inst]) -> bool {
     code.iter().any(crate::pcflow::is_pc_op)
 }
 
+impl Spec {
+    /// A wave64 compute stage with `local` workgroup size, two user SGPRs and no resources, every
+    /// option at its default.
+    pub fn compute(local: [u32; 3]) -> Spec {
+        Spec {
+            stage: Stage::Compute,
+            user_sgprs: 2,
+            user_base: 0,
+            code_base: 0x1000,
+            wave64: true,
+            ps_input_addr: 0,
+            ps_inputs: Vec::new(),
+            barycentric: false,
+            bary_gs: false,
+            mrt: [MrtSpec::default(); 8],
+            cs_local_size: local,
+            cs_rsrc2: 0,
+            resources: Vec::new(),
+            binding_base: 0,
+            probe: None,
+            dump: None,
+            force_dispatcher: false,
+            dispatcher_for_loops: false,
+            dom_nest: false,
+            reg_vars: true,
+            lane_guards: true,
+            mip_views: true,
+            lod_stats: false,
+            lod_lean: false,
+            early_tests: false,
+            early_ok: false,
+            per_lane: false,
+            lane_votes: false,
+            lockstep_off: false,
+            sg_waves: false,
+            sg_appends: false,
+            known_active: false,
+            hw_bounds: false,
+            base_instance_sgpr: None,
+            sgpr_pc: None,
+            addresses: false,
+            batched: false,
+            write_marks: false,
+            marks_untouched: false,
+            touch_test: false,
+            mark_twice: false,
+            touch_twice: false,
+            part_twice: false,
+            dep_loads: false,
+            marks_part: false,
+            marks_held: false,
+            sgpr_ubo: 0,
+            gpu_loads: 0,
+            gpu_res: 0,
+            pt_linear: false,
+            lds_device: false,
+            wave_sg64: false,
+            outlier: None,
+            pos_xform: 0,
+            ngg_mesh: false,
+        }
+    }
+}
+
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    // An NGG primitive shader making its own primitives: translated as a workgroup of
+    // `mesh::NGG_THREADS` threads, then made a mesh stage (`Spec::ngg_mesh`).
+    if spec.ngg_mesh && spec.stage == Stage::Vertex {
+        let mut s = spec.clone();
+        s.stage = Stage::Compute;
+        s.cs_local_size = [mesh::NGG_THREADS, 1, 1];
+        s.sgpr_pc = None;
+        s.base_instance_sgpr = None;
+        let mut out = translate(code, plan, &s)?;
+        out.spirv = mesh::ngg_to_mesh(&out.spirv)?;
+        return Ok(out);
+    }
     if !subgroup_votes_on() {
         return translate_with(code, plan, spec, false);
     }
@@ -3666,6 +3779,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         sampler_ty,
         bindings: Vec::new(),
         next_binding: 0,
+        ngg: None,
         out_pos: None,
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
@@ -3685,6 +3799,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         lds: None,
         lds_dev: None,
         spill: None,
+        scratch: None,
         gds: None,
         marks: None,
         lane_id: None,
@@ -3692,7 +3807,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         xchg: None,
         xchg_first: None,
         xchg_ctr: None,
-        uniformity: crate::uniform::analyze(code),
+        uniformity: crate::uniform::analyze_with(code, wave_dependent_sgprs(&spec)),
         lockstep: false,
         fmt_table: None,
         rt_word3: None,
@@ -4706,6 +4821,14 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
 /// holds alike left out: outside lockstep a wave64 reads only its 32-lane
 /// subgroup there, and other lanes' values from invocations that may be
 /// elsewhere (such single waves run in lockstep).
+/// SGPRs a program starts with that differ between the waves of its workgroup: an NGG
+/// subgroup's merged wave info (s3, its wave in [27:24]) when it runs as a mesh stage
+/// (`Spec::ngg_mesh`, `mem::ngg_inputs`). Each wave branches on it as one, the workgroup does not:
+/// a block behind such a branch takes no workgroup barrier.
+fn wave_dependent_sgprs(spec: &Spec) -> &'static [u16] {
+    if spec.ngg_mesh { &[3] } else { &[] }
+}
+
 pub fn divergent_lane_ops(code: &[Inst]) -> Vec<u32> {
     if code.is_empty() {
         return Vec::new();
@@ -6309,10 +6432,7 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
         Enc::Ds => mem::ds(tr, ins),
         Enc::Global => mem::global(tr, ins),
         Enc::Flat => mem::guest_global(tr, ins),
-        Enc::Scratch => {
-            tr.warn(format!("{:#x}: {} unsupported", ins.pc, ins.name().unwrap_or("flat/scratch")));
-            Ok(())
-        }
+        Enc::Scratch => mem::scratch(tr, ins),
     }
 }
 
@@ -6380,6 +6500,7 @@ impl Spec {
             wave_sg64,
             outlier,
             pos_xform,
+            ngg_mesh,
         } = self;
         let flags = [
             *wave64,
@@ -6484,6 +6605,9 @@ impl Spec {
         // (Only when set, after the rest: words written before it existed read the same.)
         if *pos_xform != 0 {
             w.push(format!("x{pos_xform}"));
+        }
+        if *ngg_mesh {
+            w.push("n".into());
         }
         w.join(" ")
     }
@@ -6629,12 +6753,16 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        let pos_xform = match t.next() {
-            Some(x) => x.strip_prefix('x')?.parse().ok()?,
-            None => 0,
-        };
-        if t.next().is_some() {
-            return None;
+        // (Optional tokens: x<pos_xform>, n (ngg_mesh).)
+        let (mut pos_xform, mut ngg_mesh) = (0, false);
+        for x in t {
+            if let Some(v) = x.strip_prefix('x') {
+                pos_xform = v.parse().ok()?;
+            } else if x == "n" {
+                ngg_mesh = true;
+            } else {
+                return None;
+            }
         }
         Some(Spec {
             stage,
@@ -6691,6 +6819,7 @@ impl Spec {
             wave_sg64: f(33),
             outlier,
             pos_xform,
+            ngg_mesh,
         })
     }
 }
@@ -6910,62 +7039,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn cs_spec(local: [u32; 3]) -> Spec {
-        Spec {
-            stage: Stage::Compute,
-            user_sgprs: 2,
-            user_base: 0,
-            code_base: 0x1000,
-            wave64: true,
-            ps_input_addr: 0,
-            ps_inputs: Vec::new(),
-            barycentric: false,
-            bary_gs: false,
-            mrt: [MrtSpec::default(); 8],
-            cs_local_size: local,
-            cs_rsrc2: 0,
-            resources: Vec::new(),
-            binding_base: 0,
-            probe: None,
-            dump: None,
-            force_dispatcher: false,
-            dispatcher_for_loops: false,
-            dom_nest: false,
-            reg_vars: true,
-            lane_guards: true,
-            mip_views: true,
-            lod_stats: false,
-            lod_lean: false,
-            early_tests: false,
-            early_ok: false,
-            per_lane: false,
-            lane_votes: false,
-            lockstep_off: false,
-            sg_waves: false,
-            sg_appends: false,
-            known_active: false,
-            hw_bounds: false,
-            base_instance_sgpr: None,
-            sgpr_pc: None,
-            addresses: false,
-            batched: false,
-            write_marks: false,
-            marks_untouched: false,
-            touch_test: false,
-            mark_twice: false,
-            touch_twice: false,
-            part_twice: false,
-            dep_loads: false,
-            marks_part: false,
-            marks_held: false,
-            sgpr_ubo: 0,
-            gpu_loads: 0,
-            gpu_res: 0,
-            pt_linear: false,
-            lds_device: false,
-            wave_sg64: false,
-            outlier: None,
-            pos_xform: 0,
-        }
+        Spec::compute(local)
     }
 
     /// The tile classification's append kernel (cs 0x10088ab000 of PPSA01341
@@ -7402,6 +7476,48 @@ pub(crate) mod tests {
         assert_eq!(ty.operands[1], rspirv::dr::Operand::Dim(spirv::Dim::DimCube));
         if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
             std::fs::write(std::path::Path::new(&dir).join("cube-mixed.spv"), out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        }
+    }
+
+    /// A16 / D16 samples (16-bit packed coordinates and results): translated, not left out
+    /// (Star Wars Galactic Racer's compute passes, 202 programs): one explicit-lod sample
+    /// each, the address halves unpacked from f16, the result packed back to halves.
+    #[test]
+    fn a16_d16_samples_translate() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        for name in ["image_sample_lz", "image_sample_l", "image_sample_d"] {
+            // <name> v[4:5], v[0:2], s[0:7], s[8:11] dmask 0xf dim 2D a16 d16;
+            // buffer_store_dwordx2 v[4:5], off, s[12:15].
+            let words = vec![
+                (0x3C << 26) | (op(MIMG, name) << 18) | (0xF << 8) | (1 << 3),
+                4 << 8 | 2 << 21 | 1 << 30 | 1 << 31,
+                (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx2") << 18),
+                4 << 8 | 3 << 16 | 0x80 << 24,
+                0xBF81_0000,
+            ];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+                ResKind::Sampler => ResSpec::Sampler,
+                _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let insts: Vec<_> = m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter())).collect();
+            assert_eq!(insts.iter().filter(|i| i.class.opcode == Op::ImageSampleExplicitLod).count(), 1, "{name}");
+            let ext = |n: u32| insts.iter().filter(|i| i.class.opcode == Op::ExtInst && i.operands.get(1) == Some(&rspirv::dr::Operand::LiteralExtInstInteger(n))).count();
+            assert!(ext(rspirv::spirv::GlslStd450Op::UnpackHalf2x16 as u32) > 0, "{name}: coordinates not unpacked from f16");
+            // f_to_half rounds in integer ops, one UMin (the clamp to infinity) per channel.
+            assert!(ext(rspirv::spirv::GlslStd450Op::UMin as u32) >= 4, "{name}: result not packed to f16");
+            if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("{name}-a16d16.spv")), out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            }
         }
     }
 
@@ -8361,7 +8477,8 @@ pub(crate) mod tests {
 
     /// 64-bit image atomics (umax dmask 0x3, swap, cmpswap dmask 0xF; a visibility buffer's
     /// depth-and-id max) with `image_int64_atomics`: an R64ui image, 64-bit texel pointers and
-    /// atomics, valid SPIR-V; without it, the 32-bit form as before.
+    /// atomics, loads and stores of 64-bit texels, valid SPIR-V; without it, the 32-bit form as
+    /// before.
     #[test]
     fn image_atomics_64bit_translate() {
         use crate::tables::*;
@@ -8371,9 +8488,14 @@ pub(crate) mod tests {
         words.extend(mimg(op(MIMG, "image_atomic_umax"), 3));
         words.extend(mimg(op(MIMG, "image_atomic_swap"), 3));
         words.extend(mimg(op(MIMG, "image_atomic_cmpswap"), 0xF));
+        // (A load and a store of the same image: its R64 texel as two dwords.)
+        words.extend(mimg(op(MIMG, "image_load"), 3));
+        words.extend(mimg(op(MIMG, "image_store"), 3));
         words.push(0xBF81_0000);
         let code = crate::decode_program(&words).unwrap();
         assert!(code[..3].iter().all(is_image_atomic64));
+        assert_eq!(code[3].name(), Some("image_load"));
+        assert_eq!(code[4].name(), Some("image_store"));
         let plan = crate::analysis::analyze(&code, 8, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;

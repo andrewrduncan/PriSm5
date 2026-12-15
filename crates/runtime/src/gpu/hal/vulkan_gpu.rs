@@ -554,6 +554,11 @@ impl GpuBackend for Vulkan {
     fn draw_indexed(cmd: vk::CommandBuffer, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
         unsafe { ctx().device.cmd_draw_indexed(cmd, indices, instances, first_index, vertex_offset, first_instance) };
     }
+    fn draw_mesh_tasks(cmd: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+        // (Through deferred recording like every other draw: the pipeline bound before it
+        // may still be in this thread's list, `vk::defer`.)
+        crate::gpu::vk::defer::draw_mesh_tasks(cmd, x, y, z);
+    }
     fn draw_indirect(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count: u32, stride: u32) {
         unsafe { ctx().device.cmd_draw_indirect(cmd, buf, offset, count, stride) };
     }
@@ -826,7 +831,8 @@ fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout
         }
         // (A wave64 pixel program that reads lanes across its wave: subgroups of 64, its waves,
         // where the device gives them, `Ctx::wave64_fragment`.)
-        let wave64: Vec<bool> = b.stages.iter().map(|st| c.wave64_fragment && st.kind == StageKind::Fragment && rdna::translate::asks_wave_subgroups(st.spirv)).collect();
+        // (A mesh stage is a compute translation (`Spec::ngg_mesh`): as compute, `Ctx::wave64_compute`.)
+        let wave64: Vec<bool> = b.stages.iter().map(|st| ((c.wave64_fragment && st.kind == StageKind::Fragment) || (c.wave64_compute && st.kind == StageKind::Mesh)) && rdna::translate::asks_wave_subgroups(st.spirv)).collect();
         {
             // (The first pipelines so made, named in the log.)
             static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -904,6 +910,9 @@ fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout
             vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
             vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
         ];
+        // (A mesh pipeline has no input assembly: its topology and restart are not dynamic state.)
+        let mesh = b.stages.iter().any(|st| st.kind == StageKind::Mesh);
+        let dyns: Vec<vk::DynamicState> = dyns.into_iter().filter(|d| !mesh || !matches!(*d, vk::DynamicState::PRIMITIVE_TOPOLOGY | vk::DynamicState::PRIMITIVE_RESTART_ENABLE)).collect();
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
         let vk_formats: Vec<vk::Format> = b.colors.iter().map(|&f| super::vulkan::format(f)).collect();
         let vk_depth = super::vulkan::format(b.depth);

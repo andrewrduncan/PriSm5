@@ -216,6 +216,8 @@ fn int_ops() -> Vec<Op> {
         op("v_ffbh_i32", Vop1, |a, _, _| ffbh_i(a)),
         op("v_cvt_f32_i32", Vop1, |a, _, _| fo(a as i32 as f32)),
         op("v_cvt_f32_u32", Vop1, |a, _, _| fo(a as f32)),
+        // f32 -> f16 rounded to nearest even (denormal halves kept, overflow infinite).
+        op("v_cvt_f16_f32", Vop1, |a, _, _| crate::emu::f32_to_half(f32::from_bits(a)) as u32),
         op("v_cvt_f32_ubyte0", Vop1, |a, _, _| ((a & 0xFF) as f32).to_bits()),
         op("v_cvt_f32_ubyte1", Vop1, |a, _, _| ((a >> 8 & 0xFF) as f32).to_bits()),
         op("v_cvt_f32_ubyte2", Vop1, |a, _, _| ((a >> 16 & 0xFF) as f32).to_bits()),
@@ -325,15 +327,15 @@ fn int_grid() -> Vec<u32> {
     vec![0, 1, 2, 3, 7, 24, 31, 32, 33, 0xFF, 0x100, 0xFFFF, 0x1_0000, 0x7F_FFFF, 0x80_0000, 0xFF_FFFF, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0xFFFF_FFFE, 0x1234_5678, 0x8765_4321, 0x5555_5555, 0xAAAA_AAAA, 0x3F80_0000, 0x0302_0100]
 }
 
-const LANES: u32 = 64;
+pub(super) const LANES: u32 = 64;
 
 /// Rounds that hold every (a, b) pair of an `n`-value grid.
-fn rounds(n: usize) -> usize {
+pub(super) fn rounds(n: usize) -> usize {
     (n * n).div_ceil(LANES as usize)
 }
 
 /// The grid's operands for round r, lane l: every (a, b) pair, c varying with both.
-fn operands(grid: &[u32], r: usize, l: usize) -> [u32; 3] {
+pub(super) fn operands(grid: &[u32], r: usize, l: usize) -> [u32; 3] {
     let n = grid.len();
     let i = r * LANES as usize + l;
     [grid[i % n], grid[(i / n) % n], grid[(i * 7 + i / n * 3 + 5) % n]]
@@ -388,7 +390,7 @@ fn family(name: &str, grid: &[u32], ops: &[Op], int: bool) -> Case {
             let slot = i * rr + r;
             a.sop1("s_mov_b32", 21, L((slot * lanes * 4) as u32));
             a.mubuf("buffer_store_dword", 5, 1, 4, S(21), 0, true, false);
-            slots.push(Slot { name: format!("{} round {r}", o.name), ulp: o.ulp, int: int || o.form == Form::Cmp, args: Some((r * 3 * lanes, o.form.arity())) });
+            slots.push(Slot { name: format!("{} round {r}", o.name), ulp: o.ulp, int: int || o.form == Form::Cmp, args: Some((r * 3 * lanes, o.form.arity())), ..Default::default() });
             expect.extend((0..lanes).map(|l| {
                 let [x, y, z] = operands(grid, r, l);
                 (o.model)(x, y, z)

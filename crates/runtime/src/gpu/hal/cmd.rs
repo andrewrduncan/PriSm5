@@ -200,6 +200,10 @@ impl Cmd {
         G::draw(self.0, vertices, instances, first_vertex, first_instance)
     }
     #[inline]
+    pub fn draw_mesh_tasks(self, x: u32, y: u32, z: u32) {
+        G::draw_mesh_tasks(self.0, x, y, z)
+    }
+    #[inline]
     pub fn draw_indexed(self, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
         G::draw_indexed(self.0, indices, instances, first_index, vertex_offset, first_instance)
     }

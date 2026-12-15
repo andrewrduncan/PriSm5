@@ -286,6 +286,13 @@ impl Cfg {
 }
 
 pub fn analyze(code: &[Inst]) -> Uniformity {
+    analyze_with(code, &[])
+}
+
+/// [`analyze`] with SGPRs `lane_sgprs` lane dependent at entry: inputs that differ between
+/// the waves of a workgroup (an NGG subgroup's merged wave info, `Spec::ngg_mesh`), so branches
+/// on them split the workgroup even though each wave takes them together.
+pub fn analyze_with(code: &[Inst], lane_sgprs: &[u16]) -> Uniformity {
     let mut block_of = HashMap::default();
     let mut divergent_branches = HashSet::default();
     if code.is_empty() {
@@ -304,7 +311,11 @@ pub fn analyze(code: &[Inst]) -> Uniformity {
     let succ = &cfg.succ;
     // Lane dependence at block ends (forward, union at joins).
     let mut entry: Vec<Option<Dep>> = vec![None; nb];
-    entry[0] = Some([false; 129]);
+    let mut start = [false; 129];
+    for &r in lane_sgprs {
+        start[r as usize] = true;
+    }
+    entry[0] = Some(start);
     let mut changed = true;
     while changed {
         changed = false;
@@ -412,4 +423,27 @@ pub fn analyze(code: &[Inst]) -> Uniformity {
     }
     let uniform = (0..nb).map(|b| entry[b].is_some() && !divergent[b]).collect();
     Uniformity { block_of, uniform, divergent_branches }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::asm::{Asm, Src::*};
+
+    /// A block behind a branch on an SGPR the waves of a workgroup hold differently (an NGG
+    /// subgroup's wave in s3) is not uniform: no workgroup barrier may be placed there.
+    #[test]
+    fn wave_dependent_sgprs_split_the_workgroup() {
+        let mut a = Asm::new();
+        a.sop2("s_and_b32", 8, S(3), L(0x0f00_0000)); // 0x00: the wave
+        a.sopc("s_cmp_lg_u32", I(0), S(8)); // 0x08
+        a.sopp("s_cbranch_scc1", 1); // 0x0c: waves past the first skip
+        a.sop1("s_mov_b32", 9, I(1)); // 0x10
+        a.end(); // 0x14
+        let code = crate::decode_program(&a.words()).unwrap();
+        assert!(super::analyze(&code).is_uniform(0x10));
+        let u = super::analyze_with(&code, &[3]);
+        assert!(!u.is_uniform(0x10));
+        assert!(u.divergent_branches.contains(&0x0c));
+        assert!(u.is_uniform(0x14));
+    }
 }

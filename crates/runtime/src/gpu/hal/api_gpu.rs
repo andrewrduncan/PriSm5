@@ -593,6 +593,10 @@ pub trait GpuBackend: super::Backend {
     fn draw_indexed_indirect(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, count: u32, stride: u32);
     fn draw_indirect_count(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, count_buf: Self::Buffer, count_offset: u64, max: u32, stride: u32);
     fn draw_indexed_indirect_count(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, count_buf: Self::Buffer, count_offset: u64, max: u32, stride: u32);
+    /// A mesh pipeline's draw: (x, y, z) workgroups (`Caps::mesh_shader`; others draw nothing).
+    fn draw_mesh_tasks(cmd: Self::Cmd, x: u32, y: u32, z: u32) {
+        let _ = (cmd, x, y, z);
+    }
 
     fn write_timestamp(cmd: Self::Cmd, pool: Self::QueryPool, index: u32);
 

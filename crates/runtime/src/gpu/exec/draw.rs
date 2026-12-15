@@ -508,6 +508,43 @@ pub struct DrawArgs {
 }
 
 
+/// `DS_MESH_DUMP` (diagnosis): every 64th mesh draw, the dumped invocations' registers so far
+/// (per lane: v0-v31, s0-s47) appended to mesh_dump.txt in the run's directory (up to 8 MiB);
+/// the buffer cleared. (Read as the draws are recorded: the dumps are of earlier draws.)
+fn mesh_dump_report(vs: u64) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n % 64 != 63 {
+        return;
+    }
+    let regs = super::debug_dump(true);
+    let stride = rdna::translate::DUMP_STRIDE as usize;
+    let mut out = format!("mesh draw {n} (vs {vs:#x}):\n");
+    let mut k = 0;
+    for (lane, r) in regs.chunks_exact(stride).take(rdna::translate::mesh::NGG_THREADS as usize).enumerate() {
+        if r[385] == 0 {
+            continue;
+        }
+        k += 1;
+        use std::fmt::Write as _;
+        let v: Vec<String> = r[..32].iter().map(|w| format!("{w:#x}")).collect();
+        let sg: Vec<String> = r[256..256 + 48].iter().map(|w| format!("{w:#x}")).collect();
+        let _ = writeln!(out, "{lane} ({} times) v0-31 {} | s0-47 {}", r[385], v.join(" "), sg.join(" "));
+    }
+    if k == 0 {
+        return;
+    }
+    if let Some(dir) = crate::run_dir() {
+        if std::fs::metadata(dir.join("mesh_dump.txt")).is_ok_and(|m| m.len() > 8 << 20) {
+            return;
+        }
+        use std::io::Write as _;
+        if let Ok(mut fl) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("mesh_dump.txt")) {
+            let _ = fl.write_all(out.as_bytes());
+        }
+    }
+}
+
 /// Vertex invocations (count x instances) from which a draw is logged as
 /// absurd (`Exec::note_huge_draw`).
 const HUGE_DRAW: u64 = 1 << 26;
@@ -1082,8 +1119,18 @@ pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> 
     let a2 = ctx_reg(cp, 0x28EC0 + 4 * n);
     let a3 = ctx_reg(cp, 0x28EE0 + 4 * n);
     let view = r(0xC);
-    // DCC (INFO.DCC_ENABLE): fast clears write only its metadata.
-    let meta = if info & (1 << 28) != 0 { ((r(0x34) as u64) << 8) | ((ctx_reg(cp, 0x28EA0 + 4 * n) as u64 & 0xFF) << 40) } else { 0 };
+    // DCC (INFO.DCC_ENABLE): fast clears write only its metadata. Without DCC, FAST_CLEAR
+    // (INFO bit 13) keeps the clear in CMASK (CB_COLORn_CMASK): its tiles at 0 read as the
+    // clear colour, and titles read it themselves (Unreal's final copy of STAR WARS Galactic
+    // Racer writes only the 4x4 quads CMASK marks drawn).
+    let cmask_at = ((r(0x1C) as u64) << 8) | ((ctx_reg(cp, 0x28E60 + 4 * n) as u64 & 0xFF) << 40);
+    let (meta, cmask) = if info & (1 << 28) != 0 {
+        (((r(0x34) as u64) << 8) | ((ctx_reg(cp, 0x28EA0 + 4 * n) as u64 & 0xFF) << 40), false)
+    } else if info & (1 << 13) != 0 && cmask_at != 0 {
+        (cmask_at, true)
+    } else {
+        (0, false)
+    };
     Ok(Some(Surface {
         base,
         format,
@@ -1096,6 +1143,7 @@ pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> 
         slice: view & 0x1FFF,
         stencil_base: 0,
         meta,
+        cmask,
         clear: [r(0x2C), r(0x30)],
     }))
 }
@@ -1151,6 +1199,7 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
         // HTILE (Z_INFO.TILE_SURFACE_ENABLE); DB_DEPTH_CLEAR, DB_STENCIL_CLEAR (its [7:0]) with
         // STENCIL_INFO.TILE_STENCIL_DISABLE in bit 31: the HTILE layout (`images::htile_clears`).
         meta: if zinfo & (1 << 29) != 0 { ((ctx_reg(cp, 0x28014) as u64) << 8) | ((ctx_reg(cp, 0x28078) as u64 & 0xFF) << 40) } else { 0 },
+        cmask: false,
         clear: [ctx_reg(cp, 0x2802C), (ctx_reg(cp, 0x28028) & 0xFF) | (sinfo >> 29 & 1) << 31],
     })
 }
@@ -1647,6 +1696,8 @@ type StageTr<'a> = (&'a super::super::shaders::Translated, u64);
 /// Graphics pipelines made with `gs::bary_tess`'s stages (`Ctx::bary_tess`): drawn as
 /// three-point patches (`PATCH_LIST`, set at each draw over the dynamic topology).
 pub static TESS_PIPELINES: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+/// Graphics pipelines made with a mesh stage (`Spec::ngg_mesh`): a mesh draw checks it has one.
+pub static MESH_PIPELINES: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
 /// Draws of tessellation pipelines whose primitives are not a triangle list (strips, fans,
 /// restart): drawn as patches anyway, their triangles regrouped wrong.
 pub static TESS_NON_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2202,7 +2253,13 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         ps.map_or(0, |p| p.0.out.in_mask & !vs.0.out.param_mask & !batch)
     } else { 0 };
     let vs_spirv = vs.0.spirv();
-    let linked_vs = link_vertex_outputs(&vs_spirv, missing)?;
+    // An NGG primitive shader making its own primitives: a mesh stage (`Spec::ngg_mesh`), its
+    // outputs as translated (no generated stages).
+    let mesh = vs.0.spec.ngg_mesh;
+    if mesh && (key.rect_gs.is_some() || bary_gs_of(key, vs, ps).is_some()) {
+        return Err(format!("mesh stage vs {:#x} with a generated geometry stage (rect list or per-vertex values) is not supported", vs.1));
+    }
+    let linked_vs = if mesh { std::borrow::Cow::Borrowed(&vs_spirv[..]) } else { link_vertex_outputs(&vs_spirv, missing)? };
     // The stage programs: the vertex stage, a generated geometry stage (rect lists, or per-vertex
     // values through a geometry or tessellation stages), the pixel stage.
     let mut generated: Vec<(hal::StageKind, Vec<u32>, String)> = Vec::new();
@@ -2223,19 +2280,32 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     let tess = c.bary_tess && key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_some();
     // (The fragment stage's module: inflated once here when its translation keeps it packed.)
     let ps_spirv = ps.map(|p| p.0.spirv());
-    let mut stages = vec![hal::GfxStage { kind: hal::StageKind::Vertex, spirv: &linked_vs, name: format!("vs {:#x}", vs.1) }];
+    let mut stages = vec![hal::GfxStage { kind: if mesh { hal::StageKind::Mesh } else { hal::StageKind::Vertex }, spirv: &linked_vs, name: format!("vs {:#x}", vs.1) }];
     stages.extend(generated.iter().map(|(k, code, name)| hal::GfxStage { kind: *k, spirv: code, name: name.clone() }));
     if let (Some(p), Some(code)) = (ps, &ps_spirv) {
         stages.push(hal::GfxStage { kind: hal::StageKind::Fragment, spirv: code, name: format!("ps {:#x}", p.1) });
     }
     let mut bindings: Vec<hal::BindingDesc> = Vec::new();
-    for (tr, st) in [(Some(vs.0), hal::ShaderStages::VERTEX), (ps.map(|p| p.0), hal::ShaderStages::FRAGMENT)] {
+    let geo_stage = if mesh { hal::ShaderStages::MESH } else { hal::ShaderStages::VERTEX };
+    for (tr, st) in [(Some(vs.0), geo_stage), (ps.map(|p| p.0), hal::ShaderStages::FRAGMENT)] {
         let Some(tr) = tr else { continue };
         bindings.extend(super::descriptor_bindings(&tr.out).map(|b| hal::BindingDesc { binding: b.binding, kind: descriptor_type(b.kind), count: super::binding_count(b.kind), stages: st }));
     }
     // (The SGPR data offsets of both stages, 8 bytes, when either reads them: the push constant range passed to the backend.)
     let pc = [hal::PushRange { stages: hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, offset: 0, size: 8 }];
-    let push_constants: &[hal::PushRange] = if vs.0.out.sgpr_pc.is_some() || ps.is_some_and(|p| p.0.out.sgpr_pc.is_some()) { &pc } else { &[] };
+    // (A mesh stage's draw words, `rdna::translate::mesh::NGG_PUSH_OFFSET`, and the pixel stage's
+    // SGPR data offset when it reads one.)
+    let mesh_pc = [
+        hal::PushRange { stages: hal::ShaderStages::MESH, offset: rdna::translate::mesh::NGG_PUSH_OFFSET, size: rdna::translate::mesh::NGG_PUSH_BYTES },
+        hal::PushRange { stages: hal::ShaderStages::FRAGMENT, offset: 0, size: 8 },
+    ];
+    let push_constants: &[hal::PushRange] = if mesh {
+        if ps.is_some_and(|p| p.0.out.sgpr_pc.is_some()) { &mesh_pc } else { &mesh_pc[..1] }
+    } else if vs.0.out.sgpr_pc.is_some() || ps.is_some_and(|p| p.0.out.sgpr_pc.is_some()) {
+        &pc
+    } else {
+        &[]
+    };
     let n = key.colors.iter().rposition(|&f| f != hal::Format::UNDEFINED.as_raw()).map(|i| i + 1).unwrap_or(0);
     let formats: Vec<hal::Format> = key.colors[..n].iter().map(|&f| hal::Format::from_raw(f)).collect();
     let blend: Vec<hal::BlendState> = (0..n)
@@ -2295,6 +2365,9 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     }
     if tess {
         TESS_PIPELINES.lock().insert(hal::AsRaw::as_raw(b.pipeline));
+    }
+    if mesh {
+        MESH_PIPELINES.lock().insert(hal::AsRaw::as_raw(b.pipeline));
     }
     Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push })
 }
@@ -3130,6 +3203,11 @@ impl Exec {
             None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Vertex, cp.packet_addr(), cp, memo_extra), || prep_vs(cp))?,
             None => prep_vs(cp)?,
         };
+        // A mesh stage (`Spec::ngg_mesh`) takes point lists drawn without indices; other draws
+        // of the program prepare it as a vertex stage.
+        if vs.tr.spec.ngg_mesh && (prim != 1 || a.index.is_some()) {
+            vs = shaders::without_mesh(|| prep_vs(cp))?;
+        }
         if let Some(slot) = base_slot {
             if shaders::uses_user_word(&vs, slot) {
                 shaders::note_cpu_args_program(vs.addr);
@@ -3490,6 +3568,8 @@ impl Exec {
                 let mut colors: [Option<Target>; MAX_RT] = [None; MAX_RT];
                 // Each colour target's metadata and clear words as bound now (`claim_meta`).
                 let mut color_metas: [(u64, [u32; 2]); MAX_RT] = [(0, [0; 2]); MAX_RT];
+                // CMASK targets: (metadata, width, height).
+                let mut color_cmasks: [(u64, u32, u32); MAX_RT] = [(0, 0, 0); MAX_RT];
                 let mut blend = [0u32; MAX_RT];
                 let mut masks = [0u8; MAX_RT];
                 if cb_mode == 1 {
@@ -3527,6 +3607,9 @@ impl Exec {
                         }
                         colors[i as usize] = Some(t);
                         color_metas[i as usize] = (s.meta, s.clear);
+                        if s.cmask {
+                            color_cmasks[i as usize] = (s.meta, s.width, s.height);
+                        }
                         blend[i as usize] = reg(0x28780 + 4 * i);
                         masks[i as usize] = images::cb_host_mask(reg(0x28C60 + 0x3C * i + 0x10), m as u8, blend[i as usize]);
                     }
@@ -3822,6 +3905,9 @@ impl Exec {
                         return Err(super::STOPPED.into());
                     }
                 }
+                // After its fast clears: a CMASK target's metadata marks every quad drawn (the
+                // image holds the clear colour itself, `record_fast_clears`).
+                self.expand_cmasks(&color_cmasks);
                 if let (Some(t0), Some(t1), Some(t2)) = (hz_t, hz_t1, hz_t2) {
                     let h = &super::HAZARD_STEPS[kind];
                     h[0].fetch_add(1, Ordering::Relaxed);
@@ -4378,6 +4464,42 @@ impl Exec {
                 let ps_ring = if sgpr_rings[1] == hal::Buffer::default() { sgpr_rings[0] } else { sgpr_rings[1] };
                 self.draw_run_open(cmd, layout, a, base_vertex, index, [sgpr_rings[0], ps_ring], sgpr_at, appendable, gpu_run)?;
             } else {
+            if vs.tr.spec.ngg_mesh && !MESH_PIPELINES.lock().contains(&hal::AsRaw::as_raw(pipeline)) {
+                // (Checked: a mesh draw on a pipeline without the mesh stage crashed the driver.)
+                static SEEN: AtomicU64 = AtomicU64::new(0);
+                if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::warn!("gpu[{}]: mesh stage vs {:#x} drawn with pipeline {:#x}, not one made with its mesh stage (draw skipped)", self.name, vs.addr, hal::AsRaw::as_raw(pipeline));
+                }
+            } else if vs.tr.spec.ngg_mesh {
+                static NOTED: AtomicU64 = AtomicU64::new(0);
+                if NOTED.fetch_add(1, Ordering::Relaxed) < 6 {
+                    crate::info!("gpu[{}]: mesh draw vs {:#x}: {} points x{} in groups of {}", self.name, vs.addr, a.count, a.instances, cp.reg(Space::Uc, 0x25B) & 0x1FF);
+                }
+                // The console's subgroups of GE_CNTL.PRIM_GRP_SIZE points (`mesh::ngg_to_mesh`).
+                let group = (cp.reg(Space::Uc, 0x25B) & 0x1FF).max(1);
+                // DS_MESH_MODE (diagnosis): 1 leaves the program out, 2 its outputs, 3 culls its primitives, 4 shrinks
+                // them 64 times about the centre.
+                static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+                let mode = match *MODE.get_or_init(|| std::env::var("DS_MESH_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) {
+                    1 => rdna::translate::mesh::NGG_SKIP_BODY,
+                    2 => rdna::translate::mesh::NGG_NO_OUTPUTS,
+                    3 => rdna::translate::mesh::NGG_CULL_ALL,
+                    4 => rdna::translate::mesh::NGG_SHRINK,
+                    _ => 0,
+                };
+                let words = [base_vertex as u32, a.count, a.first_instance, group | mode];
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::MESH, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
+                hal::Cmd::raw(cmd).draw_mesh_tasks(a.count.div_ceil(group), a.instances.max(1), 1);
+                if super::super::shaders::mesh_dump().is_some() {
+                    mesh_dump_report(vs.addr);
+                }
+                // DS_MESH_SYNC=1 (diagnosis): the GPU drained after each mesh draw.
+                static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *SYNC.get_or_init(|| std::env::var("DS_MESH_SYNC").ok().as_deref() == Some("1")) {
+                    self.end_rendering_then_barrier();
+                }
+            } else {
             match a.index {
                 Some((_, size)) if snap.is_some() => {
                     let (sbuf, soff, sbias) = snap.unwrap();
@@ -4401,6 +4523,7 @@ impl Exec {
                     hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance);
                 }
                 None => hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance),
+            }
             }
             }
             if timed {

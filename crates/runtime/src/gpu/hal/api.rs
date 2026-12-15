@@ -162,6 +162,8 @@ pub struct Caps {
     pub max_push_bindings: u32,
     /// Indirect draws with a GPU-written count.
     pub draw_indirect_count: bool,
+    /// Mesh stages (`draw_mesh_tasks`): NGG primitive shaders that make their own primitives.
+    pub mesh_shader: bool,
     /// Storage buffer binding offsets are multiples of this, bytes.
     pub min_storage_align: u64,
     /// Pipelines come back from stored binaries (VK_KHR_pipeline_binary).

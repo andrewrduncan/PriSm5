@@ -198,6 +198,14 @@ fn unsupported(tr: &mut T, ins: &Inst) {
 }
 
 fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+    // `Spec::ngg_mesh`: GS_ALLOC_REQ (message 9) gives the subgroup's vertex and primitive
+    // counts in M0 ([11:0], [22:12]); the mesh stage declares its output from them.
+    if name == "s_sendmsg" && ins.simm16() & 0xF == 9 {
+        if let Some([_, _, alloc]) = tr.ngg {
+            let m0 = tr.sreg(crate::OP_M0 as u32)?;
+            return ok(tr.b.store(alloc, m0, None, []));
+        }
+    }
     match name {
         "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sendmsg" | "s_sendmsghalt" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
         "s_barrier" => {
@@ -1752,11 +1760,93 @@ fn saturate_half_range(b: &mut rspirv::dr::Builder, glsl: Word, t: (Word, Word),
     e(b.select(f, None, sat, clamped, x))
 }
 
-/// f32 -> f16 bits in the low 16 bits (high bits zero).
+static NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The device converts f32 to f16 itself (Vulkan `shaderFloat16`): `f_to_half` uses OpFConvert
+/// (a few instructions) instead of rounding in integer ops (~35: 16 ms a 4K pass of an fp16
+/// heavy title shader, 2026-12-15). Set by the runtime before translating; `DS_TR_NATIVE_F16=0`
+/// keeps the integer path (A/B runs).
+pub fn set_native_f16(on: bool) {
+    let on = on && std::env::var("DS_TR_NATIVE_F16").ok().as_deref() != Some("0");
+    NATIVE_F16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn native_f16() -> bool {
+    NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// f32 -> f16 bits in the low 16 bits (high bits zero), rounded to nearest even as
+/// V_CVT_F16_F32 and every f16 ALU result are (f16 denormals kept, a finite value past
+/// 65520 infinity, NaN quiet with its top payload bits). Done in integer ops: GLSL's
+/// packHalf2x16 leaves the rounding open, and RADV rounds it toward zero (the fp16
+/// conformance cases on the rig, 2026-12-14: 1.0 came out 0x3bff), which biases every
+/// f16 result low.
 pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
-    let z = tr.f(0.0);
-    let vv = e(tr.b.composite_construct(tr.t.v2f, None, [x, z]))?;
-    tr.glsl1(tr.t.u32, GLOp::PackHalf2x16, vv)
+    if native_f16() {
+        // The device's own conversion (Float16): V_CVT_F16_F32, round to nearest even.
+        tr.b.capability(rspirv::spirv::Capability::Float16);
+        let h = tr.b.type_float(16, None);
+        let h2 = tr.b.type_vector(h, 2);
+        let v = e(tr.b.f_convert(h, None, x))?;
+        let z = tr.b.constant_bit32(h, 0);
+        let pair = e(tr.b.composite_construct(h2, None, [v, z]))?;
+        return e(tr.b.bitcast(tr.t.u32, None, pair));
+    }
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let bits = tr.to_u(x)?;
+    let (k16, k13, k23) = (tr.u(16), tr.u(13), tr.u(23));
+    let sign = e(tr.b.shift_right_logical(u, None, bits, k16))?;
+    let m8000 = tr.u(0x8000);
+    let sign = e(tr.b.bitwise_and(u, None, sign, m8000))?;
+    let mabs = tr.u(0x7FFF_FFFF);
+    let a = e(tr.b.bitwise_and(u, None, bits, mabs))?;
+    // Normal halves: rebias the exponent, round the 13 dropped bits to nearest even;
+    // past the range this reaches 0x7C00 or beyond, clamped to infinity.
+    let rebias = tr.u(0x3800_0000);
+    let n = e(tr.b.i_sub(u, None, a, rebias))?;
+    let one = tr.u(1);
+    let lsb = e(tr.b.shift_right_logical(u, None, a, k13))?;
+    let lsb = e(tr.b.bitwise_and(u, None, lsb, one))?;
+    let fff = tr.u(0xFFF);
+    let n = e(tr.b.i_add(u, None, n, fff))?;
+    let n = e(tr.b.i_add(u, None, n, lsb))?;
+    let n = e(tr.b.shift_right_logical(u, None, n, k13))?;
+    let inf = tr.u(0x7C00);
+    let n = tr.glsl2(u, GLOp::UMin, n, inf)?;
+    // Denormal halves (|x| < 2^-14): the 24-bit significand shifted down by 126 - exponent
+    // (14..25; 25 leaves nothing), rounded to nearest even.
+    let ex = e(tr.b.shift_right_logical(u, None, a, k23))?;
+    let k126 = tr.u(126);
+    let sh = e(tr.b.i_sub(u, None, k126, ex))?;
+    let (k14, k25) = (tr.u(14), tr.u(25));
+    let sh = tr.glsl3(u, GLOp::UClamp, sh, k14, k25)?;
+    let (mm, hid) = (tr.u(0x7F_FFFF), tr.u(0x80_0000));
+    let m = e(tr.b.bitwise_and(u, None, a, mm))?;
+    let m = e(tr.b.bitwise_or(u, None, m, hid))?;
+    let q = e(tr.b.shift_right_logical(u, None, m, sh))?;
+    let back = e(tr.b.shift_left_logical(u, None, q, sh))?;
+    let rem = e(tr.b.i_sub(u, None, m, back))?;
+    let sh1 = e(tr.b.i_sub(u, None, sh, one))?;
+    let half = e(tr.b.shift_left_logical(u, None, one, sh1))?;
+    let qodd = e(tr.b.bitwise_and(u, None, q, one))?;
+    let rem2 = e(tr.b.i_add(u, None, rem, qodd))?;
+    let up = e(tr.b.u_greater_than(bt, None, rem2, half))?;
+    let z = tr.u(0);
+    let inc = e(tr.b.select(u, None, up, one, z))?;
+    let d = e(tr.b.i_add(u, None, q, inc))?;
+    let min_normal = tr.u(0x3880_0000);
+    let small = e(tr.b.u_less_than(bt, None, a, min_normal))?;
+    let r = e(tr.b.select(u, None, small, d, n))?;
+    // NaN: quiet, top payload bits kept.
+    let finf = tr.u(0x7F80_0000);
+    let nan = e(tr.b.u_greater_than(bt, None, a, finf))?;
+    let pay = e(tr.b.shift_right_logical(u, None, a, k13))?;
+    let m3ff = tr.u(0x3FF);
+    let pay = e(tr.b.bitwise_and(u, None, pay, m3ff))?;
+    let q7e = tr.u(0x7E00);
+    let pay = e(tr.b.bitwise_or(u, None, pay, q7e))?;
+    let r = e(tr.b.select(u, None, nan, pay, r))?;
+    e(tr.b.bitwise_or(u, None, r, sign))
 }
 
 // ---------------------------------------------------------------------------

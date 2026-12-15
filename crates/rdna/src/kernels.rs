@@ -100,7 +100,10 @@ fn build_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
 
 /// The arguments of an indirect dispatch copied from binding 0 (dword `src`) to binding 1 (dword
 /// `dst`), zeroed when they are past what a dispatch can be: a count over 65,535 in y or z, or more
-/// than `max` workgroups in all (push constants `{src, dst, max, 0}`; one invocation). Guest
+/// than `max` workgroups in all (push constants `{src, dst, max, local}`; one invocation). `local`
+/// packs a workgroup's size (x | y << 11 | z << 22, each at least 1): arguments in threads
+/// (`COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS`) become workgroups first, rounded up; with
+/// workgroup counts, all three are 1. Guest
 /// memory showed the arguments absurd (pointers, a count in the billions) where the GPU was to
 /// read them: as read, one such dispatch keeps the queue busy past the driver's timeout and the
 /// device is lost (STAR WARS Galactic Racer's track load, 2026-12-14); zeroed, it runs nothing.
@@ -153,12 +156,26 @@ fn build_clamp() -> Result<Vec<u32>, rspirv::dr::Error> {
     let src = pcw(&mut b, c0)?;
     let dst = pcw(&mut b, c1)?;
     let max = pcw(&mut b, c2)?;
+    let c3 = c(&mut b, 3);
+    let local = pcw(&mut b, c3)?;
     let mut v = [0; 3];
     for (k, d) in v.iter_mut().enumerate() {
         let kk = c(&mut b, k as u32);
         let i = b.i_add(u32t, None, src, kk)?;
         let p = b.access_chain(p_u, None, bufs[0], [c0, i])?;
-        *d = b.load(u32t, None, p, None, [])?;
+        let w = b.load(u32t, None, p, None, [])?;
+        // (Threads to workgroups: w / l, plus one for a remainder; l of 0 taken as 1.)
+        let sh = c(&mut b, 11 * k as u32);
+        let m = c(&mut b, 0x7FF);
+        let l = b.shift_right_logical(u32t, None, local, sh)?;
+        let l = b.bitwise_and(u32t, None, l, m)?;
+        let l0 = b.i_equal(bool_, None, l, c0)?;
+        let l = b.select(u32t, None, l0, c1, l)?;
+        let q = b.u_div(u32t, None, w, l)?;
+        let r = b.u_mod(u32t, None, w, l)?;
+        let has = b.i_not_equal(bool_, None, r, c0)?;
+        let up = b.select(u32t, None, has, c1, c0)?;
+        *d = b.i_add(u32t, None, q, up)?;
     }
     let [x, y, z] = v;
     let by = b.u_greater_than(bool_, None, y, lim)?;
@@ -184,7 +201,6 @@ fn build_clamp() -> Result<Vec<u32>, rspirv::dr::Error> {
     }
     // The fourth dword: 1 where the arguments were zeroed (diagnosis).
     let flag = b.select(u32t, None, bad, c1, c0)?;
-    let c3 = c(&mut b, 3);
     let i = b.i_add(u32t, None, dst, c3)?;
     let p = b.access_chain(p_u, None, bufs[1], [c0, i])?;
     b.store(p, flag, None, [])?;

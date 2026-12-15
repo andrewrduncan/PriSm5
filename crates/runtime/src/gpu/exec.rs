@@ -120,6 +120,17 @@ fn sync_mode() -> bool {
     *ON.get_or_init(|| std::env::var("DS_GPU_SYNC").ok().as_deref() == Some("1"))
 }
 
+/// `DS_GPU_SYNC=<text>[:cs|:ind]` (diagnosis): sync mode only on queues whose name contains
+/// it, after dispatches the CP sized or those the GPU reads arguments for only.
+fn sync_mode_on(queue: &str, gpu_args: bool) -> bool {
+    static ON: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    sync_mode()
+        || ON.get_or_init(|| std::env::var("DS_GPU_SYNC").ok().filter(|v| v != "1" && v != "0" && !v.is_empty())).as_deref().is_some_and(|f| {
+            let (q, kind) = f.split_once(':').unwrap_or((f, ""));
+            queue.contains(q) && (kind.is_empty() || (kind == "ind") == gpu_args)
+        })
+}
+
 /// Compute shaders whose dispatches are completed on the GPU right after
 /// they are recorded (`tune sync_cs`), as the console runs them shortly
 /// after its command processor reaches them: the title rewrites their
@@ -7909,6 +7920,8 @@ fn indirect_clamp_mode() -> u8 {
 
 /// Clamped indirect dispatches: [recorded, of them over arguments guest memory showed absurd].
 pub static CLAMPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Clamped dispatches found zeroed (`Exec::clamp_indirect`, when their slot came round again).
+pub static CLAMP_ZEROED: AtomicU64 = AtomicU64::new(0);
 
 fn gather_pipe() -> Result<&'static MergePipe, String> {
     static PIPE: std::sync::OnceLock<Result<MergePipe, String>> = std::sync::OnceLock::new();
@@ -13428,8 +13441,10 @@ pub struct Exec {
     mm_cp: Vec<(u64, u64)>,
     /// Clamped indirect dispatch arguments (`clamp_indirect`): a device buffer of
     /// `CLAMP_SLOTS` 16-byte slots, used in turn.
-    clamp_args: Option<(hal::Buffer, hal::Memory)>,
+    clamp_args: Option<(hal::Buffer, hal::Memory, *mut u8)>,
     clamp_next: u32,
+    /// The program of each slot's last clamped dispatch (`clamp_indirect`'s zeroed report).
+    clamp_cs: Vec<u64>,
     /// Mirror mode: the placement in progress binds an unbounded pointer
     /// (statistics, `mm_place_line`).
     mm_unsized: bool,
@@ -15134,6 +15149,7 @@ impl Exec {
                 mm_cp: Vec::new(),
                 clamp_args: None,
                 clamp_next: 0,
+                clamp_cs: Vec::new(),
                 mm_unsized: false,
                 fe2_unsized: false,
                 eager_action: None,
@@ -17684,17 +17700,32 @@ impl Exec {
     /// `clamp_args` by `rdna::kernels::indirect_clamp`, zeroed there when no dispatch has them:
     /// the slot, for the dispatch to read. A dispatch whose arguments are wrong where the GPU
     /// reads them then runs nothing instead of holding the queue until the device is lost.
-    fn clamp_indirect(&mut self, buf: hal::Buffer, off: u64) -> Result<(hal::Buffer, u64), String> {
+    /// `local`: a workgroup's size when the arguments are in threads (USE_THREAD_DIMENSIONS).
+    fn clamp_indirect(&mut self, buf: hal::Buffer, off: u64, cs: u64, local: Option<[u32; 3]>) -> Result<(hal::Buffer, u64), String> {
         if off % 4 != 0 {
             return Ok((buf, off));
         }
         if self.clamp_args.is_none() {
-            let (b, m) = hal::device_buffer(CLAMP_SLOTS as u64 * 16, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT)?;
-            self.clamp_args = Some((b, m));
+            // (Host-visible: the CPU reads a slot's zeroed flag when the slot comes round again,
+            // its dispatch long complete.)
+            let (b, m, ptr) = hal::host_buffer(CLAMP_SLOTS as u64 * 16, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT)?;
+            unsafe { std::ptr::write_bytes(ptr, 0, CLAMP_SLOTS as usize * 16) };
+            self.clamp_args = Some((b, m, ptr));
+            self.clamp_cs = vec![0; CLAMP_SLOTS as usize];
         }
-        let (dst, _) = self.clamp_args.expect("made above");
+        let (dst, _, ptr) = self.clamp_args.expect("made above");
         let slot = self.clamp_next % CLAMP_SLOTS;
         self.clamp_next = self.clamp_next.wrapping_add(1);
+        // The slot's previous dispatch: zeroed or not (counted, the first ones named).
+        let flag = unsafe { std::ptr::read_volatile((ptr as *const u32).add(slot as usize * 4 + 3)) };
+        if flag == 1 {
+            unsafe { std::ptr::write_volatile((ptr as *mut u32).add(slot as usize * 4 + 3), 0) };
+            if CLAMP_ZEROED.fetch_add(1, Ordering::Relaxed) < 16 {
+                let w: Vec<u32> = (0..3).map(|k| unsafe { std::ptr::read_volatile((ptr as *const u32).add(slot as usize * 4 + k)) }).collect();
+                crate::info!("gpu[{}]: a clamped dispatch of cs {:#x} was zeroed on the GPU (its slot now {:?})", self.name, self.clamp_cs[slot as usize], w);
+            }
+        }
+        self.clamp_cs[slot as usize] = cs;
         let pipe = clamp_pipe()?;
         let align = hal::caps().min_storage_align.max(4);
         let base = off - off % align;
@@ -17711,7 +17742,8 @@ impl Exec {
         ];
         hal::write_set(set, &writes, &[]);
         hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, pipe.layout, set);
-        let pc: Vec<u8> = [src, slot * 4, CLAMP_MAX_GROUPS, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let [lx, ly, lz] = local.unwrap_or([1, 1, 1]).map(|l| l.clamp(1, 0x7FF));
+        let pc: Vec<u8> = [src, slot * 4, CLAMP_MAX_GROUPS, lx | ly << 11 | lz << 22].iter().flat_map(|x| x.to_le_bytes()).collect();
         hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc);
         hal::Cmd::raw(cmd).dispatch(1, 1, 1);
         global_barrier(cmd);
@@ -18118,6 +18150,26 @@ impl Exec {
     /// on the guest range's buffer), ordered like a dispatch (lazy barriers).
     /// False: a video-memory home covers part of it or it is not one mapping
     /// (the kernel runs instead).
+    /// Sets the CMASK of each colour target in `targets` ((metadata, width, height); 0: none)
+    /// to "every quad drawn" (all bits set) once after its last fast clear. The hardware sets
+    /// a quad's bits as the colour block writes it; images here hold the clear colour
+    /// themselves (`record_fast_clears`), so all of each image is its contents. Titles read
+    /// CMASK: Unreal's final copy to the display buffer writes only the quads it marks, and
+    /// with the clear's zeros left there it wrote nothing (the screen kept stale memory).
+    /// CMASK: 4 bits a 8x8 tile over the surface padded to 512x512-pixel blocks (81920 bytes
+    /// for 3840x2160, what that title's reader binds).
+    pub(crate) fn expand_cmasks(&mut self, targets: &[(u64, u32, u32)]) {
+        for &(meta, w, h) in targets {
+            if meta == 0 || !super::images::with(|im| im.cmask_to_expand(meta)) {
+                continue;
+            }
+            let len = (w.next_multiple_of(512) as u64 / 8) * (h.next_multiple_of(512) as u64 / 8) / 2;
+            if let Err(e) = self.fill_in_place(meta, len.next_multiple_of(4), u32::MAX) {
+                self.report(format!("images: CMASK {meta:#x} not marked drawn: {e}"));
+            }
+        }
+    }
+
     fn fill_in_place(&mut self, base: u64, len: u64, v: u32) -> Result<bool, String> {
         self.fill_in_place_parts(base, len, v, None)
     }
@@ -18519,6 +18571,18 @@ impl Exec {
                 }
             };
             let k = c.key;
+            // A clear of the whole surface replaces what buffer writes left in its memory: the
+            // hardware's cleared tiles read as the clear colour whatever the bytes are, and the
+            // eliminate pass stores it over them. The reload such writes asked for
+            // (`resolve_overwrites`, after this) would be read back after a GPU drain, detiled
+            // and stored over this clear (Star Wars Galactic Racer: three 4K targets a frame
+            // that alias a transient buffer, ~9 ms of GPU uploads a frame, 2026-12-15).
+            if run.is_none() {
+                if self.held {
+                    self.held_over.remove(&k);
+                }
+                super::images::with(|im| im.clear_supersedes_overwrite(&k));
+            }
             if super::images::trace_clears() {
                 crate::info!("trace clears: {:#x} ({:?} {}x{}) applied, metadata {:#x} = {v:#x}{} clear words {:08x?} layers {:#x} (for flip {}, [{}] before programs {:#x}/{:#x}; held {}, via {})", k.base, k.format, k.width, k.height, c.meta, if c.known.is_some() { " (from the fill)" } else { " (read)" }, c.clear, c.layers, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, self.sync_readers[0], self.sync_readers[1], self.held, CLEAR_VIA.with(|v| v.get()));
             }
@@ -18554,7 +18618,26 @@ impl Exec {
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
                 format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })
             } else {
-                match dcc_clear_color(v & 0xFF, k.format, c.clear) {
+                // CMASK (`Surface::cmask`): code 0 is the clear colour (CB_COLOR_CLEAR_WORD),
+                // all ones no clear; its target's CMASK is marked drawn again after this.
+                let cmask = super::images::with(|im| {
+                    let m = im.is_cmask(c.meta);
+                    if m {
+                        im.cmask_cleared(c.meta);
+                    }
+                    m
+                });
+                let code = match (cmask, v & 0xFF) {
+                    (true, 0x00) if c.clear == [0, 0] => 0x00,
+                    (true, 0x00) => 0x20,
+                    (true, 0xFF) => 0xFF,
+                    (true, x) => {
+                        self.report(format!("images: CMASK code {x:#x} of {:#x} not interpreted (no clear)", k.base));
+                        continue;
+                    }
+                    (false, x) => x,
+                };
+                match dcc_clear_color(code, k.format, c.clear) {
                     Ok(Some(color)) => {
                         self.begin();
                         if !self.recording {
@@ -20624,6 +20707,12 @@ impl Exec {
         self.deferred
     }
 
+    /// Stops a deferred executor's chunk at the packet being executed: the command processor
+    /// executes it again after the chunks before it (see `deferred`).
+    pub fn stop_chunk(&mut self, why: &'static str) {
+        self.stop(why);
+    }
+
     /// The graphics command processor goes on past a parallel run before
     /// collecting its chunks (`Cp::past_start`): held from here (its own
     /// slots; its batch before the run was submitted).
@@ -21876,7 +21965,39 @@ impl Exec {
                                             // (Read as zeros after every fallback: counted.)
                                             super::images::BINDINGS_FALLBACK[1].fetch_add(1, Ordering::Relaxed);
                                             let why = unmapped_reason(base, size);
-                                            self.report(format!("{:?} shader {:#x}: buffer {base:#x}+{size:#x} is not mapped GPU memory (bound as zeros): {why}", p.stage, p.addr));
+                                            // (The program and the resource's descriptor dwords as resolved: where a
+                                            // wrong descriptor came from. Programs saved with DS_CAPTURE_CODE=1.)
+                                            let saved = super::capture::save_program(p.addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default();
+                                            // (A descriptor read from a table a user-data pointer names: the table's
+                                            // address, CP writes near it, GPU work still writing it.)
+                                            let table = match found.tr.plan.resources[i].dwords.first() {
+                                                Some(rdna::analysis::Prov::Mem(rdna::analysis::Ptr::User(u), off)) => {
+                                                    let (u, off) = (*u as u32, *off as u64);
+                                                    let w = |k: u32| p.sgpr_data.get(k as usize).copied().unwrap_or(0) as u64;
+                                                    let t = w(u) | w(u + 1) << 32;
+                                                    let at = t + off;
+                                                    let r = [(at, 16u64)];
+                                                    // (Whether the entry changes after it was read: a writer the
+                                                    // read did not wait for. Re-read later from a helper thread.)
+                                                    if super::cp::guest_readable(at, 16) {
+                                                        static LATER: AtomicU64 = AtomicU64::new(0);
+                                                        if LATER.fetch_add(1, Ordering::Relaxed) < 64 {
+                                                            let was: [u32; 4] = std::array::from_fn(|k| unsafe { ((at + 4 * k as u64) as *const u32).read_volatile() });
+                                                            let (cs, q) = (p.addr, self.name.clone());
+                                                            let _ = std::thread::Builder::new().name("res-later".into()).spawn(move || {
+                                                                for ms in [20u64, 300] {
+                                                                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                                                                    let now: [u32; 4] = std::array::from_fn(|k| unsafe { ((at + 4 * k as u64) as *const u32).read_volatile() });
+                                                                    crate::info!("gpu[{q}]: cs {cs:#x} descriptor entry {at:#x}: read {was:08x?}, {ms} ms later {now:08x?}{}", if now == was { " (unchanged)" } else { " (CHANGED)" });
+                                                                }
+                                                            });
+                                                        }
+                                                    }
+                                                    format!("; table {t:#x} (entry {at:#x}): CP writes near [{}], GPU work pending over it: {}, front end 2's page: {}{}", super::replay::recent_writes_near(at, 16).join("; "), self.overlaps_pending(&r) || INFLIGHT.latest(&r).is_some(), super::fe2::page_state(at, 0), journal_for(at, 16))
+                                                }
+                                                _ => String::new(),
+                                            };
+                                            self.report(format!("{:?} shader {:#x}: buffer {base:#x}+{size:#x} (resource {i}: {:?}) is not mapped GPU memory (bound as zeros): {why}; its descriptor from {:?}{table}{saved}", p.stage, p.addr, res_i, found.tr.plan.resources[i].dwords));
                                         }
                                     }
                                 }
@@ -22361,7 +22482,7 @@ impl Exec {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 self.report(e);
             }
-        } else if sync_mode() || (!self.deferred && sync_cs(cs_addr(cp))) {
+        } else if sync_mode_on(&self.name, false) || (!self.deferred && sync_cs(cs_addr(cp))) {
             self.flush();
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 let cs = ((cp.reg(Space::Sh, 0x20C) as u64) | ((cp.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
@@ -23094,7 +23215,9 @@ impl Exec {
     /// the arguments still pending (the CPU read group counts no dispatch
     /// has: words the GPU has not written yet as far as guest memory shows).
     pub fn dispatch_gpu_indirect_as(&mut self, cp: &Cp, args: u64, initiator: u32, force: bool) -> bool {
-        if DEVICE_LOST.load(Ordering::Relaxed) || !super::tune::gpu_indirect() || initiator & (1 << 5) != 0 || verify::enabled() {
+        // (Sizes in threads, USE_THREAD_DIMENSIONS: made workgroups by `clamp_indirect`, so only
+        // while it is on.)
+        if DEVICE_LOST.load(Ordering::Relaxed) || !super::tune::gpu_indirect() || (initiator & (1 << 5) != 0 && indirect_clamp_mode() == 0) || verify::enabled() {
             return false;
         }
         if [0x204, 0x205, 0x206].iter().any(|&r| cp.reg(Space::Sh, r) != 0) {
@@ -23135,7 +23258,7 @@ impl Exec {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 self.report(e);
             }
-        } else if sync_mode() {
+        } else if sync_mode_on(&self.name, true) {
             self.flush();
         }
         true
@@ -24016,11 +24139,16 @@ impl Exec {
             (Some((buffer, off)), Some(a)) if indirect_clamp_mode() != 0 => {
                 let shown = super::cp::guest_readable(a, 12).then(|| unsafe { std::slice::from_raw_parts(a as *const u32, 3).to_vec() });
                 let absurd = shown.as_ref().is_none_or(|g| g[1] > 0xFFFF || g[2] > 0xFFFF || g.iter().map(|&x| x as u128).product::<u128>() > CLAMP_MAX_GROUPS as u128);
-                if absurd || indirect_clamp_mode() == 2 {
-                    if absurd && CLAMPED[1].fetch_add(1, Ordering::Relaxed) < 8 {
-                        crate::info!("gpu[{}]: cs {:#x}: indirect arguments at {a:#x} shown as {:?} in guest memory: clamped on the GPU (zeroed past {} groups)", self.name, p.addr, shown, CLAMP_MAX_GROUPS);
+                // Sizes in threads (USE_THREAD_DIMENSIONS): the clamp makes them workgroups.
+                let threads = (initiator & (1 << 5) != 0).then(|| [cp.reg(Space::Sh, 0x207) & 0xFFFF, cp.reg(Space::Sh, 0x208) & 0xFFFF, cp.reg(Space::Sh, 0x209) & 0xFFFF]);
+                if absurd || threads.is_some() || indirect_clamp_mode() == 2 {
+                    if absurd && CLAMPED[1].fetch_add(1, Ordering::Relaxed) < 40 {
+                        // (With the images over the arguments and the CP writes near them: their writer.)
+                        let imgs = super::images::with(|im| im.covering_report(a, 12));
+                        let cpw = super::replay::recent_writes_near(a, 12).join("; ");
+                        crate::info!("gpu[{}]: cs {:#x}: indirect arguments at {a:#x} shown as {:?} in guest memory: clamped on the GPU (zeroed past {} groups); images over them [{imgs}]; CP writes near [{cpw}]; front end 2's page: {}; written bindings over them (DS_WRITE_JOURNAL=1): [{}]", self.name, p.addr, shown, CLAMP_MAX_GROUPS, super::fe2::page_state(a, 0), journal_for(a, 12));
                     }
-                    Some(self.clamp_indirect(buffer, off)?)
+                    Some(self.clamp_indirect(buffer, off, p.addr, threads)?)
                 } else {
                     Some((buffer, off))
                 }
@@ -24520,11 +24648,14 @@ fn clear_pass_line() -> String {
 /// One status line for hang reports.
 pub fn status() -> String {
     format!(
-        "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own; {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused, {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
+        "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused, {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),
         SHADOW_ARGS.load(Ordering::Relaxed),
         INDIRECT_BARRIERS[0].load(Ordering::Relaxed),
+        CLAMPED[0].load(Ordering::Relaxed),
+        CLAMPED[1].load(Ordering::Relaxed),
+        CLAMP_ZEROED.load(Ordering::Relaxed),
         MERGED_PASS_BARRIERS.load(Ordering::Relaxed),
         FEEDBACK[0].load(Ordering::Relaxed),
         FEEDBACK[1].load(Ordering::Relaxed),

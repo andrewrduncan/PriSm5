@@ -191,8 +191,77 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 let v = tr.global_var(pt, StorageClass::Workgroup);
                 tr.lds = Some(v);
             }
+            if tr.spec.ngg_mesh {
+                ngg_inputs(tr, idx)?;
+            }
         }
     }
+    Ok(())
+}
+
+/// `Spec::ngg_mesh`: the registers the console's NGG subgroup starts with, from the inputs the
+/// mesh stage fills (`mesh::ngg_to_mesh`). Thread t of a subgroup of n input points (each its own
+/// primitive and vertex): s2 = GS_TG_INFO (n vertices in [20:12], n primitives in [30:22]), s3 =
+/// merged wave info (this wave's ES and GS threads in [7:0] and [15:8], the wave in [27:24], the
+/// subgroup's waves in [31:28]), v0 = the primitive's vertex (thread t's own: t), v2 = primitive
+/// id, v5 = vertex index, v8 = instance.
+fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
+    let u = tr.t.u32;
+    let n_in = tr.u(super::mesh::NGG_IN);
+    let arr = tr.b.type_array(u, n_in);
+    let p_arr = tr.b.type_pointer(None, StorageClass::Private, arr);
+    let p_u = tr.b.type_pointer(None, StorageClass::Private, u);
+    let p_wg = tr.b.type_pointer(None, StorageClass::Workgroup, u);
+    let inp = tr.global_var(p_arr, StorageClass::Private);
+    let prim = tr.global_var(p_u, StorageClass::Private);
+    let alloc = tr.global_var(p_wg, StorageClass::Workgroup);
+    tr.b.name(inp, super::mesh::NGG_IN_NAME);
+    tr.b.name(prim, super::mesh::NGG_PRIM_NAME);
+    tr.b.name(alloc, super::mesh::NGG_ALLOC_NAME);
+    tr.ngg = Some([inp, prim, alloc]);
+    let word = |tr: &mut T, k: u32| -> R<Word> {
+        let kk = tr.u(k);
+        let p = e(tr.b.access_chain(p_u, None, inp, [kk]))?;
+        e(tr.b.load(u, None, p, None, []))
+    };
+    let first = word(tr, 0)?;
+    let n = word(tr, 1)?;
+    let inst = word(tr, 2)?;
+    let w = if tr.spec.wave64 { 64 } else { 32 };
+    let waves = super::mesh::NGG_THREADS / w;
+    let kw_shift = tr.u(w.trailing_zeros());
+    let wave = e(tr.b.shift_right_logical(u, None, idx, kw_shift))?;
+    let kw = tr.u(w);
+    let wave_base = e(tr.b.i_mul(u, None, wave, kw))?;
+    // This wave's threads with a point: clamp(n - wave * w, 0, w).
+    let left = e(tr.b.i_sub(u, None, n, wave_base))?;
+    let past = e(tr.b.u_greater_than_equal(tr.t.bool_, None, wave_base, n))?;
+    let left = e(tr.b.ext_inst(u, None, tr.glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(left), Operand::IdRef(kw)]))?;
+    let z = tr.u(0);
+    let es = e(tr.b.select(u, None, past, z, left))?;
+    let k8 = tr.u(8);
+    let gs = e(tr.b.shift_left_logical(u, None, es, k8))?;
+    let k24 = tr.u(24);
+    let wv = e(tr.b.shift_left_logical(u, None, wave, k24))?;
+    let s3 = e(tr.b.bitwise_or(u, None, es, gs))?;
+    let s3 = e(tr.b.bitwise_or(u, None, s3, wv))?;
+    let nw = tr.u(waves << 28);
+    let s3 = e(tr.b.bitwise_or(u, None, s3, nw))?;
+    tr.set_sreg(3, s3)?;
+    let k12 = tr.u(12);
+    let k22 = tr.u(22);
+    let nv = e(tr.b.shift_left_logical(u, None, n, k12))?;
+    let np = e(tr.b.shift_left_logical(u, None, n, k22))?;
+    let s2 = e(tr.b.bitwise_or(u, None, nv, np))?;
+    tr.set_sreg(2, s2)?;
+    tr.set_vreg_raw(0, idx)?;
+    for k in [1, 3, 4, 6, 7] {
+        tr.set_vreg_raw(k, z)?;
+    }
+    tr.set_vreg_raw(2, idx)?;
+    let vid = e(tr.b.i_add(u, None, first, idx))?;
+    tr.set_vreg_raw(5, vid)?;
+    tr.set_vreg_raw(8, inst)?;
     Ok(())
 }
 
@@ -2303,6 +2372,134 @@ fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
     Ok(())
 }
 
+/// SCRATCH: each lane's own memory (`T::scratch_var`), addressed in bytes by the SGPR (SADDR)
+/// or else the VGPR, plus the signed offset. Accesses past [`super::SCRATCH_DWORDS`] read 0
+/// and write a dump dword. Dword accesses drop the address's low two bits, as the guest
+/// page table path does.
+pub fn scratch(tr: &mut T, ins: &Inst) -> R<()> {
+    let name = ins.name().unwrap_or("");
+    let kind = name.strip_prefix("scratch_").unwrap_or(name);
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let sa = ins.flat_saddr();
+    let base = if sa < crate::OP_NULL { tr.sreg(sa as u32)? } else { tr.vreg(ins.flat_addr() as u32)? };
+    let k = tr.u(ins.flat_offset() as u32);
+    let a = e(tr.b.i_add(u, None, base, k))?;
+    let arr = tr.scratch_var();
+    let (two, k3, k8) = (tr.u(2), tr.u(3), tr.u(8));
+    let d0 = e(tr.b.shift_right_logical(u, None, a, two))?;
+    let lowb = e(tr.b.bitwise_and(u, None, a, k3))?;
+    let shift = e(tr.b.i_mul(u, None, lowb, k8))?;
+    let pp = tr.b.type_pointer(None, StorageClass::Private, u);
+    let slot = |tr: &mut T, j: u32| -> R<(Word, Word)> {
+        let kj = tr.u(j);
+        let d = e(tr.b.i_add(u, None, d0, kj))?;
+        let cap = tr.u(super::SCRATCH_DWORDS);
+        let inr = e(tr.b.u_less_than(b, None, d, cap))?;
+        let i = e(tr.b.select(u, None, inr, d, cap))?;
+        Ok((e(tr.b.access_chain(pp, None, arr, [i]))?, inr))
+    };
+    let dwords = |k: &str| match k {
+        "dword" => Some(1),
+        "dwordx2" => Some(2),
+        "dwordx3" => Some(3),
+        "dwordx4" => Some(4),
+        _ => None,
+    };
+    let z = tr.u(0);
+    if let Some(k) = kind.strip_prefix("load_") {
+        let rdst = ins.vdst() as u32;
+        if let Some(n) = dwords(k) {
+            let mut vals = Vec::new();
+            for j in 0..n {
+                let (p, inr) = slot(tr, j)?;
+                let v = e(tr.b.load(u, None, p, None, []))?;
+                vals.push(e(tr.b.select(u, None, inr, v, z))?);
+            }
+            for (j, v) in vals.into_iter().enumerate() {
+                tr.set_vreg(rdst + j as u32, v)?;
+            }
+            return Ok(());
+        }
+        // ubyte / sbyte / ushort / sshort, and their D16 forms (into the low or high half of
+        // the VGPR, the other half kept; sbyte_d16 sign-extends to 16 bits).
+        let (width, signed, d16, hi) = match k {
+            "ubyte" => (8, false, false, false),
+            "sbyte" => (8, true, false, false),
+            "ushort" => (16, false, false, false),
+            "sshort" => (16, true, false, false),
+            "ubyte_d16" => (8, false, true, false),
+            "ubyte_d16_hi" => (8, false, true, true),
+            "sbyte_d16" => (8, true, true, false),
+            "sbyte_d16_hi" => (8, true, true, true),
+            "short_d16" => (16, false, true, false),
+            "short_d16_hi" => (16, false, true, true),
+            _ => {
+                tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
+                return Ok(());
+            }
+        };
+        let (p, inr) = slot(tr, 0)?;
+        let w = e(tr.b.load(u, None, p, None, []))?;
+        let w = e(tr.b.select(u, None, inr, w, z))?;
+        let wd = tr.u(width);
+        let v = if signed { e(tr.b.bit_field_s_extract(u, None, w, shift, wd))? } else { e(tr.b.bit_field_u_extract(u, None, w, shift, wd))? };
+        let v = if d16 {
+            let old = tr.vreg(rdst)?;
+            let (off, k16) = (tr.u(if hi { 16 } else { 0 }), tr.u(16));
+            e(tr.b.bit_field_insert(u, None, old, v, off, k16))?
+        } else {
+            v
+        };
+        return tr.set_vreg(rdst, v);
+    }
+    let vd = ins.flat_data() as u32;
+    let act = tr.active()?;
+    if let Some(k) = kind.strip_prefix("store_") {
+        if let Some(n) = dwords(k) {
+            let mut vals = Vec::new();
+            for j in 0..n {
+                vals.push(tr.store_vreg(vd + j)?);
+            }
+            let mut ptrs = Vec::new();
+            for j in 0..n {
+                ptrs.push(slot(tr, j)?.0);
+            }
+            return tr.guarded(act, &mut |tr| {
+                for (p, v) in ptrs.iter().zip(&vals) {
+                    ok(tr.b.store(*p, *v, None, []))?;
+                }
+                Ok(())
+            });
+        }
+        let (width, hi) = match k {
+            "byte" => (8, false),
+            "byte_d16_hi" => (8, true),
+            "short" => (16, false),
+            "short_d16_hi" => (16, true),
+            _ => {
+                tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
+                return Ok(());
+            }
+        };
+        let v = tr.store_vreg(vd)?;
+        let v = if hi {
+            let k16 = tr.u(16);
+            e(tr.b.shift_right_logical(u, None, v, k16))?
+        } else {
+            v
+        };
+        let (p, _) = slot(tr, 0)?;
+        let wd = tr.u(width);
+        return tr.guarded(act, &mut |tr| {
+            let w = e(tr.b.load(u, None, p, None, []))?;
+            let nw = e(tr.b.bit_field_insert(u, None, w, v, shift, wd))?;
+            ok(tr.b.store(p, nw, None, []))
+        });
+    }
+    tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
+    Ok(())
+}
+
 /// GLOBAL instructions with an SGPR base: the base is a bound resource.
 pub fn global(tr: &mut T, ins: &Inst) -> R<()> {
     // (glc loads: coherent across workgroups, `T::volatile_loads`.)
@@ -3262,9 +3459,9 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         tr.images.insert(ri, main);
         return result;
     }
-    // 16-bit addresses (A16) and data (D16): image_load / image_store only.
+    // 16-bit addresses (A16) and data (D16): loads, stores, samples and gathers.
     let (a16, d16) = (ins.mimg_a16(), ins.mimg_d16());
-    let packed_ok = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip");
+    let packed_ok = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip" | "image_get_lod") || name.starts_with("image_sample") || name.starts_with("image_gather4");
     if (a16 || d16) && !packed_ok {
         tr.warn(format!("{:#x}: {name} with a16/d16 unsupported", ins.pc));
         return Ok(());
@@ -3312,6 +3509,37 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     // Gathers return four texels (four VGPRs) of the component dmask selects.
     let out_mask = if name.starts_with("image_gather4") { 0xF } else { dmask };
     let write_result = |tr: &mut T, res: Word| -> R<()> {
+        if d16 {
+            // D16: the enabled components as 16-bit halves, two per VGPR (low half first):
+            // floats converted to f16, integers their low 16 bits.
+            let mut halves = Vec::new();
+            for c in 0..4 {
+                if out_mask & (1 << c) == 0 {
+                    continue;
+                }
+                let x = e(tr.b.composite_extract(comp_ty, None, res, [c]))?;
+                let h = match class {
+                    NumClass::Float => super::alu::f_to_half_sat(tr, x)?,
+                    _ => {
+                        let xu = tr.to_u(x)?;
+                        let m = tr.u(0xFFFF);
+                        e(tr.b.bitwise_and(u, None, xu, m))?
+                    }
+                };
+                halves.push(h);
+            }
+            for (k, pair) in halves.chunks(2).enumerate() {
+                let v = if pair.len() == 2 {
+                    let k16 = tr.u(16);
+                    let hi = e(tr.b.shift_left_logical(u, None, pair[1], k16))?;
+                    e(tr.b.bitwise_or(u, None, pair[0], hi))?
+                } else {
+                    pair[0]
+                };
+                tr.set_vreg(vd + k as u32, v)?;
+            }
+            return Ok(());
+        }
         let mut k = 0;
         for c in 0..4 {
             if out_mask & (1 << c) != 0 {
@@ -3340,7 +3568,29 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 } else {
                     image
                 };
-                e(tr.b.image_read(res_ty, None, img, coord, None, []))?
+                if tr.image64.contains(&ri) {
+                    // An image declared R64 for its 64-bit atomics (`image_atomic64_res`): the
+                    // texel read as one 64-bit value, its low and high dwords the first two
+                    // components (as the console returns a 64-bit texel).
+                    let w64 = tr.b.type_int(64, (class == NumClass::Sint) as u32);
+                    let v4w = tr.b.type_vector(w64, 4);
+                    let u64t = tr.b.type_int(64, 0);
+                    let t = e(tr.b.image_read(v4w, None, img, coord, None, []))?;
+                    let x = e(tr.b.composite_extract(w64, None, t, [0]))?;
+                    let x = if class == NumClass::Sint { e(tr.b.bitcast(u64t, None, x))? } else { x };
+                    let lo = e(tr.b.u_convert(u, None, x))?;
+                    let k32 = tr.b.constant_bit64(u64t, 32);
+                    let h = e(tr.b.shift_right_logical(u64t, None, x, k32))?;
+                    let hi = e(tr.b.u_convert(u, None, h))?;
+                    let z = tr.u(0);
+                    let mut cs = Vec::new();
+                    for v in [lo, hi, z, z] {
+                        cs.push(if class == NumClass::Sint { e(tr.b.bitcast(comp_ty, None, v))? } else { v });
+                    }
+                    e(tr.b.composite_construct(res_ty, None, cs))?
+                } else {
+                    e(tr.b.image_read(res_ty, None, img, coord, None, []))?
+                }
             } else if matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
                 // (Single-sampled on the host: level 0 for sample 0.)
                 let l = tr.i(0);
@@ -3441,7 +3691,24 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     NumClass::Uint => v,
                 });
             }
-            let texel = e(tr.b.composite_construct(res_ty, None, comps))?;
+            let texel = if tr.image64.contains(&ri) {
+                // (R64, `image_load`: the first two dwords the texel's low and high halves.)
+                let w64 = tr.b.type_int(64, (class == NumClass::Sint) as u32);
+                let v4w = tr.b.type_vector(w64, 4);
+                let u64t = tr.b.type_int(64, 0);
+                let lo = tr.to_u(comps[0])?;
+                let hi = tr.to_u(comps[1])?;
+                let l = e(tr.b.u_convert(u64t, None, lo))?;
+                let h = e(tr.b.u_convert(u64t, None, hi))?;
+                let k32 = tr.b.constant_bit64(u64t, 32);
+                let h = e(tr.b.shift_left_logical(u64t, None, h, k32))?;
+                let x = e(tr.b.bitwise_or(u64t, None, l, h))?;
+                let x = if class == NumClass::Sint { e(tr.b.bitcast(w64, None, x))? } else { x };
+                let z = tr.b.constant_bit64(w64, 0);
+                e(tr.b.composite_construct(v4w, None, [x, z, z, z]))?
+            } else {
+                e(tr.b.composite_construct(res_ty, None, comps))?
+            };
             let mut act = tr.active()?;
             if let Some(k) = in_range {
                 act = e(tr.b.logical_and(tr.t.bool_, None, act, k))?;
@@ -3913,9 +4180,26 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         tr.b.decorate(simg, Decoration::NonUniform, []);
     }
     let mut ad = Addr { ins, next: 0 };
+    // Offset, bias and depth comparison value: whole dwords, A16 or not.
     let offset = if has_o { Some(ad.take(tr)?) } else { None };
     let bias = if has_b { Some(ad.take(tr)?) } else { None };
     let zcmp = if has_c { Some(ad.take(tr)?) } else { None };
+    // A16: derivatives, coordinates and lod / clamp are f16 values packed two per
+    // address VGPR (low half first); the x and y derivative groups and the coordinate
+    // group each start at a VGPR. Read as the f32 bits they stand for.
+    let a16 = ins.mimg_a16();
+    let mut half = ad.next * 2;
+    let take_c = |tr: &mut T, ad: &mut Addr, half: &mut u32| -> R<Word> {
+        if !a16 {
+            return ad.take(tr);
+        }
+        let r = addr_vgpr(ins, *half / 2);
+        let hi = *half % 2 == 1;
+        *half += 1;
+        let raw = tr.vreg(r)?;
+        let x = super::alu::half_to_f(tr, raw, hi)?;
+        tr.to_u(x)
+    };
     let gdims = match idim {
         ImageDim::D1 | ImageDim::D1Array => 1,
         ImageDim::D3 => 3,
@@ -3925,12 +4209,18 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         let mut dx = Vec::new();
         let mut dy = Vec::new();
         for _ in 0..gdims {
-            let v = ad.take(tr)?;
+            let v = take_c(tr, &mut ad, &mut half)?;
             dx.push(tr.to_f(v)?);
         }
+        if a16 {
+            half = half.next_multiple_of(2);
+        }
         for _ in 0..gdims {
-            let v = ad.take(tr)?;
+            let v = take_c(tr, &mut ad, &mut half)?;
             dy.push(tr.to_f(v)?);
+        }
+        if a16 {
+            half = half.next_multiple_of(2);
         }
         Some((dx, dy))
     } else {
@@ -3938,10 +4228,10 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     };
     let mut cs = Vec::new();
     for _ in 0..coord_count(idim) {
-        let v = ad.take(tr)?;
+        let v = take_c(tr, &mut ad, &mut half)?;
         cs.push(tr.to_f(v)?);
     }
-    let lod_or_clamp = if has_l || has_cl { Some(ad.take(tr)?) } else { None };
+    let lod_or_clamp = if has_l || has_cl { Some(take_c(tr, &mut ad, &mut half)?) } else { None };
     let cube = matches!(rdim, ImageDim::Cube | ImageDim::CubeArray);
     let coord = if cube {
         if idim != ImageDim::Cube {
@@ -4392,6 +4682,13 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             if en & 0xE != 0 {
                 tr.warn("mrtz stencil/sample-mask export ignored".into());
             }
+        }
+        // `Spec::ngg_mesh`: the primitive (vertex indices in [8:0], [18:10], [28:20], bit 31
+        // null), kept for the mesh stage's output.
+        20 if tr.ngg.is_some() => {
+            let prim = tr.ngg.unwrap()[1];
+            let v = vals[0];
+            tr.guarded(act, &mut |tr| ok(tr.b.store(prim, v, None, [])))?;
         }
         9 | 20 => {} // null; NGG primitive export
         12 => {

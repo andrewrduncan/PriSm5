@@ -153,6 +153,17 @@ impl Asm {
         self.push(&[w0, w1], srcs);
     }
 
+    /// Packed math (VOP3P): `opsel` / `opsel_hi` pick each source's half for the low / high
+    /// result (bit i: source i; set = high half), `neg_lo` / `neg_hi` negate them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vop3p(&mut self, name: &str, dst: u16, srcs: &[Src], opsel: u32, opsel_hi: u32, neg_lo: u32, neg_hi: u32) {
+        let op = opcode(tables::VOP3P, name) as u32;
+        let c = |i: usize| srcs.get(i).map_or(0, |s| s.code().0 as u32);
+        let w0 = 0xCC00_0000 | op << 16 | (opsel_hi >> 2 & 1) << 14 | (opsel & 7) << 11 | (neg_hi & 7) << 8 | dst as u32 & 0xFF;
+        let w1 = (neg_lo & 7) << 29 | (opsel_hi & 3) << 27 | c(2) << 18 | c(1) << 9 | c(0);
+        self.push(&[w0, w1], srcs);
+    }
+
     /// LDS / GDS instruction (`offset`: offset1:offset0).
     pub fn ds(&mut self, name: &str, vdst: u16, addr: u16, data0: u16, data1: u16, offset: u16) {
         let op = opcode(tables::DS, name) as u32;
@@ -166,6 +177,15 @@ impl Asm {
         let op = opcode(tables::MUBUF, name) as u32;
         self.w.push(0xE000_0000 | op << 18 | (idxen as u32) << 13 | (offen as u32) << 12 | (offset as u32 & 0xFFF));
         self.w.push((soffset.code().0 as u32) << 24 | ((srsrc / 4) as u32) << 16 | (vdata as u32) << 8 | vaddr as u32);
+    }
+
+    /// SCRATCH access at the lane's byte address `vaddr` + `offset`, or `saddr` + `offset`
+    /// when an SGPR is given (`vaddr` then unused).
+    pub fn scratch(&mut self, name: &str, vdst: u16, vaddr: u16, data: u16, saddr: Option<u16>, offset: i16) {
+        let op = opcode(tables::SCRATCH, name) as u32;
+        self.w.push(0xDC00_0000 | op << 18 | 1 << 14 | (offset as u32 & 0xFFF));
+        let sa = saddr.unwrap_or(crate::OP_NULL) as u32;
+        self.w.push((vdst as u32) << 24 | sa << 16 | (data as u32) << 8 | vaddr as u32);
     }
 
     /// Typed buffer access with unified format `format`.

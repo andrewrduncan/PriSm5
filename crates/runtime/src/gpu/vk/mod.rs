@@ -116,6 +116,10 @@ pub struct Ctx {
     /// drawIndirectCount enabled: batched draws grow after recording
     /// (`exec::draw` draw runs).
     pub draw_indirect_count: bool,
+    /// VK_EXT_mesh_shader (mesh stages without task stages): NGG primitive shaders that make
+    /// their own primitives run as mesh stages (`rdna::translate::Spec::ngg_mesh`).
+    /// DS_MESH=0: off.
+    pub mesh: Option<ash::ext::mesh_shader::Device>,
     /// sparseBinding and sparseResidencyBuffer enabled (`DS_RESIDENT=1`:
     /// the residency mirror, `gpu::resident`).
     pub sparse_buffers: bool,
@@ -794,6 +798,24 @@ fn init_inner() -> Result<(), String> {
         if img64 {
             dexts.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr());
         }
+        // Mesh stages (NGG primitive shaders that make their own primitives: Nanite's raster).
+        let has_mesh = std::env::var("DS_MESH").ok().as_deref() != Some("0")
+            && instance
+                .enumerate_device_extension_properties(pdev)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::mesh_shader::NAME);
+        let mut mesh_supported = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        if has_mesh {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh_supported);
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let mesh_on = has_mesh && mesh_supported.mesh_shader != 0;
+        let mut mesh_f = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(mesh_on);
+        if mesh_on {
+            dexts.push(ash::ext::mesh_shader::NAME.as_ptr());
+        }
+        crate::info!("mesh stages (NGG primitive shaders making their own primitives): {mesh_on}");
         rdna::translate::set_image_int64_atomics(img64);
         crate::info!("64-bit image atomics: {img64}");
         // Without robustBufferAccess2 (MoltenVK: Metal has no buffer robustness) a write past a
@@ -1137,6 +1159,8 @@ fn init_inner() -> Result<(), String> {
             .storage_buffer8_bit_access(f12_supported.storage_buffer8_bit_access != 0)
             .uniform_and_storage_buffer8_bit_access(f12_supported.uniform_and_storage_buffer8_bit_access != 0)
             .shader_int8(f12_supported.shader_int8 != 0);
+        // 16-bit float results convert on the device (`rdna::translate::set_native_f16`).
+        rdna::translate::set_native_f16(f12_supported.shader_float16 != 0);
         // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
         // library makes one at its start (the validation layer reported the feature missing,
         // 2026-11-11).
@@ -1296,6 +1320,9 @@ fn init_inner() -> Result<(), String> {
         if img64 {
             dci = dci.push_next(&mut img64_f);
         }
+        if mesh_on {
+            dci = dci.push_next(&mut mesh_f);
+        }
         if has_pw {
             dci = dci.push_next(&mut pid_f).push_next(&mut pw_f);
         }
@@ -1447,6 +1474,7 @@ fn init_inner() -> Result<(), String> {
             device_addresses,
             robust2_null: r2_supported.robust_buffer_access2 != 0 && r2_supported.null_descriptor != 0,
             draw_indirect_count,
+            mesh: mesh_on.then(|| ash::ext::mesh_shader::Device::new(&instance, &device)),
             sparse_buffers,
             draw_parameters: draw_parameters && first_instance,
             families,

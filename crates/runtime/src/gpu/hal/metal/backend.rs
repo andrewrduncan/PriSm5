@@ -541,6 +541,7 @@ impl Backend for Metal {
             // (The backend emulates the count with a kernel; left off while bring-up runs the
             // plain paths.)
             draw_indirect_count: false,
+            mesh_shader: false,
             min_storage_align: 64,
             pipeline_binaries: false,
             min_uniform_align: 256,

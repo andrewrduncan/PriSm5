@@ -938,6 +938,11 @@ fn run_gfx(i: usize, keep_ok: bool) {
     let t = std::time::Instant::now();
     let made = (|| -> Result<Option<bool>, String> {
         let v = &r.vs_seen;
+        // (A primitive shader making its own primitives is a mesh stage, `Spec::ngg_mesh`, made
+        // at its first draw: its key needs the draw's GS registers.)
+        if crate::gpu::hal::caps().mesh_shader && code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i))) {
+            return Ok(None);
+        }
         let Some(vs_spec) = super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform) else { return Ok(None) };
         let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
         let ps_spec = |p: &StageSeen, measure: bool| super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.resources.clone(), measure);

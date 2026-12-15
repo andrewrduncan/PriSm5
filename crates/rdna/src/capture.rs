@@ -118,7 +118,11 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
     let gpu_chains = std::env::var_os("RDNA_GPU_CHAINS").is_some() && std::env::var_os("RDNA_ADDRESSES").is_some();
     let spec = Spec {
         probe: None,
-        dump: None,
+        // (`RDNA_DUMP=<pc hex>:<workgroup>`: the register dump, `Spec::dump`; diagnosis.)
+        dump: std::env::var("RDNA_DUMP").ok().and_then(|v| {
+            let (pc, g) = v.split_once(':')?;
+            Some((u32::from_str_radix(pc.trim_start_matches("0x"), 16).ok()?, [g.parse::<u64>().ok()? as u32, 0, 0]))
+        }),
         force_dispatcher: false,
         dispatcher_for_loops: false,
         // RDNA_DOM_NEST=1: blocks nested in their dominators' regions.
@@ -174,6 +178,9 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         wave_sg64: false,
         outlier: None,
         pos_xform: 0,
+        // (A primitive shader making its own primitives: a mesh stage, as the runtime does
+        // with mesh shading; RDNA_NGG_MESH=0 leaves it a vertex stage.)
+        ngg_mesh: u.stage == Stage::Vertex && std::env::var("RDNA_NGG_MESH").ok().as_deref() != Some("0") && crate::translate::mesh::makes_primitives(&insts),
         stage: u.stage,
         user_sgprs: users,
         user_base,
@@ -185,7 +192,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         ps_inputs: Vec::new(),
         mrt,
         cs_local_size: u.threads,
-        cs_rsrc2: u.rsrc2,
+        cs_rsrc2: if u.stage == Stage::Vertex { crate::translate::mesh::ngg_rsrc2(u.rsrc2) } else { u.rsrc2 },
         resources,
         binding_base: 0,
     };

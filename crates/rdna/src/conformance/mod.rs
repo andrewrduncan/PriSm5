@@ -12,9 +12,11 @@
 //!
 //! - `cases`: hand-written cases, one behaviour each.
 //! - `valu`: per-instruction cases generated from reference models over edge-value grids.
+//! - `valu16`: the same for f16 and 16-bit integer instructions (op_sel, packed math).
 
 mod cases;
 pub mod valu;
+pub mod valu16;
 
 use crate::emu::{Env, Group, Launch};
 
@@ -49,6 +51,9 @@ pub struct Slot {
     pub ulp: u32,
     /// Integers: no NaN leniency.
     pub int: bool,
+    /// Two f16 halves (a 16-bit result sits in the low one, the high one zero): each half
+    /// matches on its own, as f16 (any NaN for a NaN, `ulp` f16 units).
+    pub half: bool,
     /// A generated case's operands: (the first operand's dword in the input for lane 0, count);
     /// operand k of lane l is at `first + k * lanes + l`.
     pub args: Option<(usize, usize)>,
@@ -83,6 +88,7 @@ pub fn raw_buffer(base: u64, bytes: u32) -> [u32; 4] {
 pub fn cases() -> Vec<Case> {
     let mut v = cases::all();
     v.extend(valu::cases());
+    v.extend(valu16::cases());
     v
 }
 
@@ -147,6 +153,16 @@ pub fn matches(slot: &Slot, want: u32, got: u32) -> bool {
     if want == got || slot.int {
         return want == got;
     }
+    if slot.half {
+        return [0, 16].iter().all(|&sh| {
+            let (w, g) = ((want >> sh) & 0xFFFF, (got >> sh) & 0xFFFF);
+            let nan = |h: u32| h & 0x7C00 == 0x7C00 && h & 0x3FF != 0;
+            if nan(w) || nan(g) {
+                return nan(w) && nan(g);
+            }
+            w == g || (w >> 15 == g >> 15 && w.abs_diff(g) <= slot.ulp)
+        });
+    }
     let (w, g) = (f32::from_bits(want), f32::from_bits(got));
     if w.is_nan() || g.is_nan() {
         return w.is_nan() && g.is_nan();
@@ -208,12 +224,16 @@ pub fn summary(case: &Case, got: &[u32]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// The interpreter matches every case it can run. Cases with instructions it does not
+    /// emulate (the 16-bit families: it has no f16) are listed, not failed: the GPU path
+    /// (`prism5 --conformance`) checks them against the same reference models.
     #[test]
     fn interpreter_conforms() {
         let mut failures = Vec::new();
         for c in super::cases() {
             match super::run_emu(&c) {
                 Ok(o) => failures.extend(super::summary(&c, &o)),
+                Err(e) if e.contains("not emulated") => println!("{}: skipped ({e})", c.name),
                 Err(e) => failures.push(format!("{}: {e}", c.name)),
             }
         }

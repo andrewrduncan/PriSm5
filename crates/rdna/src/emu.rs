@@ -124,6 +124,9 @@ pub struct Group<'a, E: Env> {
     /// with M0's allocation (`gds_address`), as the translator does.
     pub gds: Vec<u8>,
     waves: Vec<Wave>,
+    /// Each lane's scratch memory (SCRATCH instructions), by (wave, lane): the translator's
+    /// `translate::SCRATCH_DWORDS` dwords, zero at the start.
+    scratch: HashMap<(usize, usize), Vec<u32>>,
     lanes: usize,
     launch: Launch,
     /// Executed instructions (all waves), for limits and statistics.
@@ -196,7 +199,8 @@ pub(crate) fn f32_to_half(x: f32) -> u16 {
     let e = ((b >> 23) & 0xFF) as i32;
     let m = b & 0x7F_FFFF;
     if e == 0xFF {
-        return s | 0x7C00 | if m != 0 { 0x200 } else { 0 };
+        // NaN: quiet, the payload's top bits kept.
+        return s | 0x7C00 | if m != 0 { 0x200 | (m >> 13) as u16 } else { 0 };
     }
     let e2 = e - 127 + 15;
     if e2 >= 31 {
@@ -448,7 +452,7 @@ impl<'a, E: Env> Group<'a, E> {
             waves.push(wave);
         }
         let lds = vec![0u8; launch.lds_bytes.max(4) as usize];
-        Group { code, gds: vec![0; crate::translate::GDS_BYTES as usize], index, env, lds, waves, lanes, launch, steps: 0, trace: None }
+        Group { code, gds: vec![0; crate::translate::GDS_BYTES as usize], index, env, lds, waves, scratch: HashMap::default(), lanes, launch, steps: 0, trace: None }
     }
 
     /// Runs the group to completion (or until `max_steps` instructions).
@@ -565,6 +569,7 @@ impl<'a, E: Env> Group<'a, E> {
             Enc::Ds => self.ds(w, &ins, name)?,
             Enc::Mubuf | Enc::Mtbuf => self.buffer(w, &ins, name)?,
             Enc::Global => self.global(w, &ins, name)?,
+            Enc::Scratch => self.scratch(w, &ins, name)?,
             Enc::Mimg => self.image(w, &ins, name)?,
             _ => return Err(format!("{:#x}: {name} ({:?}) not emulated", ins.pc, ins.enc)),
         }
@@ -2186,6 +2191,91 @@ impl<'a, E: Env> Group<'a, E> {
                     bytes.extend_from_slice(&self.waves[w].v[data + k][l].to_le_bytes());
                 }
                 self.env.write(a, &bytes);
+            } else {
+                return Err(format!("{:#x}: {name} not emulated", ins.pc));
+            }
+        }
+        Ok(())
+    }
+
+    /// SCRATCH, as the translator models it (`translate::mem::scratch`): byte address SADDR
+    /// (else the VGPR) plus the offset into the lane's own dwords; dword accesses drop the low
+    /// two bits; past `SCRATCH_DWORDS` loads read 0 and stores are dropped.
+    fn scratch(&mut self, w: usize, ins: &Inst, name: &str) -> R<()> {
+        let n_dw = crate::translate::SCRATCH_DWORDS as usize;
+        let exec = self.waves[w].exec();
+        let kind = name.strip_prefix("scratch_").unwrap_or(name);
+        let sa = ins.flat_saddr() as usize;
+        let (vd, data) = (ins.vdst() as usize, ins.flat_data() as usize);
+        for l in 0..self.lanes {
+            if exec >> l & 1 == 0 {
+                continue;
+            }
+            let wv = &self.waves[w];
+            let base = if sa < crate::OP_NULL as usize { wv.s[sa] } else { wv.v[ins.flat_addr() as usize][l] };
+            let a = base.wrapping_add(ins.flat_offset() as u32);
+            let (d0, sh) = ((a >> 2) as usize, (a & 3) * 8);
+            let mem = self.scratch.entry((w, l)).or_insert_with(|| vec![0; n_dw]);
+            let get = |mem: &Vec<u32>, d: usize| mem.get(d).copied().unwrap_or(0);
+            let nd = match kind.rsplit('_').next().unwrap_or("") {
+                "dword" => 1,
+                "dwordx2" => 2,
+                "dwordx3" => 3,
+                "dwordx4" => 4,
+                _ => 0,
+            };
+            let wv = &mut self.waves[w];
+            if let Some(k) = kind.strip_prefix("load_") {
+                if nd > 0 {
+                    for j in 0..nd {
+                        wv.v[vd + j][l] = get(mem, d0 + j);
+                    }
+                    continue;
+                }
+                let (width, signed, d16, hi) = match k {
+                    "ubyte" => (8, false, false, false),
+                    "sbyte" => (8, true, false, false),
+                    "ushort" => (16, false, false, false),
+                    "sshort" => (16, true, false, false),
+                    "ubyte_d16" => (8, false, true, false),
+                    "ubyte_d16_hi" => (8, false, true, true),
+                    "sbyte_d16" => (8, true, true, false),
+                    "sbyte_d16_hi" => (8, true, true, true),
+                    "short_d16" => (16, false, true, false),
+                    "short_d16_hi" => (16, false, true, true),
+                    _ => return Err(format!("{:#x}: {name} not emulated", ins.pc)),
+                };
+                // (BitFieldExtract past bit 31 is undefined in SPIR-V; the translator's
+                // addresses are byte-aligned for the size here, as the hardware requires.)
+                let raw = get(mem, d0) >> sh & ((1u64 << width) - 1) as u32;
+                let v = if signed { ((raw << (32 - width)) as i32 >> (32 - width)) as u32 } else { raw };
+                wv.v[vd][l] = if d16 {
+                    let old = wv.v[vd][l];
+                    if hi { (old & 0xFFFF) | (v << 16) } else { (old & 0xFFFF_0000) | (v & 0xFFFF) }
+                } else {
+                    v
+                };
+            } else if let Some(k) = kind.strip_prefix("store_") {
+                if nd > 0 {
+                    for j in 0..nd {
+                        if let Some(x) = mem.get_mut(d0 + j) {
+                            *x = wv.v[data + j][l];
+                        }
+                    }
+                    continue;
+                }
+                let (width, hi) = match k {
+                    "byte" => (8, false),
+                    "byte_d16_hi" => (8, true),
+                    "short" => (16, false),
+                    "short_d16_hi" => (16, true),
+                    _ => return Err(format!("{:#x}: {name} not emulated", ins.pc)),
+                };
+                let v = if hi { wv.v[data][l] >> 16 } else { wv.v[data][l] };
+                let m = (((1u64 << width) - 1) as u32) << sh;
+                if let Some(x) = mem.get_mut(d0) {
+                    *x = (*x & !m) | (v << sh & m);
+                }
             } else {
                 return Err(format!("{:#x}: {name} not emulated", ins.pc));
             }

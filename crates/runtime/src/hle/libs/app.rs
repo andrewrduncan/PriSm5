@@ -346,7 +346,8 @@ sysv! {
         *progress.add(1) = n as u64;
         0
     }
-    /// The chunks installed: every defined one (all are local).
+    /// The chunks installed: every defined one (all are local). (Star Wars Galactic Racer
+    /// waits on its photosensitivity notice while this list is empty, 2026-12-15.)
     fn scePlayGoGetInstallChunkId(handle: i32, out: *mut u16, n: u32, entries: *mut u32) -> i32 {
         scePlayGoGetChunkId(handle, out, n, entries)
     }

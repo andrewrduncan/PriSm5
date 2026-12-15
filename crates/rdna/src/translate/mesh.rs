@@ -500,6 +500,383 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
     Ok(b.module().assemble())
 }
 
+/// Threads of an NGG subgroup run as a mesh workgroup (`Spec::ngg_mesh`): the console's largest
+/// subgroup, and as many vertices and primitives as a subgroup can export.
+pub const NGG_THREADS: u32 = 256;
+/// Words of the private inputs (`ngg_in`): the subgroup's first vertex index, its input points,
+/// the instance.
+pub const NGG_IN: u32 = 3;
+pub const NGG_IN_NAME: &str = "ngg_in";
+pub const NGG_PRIM_NAME: &str = "ngg_prim";
+pub const NGG_ALLOC_NAME: &str = "ngg_alloc";
+/// Byte offset of the draw's push constants for an NGG mesh stage: [first vertex, input points,
+/// first instance, input points per subgroup] (after the SGPR data offsets, `sgpr_pc_offset`).
+pub const NGG_PUSH_OFFSET: u32 = 16;
+/// Diagnosis bits of the fourth push word: the program left out, its outputs left out.
+pub const NGG_SKIP_BODY: u32 = 1 << 31;
+pub const NGG_NO_OUTPUTS: u32 = 1 << 30;
+pub const NGG_CULL_ALL: u32 = 1 << 29;
+pub const NGG_SHRINK: u32 = 1 << 28;
+pub const NGG_PUSH_BYTES: u32 = 16;
+
+/// Whether an NGG program makes its own primitives: it asks for its subgroup's output
+/// (GS_ALLOC_REQ, s_sendmsg 9) and exports primitives ([`ngg_to_mesh`]).
+pub fn makes_primitives(code: &[crate::Inst]) -> bool {
+    code.iter().any(|i| i.name() == Some("s_sendmsg") && i.simm16() & 0xF == 9) && code.iter().any(|i| i.enc == crate::Enc::Exp && i.exp_target() == 20)
+}
+
+/// The compute RSRC2 LDS field (`Spec::cs_rsrc2`) of an NGG program's SPI_SHADER_PGM_RSRC2_GS
+/// (LDS_SIZE in [26:19], 128-dword units as compute's [23:15]).
+pub fn ngg_rsrc2(gs_rsrc2: u32) -> u32 {
+    ((gs_rsrc2 >> 19) & 0xFF) << 15
+}
+
+/// The mesh stage for an NGG primitive shader translated as a compute stage of [`NGG_THREADS`]
+/// threads with `Spec::ngg_mesh`. Workgroup (x, y) is subgroup x of instance y; the draw pushes
+/// its first vertex, point count, first instance and points per subgroup (GE_CNTL.PRIM_GRP_SIZE,
+/// [`NGG_PUSH_OFFSET`]).
+///
+/// The program's own code runs unchanged as a function: before it, the new entry fills its
+/// inputs (`ngg_in`), clears the primitive export to a null primitive and GS_ALLOC_REQ's word;
+/// after it (all threads, past a barrier) the subgroup's counts from GS_ALLOC_REQ declare the
+/// mesh output and thread t writes vertex t (its position and parameter exports, kept in private
+/// variables) and primitive t (its primitive export: indices in [8:0], [18:10], [28:20], bit 31
+/// null), as the console's exports do.
+pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
+    let mut m = dr::load_words(words).map_err(|e| format!("ngg mesh: parse: {e}"))?;
+    if m.entry_points.len() != 1 {
+        return Err(format!("ngg mesh: {} entry points", m.entry_points.len()));
+    }
+    let ep = m.entry_points.remove(0);
+    if ep.operands.first() != Some(&Operand::ExecutionModel(ExecutionModel::GLCompute)) {
+        return Err("ngg mesh: not a compute translation".into());
+    }
+    let body_fn = ep.operands[1].unwrap_id_ref();
+    let keep_modes: Vec<dr::Instruction> = m
+        .execution_modes
+        .drain(..)
+        .filter(|i| i.operands[0].unwrap_id_ref() == body_fn && !matches!(i.operands[1], Operand::ExecutionMode(ExecutionMode::LocalSize | ExecutionMode::LocalSizeId)))
+        .collect();
+    let named = |m: &dr::Module, n: &str| m.debug_names.iter().find(|i| i.class.opcode == Op::Name && i.operands[1] == Operand::LiteralString(n.into())).map(|i| i.operands[0].unwrap_id_ref());
+    let (Some(ngg_in), Some(ngg_prim), Some(ngg_alloc)) = (named(&m, NGG_IN_NAME), named(&m, NGG_PRIM_NAME), named(&m, NGG_ALLOC_NAME)) else {
+        return Err("ngg mesh: the translation has no NGG inputs".into());
+    };
+    let deco = |m: &dr::Module, id: u32, d: Decoration| -> Option<Vec<Operand>> {
+        m.annotations.iter().find(|a| a.class.opcode == Op::Decorate && a.operands[0].unwrap_id_ref() == id && a.operands[1] == Operand::Decoration(d)).map(|a| a.operands[2..].to_vec())
+    };
+    // The outputs (position, parameters) and the built-in inputs already declared.
+    let mut vars: Vec<Var> = Vec::new();
+    let mut local_index = None;
+    let mut group_id = None;
+    for v in m.types_global_values.iter().filter(|i| i.class.opcode == Op::Variable) {
+        let id = v.result_id.unwrap();
+        let sc = v.operands[0].unwrap_storage_class();
+        if sc == StorageClass::PushConstant {
+            return Err("ngg mesh: the translation has push constants".into());
+        }
+        let builtin = deco(&m, id, Decoration::BuiltIn).map(|b| b[0].clone());
+        if sc == StorageClass::Input {
+            match builtin {
+                Some(Operand::BuiltIn(BuiltIn::LocalInvocationIndex)) => local_index = Some(id),
+                Some(Operand::BuiltIn(BuiltIn::WorkgroupId)) => group_id = Some(id),
+                _ => {}
+            }
+            continue;
+        }
+        if sc != StorageClass::Output {
+            continue;
+        }
+        let ptr = v.result_type.unwrap();
+        let pointee = m.types_global_values.iter().find(|i| i.result_id == Some(ptr)).map(|p| p.operands[1].unwrap_id_ref()).ok_or("ngg mesh: variable without pointer type")?;
+        let kind = match builtin {
+            Some(Operand::BuiltIn(BuiltIn::Position)) => Kind::Position,
+            Some(o) => return Err(format!("ngg mesh: output built-in {o:?} not supported")),
+            None => match deco(&m, id, Decoration::Location) {
+                Some(l) => Kind::Location(l[0].unwrap_literal_bit32()),
+                None => return Err(format!("ngg mesh: output %{id} has neither a built-in nor a location")),
+            },
+        };
+        let flat = deco(&m, id, Decoration::Flat).is_some();
+        let noperspective = deco(&m, id, Decoration::NoPerspective).is_some();
+        vars.push(Var { id, pointee, kind, flat, noperspective });
+    }
+    for i in m.types_global_values.iter_mut() {
+        if matches!(i.class.opcode, Op::TypePointer | Op::Variable) && i.operands[0] == Operand::StorageClass(StorageClass::Output) {
+            i.operands[0] = Operand::StorageClass(StorageClass::Private);
+        }
+    }
+    let ids: Vec<u32> = vars.iter().map(|v| v.id).collect();
+    m.annotations.retain(|a| {
+        let target = a.operands.first().map(|o| o.unwrap_id_ref());
+        !(a.class.opcode == Op::Decorate && target.is_some_and(|t| ids.contains(&t)) && matches!(a.operands[1], Operand::Decoration(Decoration::BuiltIn | Decoration::Location | Decoration::Invariant | Decoration::Flat | Decoration::NoPerspective | Decoration::Component)))
+    });
+    for n in m.debug_names.iter_mut() {
+        if n.class.opcode == Op::Name && n.operands[0] == Operand::IdRef(body_fn) {
+            n.operands[1] = Operand::LiteralString("ngg_main".into());
+        }
+    }
+    if let Some(h) = m.header.as_mut() {
+        let (maj, min) = h.version();
+        if (maj, min) < (1, 4) {
+            h.set_version(1, 4);
+        }
+    }
+
+    let mut b = Builder::new_from_module(m);
+    b.capability(Capability::MeshShadingEXT);
+    b.extension("SPV_EXT_mesh_shader");
+    let n = NGG_THREADS;
+    let void = b.type_void();
+    let boolt = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let uv3 = b.type_vector(u32t, 3);
+    let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
+    let (k0, k1, k2) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2));
+    let kn = c(&mut b, n);
+    let fresh_array = |b: &mut Builder, elem: u32, len: u32| {
+        let id = b.id();
+        b.type_array_id(Some(id), elem, len)
+    };
+    let global = |b: &mut Builder, ty: u32, sc: StorageClass| -> u32 {
+        let p = b.type_pointer(None, sc, ty);
+        let id = b.id();
+        b.module_mut().types_global_values.push(dr::Instruction::new(Op::Variable, Some(p), Some(id), vec![Operand::StorageClass(sc)]));
+        id
+    };
+    let local_index = match local_index {
+        Some(v) => v,
+        None => {
+            let v = global(&mut b, u32t, StorageClass::Input);
+            b.decorate(v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationIndex)]);
+            v
+        }
+    };
+    let group_id = match group_id {
+        Some(v) => v,
+        None => {
+            let v = global(&mut b, uv3, StorageClass::Input);
+            b.decorate(v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
+            v
+        }
+    };
+    // The draw's push constants.
+    let push_block = {
+        let id = b.id();
+        let s = b.type_struct_id(Some(id), [u32t, u32t, u32t, u32t]);
+        b.decorate(s, Decoration::Block, []);
+        for k in 0..4 {
+            b.member_decorate(s, k, Decoration::Offset, [Operand::LiteralBit32(NGG_PUSH_OFFSET + 4 * k)]);
+        }
+        s
+    };
+    let push = global(&mut b, push_block, StorageClass::PushConstant);
+    // Mesh outputs.
+    let per_vertex_block = {
+        let id = b.id();
+        let s = b.type_struct_id(Some(id), [v4]);
+        b.decorate(s, Decoration::Block, []);
+        b.member_decorate(s, 0, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+        b.member_decorate(s, 0, Decoration::Invariant, []);
+        s
+    };
+    let verts_ty = fresh_array(&mut b, per_vertex_block, kn);
+    let mesh_verts = global(&mut b, verts_ty, StorageClass::Output);
+    let tri_ty = fresh_array(&mut b, uv3, kn);
+    let tri_idx = global(&mut b, tri_ty, StorageClass::Output);
+    b.decorate(tri_idx, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::PrimitiveTriangleIndicesEXT)]);
+    let per_prim_block = {
+        let id = b.id();
+        let s = b.type_struct_id(Some(id), [boolt]);
+        b.decorate(s, Decoration::Block, []);
+        b.member_decorate(s, 0, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::CullPrimitiveEXT)]);
+        b.member_decorate(s, 0, Decoration::PerPrimitiveEXT, []);
+        s
+    };
+    let prims_ty = fresh_array(&mut b, per_prim_block, kn);
+    let mesh_prims = global(&mut b, prims_ty, StorageClass::Output);
+    let mut params: Vec<(u32, u32, u32)> = Vec::new();
+    for v in &vars {
+        let Kind::Location(l) = v.kind else { continue };
+        let ty = fresh_array(&mut b, v.pointee, kn);
+        let ov = global(&mut b, ty, StorageClass::Output);
+        b.decorate(ov, Decoration::Location, [Operand::LiteralBit32(l)]);
+        if v.flat {
+            b.decorate(ov, Decoration::Flat, []);
+        }
+        if v.noperspective {
+            b.decorate(ov, Decoration::NoPerspective, []);
+        }
+        params.push((ov, v.id, v.pointee));
+    }
+    let position = vars.iter().find(|v| v.kind == Kind::Position).map(|v| v.id);
+
+    // ---- the entry function ----------------------------------------------------------------
+    let er = |e: rspirv::dr::Error| format!("ngg mesh: {e}");
+    let fn_ty = b.type_function(void, []);
+    let main = b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty).map_err(er)?;
+    b.begin_block(None).map_err(er)?;
+    let li = b.load(u32t, None, local_index, None, []).map_err(er)?;
+    let gid = b.load(uv3, None, group_id, None, []).map_err(er)?;
+    let gx = b.composite_extract(u32t, None, gid, [0]).map_err(er)?;
+    let gy = b.composite_extract(u32t, None, gid, [1]).map_err(er)?;
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let k3 = c(&mut b, 3);
+    let mut pcw = [0u32; 4];
+    for (k, kk) in [k0, k1, k2, k3].into_iter().enumerate() {
+        let p = b.access_chain(p_pc, None, push, [kk]).map_err(er)?;
+        pcw[k] = b.load(u32t, None, p, None, []).map_err(er)?;
+    }
+    // (The fourth word: the group size in its low 16 bits; bit 31 leaves the program out, bit
+    // 30 its outputs, bit 29 culls its primitives: diagnosis, `NGG_SKIP_BODY`, `NGG_NO_OUTPUTS`,
+    // `NGG_CULL_ALL`.)
+    let kffff = c(&mut b, 0xFFFF);
+    let kg = b.bitwise_and(u32t, None, pcw[3], kffff).map_err(er)?;
+    let k31s = c(&mut b, 31);
+    let skip_body = b.shift_right_logical(u32t, None, pcw[3], k31s).map_err(er)?;
+    let skip_body = b.i_not_equal(boolt, None, skip_body, k0).map_err(er)?;
+    let k30s = c(&mut b, 30);
+    let no_out = b.shift_right_logical(u32t, None, pcw[3], k30s).map_err(er)?;
+    let no_out = b.bitwise_and(u32t, None, no_out, k1).map_err(er)?;
+    let no_out = b.i_not_equal(boolt, None, no_out, k0).map_err(er)?;
+    let k29s = c(&mut b, 29);
+    let cull_all = b.shift_right_logical(u32t, None, pcw[3], k29s).map_err(er)?;
+    let cull_all = b.bitwise_and(u32t, None, cull_all, k1).map_err(er)?;
+    let cull_all = b.i_not_equal(boolt, None, cull_all, k0).map_err(er)?;
+    let k28s = c(&mut b, 28);
+    let shrink = b.shift_right_logical(u32t, None, pcw[3], k28s).map_err(er)?;
+    let shrink = b.bitwise_and(u32t, None, shrink, k1).map_err(er)?;
+    let shrink = b.i_not_equal(boolt, None, shrink, k0).map_err(er)?;
+    let base = b.i_mul(u32t, None, gx, kg).map_err(er)?;
+    let first = b.i_add(u32t, None, pcw[0], base).map_err(er)?;
+    let left = b.i_sub(u32t, None, pcw[1], base).map_err(er)?;
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    let umin = |b: &mut Builder, x: u32, y: u32| b.ext_inst(u32t, None, glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(x), Operand::IdRef(y)]).map_err(er);
+    let points = umin(&mut b, left, kg)?;
+    let inst = b.i_add(u32t, None, pcw[2], gy).map_err(er)?;
+    let p_priv = b.type_pointer(None, StorageClass::Private, u32t);
+    for (k, val) in [first, points, inst].into_iter().enumerate() {
+        let kk = c(&mut b, k as u32);
+        let p = b.access_chain(p_priv, None, ngg_in, [kk]).map_err(er)?;
+        b.store(p, val, None, []).map_err(er)?;
+    }
+    let null = c(&mut b, 1 << 31);
+    b.store(ngg_prim, null, None, []).map_err(er)?;
+    let first_thread = b.i_equal(boolt, None, li, k0).map_err(er)?;
+    let when = |b: &mut Builder, cond: u32, f: &mut dyn FnMut(&mut Builder) -> Result<(), String>| -> Result<(), String> {
+        let l_then = b.id();
+        let l_merge = b.id();
+        b.selection_merge(l_merge, spirv::SelectionControl::NONE).map_err(er)?;
+        b.branch_conditional(cond, l_then, l_merge, []).map_err(er)?;
+        b.begin_block(Some(l_then)).map_err(er)?;
+        f(b)?;
+        b.branch(l_merge).map_err(er)?;
+        b.begin_block(Some(l_merge)).map_err(er)?;
+        Ok(())
+    };
+    when(&mut b, first_thread, &mut |b| b.store(ngg_alloc, k0, None, []).map_err(er))?;
+    let wg = c(&mut b, spirv::Scope::Workgroup as u32);
+    let sem = c(&mut b, (spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+    b.control_barrier(wg, wg, sem).map_err(er)?;
+    let run_body = b.logical_not(boolt, None, skip_body).map_err(er)?;
+    when(&mut b, run_body, &mut |b| b.function_call(void, None, body_fn, []).map(|_| ()).map_err(er))?;
+    b.control_barrier(wg, wg, sem).map_err(er)?;
+    let m0 = b.load(u32t, None, ngg_alloc, None, []).map_err(er)?;
+    let m0 = b.select(u32t, None, no_out, k0, m0).map_err(er)?;
+    let kfff = c(&mut b, 0xFFF);
+    let k12 = c(&mut b, 12);
+    let nv = b.bitwise_and(u32t, None, m0, kfff).map_err(er)?;
+    let nv = umin(&mut b, nv, kn)?;
+    let np = b.shift_right_logical(u32t, None, m0, k12).map_err(er)?;
+    let np = b.bitwise_and(u32t, None, np, kfff).map_err(er)?;
+    let np = umin(&mut b, np, kn)?;
+    // (No primitives without vertices: their indices would have no vertex to name.)
+    let none = b.i_equal(boolt, None, nv, k0).map_err(er)?;
+    let np = b.select(u32t, None, none, k0, np).map_err(er)?;
+    b.set_mesh_outputs_ext(nv, np).map_err(er)?;
+    // Vertex li.
+    let has_v = b.u_less_than(boolt, None, li, nv).map_err(er)?;
+    let p_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let f0 = b.constant_bit32(f32t, 0);
+    let f1 = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let zero_pos = b.constant_composite(v4, [f0, f0, f0, f1]);
+    when(&mut b, has_v, &mut |b| {
+        let val = match position {
+            Some(pv) => b.load(v4, None, pv, None, []).map_err(er)?,
+            None => zero_pos,
+        };
+        let small = b.constant_bit32(f32t, (1.0f32 / 64.0).to_bits());
+        let one = b.constant_bit32(f32t, 1.0f32.to_bits());
+        let sxy = b.select(f32t, None, shrink, small, one).map_err(er)?;
+        let scale = b.composite_construct(v4, None, [sxy, sxy, one, one]).map_err(er)?;
+        let val = b.f_mul(v4, None, val, scale).map_err(er)?;
+        let p = b.access_chain(p_out_v4, None, mesh_verts, [li, k0]).map_err(er)?;
+        b.store(p, val, None, []).map_err(er)?;
+        for &(ov, src, elem) in &params {
+            let val = b.load(elem, None, src, None, []).map_err(er)?;
+            let p_out = b.type_pointer(None, StorageClass::Output, elem);
+            let p = b.access_chain(p_out, None, ov, [li]).map_err(er)?;
+            b.store(p, val, None, []).map_err(er)?;
+        }
+        Ok(())
+    })?;
+    // Primitive li.
+    let has_p = b.u_less_than(boolt, None, li, np).map_err(er)?;
+    when(&mut b, has_p, &mut |b| {
+        let pr = b.load(u32t, None, ngg_prim, None, []).map_err(er)?;
+        let k1ff = c(b, 0x1FF);
+        let last = b.i_sub(u32t, None, nv, k1).map_err(er)?;
+        let mut idx = [0u32; 3];
+        for (k, sh) in [0u32, 10, 20].into_iter().enumerate() {
+            let ks = c(b, sh);
+            let x = b.shift_right_logical(u32t, None, pr, ks).map_err(er)?;
+            let x = b.bitwise_and(u32t, None, x, k1ff).map_err(er)?;
+            idx[k] = umin(b, x, last)?;
+        }
+        let tri = b.composite_construct(uv3, None, idx).map_err(er)?;
+        let p_out_uv3 = b.type_pointer(None, StorageClass::Output, uv3);
+        let p = b.access_chain(p_out_uv3, None, tri_idx, [li]).map_err(er)?;
+        b.store(p, tri, None, []).map_err(er)?;
+        let k31 = c(b, 31);
+        let nb = b.shift_right_logical(u32t, None, pr, k31).map_err(er)?;
+        let is_null = b.i_not_equal(boolt, None, nb, k0).map_err(er)?;
+        let no_v = b.i_equal(boolt, None, nv, k0).map_err(er)?;
+        let cull = b.logical_or(boolt, None, is_null, no_v).map_err(er)?;
+        let cull = b.logical_or(boolt, None, cull, cull_all).map_err(er)?;
+        // A triangle naming a vertex twice has no area: no rasterizer draws it. (The console's
+        // programs emit such placeholders, the vertex left unwritten: a cluster without
+        // triangles exports primitive 0, 0, 0 with a position never computed. Its w of 0 has
+        // the host's clipper send the triangle across the whole target.)
+        let e01 = b.i_equal(boolt, None, idx[0], idx[1]).map_err(er)?;
+        let e12 = b.i_equal(boolt, None, idx[1], idx[2]).map_err(er)?;
+        let e02 = b.i_equal(boolt, None, idx[0], idx[2]).map_err(er)?;
+        let degenerate = b.logical_or(boolt, None, e01, e12).map_err(er)?;
+        let degenerate = b.logical_or(boolt, None, degenerate, e02).map_err(er)?;
+        let cull = b.logical_or(boolt, None, cull, degenerate).map_err(er)?;
+        let p_out_b = b.type_pointer(None, StorageClass::Output, boolt);
+        let p = b.access_chain(p_out_b, None, mesh_prims, [li, k0]).map_err(er)?;
+        b.store(p, cull, None, []).map_err(er)?;
+        Ok(())
+    })?;
+    b.ret().map_err(er)?;
+    b.end_function().map_err(er)?;
+
+    let mut all: Vec<u32> = b.module_ref().types_global_values.iter().filter(|i| i.class.opcode == Op::Variable && i.operands[0] != Operand::StorageClass(StorageClass::Function)).filter_map(|i| i.result_id).collect();
+    all.sort_unstable();
+    all.dedup();
+    b.entry_point(ExecutionModel::MeshEXT, main, "main", all);
+    for mut mode in keep_modes {
+        mode.operands[0] = Operand::IdRef(main);
+        b.module_mut().execution_modes.push(mode);
+    }
+    b.execution_mode(main, ExecutionMode::LocalSize, [n, 1, 1]);
+    b.execution_mode(main, ExecutionMode::OutputVertices, [n]);
+    b.execution_mode(main, ExecutionMode::OutputPrimitivesEXT, [n]);
+    b.execution_mode(main, ExecutionMode::OutputTrianglesEXT, []);
+    Ok(b.module().assemble())
+}
+
 #[cfg(test)]
 mod tests {
     /// A glslang vertex stage (tools/metal-checks/mesh-vertex/vs.vert) converts to a mesh stage

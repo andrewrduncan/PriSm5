@@ -97,8 +97,13 @@ pub(crate) static CLEAR_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic
 fn traced_image(base: u64) -> bool {
     static WATCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let w = *WATCH.get_or_init(|| std::env::var("DS_TRACE_IMAGE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0));
-    w != 0 && base == w
+    // `DS_TRACE_IMAGE=overwritten`: the first image uploaded again after a buffer write covered
+    // it (addresses move from run to run).
+    w != 0 && base == w || TRACE_FIRST_OVERWRITTEN.load(std::sync::atomic::Ordering::Relaxed) == base && base != 0
 }
+
+/// `traced_image`'s base under `DS_TRACE_IMAGE=overwritten` (0: none yet).
+static TRACE_FIRST_OVERWRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn trace_image_event(k: &ImageKey, what: std::fmt::Arguments) {
     crate::info!("images: trace {:#x} ({}x{}x{} {:?}): {what} at frame {} [{}]", k.base, k.width, k.height, k.layers, k.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), std::thread::current().name().unwrap_or("?"));
@@ -286,7 +291,7 @@ mod clear_tests {
         let mut a = key(0x1000); a.width = 384; a.height = 216;
         let mut b = a; b.width = 240; b.height = 135;
         let surface = Surface { base: a.base, format: a.format, width: a.width, height: a.height,
-            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, meta: 0x8000, clear: [0; 2] };
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, meta: 0x8000, cmask: false, clear: [0; 2] };
         let target = Target { key: a, image: hal::Image::default(), view: hal::ImageView::default(),
             used: UseStamp::new(0), format: a.format, width: a.width, height: a.height };
         let mut metadata = std::collections::BTreeMap::new();
@@ -1889,6 +1894,9 @@ pub struct Surface {
     pub stencil_base: u64,
     /// Metadata a fast clear writes (DCC of color, HTILE of depth; 0: none).
     pub meta: u64,
+    /// `meta` is the colour target's CMASK (FAST_CLEAR without DCC): 4 bits a 8x8 tile, one
+    /// a 4x4 quad, set where the quad was drawn; 0 a tile still holding the clear colour.
+    pub cmask: bool,
     /// Clear values: CB_COLOR_CLEAR_WORD0/1, or DB_DEPTH_CLEAR and DB_STENCIL_CLEAR.
     pub clear: [u32; 2],
 }
@@ -3356,6 +3364,8 @@ pub struct Images {
     /// `pending_hit` reads), and a count of changes to both (published at
     /// the end of `with` when it moved).
     overwritten_keys: super::fx::Set<ImageKey>,
+    /// Overwritten images whose reload a whole-surface fast clear made unneeded.
+    overwrite_superseded: u64,
     pending_change: u64,
     pending_published: u64,
     /// Textures the scrubber visits in turn (`scrub_batch`), rebuilt when
@@ -3376,6 +3386,10 @@ pub struct Images {
     /// Bases of R32 float / R16 unorm images bound as storage: compute
     /// views of a depth plane (`depth_copies`).
     depth_feeds: super::fx::Set<u64>,
+    /// CMASK metadata addresses (`Surface::cmask`) and those set to "every quad drawn" since
+    /// their last fast clear (`Exec::expand_cmasks`).
+    cmask_meta: super::fx::Set<u64>,
+    cmask_expanded: super::fx::Set<u64>,
     /// Images whose re-upload a thread left for after the lock
     /// (`RefreshJob`).
     refreshing: HashMap<ImageKey, std::sync::Arc<RefreshWait>>,
@@ -4770,7 +4784,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -5297,7 +5311,8 @@ impl Images {
             let bc1 = matches!(k.format, hal::Format::BC1_RGBA_SRGB_BLOCK | hal::Format::BC1_RGBA_UNORM_BLOCK);
             let unorm8 = matches!(k.format, hal::Format::R8_UNORM | hal::Format::R8G8_UNORM | hal::Format::R8G8B8A8_UNORM | hal::Format::B8G8R8A8_UNORM);
             let unorm16 = matches!(k.format, hal::Format::R16_UNORM | hal::Format::R16G16_UNORM | hal::Format::R16G16B16A16_UNORM);
-            if bpp == 0 || !(half || full || bc1 || unorm8 || unorm16) {
+            let r11 = k.format == hal::Format::B10G11R11_UFLOAT_PACK32;
+            if bpp == 0 || !(half || full || bc1 || unorm8 || unorm16 || r11) {
                 out.push(format!("{base:#x} {}x{}x{} {:?}: not a float format", k.width, k.height, k.layers, k.format));
                 continue;
             }
@@ -5369,6 +5384,45 @@ impl Images {
                     })
                     .collect();
                 out.push(format!("{base:#x} {}x{}x{} {:?}: channel means per layer: {}", k.width, k.height, k.layers, k.format, per.join(" ")));
+                continue;
+            }
+            if r11 {
+                // Unsigned small floats: r and g 6-bit mantissas, b 5-bit, 5-bit exponents
+                // (bias 15; exponent 31: infinity or NaN).
+                let uf = |v: u32, mbits: u32| -> f32 {
+                    let (e, m) = ((v >> mbits) & 31, v & ((1 << mbits) - 1));
+                    let mf = m as f32 / (1u32 << mbits) as f32;
+                    match e {
+                        0 => mf * 2f32.powi(-14),
+                        31 => if m == 0 { f32::INFINITY } else { f32::NAN },
+                        _ => (1.0 + mf) * 2f32.powi(e as i32 - 15),
+                    }
+                };
+                let (mut lo, mut hi, mut sum) = ([f32::MAX; 3], [0f32; 3], [0f64; 3]);
+                let (mut bad, mut over1, mut over64, mut n) = (0usize, 0usize, 0usize, 0usize);
+                for t in raw.chunks_exact(4) {
+                    let w = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+                    let c = [uf(w & 0x7FF, 6), uf((w >> 11) & 0x7FF, 6), uf(w >> 22, 5)];
+                    n += 1;
+                    if c.iter().any(|x| !x.is_finite()) {
+                        bad += 1;
+                        continue;
+                    }
+                    let l = c[0].max(c[1]).max(c[2]);
+                    over1 += (l > 1.0) as usize;
+                    over64 += (l > 64.0) as usize;
+                    for i in 0..3 {
+                        lo[i] = lo[i].min(c[i]);
+                        hi[i] = hi[i].max(c[i]);
+                        sum[i] += c[i] as f64;
+                    }
+                }
+                let n = n.max(1);
+                let ch: Vec<String> = (0..3).map(|i| format!("{} [{:.4}, {:.4}] mean {:.4}", ["r", "g", "b"][i], lo[i], hi[i], sum[i] / n as f64)).collect();
+                out.push(format!(
+                    "{base:#x} {}x{}x{} {:?}: {}; inf/nan {bad}; over 1.0 {:.1}%, over 64 {:.1}%",
+                    k.width, k.height, k.layers, k.format, ch.join("; "), 100.0 * over1 as f64 / n as f64, 100.0 * over64 as f64 / n as f64
+                ));
                 continue;
             }
             let st = float_stats(k.format, &raw).unwrap_or_default();
@@ -7260,6 +7314,22 @@ impl Images {
         }
     }
 
+    /// Whether `meta` is a colour target's CMASK (`Surface::cmask`).
+    pub fn is_cmask(&self, meta: u64) -> bool {
+        self.cmask_meta.contains(&meta)
+    }
+
+    /// A fast clear of a CMASK target was applied to its image: its CMASK holds the title's
+    /// clear codes again.
+    pub fn cmask_cleared(&mut self, meta: u64) {
+        self.cmask_expanded.remove(&meta);
+    }
+
+    /// Whether CMASK `meta` is to be set to "every quad drawn" now (once after each clear).
+    pub fn cmask_to_expand(&mut self, meta: u64) -> bool {
+        self.cmask_meta.contains(&meta) && self.cmask_expanded.insert(meta)
+    }
+
     /// Whether every pending fast clear among `keys` has a known value.
     pub fn clears_known(&self, keys: &[ImageKey]) -> bool {
         keys.iter().all(|k| self.pending_clears.get(k).is_none_or(|&(_, v, _, _)| v.is_some()))
@@ -7499,6 +7569,15 @@ impl Images {
     /// bytes a write covers entirely takes its contents from guest memory at
     /// its next use (`reload_overwritten`). Writes over part of an image are
     /// reported, not applied: the rest of its guest bytes are stale.
+    /// Diagnosis: GPU-owned images uploaded again after a buffer write covered them, by image
+    /// (base, width, height, format): [count, last covering write's base, its bytes].
+    pub fn overwrite_census() -> String {
+        let g = OVERWRITE_CENSUS.lock();
+        let mut v: Vec<(&(u64, u32, u32, String), &[u64; 3])> = g.iter().collect();
+        v.sort_by(|a, b| b.1[0].cmp(&a.1[0]));
+        v.iter().take(8).map(|((b, w, h, f), c)| format!("{b:#x} {w}x{h} {f} {}x (last by write {:#x}+{:#x})", c[0], c[1], c[2])).collect::<Vec<_>>().join(", ")
+    }
+
     pub fn note_overwrites(&mut self, writes: &[(u64, u64)]) {
         if writes.is_empty() || self.owned.is_empty() {
             return;
@@ -7525,6 +7604,7 @@ impl Images {
                         self.pending_change += 1;
                         self.pending_overwrites += 1;
                     }
+                    OVERWRITE_BY.lock().insert(k.base, (b, n));
                 } else if self.partial_seen.len() < 64 && self.partial_seen.insert(k.base) {
                     partial.push(format!(
                         "GPU buffer write {b:#x}+{n:#x} covers part of GPU-owned image {:#x}+{span:#x} ({}x{}x{} {:?}): not applied",
@@ -8053,6 +8133,23 @@ impl Images {
         self.pending_overwrites > 0 && keys.iter().any(|k| self.map.get(k).is_some_and(|i| i.overwritten))
     }
 
+    /// A whole-surface fast clear recorded for `k` (`Exec::record_fast_clears`): buffer writes
+    /// that covered it before need no reload.
+    pub fn clear_supersedes_overwrite(&mut self, k: &ImageKey) {
+        let Some(img) = self.map.get_mut(k) else { return };
+        if !img.overwritten {
+            return;
+        }
+        if traced_image(k.base) {
+            trace_image_event(k, format_args!("overwrite superseded by a whole-surface fast clear"));
+        }
+        img.overwritten = false;
+        self.overwritten_keys.remove(k);
+        self.pending_change += 1;
+        self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
+        self.overwrite_superseded += 1;
+    }
+
     /// Gives the images among `keys` that `note_overwrites` marked their
     /// guest contents (the writers have completed): all-zero bytes clear the
     /// image, other contents are uploaded with the layout of its T#.
@@ -8105,6 +8202,16 @@ impl Images {
                     continue;
                 }
                 self.overwrite_uploads += 1;
+                if self.overwrite_uploads > 100 && std::env::var("DS_TRACE_IMAGE").ok().as_deref() == Some("overwritten") {
+                    let _ = TRACE_FIRST_OVERWRITTEN.compare_exchange(0, k.base, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+                }
+                let by = OVERWRITE_BY.lock().get(&k.base).copied().unwrap_or_default();
+                let e = OVERWRITE_CENSUS.lock().entry((k.base, k.width, k.height, format!("{:?}", k.format))).or_insert([0; 3]).as_mut_ptr();
+                unsafe {
+                    *e += 1;
+                    *e.add(1) = by.0;
+                    *e.add(2) = by.1;
+                }
                 "uploaded"
             } else {
                 self.report(format!("image {:#x} ({:?}) overwritten through a buffer with non-zero data: not applied", k.base, k.format));
@@ -8568,6 +8675,9 @@ impl Images {
                 crate::info!("layer bind: {:#x} {}x{} {:?} slice {} of {} (image {} layers), metadata {:#x}, flip {}", s.base, s.width, s.height, s.format, s.slice, s.layers, k.layers, s.meta, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             }
         }
+        if s.cmask && s.meta != 0 {
+            self.cmask_meta.insert(s.meta);
+        }
         if s.meta != 0 && bind_clear_metadata(&mut self.meta_of, s.meta, (k, s.clear)) {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -8606,6 +8716,19 @@ impl Images {
             }
         };
         Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1) })
+    }
+
+    /// Every image whose guest range covers [a, a + len) (diagnosis): base, size, format,
+    /// GPU-written, frame of last use and of last draw.
+    pub fn covering_report(&self, a: u64, len: u64) -> String {
+        let mut v: Vec<String> = self
+            .map
+            .iter()
+            .filter(|(k, i)| k.base < a + len && a < k.base + if i.span > 0 { i.span } else { i.bytes.max(1) })
+            .map(|(k, i)| format!("{:#x} {}x{}x{} {:?} gpu {} used {} drawn {:?}", k.base, k.width, k.height, k.layers, k.format, i.gpu_written, i.used.get(), i.used.last_drawn()))
+            .collect();
+        v.sort();
+        v.join("; ")
     }
 
     /// Every image at `base` (diagnosis of the image a display buffer
@@ -9935,7 +10058,7 @@ impl Images {
             self.overwrite_uploads,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line()
+        ) + &zero_census_line() + &format!("    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; uploaded again, by image: {}\n", self.overwrite_superseded, Images::overwrite_census())
     }
 }
 
@@ -10082,3 +10205,8 @@ fn mip0_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_MIP0_ONLY").ok().as_deref() == Some("1"))
 }
+
+/// `Images::overwrite_census`: uploads of overwritten GPU-owned images by image.
+static OVERWRITE_CENSUS: parking_lot::Mutex<std::collections::BTreeMap<(u64, u32, u32, String), [u64; 3]>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// The last buffer write that covered each GPU-owned image (base -> (write base, bytes)).
+static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());

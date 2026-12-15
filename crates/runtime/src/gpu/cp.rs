@@ -27,6 +27,9 @@ const UC_DWORDS: usize = 0x4000;
 
 pub static DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+/// Indirect dispatches whose sizes the CPU read absurd once this queue's writers completed:
+/// skipped (`exec::clamp_indirect` makes the same of such sizes the GPU reads).
+pub static ABSURD_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub static PACKETS: AtomicU64 = AtomicU64::new(0);
 pub static EOP_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 /// GPU completions waited for, by the PM4 opcode that required them.
@@ -2781,6 +2784,8 @@ impl Cp {
             op::COPY_DATA => Some("COPY_DATA"),
             op::REWIND => Some("REWIND"),
             op::COND_EXEC => Some("COND_EXEC"),
+            // (COND_INDIRECT_BUFFER, sceAgcCbBranch's form: a branch on memory, as `pop::BRANCH`.)
+            op::INDIRECT_BUFFER if n >= 13 => Some("branch"),
             op::INDIRECT_BUFFER if self.past.is_some() || self.past_wait.is_some() => Some("indirect buffer"),
             _ => None,
         }
@@ -6926,6 +6931,13 @@ impl Cp {
                 // own packet writers use), of draws otherwise; our Agc emitter writes
                 // index 2 for dispatches (`sceAgcDcbSetBaseIndirectArgs`).
                 let base = addr64(p(1), p(2));
+                // (Diagnosis, `DS_TRACE_SET_BASE=1`: the first 64 SET_BASE packets.)
+                if trace_set_base() {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 64 {
+                        crate::info!("gpu[{}]: SET_BASE header {h:#x} words {:#x} {:#x} {:#x} -> {} base {base:#x} (packet {:#x})", self.name, p(0), p(1), p(2), if set_base_dispatch(h, p(0)) { "dispatch" } else { "draw" }, self.packet_addr());
+                    }
+                }
                 if set_base_dispatch(h, p(0)) {
                     self.dispatch_indirect_base = base
                 } else {
@@ -7188,7 +7200,17 @@ impl Cp {
                             // (Also past what `exec::clamp_indirect` keeps, 2^24 groups, or y or z
                             // past 65,535: 1027 4430 644, read stale on the CPU, ran 2.9 billion groups
                             // and lost the device at that title's track load, 2026-12-14.)
-                            let absurd = (g[1] > 0xFFFF || g[2] > 0xFFFF || g.iter().map(|&x| x as u128).product::<u128>() > super::exec::CLAMP_MAX_GROUPS as u128) && !super::capture::capturing();
+                            // (Sizes in threads, USE_THREAD_DIMENSIONS: judged as the workgroups they make.)
+                            let wg = if initiator & (1 << 5) != 0 { [0x207, 0x208, 0x209].map(|r| (self.reg(Space::Sh, r) & 0xFFFF).max(1)) } else { [1; 3] };
+                            let ge: [u32; 3] = std::array::from_fn(|k| g[k].div_ceil(wg[k]));
+                            let absurd = ge[1] > 0xFFFF || ge[2] > 0xFFFF || ge.iter().map(|&x| x as u128).product::<u128>() > super::exec::CLAMP_MAX_GROUPS as u128;
+                            // (A capture needs group counts the CPU knows: such a dispatch is left
+                            // out of the captured frame, logged, instead of launched as read.)
+                            let capture_drop = absurd && super::capture::capturing();
+                            if capture_drop {
+                                crate::warn!("gpu[{}]: capture: DISPATCH_INDIRECT at {a:#x} with group counts {} {} {} left out", self.name, g[0], g[1], g[2]);
+                            }
+                            let absurd = absurd && !capture_drop;
                             if absurd {
                                 static LOGGED: AtomicU64 = AtomicU64::new(0);
                                 if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -7203,8 +7225,23 @@ impl Cp {
                                     crate::warn!("gpu[{}]: DISPATCH_INDIRECT arguments at {a:#x} read {} {} {} on the CPU: left to the GPU to read; recent CP writes in its 4 KiB: [{}]", self.name, g[0], g[1], g[2], near.join("; "));
                                 }
                             }
-                            if absurd && self.dispatch_gpu_indirect_forced(a, initiator) {
+                            if capture_drop {
+                                indirect_groups = Some([0, 0, 0]);
+                            } else if absurd && self.dispatch_gpu_indirect_forced(a, initiator) {
                                 gpu_read = true;
+                            } else if absurd && self.exec.as_ref().is_some_and(|e| e.is_deferred()) {
+                                // A parallel worker, where the GPU does not read them: the words
+                                // an earlier chunk's dispatches write, not submitted yet (Ratchet &
+                                // Clank: Rift Apart's culling, 1073740602 groups). The chunk stops
+                                // here; the command processor runs the dispatch after them.
+                                if let Some(e) = self.exec.as_mut() {
+                                    e.stop_chunk("indirect arguments earlier chunks write");
+                                }
+                            } else if absurd {
+                                // (Still absurd after this queue's writers completed: no dispatch,
+                                // as `exec::clamp_indirect` makes of such sizes the GPU reads.)
+                                ABSURD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                                indirect_groups = Some([0, 0, 0]);
                             } else {
                                 super::exec::note_cpu_args(self, g);
                                 indirect_groups = Some(g);
@@ -7439,12 +7476,44 @@ impl Cp {
             crate::error!("gpu[{}]: register pairs at {a:#x} ({n}) outside guest memory", self.name);
             return;
         }
+        // (GPU work recorded before still writing the pairs completes first, as for every
+        // other read of guest memory the command processor makes: the console's CP reads them
+        // when it reaches the packet, after the work before it.)
+        self.sync_reads(&[(a, 8 * n as u64)]);
         if let (Some(e), true) = (self.exec.as_mut(), self.held.is_some()) {
             e.note_held_reads(&[(a, 8 * n as u64)], 5);
         }
         for i in 0..n as u64 {
             let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
             self.set_reg(space, o & 0xFFFF, v);
+        }
+        // `DS_TRACE_LOAD_LATER=1` (diagnosis): pairs loaded into compute user data, re-read
+        // later: whether a writer the read did not wait for wrote them after it.
+        if space == Space::Sh && trace_load_later() {
+            let was: Vec<u32> = (0..2 * n as u64).map(|k| unsafe { rd32(a + 4 * k) }).collect();
+            if was.chunks(2).any(|w| (0x240..0x250).contains(&(w[0] & 0xFFFF))) {
+                static N: AtomicU64 = AtomicU64::new(0);
+                let k = N.fetch_add(1, Ordering::Relaxed);
+                if k < 2000 {
+                    let (q, pkt) = (self.name.clone(), self.cur_packet);
+                    let _ = std::thread::Builder::new().name("load-later".into()).spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        let now: Vec<u32> = (0..was.len() as u64).map(|k| unsafe { rd32(a + 4 * k) }).collect();
+                        static CHANGED: AtomicU64 = AtomicU64::new(0);
+                        static SAME: AtomicU64 = AtomicU64::new(0);
+                        if now != was {
+                            if CHANGED.fetch_add(1, Ordering::Relaxed) < 24 {
+                                crate::info!("gpu[{q}]: LOAD_SH_REG pairs at {a:#x} (packet {pkt:#x}) changed after the CP read them: read {was:08x?}, 20 ms later {now:08x?}");
+                            }
+                        } else {
+                            SAME.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if k % 200 == 199 {
+                            crate::info!("gpu[{q}]: LOAD_SH_REG pairs re-read: {} changed, {} unchanged", CHANGED.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -8491,6 +8560,16 @@ const PIXEL_PIPE_STAT_DUMP: u32 = 0x39;
 /// Whether a SET_BASE packet (header `h`, first payload word `w0`) sets the
 /// dispatch-indirect base: base index 1 with the header's shader type compute
 /// (bit 1; the hardware form), or index 2 (our Agc emitter's form).
+fn trace_load_later() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TRACE_LOAD_LATER").ok().as_deref() == Some("1"))
+}
+
+fn trace_set_base() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TRACE_SET_BASE").ok().as_deref() == Some("1"))
+}
+
 fn set_base_dispatch(h: u32, w0: u32) -> bool {
     let index = w0 & 0xF;
     index == 2 || (index == 1 && h & 2 != 0)

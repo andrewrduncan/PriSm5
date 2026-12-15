@@ -3656,6 +3656,17 @@ pub fn status() -> String {
 static MODE2: AtomicBool = AtomicBool::new(false);
 
 /// Mirror mode is on (`DS_RESIDENT=2` and its self-test passed).
+/// The mirror's state of the page holding `addr` (diagnosis): (GPU-dirty: written by GPU work
+/// and not yet back in guest memory, GPU-protected), None outside the mirror or without one.
+pub fn page_state(addr: u64) -> Option<(bool, bool)> {
+    if !mirror_mode() || addr < MIRROR_BASE || addr >= MIRROR_END {
+        return None;
+    }
+    let c = chunk(addr, false)?;
+    let i = idx(addr & !(PAGE - 1));
+    Some((is_dirty(c, i), is_gprot(c, i)))
+}
+
 pub fn mirror_mode() -> bool {
     MODE2.load(Ordering::Acquire)
 }

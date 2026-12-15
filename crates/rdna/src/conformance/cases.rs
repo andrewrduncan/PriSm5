@@ -181,5 +181,59 @@ pub(super) fn early_end() -> Case {
 }
 
 pub(super) fn all() -> Vec<Case> {
-    vec![swizzle(false), swizzle(true), writelane(), compare_lg(), formatted_store(), early_end()]
+    vec![swizzle(false), swizzle(true), writelane(), compare_lg(), formatted_store(), early_end(), scratch()]
+}
+
+/// SCRATCH memory is each lane's own: dwords, bytes and shorts (signed, D16 into either half)
+/// read back what the lane stored, an SGPR address reaches every lane's own copy, and a store
+/// with lanes off leaves theirs.
+fn scratch() -> Case {
+    let lanes = 32;
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vop2("v_lshlrev_b32", 3, I(3), 0); // v3 = lane * 8
+    a.scratch("scratch_store_dword", 0, 3, 2, None, 0);
+    // (Scratch is undefined until written, as on the hardware: clear the dword the byte and
+    // short go into.)
+    a.vop1("v_mov_b32", 12, I(0));
+    a.scratch("scratch_store_dword", 0, 3, 12, None, 4);
+    a.scratch("scratch_store_byte", 0, 3, 0, None, 5);
+    a.scratch("scratch_store_short_d16_hi", 0, 3, 2, None, 6);
+    a.scratch("scratch_load_dword", 4, 3, 0, None, 0);
+    a.scratch("scratch_load_dword", 5, 3, 0, None, 4);
+    a.scratch("scratch_load_sbyte", 6, 3, 0, None, 3);
+    a.vop1("v_mov_b32", 7, I(-1));
+    a.scratch("scratch_load_short_d16_hi", 7, 3, 0, None, 6);
+    a.sop1("s_mov_b32", 20, L(0x204)); // past every lane's bytes above
+    a.scratch("scratch_store_dword", 0, 0, 0, Some(20), -4);
+    a.vop1("v_mov_b32", 8, L(0x200));
+    a.scratch("scratch_load_dword", 9, 8, 0, None, 0);
+    a.scratch("scratch_load_ushort", 10, 3, 0, None, 6);
+    a.sop1("s_mov_b32", crate::OP_EXEC_LO, L(0x5555_5555));
+    a.scratch("scratch_store_dword", 0, 3, 0, None, 0);
+    a.sop1("s_mov_b32", crate::OP_EXEC_LO, I(-1));
+    a.scratch("scratch_load_dword", 11, 3, 0, None, 0);
+    a.sopp("s_waitcnt", 0);
+    for (slot, v) in [4, 5, 6, 7, 9, 10, 11].into_iter().enumerate() {
+        store(&mut a, v, slot as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| (l + 1).wrapping_mul(0x9E37_79B9)).collect();
+    let mut expect = unwritten(7, lanes);
+    for l in 0..lanes as usize {
+        let x = input[l];
+        let at = |slot: usize| slot * lanes as usize + l;
+        expect[at(0)] = x;
+        expect[at(1)] = (x & 0xFFFF_0000) | (l as u32) << 8;
+        expect[at(2)] = (x as i32 >> 24) as u32;
+        expect[at(3)] = (x & 0xFFFF_0000) | 0xFFFF;
+        expect[at(4)] = l as u32;
+        expect[at(5)] = x >> 16;
+        expect[at(6)] = if l % 2 == 0 { l as u32 } else { x };
+    }
+    let slots = ["dword", "byte, short_d16_hi stored", "sbyte", "short_d16_hi", "saddr", "ushort", "exec"]
+        .iter()
+        .map(|n| super::Slot { name: format!("scratch {n}"), int: true, ..Default::default() })
+        .collect();
+    Case { name: "scratch memory per lane".into(), wave64: false, code: a.words(), input, expect, slots }
 }

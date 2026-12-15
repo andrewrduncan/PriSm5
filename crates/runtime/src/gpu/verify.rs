@@ -186,6 +186,32 @@ fn is_fill(p: &Prepared) -> bool {
     movs_ok && st.buf_srsrc() == 0 && st.vdst() == 0 && st.buf_vaddr() == 4 && st.buf_idxen()
 }
 
+/// The constant fill kernel: the element index (`v_lshl_add_u32`, as the fill kernel's), a
+/// `v_mov_b32` of an inline 0 or -1 and one `buffer_store_format_x` of it at that index through
+/// the V# in s[0:3]. Star Wars Galactic Racer clears its display buffers' CMASK so every frame
+/// (cs 0x107f04fb00, 2026-12-15): not known, each clear was read back after a GPU drain.
+const CONST_FILL: &[&str] = &["v_lshl_add_u32", "v_mov_b32", "buffer_store_format_x", "s_endpgm"];
+
+/// The constant fill kernel's word and destination (`CONST_FILL`), through a V# of one 32-bit
+/// component a 4-byte element that stores X unswizzled: every word of the range is the
+/// constant.
+fn const_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
+    if p.user.len() < 4 || !matches(&p.insts, CONST_FILL) {
+        return None;
+    }
+    let (ix, mov, st) = (&p.insts[0], &p.insts[1], &p.insts[2]);
+    let v = match mov.src(0) {
+        128 => 0,
+        193 => u32::MAX,
+        _ => return None,
+    };
+    if st.vdst() != mov.vdst() || st.buf_vaddr() != ix.vdst() || st.buf_srsrc() != 0 || !st.buf_idxen() {
+        return None;
+    }
+    let d = Vsharp::decode(&p.user[0..4]);
+    (dword_components(d.format) == Some(1) && d.stride == 4 && d.dst_sel & 7 == 4).then_some(((d.base, d.num_records as u64 * 4), v))
+}
+
 /// A dispatch of the fill kernel storing one value in every component
 /// (s4..s7 equal; 0 or all ones, the same 32-bit words in any format, or any
 /// word through a format that stores it unchanged): its
@@ -193,6 +219,9 @@ fn is_fill(p: &Prepared) -> bool {
 /// this way (cs 0x80271be00 in the executable), so the value a fast clear
 /// reads back is known when the dispatch is recorded.
 pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
+    if let Some(f) = const_fill_value(p) {
+        return Some(f);
+    }
     if p.user.len() < 8 || !is_fill(p) {
         return None;
     }
@@ -347,7 +376,8 @@ fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x
 fn full_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64, v: u32) -> Result<(u64, u64, u32), &'static str> {
     let d = Vsharp::decode(&p.user[0..4]);
     let comps = dword_components(d.format).ok_or("format not of 32-bit components")?;
-    if d.dst_sel != 0xFAC {
+    // (One component stored, X: only its select matters.)
+    if d.dst_sel != 0xFAC && !(comps == 1 && d.dst_sel & 7 == 4) {
         return Err("swizzled components");
     }
     if d.add_tid || d.raw[1] >> 30 != 0 {
@@ -369,14 +399,15 @@ fn full_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u
         return Err("no workgroup id X");
     }
     let tgid_x = ((rsrc2 >> 1) & 0x1F) as u16;
-    let ix = &p.insts[0];
-    if ix.vdst() != 4 || ix.src(0) != tgid_x || ix.src(1) != 128 + lx.trailing_zeros() as u16 || ix.src(2) != rdna::OP_VGPR0 {
+    // (The fill kernel indexes through v4 and stores last but one; the constant fill kernel
+    // indexes through the register its store reads.)
+    let (ix, st) = (&p.insts[0], &p.insts[p.insts.len() - 2]);
+    if ix.vdst() != st.buf_vaddr() || ix.src(0) != tgid_x || ix.src(1) != 128 + lx.trailing_zeros() as u16 || ix.src(2) != rdna::OP_VGPR0 {
         return Err("index not (workgroup id X << log2(group size)) + thread id X");
     }
     if ix.vop3_abs() != 0 || ix.vop3_neg() != 0 || ix.vop3_clamp() || ix.vop3_omod() != 0 || ix.vop3_opsel() != 0 {
         return Err("index instruction modifiers");
     }
-    let st = &p.insts[5];
     if st.buf_offset() != 0 || st.buf_offen() || !matches!(st.buf_soffset(), 128 | rdna::OP_NULL) {
         return Err("store offsets");
     }

@@ -699,6 +699,7 @@ impl super::Backend for Vulkan {
             bary_tess: c.bary_tess,
             max_push_bindings: c.max_push,
             draw_indirect_count: c.draw_indirect_count,
+            mesh_shader: c.mesh.is_some(),
             min_storage_align: c.limits.min_storage_buffer_offset_alignment,
             pipeline_binaries: c.pbin.is_some(),
             min_uniform_align: c.limits.min_uniform_buffer_offset_alignment,

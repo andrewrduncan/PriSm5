@@ -28,6 +28,9 @@ thread_local! {
     /// Vertex stages prepared inside `with_base_instance`: the user-data
     /// word that receives the draw's start instance on the GPU.
     static BASE_INSTANCE: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+    /// Vertex stages prepared inside `without_mesh`: never a mesh stage (`Spec::ngg_mesh` is
+    /// for point-list draws).
+    static NO_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Draw stages prepared while a `BatchedDraw` guard is held: translated
     /// batched (`Spec::batched`, buffers by device address).
     static BATCHED_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -84,6 +87,16 @@ impl Drop for BatchedDraw {
 
 fn batched_draw_now() -> bool {
     BATCHED_DRAW.with(|c| c.get())
+}
+
+/// Runs `f` with the vertex stages it prepares never made mesh stages: a primitive shader making
+/// its own primitives drawn other than as a point list (`Spec::ngg_mesh` takes the console's
+/// point subgroups only) stays a vertex stage.
+pub fn without_mesh<T>(f: impl FnOnce() -> T) -> T {
+    NO_MESH.with(|c| c.set(true));
+    let r = f();
+    NO_MESH.with(|c| c.set(false));
+    r
 }
 
 /// Runs `f` with the vertex stages it prepares taking user-data word `slot`
@@ -2391,6 +2404,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         wave_sg64: false,
         outlier: None,
         pos_xform: 0,
+        ngg_mesh: false,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
@@ -3101,6 +3115,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         wave_sg64: false,
         outlier: None,
         pos_xform: 0,
+        ngg_mesh: false,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(1) {
@@ -3327,7 +3342,8 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let rsrc2 = sh(GS_RSRC2);
     let user: [u32; 32] = std::array::from_fn(|i| sh(GS_USER_DATA + i as u32));
     prep_lap(0);
-    let wave = (stages >> 22) & 1;
+    // (Bit 1: prepared `without_mesh`, a different specialization.)
+    let wave = (stages >> 22) & 1 | (NO_MESH.with(|c| c.get()) as u32) << 1;
     let base_instance = BASE_INSTANCE.with(|c| c.get());
     let batched = batched_draw_now();
     let tune_gen = super::tune::generation();
@@ -3414,6 +3430,34 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 
 /// The specialization of vertex (NGG) program `addr` for the draw's
 /// registers, before its resources (`prepare` adds them).
+/// `DS_MESH_DUMP=<pc hex>:<workgroup>:<instructions>` (diagnosis): the mesh stage of the
+/// primitive shader of that many instructions dumps the registers of that workgroup's
+/// invocations after the instruction at pc (`exec::mesh_dump_report`).
+pub fn mesh_dump() -> Option<(u32, u32, usize)> {
+    static V: std::sync::OnceLock<Option<(u32, u32, usize)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let s = std::env::var("DS_MESH_DUMP").ok()?;
+        let mut it = s.split(':');
+        let pc = u32::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+        let g = it.next()?.trim().parse().ok()?;
+        let n = it.next()?.trim().parse().ok()?;
+        Some((pc, g, n))
+    })
+}
+
+/// Whether the primitive shader at `addr` (`n` instructions) runs as a mesh stage: all of them,
+/// or `DS_MESH_ONLY`'s (instruction counts, comma-separated; diagnosis). Each is logged once.
+fn mesh_wanted(addr: u64, n: usize) -> bool {
+    static ONLY: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
+    static SEEN: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+    let only = ONLY.get_or_init(|| std::env::var("DS_MESH_ONLY").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()));
+    let on = only.as_ref().is_none_or(|l| l.contains(&n));
+    if SEEN.lock().insert(n) {
+        crate::info!("primitive shader {addr:#x} ({n} instructions) makes its own primitives: {}", if on { "a mesh stage" } else { "a vertex stage (DS_MESH_ONLY)" });
+    }
+    on
+}
+
 fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u8) -> Spec {
     let user_sgprs = user_count(rsrc2);
     let (ps_inputs, resources) = spec_vecs();
@@ -3475,7 +3519,17 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         wave_sg64: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
+        ngg_mesh: false,
     };
+    // A primitive shader making its own primitives (Nanite's raster): a mesh stage where the
+    // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
+    if crate::gpu::hal::caps().mesh_shader && !NO_MESH.with(|c| c.get()) && rdna::translate::mesh::makes_primitives(insts) && mesh_wanted(addr, insts.len()) {
+        spec.ngg_mesh = true;
+        spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
+        spec.batched = false;
+        spec.addresses = false;
+        spec.dump = mesh_dump().filter(|d| d.2 == insts.len()).map(|d| (d.0, [d.1, 0, 0]));
+    }
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
             spec.gpu_loads = l;
@@ -4618,6 +4672,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         wave_sg64: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
+        ngg_mesh: false,
     })
 }
 
@@ -4682,6 +4737,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         wave_sg64: false,
         outlier: None,
         pos_xform: 0,
+        ngg_mesh: false,
     }
 }
 
@@ -4765,6 +4821,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         wave_sg64: false,
         outlier: None,
         pos_xform: 0,
+        ngg_mesh: false,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
