@@ -9848,6 +9848,18 @@ impl Images {
         Ok((key, raw))
     }
 
+    /// Mip 0 of the cached 3D color image a T# resolves to, every slice in order, and that
+    /// image's key (frame captures).
+    pub fn snapshot_volume(&mut self, t: &Tsharp) -> Result<(ImageKey, Vec<u8>), String> {
+        let want = Self::key_of(t).ok_or("unsupported format")?;
+        let (key, _) = self.lookup(&want, false).ok_or("not cached")?;
+        if !key.ty3d || is_compressed(key.format) || texel_bytes(key.format) == 0 {
+            return Err(format!("{:?} (3D {}) not read as a volume", key.format, key.ty3d));
+        }
+        let raw = self.read_back_slice(self.map[&key].image, key.format, hal::Aspects::COLOR, key.width, key.height, 0, 0, key.layers, 1)?;
+        Ok((key, raw))
+    }
+
     /// One texel of the cached image a T# resolves to (mip 0, layer 0; depth
     /// images: the aspect the T# reads), with the image's size and format
     /// (pixel watches of captures).

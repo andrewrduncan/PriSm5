@@ -459,6 +459,19 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
             }
             continue;
         }
+        // (A volume whole: light and fog differ by slice.)
+        if t.ty == 10 {
+            match super::images::with(|im| im.snapshot_volume(t)) {
+                Ok((k, raw)) => {
+                    let _ = std::fs::write(dir.join(format!("{name}_v{}_{}x{}x{}.raw", k.layers, k.width, k.height, super::images::texel_bytes(k.format))), raw);
+                    let _ = writeln!(s, "      input: {name} from its {}x{}x{} {:?} volume", k.width, k.height, k.layers, k.format);
+                }
+                Err(e) => {
+                    let _ = writeln!(s, "      input: {name} failed: {e}");
+                }
+            }
+            continue;
+        }
         if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw(t)) {
             let _ = std::fs::write(dir.join(format!("{name}_{w}x{h}x{texel}.raw")), raw);
         }
