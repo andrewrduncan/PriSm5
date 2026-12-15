@@ -2163,6 +2163,12 @@ pub(crate) static PARKED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// hours, when evicted textures came back in video memory: no effect above the tour's spread
 /// (TRIED.md).
 const EVICT_AGE_PRESSURE: u64 = 30;
+/// Flips a superseded GPU-written image (`Images::superseded`) stays unused before it may be
+/// evicted while video memory is under pressure: its contents are gone on the console already,
+/// and one drawn every frame is never superseded. (STAR WARS Galactic Racer's race, 2026-12-15:
+/// GPU-written images held 10.8 GB, allocations failed from 13.4 of 16.3 GB on RADV, and the
+/// tonemapping and composition draws, skipped, left a white screen.)
+const SUPERSEDED_AGE_PRESSURE: u64 = 4;
 /// Video-memory budget checks at most this often.
 const EVICT_CHECK_MS: u64 = 500;
 
@@ -2724,10 +2730,13 @@ pub fn maybe_evict() {
             }
         }
     }
-    if budget == 0 || used <= high {
+    // (Under its mark but an allocation failed, `under_pressure`: memory the budget leaves out,
+    // other processes' on RADV, which reports the whole heap. A GiB at a check.)
+    let pressed = budget > 0 && used <= high && under_pressure();
+    if (budget == 0 || used <= high) && !pressed {
         return;
     }
-    let want = used.saturating_sub(low);
+    let want = if pressed { 1 << 30 } else { used.saturating_sub(low) };
     let requested = super::timeline::mark();
     let Some(mut g) = IMAGES.try_lock() else { return };
     let timing = CacheTiming::acquired(requested);
@@ -7947,6 +7956,7 @@ impl Images {
     /// alone (a level load's data drawn much later, `EVICT_AGE`), not one with GPU-written
     /// blocks (`gpu_parts`), not one whose overlapping images only read it.
     fn superseded(&self, frame: u64) -> Vec<(u64, ImageKey)> {
+        let age = if under_pressure() { SUPERSEDED_AGE_PRESSURE } else { EVICT_AGE };
         let mut v: Vec<(u64, u64, &ImageKey, &Image)> = self
             .map
             .iter()
@@ -7972,7 +7982,7 @@ impl Images {
             .zip(later)
             .filter(|((_, _, _, i), w)| {
                 let used = i.used.get();
-                i.gpu_parts.is_empty() && *w > used && frame.saturating_sub(used) >= EVICT_AGE
+                i.gpu_parts.is_empty() && *w > used && frame.saturating_sub(used) >= age
             })
             .map(|((_, _, k, i), _)| (i.used.get(), **k))
             .collect()
