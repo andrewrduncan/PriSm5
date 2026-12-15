@@ -7391,7 +7391,7 @@ impl Cp {
                 }
             }
             // COND_INDIRECT_BUFFER: the same opcode with 13 payload dwords.
-            op::INDIRECT_BUFFER if n >= 13 => self.branch(at, p),
+            op::INDIRECT_BUFFER if n >= 13 => return self.branch(at, p),
             op::INDIRECT_BUFFER => {
                 let a = addr64(p(0) & !3, p(1));
                 let c = p(2);
@@ -7425,7 +7425,14 @@ impl Cp {
     /// `sceAgcCbBranch` writes it; also our earlier private form): `a(i)` the payload words:
     /// control (mode | function << 8), compare address, mask, reference (64-bit pairs), then
     /// target, size | cache policy << 28, else target, size.
-    fn branch(&mut self, at: u64, a: &dyn Fn(u64) -> u32) {
+    ///
+    /// A taken branch replaces the rest of the buffer it is in, as a chained INDIRECT_BUFFER: the
+    /// CP jumps (PAL ends its command chunks with this packet as a conditional chain, and AGC's
+    /// branch is a jump). STAR WARS Galactic Racer jumps from a frame segment into a 1,170-dword
+    /// buffer whose first packet jumps back to the segment: run as a call, the buffer's older
+    /// packets ran after the jump back (an earlier frame's draws, their constants freed: half the
+    /// screen black, the other half streaks). `DS_BRANCH_CALL=1`: run as a call.
+    fn branch(&mut self, at: u64, a: &dyn Fn(u64) -> u32) -> Flow {
             self.sync();
             let ctl = a(0);
             let cmp = addr64(a(1), a(2));
@@ -7454,8 +7461,17 @@ impl Cp {
             let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
             let target = addr64(lo, hi);
             let size = s & 0xF_FFFF;
+            static CALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *CALL.get_or_init(|| std::env::var("DS_BRANCH_CALL").is_ok_and(|v| v == "1")) {
+                if target != 0 && size != 0 {
+                    self.run(target, size);
+                }
+                return Flow::Next;
+            }
             if target != 0 && size != 0 {
-                self.run(target, size);
+                Flow::Chain(target, size)
+            } else {
+                Flow::Next
             }
     }
 
@@ -8523,7 +8539,7 @@ impl Cp {
             pop::POP_MARKER => {
                 self.markers.pop();
             }
-            pop::BRANCH => self.branch(at, &a),
+            pop::BRANCH => return self.branch(at, &a),
             pop::DRAW_INDEX_MULTI_INSTANCED => {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 self.note("multi-instanced draws are not rendered yet");
