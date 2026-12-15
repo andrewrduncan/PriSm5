@@ -10089,20 +10089,10 @@ fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Op
         0x80 => Ok(f([1.0, 1.0, 1.0, 0.0])),
         0xC0 => Ok(f([1.0, 1.0, 1.0, 1.0])),
         0xFF => Ok(None),
-        // 0x10 (seen on the 64-bit lit-scene target with CLEAR_WORD 0): taken
-        // as a clear to the registers like 0x20 (assumption, not verified).
-        0x10 | 0x20 => {
-            let h = |x: u32| super::images::half_to_f32(x as u16);
-            match format {
-                hal::Format::R16G16B16A16_SFLOAT => Ok(f([h(words[0]), h(words[0] >> 16), h(words[1]), h(words[1] >> 16)])),
-                hal::Format::R32_SFLOAT => Ok(f([f32::from_bits(words[0]), 0.0, 0.0, 0.0])),
-                hal::Format::R8G8B8A8_UNORM | hal::Format::R8G8B8A8_SRGB => {
-                    let u = |s: u32| ((words[0] >> s) & 0xFF) as f32 / 255.0;
-                    Ok(f([u(0), u(8), u(16), u(24)]))
-                }
-                _ => Err(format!("DCC clear-register code for {format:?} not supported")),
-            }
-        }
+        // 0x10 (seen on the 64-bit lit-scene target with CLEAR_WORD 0): taken as a clear to the
+        // registers like 0x20 for the formats it was seen with (assumption, not verified).
+        0x10 if !matches!(format, hal::Format::R16G16B16A16_SFLOAT | hal::Format::R32_SFLOAT | hal::Format::R8G8B8A8_UNORM | hal::Format::R8G8B8A8_SRGB) => Err(format!("DCC code 0x10 for {format:?} not supported")),
+        0x10 | 0x20 => super::images::clear_word_color(format, words).map(Some).ok_or_else(|| format!("DCC clear-register code for {format:?} not supported")),
         c => Err(format!("DCC code {c:#x} not supported")),
     }
 }

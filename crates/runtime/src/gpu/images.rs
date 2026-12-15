@@ -1654,32 +1654,96 @@ pub fn cb_host_mask(info: u32, mask: u8, blend: u32) -> u8 {
     cb_write_mask(mask, perm)
 }
 
+/// (bit offset, width) of a host format's R, G, B, A fields, from the Vulkan names (packed
+/// formats list components from the most significant bits; array formats from byte 0).
+fn host_fields(f: hal::Format) -> Option<[(u32, u32); 4]> {
+    use hal::Format as F;
+    Some(match f {
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SNORM | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT | F::R8G8B8A8_SRGB => [(0, 8), (8, 8), (16, 8), (24, 8)],
+        F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => [(16, 8), (8, 8), (0, 8), (24, 8)],
+        F::A2B10G10R10_UNORM_PACK32 | F::A2B10G10R10_UINT_PACK32 => [(0, 10), (10, 10), (20, 10), (30, 2)],
+        F::A2R10G10B10_UNORM_PACK32 => [(20, 10), (10, 10), (0, 10), (30, 2)],
+        F::B10G11R11_UFLOAT_PACK32 => [(0, 11), (11, 11), (22, 10), (0, 0)],
+        F::R5G6B5_UNORM_PACK16 => [(11, 5), (5, 6), (0, 5), (0, 0)],
+        F::R4G4B4A4_UNORM_PACK16 => [(12, 4), (8, 4), (4, 4), (0, 4)],
+        F::R5G5B5A1_UNORM_PACK16 => [(11, 5), (6, 5), (1, 5), (0, 1)],
+        F::A1R5G5B5_UNORM_PACK16 => [(10, 5), (5, 5), (0, 5), (15, 1)],
+        F::R8G8_UNORM | F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT | F::R8G8_SRGB => [(0, 8), (8, 8), (0, 0), (0, 0)],
+        F::R16G16_UNORM | F::R16G16_SNORM | F::R16G16_UINT | F::R16G16_SINT | F::R16G16_SFLOAT => [(0, 16), (16, 16), (0, 0), (0, 0)],
+        F::R16G16B16A16_UNORM | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R16G16B16A16_SFLOAT => [(0, 16), (16, 16), (32, 16), (48, 16)],
+        F::R32G32_UINT | F::R32G32_SINT | F::R32G32_SFLOAT => [(0, 32), (32, 32), (0, 0), (0, 0)],
+        F::R32G32B32A32_UINT | F::R32G32B32A32_SINT | F::R32G32B32A32_SFLOAT => [(0, 32), (32, 32), (64, 32), (96, 32)],
+        _ if f.texel_bytes() > 0 && f.texel_bytes() <= 4 && !f.is_depth() && !is_compressed(f) => [(0, 8 * f.texel_bytes()), (0, 0), (0, 0), (0, 0)],
+        _ => return None,
+    })
+}
+
+/// The colour a fast clear to the registers gives a target of `format`: CB_COLORn_CLEAR_WORD0/1
+/// hold one texel as it lies in memory (components in the target's COMP_SWAP order, sRGB ones
+/// encoded), which is the host texel (`cb_layout`). Clears take linear values, so sRGB
+/// components are decoded. None: a texel wider than the two words, or an unknown layout.
+pub fn clear_word_color(format: hal::Format, words: [u32; 2]) -> Option<hal::ClearColor> {
+    use hal::{ClearColor as C, Format as F};
+    if texel_bytes(format) == 0 || texel_bytes(format) > 8 {
+        return None;
+    }
+    let fields = host_fields(format)?;
+    let texel = words[0] as u64 | (words[1] as u64) << 32;
+    let bits = |c: usize| if fields[c].1 == 0 { 0 } else { ((texel >> fields[c].0) & (u64::MAX >> (64 - fields[c].1))) as u32 };
+    let signed = |c: usize| if fields[c].1 == 0 { 0 } else { ((bits(c) << (32 - fields[c].1)) as i32) >> (32 - fields[c].1) };
+    // (A component the format lacks: 0, alpha 1.)
+    let float = |f: &dyn Fn(usize) -> f32| C::Float(std::array::from_fn(|c| if fields[c].1 == 0 { if c == 3 { 1.0 } else { 0.0 } } else { f(c) }));
+    let unorm = |c: usize| bits(c) as f32 / (u32::MAX >> (32 - fields[c].1)) as f32;
+    Some(match format {
+        F::R8_UINT | F::R16_UINT | F::R32_UINT | F::R8G8_UINT | F::R16G16_UINT | F::R32G32_UINT | F::R8G8B8A8_UINT | F::R16G16B16A16_UINT | F::A2B10G10R10_UINT_PACK32 => C::Uint(std::array::from_fn(bits)),
+        F::R8_SINT | F::R16_SINT | F::R32_SINT | F::R8G8_SINT | F::R16G16_SINT | F::R32G32_SINT | F::R8G8B8A8_SINT | F::R16G16B16A16_SINT => C::Sint(std::array::from_fn(signed)),
+        F::R8_SNORM | F::R16_SNORM | F::R8G8_SNORM | F::R16G16_SNORM | F::R8G8B8A8_SNORM | F::R16G16B16A16_SNORM => float(&|c| (signed(c) as f32 / (u32::MAX >> (33 - fields[c].1)) as f32).max(-1.0)),
+        F::R16_SFLOAT | F::R16G16_SFLOAT | F::R16G16B16A16_SFLOAT => float(&|c| half_to_f32(bits(c) as u16)),
+        F::R32_SFLOAT | F::R32G32_SFLOAT => float(&|c| f32::from_bits(bits(c))),
+        F::B10G11R11_UFLOAT_PACK32 => {
+            let [r, g, b] = r11g11b10(words[0]);
+            C::Float([r, g, b, 1.0])
+        }
+        F::R8_SRGB | F::R8G8_SRGB | F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB => float(&|c| match unorm(c) {
+            v if c == 3 => v,
+            v if v <= 0.04045 => v / 12.92,
+            v => ((v + 0.055) / 1.055).powf(2.4),
+        }),
+        F::R8_UNORM | F::R16_UNORM | F::R8G8_UNORM | F::R16G16_UNORM | F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::R16G16B16A16_UNORM | F::A2B10G10R10_UNORM_PACK32 | F::A2R10G10B10_UNORM_PACK32 | F::R5G6B5_UNORM_PACK16 | F::R4G4B4A4_UNORM_PACK16 | F::R5G5B5A1_UNORM_PACK16 | F::A1R5G5B5_UNORM_PACK16 => float(&unorm),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
     use hal::Format as F;
 
-    /// (bit offset, width) of a host format's R, G, B, A fields, from the Vulkan names (packed
-    /// formats list components from the most significant bits; array formats from byte 0).
+    #[test]
+    fn clear_words_are_a_texel() {
+        let of = |f, w| match clear_word_color(f, w) {
+            Some(hal::ClearColor::Float(c)) => c,
+            c => panic!("{f:?}: {c:?}"),
+        };
+        // Unreal's decal targets: nothing painted is alpha 1.
+        assert_eq!(of(F::B8G8R8A8_SRGB, [0xFF00_0000, 0]), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(of(F::B8G8R8A8_UNORM, [0xFF80_8080, 0]), [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0]);
+        assert_eq!(of(F::B8G8R8A8_UNORM, [0x00FF_0000, 0]), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(of(F::R8G8B8A8_UNORM, [0x00FF_0000, 0]), [0.0, 0.0, 1.0, 0.0]);
+        assert!((of(F::B8G8R8A8_SRGB, [0x8080_8080, 0])[0] - 0.2158).abs() < 1e-3);
+        assert_eq!(of(F::A2B10G10R10_UNORM_PACK32, [0xC000_03FF, 0]), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(of(F::R16G16B16A16_SFLOAT, [0x3C00_0000, 0x3C00_4000]), [0.0, 1.0, 2.0, 1.0]);
+        assert_eq!(of(F::B10G11R11_UFLOAT_PACK32, [0x3C0 | 0x3C0 << 11 | 0x1E0 << 22, 0]), [1.0; 4]);
+        assert_eq!(of(F::R32_SFLOAT, [0x3F80_0000, 0]), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(of(F::R16_UNORM, [0xFFFF, 0]), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(of(F::R8_SNORM, [0x81, 0])[0], -1.0);
+        assert!(matches!(clear_word_color(F::R16G16_UINT, [0x0002_0001, 0]), Some(hal::ClearColor::Uint([1, 2, 0, 0]))));
+        assert!(matches!(clear_word_color(F::R16_SINT, [0xFFFF, 0]), Some(hal::ClearColor::Sint([-1, 0, 0, 0]))));
+        assert!(clear_word_color(F::R32G32B32A32_SFLOAT, [0, 0]).is_none());
+    }
+
     fn host_fields(f: hal::Format) -> [(u32, u32); 4] {
-        match f {
-            F::R8G8B8A8_UNORM | F::R8G8B8A8_SNORM | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT | F::R8G8B8A8_SRGB => [(0, 8), (8, 8), (16, 8), (24, 8)],
-            F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => [(16, 8), (8, 8), (0, 8), (24, 8)],
-            F::A2B10G10R10_UNORM_PACK32 | F::A2B10G10R10_UINT_PACK32 => [(0, 10), (10, 10), (20, 10), (30, 2)],
-            F::A2R10G10B10_UNORM_PACK32 => [(20, 10), (10, 10), (0, 10), (30, 2)],
-            F::B10G11R11_UFLOAT_PACK32 => [(0, 11), (11, 11), (22, 10), (0, 0)],
-            F::R5G6B5_UNORM_PACK16 => [(11, 5), (5, 6), (0, 5), (0, 0)],
-            F::R4G4B4A4_UNORM_PACK16 => [(12, 4), (8, 4), (4, 4), (0, 4)],
-            F::R5G5B5A1_UNORM_PACK16 => [(11, 5), (6, 5), (1, 5), (0, 1)],
-            F::A1R5G5B5_UNORM_PACK16 => [(10, 5), (5, 5), (0, 5), (15, 1)],
-            F::R8G8_UNORM | F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT | F::R8G8_SRGB => [(0, 8), (8, 8), (0, 0), (0, 0)],
-            F::R16G16_UNORM | F::R16G16_SNORM | F::R16G16_UINT | F::R16G16_SINT | F::R16G16_SFLOAT => [(0, 16), (16, 16), (0, 0), (0, 0)],
-            F::R16G16B16A16_UNORM | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R16G16B16A16_SFLOAT => [(0, 16), (16, 16), (32, 16), (48, 16)],
-            F::R32G32_UINT | F::R32G32_SINT | F::R32G32_SFLOAT => [(0, 32), (32, 32), (0, 0), (0, 0)],
-            F::R32G32B32A32_UINT | F::R32G32B32A32_SINT | F::R32G32B32A32_SFLOAT => [(0, 32), (32, 32), (64, 32), (96, 32)],
-            _ if f.texel_bytes() > 0 && f.texel_bytes() <= 4 && !f.is_depth() => [(0, 8 * f.texel_bytes()), (0, 0), (0, 0), (0, 0)],
-            _ => panic!("no field table for {f:?}"),
-        }
+        super::host_fields(f).unwrap_or_else(|| panic!("no field table for {f:?}"))
     }
 
     fn ones(width: u32) -> u128 {
@@ -8812,6 +8876,9 @@ impl Images {
         }
         if s.cmask && s.meta != 0 {
             self.cmask_meta.insert(s.meta);
+        } else if s.meta != 0 && self.cmask_meta.remove(&s.meta) {
+            // (The block holds another kind of metadata now: transient memory.)
+            self.cmask_expanded.remove(&s.meta);
         }
         if s.meta != 0 && bind_clear_metadata(&mut self.meta_of, s.meta, (k, s.clear)) {
             self.note_gen += 1;
