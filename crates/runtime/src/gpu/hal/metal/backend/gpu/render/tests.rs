@@ -471,6 +471,24 @@ fn rect_lists() {
         assert!(p[0].abs_diff(128) <= 4 && p[1].abs_diff(120) <= 12 && p[2].abs_diff(120) <= 12, "{p:?}");
     }
     assert_eq!(outs[0], outs[1], "indexed and not");
+    // The same rect with its right angle at the second corner (top left, top right, bottom
+    // right) and at the third: the same texels covered.
+    for c in [[[-1.0f32, 1.0], [0.0, 1.0], [0.0, 0.0]], [[-1.0, 0.0], [0.0, 1.0], [-1.0, 1.0]]] {
+        let v = vertices(&c.map(|p| ([p[0], p[1], 0.5], [0.5, 0.0, 0.0, 1.0])));
+        let mut out = None;
+        one_shot(|cmd| {
+            color_pass(cmd, &color, [0.0, 0.0, 0.0, 0.0], None);
+            bind_draw(cmd, &p, &v, w, h);
+            M::draw(cmd, 3, 1, 0, 0);
+            M::end_rendering(cmd);
+            out = Some(color.read_back(cmd, Aspects::COLOR, 4));
+        });
+        let b = read::<u8>(&out.unwrap());
+        for (i, t) in b.chunks(4).enumerate() {
+            let inside = i % 32 < 16 && i / 32 < 16;
+            assert_eq!(t[3] != 0, inside, "texel {i} of {c:?}");
+        }
+    }
 }
 
 #[test]

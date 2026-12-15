@@ -1,7 +1,9 @@
 //! Generated geometry shader that expands rect-list primitives: each input
-//! triangle (v0, v1, v2) becomes the strip v0, v1, v2, v3 with
-//! v3 = v1 + v2 - v0 (the parallelogram's fourth corner) for the position and
-//! every parameter. Ported from the earlier native port's GCN translator
+//! triangle (v0, v1, v2) becomes the strip c, a, b, d: c the corner at the right angle (opposite
+//! the longest edge), a and b the next two in order, d = a + b - c the missing corner, for the
+//! position and every parameter. Titles send the corners in either order: UE5's card copies are
+//! top left, top right, bottom right, the right angle at v1 (taken at v0, half of each rect was
+//! left out and a triangle beside it drawn). Ported from the earlier native port's GCN translator
 //! (MIT); parameters are passed for the locations in a mask.
 
 use rspirv::binary::Assemble;
@@ -60,7 +62,43 @@ pub fn rect_list_gs(param_mask: u32, out_mask: u32) -> Vec<u32> {
     let func = b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty).unwrap();
     b.begin_block(None).unwrap();
     let k0 = b.constant_bit32(u32t, 0);
-    let idx = [b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1), b.constant_bit32(u32t, 2)];
+    let k = [k0, b.constant_bit32(u32t, 1), b.constant_bit32(u32t, 2)];
+    // The vertex at the right angle: the one opposite the longest edge on screen (v0 when the
+    // edges do not tell: an empty rect, w = 0).
+    let boolt = b.type_bool();
+    let v2t = b.type_vector(f32t, 2);
+    let ndc: Vec<u32> = k
+        .iter()
+        .map(|&v| {
+            let p = b.access_chain(p_in_v4, None, gl_in, [v, k0]).unwrap();
+            let p = b.load(v4, None, p, None, []).unwrap();
+            let xy = b.vector_shuffle(v2t, None, p, p, [0, 1]).unwrap();
+            let w = b.composite_extract(f32t, None, p, [3]).unwrap();
+            let ww = b.composite_construct(v2t, None, [w, w]).unwrap();
+            b.f_div(v2t, None, xy, ww).unwrap()
+        })
+        .collect();
+    // (The squared length of the edge opposite each vertex.)
+    let opposite: Vec<u32> = (0..3)
+        .map(|v| {
+            let d = b.f_sub(v2t, None, ndc[(v + 1) % 3], ndc[(v + 2) % 3]).unwrap();
+            b.dot(f32t, None, d, d).unwrap()
+        })
+        .collect();
+    let longer = |b: &mut Builder, x: usize, y: usize| b.f_ord_greater_than(boolt, None, opposite[x], opposite[y]).unwrap();
+    let (a10, a12, a20, a21) = (longer(&mut b, 1, 0), longer(&mut b, 1, 2), longer(&mut b, 2, 0), longer(&mut b, 2, 1));
+    let at1 = b.logical_and(boolt, None, a10, a12).unwrap();
+    let at2 = b.logical_and(boolt, None, a20, a21).unwrap();
+    let c = b.select(u32t, None, at2, k[2], k0).unwrap();
+    let c = b.select(u32t, None, at1, k[1], c).unwrap();
+    // (The three in their order from that vertex on: the winding stays.)
+    let idx: Vec<u32> = k
+        .iter()
+        .map(|&j| {
+            let n = b.i_add(u32t, None, c, j).unwrap();
+            b.u_mod(u32t, None, n, three).unwrap()
+        })
+        .collect();
     let pos: Vec<u32> = (0..3)
         .map(|v| {
             let p = b.access_chain(p_in_v4, None, gl_in, [idx[v], k0]).unwrap();
@@ -70,7 +108,7 @@ pub fn rect_list_gs(param_mask: u32, out_mask: u32) -> Vec<u32> {
     let mut params: Vec<Vec<u32>> = Vec::new();
     for iv in &ins {
         let mut vs = Vec::new();
-        for i in idx {
+        for &i in &idx {
             let p = b.access_chain(p_in_v4, None, *iv, [i]).unwrap();
             vs.push(b.load(v4, None, p, None, []).unwrap());
         }

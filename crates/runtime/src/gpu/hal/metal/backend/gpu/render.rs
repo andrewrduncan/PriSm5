@@ -176,7 +176,8 @@ pub(super) fn bary_io(gs: &[u32]) -> Result<(BaryIo, bool), String> {
 }
 
 /// The vertex function of `msl` (SPIRV-Cross output) wrapped to draw rect lists: six vertices per
-/// rect, the fourth corner v1 + v2 - v0 of every output; `zeros`: locations to write as zeros.
+/// rect, its corners taken from the one at the right angle c on (opposite the longest edge, as
+/// `rdna::translate::gs::rect_list_gs` does) and the fourth a + b - c of every output; `zeros`: locations to write as zeros.
 /// The rect draw's description is `RectDraw` at vertex buffer 2 (first vertex or index, index
 /// size: 0 none, 1 16-bit, 2 32-bit; vertex offset), the index buffer at vertex buffer 3.
 pub(super) fn rect_list_msl(msl: &str, zeros: u32) -> Result<String, String> {
@@ -221,6 +222,7 @@ pub(super) fn rect_list_msl(msl: &str, zeros: u32) -> Result<String, String> {
     let st_at = msl.find("struct main0_out\n{\n").ok_or("rect list: no main0_out")? + "struct main0_out\n{\n".len();
     let st_end = msl[st_at..].find("};").ok_or("rect list: main0_out")? + st_at;
     let mut members = Vec::new();
+    let mut position = None;
     for line in msl[st_at..st_end].lines() {
         let line = line.trim().trim_end_matches(';');
         let decl = line.split(" [[").next().unwrap_or(line);
@@ -229,8 +231,12 @@ pub(super) fn rect_list_msl(msl: &str, zeros: u32) -> Result<String, String> {
         if !ty.starts_with("float") || name.contains('[') {
             return Err(format!("rect list: output {line} is not a float vector"));
         }
+        if line.contains("[[position") {
+            position = Some(name.to_string());
+        }
         members.push(name.to_string());
     }
+    let pos = position.ok_or("rect list: no position output")?;
     let mut added = String::new();
     for l in 0..32 {
         if zeros & (1 << l) != 0 {
@@ -255,14 +261,17 @@ pub(super) fn rect_list_msl(msl: &str, zeros: u32) -> Result<String, String> {
          \x20   return n;\n}}\n\
          vertex main0_out main0({})\n{{\n\
          \x20   uint rect = rect_vid / 6u, c = rect_vid % 6u;\n\
-         \x20   // The strip v0 v1 v2 v3 as two triangles: (v0, v1, v2), (v2, v1, v3).\n\
+         \x20   // The strip c a b d as two triangles: (c, a, b), (b, a, d).\n\
          \x20   uint k = c == 3u ? 2u : c == 4u ? 1u : c == 5u ? 3u : c;\n\
-         \x20   if (k < 3u)\n    {{\n        return {};\n    }}\n\
-         \x20   main0_out o0 = {};\n    main0_out o1 = {};\n    main0_out o2 = {};\n\
+         \x20   main0_out v[3] = {{ {}, {}, {} }};\n\
+         \x20   float2 p0 = v[0].{pos}.xy / v[0].{pos}.w, p1 = v[1].{pos}.xy / v[1].{pos}.w, p2 = v[2].{pos}.xy / v[2].{pos}.w;\n\
+         \x20   float e0 = dot(p1 - p2, p1 - p2), e1 = dot(p2 - p0, p2 - p0), e2 = dot(p0 - p1, p0 - p1);\n\
+         \x20   uint at = (e1 > e0 && e1 > e2) ? 1u : (e2 > e0 && e2 > e1) ? 2u : 0u;\n\
+         \x20   if (k < 3u)\n    {{\n        return v[(at + k) % 3u];\n    }}\n\
+         \x20   main0_out o0 = v[at], o1 = v[(at + 1u) % 3u], o2 = v[(at + 2u) % 3u];\n\
          \x20   main0_out o = o1;\n{combine}\
          \x20   return o;\n}}\n",
         entry_params.join(", "),
-        body("rect_vertex(rect_draw, rect_idx, rect * 3u + k)"),
         body("rect_vertex(rect_draw, rect_idx, rect * 3u)"),
         body("rect_vertex(rect_draw, rect_idx, rect * 3u + 1u)"),
         body("rect_vertex(rect_draw, rect_idx, rect * 3u + 2u)"),

@@ -1710,6 +1710,10 @@ fn bary_tess_ccw() -> bool {
 /// The barycentric geometry shader's generator version (`rdna::translate::gs::bary_gs`, in
 /// the pipelines' fingerprints).
 const BARY_GS_VERSION: u32 = 1;
+/// The version of the generated rect-list geometry stage, part of the stored pipelines'
+/// fingerprints: raise it when `rdna::translate::gs::rect_list_gs` changes (2: the corner at the
+/// right angle found, not taken to be vertex 0).
+const RECT_GS_VERSION: u32 = 2;
 
 /// The barycentric geometry shader a pipeline needs (`rdna::translate::Spec::bary_gs`): a
 /// triangle draw whose pixel stage reads per vertex without fragment barycentrics; with
@@ -2335,11 +2339,12 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     // geometry stage is made from; with a barycentric stage, its version and inputs, so that
     // pipelines without one keep their fingerprints.)
     let code_fingerprint = {
-        let gs = [key.rect_gs.unwrap_or(u32::MAX), vs.0.out.param_mask];
+        let gs = [key.rect_gs.unwrap_or(u32::MAX), vs.0.out.param_mask, RECT_GS_VERSION];
+        let gs = &gs[..if key.rect_gs.is_some() { 3 } else { 2 }];
         let ps_code: &[u32] = ps_spirv.as_deref().unwrap_or(&[]);
         match bary_gs_of(key, vs, ps) {
-            Some((_, batch)) => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code, &[BARY_GS_VERSION, batch as u32, if tess { 0x7e55_0001 | (bary_tess_ccw() as u32) << 8 } else { 0 }]]),
-            None => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, &gs, ps_code]),
+            Some((_, batch)) => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, gs, ps_code, &[BARY_GS_VERSION, batch as u32, if tess { 0x7e55_0001 | (bary_tess_ccw() as u32) << 8 } else { 0 }]]),
+            None => crate::gpu::pcache::translated_fingerprint(&[&linked_vs, gs, ps_code]),
         }
     };
     let describe = || format!("graphics pipeline g{hkey:016x}: vs {:#x} (translation {:016x}), ps {}, rect-list gs {:?}, barycentric gs {}", vs.1, vs.0.key, ps.map_or("none".to_string(), |p| format!("{:#x} (translation {:016x})", p.1, p.0.key)), key.rect_gs, bary_gs_of(key, vs, ps).is_some());
