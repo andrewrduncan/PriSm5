@@ -21,7 +21,8 @@ use parking_lot::Mutex;
 use super::fx::Map as HashMap;
 
 /// Changes whenever what `Images::lookup` finds for a key may change (images
-/// added or removed, an image turning GPU-written, stencil links): the
+/// added or removed, an image turning GPU-written, stencil links, a depth
+/// plane's newer image: `Images::newer_depth`): the
 /// per-thread lookup memos (`tls`) and the global write notes depend on it.
 pub static LOOKUP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Changes when the GPU-written images (render targets, storage images,
@@ -35,13 +36,20 @@ fn gpu_images_changed() {
 }
 
 /// Generations of the images by address (4,096 buckets): a bucket moves when an image at an
-/// address in it is added or removed (`map_insert`, `map_remove`). With GPU_IMAGES_GEN they hold
+/// address in it is added or removed (`map_insert`, `map_remove`) or a depth plane's newer image
+/// changes (`depth_side_changed`). With GPU_IMAGES_GEN they hold
 /// what a T#'s lookup finds (`Images::lookup` looks at its own address, and at another only
 /// through the GPU-written images' stencil aliases).
 static BASE_GENS: [std::sync::atomic::AtomicU32; 4096] = [const { std::sync::atomic::AtomicU32::new(0) }; 4096];
 
 fn base_gen(base: u64) -> &'static std::sync::atomic::AtomicU32 {
     &BASE_GENS[((base >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize]
+}
+
+/// What reads of the depth plane at `base` find changed (`Images::newer_depth`).
+fn depth_side_changed(base: u64) {
+    base_gen(base).fetch_add(1, std::sync::atomic::Ordering::Release);
+    LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// A sampled view's memo (`view_hit`, `Images::view`): it holds while the images at the T#'s
@@ -6956,6 +6964,11 @@ impl Images {
     fn lookup(&self, key: &ImageKey, storage: bool) -> Option<(ImageKey, &'static str)> {
         let exact = self.map.get(key).map(|i| i.gpu_written);
         if exact == Some(true) {
+            if !storage {
+                if let Some(k) = self.newer_depth(key) {
+                    return Some((k, "depth of"));
+                }
+            }
             return Some((*key, "exact"));
         }
         if self.gpu_bases.contains(&key.base) {
@@ -6969,6 +6982,26 @@ impl Images {
             }
         }
         exact.map(|_| (*key, "exact"))
+    }
+
+    /// The depth image reads of color view `key` of a depth plane take: the one that has the
+    /// view's last writes copied in (`block_gen`), since its clears and draws after them are only
+    /// there. The view itself kept what was stored last: Star Wars Galactic Racer's depth pyramid
+    /// of a frame's first half read the last frame's finished depth from it, where the surface
+    /// had just been cleared. (Its choice changes with `write_gen` and `block_gen`:
+    /// `depth_side_changed`.)
+    fn newer_depth(&self, key: &ImageKey) -> Option<ImageKey> {
+        if key.ty3d || !matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) || !self.depth_feeds.contains(&key.base) || !super::tune::depth_views() {
+            return None;
+        }
+        let f = self.map.get(key).filter(|i| i.write_gen != 0)?;
+        self.by_base
+            .get(&key.base)?
+            .iter()
+            .filter_map(|k| self.map.get(k))
+            .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(i.key.format) == Some(key.format) && i.key.width == key.width && i.key.height == key.height && i.key.layers >= key.layers && i.block_gen >= f.write_gen)
+            .max_by_key(|i| i.block_gen)
+            .map(|i| i.key)
     }
 
     /// Block copies pending for the block-compressed textures among `keys`:
@@ -7122,6 +7155,7 @@ impl Images {
         if let Some(i) = self.map.get_mut(&c.key) {
             i.block_gen = i.block_gen.max(c.seq);
         }
+        depth_side_changed(c.key.base);
     }
 
     pub fn take_depth_copies(&mut self, keys: &[ImageKey]) -> Vec<DepthCopy> {
@@ -7133,6 +7167,7 @@ impl Images {
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = c.seq;
             }
+            depth_side_changed(c.key.base);
         }
         out
     }
@@ -10070,6 +10105,10 @@ impl Images {
             self.write_seq += 1;
         }
         let seq = self.write_seq;
+        if storage && self.newer_depth(&key).is_some() {
+            // (Reads are of this view again, until the depth image takes these writes.)
+            depth_side_changed(key.base);
+        }
         if storage && matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && self.depth_feeds.insert(key.base) {
             // A possible compute view of a depth plane: memos of
             // `depth_copies_possible` see it from now on.
