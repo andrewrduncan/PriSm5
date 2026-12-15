@@ -420,6 +420,23 @@ mod clear_tests {
         assert_eq!(c.get(&k), Some(&(0x4000, Some(0xC0), None, 0)));
     }
 
+    /// An array drawn a layer at a time is one image that grows, not an image a layer.
+    #[test]
+    fn colour_arrays_grow() {
+        let k = |layers, format| ImageKey { base: 0x1000, format, width: 260, height: 260, layers, levels: 1, ty3d: false, cube: false };
+        let (srgb, unorm, r16) = (hal::Format::B8G8R8A8_SRGB, hal::Format::B8G8R8A8_UNORM, hal::Format::R16_UNORM);
+        let at = [(k(1, srgb), true), (k(2, srgb), true)];
+        assert_eq!(array_to_grow(at.iter().copied(), &k(3, srgb)), Some(k(2, srgb)));
+        // Enough layers already, also through a view of the same texel size.
+        assert_eq!(array_to_grow(at.iter().copied(), &k(2, srgb)), None);
+        assert_eq!(array_to_grow(at.iter().copied(), &k(1, unorm)), None);
+        assert_eq!(array_to_grow(at.iter().copied(), &k(3, unorm)), Some(k(2, srgb)));
+        // Another texel size, another size, or an image only the CPU filled: none to grow.
+        assert_eq!(array_to_grow(at.iter().copied(), &k(3, r16)), None);
+        assert_eq!(array_to_grow(at.iter().copied(), &ImageKey { width: 132, ..k(3, srgb) }), None);
+        assert_eq!(array_to_grow([(k(1, srgb), false)].into_iter(), &k(2, srgb)), None);
+    }
+
     #[test]
     fn layer_clears() {
         // The shadow atlas: 1024x1024 D32, 80 layers, 64 KiB of HTILE a layer.
@@ -873,6 +890,38 @@ pub fn target(s: &Surface) -> Result<Target, String> {
         }
     });
     Ok(t)
+}
+
+/// `Images::color_to_grow`, from this thread's memo when it holds (a draw asks for each array it
+/// renders into). Colour formats are no depth format, so the two kinds' entries never meet.
+pub fn color_to_grow(s: &Surface) -> Option<ImageKey> {
+    if s.ty3d || s.layers <= 1 {
+        return None;
+    }
+    let key = ImageKey { base: s.base, format: s.format, width: s.width, height: s.height, layers: s.layers, levels: s.levels.max(1), ty3d: false, cube: false };
+    let k = (s.base, s.width, s.height, s.format.as_raw(), s.layers | key.levels << 16);
+    if let Some(r) = tls(|m| m.grows.get(&k).copied()) {
+        return r;
+    }
+    let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let r = with(|im| im.color_to_grow(&key));
+    tls(|m| {
+        if m.lookup_gen == g {
+            m.grows.insert(k, r);
+        }
+    });
+    r
+}
+
+/// The array to grow for a colour surface `want`, of the images at its address (each with
+/// whether the GPU wrote it): the one with the most layers among those of the surface's size,
+/// mips and texel size, when none has enough layers for it.
+fn array_to_grow(at: impl Iterator<Item = (ImageKey, bool)> + Clone, want: &ImageKey) -> Option<ImageKey> {
+    let same = |k: &ImageKey| k.width == want.width && k.height == want.height && k.levels == want.levels && !k.ty3d && view_compatible(k.format, want.format);
+    if want.ty3d || at.clone().any(|(k, _)| same(&k) && k.layers >= want.layers) {
+        return None;
+    }
+    at.filter(|(k, written)| *written && same(k)).map(|(k, _)| k).max_by_key(|k| (k.format == want.format, k.layers))
 }
 
 /// `Images::depth_to_grow`, from this thread's memo when it holds.
@@ -2159,7 +2208,7 @@ impl std::fmt::Debug for UseStamp {
     }
 }
 
-/// An image the cache dropped (`Images::evict`, `grow_depth`), destroyed
+/// An image the cache dropped (`Images::evict`, `grow_layers`), destroyed
 /// once no batch can use it any more (`exec::bury_images`).
 pub struct Evicted {
     pub image: hal::Image,
@@ -6664,7 +6713,7 @@ impl Images {
     /// layers, when it has fewer than `layers` and none has enough. Depth
     /// views name only their slice range (DB_DEPTH_VIEW), so a shadow array
     /// rendered slice by slice, or sampled whole, makes its image grow
-    /// (`grow_depth`) instead of splitting into one image per view.
+    /// (`grow_layers`) instead of splitting into one image per view.
     pub fn depth_to_grow(&self, base: u64, width: u32, height: u32, depths: &[hal::Format], layers: u32) -> Option<ImageKey> {
         let same = |k: &ImageKey| k.width == width && k.height == height && !k.ty3d && depths.contains(&k.format);
         let at = self.by_base.get(&base)?;
@@ -6672,6 +6721,16 @@ impl Images {
             return None;
         }
         at.iter().filter(|k| same(k) && k.layers < layers && self.map.get(k).is_some_and(|i| i.gpu_written)).copied().max_by_key(|k| k.layers)
+    }
+
+    /// The colour image at `want`'s address to grow for a view of a later layer (`grow_layers`).
+    /// CB_COLOR_VIEW names only the view's slices, as DB_DEPTH_VIEW does, so an array rendered a
+    /// layer at a time (a batch of virtual texture pages, a layer a page, compressed together
+    /// by one dispatch) showed itself one layer larger with each view, and each made an image of
+    /// its own: the dispatch read the last one, which held the last page only.
+    pub fn color_to_grow(&self, want: &ImageKey) -> Option<ImageKey> {
+        let at = self.by_base.get(&want.base)?;
+        array_to_grow(at.iter().map(|k| (*k, self.map.get(k).is_some_and(|i| i.gpu_written))), want)
     }
 
     /// A GPU-written color image at `key`'s address (size, format, levels) with fewer layers than
@@ -6735,14 +6794,14 @@ impl Images {
         }
     }
 
-    /// Replaces depth image `old` by one with `layers` layers that holds its
+    /// Replaces image `old` (depth or colour) by one with `layers` layers that holds its
     /// contents (layers above stay cleared). The caller has completed the
     /// work that used `old`.
-    pub fn grow_depth(&mut self, old: ImageKey, layers: u32) -> Result<ImageKey, String> {
+    pub fn grow_layers(&mut self, old: ImageKey, layers: u32) -> Result<ImageKey, String> {
         let new_key = ImageKey { layers, ..old };
         let (image, mem, bytes) = self.create_in(new_key, big_on_small_card(&new_key))?;
         self.to_general(image, new_key.format);
-        let Some(prev) = self.map_remove(&old) else { return Err("grow_depth: image gone".into()) };
+        let Some(prev) = self.map_remove(&old) else { return Err("grow_layers: image gone".into()) };
         let aspect = aspects(old.format);
         self.one_shot(|cmd| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
@@ -6781,7 +6840,7 @@ impl Images {
         super::exec::bury_images(vec![Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes }]);
         self.depth_grows += 1;
         if self.depth_grows <= 16 {
-            crate::info!("images: depth image {:#x} {}x{} {:?} grown from {} to {} layers", old.base, old.width, old.height, old.format, old.layers, layers);
+            crate::info!("images: array {:#x} {}x{} {:?} grown from {} to {} layers", old.base, old.width, old.height, old.format, old.layers, layers);
         }
         Ok(new_key)
     }

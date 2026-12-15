@@ -3597,6 +3597,18 @@ impl Exec {
                             x.layers = x.layers.max(need);
                         }
                     }
+                    // A view of a later layer than the array's image has: grow it (after the
+                    // work that used it), as depth arrays below. Before any slot's target is
+                    // looked up: growing replaces the image.
+                    for s in surfs.iter().flatten() {
+                        let Some(old) = images::color_to_grow(s) else { continue };
+                        self.end_rendering();
+                        self.flush_for("array growth");
+                        if self.stopped {
+                            return Err(super::STOPPED.into());
+                        }
+                        images::with(|im| im.grow_layers(old, s.layers))?;
+                    }
                     for i in 0..MAX_RT as u32 {
                         let m = (target_mask >> (4 * i)) & 0xF;
                         let Some(s) = surfs[i as usize] else { continue };
@@ -3671,7 +3683,7 @@ impl Exec {
                         if self.stopped {
                             return Err(super::STOPPED.into());
                         }
-                        images::with(|im| im.grow_depth(old, s.layers))?;
+                        images::with(|im| im.grow_layers(old, s.layers))?;
                     }
                 }
                 let depth = if z_test || s_test || clear_z || clear_s { Some(images::target(dsurf.as_ref().unwrap())?) } else { None };

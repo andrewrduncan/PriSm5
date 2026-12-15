@@ -18694,7 +18694,7 @@ impl Exec {
                 if self.stopped {
                     return;
                 }
-                if let Err(e) = super::images::with(|im| im.grow_depth(old, k.layers)) {
+                if let Err(e) = super::images::with(|im| im.grow_layers(old, k.layers)) {
                     self.report(format!("images: growing depth image {:#x}: {e}", k.base));
                 }
             }
