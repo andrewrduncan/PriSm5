@@ -3280,6 +3280,36 @@ pub fn subgroup_appends(code: &[Inst], spec: &Spec) -> Result<Appends, &'static 
     Ok(out)
 }
 
+/// The ballots and ranks of a compute program whose workgroup is several waves of 32 lanes
+/// (one wave has wave-mask mode, [`lockstep_mode`]). On the hardware each wave compacts its
+/// lanes' items: a compare gives the mask of the lanes with one, v_mbcnt ranks a lane among
+/// them, the last lane adds its rank and its own item to a count in LDS, every lane reads that
+/// lane's result (v_readlane) and adds its rank. The subgroups of compute programs have 32
+/// lanes, each one wave, so the subgroup's ballot is the wave's mask: the compares' masks are
+/// those (`Appends::ballots`), read as they are by the ranks and counts (`Appends::ranks`).
+///
+/// `None` unless such reads are the only ones of a mask as a value, see masks of nothing else
+/// (`wavemask::ballots_for`), and the ballots and their reads sit in blocks every invocation
+/// runs. (Found when an engine's ray compaction, groups of 16x16, kept one ray per wave: each
+/// lane ranked itself among its own bit alone.)
+fn wave_ranks(code: &[Inst], spec: &Spec) -> Option<Appends> {
+    let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+    if spec.stage != Stage::Compute || spec.wave64 || threads <= 32 || spec.per_lane {
+        return None;
+    }
+    let reads: crate::HashSet<u32> =
+        code.iter().filter(|i| matches!(i.base_name(), Some("v_mbcnt_lo_u32_b32" | "v_bcnt_u32_b32")) && i.src(0) <= crate::OP_VCC_LO + 1).map(|i| i.pc).collect();
+    if reads.is_empty() {
+        return None;
+    }
+    let ballots = crate::wavemask::ballots_for(code, false, &reads)?;
+    let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec));
+    if !ballots.iter().chain(&reads).all(|&pc| u.is_uniform(pc)) || crate::wavemask::reads_mask_values_except(code, false, &ballots) {
+        return None;
+    }
+    Some(Appends { ballots, ranks: reads, ..Default::default() })
+}
+
 /// Pixel stage: which v_interp_p1/p2 read their barycentric (i or j) from a LINEAR_* pair of
 /// the hardware's input VGPRs (SPI_PS_INPUT_ADDR's layout) rather than a PERSP_* one. The host
 /// interpolates the attributes, so their interpolation must follow the pair the guest chose
@@ -3706,6 +3736,11 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
             Err(why) => (Appends::default(), Some(why)),
         },
     };
+    // Ballots several waves of 32 lanes count and rank (`wave_ranks`): the masks are the waves',
+    // so lane reads and elections are the hardware's.
+    let ranked = if sg.leaders.is_empty() && structured { wave_ranks(code, spec) } else { None };
+    let exact_waves = ranked.is_some();
+    let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
     let wave_plan = if lockstep && one_wave && spec.wave_sg64 { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
@@ -3837,7 +3872,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         image_tables: HashMap::default(),
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
-        own_lane_reads: if wave_masks { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
+        own_lane_reads: if wave_masks || exact_waves { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
         elections: if wave_masks { HashMap::default() } else { lane0_elections(code, spec).into_iter().filter(|(pc, _)| !sg.lane0_compares.contains(pc)).collect() },
         sg,
         leader: None,
@@ -7090,6 +7125,37 @@ pub(crate) mod tests {
         assert!(!after.wave_masks && !after.lockstep && after.sg_appends == 1);
         // Not for groups of several waves: then the compare elects no lane.
         assert!(subgroup_appends(&code, &cs_spec([16, 8, 1])).is_err());
+    }
+
+    /// Several waves of 32 lanes ranking their lanes by a ballot: the mask is the subgroup's
+    /// (`wave_ranks`); a single wave, a wave of 64 and a mask also read otherwise are left alone.
+    #[test]
+    fn ranks_in_several_waves_of_32() {
+        // v_cmp_lg_u32 vcc_hi, 0, v4 (SDWA); v_mbcnt_lo_u32_b32 v0, vcc_hi, 0
+        let (cmp, rank) = ([0x7d8a08f9, 0x0686eb80], [0xd7650000, 0x0001006b]);
+        let end = 0xBF81_0000;
+        let program = |tail: &[u32]| crate::decode_program(&[&cmp[..], &rank[..], tail].concat()).unwrap();
+        let code = program(&[end]);
+        let mut spec = cs_spec([16, 16, 1]);
+        spec.wave64 = false;
+        let a = wave_ranks(&code, &spec).unwrap();
+        assert_eq!((a.ballots.iter().copied().collect::<Vec<_>>(), a.ranks.iter().copied().collect::<Vec<_>>()), (vec![0], vec![8]));
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        let (mut i, mut ors) = (5, 0);
+        while i < out.spirv.len() {
+            ors += (out.spirv[i] & 0xFFFF == rspirv::spirv::Op::GroupNonUniformBitwiseOr as u32) as u32;
+            i += (out.spirv[i] >> 16).max(1) as usize;
+        }
+        assert_eq!(ors, 1);
+        // The mask also copied to a VGPR (v_mov_b32 v1, vcc_hi).
+        assert!(wave_ranks(&program(&[0x7E02_026B, end]), &spec).is_none());
+        spec.cs_local_size = [8, 4, 1];
+        assert!(wave_ranks(&code, &spec).is_none());
+        spec.cs_local_size = [16, 16, 1];
+        spec.wave64 = true;
+        assert!(wave_ranks(&code, &spec).is_none());
     }
 
     /// Subgroup waves (`Spec::sg_waves`): the append kernel above in
