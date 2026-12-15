@@ -1093,7 +1093,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     // and write run on a thread of their own: on this thread they held the
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
-    let read = || -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32, std::path::PathBuf), String> {
+    let read = || -> Result<(Vec<u8>, crate::gpu::hal::Format, u32, u32, std::path::PathBuf, bool), String> {
         if !crate::gpu::present::ready() || !crate::gpu::exec::enabled() {
             return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
         }
@@ -1102,18 +1102,27 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             Ok((im.read_back(image, format, w, h)?, format, w, h))
         })?;
         let dir = crate::run_dir().ok_or("no run directory")?;
+        let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
         let name = match &requested {
             Some(n) if !n.is_empty() => format!("{n}.png"),
             _ => format!("screenshot-{flip}.png"),
         };
-        Ok((raw, format, w, h, dir.join(name)))
+        Ok((raw, format, w, h, dir.join(name), hdr))
     };
     let addr = b.addr;
     match read() {
-        Ok((raw, format, w, h, path)) => {
+        Ok((raw, format, w, h, path, hdr)) => {
             let write = move || {
                 let _pending = pending;
-                let r = crate::gpu::images::to_rgba8(format, &raw).ok_or_else(|| format!("no RGBA8 conversion for {format:?}")).and_then(|rgba| {
+                // (HDR10 buffers as the display shows them; any other buffer opaque: a display
+                // buffer's alpha is not shown.)
+                let rgba = if hdr { crate::gpu::images::hdr10_to_srgb8(format, &raw) } else { None }.or_else(|| {
+                    crate::gpu::images::to_rgba8(format, &raw).map(|mut v| {
+                        v.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+                        v
+                    })
+                });
+                let r = rgba.ok_or_else(|| format!("no RGBA8 conversion for {format:?}")).and_then(|rgba| {
                     if let Some(n) = path.file_name().and_then(|n| n.to_str()).filter(|n| n.starts_with("elapsed-")) {
                         crate::gpu::images::picture_channel_check(n, &rgba, w, h);
                     }

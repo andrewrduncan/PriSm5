@@ -1767,6 +1767,62 @@ pub fn half_to_f32(h: u16) -> f32 {
     }
 }
 
+/// A B10G11R11_UFLOAT texel's three channels (red in bits 0-10, green 11-21, blue 22-31: 6- and
+/// 5-bit mantissas, 5-bit exponents biased by 15, no sign).
+fn r11g11b10(v: u32) -> [f32; 3] {
+    let f = |m: u32, e: u32, mb: u32| match e {
+        0 => m as f32 / (1u32 << mb) as f32 * 2f32.powi(-14),
+        31 if m == 0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + m as f32 / (1u32 << mb) as f32) * 2f32.powi(e as i32 - 15),
+    };
+    [f(v & 0x3F, (v >> 6) & 0x1F, 6), f((v >> 11) & 0x3F, (v >> 17) & 0x1F, 6), f((v >> 22) & 0x1F, (v >> 27) & 0x1F, 5)]
+}
+
+/// A display buffer's 10:10:10:2 texels holding HDR10 (PQ-encoded BT.2020) as opaque sRGB RGBA8 for
+/// screenshots: PQ decoded to nits, 203 nits (BT.2408 reference white) as 1.0, BT.2020 to BT.709
+/// primaries, a Reinhard roll-off above 1.0. Shown as raw values the picture is a washed-out
+/// grey, and the buffer's 2-bit alpha (0 where the title leaves it) made it transparent: white in
+/// a viewer.
+pub fn hdr10_to_srgb8(format: hal::Format, raw: &[u8]) -> Option<Vec<u8>> {
+    use hal::Format as F;
+    let bgr = match format {
+        F::A2B10G10R10_UNORM_PACK32 => false,
+        F::A2R10G10B10_UNORM_PACK32 => true,
+        _ => return None,
+    };
+    // 10-bit code -> linear relative to reference white (ST 2084 EOTF).
+    let lut: Vec<f32> = (0..1024)
+        .map(|c| {
+            let (m1, m2, c1, c2, c3) = (0.159_301_76f64, 78.843_75, 0.835_937_5, 18.851_562_5, 18.687_5);
+            let e = (c as f64 / 1023.0).powf(1.0 / m2);
+            let nits = 10000.0 * ((e - c1).max(0.0) / (c2 - c3 * e)).powf(1.0 / m1);
+            (nits / 203.0) as f32
+        })
+        .collect();
+    let srgb = |v: f32| {
+        let v = v.max(0.0);
+        let v = v / (1.0 + (v - 1.0).max(0.0) * 0.5);
+        let v = v.min(1.0);
+        let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        (e * 255.0 + 0.5) as u8
+    };
+    Some(
+        raw.chunks_exact(4)
+            .flat_map(|p| {
+                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                let (lo, g, hi) = (lut[(v & 0x3FF) as usize], lut[((v >> 10) & 0x3FF) as usize], lut[((v >> 20) & 0x3FF) as usize]);
+                let (r, b) = if bgr { (hi, lo) } else { (lo, hi) };
+                // BT.2020 -> BT.709 (linear).
+                let r7 = 1.660_5 * r - 0.587_6 * g - 0.072_8 * b;
+                let g7 = -0.124_6 * r + 1.132_9 * g - 0.008_3 * b;
+                let b7 = -0.018_2 * r - 0.100_6 * g + 1.118_7 * b;
+                [srgb(r7), srgb(g7), srgb(b7), 255]
+            })
+            .collect(),
+    )
+}
+
 /// Converts tightly packed texels to RGBA8 (screenshots, dumps).
 pub fn to_rgba8(format: hal::Format, raw: &[u8]) -> Option<Vec<u8>> {
     use hal::Format as F;
@@ -1790,6 +1846,13 @@ pub fn to_rgba8(format: hal::Format, raw: &[u8]) -> Option<Vec<u8>> {
             .flat_map(|p| {
                 let h = |i: usize| half_to_f32(u16::from_le_bytes([p[2 * i], p[2 * i + 1]]));
                 [unit(h(0)), unit(h(1)), unit(h(2)), unit(h(3))]
+            })
+            .collect(),
+        F::B10G11R11_UFLOAT_PACK32 => raw
+            .chunks_exact(4)
+            .flat_map(|p| {
+                let [r, g, b] = r11g11b10(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+                [unit(r), unit(g), unit(b), 255]
             })
             .collect(),
         F::R8_UNORM => raw.iter().flat_map(|&v| [v, v, v, 255]).collect(),
@@ -1826,18 +1889,21 @@ pub fn float_stats(format: hal::Format, raw: &[u8]) -> Option<String> {
         F::R16G16B16A16_SFLOAT => (4, true),
         F::R16G16_SFLOAT => (2, true),
         F::R16_SFLOAT => (1, true),
+        F::B10G11R11_UFLOAT_PACK32 => (3, false),
         F::R32G32B32A32_SFLOAT => (4, false),
         F::R32G32_SFLOAT => (2, false),
         // Integer targets also as f32 bits (probed values, packed data).
         F::R32_SFLOAT | F::R32_UINT | F::R32_SINT => (1, false),
         _ => return None,
     };
+    let packed = format == F::B10G11R11_UFLOAT_PACK32;
     let size = if half { 2 } else { 4 };
     let mut st = vec![(f32::INFINITY, f32::NEG_INFINITY, 0f64, 0u64, 0u64, 0u64); channels];
-    for texel in raw.chunks_exact(size * channels) {
+    for texel in raw.chunks_exact(if packed { 4 } else { size * channels }) {
+        let rgb = packed.then(|| r11g11b10(u32::from_le_bytes([texel[0], texel[1], texel[2], texel[3]])));
         for (c, s) in st.iter_mut().enumerate() {
-            let p = &texel[c * size..];
-            let v = if half { half_to_f32(u16::from_le_bytes([p[0], p[1]])) } else { f32::from_le_bytes([p[0], p[1], p[2], p[3]]) };
+            let p = &texel[if packed { 0 } else { c * size }..];
+            let v = if let Some(rgb) = rgb { rgb[c] } else if half { half_to_f32(u16::from_le_bytes([p[0], p[1]])) } else { f32::from_le_bytes([p[0], p[1], p[2], p[3]]) };
             if v.is_nan() {
                 s.4 += 1;
             } else if v.is_infinite() {
