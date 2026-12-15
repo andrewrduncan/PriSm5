@@ -5,7 +5,7 @@
 #            Contents/MacOS/prism5-setup   the setup app (Apple silicon, native)
 #            Contents/MacOS/prism5         the game (x86_64 with the Metal backend, runs
 #                                             under Rosetta 2)
-#            Contents/Resources/              README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
+#            Contents/Resources/              PriSm5.icns, README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
 #   Linux: dist/PriSm5-<version>-linux-x86_64.tar.gz holding PriSm5-<version>/:
 #            prism5-setup, prism5, lib/libSDL3.so.0 (the game finds it by its rpath),
 #            README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
@@ -133,6 +133,7 @@ if [ "$os" = macos ]; then
     strip -S "$app/Contents/MacOS/$f"
   done
   check_paths "$app/Contents/MacOS/prism5-setup" "$app/Contents/MacOS/prism5"
+  cp assets/prism5.icns "$app/Contents/Resources/PriSm5.icns"
   cp LICENSE "$app/Contents/Resources/LICENSE"
   readme > "$app/Contents/Resources/README.txt"
   notices "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
@@ -148,6 +149,7 @@ if [ "$os" = macos ]; then
   <key>CFBundleShortVersionString</key><string>$ver</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>prism5-setup</string>
+  <key>CFBundleIconFile</key><string>PriSm5</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -158,6 +160,7 @@ EOF
 Contents/MacOS/prism5
 Contents/MacOS/prism5-setup
 Contents/Resources/LICENSE
+Contents/Resources/PriSm5.icns
 Contents/Resources/README.txt
 Contents/Resources/THIRD_PARTY_NOTICES.txt"
   got="$(cd "$app" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"

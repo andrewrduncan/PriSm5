@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- PriSm5's icon: a glass prism splitting a violet beam into blue, gold and white. -->
+  <defs>
+    <radialGradient id="bg" cx="42%" cy="38%" r="75%">
+      <stop offset="0" stop-color="#231a52"/>
+      <stop offset="0.55" stop-color="#0e0c26"/>
+      <stop offset="1" stop-color="#05050d"/>
+    </radialGradient>
+    <clipPath id="tile"><rect x="64" y="64" width="896" height="896" rx="200"/></clipPath>
+    <linearGradient id="glass" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.26"/>
+      <stop offset="0.5" stop-color="#b9c6ff" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.6" stop-color="#dfe6ff"/>
+      <stop offset="1" stop-color="#9fb2ff"/>
+    </linearGradient>
+    <linearGradient id="violet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7c4dff" stop-opacity="0"/>
+      <stop offset="0.35" stop-color="#8b5cf6"/>
+      <stop offset="1" stop-color="#d8c8ff"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#9cc8ff"/><stop offset="1" stop-color="#2f7bff"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#fff1c2"/><stop offset="1" stop-color="#f2a516"/>
+    </linearGradient>
+    <linearGradient id="white" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#c9cfdb" stop-opacity="0.85"/>
+    </linearGradient>
+    <filter id="glow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <feGaussianBlur stdDeviation="14" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="soft" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><feGaussianBlur stdDeviation="22"/></filter>
+  </defs>
+
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <!-- a few stars -->
+    <g fill="#ffffff">
+      <circle cx="190" cy="200" r="4" opacity="0.8"/><circle cx="300" cy="150" r="3" opacity="0.6"/>
+      <circle cx="420" cy="230" r="2.5" opacity="0.5"/><circle cx="700" cy="170" r="3.5" opacity="0.7"/>
+      <circle cx="820" cy="250" r="2.5" opacity="0.5"/><circle cx="160" cy="380" r="2.5" opacity="0.5"/>
+      <circle cx="610" cy="120" r="2.5" opacity="0.5"/>
+    </g>
+    <!-- the spectrum leaving the prism, glow under it -->
+    <g filter="url(#soft)" opacity="0.7">
+      <polygon points="652,505 980,250 980,345" fill="#2f7bff"/>
+      <polygon points="652,505 980,420 980,515" fill="#f2a516"/>
+      <polygon points="652,505 980,585 980,665" fill="#c9cfdb"/>
+    </g>
+    <polygon points="652,505 980,262 980,332" fill="url(#blue)"/>
+    <polygon points="652,505 980,432 980,502" fill="url(#gold)"/>
+    <polygon points="652,505 980,597 980,652" fill="url(#white)"/>
+    <!-- the violet beam coming in -->
+    <polygon points="40,600 360,516 360,528 40,640" fill="#8b5cf6" filter="url(#soft)" opacity="0.8"/>
+    <polygon points="40,606 360,518 360,526 40,630" fill="url(#violet)"/>
+    <!-- floor reflection -->
+    <ellipse cx="512" cy="790" rx="330" ry="26" fill="#8ea2ff" opacity="0.18" filter="url(#soft)"/>
+  </g>
+
+  <!-- the prism -->
+  <polygon points="512,236 214,770 810,770" fill="url(#glass)"/>
+  <polygon points="512,236 214,770 810,770" fill="none" stroke="url(#edge)" stroke-width="26" stroke-linejoin="round" filter="url(#glow)"/>
+  <!-- the inner facet and the beam's path through the glass -->
+  <polygon points="512,330 300,725 724,725" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="6" stroke-linejoin="round"/>
+  <line x1="360" y1="522" x2="652" y2="505" stroke="#ffffff" stroke-width="9" stroke-linecap="round" filter="url(#glow)"/>
+  <circle cx="652" cy="505" r="14" fill="#ffffff" filter="url(#glow)"/>
+</svg>
