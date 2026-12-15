@@ -7311,7 +7311,7 @@ impl Cp {
                         }
                     }
                 }
-                if super::capture::dispatch_dumps() || super::capture::watching() {
+                if super::capture::dispatch_dumps() || super::capture::watching() || super::capture::wants_inputs(super::emucheck::cs_addr(self)) {
                     // Per-dispatch image dumps and pixel watches: complete
                     // the dispatch first.
                     if let Some(e) = self.exec.as_mut() {

@@ -850,7 +850,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             }
             "capture" => {
                 // `capture [<from>-<to>] [dispatches] [images=<base>[,..]]
-                // [buffers=<shader>[,..]] [pixel=<x>,<y>]`:
+                // [buffers=<shader>[,..]] [inputs=<shader>[,..]] [pixel=<x>,<y>]`:
                 // the next frame, optionally with per-draw reports for that
                 // range of its events, dumps of the images its dispatches
                 // write and of the buffers those compute shaders bind.
@@ -873,6 +873,9 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         // each dispatch that writes them.
                         gpu::capture::set_dispatch_dumps(true);
                         gpu::capture::set_image_dumps(list.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect());
+                    } else if let Some(list) = arg.strip_prefix("inputs=") {
+                        // ... the images these programs read, as they read them.
+                        gpu::capture::set_input_dumps(list);
                     } else if let Some(cs) = arg.strip_prefix("buffers=") {
                         // ... and the buffers that compute shader binds.
                         gpu::capture::set_dispatch_dumps(true);

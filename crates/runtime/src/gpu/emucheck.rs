@@ -103,7 +103,7 @@ pub fn arm(v: &str) -> Result<(), String> {
 /// Checks done so far per shader (the first 3 dispatches are checked).
 static DONE: std::sync::Mutex<Option<HashMap<u64, u32>>> = std::sync::Mutex::new(None);
 
-fn cs_addr(cp: &Cp) -> u64 {
+pub(super) fn cs_addr(cp: &Cp) -> u64 {
     ((cp.reg(Space::Sh, 0x20C) as u64) | ((cp.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8
 }
 
@@ -593,6 +593,7 @@ fn compare_dump(addr: u64, pc: u32, g: [u32; 3], regs: &Dump, lanes: usize) {
     }
     // The interpreter's scalar registers of the first wave, whatever they compare as: the
     // dispatch's constants as the program loaded them (reading a program's inputs).
+    let at = |w: usize, l: usize, k: usize| gpu[(w * lanes + l) * stride + k];
     if let Some((v, s, _)) = regs.get(&0) {
         let words: Vec<String> = s.iter().map(|x| format!("{x:08x}")).collect();
         crate::info!("emu check: cs {addr:#x}: interpreter SGPRs of wave 0 after {pc:#x}: {}", words.join(" "));
@@ -602,6 +603,11 @@ fn compare_dump(addr: u64, pc: u32, g: [u32; 3], regs: &Dump, lanes: usize) {
                 if let Some(vals) = v.get(r) {
                     let words: Vec<String> = vals.iter().take(lanes).map(|x| format!("{x:08x}")).collect();
                     crate::info!("emu check: cs {addr:#x}: interpreter v{r} of wave 0 lanes 0-{} after {pc:#x}: {}", lanes - 1, words.join(" "));
+                }
+                // (The GPU's too, "-" where the lane did not run the instruction.)
+                if r < 256 {
+                    let words: Vec<String> = (0..lanes).map(|l| if at(0, l, 385) > 0 { format!("{:08x}", at(0, l, r)) } else { "-".into() }).collect();
+                    crate::info!("emu check: cs {addr:#x}: GPU v{r} of wave 0 after {pc:#x}: {}", words.join(" "));
                 }
             }
         }

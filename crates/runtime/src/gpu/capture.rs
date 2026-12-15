@@ -374,11 +374,81 @@ fn vs_listed(cp: &Cp) -> bool {
     DRAW_VS.lock().as_ref().is_some_and(|l| l.contains(&super::shaders::ngg_addr(cp)))
 }
 
+/// Programs (pixel or compute) whose inputs a capture writes to inputs/ as they read them
+/// (`capture inputs=<sel>[,..]`): the images bound for reading, PNG and raw texels (mip 0,
+/// layer 0; every mip of an integer texture: a virtual texture's page table; a wide atlas as
+/// each of its cached images holds it), at the first draw or dispatch of each program in the
+/// frame. Targets a frame uses again for something else are gone by its end. A selector is a
+/// hex address or `=<hex>`, the hash of the program's start (`emucheck`'s).
+static INPUTS: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
+/// Programs whose inputs the frame being captured has written.
+static INPUTS_DONE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+pub fn set_input_dumps(list: &str) {
+    let hex = |a: &str| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok();
+    let (codes, addrs): (Vec<&str>, Vec<&str>) = list.split([',', ';']).map(str::trim).partition(|a| a.starts_with('='));
+    *INPUTS.lock() = (addrs.into_iter().filter_map(hex).collect(), codes.into_iter().filter_map(|a| hex(&a[1..])).collect());
+}
+
+fn inputs_listed(addr: u64) -> bool {
+    let g = INPUTS.lock();
+    g.0.contains(&addr) || super::emucheck::starts_with_code(addr, &g.1)
+}
+
+/// The program of a dispatch or draw about to be captured is on the `capture inputs=` list (the
+/// GPU's work up to it completes first).
+pub fn wants_inputs(addr: u64) -> bool {
+    CAPTURE_ON.load(Ordering::Relaxed) && inputs_listed(addr)
+}
+
+fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s: &mut String) {
+    if !super::exec::enabled() || !inputs_listed(addr) {
+        return;
+    }
+    let mut done = INPUTS_DONE.lock();
+    if done.contains(&(flip, addr)) {
+        return;
+    }
+    done.push((flip, addr));
+    let Some(dir) = crate::run_dir().map(|d| d.join("inputs")) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    for (i, r) in p.resources.iter().enumerate() {
+        let super::shaders::Resolved::Image(t) = r else { continue };
+        // (A shadow map's page pool takes minutes; a texture atlas once a frame.)
+        if t.width > 12288 || p.tr.plan.resources[i].written || (t.width > 4096 && done.contains(&(flip, t.base))) {
+            continue;
+        }
+        if t.width > 4096 {
+            done.push((flip, t.base));
+            for (n, data) in super::images::with(|im| im.raw_incarnations(t.base)) {
+                let _ = std::fs::write(dir.join(format!("{flip}_{event:04}_{i:02}_{:010x}_at_{n}.raw", t.base)), data);
+            }
+        }
+        let name = format!("{flip}_{event:04}_{i:02}_{:010x}_f{}", t.base, t.format);
+        if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw(t)) {
+            let _ = std::fs::write(dir.join(format!("{name}_{w}x{h}x{texel}.raw")), raw);
+        }
+        for l in (1..=t.last_level).filter(|_| matches!(t.format, 5 | 11 | 20)) {
+            if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw_level(t, l)) {
+                let _ = std::fs::write(dir.join(format!("{name}_m{l}_{w}x{h}x{texel}.raw")), raw);
+            }
+        }
+        let note = match super::images::with(|im| im.snapshot(t)) {
+            Ok((rgba, w, h, stats)) => {
+                let _ = std::fs::write(dir.join(format!("{name}.png")), super::png::encode(w, h, &rgba));
+                stats.map(|x| format!(" ({x})")).unwrap_or_default()
+            }
+            Err(e) => format!(" failed: {e}"),
+        };
+        let _ = writeln!(s, "      input: {name}{note}");
+    }
+}
+
 /// A draw on the `capture ps=` / `vs=` lists while a frame is captured: its
 /// report reads its targets (and vertex dumps) after it, so it completes
 /// first.
 pub fn listed_draw(cp: &Cp) -> bool {
-    CAPTURE_ON.load(Ordering::Relaxed) && (ps_listed(cp) || vs_listed(cp))
+    CAPTURE_ON.load(Ordering::Relaxed) && (ps_listed(cp) || vs_listed(cp) || inputs_listed(super::shaders::ps_addr(cp)))
 }
 
 /// `vs_dump` for the vertex program at `addr`: also while a frame is
@@ -917,6 +987,7 @@ pub fn draw(cp: &Cp, what: &str) {
                     let _ = writeln!(s, "      {name} spirv {}", path.file_name().unwrap().to_string_lossy());
                 }
                 note_textures(&mut c.textures, &p);
+                dump_inputs(c.flip, c.events, p.addr, &p, &mut s);
             }
             Err(e) => {
                 let _ = writeln!(s, "      {name} resources unresolved: {e}");
@@ -1032,6 +1103,7 @@ pub fn dispatch(cp: &Cp, what: &str) {
                 let _ = writeln!(s, "      {l}");
             }
             note_textures(&mut c.textures, &p);
+            dump_inputs(c.flip, c.events, p.addr, &p, &mut s);
             for (i, r) in p.resources.iter().enumerate() {
                 if p.tr.plan.resources[i].written {
                     if let super::shaders::Resolved::Image(t) = r { c.targets.insert(t.base); }

@@ -9208,6 +9208,36 @@ impl Images {
         Ok(out)
     }
 
+    /// The cached 2D color images at `base`, each read back as it is (mip 0, layer 0; blocks of
+    /// a compressed one): a name of its size and format, its raw data (frame captures: an atlas written through one view and sampled through another).
+    pub fn raw_incarnations(&mut self, base: u64) -> Vec<(String, Vec<u8>)> {
+        let found: Vec<(ImageKey, hal::Image)> = self.map.iter().filter(|(k, _)| k.base == base && !k.ty3d && !is_depth(k.format)).map(|(k, i)| (*k, i.image)).collect();
+        let mut out = Vec::new();
+        for (k, image) in found {
+            let bytes = texel_bytes(k.format) as u64;
+            let (w, h) = if is_compressed(k.format) { (k.width.div_ceil(4), k.height.div_ceil(4)) } else { (k.width, k.height) };
+            let size = w as u64 * h as u64 * bytes;
+            if size == 0 || size > 256 << 20 {
+                continue;
+            }
+            let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else { continue };
+            self.one_shot(|cmd| {
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                let region = hal::BufferImageCopy::default()
+                    .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                    .image_extent(hal::Extent3D { width: k.width, height: k.height, depth: 1 });
+                hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, buf, &[region]);
+                let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
+            });
+            let data = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
+            hal::free_buffer(buf, mem);
+            out.push((format!("{w}x{h}x{bytes}_{:?}", k.format), data));
+        }
+        out
+    }
+
     /// Read an existing cache incarnation only: observing a draw must not create a new
     /// target, upload guest bytes or change alias ownership. Return the actual selected key.
     pub fn diagnostic_read(&mut self, wanted: ImageKey, level: u32, slice: u32, attachment: bool, storage: bool) -> Result<(ImageKey, Vec<u8>), String> {
