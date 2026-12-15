@@ -202,8 +202,9 @@ fn half(x: u32, hi: bool) -> u32 {
     if hi { x >> 16 } else { x & 0xFFFF }
 }
 
-fn neg(x: u32, on: bool, float: bool) -> u32 {
-    if on && float { x ^ 0x8000 } else { x }
+/// (Integers too: compilers write -1 as a negated 0x7FFF.)
+fn neg(x: u32, on: bool) -> u32 {
+    if on { x ^ 0x8000 } else { x }
 }
 
 /// One output: the program for round `r`'s operands in `v`, into v5, and the model.
@@ -216,7 +217,7 @@ fn result(form: Form, o: &Op, x: [u32; 3]) -> u32 {
         Form::Packed(_, s, sh, nl, nh) => {
             let pick = |k: usize, hi_res: bool| {
                 let (sel, ng) = if hi_res { (sh, nh) } else { (s, nl) };
-                neg(half(x[k], sel >> k & 1 != 0), ng >> k & 1 != 0, o.float)
+                neg(half(x[k], sel >> k & 1 != 0), ng >> k & 1 != 0)
             };
             let lo = m(pick(0, false), pick(1, false), pick(2, false));
             let hi = m(pick(0, true), pick(1, true), pick(2, true));
@@ -314,11 +315,8 @@ pub fn cases() -> Vec<Case> {
     let mut p_items = Vec::new();
     for (o, n) in &packed {
         let all = (1u32 << n) - 1;
-        // Halves in place, swapped, mixed; negated (floats).
-        let mut v = vec![(0, all, 0, 0), (all, 0, 0, 0), (0b101 & all, 0b010 & all, 0, 0)];
-        if o.float {
-            v.push((0, all, 0b001, 0b010 & all));
-        }
+        // Halves in place, swapped, mixed; negated.
+        let v = [(0, all, 0, 0), (all, 0, 0, 0), (0b101 & all, 0b010 & all, 0, 0), (0, all, 0b001, 0b010 & all)];
         for (s, sh, nl, nh) in v {
             p_items.push((Form::Packed(*n, s, sh, nl, nh), o));
         }

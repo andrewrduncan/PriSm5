@@ -1350,7 +1350,9 @@ fn pk_src(tr: &mut T, ins: &Inst, v: &V, k: usize, hi: bool) -> R<Word> {
 }
 
 /// Packed-math source `k`'s low or high 16-bit half as a 32-bit integer (zero- or
-/// sign-extended), the half chosen as by [`pk_src`].
+/// sign-extended), the half chosen as by [`pk_src`]. neg / neg_hi flip the half's top bit here too:
+/// compilers write the constants -1 and -1024 as a negated 0x7FFF and 0x7C00 (UE5's motion pass
+/// makes its +1 / -1 signs so; without the flip they were -32767 and +32767).
 fn pk_isrc(tr: &mut T, ins: &Inst, v: &V, k: usize, hi: bool, signed: bool) -> R<Word> {
     let u = tr.t.u32;
     let raw = usrc(tr, ins, v, k)?;
@@ -1360,6 +1362,13 @@ fn pk_isrc(tr: &mut T, ins: &Inst, v: &V, k: usize, hi: bool, signed: bool) -> R
         v.opsel_hi >> k & 1 != 0
     } else {
         v.opsel >> k & 1 != 0
+    };
+    let neg = if hi { v.neg_hi } else { v.neg };
+    let raw = if v.vop3p && neg >> k & 1 != 0 {
+        let top = tr.u(if sel { 0x8000_0000 } else { 0x8000 });
+        e(tr.b.bitwise_xor(u, None, raw, top))?
+    } else {
+        raw
     };
     let at = tr.u(if sel { 16 } else { 0 });
     let w = tr.u(16);
