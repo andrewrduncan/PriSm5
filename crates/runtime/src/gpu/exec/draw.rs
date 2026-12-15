@@ -3192,9 +3192,16 @@ impl Exec {
         let mut batched_guard = shaders::batched_draw(batched);
         let gpu_masks = gpu_pair.as_ref().filter(|_| batched).map(|d| [(d.stages[0].gpu_loads, d.stages[0].gpu_res), (d.stages[1].gpu_loads, d.stages[1].gpu_res)]);
         let masks_guard = shaders::gpu_draw_masks(gpu_masks);
-        let prep_vs = |cp: &Cp| match base_slot {
-            Some(s) => shaders::with_base_instance(s, || shaders::prepare_ngg(cp)),
-            None => shaders::prepare_ngg(cp),
+        // A mesh stage (`Spec::ngg_mesh`) takes point lists drawn without indices; other draws of
+        // the program prepare it as a vertex stage, every time it is prepared for this draw
+        // (prepared again as a mesh stage below, indexed triangles ran as points and hung the GPU).
+        let mesh_draw = prim == 1 && a.index.is_none();
+        let prep_vs = |cp: &Cp| {
+            let prep = || match base_slot {
+                Some(s) => shaders::with_base_instance(s, || shaders::prepare_ngg(cp)),
+                None => shaders::prepare_ngg(cp),
+            };
+            if mesh_draw { prep() } else { shaders::without_mesh(prep) }
         };
         let [pre_vs, pre_ps] = cp.take_ahead();
         let pre_vs = if base_slot.is_some() || batched { None } else { pre_vs };
@@ -3208,10 +3215,9 @@ impl Exec {
             None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Vertex, cp.packet_addr(), cp, memo_extra), || prep_vs(cp))?,
             None => prep_vs(cp)?,
         };
-        // A mesh stage (`Spec::ngg_mesh`) takes point lists drawn without indices; other draws
-        // of the program prepare it as a vertex stage.
-        if vs.tr.spec.ngg_mesh && (prim != 1 || a.index.is_some()) {
-            vs = shaders::without_mesh(|| prep_vs(cp))?;
+        // (One prepared ahead does not know the draw.)
+        if vs.tr.spec.ngg_mesh && !mesh_draw {
+            vs = prep_vs(cp)?;
         }
         if let Some(slot) = base_slot {
             if shaders::uses_user_word(&vs, slot) {
@@ -4487,6 +4493,8 @@ impl Exec {
                 if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
                     crate::warn!("gpu[{}]: mesh stage vs {:#x} drawn with pipeline {:#x}, not one made with its mesh stage (draw skipped)", self.name, vs.addr, hal::AsRaw::as_raw(pipeline));
                 }
+            } else if vs.tr.spec.ngg_mesh && !mesh_draw {
+                return Err(format!("mesh stage vs {:#x} for a draw that is not a point list without indices (draw skipped)", vs.addr));
             } else if vs.tr.spec.ngg_mesh {
                 static NOTED: AtomicU64 = AtomicU64::new(0);
                 if NOTED.fetch_add(1, Ordering::Relaxed) < 6 {
