@@ -1254,6 +1254,7 @@ fn subgroup_votes_match_workgroup_votes() {
         lod_stats: false,
         lod_lean: false,
         early_tests: false,
+        ngg_mesh: false,
         early_ok: false,
         per_lane: false,
         lane_votes: false,

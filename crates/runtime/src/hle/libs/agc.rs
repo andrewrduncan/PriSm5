@@ -686,6 +686,7 @@ unsafe fn fuse(out: u64, front: u64, back: u64, memory: u64, ty: u8) {
         };
         let fr = regs(front);
         let front_rsrc1 = fr.iter().find(|(r, _)| *r == lo_reg + 2 || *r == back_lo + 2).map(|x| x.1).unwrap_or(0);
+        let front_rsrc2 = fr.iter().find(|(r, _)| *r == lo_reg + 3 || *r == back_lo + 3).map(|x| x.1).unwrap_or(0);
         let code = rd64(front + CODE);
         // (The front stage's address register when the back half lists it, else the back
         // stage's renamed to it: the fused program starts at the front half's code.)
@@ -704,6 +705,19 @@ unsafe fn fuse(out: u64, front: u64, back: u64, memory: u64, ty: u8) {
                 let vg = (v & 0x3F).max(front_rsrc1 & 0x3F);
                 let sg = ((v >> 6) & 0xF).max((front_rsrc1 >> 6) & 0xF);
                 *((at + 4) as *mut u32) = (v & !0x3FF) | vg | (sg << 6);
+            } else if r == back_lo + 3 || r == lo_reg + 3 {
+                // RSRC2: the user SGPRs (count in bits 1-5, its high bit 27) the larger of the
+                // two halves': the front half runs first and reads its own (STAR WARS Galactic
+                // Racer's sky lookup tables: a back half of none, a front of 8). Scratch if
+                // either uses it; for a geometry back, ES_VGPR_COMP_CNT (bits 16-17) the larger.
+                let v = rd32(at + 4);
+                let user = |x: u32| ((x >> 1) & 0x1F) | ((x >> 27) & 1) << 5;
+                let u = user(v).max(user(front_rsrc2));
+                let mut w = (v & !(0x3E | 1 << 27)) | (u & 0x1F) << 1 | (u >> 5) << 27 | (front_rsrc2 & 1);
+                if ty == 2 {
+                    w = (w & !(3 << 16)) | ((v >> 16) & 3).max((front_rsrc2 >> 16) & 3) << 16;
+                }
+                *((at + 4) as *mut u32) = w;
             }
         }
     }
@@ -777,24 +791,25 @@ mod fuse_tests {
     fn fuses_export_and_geometry_halves() {
         let mut front = [0u8; 0x60];
         let mut back = [0u8; 0x60];
-        let front_regs: [u32; 4] = [0x0CA, 0x3F | (2 << 6), 0x0C8, 0];
-        let back_regs: [u32; 6] = [0x088, 0x1234, 0x089, 0, 0x08A, 4 | (9 << 6)];
+        let front_regs: [u32; 6] = [0x0CA, 0x3F | (2 << 6), 0x0C8, 0, 0x08B, 0x3_0010];
+        let back_regs: [u32; 8] = [0x088, 0x1234, 0x089, 0, 0x08A, 4 | (9 << 6), 0x08B, 0x8B_0000];
         front[shader::TYPE as usize] = 4;
         back[shader::TYPE as usize] = 6;
-        front[shader::NUM_SH as usize] = 2;
-        back[shader::NUM_SH as usize] = 3;
+        front[shader::NUM_SH as usize] = 3;
+        back[shader::NUM_SH as usize] = 4;
         front[shader::CODE as usize..][..8].copy_from_slice(&0x12_3456_7800u64.to_le_bytes());
         front[shader::SH_REGS as usize..][..8].copy_from_slice(&(front_regs.as_ptr() as u64).to_le_bytes());
         back[shader::SH_REGS as usize..][..8].copy_from_slice(&(back_regs.as_ptr() as u64).to_le_bytes());
         let (f, b) = (front.as_ptr() as u64, back.as_ptr() as u64);
         let mut size = [0u64; 2];
         assert_eq!(unsafe { ds_agc_link_shaders_size(size.as_mut_ptr() as u64, f, b) }, 0);
-        assert_eq!(size[0], 24);
+        assert_eq!(size[0], 32);
         let mut out = [0u8; 0x60];
-        let mut mem = [0u32; 6];
+        let mut mem = [0u32; 8];
         assert_eq!(unsafe { ds_agc_link_shaders(out.as_mut_ptr() as u64, f, b, mem.as_mut_ptr() as u64) }, 0);
         assert_eq!(out[shader::TYPE as usize], 2);
-        assert_eq!(mem, [0x0C8, 0x1234_5678, 0x0C9, 0, 0x08A, 0x3F | (9 << 6)]);
+        // (RSRC2: the front half's 8 user SGPRs, the back half's LDS size.)
+        assert_eq!(mem, [0x0C8, 0x1234_5678, 0x0C9, 0, 0x08A, 0x3F | (9 << 6), 0x08B, 0x8B_0010]);
         // Two back halves are not a pair.
         assert_ne!(unsafe { ds_agc_link_shaders_size(size.as_mut_ptr() as u64, b, b) }, 0);
     }
