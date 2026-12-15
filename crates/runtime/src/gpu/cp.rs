@@ -7461,6 +7461,11 @@ impl Cp {
             let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
             let target = addr64(lo, hi);
             let size = s & 0xF_FFFF;
+            // `DS_BRANCH_DUMP=1` (diagnosis): the words a taken branch runs (GPU-built lists).
+            if std::env::var("DS_BRANCH_DUMP").is_ok() && target != 0 && super::cp::guest_readable(target, size as u64 * 4) {
+                let w = unsafe { std::slice::from_raw_parts(target as *const u32, (size as usize).min(400)) };
+                crate::info!("BRANCH target {target:#x} size {size}: {}", w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "));
+            }
             static CALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *CALL.get_or_init(|| std::env::var("DS_BRANCH_CALL").is_ok_and(|v| v == "1")) {
                 if target != 0 && size != 0 {
@@ -7488,7 +7493,9 @@ impl Cp {
         if n == 0 {
             return;
         }
-        if !valid(a, 8 * n as u64) {
+        // (Mapped, not only within the guest range: a list the GPU built wrongly gave a count of
+        // billions, whose reads ran into unmapped memory.)
+        if !guest_readable(a, 8 * n as u64) {
             crate::error!("gpu[{}]: register pairs at {a:#x} ({n}) outside guest memory", self.name);
             return;
         }

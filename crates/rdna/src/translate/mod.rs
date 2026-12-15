@@ -1001,6 +1001,9 @@ pub struct LdsDevice {
 
 /// Size of the global data share.
 pub const GDS_BYTES: u32 = 64 << 10;
+/// Words past the global data share the translation keeps for itself: the ordered-count turns
+/// (`ds_ordered_count`, one per ordered counter index), bound with it.
+pub const GDS_ORDER_BYTES: u32 = 256;
 
 /// Loop watchdog: an invocation of a program with backward branches leaves
 /// after this many blocks. A lane that never leaves a loop would otherwise
@@ -3713,7 +3716,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     // branch, `masked_skip` sparing most, against a ballot at every compare
     // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
     // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
+    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && (crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots) || crate::wavemask::lane_arith_exec(code));
     // (In wave-mask mode the appends are exact.)
     let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
     let sg = if wave_masks { Appends::default() } else { sg };
@@ -4801,7 +4804,7 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
         && one_wave
         && !uses_lds
         && std::env::var("DS_MASK_VALUES").ok().as_deref() != Some("0")
-        && crate::wavemask::reads_mask_values_except(code, spec.wave64, sg_ballots);
+        && (crate::wavemask::reads_mask_values_except(code, spec.wave64, sg_ballots) || crate::wavemask::lane_arith_exec(code));
     // A single wave whose cross-lane operations sit in code its invocations
     // may not all run (since 2026-11-02, when the mask analysis stopped
     // reading unused source fields: such programs left lockstep then).

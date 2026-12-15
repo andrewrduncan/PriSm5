@@ -4891,7 +4891,7 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         tr.warn(format!("{:#x}: {name} (global wave sync) ignored", ins.pc));
         return Ok(());
     }
-    if name == "ds_ordered_count" {
+    if name == "ds_ordered_count" && !(tr.lockstep && tr.batch_wg.is_none() && tr.wg_id.is_some()) {
         tr.warn(format!("{:#x}: ds_ordered_count approximated by an unordered atomic add", ins.pc));
     }
     let off16 = ins.ds_offset0() | (ins.ds_offset1() << 8);
@@ -4905,7 +4905,15 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         let va = tr.vreg(ins.ds_addr() as u32)?;
         rel = e(tr.b.i_add(u, None, rel, va))?;
     }
-    let in_range = e(tr.b.u_less_than(tr.t.bool_, None, rel, size))?;
+    let mut in_range = e(tr.b.u_less_than(tr.t.bool_, None, rel, size))?;
+    if name == "ds_ordered_count" {
+        // The offset fields are no address here: offset0[7:2] the ordered counter's index,
+        // offset1 wave_release / wave_done / shader type / operation. The counter is the dword
+        // at M0's base + index × 4 (M0[15:0] is no size: programs put the workgroup's wave
+        // count there, from TG_SIZE).
+        rel = tr.u(((ins.ds_offset0() >> 2) & 0x3F) * 4);
+        in_range = tr.bool_c(true);
+    }
     let addr = e(tr.b.i_add(u, None, base, rel))?;
     let two = tr.u(2);
     let dw = e(tr.b.shift_right_logical(u, None, addr, two))?;
@@ -4931,13 +4939,22 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     if tr.wave_masks && matches!(name.as_str(), "ds_append" | "ds_consume") {
         return wave_append(tr, name == "ds_append", p, vd, act);
     }
+    // Ordered append where the lanes are a wave's (lockstep): the waves add in their order.
+    if name == "ds_ordered_count" && tr.lockstep && tr.batch_wg.is_none() && tr.wg_id.is_some() {
+        let index = (ins.ds_offset0() >> 2) & 0x3F;
+        let done = ins.ds_offset1() & 2 != 0;
+        // (Its value is in the address VGPR: a one-address GDS instruction, `vdst, vaddr`.)
+        let va = ins.ds_addr() as u32;
+        return ordered_count(tr, gds, p, index, done, vd, va, act);
+    }
     tr.guarded(act, &mut |tr| {
         let one = tr.u(1);
         let ret = match name.as_str() {
             "ds_append" => atomic_op(tr, "add", p, spirv::Scope::Device, one, None)?,
             "ds_consume" => atomic_op(tr, "sub", p, spirv::Scope::Device, one, None)?,
             "ds_ordered_count" => {
-                let v = tr.vreg(d0)?;
+                // (The value is in the address VGPR.)
+                let v = tr.vreg(ins.ds_addr() as u32)?;
                 atomic_op(tr, "add", p, spirv::Scope::Device, v, None)?
             }
             "ds_write_b32" => {
@@ -4977,6 +4994,127 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         tr.warn(format!("{:#x}: unsupported GDS {}", ins.pc, ins.name().unwrap_or("")));
     }
     Ok(())
+}
+
+/// ds_ordered_count in lockstep (a wave's lanes are lanes here): ordered append, a wave-level
+/// operation. The hardware adds the wave's value once, in the order the dispatch launched its
+/// waves (the ordered-append unit holds a wave until the waves before it released the
+/// counter), and returns the pre-op value to the wave's lanes. Programs pack records with it:
+/// the wave's total is added once, each lane writes at `old + its prefix` (STAR WARS Galactic
+/// Racer builds its material-pass command list so, the last wave's records ending in the jump
+/// back to the frame). Programs elect a lane first (EXEC = EXEC & -EXEC), which lanes that
+/// each hold their own EXEC bit cannot express, so the wave is the unit here: its first active
+/// lane (found in workgroup memory; lockstep code is workgroup-uniform, and a program reading
+/// wave scalars is one wave a workgroup) waits for the wave's turn (`GDS_ORDER_BYTES`, past
+/// the data share; ordinal = workgroup in launch order × waves per workgroup + wave), adds its
+/// value, with `wave_done` passes the turn on (the last wave back to 0; wave 0 starts without
+/// waiting), and every active lane of the wave gets the pre-op value. A wait gives up after
+/// `ORDERED_SPIN` polls and adds unordered.
+#[allow(clippy::too_many_arguments)]
+fn ordered_count(tr: &mut T, gds: Word, p: Word, index: u32, done: bool, vd: u32, d0: u32, act: Word) -> R<()> {
+    const ORDERED_SPIN: u32 = 1 << 16;
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let w = tr.wg_id.ok_or("no workgroup id")?;
+    let li = tr.local_index.ok_or("no local index")?;
+    let nv = tr.input(tr.t.v3u, Some(spirv::BuiltIn::NumWorkgroups), None);
+    let n = e(tr.b.load(tr.t.v3u, None, nv, None, []))?;
+    let c = |tr: &mut T, v: Word, k: u32| e(tr.b.composite_extract(u, None, v, [k]));
+    let (wx, wy, wz) = (c(tr, w, 0)?, c(tr, w, 1)?, c(tr, w, 2)?);
+    let (nx, ny, nz) = (c(tr, n, 0)?, c(tr, n, 1)?, c(tr, n, 2)?);
+    let lin = e(tr.b.i_mul(u, None, ny, wz))?;
+    let lin = e(tr.b.i_add(u, None, lin, wy))?;
+    let lin = e(tr.b.i_mul(u, None, nx, lin))?;
+    let lin = e(tr.b.i_add(u, None, lin, wx))?;
+    let lanes = if tr.spec.wave64 { 64 } else { 32 };
+    let threads = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>();
+    let per = threads.div_ceil(lanes).max(1);
+    let kper = tr.u(per);
+    let kl = tr.u(lanes);
+    let wv = e(tr.b.u_div(u, None, li, kl))?;
+    let base = e(tr.b.i_mul(u, None, lin, kper))?;
+    let ord = e(tr.b.i_add(u, None, base, wv))?;
+    let total = e(tr.b.i_mul(u, None, nx, ny))?;
+    let total = e(tr.b.i_mul(u, None, total, nz))?;
+    let total = e(tr.b.i_mul(u, None, total, kper))?;
+    // Workgroup slots per wave: [0, per) the first active lane, [per, 2 per) the result.
+    let len = tr.u(2 * per);
+    let arr = tr.b.type_array(u, len);
+    let pt = tr.b.type_pointer(None, spirv::StorageClass::Workgroup, arr);
+    let slots = tr.global_var(pt, spirv::StorageClass::Workgroup);
+    let p_wg = tr.b.type_pointer(None, spirv::StorageClass::Workgroup, u);
+    let lead_p = e(tr.b.access_chain(p_wg, None, slots, [wv]))?;
+    let rix = e(tr.b.i_add(u, None, wv, kper))?;
+    let res_p = e(tr.b.access_chain(p_wg, None, slots, [rix]))?;
+    let wgs = tr.u(spirv::Scope::Workgroup as u32);
+    let none = tr.u(u32::MAX);
+    // The wave's first lane clears its slot; active lanes take the least index.
+    let inw = e(tr.b.u_mod(u, None, li, kl))?;
+    let z = tr.u(0);
+    let wfirst = e(tr.b.i_equal(bt, None, inw, z))?;
+    tr.guarded(wfirst, &mut |tr| ok(tr.b.store(lead_p, none, None, [])))?;
+    tr.workgroup_barrier(super::Why::Init)?;
+    let act0 = act;
+    tr.guarded(act0, &mut |tr| {
+        let sem = tr.u(0);
+        e(tr.b.atomic_u_min(u, None, lead_p, wgs, sem, li))?;
+        Ok(())
+    })?;
+    tr.workgroup_barrier(super::Why::Init)?;
+    let lead = e(tr.b.load(u, None, lead_p, None, []))?;
+    let me = e(tr.b.i_equal(bt, None, lead, li))?;
+    let tix = tr.u(super::GDS_BYTES / 4 + (index & 63));
+    let turn = dword_ptr(tr, gds, tix)?;
+    let polls = tr.b.variable(tr.t.fn_u32, None, spirv::StorageClass::Function, Some(z));
+    let v = tr.vreg(d0)?;
+    tr.guarded(me, &mut |tr| {
+        let (hdr, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+        ok(tr.b.branch(hdr))?;
+        e(tr.b.begin_block(Some(hdr)))?;
+        ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
+        ok(tr.b.branch(body))?;
+        e(tr.b.begin_block(Some(body)))?;
+        let scope = tr.u(spirv::Scope::Device as u32);
+        // Acquire | UniformMemory.
+        let acq = tr.u(0x42);
+        let t = e(tr.b.atomic_load(u, None, turn, scope, acq))?;
+        let k = e(tr.b.load(u, None, polls, None, []))?;
+        let mine = e(tr.b.i_equal(bt, None, t, ord))?;
+        let z = tr.u(0);
+        let first = e(tr.b.i_equal(bt, None, ord, z))?;
+        let lim = tr.u(ORDERED_SPIN);
+        let late = e(tr.b.u_greater_than_equal(bt, None, k, lim))?;
+        let go = e(tr.b.logical_or(bt, None, mine, first))?;
+        let go = e(tr.b.logical_or(bt, None, go, late))?;
+        ok(tr.b.branch_conditional(go, merge, cont, []))?;
+        e(tr.b.begin_block(Some(cont)))?;
+        let one = tr.u(1);
+        let k1 = e(tr.b.i_add(u, None, k, one))?;
+        ok(tr.b.store(polls, k1, None, []))?;
+        ok(tr.b.branch(hdr))?;
+        e(tr.b.begin_block(Some(merge)))?;
+        let scope = tr.u(spirv::Scope::Device as u32);
+        // AcquireRelease | UniformMemory.
+        let ar = tr.u(0x48);
+        ok(tr.b.memory_barrier(scope, ar))?;
+        let old = atomic_op(tr, "add", p, spirv::Scope::Device, v, None)?.ok_or("atomic add")?;
+        ok(tr.b.memory_barrier(scope, ar))?;
+        if done {
+            let one = tr.u(1);
+            let next = e(tr.b.i_add(u, None, ord, one))?;
+            let last = e(tr.b.i_equal(bt, None, next, total))?;
+            let z = tr.u(0);
+            let next = e(tr.b.select(u, None, last, z, next))?;
+            // Release | UniformMemory.
+            let rel = tr.u(0x44);
+            e(tr.b.atomic_exchange(u, None, turn, scope, rel, next))?;
+        }
+        ok(tr.b.store(res_p, old, None, []))
+    })?;
+    tr.workgroup_barrier(super::Why::Init)?;
+    let r = e(tr.b.load(u, None, res_p, None, []))?;
+    let cur = tr.vreg(vd)?;
+    let r = e(tr.b.select(u, None, act, r, cur))?;
+    tr.set_vreg_raw(vd, r)
 }
 
 /// ds_append / ds_consume in wave-mask mode, where v_mbcnt ranks a lane among the wave's EXEC

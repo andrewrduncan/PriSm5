@@ -23,6 +23,8 @@ struct Cfg {
     groups: u32,
     min_bytes: usize,
     min_groups: u64,
+    /// `ordered` among the shaders: every program using ds_ordered_count.
+    ordered: bool,
 }
 
 /// `<shader>[,<shader>...][:<groups>[:<min bytes>[:<min groups>]]]`.
@@ -33,7 +35,8 @@ fn parse(v: &str) -> Option<Cfg> {
     let groups = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(32);
     let min_bytes = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
     let min_groups = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
-    (!addrs.is_empty()).then_some(Cfg { addrs, groups, min_bytes, min_groups })
+    let ordered = v.split(':').next().is_some_and(|a| a.contains("ordered"));
+    (!addrs.is_empty() || ordered).then_some(Cfg { addrs, groups, min_bytes, min_groups, ordered })
 }
 
 /// Sequence of `DS_EMU_RES_DUMP` dumps.
@@ -96,7 +99,7 @@ fn checks_per_shader() -> u32 {
 pub fn wanted(cp: &Cp) -> bool {
     let Some(c) = cfg() else { return false };
     let a = cs_addr(cp);
-    c.addrs.contains(&a) && DONE.lock().unwrap().get_or_insert_with(HashMap::new).get(&a).copied().unwrap_or(0) < checks_per_shader()
+    (c.addrs.contains(&a) || (c.ordered && super::shaders::uses_ordered_count(a))) && DONE.lock().unwrap().get_or_insert_with(HashMap::new).get(&a).copied().unwrap_or(0) < checks_per_shader()
 }
 
 /// A CPU copy of an image (mip 0, layer 0) in its Vulkan format.
@@ -133,8 +136,11 @@ impl Env {
 impl rdna::emu::Env for Env {
     fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
         if !super::cp::guest_readable(addr, out.len() as u64) {
+            // (Read as zeros, counted: programs probe fixed system addresses, a debug hook
+            // table say, whose zero skips the hook.)
             self.unmapped += 1;
-            return false;
+            out.fill(0);
+            return true;
         }
         unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
         for (k, b) in out.iter_mut().enumerate() {
@@ -361,6 +367,9 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     // the dump's own group was compared).
     let dump_all = std::env::var("DS_DUMP_ALL").ok().as_deref() == Some("1");
     let dump_v: Vec<usize> = std::env::var("DS_DUMP_V").map(|l| l.split(|c| c == ';' || c == ' ').filter_map(|x| x.trim().trim_start_matches('v').parse::<usize>().ok()).collect()).unwrap_or_default();
+    // (`ordered`: one data share through the groups, in launch order when all are interpreted,
+    // from the GPU's as the dispatch starts: ordered appends then pack as on the hardware.)
+    let mut shared_gds = c.ordered.then(|| unsafe { std::slice::from_raw_parts(super::exec::gds_ptr(), rdna::translate::GDS_BYTES as usize) }.to_vec());
     for k in 0..n {
         let lin = k * total / n + (total / n) / 2;
         let g = [(lin % groups[0] as u64) as u32, ((lin / groups[0] as u64) % groups[1].max(1) as u64) as u32, (lin / (groups[0] as u64 * groups[1].max(1) as u64)) as u32];
@@ -377,8 +386,14 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
                 }
             }));
         }
+        if let Some(gds) = shared_gds.as_mut() {
+            std::mem::swap(&mut grp.gds, gds);
+        }
         if let Err(e) = grp.run(50_000_000) {
             errors.push(format!("group {g:?}: {e}"));
+        }
+        if let Some(gds) = shared_gds.as_mut() {
+            std::mem::swap(&mut grp.gds, gds);
         }
         steps += grp.steps;
         for (w, regs) in seen.lock().unwrap().iter() {
@@ -535,7 +550,8 @@ fn compare_dump(addr: u64, pc: u32, g: [u32; 3], regs: &Dump, lanes: usize) {
             lines.push(format!("wave {w}: executed {count} times, GPU lanes {:?}", &gpu_count[..lanes.min(8)]));
         }
         for k in 0..256 {
-            let bad: Vec<usize> = (0..lanes).filter(|&l| at(l, k) != v[k][l]).collect();
+            // (Lanes outside EXEC at the dump write none: compared are the lanes that did.)
+            let bad: Vec<usize> = (0..lanes).filter(|&l| gpu_count[l] > 0 && at(l, k) != v[k][l]).collect();
             if !bad.is_empty() {
                 let ex: Vec<String> = bad.iter().take(4).map(|&l| format!("lane {l} cpu {:#x} gpu {:#x}", v[k][l], at(l, k))).collect();
                 lines.push(format!("wave {w} v{k}: {} lanes differ ({})", bad.len(), ex.join(", ")));
@@ -544,16 +560,16 @@ fn compare_dump(addr: u64, pc: u32, g: [u32; 3], regs: &Dump, lanes: usize) {
         for k in 0..128 {
             let want = s[k];
             let got: Vec<u32> = (0..lanes).map(|l| at(l, 256 + k)).collect();
-            if got.iter().all(|&x| x == want) {
+            if got.iter().zip(&gpu_count).all(|(&x, &c)| c == 0 || x == want) {
                 continue;
             }
             // Lane masks keep this lane's bit in bit 0 on the GPU.
             let pair = if k % 2 == 0 { (want as u64) | ((s[(k + 1).min(127)] as u64) << 32) } else { ((want as u64) << 32) | s[k - 1] as u64 };
-            let mask_ok = got.iter().enumerate().all(|(l, &x)| x <= 1 && (x as u64) == (pair >> l & 1)) || (k % 2 == 1 && got.iter().all(|&x| x == 0));
+            let mask_ok = got.iter().enumerate().all(|(l, &x)| gpu_count[l] == 0 || x <= 1 && (x as u64) == (pair >> l & 1)) || (k % 2 == 1 && got.iter().all(|&x| x == 0));
             if mask_ok {
                 continue;
             }
-            let ex: Vec<String> = got.iter().enumerate().filter(|&(_, &x)| x != want).take(3).map(|(l, x)| format!("lane {l} gpu {x:#x}")).collect();
+            let ex: Vec<String> = got.iter().enumerate().filter(|&(l, &x)| gpu_count[l] > 0 && x != want).take(3).map(|(l, x)| format!("lane {l} gpu {x:#x}")).collect();
             lines.push(format!("wave {w} s{k}: cpu {want:#x}, {}", ex.join(", ")));
         }
     }

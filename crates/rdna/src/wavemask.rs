@@ -459,6 +459,32 @@ pub fn mask_value_writes(code: &[Inst], wave64: bool) -> HashSet<u32> {
     analyze(code, wave64, true, exec_partial())
 }
 
+/// Whether the program computes EXEC with scalar arithmetic that does not act on each lane's
+/// bit alone: EXEC read by an add, subtract or shift (`s_sub_u32 s, 0, exec_lo` then
+/// `s_and_b64 exec, exec, s`: the lowest active lane, a wave's election), or EXEC written by a
+/// bit-field or shift (`s_bfm_b64 exec, 32, 32`: the upper half of a wave64) or with a constant
+/// that selects some lanes. Bitwise operations (and, or, not, saveexec) give each lane its bit
+/// from its own bits; these need the wave's complete masks (wave-mask mode).
+pub fn lane_arith_exec(code: &[Inst]) -> bool {
+    let is_exec = |r: u16| r == crate::OP_EXEC_LO || r == crate::OP_EXEC_HI;
+    let some_lanes = |ins: &Inst, r: u16| match r {
+        crate::OP_LITERAL => ins.lit.is_some_and(|v| v != 0 && v != u32::MAX),
+        // Inline integers 1..=64 and -2..=-16 (128 is 0, 193 is -1).
+        129..=192 | 194..=208 => true,
+        _ => false,
+    };
+    code.iter().any(|ins| {
+        if !matches!(ins.enc, Enc::Sop1 | Enc::Sop2) {
+            return false;
+        }
+        let name = ins.base_name().unwrap_or("");
+        let arith = ["s_add_", "s_addc_", "s_sub_", "s_subb_", "s_lshl", "s_lshr_", "s_ashr_", "s_mul_", "s_bfm_", "s_brev_", "s_bitset"].iter().any(|p| name.starts_with(p));
+        let srcs = if ins.enc == Enc::Sop2 { vec![ins.ssrc0(), ins.ssrc1()] } else { vec![ins.ssrc0()] };
+        let writes_exec = is_exec(ins.sdst());
+        (arith && (srcs.iter().any(|&r| is_exec(r)) || writes_exec)) || (writes_exec && name.starts_with("s_mov_") && srcs.iter().any(|&r| some_lanes(ins, r)))
+    })
+}
+
 /// [`reads_mask_values`] but for the compares in `except` (the ballots of
 /// wave-aggregated appends done per subgroup, `translate::Appends`).
 pub fn reads_mask_values_except(code: &[Inst], wave64: bool, except: &HashSet<u32>) -> bool {

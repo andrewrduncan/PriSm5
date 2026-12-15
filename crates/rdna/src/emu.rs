@@ -1806,7 +1806,14 @@ impl<'a, E: Env> Group<'a, E> {
         let returns = append || name == "ds_read_b32" || name.contains("_rtn_");
         for l in (0..lanes).filter(|&l| exec >> l & 1 != 0) {
             let rel = if append { off16 } else { off16.wrapping_add(self.waves[w].v[addr][l]) };
-            let Some(a) = gds_address(m0, rel) else {
+            // ds_ordered_count: the counter at M0's base + index × 4 (offset0[7:2]); the offset
+            // fields are no address and M0[15:0] no size (as `translate::mem::gds`).
+            let at = if name == "ds_ordered_count" {
+                Some(((m0 >> 16).wrapping_add(((ins.ds_offset0() >> 2) & 0x3F) * 4) & (crate::translate::GDS_BYTES - 1)) & !3)
+            } else {
+                gds_address(m0, rel)
+            };
+            let Some(a) = at else {
                 if returns {
                     self.waves[w].v[vd][l] = 0;
                 }
@@ -1814,7 +1821,8 @@ impl<'a, E: Env> Group<'a, E> {
             };
             let a = a as usize;
             let old = u32::from_le_bytes(self.gds[a..a + 4].try_into().unwrap());
-            let data = self.waves[w].v[d0][l];
+            // (ds_ordered_count's value is in the address VGPR, `vdst, vaddr`.)
+            let data = if name == "ds_ordered_count" { self.waves[w].v[addr][l] } else { self.waves[w].v[d0][l] };
             let new = match name {
                 "ds_append" => Some(old.wrapping_add(1)),
                 "ds_consume" => Some(old.wrapping_sub(1)),

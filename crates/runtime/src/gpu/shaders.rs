@@ -430,6 +430,11 @@ fn code_slice(addr: u64) -> Option<&'static [u32]> {
     Some(unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) })
 }
 
+/// Whether the program at `addr` uses ds_ordered_count (diagnostics: `DS_EMU_CHECK=ordered`).
+pub(crate) fn uses_ordered_count(addr: u64) -> bool {
+    program(addr).is_ok_and(|(p, _)| p.iter().any(|i| i.name() == Some("ds_ordered_count")))
+}
+
 /// Decodes (and caches) the program at `addr`; returns it and its hash.
 pub(crate) fn program(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
     program_local(addr).map(|(p, h)| (Arc::clone(&p.0), h))
@@ -3250,7 +3255,7 @@ fn outlier_named(h: u64, addr: u64) -> u64 {
     h
 }
 
-/// `DS_DUMP=<shader>:<pc>:<x>,<y>,<z>` (hex shader address and pc, decimal
+/// `DS_DUMP=<shader>:<pc>:<x>,<y>,<z>` (hex shader address or `ordered`, and pc; decimal
 /// workgroup id): that compute shader's workgroup dumps its registers after
 /// the instruction at pc (`DS_EMU_CHECK` compares them with the interpreter).
 pub(crate) fn dump_for(addr: u64) -> Option<(u32, [u32; 3])> {
@@ -3258,12 +3263,14 @@ pub(crate) fn dump_for(addr: u64) -> Option<(u32, [u32; 3])> {
     let d = D.get_or_init(|| {
         let v = std::env::var("DS_DUMP").ok()?;
         let mut it = v.split(':');
-        let a = u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+        // (`ordered`: every program using ds_ordered_count, `uses_ordered_count`; address 0.)
+        let a = it.next()?;
+        let a = if a == "ordered" { 0 } else { u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()? };
         let pc = u32::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
         let g: Vec<u32> = it.next()?.split(',').filter_map(|x| x.parse().ok()).collect();
         Some((a, pc, [g.first().copied().unwrap_or(0), g.get(1).copied().unwrap_or(0), g.get(2).copied().unwrap_or(0)]))
     });
-    d.and_then(|(a, pc, g)| (a == addr).then_some((pc, g)))
+    d.and_then(|(a, pc, g)| (a == addr || (a == 0 && uses_ordered_count(addr))).then_some((pc, g)))
 }
 
 /// Binding numbers of the pixel stage start here (vertex stage from 0).

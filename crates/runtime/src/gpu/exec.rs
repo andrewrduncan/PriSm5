@@ -1907,8 +1907,8 @@ fn lds_slices() -> hal::Buffer {
 fn fixed() -> &'static Fixed {
     FIXED.get_or_init(|| {
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
-        let (gds, _, gds_ptr) = hal::host_buffer(rdna::translate::GDS_BYTES as u64, usage).expect("GDS buffer");
-        unsafe { std::ptr::write_bytes(gds_ptr, 0, rdna::translate::GDS_BYTES as usize) };
+        let (gds, _, gds_ptr) = hal::host_buffer((rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as u64, usage).expect("GDS buffer");
+        unsafe { std::ptr::write_bytes(gds_ptr, 0, (rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as usize) };
         let (dummy, _) = hal::device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
         let (zero, _) = hal::device_buffer(ZERO_PAGE_BYTES, usage).expect("zero page");
         let (debug, _, debug_ptr) = hal::host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
@@ -22071,7 +22071,7 @@ impl Exec {
                     }
                     BindingKind::Gds => {
                         bound.gds = true;
-                        bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.gds, offset: 0, range: rdna::translate::GDS_BYTES as u64 }))
+                        bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.gds, offset: 0, range: (rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as u64 }))
                     }
                     BindingKind::LdsSlices => bound.bufs.push((b.binding, hal::BufferRange { buffer: lds_slices(), offset: 0, range: rdna::translate::LDS_SLICES_BYTES })),
                     BindingKind::Debug => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.debug, offset: 0, range: rdna::translate::DUMP_DWORDS as u64 * 4 })),
@@ -24888,7 +24888,10 @@ fn disasm_once(p: &super::shaders::Prepared) {
     let list = LIST.get_or_init(|| {
         std::env::var("DS_DISASM_CS").unwrap_or_default().split([',', ';']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect()
     });
-    if list.is_empty() || !list.contains(&p.addr) {
+    // (`ordered` in the list: every program using ds_ordered_count.)
+    static ORDERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ordered = *ORDERED.get_or_init(|| std::env::var("DS_DISASM_CS").unwrap_or_default().contains("ordered"));
+    if !list.contains(&p.addr) && !(ordered && p.insts.iter().any(|i| i.name() == Some("ds_ordered_count"))) {
         return;
     }
     static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -24903,7 +24906,7 @@ fn disasm_once(p: &super::shaders::Prepared) {
     let user: Vec<String> = p.user.iter().map(|w| format!("{w:08x}")).collect();
     // (The whole program too, for `rdnadis`: development checkouts or DS_CAPTURE_CODE=1.)
     let saved = super::capture::save_program(p.addr).map(|f| format!("; saved to {}", f.display())).unwrap_or_default();
-    crate::info!("disasm cs {:#x} ({} instructions; user [{}]{saved}):\n    {}", p.addr, p.insts.len(), user.join(" "), lines.join("\n    "));
+    crate::info!("disasm cs {:#x} ({} instructions; lockstep {} wave masks {}; user [{}]{saved}):\n    {}", p.addr, p.insts.len(), p.found.tr.0.out.lockstep, p.found.tr.0.out.wave_masks, user.join(" "), lines.join("\n    "));
 }
 
 /// A dispatch of a batch: program, group counts (direct) or the guest
