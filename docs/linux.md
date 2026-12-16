@@ -122,6 +122,11 @@ folders with those names also work. Restart to detect them. Upstream also search
 under the cache and executable directories; avoid those locations when you need isolated
 preparation settings.
 
+Some games also ask about content you bought that has no package in your dump, or about the base
+game itself (Ghost of Yotei does not start without it). Say what you own with `DS_OWNED_ADDONS`:
+`all`, or the labels separated by commas. The log names each label a game asks for. Nothing is
+taken as owned unless you say so.
+
 To import a decrypted PS5 save, **copy** its folders into `PS5 Saves` under the settings
 folder. Each `SAVEDATA...` or `sdimg_SAVEDATA...` folder must contain `USR-DATA`; an enclosing
 `PPSA01341` folder is fine. Set `Setting_PC_ImportSaves = 1` in `pcsettings.txt` (Advanced Settings will offer it), then start the game.

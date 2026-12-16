@@ -154,6 +154,36 @@ fn addon_labels() -> &'static Vec<String> {
     })
 }
 
+/// What the player declares they own beyond the add-on packages found: `DS_OWNED_ADDONS`, "all"
+/// or entitlement labels separated by commas. A dump does not say what its owner bought, and
+/// there is no store to ask, so nothing is assumed: unset, only packages count.
+#[derive(Debug, PartialEq)]
+enum DeclaredAddons {
+    All,
+    Labels(Vec<String>),
+}
+
+impl DeclaredAddons {
+    fn parse(v: &str) -> Self {
+        if v.trim().eq_ignore_ascii_case("all") {
+            return Self::All;
+        }
+        Self::Labels(v.split(',').map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    }
+
+    fn has(&self, label: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Labels(l) => l.iter().any(|x| x == label),
+        }
+    }
+}
+
+fn declared_addons() -> &'static DeclaredAddons {
+    static D: std::sync::OnceLock<DeclaredAddons> = std::sync::OnceLock::new();
+    D.get_or_init(|| DeclaredAddons::parse(&std::env::var("DS_OWNED_ADDONS").unwrap_or_default()))
+}
+
 fn scan_addons(top: &std::path::Path, dir: &std::path::Path, depth: u32, s: &mut AddonScan, budget: &mut usize) {
     if !crate::platform::files::import_file_type(dir).is_some_and(|t| t.is_dir()) { return; }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -375,19 +405,28 @@ sysv! {
         0
     }
 
-    /// One add-on by its label: the entry of the list above (28 bytes, the label first, the
-    /// download status at 0x18: 4 installed) when the player has it, else an error. Ghost of
-    /// Yotei asks this for each of its add-ons and counts any non-zero return as not owned, a
-    /// zero return with status 0 or 4 as owned.
+    /// One entitlement by its label: the entry of the list above (28 bytes, the label first, the
+    /// download status at 0x18). An add-on package the player has is installed (4); one they
+    /// declare they own (`DeclaredAddons`) is owned without extra data (0, a license alone); any
+    /// other is an error. Ghost of Yotei asks this for its base entitlement too
+    /// (GHOSTYOTEIDUPLEX, not its content id's label) and does not start without a zero return
+    /// and status 0 or 4 ("missing base entitlement").
     fn sceNpEntitlementAccessGetAddcontEntitlementInfo(label: u32, entitlement: *const u8, info: *mut u8) -> i32 {
         if entitlement.is_null() || info.is_null() { return 0x817D_0002u32 as i32; }
         let want = crate::hle::cstr(entitlement).to_string();
-        if !addon_labels().iter().any(|l| *l == want) {
+        let installed = addon_labels().iter().any(|l| *l == want);
+        let owned = installed || declared_addons().has(&want);
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            let what = if installed { "installed" } else if owned { "owned, as declared (DS_OWNED_ADDONS)" } else { "not owned: no package for it (if you own it, name it in DS_OWNED_ADDONS)" };
+            crate::info!("sceNpEntitlementAccessGetAddcontEntitlementInfo {want}: {what}");
+        }
+        if !owned {
             return NP_ENTITLEMENT_ACCESS_ERROR_NO_ENTITLEMENT;
         }
         std::ptr::write_bytes(info, 0, ADDCONT_ENTRY);
         std::ptr::copy_nonoverlapping(want.as_ptr(), info, want.len().min(16));
-        *(info.add(0x18) as *mut u32) = 4; // installed
+        *(info.add(0x18) as *mut u32) = if installed { 4 } else { 0 };
         0
     }
 
@@ -647,6 +686,15 @@ mod tests {
         assert_eq!(addon_label("DEMONSSOULSGIFT1").as_deref(), Some("DEMONSSOULSGIFT1"));
         assert_eq!(addon_label("PS5 SAVES BACKUP.pkg"), None);
         assert_eq!(addon_label("DEMONSSOULSGIFT12.pkg"), None);
+    }
+
+    /// Nothing is owned unless declared.
+    #[test]
+    fn declared_addons_are_named_or_all() {
+        assert!(!DeclaredAddons::parse("").has("GAMEADDON0000001"));
+        assert!(DeclaredAddons::parse(" All ").has("GAMEADDON0000001"));
+        let some = DeclaredAddons::parse("GAMEADDON0000001, GAMEADDON0000002");
+        assert!(some.has("GAMEADDON0000002") && !some.has("GAMEADDON0000003"));
     }
 
     /// Add-on labels inside files of any name (2026-11-24: a package renamed, an unpacked
