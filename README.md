@@ -13,8 +13,17 @@ PriSm5 is not tied to one game. The PS5 system layer, the graphics translation a
 | Game | Title IDs | Version | Status |
 |---|---|---|---|
 | Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable: the first title, on all three platforms |
+| God of War Sons of Sparta † | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight |
+| STAR WARS: Galactic Racer † | PPSA28416 | 01.003.001 | In game: races render, at a low frame rate and with flicker |
+| Astro Bot | PPSA21567 | not recorded | In game: the first steps after the opening |
+| Ratchet & Clank: Rift Apart | not recorded | not recorded | Menus: title, save slots and opening cutscene |
+| Ghost of Yōtei † | PPSA26344 | 02.002.000 | Menus: setup screens work, the title scene does not render |
 
-Any other PS5 game can be chosen too: it runs on the shared layer alone, with no fixes of its own, and the setup says it is untested. A game joins this table once it has been dumped, played and given a profile (its title ids, its tested version and any fixes it needs).
+† Needs changes that are not in `main` yet.
+
+The [compatibility list](docs/compatibility.md) says what each status means, what was tested, when and on which machine, and the known problems. The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
+
+Apart from Demon's Souls, these games have only run on Linux and have no profile yet. Any other PS5 game can be chosen too: like them, it runs on the shared layer alone, with no fixes of its own, and the setup says it is untested. A game gets a profile (its title ids, its tested version and any fixes it needs) once it has been dumped and played.
 
 PriSm5 began as a fork of [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and the Regaliant contributors, a Windows port of Demon's Souls, and builds on their work under the same license.
 
@@ -131,6 +140,8 @@ Goals, roughly in order. They are aims, not promises or dates.
 - [Controls](docs/controls.md)
 - [Settings and saves](docs/settings.md)
 - [System requirements](docs/requirements.md)
+- [Compatibility list](docs/compatibility.md)
+- [PS5 GPU coverage](docs/gpu-coverage.md)
 - [How it works](docs/how-it-works.md)
 - [Building from source](docs/building.md)
 - [License](docs/license.md)

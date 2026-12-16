@@ -1,0 +1,96 @@
+# Compatibility
+
+[Back to the main page](../README.md)
+
+The games PriSm5 is being worked on with, and how far each one gets. Last updated 2026-12-16.
+
+You need your own games: PriSm5 contains no game data, and it decrypts nothing ([install guide](install.md)).
+
+## What the status words mean
+
+| Status | Meaning |
+|---|---|
+| **Playable** | You can start it, play its levels and resume saves. It has known problems, and a full playthrough has not been tested. |
+| **In game** | It reaches gameplay. Only a short stretch has been tested, or problems get in the way of normal play. |
+| **Menus** | Menus, setup screens or cutscenes work. Gameplay has not been reached. |
+| **Boots** | It starts and shows a picture, but no working menu. |
+
+## What this list is based on
+
+Runs on the project's own test machines: their screenshots, logs and commit notes. Most were short scripted runs, not long play sessions. A run counts only for the scene it reached. The date is the day of the last check that backs the status, and older problems may have been fixed or changed since.
+
+Test machines:
+
+- **RX 9070 XT**: Ryzen 7 9800X3D with a Radeon RX 9070 XT, Linux (RADV).
+- **Radeon 8060S**: Ryzen AI Max+ 395 with its built-in Radeon 8060S, Linux (RADV).
+- **M4 Max**: Apple M4 Max, macOS (Metal).
+
+A frame rate belongs to its machine and scene. Don't compare it with another row's.
+
+## Games
+
+| Game | Title ID | Version | Status | Last check | Machine |
+|---|---|---|---|---|---|
+| [Demon's Souls](#demons-souls) | PPSA01341, PPSA01342 | 01.007.000 | **Playable** | 2026-12-16 | Radeon 8060S, RX 9070 XT, M4 Max |
+| [God of War Sons of Sparta](#god-of-war-sons-of-sparta) † | PPSA28997 | 01.008.001 | **In game** | 2026-12-16 | RX 9070 XT, Radeon 8060S |
+| [STAR WARS: Galactic Racer](#star-wars-galactic-racer) † | PPSA28416 | 01.003.001 | **In game** | 2026-12-16 | RX 9070 XT, Radeon 8060S |
+| [Astro Bot](#astro-bot) | PPSA21567 | not recorded | **In game** | 2026-12-13 | RX 9070 XT |
+| [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | not recorded | not recorded | **Menus** | 2026-12-13 | RX 9070 XT |
+| [Ghost of Yōtei](#ghost-of-yōtei) † | PPSA26344 | 02.002.000 | **Menus** | 2026-12-16 | Radeon 8060S |
+
+† Needs changes that were not in `main` on 2026-12-16. A build from `main` will not get this far, and the commits named for it below may not be public yet.
+
+Any other PS5 game can be chosen, but it is untested.
+
+## Details
+
+### Demon's Souls
+
+- **How far it gets:** gameplay, with saves resumed. It is the only game with a profile of its own.
+- **Frame rate:** about 31 fps in the Outpost Passage on the Radeon 8060S (2026-12-16). 27.4 fps at 1080p, and 31.5 fps at 720p with MetalFX, on the M4 Max (2026-12-13). For the RX 9070 XT see the [main page](../README.md#linux-vulkan).
+- **Known problems:** a faint random flicker in the first level's opening tunnel (RX 9070 XT, 2026-12-15). More are in [known issues](known-issues.md).
+- **Builds:** `9fa26b11` with the change that is now `dd1a9b0c` (Radeon 8060S), `c9056805` (RX 9070 XT, 2026-12-15), `bb4ae772` (M4 Max).
+- **Windows:** inherited from Regaliant. PriSm5's own changes have not been tested on Windows hardware.
+
+### God of War Sons of Sparta
+
+- **How far it gets:** from boot through the logos, title, save and difficulty menus and the opening scene to the fight with the Cyclops. Scripted button presses drove the runs. Nothing after that fight has been tested.
+- **Frame rate:** a steady 60 fps on the RX 9070 XT and about 58 fps on the Radeon 8060S, both over a run from boot to the fight (2026-12-16).
+- **Known problems:** the log reports graphics command buffers running out of space. No damage was seen in the screenshots, and the cause has not been looked into.
+- **Builds:** `e409c299` (Radeon 8060S). The RX 9070 XT run's commit was not recorded.
+- **Not in `main`:** the system functions this game needs (guest exceptions, thread waits, video playback) are on a local branch.
+
+### STAR WARS: Galactic Racer
+
+- **How far it gets:** menus and races render.
+- **Frame rate:** about 17 fps in a race on the RX 9070 XT, with the race view drawn at roughly a third of 4K in each direction (2026-12-16). About 21 fps on the title screen on the Radeon 8060S (2026-12-16).
+- **Known problems:** single black frames and wrong rectangles when the game changes its resolution, and flickering shadows.
+- **Builds:** `105f8e91` (Radeon 8060S). The RX 9070 XT run's commit was not recorded.
+- **Not in `main`:** most of what makes races render (mesh shaders for the game's geometry, fast clears, gathers) is on a work branch.
+
+### Astro Bot
+
+- **How far it gets:** title screen, opening scenes and the first steps on the crash-site desert (2026-12-12). A check on 2026-12-13 ran without errors.
+- **Frame rate:** about 53 fps in scripted runs on the RX 9070 XT (2026-12-13).
+- **Known problems, as of 2026-12-12 and not checked since:** a black sky in the desert, crashes in some runs, and no way found past the rock wall after the first walk. Ray tracing is missing ([GPU coverage](gpu-coverage.md#hardware-features)).
+- **Build:** `48cd06c7` (2026-12-13).
+- **macOS:** does not run ([why](../README.md#known-issues)).
+
+### Ratchet & Clank: Rift Apart
+
+- **How far it gets:** title screen, save slot menu and opening cutscene, in a run of 150 seconds without a crash (2026-12-13). Gameplay has not been confirmed.
+- **Frame rate:** none recorded.
+- **Known problems:** some menu sounds are silent, because their audio layout is not decoded yet (2026-12-13). A buzz in the sound was being worked on on 2026-12-15 and is not confirmed fixed.
+- **Build:** `48cd06c7`. Later builds were run up to 2026-12-15 only to check for crashes.
+
+### Ghost of Yōtei
+
+- **How far it gets:** the boot movies, the brightness screen and the difficulty and graphics setup screens work. The title scene after them does not render: the screen is black, with a few orange embers at times.
+- **Frame rate:** 1 to 2 fps in the title scene on the Radeon 8060S, before the latest fixes (2026-12-16). It was not measured again.
+- **Known problems:** much of the title scene's geometry is wrong or skipped, and the lit picture is empty.
+- **Build:** `e409c299`.
+- **Not in `main`:** its video decoder, system functions and shader fixes are on a local branch.
+
+## Tell us about a game
+
+See [how to report a bug](report-a-bug.md). Please don't share game files, keys or download links.
