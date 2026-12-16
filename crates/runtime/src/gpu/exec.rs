@@ -7780,6 +7780,26 @@ fn begin_stats_line() -> String {
 /// behind (performed now), (unused), memory the GPU cannot write here
 /// (video-memory home, not importable, too large)].
 pub static GPU_CP_REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Batches submitted because the GPU had [nothing, one batch] left to run (`Exec::gpu_hungry`).
+static FED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// With `left` submitted batches unfinished: the microseconds an open batch records before it is
+/// sent to keep the GPU running (None: there is work enough). Sending one costs some 20 us here;
+/// left open until `tune label_latency`, batches of 2 ms were recorded with the GPU idle.
+fn feed_after(left: u64) -> Option<u64> {
+    match left {
+        0 => Some(50),
+        1 => Some(300),
+        _ => None,
+    }
+}
+
+/// `DS_FEED_GPU=0`: batches end only at labels, waits and limits, as before 2026-12-17.
+fn feed_gpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FEED_GPU").ok().as_deref() != Some("0"))
+}
+
 /// Images whose reload or fast clear is recorded in a batch not submitted yet, with the owning
 /// executor's submit request: it goes on recording (a batch ended at each cost the GPU a drain,
 /// some twelve a frame), and another executor about to use one asks for the batch and waits until
@@ -8974,6 +8994,18 @@ impl RangeLog {
     fn stats_text(&self) -> String {
         let v: Vec<u64> = self.stats.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         format!("{} lookups ({} with nothing unfinished, {} with no bucket overlapping, {} under the lock, {} of them finding a batch)", v[0], v[1], v[2], v[3], v[4])
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+
+    #[test]
+    fn an_idle_gpu_is_fed_first() {
+        let (idle, one) = (feed_after(0).unwrap(), feed_after(1).unwrap());
+        assert!(idle < one && u128::from(one) < super::super::tune::label_latency().as_micros());
+        assert_eq!(feed_after(2), None);
     }
 }
 
@@ -13196,6 +13228,8 @@ pub fn shader_profile() -> String {
         v.sort_by(|a, b| b.1.cmp(a.1));
         let list: Vec<String> = v.iter().map(|((q, why), n)| format!("{q} {why} {n}")).collect();
         let f = FIX_STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let fed = FED.each_ref().map(|c| c.load(Ordering::Relaxed));
+        s.push_str(&format!("    batches sent because the GPU had nothing left {}, one batch left {} (`DS_FEED_GPU`)\n", fed[0], fed[1]));
         s.push_str(&format!("    image fixes whose batch went on (`DS_FIXES_OPEN`): {}; uses in another queue that waited for one {} ({:.1} ms), given up {}\n", f[0], f[1], f[2] as f64 / 1e3, f[3]));
         s.push_str(&format!("    batches by what ended them: {} (command-buffer ends left open: {})\n", list.join(", "), super::cp::CMDBUF_MERGED.load(Ordering::Relaxed)));
     }
@@ -20884,12 +20918,24 @@ impl Exec {
         find(&self.pending_promises).or_else(|| find(&self.held_promises))
     }
 
+    /// Whether the GPU has run out of work, or is about to, with the open batch recorded for long
+    /// enough to be worth sending (`feed_after`).
+    fn gpu_hungry(&self) -> bool {
+        let left = NEXT_SEQ.load(Ordering::Acquire).saturating_sub(done_seq() + 1);
+        let hungry = feed_after(left).is_some_and(|us| feed_gpu() && self.begun_at.elapsed() >= std::time::Duration::from_micros(us));
+        if hungry {
+            FED[(left != 0) as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        hungry
+    }
+
     /// Whether the recording batch should be submitted now: another queue
     /// waits for one of its labels, or the batch has recorded for `tune
     /// label_latency`.
     pub fn submit_requested(&self) -> bool {
         self.recording && self.fixes_here && self.submit_request.load(Ordering::Relaxed)
             || self.recording && !self.pending_promises.is_empty() && (self.submit_request.load(Ordering::Relaxed) || self.begun_at.elapsed() > super::tune::label_latency())
+            || self.recording && !self.batch_shaders.is_empty() && self.gpu_hungry()
     }
 
     /// Held past a run: whether another queue waits for a label of a batch
