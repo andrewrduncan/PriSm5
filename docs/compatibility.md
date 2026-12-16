@@ -55,29 +55,29 @@ Any other PS5 game can be chosen, but it is untested.
 - **How far it gets:** from boot through the logos, title, save and difficulty menus and the opening scene to the fight with the Cyclops. Scripted button presses drove the runs. Nothing after that fight has been tested.
 - **Frame rate:** a steady 60 fps on the RX 9070 XT and about 58 fps on the Radeon 8060S, both over a run from boot to the fight (2026-12-16).
 - **Known problems:** the log reports graphics command buffers running out of space. No damage was seen in the screenshots, and the cause has not been looked into.
-- **Builds:** `8f8de606` (RX 9070 XT), `e409c299` (Radeon 8060S; a development commit).
+- **Builds:** `dc315e96` (RX 9070 XT), `e409c299` (Radeon 8060S; a development commit).
 
 ### STAR WARS: Galactic Racer
 
 - **How far it gets:** menus and races render.
 - **Frame rate:** 8 to 14 fps in a race on the RX 9070 XT, with the race view drawn at roughly a third of 4K in each direction (2026-12-16). About 21 fps on the title screen on the Radeon 8060S (2026-12-16).
-- **Known problems:** flickering shadows, and sunlight that at times goes out for two or three frames. Ray tracing is missing ([GPU coverage](gpu-coverage.md#hardware-features)). The single black frames seen earlier are fixed (none in 423 frames, 2026-12-16).
-- **Builds:** `8f8de606` (RX 9070 XT), `105f8e91` (Radeon 8060S; a development commit).
+- **Known problems:** flickering shadows, and sunlight that at times goes out for two or three frames. Ray tracing is missing ([GPU coverage](gpu-coverage.md#hardware-features)). The single black frames seen earlier are fixed (none in 379 frames, 2026-12-16).
+- **Builds:** `dc315e96` (RX 9070 XT), `105f8e91` (Radeon 8060S; a development commit).
 
 ### Astro Bot
 
 - **How far it gets:** title screen, opening scenes and the first steps on the crash-site desert (2026-12-12). A check on 2026-12-16 ran two minutes into the opening scenes without errors.
 - **Frame rate:** 45 to 60 fps from the title through the opening scenes on the RX 9070 XT (2026-12-16).
 - **Known problems, as of 2026-12-12 and not checked since:** a black sky in the desert, crashes in some runs, and no way found past the rock wall after the first walk. Ray tracing is missing ([GPU coverage](gpu-coverage.md#hardware-features)).
-- **Builds:** `8f8de606` (2026-12-16), `48cd06c7` (2026-12-13).
+- **Builds:** `dc315e96` (2026-12-16), `48cd06c7` (2026-12-13).
 - **macOS:** does not run ([why](../README.md#known-issues)).
 
 ### Ratchet & Clank: Rift Apart
 
 - **How far it gets:** title screen, save slot menu and, from a save, gameplay in a city street, where the character walks and jumps (2026-12-16; runs of 160 seconds).
-- **Frame rate:** about 8 fps in that street on the RX 9070 XT (2026-12-16).
-- **Known problems:** characters and the ground are far too dark, and a bright strip in the scene looks wrong. Ray tracing is missing ([GPU coverage](gpu-coverage.md#hardware-features)). Some menu sounds are silent, because their audio layout is not decoded yet (2026-12-13). A buzz in the sound was being worked on on 2026-12-15 and is not confirmed fixed.
-- **Build:** `8f8de606`.
+- **Frame rate:** 7 to 12 fps in that street on the RX 9070 XT (2026-12-16).
+- **Known problems:** characters and the ground are far too dark. The large stretched triangles seen over the city in some builds are fixed (2026-12-16). Ray tracing is missing ([GPU coverage](gpu-coverage.md#hardware-features)). Some menu sounds are silent, because their audio layout is not decoded yet (2026-12-13). A buzz in the sound was being worked on on 2026-12-15 and is not confirmed fixed.
+- **Build:** `dc315e96`.
 
 ### Ghost of Yōtei
 
