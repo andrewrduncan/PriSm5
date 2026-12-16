@@ -8,6 +8,7 @@
 use crate::gpu::hal;
 use super::*;
 use crate::gpu::images::{self, Surface, Target};
+use crate::gpu::planes::PlaneTiling;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
 
@@ -1144,6 +1145,7 @@ pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> 
         mip: (view >> 26) & 0xF,
         slice: view & 0x1FFF,
         stencil_base: 0,
+        planes: [None; 2],
         meta,
         cmask,
         clear: [r(0x2C), r(0x30)],
@@ -1198,6 +1200,11 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
         mip: (view >> 26) & 0xF,
         slice,
         stencil_base: if sinfo & 1 != 0 { stencil_base } else { 0 },
+        // Z_INFO and STENCIL_INFO SW_MODE [8:4]; Z_INFO FORMAT 1 is 16-bit depth.
+        planes: [
+            (zinfo & 3 != 0).then_some(PlaneTiling { sw: zinfo >> 4 & 0x1F, elem_log2: if zinfo & 3 == 1 { 1 } else { 2 } }),
+            (sinfo & 1 != 0).then_some(PlaneTiling { sw: sinfo >> 4 & 0x1F, elem_log2: 0 }),
+        ],
         // HTILE (Z_INFO.TILE_SURFACE_ENABLE); DB_DEPTH_CLEAR, DB_STENCIL_CLEAR (its [7:0]) with
         // STENCIL_INFO.TILE_STENCIL_DISABLE in bit 31: the HTILE layout (`images::htile_clears`).
         meta: if zinfo & (1 << 29) != 0 { ((ctx_reg(cp, 0x28014) as u64) << 8) | ((ctx_reg(cp, 0x28078) as u64 & 0xFF) << 40) } else { 0 },

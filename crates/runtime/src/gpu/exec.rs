@@ -14,6 +14,7 @@
 
 use crate::gpu::hal;
 use super::cp::{Cp, Space};
+use super::planes::ImageClear;
 use super::shaders::{self, Prepared, Resolved};
 use super::verify;
 #[cfg(gpu_vulkan)]
@@ -16405,10 +16406,10 @@ impl Exec {
         crate::info!("gpu[{}]: homes written back and dropped (tune homes 0)", self.name);
     }
 
-    /// Clears images to zero in the batch being recorded (after the fill of
-    /// their memory recorded just before: `Images::zero_filled`), between
-    /// barriers.
-    fn clear_images_zero(&mut self, images: &[(hal::Image, hal::Format)]) {
+    /// Clears images in the batch being recorded (after the fill of
+    /// their memory recorded just before: `Images::zero_filled`,
+    /// `Images::plane_fills`), between barriers.
+    fn clear_images(&mut self, clears: &[ImageClear]) {
         self.begin();
         self.end_rendering();
         // (`DS_PROFILE_GPU_STAMPS=seg`: the clears timed apart, a barrier-only segment by its
@@ -16420,12 +16421,11 @@ impl Exec {
         {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-            for &(image, format) in images {
-                let range = hal::Subresources { aspects: super::images::aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
-                if super::images::is_depth(format) {
-                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[range]);
+            for c in clears {
+                if super::images::is_depth(c.format) {
+                    hal::Cmd::raw(cmd).clear_depth_stencil_image(c.image, hal::Layout::General, c.depth, c.stencil, &[c.range]);
                 } else {
-                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[range]);
+                    hal::Cmd::raw(cmd).clear_color_image(c.image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[c.range]);
                 }
             }
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
@@ -21736,22 +21736,22 @@ impl Exec {
     }
 
     /// Its notes of a buffer fill of `v` over [base, base+len) recorded in
-    /// place; the GPU-owned images a zero fill clears (`zero_filled`).
-    fn held_fill(&mut self, base: u64, len: u64, v: u32) -> Vec<(hal::Image, hal::Format)> {
+    /// place; the GPU-owned images it clears (`zero_filled`, `plane_fills`).
+    fn held_fill(&mut self, base: u64, len: u64, v: u32) -> Vec<ImageClear> {
         let zero = v == 0 && super::tune::zero_fill_clears();
         let r = [(base, len)];
-        let (clears, over, zeroed) = super::images::with(|im| {
+        let (clears, over, zeroed, planes) = super::images::with(|im| {
             let (c, o) = im.notes_for(&r, if zero { &[] } else { &r }, Some(((base, len), v)));
-            (c, o, if zero { im.zero_fill_targets(base, len) } else { Vec::new() })
+            (c, o, if zero { im.zero_fill_targets(base, len) } else { Vec::new() }, im.plane_fills(base, len, v))
         });
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
         }
         self.held_over.extend(over);
-        for z in &zeroed {
-            self.held_over.remove(&z.0);
+        for k in zeroed.iter().map(|z| &z.0).chain(planes.iter().filter_map(|p| p.0.as_ref())) {
+            self.held_over.remove(k);
         }
-        zeroed.into_iter().map(|(_, i, f)| (i, f)).collect()
+        zeroed.into_iter().map(|(_, i, f)| ImageClear::zeros(i, f)).chain(planes.into_iter().map(|p| p.1)).collect()
     }
 
     /// Notes the images a held executor's command uses; whether one
@@ -24408,18 +24408,24 @@ impl Exec {
                         super::images::with(|im| {
                         // (Its own range noted as the fill alone: `note_meta_writes_but_fill`.)
                         im.note_meta_writes_but_fill(&[(base, len)], base, len);
-                        let z = if v == 0 && super::tune::zero_fill_clears() {
-                            im.zero_filled(base, len)
+                        let mut z: Vec<ImageClear> = if v == 0 && super::tune::zero_fill_clears() {
+                            im.zero_filled(base, len).into_iter().map(|(i, f)| ImageClear::zeros(i, f)).collect()
                         } else {
                             im.note_overwrites(&[(base, len)]);
                             Vec::new()
                         };
                         im.note_meta_fill(base, len, v);
+                        for (k, c) in im.plane_fills(base, len, v) {
+                            if let Some(k) = k {
+                                im.clear_supersedes_overwrite(&k);
+                            }
+                            z.push(c);
+                        }
                         z
                         })
                     };
                     if !zeroed.is_empty() {
-                        self.clear_images_zero(&zeroed);
+                        self.clear_images(&zeroed);
                     }
                     self.note_write(base, len);
                     if lazy_barriers() {

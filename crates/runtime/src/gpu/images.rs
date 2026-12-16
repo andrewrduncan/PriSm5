@@ -12,6 +12,7 @@ use super::desc::Tsharp;
 /// Views made with a MIN_LOD clamp (`vk::Ctx::view_min_lod`).
 pub static VIEW_MIN_LOD_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+use super::planes::{ImageClear, PlaneTiling, Planes};
 use super::tiling;
 #[cfg(gpu_vulkan)]
 use super::vk::ctx;
@@ -261,6 +262,8 @@ fn clear_owed(c: &ZeroClear, base: u64, cmask: bool, clear: [u32; 2], frame: u64
 struct LooseFill {
     /// The word stored all over the block.
     word: u32,
+    /// Its bytes.
+    len: u64,
     /// `FRAMES` at the fill.
     frame: u64,
     /// A later write's range covers the block: what it holds is read when the fill is used.
@@ -394,7 +397,7 @@ mod clear_tests {
         let mut a = key(0x1000); a.width = 384; a.height = 216;
         let mut b = a; b.width = 240; b.height = 135;
         let surface = Surface { base: a.base, format: a.format, width: a.width, height: a.height,
-            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, meta: 0x8000, cmask: false, clear: [0; 2] };
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta: 0x8000, cmask: false, clear: [0; 2] };
         let target = Target { key: a, image: hal::Image::default(), view: hal::ImageView::default(),
             used: UseStamp::new(0), format: a.format, width: a.width, height: a.height };
         let mut metadata = std::collections::BTreeMap::new();
@@ -2209,6 +2212,8 @@ pub struct Surface {
     pub slice: u32,
     /// Address of the stencil plane (depth/stencil surfaces with stencil).
     pub stencil_base: u64,
+    /// The depth and the stencil plane's layouts (None: no such plane).
+    pub planes: [Option<PlaneTiling>; 2],
     /// Metadata a fast clear writes (DCC of color, HTILE of depth; 0: none).
     pub meta: u64,
     /// `meta` is the colour target's CMASK (FAST_CLEAR without DCC): 4 bits a 8x8 tile, one
@@ -3722,6 +3727,8 @@ pub struct Images {
     gpu_bases: super::fx::Set<u64>,
     /// Depth/stencil image of each rendered stencil plane address.
     stencil_of: HashMap<u64, ImageKey>,
+    /// The depth and stencil planes of rendered surfaces (`plane_fills`).
+    planes: Planes,
     /// Surface of each metadata address (DCC, HTILE) and its clear values.
     /// Fast-clear metadata address -> (image, clear value); ordered for the
     /// range lookups of `note_meta_writes`.
@@ -5436,7 +5443,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -6270,13 +6277,18 @@ impl Images {
 
     /// Moves a new image to GENERAL and zero-fills it (depth: 0, stencil: 0).
     fn to_general(&mut self, image: hal::Image, format: hal::Format) {
+        self.to_general_as(image, format, (0.0, 0));
+    }
+
+    /// `to_general`, a depth image's contents `depth` and `stencil`.
+    fn to_general_as(&mut self, image: hal::Image, format: hal::Format, (depth, stencil): (f32, u32)) {
         self.one_shot(|cmd| {
             let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
             let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General)
                 .access(hal::Access::empty(), hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TOP, hal::Stages::TRANSFER, &[], &[b]);
             if is_depth(format) {
-                hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[range]);
+                hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, depth, stencil, &[range]);
             } else if !is_compressed(format) {
                 hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[range]);
             }
@@ -7252,6 +7264,8 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         });
         self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        // (Its planes are noted again at its next bind as a target.)
+        self.planes.drop_image(&old);
         for v in self.stencil_of.values_mut() {
             if *v == old {
                 *v = new_key;
@@ -7854,7 +7868,7 @@ impl Images {
             for &k in v {
                 let Some(img) = self.map.get(&k) else { continue };
                 let span = img.span;
-                if !img.gpu_written || is_compressed(k.format) || !(base <= k.base && k.base + span <= end && len <= 2 * span + (64 << 10)) {
+                if !img.gpu_written || is_compressed(k.format) || self.planes.has_depth(&k) || !(base <= k.base && k.base + span <= end && len <= 2 * span + (64 << 10)) {
                     continue;
                 }
                 if !out.iter().any(|x: &(ImageKey, hal::Image, hal::Format)| x.0 == k) {
@@ -7984,15 +7998,15 @@ impl Images {
     /// A fill of a block no target known has as metadata, kept for the frame: the target it is
     /// for may be one never bound yet (`unclaimed_fill`).
     fn note_loose_fill(&mut self, base: u64, len: u64, v: u32) {
-        // (Metadata blocks: page-aligned, a few KiB to a few MiB.)
-        if base & 0xFFF != 0 || !(0x1000..=16 << 20).contains(&len) || self.meta_of.contains_key(&base) {
+        // (Metadata blocks and depth or stencil planes: page-aligned, a few KiB to tens of MiB.)
+        if base & 0xFFF != 0 || !(0x1000..=128 << 20).contains(&len) || self.meta_of.contains_key(&base) {
             return;
         }
         let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         if self.loose_fills.len() >= 256 {
             self.loose_fills.retain(|_, f| f.recent(now));
         }
-        self.loose_fills.insert(base, LooseFill { word: v, frame: now, doubted: false });
+        self.loose_fills.insert(base, LooseFill { word: v, len, frame: now, doubted: false });
         mark_note_pages(base, 4);
     }
 
@@ -8485,6 +8499,7 @@ impl Images {
         out
     }
 
+    /// (Depth surfaces are cleared by the plane: `plane_fills`.)
     pub fn zero_filled(&mut self, base: u64, len: u64) -> Vec<(hal::Image, hal::Format)> {
         let mut out = Vec::new();
         if len == 0 || self.owned.is_empty() {
@@ -8495,7 +8510,7 @@ impl Images {
         for k in keys {
             let Some(img) = self.map.get_mut(&k) else { continue };
             let span = img.span;
-            if !img.gpu_written || is_compressed(k.format) || !(base <= k.base && k.base + span <= end && len <= 2 * span + (64 << 10)) {
+            if !img.gpu_written || is_compressed(k.format) || self.planes.has_depth(&k) || !(base <= k.base && k.base + span <= end && len <= 2 * span + (64 << 10)) {
                 continue;
             }
             if img.overwritten {
@@ -8515,6 +8530,28 @@ impl Images {
             out.push((img.image, k.format));
         }
         out
+    }
+
+    /// The depth and stencil planes a fill of [base, base+len) with `v` covers, to clear to the
+    /// value it stores in the batch that records the fill (`Planes::fills`); with each, the
+    /// image if all its depth is replaced (an overwrite noted before needs no reload).
+    pub fn plane_fills(&self, base: u64, len: u64, v: u32) -> Vec<(Option<ImageKey>, ImageClear)> {
+        let fills = self.planes.fills(base, len, v);
+        fills.iter().filter_map(|f| Some((f.whole_depth().then_some(f.key), ImageClear::of_plane(self.map.get(&f.key)?.image, f)))).collect()
+    }
+
+    /// What a new depth surface's planes hold: the values of the fills of them just before (an
+    /// engine clears a transient depth buffer, then binds it for the first time), else zeros.
+    /// (A fill a later write's range covers counts too: such a range is often a whole heap.)
+    fn first_depth(&self, s: &Surface) -> (f32, u32) {
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let value = |base: u64, i: usize| {
+            let t = s.planes[i]?;
+            let f = self.loose_fills.get(&base).filter(|f| f.recent(now))?;
+            let size = tiling::layout(t.sw, t.elem_log2, s.width, s.height, s.levels, false)?.size(s.layers);
+            if f.len < size { None } else { super::planes::plane_value(i == 1, t.elem_log2, f.word) }
+        };
+        (value(s.base, 0).map_or(0.0, |v| v.0), value(s.stencil_base, 1).map_or(0, |v| v.1))
     }
 
     /// Evicts uploaded images not used for EVICT_AGE frames, least recently
@@ -8856,6 +8893,7 @@ impl Images {
         self.pending_clears.remove(k);
         self.pending_change += 1;
         self.stencil_of.retain(|_, v| *v != *k);
+        self.planes.drop_image(k);
         self.meta_of.retain(|_, v| v.0 != *k);
         self.meta_now.remove(k);
         if img.gpu_written && !self.by_base.get(&k.base).is_some_and(|ks| ks.iter().any(|x| self.map.get(x).is_some_and(|i| i.gpu_written))) {
@@ -9509,7 +9547,8 @@ impl Images {
             k
         } else {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
-            self.to_general(image, key.format);
+            let first = self.first_depth(s);
+            self.to_general_as(image, key.format, first);
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
@@ -9556,6 +9595,15 @@ impl Images {
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
                     crate::info!("images: stencil plane {:#x} now of {:#x} {}x{} {:?} (was {}) at flip {} on {}", s.stencil_base, k.base, k.width, k.height, k.format, old.map_or("none".to_string(), |o| format!("{:#x} {}x{}", o.base, o.width, o.height)), super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), crate::log::thread_name());
                 }
+            }
+        }
+        for (i, base) in [s.base, s.stencil_base].into_iter().enumerate() {
+            if let Some(t) = s.planes[i].filter(|_| is_depth(k.format))
+                && self.planes.bind(base, k, i == 1, t)
+            {
+                // (Memos of fills noted before are stale.)
+                self.note_gen += 1;
+                NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
         }
         if s.meta != 0 {
