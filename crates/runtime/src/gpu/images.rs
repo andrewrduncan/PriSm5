@@ -4152,6 +4152,63 @@ fn own_part_hash(lay: &tiling::Layout, elem: u64, base: u64, mip: usize, layer: 
     h
 }
 
+/// The (mip, layer)s `want` of a 2D image GPU work writes, with their own guest bytes' hashes now
+/// (`Image::gpu_parts`; parts not mapped now are left out).
+fn own_parts(key: &ImageKey, t: &Tsharp, want: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32, u64)> {
+    let Some(el) = elem_log2(t.format) else { return Vec::new() };
+    let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { return Vec::new() };
+    let elem = 1u64 << el;
+    let _readers = crate::mem::guest_readers();
+    want.into_iter()
+        .filter(|&(m, _)| (m as usize) < lay.mips.len())
+        .filter_map(|(m, l)| {
+            let (s, n) = part_range(&lay, elem, m as usize, l);
+            (super::cp::valid(t.base + s, n) && crate::mem::os_readable(t.base + s, n)).then(|| (m, l, own_part_hash(&lay, elem, t.base, m as usize, l)))
+        })
+        .collect()
+}
+
+/// Adds `parts` to an image's `gpu_parts`, a part written again taking its new hash.
+fn note_gpu_parts(have: &mut Vec<(u32, u32, u64)>, parts: Vec<(u32, u32, u64)>) {
+    for (m, l, h) in parts {
+        match have.iter_mut().find(|p| p.0 == m && p.1 == l) {
+            Some(p) => p.2 = h,
+            None => have.push((m, l, h)),
+        }
+    }
+}
+
+/// Storage views of lower levels of textures that stayed sourced from guest memory
+/// (`follows_memory`).
+pub static LOWER_LEVELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a texture uploaded from guest memory keeps it as its source when GPU work stores to its
+/// level `level`: its top level is the CPU's, only that lower level is the GPU's (`gpu_parts`).
+/// A streamed texture is filled so: the levels it had are copied by the GPU into the larger
+/// allocation, and the new top level is written to memory, possibly after that copy. Owned by the
+/// GPU as a whole it never got its top level (Unreal's landscape height maps: normals of zero,
+/// dark patches on the ground). A store to the top level makes it the GPU's.
+/// `DS_LOWER_LEVELS_OWN=1`: any store does (comparison).
+fn follows_memory(key: &ImageKey, level: u32) -> bool {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    level > 0 && level < key.levels && !key.ty3d && !is_depth(key.format) && !is_compressed(key.format) && !*OWN.get_or_init(|| std::env::var("DS_LOWER_LEVELS_OWN").is_ok_and(|v| v == "1"))
+}
+
+#[test]
+fn lower_level_stores_leave_the_top_level_to_memory() {
+    let key = ImageKey { base: 0x1000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 128, height: 128, layers: 1, levels: 8, ty3d: false, cube: false };
+    assert!((1..8).all(|l| follows_memory(&key, l)));
+    assert!(!follows_memory(&key, 0), "the top level stored: the GPU's");
+    assert!(!follows_memory(&key, 8), "no such level");
+    assert!(!follows_memory(&ImageKey { levels: 1, ..key }, 0));
+    assert!(!follows_memory(&ImageKey { ty3d: true, ..key }, 1));
+    assert!(!follows_memory(&ImageKey { format: hal::Format::D32_SFLOAT, ..key }, 1));
+    // A level written again keeps one entry, with its bytes' hash at the last write.
+    let mut have = vec![(1, 0, 10)];
+    note_gpu_parts(&mut have, vec![(2, 0, 20), (1, 0, 11)]);
+    assert_eq!(have, [(1, 0, 11), (2, 0, 20)]);
+}
+
 /// Re-uploads' parts that GPU work wrote through block views (`Image::gpu_parts`):
 /// [checked, left as the GPU wrote them (guest bytes unchanged), uploaded (changed)].
 pub static GPU_PARTS_KEPT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -7334,12 +7391,7 @@ impl Images {
             let parts = Self::block_copy_parts(c, self.map.get(&c.key).and_then(|i| i.layout));
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = c.seq;
-                for (m, l, h) in parts {
-                    match i.gpu_parts.iter_mut().find(|p| p.0 == m && p.1 == l) {
-                        Some(p) => p.2 = h,
-                        None => i.gpu_parts.push((m, l, h)),
-                    }
-                }
+                note_gpu_parts(&mut i.gpu_parts, parts);
             }
         }
         for k in &whole {
@@ -7352,9 +7404,6 @@ impl Images {
     /// hashes now (`Image::gpu_parts`; parts not mapped now are left out).
     fn block_copy_parts(c: &BlockCopy, t: Option<Tsharp>) -> Vec<(u32, u32, u64)> {
         let Some(t) = t else { return Vec::new() };
-        let Some(el) = elem_log2(t.format) else { return Vec::new() };
-        let Some(lay) = tiling::layout(t.sw_mode, el, c.key.width, c.key.height, c.key.levels, is_block(t.format)) else { return Vec::new() };
-        let elem = 1u64 << el;
         let mut want: Vec<(u32, u32)> = Vec::new();
         if c.src != hal::Image::default() {
             for &m in &c.mips {
@@ -7366,14 +7415,7 @@ impl Images {
         if let Some((_, regs)) = &c.tail {
             want.extend(regs.iter().map(|r| (r.0, 0)));
         }
-        let _readers = crate::mem::guest_readers();
-        want.into_iter()
-            .filter(|&(m, _)| (m as usize) < lay.mips.len())
-            .filter_map(|(m, l)| {
-                let (s, n) = part_range(&lay, elem, m as usize, l);
-                (super::cp::valid(t.base + s, n) && crate::mem::os_readable(t.base + s, n)).then(|| (m, l, own_part_hash(&lay, elem, t.base, m as usize, l)))
-            })
-            .collect()
+        own_parts(&c.key, &t, want)
     }
 
     /// Whether `depth_copies` may find something for `keys` (depth
@@ -10743,18 +10785,25 @@ impl Images {
             }
             img.mip_gens[m] = seq;
             img.writer = BINDING_SHADER.with(|s| s.get());
-            if !img.gpu_written {
-                crate::info!("images: {:#x} {}x{} {:?} becomes a storage image (was uploaded: {}; shader {:#x}; swizzle mode {})", key.base, key.width, key.height, key.format, img.source.is_some(), BINDING_SHADER.with(|s| s.get()), t.sw_mode);
+            let follows = !img.gpu_written && img.source.is_some() && img.layout.is_some() && !self.refreshing.get(&key).is_some_and(|w| w.background) && follows_memory(&key, t.base_level);
+            if follows {
+                // Guest memory stays the source of its other levels; this one is the GPU's.
+                let parts = own_parts(&key, t, (base_layer..base_layer + layer_count).map(|l| (t.base_level, l)));
+                note_gpu_parts(&mut img.gpu_parts, parts);
+                LOWER_LEVELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                if !img.gpu_written {
+                    crate::info!("images: {:#x} {}x{} {:?} becomes a storage image (was uploaded: {}; shader {:#x}; swizzle mode {})", key.base, key.width, key.height, key.format, img.source.is_some(), BINDING_SHADER.with(|s| s.get()), t.sw_mode);
+                    LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    gpu_images_changed();
+                }
+                img.gpu_written = true;
+                img.source = None;
+                img.source_gen = None;
+                img.gpu_parts.clear();
+                self.gpu_bases.insert(key.base);
+                self.index_owned(key);
             }
-            if !img.gpu_written {
-                LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-                gpu_images_changed();
-            }
-            img.gpu_written = true;
-            img.source = None;
-            img.source_gen = None;
-            self.gpu_bases.insert(key.base);
-            self.index_owned(key);
         }
         let img = self.map.get_mut(&key).unwrap();
         img.used.stamp(frame);
