@@ -169,6 +169,25 @@ fn draw_initiator(modifier: u64, source_select: u32) -> u32 {
     source_select | extra
 }
 
+/// The user-data slot in which a draw's shader takes the draw's number within a multi-draw, from
+/// the draw modifier (the shader object's own, `agc::shader::specials::DRAW_MODIFIER`): bit 3,
+/// slot in [28:24]. (Read off the titles' shaders: with bit 3 set the field is the last slot of
+/// the shader's user-data range in all of Marvel's Wolverine's, 13 to 31 slots long.)
+fn draw_index_slot(modifier: u64) -> Option<u32> {
+    (modifier & (1 << 3) != 0).then_some((modifier >> 24) as u32 & 0x1F)
+}
+
+/// A multi-draw packet (DRAW_INDIRECT_MULTI, DRAW_INDEX_INDIRECT_MULTI): offset, base vertex and
+/// start instance registers (none named), [draw index register, bit 30 the count is in memory,
+/// bit 31 the draw index is written], count, count address, stride, initiator. (Mesa's radv and
+/// radeonsi write the same; a register is its dword offset from 0xB000.) Without the draw index
+/// every draw of a list read its first entry.
+fn multi_draw_packet(opcode: u32, offset: u32, count_indirect: u32, max_count: u32, count_addr: u64, stride: u32, modifier: u64, source_select: u32) -> [u32; 10] {
+    const GS_USER_DATA: u32 = 0x8C; // SPI_SHADER_USER_DATA_GS_0
+    let index = draw_index_slot(modifier).map_or(0, |s| 1 << 31 | (GS_USER_DATA + s));
+    [hdr(opcode, 9, DCB), offset, 0, 0, index | (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, source_select)]
+}
+
 /// Dispatch initiator: COMPUTE_SHADER_EN | FORCE_START_AT_000 | Agc flag bits
 /// (ORDER_MODE, USE_THREAD_DIMENSIONS, ...).
 fn dispatch_initiator(modifier: u32) -> u32 {
@@ -432,6 +451,33 @@ fn coalesce_regs(pairs: &[(u32, u32)], hdr: impl Fn(u32) -> u32) -> Vec<u32> {
 }
 
 #[cfg(test)]
+mod multi_draw_tests {
+    use super::*;
+
+    #[test]
+    fn the_modifier_names_the_draw_index_slot() {
+        // (Modifier, slots of the shader's user data: the draw index is in the last.)
+        for (m, n) in [(0x4c000008u64, 13u32), (0x50000008, 17), (0x54000008, 21), (0x58000008, 25), (0x5c000008, 29), (0x5e000008, 31)] {
+            assert_eq!(draw_index_slot(m), Some(n - 1), "{m:#x}");
+        }
+        for m in [0x40000000u64, 0x40481005, 0x40280805, 0x40100004] {
+            assert_eq!(draw_index_slot(m), None, "{m:#x}");
+        }
+    }
+
+    #[test]
+    fn the_packet_asks_for_the_draw_index() {
+        for opcode in [op::DRAW_INDIRECT_MULTI, op::DRAW_INDEX_INDIRECT_MULTI] {
+            let p = multi_draw_packet(opcode, 0x40, 1, 28, 0x11_2233_4450, 32, 0x54000008, 2);
+            assert_eq!(p[4], 1 << 31 | 1 << 30 | (0x8C + 20));
+            assert_eq!([p[1], p[2], p[3], p[5], p[6], p[7], p[8], p[9]], [0x40, 0, 0, 28, 0x2233_4450, 0x11, 32, 2]);
+            // A shader that takes none: no register named, none written.
+            assert_eq!(multi_draw_packet(opcode, 0, 0, 1, 0, 32, 0x40000000, 2)[4], 0);
+        }
+    }
+}
+
+#[cfg(test)]
 mod coalesce_tests {
     #[test]
     fn consecutive_offsets_share_a_packet() {
@@ -641,15 +687,13 @@ sysv! {
         emit(cb, &[hdr(op::DRAW_INDIRECT, 4, DCB), offset, 0, 0, draw_initiator(modifier, 2)])
     }
     fn sceAgcDcbDrawIndirectGetSize() -> u64 { 20 }
-    /// DRAW_INDIRECT_MULTI: offset, base vtx loc, start inst loc, flags
-    /// (count_indirect_enable bit 30), count, count addr lo/hi, stride, initiator.
     fn sceAgcDcbDrawIndirectMulti(cb: u64, offset: u32, count_indirect: u32, max_count: u32, count_addr: u64, stride: u32, modifier: u64) -> u64 {
-        emit(cb, &[hdr(op::DRAW_INDIRECT_MULTI, 9, DCB), offset, 0, 0, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 2)])
+        emit(cb, &multi_draw_packet(op::DRAW_INDIRECT_MULTI, offset, count_indirect, max_count, count_addr, stride, modifier, 2))
     }
     fn sceAgcDcbDrawIndirectMultiGetSize() -> u64 { 40 }
     fn sceAgcDcbDrawIndexIndirectMulti(cb: u64, offset: u32, count_indirect: u32, max_count: u32, count_addr: u64, stride: u32, modifier: u64) -> u64 {
         indirect_trace("DrawIndexIndirectMulti", offset);
-        emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB), offset, 0, 0, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 0)])
+        emit(cb, &multi_draw_packet(op::DRAW_INDEX_INDIRECT_MULTI, offset, count_indirect, max_count, count_addr, stride, modifier, 0))
     }
     fn sceAgcDcbDrawIndexIndirectMultiGetSize() -> u64 { 40 }
 
