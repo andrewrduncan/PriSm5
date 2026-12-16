@@ -240,7 +240,7 @@ pub mod tune {
         Tunable { name: "submit_hold", env: "DS_SUBMIT_HOLD", default: 3000, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_reload_gpu", env: "DS_IMAGE_RELOAD_GPU", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_gpu", env: "DS_CLEAR_GPU", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "draw_args_gpu", env: "DS_DRAW_ARGS_GPU", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_args_gpu", env: "DS_DRAW_ARGS_GPU", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -288,7 +288,8 @@ pub mod tune {
     }
 
     /// Indirect draws whose arguments GPU work is still to write take them on the GPU
-    /// (`Exec::args_pending`; 0: the CPU waits for that work and reads them).
+    /// (`Exec::args_pending`; 0: the CPU waits for that work and reads them). Off by default: some
+    /// draws then take arguments that are not the writer's, and cost hundreds of ms of GPU time.
     #[inline]
     pub fn draw_args_gpu() -> bool {
         get(194) != 0
