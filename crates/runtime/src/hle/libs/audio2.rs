@@ -1083,6 +1083,8 @@ sysv! {
     }
     /// The system's mastering stage (loudness, limiter): the mix is output as the title
     /// makes it, so its parameters are accepted and not applied.
+    /// The latency the title allows 3D audio rendering: the mix here has none of its own.
+    fn sceAudioOut2Set3DLatency(latency: u32, flags: u32) -> i32 { 0 }
     fn sceAudioOut2MasteringInit(flags: u32) -> i32 { 0 }
     fn sceAudioOut2MasteringInitEx(flags: u32) -> i32 { 0 }
     fn sceAudioOut2MasteringTerm() -> i32 { 0 }
@@ -1099,6 +1101,7 @@ sysv! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceAudioOut2", [
+        sceAudioOut2Set3DLatency,
         sceAudioOut2Initialize, sceAudioOut2ContextResetParam, sceAudioOut2ContextQueryMemory,
         sceAudioOut2ContextCreate, sceAudioOut2ContextDestroy, sceAudioOut2ContextSetAttributes,
         sceAudioOut2ContextAdvance, sceAudioOut2ContextPush, sceAudioOut2ContextGetQueueLevel,
