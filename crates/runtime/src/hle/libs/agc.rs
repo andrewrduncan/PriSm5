@@ -623,6 +623,19 @@ sysv! {
         }
         0
     }
+    /// One register pair for a geometry shader's subgroup "oversubscription" by `factor`
+    /// (Ghost of Yotei asks with 1.0 for each GS it binds and emits the pair after its other
+    /// geometry registers). Taken as GE_CNTL, the register that sizes primitive and vertex
+    /// groups: the shader's own value, which a factor of 1.0 leaves as it is. (Which register
+    /// the library writes, and how other factors scale it, is not known; only 1.0 is seen.)
+    fn sceAgcGetGsOversubscription(out: u64, gs: u64, factor: f32) -> i32 {
+        use shader::SPECIALS;
+        if out == 0 || gs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        let gsp = rd64(gs + SPECIALS);
+        if gsp == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        copy_reg(out, gsp + specials::GE_CNTL);
+        0
+    }
     fn sceAgcUpdatePrimState(cx: u64, uc: u64, prim: u32) -> i32 {
         if cx != 0 && rd32(cx + 4) & 0x24 == 0 {
             let v = rd32(cx + 12);
@@ -778,6 +791,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceAgc", [
         sceAgcGetRegisterDefaults2, sceAgcGetRegisterDefaults2Internal, sceAgcGetIsTrinityMode, sceAgcCreateShader,
         sceAgcCreateInterpolantMapping, sceAgcCreatePrimState, sceAgcUpdatePrimState,
+        sceAgcGetGsOversubscription,
     ]);
 }
 
