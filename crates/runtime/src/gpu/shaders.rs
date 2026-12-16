@@ -2581,9 +2581,9 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     }
     spec.sg_waves = sg_wave_program(code_hash) && !plain_modes();
     spec.sg_appends = append_program(code_hash) && !plain_modes();
-    // A single wave64 whose divergent cross-lane operations subgroups of 64 make exact leaves
-    // lockstep where the device gives them (the translator decides per program).
-    spec.wave_sg64 = spec.stage == rdna::translate::Stage::Compute && spec.wave64 && crate::gpu::hal::translation().wave64_compute;
+    // Where the device's subgroups can be a program's waves, programs that would need lockstep
+    // run each wave as one (the translator decides per program).
+    spec.wave_sg64 = spec.stage == rdna::translate::Stage::Compute && crate::gpu::hal::translation().wave64_compute;
 }
 
 /// Whether every compute program runs in the mode the translator picks from its code alone, the

@@ -142,7 +142,7 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
 pub(super) fn real_time(tr: &mut T) -> R<Option<[Word; 2]>> {
     let div = crate::translate::shader_clock_div();
     let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-    if div == 0 || tr.lockstep && threads > if tr.spec.wave_sg64 { 64 } else { 32 } {
+    if div == 0 || tr.lockstep && threads > if tr.spec.wave_sg64 && tr.spec.wave64 { 64 } else { 32 } {
         return Ok(None);
     }
     tr.b.capability(spirv::Capability::ShaderClockKHR);

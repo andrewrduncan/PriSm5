@@ -527,9 +527,8 @@ pub struct Spec {
     /// workgroup, instead of workgroup memory: for a host whose workgroup memory is smaller than
     /// the program's LDS (Metal: 32 KiB, the console up to 64 KiB).
     pub lds_device: bool,
-    /// Compute, wave64: the device runs a pipeline whose module asks for it
-    /// ([`WAVE_SUBGROUPS_MARK`]) in subgroups of 64 lanes, each subgroup a wave, and
-    /// reconverges maximally (`VK_KHR_shader_maximal_reconvergence`): the invocations a block
+    /// Compute: the device's subgroups can be the program's waves: 32 lanes, or 64 for a module
+    /// that asks for them ([`WAVE_SUBGROUPS_MARK`]), and it reconverges maximally (`VK_KHR_shader_maximal_reconvergence`): the invocations a block
     /// runs together are the lanes EXEC has on. A single wave whose lockstep comes only from
     /// cross-lane operations in code not every lane runs then runs without it where each such
     /// operation is exact over the invocations present ([`wave_subgroup_plan`]): steps of a
@@ -1862,6 +1861,15 @@ impl<'a> T<'a> {
     /// of subgroup waves.
     pub fn subgroup_ballot(&mut self, c: Word) -> R<(Word, Word)> {
         let u = self.t.u32;
+        if self.sg_waves {
+            // (Lanes are the subgroup's own: its ballot is the mask.)
+            self.b.capability(Capability::GroupNonUniformBallot);
+            let sg = self.u(spirv::Scope::Subgroup as u32);
+            let m = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, c))?;
+            let lo = e(self.b.composite_extract(u, None, m, [0]))?;
+            let hi = if self.spec.wave64 { e(self.b.composite_extract(u, None, m, [1]))? } else { self.u(0) };
+            return Ok((lo, hi));
+        }
         let lane = self.lane()?;
         let one = self.u(1);
         let k31 = self.u(31);
@@ -3955,10 +3963,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // for a wave64, of the 32 every compute program has for a wave32).
     // (A mesh stage's program opens by turning on its lanes: no mask read.)
     let masked_waves = spec.stage == Stage::Compute && !spec.ngg_mesh && !one_wave && !exact_waves && needs_masks();
-    let masked_waves_why = if masked_waves { several_waves_refusal(spec, code, structured) } else { None };
-    let several_waves = masked_waves && masked_waves_why.is_none();
-    let lockstep = lockstep || several_waves;
-    let wave_masks = several_waves || lockstep && one_wave && wave_masks_wanted(spec.code_base) && needs_masks();
+    let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
+    // So does any other program that would run in lockstep: no workgroup barriers for its lanes.
+    let real_waves = (masked_waves && masked_waves_why.is_none())
+        || (spec.stage == Stage::Compute && !spec.ngg_mesh && lockstep && spec.wave_sg64 && real_waves_on() && real_waves_refusal(spec, code, structured, one_wave).is_none());
+    let lockstep = lockstep || real_waves;
+    let wave_masks = real_waves || lockstep && one_wave && wave_masks_wanted(spec.code_base) && needs_masks();
     // (In wave-mask mode the appends are exact.)
     let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
     let sg = if wave_masks { Appends::default() } else { sg };
@@ -3972,7 +3982,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     } else {
         sg_waves_refusal(spec, code, structured)
     };
-    let sg_waves = several_waves || sg_waves_asked && sg_waves_why.is_none();
+    let sg_waves = real_waves || sg_waves_asked && sg_waves_why.is_none();
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
     let bary_io = if spec.bary_gs && !spec.barycentric && !pv_locs.is_empty() { bary_gs_io(code, spec, &pv_locs) } else { None };
     // (Too few free locations for the geometry shader: vertex 0's values.)
@@ -4093,7 +4103,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         in_locs: 0,
         wave_masks,
         sg_waves,
-        wave_sg: wants_wave_subgroups(code, spec) || wave_plan.is_some() || (several_waves && spec.wave64),
+        wave_sg: wants_wave_subgroups(code, spec) || wave_plan.is_some() || (real_waves && spec.wave64),
         wave_red: HashMap::default(),
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
@@ -4896,14 +4906,14 @@ fn sg_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'st
 /// with one atomic, the lane elected by `s & -s` of a saved mask. Seeing its own bit alone, every
 /// lane elected itself and added 64, the list was filled past its end at its creation, and the
 /// shadows flickered for the rest of the run.)
-fn several_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'static str> {
+fn real_waves_refusal(spec: &Spec, code: &[Inst], structured: bool, one_wave: bool) -> Option<&'static str> {
     if spec.wave64 && !spec.wave_sg64 {
         return Some("no subgroups of 64");
     }
     if spec.per_lane || spec.lockstep_off {
         return Some("another mode asked for");
     }
-    if spec.cs_rsrc2 & (1 << 10) != 0 {
+    if !one_wave && spec.cs_rsrc2 & (1 << 10) != 0 {
         return Some("the wave's number in its group");
     }
     // (Plain LDS accesses and s_barrier are the hardware's here: `T::lds_order`.)
@@ -4911,6 +4921,13 @@ fn several_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option
         return Some("a lane exchange or append through LDS");
     }
     (!structured).then_some("a dispatcher translation")
+}
+
+/// `DS_REAL_WAVES=0` (diagnosis; also `rdnadis`): programs that need lockstep keep the portable
+/// form, votes and ballots through workgroup memory, where subgroups could be their waves.
+fn real_waves_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_REAL_WAVES").ok().as_deref() != Some("0"))
 }
 
 /// Whether a DS instruction is an access at each lane's own address (not a lane exchange, an
@@ -7684,6 +7701,23 @@ pub(crate) mod tests {
         assert!(waves.sg_waves && waves.wave_masks && asks_wave_subgroups(&waves.spirv), "{:?}", waves.warnings);
         assert!(!waves.warnings.iter().any(|w| w.contains("several waves")), "{:?}", waves.warnings);
         assert_eq!(barrier_scopes(&waves.spirv), []);
+    }
+
+    /// A single wave whose mask is read whole needs no workgroup barrier or memory where the
+    /// device's subgroups are its waves: a mask is one subgroup ballot.
+    #[test]
+    fn a_single_wave_is_its_subgroup() {
+        // s_sub_u32 s4, 0, exec_lo ; s_and_b32 exec_lo, exec_lo, s4 ; v_mov_b32 v1, 1 ; s_endpgm
+        let code = crate::decode_program(&[0x8084_7E80, 0x877E_047E, 0x7E02_0281, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([32, 1, 1]);
+        spec.wave64 = false;
+        let portable = translate(&code, &plan, &spec).unwrap();
+        assert!(portable.lockstep && !portable.sg_waves);
+        spec.wave_sg64 = true;
+        let real = translate(&code, &plan, &spec).unwrap();
+        assert!(real.sg_waves, "{:?}", real.warnings);
+        assert_eq!(barrier_scopes(&real.spirv), []);
     }
 
     /// A translation made for a device with subgroups of 64 is not another device's: the key of
