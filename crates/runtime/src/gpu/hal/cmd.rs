@@ -102,6 +102,22 @@ impl Cmd {
     pub fn clear_attachments(self, clears: &[ClearAttachment], rects: &[Rect]) {
         G::clear_attachments(self.0, clears, rects)
     }
+
+    /// Whether `begin_conditional` works on this device.
+    #[inline]
+    pub fn conditional() -> bool {
+        G::conditional()
+    }
+
+    #[inline]
+    pub fn begin_conditional(self, buf: Buffer, offset: u64) {
+        G::begin_conditional(self.0, buf, offset)
+    }
+
+    #[inline]
+    pub fn end_conditional(self) {
+        G::end_conditional(self.0)
+    }
     #[inline]
     pub fn draw_state(self, s: &DrawState) {
         G::draw_state(self.0, s)

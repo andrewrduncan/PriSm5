@@ -639,7 +639,7 @@ pub struct Vulkan;
 pub fn buffer_usage(u: super::BufUsage) -> vk::BufferUsageFlags {
     use super::BufUsage as U;
     use vk::BufferUsageFlags as F;
-    let map = [(U::STORAGE, F::STORAGE_BUFFER), (U::UNIFORM, F::UNIFORM_BUFFER), (U::INDEX, F::INDEX_BUFFER), (U::INDIRECT, F::INDIRECT_BUFFER), (U::TRANSFER_SRC, F::TRANSFER_SRC), (U::TRANSFER_DST, F::TRANSFER_DST), (U::ADDRESS, F::SHADER_DEVICE_ADDRESS)];
+    let map = [(U::STORAGE, F::STORAGE_BUFFER), (U::UNIFORM, F::UNIFORM_BUFFER), (U::INDEX, F::INDEX_BUFFER), (U::INDIRECT, F::INDIRECT_BUFFER), (U::TRANSFER_SRC, F::TRANSFER_SRC), (U::TRANSFER_DST, F::TRANSFER_DST), (U::ADDRESS, F::SHADER_DEVICE_ADDRESS), (U::PREDICATE, F::CONDITIONAL_RENDERING_EXT)];
     map.iter().filter(|(h, _)| u.contains(*h)).fold(F::empty(), |a, (_, v)| a | *v)
 }
 

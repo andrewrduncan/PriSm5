@@ -51,6 +51,8 @@ pub struct Ctx {
     /// VK_NV_device_diagnostic_checkpoints (DS_GPU_CHECKPOINTS=1): markers
     /// read back after a device loss.
     pub checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    /// VK_EXT_conditional_rendering: fast clears decided on the GPU (`Exec::clear_on_gpu`).
+    pub conditional: Option<ash::ext::conditional_rendering::Device>,
     /// VK_KHR_pipeline_executable_properties (DS_PIPELINE_STATS=1, `gpu::pstats`).
     pub exec_props: Option<ash::khr::pipeline_executable_properties::Device>,
     pub device_name: String,
@@ -1335,6 +1337,16 @@ fn init_inner() -> Result<(), String> {
             dexts.push(ash::ext::extended_dynamic_state::NAME.as_ptr());
         }
         crate::info!("Vulkan extendedDynamicState feature enabled (RADV PS epilog cache): {eds}");
+        let conditional = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::conditional_rendering::NAME) && {
+            let mut f = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            instance.get_physical_device_features2(pdev, &mut f2);
+            f.conditional_rendering != 0
+        };
+        let mut cond_f = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default().conditional_rendering(true);
+        if conditional {
+            dexts.push(ash::ext::conditional_rendering::NAME.as_ptr());
+        }
         // A portability driver (MoltenVK) must have its subset extension enabled.
         if instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::portability_subset::NAME) {
             dexts.push(ash::khr::portability_subset::NAME.as_ptr());
@@ -1378,6 +1390,9 @@ fn init_inner() -> Result<(), String> {
         }
         if eds {
             dci = dci.push_next(&mut eds_f);
+        }
+        if conditional {
+            dci = dci.push_next(&mut cond_f);
         }
         if depth_clip_control {
             dci = dci.push_next(&mut dce_f);
@@ -1501,6 +1516,7 @@ fn init_inner() -> Result<(), String> {
             #[cfg(target_os = "linux")]
             ext_fd: hostmem_on.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device)),
             checkpoints: has_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
+            conditional: conditional.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device)),
             exec_props: has_stats.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device)),
             calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
             fault: has_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device)),

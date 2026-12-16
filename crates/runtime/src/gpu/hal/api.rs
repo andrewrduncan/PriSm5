@@ -21,6 +21,8 @@ flag_set! {
         TRANSFER_DST = 5,
         /// Shaders reach it by GPU address (`buffer_address`).
         ADDRESS = 6,
+        /// Holds the dwords `begin_conditional` looks at (`conditional`).
+        PREDICATE = 7,
     }
 }
 

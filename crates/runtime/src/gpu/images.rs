@@ -181,6 +181,9 @@ fn bind_claim_metadata(map: &mut std::collections::BTreeMap<u64, (ImageKey, [u32
 /// depth surface whose HTILE is laid out layer by layer (`meta_layer_bytes`); 0: the whole image.
 pub type PendingClear = (u64, Option<u32>, Option<u32>, u128);
 
+/// Bytes at the start of a surface's metadata that tell a fast clear's code when no fill gave it.
+pub const CLEAR_SAMPLE: u64 = 64;
+
 /// Two pending clears' layers together (0, the whole image, wins).
 fn union_layers(a: u128, b: u128) -> u128 {
     if a == 0 || b == 0 { 0 } else { a | b }
@@ -2185,6 +2188,26 @@ pub struct FastClear {
     pub layers: u128,
 }
 
+/// Uses with such clears left to the CPU: by a parallel recorder, on the compute queue, off;
+/// layers or levels, writes that mark no stores.
+pub static CLEARS_LEFT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A fast clear pending by marked writes alone, for the GPU to decide (`Images::gated_clears`).
+pub struct GatedClear {
+    pub key: ImageKey,
+    pub view: hal::ImageView,
+    pub meta: u64,
+    pub clear: [u32; 2],
+    /// `meta` is its CMASK.
+    pub cmask: bool,
+    /// The value of the fill the writes may have replaced.
+    pub kept: Option<u32>,
+    /// The counter of its metadata's page in the write-back's record (buffer, byte offset) and
+    /// what it was before the writes.
+    pub counter: (hal::Buffer, u64),
+    pub before: u32,
+}
+
 /// Blocks of a block-compressed texture that GPU work stored through an
 /// uncompressed view of its memory (one texel per block), to be copied in.
 pub struct BlockCopy {
@@ -3515,9 +3538,9 @@ const DETILE_KEEP: u64 = 128 << 20;
 const DETILE_POOL: u64 = 256 << 20;
 const DETILE_INFLIGHT: u64 = 512 << 20;
 
-struct DetilePipe {
-    pipeline: hal::Pipeline,
-    layout: hal::PipelineLayout,
+pub struct DetilePipe {
+    pub pipeline: hal::Pipeline,
+    pub layout: hal::PipelineLayout,
 }
 
 /// The detiling kernel's pipeline (`rdna::kernels::detile`; push
@@ -3529,6 +3552,20 @@ fn detile_pipe() -> Result<&'static DetilePipe, String> {
         let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 * rdna::kernels::DETILE_PC_WORDS as u32 }]).map_err(|e| format!("detile {e}"))?;
         let code = rdna::kernels::detile();
         let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).map_err(|e| format!("detile {e}"))?;
+        Ok(DetilePipe { pipeline, layout })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+/// The pipeline of `rdna::kernels::clear_gate` (push descriptors: binding 0 its regions).
+pub fn clear_gate_pipe() -> Result<&'static DetilePipe, String> {
+    static PIPE: std::sync::OnceLock<Result<DetilePipe, String>> = std::sync::OnceLock::new();
+    PIPE.get_or_init(|| {
+        let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(1), true).map_err(|e| format!("clear gate {e}"))?;
+        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 * rdna::kernels::CLEAR_PC_WORDS as u32 }]).map_err(|e| format!("clear gate {e}"))?;
+        let code = rdna::kernels::clear_gate();
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).map_err(|e| format!("clear gate {e}"))?;
         Ok(DetilePipe { pipeline, layout })
     })
     .as_ref()
@@ -3695,6 +3732,17 @@ pub struct Images {
     /// before those writes (`fe2::written_watch`): reloaded only if the write-back stored to
     /// one of their pages since (or cannot tell). Any other covering write removes the entry.
     marked_only: HashMap<ImageKey, super::fe2::WrittenWatch>,
+    /// For a fast clear pending by writes of unknown data that all mark their stores: the
+    /// write-back's record of the page its metadata starts in, taken before the first of them
+    /// (`note_meta_writes`). A shader's write range is what its descriptor spans, often a whole
+    /// transient heap: when none of it was stored there, the metadata still holds what it held
+    /// (`take_clears`).
+    meta_watch: HashMap<ImageKey, super::fe2::WrittenWatch>,
+    /// Pending clears such writes made: [dropped, nothing was stored there; a fill's, which stood;
+    /// stored there; not told].
+    meta_told: [u64; 4],
+    /// Those the GPU decided in its command stream (`gated_clears`).
+    clears_gated: u64,
     /// Reloads `marked_only` found unneeded: the write-back stored to none of the image's
     /// pages; and those it could not tell for (reloaded).
     pub overwrite_unwritten: u64,
@@ -5326,7 +5374,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), overwrite_unwritten: 0, overwrite_untold: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -7157,6 +7205,10 @@ impl Images {
         }
         if let Some(n) = self.pending_clears.remove(&old) {
             self.pending_clears.insert(new_key, n);
+            match self.meta_watch.remove(&old) {
+                Some(w) => self.meta_watch.insert(new_key, w),
+                None => self.meta_watch.remove(&new_key),
+            };
             self.pending_change += 1;
         }
         self.note_gen += 1;
@@ -7534,7 +7586,7 @@ impl Images {
                 return;
             }
         }
-        self.note_meta_writes(writes);
+        self.note_meta_writes_marked(writes, marked);
         self.note_overwrites_marked(sized, marked);
         self.last_note = Some((writes.to_vec(), sized.to_vec(), lookup, self.note_gen));
     }
@@ -7610,6 +7662,12 @@ impl Images {
     }
 
     pub fn note_meta_writes(&mut self, writes: &[(u64, u64)]) {
+        self.note_meta_writes_marked(writes, &[]);
+    }
+
+    /// `note_meta_writes`, `marked` those of `writes` whose shaders mark their stores (as for
+    /// `note_overwrites_marked`): metadata only those reach keeps a watch of its page.
+    fn note_meta_writes_marked(&mut self, writes: &[(u64, u64)], marked: &[(u64, u64)]) {
         if !self.loose_fills.is_empty() {
             // (A write's range is what its descriptor spans, often a whole transient heap: the
             // fill stands unless its memory says otherwise when used, as `merge_clear`'s kept.)
@@ -7622,6 +7680,16 @@ impl Images {
         }
         for &(b, n) in writes {
             for (meta, key, layers) in self.meta_reach(b, b.saturating_add(n), false) {
+                // (Every binding of this range a marked one.)
+                let is_marked = layers == 0 && !marked.is_empty() && marked.iter().filter(|&&x| x == (b, n)).count() == writes.iter().filter(|&&x| x == (b, n)).count();
+                // The first unknown write since a fill or a use: what it finds there is known.
+                let first = self.pending_clears.get(&key).is_none_or(|e| e.1.is_some() || e.0 != meta);
+                let watch = if is_marked && first { super::fe2::written_watch(meta, CLEAR_SAMPLE) } else { None };
+                if let Some(w) = watch {
+                    self.meta_watch.insert(key, w);
+                } else if first || !is_marked {
+                    self.meta_watch.remove(&key);
+                }
                 // (A fill's value it replaces is kept for the use: `merge_clear`.)
                 merge_clear(&mut self.pending_clears, key, meta, None, layers);
                 self.pending_change += 1;
@@ -7741,6 +7809,7 @@ impl Images {
     pub fn apply_held(&mut self, clears: &std::collections::HashMap<ImageKey, PendingClear>, over: &std::collections::HashSet<ImageKey>) {
         for (k, &e) in clears {
             merge_pending(&mut self.pending_clears, *k, e);
+            self.meta_watch.remove(k);
             self.pending_change += 1;
         }
         for k in over {
@@ -7777,6 +7846,8 @@ impl Images {
                     crate::info!("trace clears: claim transfer {o:?} -> {key:?}, metadata {meta:#x}, pending {e:?}, previous binding {:?}, destination words {clear:08x?}", self.meta_of.get(&meta));
                 }
                 merge_pending(&mut self.pending_clears, key, e);
+                self.meta_watch.remove(&o);
+                self.meta_watch.remove(&key);
                 META_CLAIMS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if trace_clears() {
                     crate::info!(
@@ -7921,11 +7992,56 @@ impl Images {
         !self.pending_clears.is_empty() && keys.iter().any(|k| self.pending_clears.contains_key(k))
     }
 
+    /// The fast clears pending for `keys` whose value is not known, as the GPU can decide them in
+    /// its command stream; None: not all of them can be (layers or levels of their own, writes
+    /// that mark no stores). They stay pending (`gated_done`).
+    pub fn gated_clears(&mut self, keys: &[ImageKey]) -> Option<Vec<GatedClear>> {
+        let mut out: Vec<GatedClear> = Vec::new();
+        for k in keys {
+            let Some(&(meta, None, kept, layers)) = self.pending_clears.get(k) else { continue };
+            if out.iter().any(|g| g.key == *k) {
+                continue;
+            }
+            let left = |why: usize| {
+                CLEARS_LEFT[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            };
+            if layers != 0 || k.layers != 1 || k.levels != 1 || k.ty3d {
+                return left(3);
+            }
+            let &(_, clear) = self.meta_of.get(&meta)?;
+            let Some((buf, at, n, before)) = self.meta_watch.get(k).and_then(|w| w.counters()) else { return left(4) };
+            if n != 1 {
+                return None;
+            }
+            let view = self.attachment_view(*k, k.format, 0, 0).ok()?;
+            out.push(GatedClear { key: *k, view, meta, clear, cmask: self.is_cmask(meta), kept, counter: (buf, at), before });
+        }
+        Some(out)
+    }
+
+    /// The clears `gated_clears` gave are recorded: no longer pending.
+    pub fn gated_done(&mut self, done: &[GatedClear]) {
+        for g in done {
+            self.pending_clears.remove(&g.key);
+            self.meta_watch.remove(&g.key);
+            // (It may hold clear codes again: marked drawn at the next draw, as after a clear.)
+            if g.cmask {
+                self.cmask_cleared(g.meta);
+            }
+            self.clears_gated += 1;
+            self.pending_change += 1;
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// Takes the pending fast clears of `keys`.
     pub fn take_clears(&mut self, keys: &[ImageKey]) -> Vec<FastClear> {
         let mut out = Vec::new();
         for k in keys {
-            let Some((meta, known, kept, layers)) = self.pending_clears.remove(k) else { continue };
+            let Some((meta, mut known, kept, layers)) = self.pending_clears.remove(k) else { continue };
+            let watch = self.meta_watch.remove(k);
             self.pending_change += 1;
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -7937,6 +8053,25 @@ impl Images {
             };
             if out.iter().any(|c: &FastClear| c.key == *k) {
                 continue;
+            }
+            if known.is_none() {
+                // (The caller waited for the writes: `clears_known`.)
+                match watch.as_ref().map(super::fe2::written_since) {
+                    Some(Some(false)) => {
+                        self.meta_told[kept.is_some() as usize] += 1;
+                        // Nothing was stored there: a fill's clear stands; with none pending, the
+                        // codes there were taken before, and the image was drawn to since.
+                        if kept.is_none() {
+                            if trace_clears() {
+                                crate::info!("trace clears: {:#x} take: nothing stored in its metadata {meta:#x}: dropped", k.base);
+                            }
+                            continue;
+                        }
+                        known = kept;
+                    }
+                    Some(Some(true)) => self.meta_told[2] += 1,
+                    _ => self.meta_told[3] += 1,
+                }
             }
             if traced_image(k.base) {
                 trace_image_event(k, format_args!("fast clear from metadata {meta:#x} to {clear:08x?}"));
@@ -9415,26 +9550,30 @@ impl Images {
         img.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         let mip = s.mip.min(img.key.levels - 1);
         let layer = if img.key.ty3d { 0 } else { s.slice.min(img.key.layers - 1) };
-        let vkey = (s.format, hal::ViewDim::D2, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u32);
-        let view = match img.views.get(&vkey) {
-            Some(&v) => v,
-            None => {
-                use hal::Backend;
-                let depth = is_depth(s.format);
-                let d = hal::ViewDesc {
-                    format: s.format,
-                    dim: if img.key.ty3d { hal::ViewDim::D2Array } else { hal::ViewDim::D2 },
-                    swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
-                    range: hal::Subresources { aspects: s.format.aspects(), base_level: mip, levels: 1, base_layer: layer, layers: 1 },
-                    usage: if depth { hal::ViewUsage::Any } else { hal::ViewUsage::ColorTarget },
-                    min_lod: 0.0,
-                };
-                let v = hal::B::create_view(img.image, &d).map_err(|e| format!("attachment view {vkey:?}: {e}"))?;
-                img.views.insert(vkey, v);
-                v
-            }
-        };
+        let view = self.attachment_view(k, s.format, mip, layer)?;
+        let img = &self.map[&k];
         Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1) })
+    }
+
+    /// The attachment view of one mip level and layer of image `k` as `format`.
+    fn attachment_view(&mut self, k: ImageKey, format: hal::Format, mip: u32, layer: u32) -> Result<hal::ImageView, String> {
+        use hal::Backend;
+        let img = self.map.get_mut(&k).ok_or("attachment view: no image")?;
+        let vkey = (format, hal::ViewDim::D2, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u32);
+        if let Some(&v) = img.views.get(&vkey) {
+            return Ok(v);
+        }
+        let d = hal::ViewDesc {
+            format,
+            dim: if img.key.ty3d { hal::ViewDim::D2Array } else { hal::ViewDim::D2 },
+            swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+            range: hal::Subresources { aspects: format.aspects(), base_level: mip, levels: 1, base_layer: layer, layers: 1 },
+            usage: if is_depth(format) { hal::ViewUsage::Any } else { hal::ViewUsage::ColorTarget },
+            min_lod: 0.0,
+        };
+        let v = hal::B::create_view(img.image, &d).map_err(|e| format!("attachment view {vkey:?}: {e}"))?;
+        img.views.insert(vkey, v);
+        Ok(v)
     }
 
     /// Every image whose guest range covers [a, a + len) (diagnosis): base, size, format,
@@ -10850,7 +10989,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &format!("    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n", self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line())
+        ) + &zero_census_line() + &format!("    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 

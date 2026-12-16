@@ -536,6 +536,18 @@ pub trait GpuBackend: super::Backend {
     fn begin_rendering(cmd: Self::Cmd, d: &RenderingDesc<Self::ImageView>);
     fn end_rendering(cmd: Self::Cmd);
     fn clear_attachments(cmd: Self::Cmd, clears: &[ClearAttachment], rects: &[Rect]);
+    /// Whether `begin_conditional` works on this device.
+    fn conditional() -> bool {
+        false
+    }
+    /// Draws, dispatches and `clear_attachments` up to `end_conditional` run only where the dword
+    /// at `offset` of `buf` is not 0 when they execute. Render passes lie whole inside or outside.
+    fn begin_conditional(cmd: Self::Cmd, buf: Self::Buffer, offset: u64) {
+        let _ = (cmd, buf, offset);
+    }
+    fn end_conditional(cmd: Self::Cmd) {
+        let _ = cmd;
+    }
     fn set_viewport(cmd: Self::Cmd, v: Viewport);
     fn set_scissor(cmd: Self::Cmd, r: Rect);
     fn set_cull_mode(cmd: Self::Cmd, c: CullMode);

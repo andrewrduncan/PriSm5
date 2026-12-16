@@ -13341,6 +13341,8 @@ pub struct Exec {
     /// value when known) and GPU-owned images overwritten by its work.
     held_clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
     held_over: HashSet<super::images::ImageKey>,
+    /// `clear_on_gpu`'s buffers with their sizes.
+    clear_bufs: Vec<(hal::Buffer, u64)>,
     /// `reload_on_gpu`'s buffers with their sizes: the tiled bytes', the rows', the gate's.
     reload_bufs: [Vec<(hal::Buffer, u64)>; 3],
     /// The images its commands used.
@@ -15157,6 +15159,7 @@ impl Exec {
                 repair: false,
                 held_clears: HashMap::new(),
                 held_over: HashSet::new(),
+                clear_bufs: Vec::new(),
                 reload_bufs: Default::default(),
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
@@ -18495,6 +18498,15 @@ impl Exec {
         // DS_GPU_VERIFY=1 or DS_CLEAR_CHECK=1: known values are compared with the read-back one.
         let check = verify::enabled() || clear_check();
         if check || !super::images::with(|im| im.clears_known(keys)) {
+            if !check && self.clear_on_gpu(keys) {
+                // (Those whose value a fill gave.)
+                let clears = super::images::with(|im| im.take_clears(keys));
+                self.record_fast_clears(clears, false);
+                return;
+            }
+            if self.stopped {
+                return;
+            }
             self.flush_for("fast clear");
             if self.stopped {
                 return;
@@ -18503,6 +18515,133 @@ impl Exec {
         let clears = super::images::with(|im| im.take_clears(keys));
         CLEAR_VIA.with(|v| v.set(RESOLVE_SITE.with(|s| s.get())));
         self.record_fast_clears(clears, check);
+    }
+
+    /// Records the fast clears pending for `keys` by shader writes that may have reached their
+    /// metadata, the GPU deciding each when it gets there (`rdna::kernels::clear_gate`): a write's
+    /// range is what its descriptor spans, and few of those over a transient heap store into the
+    /// metadata that lies in it. One region per clear, one conditional clear per code it could be.
+    /// False: nothing recorded, the caller decides them after a drain.
+    fn clear_on_gpu(&mut self, keys: &[super::images::ImageKey]) -> bool {
+        use hal::ClearAttachment;
+        use rdna::kernels::{CLEAR_COUNTER_AT, CLEAR_MASK_AT, CLEAR_OPEN_AT, CLEAR_REGION, CLEAR_SLOTS, CLEAR_VALUE_AT, CLEAR_WORDS_AT};
+        // (As `reload_on_gpu`: a parallel recorder stops here; a compute queue has no passes.)
+        if self.held || self.deferred || self.batch_c || !super::tune::clear_gpu() || !super::fe2::on() || !hal::Cmd::conditional() {
+            super::images::CLEARS_LEFT[if self.deferred { 0 } else if self.batch_c { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return false };
+        // A clear comes over what buffer writes left in the image's memory.
+        let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
+        self.resolve_overwrites(&over);
+        if self.stopped {
+            return false;
+        }
+        self.begin();
+        if !self.recording {
+            return false;
+        }
+        let Ok(pipe) = super::images::clear_gate_pipe() else { return false };
+        let region = 4 * CLEAR_REGION as u64;
+        let Some(buf) = self.clear_regions(region * list.len() as u64) else { return false };
+        let mut from = Vec::with_capacity(list.len());
+        for g in &list {
+            match self.fe2_place(g.meta, super::images::CLEAR_SAMPLE, false) {
+                Some((b, at, n)) if n >= super::images::CLEAR_SAMPLE && !self.stopped => from.push((b, at)),
+                _ => return false,
+            }
+        }
+        self.begin();
+        if !self.recording {
+            return false;
+        }
+        // (The write-back counts the pages it lists; it is a full barrier of its own.)
+        if !(self.fe2_marked && self.fe2_scatter()) {
+            self.barrier();
+        }
+        // What each condition stands for: (mask, value) of the metadata's word, and its clear.
+        let conditions: Vec<Vec<(u32, u32, ClearAttachment)>> = list
+            .iter()
+            .map(|g| {
+                if super::images::is_depth(g.key.format) {
+                    // (`images::htile_clears`.)
+                    let mut v = vec![(0xF, 0, ClearAttachment::Depth(f32::from_bits(g.clear[0])))];
+                    if g.clear[1] >> 31 == 0 && super::images::has_stencil(g.key.format) {
+                        v.push((u32::MAX, 0, ClearAttachment::Stencil(g.clear[1] & 0xFF)));
+                    }
+                    v
+                } else {
+                    // (The code in memory, the DCC code it amounts to: `record_fast_clears`.)
+                    let codes: &[(u32, u32)] = match (g.cmask, g.clear == [0, 0]) {
+                        (true, true) => &[(0x00, 0x00)],
+                        (true, false) => &[(0x00, 0x20)],
+                        (false, _) => &[(0x00, 0x00), (0x40, 0x40), (0x80, 0x80), (0xC0, 0xC0), (0x10, 0x10), (0x20, 0x20)],
+                    };
+                    codes.iter().filter_map(|&(c, dcc)| dcc_clear_color(dcc, g.key.format, g.clear).ok().flatten().map(|value| (0xFF, c, ClearAttachment::Color { index: 0, value }))).collect()
+                }
+            })
+            .collect();
+        let cmd = hal::Cmd::raw(self.cmd());
+        for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
+            let at = region * i as u64;
+            // (A condition not used: no word masked to 0 is 1.)
+            let mut words = [0u32; 2 * CLEAR_SLOTS as usize];
+            words[CLEAR_SLOTS as usize..].fill(1);
+            for (j, c) in cs.iter().enumerate().take(CLEAR_SLOTS as usize) {
+                words[j] = c.0;
+                words[CLEAR_SLOTS as usize + j] = c.1;
+            }
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            cmd.update_buffer(buf, at + 4 * CLEAR_MASK_AT as u64, &bytes);
+            cmd.copy_buffer(g.counter.0, buf, &[hal::BufferCopy { src_offset: g.counter.1, dst_offset: at + 4 * CLEAR_COUNTER_AT as u64, size: 4 }]);
+            cmd.copy_buffer(from[i].0, buf, &[hal::BufferCopy { src_offset: from[i].1, dst_offset: at + 4 * CLEAR_WORDS_AT as u64, size: super::images::CLEAR_SAMPLE }]);
+        }
+        self.barrier();
+        cmd.bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+        cmd.push_bindings(hal::BindPoint::Compute, pipe.layout, &[(0, hal::DescKind::StorageBuffer, hal::buffer_range(buf, 0, hal::WHOLE_SIZE))], &[]);
+        for (i, g) in list.iter().enumerate() {
+            let pc = [CLEAR_REGION * i as u32, g.before, g.kept.is_some() as u32, g.kept.unwrap_or(0), !super::images::is_depth(g.key.format) as u32];
+            let bytes: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
+            cmd.push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &bytes);
+            cmd.dispatch(1, 1, 1);
+        }
+        // The next dispatch binds its own pipeline and pushes all its descriptors.
+        self.dyncache.cs_pipeline = pipe.pipeline;
+        self.dyncache.pushed[1] = PushedSet::default();
+        self.barrier();
+        for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
+            let area = hal::Rect { x: 0, y: 0, width: g.key.width, height: g.key.height };
+            for (j, c) in cs.iter().enumerate().take(CLEAR_SLOTS as usize) {
+                cmd.begin_conditional(buf, region * i as u64 + 4 * (CLEAR_OPEN_AT as u64 + j as u64));
+                let color = [Some(hal::ColorAttachment { view: g.view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })];
+                let depth = super::images::is_depth(g.key.format);
+                cmd.begin_rendering(&hal::RenderingDesc {
+                    colors: if depth { &[] } else { &color },
+                    depth: depth.then(|| hal::DepthAttachment { view: g.view, load: hal::LoadOp::Load, depth: true, stencil: super::images::has_stencil(g.key.format), clear_depth: 0.0, clear_stencil: 0 }),
+                    area,
+                });
+                cmd.clear_attachments(&[c.2], &[area]);
+                cmd.end_rendering();
+                cmd.end_conditional();
+            }
+        }
+        self.barrier();
+        // (As for `reload_on_gpu`: what another queue submits once they are not pending follows.)
+        self.submit_for("fast clear decided on the GPU");
+        super::images::with(|im| im.gated_done(&list));
+        true
+    }
+
+    /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions; outgrown ones stay, as
+    /// `reload_buffers`'s do.
+    fn clear_regions(&mut self, need: u64) -> Option<hal::Buffer> {
+        if let Some(&(b, _)) = self.clear_bufs.last().filter(|b| b.1 >= need) {
+            return Some(b);
+        }
+        let n = need.next_power_of_two().max(64 << 10);
+        let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE).ok()?;
+        self.clear_bufs.push((b, n));
+        Some(b)
     }
 
     /// A target bound now with metadata `meta` (a draw's colour or depth target): a fast clear
@@ -18616,7 +18755,7 @@ impl Exec {
                     // throughout, as a fast clear leaves it: the title's other data written
                     // over a block the image no longer uses is not one (2026-11-18: garbage
                     // codes taken for clears, a few of them looking valid).
-                    const SAMPLE: u64 = 64;
+                    const SAMPLE: u64 = super::images::CLEAR_SAMPLE;
                     let n = if super::cp::guest_readable(c.meta, SAMPLE) {
                         SAMPLE
                     } else if super::cp::guest_readable(c.meta, 4) {

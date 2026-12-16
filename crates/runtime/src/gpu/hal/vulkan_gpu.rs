@@ -480,6 +480,15 @@ impl GpuBackend for Vulkan {
         let r: Vec<vk::ClearRect> = rects.iter().map(|&x| vk::ClearRect { rect: rect(x), base_array_layer: 0, layer_count: 1 }).collect();
         unsafe { ctx().device.cmd_clear_attachments(cmd, &a, &r) };
     }
+    fn conditional() -> bool {
+        ctx().conditional.is_some()
+    }
+    fn begin_conditional(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64) {
+        crate::gpu::vk::defer::begin_conditional(cmd, buf, offset);
+    }
+    fn end_conditional(cmd: vk::CommandBuffer) {
+        crate::gpu::vk::defer::end_conditional(cmd);
+    }
     fn set_viewport(cmd: vk::CommandBuffer, v: Viewport) {
         unsafe { ctx().device.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: v.x, y: v.y, width: v.width, height: v.height, min_depth: v.min_depth, max_depth: v.max_depth }]) };
     }

@@ -2368,6 +2368,16 @@ fn build_gate() -> Result<Vec<u32>, rspirv::dr::Error> {
 #[cfg(test)]
 mod gate_tests {
     #[test]
+    fn clear_gate_assembles() {
+        crate::translate::tests::spirv_val(&super::clear_gate()).unwrap();
+        // The areas do not overlap.
+        assert!(super::CLEAR_WORDS_AT + super::CLEAR_WORDS <= super::CLEAR_MASK_AT);
+        assert!(super::CLEAR_MASK_AT + super::CLEAR_SLOTS <= super::CLEAR_VALUE_AT);
+        assert!(super::CLEAR_VALUE_AT + super::CLEAR_SLOTS <= super::CLEAR_OPEN_AT);
+        assert!(super::CLEAR_OPEN_AT + super::CLEAR_SLOTS <= super::CLEAR_REGION);
+    }
+
+    #[test]
     fn changed_gate_assembles() {
         let w = super::changed_gate();
         crate::translate::tests::spirv_val(&w).unwrap();
@@ -2375,6 +2385,116 @@ mod gate_tests {
         assert!(super::GATE_WANTED_AT + 3 * super::GATE_ARGS <= super::GATE_OPEN_AT);
         assert!(super::GATE_OPEN_AT + 3 * super::GATE_ARGS <= super::GATE_COUNTERS_AT);
     }
+}
+
+/// Conditions one `clear_gate` decides (`clear_gate`).
+pub const CLEAR_SLOTS: u32 = 8;
+/// Where its region holds (dwords): the counter, the metadata's first words (`CLEAR_WORDS`), the
+/// conditions' masks and the values asked of the masked word, and the answers (0 or 1).
+pub const CLEAR_COUNTER_AT: u32 = 0;
+pub const CLEAR_WORDS_AT: u32 = 16;
+pub const CLEAR_MASK_AT: u32 = 32;
+pub const CLEAR_VALUE_AT: u32 = 40;
+pub const CLEAR_OPEN_AT: u32 = 48;
+/// Dwords of a region, and of the metadata it looks at.
+pub const CLEAR_REGION: u32 = 64;
+pub const CLEAR_WORDS: u32 = 16;
+/// Its push constants (dwords): the region's first dword, the counter's earlier value, whether a
+/// fill's value was kept, that value, whether the words must hold one byte throughout.
+pub const CLEAR_PC_WORDS: usize = 5;
+
+/// Decides a fast clear whose metadata shaders may have written: the word that counts is the
+/// metadata's when its page's counter moved and its first words are all the same (one byte
+/// throughout for colour codes), else the value an earlier fill gave, if any. Each condition's
+/// answer is 1 when that word, masked, is the condition's value: predicates for conditional
+/// rendering. One invocation.
+pub fn clear_gate() -> Vec<u32> {
+    build_clear_gate().expect("clear gate kernel")
+}
+
+fn build_clear_gate() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.extension("SPV_KHR_storage_buffer_storage_class");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let rta = b.type_runtime_array(u32t);
+    b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [lit(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let pc = b.type_struct(vec![u32t; CLEAR_PC_WORDS]);
+    b.decorate(pc, Decoration::Block, []);
+    for i in 0..CLEAR_PC_WORDS as u32 {
+        b.member_decorate(pc, i, Decoration::Offset, [lit(4 * i)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let buf = global(&mut b, p_st, StorageClass::StorageBuffer);
+    b.decorate(buf, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(buf, Decoration::Binding, [lit(0)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let (z, one) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1));
+    let (low, bytes) = (b.constant_bit32(u32t, 0xFF), b.constant_bit32(u32t, 0x0101_0101));
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut pcw = [z; CLEAR_PC_WORDS];
+    for (i, w) in pcw.iter_mut().enumerate() {
+        let k = b.constant_bit32(u32t, i as u32);
+        let p = b.access_chain(p_pcu, None, pcv, [k])?;
+        *w = b.load(u32t, None, p, None, [])?;
+    }
+    let [region, before, has_kept, kept, one_byte] = pcw;
+    let at = |b: &mut Builder, i: u32| -> Result<spirv::Word, rspirv::dr::Error> {
+        let k = b.constant_bit32(u32t, i);
+        let i = b.i_add(u32t, None, region, k)?;
+        b.access_chain(p_u, None, buf, [z, i])
+    };
+    let p = at(&mut b, CLEAR_COUNTER_AT)?;
+    let now = b.load(u32t, None, p, None, [])?;
+    let moved = b.i_not_equal(bool_, None, now, before)?;
+    let p = at(&mut b, CLEAR_WORDS_AT)?;
+    let first = b.load(u32t, None, p, None, [])?;
+    let mut same = moved;
+    for i in 1..CLEAR_WORDS {
+        let p = at(&mut b, CLEAR_WORDS_AT + i)?;
+        let w = b.load(u32t, None, p, None, [])?;
+        let eq = b.i_equal(bool_, None, w, first)?;
+        same = b.logical_and(bool_, None, same, eq)?;
+    }
+    let byte = b.bitwise_and(u32t, None, first, low)?;
+    let spread = b.i_mul(u32t, None, byte, bytes)?;
+    let is_byte = b.i_equal(bool_, None, spread, first)?;
+    let any_word = b.i_equal(bool_, None, one_byte, z)?;
+    let fits = b.logical_or(bool_, None, is_byte, any_word)?;
+    let read = b.logical_and(bool_, None, same, fits)?;
+    let word = b.select(u32t, None, read, first, kept)?;
+    let held = b.i_not_equal(bool_, None, has_kept, z)?;
+    let told = b.logical_or(bool_, None, read, held)?;
+    for i in 0..CLEAR_SLOTS {
+        let p = at(&mut b, CLEAR_MASK_AT + i)?;
+        let mask = b.load(u32t, None, p, None, [])?;
+        let p = at(&mut b, CLEAR_VALUE_AT + i)?;
+        let value = b.load(u32t, None, p, None, [])?;
+        let m = b.bitwise_and(u32t, None, word, mask)?;
+        let eq = b.i_equal(bool_, None, m, value)?;
+        let open = b.logical_and(bool_, None, eq, told)?;
+        let v = b.select(u32t, None, open, one, z)?;
+        let p = at(&mut b, CLEAR_OPEN_AT + i)?;
+        b.store(p, v, None, [])?;
+    }
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", []);
+    b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
+    Ok(b.module().assemble())
 }
 
 /// Workgroup size of `latency_test`.

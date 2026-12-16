@@ -114,6 +114,8 @@ enum Op {
     ClearColorImage(vk::Image, vk::ImageLayout, vk::ClearColorValue, Span),
     ClearDepthStencilImage(vk::Image, vk::ImageLayout, vk::ClearDepthStencilValue, Span),
     ClearAttachments(Span, Span),
+    BeginConditional(vk::Buffer, vk::DeviceSize),
+    EndConditional,
     Barrier(vk::PipelineStageFlags, vk::PipelineStageFlags, vk::DependencyFlags, Span, Span, Span),
     BeginQuery(vk::QueryPool, u32, vk::QueryControlFlags),
     EndQuery(vk::QueryPool, u32),
@@ -853,6 +855,8 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::FillBuffer(b, o, n, v) => (f0.cmd_fill_buffer)(cb, b, o, n, v),
                 Op::ClearColorImage(i, lay, v, r) => (f0.cmd_clear_color_image)(cb, i, lay, &v, r.n, at(r).cast()),
                 Op::ClearDepthStencilImage(i, lay, v, r) => (f0.cmd_clear_depth_stencil_image)(cb, i, lay, &v, r.n, at(r).cast()),
+                Op::BeginConditional(b, o) => conditional_begin(cb, b, o),
+                Op::EndConditional => conditional_end(cb),
                 Op::ClearAttachments(a, r) => (f0.cmd_clear_attachments)(cb, a.n, at(a).cast(), r.n, at(r).cast()),
                 Op::Barrier(src, dst, dep, m, b, i) => (f0.cmd_pipeline_barrier)(cb, src, dst, dep, m.n, at(m).cast(), b.n, at(b).cast(), i.n, at(i).cast()),
                 Op::BeginQuery(p, q, f) => (f0.cmd_begin_query)(cb, p, q, f),
@@ -1077,6 +1081,38 @@ shim_draw!(
     (b: vk::Buffer, o: vk::DeviceSize, k: vk::Buffer, ko: vk::DeviceSize, m: u32, s: u32),
     Op::DrawIndexedIndirectCount(b, o, k, ko, m, s)
 );
+fn conditional_begin(cb: vk::CommandBuffer, b: vk::Buffer, o: vk::DeviceSize) {
+    if let Some(c) = super::ctx().conditional.as_ref() {
+        let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(b).offset(o);
+        // SAFETY: a command buffer being recorded; the caller ordered the predicate's write.
+        unsafe { (c.fp().cmd_begin_conditional_rendering_ext)(cb, &info) };
+    }
+}
+
+fn conditional_end(cb: vk::CommandBuffer) {
+    if let Some(c) = super::ctx().conditional.as_ref() {
+        // SAFETY: ends the section `conditional_begin` opened in `cb`.
+        unsafe { (c.fp().cmd_end_conditional_rendering_ext)(cb) };
+    }
+}
+
+/// `vkCmdBeginConditionalRenderingEXT`, as `draw_mesh_tasks`: in order in `cb`'s list, or to the
+/// driver.
+pub fn begin_conditional(cb: vk::CommandBuffer, b: vk::Buffer, o: vk::DeviceSize) {
+    if !record(cb, |l| l.ops.push(Op::BeginConditional(b, o))) {
+        direct(cb);
+        conditional_begin(cb, b, o);
+    }
+}
+
+/// `vkCmdEndConditionalRenderingEXT`.
+pub fn end_conditional(cb: vk::CommandBuffer) {
+    if !record(cb, |l| l.ops.push(Op::EndConditional)) {
+        direct(cb);
+        conditional_end(cb);
+    }
+}
+
 /// `vkCmdDrawMeshTasksEXT` (VK_EXT_mesh_shader, not among the replaced device
 /// functions: the HAL calls this): to `cb`'s list if this thread claimed it, in
 /// order with the pipeline and state recorded before it; else to the driver.
