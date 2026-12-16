@@ -2942,6 +2942,74 @@ fn mark_bytes(tr: &mut T, r: usize, addr: Word, nbytes: u32) -> R<()> {
     Ok(())
 }
 
+/// Whether a formatted buffer access's register values are integers (UINT, SINT; others are
+/// floats): from the instruction's format, or for a run-time format (`FORMAT_RT`) from the
+/// V#'s format through the format table. A constant bool or one computed in the program.
+fn d16_int_class(tr: &mut T, rt: bool, fmt: u16) -> R<Word> {
+    Ok(d16_int_class_signed(tr, rt, fmt)?.0)
+}
+
+/// (integer class, signed integer class) of a formatted buffer access (`d16_int_class`).
+fn d16_int_class_signed(tr: &mut T, rt: bool, fmt: u16) -> R<(Word, Word)> {
+    if !rt {
+        let num = format::gfx10(fmt).map(|f| f.num);
+        let int = num.is_some_and(|n| !n.is_float());
+        return Ok((tr.bool_c(int), tr.bool_c(num == Some(format::Num::Sint))));
+    }
+    let (Some(w3), Some(table)) = (tr.rt_word3, tr.fmt_table) else { return Err("a run-time format access without its V# or table".into()) };
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let (k12, k7f, k24, k7) = (tr.u(12), tr.u(0x7F), tr.u(24), tr.u(7));
+    let id = e(tr.b.shift_right_logical(u, None, w3, k12))?;
+    let id = e(tr.b.bitwise_and(u, None, id, k7f))?;
+    let pt = tr.b.type_pointer(None, StorageClass::Private, u);
+    let p = e(tr.b.access_chain(pt, None, table, [id]))?;
+    let ent = e(tr.b.load(u, None, p, None, []))?;
+    let class = e(tr.b.shift_right_logical(u, None, ent, k24))?;
+    let class = e(tr.b.bitwise_and(u, None, class, k7))?;
+    // (Classes as `load_formatted_rt` reads them: 4 UINT, 5 SINT.)
+    let (k4, k5) = (tr.u(4), tr.u(5));
+    let is4 = e(tr.b.i_equal(bt, None, class, k4))?;
+    let is5 = e(tr.b.i_equal(bt, None, class, k5))?;
+    Ok((e(tr.b.logical_or(bt, None, is4, is5))?, is5))
+}
+
+/// A register value of a formatted load as D16 data: f32 to f16 bits (as the hardware's
+/// conversion rounds, `f_to_half_sat`), an integer's low 16 bits.
+fn d16_half(tr: &mut T, x: Word, int: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let m = tr.u(0xFFFF);
+    let low = e(tr.b.bitwise_and(u, None, x, m))?;
+    if int == tr.bool_c(true) {
+        return Ok(low);
+    }
+    let f = tr.to_f(x)?;
+    let h = super::alu::f_to_half_sat(tr, f)?;
+    if int == tr.bool_c(false) {
+        return Ok(h);
+    }
+    e(tr.b.select(u, None, int, low, h))
+}
+
+/// The low or high half of a D16 data VGPR as the register value a formatted store takes:
+/// f16 to f32 bits, integers zero- (UINT) or sign-extended (SINT).
+fn d16_widen(tr: &mut T, raw: Word, upper: bool, int: Word, signed: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let off = tr.u(if upper { 16 } else { 0 });
+    let w16 = tr.u(16);
+    let zx = e(tr.b.bit_field_u_extract(u, None, raw, off, w16))?;
+    let sx = e(tr.b.bit_field_s_extract(u, None, raw, off, w16))?;
+    let iv = e(tr.b.select(u, None, signed, sx, zx))?;
+    if int == tr.bool_c(true) {
+        return Ok(iv);
+    }
+    let f = super::alu::half_to_f(tr, raw, upper)?;
+    let fv = tr.to_u(f)?;
+    if int == tr.bool_c(false) {
+        return Ok(fv);
+    }
+    e(tr.b.select(u, None, int, iv, fv))
+}
+
 /// Shared MUBUF/GLOBAL semantics on a raw storage buffer at byte `addr`
 /// (resource `r`).
 #[allow(clippy::too_many_arguments)]
@@ -2960,32 +3028,79 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
     let rdst = ins.vdst() as u32;
     let two = tr.u(2);
     if let Some(comps) = name.strip_prefix("buffer_load_format_") {
-        if comps.starts_with("d16") {
-            tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
-            return Ok(());
-        }
+        // D16 (`_d16_x`.. `_d16_xyzw`, `_d16_hi_x`): the components as 16-bit halves, two per
+        // VGPR from the low half up (floats as f16, integers their low 16 bits); `_hi` writes the
+        // high half of one VGPR and keeps the low one.
+        let (d16, hi, comps) = match comps.strip_prefix("d16_") {
+            Some(c) => match c.strip_prefix("hi_") {
+                Some(c) => (true, true, c),
+                None => (true, false, c),
+            },
+            None => (false, false, comps),
+        };
         let n = comps.len();
-        let v = if fmt == super::FORMAT_RT as u16 {
+        let rt = fmt == super::FORMAT_RT as u16;
+        let v = if rt {
             load_formatted_rt(tr, var, addr, n)?
         } else {
             let v = load_formatted(tr, var, addr, fmt)?;
             let float = format::gfx10(fmt).is_none_or(|f| f.num.is_float());
             apply_dst_sel(tr, v, dst_sel, float)
         };
+        if d16 {
+            let int = d16_int_class(tr, rt, fmt)?;
+            let mut halves = Vec::new();
+            for x in v.iter().take(n) {
+                halves.push(d16_half(tr, *x, int)?);
+            }
+            let k16 = tr.u(16);
+            let m = tr.u(0xFFFF);
+            if hi {
+                let old = tr.vreg(vd)?;
+                let lo = e(tr.b.bitwise_and(u, None, old, m))?;
+                let h = e(tr.b.shift_left_logical(u, None, halves[0], k16))?;
+                let w = e(tr.b.bitwise_or(u, None, lo, h))?;
+                return tr.set_vreg(vd, w);
+            }
+            for (k, pair) in halves.chunks(2).enumerate() {
+                let w = if pair.len() == 2 {
+                    let h = e(tr.b.shift_left_logical(u, None, pair[1], k16))?;
+                    e(tr.b.bitwise_or(u, None, pair[0], h))?
+                } else {
+                    pair[0]
+                };
+                tr.set_vreg(vd + k as u32, w)?;
+            }
+            return Ok(());
+        }
         for (k, x) in v.iter().enumerate().take(n) {
             tr.set_vreg(vd + k as u32, *x)?;
         }
         return Ok(());
     }
     if let Some(comps) = name.strip_prefix("buffer_store_format_") {
-        if comps.starts_with("d16") {
-            tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
-            return Ok(());
-        }
+        let (d16, hi, comps) = match comps.strip_prefix("d16_") {
+            Some(c) => match c.strip_prefix("hi_") {
+                Some(c) => (true, true, c),
+                None => (true, false, c),
+            },
+            None => (false, false, comps),
+        };
         let n = comps.len() as u32;
         let mut vals = Vec::new();
-        for k in 0..n {
-            vals.push(tr.store_vreg(vd + k)?);
+        if d16 {
+            // The halves back to register values: f16 to f32, integers zero- or sign-extended.
+            let rt = fmt == super::FORMAT_RT as u16;
+            let (int, signed) = d16_int_class_signed(tr, rt, fmt)?;
+            for k in 0..n {
+                let (reg, upper) = if hi { (vd, true) } else { (vd + k / 2, k % 2 == 1) };
+                let raw = tr.store_vreg(reg)?;
+                vals.push(d16_widen(tr, raw, upper, int, signed)?);
+            }
+        } else {
+            for k in 0..n {
+                vals.push(tr.store_vreg(vd + k)?);
+            }
         }
         let act = tr.active()?;
         // (`FORMAT_RT`: packed per the format the V# names when the program

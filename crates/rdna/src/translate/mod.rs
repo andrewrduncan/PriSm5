@@ -8810,6 +8810,48 @@ pub(crate) mod tests {
         gaps_dump("image_atomics64.spv", &o);
     }
 
+    /// D16 formatted buffer loads and stores (two 16-bit halves per VGPR; `_hi` the high half of
+    /// one) translate without warnings and validate, with the format in the spec (a float and an
+    /// integer one) and read from the V# when the program runs.
+    #[test]
+    fn d16_buffer_formats() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mubuf = |opc: u32, vaddr: u32, vdata: u32, srsrc: u32| [(0x38 << 26) | (opc << 18) | (1 << 13), vaddr | vdata << 8 | (srsrc / 4) << 16 | 0x80 << 24];
+        let mut words = Vec::new();
+        for (n, vd, s) in [
+            ("buffer_load_format_d16_xyzw", 4, 0),
+            ("buffer_load_format_d16_hi_x", 6, 0),
+            ("buffer_store_format_d16_xyzw", 4, 4),
+            ("buffer_store_format_d16_x", 6, 4),
+            ("buffer_store_format_d16_hi_x", 6, 4),
+        ] {
+            words.extend(mubuf(op(MUBUF, n), 0, vd, s));
+        }
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(names[1], "buffer_load_format_d16_hi_x");
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        // 71 RGBA16 FLOAT, 69 RGBA16 UINT, 61 RGBA8 SINT (gfx10 ids), and the run-time format.
+        for format in [71, 69, 61, FORMAT_RT] {
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::Global => ResSpec::Global,
+                    _ if r.formatted => ResSpec::Buffer { format, dst_sel: 0xFAC },
+                    _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                })
+                .collect();
+            let o = translate(&code, &plan, &spec).unwrap();
+            assert!(o.warnings.is_empty(), "format {format}: {:?}", o.warnings);
+            spirv_val(&o.spirv).unwrap();
+        }
+    }
+
     /// Buffer loads with LDS (the dword goes to LDS at M0 + offset + lane * 4) and with TFE (a
     /// zero status VGPR after the data) translate without warnings.
     #[test]
