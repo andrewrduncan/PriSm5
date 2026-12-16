@@ -8208,6 +8208,55 @@ static UNIMPORTABLE_SNAPS: AtomicU64 = AtomicU64::new(0);
 /// base off a dword boundary).
 static HW_BOUNDS_NARROWED: AtomicU64 = AtomicU64::new(0);
 
+/// What a CP memory write performed by the GPU stores (`Exec::gpu_cp_write`, `gds_to_memory`).
+#[derive(Clone, Copy, Debug)]
+enum CpSource<'a> {
+    Words(&'a [u32]),
+    /// GDS bytes: offset (`gds_range`) and size.
+    Gds(u64, u64),
+}
+
+impl CpSource<'_> {
+    fn bytes(&self) -> u64 {
+        match *self {
+            CpSource::Words(w) => 4 * w.len() as u64,
+            CpSource::Gds(_, n) => n,
+        }
+    }
+
+    /// The first word, where it is known (diagnosis).
+    fn first_word(&self) -> u32 {
+        match self {
+            CpSource::Words(w) => w.first().copied().unwrap_or(0),
+            CpSource::Gds(..) => 0,
+        }
+    }
+}
+
+/// The place in the GDS buffer of [off, off + bytes) as the command processor names it (the
+/// address wraps at the size of GDS); None: no dwords, or over its end.
+fn gds_range(off: u64, bytes: u64) -> Option<u64> {
+    let size = rdna::translate::GDS_BYTES as u64;
+    let off = off & (size - 1) & !3;
+    (bytes > 0 && bytes % 4 == 0 && off + bytes <= size).then_some(off)
+}
+
+#[cfg(test)]
+#[test]
+fn gds_counts_are_copied_from_inside_gds() {
+    let size = rdna::translate::GDS_BYTES as u64;
+    // Eight counters side by side, each copied to its own dispatch's arguments.
+    for i in 0..8 {
+        assert_eq!(gds_range(4 * i, 4), Some(4 * i));
+    }
+    assert_eq!(gds_range(size + 0xc68, 8), Some(0xc68));
+    assert_eq!(gds_range(size - 4, 4), Some(size - 4));
+    // (The words after the end are the ordered counts' own.)
+    assert_eq!(gds_range(size - 4, 8), None);
+    assert_eq!(gds_range(0, 0), None);
+    assert_eq!(gds_range(0, 6), None);
+}
+
 /// Command-processor effect performed after GPU work completes.
 pub type Action = Box<dyn FnOnce() + Send>;
 
@@ -20300,6 +20349,18 @@ impl Exec {
     /// queue). `label`: a value other queues may wait for (promised when the
     /// batch is submitted). False: not possible here.
     pub fn gpu_cp_write(&mut self, a: u64, data: &[u32], label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
+        self.gpu_cp_store(a, CpSource::Words(data), label, end_of_pipe)
+    }
+
+    /// GDS [off, off + bytes), as the work recorded so far leaves it, to guest memory at `a`, by
+    /// the GPU in order (`gpu_cp_write`): the count of a list, often, for the indirect dispatch
+    /// that follows; the next list's counter is cleared and used in the same batch or the next.
+    /// False: not possible here.
+    pub fn gds_to_memory(&mut self, a: u64, off: u64, bytes: u64) -> bool {
+        gds_range(off, bytes).is_some_and(|off| !sync_mode() && !verify::enabled() && self.gpu_cp_store(a, CpSource::Gds(off, bytes), None, false))
+    }
+
+    fn gpu_cp_store(&mut self, a: u64, data: CpSource, label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
         // (A written range without an import in the batch: its GPU writes reach guest memory when
         // the CPU stores them at the batch's completion; a label written here by the GPU would
         // be seen before them.)
@@ -20308,8 +20369,8 @@ impl Exec {
         if !self.unimported.is_empty() && (!self.deferred || self.held) {
             return false;
         }
-        watch_note(|| format!("{} CP write {:x?}", self.name, &data[..data.len().min(8)]), a, 4 * data.len() as u64);
-        let bytes = 4 * data.len() as u64;
+        let bytes = data.bytes();
+        watch_note(|| format!("{} CP write {data:x?}", self.name), a, bytes);
         if bytes == 0 || bytes > 65536 || a % 4 != 0 || DEVICE_LOST.load(Ordering::Relaxed) || super::homes::overlaps(a, bytes) {
             return false;
         }
@@ -20361,7 +20422,7 @@ impl Exec {
         if let Some((fb, fl, at)) = self.last_fill.take().filter(|&(_, fl, at)| fl >= 256 << 10 && at == self.batch_shaders.len() && fill_labels()) {
             static N: AtomicU64 = AtomicU64::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 40 {
-                crate::info!("gpu[{}]: a CP write at {a:#x} ({} bytes, value {:#x}; {}, {}) right after a fill of {fb:#x}+{fl:#x}, {} commands into its batch", self.name, bytes, data.first().copied().unwrap_or(0), if end_of_pipe { "end of pipe" } else { "write data" }, if waited { "a label our CPs wait on" } else { "no CP of ours waits on it" }, at);
+                crate::info!("gpu[{}]: a CP write at {a:#x} ({} bytes, value {:#x}; {}, {}) right after a fill of {fb:#x}+{fl:#x}, {} commands into its batch", self.name, bytes, data.first_word(), if end_of_pipe { "end of pipe" } else { "write data" }, if waited { "a label our CPs wait on" } else { "no CP of ours waits on it" }, at);
             }
         }
         let fe2_mirror = if super::fe2::on() && super::fe2::in_span(a, bytes) && super::resident::back(a & !4095, (a + bytes).next_multiple_of(4096) - (a & !4095)).is_ok() {
@@ -20398,11 +20459,18 @@ impl Exec {
             }
         }
         let cmd = self.cmd();
-        let raw: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let raw: Vec<u8> = match data {
+            CpSource::Words(w) => w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            CpSource::Gds(..) => Vec::new(),
+        };
+        let store = |cmd: hal::CmdBuffer, to: hal::Buffer, at: u64| match data {
+            CpSource::Words(_) => hal::Cmd::raw(cmd).update_buffer(to, at, &raw),
+            CpSource::Gds(off, n) => hal::Cmd::raw(cmd).copy_buffer(fixed().gds, to, &[hal::BufferCopy { src_offset: off, dst_offset: at, size: n }]),
+        };
         self.effect_writes.insert(a, bytes);
         let to_mirror = |cmd: hal::CmdBuffer| {
             if let Some((m, off)) = fe2_mirror {
-                hal::Cmd::raw(cmd).update_buffer(m, off, &raw);
+                store(cmd, m, off);
             }
             // (Guest memory's copy written: its zero-known bits cleared where set.)
             super::zk::clear(cmd, a, bytes);
@@ -20424,13 +20492,13 @@ impl Exec {
                 } else if after_scatter {
                     EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
                 }
-                hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
+                store(cmd, buffer, a - start);
                 to_mirror(cmd);
                 // Diagnosis (`tune skip_copies` 1024, timing only): written
                 // twice, with a barrier between (what one more costs).
                 if super::tune::skip_copies() & 1024 != 0 {
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-                    hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
+                    store(cmd, buffer, a - start);
                 }
             }
             self.eop_unordered = true;
@@ -20438,7 +20506,7 @@ impl Exec {
         } else if super::tune::skip_barriers() & 4 != 0 {
             self.ops[OP_CP_WRITES] += 1;
             self.ops[OP_CP_WRITES_WAITED] += waited as u64;
-            hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
+            store(cmd, buffer, a - start);
             to_mirror(cmd);
         } else {
             // (`tune cpw_lazy`: the barrier before it only for the title's
@@ -20446,7 +20514,9 @@ impl Exec {
             // last one; the barrier after it left to later work that touches
             // the range, `cpw_hazard`.)
             let lazy = cpw_lazy_here();
-            let before = !lazy || self.barrier_wanted || self.written_since_barrier(a, bytes) || self.cpw_overlaps(a, bytes);
+            // (The counts come from shaders of this batch.)
+            let counts = matches!(data, CpSource::Gds(..));
+            let before = !lazy || counts || self.barrier_wanted || self.written_since_barrier(a, bytes) || self.cpw_overlaps(a, bytes);
             // (Right after front end 2's write-back none: see above.)
             if after_scatter && !seg_stamps() {
                 EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
@@ -20459,7 +20529,7 @@ impl Exec {
             // by it).
             self.ops[OP_CP_WRITES] += 1;
             self.ops[OP_CP_WRITES_WAITED] += waited as u64;
-            hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
+            store(cmd, buffer, a - start);
             to_mirror(cmd);
             if lazy {
                 self.cpw_open.push((a, bytes));

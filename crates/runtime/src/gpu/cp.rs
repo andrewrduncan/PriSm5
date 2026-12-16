@@ -7834,6 +7834,9 @@ impl Cp {
                     TS_CPU.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
+                if src == 3 && self.gds_to_memory(dst_a, src_v, if wide { 8 } else { 4 }, false) {
+                    return;
+                }
                 let (name, at) = (self.name.clone(), self.cur_packet);
                 let seq = self.effect(
                     src == 3,
@@ -7869,6 +7872,28 @@ impl Cp {
             }
             _ => self.note("COPY_DATA to perf counters/other ignored"),
         }
+    }
+
+    /// GDS [off, off + bytes) to guest memory at `a`, by the GPU in order with the work around
+    /// it. Left to the CPU once that work is done, the next list's clear could reach GDS first,
+    /// and an indirect dispatch recorded next took the count of the frame before (Marvel's
+    /// Wolverine: tiles at the end of a longer list left black). False: the caller copies on the
+    /// CPU, the work before it done (`repeated`: an address that does not advance).
+    fn gds_to_memory(&mut self, a: u64, off: u64, bytes: u64, repeated: bool) -> bool {
+        if !self.exec.as_ref().is_some_and(|e| e.busy()) {
+            return false;
+        }
+        if (!repeated || bytes == 4) && self.exec.as_mut().is_some_and(|e| e.gds_to_memory(a, off, bytes)) {
+            super::replay::note_cp_write(a, bytes);
+            super::forward::written(a, bytes);
+            self.fence_pending = false;
+            return true;
+        }
+        // (Held work: the effect ends the stretch, and the packet runs again after it.)
+        if self.held.is_none() {
+            self.sync();
+        }
+        false
     }
 
     fn dma_data(&mut self, p: &dyn Fn(u64) -> u32) {
@@ -8012,6 +8037,9 @@ impl Cp {
             }
             1 if !sas => {
                 // From GDS: after the GPU work before it (the shaders that count there).
+                if self.gds_to_memory(dst, src, if daic { 4 } else { bytes }, saic || daic) {
+                    return;
+                }
                 self.effect(
                     true,
                     range,
