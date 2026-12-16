@@ -517,6 +517,10 @@ fn init_inner() -> Result<(), String> {
             instance.get_physical_device_properties2(pd, &mut p2);
             let driver = CStr::from_ptr(dp.driver_name.as_ptr()).to_string_lossy().into_owned();
             let layered = matches!(dp.driver_id, vk::DriverId::MESA_DOZEN | vk::DriverId::MESA_VENUS | vk::DriverId::MOLTENVK);
+            // (Its buffers lie in the upper half of the address space, by its choice of range.)
+            if dp.driver_id == vk::DriverId::MESA_RADV {
+                rdna::translate::set_high_addresses(true);
+            }
             let qfs = instance.get_physical_device_queue_family_properties(pd);
             let qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
             let exts = instance.enumerate_device_extension_properties(pd).unwrap_or_default();

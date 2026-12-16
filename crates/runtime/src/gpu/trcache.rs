@@ -133,7 +133,9 @@ fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
         0 => String::new(),
         n => format!("-c{n}"),
     };
-    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}.tr")))
+    // (And for a driver with high device addresses, whose loads check them.)
+    let high = if rdna::translate::high_addresses() { "-ha" } else { "" };
+    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}{high}.tr")))
 }
 
 /// `DS_TRCACHE_VERIFY=1`: translations loaded are made again and compared.

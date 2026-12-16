@@ -19,6 +19,7 @@ pub(in crate::translate) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word>
     let u64t = tr.t.u64;
     let off = tr.u64c(crate::translate::PT_MIRROR);
     let a = e(tr.b.i_add(u64t, None, pt, off))?;
+    let a = checked_address(tr, a)?;
     let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
     let p = e(tr.b.convert_u_to_ptr(pty, None, a))?;
     let (ma, ops) = aligned(8);
@@ -103,6 +104,7 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let dir = tr.u64c(crate::translate::PT_DIR);
     let da0 = e(tr.b.i_add(u64t, None, pt, dir))?;
     let da = e(tr.b.i_add(u64t, None, da0, doff))?;
+    let da = checked_address(tr, da)?;
     let dp = e(tr.b.convert_u_to_ptr(pty, None, da))?;
     let (ma, ops) = aligned(8);
     let leaf = e(tr.b.load(u64t, None, dp, ma, ops))?;
@@ -114,6 +116,7 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let la = e(tr.b.i_add(u64t, None, leaf, loff))?;
     let la = e(tr.b.select(u64t, None, has, la, da0))?;
     let ea = e(tr.b.select(u64t, None, inside, ea, la))?;
+    let ea = checked_address(tr, ea)?;
     let ep = e(tr.b.convert_u_to_ptr(pty, None, ea))?;
     let (ma, ops) = aligned(8);
     let entry = e(tr.b.load(u64t, None, ep, ma, ops))?;
@@ -135,6 +138,23 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     };
     let there = e(tr.b.i_add(u64t, None, base, rel))?;
     Ok((home, Some((flagged, there)), mapped))
+}
+
+/// Device address `a` for a load, in long programs (`T::fresh_header`) of a driver whose device
+/// addresses all have their upper 17 bits set ([`crate::translate::set_high_addresses`]): the zero
+/// page's when `a` has not. RADV (Mesa 26.2.4) overwrites registers that still hold part of an
+/// address in some of them, and the load would lose the device.
+pub(in crate::translate) fn checked_address(tr: &mut T, a: Word) -> R<Word> {
+    if !tr.fresh_header || !crate::translate::high_addresses() {
+        return Ok(a);
+    }
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let sh = tr.u64c(47);
+    let top = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
+    let set = tr.u64c(0x1FFFF);
+    let good = e(tr.b.i_equal(b, None, top, set))?;
+    let z = zero_page(tr)?;
+    e(tr.b.select(u64t, None, good, a, z))
 }
 
 /// Tells the runtime that programs read the region of the byte `rel` into the table's span, where
@@ -186,6 +206,7 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     let inr = e(tr.b.logical_and(b, None, inr, mapped))?;
     let z = zero_page(tr)?;
     let a = e(tr.b.select(u64t, None, inr, dev, z))?;
+    let a = checked_address(tr, a)?;
     let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
     let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
     Ok((p, inr))
@@ -344,6 +365,7 @@ pub(super) fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
             (dev0, ok0)
         };
         let dev = e(tr.b.select(u64t, None, ok_, dev, z))?;
+        let dev = checked_address(tr, dev)?;
         let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
         let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
         let (ma, ops) = aligned(4);
@@ -397,6 +419,7 @@ pub(super) fn gpu_sbuf(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
         let (dev, mapped) = pt_translate(tr, a, None)?;
         let ok_ = e(tr.b.logical_and(b, None, inr, mapped))?;
         let dev = e(tr.b.select(u64t, None, ok_, dev, z))?;
+        let dev = checked_address(tr, dev)?;
         let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
         let (ma, ops) = aligned(4);
         let v = e(tr.b.load(u, None, p, vol(tr, ma), ops))?;
