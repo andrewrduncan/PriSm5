@@ -916,6 +916,31 @@ sysv! {
     fn sceAjmBatchJobGetStatistics(info: *mut u64, interval: f32, result: u64) -> i32 {
         control(info, OP_STATISTICS, 0, 0, 0, result, 0)
     }
+    /// The general control job (the named ones above are forms of it): the flags' control
+    /// bits (13 reset, 14 initialize with the input sideband as the codec's parameters, 15
+    /// resample) run in that order, then the result goes to the output sideband, whose other
+    /// requested parts (gapless state, bit 45) read as zero. Ghost of Yotei resets and
+    /// initializes its decoders this way.
+    fn sceAjmBatchJobControl(info: *mut u64, instance: u32, flags: u64, sb_in: u64, sb_in_size: u64, sb_out: u64, sb_out_size: u64) -> i32 {
+        const RESET: u64 = 1 << 13;
+        const INITIALIZE: u64 = 1 << 14;
+        const RESAMPLE: u64 = 1 << 15;
+        if info.is_null() { return ERR_INVALID_PARAMETER; }
+        if sb_out != 0 && sb_out_size != 0 {
+            std::ptr::write_bytes(sb_out as *mut u8, 0, sb_out_size.min(64) as usize);
+        }
+        let mut ops = Vec::new();
+        if flags & RESET != 0 { ops.push((OP_CLEAR, 0, 0)); }
+        if flags & INITIALIZE != 0 { ops.push((OP_INIT, sb_in, sb_in_size)); }
+        if flags & RESAMPLE != 0 { ops.push((OP_RESAMPLE, 0, 0)); }
+        if ops.is_empty() { ops.push((0, 0, 0)); }
+        let last = ops.len() - 1;
+        for (i, (op, a, b)) in ops.into_iter().enumerate() {
+            let r = control(info, op, instance, a, b, if i == last { sb_out } else { 0 }, 0);
+            if r != 0 { return r; }
+        }
+        0
+    }
     fn sceAjmBatchJobRunSplit(info: *mut u64, instance: u32, flags: u64, inputs: u64, num_inputs: u64, outputs: u64, num_outputs: u64, sideband: u64, sideband_size: u64) -> i32 {
         run_split(info, instance, flags, inputs, num_inputs, outputs, num_outputs, sideband, sideband_size)
     }
@@ -997,7 +1022,7 @@ pub fn register(r: &mut Registry) {
         sceAjmInitialize, sceAjmFinalize, sceAjmMemoryRegister, sceAjmMemoryUnregister, sceAjmModuleRegister,
         sceAjmModuleUnregister, sceAjmInstanceCreate, sceAjmInstanceDestroy, sceAjmBatchInitialize,
         sceAjmBatchJobInitialize, sceAjmBatchJobClearContext, sceAjmBatchJobSetGaplessDecode,
-        sceAjmBatchJobGetStatistics, sceAjmBatchJobSetResampleParameters, sceAjmBatchJobSetResampleParametersEx, sceAjmBatchJobGetResampleInfo, sceAjmBatchJobRunSplit, sceAjmBatchJobRun, sceAjmBatchJobDecode, sceAjmBatchJobDecodeSingle, sceAjmBatchJobDecodeSplit, sceAjmBatchStart, sceAjmBatchWait,
+        sceAjmBatchJobGetStatistics, sceAjmBatchJobSetResampleParameters, sceAjmBatchJobSetResampleParametersEx, sceAjmBatchJobGetResampleInfo, sceAjmBatchJobRunSplit, sceAjmBatchJobControl, sceAjmBatchJobRun, sceAjmBatchJobDecode, sceAjmBatchJobDecodeSingle, sceAjmBatchJobDecodeSplit, sceAjmBatchStart, sceAjmBatchWait,
         sceAjmBatchErrorDump, sceAjmDecAt9ParseConfigData,
     ]);
 }
