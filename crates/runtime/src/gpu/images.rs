@@ -10339,7 +10339,13 @@ impl Images {
             if let Some(s) = float_stats(k.format, &raw) {
                 stats.push_str(&format!("{name}: {s}\n"));
             }
-            let Some(rgba) = to_rgba8(k.format, &raw) else { continue };
+            let Some(rgba) = to_rgba8(k.format, &raw) else {
+                // (A format without a picture, such as a G-buffer packed in integers: its texels.)
+                if bases.is_none() {
+                    let _ = std::fs::write(dir.join(format!("{name}.raw")), &raw);
+                }
+                continue;
+            };
             if std::fs::write(dir.join(format!("{name}.png")), super::png::encode(k.width, k.height, &rgba)).is_ok() {
                 n += 1;
             }
