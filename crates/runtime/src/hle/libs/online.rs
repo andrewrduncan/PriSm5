@@ -19,6 +19,12 @@ fn next_id() -> i32 {
 }
 
 static NET_ERRNO: AtomicI32 = AtomicI32::new(0);
+/// The console's Ethernet address (`sceNetGetMacAddress`): locally administered (bit 1 of the
+/// first byte), so it can be no real adapter's.
+const CONSOLE_MAC: [u8; 6] = [0x02, 0x50, 0x53, 0x35, 0x00, 0x01];
+/// SCE_NET_ERROR_EINVAL and _ENOSPC (0x804101xx + the BSD errno).
+const NET_ERROR_EINVAL: i32 = 0x8041_0116u32 as i32;
+const NET_ERROR_ENOSPC: i32 = 0x8041_011Cu32 as i32;
 
 sysv! {
     // ---- libSceNpManager
@@ -152,6 +158,22 @@ sysv! {
         let o = std::slice::from_raw_parts(src, 4);
         crate::hle::write_cstr(dst, size as usize, &format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]));
         dst
+    }
+    /// The console's Ethernet address: a fixed, locally administered one (no adapter is the
+    /// title's to see; it only names the console with it).
+    fn sceNetGetMacAddress(mac: *mut u8, flags: i32) -> i32 {
+        if mac.is_null() { return NET_ERROR_EINVAL; }
+        std::ptr::copy_nonoverlapping(CONSOLE_MAC.as_ptr(), mac, 6);
+        0
+    }
+    /// An Ethernet address as text, "xx:xx:xx:xx:xx:xx" (18 bytes with its NUL).
+    fn sceNetEtherNtostr(mac: *const u8, buf: *mut u8, size: u64) -> i32 {
+        if mac.is_null() || buf.is_null() { return NET_ERROR_EINVAL; }
+        let m = std::slice::from_raw_parts(mac, 6);
+        let s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\0", m[0], m[1], m[2], m[3], m[4], m[5]);
+        if (size as usize) < s.len() { return NET_ERROR_ENOSPC; }
+        std::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
+        0
     }
     fn sceNetEpollWait(eid: i32, events: *mut u8, max: i32, timeout_us: i32) -> i32 {
         if timeout_us > 0 { std::thread::sleep(std::time::Duration::from_micros(timeout_us.min(100_000) as u64)); }
@@ -351,6 +373,14 @@ fixed! {
     sceHttpAddRequestHeader => 0,
     sceHttpSetRequestContentLength => 0,
     sceHttpSetConnectTimeOut => 0,
+    sceHttpSetSendTimeOut => 0,
+    sceHttpSetRecvTimeOut => 0,
+    // (Certificates for HTTPS: no connection is made offline.)
+    sceHttpsLoadCert => 0,
+    // Live streaming of gameplay by the system: never started here.
+    sceGameLiveStreamingInitialize => 0,
+    // Reachability of the PSN servers: no state change is ever reported (signed out).
+    sceNpRegisterNpReachabilityStateCallback => 0,
     sceHttpSetEpoll => 0,
     sceHttpUnsetEpoll => 0,
     sceHttpDeleteRequest => 0,
@@ -443,7 +473,10 @@ pub fn register(r: &mut Registry) {
         sceNetEpollControl, sceNetEpollDestroy, sceNetEpollAbort, sceNetSocket, sceNetSocketClose,
         sceNetSocketAbort, sceNetRecv, sceNetRecvfrom, sceNetSend, sceNetSendto, sceNetConnect, sceNetBind,
         sceNetListen, sceNetAccept, sceNetSetsockopt, sceNetGetsockopt, sceNetGetsockname, sceNetShutdown,
+        sceNetGetMacAddress, sceNetEtherNtostr,
     ]);
+    reg!(r, "libSceGameLiveStreaming", [sceGameLiveStreamingInitialize]);
+    reg!(r, "libSceNpManager", [sceNpRegisterNpReachabilityStateCallback]);
     reg!(r, "libSceNetCtl", [
         sceNetCtlGetState, sceNetCtlRegisterCallback, sceNetCtlInit, sceNetCtlTerm, sceNetCtlGetInfo,
         sceNetCtlGetNatInfo, sceNetCtlCheckCallback, sceNetCtlUnregisterCallback,
@@ -454,7 +487,8 @@ pub fn register(r: &mut Registry) {
         sceHttpDestroyEpoll, sceHttpsEnableOption, sceHttpsDisableOption, sceHttpsSetSslCallback, sceHttpAddRequestHeader,
         sceHttpSetRequestContentLength, sceHttpSetConnectTimeOut, sceHttpSetEpoll, sceHttpUnsetEpoll,
         sceHttpDeleteRequest, sceHttpDeleteConnection, sceHttpSendRequest, sceHttpGetStatusCode,
-        sceHttpGetResponseContentLength, sceHttpReadData,
+        sceHttpGetResponseContentLength, sceHttpReadData, sceHttpSetSendTimeOut, sceHttpSetRecvTimeOut,
+        sceHttpsLoadCert,
     ]);
     reg!(r, "libSceSsl", [sceSslInit, sceSslTerm, sceSslGetCaCerts, sceSslFreeCaCerts]);
     reg!(r, "libScePosix", [socket, bind, listen, accept, connect, getsockname]);
