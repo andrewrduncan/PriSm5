@@ -55,36 +55,36 @@ Any other PS5 game can be chosen, but it is untested.
 - **How far it gets:** from boot through the logos, title, save and difficulty menus and the opening scene to the fight with the Cyclops. Scripted button presses drove the runs. Nothing after that fight has been tested.
 - **Frame rate:** a steady 60 fps on the RX 9070 XT and about 58 fps on the Radeon 8060S, both over a run from boot to the fight (2026-12-16).
 - **Known problems:** the log reports graphics command buffers running out of space. No damage was seen in the screenshots, and the cause has not been looked into.
-- **Builds:** `dc315e96` (RX 9070 XT), `e409c299` (Radeon 8060S; a development commit).
+- **Builds:** `5e5bdd99` (RX 9070 XT), `e409c299` (Radeon 8060S; a development commit).
 
 ### STAR WARS: Galactic Racer
 
 - **How far it gets:** menus and races render.
-- **Frame rate:** 9 to 15 fps in a race on the RX 9070 XT, with the race view drawn at roughly a third of 4K in each direction (2026-12-16). About 21 fps on the title screen on the Radeon 8060S (2026-12-16).
-- **Known problems:** flickering shadows, and sunlight that at times goes out for two or three frames. Ray tracing has been added since, but its effect in this game has not been checked ([GPU coverage](gpu-coverage.md#hardware-features)). The single black frames seen earlier are fixed (none in 379 frames, 2026-12-16).
-- **Builds:** `dc315e96` (RX 9070 XT), `105f8e91` (Radeon 8060S; a development commit).
+- **Frame rate:** 9 to 15 fps in a race on the RX 9070 XT (2026-12-16). The game picks its own render size; in an earlier check that day it drew the race at roughly a third of 4K in each direction. About 21 fps on the title screen on the Radeon 8060S (2026-12-16).
+- **Known problems:** flickering shadows, and sunlight that at times goes out for two or three frames. In a crash, one frame of the explosion can lose everything but its embers. After the crash the car blinks in and out for about two seconds, as a coarse grid of dots instead of a smooth fade. With the car parked in a race there were no black frames (none in 421, 2026-12-16).
+- **Builds:** `5e5bdd99` (RX 9070 XT), `105f8e91` (Radeon 8060S; a development commit).
 
 ### Astro Bot
 
 - **How far it gets:** title screen, opening scenes and the first steps on the crash-site desert (2026-12-12). A check on 2026-12-16 ran two minutes into the opening scenes without errors.
 - **Frame rate:** 45 to 60 fps from the title through the opening scenes on the RX 9070 XT (2026-12-16).
 - **Known problems, as of 2026-12-12 and not checked since:** a black sky in the desert, crashes in some runs, and no way found past the rock wall after the first walk. Ray tracing has been added since, but its effect in this game has not been checked ([GPU coverage](gpu-coverage.md#hardware-features)).
-- **Builds:** `dc315e96` (2026-12-16), `48cd06c7` (2026-12-13).
+- **Builds:** `5e5bdd99` (2026-12-16), `48cd06c7` (2026-12-13).
 - **macOS:** does not run ([why](../README.md#known-issues)).
 
 ### Ratchet & Clank: Rift Apart
 
 - **How far it gets:** title screen, save slot menu and, from a save, gameplay in a city street, where the character walks and jumps (2026-12-16; runs of 160 seconds).
-- **Frame rate:** 14 to 16 fps in that street on the RX 9070 XT, with ray tracing running; 5 to 6 fps in runs where an early update of the ray tracing tree is cut short, a known fault (2026-12-16).
-- **Known problems:** characters and the ground are far too dark. The large stretched triangles seen over the city in some builds are fixed (2026-12-16). Ray traced reflections stay empty, because their material shaders are not called yet ([GPU coverage](gpu-coverage.md#hardware-features)). The boot movies show as plain green. Some menu sounds are silent, because their audio layout is not decoded yet (2026-12-13). A buzz in the sound was being worked on on 2026-12-15 and is not confirmed fixed.
-- **Build:** `dc315e96`.
+- **Frame rate:** about 21 fps in that street on the RX 9070 XT, with ray tracing running (2026-12-16). The fault that cut an early update of the ray tracing tree short in some runs is fixed.
+- **Known problems:** the character can fall through floors and walk through stairs; the cause is not known. Loading can stall: 15 and 35 seconds in two runs on 2026-12-16, while textures were created. Characters and the ground are far too dark. The large stretched triangles seen over the city in some builds are fixed (2026-12-16). Ray traced reflections stay empty, because their material shaders are not called yet ([GPU coverage](gpu-coverage.md#hardware-features)). The boot movies show as plain green. Some menu sounds are silent, because their audio layout is not decoded yet (2026-12-13). A buzz in the sound was being worked on on 2026-12-15 and is not confirmed fixed.
+- **Build:** `5e5bdd99`.
 
 ### Ghost of Yōtei
 
-- **How far it gets:** the boot movies, the brightness screen and the difficulty and graphics setup screens work. The title scene after them does not render: the screen is black, with a few orange embers at times.
-- **Frame rate:** 1 to 2 fps in the title scene on the Radeon 8060S, before the latest fixes (2026-12-16). It was not measured again.
-- **Known problems:** much of the title scene's geometry is wrong or skipped, and the lit picture is empty.
-- **Build:** `e409c299` (a development commit). It needs its base edition marked as owned on the setup app's Game page ([Linux guide](linux.md)).
+- **How far it gets:** the boot movies, the brightness screen, the difficulty and graphics setup screens, and the opening cutscene, whose characters and scenery now have their right shapes. It ran for 300 seconds without losing the graphics card. The title menu has not been reached.
+- **Frame rate:** 1 to 6 fps in the opening cutscene on the Radeon 8060S (2026-12-16).
+- **Known problems:** the sky is black, the mountains are flat grey, and the characters are only partly lit. Tessellated geometry is skipped, and five shader programs are refused.
+- **Build:** `df0305da` (a development commit; its graphics fixes are in `5e5bdd99`, which has not been run with this game). It needs its base edition marked as owned on the setup app's Game page ([Linux guide](linux.md)).
 
 ## Tell us about a game
 

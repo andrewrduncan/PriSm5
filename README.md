@@ -16,8 +16,8 @@ PriSm5 is not tied to one game. The PS5 system layer, the graphics translation a
 | God of War Sons of Sparta | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight |
 | STAR WARS: Galactic Racer | PPSA28416 | 01.003.001 | In game: races render, at a low frame rate and with flicker |
 | Astro Bot | PPSA21567 | 01.019.000 | In game: the first steps after the opening |
-| Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark |
-| Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work, the title scene does not render |
+| Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark, with faulty collisions |
+| Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work and the opening cutscene renders, dark and very slow |
 
 The [compatibility list](docs/compatibility.md) says what each status means, what was tested, when and on which machine, and the known problems. The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
 
