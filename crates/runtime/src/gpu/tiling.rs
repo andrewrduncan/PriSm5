@@ -150,6 +150,9 @@ pub fn layout_3d_mips(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u
     if sw == 0 {
         return Some(linear_3d(elem_log2, width, height, depth, levels));
     }
+    if !is_thick_3d(sw) {
+        return thin_3d(sw, elem_log2, width, height, depth, levels);
+    }
     let block_log2 = block_log2(sw)?;
     let table = pattern_table_3d(sw)?;
     let index = if is_xor(sw) { pipes_log2() * 5 + elem_log2 } else { elem_log2 } as usize;
@@ -257,6 +260,48 @@ pub fn layout_3d_mips(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u
         out.push(l);
     }
     Some(out)
+}
+
+/// Thin 3D surfaces (display and render-target swizzles, e.g. SW_64KB_R_X, mode 27): addrlib's
+/// `Gfx10Lib::GetSwizzlePatternInfo` (MIT) gives a 3D resource with these modes the 2D pattern
+/// and `ComputeSurfaceAddrFromCoordMacroTiled` puts slice z at z * sliceSize, the slice size a
+/// 2D surface's (pitch x padded height, thin block dimensions), with no slice term in the pipe /
+/// bank XOR: a stack of 2D slices. One mip only (a thin chain's slices hold the whole 2D chain
+/// with its tail; not seen yet): None otherwise.
+fn thin_3d(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32, levels: u32) -> Option<Vec<Layout3d>> {
+    if levels > 1 {
+        return None;
+    }
+    let block_log2 = block_log2(sw)?;
+    let p = pattern(sw, elem_log2)?;
+    let log2_num = block_log2.checked_sub(elem_log2)?;
+    let log2_w = (log2_num + 1) / 2;
+    let (bw, bh) = (1u32 << log2_w, 1u32 << (log2_num - log2_w));
+    let (width, height, depth) = (width.max(1), height.max(1), depth.max(1));
+    let (pitch, padded_height) = (width.next_multiple_of(bw), height.next_multiple_of(bh));
+    let mut l = Layout3d {
+        elem_log2,
+        width,
+        height,
+        depth,
+        block_w: bw,
+        block_h: bh,
+        block_d: 1,
+        block_log2,
+        pitch,
+        padded_height,
+        padded_depth: depth,
+        stride: 0,
+        base: 0,
+        tail: None,
+        slabs: depth,
+        p,
+        xs: (0..pitch).map(|x| field_offset(&p, block_log2, 0, x)).collect(),
+        ys: (0..padded_height).map(|y| field_offset(&p, block_log2, 1, y)).collect(),
+        zs: (0..depth).map(|z| field_offset(&p, block_log2, 2, z)).collect(),
+    };
+    l.stride = l.slab_size();
+    Some(vec![l])
 }
 
 /// SW_LINEAR volumes (addrlib `Gfx10Lib::ComputeSurfaceInfoLinear`, MIT): each row's pitch
@@ -1193,5 +1238,29 @@ mod block_xor_tests {
             assert!(l.mips.iter().all(|m| m.tail.is_none()));
             assert_eq!(l.mips.iter().map(|m| m.offset).collect::<Vec<_>>(), offs, "element 2^{el} {w}x{h}");
         }
+    }
+}
+
+#[cfg(test)]
+mod thin_3d_tests {
+    /// A 3D surface with a thin swizzle (64KB_R_X, Ghost of Yotei's 1408x1408 RGBA16F volumes):
+    /// slice z is the 2D surface's layout `z` slice sizes on, its offsets a 2D surface's of that
+    /// size with the pattern's z bits XORed in (addrlib passes the slice as the equation's z),
+    /// none in slice 0; a thin chain of several mips is not laid out (None).
+    #[test]
+    fn thin_volume_is_a_stack_of_2d_slices() {
+        for (sw, el, w, h) in [(27u32, 3u32, 1408u32, 1408u32), (27, 3, 32, 128), (26, 2, 100, 60)] {
+            let l3 = super::layout_3d_mips(sw, el, w, h, 4, 1).unwrap().pop().unwrap();
+            let l2 = super::layout(sw, el, w, h, 1, false).unwrap();
+            let slice = l2.size(1);
+            assert_eq!(l3.stride, slice, "swizzle {sw} {w}x{h}");
+            assert_eq!(l3.size(), slice * 4);
+            for (x, y, z) in [(0, 0, 0), (w - 1, h - 1, 0), (w / 3, h / 2, 1), (7, h - 2, 3)] {
+                let zx = super::field_offset(&l3.p, l3.block_log2, 2, z) as u64;
+                assert_eq!(l3.offset(x, y, z), z as u64 * slice + (l2.offset(0, 0, x, y) ^ zx), "swizzle {sw} {w}x{h} ({x}, {y}, {z})");
+                assert!(z != 0 || zx == 0);
+            }
+        }
+        assert!(super::layout_3d_mips(27, 3, 64, 64, 4, 3).is_none());
     }
 }
