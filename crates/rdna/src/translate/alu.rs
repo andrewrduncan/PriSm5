@@ -1991,7 +1991,7 @@ static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// go wrong with them though every conformance case passes with all: in a UE5 title's races
 /// [`Native::Fma`] alone gives a white picture and all the other parts together a black one, while
 /// each of those alone renders, as do `MinMax`, `Half` and `Trinary16` together. Why is not known.
-/// `Half` without `Fma` also fails the f16 fma cases (the driver splits GLSL's Fma).
+/// (`Half` has its own strict fma, whatever `Fma` says: the driver splits GLSL's.)
 pub fn set_native_float(on: bool) {
     let parts = std::env::var("DS_TR_NATIVE_FLOAT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     NATIVE_FLOAT.store(if on { parts } else { 0 }, std::sync::atomic::Ordering::Relaxed);
@@ -2021,9 +2021,10 @@ fn trinary(tr: &mut T, ty: Word, op: Trinary, a: Word, b: Word, c: Word) -> R<Wo
 }
 
 /// A multiply-add rounded once, of `ty`. (GLSL's Fma may be split into a multiply and an add,
-/// each rounded and its denormals flushed: RADV does so where nothing else keeps them together.)
+/// each rounded and its denormals flushed: RADV does so where nothing else keeps them together.
+/// On halves that rounds twice, so there it is always the strict one; an f32 stand-in is exact.)
 fn fma(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
-    if !native(Native::Fma) {
+    if !native(Native::Fma) && ty == tr.t.f32 {
         return tr.glsl3(ty, GLOp::Fma, a, b, c);
     }
     if !tr.strict_fma {
