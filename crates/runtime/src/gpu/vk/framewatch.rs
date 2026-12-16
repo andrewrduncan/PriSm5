@@ -9,6 +9,11 @@
 //! `DS_FRAME_WATCH=2` also keeps the last 8 frames at 480x270 and saves the frames before, at
 //! and after a flash of 8 cells or more as `flash_<ms>_{a,b,c}.png` (at most 60, or
 //! `DS_FRAME_WATCH_SAVES`; from the log time `DS_FRAME_WATCH_FROM` in ms on, when given).
+//! `DS_FRAME_WATCH_FINE=1` also records every frame's brightness at a sixteenth of its size, each
+//! value the mean of its 16x16 pixels (the 128x72 copy reads 4 pixels of each 30x30 block at 4K:
+//! enough for a flash, too coarse and noisy for a small area changing by a few levels), to
+//! `<run dir>/frames-fine.bin`: u32 width, u32 height, then per frame f32 log time in ms, u32
+//! flip, width x height u16 in 1/256 display levels (4K: 65 KB a frame).
 
 use crate::gpu::vk::FreeTracked as _;
 use ash::vk;
@@ -68,7 +73,155 @@ fn init_env() {
     }
 }
 
+/// `DS_FRAME_WATCH_FINE=1`: the sizes of the halvings from a `w`x`h` frame to a sixteenth.
+fn fine_sizes(w: u32, h: u32) -> [(u32, u32); 4] {
+    [1, 2, 3, 4].map(|s| ((w >> s).max(1), (h >> s).max(1)))
+}
+
+/// An RGBA half-float pixel's brightness (Rec. 709 weights on display values 0-1) in 1/256 levels.
+fn fine_luma(px: [u16; 4]) -> u16 {
+    let f = |v: u16| crate::gpu::images::half_to_f32(v);
+    let l = f(px[0]) * 0.2126 + f(px[1]) * 0.7152 + f(px[2]) * 0.0722;
+    // (NaN and negative values: 0.)
+    (l.clamp(0.0, 1.0) * 255.0 * 256.0 + 0.5) as u16
+}
+
+/// The fine record's images (one per halving, half-float so that no step rounds) and buffers.
+struct Fine {
+    size: (u32, u32),
+    levels: Vec<(vk::Image, vk::DeviceMemory)>,
+    bufs: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)>,
+    file: std::io::BufWriter<std::fs::File>,
+}
+
+impl Fine {
+    fn new(slots: usize, w: u32, h: u32) -> Result<Fine, String> {
+        let c = super::ctx();
+        let dir = crate::run_dir().ok_or("no run directory")?;
+        let mut file = std::io::BufWriter::new(std::fs::File::create(dir.join("frames-fine.bin")).map_err(|e| e.to_string())?);
+        let sizes = fine_sizes(w, h);
+        let (fw, fh) = sizes[3];
+        file.write_all(&fw.to_le_bytes()).and_then(|_| file.write_all(&fh.to_le_bytes())).map_err(|e| e.to_string())?;
+        let mut f = Fine { size: (w, h), levels: Vec::new(), bufs: Vec::new(), file };
+        let made = (|| -> Result<(), String> {
+            for (lw, lh) in sizes {
+                let ici = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R16G16B16A16_SFLOAT)
+                    .extent(vk::Extent3D { width: lw, height: lh, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+                unsafe {
+                    let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+                    let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            c.device.destroy_image(image, None);
+                            return Err(e);
+                        }
+                    };
+                    f.levels.push((image, memory));
+                    c.device.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
+                }
+            }
+            for _ in 0..slots {
+                f.bufs.push(c.host_buffer(fw as u64 * fh as u64 * 8, vk::BufferUsageFlags::TRANSFER_DST)?);
+            }
+            Ok(())
+        })();
+        match made {
+            Ok(()) => Ok(f),
+            Err(e) => {
+                f.destroy();
+                Err(e)
+            }
+        }
+    }
+
+    /// Records the halvings of `src` (in `layout`) and the copy of the last into `slot`'s buffer.
+    ///
+    /// # Safety
+    /// As `Watch::record`.
+    unsafe fn record(&self, cmd: vk::CommandBuffer, slot: usize, src: vk::Image, layout: vk::ImageLayout) {
+        let c = super::ctx();
+        let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let sizes = fine_sizes(self.size.0, self.size.1);
+        let (mut from, mut from_layout, mut from_size) = (src, layout, self.size);
+        for (&(image, _), (lw, lh)) in self.levels.iter().zip(sizes) {
+            let b = vk::ImageMemoryBarrier::default().image(image).subresource_range(range).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+            let to_dst = b
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            let to_src = b
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            // (Exactly two source texels a step, an odd last row or column left out: the linear
+            // filter then reads the middle of each 2x2 block, its mean.)
+            let step = |a: u32, l: u32| if a >= 2 { l * 2 } else { a } as i32;
+            let region = vk::ImageBlit {
+                src_subresource: layers,
+                src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: step(from_size.0, lw), y: step(from_size.1, lh), z: 1 }],
+                dst_subresource: layers,
+                dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: lw as i32, y: lh as i32, z: 1 }],
+            };
+            unsafe {
+                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
+                c.device.cmd_blit_image(cmd, from, from_layout, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::LINEAR);
+                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_src]);
+            }
+            (from, from_layout, from_size) = (image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (lw, lh));
+        }
+        let copy = vk::BufferImageCopy::default().image_subresource(layers).image_extent(vk::Extent3D { width: from_size.0, height: from_size.1, depth: 1 });
+        let host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+        unsafe {
+            c.device.cmd_copy_image_to_buffer(cmd, from, from_layout, self.bufs[slot].0, &[copy]);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[host], &[], &[]);
+        }
+    }
+
+    /// Writes `slot`'s frame (its fence waited for) to the file.
+    fn collect(&mut self, slot: usize, t: f64, flip: u64) {
+        let (fw, fh) = fine_sizes(self.size.0, self.size.1)[3];
+        let px = unsafe { std::slice::from_raw_parts(self.bufs[slot].2 as *const [u16; 4], (fw * fh) as usize) };
+        let mut rec = Vec::with_capacity(8 + px.len() * 2);
+        rec.extend_from_slice(&(t as f32).to_le_bytes());
+        rec.extend_from_slice(&(flip as u32).to_le_bytes());
+        for p in px {
+            rec.extend_from_slice(&fine_luma(*p).to_le_bytes());
+        }
+        let _ = self.file.write_all(&rec);
+    }
+
+    fn destroy(self) {
+        let c = super::ctx();
+        unsafe {
+            for (b, m, _) in self.bufs {
+                c.device.destroy_buffer(b, None);
+                c.device.unmap_memory(m);
+                c.device.free_tracked(m, None);
+            }
+            for (i, m) in self.levels {
+                c.device.destroy_image(i, None);
+                c.device.free_tracked(m, None);
+            }
+        }
+    }
+}
+
 pub struct Watch {
+    /// `DS_FRAME_WATCH_FINE=1`: the fine record, made at the first frame (it needs its size; a
+    /// frame of another size is not recorded), and whether each slot holds a frame of it.
+    fine: Option<Fine>,
+    fine_wanted: bool,
+    fine_slots: Vec<bool>,
     image: vk::Image,
     memory: vk::DeviceMemory,
     /// One read-back buffer per presenter slot, and the log time of the frame recorded into it.
@@ -149,7 +302,8 @@ impl Watch {
                 }
             }
             crate::info!("frame watch: on (each presented frame's 16x9 brightness grid; one-frame flashes logged; frames-luma.bin{})", if ring.is_empty() { "" } else { "; large flashes' frames saved" });
-            Ok(Watch { image, memory, bufs, pending: vec![None; slots], pending_flip: vec![0; slots], flip_file, pending_draws: vec![0; slots], draws_file, pending_left: vec![0; slots], left_file, grids: VecDeque::new(), file, logged: 0, ring_t: vec![-1.0; ring.len()], ring, ring_next: 0, saved: 0, pool, one_shot, ring_buf })
+            let fine_wanted = std::env::var("DS_FRAME_WATCH_FINE").ok().as_deref() == Some("1");
+            Ok(Watch { fine: None, fine_wanted, fine_slots: vec![false; slots], image, memory, bufs, pending: vec![None; slots], pending_flip: vec![0; slots], flip_file, pending_draws: vec![0; slots], draws_file, pending_left: vec![0; slots], left_file, grids: VecDeque::new(), file, logged: 0, ring_t: vec![-1.0; ring.len()], ring, ring_next: 0, saved: 0, pool, one_shot, ring_buf })
         }
     }
 
@@ -195,6 +349,24 @@ impl Watch {
             c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[host], &[], &[]);
         }
         let t = crate::log::elapsed_ms();
+        if self.fine_wanted && self.fine.is_none() {
+            match Fine::new(self.bufs.len(), w, h) {
+                Ok(f) => {
+                    crate::info!("frame watch: fine record on ({w}x{h} frames at a sixteenth; frames-fine.bin)");
+                    self.fine = Some(f);
+                }
+                Err(e) => {
+                    crate::warn!("frame watch: no fine record ({e})");
+                    self.fine_wanted = false;
+                }
+            }
+        }
+        if let Some(f) = self.fine.as_ref() {
+            self.fine_slots[slot] = f.size == (w, h);
+            if f.size == (w, h) {
+                unsafe { f.record(cmd, slot, src, layout) };
+            }
+        }
         if !self.ring.is_empty() {
             let i = self.ring_next % self.ring.len();
             self.ring_next += 1;
@@ -275,6 +447,9 @@ impl Watch {
     /// Reads slot `slot`'s copy (its fence waited for) and checks the frame before it.
     pub fn collect(&mut self, slot: usize) {
         let Some(t) = self.pending[slot].take() else { return };
+        if let Some(f) = self.fine.as_mut().filter(|_| self.fine_slots[slot]) {
+            f.collect(slot, t, self.pending_flip[slot]);
+        }
         let px = unsafe { std::slice::from_raw_parts(self.bufs[slot].2, (W * H * 4) as usize) };
         let mut grid = [0u8; CELLS];
         for cy in 0..CELLS_Y {
@@ -355,6 +530,9 @@ impl Watch {
 
     pub fn destroy(self) {
         let c = super::ctx();
+        if let Some(f) = self.fine {
+            f.destroy();
+        }
         unsafe {
             for (b, m, _) in self.bufs {
                 c.device.destroy_buffer(b, None);
@@ -463,4 +641,25 @@ pub fn line() -> String {
         return String::new();
     }
     format!("    frame watch: {n} frames watched, {} one-frame flashes ({} over a quarter of the picture)\n", STATS[1].load(Relaxed), STATS[2].load(Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The halvings of the sizes titles show, and a pixel's brightness in 1/256 display levels.
+    #[test]
+    fn fine_record() {
+        assert_eq!(fine_sizes(3840, 2160), [(1920, 1080), (960, 540), (480, 270), (240, 135)]);
+        assert_eq!(fine_sizes(1280, 720)[3], (80, 45));
+        assert_eq!(fine_sizes(9, 1), [(4, 1), (2, 1), (1, 1), (1, 1)]);
+        // (1, -1, NaN and 1/255 as half floats.)
+        let (one, minus, nan, level) = (0x3C00, 0xBC00, 0x7E00, 0x1C04);
+        assert_eq!(fine_luma([one, one, one, 0]), 255 * 256);
+        assert_eq!(fine_luma([0, 0, 0, one]), 0);
+        assert_eq!(fine_luma([nan, 0, 0, 0]), 0);
+        assert_eq!(fine_luma([minus, 0, 0, 0]), 0);
+        // (One level of green alone: 0.7152 of a level.)
+        assert!((fine_luma([0, level, 0, 0]) as i32 - 183).abs() <= 1);
+    }
 }
