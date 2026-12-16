@@ -135,7 +135,7 @@ impl Watch {
             if a < hi && e > lo { dirty.push((a.max(lo), e.min(hi)-a.max(lo))); }
         }
         for (&a, r) in self.regions.range(..hi).rev().take_while(|(_, r)| r.end > lo) {
-            if r.committed { parts.push((a.max(lo), r.end.min(hi))); }
+            if r.committed { push_part(parts, a.max(lo), r.end.min(hi)); }
         }
         self.dirty.remove(lo, hi-lo);
         Ok(())
@@ -191,6 +191,23 @@ impl Watch {
         }
         self.dirty.remove(lo, hi-lo);
     }
+}
+
+/// Adds [a, e) to the parts a take scans, which come from the highest address down. One touching
+/// the part before joins it: a scan goes over any number of registered mappings, and each costs
+/// the kernel its set-up (titles map their memory 64 KiB to a few MiB at a time: four scans a
+/// take). Only across a hole or an unregistered mapping does another one begin.
+fn push_part(parts: &mut Vec<(u64, u64)>, a: u64, e: u64) {
+    match parts.last_mut() {
+        Some(l) if l.0 == e && join_scans() => l.0 = a,
+        _ => parts.push((a, e)),
+    }
+}
+
+/// `DS_LINUX_WW_JOIN=0`: a scan per mapping, as before 2026-12-17.
+fn join_scans() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LINUX_WW_JOIN").ok().as_deref() != Some("0"))
 }
 
 static SCAN_LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -786,5 +803,19 @@ mod tests {
                 .output().unwrap();
             assert!(out.status.success(), "{mode}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         }
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    #[test]
+    fn touching_mappings_take_one_scan() {
+        let mut parts = Vec::new();
+        for (a, e) in [(0x9000, 0xa000), (0x5000, 0x9000), (0x4000, 0x5000), (0x1000, 0x3000), (0, 0x1000)] {
+            push_part(&mut parts, a, e);
+        }
+        assert_eq!(parts, [(0x4000, 0xa000), (0, 0x3000)]);
     }
 }
