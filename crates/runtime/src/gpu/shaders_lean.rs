@@ -38,6 +38,8 @@ enum Root {
 struct Node {
     from: Root,
     off: u32,
+    /// The pointer's bits kept (48 of a V#'s address, `Ptr::Base`).
+    mask: u64,
 }
 
 /// How a descriptor dword is made (`Reader::eval`).
@@ -144,7 +146,7 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
         Ptr::User(k) => Some(Root::User(*k)),
         Ptr::Pc(o) => Some(Root::Pc(*o)),
         Ptr::Pair(..) => None,
-        Ptr::Mem(inner, off) => {
+        Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
             if let Some(i) = nodes.iter().position(|(q, _)| q == p) {
                 return Some(Root::Node(i as u16));
             }
@@ -152,7 +154,7 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
             if nodes.len() >= MAX_NODES {
                 return None;
             }
-            nodes.push((p.clone(), Node { from, off: *off }));
+            nodes.push((p.clone(), Node { from, off: *off, mask: if matches!(p, Ptr::Base(..)) { 0xFFFF_FFFF_FFFF } else { u64::MAX } }));
             Some(Root::Node((nodes.len() - 1) as u16))
         }
     }
@@ -267,7 +269,7 @@ fn node_val(i: usize, lp: &LeanPlan, nodes: &[(Ptr, Node)], vals: &mut Vals, rd:
     if base % 4 != 0 || !rd.read_into(base, &mut w) {
         return None;
     }
-    let v = w[0] as u64 | (w[1] as u64) << 32;
+    let v = (w[0] as u64 | (w[1] as u64) << 32) & n.mask;
     vals.v[i].write(v);
     vals.have |= 1 << i;
     Some(v)
@@ -723,7 +725,7 @@ fn jnode(i: usize, nodes: &[(Ptr, Node)], s: &mut JNodes, rd: &mut Reader, code_
     if a % 4 != 0 || !rd.read_into(a, &mut w) {
         return None;
     }
-    let v = w[0] as u64 | (w[1] as u64) << 32;
+    let v = (w[0] as u64 | (w[1] as u64) << 32) & n.mask;
     s.vals[i] = v;
     s.have |= 1 << i;
     let eq = first_has && v == s.first.vals[i];

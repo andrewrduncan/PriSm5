@@ -27,7 +27,7 @@ const LEARN_RUNS: u32 = 4;
 pub fn root_of_ptr(p: &Ptr) -> Option<Root> {
     match p {
         Ptr::User(k) => Some((*k, None)),
-        Ptr::Mem(inner, off) => match &**inner {
+        Ptr::Mem(inner, off) | Ptr::Base(inner, off) => match &**inner {
             Ptr::User(k) => Some((*k, Some(*off))),
             other => root_of_ptr(other),
         },

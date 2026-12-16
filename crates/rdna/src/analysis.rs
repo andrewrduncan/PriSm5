@@ -23,6 +23,9 @@ pub enum Ptr {
     Pair(u16, u16, u32),
     /// Pointer loaded from memory: dword pair at `offset` from another pointer.
     Mem(Box<Ptr>, u32),
+    /// The buffer address of a V# in memory: the 48 bits in its first two words (the stride and
+    /// other fields above them cleared), read at `offset` from another pointer.
+    Base(Box<Ptr>, u32),
     /// Program-relative address (s_getpc_b64): byte offset from the
     /// program's first instruction, resolved with the address of the copy
     /// that runs (the title loads the same program at several addresses).
@@ -38,6 +41,7 @@ impl PartialEq for Ptr {
         match (self, other) {
             (Ptr::User(a), Ptr::User(b)) => a == b,
             (Ptr::Mem(pa, oa), Ptr::Mem(pb, ob)) => oa == ob && pa == pb,
+            (Ptr::Base(pa, oa), Ptr::Base(pb, ob)) => oa == ob && pa == pb,
             (Ptr::Pc(a), Ptr::Pc(b)) => a == b,
             (Ptr::Pair(a, b, m), Ptr::Pair(c, d, n)) => a == c && b == d && m == n,
             _ => false,
@@ -393,6 +397,9 @@ pub struct Plan {
     /// Per such load: its immediate offset, its whole offset when constant, and a number its
     /// offset register is known to be a multiple of (`TableLayout::of`).
     pub table_offsets: HashMap<u32, (u32, Option<u32>, u32)>,
+    /// s_buffer_load pc -> where its words lie in memory, when its V# and offset are known as the
+    /// draw is prepared (`State::buffer_words`): engines keep their S#s in such a buffer.
+    pub buffer_words: HashMap<u32, Vec<Prov>>,
     /// Per resource: its descriptor dwords are consecutive words behind one
     /// pointer (read as one block).
     pub blocks: Vec<bool>,
@@ -626,6 +633,23 @@ impl State {
     }
 }
 
+/// The `n` dwords an s_buffer_load reads at constant offset `off`, or at its immediate offset
+/// `imm` plus `reg` (an expression), through the V# `v`; None when the V#'s address is not read
+/// from user data or memory. (The V#'s size is not checked: for descriptors, which lie inside
+/// their buffer.)
+fn buffer_words(v: &[Prov], off: Option<u32>, imm: u32, reg: Option<Expr>, n: u32) -> Option<Vec<Prov>> {
+    let base = match (&v[0], &v[1]) {
+        (Prov::User(a), Prov::User(b)) => Ptr::Pair(*a, *b, 0),
+        (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && *o2 == o + 4 => Ptr::Base(Box::new(p.clone()), *o),
+        _ => return None,
+    };
+    match (off, reg) {
+        (Some(o), _) => Some((0..n).map(|k| Prov::Mem(base.clone(), o.wrapping_add(4 * k))).collect()),
+        (None, Some(e)) => Some((0..n).map(|k| expr_prov(Expr::Load(base.clone(), imm.wrapping_add(4 * k), Box::new(e.clone())))).collect()),
+        _ => None,
+    }
+}
+
 /// Where the two sides of branches join: a block with two predecessors, each reached only
 /// through its own side of one two-way branch (an `if`, with or without `else`, nested ones
 /// included). Control there says which way the branch went.
@@ -779,7 +803,7 @@ fn table_extents(plan: &mut Plan) {
 /// or descriptor goes through.
 fn data_only_loads(plan: &Plan) -> Vec<bool> {
     fn walk_ptr(p: &Ptr, refs: &mut Vec<(Ptr, u32)>) {
-        if let Ptr::Mem(inner, off) = p {
+        if let Ptr::Mem(inner, off) | Ptr::Base(inner, off) = p {
             refs.push(((**inner).clone(), *off));
             refs.push(((**inner).clone(), off + 4));
             walk_ptr(inner, refs);
@@ -1561,6 +1585,10 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 let dwords: Vec<Prov> = (0..4).map(|k| st.get(ins.smem_sbase() + k)).collect();
                 plan.table_loads.insert(ins.pc, dwords.clone());
                 plan.table_offsets.insert(ins.pc, (ins.smem_offset() as u32, off, if off.is_some() { 1 } else { st.multiple(&st.get(soff), soff) }));
+                match buffer_words(&dwords, off, ins.smem_offset() as u32, off_expr, n) {
+                    Some(w) => plan.buffer_words.insert(ins.pc, w),
+                    None => plan.buffer_words.remove(&ins.pc),
+                };
                 // A V# the CPU cannot resolve (built from data when the program runs, e.g. from
                 // a BVH node's address): no binding; the shader reads it from the SGPRs and
                 // the words through the guest page table (`translate::mem::gpu_sbuf`).
@@ -1609,7 +1637,14 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             };
             let samp = if name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod" {
                 let sb = ins.mimg_ssamp();
-                let sd = (0..4).map(|k| st.get(sb + k)).collect();
+                // (An S# read from a buffer of descriptors: its words in memory, read as the draw
+                // is prepared. Its filters, addressing and depth comparison are all in them.)
+                let sd = (0..4)
+                    .map(|k| match st.get(sb + k) {
+                        Prov::Table(pc, i) => plan.buffer_words.get(&pc).and_then(|w| w.get(i as usize)).cloned().unwrap_or(Prov::Table(pc, i)),
+                        p => p,
+                    })
+                    .collect();
                 Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false }))
             } else {
                 None
@@ -1716,6 +1751,32 @@ mod tests {
         // A constant offset (no offset register): that entry alone.
         unknown[1] = 0xfa000148;
         assert_eq!(tables(&unknown), [at(0x148, 32, -0x148, Some(1)), at(0x168, 32, -0x148, Some(1))]);
+    }
+
+    /// An S# read from a buffer of descriptors (an engine's sampler block): its words lie behind
+    /// the V#'s address, stride bits cleared, at the load's constant offset, or at an offset made
+    /// from user data. One picked by a lane's value stays a default S#.
+    #[test]
+    fn samplers_in_a_buffer_of_descriptors() {
+        // s_load_dwordx8 s[0:7], s[8:9], 0x0; s_load_dwordx4 s[36:39], s[8:9], 0x40;
+        // s_buffer_load_dwordx4 s[32:35], s[36:39], 0x20; image_sample_lz v7, [v12], s[0:7], s[32:35]
+        let words = [0xf40c0004, 0xfa000000, 0xf4080904, 0xfa000040, 0xf4280812, 0xfa000020, 0xf09c0108, 0x0100070c, 0xbf810000];
+        let sampler = |words: &[u32]| {
+            let plan = analyze(&crate::decode_program(words).unwrap(), 8, 8);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            plan.resources.iter().find(|r| r.kind == ResKind::Sampler).unwrap().dwords.clone()
+        };
+        let base = Ptr::Base(Box::new(Ptr::User(0)), 0x40);
+        assert_eq!(sampler(&words), (0..4).map(|k| Prov::Mem(base.clone(), 0x20 + 4 * k)).collect::<Vec<_>>());
+        // The offset in user data 4 (s12).
+        let mut user = words;
+        user[5] = 0x1800_0020;
+        let at = |k: u32| Prov::Expr(Box::new(Expr::Load(base.clone(), 0x20 + 4 * k, Box::new(Expr::Leaf(Prov::User(4))))));
+        assert_eq!(sampler(&user), (0..4).map(at).collect::<Vec<_>>());
+        // v_readfirstlane_b32 s12, v0 before it: known only when the program runs.
+        let mut lane = vec![0x7e18_0500];
+        lane.extend(user);
+        assert_eq!(sampler(&lane), DEFAULT_SAMPLER.map(Prov::Const));
     }
 
     /// A loop over a table of T#s, the T# used past a branch inside the loop: the load is at the
@@ -1868,6 +1929,7 @@ mod tests {
                     let b = self.ptr(inner)? + *off as u64;
                     Some(*self.mem.get(&b)? as u64 | (*self.mem.get(&(b + 4))? as u64) << 32)
                 }
+                Ptr::Base(inner, off) => self.ptr(&Ptr::Mem(inner.clone(), *off)).map(|v| v & 0xFFFF_FFFF_FFFF),
                 Ptr::Pc(_) => None,
             }
         }

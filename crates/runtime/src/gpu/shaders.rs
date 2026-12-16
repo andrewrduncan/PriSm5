@@ -499,6 +499,7 @@ fn ptr_hash(p: &Ptr) -> u64 {
         Ptr::User(i) => 0x9E37_79B9_7F4A_7C15 ^ *i as u64,
         Ptr::Pair(lo, hi, clear) => 0xC2B2_AE3D_27D4_EB4F ^ ((*clear as u64) << 32 | (*hi as u64) << 16 | *lo as u64),
         Ptr::Mem(inner, off) => ptr_hash(inner).rotate_left(17) ^ (*off as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+        Ptr::Base(inner, off) => ptr_hash(inner).rotate_left(23) ^ (*off as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         Ptr::Pc(o) => (*o ^ 0x94D0_49BB_1331_11EB).wrapping_mul(0x2545_F491_4F6C_DD1D),
     }
 }
@@ -740,7 +741,7 @@ impl<'a> Reader<'a> {
     fn ptr(&mut self, p: &'a Ptr, user: &[u32]) -> Option<u64> {
         match p {
             Ptr::User(i) => Some((*user.get(*i as usize)? as u64) | ((*user.get(*i as usize + 1)? as u64) << 32)),
-            Ptr::Mem(inner, off) => {
+            Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
                 // The same chain object first, then an equal one elsewhere in
                 // the plan.
                 if let Some(&(_, _, v)) = self.ptrs.iter().find(|e| std::ptr::eq(e.0, p)) {
@@ -751,7 +752,10 @@ impl<'a> Reader<'a> {
                     return Some(v);
                 }
                 let base = self.ptr(inner, user)? + *off as u64;
-                let v = (self.u32(base)? as u64) | ((self.u32(base + 4)? as u64) << 32);
+                let mut v = (self.u32(base)? as u64) | ((self.u32(base + 4)? as u64) << 32);
+                if matches!(p, Ptr::Base(..)) {
+                    v &= 0xFFFF_FFFF_FFFF;
+                }
                 self.ptrs.push((p, h, v));
                 Some(v)
             }
@@ -3831,7 +3835,7 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
         match p {
             Ptr::User(i) => *m |= 3 << (*i).min(30),
             Ptr::Pair(lo, hi, _) => *m |= 1 << (*lo).min(31) | 1 << (*hi).min(31),
-            Ptr::Mem(inner, _) => walk_ptr(inner, m),
+            Ptr::Mem(inner, _) | Ptr::Base(inner, _) => walk_ptr(inner, m),
             Ptr::Pc(_) => {}
         }
     }

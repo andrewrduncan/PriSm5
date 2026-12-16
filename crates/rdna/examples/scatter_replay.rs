@@ -37,6 +37,7 @@ impl Snapshot {
                 }
                 Some(u64::from_le_bytes(b))
             }
+            Ptr::Base(p, o) => self.ptr(&Ptr::Mem(p.clone(), *o), user).map(|v| v & 0xFFFF_FFFF_FFFF),
             Ptr::Pair(a, b, clear) => Some((user[*a as usize] & !clear) as u64 | (user[*b as usize] as u64 & 0xFFFF) << 32),
             Ptr::Pc(_) => None,
         }
