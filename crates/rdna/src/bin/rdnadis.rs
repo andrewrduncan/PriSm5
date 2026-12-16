@@ -4,6 +4,11 @@
 use std::collections::BTreeMap;
 
 fn main() {
+    // RDNA_NATIVE_FLOAT=1: for a device whose float instructions are the console's (AMD).
+    if std::env::var("RDNA_NATIVE_FLOAT").ok().as_deref() == Some("1") {
+        rdna::translate::set_native_f16(true);
+        rdna::translate::set_native_float(true);
+    }
     let mut files: Vec<String> = std::env::args().skip(1).collect();
     // --translate <capture.txt> <out dir>: translates every shader of a frame
     // capture (stage and register state from the capture) to SPIR-V.

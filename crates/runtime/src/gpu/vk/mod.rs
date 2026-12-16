@@ -20,6 +20,28 @@ use std::ffi::{CStr, c_char};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// VK_KHR_shader_fma (newer than ash's headers): multiply-adds the driver may not split.
+const SHADER_FMA: &CStr = c"VK_KHR_shader_fma";
+
+/// VkPhysicalDeviceShaderFmaFeaturesKHR.
+#[repr(C)]
+struct ShaderFmaFeatures {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    float16: vk::Bool32,
+    float32: vk::Bool32,
+    float64: vk::Bool32,
+}
+
+impl Default for ShaderFmaFeatures {
+    fn default() -> Self {
+        ShaderFmaFeatures { s_type: vk::StructureType::from_raw(1_000_579_000), p_next: std::ptr::null_mut(), float16: 0, float32: 0, float64: 0 }
+    }
+}
+
+// SAFETY: laid out as Vulkan's structure, its type and chain pointer first.
+unsafe impl vk::ExtendsDeviceCreateInfo for ShaderFmaFeatures {}
+
 pub struct Ctx {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
@@ -800,6 +822,19 @@ fn init_inner() -> Result<(), String> {
         if img64 {
             dexts.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr());
         }
+        // Min, max and median of three in one instruction, as the console's (AMD's only), and
+        // multiply-adds that stay one (`rdna::translate::set_native_float` needs both).
+        let mut fma_features = ShaderFmaFeatures::default();
+        let native_float = props.vendor_id == 0x1002 && dev_has(ash::amd::shader_trinary_minmax::NAME) && dev_has(SHADER_FMA) && {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default();
+            f2.p_next = (&raw mut fma_features).cast();
+            instance.get_physical_device_features2(pdev, &mut f2);
+            fma_features.float16 != 0 && fma_features.float32 != 0
+        };
+        if native_float {
+            dexts.push(ash::amd::shader_trinary_minmax::NAME.as_ptr());
+            dexts.push(SHADER_FMA.as_ptr());
+        }
         // The device's clock in shaders (`s_memrealtime`, `rdna::translate::shader_clock_div`), with
         // calibrated timestamps, which put the title's GPU timestamps in the same clock
         // (`cp::gpu_clock`). DS_SHADER_CLOCK=0 keeps it off.
@@ -1198,6 +1233,9 @@ fn init_inner() -> Result<(), String> {
         crate::info!("64-bit buffer atomics: {buffer64}");
         // 16-bit float results convert on the device (`rdna::translate::set_native_f16`).
         rdna::translate::set_native_f16(f12_supported.shader_float16 != 0);
+        // And AMD's float instructions are the console's own (`rdna::translate::set_native_float`).
+        rdna::translate::set_native_float(native_float);
+        crate::info!("native float instructions: {}", rdna::translate::native_float());
         // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
         // library makes one at its start (the validation layer reported the feature missing,
         // 2026-11-11).
@@ -1358,6 +1396,9 @@ fn init_inner() -> Result<(), String> {
             .push_next(&mut f11)
             .push_next(&mut f12)
             .push_next(&mut f13);
+        if native_float {
+            dci = dci.push_next(&mut fma_features);
+        }
         if up_dev.mutable_descriptor {
             dci = dci.push_next(&mut mutable);
         }

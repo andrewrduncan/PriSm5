@@ -11099,11 +11099,17 @@ mod refresh_completion_tests {
 /// `DS_TRACE_REUPLOADS=1` (diagnosis): every re-upload of a texture of at least 1920x1080, logged
 /// (the `report` warnings name each texture once).
 fn trace_reupload(t: &Tsharp, why: &str, frame: u64, parts: usize, gpu_parts: bool) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("DS_TRACE_REUPLOADS").ok().as_deref() == Some("1")) || t.width < 1920 {
+    // The narrowest texture traced: 1 stands for 1920, any larger value is the width itself.
+    static FROM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let from = *FROM.get_or_init(|| match std::env::var("DS_TRACE_REUPLOADS").ok()?.parse().ok()? {
+        0 => None,
+        1 => Some(1920),
+        n => Some(n),
+    });
+    if from.is_none_or(|w| t.width < w) {
         return;
     }
-    crate::info!("reupload trace: {:#x} {}x{} frame {frame}: {why}, {parts} part(s), gpu parts {gpu_parts}", t.base, t.width, t.height);
+    crate::info!("reupload trace: {:#x} {}x{}x{} format {} frame {frame}: {why}, {parts} part(s), gpu parts {gpu_parts}", t.base, t.width, t.height, t.depth, t.format);
 }
 
 #[cfg(test)]

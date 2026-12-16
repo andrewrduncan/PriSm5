@@ -1965,16 +1965,17 @@ impl<'a, E: Env> Group<'a, E> {
                 return Ok(());
             }
             "ds_bpermute_b32" | "ds_permute_b32" => {
+                // (Within 32 lanes: a wave64's halves exchange apart.)
                 let src: Vec<u32> = (0..64).map(|l| self.waves[w].v[d0][l]).collect();
                 let mut out = self.waves[w].v[vd];
                 if name == "ds_permute_b32" {
                     for &l in &active {
-                        let t = ((self.waves[w].v[addr][l].wrapping_add(off16)) / 4) as usize & (lanes - 1);
+                        let t = ((self.waves[w].v[addr][l].wrapping_add(off16)) / 4) as usize & 31 | l & 32;
                         out[t] = src[l];
                     }
                 } else {
                     for &l in &active {
-                        let s = ((self.waves[w].v[addr][l].wrapping_add(off16)) / 4) as usize & (lanes - 1);
+                        let s = ((self.waves[w].v[addr][l].wrapping_add(off16)) / 4) as usize & 31 | l & 32;
                         out[l] = if exec >> s & 1 != 0 { src[s] } else { 0 };
                     }
                 }

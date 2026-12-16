@@ -1335,13 +1335,19 @@ fn isrc16(tr: &mut T, ins: &Inst, v: &V, k: usize, signed: bool) -> R<Word> {
 
 /// f16 source `k` as f32 with abs/neg modifiers.
 fn fsrc16(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
+    let f = tr.t.f32;
+    fsrc16_as(tr, ins, v, k, f)
+}
+
+/// f16 source `k` with abs/neg modifiers as a value of `ty` ([`f16_ty`]'s).
+fn fsrc16_as(tr: &mut T, ins: &Inst, v: &V, k: usize, ty: Word) -> R<Word> {
     let h = src16(tr, ins, v, k)?;
-    let mut x = half_to_f(tr, h, false)?;
+    let mut x = half_as(tr, ty, h, false)?;
     if v.abs >> k & 1 != 0 {
-        x = tr.glsl1(tr.t.f32, GLOp::FAbs, x)?;
+        x = tr.glsl1(ty, GLOp::FAbs, x)?;
     }
     if v.neg >> k & 1 != 0 {
-        x = e(tr.b.f_negate(tr.t.f32, None, x))?;
+        x = e(tr.b.f_negate(ty, None, x))?;
     }
     Ok(x)
 }
@@ -1354,11 +1360,11 @@ pub(crate) fn mix_half_const(op: u16) -> Option<f32> {
     (240..=248).contains(&op).then(|| C[(op - 240) as usize])
 }
 
-/// Packed-math source `k`'s low or high f16 half as f32: the half op_sel (low result) or
+/// Packed-math source `k`'s low or high f16 half as a value of `ty` ([`f16_ty`]'s): the half op_sel (low result) or
 /// op_sel_hi (high result) picks (VOP3P; VOP2 takes each source's matching half), negated by
 /// neg / neg_hi. An inline constant is its f16 value in the low half and zero in the high one
 /// (compilers clear op_sel_hi to use it twice; UE5's upscaler adds {-2.0, 0} with one).
-fn pk_src(tr: &mut T, ins: &Inst, v: &V, k: usize, hi: bool) -> R<Word> {
+fn pk_src(tr: &mut T, ins: &Inst, v: &V, k: usize, hi: bool, ty: Word) -> R<Word> {
     const HALF_CONSTS: [u32; 9] = [0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118];
     let op = v.src[k];
     let raw = match op {
@@ -1374,10 +1380,10 @@ fn pk_src(tr: &mut T, ins: &Inst, v: &V, k: usize, hi: bool) -> R<Word> {
     } else {
         v.opsel >> k & 1 != 0
     };
-    let mut x = half_to_f(tr, raw, sel)?;
+    let mut x = half_as(tr, ty, raw, sel)?;
     let neg = if hi { v.neg_hi } else { v.neg };
     if v.vop3p && neg >> k & 1 != 0 {
-        x = e(tr.b.f_negate(tr.t.f32, None, x))?;
+        x = e(tr.b.f_negate(ty, None, x))?;
     }
     Ok(x)
 }
@@ -1743,6 +1749,16 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: &str) -> R<Option<Word>> {
         "eq" => e(tr.b.f_ord_equal(bt, None, a, b))?,
         "le" => e(tr.b.f_ord_less_than_equal(bt, None, a, b))?,
         "gt" => e(tr.b.f_ord_greater_than(bt, None, a, b))?,
+        "lg" if native_float() => e(tr.b.f_ord_not_equal(bt, None, a, b))?,
+        // (Each operand compared with itself: the driver keeps these, the conformance cases show.)
+        "o" | "u" if native_float() => {
+            let mut ordered = e(tr.b.f_ord_equal(bt, None, a, a))?;
+            if a != b {
+                let bb = e(tr.b.f_ord_equal(bt, None, b, b))?;
+                ordered = e(tr.b.logical_and(bt, None, ordered, bb))?;
+            }
+            if c == "o" { ordered } else { e(tr.b.logical_not(bt, None, ordered))? }
+        }
         // Ordered not-equal as less-or-greater (the same for every input, NaN and +-0
         // included): SPIRV-Cross writes OpFOrdNotEqual as MSL's `!=`, true for a NaN.
         "lg" => {
@@ -1948,6 +1964,115 @@ fn native_f16() -> bool {
     NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static NATIVE_FLOAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The device's float instructions are the console's own (AMD's, its driver in its default float
+/// mode: f32 denormals flushed, f16 ones kept): min, max and med3 order zeros and NaNs, and fma
+/// flushes denormal inputs, as the console's do. Then each is one instruction instead of the
+/// steps other devices need to give the same result (~12 for an fma, ~28 for a med3), and f16
+/// arithmetic (with `set_native_f16`) is done on halves instead of on their f32 widening. Set by
+/// the runtime before translating; `DS_TR_NATIVE_FLOAT=0` keeps the portable forms (A/B runs).
+pub fn set_native_float(on: bool) {
+    let on = on && std::env::var("DS_TR_NATIVE_FLOAT").ok().as_deref() != Some("0");
+    NATIVE_FLOAT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn native_float() -> bool {
+    NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Three-operand min, max and median of SPV_AMD_shader_trinary_minmax (each one instruction).
+#[derive(Clone, Copy)]
+enum Trinary {
+    Min = 1,
+    Max = 4,
+    Mid = 7,
+}
+
+fn trinary(tr: &mut T, ty: Word, op: Trinary, a: Word, b: Word, c: Word) -> R<Word> {
+    let set = tr.trinary_set();
+    let ids = [a, b, c].map(rspirv::dr::Operand::IdRef);
+    e(tr.b.ext_inst(ty, None, set, op as u32, ids))
+}
+
+/// A multiply-add rounded once, of `ty`. (GLSL's Fma may be split into a multiply and an add,
+/// each rounded and its denormals flushed: RADV does so where nothing else keeps them together.)
+fn fma(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
+    if !native_float() {
+        return tr.glsl3(ty, GLOp::Fma, a, b, c);
+    }
+    if !tr.strict_fma {
+        tr.strict_fma = true;
+        tr.b.extension("SPV_KHR_fma");
+        tr.b.capability(rspirv::spirv::Capability::FMAKHR);
+    }
+    e(tr.b.fma_khr(ty, None, a, b, c))
+}
+
+/// Median of three of `ty` where float instructions are native: with a NaN among them the
+/// smallest of the others, as [`fmed3`] (RDNA4's own gives another operand there).
+fn native_med3(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
+    let bt = tr.t.bool_;
+    let mid = trinary(tr, ty, Trinary::Mid, a, b, c)?;
+    let least = trinary(tr, ty, Trinary::Min, a, b, c)?;
+    let mut ordered = e(tr.b.f_ord_equal(bt, None, a, a))?;
+    for x in [b, c] {
+        let x = e(tr.b.f_ord_equal(bt, None, x, x))?;
+        ordered = e(tr.b.logical_and(bt, None, ordered, x))?;
+    }
+    e(tr.b.select(ty, None, ordered, mid, least))
+}
+
+/// The type f16 instructions compute in: the device's f16 where its arithmetic is the console's,
+/// else f32 (the exact widening, the result rounded once).
+fn f16_ty(tr: &mut T) -> Word {
+    if native_float() && native_f16() {
+        tr.b.capability(rspirv::spirv::Capability::Float16);
+        tr.b.type_float(16, None)
+    } else {
+        tr.t.f32
+    }
+}
+
+/// `x` as a constant of `ty` ([`f16_ty`]'s).
+fn f16_const(tr: &mut T, ty: Word, x: f32) -> Word {
+    if ty == tr.t.f32 {
+        return tr.f(x);
+    }
+    tr.b.constant_bit32(ty, half_bits(x))
+}
+
+/// The f16 encoding of a constant f16 holds exactly (or of 1/(2*pi), rounded).
+fn half_bits(x: f32) -> u32 {
+    let b = x.to_bits();
+    let (s, a) = (b >> 16 & 0x8000, b & 0x7FFF_FFFF);
+    if a == 0 { s } else { s | ((a - 0x3800_0000 + 0x1000) >> 13) }
+}
+
+/// The low or high half of `raw` as a value of `ty` ([`f16_ty`]'s).
+fn half_as(tr: &mut T, ty: Word, raw: Word, hi: bool) -> R<Word> {
+    if ty == tr.t.f32 {
+        return half_to_f(tr, raw, hi);
+    }
+    let h2 = tr.b.type_vector(ty, 2);
+    let v = e(tr.b.bitcast(h2, None, raw))?;
+    e(tr.b.composite_extract(ty, None, v, [hi as u32]))
+}
+
+/// The dword of two halves, values of `ty` ([`f16_ty`]'s).
+fn halves_to_u(tr: &mut T, ty: Word, lo: Word, hi: Word) -> R<Word> {
+    let u = tr.t.u32;
+    if ty == tr.t.f32 {
+        let (lo, hi) = (f_to_half(tr, lo)?, f_to_half(tr, hi)?);
+        let k16 = tr.u(16);
+        let hi = e(tr.b.shift_left_logical(u, None, hi, k16))?;
+        return e(tr.b.bitwise_or(u, None, lo, hi));
+    }
+    let h2 = tr.b.type_vector(ty, 2);
+    let pair = e(tr.b.composite_construct(h2, None, [lo, hi]))?;
+    e(tr.b.bitcast(u, None, pair))
+}
+
 /// f32 -> f16 bits in the low 16 bits (high bits zero), rounded to nearest even as
 /// V_CVT_F16_F32 and every f16 ALU result are (f16 denormals kept, a finite value past
 /// 65520 infinity, NaN quiet with its top payload bits). Done in integer ops: GLSL's
@@ -2033,6 +2158,9 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
 /// An f32 min / max input: a denormal flushed to a zero of its sign (the hardware flushes min /
 /// max / med3 inputs under the titles' FLOAT_MODE; Metal's min and max keep them).
 fn flush_in(tr: &mut T, x: Word) -> R<Word> {
+    if native_float() {
+        return Ok(x);
+    }
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     let bits = tr.to_u(x)?;
     let (ke, ks, z) = (tr.u(0x7F80_0000), tr.u(0x8000_0000), tr.u(0));
@@ -2049,6 +2177,9 @@ fn flush_in(tr: &mut T, x: Word) -> R<Word> {
 fn fminmax(tr: &mut T, a: Word, b: Word, max: bool) -> R<Word> {
     let (f, u, bt) = (tr.t.f32, tr.t.u32, tr.t.bool_);
     let m = tr.glsl2(f, if max { GLOp::NMax } else { GLOp::NMin }, a, b)?;
+    if native_float() {
+        return Ok(m);
+    }
     let eq = e(tr.b.f_ord_equal(bt, None, a, b))?;
     let (ab, bb) = (tr.to_u(a)?, tr.to_u(b)?);
     let z = if max { e(tr.b.bitwise_and(u, None, ab, bb))? } else { e(tr.b.bitwise_or(u, None, ab, bb))? };
@@ -2058,6 +2189,9 @@ fn fminmax(tr: &mut T, a: Word, b: Word, max: bool) -> R<Word> {
 
 fn fmed3(tr: &mut T, a: Word, b: Word, c: Word) -> R<Word> {
     let f = tr.t.f32;
+    if native_float() {
+        return native_med3(tr, f, a, b, c);
+    }
     let mn = fminmax(tr, a, b, false)?;
     let mx = fminmax(tr, a, b, true)?;
     let m2 = fminmax(tr, mx, c, false)?;
@@ -2074,6 +2208,12 @@ fn fmed3(tr: &mut T, a: Word, b: Word, c: Word) -> R<Word> {
 
 /// Writes an f16 result (an f32 that came from f16 inputs, so exact) with output modifiers.
 fn fout16(tr: &mut T, v: &V, x: Word) -> R<()> {
+    let f = tr.t.f32;
+    fout16_as(tr, v, x, f)
+}
+
+/// Writes an f16 result, a value of `ty` ([`f16_ty`]'s), with output modifiers.
+fn fout16_as(tr: &mut T, v: &V, x: Word, ty: Word) -> R<()> {
     let mut x = x;
     let k = match v.omod {
         1 => Some(2.0),
@@ -2082,16 +2222,35 @@ fn fout16(tr: &mut T, v: &V, x: Word) -> R<()> {
         _ => None,
     };
     if let Some(k) = k {
-        let kk = tr.f(k);
-        x = e(tr.b.f_mul(tr.t.f32, None, x, kk))?;
+        let kk = f16_const(tr, ty, k);
+        x = e(tr.b.f_mul(ty, None, x, kk))?;
     }
     if v.clamp {
-        let z = tr.f(0.0);
-        let o = tr.f(1.0);
-        x = tr.glsl3(tr.t.f32, GLOp::NClamp, x, z, o)?;
+        let z = f16_const(tr, ty, 0.0);
+        let o = f16_const(tr, ty, 1.0);
+        x = tr.glsl3(ty, GLOp::NClamp, x, z, o)?;
     }
-    let h = f_to_half(tr, x)?;
-    out16(tr, v, h)
+    if !(native_float() && native_f16()) {
+        let h = f_to_half(tr, x)?;
+        return out16(tr, v, h);
+    }
+    // The half goes into its place in the destination directly (an f32 rounded once first).
+    let h = f16_ty(tr);
+    if ty != h {
+        x = e(tr.b.f_convert(h, None, x))?;
+    }
+    let h2 = tr.b.type_vector(h, 2);
+    let u = tr.t.u32;
+    let pair = if v.sdwa.is_some() {
+        let z = f16_const(tr, h, 0.0);
+        e(tr.b.composite_construct(h2, None, [x, z]))?
+    } else {
+        let old = tr.vreg(v.dst as u32)?;
+        let old = e(tr.b.bitcast(h2, None, old))?;
+        e(tr.b.composite_insert(h2, None, x, old, [(v.opsel & 8 != 0) as u32]))?
+    };
+    let r = e(tr.b.bitcast(u, None, pair))?;
+    uout(tr, v, r)
 }
 
 pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
@@ -2446,7 +2605,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let r = match name {
                 "v_fmac_f32" => {
                     let (a, b, d) = (flush_in(tr, a)?, flush_in(tr, b)?, flush_in(tr, d)?);
-                    tr.glsl3(f, GLOp::Fma, a, b, d)?
+                    fma(tr, f, a, b, d)?
                 }
                 "v_mac_f32" => {
                     let m = e(tr.b.f_mul(f, None, a, b))?;
@@ -2465,7 +2624,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let k = tr.f(f32::from_bits(v.lit.unwrap_or(0)));
             let (x, y, z) = if name.ends_with("mk_f32") { (a, k, b) } else { (a, b, k) };
             let r = if name.starts_with("v_fma") {
-                tr.glsl3(f, GLOp::Fma, x, y, z)?
+                fma(tr, f, x, y, z)?
             } else {
                 let m = e(tr.b.f_mul(f, None, x, y))?;
                 e(tr.b.f_add(f, None, m, z))?
@@ -2484,9 +2643,9 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 // Denormal inputs flushed (Metal's fma keeps them; its multiply and add do not).
                 "v_fma_f32" => {
                     let (a, b, c) = (flush_in(tr, a)?, flush_in(tr, b)?, flush_in(tr, c)?);
-                    tr.glsl3(f, GLOp::Fma, a, b, c)?
+                    fma(tr, f, a, b, c)?
                 }
-                "v_div_fmas_f32" => tr.glsl3(f, GLOp::Fma, a, b, c)?,
+                "v_div_fmas_f32" => fma(tr, f, a, b, c)?,
                 _ => {
                     let m = legacy_mul(tr, a, b)?;
                     e(tr.b.f_add(f, None, m, c))?
@@ -2502,8 +2661,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let r = match name {
                 "v_min3_f32" | "v_max3_f32" => {
                     let max = name == "v_max3_f32";
-                    let m = fminmax(tr, a, b, max)?;
-                    fminmax(tr, m, c, max)?
+                    if native_float() {
+                        trinary(tr, f, if max { Trinary::Max } else { Trinary::Min }, a, b, c)?
+                    } else {
+                        let m = fminmax(tr, a, b, max)?;
+                        fminmax(tr, m, c, max)?
+                    }
                 }
                 _ => fmed3(tr, a, b, c)?,
             };
@@ -2512,61 +2675,60 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         // ---- f16 arithmetic: on the f32 widening, rounded once to f16 (an f32 sum or product
         // of two halves is exact or rounds innocuously; the fused ones round twice at worst).
         "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_fmac_f16" => {
-            let a = fsrc16(tr, ins, &v, 0)?;
-            let b = fsrc16(tr, ins, &v, 1)?;
+            let h = f16_ty(tr);
+            let a = fsrc16_as(tr, ins, &v, 0, h)?;
+            let b = fsrc16_as(tr, ins, &v, 1, h)?;
             let r = match name {
-                "v_add_f16" => e(tr.b.f_add(f, None, a, b))?,
-                "v_sub_f16" => e(tr.b.f_sub(f, None, a, b))?,
-                "v_subrev_f16" => e(tr.b.f_sub(f, None, b, a))?,
-                "v_mul_f16" => e(tr.b.f_mul(f, None, a, b))?,
+                "v_add_f16" => e(tr.b.f_add(h, None, a, b))?,
+                "v_sub_f16" => e(tr.b.f_sub(h, None, a, b))?,
+                "v_subrev_f16" => e(tr.b.f_sub(h, None, b, a))?,
+                "v_mul_f16" => e(tr.b.f_mul(h, None, a, b))?,
                 "v_fma_f16" => {
-                    let c = fsrc16(tr, ins, &v, 2)?;
-                    tr.glsl3(f, GLOp::Fma, a, b, c)?
+                    let c = fsrc16_as(tr, ins, &v, 2, h)?;
+                    fma(tr, h, a, b, c)?
                 }
                 _ => {
                     // The accumulator: the destination's half (op_sel[3] in VOP3).
                     let old = tr.vreg(v.dst as u32)?;
-                    let c = half_to_f(tr, old, v.opsel & 8 != 0)?;
-                    tr.glsl3(f, GLOp::Fma, a, b, c)?
+                    let c = half_as(tr, h, old, v.opsel & 8 != 0)?;
+                    fma(tr, h, a, b, c)?
                 }
             };
-            fout16(tr, &v, r)?;
+            fout16_as(tr, &v, r, h)?;
         }
         // ---- packed f16 (VOP3P; v_pk_fmac_f16 is VOP2): each half on its own, the low half's
         // sources chosen by op_sel and the high half's by op_sel_hi, neg / neg_hi per half.
         "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_fma_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fmac_f16" => {
+            let h = f16_ty(tr);
             let nsrc = if name == "v_pk_fma_f16" { 3 } else { 2 };
             let old = if name == "v_pk_fmac_f16" { Some(tr.vreg(v.dst as u32)?) } else { None };
             let mut halves = [0; 2];
-            for (h, out) in halves.iter_mut().enumerate() {
-                let hi = h == 1;
+            for (half, out) in halves.iter_mut().enumerate() {
+                let hi = half == 1;
                 let mut x = [0; 3];
                 for (k, xk) in x.iter_mut().enumerate().take(nsrc) {
-                    *xk = pk_src(tr, ins, &v, k, hi)?;
+                    *xk = pk_src(tr, ins, &v, k, hi, h)?;
                 }
                 let r = match name {
-                    "v_pk_add_f16" => e(tr.b.f_add(f, None, x[0], x[1]))?,
-                    "v_pk_mul_f16" => e(tr.b.f_mul(f, None, x[0], x[1]))?,
-                    "v_pk_min_f16" => tr.glsl2(f, GLOp::NMin, x[0], x[1])?,
-                    "v_pk_max_f16" => tr.glsl2(f, GLOp::NMax, x[0], x[1])?,
-                    "v_pk_fma_f16" => tr.glsl3(f, GLOp::Fma, x[0], x[1], x[2])?,
+                    "v_pk_add_f16" => e(tr.b.f_add(h, None, x[0], x[1]))?,
+                    "v_pk_mul_f16" => e(tr.b.f_mul(h, None, x[0], x[1]))?,
+                    "v_pk_min_f16" => tr.glsl2(h, GLOp::NMin, x[0], x[1])?,
+                    "v_pk_max_f16" => tr.glsl2(h, GLOp::NMax, x[0], x[1])?,
+                    "v_pk_fma_f16" => fma(tr, h, x[0], x[1], x[2])?,
                     _ => {
-                        let c = half_to_f(tr, old.unwrap(), hi)?;
-                        tr.glsl3(f, GLOp::Fma, x[0], x[1], c)?
+                        let c = half_as(tr, h, old.unwrap(), hi)?;
+                        fma(tr, h, x[0], x[1], c)?
                     }
                 };
                 let r = if v.clamp {
-                    let (z, o) = (tr.f(0.0), tr.f(1.0));
-                    tr.glsl3(f, GLOp::NClamp, r, z, o)?
+                    let (z, o) = (f16_const(tr, h, 0.0), f16_const(tr, h, 1.0));
+                    tr.glsl3(h, GLOp::NClamp, r, z, o)?
                 } else {
                     r
                 };
-                *out = f_to_half(tr, r)?;
+                *out = r;
             }
-            let u = tr.t.u32;
-            let k16 = tr.u(16);
-            let hi = e(tr.b.shift_left_logical(u, None, halves[1], k16))?;
-            let r = e(tr.b.bitwise_or(u, None, halves[0], hi))?;
+            let r = halves_to_u(tr, h, halves[0], halves[1])?;
             uout(tr, &v, r)?;
         }
         // ---- packed 16-bit integers (VOP3P): each half on its own, sources' halves chosen
@@ -2658,64 +2820,70 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         }
         // ---- f16 min/max (computed on the exact f32 widening, written back as f16 bits)
         "v_min_f16" | "v_max_f16" | "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {
-            let a = fsrc16(tr, ins, &v, 0)?;
-            let b = fsrc16(tr, ins, &v, 1)?;
+            let h = f16_ty(tr);
+            let a = fsrc16_as(tr, ins, &v, 0, h)?;
+            let b = fsrc16_as(tr, ins, &v, 1, h)?;
             let r = match name {
-                "v_min_f16" => tr.glsl2(f, GLOp::NMin, a, b)?,
-                "v_max_f16" => tr.glsl2(f, GLOp::NMax, a, b)?,
+                "v_min_f16" => tr.glsl2(h, GLOp::NMin, a, b)?,
+                "v_max_f16" => tr.glsl2(h, GLOp::NMax, a, b)?,
                 _ => {
-                    let c = fsrc16(tr, ins, &v, 2)?;
+                    let c = fsrc16_as(tr, ins, &v, 2, h)?;
                     match name {
+                        "v_med3_f16" if native_float() => native_med3(tr, h, a, b, c)?,
+                        _ if native_float() => trinary(tr, h, if name == "v_min3_f16" { Trinary::Min } else { Trinary::Max }, a, b, c)?,
                         "v_min3_f16" => {
-                            let m = tr.glsl2(f, GLOp::NMin, a, b)?;
-                            tr.glsl2(f, GLOp::NMin, m, c)?
+                            let m = tr.glsl2(h, GLOp::NMin, a, b)?;
+                            tr.glsl2(h, GLOp::NMin, m, c)?
                         }
                         "v_max3_f16" => {
-                            let m = tr.glsl2(f, GLOp::NMax, a, b)?;
-                            tr.glsl2(f, GLOp::NMax, m, c)?
+                            let m = tr.glsl2(h, GLOp::NMax, a, b)?;
+                            tr.glsl2(h, GLOp::NMax, m, c)?
                         }
                         _ => fmed3(tr, a, b, c)?,
                     }
                 }
             };
-            fout16(tr, &v, r)?;
+            fout16_as(tr, &v, r, h)?;
         }
         // ---- f16 unary math: on the exact f32 widening, rounded once to f16 (sin/cos take
         // revolutions, as their f32 forms).
         "v_fract_f16" | "v_trunc_f16" | "v_ceil_f16" | "v_rndne_f16" | "v_floor_f16" | "v_exp_f16" | "v_log_f16" | "v_rcp_f16" | "v_rsq_f16" | "v_sqrt_f16" | "v_sin_f16" | "v_cos_f16" => {
-            let a = fsrc16(tr, ins, &v, 0)?;
+            // (sin and cos of the f32 widening: the angle in radians would round in f16.)
+            let h = if matches!(name, "v_sin_f16" | "v_cos_f16") { f } else { f16_ty(tr) };
+            let a = fsrc16_as(tr, ins, &v, 0, h)?;
             let r = match name {
-                "v_fract_f16" => tr.glsl1(f, GLOp::Fract, a)?,
-                "v_trunc_f16" => tr.glsl1(f, GLOp::Trunc, a)?,
-                "v_ceil_f16" => tr.glsl1(f, GLOp::Ceil, a)?,
-                "v_rndne_f16" => tr.glsl1(f, GLOp::RoundEven, a)?,
-                "v_floor_f16" => tr.glsl1(f, GLOp::Floor, a)?,
-                "v_exp_f16" => tr.glsl1(f, GLOp::Exp2, a)?,
-                "v_log_f16" => tr.glsl1(f, GLOp::Log2, a)?,
+                "v_fract_f16" => tr.glsl1(h, GLOp::Fract, a)?,
+                "v_trunc_f16" => tr.glsl1(h, GLOp::Trunc, a)?,
+                "v_ceil_f16" => tr.glsl1(h, GLOp::Ceil, a)?,
+                "v_rndne_f16" => tr.glsl1(h, GLOp::RoundEven, a)?,
+                "v_floor_f16" => tr.glsl1(h, GLOp::Floor, a)?,
+                "v_exp_f16" => tr.glsl1(h, GLOp::Exp2, a)?,
+                "v_log_f16" => tr.glsl1(h, GLOp::Log2, a)?,
                 "v_rcp_f16" => {
-                    let one = tr.f(1.0);
-                    e(tr.b.f_div(f, None, one, a))?
+                    let one = f16_const(tr, h, 1.0);
+                    e(tr.b.f_div(h, None, one, a))?
                 }
-                "v_rsq_f16" => tr.glsl1(f, GLOp::InverseSqrt, a)?,
-                "v_sqrt_f16" => tr.glsl1(f, GLOp::Sqrt, a)?,
+                "v_rsq_f16" => tr.glsl1(h, GLOp::InverseSqrt, a)?,
+                "v_sqrt_f16" => tr.glsl1(h, GLOp::Sqrt, a)?,
                 _ => {
                     let two_pi = tr.f(std::f32::consts::TAU);
-                    let x = e(tr.b.f_mul(f, None, a, two_pi))?;
-                    tr.glsl1(f, if name == "v_sin_f16" { GLOp::Sin } else { GLOp::Cos }, x)?
+                    let x = e(tr.b.f_mul(h, None, a, two_pi))?;
+                    tr.glsl1(h, if name == "v_sin_f16" { GLOp::Sin } else { GLOp::Cos }, x)?
                 }
             };
-            fout16(tr, &v, r)?;
+            fout16_as(tr, &v, r, h)?;
         }
         // ---- f16 multiply-add with a literal: the literal's low half is the f16 constant K
         // (mk: a * K + b; ak: a * b + K).
         "v_fmamk_f16" | "v_fmaak_f16" => {
-            let a = fsrc16(tr, ins, &v, 0)?;
-            let b = fsrc16(tr, ins, &v, 1)?;
+            let h = f16_ty(tr);
+            let a = fsrc16_as(tr, ins, &v, 0, h)?;
+            let b = fsrc16_as(tr, ins, &v, 1, h)?;
             let kh = tr.u(v.lit.unwrap_or(0) & 0xFFFF);
-            let k = half_to_f(tr, kh, false)?;
+            let k = half_as(tr, h, kh, false)?;
             let (x, y, z) = if name == "v_fmamk_f16" { (a, k, b) } else { (a, b, k) };
-            let r = tr.glsl3(f, GLOp::Fma, x, y, z)?;
-            fout16(tr, &v, r)?;
+            let r = fma(tr, h, x, y, z)?;
+            fout16_as(tr, &v, r, h)?;
         }
         // ---- 16-bit integer to f16: exact in f32, rounded once to f16.
         "v_cvt_f16_i16" | "v_cvt_f16_u16" => {
@@ -2779,6 +2947,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let r = match name {
                 // x - floor(x), below 1.0 (a tiny negative x would give 1.0); an infinity gives
                 // NaN (inf - inf), which the ordered compare passes through.
+                "v_fract_f32" if native_float() => tr.glsl1(f, GLOp::Fract, a)?,
                 "v_fract_f32" => {
                     let fl = tr.glsl1(f, GLOp::Floor, a)?;
                     let d = e(tr.b.f_sub(f, None, a, fl))?;
@@ -3015,6 +3184,13 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         "v_pack_b32_f16" => {
             let a = usrc(tr, ins, &v, 0)?;
             let b = usrc(tr, ins, &v, 1)?;
+            let h = f16_ty(tr);
+            if h != f {
+                let a = half_as(tr, h, a, v.opsel & 1 != 0)?;
+                let b = half_as(tr, h, b, v.opsel & 2 != 0)?;
+                let r = halves_to_u(tr, h, a, b)?;
+                return uout(tr, &v, r);
+            }
             let k16 = tr.u(16);
             let m = tr.u(0xFFFF);
             let a = if v.opsel & 1 != 0 { e(tr.b.shift_right_logical(u, None, a, k16))? } else { a };
@@ -3049,7 +3225,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 }
                 *sk = x;
             }
-            let mut r = tr.glsl3(f, GLOp::Fma, s[0], s[1], s[2])?;
+            let mut r = fma(tr, f, s[0], s[1], s[2])?;
             if v.clamp {
                 let z = tr.f(0.0);
                 let o = tr.f(1.0);
@@ -3058,6 +3234,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             if name == "v_fma_mix_f32" {
                 let ru = tr.to_u(r)?;
                 uout(tr, &v, ru)?;
+            } else if native_float() && native_f16() {
+                // (Into the named half; the op_sel bits name sources here.)
+                let to = V { opsel: if name == "v_fma_mixhi_f16" { 8 } else { 0 }, omod: 0, clamp: false, ..v };
+                fout16(tr, &to, r)?;
             } else {
                 let h = f_to_half(tr, r)?;
                 let old = tr.vreg(v.dst as u32)?;

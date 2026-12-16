@@ -259,7 +259,7 @@ mod tests {
             let code = crate::decode_program(&c.code).unwrap();
             let plan = crate::analysis::analyze(&code, 8, 0);
             let mut spec = crate::translate::tests::cs_spec([c.threads(), 1, 1]);
-            spec.wave_sg64 = c.wave64;
+            spec.wave_sg64 = true;
             spec.user_sgprs = 8;
             spec.wave64 = c.wave64;
             spec.cs_rsrc2 = c.rsrc2();

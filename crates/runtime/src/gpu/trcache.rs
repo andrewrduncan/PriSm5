@@ -24,7 +24,7 @@ const MAGIC: &[u8; 8] = b"DSTRANS4";
 
 /// Environment switches the translator reads (`rdna`; the dumps write files
 /// while translating): any of them set keeps the store off.
-pub(crate) const TRANSLATOR_ENV: [&str; 29] = [
+pub(crate) const TRANSLATOR_ENV: [&str; 31] = [
     "DS_LANE_FAST",
     "DS_WATERFALL_LANES",
     "DS_SPILL_LANES",
@@ -45,6 +45,8 @@ pub(crate) const TRANSLATOR_ENV: [&str; 29] = [
     "DS_SGWAVE",
     "DS_WAVEMASK",
     "DS_TR_OPS16",
+    "DS_TR_NATIVE_F16",
+    "DS_TR_PKRTZ",
     "RDNA_KNOWN_ACTIVE",
     "RDNA_LANE_GUARDS",
     "RDNA_SGPR_UBO",
@@ -133,7 +135,9 @@ fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
         0 => String::new(),
         n => format!("-c{n}"),
     };
-    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}.tr")))
+    // (And with the device's own float instructions.)
+    let native = if rdna::translate::native_float() { "-nf" } else { "" };
+    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}{native}.tr")))
 }
 
 /// `DS_TRCACHE_VERIFY=1`: translations loaded are made again and compared.

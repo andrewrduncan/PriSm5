@@ -71,6 +71,49 @@ fn swizzle(wave64: bool) -> Case {
     Case { name: if wave64 { "ds_swizzle wave64" } else { "ds_swizzle wave32" }.into(), wave64, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
+/// Lanes read through ds_swizzle_b32 and ds_bpermute_b32 with a third of them off, in a program
+/// that also keeps values in LDS and counts a lane mask (what runs in lockstep, or each wave as a
+/// subgroup): both stay within 32 lanes, and a lane that is off reads as 0.
+fn swaps_between_lanes(wave64: bool, waves: u32) -> Case {
+    let lanes = if wave64 { 64 } else { 32 };
+    let threads = lanes * waves;
+    let (exec, wide) = (crate::OP_EXEC_LO, wave64);
+    let mut a = Asm::new();
+    prologue(&mut a);
+    // LDS holds each thread's input; the threads whose input is a multiple of 3 go off.
+    a.ds("ds_write_b32", 0, 1, 2, 0, 0);
+    a.sopp("s_barrier", 0);
+    a.ds("ds_read_b32", 3, 1, 0, 0, 0);
+    a.sopp("s_waitcnt", 0);
+    a.vop1("v_mov_b32", 4, L(0xAAAA_AAAB));
+    a.vop3("v_mul_lo_u32", 4, &[V(3), V(4)], Mods::default()); // < 2^32 / 3 + 1: a multiple
+    a.vopc("v_cmp_lt_u32", L(0x5555_5555), 4);
+    a.sop1(if wide { "s_and_saveexec_b64" } else { "s_and_saveexec_b32" }, 20, Code(crate::OP_VCC_LO));
+    a.sop1(if wide { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" }, 22, Code(exec));
+    a.vop1("v_mov_b32", 5, S(22));
+    a.vop2("v_xor_b32", 6, L(13 * 4), 1);
+    a.ds("ds_bpermute_b32", 7, 6, 3, 0, 4); // from lane (lane ^ 13) + 1
+    a.ds("ds_swizzle_b32", 8, 3, 0, 0, 0x8000 | 0b01_00_11_10); // from the quad's other pair
+    a.sopp("s_waitcnt", 0);
+    for (k, v) in [5, 7, 8].into_iter().enumerate() {
+        store(&mut a, v, k as u32, threads);
+    }
+    a.end();
+    let input: Vec<u32> = (0..threads).map(|t| 1 + t * 7 + t / 5).collect();
+    let on = |t: u32| input[t as usize] % 3 != 0;
+    let read = |t: u32| if on(t) { input[t as usize] } else { 0 };
+    let mut expect = unwritten(3, threads);
+    for t in (0..threads).filter(|&t| on(t)) {
+        let wave = t - t % lanes;
+        let (half, l) = (t - t % 32, t % 32);
+        let at = |slot: u32| (slot * threads + t) as usize;
+        expect[at(0)] = (wave..wave + lanes).filter(|&x| on(x)).count() as u32;
+        expect[at(1)] = read(half + (((t ^ 13) + 1) & 31));
+        expect[at(2)] = read(half + swizzle_source(0x8000 | 0b01_00_11_10, l));
+    }
+    Case { name: format!("lanes swapped, wave{lanes} x{waves}"), wave64, waves, lds: 4 * threads, code: a.words(), input, expect, slots: vec![] }
+}
+
 /// v_writelane_b32's lane select wraps at the wave's size (lane 37 of a wave32 is lane 5), and it
 /// writes whatever EXEC holds.
 fn writelane() -> Case {
@@ -199,6 +242,9 @@ fn packed_constant() -> Case {
 pub(super) fn all() -> Vec<Case> {
     let mut v = vec![swizzle(false), swizzle(true), writelane(), packed_constant(), compare_lg(), formatted_store(), early_end(), scratch()];
     v.extend([append_of_several_waves(false), append_of_several_waves(true), lds_between_waves(false), lds_between_waves(true)]);
+    for waves in [1, 4] {
+        v.extend([swaps_between_lanes(false, waves), swaps_between_lanes(true, waves)]);
+    }
     v
 }
 

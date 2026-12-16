@@ -66,7 +66,7 @@
 mod active;
 mod alu;
 mod bvh;
-pub use alu::set_native_f16;
+pub use alu::{native_float, set_native_f16, set_native_float};
 pub mod gs;
 pub mod mesh;
 mod mem;
@@ -1529,6 +1529,10 @@ pub(crate) struct T<'a> {
     /// reused instead of another load or a bitcast back.
     vcache: HashMap<u32, Word>,
     bitcasts: HashMap<Word, Word>,
+    /// SPV_AMD_shader_trinary_minmax's import, made at its first use.
+    trinary: Option<Word>,
+    /// SPV_KHR_fma is declared (`alu::fma`).
+    strict_fma: bool,
     vcache_block: Option<(usize, usize)>,
     /// SubgroupLocalInvocationId input (created on first use).
     pub sg_lane_var: Option<Word>,
@@ -2016,6 +2020,16 @@ impl<'a> T<'a> {
     }
     pub fn to_i(&mut self, v: Word) -> R<Word> {
         e(self.b.bitcast(self.t.i32, None, v))
+    }
+    /// SPV_AMD_shader_trinary_minmax's instructions (`alu::trinary`).
+    pub fn trinary_set(&mut self) -> Word {
+        if let Some(x) = self.trinary {
+            return x;
+        }
+        self.b.extension("SPV_AMD_shader_trinary_minmax");
+        let x = self.b.ext_inst_import("SPV_AMD_shader_trinary_minmax");
+        self.trinary = Some(x);
+        x
     }
     pub fn glsl1(&mut self, ty: Word, op: spirv::GlslStd450Op, a: Word) -> R<Word> {
         e(self.b.ext_inst(ty, None, self.glsl, op as u32, [Operand::IdRef(a)]))
@@ -4084,6 +4098,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         sub_regions: Vec::new(),
         vcache: HashMap::default(),
         bitcasts: HashMap::default(),
+        trinary: None,
+        strict_fma: false,
         vcache_block: None,
         sg_lane_var: None,
         sg_size_var: None,
@@ -4916,9 +4932,10 @@ fn real_waves_refusal(spec: &Spec, code: &[Inst], structured: bool, one_wave: bo
     if !one_wave && spec.cs_rsrc2 & (1 << 10) != 0 {
         return Some("the wave's number in its group");
     }
-    // (Plain LDS accesses and s_barrier are the hardware's here: `T::lds_order`.)
-    if code.iter().any(|i| i.enc == Enc::Ds && !i.name().is_some_and(plain_lds)) {
-        return Some("a lane exchange or append through LDS");
+    // (Plain LDS accesses and s_barrier are the hardware's here: `T::lds_order`. A swizzle and a
+    // backward permute read another lane of the wave, so of the subgroup.)
+    if code.iter().any(|i| i.enc == Enc::Ds && !i.name().is_some_and(|n| plain_lds(n) || matches!(n, "ds_swizzle_b32" | "ds_bpermute_b32"))) {
+        return Some("a forward permute or append through LDS");
     }
     (!structured).then_some("a dispatcher translation")
 }
