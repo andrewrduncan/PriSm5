@@ -3751,7 +3751,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     // branch, `masked_skip` sparing most, against a ballot at every compare
     // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
     // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && (crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots) || crate::wavemask::lane_arith_exec(code));
+    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && (crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots) || crate::wavemask::lane_arith_exec(code) || crate::wavemask::lane_patterns(code, spec.wave64));
     // (In wave-mask mode the appends are exact.)
     let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
     let sg = if wave_masks { Appends::default() } else { sg };
@@ -4839,7 +4839,7 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
         && one_wave
         && !uses_lds
         && std::env::var("DS_MASK_VALUES").ok().as_deref() != Some("0")
-        && (crate::wavemask::reads_mask_values_except(code, spec.wave64, sg_ballots) || crate::wavemask::lane_arith_exec(code));
+        && (crate::wavemask::reads_mask_values_except(code, spec.wave64, sg_ballots) || crate::wavemask::lane_arith_exec(code) || crate::wavemask::lane_patterns(code, spec.wave64));
     // A single wave whose cross-lane operations sit in code its invocations
     // may not all run (since 2026-11-02, when the mask analysis stopped
     // reading unused source fields: such programs left lockstep then).

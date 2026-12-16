@@ -42,9 +42,9 @@ const VCC: usize = crate::OP_VCC_LO as usize;
 const EXEC: usize = crate::OP_EXEC_LO as usize;
 
 /// Lane dependence of SGPRs 0..127 and SCC (index 128).
-type Dep = [bool; 129];
+pub(crate) type Dep = [bool; 129];
 
-fn dep_of(st: &Dep, op: u16, wide: bool) -> bool {
+pub(crate) fn dep_of(st: &Dep, op: u16, wide: bool) -> bool {
     match op {
         0..=127 => st[op as usize] || (wide && op < 127 && st[op as usize + 1]),
         crate::OP_SCC => st[SCC],
@@ -92,7 +92,7 @@ pub(crate) fn keeps_scc(name: &str) -> bool {
         || name.starts_with("s_bitreplicate")
 }
 
-fn step(st: &mut Dep, ins: &Inst) {
+pub(crate) fn step(st: &mut Dep, ins: &Inst) {
     let name = ins.base_name().unwrap_or("");
     let wide_name = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64");
     match ins.enc {

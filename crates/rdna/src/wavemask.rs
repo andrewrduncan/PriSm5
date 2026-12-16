@@ -485,6 +485,136 @@ pub fn lane_arith_exec(code: &[Inst]) -> bool {
     })
 }
 
+/// Whether the program selects lanes with a constant pattern: a scalar constant that holds some
+/// lanes' bits and not others' (`s_bitreplicate_b64_b32 s, 0x33333333`: the left half of each row
+/// of an 8x8 group; a literal such as 0xffff; a `s_bfm`), combined bitwise with a lane mask,
+/// written to EXEC, or read as a lane mask. Outside wave-mask mode a lane's masks hold its own
+/// bit alone, in bit 0 whichever lane it is: every lane would test the pattern's bit 0, and the
+/// lanes the pattern leaves out would run (a mip chain's 4x4 and 2x2 steps wrote past their
+/// quarter, over the texels of the groups beside them). A literal of a 64-bit operation is
+/// zero-extended: 0xffffffff there is the lower half of the wave.
+pub fn lane_patterns(code: &[Inst], wave64: bool) -> bool {
+    use crate::uniform::{dep_of, step, Dep};
+    if code.is_empty() {
+        return false;
+    }
+    let is_exec = |r: u16| r == crate::OP_EXEC_LO || r == crate::OP_EXEC_HI;
+    // Whether operand `r` may hold a pattern (`pat`: the registers that may).
+    let patterned = |pat: &Dep, ins: &Inst, r: u16, wide: bool| match r {
+        crate::OP_LITERAL => ins.lit.is_some_and(|v| v != 0 && (v != u32::MAX || (wide && wave64))),
+        // (Inline constants: 128 is 0, 193 is -1.)
+        129..=192 | 194..=208 | 240..=248 => true,
+        0..=127 => dep_of(pat, r, wide),
+        _ => false,
+    };
+    // Runs one instruction; whether it uses a pattern on lanes.
+    let run = |dep: &mut Dep, pat: &mut Dep, ins: &Inst| -> bool {
+        let name = ins.base_name().unwrap_or("");
+        let wide = name.contains("_b64") || name.contains("_u64") || name.contains("_i64");
+        let mut hit = lane_mask_reads(ins).iter().any(|&r| r < 128 && pat[r as usize]);
+        let put = |pat: &mut Dep, d: u16, v: bool, wide: bool| {
+            if (d as usize) < 128 && d != crate::OP_NULL {
+                pat[d as usize] = v;
+                if wide && d < 127 {
+                    pat[d as usize + 1] = v;
+                }
+            }
+        };
+        match ins.enc {
+            Enc::Sop1 => {
+                let (d, p) = (ins.sdst(), patterned(pat, ins, ins.ssrc0(), wide));
+                if name.contains("saveexec") || name.contains("wrexec") {
+                    hit |= p;
+                    put(pat, d, pat[crate::OP_EXEC_LO as usize], wide);
+                } else {
+                    let keeps = name.starts_with("s_mov_b") || name.starts_with("s_cmov_b") || name.starts_with("s_not_b") || name.starts_with("s_wqm_b") || name.starts_with("s_brev_b") || name.starts_with("s_bitreplicate");
+                    // (A conditional move may leave the old value.)
+                    let old = name.starts_with("s_cmov_b") && patterned(pat, ins, d, wide);
+                    hit |= keeps && p && is_exec(d);
+                    put(pat, d, keeps && p || old, wide || name.starts_with("s_bitreplicate"));
+                }
+            }
+            Enc::Sop2 => {
+                let (d, a, b) = (ins.sdst(), ins.ssrc0(), ins.ssrc1());
+                let bitwise = ["s_and_b", "s_or_b", "s_xor_b", "s_andn2_b", "s_orn2_b", "s_nand_b", "s_nor_b", "s_xnor_b"].iter().any(|n| name.starts_with(n));
+                let (pa, pb) = (patterned(pat, ins, a, wide), patterned(pat, ins, b, wide));
+                let mask = |r: u16| is_exec(r) || dep_of(dep, r, wide);
+                let v = if bitwise {
+                    hit |= (pa && mask(b)) || (pb && mask(a));
+                    pa || pb
+                } else if name.starts_with("s_cselect_b") {
+                    pa || pb
+                } else {
+                    name.starts_with("s_bfm_b")
+                };
+                hit |= v && is_exec(d);
+                put(pat, d, v, wide);
+            }
+            Enc::Sopk if name == "s_movk_i32" => put(pat, ins.sdst(), !matches!(ins.w0 & 0xFFFF, 0 | 0xFFFF), false),
+            _ => {
+                // Any other scalar write ends a pattern there: found by what `step` writes.
+                for r in scalar_writes(ins, wave64) {
+                    put(pat, r, false, false);
+                }
+            }
+        }
+        step(dep, ins);
+        hit
+    };
+    let cfg = Cfg::new(code);
+    let (nb, exit) = (cfg.starts.len(), cfg.exit());
+    let mut entry: Vec<Option<(Dep, Dep)>> = vec![None; nb];
+    entry[0] = Some(([false; 129], [false; 129]));
+    loop {
+        let mut changed = false;
+        for b in 0..nb {
+            let Some((mut dep, mut pat)) = entry[b] else { continue };
+            for ins in &code[cfg.starts[b]..cfg.end(b)] {
+                if run(&mut dep, &mut pat, ins) {
+                    return true;
+                }
+            }
+            for &s in cfg.succ[b].iter().filter(|&&s| s != exit) {
+                let e = entry[s].get_or_insert_with(|| {
+                    changed = true;
+                    (dep, pat)
+                });
+                for k in 0..129 {
+                    if (dep[k] && !e.0[k]) || (pat[k] && !e.1[k]) {
+                        e.0[k] |= dep[k];
+                        e.1[k] |= pat[k];
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+    }
+}
+
+/// SGPRs an instruction other than SOP1, SOP2 and SOPK writes.
+fn scalar_writes(ins: &Inst, wave64: bool) -> Vec<u16> {
+    let name = ins.base_name().unwrap_or("");
+    // A lane mask: one SGPR in a wave of 32, a pair in a wave of 64.
+    let pair = |r: u16| if wave64 { vec![r, r + 1] } else { vec![r] };
+    match ins.enc {
+        Enc::Smem if name.starts_with("s_load") || name.starts_with("s_buffer_load") => {
+            let n = [("x16", 16), ("x8", 8), ("x4", 4), ("x2", 2)].iter().find(|(s, _)| name.ends_with(s)).map_or(1, |x| x.1);
+            (0..n).map(|k| ins.sdst() + k).collect()
+        }
+        Enc::Vopc if name.starts_with("v_cmpx_") => pair(crate::OP_EXEC_LO),
+        Enc::Vopc => pair(ins.sdwa_sdst().unwrap_or(OP_VCC_LO)),
+        Enc::Vop2 if name.contains("_co_") => pair(OP_VCC_LO),
+        Enc::Vop1 if name == "v_readfirstlane_b32" => vec![ins.vdst()],
+        Enc::Vop3 if crate::vop3_kind(ins.op) == crate::Vop3Kind::FromVopc => pair(if name.starts_with("v_cmpx_") { crate::OP_EXEC_LO } else { ins.vdst() }),
+        Enc::Vop3 if ins.is_vop3b() => pair(ins.vop3_sdst()),
+        Enc::Vop3 if matches!(name, "v_readlane_b32" | "v_readfirstlane_b32") => vec![ins.vdst()],
+        _ => Vec::new(),
+    }
+}
+
 /// [`reads_mask_values`] but for the compares in `except` (the ballots of
 /// wave-aggregated appends done per subgroup, `translate::Appends`).
 pub fn reads_mask_values_except(code: &[Inst], wave64: bool, except: &HashSet<u32>) -> bool {
@@ -725,6 +855,28 @@ pub fn mask_value_reads(code: &[Inst], wave64: bool) -> Vec<(u32, Option<u32>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A compare's mask narrowed by a constant pattern of lanes needs the wave's whole masks;
+    /// the same narrowing by a constant that holds every lane, or none, does not.
+    #[test]
+    fn constant_lane_patterns_are_found() {
+        // s_bitreplicate_b64_b32 s[0:1], 0x33333333 ; v_cmp_gt_u32 vcc, s4, v3 ;
+        // s_and_b64 vcc, s[0:1], vcc ; s_mov_b64 exec, vcc ; s_endpgm
+        let words = [0xBE80_3BFF, 0x3333_3333, 0x7D88_0604, 0x87EA_6A00, 0xBEFE_046A, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(names, ["s_bitreplicate_b64_b32", "v_cmp_gt_u32", "s_and_b64", "s_mov_b64", "s_endpgm"]);
+        assert!(lane_patterns(&code, true));
+        assert!(!lane_arith_exec(&code));
+        // The pattern's register loaded with every lane (s_mov_b64 s[0:1], -1) or none.
+        for all in [0xBE80_04C1, 0xBE80_0480] {
+            let mut w = words[1..].to_vec();
+            w[0] = all;
+            let code = crate::decode_program(&w).unwrap();
+            assert_eq!(code[0].base_name(), Some("s_mov_b64"));
+            assert!(!lane_patterns(&code, true));
+        }
+    }
 
     fn enc_vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
         (0x3E << 25) | (op << 17) | (vsrc1 << 9) | src0
