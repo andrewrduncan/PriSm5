@@ -7590,6 +7590,52 @@ pub(crate) mod tests {
         }
     }
 
+    /// A gather that names its level (`image_gather4_l`, the occlusion tests against a depth
+    /// pyramid) reads that level: four samples at explicit levels, since Vulkan's gather reads
+    /// level 0 only; `_lz` stays the one gather.
+    #[test]
+    fn gathers_read_the_level_they_name() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        for (name, compared, depth, gathers, samples) in [
+            ("image_gather4_lz", false, false, 1, 0),
+            ("image_gather4_l", false, false, 0, 4),
+            ("image_gather4_l_o", false, false, 0, 4),
+            ("image_gather4_c_l", true, true, 0, 4),
+            ("image_gather4_c_l", true, false, 0, 4),
+        ] {
+            // <name> v[4:7], v[0:4], s[0:7], s[8:11] dmask 1 dim 2D;
+            // buffer_store_dwordx4 v[4:7], off, s[12:15].
+            let o = op(MIMG, name);
+            let words = vec![
+                (0x3C << 26) | ((o & 0x7F) << 18) | (1 << 8) | (1 << 3) | (o >> 7),
+                4 << 8 | 2 << 21,
+                (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18),
+                4 << 8 | 3 << 16 | 0x80 << 24,
+                0xBF81_0000,
+            ];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth },
+                ResKind::Sampler => ResSpec::Sampler,
+                _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let count = |ops: &[Op]| m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter())).filter(|i| ops.contains(&i.class.opcode)).count();
+            assert_eq!(count(&[Op::ImageGather, Op::ImageDrefGather]), gathers, "{name} (depth {depth})");
+            assert_eq!(count(&[if compared && depth { Op::ImageSampleDrefExplicitLod } else { Op::ImageSampleExplicitLod }]), samples, "{name} (depth {depth})");
+            if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("{name}-{depth}.spv")), out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            }
+        }
+    }
+
     /// Resources of another kind than the instruction names (learned specs):
     /// a 2D-array fetch from a 3D resource keeps its slice as the depth, and a
     /// sample of a multisampled resource becomes a fetch of sample 0 (SPIR-V

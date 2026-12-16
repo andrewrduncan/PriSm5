@@ -2399,7 +2399,7 @@ impl<'a, E: Env> Group<'a, E> {
                 }
                 n if n.starts_with("image_gather4") => {
                     let mods: Vec<&str> = n.trim_start_matches("image_gather4").split('_').filter(|s| !s.is_empty()).collect();
-                    if mods.iter().any(|m| !matches!(*m, "lz" | "o")) || dim != 1 {
+                    if mods.iter().any(|m| !matches!(*m, "lz" | "l" | "o")) || dim != 1 {
                         return Err(format!("{:#x}: {name} (dim {dim}) not emulated", ins.pc));
                     }
                     let mut k = 0;
@@ -2411,8 +2411,16 @@ impl<'a, E: Env> Group<'a, E> {
                         (0, 0)
                     };
                     let (uu, vv) = (f(ar(k)), f(ar(k + 1)));
+                    // (`_l`: the nearest level, within the sampler's and the view's.)
+                    let level = if mods.contains(&"l") {
+                        let l = f(ar(k + 2)).max(bits(samp[1], 0, 12) as f32 / 256.0).min(bits(samp[1], 12, 12) as f32 / 256.0);
+                        ((l + 0.5).floor().max(0.0) as u32).min(t.last_level.saturating_sub(t.base_level))
+                    } else {
+                        0
+                    };
+                    let (tw_, th_) = ((t.width >> level).max(1), (t.height >> level).max(1));
                     let unnorm = ins.mimg_unorm() || bits(samp[0], 15, 1) != 0;
-                    let (fx, fy) = if unnorm { (uu - 0.5, vv - 0.5) } else { (uu * t.width as f32 - 0.5, vv * t.height as f32 - 0.5) };
+                    let (fx, fy) = if unnorm { (uu - 0.5, vv - 0.5) } else { (uu * tw_ as f32 - 0.5, vv * th_ as f32 - 0.5) };
                     // Fixed-point texel coordinates (8 fractional bits).
                     let q = |x: f32| ((x * 256.0).round() / 256.0).floor() as i32;
                     let (i0, j0) = (q(fx) + ox, q(fy) + oy);
@@ -2439,9 +2447,9 @@ impl<'a, E: Env> Group<'a, E> {
                     };
                     let mut out = [0u32; 4];
                     for (o, (di, dj)) in out.iter_mut().zip([(0, 1), (1, 1), (1, 0), (0, 0)]) {
-                        let (xi, yi) = (wrap(i0 + di, t.width, clamp_x), wrap(j0 + dj, t.height, clamp_y));
+                        let (xi, yi) = (wrap(i0 + di, tw_, clamp_x), wrap(j0 + dj, th_, clamp_y));
                         let raw = match (xi, yi) {
-                            (Some(x), Some(y)) => self.env.texel(&tw, x, y, 0, t.base_level),
+                            (Some(x), Some(y)) => self.env.texel(&tw, x, y, 0, t.base_level + level),
                             _ => None,
                         };
                         *o = match raw {

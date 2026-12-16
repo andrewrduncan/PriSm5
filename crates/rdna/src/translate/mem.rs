@@ -4423,7 +4423,10 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         // A gather's offset operand (samples had theirs folded into coord).
         let goff = if gather && mask.contains(ImageOperands::OFFSET) { operands.last().cloned() } else { None };
         let arrayed = matches!(rdim, ImageDim::D1Array | ImageDim::D2Array);
-        compare_texels(tr, ins, image, simg, coord, zf, arrayed, gather, goff)?
+        let level = if gather && has_l { gather_level(tr, ins, image, simg, coord, arrayed, operands[0].unwrap_id_ref(), offset, res_ty, GatherOf::Texel(0))? } else { None };
+        compare_texels(tr, ins, image, simg, coord, zf, arrayed, gather, goff, level)?
+    } else if let Some(g) = level_gather(tr, ins, gather && has_l, rdim, image, simg, coord, &operands, offset, zcmp, res_ty)? {
+        g
     } else if gather {
         let comp = tr.u(match ins.mimg_dmask() {
             2 => 1,
@@ -4431,7 +4434,10 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
             8 => 3,
             _ => 0,
         });
-        // Gather has no LOD/gradient operands (it samples level 0).
+        // (Vulkan's gather has no level operand: it reads level 0, as `_lz` does; `_l` above.)
+        if has_l {
+            tr.warn(format!("{:#x}: gather level on a {rdim:?} image ignored", ins.pc));
+        }
         let (m, operands) = if explicit {
             let keep: Vec<Operand> = if mask.contains(ImageOperands::OFFSET) { vec![operands.last().unwrap().clone()] } else { vec![] };
             (if keep.is_empty() { None } else { Some(ImageOperands::OFFSET) }, keep)
@@ -4474,6 +4480,107 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     write_result(tr, res)
 }
 
+/// What [`gather_level`] returns of each texel: a component, or its comparison with a reference
+/// by the (comparison) sampler.
+enum GatherOf {
+    Texel(u32),
+    Compare(Word),
+}
+
+/// [`gather_level`] for the gathers of `sample` that name a level and whose image is 2D.
+#[allow(clippy::too_many_arguments)]
+fn level_gather(tr: &mut T, ins: &Inst, wanted: bool, rdim: ImageDim, image: Word, simg: Word, coord: Word, operands: &[Operand], offset: Option<Word>, zcmp: Option<Word>, res_ty: Word) -> R<Option<Word>> {
+    if !wanted || !matches!(rdim, ImageDim::D1 | ImageDim::D1Array | ImageDim::D2 | ImageDim::D2Array) {
+        return Ok(None);
+    }
+    let of = match zcmp {
+        Some(z) => GatherOf::Compare(tr.to_f(z)?),
+        None => GatherOf::Texel(match ins.mimg_dmask() {
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            _ => 0,
+        }),
+    };
+    let arrayed = matches!(rdim, ImageDim::D1Array | ImageDim::D2Array);
+    gather_level(tr, ins, image, simg, coord, arrayed, operands[0].unwrap_id_ref(), offset, res_ty, of)
+}
+
+/// `image_gather4_l`: the 2x2 footprint at a level the program computes. Neither Vulkan's gather
+/// nor Metal's takes a level (they read level 0; VK_AMD_texture_gather_bias_lod does, where a
+/// driver has it), so the four texels are sampled one by one at their centres, where every filter
+/// returns the texel itself and the sampler's wrap modes and border apply as in a gather. Occlusion
+/// tests against a depth pyramid read it so: from level 0 they would see a few scattered texels of
+/// an object's rectangle and cull what is visible.
+#[allow(clippy::too_many_arguments)]
+fn gather_level(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, arrayed: bool, lod: Word, offset: Option<Word>, res_ty: Word, of: GatherOf) -> R<Option<Word>> {
+    let (f, u, i) = (tr.t.f32, tr.t.u32, tr.t.i32);
+    // The nearest level, within the sampler's MIN_LOD / MAX_LOD (word1, 4.8 fixed point) and the
+    // view's levels.
+    let w1 = tr.sreg(ins.mimg_ssamp() as u32 + 1)?;
+    let (k0, k12) = (tr.u(0), tr.u(12));
+    let scale = tr.f(1.0 / 256.0);
+    let mut lim = [0; 2];
+    for (l, at) in lim.iter_mut().zip([k0, k12]) {
+        let v = e(tr.b.bit_field_u_extract(u, None, w1, at, k12))?;
+        let v = e(tr.b.convert_u_to_f(f, None, v))?;
+        *l = e(tr.b.f_mul(f, None, v, scale))?;
+    }
+    let lv = tr.glsl2(f, GLOp::NMax, lod, lim[0])?;
+    let lv = tr.glsl2(f, GLOp::NMin, lv, lim[1])?;
+    let half = tr.f(0.5);
+    let lv = e(tr.b.f_add(f, None, lv, half))?;
+    let lv = tr.glsl1(f, GLOp::Floor, lv)?;
+    let n = e(tr.b.image_query_levels(i, None, image))?;
+    let one_i = tr.i(1);
+    let last = e(tr.b.i_sub(i, None, n, one_i))?;
+    let last = e(tr.b.convert_s_to_f(f, None, last))?;
+    let lv = tr.glsl2(f, GLOp::NMin, lv, last)?;
+    let li = e(tr.b.convert_f_to_s(i, None, lv))?;
+    let size = e(tr.b.image_query_size_lod(if arrayed { tr.t.v3i } else { tr.t.v2i }, None, image, li))?;
+    // The first texel: coordinates have 8 fraction bits, rounded to nearest.
+    let round = tr.f(-0.5 + 1.0 / 512.0);
+    let mut at = [[0; 2]; 2];
+    for (k, a) in at.iter_mut().enumerate() {
+        let s = e(tr.b.composite_extract(i, None, size, [k as u32]))?;
+        let s = e(tr.b.convert_s_to_f(f, None, s))?;
+        let x = e(tr.b.composite_extract(f, None, coord, [k as u32]))?;
+        let x = e(tr.b.f_mul(f, None, x, s))?;
+        let x = e(tr.b.f_add(f, None, x, round))?;
+        let mut x = tr.glsl1(f, GLOp::Floor, x)?;
+        if let Some(o) = offset {
+            let (p, six) = (tr.u(8 * k as u32), tr.u(6));
+            let d = e(tr.b.bit_field_s_extract(u, None, o, p, six))?;
+            let d = tr.to_i(d)?;
+            let d = e(tr.b.convert_s_to_f(f, None, d))?;
+            x = e(tr.b.f_add(f, None, x, d))?;
+        }
+        for (j, c) in a.iter_mut().enumerate() {
+            let mid = tr.f(0.5 + j as f32);
+            let v = e(tr.b.f_add(f, None, x, mid))?;
+            *c = e(tr.b.f_div(f, None, v, s))?;
+        }
+    }
+    let layer = if arrayed { Some(e(tr.b.composite_extract(f, None, coord, [2]))?) } else { None };
+    let mut out = [0; 4];
+    // (A gather's order: (i0, j1), (i1, j1), (i1, j0), (i0, j0).)
+    for (o, (x, y)) in out.iter_mut().zip([(0, 1), (1, 1), (1, 0), (0, 0)]) {
+        let c = match layer {
+            Some(l) => e(tr.b.composite_construct(tr.t.v3f, None, [at[0][x], at[1][y], l]))?,
+            None => e(tr.b.composite_construct(tr.t.v2f, None, [at[0][x], at[1][y]]))?,
+        };
+        *o = match of {
+            GatherOf::Texel(comp) => {
+                let t = e(tr.b.image_sample_explicit_lod(res_ty, None, simg, c, ImageOperands::LOD, [Operand::IdRef(lv)]))?;
+                let ty = if res_ty == tr.t.v4f { f } else if res_ty == tr.t.v4u { u } else { i };
+                e(tr.b.composite_extract(ty, None, t, [comp]))?
+            }
+            GatherOf::Compare(z) => e(tr.b.image_sample_dref_explicit_lod(f, None, simg, c, z, ImageOperands::LOD, [Operand::IdRef(lv)]))?,
+        };
+    }
+    Ok(Some(e(tr.b.composite_construct(res_ty, None, out))?))
+}
+
 /// Depth-comparison sampling of a color image (emulated: Vulkan defines
 /// comparison only for depth formats): gathers the 2x2 footprint with a plain
 /// sampler, compares each texel with the reference by the S# DEPTH_COMPARE_FUNC
@@ -4482,7 +4589,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
 /// word2[20]; PCF as the hardware does) or takes the nearest one. Gathers
 /// return the four comparisons. The result is (r, 0, 0, 1) for samples.
 #[allow(clippy::too_many_arguments)]
-fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, zref: Word, arrayed: bool, gather: bool, goff: Option<Operand>) -> R<Word> {
+fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, zref: Word, arrayed: bool, gather: bool, goff: Option<Operand>, texels: Option<Word>) -> R<Word> {
     let f = tr.t.f32;
     let u = tr.t.u32;
     let bt = tr.t.bool_;
@@ -4491,7 +4598,11 @@ fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, 
         Some(o) => (Some(ImageOperands::OFFSET), vec![o]),
         None => (None, vec![]),
     };
-    let g = e(tr.b.image_gather(tr.t.v4f, None, simg, coord, comp0, gm, gops))?;
+    // (`texels`: those of a gather at a level, `gather_level`.)
+    let g = match texels {
+        Some(g) => g,
+        None => e(tr.b.image_gather(tr.t.v4f, None, simg, coord, comp0, gm, gops))?,
+    };
     let sb = ins.mimg_ssamp() as u32;
     let w0 = tr.sreg(sb)?;
     let w2 = tr.sreg(sb + 2)?;
