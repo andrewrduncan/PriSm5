@@ -1899,6 +1899,12 @@ mod layout_tests {
         }
         assert_eq!(super::storage_order(F::R16G16_SFLOAT, 0x225), Err(()));
         assert_eq!(super::storage_order(F::R16G16B16A16_SFLOAT, 0xF2E), Err(()));
+        // Alpha only (000X), and luminance with alpha (XXXY): the shader's part.
+        assert_eq!(super::storage_order(F::R8_UNORM, 0x800), Err(()));
+        assert_eq!(super::storage_order(F::R8G8_UNORM, 0xB24), Err(()));
+        assert_eq!(super::shader_order(1, 0x800), 0x800);
+        assert_eq!(super::shader_order(1, 0x924), 0);
+        assert_eq!(super::shader_order(56, 0xFAC), 0);
     }
 
     /// Every colour target format, number type and COMP_SWAP `cb_layout` takes: each memory
@@ -2246,7 +2252,8 @@ fn storage_format(f: hal::Format) -> hal::Format {
 /// component DST_SEL names for it, so that a load through the same T# returns what was stored.
 /// Host storage views take no swizzle; the one order titles store colours in besides memory's own,
 /// BGRA, is a host format of its own (a UE5 title's G-buffer is written so from compute). `Err`:
-/// another order, or a device that cannot store to the host format; stored in memory's order.
+/// another order, or a device that cannot store to the host format: the view keeps memory's order
+/// and the shader reorders (`shader_order`).
 fn storage_order(f: hal::Format, dst_sel: u16) -> Result<hal::Format, ()> {
     use hal::Format as F;
     let order = [dst_sel & 7, dst_sel >> 3 & 7, dst_sel >> 6 & 7, dst_sel >> 9 & 7];
@@ -2255,9 +2262,13 @@ fn storage_order(f: hal::Format, dst_sel: u16) -> Result<hal::Format, ()> {
         F::R8G8B8A8_UNORM | F::A2B10G10R10_UNORM_PACK32 | F::R16G16B16A16_UNORM | F::R16G16B16A16_SFLOAT | F::R32G32B32A32_SFLOAT | F::R8G8B8A8_UINT | F::R8G8B8A8_SNORM => 4,
         F::R8G8_UNORM | F::R16G16_UNORM | F::R16G16_SFLOAT | F::R32G32_SFLOAT | F::R32G32_UINT => 2,
         F::B10G11R11_UFLOAT_PACK32 => 3,
+        // (One channel, read from any component: an alpha-only texture, DST_SEL 000X, stores the
+        // alpha. Bink's movie planes in Insomniac's games are copied through such T#s.)
+        F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT | F::R16_UNORM | F::R16_SNORM | F::R16_SFLOAT | F::R16_UINT | F::R16_SINT | F::R32_SFLOAT | F::R32_UINT | F::R32_SINT => 1,
         _ => return Ok(f),
     };
-    if (0..n).all(|k| order[k] < 4 || order[k] as usize == 4 + k) || order.iter().all(|&o| o == order[0]) {
+    // (Each memory component from the first component that names it, or from none.)
+    if (0..n).all(|m| order.iter().position(|&o| o as usize == 4 + m).is_none_or(|k| k == m)) || order.iter().all(|&o| o == order[0]) {
         return Ok(f);
     }
     if order[..3] == [6, 5, 4] && matches!(order[3], 0 | 1 | 7) {
@@ -2272,6 +2283,15 @@ fn storage_order(f: hal::Format, dst_sel: u16) -> Result<hal::Format, ()> {
         }
     }
     Err(())
+}
+
+/// The T#'s DST_SEL when a storage view of it cannot give its channel order, so the program's own
+/// stores and loads must (`ResSpec::Image::order`); else 0.
+pub fn shader_order(format: u16, dst_sel: u16) -> u16 {
+    match img_layout(format) {
+        Some(l) if !is_depth(l.format) && storage_order(storage_format(l.format), dst_sel).is_err() => dst_sel,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -10670,13 +10690,8 @@ impl Images {
             key.format
         } else if storage {
             let f = storage_format(req);
-            storage_order(f, t.dst_sel).unwrap_or_else(|_| {
-                static SAID: std::sync::Mutex<std::collections::BTreeSet<(u32, u16)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
-                if SAID.lock().unwrap().insert((t.format as u32, t.dst_sel)) {
-                    crate::warn!("images: stores to {:#x} (format {}, DST_SEL {:#x}) in memory's channel order: no host format holds the T#'s", t.base, t.format, t.dst_sel);
-                }
-                f
-            })
+            // (An order no host format holds: the program reorders, `shader_order`.)
+            storage_order(f, t.dst_sel).unwrap_or(f)
         } else {
             req
         };

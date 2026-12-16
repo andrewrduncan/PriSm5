@@ -252,7 +252,10 @@ pub enum ResSpec {
     Buffer { format: u8, dst_sel: u16 },
     /// `depth`: bound as a depth/stencil view (depth-comparison sampling
     /// works; on color views it is emulated, see `mem::compare_texels`).
-    Image { dim: ImageDim, class: NumClass, depth: bool },
+    /// `order`: the T#'s DST_SEL_XYZW where a storage view cannot apply it (host storage views
+    /// take no swizzle and no host format holds the order), so that stores and loads through the
+    /// view reorder the components themselves; 0 where the view gives memory's order.
+    Image { dim: ImageDim, class: NumClass, depth: bool, order: u16 },
     Sampler,
     /// Base address of GLOBAL instructions (bound like a raw buffer).
     Global,
@@ -4266,7 +4269,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 tr.buffer_binding.insert(v, bnd);
                 tr.buffers.insert(i, v);
             }
-            (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth })) if !r.written => {
+            (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth, .. })) if !r.written => {
                 let (class, depth) = (*class, *depth);
                 let sampled_ty = match class {
                     NumClass::Float => tr.t.f32,
@@ -4287,7 +4290,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                     }
                 }
             }
-            (ResKind::Image, Some(ResSpec::Image { dim, class, depth })) => {
+            (ResKind::Image, Some(ResSpec::Image { dim, class, depth, .. })) => {
                 let (dim, class, depth) = (*dim, *class, *depth);
                 // (A float image with 32-bit atomics: its raw bits, `image_atomic_float_res`.)
                 let class = if class == NumClass::Float && r.written && i < 64 && atomic_float & (1 << i) != 0 { NumClass::Uint } else { class };
@@ -7025,7 +7028,9 @@ impl Spec {
                 .iter()
                 .map(|r| match r {
                     ResSpec::Buffer { format, dst_sel } => format!("b{format}.{dst_sel}"),
-                    ResSpec::Image { dim: d, class: c, depth } => format!("i{}.{}.{}", dim(*d), class(*c), *depth as u8),
+                    // (The order only when set: words written before it existed read the same.)
+                    ResSpec::Image { dim: d, class: c, depth, order: 0 } => format!("i{}.{}.{}", dim(*d), class(*c), *depth as u8),
+                    ResSpec::Image { dim: d, class: c, depth, order } => format!("i{}.{}.{}.{order}", dim(*d), class(*c), *depth as u8),
                     ResSpec::Sampler => "s".into(),
                     ResSpec::Global => "g".into(),
                 })
@@ -7176,10 +7181,10 @@ impl Spec {
                     }
                     let i = w.strip_prefix('i')?;
                     let n = i.split('.').map(|v| v.parse::<u32>().ok()).collect::<Option<Vec<u32>>>()?;
-                    if n.len() != 3 {
+                    if !matches!(n.len(), 3 | 4) {
                         return None;
                     }
-                    Some(ResSpec::Image { dim: dim(n[0])?, class: class(n[1])?, depth: n[2] == 1 })
+                    Some(ResSpec::Image { dim: dim(n[0])?, class: class(n[1])?, depth: n[2] == 1, order: n.get(3).map_or(Some(0), |&o| o.try_into().ok())? })
                 })
                 .collect::<Option<Vec<_>>>()?
         };
@@ -7282,8 +7287,8 @@ pub(crate) mod tests {
         s.cs_rsrc2 = 0x8984;
         s.resources = vec![
             ResSpec::Buffer { format: 20, dst_sel: 4 },
-            ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Uint, depth: true },
-            ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Sint, depth: false },
+            ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Uint, depth: true, order: 0 },
+            ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Sint, depth: false, order: 0 },
             ResSpec::Sampler,
             ResSpec::Global,
         ];
@@ -8020,7 +8025,7 @@ pub(crate) mod tests {
             .resources
             .iter()
             .map(|r| match r.kind {
-                ResKind::Image => ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Float, depth: false },
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Float, depth: false, order: 0 },
                 _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
             })
             .collect();
@@ -8055,7 +8060,7 @@ pub(crate) mod tests {
                         let mut spec = cs_spec([64, 1, 1]);
                         spec.user_sgprs = 12;
                         spec.resources = plan.resources.iter().map(|r| match r.kind {
-                            ResKind::Image => ResSpec::Image { dim: res, class, depth: false },
+                            ResKind::Image => ResSpec::Image { dim: res, class, depth: false, order: 0 },
                             _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
                         }).collect();
                         let out = translate(&code, &plan, &spec).unwrap();
@@ -8118,7 +8123,7 @@ pub(crate) mod tests {
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 16;
         spec.resources = plan.resources.iter().map(|r| match r.kind {
-            ResKind::Image => ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Float, depth: false },
+            ResKind::Image => ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Float, depth: false, order: 0 },
             ResKind::Sampler => ResSpec::Sampler,
             _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
         }).collect();
@@ -8161,7 +8166,7 @@ pub(crate) mod tests {
             let mut spec = cs_spec([64, 1, 1]);
             spec.user_sgprs = 16;
             spec.resources = plan.resources.iter().map(|r| match r.kind {
-                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
                 ResKind::Sampler => ResSpec::Sampler,
                 _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
             }).collect();
@@ -8210,7 +8215,7 @@ pub(crate) mod tests {
             let mut spec = cs_spec([64, 1, 1]);
             spec.user_sgprs = 16;
             spec.resources = plan.resources.iter().map(|r| match r.kind {
-                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth },
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth, order: 0 },
                 ResKind::Sampler => ResSpec::Sampler,
                 _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
             }).collect();
@@ -8255,7 +8260,7 @@ pub(crate) mod tests {
                 .resources
                 .iter()
                 .map(|r| match r.kind {
-                    ResKind::Image => ResSpec::Image { dim: res, class: NumClass::Float, depth: false },
+                    ResKind::Image => ResSpec::Image { dim: res, class: NumClass::Float, depth: false, order: 0 },
                     ResKind::Sampler => ResSpec::Sampler,
                     _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
                 })
@@ -8623,7 +8628,7 @@ pub(crate) mod tests {
                 .resources
                 .iter()
                 .map(|r| match r.kind {
-                    ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+                    ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
                     ResKind::Sampler => ResSpec::Sampler,
                     ResKind::Global => ResSpec::Global,
                     _ if r.runtime => ResSpec::Buffer { format: FORMAT_RT, dst_sel: 0 },
@@ -9397,7 +9402,7 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 8, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;
-        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 }).collect();
         let o = translate(&code, &plan, &spec).unwrap();
         assert!(o.warnings.is_empty(), "{:?}", o.warnings);
         assert!(o.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_))));
@@ -9433,7 +9438,7 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 8, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;
-        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }).collect();
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }).collect();
         assert_eq!(image_atomic_float_res(&code, &plan, &spec), 1);
         let o = translate(&code, &plan, &spec).unwrap();
         assert!(o.warnings.is_empty(), "{:?}", o.warnings);
@@ -9441,12 +9446,12 @@ pub(crate) mod tests {
         let m = rspirv::dr::load_words(&o.spirv).unwrap();
         let formats: Vec<_> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::TypeImage).map(|i| i.operands[6].clone()).collect();
         assert_eq!(formats, [rspirv::dr::Operand::ImageFormat(spirv::ImageFormat::R32ui)]);
-        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 }).collect();
         assert_eq!(image_atomic_float_res(&code, &plan, &spec), 0);
         let k = words.len() - 5;
         let code2 = crate::decode_program(&words[k..]).unwrap();
         let plan2 = crate::analysis::analyze(&code2, 8, 0);
-        spec.resources = plan2.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }).collect();
+        spec.resources = plan2.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }).collect();
         assert_eq!(image_atomic_float_res(&code2, &plan2, &spec), 0);
     }
 
@@ -9468,7 +9473,7 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 8, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;
-        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 }).collect();
         let o = translate(&code, &plan, &spec).unwrap();
         let mut ops = Vec::new();
         let mut i = 5;
@@ -9552,7 +9557,7 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 8, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;
-        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 }).collect();
         set_image_int64_atomics(true);
         let o = translate(&code, &plan, &spec);
         let mask = image_atomic64_res(&code, &plan);
@@ -9873,7 +9878,7 @@ mod census {
     }
     fn tests_spec() -> Spec {
         let mut s = super::tests::cs_spec([64, 1, 1]);
-        s.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }; 64];
+        s.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }; 64];
         s
     }
 }

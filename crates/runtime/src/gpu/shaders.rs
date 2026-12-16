@@ -4062,13 +4062,13 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
                     *r = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 };
                 }
             }
-            ResSpec::Image { dim: ImageDim::D2 | ImageDim::D3, class, depth } if i < 64 && d3 & (1 << i) != 0 && plan.resources.get(i).is_some_and(|x| x.kind == ResKind::Image && !x.written) => {
-                *r = ResSpec::Image { dim: ImageDim::D3OrD2, class, depth };
+            ResSpec::Image { dim: ImageDim::D2 | ImageDim::D3, class, depth, .. } if i < 64 && d3 & (1 << i) != 0 && plan.resources.get(i).is_some_and(|x| x.kind == ResKind::Image && !x.written) => {
+                *r = ResSpec::Image { dim: ImageDim::D3OrD2, class, depth, order: 0 };
             }
             // (2D and 2D arrays by the instructions' dimension, `d2_resources`.)
-            ResSpec::Image { dim: ImageDim::D2 | ImageDim::D2Array, class, depth } if i < 64 && (only2d | only2da) & (1 << i) != 0 && plan.resources.get(i).is_some_and(|x| x.kind == ResKind::Image && !x.written) => {
+            ResSpec::Image { dim: ImageDim::D2 | ImageDim::D2Array, class, depth, .. } if i < 64 && (only2d | only2da) & (1 << i) != 0 && plan.resources.get(i).is_some_and(|x| x.kind == ResKind::Image && !x.written) => {
                 let dim = if only2da & (1 << i) != 0 { ImageDim::D2Array } else { ImageDim::D2 };
-                *r = ResSpec::Image { dim, class, depth };
+                *r = ResSpec::Image { dim, class, depth, order: 0 };
             }
             _ => {}
         }
@@ -4461,7 +4461,7 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
                     _ if !super::tune::cmp_emulate() => true,
                     _ => r < 64 && cmp & (1 << r) != 0,
                 };
-                ResSpec::Image { dim, class: guess_image_class(insts, plan, r), depth }
+                ResSpec::Image { dim, class: guess_image_class(insts, plan, r), depth, order: 0 }
             }
         })
         .collect();
@@ -5275,7 +5275,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 };
                 super::lodstats::note(&t.raw);
                 // `depth` is decided below for all images at once.
-                spec.resources.push(ResSpec::Image { dim, class: num_class(t.format), depth: true });
+                let order = if res.written { super::images::shader_order(t.format, t.dst_sel) } else { 0 };
+                spec.resources.push(ResSpec::Image { dim, class: num_class(t.format), depth: true, order });
                 resources.push(Resolved::Image(t));
             }
             ResKind::Sampler => {
@@ -5333,7 +5334,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     None if null => (table_dim(&insts, &plan, i), rdna::translate::NumClass::Float),
                     None => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
                 };
-                spec.resources.push(ResSpec::Image { dim, class, depth: false });
+                spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
             }
         }

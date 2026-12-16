@@ -368,6 +368,11 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         Ok(())
     };
     let mut ad = Addr { ins, next: 0 };
+    // The channel order the storage view does not apply (`ResSpec::Image::order`).
+    let order = match tr.spec.resources.get(ri) {
+        Some(ResSpec::Image { order, .. }) if storage => *order,
+        _ => 0,
+    };
     match name {
         "image_load" | "image_load_mip" => {
             let mut cs = Vec::new();
@@ -405,7 +410,8 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     }
                     e(tr.b.composite_construct(res_ty, None, cs))?
                 } else {
-                    e(tr.b.image_read(res_ty, None, img, coord, None, []))?
+                    let t = e(tr.b.image_read(res_ty, None, img, coord, None, []))?;
+                    load_order(tr, t, order, class, comp_ty, res_ty)?
                 }
             } else if matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
                 // (Single-sampled on the host: level 0 for sample 0.)
@@ -523,6 +529,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 let z = tr.b.constant_bit64(w64, 0);
                 e(tr.b.composite_construct(v4w, None, [x, z, z, z]))?
             } else {
+                let comps: Vec<Word> = store_sources(order).iter().map(|&k| comps[k]).collect();
                 e(tr.b.composite_construct(res_ty, None, comps))?
             };
             let mut act = tr.active()?;
@@ -745,4 +752,40 @@ pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> 
     let idx = tr.glsl2(u, GLOp::UMin, idx, max)?;
     tr.b.decorate(idx, Decoration::NonUniform, []);
     Ok(idx)
+}
+
+/// For each memory component, the stored component that goes there: the first one whose DST_SEL
+/// names it, as the hardware stores through a T#, else its own (`order` 0: all their own).
+fn store_sources(order: u16) -> [usize; 4] {
+    std::array::from_fn(|m| (0..4).find(|&k| (order >> (3 * k) & 7) as usize == 4 + m).unwrap_or(m))
+}
+
+/// A texel read through a storage view in memory's order, as the T#'s DST_SEL gives it.
+fn load_order(tr: &mut T, texel: Word, order: u16, class: NumClass, comp_ty: Word, res_ty: Word) -> R<Word> {
+    if order == 0 {
+        return Ok(texel);
+    }
+    let mut out = Vec::new();
+    for c in 0..4 {
+        let sel = order >> (3 * c) & 7;
+        out.push(match (sel, class) {
+            (4..=7, _) => e(tr.b.composite_extract(comp_ty, None, texel, [sel as u32 - 4]))?,
+            (_, NumClass::Float) => tr.f((sel == 1) as u32 as f32),
+            (_, NumClass::Sint) => tr.i((sel == 1) as i32),
+            (_, NumClass::Uint) => tr.u((sel == 1) as u32),
+        });
+    }
+    e(tr.b.composite_construct(res_ty, None, out))
+}
+
+#[cfg(test)]
+mod order_tests {
+    /// Stores through an alpha-only T# (000X) take the alpha, BGRA swaps, 0 keeps the order.
+    #[test]
+    fn stores_follow_the_channel_order() {
+        assert_eq!(super::store_sources(0), [0, 1, 2, 3]);
+        assert_eq!(super::store_sources(0x800), [3, 1, 2, 3]);
+        assert_eq!(super::store_sources(0xF2E), [2, 1, 0, 3]);
+        assert_eq!(super::store_sources(0xB24), [0, 3, 2, 3]);
+    }
 }

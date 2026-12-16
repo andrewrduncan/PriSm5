@@ -520,7 +520,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 } else {
                     dim
                 };
-                specs.push(ResSpec::Image { dim, class: super::num_class(t.format), depth: true });
+                let order = if r.written { super::super::images::shader_order(t.format, t.dst_sel) } else { 0 };
+                specs.push(ResSpec::Image { dim, class: super::num_class(t.format), depth: true, order });
                 resources.push(Resolved::Image(t));
             }
             ResKind::Sampler => {

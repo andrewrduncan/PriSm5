@@ -154,7 +154,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
                                 }
                                 *a = b.clone();
                             }
-                            (ResSpec::Image { dim: d1, class: c1, depth: z1 }, ResSpec::Image { dim: d2, class: c2, depth: z2 }) => {
+                            (ResSpec::Image { dim: d1, class: c1, depth: z1, .. }, ResSpec::Image { dim: d2, class: c2, depth: z2, .. }) => {
                                 let tag = if particle.contains(&h) { "particle" } else if engine.contains_key(&h) { "engine" } else { "other" };
                                 if d1 != d2 {
                                     *other_why.entry("an image's dimension").or_default() += 1;
@@ -237,7 +237,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
                     let mut u = norm(&g);
                     let set = |u: &mut rdna::translate::Spec, k: u8| {
                         for (a, b) in u.resources.iter_mut().zip(&actual.resources) {
-                            if let (ResSpec::Image { dim, depth, class }, ResSpec::Image { dim: d2, depth: z2, class: c2 }) = (a, b) {
+                            if let (ResSpec::Image { dim, depth, class, .. }, ResSpec::Image { dim: d2, depth: z2, class: c2, .. }) = (a, b) {
                                 match k {
                                     0 => *dim = *d2,
                                     1 => *depth = *z2,

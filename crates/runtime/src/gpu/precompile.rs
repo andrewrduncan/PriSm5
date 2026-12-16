@@ -1371,7 +1371,7 @@ fn format_line(code_hash: u64, s: &Seen) -> String {
             ResSpec::Buffer { format, dst_sel } => format!("b{format}/{dst_sel}"),
             ResSpec::Global => "g".into(),
             ResSpec::Sampler => "s".into(),
-            ResSpec::Image { dim, class, depth } => format!("i{}/{}/{}", DIMS.iter().position(|d| d == dim).unwrap_or(1), CLASSES.iter().position(|c| c == class).unwrap_or(0), *depth as u8),
+            ResSpec::Image { dim, class, depth, order } => image_token(dim, class, *depth, *order),
         })
         .collect();
     // (A final `B`: batched.)
@@ -1401,11 +1401,23 @@ fn parse(line: &str) -> Option<(u64, Seen)> {
             ("b", [f, d]) => ResSpec::Buffer { format: u8::try_from(*f).ok()?, dst_sel: u16::try_from(*d).ok()? },
             ("g", []) => ResSpec::Global,
             ("s", []) => ResSpec::Sampler,
-            ("i", [d, c, z]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0 },
+            ("i", [d, c, z]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: 0 },
+        ("i", [d, c, z, o]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: u16::try_from(*o).ok()? },
+            ("i", [d, c, z, o]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: u16::try_from(*o).ok()? },
             _ => return None,
         });
     }
     Some((h, Seen { rsrc2, local, wave64, resources, batched }))
+}
+
+/// An image's token: dimension, class and depth, then the channel order when it has one (tokens
+/// written before it existed read the same).
+fn image_token(dim: &ImageDim, class: &NumClass, depth: bool, order: u16) -> String {
+    let mut t = format!("i{}/{}/{}", DIMS.iter().position(|d| d == dim).unwrap_or(1), CLASSES.iter().position(|c| c == class).unwrap_or(0), depth as u8);
+    if order != 0 {
+        t.push_str(&format!("/{order}"));
+    }
+    t
 }
 
 fn res_tokens(res: &[ResSpec]) -> Vec<String> {
@@ -1414,7 +1426,7 @@ fn res_tokens(res: &[ResSpec]) -> Vec<String> {
             ResSpec::Buffer { format, dst_sel } => format!("b{format}/{dst_sel}"),
             ResSpec::Global => "g".into(),
             ResSpec::Sampler => "s".into(),
-            ResSpec::Image { dim, class, depth } => format!("i{}/{}/{}", DIMS.iter().position(|d| d == dim).unwrap_or(1), CLASSES.iter().position(|c| c == class).unwrap_or(0), *depth as u8),
+            ResSpec::Image { dim, class, depth, order } => image_token(dim, class, *depth, *order),
         })
         .collect()
 }
@@ -1426,7 +1438,7 @@ fn res_token(t: &str) -> Option<ResSpec> {
         ("b", [f, d]) => ResSpec::Buffer { format: u8::try_from(*f).ok()?, dst_sel: u16::try_from(*d).ok()? },
         ("g", []) => ResSpec::Global,
         ("s", []) => ResSpec::Sampler,
-        ("i", [d, c, z]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0 },
+        ("i", [d, c, z]) => ResSpec::Image { dim: *DIMS.get(*d as usize)?, class: *CLASSES.get(*c as usize)?, depth: *z != 0, order: 0 },
         _ => return None,
     })
 }
@@ -1727,11 +1739,11 @@ mod tests {
             local: [8, 8, 1],
             wave64: true,
             resources: vec![
-                ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Uint, depth: false },
+                ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Uint, depth: false, order: 0 },
                 ResSpec::Buffer { format: 20, dst_sel: 4 },
                 ResSpec::Global,
                 ResSpec::Sampler,
-                ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Float, depth: true },
+                ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Float, depth: true, order: 0 },
             ],
             batched: true,
         };
@@ -1775,7 +1787,7 @@ mod tests {
             early_tests: ps,
             early_ok: ps,
             lod_measure: ps,
-            resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Sampler],
+            resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }, ResSpec::Sampler],
             pos_xform: if ps { 0 } else { 5 },
         };
         let r = GfxRecipe {
