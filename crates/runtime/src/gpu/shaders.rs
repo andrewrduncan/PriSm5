@@ -791,7 +791,7 @@ impl<'a> Reader<'a> {
         /// The most records looked at for a draw.
         const RECORDS: u32 = 1024;
         let len = rdna::translate::IMAGE_TABLE_LEN as usize;
-        let n = l.reg.record().and_then(|w| self.eval(&w.records, user)).unwrap_or(0).min(RECORDS);
+        let n = l.reg.record().and_then(|w| Some(w.count(self.eval(&w.word1, user)?, self.eval(&w.records, user)?))).unwrap_or(0).min(RECORDS);
         let mut v: Vec<u32> = Vec::new();
         for record in 0..n {
             let Some(Some(at)) = l.place(32, &mut ExprReader { rd: self, user, record }) else { continue };
@@ -851,12 +851,10 @@ impl<'a> rdna::analysis::ExprEnv<'a> for ExprReader<'_, 'a, '_> {
     fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
         let Prov::Record(w) = p else { return self.rd.eval(p, self.user) };
         // (Past the last record a read gives 0.)
-        if self.record >= self.rd.eval(&w.records, self.user)? {
-            return Some(0);
-        }
-        let stride = self.rd.eval(&w.word1, self.user)? >> 16 & 0x3FFF;
+        let (word1, records) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?);
+        let Some(at) = w.place(self.record, word1, records) else { return Some(0) };
         let b = self.rd.ptr(&w.base, self.user)?;
-        self.rd.u32(b + stride as u64 * self.record as u64 + w.at as u64)
+        self.rd.u32(b + at)
     }
     fn load(&mut self, ptr: &'a Ptr, offset: u32) -> Option<u32> {
         let b = self.rd.ptr(ptr, self.user)?;

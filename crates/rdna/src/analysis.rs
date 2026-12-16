@@ -67,19 +67,48 @@ pub enum Prov {
     /// A dword the shader computes from dwords resolved at draw time (`Expr`):
     /// evaluated on the CPU when the draw is prepared.
     Expr(Box<Expr>),
-    /// A word of one of a buffer's records, which one only a lane knows (the instance a pixel
-    /// belongs to), read back to the scalar side. Every record's is a value it may have.
+    /// A word of one of a buffer's records, which one only the running program knows (the instance
+    /// a pixel belongs to, the turn of a loop over a list). Every record's is a value it may have.
     Record(Box<RecordWord>),
 }
 
 /// The dword at byte `at` of a record of a V#'s buffer: its address, and its dwords 1 (stride)
-/// and 2 (records).
+/// and 2 (records). Records lie `step` bytes apart, or (0) as far as the V#'s stride says.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RecordWord {
     pub base: Ptr,
     pub word1: Prov,
     pub records: Prov,
     pub at: u32,
+    pub step: u32,
+}
+
+impl RecordWord {
+    /// The byte the word of record `k` lies at behind `base`, None past the end of the buffer;
+    /// `word1` and `records`: their values.
+    pub fn place(&self, k: u32, word1: u32, records: u32) -> Option<u64> {
+        let stride = (word1 >> 16 & 0x3FFF) as u64;
+        let step = if self.step == 0 { stride } else { self.step as u64 };
+        let at = step * k as u64 + self.at as u64;
+        let within = if self.step == 0 { k < records } else { at + 4 <= records as u64 * stride.max(1) };
+        within.then_some(at)
+    }
+
+    /// The records a word of this buffer may be in; `word1` and `records`: their values.
+    pub fn count(&self, word1: u32, records: u32) -> u32 {
+        if self.step == 0 {
+            return records;
+        }
+        let size = records as u64 * ((word1 >> 16 & 0x3FFF) as u64).max(1);
+        size.saturating_sub(self.at as u64).div_ceil(self.step as u64).min(u32::MAX as u64) as u32
+    }
+
+    /// The words that either of two may be: the members of a vector picked by an index (a list
+    /// packed four to a constant).
+    fn either(&self, o: &RecordWord) -> Option<RecordWord> {
+        let one = self.base == o.base && self.word1 == o.word1 && self.records == o.records && self.step != 0 && o.step != 0;
+        one.then(|| RecordWord { at: self.at.min(o.at), step: gcd(gcd(self.step, o.step), self.at.abs_diff(o.at)), ..self.clone() })
+    }
 }
 
 /// Whether a value depends on a record only a lane knows.
@@ -1314,10 +1343,26 @@ fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
     let v: [Prov; 3] = std::array::from_fn(|k| st.get(ins.mem_srsrc() + k as u16));
     let base = buffer_base(&v)?;
     for k in 0..dwords {
-        let word = RecordWord { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: (ins.w0 & 0xFFF) + soffset + 4 * k };
+        let word = RecordWord { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: (ins.w0 & 0xFFF) + soffset + 4 * k, step: 0 };
         st.records.push((ins.vdst() + k as u16, Prov::Record(Box::new(word))));
     }
     None
+}
+
+/// A word an s_buffer_load read at an offset only the running program knows, as arithmetic takes
+/// it: one of the words from the load's immediate offset on, as far apart as the number its offset
+/// register is a multiple of (a loop over a list of texture indices in a constant buffer). Others
+/// stay as they are.
+fn list_word(plan: &Plan, p: Prov) -> Prov {
+    let Prov::Table(pc, k) = p else { return p };
+    let (Some(v), Some(&(at, None, multiple))) = (plan.table_loads.get(&pc), plan.table_offsets.get(&pc)) else { return p };
+    if v.len() != 4 {
+        return p;
+    }
+    let Some(base) = buffer_base(v) else { return p };
+    // (The hardware reads whole dwords.)
+    let step = if multiple >= 4 && multiple % 4 == 0 { multiple } else { 4 };
+    Prov::Record(Box::new(RecordWord { base, word1: v[1].clone(), records: v[2].clone(), at: (at & !3) + 4 * k as u32, step }))
 }
 
 /// What the result of a scalar instruction that scales or sums offsets is a multiple of (1:
@@ -1492,8 +1537,11 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
         }
         Enc::Sop2 => {
             let d = ins.sdst();
-            let a = src_operand(st, ins, ins.ssrc0());
-            let b = src_operand(st, ins, ins.ssrc1());
+            let mut a = src_operand(st, ins, ins.ssrc0());
+            let mut b = src_operand(st, ins, ins.ssrc1());
+            if st.follow && !writes_pair(name) {
+                (a, b) = (list_word(plan, a), list_word(plan, b));
+            }
             // (SCC after s_add_u32: the carry out of a + b, for an s_addc_u32 to follow.)
             if name == "s_add_u32" {
                 st.carry = as_expr(&a).zip(as_expr(&b));
@@ -1566,7 +1614,10 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 ("s_cselect_b32", _, _) if a == b && a != Prov::Unknown => a.clone(),
                 ("s_cselect_b32", _, _) => match (&scc, as_expr(&a), as_expr(&b)) {
                     (Some((c, x, k)), Some(t), Some(f)) => expr_prov(Expr::Select(*c, Box::new(x.clone()), *k, Box::new(t), Box::new(f))),
-                    _ => Prov::Unknown,
+                    _ => match (&a, &b) {
+                        (Prov::Record(x), Prov::Record(y)) => x.either(y).map_or(Prov::Unknown, |w| Prov::Record(Box::new(w))),
+                        _ => Prov::Unknown,
+                    },
                 },
                 _ => sop2_expr(name, &a, &b).map_or(Prov::Unknown, expr_prov),
             };
@@ -1990,7 +2041,7 @@ mod tests {
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
         let pick = &plan.table_picks[&plan.resources[r].table.unwrap()];
-        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 8 }));
+        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 8, step: 0 }));
         assert_eq!(pick.base, Ptr::Pair(4, 5, 0));
         assert_eq!(crate::translate::pick_info_offset(&plan, r), Some(crate::translate::lod_info_offset(&plan) + crate::translate::IMAGE_TABLE_LEN));
         // The index in material data that a load as wide as a T# reads, s_buffer_load_dwordx8
@@ -2007,6 +2058,30 @@ mod tests {
         other.insert(2, 0x7e10_0280); // v_mov_b32 v8, 0
         let plan = analyze(&crate::decode_program(&other).unwrap(), 8, 0);
         assert!(plan.table_picks.is_empty());
+    }
+
+    /// A loop over a list of texture indices in a constant buffer, packed four to a vector as a
+    /// compositor of views keeps them: the table's entries are those the list names.
+    #[test]
+    fn a_list_of_indices_picks_textures() {
+        // s12 the list's index: s_lshr_b32 s13, s12, 2; s_and_b32 s14, s12, 3; s_mul_i32 s13, s13, 16;
+        // s_cmp_eq_u32 s14, 1; s_buffer_load_dwordx4 s[16:19], s[0:3], s13 offset:0x10;
+        // s_cselect_b32 s13, s17, s16; s_cmp_eq_u32 s14, 2; s_cselect_b32 s13, s18, s13;
+        // s_lshl_b32 s13, s13, 5; s_buffer_load_dwordx8 s[20:27], s[4:7], s13; image_load; s_endpgm
+        let words = [
+            0x900d_820c, 0x870e_830c, 0x930d_900d, 0xbf06_810e, 0xf428_0400, 0x1a00_0010, 0x850d_1011, 0xbf06_820e, 0x850d_0d12, 0x8f0d_850d, 0xf42c_0502, 0x1a00_0000, 0xf000_0708, 0x0005_1e26,
+            0xbf81_0000,
+        ];
+        // (The index from a lane: v_readfirstlane_b32 s12, v0.)
+        let code: Vec<u32> = [0x7e18_0500].into_iter().chain(words).collect();
+        let plan = analyze(&crate::decode_program(&code).unwrap(), 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let pick = &plan.table_picks[&plan.resources.iter().find_map(|r| r.table).expect("a table")];
+        let word = RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x10, step: 4 };
+        assert_eq!(pick.reg.record(), Some(&word));
+        // Three vectors: the list is the last two's eight words.
+        assert_eq!(word.count(16 << 16, 3), 8);
+        assert_eq!((word.place(7, 16 << 16, 3), word.place(8, 16 << 16, 3)), (Some(0x2C), None));
     }
 
     /// A loop over a table of T#s, the T# used past a branch inside the loop: the load is at the
