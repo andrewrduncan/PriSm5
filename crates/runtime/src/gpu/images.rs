@@ -2372,6 +2372,114 @@ pub fn shader_order(format: u16, dst_sel: u16) -> u16 {
     }
 }
 
+/// Things with a span of memory, by address and size (a map per power of two): those a write covers
+/// are found without looking at the others near it. (One map by address, searched from the largest
+/// span below each write, cost Galactic Racer's graphics command processor 11 us a dispatch.)
+pub(super) struct SpanIndex<K> {
+    by_size: Vec<std::collections::BTreeMap<u64, Vec<(u64, K)>>>,
+}
+
+impl<K> Default for SpanIndex<K> {
+    fn default() -> Self {
+        Self { by_size: (0..64).map(|_| Default::default()).collect() }
+    }
+}
+
+impl<K: Copy + PartialEq> SpanIndex<K> {
+    pub fn is_empty(&self) -> bool {
+        self.by_size.iter().all(|m| m.is_empty())
+    }
+
+    /// Whether `k` was not there with this span.
+    pub fn insert(&mut self, base: u64, span: u64, k: K) -> bool {
+        let at = &mut self.by_size[span.max(1).ilog2() as usize];
+        if at.get(&base).is_some_and(|v| v.contains(&(span, k))) {
+            return false;
+        }
+        self.remove(base, &k);
+        self.by_size[span.max(1).ilog2() as usize].entry(base).or_default().push((span, k));
+        true
+    }
+
+    pub fn contains(&self, base: u64, k: &K) -> bool {
+        self.by_size.iter().any(|m| m.get(&base).is_some_and(|v| v.iter().any(|x| x.1 == *k)))
+    }
+
+    pub fn remove(&mut self, base: u64, k: &K) {
+        for m in &mut self.by_size {
+            if let Some(v) = m.get_mut(&base) {
+                v.retain(|x| x.1 != *k);
+                if v.is_empty() {
+                    m.remove(&base);
+                }
+            }
+        }
+    }
+
+    /// Those [b, b+n) covers whole, unless it is much larger (over twice the span and 64 KiB).
+    pub fn covered(&self, b: u64, n: u64, mut f: impl FnMut(K)) {
+        let end = b.saturating_add(n);
+        for (c, m) in self.by_size.iter().enumerate() {
+            // (Spans here are under 2 << c.)
+            if m.is_empty() || 1u64 << c > n || n > (4u64 << c.min(60)).saturating_add(64 << 10) {
+                continue;
+            }
+            for (&base, v) in m.range(b..end) {
+                for &(span, k) in v {
+                    if base.saturating_add(span) <= end && n <= (2 * span).saturating_add(64 << 10) {
+                        f(k);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod span_index_tests {
+    use super::SpanIndex;
+
+    #[test]
+    fn covered_as_by_a_look_at_each() {
+        let mut x = 7u64;
+        let mut rnd = |n: u64| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 33) % n
+        };
+        let mut index = SpanIndex::default();
+        let mut all: Vec<(u64, u64, u32)> = Vec::new();
+        for k in 0..400u32 {
+            let (base, span) = (rnd(4096) << 16, (rnd(1 << 10) + 1) << (8 + rnd(12)));
+            assert!(index.insert(base, span, k) && !index.insert(base, span, k));
+            all.push((base, span, k));
+        }
+        // One takes another span, some go.
+        let (base, _, k) = all[5];
+        assert!(index.insert(base, 12345, k));
+        all[5].1 = 12345;
+        for (base, _, k) in all.drain(..50).skip(10).collect::<Vec<_>>() {
+            assert!(index.contains(base, &k));
+            index.remove(base, &k);
+            assert!(!index.contains(base, &k));
+        }
+        for k in 0..10u32 {
+            for base in 0..4096u64 {
+                index.remove(base << 16, &k);
+            }
+        }
+        for _ in 0..2000 {
+            let (b, n) = (rnd(4096) << 16, rnd(1 << (9 + rnd(20))));
+            let end = b + n;
+            let mut want: Vec<u32> = all.iter().filter(|&&(a, s, _)| b <= a && a < end && a + s <= end && n <= 2 * s + (64 << 10)).map(|x| x.2).collect();
+            let mut got = Vec::new();
+            index.covered(b, n, |k| got.push(k));
+            want.sort_unstable();
+            got.sort_unstable();
+            assert_eq!(got, want, "{b:#x}+{n:#x}");
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageKey {
     pub base: u64,
@@ -3839,9 +3947,8 @@ pub struct Images {
     /// Counts storage-image bindings (write generations).
     write_seq: u64,
     /// GPU-owned images with a known guest span, by address (see
-    /// `note_overwrites`), the largest span, and how many are marked.
-    owned: std::collections::BTreeMap<u64, Vec<ImageKey>>,
-    max_span: u64,
+    /// `note_overwrites`), and how many are marked.
+    owned: SpanIndex<ImageKey>,
     pending_overwrites: usize,
     /// Images marked overwritten (with `pending_clears`' keys: the set
     /// `pending_hit` reads), and a count of changes to both (published at
@@ -3880,8 +3987,6 @@ pub struct Images {
     /// covered them: cleared (all zero) / uploaded.
     pub overwrite_clears: u64,
     pub overwrite_uploads: u64,
-    /// Images reported for buffer writes covering only part of them.
-    partial_seen: super::fx::Set<u64>,
     /// Zero images for unused image table entries, by view type.
     dummies: HashMap<hal::ViewDim, hal::ImageView>,
     /// Depth images grown (status line).
@@ -5654,7 +5759,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -8135,19 +8240,11 @@ impl Images {
         let mut over = Vec::new();
         if !self.owned.is_empty() {
             for &(b, n) in sized {
-                let end = b.saturating_add(n);
-                for (_, v) in self.owned.range(b.saturating_sub(self.max_span)..end) {
-                    for &k in v {
-                        let Some(img) = self.map.get(&k) else { continue };
-                        let span = img.span;
-                        if k.base + span <= b || !img.gpu_written {
-                            continue;
-                        }
-                        if b <= k.base && k.base + span <= end && n <= 2 * span + (64 << 10) && !over.contains(&k) {
-                            over.push(k);
-                        }
+                self.owned.covered(b, n, |k| {
+                    if self.map.get(&k).is_some_and(|i| i.gpu_written) && !over.contains(&k) {
+                        over.push(k);
                     }
-                }
+                });
             }
         }
         (clears, over)
@@ -8160,19 +8257,12 @@ impl Images {
         if len == 0 || self.owned.is_empty() {
             return out;
         }
-        let end = base.saturating_add(len);
-        for (_, v) in self.owned.range(base.saturating_sub(self.max_span)..end) {
-            for &k in v {
-                let Some(img) = self.map.get(&k) else { continue };
-                let span = img.span;
-                if !img.gpu_written || is_compressed(k.format) || self.planes.has_depth(&k) || !(base <= k.base && k.base + span <= end && len <= 2 * span + (64 << 10)) {
-                    continue;
-                }
-                if !out.iter().any(|x: &(ImageKey, hal::Image, hal::Format)| x.0 == k) {
-                    out.push((k, img.image, k.format));
-                }
+        self.owned.covered(base, len, |k| {
+            let Some(img) = self.map.get(&k) else { return };
+            if img.gpu_written && !is_compressed(k.format) && !self.planes.has_depth(&k) && !out.iter().any(|x: &(ImageKey, hal::Image, hal::Format)| x.0 == k) {
+                out.push((k, img.image, k.format));
             }
-        }
+        });
         out
     }
 
@@ -8640,11 +8730,8 @@ impl Images {
             return;
         }
         let span = img.span;
-        let v = self.owned.entry(k.base).or_default();
-        if !v.contains(&k) {
+        if self.owned.insert(k.base, span, k) {
             mark_note_pages(k.base, span);
-            v.push(k);
-            self.max_span = self.max_span.max(span);
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -8680,52 +8767,39 @@ impl Images {
         if writes.is_empty() || self.owned.is_empty() {
             return;
         }
-        let mut partial = Vec::new();
+        // (Covering an image, and not a much larger range that happens to contain it, a pool or
+        // heap binding: `SpanIndex::covered`.)
+        let mut keys = Vec::new();
         for &(b, n) in writes {
-            let end = b.saturating_add(n);
-            let keys: Vec<ImageKey> = self.owned.range(b.saturating_sub(self.max_span)..end).flat_map(|(_, v)| v.iter().copied()).collect();
-            for k in keys {
-                let Some(img) = self.map.get_mut(&k) else { continue };
+            keys.clear();
+            self.owned.covered(b, n, |k| keys.push(k));
+            for &k in &keys {
+                let Some(img) = self.map.get_mut(&k).filter(|i| i.gpu_written) else { continue };
                 let span = img.span;
-                if k.base + span <= b || !img.gpu_written {
-                    continue;
+                if traced_image(k.base) {
+                    trace_image_event(&k, format_args!("GPU buffer write {b:#x}+{n:#x} covers it (overwritten {})", img.overwritten));
                 }
-                // Covering it, and not a much larger range that happens to
-                // contain it (a pool or heap binding).
-                if b <= k.base && k.base + span <= end && n <= 2 * span + (64 << 10) {
-                    if traced_image(k.base) {
-                        trace_image_event(&k, format_args!("GPU buffer write {b:#x}+{n:#x} covers it (overwritten {})", img.overwritten));
-                    }
-                    // (Every binding of this range a marked one.)
-                    let is_marked = !marked.is_empty() && marked.iter().filter(|&&x| x == (b, n)).count() == writes.iter().filter(|&&x| x == (b, n)).count();
-                    if !img.overwritten {
-                        img.overwritten = true;
-                        self.overwritten_keys.insert(k);
-                        self.pending_change += 1;
-                        self.pending_overwrites += 1;
-                        let ww = is_marked.then(|| super::fe2::written_watch(k.base, span)).flatten();
-                        match ww {
-                            Some(w) => {
-                                self.marked_only.insert(k, w);
-                            }
-                            None => {
-                                self.marked_only.remove(&k);
-                            }
+                // (Every binding of this range a marked one.)
+                let is_marked = !marked.is_empty() && marked.iter().filter(|&&x| x == (b, n)).count() == writes.iter().filter(|&&x| x == (b, n)).count();
+                if !img.overwritten {
+                    img.overwritten = true;
+                    self.overwritten_keys.insert(k);
+                    self.pending_change += 1;
+                    self.pending_overwrites += 1;
+                    let ww = is_marked.then(|| super::fe2::written_watch(k.base, span)).flatten();
+                    match ww {
+                        Some(w) => {
+                            self.marked_only.insert(k, w);
                         }
-                    } else if !is_marked {
-                        self.marked_only.remove(&k);
+                        None => {
+                            self.marked_only.remove(&k);
+                        }
                     }
-                    OVERWRITE_BY.lock().insert(k.base, (b, n));
-                } else if self.partial_seen.len() < 64 && self.partial_seen.insert(k.base) {
-                    partial.push(format!(
-                        "GPU buffer write {b:#x}+{n:#x} covers part of GPU-owned image {:#x}+{span:#x} ({}x{}x{} {:?}): not applied",
-                        k.base, k.width, k.height, k.layers, k.format
-                    ));
+                } else if !is_marked {
+                    self.marked_only.remove(&k);
                 }
+                OVERWRITE_BY.lock().insert(k.base, (b, n));
             }
-        }
-        for m in partial {
-            crate::info!("images: {m}");
         }
     }
 
@@ -8808,12 +8882,11 @@ impl Images {
         if len == 0 || self.owned.is_empty() {
             return out;
         }
-        let end = base.saturating_add(len);
-        let keys: Vec<ImageKey> = self.owned.range(base.saturating_sub(self.max_span)..end).flat_map(|(_, v)| v.iter().copied()).collect();
+        let mut keys = Vec::new();
+        self.owned.covered(base, len, |k| keys.push(k));
         for k in keys {
             let Some(img) = self.map.get_mut(&k) else { continue };
-            let span = img.span;
-            if !img.gpu_written || is_compressed(k.format) || self.planes.has_depth(&k) || !(base <= k.base && k.base + span <= end && len <= 2 * span + (64 << 10)) {
+            if !img.gpu_written || is_compressed(k.format) || self.planes.has_depth(&k) {
                 continue;
             }
             if img.overwritten {
@@ -8984,7 +9057,7 @@ impl Images {
                     && !self.refreshing.contains_key(*k)
                     && !self.pending_clears.contains_key(*k)
                     && !self.meta_now.contains_key(*k)
-                    && !self.owned.get(&k.base).is_some_and(|v| v.contains(*k))
+                    && !self.owned.contains(k.base, k)
             })
             .map(|(k, _)| *k)
             .filter(|k| !self.stencil_of.values().any(|v| v == k) && !self.meta_of.values().any(|v| v.0 == *k))
@@ -9182,12 +9255,7 @@ impl Images {
             trace_image_event(k, format_args!("dropped"));
         }
         let img = self.map_remove(k)?;
-        if let Some(v) = self.owned.get_mut(&k.base) {
-            v.retain(|x| x != k);
-            if v.is_empty() {
-                self.owned.remove(&k.base);
-            }
-        }
+        self.owned.remove(k.base, k);
         self.overwritten_keys.remove(k);
         if img.overwritten {
             self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
