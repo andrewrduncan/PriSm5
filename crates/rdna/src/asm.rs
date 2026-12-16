@@ -181,6 +181,18 @@ impl Asm {
 
     /// SCRATCH access at the lane's byte address `vaddr` + `offset`, or `saddr` + `offset`
     /// when an SGPR is given (`vaddr` then unused).
+    /// GLC on the MUBUF instruction just written (an atomic returns the old value).
+    pub fn glc(&mut self) {
+        let n = self.w.len();
+        assert_eq!(self.w[n - 2] >> 26, 0x38, "asm: glc on another instruction than MUBUF");
+        self.w[n - 2] |= 1 << 14;
+    }
+
+    /// Words assembled on their own (a block whose length a branch needs).
+    pub fn raw(&mut self, words: &[u32]) {
+        self.w.extend_from_slice(words);
+    }
+
     pub fn scratch(&mut self, name: &str, vdst: u16, vaddr: u16, data: u16, saddr: Option<u16>, offset: i16) {
         let op = opcode(tables::SCRATCH, name) as u32;
         self.w.push(0xDC00_0000 | op << 18 | 1 << 14 | (offset as u32 & 0xFFF));

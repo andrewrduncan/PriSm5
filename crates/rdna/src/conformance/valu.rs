@@ -405,7 +405,7 @@ fn family(name: &str, grid: &[u32], ops: &[Op], int: bool) -> Case {
         }
     }
     a.end();
-    Case { name: format!("valu {name}"), wave64: true, code: a.words(), input, expect, slots }
+    Case { name: format!("valu {name}"), wave64: true, waves: 1, lds: 0, code: a.words(), input, expect, slots }
 }
 
 /// The generated VALU cases.

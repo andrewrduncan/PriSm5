@@ -859,6 +859,9 @@ impl std::hash::Hash for Spec {
         if self.lds_device {
             0x4C44_5356u32.hash(state);
         }
+        if self.wave_sg64 {
+            0x5347_3634u32.hash(state);
+        }
         if self.partial {
             0x5041_5254u32.hash(state);
         }
@@ -3951,7 +3954,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // A workgroup of several waves that needs whole masks: each wave one subgroup (of 64 lanes
     // for a wave64, of the 32 every compute program has for a wave32).
     // (A mesh stage's program opens by turning on its lanes: no mask read.)
-    let masked_waves = spec.stage == Stage::Compute && !spec.ngg_mesh && !lockstep && !one_wave && !exact_waves && needs_masks();
+    let masked_waves = spec.stage == Stage::Compute && !spec.ngg_mesh && !one_wave && !exact_waves && needs_masks();
     let masked_waves_why = if masked_waves { several_waves_refusal(spec, code, structured) } else { None };
     let several_waves = masked_waves && masked_waves_why.is_none();
     let lockstep = lockstep || several_waves;
@@ -7681,6 +7684,22 @@ pub(crate) mod tests {
         assert!(waves.sg_waves && waves.wave_masks && asks_wave_subgroups(&waves.spirv), "{:?}", waves.warnings);
         assert!(!waves.warnings.iter().any(|w| w.contains("several waves")), "{:?}", waves.warnings);
         assert_eq!(barrier_scopes(&waves.spirv), []);
+    }
+
+    /// A translation made for a device with subgroups of 64 is not another device's: the key of
+    /// the stored translations tells them apart.
+    #[test]
+    fn subgroups_of_64_key_apart() {
+        use std::hash::{Hash, Hasher};
+        let key = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let (a, mut b) = (cs_spec([64, 1, 1]), cs_spec([64, 1, 1]));
+        assert_eq!(key(&a), key(&b));
+        b.wave_sg64 = true;
+        assert_ne!(key(&a), key(&b));
     }
 
     /// The same for waves of 32 lanes, whose subgroups every compute program has: an election by

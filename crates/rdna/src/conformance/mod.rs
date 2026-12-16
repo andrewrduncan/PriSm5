@@ -1,7 +1,7 @@
 //! Conformance cases: small compute programs with inputs and the outputs the hardware gives.
 //!
-//! Each case runs one workgroup of one wave (32 or 64 lanes). User SGPRs s[0:3] hold the V# of the
-//! input buffer and s[4:7] the V# of the output buffer (raw dword buffers); v0 is the lane. The
+//! Each case runs one workgroup, of one wave (32 or 64 lanes) or of several. User SGPRs s[0:3] hold the V# of the
+//! input buffer and s[4:7] the V# of the output buffer (raw dword buffers); v0 is the thread. The
 //! output starts filled with `UNWRITTEN`. Outputs are laid out by slot: dword `slot * lanes + lane`.
 //!
 //! The expected outputs come from reference rules (each documented with what the hardware does),
@@ -33,6 +33,10 @@ pub const OUTPUT_BASE: u64 = 0x2_0000_0000;
 pub struct Case {
     pub name: String,
     pub wave64: bool,
+    /// Waves in the workgroup.
+    pub waves: u32,
+    /// LDS bytes.
+    pub lds: u32,
     pub code: Vec<u32>,
     pub input: Vec<u32>,
     /// The expected output buffer (its length is the output's).
@@ -64,9 +68,14 @@ impl Case {
         if self.wave64 { 64 } else { 32 }
     }
 
-    /// COMPUTE_PGM_RSRC2: 8 user SGPRs, lane ids in v0 only.
+    /// Threads of the workgroup.
+    pub fn threads(&self) -> u32 {
+        self.lanes() * self.waves
+    }
+
+    /// COMPUTE_PGM_RSRC2: 8 user SGPRs, lane ids in v0 only, LDS_SIZE in blocks of 512 bytes.
     pub fn rsrc2(&self) -> u32 {
-        8 << 1
+        8 << 1 | self.lds.div_ceil(512) << 15
     }
 
     /// The user data for buffers at `input` and `output`.
@@ -134,12 +143,12 @@ pub fn run_emu(case: &Case) -> Result<Vec<u32>, String> {
     let prog = crate::decode_program(&case.code).map_err(|e| e.0)?;
     let launch = Launch {
         wave64: case.wave64,
-        local_size: [case.lanes(), 1, 1],
+        local_size: [case.threads(), 1, 1],
         rsrc2: case.rsrc2(),
         user: case.user_data(INPUT_BASE, OUTPUT_BASE),
         group: [0; 3],
         threads: [0; 3],
-        lds_bytes: 0,
+        lds_bytes: case.lds,
         code_base: 0,
         float_mode: FLOAT_MODE,
         probe: None,
@@ -249,13 +258,18 @@ mod tests {
         for c in super::cases() {
             let code = crate::decode_program(&c.code).unwrap();
             let plan = crate::analysis::analyze(&code, 8, 0);
-            let mut spec = crate::translate::tests::cs_spec([c.lanes(), 1, 1]);
+            let mut spec = crate::translate::tests::cs_spec([c.threads(), 1, 1]);
+            spec.wave_sg64 = c.wave64;
             spec.user_sgprs = 8;
             spec.wave64 = c.wave64;
             spec.cs_rsrc2 = c.rsrc2();
             match crate::translate::translate(&code, &plan, &spec) {
                 Err(e) => failures.push(format!("{}: {e}", c.name)),
                 Ok(out) => {
+                    // (Each lane its own bit alone gives these cases wrong counts.)
+                    if c.waves > 1 && !out.sg_waves {
+                        failures.push(format!("{}: waves without whole masks: {:?}", c.name, out.warnings));
+                    }
                     if let Err(e) = crate::translate::tests::spirv_val(&out.spirv) {
                         failures.push(format!("{}: spirv-val: {e}", c.name));
                     }

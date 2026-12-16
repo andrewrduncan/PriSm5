@@ -68,7 +68,7 @@ fn swizzle(wave64: bool) -> Case {
             expect[k * lanes as usize + l as usize] = input[swizzle_source(off, l) as usize];
         }
     }
-    Case { name: if wave64 { "ds_swizzle wave64" } else { "ds_swizzle wave32" }.into(), wave64, code: a.words(), input, expect, slots: vec![] }
+    Case { name: if wave64 { "ds_swizzle wave64" } else { "ds_swizzle wave32" }.into(), wave64, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
 /// v_writelane_b32's lane select wraps at the wave's size (lane 37 of a wave32 is lane 5), and it
@@ -86,7 +86,7 @@ fn writelane() -> Case {
     let input: Vec<u32> = (0..lanes).collect();
     let mut expect = input.clone();
     expect[5] = 0x1234;
-    Case { name: "v_writelane wraps at the wave size".into(), wave64: false, code: a.words(), input, expect, slots: vec![] }
+    Case { name: "v_writelane wraps at the wave size".into(), wave64: false, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
 /// v_cmp_lg_f32 is an ordered compare: false when an operand is a NaN.
@@ -104,7 +104,7 @@ fn compare_lg() -> Case {
     let code = a.words();
     let input: Vec<u32> = (0..lanes).map(|l| vals[l as usize % vals.len()].to_bits()).collect();
     let expect = input.iter().map(|&x| (f32::from_bits(x) != 0.0 && !f32::from_bits(x).is_nan()) as u32).collect();
-    Case { name: "v_cmp_lg_f32 with NaNs".into(), wave64: false, code, input, expect, slots: vec![] }
+    Case { name: "v_cmp_lg_f32 with NaNs".into(), wave64: false, waves: 1, lds: 0, code, input, expect, slots: vec![] }
 }
 
 /// Formatted stores saturate integers to the component's width and store scaled formats as
@@ -141,7 +141,7 @@ fn formatted_store() -> Case {
             expect[k * lanes as usize + l] = UNWRITTEN & keep | c;
         }
     }
-    Case { name: "formatted stores saturate".into(), wave64: false, code: a.words(), input, expect, slots: vec![] }
+    Case { name: "formatted stores saturate".into(), wave64: false, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
 /// UNORM: clamp(x, 0, 1) * (2^w - 1), rounded to even; a NaN is 0.
@@ -177,7 +177,7 @@ pub(super) fn early_end() -> Case {
     let mut code = a.words();
     code[at] |= (tail - at - 1) as u32 & 0xFFFF;
     let input = vec![5; lanes as usize];
-    Case { name: "branch past an early s_endpgm".into(), wave64: false, code, input, expect: vec![2; lanes as usize], slots: vec![] }
+    Case { name: "branch past an early s_endpgm".into(), wave64: false, waves: 1, lds: 0, code, input, expect: vec![2; lanes as usize], slots: vec![] }
 }
 
 /// An inline float constant in packed f16 math: its f16 value in the low half, zero in the high
@@ -193,11 +193,13 @@ fn packed_constant() -> Case {
     a.end();
     let mut expect = vec![0x3C00_BC00; 32];
     expect.extend([0xBC00_BC00; 32]);
-    Case { name: "packed inline constant".into(), wave64: false, code: a.words(), input: vec![0x3C00_3C00; 32], expect, slots: Vec::new() }
+    Case { name: "packed inline constant".into(), wave64: false, waves: 1, lds: 0, code: a.words(), input: vec![0x3C00_3C00; 32], expect, slots: Vec::new() }
 }
 
 pub(super) fn all() -> Vec<Case> {
-    vec![swizzle(false), swizzle(true), writelane(), packed_constant(), compare_lg(), formatted_store(), early_end(), scratch()]
+    let mut v = vec![swizzle(false), swizzle(true), writelane(), packed_constant(), compare_lg(), formatted_store(), early_end(), scratch()];
+    v.extend([append_of_several_waves(false), append_of_several_waves(true), lds_between_waves(false), lds_between_waves(true)]);
+    v
 }
 
 /// SCRATCH memory is each lane's own: dwords, bytes and shorts (signed, D16 into either half)
@@ -251,5 +253,139 @@ fn scratch() -> Case {
         .iter()
         .map(|n| super::Slot { name: format!("scratch {n}"), int: true, ..Default::default() })
         .collect();
-    Case { name: "scratch memory per lane".into(), wave64: false, code: a.words(), input, expect, slots }
+    Case { name: "scratch memory per lane".into(), wave64: false, waves: 1, lds: 0, code: a.words(), input, expect, slots }
+}
+
+/// EXEC's operations for a wave's size: `s_<op>_b64` or `_b32`.
+fn mask_op(op: &str, wave64: bool) -> String {
+    format!("{op}_b{}", if wave64 { 64 } else { 32 })
+}
+
+/// v`dst` = this lane's rank among the lanes of the mask in s[`mask`].
+fn rank(a: &mut Asm, dst: u16, mask: u16, wave64: bool) {
+    a.vop3("v_mbcnt_lo_u32_b32", dst, &[S(mask), I(0)], Mods::default());
+    if wave64 {
+        a.vop3("v_mbcnt_hi_u32_b32", dst, &[S(mask + 1), V(dst)], Mods::default());
+    }
+}
+
+/// s[12..] = the lowest lane of the mask in s[8..], as `s & -s`.
+fn lowest_lane(a: &mut Asm, wave64: bool) {
+    a.sop2("s_sub_u32", 12, I(0), S(8));
+    if wave64 {
+        a.sop2("s_subb_u32", 13, I(0), S(9));
+    }
+    a.sop2(&mask_op("s_and", wave64), 12, S(12), S(8));
+}
+
+/// Four waves append their items (the nonzero inputs) to one list: each wave counts its items'
+/// mask, its lowest lane (`s & -s` of the saved, inverted mask of the others) adds the count with
+/// one atomic, and every item takes the old count plus its rank. Each item adds 1 to the dword
+/// at its place, so a place taken twice or left out shows. (An engine's free list of shadow
+/// pages, filled so, held garbage where every lane elected itself.)
+/// Slots 0..4: the list; 4..8: each lane's wave's count; then the list's count.
+fn append_of_several_waves(wave64: bool) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let threads = 4 * lanes;
+    let exec = crate::OP_EXEC_LO;
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vopc("v_cmp_eq_u32", I(0), 2);
+    a.sop1(&mask_op("s_not", wave64), 8, Code(crate::OP_VCC_LO));
+    lowest_lane(&mut a, wave64);
+    a.sop1(if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" }, 14, S(8));
+    a.vop1("v_mov_b32", 3, S(14));
+    a.vop1("v_mov_b32", 7, S(14));
+    a.vop1("v_mov_b32", 4, L(threads * 8));
+    a.sop1(&mask_op("s_mov", wave64), exec, S(12));
+    a.mubuf("buffer_atomic_add", 3, 4, 4, I(0), 0, true, false);
+    a.glc();
+    a.sopp("s_waitcnt", 0);
+    a.vop1("v_readfirstlane_b32", 15, V(3));
+    a.sop1(&mask_op("s_mov", wave64), exec, S(8));
+    rank(&mut a, 5, 8, wave64);
+    // (The count starts at UNWRITTEN.)
+    a.sop2("s_sub_u32", 15, S(15), L(UNWRITTEN));
+    a.vop2("v_add_u32", 5, S(15), 5);
+    a.vop2("v_lshlrev_b32", 5, I(2), 5);
+    a.vop1("v_mov_b32", 6, I(1));
+    a.mubuf("buffer_atomic_add", 6, 5, 4, I(0), 0, true, false);
+    a.sop1(&mask_op("s_mov", wave64), exec, I(-1));
+    store(&mut a, 7, 4, lanes);
+    a.end();
+    // (A different count in each wave.)
+    let input: Vec<u32> = (0..threads).map(|t| (t % (t / lanes + 2) == 0) as u32).collect();
+    let items: u32 = input.iter().sum();
+    let mut expect = vec![UNWRITTEN; threads as usize * 2 + 1];
+    expect[..items as usize].fill(UNWRITTEN + 1);
+    for t in 0..threads {
+        let w = (t / lanes * lanes) as usize;
+        expect[(threads + t) as usize] = input[w..w + lanes as usize].iter().sum();
+    }
+    expect[threads as usize * 2] = UNWRITTEN + items;
+    Case { name: format!("append of several waves, wave{lanes}"), wave64, waves: 4, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
+/// Four waves pass their counts through LDS: each wave's lowest item writes its count, after an
+/// s_barrier the first wave alone (a branch the others do not take) doubles the four counts in
+/// place and reads them back with no barrier of its own (a wave's lanes run in lockstep), and
+/// after a second s_barrier every lane reads its wave's. Also the upper half of each wave turned
+/// on by a constant mask. (A library's running sum over 256 values has these steps.)
+/// Slots 0..4: the doubled count; 4..8: 1 in the upper half; 8: the first wave's read back.
+fn lds_between_waves(wave64: bool) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let threads = 4 * lanes;
+    let exec = crate::OP_EXEC_LO;
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vopc("v_cmp_eq_u32", I(0), 2);
+    a.sop1(&mask_op("s_not", wave64), 8, Code(crate::OP_VCC_LO));
+    lowest_lane(&mut a, wave64);
+    a.sop1(if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" }, 14, S(8));
+    a.vop1("v_mov_b32", 3, S(14));
+    a.vop2("v_lshrrev_b32", 4, I(if wave64 { 6 } else { 5 }), 0);
+    a.vop2("v_lshlrev_b32", 4, I(2), 4); // the wave's LDS address
+    a.sop1(&mask_op("s_mov", wave64), exec, S(12));
+    a.ds("ds_write_b32", 0, 4, 3, 0, 0);
+    a.sop1(&mask_op("s_mov", wave64), exec, I(-1));
+    a.sopp("s_waitcnt", 0);
+    a.sopp("s_barrier", 0);
+    // The first wave.
+    let mut first = Asm::new();
+    first.vop2("v_and_b32", 8, I(3), 0);
+    first.vop2("v_lshlrev_b32", 8, I(2), 8); // lanes 0-3 (and by fours): the counts' addresses
+    first.vopc("v_cmp_gt_u32", I(4), 0);
+    first.sop1(&mask_op("s_mov", wave64), exec, Code(crate::OP_VCC_LO));
+    first.ds("ds_read_b32", 9, 8, 0, 0, 0);
+    first.sopp("s_waitcnt", 0);
+    first.vop2("v_add_u32", 9, V(9), 9);
+    first.ds("ds_write_b32", 0, 8, 9, 0, 0);
+    first.sop1(&mask_op("s_mov", wave64), exec, I(-1));
+    first.ds("ds_read_b32", 10, 8, 0, 0, 0);
+    first.sopp("s_waitcnt", 0);
+    store(&mut first, 10, 8, lanes);
+    let first = first.words();
+    a.vopc("v_cmp_gt_u32", L(lanes), 0);
+    a.sop1(&mask_op("s_mov", wave64), exec, Code(crate::OP_VCC_LO));
+    a.sopp("s_cbranch_execz", first.len() as u16);
+    a.raw(&first);
+    a.sop1(&mask_op("s_mov", wave64), exec, I(-1));
+    a.sopp("s_waitcnt", 0);
+    a.sopp("s_barrier", 0);
+    a.ds("ds_read_b32", 5, 4, 0, 0, 0);
+    a.sopp("s_waitcnt", 0);
+    store(&mut a, 5, 0, lanes);
+    let half = lanes / 2;
+    a.vop1("v_mov_b32", 6, I(0));
+    a.sop2(&mask_op("s_bfm", wave64), exec, I(half as i32), I(half as i32));
+    a.vop1("v_mov_b32", 6, I(1));
+    a.sop1(&mask_op("s_mov", wave64), exec, I(-1));
+    store(&mut a, 6, 4, lanes);
+    a.end();
+    let input: Vec<u32> = (0..threads).map(|t| (t % (t / lanes + 2) == 1) as u32).collect();
+    let count = |w: u32| input[(w * lanes) as usize..((w + 1) * lanes) as usize].iter().sum::<u32>();
+    let mut expect: Vec<u32> = (0..threads).map(|t| 2 * count(t / lanes)).collect();
+    expect.extend((0..threads).map(|t| (t % lanes >= half) as u32));
+    expect.extend((0..lanes).map(|l| 2 * count(l & 3)));
+    Case { name: format!("LDS between several waves, wave{lanes}"), wave64, waves: 4, lds: 512, code: a.words(), input, expect, slots: vec![] }
 }
