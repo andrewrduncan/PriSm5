@@ -17,6 +17,7 @@ pub mod analysis;
 pub mod asm;
 pub mod capture;
 pub mod conformance;
+pub mod coverage;
 pub mod emu;
 pub mod format;
 pub mod kernels;
@@ -147,6 +148,40 @@ fn names() -> &'static Vec<[Option<&'static str>; NAME_OPS]> {
     NAMES.get_or_init(|| ENCS.iter().map(|&enc| std::array::from_fn(|op| name_searched(enc, op as u16))).collect())
 }
 
+/// MIMG opcodes AMD's RDNA1 ISA document lists (data/gfx1013-isa.txt) that Mesa's tables and
+/// LLVM's gfx1013 target lack: packed and byte-granular loads / stores, half-precision gathers,
+/// 16-bit-derivative samples. Named so that programs holding them decode and are reported as
+/// unsupported rather than unknown.
+const MIMG_AMD_ONLY: tables::Table = &[
+    (0x42, "image_load_by2"),
+    (0x43, "image_load_by4"),
+    (0x4a, "image_load_mip_by2"),
+    (0x4b, "image_load_mip_by4"),
+    (0x52, "image_store_by2"),
+    (0x53, "image_store_by4"),
+    (0x5a, "image_store_mip_by2"),
+    (0x5b, "image_store_mip_by4"),
+    (0x61, "image_gather4h"),
+    (0x62, "image_gather4h_pck"),
+    (0x63, "image_gather8h_pck"),
+    (0x70, "image_load_pck2"),
+    (0x71, "image_load_pck4"),
+    (0x73, "image_load_mip_pck2"),
+    (0x74, "image_load_mip_pck4"),
+    (0x76, "image_store_pck2"),
+    (0x77, "image_store_pck4"),
+    (0x79, "image_store_mip_pck2"),
+    (0x7a, "image_store_mip_pck4"),
+    (0xe8, "image_sample_cd_g16"),
+    (0xe9, "image_sample_cd_cl_g16"),
+    (0xea, "image_sample_c_cd_g16"),
+    (0xeb, "image_sample_c_cd_cl_g16"),
+    (0xec, "image_sample_cd_o_g16"),
+    (0xed, "image_sample_cd_cl_o_g16"),
+    (0xee, "image_sample_c_cd_o_g16"),
+    (0xef, "image_sample_c_cd_cl_o_g16"),
+];
+
 /// An instruction's name (first alias) from the tables themselves.
 fn name_searched(enc: Enc, op: u16) -> Option<&'static str> {
     use tables::*;
@@ -166,7 +201,7 @@ fn name_searched(enc: Enc, op: u16) -> Option<&'static str> {
         Enc::Ds => lookup(DS, op),
         Enc::Mubuf => lookup(MUBUF, op),
         Enc::Mtbuf => lookup(MTBUF, op),
-        Enc::Mimg => lookup(MIMG, op),
+        Enc::Mimg => lookup(MIMG, op).or_else(|| lookup(MIMG_AMD_ONLY, op)),
         Enc::Exp => Some("exp"),
         Enc::Flat => lookup(FLAT, op),
         Enc::Global => lookup(GLOBAL, op),
@@ -470,6 +505,8 @@ pub fn vop3_name(op: u16) -> Option<&'static str> {
         0x000..=0x0FF => lookup(VOPC, op),
         0x100..=0x13F => lookup(VOP2, op - 0x100),
         0x180..=0x1FF => lookup(VOP1, op - 0x180),
+        // VINTRP's VOP3 forms (AMD's RDNA1 ISA; LLVM VOP3Interp gfx10).
+        0x200..=0x202 => lookup(VINTRP, op - 0x200),
         _ => None,
     }
 }

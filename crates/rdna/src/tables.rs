@@ -215,7 +215,7 @@ pub const SOPP: Table = &[
     (0x23, "s_waitcnt_depctr"),
     (0x24, "s_round_mode"),
     (0x25, "s_denorm_mode"),
-    (0x26, "s_ttracedata_imm"),
+    (0x28, "s_ttracedata_imm"),
 ];
 
 pub const SMEM: Table = &[
