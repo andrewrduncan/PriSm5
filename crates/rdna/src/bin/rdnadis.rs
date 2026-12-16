@@ -38,7 +38,7 @@ fn main() {
         let insts = rdna::decode_program(&code).expect("decode");
         let users: u16 = files.get(2).and_then(|x| x.parse().ok()).unwrap_or(32);
         let base: u16 = files.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
-        let plan = rdna::analysis::analyze_opts(&insts, users, base, gpu);
+        let plan = rdna::analysis::analyze_opts(&insts, users, base, gpu, false);
         for (i, r) in plan.resources.iter().enumerate() {
             println!("resource {i}: {:?} read {} written {}", r.kind, r.read, r.written);
             for (k, d) in r.dwords.iter().enumerate() {

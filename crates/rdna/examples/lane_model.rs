@@ -27,7 +27,7 @@ fn main() {
     translate::set_float64(true);
     println!("{} instructions; {:?} {:?} wave64 {} sg64 {}", code.len(), spec.stage, spec.cs_local_size, spec.wave64, spec.wave_sg64);
     println!("{}", translate::lockstep_census(&spec, &code));
-    let plan = rdna::analysis::analyze_opts(&code, spec.user_sgprs, spec.user_base, true);
+    let plan = rdna::analysis::analyze_opts(&code, spec.user_sgprs, spec.user_base, true, false);
     let out = translate::translate(&code, &plan, &spec).expect("translate");
     println!("lockstep {} wave masks {}", out.lockstep, out.wave_masks);
     for w in &out.warnings {

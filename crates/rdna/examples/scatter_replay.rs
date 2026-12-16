@@ -112,7 +112,7 @@ fn main() {
         "captured spec per_lane={} lane_votes={} wave64={} local={:?} gpu_loads={:#x}",
         spec.per_lane, spec.lane_votes, spec.wave64, spec.cs_local_size, spec.gpu_loads
     );
-    let plan = rdna::analysis::analyze_opts(&code, spec.user_sgprs, spec.user_base, spec.gpu_loads != 0);
+    let plan = rdna::analysis::analyze_opts(&code, spec.user_sgprs, spec.user_base, spec.gpu_loads != 0, false);
     let translated = translate::translate(&code, &plan, &spec).expect("translate actual shader");
     println!("SPIR-V store guards: {} bit-tested conditional ImageWrites", check_store_guards(&translated.spirv));
     std::fs::write(out.join("translated.spv"), translated.spirv.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).unwrap();

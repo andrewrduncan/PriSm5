@@ -394,7 +394,10 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
         return;
     }
     let hit = |a: u64, n: u64| a < c.0 + c.1 && c.0 < a + n;
-    let data = p.data_loads.iter().filter(|l| hit(l.addr, 4 * l.dwords as u64)).count();
+    let plan = &p.tr.plan;
+    let mut rd = Reader::new(p.addr);
+    let free = if gpu_lengths() { &plan.load_lengths } else { &plan.load_data };
+    let data = plan.loads.iter().zip(free).filter(|&(l, &free)| free && rd.ptr(&l.ptr, &p.user).is_some_and(|b| hit(b + l.offset as u64, 4 * l.dwords as u64))).count();
     // (The loads, data or not, that read it.)
     let loads = read_sources(p).iter().filter(|(_, a, n)| hit(*a, *n)).count();
     static WAITS: Mutex<std::collections::BTreeMap<u64, (u32, bool)>> = Mutex::new(std::collections::BTreeMap::new());
@@ -422,10 +425,20 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
 /// Salt of the plan keys (and so of the translation cache) of the program with code hash `code` for
 /// `gpu_data_loads`: the two kinds of plan translate to different programs.
 pub(crate) fn plan_mode(code: u64) -> u64 {
-    if gpu_data_loads(code) { GPU_LOADS_SALT } else { 0 }
+    if gpu_data_loads(code) { loads_salt() } else { 0 }
 }
 
-const GPU_LOADS_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
+/// (Another with `gpu_lengths`: other plans.)
+fn loads_salt() -> u64 {
+    if gpu_lengths() { 0xd6e8_feb8_6659_fd93 } else { 0x9e37_79b9_7f4a_7c15 }
+}
+
+/// Whether programs that read their data on the GPU also leave it the lengths of buffers earlier
+/// GPU work counted (`rdna::analysis::analyze_opts`). `DS_GPU_LENGTHS=0`: not.
+pub(crate) fn gpu_lengths() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GPU_LENGTHS").ok().as_deref() != Some("0"))
+}
 
 /// Whether `plan_key` was made with `plan_mode`'s salt: the plan made for it goes by its key (a
 /// program can be found waiting between the two).
@@ -435,7 +448,7 @@ fn salted(plan_key: u64, code: u64, user_sgprs: u16, user_base: u16) -> bool {
 
 /// The code hash in `k`, a plan key without its user-data bits: with or without the salt.
 pub(crate) fn unsalted(k: u64) -> u64 {
-    if gpu_data_loads(k ^ GPU_LOADS_SALT) { k ^ GPU_LOADS_SALT } else { k }
+    if gpu_data_loads(k ^ loads_salt()) { k ^ loads_salt() } else { k }
 }
 
 /// Whether the program found waiting (`note_data_wait`) is `code`: its specs then are not those of
@@ -4440,7 +4453,7 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
     }
     let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base)));
+    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
@@ -4483,7 +4496,7 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
         Some(p) => p,
         None => {
             let i = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-            let p = Arc::new(rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base)));
+            let p = Arc::new(rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
             PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
             insts = Some(i);
             p
@@ -4535,7 +4548,7 @@ pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(
     let plan = match cached {
         Some(p) => p,
         None => {
-            let p = Arc::new(rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base)));
+            let p = Arc::new(rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths()));
             PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
             p
         }
@@ -5271,7 +5284,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         Some(p) => p,
         None => {
             let t0 = std::time::Instant::now();
-            let p = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base)));
+            let p = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths()));
             let ms = t0.elapsed().as_millis();
             if ms >= 100 {
                 crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());
@@ -5816,7 +5829,7 @@ fn a_plan_goes_by_its_key() {
     let (code, users, base) = (0x1234_5678_9abc_def0u64, 16u16, 8u16);
     let key = code ^ (users as u64) << 48 ^ (base as u64) << 56;
     assert!(!salted(key, code, users, base));
-    assert!(salted(key ^ GPU_LOADS_SALT, code, users, base));
+    assert!(salted(key ^ loads_salt(), code, users, base));
     // (No program waits here: a hash comes back as it is.)
     assert_eq!(unsalted(code), code);
 }

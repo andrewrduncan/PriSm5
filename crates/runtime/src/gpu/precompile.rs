@@ -1180,7 +1180,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
             Some(k) => k,
             None => {
-                plans.push((user_sgprs, rdna::analysis::analyze_opts(&insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads(h))));
+                plans.push((user_sgprs, rdna::analysis::analyze_opts(&insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads(h), crate::gpu::shaders::gpu_lengths())));
                 plans.len() - 1
             }
         };
@@ -1215,7 +1215,7 @@ fn run_code(h: u64) {
             let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
                 Some(k) => k,
                 None => {
-                    plans.push((user_sgprs, rdna::analysis::analyze_opts(insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads(h))));
+                    plans.push((user_sgprs, rdna::analysis::analyze_opts(insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads(h), crate::gpu::shaders::gpu_lengths())));
                     plans.len() - 1
                 }
             };

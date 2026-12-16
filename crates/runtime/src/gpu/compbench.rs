@@ -111,7 +111,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
         let is_engine = engine.contains_key(&h);
         engine_learned += is_engine as u64;
         for spec in &specs {
-            let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false);
+            let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false, false);
             let guess = super::shaders::guess_compute_spec(0, &insts, &plan, h, spec.cs_rsrc2, spec.cs_local_size);
             let mut actual = spec.clone();
             actual.code_base = guess.code_base;
@@ -517,7 +517,7 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
             // (Its special translation modes noted first, as the title's load would.)
             super::shaders::note_program(&p.code, &insts, p.hash);
             let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
-            let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false);
+            let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false, false);
             let spec = super::shaders::guess_compute_spec(0, &insts, &plan, p.hash, rsrc2, local);
             // (Diagnosis, DS_CB_OBJ=<hex code hash,...>: the preparation's registers and spec.)
             if let Ok(list) = std::env::var("DS_CB_OBJ") {
@@ -1467,7 +1467,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         // keeps the formats the learned dispatches had instead of the
         // run-time decode, `FORMAT_RT`: what specializing them would save.)
         if let Ok(insts) = rdna::decode_program(code) {
-            let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false);
+            let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false, false);
             let learned = spec.resources.clone();
             super::shaders::key_learned(*h, &insts, &plan, &mut spec.resources);
             if std::env::var("DS_CB_FORMATS").ok().as_deref() == Some("1") {

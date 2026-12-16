@@ -520,6 +520,9 @@ pub struct Plan {
     /// shader by another route than the CPU reading them (the runtime copies
     /// them on the GPU when GPU work is still writing them).
     pub load_data: Vec<bool>,
+    /// Per entry of `loads`: data only but for buffers' NUM_RECORDS (`open_lengths`), so that the
+    /// program can do without the CPU reading it.
+    pub load_lengths: Vec<bool>,
     /// Per entry of `loads`, then per entry of `resources` (the pointer of
     /// its first dword when that is loaded from memory): the number of its
     /// pointer chain among the plan's structurally distinct `Ptr::Mem`
@@ -862,7 +865,7 @@ pub const DEFAULT_SAMPLER: [u32; 4] = [0, 0x00FF_F000, 0x0550_0000, 0];
 /// Runs the analysis. User-data dword `i` (of `user_sgprs`) is loaded into
 /// SGPR `user_base + i` (8 for merged/NGG shaders, 0 otherwise).
 pub fn analyze(code: &[Inst], user_sgprs: u16, user_base: u16) -> Plan {
-    analyze_opts(code, user_sgprs, user_base, false)
+    analyze_opts(code, user_sgprs, user_base, false, false)
 }
 
 /// `gpu_data_loads`: scalar loads whose results feed no descriptor and no
@@ -872,9 +875,14 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, user_base: u16) -> Plan {
 /// command is recorded. GPU work that writes such data shortly before (the
 /// title computes per-view constants on the GPU) then costs the command
 /// processor no wait for that work to complete.
-pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loads: bool) -> Plan {
+///
+/// A load that gives the NUM_RECORDS of buffers otherwise known counts as data with `gpu_lengths`:
+/// those become `Resource::open`.
+pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loads: bool, gpu_lengths: bool) -> Plan {
     let with_data = |mut p: Plan| {
         p.load_data = data_only_loads(&p);
+        let mut opened = p.clone();
+        p.load_lengths = if open_lengths(&mut opened) { data_only_loads(&opened) } else { p.load_data.clone() };
         table_extents(&mut p);
         p.number_chains();
         p
@@ -904,11 +912,15 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     if !gpu_data_loads || plan.loads.is_empty() {
         return with_data(plan);
     }
-    let data = data_only_loads(&plan);
+    let mut opened = plan.clone();
+    let lengths = gpu_lengths && open_lengths(&mut opened);
+    let data = data_only_loads(if lengths { &opened } else { &plan });
     let force: HashSet<u32> = plan.inst_load.iter().filter(|&(_, &k)| data[k]).map(|(&pc, _)| pc).collect();
     if force.is_empty() {
         return with_data(plan);
     }
+    // (A length loaded by the program is unknown to the analysis: thorough ones leave it open.)
+    let thorough = thorough || lengths;
     let p2 = run(code, user_sgprs, user_base, &force, thorough, follow);
     if p2.errors.len() > plan.errors.len() || thorough && unresolved(&p2) > unresolved(&plan) {
         return with_data(plan);
@@ -937,6 +949,24 @@ fn table_extents(plan: &mut Plan) {
             plan.resources[i].extent = Some(32 * k);
         }
     }
+}
+
+/// Leaves the NUM_RECORDS of `plan`'s buffers open that the program took from a load of their own
+/// (a count of records GPU work made) and put into a V# it built: base and format are no words of
+/// the same load. Whether there are any.
+fn open_lengths(plan: &mut Plan) -> bool {
+    let mut any = false;
+    for r in &mut plan.resources {
+        if r.kind != ResKind::Buffer || r.runtime || r.open || r.dwords.len() != 4 {
+            continue;
+        }
+        if matches!(r.dwords[2], Prov::Mem(..)) && matches!(r.dwords[3], Prov::Const(_)) && !matches!(r.dwords[0], Prov::Unknown | Prov::Table(..)) && !matches!(r.dwords[1], Prov::Unknown | Prov::Table(..)) {
+            r.dwords[2] = Prov::Const(0);
+            r.open = true;
+            any = true;
+        }
+    }
+    any
 }
 
 /// Which scalar loads only produce data: no dword they read is a descriptor
@@ -2131,14 +2161,14 @@ mod tests {
         let words = [0xf4080100, 0xfa000000, 0xf4000200, 0xfa000010, 0xbf8cc07f, 0xe0301000, 0x80010100, 0x7e040208, 0xbf810000];
         let code = crate::decode_program(&words).unwrap();
         assert_eq!(code[1].name(), Some("s_load_dword"));
-        let cpu = analyze_opts(&code, 2, 0, false);
+        let cpu = analyze_opts(&code, 2, 0, false, false);
         assert!(cpu.errors.is_empty(), "{:?}", cpu.errors);
         assert_eq!(cpu.loads.len(), 2);
         // The V# load feeds a descriptor, the dword load is data only.
         let v = cpu.loads.iter().position(|l| l.dwords == 4).unwrap();
         let d = cpu.loads.iter().position(|l| l.dwords == 1).unwrap();
         assert!(!cpu.load_data[v] && cpu.load_data[d]);
-        let gpu = analyze_opts(&code, 2, 0, true);
+        let gpu = analyze_opts(&code, 2, 0, true, false);
         assert!(gpu.errors.is_empty(), "{:?}", gpu.errors);
         assert_eq!(gpu.loads.len(), 1);
         assert_eq!(gpu.loads[0].dwords, 4);
@@ -2358,6 +2388,28 @@ mod tests {
         if let Prov::Expr(e) = &buf.dwords[3] {
             assert_eq!(e.eval(&mut env), None);
         }
+    }
+
+    /// A count GPU work made, loaded for the NUM_RECORDS of a V# built in the program: data to a
+    /// program that may leave the length open, a descriptor's word to any other.
+    #[test]
+    fn lengths_left_to_the_gpu() {
+        // s_load_dword s10, s[0:1], 0x10; s_mov_b32 s8, s2; s_mov_b32 s9, s3;
+        // s_mov_b32 s11, 0x16204; buffer_store_dword v0, v1, s[8:11], 0 idxen; s_endpgm
+        let words = [0xf400_0280, 0xfa00_0010, 0xbe88_0302, 0xbe89_0303, 0xbe8b_03ff, 0x16204, 0xe070_2000, 0x8002_0001, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let cpu = analyze_opts(&code, 4, 0, true, false);
+        assert_eq!((cpu.load_data.as_slice(), cpu.load_lengths.as_slice()), (&[false][..], &[true][..]));
+        assert!(cpu.resources.iter().all(|r| !r.open), "{:?}", cpu.resources);
+        let gpu = analyze_opts(&code, 4, 0, true, true);
+        assert!(gpu.loads.is_empty() && gpu.errors.is_empty(), "{:?} {:?}", gpu.loads, gpu.errors);
+        let r = gpu.resources.iter().find(|r| r.written).unwrap();
+        assert!(r.open && !r.runtime && r.dwords[..2] == [Prov::User(2), Prov::User(3)], "{r:?}");
+        // A V# loaded whole keeps its length.
+        let words = [0xf408_0200, 0xfa00_0000, 0xe070_2000, 0x8002_0001, 0xbf81_0000];
+        let plan = analyze_opts(&crate::decode_program(&words).unwrap(), 4, 0, true, true);
+        assert_eq!(plan.load_lengths, [false]);
+        assert!(plan.resources.iter().all(|r| !r.open), "{:?}", plan.resources);
     }
 
     /// Evaluation is total: shift counts, bitfield offsets and widths out of range are

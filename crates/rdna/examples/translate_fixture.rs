@@ -16,7 +16,7 @@ fn main() {
     let code = rdna::decode_program(&words).unwrap();
     let spec = Spec::from_words(std::fs::read_to_string(&args[1]).unwrap().trim()).unwrap();
     println!("program={:016x} spec={:016x} translator={}", hash(&words), hash(&spec), rdna::SOURCE_HASH);
-    let plan = rdna::analysis::analyze_opts(&code,spec.user_sgprs,spec.user_base,spec.stage==translate::Stage::Vertex);
+    let plan = rdna::analysis::analyze_opts(&code,spec.user_sgprs,spec.user_base,spec.stage==translate::Stage::Vertex, false);
     let result = translate::translate(&code,&plan,&spec).unwrap();
     for w in &result.warnings { eprintln!("{w}"); }
     std::fs::write(&args[2],result.spirv.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>()).unwrap();
