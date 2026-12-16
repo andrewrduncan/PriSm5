@@ -507,7 +507,7 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw(t)) {
             let _ = std::fs::write(dir.join(format!("{name}_{w}x{h}x{texel}.raw")), raw);
         }
-        for l in (1..=t.last_level).filter(|_| matches!(t.format, 5 | 11 | 20)) {
+        for l in (1..=t.last_level).filter(|_| matches!(t.format, 5 | 11 | 20 | 36 | 71)) {
             if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw_level(t, l)) {
                 let _ = std::fs::write(dir.join(format!("{name}_m{l}_{w}x{h}x{texel}.raw")), raw);
             }
