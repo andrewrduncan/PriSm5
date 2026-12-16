@@ -3069,6 +3069,7 @@ impl Exec {
 
     fn draw_inner(&mut self, cp: &Cp, a: &DrawArgs, fg_hudless: bool) -> Result<bool, String> {
         self.fe2_min_want = u32::MAX;
+        let mut read_from = super::done_seq();
         let delta_at = self.delta.at.take();
         if a.count == 0 || a.instances == 0 {
             #[cfg(unix)]
@@ -3368,21 +3369,27 @@ impl Exec {
             ps = Some(p);
         }
         self.sync_readers = [vs.addr, ps.as_ref().map_or(0, |p| p.addr)];
-        // Each stage's reads in place (no combined copy per draw).
-        let waited = self.sync_for_stage(&vs.reads, SYNC_DRAW_READS) | ps.as_ref().is_some_and(|p| self.sync_for_stage(&p.reads, SYNC_DRAW_READS));
-        if self.stopped {
-            return Err(super::STOPPED.into());
-        }
-        if waited {
-            if let Some(c) = self.sync_culprit.take() {
-                let mut st: Vec<&Prepared> = vec![&vs];
-                if let Some(p) = &ps {
-                    st.push(p);
-                }
-                super::explain_wait(&self.name, c, &st);
+        // (Again after a new preparation: pointers it found changed lead to other reads.)
+        for _ in 0..super::SYNC_ROUNDS {
+            // Each stage's reads in place (no combined copy per draw).
+            let waited = self.sync_for_stage(&vs.reads, SYNC_DRAW_READS) | ps.as_ref().is_some_and(|p| self.sync_for_stage(&p.reads, SYNC_DRAW_READS));
+            if self.stopped {
+                return Err(super::STOPPED.into());
             }
-            let same = shaders::words_unchanged(&vs) && ps.as_ref().is_none_or(shaders::words_unchanged);
-            super::READ_WAIT_WORDS[if same { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+            if waited {
+                if let Some(c) = self.sync_culprit.take() {
+                    let mut st: Vec<&Prepared> = vec![&vs];
+                    if let Some(p) = &ps {
+                        st.push(p);
+                    }
+                    super::explain_wait(&self.name, c, &st);
+                }
+                let same = shaders::words_unchanged(&vs) && ps.as_ref().is_none_or(shaders::words_unchanged);
+                super::READ_WAIT_WORDS[if same { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+            } else if !super::read_early(read_from, &vs) && !ps.as_ref().is_some_and(|p| super::read_early(read_from, p)) {
+                break;
+            }
+            read_from = super::done_seq();
             vs = prep_vs(cp)?;
             ps = match ps_addr {
                 0 => None,

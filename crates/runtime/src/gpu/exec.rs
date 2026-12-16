@@ -219,6 +219,31 @@ pub(super) fn note_vk(k: usize) {
     }
 }
 
+/// Preparations a batch completed during, though nothing was left to wait for: [looked at again,
+/// of them with words from before its writes] (`read_early`).
+pub(super) static READ_EARLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Times a command is prepared and its reads synced before it is taken as it is.
+pub(super) const SYNC_ROUNDS: usize = 8;
+
+/// Whether preparation `p` read words that a batch completed since was still to write. A stage
+/// is prepared first and the writes pending over what it read are looked for after: a batch that
+/// completed in between left old words and no write to wait for. `before`: `done_seq` from before
+/// the preparation (a batch's effects are in memory before it moves). Star Wars Galactic Racer's
+/// ray tracing builder read its argument block so in one load of three (the memory held the
+/// indices sorted there before): pointers were taken from them, and once a pass ran until the
+/// kernel reset the GPU (2026-12-16).
+pub(super) fn read_early(before: u64, p: &Prepared) -> bool {
+    if done_seq() == before {
+        return false;
+    }
+    READ_EARLY[0].fetch_add(1, Ordering::Relaxed);
+    let early = !shaders::words_unchanged(p);
+    if early {
+        READ_EARLY[1].fetch_add(1, Ordering::Relaxed);
+    }
+    early
+}
+
 /// Waits for a stage's shader reads (GPU work was writing what the
 /// preparation read): [draws whose words were the same after the wait,
 /// changed; dispatches same, changed]. Same: preparing with the earlier
@@ -12919,11 +12944,13 @@ pub fn shader_profile() -> String {
         ));
         let w: Vec<u64> = READ_WAIT_WORDS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         s.push_str(&format!(
-            "    shader-read waits whose words were unchanged after the wait: draws {} of {}, dispatches {} of {}\n",
+            "    shader-read waits whose words were unchanged after the wait: draws {} of {}, dispatches {} of {}; preparations a batch completed during: {}, {} had read words from before it and were made again\n",
             w[0],
             w[0] + w[1],
             w[2],
-            w[2] + w[3]
+            w[2] + w[3],
+            READ_EARLY[0].load(Ordering::Relaxed),
+            READ_EARLY[1].load(Ordering::Relaxed)
         ));
     }
     if let Some(w) = SUBMIT_WHY.lock().as_ref() {
@@ -23027,6 +23054,7 @@ impl Exec {
             return refuse(23);
         }
         let t0 = tsc();
+        let read_from = done_seq();
         self.join_ts[1] = t0;
         let user: [u32; 16] = std::array::from_fn(|i| cp.reg(Space::Sh, 0x240 + i as u32));
         j.proto.sgpr_data.clear();
@@ -23074,7 +23102,8 @@ impl Exec {
         if self.stopped {
             return Err(STOPPED.into());
         }
-        if waited {
+        // (Or a batch completed while they were read, `read_early`.)
+        if waited || done_seq() != read_from {
             return refuse(25);
         }
         let t1 = tsc();
@@ -23501,6 +23530,7 @@ impl Exec {
         // total always (slow dispatches are reported).
         let t_start = super::record_opts::Timer::start();
         self.fe2_min_want = u32::MAX;
+        let mut read_from = done_seq();
         let t0 = profiling().then(std::time::Instant::now);
         let since = |t0: Option<std::time::Instant>| t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         // No groups (direct, or arguments the CPU read): nothing runs, so
@@ -23803,14 +23833,20 @@ impl Exec {
         }
         lap.mark(0);
         self.sync_readers = [p.addr, 0];
-        if self.sync_for_stage(&p.reads, SYNC_CS_READS) {
-            if self.stopped {
-                return Err(STOPPED.into());
+        // (Again after a new preparation: pointers it found changed lead to other reads.)
+        for _ in 0..SYNC_ROUNDS {
+            if self.sync_for_stage(&p.reads, SYNC_CS_READS) {
+                if self.stopped {
+                    return Err(STOPPED.into());
+                }
+                if let Some(c) = self.sync_culprit.take() {
+                    explain_wait(&self.name, c, &[&p]);
+                }
+                READ_WAIT_WORDS[if shaders::words_unchanged(&p) { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            } else if !read_early(read_from, &p) {
+                break;
             }
-            if let Some(c) = self.sync_culprit.take() {
-                explain_wait(&self.name, c, &[&p]);
-            }
-            READ_WAIT_WORDS[if shaders::words_unchanged(&p) { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            read_from = done_seq();
             p = match lod_measure {
                 true => shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64))?,
                 false => shaders::prepare_compute(cp, wave64)?,
