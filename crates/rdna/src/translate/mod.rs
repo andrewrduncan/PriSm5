@@ -616,9 +616,10 @@ pub const PT_IN_MIRROR: u64 = 1;
 pub const PT_KNOWN: u64 = 2;
 /// The entry's bits that are no address.
 pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN;
-/// The regions reads are reported by: 2 MiB each, a u32 per region from [`PT_REGIONS`] bytes into
-/// the feedback words.
-pub const PT_REGION_SHIFT: u32 = 21;
+/// The regions reads are reported by: 256 KiB each, a u32 per region from [`PT_REGIONS`] bytes into
+/// the feedback words. (64 pages, what front end 2 checks for CPU writes at a time: every page of a
+/// region read once is checked before each such command from then on.)
+pub const PT_REGION_SHIFT: u32 = 18;
 pub const PT_REGIONS: u64 = 64;
 /// Byte offset, from the table's address, of the directory of the guest addresses outside
 /// [PT_BASE, PT_END): per 2 MiB below `PT_SPACE` a u64, the device address of a leaf (512
