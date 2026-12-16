@@ -2296,6 +2296,7 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
                         // and pointed at pages there meanwhile.)
                         if pool {
                             super::dmempool::repoint(x, n - x, true, None);
+                            super::pagetable::unmap_outside(x, n - x);
                         } else {
                             super::pagetable::unmap(x, n - x);
                         }

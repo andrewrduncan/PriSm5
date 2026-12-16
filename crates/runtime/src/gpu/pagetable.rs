@@ -2,7 +2,8 @@
 //! item passes"; `rdna::translate::Spec::gpu_loads`, `gpu_res`): per 4 KiB
 //! guest page of [PT_BASE, PT_END) a u64, the device address where the
 //! page's contents are for the GPU, 0 where the table maps nothing (shaders
-//! read 0 there). The entries are the import windows of guest memory
+//! read 0 there). Addresses outside that span go through a directory of 2 MiB blocks
+//! (`PT_DIR`) to leaves made as memory there is first mapped. The entries are the import windows of guest memory
 //! (`exec::import_span`): mapped when a window is imported, cleared when it
 //! is dropped after a remap.
 //!
@@ -21,13 +22,18 @@
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
-use rdna::translate::{PT_BASE, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_REGIONS, PT_REGION_SHIFT};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
 const PAGES: u64 = (PT_END - PT_BASE) >> PT_PAGE_SHIFT;
-/// The table's size (8 bytes per page), then the feedback words' address.
-pub const BYTES: u64 = PAGES * 8 + 256;
+/// The table's size (8 bytes per page), then the feedback words' address, then the directory.
+pub const BYTES: u64 = PT_DIR + (PT_SPACE >> PT_DIR_SHIFT) * 8;
+const _: () = assert!(PT_DIR == PAGES * 8 + 256);
+/// Entries of a leaf (4 KiB).
+const LEAF: u64 = 1 << (PT_DIR_SHIFT - PT_PAGE_SHIFT);
+/// Leaves made at a time (4 MiB, mapping 2 GiB of guest memory).
+const POOL_LEAVES: u64 = 1024;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
@@ -57,7 +63,7 @@ pub fn note_regions() {
             let first = r as u64 * REGION_PAGES;
             let mut p = PENDING.lock();
             w.fetch_or(1 << b, Ordering::Relaxed);
-            p.push((first, REGION_PAGES, KNOWN_ON));
+            p.push(Run::table(first, REGION_PAGES, KNOWN_ON));
             for (&at, m) in MIRRORED.lock().range_mut(..=first) {
                 if at + 64 * m.bits.len() as u64 > first {
                     m.seen = None;
@@ -80,9 +86,102 @@ unsafe impl Sync for Table {}
 /// The table, once made (None: device addresses unavailable or it failed).
 static TABLE: std::sync::OnceLock<Option<Table>> = std::sync::OnceLock::new();
 
-/// Updates not copied into the table yet: (first page, pages, device
-/// address of the first page or 0 to clear), in order.
-static PENDING: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+/// An update: `n` entries from entry `first` of buffer `buf` on.
+#[derive(Clone, Copy)]
+struct Run {
+    /// 0: the table (and its directory); k: the leaves' buffer k - 1.
+    buf: u32,
+    first: u64,
+    n: u64,
+    /// Device address of the first page, or 0 to clear.
+    dev: u64,
+}
+
+impl Run {
+    fn table(first: u64, n: u64, dev: u64) -> Run {
+        Run { buf: 0, first, n, dev }
+    }
+}
+
+/// Updates not copied into the table yet, in order.
+static PENDING: Mutex<Vec<Run>> = Mutex::new(Vec::new());
+
+/// The leaves of the guest addresses outside the table's span.
+#[derive(Default)]
+struct Leaves {
+    /// Their buffers and device addresses.
+    pools: Vec<(hal::Buffer, u64)>,
+    /// Per 2 MiB block that has one, its leaf's number.
+    of: std::collections::HashMap<u64, u64>,
+    failed: bool,
+}
+
+static LEAVES: std::sync::LazyLock<Mutex<Leaves>> = std::sync::LazyLock::new(Default::default);
+
+/// The parts of guest [guest, guest+len) outside the table's span, by 2 MiB block: (block, its
+/// first page, pages, the part's start).
+fn blocks(guest: u64, len: u64) -> Vec<(u64, u64, u64, u64)> {
+    let end = guest.saturating_add(len).min(PT_SPACE);
+    let mut v = Vec::new();
+    for (lo, hi) in [(guest, end.min(PT_BASE)), (guest.max(PT_END), end)] {
+        let mut a = lo & !(PAGE - 1);
+        while a < hi {
+            let block = a >> PT_DIR_SHIFT;
+            let to = ((block + 1) << PT_DIR_SHIFT).min(hi).next_multiple_of(PAGE);
+            // (Block 0 stays without a leaf, `PT_DIR`.)
+            if block != 0 {
+                v.push((block, (a >> PT_PAGE_SHIFT) % LEAF, (to - a) >> PT_PAGE_SHIFT, a));
+            }
+            a = to;
+        }
+    }
+    v
+}
+
+/// Updates for the parts of [guest, guest+len) outside the table's span, its first byte at
+/// device address `dev` (0: cleared); returns the pages they cover.
+fn push_outside(guest: u64, len: u64, dev: u64) -> u64 {
+    let parts = blocks(guest, len);
+    if parts.is_empty() {
+        return 0;
+    }
+    let mut l = LEAVES.lock();
+    let mut runs = Vec::with_capacity(parts.len());
+    let mut pages = 0;
+    for (block, first, n, at) in parts {
+        let leaf = match l.of.get(&block) {
+            Some(&x) => x,
+            None if dev == 0 => continue,
+            None => {
+                let x = l.of.len() as u64;
+                if x == l.pools.len() as u64 * POOL_LEAVES {
+                    if l.failed {
+                        continue;
+                    }
+                    match hal::device_buffer_addressed(POOL_LEAVES * LEAF * 8, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC) {
+                        Ok((b, _mem, va)) => l.pools.push((b, va)),
+                        Err(e) => {
+                            crate::warn!("gpu: guest page table leaves: {e}");
+                            l.failed = true;
+                            continue;
+                        }
+                    }
+                }
+                l.of.insert(block, x);
+                // Its entries cleared, then the directory's entry.
+                let (pool, k) = (x / POOL_LEAVES, x % POOL_LEAVES);
+                runs.push(Run { buf: pool as u32 + 1, first: k * LEAF, n: LEAF, dev: 0 });
+                runs.push(Run::table(PT_DIR / 8 + block, 1, l.pools[pool as usize].1 + k * LEAF * 8));
+                x
+            }
+        };
+        let d = if dev == 0 { 0 } else { dev.wrapping_add(at.wrapping_sub(guest)) };
+        runs.push(Run { buf: (leaf / POOL_LEAVES) as u32 + 1, first: leaf % POOL_LEAVES * LEAF + first, n, dev: d });
+        pages += n;
+    }
+    PENDING.lock().extend(runs);
+    pages
+}
 
 /// Update submissions still running: (command buffer, fence, staging
 /// buffer, its memory), freed once their fence signalled.
@@ -192,11 +291,12 @@ pub fn map(guest: u64, len: u64, dev: u64) {
     if !made() || dev == 0 {
         return;
     }
+    STATS[0].fetch_add(push_outside(guest, len, dev), Ordering::Relaxed);
     let Some((first, n, lo)) = pages(guest, len) else { return };
     // The device address of page `lo` (import windows start on a page).
     let d = dev.wrapping_add(lo.wrapping_sub(guest));
     let mut p = PENDING.lock();
-    p.push((first, n, d));
+    p.push(Run::table(first, n, d));
     not_mirrored(first, n);
     drop(p);
     STATS[0].fetch_add(n, Ordering::Relaxed);
@@ -207,13 +307,22 @@ pub fn unmap(guest: u64, len: u64) {
     if !made() {
         return;
     }
+    STATS[1].fetch_add(push_outside(guest, len, 0), Ordering::Relaxed);
     let Some((first, n, _)) = pages(guest, len) else { return };
     let mut p = PENDING.lock();
-    p.push((first, n, 0));
+    p.push(Run::table(first, n, 0));
     not_mirrored(first, n);
     super::dmempool::note(first, n, false);
     drop(p);
     STATS[1].fetch_add(n, Ordering::Relaxed);
+}
+
+/// `unmap` for the parts of the range outside the table's span (`dmempool`, which points pages
+/// at direct memory inside the span only).
+pub(super) fn unmap_outside(guest: u64, len: u64) {
+    if made() {
+        STATS[1].fetch_add(push_outside(guest, len, 0), Ordering::Relaxed);
+    }
 }
 
 /// Clears guest [guest, guest+len) and maps `maps` (guest, bytes, device
@@ -226,7 +335,7 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     let mut p = PENDING.lock();
     if len > 0 {
         if let Some((first, n, _)) = pages(guest, len) {
-            p.push((first, n, 0));
+            p.push(Run::table(first, n, 0));
             not_mirrored(first, n);
             super::dmempool::note(first, n, false);
             STATS[1].fetch_add(n, Ordering::Relaxed);
@@ -234,7 +343,7 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     }
     for &(g, l, dev) in maps {
         if let Some((first, n, lo)) = pages(g, l) {
-            p.push((first, n, dev.wrapping_add(lo.wrapping_sub(g))));
+            p.push(Run::table(first, n, dev.wrapping_add(lo.wrapping_sub(g))));
             not_mirrored(first, n);
             super::dmempool::note(first, n, true);
             STATS[0].fetch_add(n, Ordering::Relaxed);
@@ -366,7 +475,7 @@ fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS])]) 
             }
         }
     }
-    p.extend(runs.iter().map(|&(first, n, on)| (first, n, if on { FLAG_ON } else { FLAG_OFF })));
+    p.extend(runs.iter().map(|&(first, n, on)| Run::table(first, n, if on { FLAG_ON } else { FLAG_OFF })));
     drop(m);
     drop(p);
     MIRROR_STATS[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
@@ -413,7 +522,7 @@ pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
         }
         !done
     });
-    let total: u64 = runs.iter().map(|r| r.1).sum();
+    let total: u64 = runs.iter().map(|r| r.n).sum();
     let bytes = (total * 8).max(8);
     let (staging, mem, ptr) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_SRC)?;
     let mut entries = ENTRIES.lock();
@@ -424,11 +533,18 @@ pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
     let mut at = 0u64;
     unsafe {
         let words = ptr as *mut u64;
-        for &(first, n, dev) in &runs {
-            let now = &mut entries[first as usize..(first + n) as usize];
-            apply(now, first, dev);
-            std::ptr::copy_nonoverlapping(now.as_ptr(), words.add(at as usize), n as usize);
-            regions.push(hal::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 });
+        for &Run { buf, first, n, dev } in &runs {
+            if buf == 0 && first < PAGES {
+                let now = &mut entries[first as usize..(first + n) as usize];
+                apply(now, first, dev);
+                std::ptr::copy_nonoverlapping(now.as_ptr(), words.add(at as usize), n as usize);
+            } else {
+                // (The directory, or a leaf: no flags, so no copy of them is kept.)
+                for k in 0..n {
+                    words.add((at + k) as usize).write(if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS });
+                }
+            }
+            regions.push((buf, hal::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 }));
             at += n;
         }
     }
@@ -443,16 +559,18 @@ pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
         // still be on its way into the mirror.)
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-        let mut done: Vec<(u64, u64)> = Vec::new();
-        for r in &regions {
+        let pools: Vec<hal::Buffer> = LEAVES.lock().pools.iter().map(|p| p.0).collect();
+        let mut done: Vec<(u32, u64, u64)> = Vec::new();
+        for (buf, r) in &regions {
             let (a, b) = (r.dst_offset, r.dst_offset + r.size);
-            if done.iter().any(|&(x, y)| x < b && a < y) {
+            if done.iter().any(|&(d, x, y)| d == *buf && x < b && a < y) {
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 done.clear();
             }
-            hal::Cmd::raw(cmd).copy_buffer(staging, t.buf, std::slice::from_ref(r));
-            done.push((a, b));
+            let to = if *buf == 0 { t.buf } else { pools[*buf as usize - 1] };
+            hal::Cmd::raw(cmd).copy_buffer(staging, to, std::slice::from_ref(r));
+            done.push((*buf, a, b));
         }
         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
@@ -503,10 +621,13 @@ pub fn page_in_misses() {
 /// (a synchronous copy into host memory).
 pub fn read_entry(guest: u64) -> Option<u64> {
     let t = TABLE.get()?.as_ref()?;
-    if !(PT_BASE..PT_END).contains(&guest) {
-        return None;
-    }
-    let page = (guest - PT_BASE) >> PT_PAGE_SHIFT;
+    let (buf, page) = if (PT_BASE..PT_END).contains(&guest) {
+        (t.buf, (guest - PT_BASE) >> PT_PAGE_SHIFT)
+    } else {
+        let l = LEAVES.lock();
+        let Some(&leaf) = l.of.get(&(guest >> PT_DIR_SHIFT)) else { return (guest < PT_SPACE).then_some(0) };
+        (l.pools[(leaf / POOL_LEAVES) as usize].0, leaf % POOL_LEAVES * LEAF + (guest >> PT_PAGE_SHIFT) % LEAF)
+    };
     unsafe {
         let (hb, hm, hp) = hal::host_buffer(8, hal::BufUsage::TRANSFER_DST).ok()?;
         let pool = hal::create_cmd_pool(hal::Queue::Main, false).ok()?;
@@ -515,7 +636,7 @@ pub fn read_entry(guest: u64) -> Option<u64> {
         hal::begin(cmd, true).ok();
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-        hal::Cmd::raw(cmd).copy_buffer(t.buf, hb, &[hal::BufferCopy { src_offset: page * 8, dst_offset: 0, size: 8 }]);
+        hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: page * 8, dst_offset: 0, size: 8 }]);
         hal::end(cmd).ok();
         let ok = hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() && hal::wait_fence_done(fence, 2_000_000_000).is_ok();
         let v = std::ptr::read_volatile(hp as *const u64);
@@ -570,4 +691,25 @@ pub fn status() -> String {
         super::fe2::LOOSE[4].load(Ordering::Relaxed),
         super::fe2::LOOSE[5].load(Ordering::Relaxed)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Guest ranges outside the table's span are cut at 2 MiB blocks and at the span; inside it
+    /// none is left for the leaves.
+    #[test]
+    fn blocks_cover_what_the_table_does_not() {
+        assert!(blocks(PT_BASE, PT_END - PT_BASE).is_empty());
+        let block = 1u64 << PT_DIR_SHIFT;
+        let a = PT_END + 5 * block - PAGE;
+        assert_eq!(blocks(a, 3 * PAGE), [(a >> PT_DIR_SHIFT, LEAF - 1, 1, a), ((a >> PT_DIR_SHIFT) + 1, 0, 2, a + PAGE)]);
+        // Over both ends of the span: only the pages outside it.
+        let over = blocks(PT_BASE - PAGE, PT_END - PT_BASE + 2 * PAGE);
+        assert_eq!(over.iter().map(|x| (x.2, x.3)).collect::<Vec<_>>(), [(1, PT_BASE - PAGE), (1, PT_END)]);
+        // Part of a page is that page; nothing for block 0 or past the directory.
+        assert_eq!(blocks(PT_END + 12, 8).iter().map(|x| (x.2, x.3)).collect::<Vec<_>>(), [(1, PT_END)]);
+        assert!(blocks(0, block).is_empty() && blocks(PT_SPACE, PAGE).is_empty());
+    }
 }

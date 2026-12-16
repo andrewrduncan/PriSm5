@@ -611,6 +611,16 @@ pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN;
 /// the feedback words.
 pub const PT_REGION_SHIFT: u32 = 21;
 pub const PT_REGIONS: u64 = 64;
+/// Byte offset, from the table's address, of the directory of the guest addresses outside
+/// [PT_BASE, PT_END): per 2 MiB below `PT_SPACE` a u64, the device address of a leaf (512
+/// entries, one per 4 KiB page, as the table's) or 0. Where a title's memory lands is the
+/// title's choice (fixed mappings); one flat table over all of it would take 2 GiB. Entry 0
+/// stays 0: what has no entry is looked up there.
+pub const PT_DIR: u64 = PT_FEEDBACK + 256;
+/// Guest memory a directory entry covers (log2).
+pub const PT_DIR_SHIFT: u32 = 21;
+/// The end of the guest addresses the directory covers.
+pub const PT_SPACE: u64 = 1 << 40;
 
 /// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
 /// Vulkan guarantees maxUniformBufferRange >= 16 KiB).

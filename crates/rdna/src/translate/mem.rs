@@ -412,17 +412,42 @@ fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Option<(Wor
     let eoff = e(tr.b.shift_left_logical(u64t, None, page, three))?;
     let ea = e(tr.b.i_add(u64t, None, pt, eoff))?;
     let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
+    // Outside the table's span: the entry in the leaf the directory names (`PT_DIR`), the
+    // directory's entry 0 (always 0) where there is none.
+    let space = tr.u64c(super::PT_SPACE);
+    let below = e(tr.b.u_less_than(b, None, a, space))?;
+    let flat = e(tr.b.logical_not(b, None, inside))?;
+    let far = e(tr.b.logical_and(b, None, flat, below))?;
+    let dsh = tr.u64c(super::PT_DIR_SHIFT as u64);
+    let d = e(tr.b.shift_right_logical(u64t, None, a, dsh))?;
+    let d = e(tr.b.select(u64t, None, far, d, z64))?;
+    let doff = e(tr.b.shift_left_logical(u64t, None, d, three))?;
+    let dir = tr.u64c(super::PT_DIR);
+    let da0 = e(tr.b.i_add(u64t, None, pt, dir))?;
+    let da = e(tr.b.i_add(u64t, None, da0, doff))?;
+    let dp = e(tr.b.convert_u_to_ptr(pty, None, da))?;
+    let (ma, ops) = aligned(8);
+    let leaf = e(tr.b.load(u64t, None, dp, ma, ops))?;
+    let has = e(tr.b.i_not_equal(b, None, leaf, z64))?;
+    let ap = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
+    let lm = tr.u64c((1u64 << (super::PT_DIR_SHIFT - super::PT_PAGE_SHIFT)) - 1);
+    let li = e(tr.b.bitwise_and(u64t, None, ap, lm))?;
+    let loff = e(tr.b.shift_left_logical(u64t, None, li, three))?;
+    let la = e(tr.b.i_add(u64t, None, leaf, loff))?;
+    let la = e(tr.b.select(u64t, None, has, la, da0))?;
+    let ea = e(tr.b.select(u64t, None, inside, ea, la))?;
     let ep = e(tr.b.convert_u_to_ptr(pty, None, ea))?;
     let (ma, ops) = aligned(8);
     let entry = e(tr.b.load(u64t, None, ep, ma, ops))?;
     let mapped = e(tr.b.i_not_equal(b, None, entry, z64))?;
-    let ok_ = e(tr.b.logical_and(b, None, inside, mapped))?;
     let m = tr.u64c((1u64 << super::PT_PAGE_SHIFT) - 1);
     let low = e(tr.b.bitwise_and(u64t, None, a, m))?;
     let one = tr.u64c(super::PT_IN_MIRROR);
     let flag = e(tr.b.bitwise_and(u64t, None, entry, one))?;
     let flagged = e(tr.b.i_not_equal(b, None, flag, z64))?;
-    report_region(tr, pt, entry, rel, ok_)?;
+    // (Regions and the mirror are the span's: entries outside it carry no flags.)
+    let reported = e(tr.b.logical_and(b, None, inside, mapped))?;
+    report_region(tr, pt, entry, rel, reported)?;
     let address = tr.u64c(!super::PT_FLAGS);
     let page_at = e(tr.b.bitwise_and(u64t, None, entry, address))?;
     let home = e(tr.b.i_add(u64t, None, page_at, low))?;
@@ -431,7 +456,7 @@ fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Option<(Wor
         None => load_mirror_address(tr, pt)?,
     };
     let there = e(tr.b.i_add(u64t, None, base, rel))?;
-    Ok((home, Some((flagged, there)), ok_))
+    Ok((home, Some((flagged, there)), mapped))
 }
 
 /// Tells the runtime that programs read the region of the byte `rel` into the table's span, where
@@ -476,7 +501,10 @@ fn rt_ref(tr: &mut T, v: super::RtVsharp, off: Word, ty: Word, bytes: u32) -> R<
     let inr = e(tr.b.logical_and(b, None, fits, le))?;
     let o = e(tr.b.u_convert(u64t, None, off))?;
     let ga = e(tr.b.i_add(u64t, None, v.base, o))?;
-    let (dev, mapped) = pt_translate(tr, ga, Some(v.r))?;
+    // (A V# only in the program's registers has no binding, so no address entry either: the
+    // header's address, as for scalar loads.)
+    let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
+    let (dev, mapped) = pt_translate(tr, ga, entry)?;
     let inr = e(tr.b.logical_and(b, None, inr, mapped))?;
     let z = zero_page(tr)?;
     let a = e(tr.b.select(u64t, None, inr, dev, z))?;
