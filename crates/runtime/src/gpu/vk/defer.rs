@@ -751,6 +751,100 @@ fn op_name(op: &Op) -> &'static str {
     }
 }
 
+/// `DS_NARROW_BARRIERS=0`: full barriers go to the driver as recorded.
+fn narrow_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NARROW_BARRIERS").ok().as_deref() != Some("0"))
+}
+
+/// Full barriers replayed, and stretches of nothing but dispatches between two of them
+/// (`narrow_barriers`).
+static NARROWED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What the ops between two full barriers are to `narrow_barriers`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Between {
+    /// A barrier of all commands and memory, without images.
+    Full,
+    /// Dispatches, state, and barriers of global memory.
+    Compute,
+    Other,
+}
+
+fn between(op: &Op) -> Between {
+    match op {
+        Op::Barrier(src, dst, dep, m, b, i) => {
+            let all = vk::PipelineStageFlags::ALL_COMMANDS;
+            if b.n != 0 || i.n != 0 {
+                Between::Other
+            } else if src.contains(all) && dst.contains(all) && dep.is_empty() && m.n == 1 {
+                Between::Full
+            } else {
+                Between::Compute
+            }
+        }
+        Op::Dispatch(..) | Op::DispatchBase(..) | Op::DispatchIndirect(..) | Op::BindPipeline(..) | Op::BindSets(..) | Op::PushDescriptors(..) | Op::PushConstants(..) | Op::LabelBegin(..) | Op::LabelEnd | Op::Checkpoint(..) | Op::WriteTimestamp(..) => Between::Compute,
+        // (State of draws; the draws themselves are in a rendering instance, `Other`.)
+        Op::Viewports(..) | Op::Scissors(..) | Op::LineWidth(..) | Op::DepthBias(..) | Op::DepthBounds(..) | Op::BlendConstants(..) | Op::StencilCompareMask(..) | Op::StencilWriteMask(..) | Op::StencilReference(..) | Op::BindIndexBuffer(..) | Op::BindVertexBuffers(..) => Between::Compute,
+        Op::CullMode(..) | Op::FrontFace(..) | Op::Topology(..) | Op::DepthTestEnable(..) | Op::DepthWriteEnable(..) | Op::DepthCompareOp(..) | Op::DepthBoundsTestEnable(..) | Op::StencilTestEnable(..) | Op::StencilOp(..) | Op::RasterizerDiscardEnable(..) | Op::DepthBiasEnable(..) | Op::PrimitiveRestartEnable(..) => Between::Compute,
+        _ => Between::Other,
+    }
+}
+
+/// Where only dispatches ran between two full barriers, the first one makes memory visible to
+/// dispatches only and the second waits for and makes available what dispatches wrote. A barrier
+/// naming attachment or transfer accesses on either side has the driver flush the colour and
+/// depth caches at the bottom of the pipe and wait for it (RADV, `radv_src_access_flush` and
+/// `radv_dst_access_flush`), which compute work never needs.
+///
+/// Work before the first barrier still reaches work after the second: the two chain through
+/// the compute stage, and the first one made the memory available. The list's first full barrier
+/// keeps its source and its last one its destination, for the work of other lists; so do the ones
+/// next to a cut.
+fn narrow_barriers(l: &mut List, cuts: &[(u32, u32, bool)]) {
+    const STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(vk::PipelineStageFlags::COMPUTE_SHADER.as_raw() | vk::PipelineStageFlags::DRAW_INDIRECT.as_raw());
+    const READS: vk::AccessFlags =
+        vk::AccessFlags::from_raw(vk::AccessFlags::SHADER_READ.as_raw() | vk::AccessFlags::SHADER_WRITE.as_raw() | vk::AccessFlags::UNIFORM_READ.as_raw() | vk::AccessFlags::INDIRECT_COMMAND_READ.as_raw());
+    // (A barrier merged with one for the CPU keeps that part.)
+    let host_stage = vk::PipelineStageFlags::HOST;
+    let host_access = vk::AccessFlags::HOST_READ | vk::AccessFlags::HOST_WRITE;
+    let (mut full, mut narrowed) = (0, 0);
+    let mut last: Option<usize> = None;
+    let mut only_compute = false;
+    for k in 0..l.ops.len() {
+        if cuts.iter().any(|c| k as u32 >= c.0 && (k as u32) < c.1) {
+            last = None;
+            continue;
+        }
+        match between(&l.ops[k]) {
+            Between::Compute => {}
+            Between::Other => only_compute = false,
+            Between::Full => {
+                full += 1;
+                if let (Some(first), true) = (last, only_compute) {
+                    narrowed += 1;
+                    if let Op::Barrier(_, dst, _, m, _, _) = &mut l.ops[first] {
+                        *dst = (*dst & host_stage) | STAGES;
+                        let m = *m;
+                        let x = &mut l.items::<vk::MemoryBarrier<'static>>(m)[0];
+                        x.dst_access_mask = (x.dst_access_mask & host_access) | READS;
+                    }
+                    if let Op::Barrier(src, _, _, m, _, _) = &mut l.ops[k] {
+                        *src = (*src & host_stage) | STAGES;
+                        let m = *m;
+                        let x = &mut l.items::<vk::MemoryBarrier<'static>>(m)[0];
+                        x.src_access_mask = (x.src_access_mask & host_access) | vk::AccessFlags::SHADER_WRITE;
+                    }
+                }
+                last = Some(k);
+                only_compute = true;
+            }
+        }
+    }
+    NARROWED[0].fetch_add(full, Ordering::Relaxed);
+    NARROWED[1].fetch_add(narrowed, Ordering::Relaxed);
+}
+
 /// `play_list` without the ops of `cuts` ([begin, end), an attachment-only
 /// barrier in their place when marked so: seamless chunks).
 unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(u32, u32, bool)]) {
@@ -759,6 +853,9 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
     let d = real();
     let (f0, f1, f2, f3) = (d.fp_v1_0(), d.fp_v1_1(), d.fp_v1_2(), d.fp_v1_3());
     let c = super::ctx();
+    if narrow_on() {
+        narrow_barriers(l, cuts);
+    }
     let base = l.arena.as_mut_ptr();
     let at = move |s: Span| -> *const u64 { if s.n == 0 { null() } else { unsafe { base.add(s.at as usize).cast_const() } } };
     let one = move |i: u32| -> *const u64 { if i == NONE { null() } else { unsafe { base.add(i as usize).cast_const() } } };
@@ -1456,7 +1553,7 @@ pub fn status() -> String {
     }
     let ops = s(S_OPS);
     format!(
-        "    deferred recording: {b} batches replayed by the submission thread ({ops} commands, {:.0} per batch, at most {}; {:.1} MiB of arrays) in {:.1} ms ({:.1} us per batch, {:.0} ns per command); {} discarded, {} replayed in place ({} commands of forms the lists do not hold), {} claims over unreleased ones, {} commands of other threads for claimed buffers, {} barriers merged into the one before{}\n",
+        "    deferred recording: {b} batches replayed by the submission thread ({ops} commands, {:.0} per batch, at most {}; {:.1} MiB of arrays) in {:.1} ms ({:.1} us per batch, {:.0} ns per command); {} discarded, {} replayed in place ({} commands of forms the lists do not hold), {} claims over unreleased ones, {} commands of other threads for claimed buffers, {} barriers merged into the one before, {} full ones replayed with only dispatches between {} pairs of them (`DS_NARROW_BARRIERS`){}\n",
         ops as f64 / b.max(1) as f64,
         s(S_MAX_OPS),
         s(S_WORDS) as f64 * 8.0 / (1 << 20) as f64,
@@ -1469,6 +1566,109 @@ pub fn status() -> String {
         s(S_STALE),
         s(S_FOREIGN),
         MERGED_BARRIERS.load(Ordering::Relaxed),
+        NARROWED[0].load(Ordering::Relaxed),
+        NARROWED[1].load(Ordering::Relaxed),
         if CHECK.load(Ordering::Relaxed) { " (checked)" } else { "" }
     ) + &record_report()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: vk::PipelineStageFlags = vk::PipelineStageFlags::ALL_COMMANDS;
+
+    fn barrier(l: &mut List, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, to: vk::AccessFlags) {
+        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(to);
+        let m = l.put(&mb, 1);
+        l.ops.push(Op::Barrier(src, dst, vk::DependencyFlags::empty(), m, Span { at: 0, n: 0 }, Span { at: 0, n: 0 }));
+    }
+
+    fn full(l: &mut List) {
+        barrier(l, ALL, ALL, vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    }
+
+    fn fill(l: &mut List) {
+        l.ops.push(Op::FillBuffer(vk::Buffer::null(), 0, 4, 0));
+    }
+
+    /// The barriers' (source, destination) still of all commands, in order.
+    fn wide(l: &mut List) -> Vec<(bool, bool)> {
+        let ops = l.ops.clone();
+        ops.iter()
+            .filter_map(|op| match op {
+                Op::Barrier(s, d, _, m, _, _) => {
+                    let x = l.items::<vk::MemoryBarrier<'static>>(*m)[0];
+                    // (Stages and accesses go together.)
+                    assert_eq!(s.contains(ALL), x.src_access_mask.contains(vk::AccessFlags::MEMORY_WRITE));
+                    assert_eq!(d.contains(ALL), x.dst_access_mask.contains(vk::AccessFlags::MEMORY_READ));
+                    Some((s.contains(ALL), d.contains(ALL)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn barriers_around_dispatches_only_are_narrowed() {
+        let mut l = List::default();
+        full(&mut l);
+        l.ops.push(Op::Dispatch(1, 1, 1));
+        full(&mut l);
+        l.ops.push(Op::DispatchIndirect(vk::Buffer::null(), 0));
+        full(&mut l);
+        narrow_barriers(&mut l, &[]);
+        // The outer sides belong to other lists' work.
+        assert_eq!(wide(&mut l), [(true, false), (false, false), (false, true)]);
+    }
+
+    #[test]
+    fn barriers_next_to_a_copy_keep_that_side() {
+        let mut l = List::default();
+        full(&mut l);
+        fill(&mut l);
+        full(&mut l);
+        l.ops.push(Op::Dispatch(1, 1, 1));
+        full(&mut l);
+        l.ops.push(Op::Dispatch(1, 1, 1));
+        fill(&mut l);
+        full(&mut l);
+        narrow_barriers(&mut l, &[]);
+        assert_eq!(wide(&mut l), [(true, true), (true, false), (false, true), (true, true)]);
+    }
+
+    #[test]
+    fn rendering_is_not_compute() {
+        let mut l = List::default();
+        full(&mut l);
+        l.ops.push(Op::EndRendering);
+        full(&mut l);
+        narrow_barriers(&mut l, &[]);
+        assert_eq!(wide(&mut l), [(true, true), (true, true)]);
+    }
+
+    #[test]
+    fn a_cut_ends_a_stretch() {
+        let mut l = List::default();
+        full(&mut l);
+        l.ops.push(Op::Dispatch(1, 1, 1));
+        full(&mut l);
+        l.ops.push(Op::Dispatch(1, 1, 1));
+        full(&mut l);
+        narrow_barriers(&mut l, &[(2, 3, false)]);
+        assert_eq!(wide(&mut l), [(true, true), (true, true), (true, true)]);
+    }
+
+    #[test]
+    fn a_barrier_for_the_cpu_keeps_its_host_part() {
+        let mut l = List::default();
+        let (rw, host) = (vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE, vk::AccessFlags::HOST_READ);
+        barrier(&mut l, ALL, ALL | vk::PipelineStageFlags::HOST, rw | host);
+        l.ops.push(Op::Dispatch(1, 1, 1));
+        full(&mut l);
+        narrow_barriers(&mut l, &[]);
+        let Op::Barrier(_, dst, _, m, _, _) = l.ops[0] else { panic!("not a barrier") };
+        assert!(dst.contains(vk::PipelineStageFlags::HOST) && !dst.contains(ALL));
+        assert!(l.items::<vk::MemoryBarrier<'static>>(m)[0].dst_access_mask.contains(host));
+    }
 }
