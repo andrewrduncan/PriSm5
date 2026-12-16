@@ -3869,6 +3869,58 @@ fn staged_readable(claim: &[u64], copy: &[u64]) -> bool {
 
 /// Guest [a, a+n) as pieces of imported buffers: (buffer, offset in it,
 /// guest address, bytes); unmapped parts are left out.
+/// The memory of the linear images that dispatches stored to, and whether the CPU writes it too
+/// (`Exec::linear_write_back`).
+static CPU_SIDE: Mutex<Option<CpuSide>> = Mutex::new(None);
+
+/// By address and size: the memory's tracked region until a CPU write to it was seen, then None.
+#[derive(Default)]
+struct CpuSide(HashMap<(u64, u64), Option<u32>>);
+
+impl CpuSide {
+    /// A store to the image at [a, a+n): whether it is written back, and whether the CPU's writes
+    /// to its memory were first seen now. The first store always is: the CPU may have prepared
+    /// the memory before anything watched it, and then waits for this very store (Marvel's
+    /// Wolverine and Ratchet & Clank do, for their occlusion depth's sentinel to go). Later the
+    /// region tells: write marks go to whoever takes them first, but regions hear of all takes.
+    fn stored(&mut self, a: u64, n: u64) -> (bool, bool) {
+        use super::track;
+        match self.0.get(&(a, n)) {
+            Some(None) => return (true, false),
+            Some(&Some(region)) => {
+                let _ = super::precache::take_written_for(a, n, &mut Vec::new(), None, 7);
+                let wrote = matches!(track::take_dirty(region), Some((track::Why::Written(_) | track::Why::Fault(_), _)));
+                if !wrote {
+                    track::rearm(region);
+                    return (false, false);
+                }
+                track::unwatch(region);
+            }
+            None => {
+                if let Some(region) = track::watch(a, n) {
+                    self.0.insert((a, n), Some(region));
+                    return (true, false);
+                }
+            }
+        }
+        self.0.insert((a, n), None);
+        (true, true)
+    }
+}
+
+#[test]
+fn linear_images_the_cpu_writes_are_written_back() {
+    // (No guest memory there: the marks come from another taker, `track::cpu_pages`.)
+    let (a, b, n) = (0x7a10_0000, 0x7a20_0000, 8192);
+    let mut c = CpuSide::default();
+    assert_eq!(c.stored(a, n), (true, false));
+    assert_eq!(c.stored(b, n), (true, false));
+    super::track::cpu_pages(&[a + 4096], None);
+    assert_eq!(c.stored(a, n), (true, true));
+    assert_eq!(c.stored(a, n), (true, false));
+    assert_eq!(c.0[&(a, n)], None);
+}
+
 /// Linear image write-backs (`Exec::linear_write_back`): count, bytes.
 pub static LINEAR_WRITE_BACKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -16465,19 +16517,12 @@ impl Exec {
         // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
         // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
         // every batch).
-        static CPU_SIDE: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
         stores.retain(|ls| {
-            if CPU_SIDE.lock().get_or_insert_with(HashSet::new).contains(&ls.base) {
-                return true;
+            let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes);
+            if found {
+                crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory; written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
             }
-            let mut pages = Vec::new();
-            let r = super::precache::take_written_for(ls.base + ls.offset, ls.bytes, &mut pages, None, 7);
-            if r.is_some() && pages.is_empty() {
-                return false;
-            }
-            CPU_SIDE.lock().get_or_insert_with(HashSet::new).insert(ls.base);
-            crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory ({} pages); written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch, if r.is_some() { pages.len().to_string() } else { "unknown".into() });
-            true
+            keep
         });
         if stores.is_empty() {
             return;
