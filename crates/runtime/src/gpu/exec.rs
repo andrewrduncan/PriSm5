@@ -22693,6 +22693,14 @@ impl Exec {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
                         bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
                     }
+                    // (A null T#, `shaders::prepare`: a texture the draw's material does not have.)
+                    (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
+                        let dim = match found.tr.spec.resources.get(i) {
+                            Some(rdna::translate::ResSpec::Image { dim, .. }) => *dim,
+                            _ => return Err("image without a dimension".into()),
+                        };
+                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(dim)?)));
+                    }
                     (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_), Some(Resolved::Image(t))) => {
                         let storage = matches!(b.kind, BindingKind::StorageImage(_));
                         // (A translation keyed by its instructions' dimension, `shaders::d2_resources`:

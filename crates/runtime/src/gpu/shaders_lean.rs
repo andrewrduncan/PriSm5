@@ -168,7 +168,7 @@ fn word_of(p: &Prov, nodes: &mut Vec<(Ptr, Node)>) -> Word {
         Prov::PtrLo(ptr, b) => root_of(ptr, nodes).map_or(Word::Bad, |r| Word::PtrLo(r, *b)),
         Prov::PtrHi(ptr, b) => root_of(ptr, nodes).map_or(Word::Bad, |r| Word::PtrHi(r, *b)),
         // Draw-time expressions are evaluated by the full path only.
-        Prov::Unknown | Prov::Table(..) | Prov::Expr(_) => Word::Bad,
+        Prov::Unknown | Prov::Table(..) | Prov::Expr(_) | Prov::Record(_) => Word::Bad,
     }
 }
 

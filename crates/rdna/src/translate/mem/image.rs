@@ -735,6 +735,24 @@ pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> 
     let layout = tr.plan.resources[r].layout;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
+    if let Some(list) = crate::translate::pick_info_offset(&tr.plan, r) {
+        // The entries' offsets in rising order: the last one not past this offset, halving
+        // (an offset not listed, which the draw's records do not name, gets another's entry).
+        let (mut idx, mut step) = (tr.u(0), crate::translate::IMAGE_TABLE_LEN / 2);
+        while step > 0 {
+            let s = tr.u(step);
+            let next = e(tr.b.i_add(u, None, idx, s))?;
+            let base = tr.u(list);
+            let at = e(tr.b.i_add(u, None, base, next))?;
+            let at = tr.sgpr_index(at)?;
+            let key = tr.sgpr_raw(at)?;
+            let le = e(tr.b.u_less_than_equal(tr.t.bool_, None, key, off))?;
+            idx = e(tr.b.select(u, None, le, next, idx))?;
+            step /= 2;
+        }
+        tr.b.decorate(idx, Decoration::NonUniform, []);
+        return Ok(idx);
+    }
     let off = if layout.add != 0 {
         let k = tr.u(layout.add as u32);
         e(tr.b.i_add(u, None, off, k))?

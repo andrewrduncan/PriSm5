@@ -1318,6 +1318,15 @@ pub fn table_slot(plan: &Plan, r: usize) -> u32 {
     plan.resources[..r].iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
 }
 
+/// Dword offset of the offsets that the entries of image table resource `r` lie at in the table
+/// (IMAGE_TABLE_LEN dwords, rising, the rest u32::MAX), for a table whose entries are picked
+/// (`Plan::table_picks`): after the LOD information. None for other tables.
+pub fn pick_info_offset(plan: &Plan, r: usize) -> Option<u32> {
+    let picked = |x: &crate::analysis::Resource| x.kind == ResKind::ImageTable && x.table.is_some_and(|pc| plan.table_picks.contains_key(&pc));
+    let tables = plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count();
+    picked(&plan.resources[r]).then(|| lod_info_offset(plan) + IMAGE_TABLE_LEN * (tables + plan.resources[..r].iter().filter(|x| picked(x)).count()) as u32)
+}
+
 /// Dwords per resource in the address block (`Spec::addresses`): the
 /// address of the bound range (low, high dword), its size in bytes, and its
 /// first word in the written-bit map (`Spec::write_marks`).
@@ -1330,7 +1339,8 @@ pub const ADDR_HEADER_DWORDS: u32 = 4;
 /// Dword offset of the address block in the SGPR data buffer, after the
 /// image tables' LOD information (the earlier layout ended there).
 pub fn addr_info_offset(plan: &Plan) -> u32 {
-    lod_info_offset(plan) + IMAGE_TABLE_LEN * plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
+    let picked = (0..plan.resources.len()).filter(|&r| pick_info_offset(plan, r).is_some()).count();
+    lod_info_offset(plan) + IMAGE_TABLE_LEN * (picked + plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count()) as u32
 }
 
 /// Dword offset of the dispatch's size in threads (x, y, z; 0: that dimension has no limit), for

@@ -67,6 +67,28 @@ pub enum Prov {
     /// A dword the shader computes from dwords resolved at draw time (`Expr`):
     /// evaluated on the CPU when the draw is prepared.
     Expr(Box<Expr>),
+    /// A word of one of a buffer's records, which one only a lane knows (the instance a pixel
+    /// belongs to), read back to the scalar side. Every record's is a value it may have.
+    Record(Box<RecordWord>),
+}
+
+/// The dword at byte `at` of a record of a V#'s buffer: its address, and its dwords 1 (stride)
+/// and 2 (records).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RecordWord {
+    pub base: Ptr,
+    pub word1: Prov,
+    pub records: Prov,
+    pub at: u32,
+}
+
+/// Whether a value depends on a record only a lane knows.
+fn of_record(p: &Prov) -> bool {
+    match p {
+        Prov::Record(_) => true,
+        Prov::Expr(e) => e.record().is_some(),
+        _ => false,
+    }
 }
 
 /// Most levels an `Expr` nests and most nodes it holds; deeper or larger
@@ -124,6 +146,30 @@ pub enum Expr {
     Select(CmpOp, Box<Expr>, u32, Box<Expr>, Box<Expr>),
     /// The dword at pointer `.0` plus `.1` plus `.2` bytes (an s_load at a run-time offset).
     Load(Ptr, u32, Box<Expr>),
+    /// A dword an s_buffer_load reads at a run-time offset.
+    Buf(Box<BufLoad>),
+}
+
+/// The dword at `at` plus `reg` bytes in the buffer of a V# the analysis knows: its address, and
+/// its dwords 1 (stride) and 2 (records), past whose size the hardware reads 0.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BufLoad {
+    pub base: Ptr,
+    pub word1: Prov,
+    pub records: Prov,
+    pub at: u32,
+    pub reg: Expr,
+}
+
+impl BufLoad {
+    /// Where `n` bytes from the load's offset lie behind `base`; `Some(None)` when they do not
+    /// lie inside the buffer, None when a word of it cannot be read.
+    pub fn place<'a>(&'a self, n: u32, env: &mut dyn ExprEnv<'a>) -> Option<Option<u32>> {
+        let at = self.at as u64 + self.reg.eval(env)? as u64;
+        let stride = env.leaf(&self.word1)? >> 16 & 0x3FFF;
+        let size = env.leaf(&self.records)? as u64 * stride.max(1) as u64;
+        Some((at + n as u64 <= size).then_some(at as u32))
+    }
 }
 
 /// What evaluating an `Expr` reads: its leaves and the dwords behind pointers.
@@ -140,6 +186,7 @@ impl Expr {
             Expr::Bfe64(a, b, c, _) => 1 + a.depth().max(b.depth()).max(c.depth()),
             Expr::Select(_, a, _, b, c) => 1 + a.depth().max(b.depth()).max(c.depth()),
             Expr::Load(_, _, a) => 1 + a.depth(),
+            Expr::Buf(l) => 1 + l.reg.depth(),
         }
     }
 
@@ -150,6 +197,7 @@ impl Expr {
             Expr::Bfe64(a, b, c, _) => 1 + a.nodes() + b.nodes() + c.nodes(),
             Expr::Select(_, a, _, b, c) => 1 + a.nodes() + b.nodes() + c.nodes(),
             Expr::Load(_, _, a) => 1 + a.nodes(),
+            Expr::Buf(l) => 1 + l.reg.nodes(),
         }
     }
 
@@ -170,7 +218,23 @@ impl Expr {
                 f(None, Some(p));
                 a.visit(f);
             }
+            Expr::Buf(l) => {
+                f(Some(&l.word1), Some(&l.base));
+                f(Some(&l.records), None);
+                l.reg.visit(f);
+            }
         }
+    }
+
+    /// The first record word the value is made from.
+    pub fn record(&self) -> Option<&RecordWord> {
+        let mut r = None;
+        self.visit(&mut |leaf, _| {
+            if let (None, Some(Prov::Record(w))) = (r, leaf) {
+                r = Some(&**w);
+            }
+        });
+        r
     }
 
     pub fn eval<'a>(&'a self, env: &mut dyn ExprEnv<'a>) -> Option<u32> {
@@ -217,6 +281,10 @@ impl Expr {
                 let o = off.eval(env)?;
                 env.load(p, bias.wrapping_add(o))?
             }
+            Expr::Buf(l) => match l.place(4, env)? {
+                Some(at) => env.load(&l.base, at)?,
+                None => 0,
+            },
         })
     }
 }
@@ -225,7 +293,7 @@ impl Expr {
 fn as_expr(p: &Prov) -> Option<Expr> {
     match p {
         // (A pointer's halves too: a V#'s address word with stride bits set in place.)
-        Prov::User(_) | Prov::Const(_) | Prov::Mem(..) | Prov::PtrLo(..) | Prov::PtrHi(..) => Some(Expr::Leaf(p.clone())),
+        Prov::User(_) | Prov::Const(_) | Prov::Mem(..) | Prov::PtrLo(..) | Prov::PtrHi(..) | Prov::Record(_) => Some(Expr::Leaf(p.clone())),
         Prov::Expr(e) => Some((**e).clone()),
         _ => None,
     }
@@ -370,6 +438,12 @@ impl TableLayout {
         }
         TableLayout { start: at.wrapping_add(f) % 32, stride: 32, add: f as i32, count: None }
     }
+
+    /// The byte of its load that the T# begins at, for a load at a run-time offset.
+    pub fn first(&self) -> u32 {
+        let start = if self.stride > 32 { self.start } else { 0 };
+        start.wrapping_add(self.add as u32)
+    }
 }
 
 /// A scalar memory load whose dwords are resolved on the CPU at draw time.
@@ -400,6 +474,10 @@ pub struct Plan {
     /// s_buffer_load pc -> where its words lie in memory, when its V# and offset are known as the
     /// draw is prepared (`State::buffer_words`): engines keep their S#s in such a buffer.
     pub buffer_words: HashMap<u32, Vec<Prov>>,
+    /// s_buffer_load pc of an image table -> the load, when its offset follows from a word of one
+    /// of a buffer's records (`Prov::Record`): the entries are those the records name, found by
+    /// their offsets (`translate::pick_info_offset`), instead of the table's first ones.
+    pub table_picks: HashMap<u32, BufLoad>,
     /// Per resource: its descriptor dwords are consecutive words behind one
     /// pointer (read as one block).
     pub blocks: Vec<bool>,
@@ -452,7 +530,11 @@ impl Plan {
         self.chain_ids = v;
     }
 
-    fn resource(&mut self, r: Resource) -> usize {
+    fn resource(&mut self, mut r: Resource) -> usize {
+        // (A V# or address that varies by lane: known when the program runs.)
+        if matches!(r.kind, ResKind::Buffer | ResKind::Global) && r.dwords.iter().any(of_record) {
+            r.dwords.fill(Prov::Unknown);
+        }
         if let Some(i) = self.resources.iter().position(|x| x.kind == r.kind && x.dwords == r.dwords && x.table == r.table && x.layout == r.layout) {
             let x = &mut self.resources[i];
             x.written |= r.written;
@@ -491,6 +573,12 @@ struct State {
     /// join become a select (`Joins`), masked pointers are followed, and values the lanes share
     /// through VGPRs.
     thorough: bool,
+    /// What s_buffer_load reads is followed as a draw-time value where its V# and offset are
+    /// known (`analyze_opts`): an index in a material's constants that picks the T# from the
+    /// array of all of a title's textures.
+    follow: bool,
+    /// VGPRs holding a word of the buffer record each lane reads (`Prov::Record`).
+    records: Vec<(u16, Prov)>,
     /// VGPRs holding one known value in every lane the program started with.
     same: Vec<(u16, Prov)>,
     /// EXEC is as the program started (or all ones): a VGPR write reaches all those lanes.
@@ -543,6 +631,9 @@ impl State {
         let same = self.same.len();
         self.same.retain(|v| o.same.contains(v));
         changed |= self.same.len() != same;
+        let records = self.records.len();
+        self.records.retain(|v| o.records.contains(v));
+        changed |= self.records.len() != records;
         let saved = self.saved.len();
         self.saved.retain(|r| o.saved.contains(r));
         changed |= self.saved.len() != saved;
@@ -633,19 +724,29 @@ impl State {
     }
 }
 
+/// The address of a V# whose words come from user data or memory, its size known there too.
+fn buffer_base(v: &[Prov]) -> Option<Ptr> {
+    if as_expr(&v[2]).is_none() || v.iter().any(of_record) {
+        return None;
+    }
+    match (&v[0], &v[1]) {
+        (Prov::User(a), Prov::User(b)) => Some(Ptr::Pair(*a, *b, 0)),
+        (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && *o2 == o + 4 => Some(Ptr::Base(Box::new(p.clone()), *o)),
+        _ => None,
+    }
+}
+
 /// The `n` dwords an s_buffer_load reads at constant offset `off`, or at its immediate offset
 /// `imm` plus `reg` (an expression), through the V# `v`; None when the V#'s address is not read
-/// from user data or memory. (The V#'s size is not checked: for descriptors, which lie inside
-/// their buffer.)
+/// from user data or memory.
 fn buffer_words(v: &[Prov], off: Option<u32>, imm: u32, reg: Option<Expr>, n: u32) -> Option<Vec<Prov>> {
-    let base = match (&v[0], &v[1]) {
-        (Prov::User(a), Prov::User(b)) => Ptr::Pair(*a, *b, 0),
-        (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && *o2 == o + 4 => Ptr::Base(Box::new(p.clone()), *o),
-        _ => return None,
-    };
+    let base = buffer_base(v)?;
     match (off, reg) {
         (Some(o), _) => Some((0..n).map(|k| Prov::Mem(base.clone(), o.wrapping_add(4 * k))).collect()),
-        (None, Some(e)) => Some((0..n).map(|k| expr_prov(Expr::Load(base.clone(), imm.wrapping_add(4 * k), Box::new(e.clone())))).collect()),
+        (None, Some(reg)) => {
+            let load = |k| BufLoad { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: imm.wrapping_add(4 * k), reg: reg.clone() };
+            Some((0..n).map(|k| expr_within(Expr::Buf(Box::new(load(k))), true)).collect())
+        }
         _ => None,
     }
 }
@@ -751,13 +852,24 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     };
     let unresolved = |p: &Plan| p.errors.len() + p.resources.iter().filter(|r| r.runtime).count();
     let mut thorough = false;
-    let mut plan = run(code, user_sgprs, user_base, &HashSet::new(), false);
+    let mut plan = run(code, user_sgprs, user_base, &HashSet::new(), false, false);
     // Again, following values through joins, for a program with a descriptor not resolved: the
     // plans of the others stay as they are.
     if unresolved(&plan) > 0 {
-        let p = run(code, user_sgprs, user_base, &HashSet::new(), true);
+        let p = run(code, user_sgprs, user_base, &HashSet::new(), true, false);
         if unresolved(&p) < unresolved(&plan) {
             (plan, thorough) = (p, true);
+        }
+    }
+    // Again for a program that picks T#s from a table at run time, following the values it reads
+    // from buffers: an offset made from the draw's constants names one texture, whichever entry of
+    // a table of any length, and the plan has that image in place of the table.
+    let tables = |p: &Plan| p.resources.iter().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 4 && r.layout.count.is_none() && !r.table.is_some_and(|pc| p.table_picks.contains_key(&pc))).count();
+    let mut follow = false;
+    if tables(&plan) > 0 {
+        let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true);
+        if tables(&p) < tables(&plan) && unresolved(&p) <= unresolved(&plan) {
+            (plan, thorough, follow) = (p, true, true);
         }
     }
     if !gpu_data_loads || plan.loads.is_empty() {
@@ -768,7 +880,7 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     if force.is_empty() {
         return with_data(plan);
     }
-    let p2 = run(code, user_sgprs, user_base, &force, thorough);
+    let p2 = run(code, user_sgprs, user_base, &force, thorough, follow);
     if p2.errors.len() > plan.errors.len() || thorough && unresolved(&p2) > unresolved(&plan) {
         return with_data(plan);
     }
@@ -847,8 +959,8 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
-fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), thorough, same: Vec::new(), full: true, saved: Vec::new() };
+fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool, follow: bool) -> Plan {
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), thorough, follow, records: Vec::new(), same: Vec::new(), full: true, saved: Vec::new() };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -1101,7 +1213,11 @@ fn wave32_by_code(code: &[Inst]) -> bool {
 fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     let multiple = result_multiple(st, ins);
     let shared = if st.thorough { step_same(st, ins) } else { None };
+    let record = if st.follow { step_records(st, ins) } else { None };
     step_values(st, ins, plan, force);
+    if let Some(v) = record {
+        st.set(ins.vdst(), v);
+    }
     if st.thorough && st.full && ins.enc == Enc::Sop1 && ins.base_name() == Some("s_mov_b64") && ins.ssrc0() == crate::OP_EXEC_LO {
         st.saved.push(ins.sdst());
     }
@@ -1166,6 +1282,40 @@ fn step_same(st: &mut State, ins: &Inst) -> Option<Prov> {
     let scalar = matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk);
     if scalar && (126..128).contains(&ins.sdst()) || name.contains("saveexec") || name.contains("wrexec") || name.starts_with("v_cmpx") {
         st.full = name == "s_mov_b64" && (ins.ssrc0() == 193 || st.saved.contains(&ins.ssrc0()));
+    }
+    None
+}
+
+/// Words of buffer records in VGPRs (`State::records`): loaded by index, and read back with
+/// v_readfirstlane_b32, whose result this returns. A program that does so has every lane of a
+/// wave agree on the value, but not every lane of the draw.
+fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
+    let name = ins.base_name().unwrap_or("");
+    if name == "v_readfirstlane_b32" {
+        let v = ins.src(0).checked_sub(crate::OP_VGPR0)?;
+        return st.records.iter().find(|x| x.0 == v).map(|x| x.1.clone());
+    }
+    if !st.records.is_empty() {
+        st.records.retain(|&(v, _)| crate::translate::vgpr_def(ins, v).is_none());
+    }
+    let dwords = match name {
+        "buffer_load_dword" => 1,
+        "buffer_load_dwordx2" => 2,
+        "buffer_load_dwordx3" => 3,
+        "buffer_load_dwordx4" => 4,
+        _ => return None,
+    };
+    // (Indexed, without an offset register.)
+    let (idxen, offen) = (ins.w0 >> 13 & 1 != 0, ins.w0 >> 12 & 1 != 0);
+    let Prov::Const(soffset) = st.get((ins.w1 >> 24) as u16) else { return None };
+    if ins.enc != Enc::Mubuf || !idxen || offen {
+        return None;
+    }
+    let v: [Prov; 3] = std::array::from_fn(|k| st.get(ins.mem_srsrc() + k as u16));
+    let base = buffer_base(&v)?;
+    for k in 0..dwords {
+        let word = RecordWord { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: (ins.w0 & 0xFFF) + soffset + 4 * k };
+        st.records.push((ins.vdst() + k as u16, Prov::Record(Box::new(word))));
     }
     None
 }
@@ -1525,6 +1675,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             // A run-time offset the analysis computes (draw-time expression): what the load
             // reads is known when the draw is prepared.
             let off_expr = if off.is_none() && soff != crate::OP_NULL { as_expr(&st.get(soff)) } else { None };
+            let off_expr = off_expr.filter(|e| name.starts_with("s_buffer") || e.record().is_none());
             if name.starts_with("s_load") {
                 match (st.ptr(ins.smem_sbase()), off) {
                     (Some((p, bias)), Some(o)) if !force.contains(&ins.pc) => {
@@ -1592,12 +1743,23 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 // A V# the CPU cannot resolve (built from data when the program runs, e.g. from
                 // a BVH node's address): no binding; the shader reads it from the SGPRs and
                 // the words through the guest page table (`translate::mem::gpu_sbuf`).
-                if !dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))) {
+                if !dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..)) || of_record(p)) {
                     let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false });
                     plan.inst_res.insert(ins.pc, (r, None));
                 }
+                let mut followed = plan.buffer_words.get(&ins.pc).filter(|w| st.follow && !w.contains(&Prov::Unknown)).cloned();
+                // A T# the records of a buffer name: the table stays, with those entries.
+                plan.table_picks.remove(&ins.pc);
+                if n >= 8 {
+                    if let Some(Prov::Expr(e)) = followed.as_ref().map(|w| &w[0]) {
+                        if let (Some(_), Expr::Buf(l)) = (e.record(), &**e) {
+                            plan.table_picks.insert(ins.pc, (**l).clone());
+                            followed = None;
+                        }
+                    }
+                }
                 for k in 0..n {
-                    st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
+                    st.set(d + k as u16, followed.as_ref().map_or(Prov::Table(ins.pc, k as u8), |w| w[k as usize].clone()));
                 }
             } else {
                 for k in 0..n {
@@ -1768,15 +1930,71 @@ mod tests {
         };
         let base = Ptr::Base(Box::new(Ptr::User(0)), 0x40);
         assert_eq!(sampler(&words), (0..4).map(|k| Prov::Mem(base.clone(), 0x20 + 4 * k)).collect::<Vec<_>>());
-        // The offset in user data 4 (s12).
+        // The offset in user data 4 (s12): 0 past the end of the buffer.
         let mut user = words;
         user[5] = 0x1800_0020;
-        let at = |k: u32| Prov::Expr(Box::new(Expr::Load(base.clone(), 0x20 + 4 * k, Box::new(Expr::Leaf(Prov::User(4))))));
+        let word = |o| Prov::Mem(Ptr::User(0), o);
+        let load = |k: u32| BufLoad { base: base.clone(), word1: word(0x44), records: word(0x48), at: 0x20 + 4 * k, reg: Expr::Leaf(Prov::User(4)) };
+        let at = |k: u32| Prov::Expr(Box::new(Expr::Buf(Box::new(load(k)))));
         assert_eq!(sampler(&user), (0..4).map(at).collect::<Vec<_>>());
         // v_readfirstlane_b32 s12, v0 before it: known only when the program runs.
         let mut lane = vec![0x7e18_0500];
         lane.extend(user);
         assert_eq!(sampler(&lane), DEFAULT_SAMPLER.map(Prov::Const));
+    }
+
+    /// The texture of a material: its index, 16 bits in a buffer of materials at the offset the
+    /// draw's constants name, picks a T# from the array of all textures. The plan has that one
+    /// image, resolved as the draw is prepared, not the array's first entries; past the array's
+    /// end its T# is null. An index a lane picks leaves the table.
+    #[test]
+    fn a_material_index_names_one_texture() {
+        // s_buffer_load_dword s16, s[0:3], s12; s_pack_ll_b32_b16 s16, s16, 0; s_lshl_b32 s16, s16, 5;
+        // s_buffer_load_dwordx8 s[20:27], s[4:7], s16; image_load v30, [v38], s[20:27]; s_endpgm
+        let words = [0xf4200400, 0x1800_0000, 0x9910_8010, 0x8f10_8510, 0xf42c_0502, 0x2000_0000, 0xf000_0708, 0x0005_1e26, 0xbf81_0000];
+        let plan = analyze(&crate::decode_program(&words).unwrap(), 16, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(!plan.resources.iter().any(|r| r.kind == ResKind::ImageTable), "{:?}", plan.resources);
+        let image = plan.resources.iter().find(|r| r.kind == ResKind::Image).unwrap();
+        // Materials at 0x1000, textures (stride 32, 300 of them) at 0x8000; s12 the offset 0x10.
+        let mut user = [0u32; 16];
+        user[..8].copy_from_slice(&[0x1000, 16 << 16, 8, 0, 0x8000, 32 << 16, 300, 0]);
+        user[12] = 0x10;
+        let mut mem: HashMap<u64, u32> = (0..8).map(|k| (0x8000 + 200 * 32 + 4 * k as u64, 0x100 + k)).collect();
+        let t = |mem: &HashMap<u64, u32>| -> Vec<Option<u32>> {
+            image.dwords.iter().map(|p| if let Prov::Expr(e) = p { e.eval(&mut Mem { user: &user, mem }) } else { panic!("{p:?}") }).collect()
+        };
+        mem.insert(0x1010, 0x7_0000 | 200);
+        assert_eq!(t(&mem), (0..8).map(|k| Some(0x100 + k)).collect::<Vec<_>>());
+        mem.insert(0x1010, 300);
+        assert_eq!(t(&mem), [Some(0); 8]);
+        // v_readfirstlane_b32 s16, v0 in place of the index's load.
+        let mut lane = vec![0x7e20_0500];
+        lane.extend(&words[2..]);
+        let plan = analyze(&crate::decode_program(&lane).unwrap(), 16, 0);
+        assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 1);
+    }
+
+    /// The texture of an instance's material, the instance known by pixel alone: the table stays,
+    /// with the load's offset as a value of each record of the instances' buffer.
+    #[test]
+    fn instance_records_pick_textures() {
+        // buffer_load_dword v8, v14, s[0:3], 0 offset:8 idxen; v_readfirstlane_b32 s12, v8;
+        // s_lshr_b32 s12, s12, 18; s_lshl_b32 s12, s12, 5; s_buffer_load_dwordx8 s[20:27], s[4:7], s12;
+        // image_load v30, [v38], s[20:27]; s_endpgm
+        let words = [0xe030_2008, 0x8000_080e, 0x7e18_0508, 0x900c_920c, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xf000_0708, 0x0005_1e26, 0xbf81_0000];
+        let plan = analyze(&crate::decode_program(&words).unwrap(), 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        let pick = &plan.table_picks[&plan.resources[r].table.unwrap()];
+        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 8 }));
+        assert_eq!(pick.base, Ptr::Pair(4, 5, 0));
+        assert_eq!(crate::translate::pick_info_offset(&plan, r), Some(crate::translate::lod_info_offset(&plan) + crate::translate::IMAGE_TABLE_LEN));
+        // The register written again in between: nothing known of it.
+        let mut other = words.to_vec();
+        other.insert(2, 0x7e10_0280); // v_mov_b32 v8, 0
+        let plan = analyze(&crate::decode_program(&other).unwrap(), 8, 0);
+        assert!(plan.table_picks.is_empty());
     }
 
     /// A loop over a table of T#s, the T# used past a branch inside the loop: the load is at the

@@ -57,6 +57,8 @@ pub fn res_roots(r: &Resource) -> Option<Vec<Root>> {
                 Some(x) => x,
                 None => continue,
             },
+            // (A word of a record only a lane knows.)
+            Prov::Record(_) => return None,
             Prov::Expr(e) => {
                 // Every user dword and pointer the draw-time value reads.
                 let mut roots = Vec::new();
