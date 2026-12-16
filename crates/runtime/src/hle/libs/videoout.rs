@@ -677,6 +677,17 @@ sysv! {
     /// opening the port, before registering buffers; presentation is at a fixed rate, so there
     /// is no variable-refresh state to set up.
     fn videoout_vrr_status_setup() -> i32 { 0 }
+    /// libSceVideoOutVrrStatus export gWT7X8H0bYs (name not known): the port's variable-refresh
+    /// status into the title's block (Ghost of Yotei reads words up to 0x36 and takes "2" at 4
+    /// and bit 4 at 0x10 as variable refresh in use). Presentation runs at a fixed rate: all
+    /// zero, no variable refresh.
+    fn videoout_vrr_status_get(h: i32, st: *mut u8) -> i32 {
+        if st.is_null() { return ERR_INVALID_ADDRESS; }
+        port(h, |_| {
+            std::ptr::write_bytes(st, 0, 0x38);
+            0
+        }).unwrap_or_else(|e| e)
+    }
     fn sceVideoOutGetOutputStatus(h: i32, st: *mut u8) -> i32 {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         port(h, |_| {
@@ -821,6 +832,7 @@ unsafe fn output_mode_check(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64
 
 pub fn register(r: &mut Registry) {
     r.func_nid("libSceVideoOutVrrStatus", "kP2L8t3j-aM", "VideoOutVrrStatus kP2L8t3j-aM", videoout_vrr_status_setup as *const () as usize as u64);
+    r.func_nid("libSceVideoOutVrrStatus", "gWT7X8H0bYs", "VideoOutVrrStatus gWT7X8H0bYs", videoout_vrr_status_get as *const () as usize as u64);
     reg!(r, "libSceVideoOut", [
         sceVideoOutInitializeOutputOptions, sceVideoOutIsOutputSupported, sceVideoOutConfigureOutput,
         sceVideoOutVrrPegToFixedRate, sceVideoOutVrrUnpegFromFixedRate,
