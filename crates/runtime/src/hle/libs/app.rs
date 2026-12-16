@@ -401,6 +401,11 @@ fixed! {
     // The keyboard opens (above) but never has input: no events, the handler is not called.
     sceImeUpdate => 0,
     sceSystemServiceLaunchWebBrowser => 0x80A1_0002u32,
+    // No USB keyboard is connected, so there is no keyboard resource to name or describe: an IME
+    // error (the console's exact code for this case is not known; Unity tests for non-zero and
+    // then leaves the keyboard alone).
+    sceImeKeyboardGetResourceId => 0x80BC_0003u32,
+    sceImeKeyboardGetInfo => 0x80BC_0003u32,
 }
 
 pub fn register(r: &mut Registry) {
@@ -425,7 +430,7 @@ pub fn register(r: &mut Registry) {
         scePlayGoGetInstallSpeed, scePlayGoGetEta, scePlayGoGetToDoList, scePlayGoPrefetch, scePlayGoClose, scePlayGoTerminate,
         scePlayGoGetInstallChunkId, scePlayGoGetSupportedOptionalChunk, scePlayGoGetProgress,
     ]);
-    reg!(r, "libSceIme", [sceImeKeyboardOpen, sceImeKeyboardClose, sceImeUpdate]);
+    reg!(r, "libSceIme", [sceImeKeyboardOpen, sceImeKeyboardClose, sceImeUpdate, sceImeKeyboardGetResourceId, sceImeKeyboardGetInfo]);
     let _ = cstr; // shared helper import
 }
 
