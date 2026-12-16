@@ -495,6 +495,7 @@ sysv! {
         } else {
             crate::info!("ime dialog: a text box in the game's window (Enter confirms, Esc cancels; the controller's keyboard {})", if pad_mode { "shown" } else { "on its first press" });
             EDITS.fetch_add(1, Relaxed);
+            crate::input::rec::mark("text-box");
         }
         *DIALOG.lock() = Some(d);
         0

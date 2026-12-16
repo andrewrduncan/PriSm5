@@ -303,6 +303,7 @@ pub fn spawn(t: &'static GuestThread) -> std::io::Result<()> {
             if movie {
                 let n = MOVIE_THREADS.fetch_add(1, Ordering::SeqCst) + 1;
                 crate::info!("movie playing (Bink I/O thread {} began; {n} live)", t.id);
+                crate::input::rec::mark("movie");
             }
             let v = run_entry(t, t.entry, t.arg, 0);
             run_key_destructors(t);

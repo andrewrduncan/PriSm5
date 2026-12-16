@@ -29,6 +29,8 @@ use crate::platform::controller::{XINPUT_GAMEPAD, XINPUT_STATE, XINPUT_VIBRATION
 #[path = "input_state.rs"]
 mod state;
 pub use state::*;
+#[path = "input_rec.rs"]
+pub mod rec;
 
 /// The pad's buttons as XInput reports them (an Xbox controller's names): the layout file's
 /// name (`PadA = cross`), the menu's, and the XInput button bit (0: a trigger).
@@ -404,6 +406,9 @@ fn pad_merge(m: &mut XINPUT_GAMEPAD, g: &XINPUT_GAMEPAD) {
 /// drive the game, and a second device for the same controller (Steam Input's pad beside the
 /// DualSense itself) presses nothing twice. None when no controller is connected.
 pub fn xinput_state() -> Option<XINPUT_STATE> {
+    if let Some(s) = rec::replayed() {
+        return Some(s);
+    }
     if SYSTEM_OFF.load(Relaxed) {
         return None;
     }
@@ -468,6 +473,9 @@ pub fn xinput_state() -> Option<XINPUT_STATE> {
         PAD_PS.store(true, Relaxed);
     } else if used_xbox {
         PAD_PS.store(false, Relaxed);
+    }
+    if any {
+        rec::record(&m);
     }
     any.then_some(XINPUT_STATE { dwPacketNumber: packets, Gamepad: m })
 }
@@ -1143,8 +1151,9 @@ pub fn layout_gen() -> u32 {
 const WALK_TILT: f32 = 0.4;
 
 fn keyboard(st: &mut PadState) {
-    // None at all in the shader preparation's self-play (`SYSTEM_OFF`).
-    if SYSTEM_OFF.load(Relaxed) {
+    // None at all in the shader preparation's self-play (`SYSTEM_OFF`), nor while a controller
+    // recording is made or played.
+    if SYSTEM_OFF.load(Relaxed) || rec::on() {
         return;
     }
     let l = layout();

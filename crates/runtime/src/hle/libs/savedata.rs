@@ -657,6 +657,10 @@ sysv! {
         crate::hle::write_cstr(result, 16, &mp);
         *(result.add(28) as *mut u32) = if created { 1 } else { 0 };
         crate::info!("sceSaveDataMount3 '{name}' mode {mode:#x} blocks {blocks} resource {resource} -> {mp}{}", if created { " (created)" } else { "" });
+        // (Loads only: when a title saves by itself varies.)
+        if mode & MOUNT_RDONLY != 0 {
+            crate::input::rec::mark("save-load");
+        }
         0
     }
     fn sceSaveDataUmount2(mode: u32, mp: *const u8) -> i32 {

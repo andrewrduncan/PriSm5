@@ -457,6 +457,10 @@ fn vblank_thread() {
                     }
                 }
                 PACE_NS.store(pace.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                if p.count == 1 {
+                    crate::input::rec::mark("first-frame");
+                }
+                crate::input::rec::frame();
                 if p.count <= 3 || p.count % 600 == 0 {
                     crate::info!("flip #{} -> buffer {} (arg {:#x})", p.count, f.index, f.arg);
                 }
