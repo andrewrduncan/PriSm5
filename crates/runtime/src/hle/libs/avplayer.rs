@@ -44,6 +44,18 @@ const STREAM_AUDIO: u32 = 2;
 /// SceAvPlayerInitData: memory replacement {object, allocate, deallocate, allocate texture,
 /// deallocate texture}, file replacement {object, open, close, read at offset, size}, event
 /// replacement {object, callback}, debug level, base priority, frame buffers, auto start.
+/// SceAvPlayerInitDataEx on PS5 (0x230 bytes; God of War Sons of Sparta's Unity player fills
+/// it): its size, then the memory and file callbacks, the event callback, the frame buffers and
+/// auto start; thread settings follow from 0x80.
+mod init_ex {
+    pub const MEMORY: usize = 0x08;
+    pub const FILE: usize = 0x30;
+    pub const EVENT_OBJECT: usize = 0x58;
+    pub const EVENT_CALLBACK: usize = 0x60;
+    pub const FRAME_BUFFERS: usize = 0x70;
+    pub const AUTO_START: usize = 0x74;
+}
+
 mod init {
     pub const MEMORY: usize = 0x00;
     pub const FILE: usize = 0x28;
@@ -1031,6 +1043,61 @@ fn get_video(h: u64, info: *mut u8, ex: bool) -> bool {
     true
 }
 
+/// A player's settings from its init data (`sceAvPlayerInit`, `sceAvPlayerInitEx`).
+struct Settings {
+    memory: [u64; 5],
+    file: [u64; 5],
+    event_object: u64,
+    callback: u64,
+    auto_start: bool,
+    framebuffers: u32,
+    priority: i32,
+}
+
+/// A player with its event thread: its handle.
+fn new_player(s: Settings) -> u64 {
+    let p = Arc::new(Player {
+        event_object: s.event_object,
+        callback: s.callback,
+        memory: s.memory,
+        file: s.file,
+        auto_start: s.auto_start,
+        framebuffers: s.framebuffers,
+        inner: Mutex::new(Inner {
+            queue: Some(VecDeque::new()),
+            media: None,
+            enabled: [false; 2],
+            looping: false,
+            title_syncs: false,
+            state: State::Idle,
+            clock: Clock::default(),
+            next: [0; 2],
+            bufs: Buffers::default(),
+            data: None,
+            dec: None,
+        }),
+        cv: Condvar::new(),
+    });
+    // (The file callbacks count only when all four are given.)
+    let mut p = p;
+    if p.file[1..].contains(&0) {
+        Arc::get_mut(&mut p).unwrap().file = [0; 5];
+    }
+    let prio = s.priority;
+    // The event thread delivers events and ends streams on time.
+    let t = crate::thread::new_thread("SceAvPlayer", event_thread as *const () as u64,
+        Arc::into_raw(p.clone()) as u64, 1 << 20, if prio > 0 { prio } else { 700 });
+    if let Err(e) = crate::thread::spawn(t) {
+        crate::warn!("avplayer: event thread: {e}");
+    }
+    // An opaque, unique, never-dereferenced block per player.
+    let h = Box::leak(Box::new([0u64; 4])) as *mut [u64; 4] as u64;
+    crate::info!("avplayer: player {h:#x} (H.264 video decoded, audio silent; events to {:#x}, auto start {}, {} frame buffers, {} file callbacks)",
+        p.callback, p.auto_start, p.framebuffers, if p.file[1] != 0 { "title" } else { "no" });
+    PLAYERS.lock().unwrap().push((h, p));
+    h
+}
+
 sysv! {
     fn sceAvPlayerInit(data: *const u8) -> u64 {
         if data.is_null() {
@@ -1039,46 +1106,40 @@ sysv! {
         let rd = |o: usize| unsafe { (data.add(o) as *const u64).read_unaligned() };
         let rd32 = |o: usize| unsafe { (data.add(o) as *const u32).read_unaligned() };
         let five = |o: usize| [rd(o), rd(o + 8), rd(o + 16), rd(o + 24), rd(o + 32)];
-        let p = Arc::new(Player {
-            event_object: rd(init::EVENT_OBJECT),
-            callback: rd(init::EVENT_CALLBACK),
+        new_player(Settings {
             memory: five(init::MEMORY),
             file: five(init::FILE),
+            event_object: rd(init::EVENT_OBJECT),
+            callback: rd(init::EVENT_CALLBACK),
             auto_start: unsafe { *data.add(init::AUTO_START) } != 0,
             framebuffers: rd32(init::FRAME_BUFFERS),
-            inner: Mutex::new(Inner {
-                queue: Some(VecDeque::new()),
-                media: None,
-                enabled: [false; 2],
-                looping: false,
-                title_syncs: false,
-                state: State::Idle,
-                clock: Clock::default(),
-                next: [0; 2],
-                bufs: Buffers::default(),
-                data: None,
-                dec: None,
-            }),
-            cv: Condvar::new(),
+            priority: rd32(init::BASE_PRIORITY) as i32,
+        })
+    }
+    /// The same from a SceAvPlayerInitDataEx (`init_ex`), the handle written to `out`.
+    fn sceAvPlayerInitEx(data: *const u8, out: *mut u64) -> i32 {
+        if data.is_null() || out.is_null() {
+            return ERROR_INVALID_PARAMS;
+        }
+        let rd = |o: usize| unsafe { (data.add(o) as *const u64).read_unaligned() };
+        let rd32 = |o: usize| unsafe { (data.add(o) as *const u32).read_unaligned() };
+        let five = |o: usize| [rd(o), rd(o + 8), rd(o + 16), rd(o + 24), rd(o + 32)];
+        *out = new_player(Settings {
+            memory: five(init_ex::MEMORY),
+            file: five(init_ex::FILE),
+            event_object: rd(init_ex::EVENT_OBJECT),
+            callback: rd(init_ex::EVENT_CALLBACK),
+            auto_start: unsafe { *data.add(init_ex::AUTO_START) } != 0,
+            framebuffers: rd32(init_ex::FRAME_BUFFERS),
+            priority: 0,
         });
-        // (The file callbacks count only when all four are given.)
-        let mut p = p;
-        if p.file[1..].contains(&0) {
-            Arc::get_mut(&mut p).unwrap().file = [0; 5];
-        }
-        let prio = rd32(init::BASE_PRIORITY) as i32;
-        // The event thread delivers events and ends streams on time.
-        let t = crate::thread::new_thread("SceAvPlayer", event_thread as *const () as u64,
-            Arc::into_raw(p.clone()) as u64, 1 << 20, if prio > 0 { prio } else { 700 });
-        if let Err(e) = crate::thread::spawn(t) {
-            crate::warn!("avplayer: event thread: {e}");
-        }
-        // An opaque, unique, never-dereferenced block per player.
-        let h = Box::leak(Box::new([0u64; 4])) as *mut [u64; 4] as u64;
-        crate::info!("avplayer: player {h:#x} (H.264 video decoded, audio silent; events to {:#x}, auto start {}, {} frame buffers, {} file callbacks)",
-            p.callback, p.auto_start, p.framebuffers, if p.file[1] != 0 { "title" } else { "no" });
-        PLAYERS.lock().unwrap().push((h, p));
-        h
+        0
+    }
+    /// The library's own log lines go to the title's callback: it writes none.
+    fn sceAvPlayerSetLogCallback(callback: u64, object: u64) -> i32 { 0 }
+    /// Streaming bandwidth for network sources: files only here, accepted.
+    fn sceAvPlayerSetAvailableBandwidth(h: u64, bandwidth: u32) -> i32 {
+        if player(h).is_some() { 0 } else { ERROR_INVALID_PARAMS }
     }
     fn sceAvPlayerPostInit(h: u64, data: *const u8) -> i32 {
         if player(h).is_none() { return ERROR_INVALID_PARAMS; }
@@ -1124,6 +1185,22 @@ sysv! {
             p.start();
         }
         0
+    }
+    /// A source by its details ({const char* uri; u32 length; ...}): files (uri type 0) only.
+    fn sceAvPlayerAddSourceEx(h: u64, uri_type: u32, details: *const u8) -> i32 {
+        if details.is_null() { return ERROR_INVALID_PARAMS; }
+        let name = *(details as *const *const u8);
+        let len = *(details.add(8) as *const u32) as usize;
+        if name.is_null() { return ERROR_INVALID_PARAMS; }
+        if uri_type != 0 {
+            crate::warn!("avplayer: source of uri type {uri_type} (not a file): refused");
+            return ERROR_OPERATION_FAILED;
+        }
+        let bytes = std::slice::from_raw_parts(name, len);
+        let path = bytes.split(|&b| b == 0).next().unwrap_or(&[]).to_vec();
+        let mut c = path;
+        c.push(0);
+        sceAvPlayerAddSource(h, c.as_ptr())
     }
     fn sceAvPlayerClose(h: u64) -> i32 {
         let p = {
@@ -1187,6 +1264,37 @@ sysv! {
             details(info.add(8), m, kind);
             wr(info, 0x18, d / 1000);
         }
+        0
+    }
+    /// SceAvPlayerStreamInfoEx on PS5 (0x68 bytes, its size first): the type at 8, the details at
+    /// 0x10 (as `details`, and for video the frame rate as a double at 0x40), the duration in
+    /// milliseconds at 0x60. Unity reads those to size its video texture and count frames.
+    fn sceAvPlayerGetStreamInfoEx(h: u64, stream: u32, info: *mut u8) -> i32 {
+        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        if info.is_null() { return ERROR_INVALID_PARAMS; }
+        let g = p.inner.lock().unwrap();
+        let Some(m) = &g.media else { return ERROR_OPERATION_FAILED };
+        let Some(&kind) = Player::streams(m).get(stream as usize) else { return ERROR_INVALID_PARAMS };
+        let d = match kind { STREAM_VIDEO => m.video.as_ref().map_or(0, |v| v.duration_us), _ => m.audio.as_ref().map_or(0, |a| a.duration_us) };
+        unsafe {
+            std::ptr::write_bytes(info.add(8), 0, 0x60);
+            wr(info, 8, kind);
+            details(info.add(0x10), m, kind);
+            if let (STREAM_VIDEO, Some(v)) = (kind, &m.video) && v.duration_us != 0 {
+                wr(info, 0x40, v.frames as f64 * 1e6 / v.duration_us as f64);
+            }
+            wr(info, 0x60, d / 1000);
+        }
+        0
+    }
+    /// Switches from one stream to another of the same kind: the source's streams are one video
+    /// and one audio, so there is no other to switch to; a valid pair is accepted.
+    fn sceAvPlayerChangeStream(h: u64, old: u32, new: u32) -> i32 {
+        let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
+        let g = p.inner.lock().unwrap();
+        let Some(m) = &g.media else { return ERROR_OPERATION_FAILED };
+        let s = Player::streams(m);
+        if old as usize >= s.len() || new as usize >= s.len() || s[old as usize] != s[new as usize] { return ERROR_INVALID_PARAMS; }
         0
     }
     fn sceAvPlayerEnableStream(h: u64, stream: u32) -> i32 {
@@ -1261,7 +1369,8 @@ pub fn register(r: &mut Registry) {
         sceAvPlayerGetVideoDataEx, sceAvPlayerGetVideoData, sceAvPlayerGetAudioData, sceAvPlayerStreamCount,
         sceAvPlayerGetStreamInfo, sceAvPlayerEnableStream, sceAvPlayerStart, sceAvPlayerStop, sceAvPlayerPause,
         sceAvPlayerResume, sceAvPlayerSetLooping, sceAvPlayerSetTrickSpeed, sceAvPlayerJumpToTime,
-        sceAvPlayerSetAvSyncMode,
+        sceAvPlayerSetAvSyncMode, sceAvPlayerInitEx, sceAvPlayerSetLogCallback, sceAvPlayerSetAvailableBandwidth,
+        sceAvPlayerAddSourceEx, sceAvPlayerGetStreamInfoEx, sceAvPlayerChangeStream,
     ]);
 }
 
