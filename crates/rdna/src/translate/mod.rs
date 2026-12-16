@@ -3948,7 +3948,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
     // most, the same shots: FINDINGS.md 2026-11-03 early morning).
     let needs_masks = || crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots) || crate::wavemask::lane_arith_exec(code) || crate::wavemask::lane_patterns(code, spec.wave64);
-    // A workgroup of several waves that needs whole masks: each wave one subgroup of 64.
+    // A workgroup of several waves that needs whole masks: each wave one subgroup (of 64 lanes
+    // for a wave64, of the 32 every compute program has for a wave32).
     // (A mesh stage's program opens by turning on its lanes: no mask read.)
     let masked_waves = spec.stage == Stage::Compute && !spec.ngg_mesh && !lockstep && !one_wave && !exact_waves && needs_masks();
     let masked_waves_why = if masked_waves { several_waves_refusal(spec, code, structured) } else { None };
@@ -4089,7 +4090,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         in_locs: 0,
         wave_masks,
         sg_waves,
-        wave_sg: wants_wave_subgroups(code, spec) || wave_plan.is_some() || several_waves,
+        wave_sg: wants_wave_subgroups(code, spec) || wave_plan.is_some() || (several_waves && spec.wave64),
         wave_red: HashMap::default(),
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
@@ -4883,7 +4884,7 @@ fn sg_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'st
 }
 
 /// Why a workgroup of several waves that reads lane masks as values (or computes with EXEC)
-/// cannot run each wave as one subgroup of 64 lanes, if it cannot. Where it can, it runs in
+/// cannot run each wave as one subgroup of its size, if it cannot. Where it can, it runs in
 /// wave-mask mode as subgroup waves (`T::sg_waves`), and since a subgroup is then exactly a wave,
 /// every ballot, count, rank, election and lane read is the hardware's, whatever form the
 /// program gives them ([`subgroup_appends`] knows some forms only).
@@ -4893,7 +4894,7 @@ fn sg_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'st
 /// lane elected itself and added 64, the list was filled past its end at its creation, and the
 /// shadows flickered for the rest of the run.)
 fn several_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'static str> {
-    if !spec.wave_sg64 {
+    if spec.wave64 && !spec.wave_sg64 {
         return Some("no subgroups of 64");
     }
     if spec.per_lane || spec.lockstep_off {
@@ -4905,9 +4906,6 @@ fn several_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option
     // (Plain LDS accesses and s_barrier are the hardware's here: `T::lds_order`.)
     if code.iter().any(|i| i.enc == Enc::Ds && !i.name().is_some_and(plain_lds)) {
         return Some("a lane exchange or append through LDS");
-    }
-    if spec.stage != Stage::Compute || !spec.wave64 {
-        return Some("waves of 32 lanes");
     }
     (!structured).then_some("a dispatcher translation")
 }
@@ -7416,12 +7414,12 @@ pub(crate) mod tests {
             0xbf88_0004,              // s_cbranch_execz +4
             0xd834_0000, 0x0000_0001, // ds_write_b32 v1, v0
             0xd8d8_0000, 0x0200_0001, // ds_read_b32 v2, v1
-            0x827e_007e,              // s_or_b32 exec_lo, exec_lo, s0
+            0x887e_007e,              // s_or_b32 exec_lo, exec_lo, s0
             0xbf81_0000,              // s_endpgm
         ];
         let code = crate::decode_program(&words).unwrap();
         let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
-        assert_eq!(names[4..7], ["s_cbranch_execz", "ds_write_b32", "ds_read_b32"], "{names:?}");
+        assert_eq!(names[4..8], ["s_cbranch_execz", "ds_write_b32", "ds_read_b32", "s_or_b32"], "{names:?}");
         let mut spec = cs_spec([128, 1, 1]);
         spec.wave64 = false;
         spec.cs_rsrc2 |= 1 << 15; // 128 dwords of LDS
@@ -7683,6 +7681,21 @@ pub(crate) mod tests {
         assert!(waves.sg_waves && waves.wave_masks && asks_wave_subgroups(&waves.spirv), "{:?}", waves.warnings);
         assert!(!waves.warnings.iter().any(|w| w.contains("several waves")), "{:?}", waves.warnings);
         assert_eq!(barrier_scopes(&waves.spirv), []);
+    }
+
+    /// The same for waves of 32 lanes, whose subgroups every compute program has: an election by
+    /// `s & -s` of EXEC in a group of two waves.
+    #[test]
+    fn several_waves_of_32_with_whole_masks() {
+        // s_sub_u32 s4, 0, exec_lo ; s_and_b32 exec_lo, exec_lo, s4 ; v_mov_b32 v1, 1 ; s_endpgm
+        let code = crate::decode_program(&[0x8084_7E80, 0x877E_047E, 0x7E02_0281, 0xBF81_0000]).unwrap();
+        assert!(crate::wavemask::lane_arith_exec(&code));
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([8, 8, 1]);
+        spec.wave64 = false;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.sg_waves && !asks_wave_subgroups(&out.spirv), "{:?}", out.warnings);
+        assert_eq!(barrier_scopes(&out.spirv), []);
     }
 
     /// The same mode with LDS (a library's running sum over 256 values, its waves' sums passed

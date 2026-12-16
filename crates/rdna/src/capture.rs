@@ -92,7 +92,9 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
     let user_base = if u.stage == Stage::Vertex { 8 } else { 0 };
     let users = if u.stage == Stage::Vertex && u.users == 0 { 24 } else { u.users };
     let plan = crate::analysis::analyze(&insts, users, user_base);
-    let wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
+    // (A wave32 saves and sets EXEC with the 32-bit forms; a wave64 writes EXEC_LO as a pair.)
+    let exec32 = |i: &crate::Inst| matches!(i.enc, crate::Enc::Sop1 | crate::Enc::Sop2) && i.sdst() == crate::OP_EXEC_LO && i.base_name().is_some_and(|n| n.ends_with("_b32"));
+    let wave64 = !insts.iter().any(|i| exec32(i) || i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
     let resources: Vec<ResSpec> = plan
         .resources
         .iter()
