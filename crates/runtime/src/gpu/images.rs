@@ -1820,6 +1820,18 @@ mod layout_tests {
         assert_eq!(img_layout(133).unwrap().view_swizzle([4, 5, 6, 1]), [6, 5, 4, 1]);
     }
 
+    /// Stores keep memory's order for a T# in it, for constants and for one repeated component; an
+    /// order no host format holds is reported. (BGRA asks the device: the conformance runs.)
+    #[test]
+    fn storage_orders() {
+        use hal::Format as F;
+        for (f, sel) in [(F::R8G8B8A8_UNORM, 0xFAC), (F::R8G8B8A8_UNORM, 0x3AC), (F::R16G16_SFLOAT, 0x22C), (F::R16G16_SFLOAT, 0x02C), (F::R8_UNORM, 0x924), (F::B10G11R11_UFLOAT_PACK32, 0x3AC), (F::R32_UINT, 0x204)] {
+            assert_eq!(super::storage_order(f, sel), Ok(f), "{f:?} {sel:#x}");
+        }
+        assert_eq!(super::storage_order(F::R16G16_SFLOAT, 0x225), Err(()));
+        assert_eq!(super::storage_order(F::R16G16B16A16_SFLOAT, 0xF2E), Err(()));
+    }
+
     /// Every colour target format, number type and COMP_SWAP `cb_layout` takes: each memory
     /// component of the guest layout receives the export component COMP_SWAP names for it,
     /// through the host channel that holds it and the export that channel takes.
@@ -2135,6 +2147,37 @@ fn storage_format(f: hal::Format) -> hal::Format {
         hal::Format::R8_SRGB => hal::Format::R8_UNORM,
         x => x,
     }
+}
+
+/// The format of a storage view for a T#'s channel order (DST_SEL). The console applies the order
+/// to image stores as it does to loads, the other way round: component k goes to the memory
+/// component DST_SEL names for it, so that a load through the same T# returns what was stored.
+/// Host storage views take no swizzle; the one order titles store colours in besides memory's own,
+/// BGRA, is a host format of its own (a UE5 title's G-buffer is written so from compute). `Err`:
+/// another order, or a device that cannot store to the host format; stored in memory's order.
+fn storage_order(f: hal::Format, dst_sel: u16) -> Result<hal::Format, ()> {
+    use hal::Format as F;
+    let order = [dst_sel & 7, dst_sel >> 3 & 7, dst_sel >> 6 & 7, dst_sel >> 9 & 7];
+    // (Constants, 0 and 1, take nothing from a store; one component repeated stores its first.)
+    let n = match f {
+        F::R8G8B8A8_UNORM | F::A2B10G10R10_UNORM_PACK32 | F::R16G16B16A16_UNORM | F::R16G16B16A16_SFLOAT | F::R32G32B32A32_SFLOAT | F::R8G8B8A8_UINT | F::R8G8B8A8_SNORM => 4,
+        F::R8G8_UNORM | F::R16G16_UNORM | F::R16G16_SFLOAT | F::R32G32_SFLOAT | F::R32G32_UINT => 2,
+        F::B10G11R11_UFLOAT_PACK32 => 3,
+        _ => return Ok(f),
+    };
+    if (0..n).all(|k| order[k] < 4 || order[k] as usize == 4 + k) || order.iter().all(|&o| o == order[0]) {
+        return Ok(f);
+    }
+    if order[..3] == [6, 5, 4] && matches!(order[3], 0 | 1 | 7) {
+        static CAN: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+        let can = CAN.get_or_init(|| [F::B8G8R8A8_UNORM, F::A2R10G10B10_UNORM_PACK32].map(|f| <hal::B as hal::Backend>::format_caps(f).contains(hal::FormatCaps::STORAGE)));
+        match f {
+            F::R8G8B8A8_UNORM if can[0] => return Ok(F::B8G8R8A8_UNORM),
+            F::A2B10G10R10_UNORM_PACK32 if can[1] => return Ok(F::A2R10G10B10_UNORM_PACK32),
+            _ => {}
+        }
+    }
+    Err(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -10084,7 +10127,20 @@ impl Images {
         }
         // Rendered depth is sampled through a view of its depth aspect (the
         // value arrives in R, like the 32-bit float texture the title reads).
-        let fmt = if depth { key.format } else if storage { storage_format(req) } else { req };
+        let fmt = if depth {
+            key.format
+        } else if storage {
+            let f = storage_format(req);
+            storage_order(f, t.dst_sel).unwrap_or_else(|_| {
+                static SAID: std::sync::Mutex<std::collections::BTreeSet<(u32, u16)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+                if SAID.lock().unwrap().insert((t.format as u32, t.dst_sel)) {
+                    crate::warn!("images: stores to {:#x} (format {}, DST_SEL {:#x}) in memory's channel order: no host format holds the T#'s", t.base, t.format, t.dst_sel);
+                }
+                f
+            })
+        } else {
+            req
+        };
         // (An override of the same texel size: else the T#'s.)
         let fmt = match format {
             Some(f) if !depth && f.texel_bytes() == fmt.texel_bytes() => f,
