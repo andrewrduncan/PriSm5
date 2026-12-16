@@ -180,6 +180,32 @@ fn union_layers(a: u128, b: u128) -> u128 {
     if a == 0 || b == 0 { 0 } else { a | b }
 }
 
+/// A colour target's fast clear of code 0 as applied: the target's address, the clear words it
+/// amounts to, the frame.
+pub struct ZeroClear {
+    base: u64,
+    words: [u32; 2],
+    frame: u64,
+}
+
+/// The colour code 0 stands for, as clear words: in a CMASK the CB_COLOR_CLEAR_WORD (`clear`) of
+/// the target bound when its tiles are read, in DCC zero whatever they are.
+pub fn zero_code_words(cmask: bool, clear: [u32; 2]) -> [u32; 2] {
+    if cmask { clear } else { [0, 0] }
+}
+
+/// Whether a target at `base` bound now, for which code 0 means `words`, is owed the clear `c`
+/// again. A clear applied before its target is bound (at a parallel run's start) takes the
+/// metadata's kind and clear words from the last target that had the block, and transient memory
+/// gives it to another: STAR WARS Galactic Racer's decal colour buffer (CMASK, cleared to
+/// (0, 0, 0, 1)) got the (0, 0, 0, 0) of a DCC target that had its address before, which says
+/// "under a black decal" everywhere: the compute-shaded scenery went black for one frame in 16
+/// (2026-12-16). Only in the frame of the clear, and while a CMASK target was not drawn to since
+/// (the entry goes then).
+fn clear_owed(c: &ZeroClear, base: u64, words: [u32; 2], frame: u64) -> bool {
+    c.base == base && c.frame == frame && c.words != words
+}
+
 /// Notes a pending fast clear of `key` (its metadata at `meta`; `v` the value a fill gave,
 /// None: a write of unknown data; `layers` the layers it covers, 0 all), replacing the one
 /// pending but for its layers, which add up; a fill's value an unknown write replaces at the
@@ -331,6 +357,18 @@ mod clear_tests {
         assert!(bind_claim_metadata(&mut metadata, surface.meta, (a, [0; 2]), true));
         assert!(tls(|m| m.targets.get(&surface_key(&surface)).is_none()));
         assert_eq!(metadata[&surface.meta], (a, [0; 2]));
+    }
+
+    #[test]
+    fn a_clear_takes_the_words_of_the_target_that_uses_it() {
+        let c = ZeroClear { base: 0x1000, words: [0, 0], frame: 7 };
+        assert!(clear_owed(&c, 0x1000, [0xff00_0000, 0], 7));
+        assert!(!clear_owed(&c, 0x1000, [0, 0], 7), "the same colour is there already");
+        assert!(!clear_owed(&c, 0x2000, [0xff00_0000, 0], 7), "another target's clear");
+        assert!(!clear_owed(&c, 0x1000, [0xff00_0000, 0], 8), "an earlier frame's clear");
+        // Read as the DCC of the block's last target, used as the CMASK of the next.
+        assert_eq!(zero_code_words(false, [0xff00_0000, 0]), [0, 0]);
+        assert_eq!(zero_code_words(true, [0xff00_0000, 0]), [0xff00_0000, 0]);
     }
 
     #[test]
@@ -3631,6 +3669,9 @@ pub struct Images {
     /// their last fast clear (`Exec::expand_cmasks`).
     cmask_meta: super::fx::Set<u64>,
     cmask_expanded: super::fx::Set<u64>,
+    /// The colour each metadata block's last fast clear of code 0 was applied with, until its
+    /// CMASK target is drawn to (`clear_owed`).
+    zero_clears: super::fx::Map<u64, ZeroClear>,
     /// Images whose re-upload a thread left for after the lock
     /// (`RefreshJob`).
     refreshing: HashMap<ImageKey, std::sync::Arc<RefreshWait>>,
@@ -5025,7 +5066,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -7642,9 +7683,26 @@ impl Images {
         self.cmask_expanded.remove(&meta);
     }
 
+    /// The colour target at `base` was fast-cleared to `words` by code 0 of its metadata `meta`;
+    /// None: by another code, or not at all.
+    pub fn note_zero_clear(&mut self, meta: u64, base: u64, words: Option<[u32; 2]>) {
+        match words {
+            Some(words) => {
+                self.zero_clears.insert(meta, ZeroClear { base, words, frame: super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
+            }
+            None => {
+                self.zero_clears.remove(&meta);
+            }
+        }
+    }
+
     /// Whether CMASK `meta` is to be set to "every quad drawn" now (once after each clear).
     pub fn cmask_to_expand(&mut self, meta: u64) -> bool {
-        self.cmask_meta.contains(&meta) && self.cmask_expanded.insert(meta)
+        let first = self.cmask_meta.contains(&meta) && self.cmask_expanded.insert(meta);
+        if first {
+            self.zero_clears.remove(&meta);
+        }
+        first
     }
 
     /// Whether every pending fast clear among `keys` has a known value.
@@ -8998,6 +9056,18 @@ impl Images {
         } else if s.meta != 0 && self.cmask_meta.remove(&s.meta) {
             // (The block holds another kind of metadata now: transient memory.)
             self.cmask_expanded.remove(&s.meta);
+        }
+        if s.meta != 0
+            && !is_depth(s.format)
+            && let Some(c) = self.zero_clears.get(&s.meta)
+            && clear_owed(c, s.base, zero_code_words(s.cmask, s.clear), super::FRAMES.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            self.zero_clears.remove(&s.meta);
+            merge_clear(&mut self.pending_clears, k, s.meta, Some(0), 0);
+            self.pending_change += 1;
+            if trace_clears() {
+                crate::info!("trace clears: {:#x} ({:?} {}x{}) bound with clear words {:08x?} after its clear was applied with others: cleared again", k.base, k.format, k.width, k.height, s.clear);
+            }
         }
         if s.meta != 0 && bind_clear_metadata(&mut self.meta_of, s.meta, (k, s.clear)) {
             self.note_gen += 1;

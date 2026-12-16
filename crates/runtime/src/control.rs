@@ -854,8 +854,12 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // the next frame, optionally with per-draw reports for that
                 // range of its events, dumps of the images its dispatches
                 // write and of the buffers those compute shaders bind.
+                let mut at = None;
                 for arg in parts.by_ref() {
-                    if arg == "dispatches" {
+                    if let Some(n) = arg.strip_prefix("at=").and_then(|v| v.parse::<u64>().ok()) {
+                        // ... the frame after flip `n` instead of the next.
+                        at = Some(n);
+                    } else if arg == "dispatches" {
                         gpu::capture::set_dispatch_dumps(true);
                     } else if let Some(p) = arg.strip_prefix("pixel=") {
                         // ... reporting the cb0 value of that pixel per draw.
@@ -887,7 +891,10 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         }
                     }
                 }
-                gpu::capture::arm_next();
+                match at {
+                    Some(n) => gpu::capture::arm_at(n),
+                    None => gpu::capture::arm_next(),
+                }
                 Ok(())
             }
             "peek" => {

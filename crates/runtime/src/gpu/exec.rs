@@ -18615,6 +18615,10 @@ impl Exec {
                     if m {
                         im.cmask_cleared(c.meta);
                     }
+                    // (A DCC block's zero only when the fill gave it: read back, it may be
+                    // memory nothing has written yet.)
+                    let zero = v & 0xFF == 0 && (m || c.known.is_some());
+                    im.note_zero_clear(c.meta, k.base, zero.then(|| super::images::zero_code_words(m, c.clear)));
                     m
                 });
                 let code = match (cmask, v & 0xFF) {

@@ -47,6 +47,13 @@ pub fn arm_next() {
     ARMED.store(super::FRAMES.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
 }
 
+/// Arms a capture of the frame after flip `n` (control `capture at=<n>`): a frame that goes
+/// wrong at a known period, taken on purpose.
+pub fn arm_at(n: u64) {
+    ARMED.store(n, Ordering::SeqCst);
+    crate::info!("capture armed for flip {n}");
+}
+
 #[cfg(unix)]
 pub fn scene_probe_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
