@@ -2169,12 +2169,14 @@ fn storage_order(f: hal::Format, dst_sel: u16) -> Result<hal::Format, ()> {
         return Ok(f);
     }
     if order[..3] == [6, 5, 4] && matches!(order[3], 0 | 1 | 7) {
-        static CAN: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
-        let can = CAN.get_or_init(|| [F::B8G8R8A8_UNORM, F::A2R10G10B10_UNORM_PACK32].map(|f| <hal::B as hal::Backend>::format_caps(f).contains(hal::FormatCaps::STORAGE)));
-        match f {
-            F::R8G8B8A8_UNORM if can[0] => return Ok(F::B8G8R8A8_UNORM),
-            F::A2B10G10R10_UNORM_PACK32 if can[1] => return Ok(F::A2R10G10B10_UNORM_PACK32),
-            _ => {}
+        let swapped = match f {
+            F::R8G8B8A8_UNORM => F::B8G8R8A8_UNORM,
+            F::A2B10G10R10_UNORM_PACK32 => F::A2R10G10B10_UNORM_PACK32,
+            _ => return Err(()),
+        };
+        static CAN: [std::sync::OnceLock<bool>; 2] = [const { std::sync::OnceLock::new() }; 2];
+        if *CAN[(f != F::R8G8B8A8_UNORM) as usize].get_or_init(|| <hal::B as hal::Backend>::format_caps(swapped).contains(hal::FormatCaps::STORAGE)) {
+            return Ok(swapped);
         }
     }
     Err(())
