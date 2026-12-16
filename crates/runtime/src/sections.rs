@@ -29,8 +29,13 @@ use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
 /// VirtualFree's MEM_COALESCE_PLACEHOLDERS (not named by windows-sys).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
-/// Alias slots and their distance from the guest addresses they mirror.
-pub const ALIAS_SLOTS: usize = 3;
+/// Alias slots and their distance from the guest addresses they mirror. A slot is address space
+/// only. An engine's transient heap is unmapped and mapped again at the same addresses several
+/// times while the GPU still works on its first contents (Unreal's at a camera cut): each of those
+/// mappings needs a slot of its own, and one without cannot be imported, so GPU writes to it are
+/// lost. (At most 8: `Vma::slots` is a byte of them. Fewer where the host's layout of so much
+/// address space was not tried.)
+pub const ALIAS_SLOTS: usize = if cfg!(target_os = "linux") { 8 } else { 3 };
 const ALIAS_BASE_DELTA: u64 = 0x800_0000_0000;
 
 /// The address an alias of guest address `va` has in `slot`.
@@ -840,7 +845,8 @@ mod tests {
     /// in a private test range.
     #[test]
     fn views_follow_section_pages() {
-        let base = 0x6000_0000_0000u64;
+        // (Its alias slots end below the 47-bit limit, and clear of the program at 0x55...)
+        let base = if cfg!(target_os = "linux") { 0x3000_0000_0000u64 } else { 0x6000_0000_0000u64 };
         reserve(base, 1 << 30, 64 << 20, 64 << 20).expect("reserving the test range");
         let k = 16u64 << 10;
         // A view at offset 0, written; unmapped; mapped elsewhere: same data.
