@@ -211,6 +211,10 @@ pub struct Run {
     pub part_base: u32,
     pub held_writes: Arc<super::ranges::Ranges>,
     pub held_keys: Arc<std::collections::HashMap<super::images::ImageKey, u8>>,
+    /// What the run's parts submitted so far write (the main command processor's batches and the
+    /// chunks, in program order): a chunk's uploads are checked against them at its turn
+    /// (`commit`).
+    pub writes: Arc<Mutex<super::ranges::Ranges>>,
     /// A held run's chunks recorded (posted in any order: `collect_held`).
     recorded: Vec<AtomicBool>,
 }
@@ -249,6 +253,7 @@ impl Run {
             part_base: 0,
             held_writes: Arc::new(super::ranges::Ranges::new()),
             held_keys: Arc::new(std::collections::HashMap::new()),
+            writes: Default::default(),
             recorded: (0..n).map(|_| AtomicBool::new(false)).collect(),
         }
     }
@@ -696,10 +701,20 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
 /// before its turn: discarded, not posted): submitted and posted, or
 /// discarded and posted for the main command processor to record again;
 /// one that ran to its end gives the next chunk its turn.
+///
+/// A chunk recorded before an earlier one finds the pages that one writes as guest memory last
+/// left them, and has them copied into the mirror ahead of its commands (`Exec::fe2_upload`):
+/// over what the earlier chunk's GPU work wrote. Whole pages are copied, so the two need not even
+/// use the same bytes. Its turn is the first moment every earlier write is known: such a chunk is
+/// dropped and recorded again by the main command processor, which finds those pages current. So
+/// is one whose descriptors or sizes the CPU read before an earlier chunk's work wrote them.
+/// (Ratchet & Clank's tree builds, whose steps follow each other behind barriers inside one
+/// compute run, 2026-12-16.)
 fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
-    if !granted || failed {
+    let stale = if granted && !failed { cp.worker_stale(&run.writes.lock()) } else { None };
+    if !granted || failed || stale.is_some() {
         // Cancelled before its turn or failed (the main command processor
         // executes it from its start): never submitted.
         cp.worker_discard();
@@ -709,7 +724,10 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     }
     let done = if failed {
         Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+    } else if let Some(why) = stale {
+        Done { stopped: Some(run.chunks[i].1), state: *state, last: None, why, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
     } else {
+        run.writes.lock().extend(&cp.worker_writes());
         let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
         let last = cp.worker_submit();
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
@@ -717,9 +735,10 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         Done { stopped, state, last, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
     };
     drop(cp);
+    let ended = done.stopped.is_none();
     run.results.lock()[i] = Some(done);
     run.posted.store(i + 1, Ordering::Release);
-    if stopped.is_none() {
+    if ended {
         // The next chunk follows this one's end directly.
         run.turn.fetch_max(i + 2, Ordering::AcqRel);
     }

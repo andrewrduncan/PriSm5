@@ -2939,6 +2939,7 @@ impl Cp {
         if let Some(e) = self.exec.as_mut() {
             e.stopped = false;
             e.stop_why = "";
+            e.chunk_reads.clear();
         }
     }
 
@@ -3465,6 +3466,19 @@ impl Cp {
     /// What the batches this worker closed write (`DS_RUN_PROBE`).
     pub fn worker_writes(&self) -> super::ranges::Ranges {
         self.exec.as_ref().map(|e| e.closed_writes()).unwrap_or_default()
+    }
+
+    /// Why the chunk this worker recorded cannot run after work that writes `writes`: its batches
+    /// copy such pages into the mirror, or the CPU read them for it (`par::commit`).
+    pub fn worker_stale(&self, writes: &super::ranges::Ranges) -> Option<&'static str> {
+        let e = self.exec.as_ref().filter(|_| !writes.is_empty())?;
+        if e.closed_uploads_over(writes) {
+            Some("uploads over earlier writes")
+        } else if e.chunk_reads_over(writes) {
+            Some("CPU reads of earlier writes")
+        } else {
+            None
+        }
     }
 
     /// Submits the batches this worker closed (the main command processor,
@@ -4290,6 +4304,9 @@ impl Cp {
         lap.mark(10);
         super::par::RUNS.fetch_add(1, Ordering::Relaxed);
         super::par::CHUNKS.fetch_add(starts.len() as u64, Ordering::Relaxed);
+        if let Some(e) = self.exec.as_mut().filter(|_| !held_run) {
+            e.par_writes = Some(run.writes.clone());
+        }
         let buf = self.cur_buf;
         self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None });
         lap.mark(5);
