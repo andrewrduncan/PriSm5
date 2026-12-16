@@ -6988,6 +6988,9 @@ struct Bound {
     gds: bool,
     /// Those described by buffer descriptors (not unbounded pointers).
     sized_writes: Vec<(u64, u64)>,
+    /// Those of `sized_writes` bound from front end 2's mirror by a shader that marks its
+    /// stores: the write-back lists every page they really store to (`fe2::written_watch`).
+    marked_writes: Vec<(u64, u64)>,
     /// Images it samples or stores to.
     images: Vec<hal::Image>,
     /// Those it stores to, and those it samples through an R8_UINT view
@@ -18123,6 +18126,7 @@ impl Exec {
         b.reads.clear();
         b.gds = false;
         b.sized_writes.clear();
+        b.marked_writes.clear();
         b.images.clear();
         b.stored.clear();
         b.linear_stores.clear();
@@ -21867,6 +21871,9 @@ impl Exec {
                                 }
                                 if matches!(*res_i, Resolved::Buffer(_)) {
                                     bound.sized_writes.push((base, size));
+                                    if from_mirror.is_some() && facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks), |f| f.marks) {
+                                        bound.marked_writes.push((base, size));
+                                    }
                                 }
                             }
                         } else if let Some((sbuf, soff, sbias)) = snap {
@@ -23097,7 +23104,7 @@ impl Exec {
         let gens = note_gens();
         let repeat = super::tune::lean_notes() && !j.writes.is_empty() && self.last_notes.2 == gens && self.last_notes.0 == j.writes && self.last_notes.1 == j.sized;
         if !repeat && super::images::may_note(&j.writes) {
-            super::images::with(|im| im.note_writes(&j.writes, &j.sized));
+            super::images::with(|im| im.note_writes(&j.writes, &j.sized, &[]));
         }
         if lazy_barriers() {
             self.dispatched = true;
@@ -23928,6 +23935,7 @@ impl Exec {
         disasm_once(&p);
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
+        let marked_here = std::mem::take(&mut bound.marked_writes);
         let fill = verify::fill_value(&p);
         // The same writes as this executor's last dispatch, with nothing
         // changed since in the structures they were noted in. The notes
@@ -23951,7 +23959,7 @@ impl Exec {
                     im.note_overwrites(&sized_here);
                     im.note_meta_fill(base, len, v);
                 }
-                None => im.note_writes(&writes_here, &sized_here),
+                None => im.note_writes(&writes_here, &sized_here, &marked_here),
             });
         }
         lap.mark(9);
@@ -24614,6 +24622,7 @@ impl Exec {
         // The write lists go back for the next binding (their capacity).
         bound.writes = writes_here;
         bound.sized_writes = sized_here;
+        bound.marked_writes = marked_here;
         self.recycle(bound);
         if let Some(mut ch) = verify::check_for(&p, groups, local).filter(|_| indirect.is_none()) {
             // Expected values as recorded, when no GPU work still writes them.

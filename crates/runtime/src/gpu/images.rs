@@ -3651,6 +3651,15 @@ pub struct Images {
     overwritten_keys: super::fx::Set<ImageKey>,
     /// Overwritten images whose reload a whole-surface fast clear made unneeded.
     overwrite_superseded: u64,
+    /// Overwritten images that only writes through front end 2's mirror by marking shaders
+    /// covered (`note_overwrites_marked`), with the write-back's record of their pages from
+    /// before those writes (`fe2::written_watch`): reloaded only if the write-back stored to
+    /// one of their pages since (or cannot tell). Any other covering write removes the entry.
+    marked_only: HashMap<ImageKey, super::fe2::WrittenWatch>,
+    /// Reloads `marked_only` found unneeded: the write-back stored to none of the image's
+    /// pages; and those it could not tell for (reloaded).
+    pub overwrite_unwritten: u64,
+    pub overwrite_untold: u64,
     pending_change: u64,
     pending_published: u64,
     /// Textures the scrubber visits in turn (`scrub_batch`), rebuilt when
@@ -5075,7 +5084,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), overwrite_unwritten: 0, overwrite_untold: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -7369,7 +7378,7 @@ impl Images {
     /// rendered surface: fast clears, resolved at the surface's next use.
     /// GPU buffer writes: fast-clear metadata (`note_meta_writes`) and
     /// GPU-owned images overwritten (`note_overwrites`, the sized writes).
-    pub fn note_writes(&mut self, writes: &[(u64, u64)], sized: &[(u64, u64)]) {
+    pub fn note_writes(&mut self, writes: &[(u64, u64)], sized: &[(u64, u64)], marked: &[(u64, u64)]) {
         let lookup = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
         if let Some((w, s, g, n)) = &self.last_note {
             if *g == lookup && *n == self.note_gen && w == writes && s == sized {
@@ -7377,7 +7386,7 @@ impl Images {
             }
         }
         self.note_meta_writes(writes);
-        self.note_overwrites(sized);
+        self.note_overwrites_marked(sized, marked);
         self.last_note = Some((writes.to_vec(), sized.to_vec(), lookup, self.note_gen));
     }
 
@@ -7583,6 +7592,7 @@ impl Images {
             self.pending_change += 1;
         }
         for k in over {
+            self.marked_only.remove(k);
             let Some(img) = self.map.get_mut(k) else { continue };
             if !img.overwritten {
                 img.overwritten = true;
@@ -7993,6 +8003,14 @@ impl Images {
     }
 
     pub fn note_overwrites(&mut self, writes: &[(u64, u64)]) {
+        self.note_overwrites_marked(writes, &[]);
+    }
+
+    /// `note_overwrites` for shader buffer writes, `marked` those of `writes` bound from front
+    /// end 2's mirror by shaders that mark their stores (`Bound::marked_writes`). An image those
+    /// alone cover keeps a watch of the write-back's record of its pages taken now, before the
+    /// work recorded after this note runs (`fe2::written_watch`): its reload looks there first.
+    pub fn note_overwrites_marked(&mut self, writes: &[(u64, u64)], marked: &[(u64, u64)]) {
         if writes.is_empty() || self.owned.is_empty() {
             return;
         }
@@ -8012,11 +8030,24 @@ impl Images {
                     if traced_image(k.base) {
                         trace_image_event(&k, format_args!("GPU buffer write {b:#x}+{n:#x} covers it (overwritten {})", img.overwritten));
                     }
+                    // (Every binding of this range a marked one.)
+                    let is_marked = !marked.is_empty() && marked.iter().filter(|&&x| x == (b, n)).count() == writes.iter().filter(|&&x| x == (b, n)).count();
                     if !img.overwritten {
                         img.overwritten = true;
                         self.overwritten_keys.insert(k);
                         self.pending_change += 1;
                         self.pending_overwrites += 1;
+                        let ww = is_marked.then(|| super::fe2::written_watch(k.base, span)).flatten();
+                        match ww {
+                            Some(w) => {
+                                self.marked_only.insert(k, w);
+                            }
+                            None => {
+                                self.marked_only.remove(&k);
+                            }
+                        }
+                    } else if !is_marked {
+                        self.marked_only.remove(&k);
                     }
                     OVERWRITE_BY.lock().insert(k.base, (b, n));
                 } else if self.partial_seen.len() < 64 && self.partial_seen.insert(k.base) {
@@ -8123,6 +8154,7 @@ impl Images {
                 self.overwritten_keys.remove(&k);
                 self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
             }
+            self.marked_only.remove(&k);
             self.pending_change += 1;
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -8471,6 +8503,7 @@ impl Images {
         if img.overwritten {
             self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
         }
+        self.marked_only.remove(k);
         self.pending_clears.remove(k);
         self.pending_change += 1;
         self.stencil_of.retain(|_, v| *v != *k);
@@ -8563,6 +8596,7 @@ impl Images {
         self.pending_change += 1;
         self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
         self.overwrite_superseded += 1;
+        self.marked_only.remove(k);
     }
 
     /// Gives the images among `keys` that `note_overwrites` marked their
@@ -8579,8 +8613,20 @@ impl Images {
             if !img.overwritten {
                 continue;
             }
+            // (Only marked writes covered it, all of them complete now (the caller flushed):
+            // none stored to its pages, its contents stand.)
+            let unwritten = match self.marked_only.remove(k) {
+                Some(w) => {
+                    let wrote = super::fe2::written_since(&w);
+                    if wrote.is_none() {
+                        self.overwrite_untold += 1;
+                    }
+                    wrote == Some(false)
+                }
+                None => false,
+            };
             if traced_image(k.base) {
-                trace_image_event(k, format_args!("reloaded from guest memory (overwritten)"));
+                trace_image_event(k, format_args!("{} (overwritten)", if unwritten { "kept: the write-back stored none of its pages" } else { "reloaded from guest memory" }));
             }
             img.overwritten = false;
             self.overwritten_keys.remove(k);
@@ -8588,6 +8634,10 @@ impl Images {
             self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            if unwritten {
+                self.overwrite_unwritten += 1;
+                continue;
+            }
             let (image, span, layout) = (img.image, img.span, img.layout);
             if !super::cp::guest_readable(k.base, span) {
                 self.report(format!("image {:#x} overwritten through a buffer: guest memory not readable", k.base));
@@ -10528,7 +10578,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded; re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
@@ -10570,9 +10620,11 @@ impl Images {
             self.overwrite_clears,
             ZERO_FILL_CLEARS.load(std::sync::atomic::Ordering::Relaxed),
             self.overwrite_uploads,
+            self.overwrite_unwritten,
+            self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &format!("    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; uploaded again, by image: {}\n", self.overwrite_superseded, Images::overwrite_census())
+        ) + &zero_census_line() + &format!("    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; uploaded again, by image: {}; {}\n", self.overwrite_superseded, Images::overwrite_census(), super::fe2::written_line())
     }
 }
 

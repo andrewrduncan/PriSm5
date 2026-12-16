@@ -4582,9 +4582,11 @@ static SCATTER: std::sync::OnceLock<Scatter> = std::sync::OnceLock::new();
 fn make_scatter(marks: hal::Buffer, marks_c: Option<hal::Buffer>) -> Result<Scatter, String> {
     unsafe {
         let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(2), false).map_err(|e| format!("scatter {e}"))?;
-        // (40 bytes: the mirror's and the table's addresses, the variants'
-        // own, the zero-known bitmap's at 32.)
-        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 40 }]).map_err(|e| format!("scatter {e}"))?;
+        // (48 bytes: the mirror's and the table's addresses, the variants'
+        // own, the zero-known bitmap's at 32, the record of pages written back at 40.)
+        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 48 }]).map_err(|e| format!("scatter {e}"))?;
+        // (Made before any write-back is recorded: every one sets its bits.)
+        written();
         // (The kernel empties the touched-page list itself; `DS_WB_BUCKETS`
         // also counts by bucket.)
         // (`DS_FE2_HOLD`: the hold census's kernel with its map in host
@@ -5438,6 +5440,106 @@ pub fn wb_buckets_line() -> String {
     )
 }
 
+/// The write-back's record of the pages it stored to (`written_watch`): a host-visible counter
+/// per page bucket (`rdna::kernels::WRITTEN_BUCKETS`: page i's is word i % buckets), increased by
+/// the write-back kernel for every page it lists (stored now or held for later; push constants
+/// 10-11). Counters only grow (wrapping), so a watch compares a copy taken before the work it
+/// watches with the counters after it: no reset to order against write-backs on any queue.
+/// `DS_WB_WRITTEN=0`: none (every overwritten image is reloaded, as before).
+struct Written {
+    words: *const AtomicU32,
+    addr: u64,
+}
+
+unsafe impl Send for Written {}
+unsafe impl Sync for Written {}
+
+static WRITTEN: std::sync::OnceLock<Option<Written>> = std::sync::OnceLock::new();
+const WRITTEN_BUCKETS: u64 = rdna::kernels::WRITTEN_BUCKETS as u64;
+
+fn written() -> Option<&'static Written> {
+    WRITTEN
+        .get_or_init(|| {
+            if std::env::var("DS_WB_WRITTEN").ok().as_deref() == Some("0") {
+                return None;
+            }
+            let bytes = WRITTEN_BUCKETS * 4;
+            match hal::host_buffer(bytes, hal::BufUsage::STORAGE) {
+                Ok((buf, _mem, ptr)) => {
+                    unsafe { std::ptr::write_bytes(ptr, 0, bytes as usize) };
+                    let addr = hal::buffer_address(buf);
+                    if addr == 0 {
+                        crate::warn!("fe2: no record of pages written back: no buffer device addresses");
+                        return None;
+                    }
+                    crate::info!("fe2: record of pages written back on ({} MiB; DS_WB_WRITTEN=0 off)", bytes >> 20);
+                    Some(Written { words: ptr as *const AtomicU32, addr })
+                }
+                Err(e) => {
+                    crate::warn!("fe2: no record of pages written back: {e}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// The record's counters of pages [p0, p1] (span page numbers).
+fn written_counts(w: &Written, p0: u64, p1: u64) -> impl Iterator<Item = u32> + '_ {
+    (p0..=p1).map(move |p| unsafe { &*w.words.add((p % WRITTEN_BUCKETS) as usize) }.load(Ordering::Acquire))
+}
+
+/// A guest range's pages' counters in the record at a moment (`written_watch`).
+#[derive(Clone, Debug)]
+pub struct WrittenWatch {
+    p0: u64,
+    p1: u64,
+    counts: Vec<u32>,
+}
+
+/// Starts watching [base, base+len) in the record of pages written back: every page a shader
+/// stores to through the mirror (with marks) in work recorded from now on is counted when its
+/// write-back runs, and `written_since` tells whether any was. None when it cannot tell: no
+/// record (front end 2 off, `DS_WB_WRITTEN=0`), outside the span, more pages than buckets.
+/// The caller watches before it records the work whose writes it means.
+pub fn written_watch(base: u64, len: u64) -> Option<WrittenWatch> {
+    if !on() || SCATTER.get().is_none() || len == 0 || base < MIRROR_BASE || base.saturating_add(len) > MIRROR_END {
+        return None;
+    }
+    let w = written()?;
+    let p0 = (base - MIRROR_BASE) / PAGE;
+    let p1 = (base + len - 1 - MIRROR_BASE) / PAGE;
+    if p1 - p0 >= WRITTEN_BUCKETS {
+        return None;
+    }
+    WRITTEN_STATS[0].fetch_add(1, Ordering::Relaxed);
+    Some(WrittenWatch { p0, p1, counts: written_counts(w, p0, p1).collect() })
+}
+
+/// Whether a write-back listed a page of `w` (or another page of its buckets) since it was
+/// taken; None without the record. The caller asks once the work it watched for is complete
+/// with its write-backs (as for reading guest memory).
+pub fn written_since(w: &WrittenWatch) -> Option<bool> {
+    let wr = written()?;
+    let any = written_counts(wr, w.p0, w.p1).zip(w.counts.iter()).any(|(now, &then)| now != then);
+    WRITTEN_STATS[if any { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+    Some(any)
+}
+
+/// [watches taken, answered written, answered not written].
+static WRITTEN_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The record of pages written back, for the status report.
+pub fn written_line() -> String {
+    format!(
+        "record of pages written back: {}; watches {}, answered written {}, not written {}",
+        if written().is_some() { "on" } else { "off" },
+        WRITTEN_STATS[0].load(Ordering::Relaxed),
+        WRITTEN_STATS[1].load(Ordering::Relaxed),
+        WRITTEN_STATS[2].load(Ordering::Relaxed)
+    )
+}
+
 /// Records the write-back into `cmd` (outside a render pass): a barrier
 /// after all earlier work, the scatter over the touched-page list, the list
 /// emptied (by the kernel itself), a barrier before all later work. `on_c`:
@@ -5489,7 +5591,8 @@ pub fn record_scatter_at(cmd: hal::CmdBuffer, on_c: bool, site: u8) -> Option<ha
     // (The zero-known bitmap at 8-9: the kernel clears the bits of the pages it lists, with
     // `tune zk` off too, so that the bits stay true when it is switched on again.)
     let zk = super::zk::address();
-    let pc: Vec<u8> = [m as u32, (m >> 32) as u32, t as u32, (t >> 32) as u32, h as u32, (h >> 32) as u32, other as u32, (other >> 32) as u32, zk as u32, (zk >> 32) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let wr = written().map_or(0, |w| w.addr);
+    let pc: Vec<u8> = [m as u32, (m >> 32) as u32, t as u32, (t >> 32) as u32, h as u32, (h >> 32) as u32, other as u32, (other >> 32) as u32, zk as u32, (zk >> 32) as u32, wr as u32, (wr >> 32) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
     let pipeline = s.pipeline;
     unsafe {
         let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);

@@ -376,6 +376,9 @@ pub const MARK_LIST_CAP: u32 = 1 << 20;
 /// Then one bit per page: the counting write-back's buckets
 /// (`mirror_scatter_counting`: WB_BUCKETS dword counts, then WB_BUCKETS
 /// page counts), else unused.
+/// The write-back's record of pages written back (`build_scatter`, push constants 10-11): a
+/// counter per page bucket, page i's at word i % WRITTEN_BUCKETS (pages 16 GiB apart share one).
+pub const WRITTEN_BUCKETS: u32 = 1 << 22;
 pub const MARK_AUX_AT: u32 = MARK_LIST_AT + 4 + MARK_LIST_CAP;
 pub const MARK_AUX_WORDS: u32 = (MARK_SPAN_BYTES / 4096 / 32) as u32;
 /// Then one bit per page: front end 4's held pages as the GPU sees them
@@ -725,8 +728,8 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
     let p_dev64 = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
     // (The skipping write-back: 6-7 the other family's table, whose entry
     // of a page this one stores is cleared. 8-9: the zero-known bitmap,
-    // every variant.)
-    let pc_members = 10;
+    // every variant. 10-11: the record of pages written back, every variant.)
+    let pc_members = 12;
     let pc = b.type_struct(vec![u32t; pc_members]);
     b.decorate(pc, Decoration::Block, []);
     for k in 0..pc_members as u32 {
@@ -876,6 +879,34 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
         b.atomic_and(u32t, None, zp, scope_dev, sem_none, mask)?;
         b.branch(l_zd)?;
         b.begin_block(Some(l_zd))?;
+    }
+    // The page's counter in the record of pages written back (push constants 10-11: a word per
+    // page bucket, page i's at word i % WRITTEN_BUCKETS, in host memory; 0: none) increased by
+    // the first invocation, every listed page, stored now or held: a shader stored to it (the
+    // runtime's `fe2::written_since`; other pages of the bucket only add false alarms).
+    {
+        let c10 = c(&mut b, 10);
+        let c11 = c(&mut b, 11);
+        let wlo = pc_at(&mut b, c10)?;
+        let whi = pc_at(&mut b, c11)?;
+        let wmap = addr64(&mut b, wlo, whi)?;
+        let has = b.i_not_equal(bool_, None, wmap, c0_64)?;
+        let go = b.logical_and(bool_, None, is0, page_in)?;
+        let go = b.logical_and(bool_, None, go, has)?;
+        let (l_w, l_wd) = (b.id(), b.id());
+        b.selection_merge(l_wd, SelectionControl::NONE)?;
+        b.branch_conditional(go, l_w, l_wd, [])?;
+        b.begin_block(Some(l_w))?;
+        let cmask = c(&mut b, WRITTEN_BUCKETS - 1);
+        let ww = b.bitwise_and(u32t, None, page, cmask)?;
+        let ww64 = b.u_convert(u64t, None, ww)?;
+        let c4_64w = b.constant_bit64(u64t, 4);
+        let woff = b.i_mul(u64t, None, ww64, c4_64w)?;
+        let wa = b.i_add(u64t, None, wmap, woff)?;
+        let wp = b.convert_u_to_ptr(p_dev, None, wa)?;
+        b.atomic_i_add(u32t, None, wp, scope_dev, sem_none, c1)?;
+        b.branch(l_wd)?;
+        b.begin_block(Some(l_wd))?;
     }
     // (`same`: whether any stored dword differs from guest memory's copy,
     // workgroup memory set to 0 by invocation 0 first.)

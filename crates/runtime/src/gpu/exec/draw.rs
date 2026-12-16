@@ -4628,7 +4628,7 @@ impl Exec {
                 if self.held {
                     self.held_note(&[], &b.sized_writes, None);
                 } else {
-                    crate::gpu::images::with(|im| im.note_overwrites(&b.sized_writes));
+                    crate::gpu::images::with(|im| im.note_overwrites_marked(&b.sized_writes, &b.marked_writes));
                 }
             }
             for &(w, n) in &b.writes {
