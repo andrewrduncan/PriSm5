@@ -196,6 +196,20 @@ sysv! {
     fn sceUserServiceGetAccessibilityVibration(user: i32, out: *mut u8) -> i32 { crate::hle::stub_log("sceUserServiceGetAccessibilityVibration (title default)", 0); 0 }
     /// The accessibility trigger-effect setting, the same way.
     fn sceUserServiceGetAccessibilityTriggerEffect(user: i32, out: *mut u8) -> i32 { crate::hle::stub_log("sceUserServiceGetAccessibilityTriggerEffect (title default)", 0); 0 }
+    /// The user's age level (an int; God of War Sons of Sparta's Unity player copies it into
+    /// its user record). The console's encoding is not public: an adult account (18) is reported.
+    fn sceUserServiceGetAgeLevel(user: i32, level: *mut i32) -> i32 {
+        if level.is_null() { return 0x8096_0003u32 as i32; }
+        *level = 18;
+        0
+    }
+    /// Accessibility settings the system menu holds per user, each an int: zoom off, zoom
+    /// following focus off, chat transcription off, the default press-and-hold delay (0). A
+    /// fresh console account has them all at these defaults.
+    fn sceUserServiceGetAccessibilityZoomEnabled(user: i32, out: *mut i32) -> i32 { user_int(out, 0) }
+    fn sceUserServiceGetAccessibilityZoomFollowFocus(user: i32, out: *mut i32) -> i32 { user_int(out, 0) }
+    fn sceUserServiceGetAccessibilityChatTranscription(user: i32, out: *mut i32) -> i32 { user_int(out, 0) }
+    fn sceUserServiceGetAccessibilityPressAndHoldDelay(user: i32, out: *mut i32) -> i32 { user_int(out, 0) }
     /// Game presets {u64 size, u32 fields...}: every field 0 = not set, so
     /// the title keeps its own defaults (eboot+0x7c91e9 reads them that way).
     fn sceUserServiceGetGamePresets(user: i32, presets: *mut u64) -> i32 {
@@ -397,7 +411,9 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceUserService", [
         sceUserServiceInitialize, sceUserServiceTerminate, sceUserServiceGetInitialUser,
         sceUserServiceGetLoginUserIdList, sceUserServiceGetUserName, sceUserServiceGetEvent, sceUserServiceGetGamePresets,
-        sceUserServiceGetAccessibilityVibration, sceUserServiceGetAccessibilityTriggerEffect,
+        sceUserServiceGetAccessibilityVibration, sceUserServiceGetAccessibilityTriggerEffect, sceUserServiceGetAgeLevel,
+        sceUserServiceGetAccessibilityZoomEnabled, sceUserServiceGetAccessibilityZoomFollowFocus,
+        sceUserServiceGetAccessibilityChatTranscription, sceUserServiceGetAccessibilityPressAndHoldDelay,
     ]);
     reg!(r, "libSceSystemService", [
         sceSystemServiceGetStatus, sceSystemServiceReceiveEvent, sceSystemServiceParamGetInt,
@@ -411,6 +427,13 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libSceIme", [sceImeKeyboardOpen, sceImeKeyboardClose, sceImeUpdate]);
     let _ = cstr; // shared helper import
+}
+
+/// A user-service int setting written to `out` (null: the invalid-argument error).
+unsafe fn user_int(out: *mut i32, v: i32) -> i32 {
+    if out.is_null() { return 0x8096_0003u32 as i32; }
+    unsafe { *out = v };
+    0
 }
 
 /// The display safe area the title is told (1.0: the whole screen; the PC tab's HUD Size, or
