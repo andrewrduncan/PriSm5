@@ -70,6 +70,46 @@ struct ViewMemo {
     used: UseStamp,
 }
 
+/// How often the CPU wrote a texture anew of late (`Images::rewritten`).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Rewrites {
+    /// Re-uploads for CPU writes, each at most `GAP` frames after the one before.
+    times: u32,
+    /// The frame of the last one, and the one its write marks were last taken in at a use.
+    last: u64,
+    checked: u64,
+}
+
+impl Rewrites {
+    const GAP: u64 = 60;
+
+    /// A re-upload for CPU writes in `frame`.
+    fn note(&mut self, frame: u64) {
+        let on = frame.saturating_sub(self.last) <= Self::GAP;
+        self.times = if on { self.times.saturating_add(1) } else { 1 };
+        self.last = frame;
+    }
+
+    /// The CPU writes this texture again and again (a movie's planes, an atlas drawn by the CPU):
+    /// its uses look for writes themselves. The scrubber comes by every few frames at best, and
+    /// until then a use would show what the texture's memory held before.
+    fn live(&self, frame: u64) -> bool {
+        self.times >= 2 && frame.saturating_sub(self.last) <= Self::GAP
+    }
+}
+
+#[test]
+fn textures_written_again_and_again_are_live() {
+    let mut r = Rewrites::default();
+    r.note(100);
+    assert!(!r.live(100));
+    r.note(107);
+    assert!(r.live(107) && r.live(107 + Rewrites::GAP) && !r.live(108 + Rewrites::GAP));
+    // Streamed in once more much later: not live.
+    r.note(900);
+    assert!(!r.live(900));
+}
+
 /// `DS_CMP_ALWAYS=1` (diagnosis): comparison samplers always pass (`ImageCache::sampler`).
 fn cmp_always() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3800,6 +3840,8 @@ pub struct Images {
     /// Images whose re-upload a thread left for after the lock
     /// (`RefreshJob`).
     refreshing: HashMap<ImageKey, std::sync::Arc<RefreshWait>>,
+    /// Textures the CPU wrote anew (`Rewrites`).
+    rewritten: HashMap<ImageKey, Rewrites>,
     /// Cold uploaded textures out of the cache, their memory purgeable (`DS_PURGEABLE`).
     parked: HashMap<ImageKey, Parked>,
 }
@@ -5394,7 +5436,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -9160,7 +9202,16 @@ impl Images {
                 self.map.get_mut(&key).unwrap().hashes = Some(all_hashes(b, n));
             }
         }
+        if let Some(w) = self.rewritten.get_mut(&key).filter(|w| w.checked != frame && w.live(frame)) {
+            w.checked = frame;
+            if !super::track::is_dirty(region) {
+                let _ = super::precache::take_written_for(b, n, &mut Vec::new(), None, 3);
+            }
+        }
         if let Some((why, parts)) = super::track::take_dirty(region) {
+            if matches!(why, super::track::Why::Fault(_) | super::track::Why::Written(_) | super::track::Why::Sampled) {
+                self.rewritten.entry(key).or_default().note(frame);
+            }
             // Re-armed first: writes during the upload mark it dirty again.
             super::track::rearm(region);
             self.reuploads += 1;
@@ -9412,6 +9463,7 @@ impl Images {
 
     fn map_remove(&mut self, key: &ImageKey) -> Option<Image> {
         let img = self.map.remove(key)?;
+        self.rewritten.remove(key);
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         IMAGE_BYTES.fetch_sub(img.bytes, std::sync::atomic::Ordering::Relaxed);
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -10627,7 +10679,8 @@ impl Images {
         // entry is good for this call only.
         let found = key.and_then(|k| self.lookup(&k, false)).and_then(|(k, _)| self.map.get(&k)).filter(|i| i.image == r.1);
         let region = found.and_then(|i| i.source_gen);
-        let stale = found.is_none() || region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
+        let live = found.is_some_and(|i| self.rewritten.get(&i.key).is_some_and(|w| w.live(frame)));
+        let stale = live || found.is_none() || region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
         let m = ViewMemo { frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, view: r.0, image: r.1, used: r.2 };
         if self.view_memo.len() >= MEMO_CAP {
             self.view_memo.clear();
