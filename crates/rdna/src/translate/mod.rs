@@ -8878,6 +8878,32 @@ pub(crate) mod tests {
         assert_eq!(super::mem::load_dwords_for_test("buffer_load_sbyte"), Some(1));
     }
 
+    /// 64-bit LDS atomics (add and subtract with the low dword's carry into the high one, the
+    /// bitwise ones dword by dword) translate without warnings and validate, in the workgroup
+    /// array and over device memory.
+    #[test]
+    fn lds_atomics_64() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let ds = |opc: u32, addr: u32, data: u32, vdst: u32| [(0x36 << 26) | (opc << 18) | 16, addr | data << 8 | vdst << 24];
+        let mut words = Vec::new();
+        for n in ["ds_add_u64", "ds_sub_u64", "ds_or_b64", "ds_and_b64", "ds_xor_b64", "ds_add_rtn_u64", "ds_or_rtn_b64"] {
+            words.extend(ds(op(DS, n), 0, 2, 4));
+        }
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[5].base_name(), Some("ds_add_rtn_u64"));
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.cs_rsrc2 = 16 << 15;
+        for dev in [false, true] {
+            spec.lds_device = dev;
+            let o = translate(&code, &plan, &spec).unwrap();
+            assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+            spirv_val(&o.spirv).unwrap();
+        }
+    }
+
     /// LDS over the device's workgroup memory (`Spec::lds_device`): no workgroup array, the
     /// slices buffer bound instead, DS ops and the program's return through it; without the flag
     /// the same program declares its (clamped) workgroup array.

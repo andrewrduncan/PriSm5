@@ -5707,6 +5707,51 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
                 tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
             }
         }
+        n if matches!(n.trim_start_matches("ds_").replace("_rtn", "").as_str(), "add_u64" | "sub_u64" | "or_b64" | "and_b64" | "xor_b64") => {
+            // 64-bit atomics on two 32-bit LDS dwords: the bitwise ones dword by dword (each bit
+            // on its own, so the same memory); add and subtract on the low dword, then the high
+            // one with the carry (borrow) of what the low one's atomic returned, so every
+            // lane's operation lands whole whatever the order. A returned old value is each
+            // dword's own (the pair is no snapshot).
+            let rtn = n.contains("_rtn_");
+            let op = n.trim_start_matches("ds_").replace("_rtn", "");
+            let op = op[..op.len() - 4].to_string();
+            tr.guarded(act, &mut |tr| {
+                let a = add(tr, addr, off16)?;
+                let k4 = tr.u(4);
+                let a1 = e(tr.b.i_add(u, None, a, k4))?;
+                let (p0, p1) = (elem(tr, a)?, elem(tr, a1)?);
+                let (v0, v1) = (tr.vreg(d0)?, tr.vreg(d0 + 1)?);
+                let ws = spirv::Scope::Workgroup;
+                let (o0, o1) = match op.as_str() {
+                    "add" | "sub" => {
+                        let o0 = atomic_op(tr, &op, p0, ws, v0, None)?.ok_or("LDS add")?;
+                        let bt = tr.t.bool_;
+                        let carry = if op == "add" {
+                            let sum = e(tr.b.i_add(u, None, o0, v0))?;
+                            e(tr.b.u_less_than(bt, None, sum, o0))?
+                        } else {
+                            e(tr.b.u_less_than(bt, None, o0, v0))?
+                        };
+                        let (one, z) = (tr.u(1), tr.u(0));
+                        let c = e(tr.b.select(u, None, carry, one, z))?;
+                        let v1c = e(tr.b.i_add(u, None, v1, c))?;
+                        let o1 = atomic_op(tr, &op, p1, ws, v1c, None)?.ok_or("LDS add")?;
+                        (o0, o1)
+                    }
+                    _ => {
+                        let o0 = atomic_op(tr, &op, p0, ws, v0, None)?.ok_or("LDS bitwise atomic")?;
+                        let o1 = atomic_op(tr, &op, p1, ws, v1, None)?.ok_or("LDS bitwise atomic")?;
+                        (o0, o1)
+                    }
+                };
+                if rtn {
+                    tr.set_vreg_raw(vd, o0)?;
+                    tr.set_vreg_raw(vd + 1, o1)?;
+                }
+                Ok(())
+            })?;
+        }
         _ => tr.warn(format!("{:#x}: unsupported {name}", ins.pc)),
     }
     Ok(())
