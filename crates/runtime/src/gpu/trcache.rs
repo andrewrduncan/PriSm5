@@ -135,8 +135,11 @@ fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
         0 => String::new(),
         n => format!("-c{n}"),
     };
-    // (And with the device's own float instructions.)
-    let native = if rdna::translate::native_float() { "-nf" } else { "" };
+    // (And with the device's own float instructions, by the parts used.)
+    let native = match rdna::translate::native_float() {
+        0 => String::new(),
+        parts => format!("-nf{parts}"),
+    };
     DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}{native}.tr")))
 }
 

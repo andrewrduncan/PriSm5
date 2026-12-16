@@ -1235,7 +1235,7 @@ fn init_inner() -> Result<(), String> {
         rdna::translate::set_native_f16(f12_supported.shader_float16 != 0);
         // And AMD's float instructions are the console's own (`rdna::translate::set_native_float`).
         rdna::translate::set_native_float(native_float);
-        crate::info!("native float instructions: {}", rdna::translate::native_float());
+        crate::info!("native float instructions: parts {}", rdna::translate::native_float());
         // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
         // library makes one at its start (the validation layer reported the feature missing,
         // 2026-11-11).

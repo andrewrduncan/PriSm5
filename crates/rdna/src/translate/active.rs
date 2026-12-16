@@ -10,6 +10,10 @@
 //! bits): the title's EXEC saves and restores, the regions after a
 //! per-lane `s_cbranch_execz` and the all-lanes idiom (`s_orn2_saveexec`
 //! with EXEC) keep the bit known.
+//!
+//! Subgroup waves ([`wave_active`]) hold whole lane masks: there the parts say a register's 32
+//! bits are all set or all clear, a compare's mask is not known, and an instruction counts where
+//! every lane of the wave is on.
 
 use super::{block_starts, writes_sgpr, Appends};
 use crate::{Enc, Inst, OP_EXEC_HI, OP_EXEC_LO, OP_NULL, OP_VCC_LO};
@@ -121,19 +125,35 @@ fn op_same(stem: &str, x: V) -> Option<V> {
     })
 }
 
+/// What a translation's lane masks hold.
+#[derive(Clone, Copy)]
+struct Masks<'a> {
+    wide: bool,
+    /// The wave's lanes (subgroup waves), not this invocation's bit alone.
+    whole: bool,
+    sg: &'a Appends,
+}
+
+impl Masks<'_> {
+    /// A constant: in whole masks bit 0 stands for no lane of its own.
+    fn konst(self, c: u32) -> V {
+        if self.whole && c != 0 && c != u32::MAX { UNKNOWN } else { V::konst(c) }
+    }
+}
+
 /// SGPRs 0-127 (VCC 106/107, EXEC 126/127).
 type State = [V; 128];
 
 /// A scalar source operand's (lo, hi) halves (hi: the next register, or a
 /// 64-bit constant's upper half).
-fn src(st: &State, ins: &Inst, s: u16) -> (V, V) {
+fn src(st: &State, ins: &Inst, s: u16, m: Masks) -> (V, V) {
     match s {
         0..=105 | 106 | 107 | 126 | 127 => (st[s as usize], st.get(s as usize + 1).copied().unwrap_or(UNKNOWN)),
         OP_NULL => (ZERO, ZERO),
-        128..=192 => (V::konst((s - 128) as u32), ZERO),
-        193..=208 => (V::konst((-((s - 192) as i32)) as u32), V::konst(u32::MAX)),
+        128..=192 => (m.konst((s - 128) as u32), ZERO),
+        193..=208 => (m.konst((-((s - 192) as i32)) as u32), V::konst(u32::MAX)),
         // (Literals and float constants zero-extended, as `alu::s64`.)
-        255 => (ins.lit.map_or(UNKNOWN, V::konst), ZERO),
+        255 => (ins.lit.map_or(UNKNOWN, |c| m.konst(c)), ZERO),
         240..=248 => (UNKNOWN, ZERO),
         _ => (UNKNOWN, UNKNOWN),
     }
@@ -156,7 +176,8 @@ fn clobber(st: &mut State, ins: &Inst) {
 
 /// One instruction's effect; false where the analysis cannot follow the
 /// program (relative SGPR addressing, calls and computed jumps).
-fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
+fn step(st: &mut State, ins: &Inst, m: Masks) -> bool {
+    let sg = m.sg;
     let name = ins.base_name().unwrap_or("");
     if name.starts_with("s_movrel") || name.starts_with("s_subvector_loop") || matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64" | "s_cbranch_join" | "s_cbranch_g_fork" | "s_cbranch_i_fork") {
         return false;
@@ -165,7 +186,7 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
     match ins.enc {
         Enc::Sop1 => {
             let d = ins.sdst();
-            let (slo, shi) = src(st, ins, ins.ssrc0());
+            let (slo, shi) = src(st, ins, ins.ssrc0(), m);
             if let Some(stem) = name.strip_suffix("_saveexec_b64").or_else(|| name.strip_suffix("_saveexec_b32")).or_else(|| name.strip_suffix("_wrexec_b64")).or_else(|| name.strip_suffix("_wrexec_b32")) {
                 let stem = stem.trim_start_matches("s_");
                 let (elo, ehi) = (st[OP_EXEC_LO as usize], st[OP_EXEC_HI as usize]);
@@ -194,7 +215,7 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
             }
             // (A constant lane mask sliced at each lane, `native::exec_constant_slice`: this
             // lane's bit not known after it.)
-            if super::native::slices_exec_constant(ins) {
+            if !m.whole && super::native::slices_exec_constant(ins) {
                 st[OP_EXEC_LO as usize] = V { b0: Tri::U, rest: Tri::Z };
                 st[OP_EXEC_HI as usize] = ZERO;
                 return true;
@@ -231,13 +252,13 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
                 return true;
             }
             // (A constant lane field sliced at each lane, as above.)
-            if super::native::slices_exec_constant(ins) {
+            if !m.whole && super::native::slices_exec_constant(ins) {
                 st[OP_EXEC_LO as usize] = V { b0: Tri::U, rest: Tri::Z };
                 st[OP_EXEC_HI as usize] = ZERO;
                 return true;
             }
-            let (alo, ahi) = src(st, ins, ins.ssrc0());
-            let (blo, bhi) = src(st, ins, ins.ssrc1());
+            let (alo, ahi) = src(st, ins, ins.ssrc0(), m);
+            let (blo, bhi) = src(st, ins, ins.ssrc1(), m);
             let stem = name.strip_suffix("_b64").or_else(|| name.strip_suffix("_b32")).map(|s| s.trim_start_matches("s_"));
             match stem {
                 Some("cselect") => {
@@ -260,7 +281,7 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
         }
         Enc::Sopk => {
             let d = ins.sdst();
-            let k = V::konst(ins.simm16() as i16 as i32 as u32);
+            let k = m.konst(ins.simm16() as i16 as i32 as u32);
             match name {
                 "s_movk_i32" => set(st, d, k),
                 "s_cmovk_i32" => set(st, d, st[d.min(127) as usize].join(k)),
@@ -268,7 +289,7 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
             }
         }
         Enc::Vopc | Enc::Vop3 if name.starts_with("v_cmp") => {
-            let whole = sg.ballots.contains(&ins.pc);
+            let whole = m.whole || sg.ballots.contains(&ins.pc);
             let (lo, hi) = if whole { (UNKNOWN, UNKNOWN) } else { (OWN, ZERO) };
             let d = if name.starts_with("v_cmpx") {
                 OP_EXEC_LO
@@ -278,7 +299,7 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
                 ins.sdwa_sdst().unwrap_or(OP_VCC_LO)
             };
             set(st, d, lo);
-            if wide_waves {
+            if m.wide {
                 set(st, d + 1, hi);
             }
         }
@@ -288,10 +309,13 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
 }
 
 /// EXEC != 0 known (the not-taken edge of `s_cbranch_execz`): with its
-/// other bits known clear, this invocation's bit is set.
-fn exec_nonzero(st: &mut State, wide_waves: bool) {
+/// other bits known clear, this invocation's bit is set. (In whole masks some lane's.)
+fn exec_nonzero(st: &mut State, m: Masks) {
+    if m.whole {
+        return;
+    }
     let lo = st[OP_EXEC_LO as usize];
-    if lo.rest == Tri::Z && (!wide_waves || st[OP_EXEC_HI as usize] == ZERO) {
+    if lo.rest == Tri::Z && (!m.wide || st[OP_EXEC_HI as usize] == ZERO) {
         st[OP_EXEC_LO as usize].b0 = Tri::O;
     }
 }
@@ -306,6 +330,16 @@ fn exec_zero(st: &mut State) {
 /// wave-mask mode, not lane votes). Empty where the program uses relative
 /// SGPR addressing or computed jumps.
 pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::HashSet<u32> {
+    follow(code, Masks { wide: wave64, whole: false, sg })
+}
+
+/// Pcs of the instructions at whose start every lane of the wave is known on, for subgroup waves
+/// in workgroups that fill their waves.
+pub(crate) fn wave_active(code: &[Inst], wave64: bool) -> crate::HashSet<u32> {
+    follow(code, Masks { wide: wave64, whole: true, sg: &Appends::default() })
+}
+
+fn follow(code: &[Inst], m: Masks) -> crate::HashSet<u32> {
     let mut out = crate::HashSet::default();
     if code.is_empty() {
         return out;
@@ -323,8 +357,8 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
         }
     }
     let mut entry = [UNKNOWN; 128];
-    entry[OP_EXEC_LO as usize] = V { b0: Tri::O, rest: Tri::Z };
-    entry[OP_EXEC_HI as usize] = ZERO;
+    entry[OP_EXEC_LO as usize] = V { b0: Tri::O, rest: if m.whole { Tri::O } else { Tri::Z } };
+    entry[OP_EXEC_HI as usize] = if m.whole && m.wide { V::konst(u32::MAX) } else { ZERO };
     let mut at: crate::HashMap<u32, State> = crate::HashMap::default();
     at.insert(code[0].pc, entry);
     let mut work: VecDeque<u32> = VecDeque::from([code[0].pc]);
@@ -352,10 +386,10 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
                     "s_branch" => falls = false,
                     "s_cbranch_execz" => {
                         exec_zero(&mut taken);
-                        exec_nonzero(&mut not, wave64);
+                        exec_nonzero(&mut not, m);
                     }
                     "s_cbranch_execnz" => {
-                        exec_nonzero(&mut taken, wave64);
+                        exec_nonzero(&mut taken, m);
                         exec_zero(&mut not);
                     }
                     _ => {}
@@ -364,7 +398,7 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
                 st = not;
                 continue;
             }
-            if !step(&mut st, ins, wave64, sg) {
+            if !step(&mut st, ins, m) {
                 return crate::HashSet::default();
             }
         }
@@ -379,14 +413,14 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
             }
             let merged = match at.get(&t) {
                 Some(old) => {
-                    let mut m = *old;
-                    for (x, y) in m.iter_mut().zip(s.iter()) {
+                    let mut joined = *old;
+                    for (x, y) in joined.iter_mut().zip(s.iter()) {
                         *x = x.join(*y);
                     }
-                    if m == *old {
+                    if joined == *old {
                         continue;
                     }
-                    m
+                    joined
                 }
                 None => s,
             };
@@ -400,19 +434,20 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
     for (&b, &(a, e)) in &blocks {
         let Some(mut st) = at.get(&b).copied() else { continue };
         for ins in &code[a..e] {
-            if st[OP_EXEC_LO as usize].b0 == Tri::O {
+            let hi_on = !(m.whole && m.wide) || st[OP_EXEC_HI as usize].b0 == Tri::O;
+            if st[OP_EXEC_LO as usize].b0 == Tri::O && hi_on {
                 out.insert(ins.pc);
             }
             if ins.branch_target().is_some() || ins.is_endpgm() {
                 // (The not-taken edge's state continues in the block.)
                 if ins.name() == Some("s_cbranch_execz") {
-                    exec_nonzero(&mut st, wave64);
+                    exec_nonzero(&mut st, m);
                 } else if ins.name() == Some("s_cbranch_execnz") {
                     exec_zero(&mut st);
                 }
                 continue;
             }
-            if !step(&mut st, ins, wave64, sg) {
+            if !step(&mut st, ins, m) {
                 return crate::HashSet::default();
             }
         }
@@ -445,6 +480,28 @@ mod tests {
             0xBF810000, // 0x18 s_endpgm
         ];
         assert_eq!(known(&words), vec![0x00, 0x04, 0x0c, 0x14, 0x18]);
+    }
+
+    /// Whole masks: past an execz some lane is on, not every one; the saved mask restores all.
+    /// EXEC = 1 is lane 0 alone, -1 every lane.
+    #[test]
+    fn whole_waves() {
+        let words = [
+            0x7C020280, // 0x00 v_cmp_lt_f32 vcc, 0, v1
+            0xBE88246A, // 0x04 s_and_saveexec_b64 s[8:9], vcc
+            0xBF880001, // 0x08 s_cbranch_execz 0x10
+            0x7E0402F2, // 0x0c v_mov_b32 v2, 1.0      (not known)
+            0x88FE087E, // 0x10 s_or_b64 exec, exec, s[8:9]
+            0x7E060280, // 0x14 v_mov_b32 v3, 0        (known: restored)
+            0xBEFE0481, // 0x18 s_mov_b64 exec, 1
+            0x7E060280, // 0x1c v_mov_b32 v3, 0        (not known)
+            0xBEFE04C1, // 0x20 s_mov_b64 exec, -1
+            0xBF810000, // 0x24 s_endpgm               (known)
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let mut v: Vec<u32> = wave_active(&code, true).into_iter().collect();
+        v.sort();
+        assert_eq!(v, vec![0x00, 0x04, 0x14, 0x18, 0x24]);
     }
 
     /// EXEC from a lane read is not known, nor after an execz past it; the

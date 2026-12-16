@@ -1749,9 +1749,9 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: &str) -> R<Option<Word>> {
         "eq" => e(tr.b.f_ord_equal(bt, None, a, b))?,
         "le" => e(tr.b.f_ord_less_than_equal(bt, None, a, b))?,
         "gt" => e(tr.b.f_ord_greater_than(bt, None, a, b))?,
-        "lg" if native_float() => e(tr.b.f_ord_not_equal(bt, None, a, b))?,
+        "lg" if native(Native::Compare) => e(tr.b.f_ord_not_equal(bt, None, a, b))?,
         // (Each operand compared with itself: the driver keeps these, the conformance cases show.)
-        "o" | "u" if native_float() => {
+        "o" | "u" if native(Native::Compare) => {
             let mut ordered = e(tr.b.f_ord_equal(bt, None, a, a))?;
             if a != b {
                 let bb = e(tr.b.f_ord_equal(bt, None, b, b))?;
@@ -1964,21 +1964,46 @@ fn native_f16() -> bool {
     NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static NATIVE_FLOAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The parts of [`set_native_float`], as `DS_TR_NATIVE_FLOAT`'s bits.
+#[derive(Clone, Copy)]
+enum Native {
+    Compare = 1,
+    Fma = 2,
+    MinMax = 4,
+    Fract = 8,
+    Half = 16,
+    /// Denormal inputs left to the instruction (fma, min, max, med3).
+    Flush = 32,
+    /// f16 min3, max3 and med3.
+    Trinary16 = 64,
+}
+
+static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The device's float instructions are the console's own (AMD's, its driver in its default float
 /// mode: f32 denormals flushed, f16 ones kept): min, max and med3 order zeros and NaNs, and fma
 /// flushes denormal inputs, as the console's do. Then each is one instruction instead of the
 /// steps other devices need to give the same result (~12 for an fma, ~28 for a med3), and f16
 /// arithmetic (with `set_native_f16`) is done on halves instead of on their f32 widening. Set by
-/// the runtime before translating; `DS_TR_NATIVE_FLOAT=0` keeps the portable forms (A/B runs).
+/// the runtime before translating.
+///
+/// Off unless `DS_TR_NATIVE_FLOAT` names parts ([`Native`]'s bits; 127: all), because real programs
+/// go wrong with them though every conformance case passes with all: in a UE5 title's races
+/// [`Native::Fma`] alone gives a white picture and all the other parts together a black one, while
+/// each of those alone renders, as do `MinMax`, `Half` and `Trinary16` together. Why is not known.
+/// `Half` without `Fma` also fails the f16 fma cases (the driver splits GLSL's Fma).
 pub fn set_native_float(on: bool) {
-    let on = on && std::env::var("DS_TR_NATIVE_FLOAT").ok().as_deref() != Some("0");
-    NATIVE_FLOAT.store(on, std::sync::atomic::Ordering::Relaxed);
+    let parts = std::env::var("DS_TR_NATIVE_FLOAT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    NATIVE_FLOAT.store(if on { parts } else { 0 }, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn native_float() -> bool {
+/// The native parts ([`Native`]'s bits); translations with others differ.
+pub fn native_float() -> u32 {
     NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn native(part: Native) -> bool {
+    native_float() & part as u32 != 0
 }
 
 /// Three-operand min, max and median of SPV_AMD_shader_trinary_minmax (each one instruction).
@@ -1998,7 +2023,7 @@ fn trinary(tr: &mut T, ty: Word, op: Trinary, a: Word, b: Word, c: Word) -> R<Wo
 /// A multiply-add rounded once, of `ty`. (GLSL's Fma may be split into a multiply and an add,
 /// each rounded and its denormals flushed: RADV does so where nothing else keeps them together.)
 fn fma(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
-    if !native_float() {
+    if !native(Native::Fma) {
         return tr.glsl3(ty, GLOp::Fma, a, b, c);
     }
     if !tr.strict_fma {
@@ -2026,7 +2051,7 @@ fn native_med3(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
 /// The type f16 instructions compute in: the device's f16 where its arithmetic is the console's,
 /// else f32 (the exact widening, the result rounded once).
 fn f16_ty(tr: &mut T) -> Word {
-    if native_float() && native_f16() {
+    if native(Native::Half) && native_f16() {
         tr.b.capability(rspirv::spirv::Capability::Float16);
         tr.b.type_float(16, None)
     } else {
@@ -2158,7 +2183,7 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
 /// An f32 min / max input: a denormal flushed to a zero of its sign (the hardware flushes min /
 /// max / med3 inputs under the titles' FLOAT_MODE; Metal's min and max keep them).
 fn flush_in(tr: &mut T, x: Word) -> R<Word> {
-    if native_float() {
+    if native(Native::Flush) {
         return Ok(x);
     }
     let (u, bt) = (tr.t.u32, tr.t.bool_);
@@ -2177,7 +2202,7 @@ fn flush_in(tr: &mut T, x: Word) -> R<Word> {
 fn fminmax(tr: &mut T, a: Word, b: Word, max: bool) -> R<Word> {
     let (f, u, bt) = (tr.t.f32, tr.t.u32, tr.t.bool_);
     let m = tr.glsl2(f, if max { GLOp::NMax } else { GLOp::NMin }, a, b)?;
-    if native_float() {
+    if native(Native::MinMax) {
         return Ok(m);
     }
     let eq = e(tr.b.f_ord_equal(bt, None, a, b))?;
@@ -2189,7 +2214,7 @@ fn fminmax(tr: &mut T, a: Word, b: Word, max: bool) -> R<Word> {
 
 fn fmed3(tr: &mut T, a: Word, b: Word, c: Word) -> R<Word> {
     let f = tr.t.f32;
-    if native_float() {
+    if native(Native::MinMax) {
         return native_med3(tr, f, a, b, c);
     }
     let mn = fminmax(tr, a, b, false)?;
@@ -2230,7 +2255,7 @@ fn fout16_as(tr: &mut T, v: &V, x: Word, ty: Word) -> R<()> {
         let o = f16_const(tr, ty, 1.0);
         x = tr.glsl3(ty, GLOp::NClamp, x, z, o)?;
     }
-    if !(native_float() && native_f16()) {
+    if !(native(Native::Half) && native_f16()) {
         let h = f_to_half(tr, x)?;
         return out16(tr, v, h);
     }
@@ -2661,7 +2686,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let r = match name {
                 "v_min3_f32" | "v_max3_f32" => {
                     let max = name == "v_max3_f32";
-                    if native_float() {
+                    if native(Native::MinMax) {
                         trinary(tr, f, if max { Trinary::Max } else { Trinary::Min }, a, b, c)?
                     } else {
                         let m = fminmax(tr, a, b, max)?;
@@ -2829,8 +2854,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 _ => {
                     let c = fsrc16_as(tr, ins, &v, 2, h)?;
                     match name {
-                        "v_med3_f16" if native_float() => native_med3(tr, h, a, b, c)?,
-                        _ if native_float() => trinary(tr, h, if name == "v_min3_f16" { Trinary::Min } else { Trinary::Max }, a, b, c)?,
+                        "v_med3_f16" if native(Native::Trinary16) => native_med3(tr, h, a, b, c)?,
+                        _ if native(Native::Trinary16) => trinary(tr, h, if name == "v_min3_f16" { Trinary::Min } else { Trinary::Max }, a, b, c)?,
                         "v_min3_f16" => {
                             let m = tr.glsl2(h, GLOp::NMin, a, b)?;
                             tr.glsl2(h, GLOp::NMin, m, c)?
@@ -2838,6 +2863,12 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                         "v_max3_f16" => {
                             let m = tr.glsl2(h, GLOp::NMax, a, b)?;
                             tr.glsl2(h, GLOp::NMax, m, c)?
+                        }
+                        _ if h != f => {
+                            // (The f32 steps on the exact widenings.)
+                            let (a, b, c) = (e(tr.b.f_convert(f, None, a))?, e(tr.b.f_convert(f, None, b))?, e(tr.b.f_convert(f, None, c))?);
+                            let m = fmed3(tr, a, b, c)?;
+                            e(tr.b.f_convert(h, None, m))?
                         }
                         _ => fmed3(tr, a, b, c)?,
                     }
@@ -2947,7 +2978,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let r = match name {
                 // x - floor(x), below 1.0 (a tiny negative x would give 1.0); an infinity gives
                 // NaN (inf - inf), which the ordered compare passes through.
-                "v_fract_f32" if native_float() => tr.glsl1(f, GLOp::Fract, a)?,
+                "v_fract_f32" if native(Native::Fract) => tr.glsl1(f, GLOp::Fract, a)?,
                 "v_fract_f32" => {
                     let fl = tr.glsl1(f, GLOp::Floor, a)?;
                     let d = e(tr.b.f_sub(f, None, a, fl))?;
@@ -3234,7 +3265,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             if name == "v_fma_mix_f32" {
                 let ru = tr.to_u(r)?;
                 uout(tr, &v, ru)?;
-            } else if native_float() && native_f16() {
+            } else if native(Native::Half) && native_f16() {
                 // (Into the named half; the op_sel bits name sources here.)
                 let to = V { opsel: if name == "v_fma_mixhi_f16" { 8 } else { 0 }, omod: 0, clamp: false, ..v };
                 fout16(tr, &to, r)?;

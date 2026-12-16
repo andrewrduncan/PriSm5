@@ -2369,6 +2369,13 @@ impl<'a> T<'a> {
     /// Lane fetch that also requires the source lane's EXEC bit.
     pub fn lane_fetch_active(&mut self, v: Word, src: Word) -> R<(Word, Word)> {
         let u = self.t.u32;
+        if self.sg_waves && self.known_active.contains(&self.cur_pc) {
+            // (Every lane of the wave is here and on; the callers' lanes are within it.)
+            self.b.capability(Capability::GroupNonUniformShuffle);
+            let sg = self.u(spirv::Scope::Subgroup as u32);
+            let x = e(self.b.group_non_uniform_shuffle(u, None, sg, v, src))?;
+            return Ok((x, self.bool_c(true)));
+        }
         let (x, live) = self.lane_fetch(v, src)?;
         let act = self.active()?;
         let one = self.u(1);
@@ -4458,6 +4465,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     tr.lockstep = lockstep;
     if spec.known_active && !spec.partial && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
         tr.known_active = active::known_active(code, spec.wave64, &tr.sg);
+    }
+    // Subgroup waves the workgroup fills: where every lane is on.
+    let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+    if spec.known_active && tr.sg_waves && starts_full(spec) && threads % if spec.wave64 { 64 } else { 32 } == 0 {
+        tr.known_active = active::wave_active(code, spec.wave64);
     }
     if spec.wave64 && spec.stage == Stage::Compute && !tr.sg_waves {
         let z = tr.u(0);
