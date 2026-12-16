@@ -632,6 +632,8 @@ struct Inner {
     state: State,
     clock: Clock,
     next: [u64; 2],
+    /// A jump happened: the frame at the new position is handed out even while paused.
+    seek_frame: [bool; 2],
     bufs: Buffers,
     /// The source's bytes for the decoder (None: not found among the game's files).
     data: Option<(String, Data)>,
@@ -808,7 +810,11 @@ impl Player {
     /// The next frame of stream `kind` due now, with its buffer: (buffer, time stamp µs).
     fn frame(&self, kind: usize) -> Option<(u64, u64, mp4::Media, u64)> {
         let mut g = self.inner.lock().unwrap();
-        if g.state != State::Playing || !g.enabled[kind] {
+        // A jump while paused still shows the frame at the new position, once (players decode
+        // it at once, so a paused video shows where it was moved to: Unity's VideoPlayer
+        // prepares by starting, pausing, jumping to 0 and waiting for that frame).
+        let seeked = std::mem::take(&mut g.seek_frame[kind]);
+        if !g.enabled[kind] || !(g.state == State::Playing || seeked && g.state == State::Paused) {
             return None;
         }
         let media = g.media.clone()?;
@@ -825,7 +831,15 @@ impl Player {
         let t = g.clock.elapsed(now_us());
         let looping = g.looping;
         let mut next = g.next[kind];
-        let k = s.take(t, &mut next, ahead, looping)?;
+        let k = if seeked && g.state == State::Paused {
+            // (The frame at the paused clock, due or not.)
+            (looping || next < s.per_loop).then_some(next)?
+        } else {
+            s.take(t, &mut next, ahead, looping)?
+        };
+        if seeked && g.state == State::Paused {
+            next = k + 1;
+        }
         g.next[kind] = next;
         let turn = g.bufs.turn[kind];
         g.bufs.turn[kind] = (turn + 1) % n;
@@ -1072,6 +1086,7 @@ fn new_player(s: Settings) -> u64 {
             state: State::Idle,
             clock: Clock::default(),
             next: [0; 2],
+            seek_frame: [false; 2],
             bufs: Buffers::default(),
             data: None,
             dec: None,
@@ -1351,6 +1366,7 @@ sysv! {
         for kind in 0..2 {
             if let Some(s) = Player::schedule(&m, kind) {
                 g.next[kind] = s.latest(to);
+                g.seek_frame[kind] = true;
             }
         }
         p.cv.notify_one();
