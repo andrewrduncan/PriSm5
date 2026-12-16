@@ -12,7 +12,7 @@ PriSm5 is not tied to one game. The PS5 system layer, the graphics translation a
 
 | Game | Title IDs | Version | Status |
 |---|---|---|---|
-| Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable: the first title, on all three platforms |
+| Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable on Linux, at low frame rates on macOS; the Windows build is not yet retested: the first title |
 | God of War Sons of Sparta † | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight |
 | STAR WARS: Galactic Racer † | PPSA28416 | 01.003.001 | In game: races render, at a low frame rate and with flicker |
 | Astro Bot | PPSA21567 | not recorded | In game: the first steps after the opening |
@@ -35,7 +35,7 @@ PriSm5 is early. Linux is where the work is focused: the aim is for every game t
 
 | Platform | Graphics | Status |
 |---|---|---|
-| Linux (x86-64) | Vulkan | Furthest along: plays through, the main platform of PriSm5's own work |
+| Linux (x86-64) | Vulkan | Furthest along: the main platform of PriSm5's own work |
 | Windows (x86-64) | Vulkan | Inherited from Regaliant and built by CI; PriSm5's changes are not yet tested on Windows hardware |
 | macOS (Apple silicon) | Metal | Experimental: Demon's Souls plays at low frame rates; other games are blocked (below) |
 
@@ -53,7 +53,7 @@ Works:
 
 In progress:
 
-- Frame rate in busy areas. Uncapped at 4K on a Ryzen 7 9800X3D with a Radeon RX 9070 XT (RADV), it runs at about 80 fps. Up to half of each frame goes on handing the GPU its work in many small submissions; fewer, larger submissions are the next step.
+- Frame rate in busy areas. Uncapped at 4K on a Ryzen 7 9800X3D with a Radeon RX 9070 XT (RADV), Demon's Souls has run at about 80 fps; other games' figures are in the [compatibility list](docs/compatibility.md).
 - Stutter.
 - Graphical glitches: oversized glows, stray geometry, some black textures.
 - Audio dropouts in long sessions.

@@ -3,8 +3,8 @@
 <rect width="100%" height="100%" fill="#ffffff"/>
 <text x="16" y="26" class="h">gfx1013 shader instructions: one square each</text>
 <rect x="16" y="42" width="10" height="10" rx="2" fill="#0e3d7e"/><text x="32" y="51" class="s">translated and checked by a conformance case (180)</text>
-<rect x="384.0" y="42" width="10" height="10" rx="2" fill="#257de0"/><text x="400.0" y="51" class="s">translated (1007)</text>
-<rect x="534.2" y="42" width="10" height="10" rx="2" fill="#84b9f3"/><text x="550.2" y="51" class="s">decoded, not translated (374)</text>
+<rect x="384.0" y="42" width="10" height="10" rx="2" fill="#257de0"/><text x="400.0" y="51" class="s">translated (1068)</text>
+<rect x="534.2" y="42" width="10" height="10" rx="2" fill="#84b9f3"/><text x="550.2" y="51" class="s">decoded, not translated (313)</text>
 <text x="16" y="83" class="p">sop2</text>
 <rect x="82" y="74" width="10" height="10" rx="2" fill="#257de0"><title>s_add_u32 (sop2): translated</title></rect>
 <rect x="94" y="74" width="10" height="10" rx="2" fill="#257de0"><title>s_sub_u32 (sop2): translated</title></rect>
@@ -411,22 +411,22 @@
 <rect x="766" y="252" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_norm_i16_f16 (vop1): translated</title></rect>
 <rect x="778" y="252" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_norm_u16_f16 (vop1): translated</title></rect>
 <rect x="790" y="252" width="10" height="10" rx="2" fill="#257de0"><title>v_swap_b32 (vop1): translated</title></rect>
-<rect x="82" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cvt_i32_f64 (vop1): decoded, not translated</title></rect>
-<rect x="94" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cvt_f64_i32 (vop1): decoded, not translated</title></rect>
-<rect x="106" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cvt_f64_f32 (vop1): decoded, not translated</title></rect>
-<rect x="118" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cvt_u32_f64 (vop1): decoded, not translated</title></rect>
-<rect x="130" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cvt_f64_u32 (vop1): decoded, not translated</title></rect>
-<rect x="142" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_trunc_f64 (vop1): decoded, not translated</title></rect>
-<rect x="154" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_ceil_f64 (vop1): decoded, not translated</title></rect>
-<rect x="166" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_rndne_f64 (vop1): decoded, not translated</title></rect>
-<rect x="178" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_floor_f64 (vop1): decoded, not translated</title></rect>
+<rect x="82" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_i32_f64 (vop1): translated</title></rect>
+<rect x="94" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_f64_i32 (vop1): translated</title></rect>
+<rect x="106" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_f64_f32 (vop1): translated</title></rect>
+<rect x="118" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_u32_f64 (vop1): translated</title></rect>
+<rect x="130" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_f64_u32 (vop1): translated</title></rect>
+<rect x="142" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_trunc_f64 (vop1): translated</title></rect>
+<rect x="154" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_ceil_f64 (vop1): translated</title></rect>
+<rect x="166" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_rndne_f64 (vop1): translated</title></rect>
+<rect x="178" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_floor_f64 (vop1): translated</title></rect>
 <rect x="190" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_pipeflush (vop1): decoded, not translated</title></rect>
-<rect x="202" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_rcp_f64 (vop1): decoded, not translated</title></rect>
-<rect x="214" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_rsq_f64 (vop1): decoded, not translated</title></rect>
-<rect x="226" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_sqrt_f64 (vop1): decoded, not translated</title></rect>
+<rect x="202" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_rcp_f64 (vop1): translated</title></rect>
+<rect x="214" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_rsq_f64 (vop1): translated</title></rect>
+<rect x="226" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_sqrt_f64 (vop1): translated</title></rect>
 <rect x="238" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_frexp_exp_i32_f64 (vop1): decoded, not translated</title></rect>
 <rect x="250" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_frexp_mant_f64 (vop1): decoded, not translated</title></rect>
-<rect x="262" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_fract_f64 (vop1): decoded, not translated</title></rect>
+<rect x="262" y="264" width="10" height="10" rx="2" fill="#257de0"><title>v_fract_f64 (vop1): translated</title></rect>
 <rect x="274" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_clrexcp (vop1): decoded, not translated</title></rect>
 <rect x="286" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_frexp_mant_f16 (vop1): decoded, not translated</title></rect>
 <rect x="298" y="264" width="10" height="10" rx="2" fill="#84b9f3"><title>v_frexp_exp_i16_f16 (vop1): decoded, not translated</title></rect>
@@ -1012,13 +1012,13 @@
 <rect x="358" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cmp_class_f64 (vop3): decoded, not translated</title></rect>
 <rect x="370" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cmpx_class_f64 (vop3): decoded, not translated</title></rect>
 <rect x="382" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_ldexp_f16 (vop3): decoded, not translated</title></rect>
-<rect x="394" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_fma_f64 (vop3): decoded, not translated</title></rect>
+<rect x="394" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_fma_f64 (vop3): translated</title></rect>
 <rect x="406" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_mullit_f32 (vop3): decoded, not translated</title></rect>
 <rect x="418" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_div_fixup_f64 (vop3): decoded, not translated</title></rect>
-<rect x="430" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_add_f64 (vop3): decoded, not translated</title></rect>
-<rect x="442" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_mul_f64 (vop3): decoded, not translated</title></rect>
-<rect x="454" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_min_f64 (vop3): decoded, not translated</title></rect>
-<rect x="466" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_max_f64 (vop3): decoded, not translated</title></rect>
+<rect x="430" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_add_f64 (vop3): translated</title></rect>
+<rect x="442" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_mul_f64 (vop3): translated</title></rect>
+<rect x="454" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_min_f64 (vop3): translated</title></rect>
+<rect x="466" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_max_f64 (vop3): translated</title></rect>
 <rect x="478" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_ldexp_f64 (vop3): decoded, not translated</title></rect>
 <rect x="490" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_div_scale_f64 (vop3): decoded, not translated</title></rect>
 <rect x="502" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_div_fmas_f64 (vop3): decoded, not translated</title></rect>
@@ -1026,22 +1026,22 @@
 <rect x="526" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_mqsad_pk_u16_u8 (vop3): decoded, not translated</title></rect>
 <rect x="538" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_trig_preop_f64 (vop3): decoded, not translated</title></rect>
 <rect x="550" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_mqsad_u32_u8 (vop3): decoded, not translated</title></rect>
-<rect x="562" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cvt_i32_f64 (vop3): decoded, not translated</title></rect>
-<rect x="574" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cvt_f64_i32 (vop3): decoded, not translated</title></rect>
-<rect x="586" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cvt_f64_f32 (vop3): decoded, not translated</title></rect>
-<rect x="598" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cvt_u32_f64 (vop3): decoded, not translated</title></rect>
-<rect x="610" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_cvt_f64_u32 (vop3): decoded, not translated</title></rect>
-<rect x="622" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_trunc_f64 (vop3): decoded, not translated</title></rect>
-<rect x="634" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_ceil_f64 (vop3): decoded, not translated</title></rect>
-<rect x="646" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_rndne_f64 (vop3): decoded, not translated</title></rect>
-<rect x="658" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_floor_f64 (vop3): decoded, not translated</title></rect>
+<rect x="562" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_i32_f64 (vop3): translated</title></rect>
+<rect x="574" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_f64_i32 (vop3): translated</title></rect>
+<rect x="586" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_f64_f32 (vop3): translated</title></rect>
+<rect x="598" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_u32_f64 (vop3): translated</title></rect>
+<rect x="610" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_cvt_f64_u32 (vop3): translated</title></rect>
+<rect x="622" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_trunc_f64 (vop3): translated</title></rect>
+<rect x="634" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_ceil_f64 (vop3): translated</title></rect>
+<rect x="646" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_rndne_f64 (vop3): translated</title></rect>
+<rect x="658" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_floor_f64 (vop3): translated</title></rect>
 <rect x="670" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_pipeflush (vop3): decoded, not translated</title></rect>
-<rect x="682" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_rcp_f64 (vop3): decoded, not translated</title></rect>
-<rect x="694" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_rsq_f64 (vop3): decoded, not translated</title></rect>
-<rect x="706" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_sqrt_f64 (vop3): decoded, not translated</title></rect>
+<rect x="682" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_rcp_f64 (vop3): translated</title></rect>
+<rect x="694" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_rsq_f64 (vop3): translated</title></rect>
+<rect x="706" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_sqrt_f64 (vop3): translated</title></rect>
 <rect x="718" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_frexp_exp_i32_f64 (vop3): decoded, not translated</title></rect>
 <rect x="730" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_frexp_mant_f64 (vop3): decoded, not translated</title></rect>
-<rect x="742" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_fract_f64 (vop3): decoded, not translated</title></rect>
+<rect x="742" y="416" width="10" height="10" rx="2" fill="#257de0"><title>v_fract_f64 (vop3): translated</title></rect>
 <rect x="754" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_clrexcp (vop3): decoded, not translated</title></rect>
 <rect x="766" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_frexp_mant_f16 (vop3): decoded, not translated</title></rect>
 <rect x="778" y="416" width="10" height="10" rx="2" fill="#84b9f3"><title>v_frexp_exp_i16_f16 (vop3): decoded, not translated</title></rect>
@@ -1171,8 +1171,8 @@
 <rect x="346" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_consume (ds): decoded, not translated</title></rect>
 <rect x="358" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_append (ds): decoded, not translated</title></rect>
 <rect x="370" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_ordered_count (ds): decoded, not translated</title></rect>
-<rect x="382" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_add_u64 (ds): decoded, not translated</title></rect>
-<rect x="394" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_sub_u64 (ds): decoded, not translated</title></rect>
+<rect x="382" y="506" width="10" height="10" rx="2" fill="#257de0"><title>ds_add_u64 (ds): translated</title></rect>
+<rect x="394" y="506" width="10" height="10" rx="2" fill="#257de0"><title>ds_sub_u64 (ds): translated</title></rect>
 <rect x="406" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_rsub_u64 (ds): decoded, not translated</title></rect>
 <rect x="418" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_inc_u64 (ds): decoded, not translated</title></rect>
 <rect x="430" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_dec_u64 (ds): decoded, not translated</title></rect>
@@ -1180,16 +1180,16 @@
 <rect x="454" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_max_i64 (ds): decoded, not translated</title></rect>
 <rect x="466" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_min_u64 (ds): decoded, not translated</title></rect>
 <rect x="478" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_max_u64 (ds): decoded, not translated</title></rect>
-<rect x="490" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_and_b64 (ds): decoded, not translated</title></rect>
-<rect x="502" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_or_b64 (ds): decoded, not translated</title></rect>
-<rect x="514" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_xor_b64 (ds): decoded, not translated</title></rect>
+<rect x="490" y="506" width="10" height="10" rx="2" fill="#257de0"><title>ds_and_b64 (ds): translated</title></rect>
+<rect x="502" y="506" width="10" height="10" rx="2" fill="#257de0"><title>ds_or_b64 (ds): translated</title></rect>
+<rect x="514" y="506" width="10" height="10" rx="2" fill="#257de0"><title>ds_xor_b64 (ds): translated</title></rect>
 <rect x="526" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_mskor_b64 (ds): decoded, not translated</title></rect>
 <rect x="538" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_cmpst_b64 (ds): decoded, not translated</title></rect>
 <rect x="550" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_cmpst_f64 (ds): decoded, not translated</title></rect>
 <rect x="562" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_min_f64 (ds): decoded, not translated</title></rect>
 <rect x="574" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_max_f64 (ds): decoded, not translated</title></rect>
-<rect x="586" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_add_rtn_u64 (ds): decoded, not translated</title></rect>
-<rect x="598" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_sub_rtn_u64 (ds): decoded, not translated</title></rect>
+<rect x="586" y="506" width="10" height="10" rx="2" fill="#257de0"><title>ds_add_rtn_u64 (ds): translated</title></rect>
+<rect x="598" y="506" width="10" height="10" rx="2" fill="#257de0"><title>ds_sub_rtn_u64 (ds): translated</title></rect>
 <rect x="610" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_rsub_rtn_u64 (ds): decoded, not translated</title></rect>
 <rect x="622" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_inc_rtn_u64 (ds): decoded, not translated</title></rect>
 <rect x="634" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_dec_rtn_u64 (ds): decoded, not translated</title></rect>
@@ -1197,9 +1197,9 @@
 <rect x="658" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_max_rtn_i64 (ds): decoded, not translated</title></rect>
 <rect x="670" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_min_rtn_u64 (ds): decoded, not translated</title></rect>
 <rect x="682" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_max_rtn_u64 (ds): decoded, not translated</title></rect>
-<rect x="694" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_and_rtn_b64 (ds): decoded, not translated</title></rect>
-<rect x="706" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_or_rtn_b64 (ds): decoded, not translated</title></rect>
-<rect x="718" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_xor_rtn_b64 (ds): decoded, not translated</title></rect>
+<rect x="694" y="506" width="10" height="10" rx="2" fill="#257de0"><title>ds_and_rtn_b64 (ds): translated</title></rect>
+<rect x="706" y="506" width="10" height="10" rx="2" fill="#257de0"><title>ds_or_rtn_b64 (ds): translated</title></rect>
+<rect x="718" y="506" width="10" height="10" rx="2" fill="#257de0"><title>ds_xor_rtn_b64 (ds): translated</title></rect>
 <rect x="730" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_mskor_rtn_b64 (ds): decoded, not translated</title></rect>
 <rect x="742" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_wrxchg_rtn_b64 (ds): decoded, not translated</title></rect>
 <rect x="754" y="506" width="10" height="10" rx="2" fill="#84b9f3"><title>ds_wrxchg2_rtn_b64 (ds): decoded, not translated</title></rect>
@@ -1301,21 +1301,21 @@
 <rect x="754" y="540" width="10" height="10" rx="2" fill="#257de0"><title>buffer_atomic_xor_x2 (mubuf): translated</title></rect>
 <rect x="766" y="540" width="10" height="10" rx="2" fill="#257de0"><title>buffer_gl0_inv (mubuf): translated</title></rect>
 <rect x="778" y="540" width="10" height="10" rx="2" fill="#257de0"><title>buffer_gl1_inv (mubuf): translated</title></rect>
-<rect x="790" y="540" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_load_format_d16_hi_x (mubuf): decoded, not translated</title></rect>
-<rect x="82" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_store_format_d16_hi_x (mubuf): decoded, not translated</title></rect>
+<rect x="790" y="540" width="10" height="10" rx="2" fill="#257de0"><title>buffer_load_format_d16_hi_x (mubuf): translated</title></rect>
+<rect x="82" y="552" width="10" height="10" rx="2" fill="#257de0"><title>buffer_store_format_d16_hi_x (mubuf): translated</title></rect>
 <rect x="94" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_atomic_inc_x2 (mubuf): decoded, not translated</title></rect>
 <rect x="106" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_atomic_dec_x2 (mubuf): decoded, not translated</title></rect>
 <rect x="118" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_atomic_fcmpswap_x2 (mubuf): decoded, not translated</title></rect>
 <rect x="130" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_atomic_fmin_x2 (mubuf): decoded, not translated</title></rect>
 <rect x="142" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_atomic_fmax_x2 (mubuf): decoded, not translated</title></rect>
-<rect x="154" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_load_format_d16_x (mubuf): decoded, not translated</title></rect>
-<rect x="166" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_load_format_d16_xy (mubuf): decoded, not translated</title></rect>
-<rect x="178" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_load_format_d16_xyz (mubuf): decoded, not translated</title></rect>
-<rect x="190" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_load_format_d16_xyzw (mubuf): decoded, not translated</title></rect>
-<rect x="202" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_store_format_d16_x (mubuf): decoded, not translated</title></rect>
-<rect x="214" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_store_format_d16_xy (mubuf): decoded, not translated</title></rect>
-<rect x="226" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_store_format_d16_xyz (mubuf): decoded, not translated</title></rect>
-<rect x="238" y="552" width="10" height="10" rx="2" fill="#84b9f3"><title>buffer_store_format_d16_xyzw (mubuf): decoded, not translated</title></rect>
+<rect x="154" y="552" width="10" height="10" rx="2" fill="#257de0"><title>buffer_load_format_d16_x (mubuf): translated</title></rect>
+<rect x="166" y="552" width="10" height="10" rx="2" fill="#257de0"><title>buffer_load_format_d16_xy (mubuf): translated</title></rect>
+<rect x="178" y="552" width="10" height="10" rx="2" fill="#257de0"><title>buffer_load_format_d16_xyz (mubuf): translated</title></rect>
+<rect x="190" y="552" width="10" height="10" rx="2" fill="#257de0"><title>buffer_load_format_d16_xyzw (mubuf): translated</title></rect>
+<rect x="202" y="552" width="10" height="10" rx="2" fill="#257de0"><title>buffer_store_format_d16_x (mubuf): translated</title></rect>
+<rect x="214" y="552" width="10" height="10" rx="2" fill="#257de0"><title>buffer_store_format_d16_xy (mubuf): translated</title></rect>
+<rect x="226" y="552" width="10" height="10" rx="2" fill="#257de0"><title>buffer_store_format_d16_xyz (mubuf): translated</title></rect>
+<rect x="238" y="552" width="10" height="10" rx="2" fill="#257de0"><title>buffer_store_format_d16_xyzw (mubuf): translated</title></rect>
 <text x="886" y="549" class="s" text-anchor="end">59 of 74</text>
 <text x="16" y="583" class="p">mtbuf</text>
 <rect x="82" y="574" width="10" height="10" rx="2" fill="#0e3d7e"><title>tbuffer_store_format_x (mtbuf): translated and checked by a conformance case</title></rect>
@@ -1326,14 +1326,14 @@
 <rect x="142" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_store_format_xy (mtbuf): translated</title></rect>
 <rect x="154" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_store_format_xyz (mtbuf): translated</title></rect>
 <rect x="166" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_store_format_xyzw (mtbuf): translated</title></rect>
-<rect x="178" y="574" width="10" height="10" rx="2" fill="#84b9f3"><title>tbuffer_load_format_d16_x (mtbuf): decoded, not translated</title></rect>
-<rect x="190" y="574" width="10" height="10" rx="2" fill="#84b9f3"><title>tbuffer_load_format_d16_xy (mtbuf): decoded, not translated</title></rect>
-<rect x="202" y="574" width="10" height="10" rx="2" fill="#84b9f3"><title>tbuffer_load_format_d16_xyz (mtbuf): decoded, not translated</title></rect>
-<rect x="214" y="574" width="10" height="10" rx="2" fill="#84b9f3"><title>tbuffer_load_format_d16_xyzw (mtbuf): decoded, not translated</title></rect>
-<rect x="226" y="574" width="10" height="10" rx="2" fill="#84b9f3"><title>tbuffer_store_format_d16_x (mtbuf): decoded, not translated</title></rect>
-<rect x="238" y="574" width="10" height="10" rx="2" fill="#84b9f3"><title>tbuffer_store_format_d16_xy (mtbuf): decoded, not translated</title></rect>
-<rect x="250" y="574" width="10" height="10" rx="2" fill="#84b9f3"><title>tbuffer_store_format_d16_xyz (mtbuf): decoded, not translated</title></rect>
-<rect x="262" y="574" width="10" height="10" rx="2" fill="#84b9f3"><title>tbuffer_store_format_d16_xyzw (mtbuf): decoded, not translated</title></rect>
+<rect x="178" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_load_format_d16_x (mtbuf): translated</title></rect>
+<rect x="190" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_load_format_d16_xy (mtbuf): translated</title></rect>
+<rect x="202" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_load_format_d16_xyz (mtbuf): translated</title></rect>
+<rect x="214" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_load_format_d16_xyzw (mtbuf): translated</title></rect>
+<rect x="226" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_store_format_d16_x (mtbuf): translated</title></rect>
+<rect x="238" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_store_format_d16_xy (mtbuf): translated</title></rect>
+<rect x="250" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_store_format_d16_xyz (mtbuf): translated</title></rect>
+<rect x="262" y="574" width="10" height="10" rx="2" fill="#257de0"><title>tbuffer_store_format_d16_xyzw (mtbuf): translated</title></rect>
 <text x="886" y="583" class="s" text-anchor="end">8 of 16</text>
 <text x="16" y="605" class="p">mimg</text>
 <rect x="82" y="596" width="10" height="10" rx="2" fill="#257de0"><title>image_load (mimg): translated</title></rect>
@@ -1446,8 +1446,8 @@
 <rect x="646" y="608" width="10" height="10" rx="2" fill="#84b9f3"><title>image_store_pck (mimg): decoded, not translated</title></rect>
 <rect x="658" y="608" width="10" height="10" rx="2" fill="#84b9f3"><title>image_store_mip_pck (mimg): decoded, not translated</title></rect>
 <rect x="670" y="608" width="10" height="10" rx="2" fill="#84b9f3"><title>image_atomic_fcmpswap (mimg): decoded, not translated</title></rect>
-<rect x="682" y="608" width="10" height="10" rx="2" fill="#84b9f3"><title>image_atomic_fmin (mimg): decoded, not translated</title></rect>
-<rect x="694" y="608" width="10" height="10" rx="2" fill="#84b9f3"><title>image_atomic_fmax (mimg): decoded, not translated</title></rect>
+<rect x="682" y="608" width="10" height="10" rx="2" fill="#257de0"><title>image_atomic_fmin (mimg): translated</title></rect>
+<rect x="694" y="608" width="10" height="10" rx="2" fill="#257de0"><title>image_atomic_fmax (mimg): translated</title></rect>
 <rect x="706" y="608" width="10" height="10" rx="2" fill="#84b9f3"><title>image_load_by2 (mimg): decoded, not translated</title></rect>
 <rect x="718" y="608" width="10" height="10" rx="2" fill="#84b9f3"><title>image_load_by4 (mimg): decoded, not translated</title></rect>
 <rect x="730" y="608" width="10" height="10" rx="2" fill="#84b9f3"><title>image_load_mip_by2 (mimg): decoded, not translated</title></rect>
