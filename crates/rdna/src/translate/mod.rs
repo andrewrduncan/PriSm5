@@ -491,6 +491,11 @@ pub struct Spec {
     /// no marks and touch no page (C5: a held page's release copies it
     /// whole from the mirror, so its words need no marks).
     pub marks_held: bool,
+    /// With `write_marks` and without `marks_part`: each lane of a store ORs its own bits into
+    /// the map, after a load that tells whether they are set already, instead of the subgroup's
+    /// lanes combining theirs in up to five reductions: the same bits and pages, in far fewer
+    /// instructions.
+    pub marks_lean: bool,
     /// How the SGPR data binding is declared: 0 a storage buffer (u32
     /// array), 1 a uniform buffer (`BindingKind::SgprUniform`: a std140
     /// array of uvec4 sized to the plan's SGPR data) where the binding is the
@@ -843,6 +848,9 @@ impl std::hash::Hash for Spec {
         }
         if self.marks_held {
             0x4D48_4C44u32.hash(state);
+        }
+        if self.marks_lean {
+            0x4D4C_454Eu32.hash(state);
         }
         if self.touch_test {
             0x5454_5354u32.hash(state);
@@ -3831,6 +3839,7 @@ impl Spec {
             dep_loads: false,
             marks_part: false,
             marks_held: false,
+            marks_lean: false,
             sgpr_ubo: 0,
             gpu_loads: 0,
             gpu_res: 0,
@@ -6998,6 +7007,7 @@ impl Spec {
             dep_loads,
             marks_part,
             marks_held,
+            marks_lean,
             sgpr_ubo,
             gpu_loads,
             gpu_res,
@@ -7045,6 +7055,7 @@ impl Spec {
             *lds_device,
             *wave_sg64,
             *partial,
+            *marks_lean,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -7328,6 +7339,7 @@ impl Spec {
             lds_device: f(32),
             wave_sg64: f(33),
             partial: f(34),
+            marks_lean: f(35),
             outlier,
             pos_xform,
             ngg_mesh,
@@ -7407,6 +7419,7 @@ pub(crate) mod tests {
         s.lds_device = b();
         s.wave_sg64 = b();
         s.partial = b();
+        s.marks_lean = b();
         s.outlier = Some((11, 0xabc));
         s.pos_xform = POS_GL_Z | POS_NEG_X;
         let w = s.to_words();
@@ -7895,6 +7908,58 @@ pub(crate) mod tests {
         assert!(cap(&b.spirv) && !cap(&a.spirv));
         // (The test's buffer specs have no format: its formatted store warns in both.)
         assert_eq!(a.warnings, b.warnings);
+    }
+
+    /// A program of one store each of 1, 2, 3 and 4 dwords, a byte and a short, through s[0:3].
+    const STORES: [u32; 13] = [
+        0xE0702000, 0x80000100, 0xE0742000, 0x80000100, 0xE07C2000, 0x80000100, 0xE0782000, 0x80000100, // dword, x2, x3, x4
+        0xE0602000, 0x80000100, 0xE0682000, 0x80000100, // byte, short
+        0xbf810000,
+    ];
+
+    /// `Spec::marks_lean`: every store marks with no subgroup reduction, a look before each atomic,
+    /// in a shorter module with the same bindings; held pages stay left out.
+    #[test]
+    fn lean_marks_need_no_reductions() {
+        let code = crate::decode_program(&STORES).unwrap();
+        let names: Vec<_> = code.iter().filter_map(|i| i.name()).collect();
+        assert_eq!(names[..6], ["buffer_store_dword", "buffer_store_dwordx2", "buffer_store_dwordx3", "buffer_store_dwordx4", "buffer_store_byte", "buffer_store_short"]);
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        assert!(plan.resources.iter().any(|r| r.written));
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        spec.write_marks = true;
+        spec.touch_test = true;
+        let count = |o: &Output, op: rspirv::spirv::Op| {
+            let (mut i, mut n) = (5, 0);
+            while i < o.spirv.len() {
+                n += (o.spirv[i] & 0xFFFF == op as u32) as usize;
+                i += (o.spirv[i] >> 16) as usize;
+            }
+            n
+        };
+        for held in [false, true] {
+            spec.marks_held = held;
+            spec.marks_lean = false;
+            let full = translate(&code, &plan, &spec).unwrap();
+            spec.marks_lean = true;
+            let lean = translate(&code, &plan, &spec).unwrap();
+            use rspirv::spirv::Op;
+            assert!(count(&full, Op::GroupNonUniformBitwiseOr) >= 6 * 4);
+            assert_eq!(count(&lean, Op::GroupNonUniformBitwiseOr), 0);
+            assert_eq!(count(&lean, Op::GroupNonUniformBroadcastFirst), 0);
+            assert!(count(&lean, Op::AtomicOr) >= 6 * 2, "a mark and a page for each store");
+            assert_eq!(full.bindings.len(), lean.bindings.len());
+            assert_eq!(full.warnings, lean.warnings);
+            assert!(lean.spirv.len() * 3 < full.spirv.len() * 2, "{} words, {} before", lean.spirv.len(), full.spirv.len());
+            if let Ok(dir) = std::env::var("RDNA_MARKS_DUMP") {
+                for (o, n) in [(&full, "full"), (&lean, "lean")] {
+                    let bytes: Vec<u8> = o.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    std::fs::write(std::path::Path::new(&dir).join(format!("marks_{n}_{held}.spv")), bytes).unwrap();
+                }
+            }
+        }
     }
 
     /// `Spec::write_marks`: a program with buffer stores gets the marks

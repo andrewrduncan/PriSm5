@@ -2499,6 +2499,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         dep_loads: super::tune::tr_ballast() & 2 != 0,
         marks_part: marks_part_wanted(),
         marks_held: marks_held_wanted(),
+        marks_lean: marks_lean_wanted(),
         sgpr_ubo: super::tune::sgpr_ubo(),
         gpu_loads: 0,
         gpu_res: 0,
@@ -2897,6 +2898,11 @@ fn marks_held_wanted() -> bool {
     marks_wanted() && super::fe2::c5_wanted()
 }
 
+/// Each lane marks for itself (`Spec::marks_lean`, `tune marks_lean`).
+fn marks_lean_wanted() -> bool {
+    marks_wanted() && super::tune::marks_lean()
+}
+
 /// Front end 2's stores test their pages' touched bits before setting them
 /// and touch a page once a store (`Spec::touch_test`; in-run A/B: FINDINGS.md
 /// 2026-11-03 morning).
@@ -3221,6 +3227,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         dep_loads: super::tune::tr_ballast() & 2 != 0,
         marks_part: marks_part_wanted(),
         marks_held: marks_held_wanted(),
+        marks_lean: marks_lean_wanted(),
         sgpr_ubo: super::tune::sgpr_ubo(),
         gpu_loads: 0,
         gpu_res: 0,
@@ -3640,6 +3647,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         dep_loads: super::tune::tr_ballast() & 2 != 0,
         marks_part: marks_part_wanted(),
         marks_held: marks_held_wanted(),
+        marks_lean: marks_lean_wanted(),
         sgpr_ubo: super::tune::sgpr_ubo(),
         gpu_loads: 0,
         gpu_res: 0,
@@ -4838,6 +4846,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         dep_loads: super::tune::tr_ballast() & 2 != 0,
         marks_part: marks_part_wanted(),
         marks_held: marks_held_wanted(),
+        marks_lean: marks_lean_wanted(),
         sgpr_ubo: super::tune::sgpr_ubo(),
         gpu_loads: 0,
         gpu_res: 0,
@@ -4904,6 +4913,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         dep_loads: super::tune::tr_ballast() & 2 != 0,
         marks_part: marks_part_wanted(),
         marks_held: marks_held_wanted(),
+        marks_lean: marks_lean_wanted(),
         sgpr_ubo: super::tune::sgpr_ubo(),
         gpu_loads: 0,
         gpu_res: 0,
@@ -4989,6 +4999,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         dep_loads: super::tune::tr_ballast() & 2 != 0,
         marks_part: marks_part_wanted(),
         marks_held: marks_held_wanted(),
+        marks_lean: marks_lean_wanted(),
         sgpr_ubo: super::tune::sgpr_ubo(),
         gpu_loads: 0,
         gpu_res: 0,

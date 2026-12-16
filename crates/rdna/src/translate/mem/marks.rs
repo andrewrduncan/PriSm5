@@ -71,6 +71,9 @@ pub(super) fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> 
         if tr.spec.marks_part {
             return mark_partitioned(tr, marks, w, m0, m1, n);
         }
+        if tr.spec.marks_lean {
+            return mark_lean(tr, marks, w, m0, (n > 1).then_some(m1));
+        }
         // Lanes whose words lie within four of the first active lane's
         // (consecutive stores: usually all) combine their bits: one lane
         // stores at most five words for them. The others store their own.
@@ -213,6 +216,56 @@ pub(super) fn held_cleared(tr: &mut T, marks: Word, w: Word, bits: Word) -> R<Wo
     let hb = e(tr.b.bitwise_and(u, None, hb, one))?;
     let held = e(tr.b.i_not_equal(b, None, hb, z))?;
     e(tr.b.select(u, None, held, z, bits))
+}
+
+/// `Spec::marks_lean`: this lane's bits `m0` into map word `w` (and `m1` into the next), and their
+/// pages touched, without a word to the other lanes. Stores of one page mark it again and again
+/// between write-backs, so most find their bits set and leave the atomic out.
+fn mark_lean(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Option<Word>) -> R<()> {
+    let (u, b, z) = (tr.t.u32, tr.t.bool_, tr.u(0));
+    if tr.spec.marks_held {
+        // (A held page's word has no bits: nothing stored or touched.)
+        let any = e(tr.b.i_not_equal(b, None, m0, z))?;
+        tr.guarded(any, &mut |tr| {
+            or_unless_set(tr, marks, w, m0)?;
+            touch_page(tr, marks, w)
+        })?;
+    } else {
+        or_unless_set(tr, marks, w, m0)?;
+        touch_page(tr, marks, w)?;
+    }
+    let Some(m1) = m1 else { return Ok(()) };
+    let spills = e(tr.b.i_not_equal(b, None, m1, z))?;
+    tr.guarded(spills, &mut |tr| {
+        let one = tr.u(1);
+        let w1 = e(tr.b.i_add(u, None, w, one))?;
+        or_unless_set(tr, marks, w1, m1)?;
+        // (Its page is another only when `w` is its page's last word; a held page's bits are
+        // none, so the first word's page may be untouched.)
+        if tr.spec.marks_held {
+            return touch_page(tr, marks, w1);
+        }
+        let k31 = tr.u(31);
+        let lo = e(tr.b.bitwise_and(u, None, w, k31))?;
+        let next = e(tr.b.i_equal(b, None, lo, k31))?;
+        tr.guarded(next, &mut |tr| touch_page(tr, marks, w1))
+    })
+}
+
+/// ORs `bits` into map word `w` unless a load finds them set. (Bits are cleared only by the
+/// write-back, between barriers: a load can be behind other lanes' atomics, which costs an atomic,
+/// but never shows a bit that is not set.)
+fn or_unless_set(tr: &mut T, marks: Word, w: Word, bits: Word) -> R<()> {
+    let (u, b, z) = (tr.t.u32, tr.t.bool_, tr.u(0));
+    let p = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w]))?;
+    let cur = e(tr.b.load(u, None, p, None, []))?;
+    let set = e(tr.b.bitwise_and(u, None, cur, bits))?;
+    let missing = e(tr.b.i_not_equal(b, None, set, bits))?;
+    tr.guarded(missing, &mut |tr| {
+        let (scope, sem) = (tr.u(spirv::Scope::Device as u32), tr.u(0));
+        e(tr.b.atomic_or(u, None, p, scope, sem, bits))?;
+        Ok(())
+    })
 }
 
 /// `Spec::marks_part`: the active lanes marking map word `w` (bits `m0`,

@@ -242,6 +242,7 @@ fn packed_constant() -> Case {
 pub(super) fn all() -> Vec<Case> {
     let mut v = vec![swizzle(false), swizzle(true), writelane(), packed_constant(), compare_lg(), formatted_store(), early_end(), scratch()];
     v.extend([append_of_several_waves(false), append_of_several_waves(true), lds_between_waves(false), lds_between_waves(true)]);
+    v.extend([scattered_stores(false), scattered_stores(true)]);
     for waves in [1, 4] {
         v.extend([swaps_between_lanes(false, waves), swaps_between_lanes(true, waves)]);
     }
@@ -370,6 +371,38 @@ fn append_of_several_waves(wave64: bool) -> Case {
     }
     expect[threads as usize * 2] = UNWRITTEN + items;
     Case { name: format!("append of several waves, wave{lanes}"), wave64, waves: 4, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
+/// Every lane of four waves stores runs of 1 to 4 dwords, a byte and a short at its own place, 29
+/// dwords from its neighbour's: over several pages, across the ends of pages and of groups of 32
+/// dwords. Whoever tracks what a program wrote must miss none of it, and the dwords between stay
+/// as they were.
+fn scattered_stores(wave64: bool) -> Case {
+    const STRIDE: u32 = 29;
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let threads = 4 * lanes;
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vop1("v_mov_b32", 9, L(STRIDE * 4));
+    a.vop2("v_mul_u32_u24", 3, V(0), 9);
+    for k in 0..4 {
+        a.vop2("v_add_u32", 4 + k, I(k as i32 * 16), 0); // v4..v7 = lane + 16 k
+    }
+    for (op, at) in [("buffer_store_dwordx4", 0), ("buffer_store_byte", 17), ("buffer_store_short", 22), ("buffer_store_dwordx2", 32), ("buffer_store_dwordx3", 48), ("buffer_store_dword", 64)] {
+        a.mubuf(op, 4, 3, 4, I(0), at, true, false);
+    }
+    a.end();
+    let mut expect = vec![UNWRITTEN; (STRIDE * threads) as usize];
+    for t in 0..threads {
+        let o = &mut expect[(t * STRIDE) as usize..];
+        for (at, n) in [(0, 4), (8, 2), (12, 3), (16, 1)] {
+            (0..n).for_each(|k| o[at + k] = t + 16 * k as u32);
+        }
+        o[4] = UNWRITTEN & !0xFF00 | (t & 0xFF) << 8;
+        o[5] = UNWRITTEN & 0xFFFF | t << 16;
+    }
+    let name = format!("scattered stores, wave{lanes}");
+    Case { name, wave64, waves: 4, lds: 0, code: a.words(), input: vec![0; threads as usize], expect, slots: vec![] }
 }
 
 /// Four waves pass their counts through LDS: each wave's lowest item writes its count, after an

@@ -266,8 +266,11 @@ mod tests {
             match crate::translate::translate(&code, &plan, &spec) {
                 Err(e) => failures.push(format!("{}: {e}", c.name)),
                 Ok(out) => {
-                    // (Each lane its own bit alone gives these cases wrong counts.)
-                    if c.waves > 1 && !out.sg_waves {
+                    // (Each lane its own bit alone gives these cases wrong counts, but for programs
+                    // of moves, sums and buffer stores, which never look at another lane.)
+                    use crate::Enc::{Mubuf, Sopp, Vop1, Vop2};
+                    let apart = code.iter().all(|i| matches!(i.enc, Mubuf | Sopp | Vop1 | Vop2));
+                    if c.waves > 1 && !out.sg_waves && !apart {
                         failures.push(format!("{}: waves without whole masks: {:?}", c.name, out.warnings));
                     }
                     if let Err(e) = crate::translate::tests::spirv_val(&out.spirv) {

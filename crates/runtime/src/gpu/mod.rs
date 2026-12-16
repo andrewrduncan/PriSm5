@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 198] = [
+    static ALL: [Tunable; 199] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -245,6 +245,7 @@ pub mod tune {
         Tunable { name: "adopt_written", env: "DS_ADOPT_WRITTEN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_cp", env: "DS_FORWARD_CP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cleared_reads", env: "DS_CLEARED_READS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "marks_lean", env: "DS_MARKS_LEAN", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -318,6 +319,14 @@ pub mod tune {
     #[inline]
     pub fn cleared_reads() -> bool {
         get(197) != 0
+    }
+
+    /// Each lane of a store marks its own words in the written-bit map, after a look whether they
+    /// are marked (`rdna::translate::Spec::marks_lean`); 0: the subgroup's lanes combine theirs.
+    /// Read when a stage is prepared.
+    #[inline]
+    pub fn marks_lean() -> bool {
+        get(198) != 0
     }
 
     /// Label promises (`Cp::wait`).
