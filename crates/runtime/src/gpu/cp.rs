@@ -5691,7 +5691,10 @@ impl Cp {
             return false;
         }
         let Some(e) = self.exec.as_mut() else { return false };
-        if !(e.busy() && (self.fence_pending || e.deferred_pending())) || !e.gpu_cp_copy(dst, src, bytes) {
+        if !(e.busy() && (self.fence_pending || e.deferred_pending())) {
+            return false;
+        }
+        if !e.gpu_cp_copy(dst, src, bytes) {
             return false;
         }
         self.fence_pending = false;
@@ -7786,6 +7789,9 @@ impl Cp {
                 // Without address increment only the last value stays.
                 let gpu_vals = if no_incr { vec![*vals.last().unwrap()] } else { vals.clone() };
                 if self.gpu_cp_write(a, &gpu_vals, label, false) {
+                    if let Some(e) = self.exec.as_mut().filter(|_| self.held.is_none()) {
+                        e.forward_cp_write(a, gpu_vals);
+                    }
                     return;
                 }
                 let write = move || {

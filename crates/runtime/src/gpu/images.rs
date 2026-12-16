@@ -2192,10 +2192,43 @@ pub struct FastClear {
 /// layers or levels, writes that mark no stores.
 pub static CLEARS_LEFT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// The most attachment clears a gated clear records for one image (`gated_parts`).
+const GATED_VIEWS_MAX: u32 = 64;
+
+/// The parts of image `k` a gated clear decides one by one, for the layers its metadata writes
+/// reached (`PendingClear`'s mask; 0: the whole image): where a part's code lies after the start
+/// of the metadata, its first layer and its layers, as `record_fast_clears` splits them. None: left
+/// to the CPU (a volume, or too many levels and layers).
+fn gated_parts(k: &ImageKey, layers: u128) -> Option<Vec<(u64, u32, u32)>> {
+    if k.ty3d {
+        return None;
+    }
+    let parts = match (layers, meta_layer_bytes(k)) {
+        (0, _) | (_, None) => vec![(0, 0, k.layers)],
+        (mask, Some(per)) => layer_runs(mask, k.layers).into_iter().map(|(first, n)| (first as u64 * per, first, n)).collect(),
+    };
+    (k.levels * parts.iter().map(|p| p.2).sum::<u32>() <= GATED_VIEWS_MAX).then_some(parts)
+}
+
+/// The runs of consecutive layers in `mask`, of `layers` layers: (first, count).
+pub fn layer_runs(mask: u128, layers: u32) -> Vec<(u32, u32)> {
+    let top = layers.min(128);
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for j in (0..top).filter(|j| mask >> j & 1 == 1) {
+        match runs.last_mut() {
+            Some(r) if r.0 + r.1 == j => r.1 += 1,
+            _ => runs.push((j, 1)),
+        }
+    }
+    runs
+}
+
 /// A fast clear pending by marked writes alone, for the GPU to decide (`Images::gated_clears`).
 pub struct GatedClear {
     pub key: ImageKey,
-    pub view: hal::ImageView,
+    /// Every level and layer it clears, with the level's width and height.
+    pub views: Vec<(hal::ImageView, u32, u32)>,
+    /// Where its code is read (for a run of a layered surface's layers: the first one's metadata).
     pub meta: u64,
     pub clear: [u32; 2],
     /// `meta` is its CMASK.
@@ -4192,6 +4225,75 @@ pub static LOWER_LEVELS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 fn follows_memory(key: &ImageKey, level: u32) -> bool {
     static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     level > 0 && level < key.levels && !key.ty3d && !is_depth(key.format) && !is_compressed(key.format) && !*OWN.get_or_init(|| std::env::var("DS_LOWER_LEVELS_OWN").is_ok_and(|v| v == "1"))
+}
+
+/// Textures taken over for the GPU while their memory was still being written
+/// (`Images::adopt_written`), and those left to the upload: of another kind, not mapped, in the
+/// cache in another way, stored into by a parallel recorder or a held stretch.
+pub static ADOPTED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether `Images::adopt_written` takes images like `k` of T# `t`: stored into at the top level,
+/// and of a kind whose guest bytes the command stream can load (`Images::gpu_reloads`).
+fn adoptable(k: &ImageKey, t: &Tsharp) -> bool {
+    t.base_level == 0 && !k.ty3d && !is_depth(k.format) && !is_block(t.format) && !is_rgb32(t.format) && host_bits_same(t.format) && t.base == k.base
+}
+
+/// Images read after a fast clear and no draw (`Images::claim_cleared`): taken with the clear;
+/// left: no fill of their metadata known, another code in it, held by the cache in another way;
+/// and, of those taken, the ones whose metadata a later write's range covers.
+pub static CLEARED_READS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether `Images::claim_cleared` takes images like `k` of T# `t`: plain colour ones read whole.
+fn clearable(k: &ImageKey, t: &Tsharp) -> bool {
+    t.base_level == 0 && t.base_array == 0 && k.layers == 1 && k.levels == 1 && !k.ty3d && !is_depth(k.format) && !is_block(t.format) && !is_rgb32(t.format) && t.base == k.base
+}
+
+/// Whether every byte of metadata word `w` is the DCC code of a colour that needs no registers
+/// (`exec::dcc_clear_color`): a read does not tell what they held.
+fn plain_clear_code(w: u32) -> bool {
+    matches!(w, 0 | 0x4040_4040 | 0x8080_8080 | 0xC0C0_C0C0)
+}
+
+#[test]
+fn only_plain_clears_reach_an_image_read() {
+    assert!([0, 0x4040_4040, 0x8080_8080, 0xC0C0_C0C0].into_iter().all(plain_clear_code));
+    assert!(![0x2020_2020, 0x1010_1010, u32::MAX, 0x0000_0040].into_iter().any(plain_clear_code));
+    let t = Tsharp::decode(&[0x11de2600, 0xc4700000, 0x021bc3bf, 0x91b00fac, 0, 0x00700000, 0x006b0000, 0x0011e222]);
+    let key = Images::key_of(&t).expect("a plain RGBA16F target has a key");
+    assert!(clearable(&key, &t));
+    assert!(!clearable(&ImageKey { layers: 2, ..key }, &t) && !clearable(&ImageKey { levels: 3, ..key }, &t), "a part of a larger image");
+    assert!(!clearable(&ImageKey { format: hal::Format::D32_SFLOAT, ..key }, &t), "a depth image");
+}
+
+/// Whether the guest memory of T# `t`'s whole image is mapped and readable.
+fn guest_mapped(k: &ImageKey, t: &Tsharp) -> bool {
+    guest_size(t).is_some_and(|n| n > 0 && super::cp::valid(k.base, n) && crate::mem::host_readable(k.base, n))
+}
+
+#[test]
+fn only_textures_the_command_stream_can_load_are_taken_over() {
+    let t = Tsharp { base: 0x1000_0000, format: 56, width: 256, height: 256, depth: 1, sw_mode: 27, ty: 9, base_level: 0, last_level: 0, ..Tsharp::decode(&[0; 8]) };
+    let key = Images::key_of(&t).expect("a plain RGBA8 target has a key");
+    assert!(adoptable(&key, &t));
+    assert!(!adoptable(&key, &Tsharp { base_level: 1, ..t }), "a lower level: its top one stays memory's");
+    assert!(!adoptable(&ImageKey { ty3d: true, ..key }, &t), "a volume");
+    assert!(!adoptable(&ImageKey { format: hal::Format::D32_SFLOAT, ..key }, &t), "a depth image");
+    assert!(!adoptable(&key, &Tsharp { format: 169, ..t }), "a block-compressed format");
+}
+
+#[test]
+fn gated_clears_reach_every_level_and_layer() {
+    let key = ImageKey { base: 0x1000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 256, height: 256, layers: 6, levels: 4, ty3d: false, cube: false };
+    assert_eq!(gated_parts(&key, 0), Some(vec![(0, 0, 6)]));
+    assert_eq!(gated_parts(&ImageKey { ty3d: true, ..key }, 0), None, "a volume: the CPU's");
+    assert_eq!(gated_parts(&ImageKey { layers: 128, ..key }, 0), None, "too many clears");
+    assert_eq!(layer_runs(0b1011_0110, 8), [(1, 2), (4, 2), (7, 1)]);
+    assert_eq!(layer_runs(0b1011_0110, 5), [(1, 2), (4, 1)], "layers it has not are left out");
+    assert_eq!(layer_runs(u128::MAX, 200), [(0, 128)]);
+    // A layered depth surface: each run's code at its first layer's metadata.
+    let depth = ImageKey { format: hal::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 4, levels: 1, ..key };
+    let per = meta_layer_bytes(&depth).expect("laid out layer by layer");
+    assert_eq!(gated_parts(&depth, 0b1101), Some(vec![(0, 0, 1), (2 * per, 2, 2)]));
 }
 
 #[test]
@@ -7323,6 +7425,108 @@ impl Images {
         }
     }
 
+    /// A colour texture a dispatch stores into while earlier GPU work still writes its guest
+    /// memory (a transient heap's turn from buffers to a target): the GPU's from here on, as its
+    /// view for the store would make it, and marked overwritten, so that those bytes reach it in
+    /// the command stream (`gpu_reloads`) and not through the CPU after a drain. False: left to the
+    /// usual upload (the cache has it as the GPU's already, or it is not one `gpu_reloads` takes).
+    pub(super) fn adopt_written(&mut self, t: &Tsharp) -> bool {
+        let left = |why: usize| {
+            ADOPTED[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        };
+        let Some(key) = Self::key_of(t).filter(|k| adoptable(k, t)) else { return left(1) };
+        if !guest_mapped(&key, t) {
+            return left(2);
+        }
+        match self.take_for_gpu(key, t) {
+            Some(true) => {}
+            Some(false) => return false,
+            None => return left(3),
+        }
+        let Some(img) = self.map.get_mut(&key).filter(|i| i.span > 0) else { return false };
+        img.overwritten = true;
+        self.overwritten_keys.insert(key);
+        self.marked_only.remove(&key);
+        self.pending_change += 1;
+        self.pending_overwrites += 1;
+        self.note_gen += 1;
+        NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        ADOPTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Makes the image of `key` (T# `t`) the GPU's, as a view to store into it would, its bytes
+    /// not loaded: the caller says what it holds. None: the cache holds it in another way (the
+    /// GPU's already, an alias, a reload under way); Some(false): no image could be made.
+    fn take_for_gpu(&mut self, key: ImageKey, t: &Tsharp) -> Option<bool> {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        match self.lookup(&key, true) {
+            None => {
+                let Ok((image, mem, bytes)) = self.create_texture(key, true) else { return Some(false) };
+                self.to_general(image, key.format);
+                self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            }
+            Some((k, "exact")) if k == key && dropped(&key) == 0 && !self.refreshing.contains_key(&key) => {
+                let Some(img) = self.map.get_mut(&key).filter(|i| !i.gpu_written && i.gpu_parts.is_empty()) else { return None };
+                img.gpu_written = true;
+                img.source = None;
+                img.source_gen = None;
+                LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+                gpu_images_changed();
+            }
+            _ => return None,
+        }
+        self.gpu_bases.insert(key.base);
+        self.note_layout(key, t);
+        self.index_owned(key);
+        Some(true)
+    }
+
+    /// An image about to be read whose metadata was last filled with the code of a plain colour,
+    /// and which nothing was drawn into since: a fast clear of a target no draw then reached (a
+    /// translucency layer with nothing in view). It is made the GPU's with that clear pending, as
+    /// its bind as a target would have; from its memory it would be whatever lay there, after a
+    /// wait for the work that wrote it. Whether it was.
+    pub(super) fn claim_cleared(&mut self, t: &Tsharp) -> bool {
+        let Some(meta) = t.metadata() else { return false };
+        let Some(key) = Self::key_of(t).filter(|k| clearable(k, t)) else { return false };
+        if self.lookup(&key, false).is_some_and(|(k, _)| self.map.get(&k).is_some_and(|i| i.gpu_written)) {
+            return false;
+        }
+        let count = |k: usize| {
+            CLEARED_READS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            k == 0
+        };
+        // The fill: noted under no image, or under another that had this metadata before (it
+        // keeps its clear: either may be the one the title means).
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let found = match self.loose_fills.get(&meta).filter(|f| f.recent(now)) {
+            Some(f) => Some((f.word, f.doubted)),
+            None => self.pending_clears.values().find(|v| v.0 == meta && v.3 == 0).and_then(|v| v.1.map(|w| (w, false)).or(v.2.map(|w| (w, true)))),
+        };
+        let Some((word, doubted)) = found else { return count(1) };
+        if !plain_clear_code(word) {
+            return count(2);
+        }
+        if self.take_for_gpu(key, t) != Some(true) {
+            return count(3);
+        }
+        merge_clear(&mut self.pending_clears, key, meta, Some(word), 0);
+        if doubted {
+            merge_clear(&mut self.pending_clears, key, meta, None, 0);
+            CLEARED_READS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.pending_change += 1;
+        self.loose_fills.remove(&meta);
+        if bind_clear_metadata(&mut self.meta_of, meta, (key, [0; 2])) {
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        self.meta_now.insert(key, (meta, now));
+        count(0)
+    }
+
     fn lookup(&self, key: &ImageKey, storage: bool) -> Option<(ImageKey, &'static str)> {
         let exact = self.map.get(key).map(|i| i.gpu_written);
         if exact == Some(true) {
@@ -8039,25 +8243,31 @@ impl Images {
     /// that mark no stores). They stay pending (`gated_done`).
     pub fn gated_clears(&mut self, keys: &[ImageKey]) -> Option<Vec<GatedClear>> {
         let mut out: Vec<GatedClear> = Vec::new();
-        for k in keys {
+        for (i, k) in keys.iter().enumerate() {
             let Some(&(meta, None, kept, layers)) = self.pending_clears.get(k) else { continue };
-            if out.iter().any(|g| g.key == *k) {
+            if keys[..i].contains(k) {
                 continue;
             }
             let left = |why: usize| {
                 CLEARS_LEFT[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 None
             };
-            if layers != 0 || k.layers != 1 || k.levels != 1 || k.ty3d {
-                return left(3);
-            }
+            let Some(parts) = gated_parts(k, layers) else { return left(3) };
             let &(_, clear) = self.meta_of.get(&meta)?;
             let Some((buf, at, n, before)) = self.meta_watch.get(k).and_then(|w| w.counters()) else { return left(4) };
             if n != 1 {
                 return None;
             }
-            let view = self.attachment_view(*k, k.format, 0, 0).ok()?;
-            out.push(GatedClear { key: *k, view, meta, clear, cmask: self.is_cmask(meta), kept, counter: (buf, at), before });
+            let cmask = self.is_cmask(meta);
+            for (skip, first, count) in parts {
+                let mut views = Vec::with_capacity((k.levels * count) as usize);
+                for level in 0..k.levels {
+                    for layer in first..first + count {
+                        views.push((self.attachment_view(*k, k.format, level, layer).ok()?, (k.width >> level).max(1), (k.height >> level).max(1)));
+                    }
+                }
+                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, kept, counter: (buf, at), before });
+            }
         }
         Some(out)
     }
@@ -11038,7 +11248,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &format!("    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &zero_census_line() + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read by dispatches after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 

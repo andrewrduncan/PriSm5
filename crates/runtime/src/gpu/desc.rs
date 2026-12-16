@@ -99,11 +99,27 @@ impl Tsharp {
             raw: [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]],
         }
     }
+
+    /// The address of the image's DCC metadata, when its reads are compressed (COMPRESSION_EN,
+    /// word 6 bit 21; META_DATA_ADDRESS, bits 8 to 47 from bit 24 on).
+    pub fn metadata(&self) -> Option<u64> {
+        let at = (bits(self.raw[6], 24, 8) as u64) << 8 | (self.raw[7] as u64) << 16;
+        (bits(self.raw[6], 21, 1) == 1 && at != 0).then_some(at)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tsharp_metadata() {
+        // A 3840x2160 RGBA16F target read back compressed, and an image without metadata.
+        let t = Tsharp::decode(&[0x11de2600, 0xc4700000, 0x021bc3bf, 0x91b00fac, 0, 0x00700000, 0x006b0000, 0x0011e222]);
+        assert_eq!((t.base, t.metadata()), (0x11_de26_0000, Some(0x11_e222_0000)));
+        let t = Tsharp::decode(&[0x12134000, 0xc0e00000, 0x021bc3bf, 0x91b0022c, 0, 0x00700000, 0, 0]);
+        assert_eq!(t.metadata(), None);
+    }
+
     #[test]
     fn vsharp_from_capture() {
         // Fill kernel V# from the captured frame: 16-byte stride, 0x800

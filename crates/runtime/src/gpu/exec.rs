@@ -7411,6 +7411,33 @@ static FLUSH_SITES: Mutex<Option<HashMap<(&'static str, u32, bool), [u64; 2]>>> 
 static FLUSH_FOR: Mutex<Option<HashMap<(&'static str, u64, [u64; 2]), [u64; 4]>>> = Mutex::new(None);
 
 /// `FLUSH_FOR`, the longest first.
+/// Diagnosis (profiling): the writes an executor keeps to name what its reads wait for.
+const RECENT_WRITES_MAX: usize = 16384;
+
+/// A count, the last read that waited, and the write it waited for (address, bytes).
+type OwnWait = (u64, (u64, u64), (u64, u64));
+
+/// Diagnosis (profiling): reads that waited for their own queue's writes, by (the shader last
+/// prepared, the writing program or 0 for the command processor, the line of exec.rs that noted
+/// the write, what the read is for: a CP read's shader is the one before it, not its reader).
+static OWN_WAITS: Mutex<Option<HashMap<(u64, u64, u32, usize), OwnWait>>> = Mutex::new(None);
+
+/// What a read waited for is for, by `SYNC_CP` and its like.
+const SYNC_NAMES: [&str; 6] = ["CP read", "dispatch shader read", "dispatch texture", "draw shader read", "draw texture", "draw indices"];
+
+fn own_waits_line(flips: u64) -> String {
+    let g = OWN_WAITS.lock();
+    let Some(m) = g.as_ref() else { return String::new() };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
+    let parts: Vec<String> = v
+        .iter()
+        .take(20)
+        .map(|((reader, writer, line, why), (n, r, w))| format!("{} at {reader:#x} for {writer:#x} (exec.rs:{line}) {:.2} (last read {:#x}+{:#x} of write {:#x}+{:#x})", SYNC_NAMES[(*why).min(5)], *n as f64 / flips.max(1) as f64, r.0, r.1, w.0, w.1))
+        .collect();
+    format!("    own writes waited for per flip, reader for writer: {}\n", parts.join(", "))
+}
+
 fn flush_for_line(flips: u64) -> String {
     let g = FLUSH_FOR.lock();
     let Some(m) = g.as_ref() else { return String::new() };
@@ -7448,7 +7475,7 @@ fn flush_site_lines(flips: u64) -> String {
         let who = if gfx { "graphics command processor" } else { "other command processors" };
         s.push_str(&format!("    waits for own batches per flip, {who} ({:.2} ms in all): {}\n", per(total) / 1e6, parts.join(", ")));
     }
-    s + &flush_for_line(flips)
+    s + &flush_for_line(flips) + &own_waits_line(flips)
 }
 
 /// Shadow merges by window (DS_PROFILE_GPU): (guest, range) -> [merges,
@@ -13445,6 +13472,11 @@ pub struct Exec {
     flush_why: &'static str,
     /// What it is for (profile, `FLUSH_FOR`): a packet's opcode, or 0 and the guest range read.
     pub(super) flush_what: (u64, u64, u64),
+    /// Diagnosis (profiling): the latest GPU writes noted (address, bytes, writing program,
+    /// the line that noted it), at most `RECENT_WRITES_MAX` (`note_own_wait`).
+    recent_writes: std::collections::VecDeque<(u64, u64, u64, u32)>,
+    /// What the read being synchronized is for (`SYNC_CP` and its like; diagnosis).
+    sync_why: usize,
     closed: Vec<Closed>,
     /// SPAN_GEN when its oldest batch not yet submitted began (u64::MAX:
     /// none), registered in EXEC_GENS (`reap_spans`).
@@ -15257,6 +15289,8 @@ impl Exec {
                 stop_why: "",
                 flush_why: "",
                 flush_what: (0, 0, 0),
+                recent_writes: Default::default(),
+                sync_why: 0,
                 closed: Vec::new(),
                 open_gen: {
                     let g = std::sync::Arc::new(AtomicU64::new(u64::MAX));
@@ -18724,18 +18758,20 @@ impl Exec {
         self.dyncache.pushed[1] = PushedSet::default();
         self.barrier();
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
-            let area = hal::Rect { x: 0, y: 0, width: g.key.width, height: g.key.height };
+            let depth = super::images::is_depth(g.key.format);
             for (j, c) in cs.iter().enumerate().take(CLEAR_SLOTS as usize) {
                 cmd.begin_conditional(buf, region * i as u64 + 4 * (CLEAR_OPEN_AT as u64 + j as u64));
-                let color = [Some(hal::ColorAttachment { view: g.view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })];
-                let depth = super::images::is_depth(g.key.format);
-                cmd.begin_rendering(&hal::RenderingDesc {
-                    colors: if depth { &[] } else { &color },
-                    depth: depth.then(|| hal::DepthAttachment { view: g.view, load: hal::LoadOp::Load, depth: true, stencil: super::images::has_stencil(g.key.format), clear_depth: 0.0, clear_stencil: 0 }),
-                    area,
-                });
-                cmd.clear_attachments(&[c.2], &[area]);
-                cmd.end_rendering();
+                for &(view, width, height) in &g.views {
+                    let area = hal::Rect { x: 0, y: 0, width, height };
+                    let color = [Some(hal::ColorAttachment { view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })];
+                    cmd.begin_rendering(&hal::RenderingDesc {
+                        colors: if depth { &[] } else { &color },
+                        depth: depth.then(|| hal::DepthAttachment { view, load: hal::LoadOp::Load, depth: true, stencil: super::images::has_stencil(g.key.format), clear_depth: 0.0, clear_stencil: 0 }),
+                        area,
+                    });
+                    cmd.clear_attachments(&[c.2], &[area]);
+                    cmd.end_rendering();
+                }
                 cmd.end_conditional();
             }
         }
@@ -18819,20 +18855,10 @@ impl Exec {
             match (c.layers, super::images::meta_layer_bytes(&c.key)) {
                 (0, _) | (_, None) => runs.push((c, None)),
                 (mask, Some(per)) => {
-                    let top = c.key.layers.min(128);
-                    let mut j = 0u32;
-                    while j < top {
-                        if mask >> j & 1 == 0 {
-                            j += 1;
-                            continue;
-                        }
-                        let start = j;
-                        while j < top && mask >> j & 1 == 1 {
-                            j += 1;
-                        }
+                    for (start, count) in super::images::layer_runs(mask, c.key.layers) {
                         let mut part = c;
                         part.meta = c.meta + start as u64 * per;
-                        runs.push((part, Some((start, j - start))));
+                        runs.push((part, Some((start, count))));
                     }
                 }
             }
@@ -19746,8 +19772,38 @@ impl Exec {
         if hit.is_empty() {
             return false;
         }
-        let fine: Vec<(u64, u64)> = super::images::with(|im| hit.into_iter().filter(|t| im.reads_guest(t)).map(|t| (t.base, super::images::guest_size(t).unwrap_or((t.width as u64 * t.height as u64 * t.depth.max(1) as u64 * 16).min(1 << 30)))).collect());
+        // (A dispatch's: its images' clears are recorded after this, a draw's before it. One
+        // another executor is to note, or a held stretch's own, is not this one's to take.)
+        let claim = super::tune::cleared_reads() && why == SYNC_CS_TEXTURES && !self.held && !self.deferred;
+        let fine: Vec<(u64, u64)> = super::images::with(|im| hit.into_iter().filter(|t| im.reads_guest(t) && !(claim && im.claim_cleared(t))).map(|t| (t.base, super::images::guest_size(t).unwrap_or((t.width as u64 * t.height as u64 * t.depth.max(1) as u64 * 16).min(1 << 30)))).collect());
         self.sync_for(&fine, why)
+    }
+
+    /// The textures `p` stores into whose guest memory GPU work under way still writes: taken over
+    /// for the GPU (`Images::adopt_written`), so that `sync_textures` has nothing to wait for and
+    /// `resolve_overwrites` loads their bytes in the command stream.
+    fn adopt_stored_textures(&mut self, p: &Prepared) {
+        // (The conditions of `reload_on_gpu`: a parallel recorder's reload is a stop.)
+        if !super::tune::adopt_written() || super::tune::image_reload_gpu() == 0 || !super::fe2::on() || super::homes::any() {
+            return;
+        }
+        for (r, plan) in p.resources.iter().zip(&p.tr.plan.resources) {
+            let Resolved::Image(t) = r else { continue };
+            if !plan.written {
+                continue;
+            }
+            let range = [(t.base, texture_bytes(t))];
+            if self.overlaps_pending_ro(&range) || INFLIGHT.latest(&range).is_some_and(|s| s > done_seq()) {
+                if !super::images::with(|im| im.reads_guest(t)) {
+                    continue;
+                }
+                if self.held || self.deferred {
+                    super::images::ADOPTED[4].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                super::images::with(|im| im.adopt_written(t));
+            }
+        }
     }
 
     /// Drops the pages of this executor's new writes from its clean-page memo (`sync_for_reads`):
@@ -19859,6 +19915,7 @@ impl Exec {
     }
 
     fn sync_for_full(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        self.sync_why = why;
         let mut tp = if laps() { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         self.sync_t = tp;
         // (Front end 4's held pages read on the CPU: released first.)
@@ -19878,9 +19935,8 @@ impl Exec {
                 HELD_RUN_STOPS[0].fetch_add(1, Ordering::Relaxed);
                 static LOGGED: AtomicU64 = AtomicU64::new(0);
                 if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 {
-                    const WHY: [&str; 6] = ["CP read", "dispatch shader read", "dispatch texture", "draw shader read", "draw texture", "draw indices"];
                     let hit: Vec<String> = w.intersect(a, n).iter().take(3).map(|&(x, m)| format!("{x:#x}+{m:#x}")).collect();
-                    crate::info!("gpu[{}]: a held chunk read {a:#x}+{n:#x} ({}), which the held work before its run writes ({}; stages {:#x} {:#x})", self.name, WHY[why.min(5)], hit.join(", "), self.sync_readers[0], self.sync_readers[1]);
+                    crate::info!("gpu[{}]: a held chunk read {a:#x}+{n:#x} ({}), which the held work before its run writes ({}; stages {:#x} {:#x})", self.name, SYNC_NAMES[why.min(5)], hit.join(", "), self.sync_readers[0], self.sync_readers[1]);
                 }
                 self.stop("reads held work before its run");
                 return true;
@@ -19965,12 +20021,11 @@ impl Exec {
                 self.sync_culprit = Some((a, n));
                 {
                     TRACED.fetch_add(1, Ordering::Relaxed);
-                    const WHY: [&str; 6] = ["CP read", "dispatch shader read", "dispatch texture", "draw shader read", "draw texture", "draw indices"];
                     crate::info!(
                         "gpu[{}]: waited {} us for {} {a:#x}+{n:#x} written by {src} (reading shaders {:#x} {:#x}; last recorded {:#x})",
                         self.name,
                         t0.elapsed().as_micros(),
-                        WHY[why.min(5)],
+                        SYNC_NAMES[why.min(5)],
                         self.sync_readers[0],
                         self.sync_readers[1],
                         self.batch_shaders.last().copied().unwrap_or(0)
@@ -20199,6 +20254,7 @@ impl Exec {
                 if profiling() {
                     let hit = reads.iter().copied().find(|&r| self.overlaps_pending(&[r])).unwrap_or_default();
                     self.flush_what = (0, hit.0, hit.1);
+                    self.note_own_wait(hit);
                 }
                 self.flush_for("reads own writes");
             }
@@ -20257,6 +20313,13 @@ impl Exec {
         super::precache::invalidate_gpu(a, n);
         super::forward::written(a, n);
         GPU_PAGES.mark(a, n);
+        if profiling() {
+            let l = std::panic::Location::caller();
+            if self.recent_writes.len() >= RECENT_WRITES_MAX {
+                self.recent_writes.pop_front();
+            }
+            self.recent_writes.push_back((a, n, self.noting, l.line()));
+        }
         crate::engine::note(crate::engine::C_GPU_WRITE, a, n);
         if super::tune::race_checks() {
             self.note_open_write(a, n);
@@ -20271,6 +20334,14 @@ impl Exec {
         if verify::enabled() {
             self.pending_log.push((a, n));
         }
+    }
+
+    /// Diagnosis (profiling): which of this queue's own writes the read `hit` waits for.
+    fn note_own_wait(&self, hit: (u64, u64)) {
+        let w = self.recent_writes.iter().rev().find(|w| w.0 < hit.0 + hit.1 && hit.0 < w.0 + w.1).copied().unwrap_or_default();
+        let mut g = OWN_WAITS.lock();
+        let e = g.get_or_insert_with(HashMap::new).entry((self.sync_readers[0], w.2, w.3, self.sync_why)).or_default();
+        *e = (e.0 + 1, hit, (w.0, w.1));
     }
 
     /// `overlaps_pending` without pruning (a shared borrow).
@@ -20308,6 +20379,15 @@ impl Exec {
     pub fn gpu_cp_copy(&mut self, a: u64, src: u64, bytes: u64) -> bool {
         // (The source is read where the GPU's earlier writes of it are: front end 2's mirror.)
         super::fe2::on() && !self.held && !self.deferred && super::fe2::in_span(src, bytes) && self.gpu_cp_store(a, bytes, CpData::Copy(src), None, false)
+    }
+
+    /// Readers of `a` take `words`, which the GPU has just been recorded to store there
+    /// (`gpu_cp_write`), without waiting for it (`forward::add_cp`).
+    pub fn forward_cp_write(&mut self, a: u64, words: Vec<u32>) {
+        if super::tune::forward_copies() && super::tune::forward_cp() && super::forward::takes_cp(a, 4 * words.len() as u64) {
+            let id = super::forward::add_cp(a, words, &self.name);
+            self.forward_ids.push(id);
+        }
     }
 
     fn gpu_cp_store(&mut self, a: u64, bytes: u64, what: CpData, label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
@@ -24269,6 +24349,7 @@ impl Exec {
         let mut textures = std::mem::take(&mut self.tex_scratch);
         textures.clear();
         texture_ranges_into(&p, &mut textures);
+        self.adopt_stored_textures(&p);
         self.sync_textures(&textures, SYNC_CS_TEXTURES);
         self.tex_scratch = textures;
         if self.stopped {

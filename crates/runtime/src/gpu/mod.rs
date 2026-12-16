@@ -40,7 +40,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 195] = [
+    static ALL: [Tunable; 198] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -240,7 +240,10 @@ pub mod tune {
         Tunable { name: "submit_hold", env: "DS_SUBMIT_HOLD", default: 3000, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_reload_gpu", env: "DS_IMAGE_RELOAD_GPU", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_gpu", env: "DS_CLEAR_GPU", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "draw_args_gpu", env: "DS_DRAW_ARGS_GPU", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_args_gpu", env: "DS_DRAW_ARGS_GPU", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "adopt_written", env: "DS_ADOPT_WRITTEN", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "forward_cp", env: "DS_FORWARD_CP", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "cleared_reads", env: "DS_CLEARED_READS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -293,6 +296,27 @@ pub mod tune {
     #[inline]
     pub fn draw_args_gpu() -> bool {
         get(194) != 0
+    }
+
+    /// Textures stored into while GPU work still writes their memory get its bytes in the command
+    /// stream (`Exec::adopt_stored_textures`; 0: after a drain, through the CPU).
+    #[inline]
+    pub fn adopt_written() -> bool {
+        get(195) != 0
+    }
+
+    /// Small data writes of the command processors, done by the GPU, are read before they ran
+    /// (`forward::add_cp`; 0: their readers wait for the write).
+    #[inline]
+    pub fn forward_cp() -> bool {
+        get(196) != 0
+    }
+
+    /// Images read after a fast clear and no draw get the clear (`Images::claim_cleared`; 0: what
+    /// their memory holds, after a wait for its writers).
+    #[inline]
+    pub fn cleared_reads() -> bool {
+        get(197) != 0
     }
 
     /// Label promises (`Cp::wait`).

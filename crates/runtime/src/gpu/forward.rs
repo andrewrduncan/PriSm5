@@ -57,6 +57,14 @@ struct Entry {
     flip: u64,
 }
 
+impl Entry {
+    /// The entry for words `r` of it alone (under the same id: its batch dates and drops it).
+    fn part(&self, r: std::ops::Range<usize>) -> Entry {
+        let cut = |w: &Arc<[u32]>| -> Arc<[u32]> { w.get(r.clone()).unwrap_or_default().into() };
+        Entry { base: self.base + 4 * r.start as u64, words: cut(&self.words), old: cut(&self.old), earlier: self.earlier.iter().map(cut).collect(), ..self.clone() }
+    }
+}
+
 /// A copy's inputs as read when it was recorded.
 #[derive(Clone)]
 pub struct Inputs {
@@ -617,6 +625,13 @@ pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
     })
 }
 
+/// The words of a block of `len` at `base` before and after those a write of [a, a + n) touches.
+fn words_beside(base: u64, len: usize, a: u64, n: u64) -> [Option<std::ops::Range<usize>>; 2] {
+    let first = (a.saturating_sub(base) / 4).min(len as u64) as usize;
+    let end = (a.saturating_add(n).saturating_sub(base).div_ceil(4)).min(len as u64) as usize;
+    [(first > 0).then_some(0..first), (end < len).then_some(end..len)]
+}
+
 /// GPU work or a CP write recorded later in the stream writes [a, a + n):
 /// entries it overlaps end.
 #[track_caller]
@@ -693,10 +708,24 @@ pub fn written(a: u64, n: u64) {
             }
         }
     }
-    g.retain(|e| !(e.base < a + n && a < e.base + 4 * e.words.len() as u64));
-    let ended = before - g.len();
+    // (What a later write leaves of a command processor's structure stays: the programs of a ray
+    // tracing build take its first words as their own and find their buffers through the others.)
+    let mut left: Vec<Entry> = Vec::new();
+    let mut ended = 0u64;
+    g.retain(|e| {
+        let keep = !(e.base < a + n && a < e.base + 4 * e.words.len() as u64);
+        if !keep {
+            ended += 1;
+            if e.program == 0 {
+                left.extend(words_beside(e.base, e.words.len(), a, n).into_iter().flatten().map(|r| e.part(r)));
+            }
+        }
+        keep
+    });
+    g.append(&mut left);
+    g.truncate(max_entries().max(before));
     if ended > 0 {
-        STATS[1].fetch_add(ended as u64, Ordering::Relaxed);
+        STATS[1].fetch_add(ended, Ordering::Relaxed);
         COUNT.store(g.len(), Ordering::Release);
         note_span(&g);
         GEN.fetch_add(1, Ordering::AcqRel);
@@ -996,6 +1025,24 @@ pub fn add(base: u64, words: Vec<u32>, program: u64, hash: u64, from: Inputs, ho
     GEN.fetch_add(1, Ordering::AcqRel);
     STATS[0].fetch_add(1, Ordering::Relaxed);
     id
+}
+
+/// The bytes a command processor's write must have to be forwarded (a label or a pair of words is
+/// not worth an entry: entries are few, `max_entries`).
+const CP_BYTES: std::ops::RangeInclusive<u64> = 16..=4096;
+
+/// Whether a command processor's write of `bytes` at `dst` is one to forward (`add_cp`).
+pub fn takes_cp(dst: u64, bytes: u64) -> bool {
+    CP_BYTES.contains(&bytes) && bytes % 4 == 0 && dst % 4 == 0 && !DISTRUSTED.lock().as_ref().is_some_and(|r| r.contains(&(0, dst)))
+}
+
+/// `add` for words a command processor has the GPU store at `dst` in order with its work, given in
+/// its packet (a title writes a structure this way and runs the programs that find their buffers
+/// through it: ray tracing builds); returns the entry's id.
+pub fn add_cp(dst: u64, words: Vec<u32>, queue: &str) -> u64 {
+    // (No source in memory to look at when the stored words are checked, `completed`.)
+    let from = Inputs { src: 0, stride: 4, src_words: Vec::new(), cb: 0, count: 0, modulus: 0 };
+    add(dst, words, 0, 0, from, "a command processor's write", queue)
 }
 
 /// `add` on a thread with a held view: the entry is its own; its earlier
@@ -1384,4 +1431,36 @@ fn memo_line() -> String {
         return String::new();
     }
     format!("    forwarding memo of the shader-input readers (`DS_FAST_READ=2`): {n} answers checked against the full path, {d} differing\n")
+}
+
+#[test]
+fn small_aligned_cp_writes_are_forwarded() {
+    assert!(takes_cp(0x1000, 0xe0), "a build's structure");
+    assert!(!takes_cp(0x1000, 8), "a label");
+    assert!(!takes_cp(0x1000, 8192), "a buffer");
+    assert!(!takes_cp(0x1002, 32) && !takes_cp(0x1000, 18), "not whole words");
+}
+
+#[test]
+fn a_forwarded_cp_write_covers_its_readers_until_written_again() {
+    let to = vec![0u32; 4];
+    let dst = to.as_ptr() as u64;
+    enable_here();
+    let id = add_cp(dst, vec![7, 8, 9, 10], "test");
+    let left = uncovered(&[(dst, 16)]);
+    // (Other tests run beside this one: nothing here depends on the number of entries.)
+    assert!(left.is_some_and(|l| l.is_empty()), "nothing left to wait for");
+    written(dst + 4, 4);
+    assert!(uncovered(&[(dst + 4, 4)]).is_none_or(|l| !l.is_empty()), "a later write ends what it covers");
+    assert!(uncovered(&[(dst, 4), (dst + 8, 8)]).is_some_and(|l| l.is_empty()), "and leaves the words beside it");
+    drop_entries(&[id]);
+}
+
+#[test]
+fn a_write_leaves_the_words_beside_it() {
+    assert_eq!(words_beside(0x1000, 56, 0x1000, 24), [None, Some(6..56)]);
+    assert_eq!(words_beside(0x1000, 56, 0x1010, 8), [Some(0..4), Some(6..56)]);
+    assert_eq!(words_beside(0x1000, 56, 0x0FF0, 0x1000), [None, None], "covered whole");
+    assert_eq!(words_beside(0x1000, 4, 0x1005, 1), [Some(0..1), Some(2..4)], "a part of a word takes it whole");
+    assert_eq!(words_beside(0x1000, 4, 0x100C, u64::MAX), [Some(0..3), None]);
 }
