@@ -5750,6 +5750,9 @@ pub(super) struct SubmitSpec {
     /// Its prologue (`pre`, a compute-family buffer) runs on the compute
     /// family's queue right before it (`Slot::pre_on_c`).
     pre_on_c: bool,
+    /// Its prologue reads what earlier batches write (`Exec::args_record`): not moved before
+    /// them, as a fused group's later prologues are (`seamless_replay`).
+    pre_reads: bool,
     xwait: u64,
     /// The batch whose deferred effects must have run first (0: none;
     /// `Exec::order_after_cpu`).
@@ -6005,7 +6008,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         }
         let mut j = i + 1;
         if plain(&specs[i].1) {
-            while j < specs.len() && j - i < max && plain(&specs[j].1) {
+            while j < specs.len() && j - i < max && plain(&specs[j].1) && !specs[j].1.pre_reads {
                 j += 1;
             }
         }
@@ -14733,6 +14736,8 @@ struct Closed {
     /// Its prologue on the compute family's queue (`Slot::pre_on_c`): its
     /// uploads are valid for other batches once it completed.
     pre_on_c: bool,
+    /// `SubmitSpec::pre_reads`.
+    pre_reads: bool,
 }
 
 /// Slot sequence of a batch closed but not yet submitted.
@@ -15849,6 +15854,7 @@ impl Exec {
         }
         let (cmd, fence) = (self.slots[i].cmd, self.slots[i].fence);
         let bq = self.slots[i].bq;
+        let pre_reads = !self.pre_args.is_empty();
         let pre = self.end_pre();
         // (A compute batch's prologue on the compute queue, `tune xq_pre_c`.)
         let pre_on_c = pre.is_some() && self.slots[i].pre_on_c;
@@ -15892,7 +15898,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -15971,7 +15977,7 @@ impl Exec {
             }
             // (Deferred recording: `submit_specs` plays the lists.)
             let _ = seq;
-            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name })
+            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, xwait: 0, cpu_wait, name })
         });
         note_batch_disp(&self.name, seq, std::mem::take(&mut self.batch_disp));
         if !self.watch_tags.is_empty() {
@@ -21823,6 +21829,7 @@ impl Exec {
                 }
             }
             let pre_on_c = b.pre_on_c && pre.is_some();
+            let pre_reads = b.pre_reads;
             // (A committed stretch's first batch: after its label's writer, `commit_after`.)
             let after = COMMIT_AFTER.with(|c| c.replace(0));
             let (xdep, xwhy) = if after > b.xq.0 && after > done_seq() && xq_compute_batch(after) {
@@ -21850,7 +21857,7 @@ impl Exec {
                     return None;
                 }
                 // (Deferred recording: `submit_specs` plays the lists.)
-                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name })
+                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, xwait: 0, cpu_wait, name })
             });
             if !b.watch_tags.is_empty() {
                 crate::info!("watch batch #{seq} [{}] (closed): {}", self.name, b.watch_tags.join("; "));
