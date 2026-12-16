@@ -3668,8 +3668,7 @@ impl Cp {
                 if indexed && !matches!(st.regs.uc.get(crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE as usize).map(|t| t & 3), Some(0 | 1)) {
                     return;
                 }
-                let (vtx_loc, inst_loc, id_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & 0xFFFF);
-                let id_enable = p(3) & (1 << 31) != 0;
+                let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF);
                 let mut count = p(4);
                 if p(3) & (1 << 30) != 0 {
                     let ca = addr64(p(5), p(6));
@@ -3700,8 +3699,8 @@ impl Cp {
                 if inst_loc != 0 {
                     put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, inst_loc as usize, si);
                 }
-                if id_enable && id_loc != 0 {
-                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, id_loc as usize, i);
+                if let Some((loc, v)) = draw_index_reg(p(3), i) {
+                    put_reg(&mut st.regs.sh, Space::Sh, SH_DWORDS, loc as usize, v);
                 }
             }
             _ => {}
@@ -6360,9 +6359,8 @@ impl Cp {
     /// its base vertex, start instance and draw index in the user SGPRs the
     /// packet names. Returns the outcome summary.
     fn draw_indirect_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32) -> String {
-        let (vtx_loc, inst_loc, id_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & 0xFFFF);
+        let (vtx_loc, inst_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF);
         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
-        let id_enable = p(3) & (1 << 31) != 0;
         let mut count = p(4);
         let mut count_src = format!("max {count}");
         MDI_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -6428,8 +6426,8 @@ impl Cp {
                 self.set_reg(Space::Sh, inst_loc, si);
                 args.first_instance = 0;
             }
-            if id_enable && id_loc != 0 {
-                self.set_reg(Space::Sh, id_loc, i);
+            if let Some((loc, v)) = draw_index_reg(p(3), i) {
+                self.set_reg(Space::Sh, loc, v);
             }
             if args.count == 0 || args.instances == 0 {
                 continue;
@@ -7912,6 +7910,9 @@ impl Cp {
                     TS_CPU.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
+                if src == 3 && self.gds_to_memory(dst_a, src_v, if wide { 8 } else { 4 }, false) {
+                    return;
+                }
                 let (name, at) = (self.name.clone(), self.cur_packet);
                 let seq = self.effect(
                     src == 3,
@@ -7947,6 +7948,28 @@ impl Cp {
             }
             _ => self.note("COPY_DATA to perf counters/other ignored"),
         }
+    }
+
+    /// GDS [off, off + bytes) to guest memory at `a`, by the GPU in order with the work around
+    /// it. Left to the CPU once that work is done, the next list's clear could reach GDS first,
+    /// and an indirect dispatch recorded next took the count of the frame before (Marvel's
+    /// Wolverine: tiles at the end of a longer list left black). False: the caller copies on the
+    /// CPU, the work before it done (`repeated`: an address that does not advance).
+    fn gds_to_memory(&mut self, a: u64, off: u64, bytes: u64, repeated: bool) -> bool {
+        if !self.exec.as_ref().is_some_and(|e| e.busy()) {
+            return false;
+        }
+        if (!repeated || bytes == 4) && self.exec.as_mut().is_some_and(|e| e.gds_to_memory(a, off, bytes)) {
+            super::replay::note_cp_write(a, bytes);
+            super::forward::written(a, bytes);
+            self.fence_pending = false;
+            return true;
+        }
+        // (Held work: the effect ends the stretch, and the packet runs again after it.)
+        if self.held.is_none() {
+            self.sync();
+        }
+        false
     }
 
     fn dma_data(&mut self, p: &dyn Fn(u64) -> u32) {
@@ -8098,6 +8121,9 @@ impl Cp {
             }
             1 if !sas => {
                 // From GDS: after the GPU work before it (the shaders that count there).
+                if self.gds_to_memory(dst, src, if daic { 4 } else { bytes }, saic || daic) {
+                    return;
+                }
                 self.effect(
                     true,
                     range,
@@ -8885,8 +8911,41 @@ enum Flow {
     Stop,
 }
 
+/// The SH register draw `i` of a multi-draw packet finds its number in, and the number (`word`:
+/// the packet's DRAW_INDEX_LOC [15:0], DRAW_INDEX_ENABLE bit 31). It counts from 0 in each packet.
+/// Each draw's registers are taken with this one set, whether the draw is recorded alone or joins
+/// a batched run; the host's draw index will not do in its place: it counts over a run, which may
+/// hold the draws of several packets.
+fn draw_index_reg(word: u32, i: u32) -> Option<(u32, u32)> {
+    let loc = word & 0xFFFF;
+    (word & (1 << 31) != 0 && loc != 0).then_some((loc, i))
+}
+
 #[cfg(test)]
 mod tests {
+    /// Two packets of three and two draws: each draw recorded alone has its packet's count in the
+    /// register, and so has its row of a batched run over both, whose host index goes on to 4.
+    #[test]
+    fn a_multi_draws_index_counts_within_its_packet() {
+        let word = 1 << 31 | (0x8C + 20);
+        let mut sh = vec![0u32; 0x100];
+        let mut rows: Vec<Vec<u32>> = Vec::new();
+        for n in [3u32, 2] {
+            for i in 0..n {
+                let (loc, v) = draw_index_reg(word, i).unwrap();
+                sh[loc as usize] = v;
+                assert_eq!(sh[0x8C + 20], i, "a draw of its own");
+                rows.push(sh[0x8C..0x8C + 21].to_vec());
+            }
+        }
+        let by_host_index: Vec<u32> = rows.iter().map(|r| r[20]).collect();
+        assert_eq!(by_host_index, [0, 1, 2, 0, 1], "a batched run's rows");
+        assert!(rows.iter().all(|r| r[..20].iter().all(|&x| x == 0)), "no other register");
+        // Not enabled, or no register named: none written.
+        assert_eq!(draw_index_reg(0x8C + 20, 1), None);
+        assert_eq!(draw_index_reg(1 << 31, 1), None);
+    }
+
     use super::*;
 
     /// DMA_DATA copies the GPU may do: apart and in dwords; a copy onto itself does nothing.

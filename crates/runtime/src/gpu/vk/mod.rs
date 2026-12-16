@@ -2,6 +2,7 @@
 
 pub mod defer;
 pub mod hostmem;
+pub mod markers;
 pub mod framewatch;
 pub mod pbin;
 pub mod present;
@@ -70,9 +71,8 @@ pub struct Ctx {
     /// VK_KHR_external_memory_fd with VK_EXT_external_memory_dma_buf (Linux, `hostmem::dmabuf`).
     #[cfg(target_os = "linux")]
     pub ext_fd: Option<ash::khr::external_memory_fd::Device>,
-    /// VK_NV_device_diagnostic_checkpoints (DS_GPU_CHECKPOINTS=1): markers
-    /// read back after a device loss.
-    pub checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    /// Markers read back after a device loss (DS_GPU_CHECKPOINTS=1, `markers`).
+    pub checkpoints: Option<markers::Markers>,
     /// VK_EXT_conditional_rendering: fast clears decided on the GPU (`Exec::clear_on_gpu`).
     pub conditional: Option<ash::ext::conditional_rendering::Device>,
     /// VK_KHR_pipeline_executable_properties (DS_PIPELINE_STATS=1, `gpu::pstats`).
@@ -539,6 +539,10 @@ fn init_inner() -> Result<(), String> {
             instance.get_physical_device_properties2(pd, &mut p2);
             let driver = CStr::from_ptr(dp.driver_name.as_ptr()).to_string_lossy().into_owned();
             let layered = matches!(dp.driver_id, vk::DriverId::MESA_DOZEN | vk::DriverId::MESA_VENUS | vk::DriverId::MOLTENVK);
+            // (Its buffers lie in the upper half of the address space, by its choice of range.)
+            if dp.driver_id == vk::DriverId::MESA_RADV {
+                rdna::translate::set_high_addresses(true);
+            }
             let qfs = instance.get_physical_device_queue_family_properties(pd);
             let qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
             let exts = instance.enumerate_device_extension_properties(pd).unwrap_or_default();
@@ -758,16 +762,15 @@ fn init_inner() -> Result<(), String> {
             dexts.push(ash::ext::device_fault::NAME.as_ptr());
         }
         let want_ckpt = std::env::var("DS_GPU_CHECKPOINTS").ok().as_deref() == Some("1");
-        let has_ckpt = want_ckpt
-            && instance
-                .enumerate_device_extension_properties(pdev)
-                .unwrap_or_default()
-                .iter()
-                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::nv::device_diagnostic_checkpoints::NAME);
-        if has_ckpt {
+        let offers = |name: &CStr| want_ckpt && instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == name);
+        let ckpt_nv = offers(ash::nv::device_diagnostic_checkpoints::NAME);
+        let ckpt_amd = !ckpt_nv && offers(ash::amd::buffer_marker::NAME);
+        if ckpt_nv {
             dexts.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
+        } else if ckpt_amd {
+            dexts.push(ash::amd::buffer_marker::NAME.as_ptr());
         } else if want_ckpt {
-            crate::warn!("DS_GPU_CHECKPOINTS=1 but VK_NV_device_diagnostic_checkpoints is unavailable");
+            crate::warn!("DS_GPU_CHECKPOINTS=1 but neither VK_NV_device_diagnostic_checkpoints nor VK_AMD_buffer_marker is available");
         }
         let want_stats = std::env::var("DS_PIPELINE_STATS").ok().as_deref() == Some("1");
         let has_stats = want_stats
@@ -1556,7 +1559,11 @@ fn init_inner() -> Result<(), String> {
             hostmem: hostmem_on,
             #[cfg(target_os = "linux")]
             ext_fd: hostmem_on.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device)),
-            checkpoints: has_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
+            checkpoints: if ckpt_nv {
+                Some(markers::Markers::Nv(ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)))
+            } else {
+                ckpt_amd.then(|| markers::Markers::Amd(ash::amd::buffer_marker::Device::new(&instance, &device), Default::default()))
+            },
             conditional: conditional.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device)),
             exec_props: has_stats.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device)),
             calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
@@ -2502,6 +2509,8 @@ pub mod mark {
     pub const BATCH: u64 = 6;
     /// A GPU-resolved draw run's multi-draw, by its number (`exec::draw`'s run log).
     pub const RUN: u64 = 7;
+    /// Where a command buffer begins (value 0) and ends (1).
+    pub const EDGE: u64 = 8;
 }
 
 /// The device offers partitioned subgroup operations
@@ -2549,7 +2558,7 @@ pub fn label_end(cmd: vk::CommandBuffer) {
 
 /// Records a diagnostic checkpoint (DS_GPU_CHECKPOINTS=1): `kind` and a
 /// 56-bit value (shader or guest address, sequence number).
-/// Diagnostic checkpoints are recorded (VK_NV_device_diagnostic_checkpoints).
+/// Diagnostic checkpoints are recorded (`markers`).
 pub fn checkpoints_on() -> bool {
     try_ctx().is_some_and(|c| c.checkpoints.is_some())
 }
@@ -2562,7 +2571,7 @@ pub fn checkpoint(cmd: vk::CommandBuffer, kind: u64, value: u64) {
                 return;
             }
             defer::direct(cmd);
-            unsafe { cp.cmd_set_checkpoint(cmd, marker as *const std::ffi::c_void) };
+            unsafe { cp.record(cmd, marker) };
         }
     }
 }
@@ -2710,29 +2719,25 @@ pub fn checkpoint_report() -> String {
     let Some(c) = try_ctx() else { return String::new() };
     let Some(cp) = &c.checkpoints else { return format!("(DS_GPU_CHECKPOINTS=1 names the failing command); {fault}") };
     let q = c.queue.lock();
-    unsafe {
-        let n = cp.get_queue_checkpoint_data_len(*q);
-        let mut v = vec![vk::CheckpointDataNV::default(); n];
-        cp.get_queue_checkpoint_data(*q, &mut v);
-        v.iter()
-            .map(|d| {
-                let m = d.p_checkpoint_marker as u64;
-                let kind = match m >> 56 {
-                    mark::DISPATCH => "dispatch cs",
-                    mark::DRAW => "draw ps",
-                    mark::SHADOW_IN => "shadow copy in",
-                    mark::SHADOW_OUT => "shadow copy out",
-                    mark::UPLOAD => "image upload",
-                    mark::BATCH => "batch",
-                    mark::RUN => "GPU-resolved run #",
-                    _ => "?",
-                };
-                format!("{:?}: {kind} {:#x}", d.stage, m & ((1 << 56) - 1))
-            })
-            .chain(std::iter::once(fault))
-            .collect::<Vec<_>>()
-            .join("; ")
-    }
+    cp.read(*q)
+        .into_iter()
+        .map(|(at, m)| {
+            let kind = match m >> 56 {
+                mark::DISPATCH => "dispatch cs",
+                mark::DRAW => "draw ps",
+                mark::SHADOW_IN => "shadow copy in",
+                mark::SHADOW_OUT => "shadow copy out",
+                mark::UPLOAD => "image upload",
+                mark::BATCH => "batch",
+                mark::RUN => "GPU-resolved run #",
+                mark::EDGE => "command buffer's start",
+                _ => "?",
+            };
+            format!("{at}: {kind} {:#x}", m & ((1 << 56) - 1))
+        })
+        .chain(std::iter::once(fault))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 impl Ctx {

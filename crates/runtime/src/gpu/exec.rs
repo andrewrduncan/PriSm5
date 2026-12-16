@@ -14,6 +14,7 @@
 
 use crate::gpu::hal;
 use super::cp::{Cp, Space};
+use super::planes::ImageClear;
 use super::shaders::{self, Prepared, Resolved};
 use super::verify;
 #[cfg(gpu_vulkan)]
@@ -3869,6 +3870,58 @@ fn staged_readable(claim: &[u64], copy: &[u64]) -> bool {
 
 /// Guest [a, a+n) as pieces of imported buffers: (buffer, offset in it,
 /// guest address, bytes); unmapped parts are left out.
+/// The memory of the linear images that dispatches stored to, and whether the CPU writes it too
+/// (`Exec::linear_write_back`).
+static CPU_SIDE: Mutex<Option<CpuSide>> = Mutex::new(None);
+
+/// By address and size: the memory's tracked region until a CPU write to it was seen, then None.
+#[derive(Default)]
+struct CpuSide(HashMap<(u64, u64), Option<u32>>);
+
+impl CpuSide {
+    /// A store to the image at [a, a+n): whether it is written back, and whether the CPU's writes
+    /// to its memory were first seen now. The first store always is: the CPU may have prepared
+    /// the memory before anything watched it, and then waits for this very store (Marvel's
+    /// Wolverine and Ratchet & Clank do, for their occlusion depth's sentinel to go). Later the
+    /// region tells: write marks go to whoever takes them first, but regions hear of all takes.
+    fn stored(&mut self, a: u64, n: u64) -> (bool, bool) {
+        use super::track;
+        match self.0.get(&(a, n)) {
+            Some(None) => return (true, false),
+            Some(&Some(region)) => {
+                let _ = super::precache::take_written_for(a, n, &mut Vec::new(), None, 7);
+                let wrote = matches!(track::take_dirty(region), Some((track::Why::Written(_) | track::Why::Fault(_), _)));
+                if !wrote {
+                    track::rearm(region);
+                    return (false, false);
+                }
+                track::unwatch(region);
+            }
+            None => {
+                if let Some(region) = track::watch(a, n) {
+                    self.0.insert((a, n), Some(region));
+                    return (true, false);
+                }
+            }
+        }
+        self.0.insert((a, n), None);
+        (true, true)
+    }
+}
+
+#[test]
+fn linear_images_the_cpu_writes_are_written_back() {
+    // (No guest memory there: the marks come from another taker, `track::cpu_pages`.)
+    let (a, b, n) = (0x7a10_0000, 0x7a20_0000, 8192);
+    let mut c = CpuSide::default();
+    assert_eq!(c.stored(a, n), (true, false));
+    assert_eq!(c.stored(b, n), (true, false));
+    super::track::cpu_pages(&[a + 4096], None);
+    assert_eq!(c.stored(a, n), (true, true));
+    assert_eq!(c.stored(a, n), (true, false));
+    assert_eq!(c.0[&(a, n)], None);
+}
+
 /// Linear image write-backs (`Exec::linear_write_back`): count, bytes.
 pub static LINEAR_WRITE_BACKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -8182,6 +8235,30 @@ static UNIMPORTABLE_SNAPS: AtomicU64 = AtomicU64::new(0);
 /// base off a dword boundary).
 static HW_BOUNDS_NARROWED: AtomicU64 = AtomicU64::new(0);
 
+/// The place in the GDS buffer of [off, off + bytes) as the command processor names it (the
+/// address wraps at the size of GDS); None: no dwords, or over its end.
+fn gds_range(off: u64, bytes: u64) -> Option<u64> {
+    let size = rdna::translate::GDS_BYTES as u64;
+    let off = off & (size - 1) & !3;
+    (bytes > 0 && bytes % 4 == 0 && off + bytes <= size).then_some(off)
+}
+
+#[cfg(test)]
+#[test]
+fn gds_counts_are_copied_from_inside_gds() {
+    let size = rdna::translate::GDS_BYTES as u64;
+    // Eight counters side by side, each copied to its own dispatch's arguments.
+    for i in 0..8 {
+        assert_eq!(gds_range(4 * i, 4), Some(4 * i));
+    }
+    assert_eq!(gds_range(size + 0xc68, 8), Some(0xc68));
+    assert_eq!(gds_range(size - 4, 4), Some(size - 4));
+    // (The words after the end are the ordered counts' own.)
+    assert_eq!(gds_range(size - 4, 8), None);
+    assert_eq!(gds_range(0, 0), None);
+    assert_eq!(gds_range(0, 6), None);
+}
+
 /// Command-processor effect performed after GPU work completes.
 pub type Action = Box<dyn FnOnce() + Send>;
 
@@ -9008,6 +9085,8 @@ enum CpData<'a> {
     Words(&'a [u32]),
     /// The guest memory at this address.
     Copy(u64),
+    /// The GDS bytes at this offset (`gds_range`).
+    Gds(u64),
 }
 
 /// The timeline's record of the last deferred CP writes: batch, opcode, range.
@@ -16430,10 +16509,10 @@ impl Exec {
         crate::info!("gpu[{}]: homes written back and dropped (tune homes 0)", self.name);
     }
 
-    /// Clears images to zero in the batch being recorded (after the fill of
-    /// their memory recorded just before: `Images::zero_filled`), between
-    /// barriers.
-    fn clear_images_zero(&mut self, images: &[(hal::Image, hal::Format)]) {
+    /// Clears images in the batch being recorded (after the fill of
+    /// their memory recorded just before: `Images::zero_filled`,
+    /// `Images::plane_fills`), between barriers.
+    fn clear_images(&mut self, clears: &[ImageClear]) {
         self.begin();
         self.end_rendering();
         // (`DS_PROFILE_GPU_STAMPS=seg`: the clears timed apart, a barrier-only segment by its
@@ -16445,12 +16524,11 @@ impl Exec {
         {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-            for &(image, format) in images {
-                let range = hal::Subresources { aspects: super::images::aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
-                if super::images::is_depth(format) {
-                    hal::Cmd::raw(cmd).clear_depth_stencil_image(image, hal::Layout::General, 0.0, 0, &[range]);
+            for c in clears {
+                if super::images::is_depth(c.format) {
+                    hal::Cmd::raw(cmd).clear_depth_stencil_image(c.image, hal::Layout::General, c.depth, c.stencil, &[c.range]);
                 } else {
-                    hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[range]);
+                    hal::Cmd::raw(cmd).clear_color_image(c.image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[c.range]);
                 }
             }
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
@@ -16542,19 +16620,12 @@ impl Exec {
         // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
         // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
         // every batch).
-        static CPU_SIDE: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
         stores.retain(|ls| {
-            if CPU_SIDE.lock().get_or_insert_with(HashSet::new).contains(&ls.base) {
-                return true;
+            let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes);
+            if found {
+                crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory; written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
             }
-            let mut pages = Vec::new();
-            let r = super::precache::take_written_for(ls.base + ls.offset, ls.bytes, &mut pages, None, 7);
-            if r.is_some() && pages.is_empty() {
-                return false;
-            }
-            CPU_SIDE.lock().get_or_insert_with(HashSet::new).insert(ls.base);
-            crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory ({} pages); written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch, if r.is_some() { pages.len().to_string() } else { "unknown".into() });
-            true
+            keep
         });
         if stores.is_empty() {
             return;
@@ -20390,10 +20461,18 @@ impl Exec {
         }
     }
 
+    /// GDS [off, off + bytes), as the work recorded so far leaves it, to guest memory at `a`, by
+    /// the GPU in order (`gpu_cp_write`): the count of a list, often, for the indirect dispatch
+    /// that follows; the next list's counter is cleared and used in the same batch or the next.
+    /// False: not possible here.
+    pub fn gds_to_memory(&mut self, a: u64, off: u64, bytes: u64) -> bool {
+        gds_range(off, bytes).is_some_and(|off| !sync_mode() && !verify::enabled() && self.gpu_cp_store(a, bytes, CpData::Gds(off), None, false))
+    }
+
     fn gpu_cp_store(&mut self, a: u64, bytes: u64, what: CpData, label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
         let data = match what {
             CpData::Words(w) => w,
-            CpData::Copy(_) => &[],
+            CpData::Copy(_) | CpData::Gds(_) => &[],
         };
         // (A written range without an import in the batch: its GPU writes reach guest memory when
         // the CPU stores them at the batch's completion; a label written here by the GPU would
@@ -20440,6 +20519,7 @@ impl Exec {
                 Some((b, off, len)) if len >= bytes => Some((b, off)),
                 _ => return false,
             },
+            CpData::Gds(off) => Some((fixed().gds, off)),
         };
         self.gpu_writes_open = true;
         if hal::labels_on() {
@@ -20551,7 +20631,9 @@ impl Exec {
             // last one; the barrier after it left to later work that touches
             // the range, `cpw_hazard`.)
             let lazy = cpw_lazy_here();
-            let before = !lazy || self.barrier_wanted || self.written_since_barrier(a, bytes) || self.cpw_overlaps(a, bytes);
+            // (The counts come from shaders of this batch.)
+            let counts = matches!(what, CpData::Gds(_));
+            let before = !lazy || counts || self.barrier_wanted || self.written_since_barrier(a, bytes) || self.cpw_overlaps(a, bytes);
             // (Right after front end 2's write-back none: see above.)
             if after_scatter && !seg_stamps() {
                 EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
@@ -21841,22 +21923,22 @@ impl Exec {
     }
 
     /// Its notes of a buffer fill of `v` over [base, base+len) recorded in
-    /// place; the GPU-owned images a zero fill clears (`zero_filled`).
-    fn held_fill(&mut self, base: u64, len: u64, v: u32) -> Vec<(hal::Image, hal::Format)> {
+    /// place; the GPU-owned images it clears (`zero_filled`, `plane_fills`).
+    fn held_fill(&mut self, base: u64, len: u64, v: u32) -> Vec<ImageClear> {
         let zero = v == 0 && super::tune::zero_fill_clears();
         let r = [(base, len)];
-        let (clears, over, zeroed) = super::images::with(|im| {
+        let (clears, over, zeroed, planes) = super::images::with(|im| {
             let (c, o) = im.notes_for(&r, if zero { &[] } else { &r }, Some(((base, len), v)));
-            (c, o, if zero { im.zero_fill_targets(base, len) } else { Vec::new() })
+            (c, o, if zero { im.zero_fill_targets(base, len) } else { Vec::new() }, im.plane_fills(base, len, v))
         });
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
         }
         self.held_over.extend(over);
-        for z in &zeroed {
-            self.held_over.remove(&z.0);
+        for k in zeroed.iter().map(|z| &z.0).chain(planes.iter().filter_map(|p| p.0.as_ref())) {
+            self.held_over.remove(k);
         }
-        zeroed.into_iter().map(|(_, i, f)| (i, f)).collect()
+        zeroed.into_iter().map(|(_, i, f)| ImageClear::zeros(i, f)).chain(planes.into_iter().map(|p| p.1)).collect()
     }
 
     /// Notes the images a held executor's command uses; whether one
@@ -22842,6 +22924,14 @@ impl Exec {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
                         bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
+                    }
+                    // (A null T#, `shaders::prepare`: a texture the draw's material does not have.)
+                    (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
+                        let dim = match found.tr.spec.resources.get(i) {
+                            Some(rdna::translate::ResSpec::Image { dim, .. }) => *dim,
+                            _ => return Err("image without a dimension".into()),
+                        };
+                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(dim)?)));
                     }
                     (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_), Some(Resolved::Image(t))) => {
                         let storage = matches!(b.kind, BindingKind::StorageImage(_));
@@ -24506,18 +24596,24 @@ impl Exec {
                         super::images::with(|im| {
                         // (Its own range noted as the fill alone: `note_meta_writes_but_fill`.)
                         im.note_meta_writes_but_fill(&[(base, len)], base, len);
-                        let z = if v == 0 && super::tune::zero_fill_clears() {
-                            im.zero_filled(base, len)
+                        let mut z: Vec<ImageClear> = if v == 0 && super::tune::zero_fill_clears() {
+                            im.zero_filled(base, len).into_iter().map(|(i, f)| ImageClear::zeros(i, f)).collect()
                         } else {
                             im.note_overwrites(&[(base, len)]);
                             Vec::new()
                         };
                         im.note_meta_fill(base, len, v);
+                        for (k, c) in im.plane_fills(base, len, v) {
+                            if let Some(k) = k {
+                                im.clear_supersedes_overwrite(&k);
+                            }
+                            z.push(c);
+                        }
                         z
                         })
                     };
                     if !zeroed.is_empty() {
-                        self.clear_images_zero(&zeroed);
+                        self.clear_images(&zeroed);
                     }
                     self.note_write(base, len);
                     if lazy_barriers() {

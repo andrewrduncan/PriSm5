@@ -499,6 +499,7 @@ fn ptr_hash(p: &Ptr) -> u64 {
         Ptr::User(i) => 0x9E37_79B9_7F4A_7C15 ^ *i as u64,
         Ptr::Pair(lo, hi, clear) => 0xC2B2_AE3D_27D4_EB4F ^ ((*clear as u64) << 32 | (*hi as u64) << 16 | *lo as u64),
         Ptr::Mem(inner, off) => ptr_hash(inner).rotate_left(17) ^ (*off as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+        Ptr::Base(inner, off) => ptr_hash(inner).rotate_left(23) ^ (*off as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         Ptr::Pc(o) => (*o ^ 0x94D0_49BB_1331_11EB).wrapping_mul(0x2545_F491_4F6C_DD1D),
     }
 }
@@ -740,7 +741,7 @@ impl<'a> Reader<'a> {
     fn ptr(&mut self, p: &'a Ptr, user: &[u32]) -> Option<u64> {
         match p {
             Ptr::User(i) => Some((*user.get(*i as usize)? as u64) | ((*user.get(*i as usize + 1)? as u64) << 32)),
-            Ptr::Mem(inner, off) => {
+            Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
                 // The same chain object first, then an equal one elsewhere in
                 // the plan.
                 if let Some(&(_, _, v)) = self.ptrs.iter().find(|e| std::ptr::eq(e.0, p)) {
@@ -751,7 +752,10 @@ impl<'a> Reader<'a> {
                     return Some(v);
                 }
                 let base = self.ptr(inner, user)? + *off as u64;
-                let v = (self.u32(base)? as u64) | ((self.u32(base + 4)? as u64) << 32);
+                let mut v = (self.u32(base)? as u64) | ((self.u32(base + 4)? as u64) << 32);
+                if matches!(p, Ptr::Base(..)) {
+                    v &= 0xFFFF_FFFF_FFFF;
+                }
                 self.ptrs.push((p, h, v));
                 Some(v)
             }
@@ -772,8 +776,65 @@ impl<'a> Reader<'a> {
             Prov::PtrHi(ptr, b) => Some(((self.ptr(ptr, user)? + *b as u64) >> 32) as u32),
             // A value the shader computes before using it (`rdna::analysis::Expr`): its leaves
             // and loads read through this reader, so they are tracked like the other words.
-            Prov::Expr(e) => e.eval(&mut ExprReader { rd: self, user }),
+            Prov::Expr(e) => e.eval(&mut ExprReader { rd: self, user, record: 0 }),
+            Prov::Record(_) => rdna::analysis::ExprEnv::leaf(&mut ExprReader { rd: self, user, record: 0 }, p),
             Prov::Unknown | Prov::Table(..) => None,
+        }
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// The offsets into a table of T#s that the records of a draw's buffer name
+    /// (`Plan::table_picks`), in rising order, each once: at most as many as a table binds. An
+    /// offset whose T# does not lie in the table is left out.
+    fn record_picks(&mut self, l: &'a rdna::analysis::BufLoad, user: &[u32]) -> Vec<u32> {
+        /// The most records looked at for a draw.
+        const RECORDS: u32 = 1024;
+        let len = rdna::translate::IMAGE_TABLE_LEN as usize;
+        let n = l.reg.record().and_then(|w| Some(w.count(self.eval(&w.word1, user)?, self.eval(&w.records, user)?))).unwrap_or(0).min(RECORDS);
+        let mut v: Vec<u32> = Vec::new();
+        for record in 0..n {
+            let Some(Some(at)) = l.place(32, &mut ExprReader { rd: self, user, record }) else { continue };
+            if v.last() == Some(&at) {
+                continue;
+            }
+            if let Err(i) = v.binary_search(&at) {
+                if v.len() == len {
+                    static FULL: std::sync::Once = std::sync::Once::new();
+                    FULL.call_once(|| crate::warn!("gpu: a draw's records name more than {len} textures of a table: the rest are not bound"));
+                    break;
+                }
+                v.insert(i, at);
+            }
+        }
+        v
+    }
+
+    /// The dwords of a descriptor read whole from a buffer at one run-time offset
+    /// (`rdna::analysis::BufLoad`), that offset evaluated once; false: not of that form, or not
+    /// readable.
+    fn picked(&mut self, dwords: &'a [Prov], user: &[u32], out: &mut [u32]) -> bool {
+        fn load(p: &Prov) -> Option<&rdna::analysis::BufLoad> {
+            match p {
+                Prov::Expr(e) => match &**e {
+                    rdna::analysis::Expr::Buf(l) => Some(l),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        let Some(first) = load(&dwords[0]) else { return false };
+        let same = |(k, p): (usize, &Prov)| load(p).is_some_and(|l| l.at == first.at.wrapping_add(4 * k as u32) && l.base == first.base && l.reg == first.reg);
+        if !dwords.iter().enumerate().all(same) {
+            return false;
+        }
+        match first.place(4 * dwords.len() as u32, &mut ExprReader { rd: self, user, record: 0 }) {
+            Some(Some(at)) => self.ptr(&first.base, user).is_some_and(|b| self.read_into(b + at as u64, out)),
+            Some(None) => {
+                out.fill(0);
+                true
+            }
+            None => false,
         }
     }
 }
@@ -782,11 +843,18 @@ impl<'a> Reader<'a> {
 struct ExprReader<'r, 'a, 'u> {
     rd: &'r mut Reader<'a>,
     user: &'u [u32],
+    /// The record that `Prov::Record` words are read from.
+    record: u32,
 }
 
 impl<'a> rdna::analysis::ExprEnv<'a> for ExprReader<'_, 'a, '_> {
     fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
-        self.rd.eval(p, self.user)
+        let Prov::Record(w) = p else { return self.rd.eval(p, self.user) };
+        // (Past the last record a read gives 0.)
+        let (word1, records) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?);
+        let Some(at) = w.place(self.record, word1, records) else { return Some(0) };
+        let b = self.rd.ptr(&w.base, self.user)?;
+        self.rd.u32(b + at)
     }
     fn load(&mut self, ptr: &'a Ptr, offset: u32) -> Option<u32> {
         let b = self.rd.ptr(ptr, self.user)?;
@@ -3831,13 +3899,18 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
         match p {
             Ptr::User(i) => *m |= 3 << (*i).min(30),
             Ptr::Pair(lo, hi, _) => *m |= 1 << (*lo).min(31) | 1 << (*hi).min(31),
-            Ptr::Mem(inner, _) => walk_ptr(inner, m),
+            Ptr::Mem(inner, _) | Ptr::Base(inner, _) => walk_ptr(inner, m),
             Ptr::Pc(_) => {}
         }
     }
     fn walk(p: &Prov, m: &mut u32) {
         match p {
             Prov::User(i) => *m |= 1 << (*i).min(31),
+            Prov::Record(w) => {
+                walk_ptr(&w.base, m);
+                walk(&w.word1, m);
+                walk(&w.records, m);
+            }
             Prov::Mem(ptr, _) | Prov::PtrLo(ptr, _) | Prov::PtrHi(ptr, _) => walk_ptr(ptr, m),
             Prov::Expr(e) => e.visit(&mut |leaf, ptr| {
                 if let Some(l) = leaf {
@@ -4062,13 +4135,13 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
                     *r = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 };
                 }
             }
-            ResSpec::Image { dim: ImageDim::D2 | ImageDim::D3, class, depth } if i < 64 && d3 & (1 << i) != 0 && plan.resources.get(i).is_some_and(|x| x.kind == ResKind::Image && !x.written) => {
-                *r = ResSpec::Image { dim: ImageDim::D3OrD2, class, depth };
+            ResSpec::Image { dim: ImageDim::D2 | ImageDim::D3, class, depth, .. } if i < 64 && d3 & (1 << i) != 0 && plan.resources.get(i).is_some_and(|x| x.kind == ResKind::Image && !x.written) => {
+                *r = ResSpec::Image { dim: ImageDim::D3OrD2, class, depth, order: 0 };
             }
             // (2D and 2D arrays by the instructions' dimension, `d2_resources`.)
-            ResSpec::Image { dim: ImageDim::D2 | ImageDim::D2Array, class, depth } if i < 64 && (only2d | only2da) & (1 << i) != 0 && plan.resources.get(i).is_some_and(|x| x.kind == ResKind::Image && !x.written) => {
+            ResSpec::Image { dim: ImageDim::D2 | ImageDim::D2Array, class, depth, .. } if i < 64 && (only2d | only2da) & (1 << i) != 0 && plan.resources.get(i).is_some_and(|x| x.kind == ResKind::Image && !x.written) => {
                 let dim = if only2da & (1 << i) != 0 { ImageDim::D2Array } else { ImageDim::D2 };
-                *r = ResSpec::Image { dim, class, depth };
+                *r = ResSpec::Image { dim, class, depth, order: 0 };
             }
             _ => {}
         }
@@ -4461,7 +4534,7 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
                     _ if !super::tune::cmp_emulate() => true,
                     _ => r < 64 && cmp & (1 << r) != 0,
                 };
-                ResSpec::Image { dim, class: guess_image_class(insts, plan, r), depth }
+                ResSpec::Image { dim, class: guess_image_class(insts, plan, r), depth, order: 0 }
             }
         })
         .collect();
@@ -5168,6 +5241,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     // Buffers specialized to their one format (a bit per resource):
     // `fmt_run_time` while their translation is missing.
     let mut specialized = 0u64;
+    // The offsets of the entries of picked tables, by resource (`translate::pick_info_offset`).
+    let mut picks: Vec<(usize, Vec<u32>)> = Vec::new();
     for (i, res) in plan.resources.iter().enumerate() {
         let mut w = [0u32; 8];
         let src = match res.dwords.first() {
@@ -5178,7 +5253,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         // A descriptor in consecutive words: one block read.
         let n = res.dwords.len().min(8);
         let block = plan.blocks.get(i).copied().unwrap_or(false) && src.is_some_and(|b| rd.read_into(b, &mut w[..n]));
-        if !block {
+        // (A T# picked from an array by the draw's constants: its offset worked out once.)
+        let picked = res.kind == ResKind::Image && matches!(res.dwords[0], Prov::Expr(_));
+        if !block && !(picked && rd.picked(&res.dwords, user, &mut w[..n])) {
             for (k, p) in res.dwords.iter().enumerate() {
                 match rd.eval(p, user) {
                     Some(v) => w[k] = v,
@@ -5186,6 +5263,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     // nothing: this draw does not take the branch (on the console the read
                     // would fault), so a null descriptor serves.
                     None if plan.conditional.get(i).copied().unwrap_or(false) && matches!(res.kind, ResKind::Buffer | ResKind::Global | ResKind::Sampler) => {
+                        w = [0; 8];
+                        break;
+                    }
+                    None if picked => {
                         w = [0; 8];
                         break;
                     }
@@ -5237,7 +5318,15 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 resources.push(Resolved::Global(w[0] as u64 | ((w[1] as u64) << 32), res.extent.map(|e| e as u64)));
             }
             ResKind::Image => {
-                let t = Tsharp::decode(&w);
+                let mut t = Tsharp::decode(&w);
+                // A material without this texture names none, or one the program does not reach:
+                // a null T#, which reads 0, with its instructions' dimension.
+                if picked && !res.written && (t.base == 0 || super::images::vk_format(t.format).is_none() || ImageDim::from_type(t.ty, t.depth).is_none()) {
+                    t = Tsharp::decode(&[0; 8]);
+                    spec.resources.push(ResSpec::Image { dim: table_dim(&insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    resources.push(Resolved::Image(t));
+                    continue;
+                }
                 let dim = ImageDim::from_type(t.ty, t.depth).ok_or_else(|| format!("{:?} shader {addr:#x}: image resource {i} has type {}", spec.stage, t.ty))?;
                 // (Compute: addressed as 3D by its instructions, sampled, a
                 // 2D or 3D texture: one translation for both, FINDINGS.md
@@ -5275,7 +5364,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 };
                 super::lodstats::note(&t.raw);
                 // `depth` is decided below for all images at once.
-                spec.resources.push(ResSpec::Image { dim, class: num_class(t.format), depth: true });
+                let order = if res.written { super::images::shader_order(t.format, t.dst_sel) } else { 0 };
+                spec.resources.push(ResSpec::Image { dim, class: num_class(t.format), depth: true, order });
                 resources.push(Resolved::Image(t));
             }
             ResKind::Sampler => {
@@ -5303,12 +5393,24 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let n = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
                     (v.base, n.min(l.count.map_or(len, |c| c as u64)).min(len), false)
                 };
-                let (tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
+                let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
+                // Entries that a draw's records name, wherever they lie in the table (a title's
+                // thousands of textures).
+                let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
+                let picked = pick.map(|l| rd.record_picks(l, user));
+                let n = picked.as_ref().map_or(n, |p| p.len() as u64);
+                if picked.is_some() {
+                    tbase = Vsharp::decode(&w).base;
+                }
                 let mut entries = Vec::with_capacity(n as usize);
                 let mut first: Option<(ImageDim, u16)> = None;
                 let mut null = true;
                 for k in 0..n {
-                    let a = tbase + tstride * k;
+                    let a = match &picked {
+                        // (The second T# of a load of two, `TableLayout::of`.)
+                        Some(p) => tbase + p[k as usize] as u64 + res.layout.first() as u64,
+                        None => tbase + tstride * k,
+                    };
                     let mut d = [0u32; 8];
                     let ok = rd.read_into(a, &mut d);
                     null &= ok && d == [0; 8];
@@ -5330,11 +5432,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     Some((dim, format)) => (dim, num_class(format)),
                     // Nothing but null T#s, which read 0 (records without a texture, such as
                     // lights that project none): the dimension is the instructions'.
-                    None if null => (table_dim(&insts, &plan, i), rdna::translate::NumClass::Float),
+                    None if null || picked.is_some() => (table_dim(&insts, &plan, i), rdna::translate::NumClass::Float),
                     None => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
                 };
-                spec.resources.push(ResSpec::Image { dim, class, depth: false });
+                spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
+                if let Some(p) = picked {
+                    picks.push((i, p));
+                }
             }
         }
     }
@@ -5522,6 +5627,13 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let ri = translate::res_info_offset(&tr.plan) as usize;
     for k in 0..tr.plan.resources.len() {
         sgpr_data[ri + translate::RES_INFO_DWORDS as usize * k + 3] = u32::MAX;
+    }
+    for (r, p) in &picks {
+        let Some(at) = translate::pick_info_offset(&tr.plan, *r) else { continue };
+        let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize];
+        // (Past the last one: never at or below an offset.)
+        list.fill(u32::MAX);
+        list[..p.len()].copy_from_slice(p);
     }
     // LOD information of the sampled images (hardware LOD statistics).
     for (k, r) in resources.iter().enumerate() {

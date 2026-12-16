@@ -652,6 +652,10 @@ sysv! {
             0
         }).unwrap_or_else(|e| e)
     }
+    /// Lets the output status name a 2560x1440 output as that resolution (without this call the
+    /// console reports such a screen as 1080p to titles that do not know the value). The output
+    /// reported here is 1080p (`OUTPUT_RESOLUTION`), so nothing changes for the title.
+    fn sceVideoOutAllowOutputResolutionWqhdDetection(h: i32) -> i32 { port(h, |_| 0).unwrap_or_else(|e| e) }
     /// Output options: 16 reserved words, all zero.
     fn sceVideoOutInitializeOutputOptions(opt: *mut u8) -> i32 {
         if opt.is_null() { return ERR_INVALID_ADDRESS; }
@@ -834,6 +838,7 @@ pub fn register(r: &mut Registry) {
     r.func_nid("libSceVideoOutVrrStatus", "kP2L8t3j-aM", "VideoOutVrrStatus kP2L8t3j-aM", videoout_vrr_status_setup as *const () as usize as u64);
     r.func_nid("libSceVideoOutVrrStatus", "gWT7X8H0bYs", "VideoOutVrrStatus gWT7X8H0bYs", videoout_vrr_status_get as *const () as usize as u64);
     reg!(r, "libSceVideoOut", [
+        sceVideoOutAllowOutputResolutionWqhdDetection,
         sceVideoOutInitializeOutputOptions, sceVideoOutIsOutputSupported, sceVideoOutConfigureOutput,
         sceVideoOutVrrPegToFixedRate, sceVideoOutVrrUnpegFromFixedRate,
         sceVideoOutOpen, sceVideoOutClose, sceVideoOutSetFlipRate, sceVideoOutColorSettingsSetGamma_,
@@ -1231,5 +1236,17 @@ pub mod latency {
             let [a, b, c] = &mut *g;
             crate::info!("flip latency: shown->buffer free wait passed {}; ->frame committed {}; ->shown {}", f(a), f(b), f(c));
         }
+    }
+}
+
+#[cfg(test)]
+mod output_call_tests {
+    /// Marvel's Wolverine calls this before its first frame: the NID must be served.
+    #[test]
+    fn wqhd_detection_is_served() {
+        let mut r = crate::hle::Registry::default();
+        super::register(&mut r);
+        assert!(r.lookup("libSceVideoOut", "w7Ipp9Xl7hg").is_some());
+        assert!(r.lookup("libSceVideoOutVrrStatus", "gWT7X8H0bYs").is_some());
     }
 }

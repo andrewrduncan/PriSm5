@@ -78,6 +78,17 @@ const ADDCONT_ENTRY: usize = 28;
 /// for non-zero.
 const NP_ENTITLEMENT_ACCESS_ERROR_NO_ENTITLEMENT: i32 = 0x817D_0007u32 as i32;
 
+/// `sceNpEntitlementAccessGetSkuFlag`'s answer for a game that is no trial.
+const SKU_FLAG_FULL: u32 = 3;
+
+/// The end of the store's list of entitlements, offline, with none in it: the request's result,
+/// the entries given, and the offsets of the next and the previous page, negative where there is
+/// none. (From Marvel's Wolverine's caller, 2026-12-16: it asks for the next page until that
+/// offset is negative.)
+fn unified_list_end() -> [i32; 4] {
+    [0, 0, -1, -1]
+}
+
 /// The add-on labels the title asks for (its caller's own two, 2026-11-24: the pre-order and the
 /// Digital Deluxe content), named in the scan's log line.
 const TITLE_ADDONS: [&str; 2] = ["DEMONSSOULSGIFT1", "DEMONSSOULSGIFT2"];
@@ -411,6 +422,31 @@ sysv! {
         0
     }
 
+    /// Which edition this is, the values of the older content library's (`app.rs`: 1 trial,
+    /// 3 full): the player's own full game.
+    fn sceNpEntitlementAccessGetSkuFlag(flag: *mut u32) -> i32 {
+        if flag.is_null() { return 0x817D_0002u32 as i32; }
+        *flag = SKU_FLAG_FULL;
+        0
+    }
+    /// Asks the store for everything the player owns of the title (user, service label, then
+    /// what the one caller seen leaves 0); the request's number goes to `request`. Answered at
+    /// the first poll.
+    fn sceNpEntitlementAccessRequestUnifiedEntitlementInfoList(user: i32, label: u32, a: u32, b: u32, params: *const u8, request: *mut i64) -> i32 {
+        if request.is_null() { return 0x817D_0002u32 as i32; }
+        *request = next_id() as i64;
+        stub_log("sceNpEntitlementAccessRequestUnifiedEntitlementInfoList (offline: the store lists nothing)", 0);
+        0
+    }
+    /// The answer (0; 1 would be "not yet"): `unified_list_end`.
+    fn sceNpEntitlementAccessPollUnifiedEntitlementInfoList(request: i64, result: *mut i32, list: *mut u8, num: u32, hit: *mut i32, next: *mut i32, previous: *mut i32) -> i32 {
+        for (p, v) in [result, hit, next, previous].into_iter().zip(unified_list_end()) {
+            if !p.is_null() { *p = v; }
+        }
+        0
+    }
+    fn sceNpEntitlementAccessDeleteRequest(request: i64) -> i32 { 0 }
+
     // ---- Universal Data System (telemetry): contexts exist, events are dropped.
     fn sceNpUniversalDataSystemInitialize(param: u64) -> i32 { stub_log("sceNpUniversalDataSystemInitialize (offline: telemetry events are discarded)", 0); 0 }
     fn sceNpUniversalDataSystemCreateContext(out: *mut i32, user: i32, a: u32, b: u64) -> i32 {
@@ -596,7 +632,9 @@ pub fn register(r: &mut Registry) {
     r.func_nid("libSceUserServicePlatformPrivacyWs1", "D-CzAxQL0XI", "D-CzAxQL0XI (unnamed)", ds_user_service_platform_privacy as *const () as u64);
     reg!(r, "libSceNpEntitlementAccess", [
         sceNpEntitlementAccessInitialize, sceNpEntitlementAccessGetAddcontEntitlementInfoList,
-        sceNpEntitlementAccessGetAddcontEntitlementInfo,
+        sceNpEntitlementAccessGetAddcontEntitlementInfo, sceNpEntitlementAccessGetSkuFlag,
+        sceNpEntitlementAccessRequestUnifiedEntitlementInfoList, sceNpEntitlementAccessPollUnifiedEntitlementInfoList,
+        sceNpEntitlementAccessDeleteRequest,
     ]);
     reg!(r, "libSceNpUniversalDataSystem", [
         sceNpUniversalDataSystemInitialize, sceNpUniversalDataSystemCreateContext, sceNpUniversalDataSystemCreateHandle,
@@ -625,7 +663,14 @@ pub fn register(r: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use super::{addon_label, labels_in_bytes};
+    use super::{addon_label, labels_in_bytes, unified_list_end};
+
+    /// A title reading the store's list page by page stops after the first.
+    #[test]
+    fn the_store_list_ends_at_once() {
+        let [result, hit, next, previous] = unified_list_end();
+        assert!(result == 0 && hit == 0 && next < 0 && previous < 0);
+    }
 
     #[test]
     #[cfg(unix)]

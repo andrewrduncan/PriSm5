@@ -919,7 +919,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 }
                 Op::Checkpoint(m) => {
                     if let Some(cp) = &c.checkpoints {
-                        cp.cmd_set_checkpoint(cb, m as *const c_void);
+                        cp.record(cb, m);
                     }
                 }
                 Op::External(i) => {

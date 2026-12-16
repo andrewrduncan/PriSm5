@@ -268,7 +268,7 @@ pub fn spec_for(code: &[Inst], plan: &analysis::Plan) -> Spec {
             analysis::ResKind::Buffer => ResSpec::Buffer { format: 22, dst_sel: 0xFAC },
             analysis::ResKind::Sampler => ResSpec::Sampler,
             analysis::ResKind::Global => ResSpec::Global,
-            _ => ResSpec::Image { dim, class, depth: false },
+            _ => ResSpec::Image { dim, class, depth: false, order: 0 },
         })
         .collect();
     if code.iter().any(|i| pixel_stage(i.enc)) {

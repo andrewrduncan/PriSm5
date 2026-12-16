@@ -252,7 +252,10 @@ pub enum ResSpec {
     Buffer { format: u8, dst_sel: u16 },
     /// `depth`: bound as a depth/stencil view (depth-comparison sampling
     /// works; on color views it is emulated, see `mem::compare_texels`).
-    Image { dim: ImageDim, class: NumClass, depth: bool },
+    /// `order`: the T#'s DST_SEL_XYZW where a storage view cannot apply it (host storage views
+    /// take no swizzle and no host format holds the order), so that stores and loads through the
+    /// view reorder the components themselves; 0 where the view gives memory's order.
+    Image { dim: ImageDim, class: NumClass, depth: bool, order: u16 },
     Sampler,
     /// Base address of GLOBAL instructions (bound like a raw buffer).
     Global,
@@ -1091,6 +1094,16 @@ pub fn shader_clock_div() -> u32 {
     SHADER_CLOCK_DIV.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether every device address has its upper 17 bits set (RADV's do): loads can then tell an
+/// address from anything else (`mem::paging::checked_address`). The runtime sets it once.
+static HIGH_ADDRESSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_high_addresses(on: bool) {
+    HIGH_ADDRESSES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn high_addresses() -> bool {
+    HIGH_ADDRESSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `T::vec_view`'s element count for the view of 64-bit integers.
 pub(crate) const U64_VIEW: u32 = 64;
 
@@ -1305,6 +1318,15 @@ pub fn table_slot(plan: &Plan, r: usize) -> u32 {
     plan.resources[..r].iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
 }
 
+/// Dword offset of the offsets that the entries of image table resource `r` lie at in the table
+/// (IMAGE_TABLE_LEN dwords, rising, the rest u32::MAX), for a table whose entries are picked
+/// (`Plan::table_picks`): after the LOD information. None for other tables.
+pub fn pick_info_offset(plan: &Plan, r: usize) -> Option<u32> {
+    let picked = |x: &crate::analysis::Resource| x.kind == ResKind::ImageTable && x.table.is_some_and(|pc| plan.table_picks.contains_key(&pc));
+    let tables = plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count();
+    picked(&plan.resources[r]).then(|| lod_info_offset(plan) + IMAGE_TABLE_LEN * (tables + plan.resources[..r].iter().filter(|x| picked(x)).count()) as u32)
+}
+
 /// Dwords per resource in the address block (`Spec::addresses`): the
 /// address of the bound range (low, high dword), its size in bytes, and its
 /// first word in the written-bit map (`Spec::write_marks`).
@@ -1317,7 +1339,8 @@ pub const ADDR_HEADER_DWORDS: u32 = 4;
 /// Dword offset of the address block in the SGPR data buffer, after the
 /// image tables' LOD information (the earlier layout ended there).
 pub fn addr_info_offset(plan: &Plan) -> u32 {
-    lod_info_offset(plan) + IMAGE_TABLE_LEN * plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
+    let picked = (0..plan.resources.len()).filter(|&r| pick_info_offset(plan, r).is_some()).count();
+    lod_info_offset(plan) + IMAGE_TABLE_LEN * (picked + plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count()) as u32
 }
 
 /// Dword offset of the dispatch's size in threads (x, y, z; 0: that dimension has no limit), for
@@ -1325,6 +1348,13 @@ pub fn addr_info_offset(plan: &Plan) -> u32 {
 pub fn thread_limit_offset(plan: &Plan) -> u32 {
     addr_info_offset(plan) + ADDR_HEADER_DWORDS + ADDR_INFO_DWORDS * plan.resources.len() as u32
 }
+
+/// The instructions from which on a program reads the addresses in its data's header anew at each
+/// use, and checks the addresses it loads from (`mem::paging::checked_address`). A
+/// driver's compiler spills registers of programs this long by the hundred, and RADV (Mesa 26.2.4)
+/// then uses the table's address from a register that holds something else by then: seen in the
+/// programs of 5600 instructions with which Marvel's Wolverine shades what its rays hit.
+const FRESH_HEADER_INSTS: usize = 3000;
 
 /// Total dwords of the SGPR data buffer.
 pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
@@ -1627,6 +1657,11 @@ pub(crate) struct T<'a> {
     /// loaded at every access they put three dependent reads before each
     /// load and store (the gate ran 35% slower, GPU-bound).
     pub addr_vals: HashMap<usize, (Word, Word)>,
+    /// The address block's header (the zero page, the guest page table) is read anew at each use
+    /// ([`FRESH_HEADER_INSTS`]), not kept in registers.
+    pub fresh_header: bool,
+    /// Such a read is being made.
+    pub volatile_data: bool,
     pub zero_addr: Option<Word>,
     /// The ray intersection function, once an instruction calls it (`bvh`).
     pub bvh_fn: Option<bvh::BvhFn>,
@@ -2090,7 +2125,7 @@ impl<'a> T<'a> {
             let q = self.u(idx / 4);
             let r = self.u(idx % 4);
             let p = e(self.b.access_chain(pt, None, self.sgpr_data, [z, q, r]))?;
-            return e(self.b.load(self.t.u32, None, p, None, []));
+            return e(self.b.load(self.t.u32, None, p, self.data_access(), []));
         }
         let i = self.u(idx);
         let i = self.sgpr_index(i)?;
@@ -2106,10 +2141,15 @@ impl<'a> T<'a> {
             let q = e(self.b.shift_right_logical(self.t.u32, None, i, two))?;
             let r = e(self.b.bitwise_and(self.t.u32, None, i, three))?;
             let p = e(self.b.access_chain(pt, None, self.sgpr_data, [z, q, r]))?;
-            return e(self.b.load(self.t.u32, None, p, None, []));
+            return e(self.b.load(self.t.u32, None, p, self.data_access(), []));
         }
         let p = e(self.b.access_chain(self.t.sb_u32, None, self.sgpr_data, [z, i]))?;
-        e(self.b.load(self.t.u32, None, p, None, []))
+        e(self.b.load(self.t.u32, None, p, self.data_access(), []))
+    }
+
+    /// How SGPR data is read: Volatile while the address block's header is (`fresh_header`).
+    fn data_access(&self) -> Option<spirv::MemoryAccess> {
+        self.volatile_data.then_some(spirv::MemoryAccess::VOLATILE)
     }
 
     /// The SGPR data binding's index of dword `i` of the command's data:
@@ -2144,7 +2184,13 @@ impl<'a> T<'a> {
     /// Dword `k` of the address block's header (0, 1: the zero page).
     pub fn addr_header(&mut self, k: u32) -> R<Word> {
         let idx = self.addr_info_at + k;
-        self.sgpr_data(idx)
+        if !self.fresh_header {
+            return self.sgpr_data(idx);
+        }
+        self.volatile_data = true;
+        let v = self.sgpr_data(idx);
+        self.volatile_data = false;
+        v
     }
 
     /// Creates a module-scope OpVariable (never inside the current block).
@@ -4151,6 +4197,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         buffer_res: HashMap::default(),
         addr_info_at: addr_info_offset(plan),
         addr_vals: HashMap::default(),
+        fresh_header: code.len() >= FRESH_HEADER_INSTS,
+        volatile_data: false,
         zero_addr: None,
         bvh_fn: None,
         batch_wg: None,
@@ -4162,11 +4210,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     for n in &plan.notes {
         tr.warn(n.clone());
     }
-    // Fragment programs in subgroups of 64 (`wants_wave_subgroups`): each whole-wave reduction
-    // as one subgroup reduction too. Lanes without a fragment are absent from the subgroup and
+    // Fragment programs in subgroups of their waves (64 lanes: `wants_wave_subgroups`; 32: the
+    // runtime's size for the others): each whole-wave reduction as one subgroup reduction too. Lanes without a fragment are absent from the subgroup and
     // read 0 there, where the hardware's lanes outside EXEC give the operation's identity: a
-    // minimum walked to its end found 0 forever (Ghost of Yotei's light lists).
-    if spec.stage == Stage::Fragment && tr.wave_sg {
+    // minimum walked to its end found 0 forever (the light lists of Ghost of Yotei and, in waves
+    // of 32, Marvel's Wolverine: tiles of a face left black by the loop watchdog).
+    if spec.stage == Stage::Fragment && (tr.wave_sg || !spec.wave64) {
         let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s)).collect();
         let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
         for sec in &secs {
@@ -4176,7 +4225,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             tr.wave_red.insert(code[sec.result].pc, WaveRed::Result { dst: sec.dst, var, scc: scc && matches!(code[sec.result].base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32")) });
         }
         if !secs.is_empty() {
-            tr.warn(format!("fragment program in subgroups of 64: {} whole-wave reduction(s) as subgroup reductions", secs.len()));
+            tr.warn(format!("fragment program in subgroups of {}: {} whole-wave reduction(s) as subgroup reductions", if spec.wave64 { 64 } else { 32 }, secs.len()));
         }
     }
     if let Some(p) = &wave_plan {
@@ -4236,7 +4285,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.decorate_binding(v, bnd);
         tr.watchdog = Some(v);
     }
-    if (spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex)) {
+    if (spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && (matches!(spec.stage, Stage::Vertex) || spec.ngg_mesh)) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Debug);
         tr.decorate_binding(v, bnd);
@@ -4289,7 +4338,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 tr.buffer_binding.insert(v, bnd);
                 tr.buffers.insert(i, v);
             }
-            (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth })) if !r.written => {
+            (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth, .. })) if !r.written => {
                 let (class, depth) = (*class, *depth);
                 let sampled_ty = match class {
                     NumClass::Float => tr.t.f32,
@@ -4310,7 +4359,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                     }
                 }
             }
-            (ResKind::Image, Some(ResSpec::Image { dim, class, depth })) => {
+            (ResKind::Image, Some(ResSpec::Image { dim, class, depth, .. })) => {
                 let (dim, class, depth) = (*dim, *class, *depth);
                 // (A float image with 32-bit atomics: its raw bits, `image_atomic_float_res`.)
                 let class = if class == NumClass::Float && r.written && i < 64 && atomic_float & (1 << i) != 0 { NumClass::Uint } else { class };
@@ -7054,7 +7103,9 @@ impl Spec {
                 .iter()
                 .map(|r| match r {
                     ResSpec::Buffer { format, dst_sel } => format!("b{format}.{dst_sel}"),
-                    ResSpec::Image { dim: d, class: c, depth } => format!("i{}.{}.{}", dim(*d), class(*c), *depth as u8),
+                    // (The order only when set: words written before it existed read the same.)
+                    ResSpec::Image { dim: d, class: c, depth, order: 0 } => format!("i{}.{}.{}", dim(*d), class(*c), *depth as u8),
+                    ResSpec::Image { dim: d, class: c, depth, order } => format!("i{}.{}.{}.{order}", dim(*d), class(*c), *depth as u8),
                     ResSpec::Sampler => "s".into(),
                     ResSpec::Global => "g".into(),
                 })
@@ -7205,10 +7256,10 @@ impl Spec {
                     }
                     let i = w.strip_prefix('i')?;
                     let n = i.split('.').map(|v| v.parse::<u32>().ok()).collect::<Option<Vec<u32>>>()?;
-                    if n.len() != 3 {
+                    if !matches!(n.len(), 3 | 4) {
                         return None;
                     }
-                    Some(ResSpec::Image { dim: dim(n[0])?, class: class(n[1])?, depth: n[2] == 1 })
+                    Some(ResSpec::Image { dim: dim(n[0])?, class: class(n[1])?, depth: n[2] == 1, order: n.get(3).map_or(Some(0), |&o| o.try_into().ok())? })
                 })
                 .collect::<Option<Vec<_>>>()?
         };
@@ -7311,8 +7362,8 @@ pub(crate) mod tests {
         s.cs_rsrc2 = 0x8984;
         s.resources = vec![
             ResSpec::Buffer { format: 20, dst_sel: 4 },
-            ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Uint, depth: true },
-            ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Sint, depth: false },
+            ResSpec::Image { dim: ImageDim::D2Array, class: NumClass::Uint, depth: true, order: 0 },
+            ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Sint, depth: false, order: 0 },
             ResSpec::Sampler,
             ResSpec::Global,
         ];
@@ -8049,7 +8100,7 @@ pub(crate) mod tests {
             .resources
             .iter()
             .map(|r| match r.kind {
-                ResKind::Image => ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Float, depth: false },
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D3OrD2, class: NumClass::Float, depth: false, order: 0 },
                 _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
             })
             .collect();
@@ -8084,7 +8135,7 @@ pub(crate) mod tests {
                         let mut spec = cs_spec([64, 1, 1]);
                         spec.user_sgprs = 12;
                         spec.resources = plan.resources.iter().map(|r| match r.kind {
-                            ResKind::Image => ResSpec::Image { dim: res, class, depth: false },
+                            ResKind::Image => ResSpec::Image { dim: res, class, depth: false, order: 0 },
                             _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
                         }).collect();
                         let out = translate(&code, &plan, &spec).unwrap();
@@ -8147,7 +8198,7 @@ pub(crate) mod tests {
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 16;
         spec.resources = plan.resources.iter().map(|r| match r.kind {
-            ResKind::Image => ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Float, depth: false },
+            ResKind::Image => ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Float, depth: false, order: 0 },
             ResKind::Sampler => ResSpec::Sampler,
             _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
         }).collect();
@@ -8190,7 +8241,7 @@ pub(crate) mod tests {
             let mut spec = cs_spec([64, 1, 1]);
             spec.user_sgprs = 16;
             spec.resources = plan.resources.iter().map(|r| match r.kind {
-                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
                 ResKind::Sampler => ResSpec::Sampler,
                 _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
             }).collect();
@@ -8239,7 +8290,7 @@ pub(crate) mod tests {
             let mut spec = cs_spec([64, 1, 1]);
             spec.user_sgprs = 16;
             spec.resources = plan.resources.iter().map(|r| match r.kind {
-                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth },
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth, order: 0 },
                 ResKind::Sampler => ResSpec::Sampler,
                 _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
             }).collect();
@@ -8284,7 +8335,7 @@ pub(crate) mod tests {
                 .resources
                 .iter()
                 .map(|r| match r.kind {
-                    ResKind::Image => ResSpec::Image { dim: res, class: NumClass::Float, depth: false },
+                    ResKind::Image => ResSpec::Image { dim: res, class: NumClass::Float, depth: false, order: 0 },
                     ResKind::Sampler => ResSpec::Sampler,
                     _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
                 })
@@ -8591,6 +8642,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// In a long program the addresses in the data's header are read anew (Volatile) at each use,
+    /// and the loads check theirs where device addresses have their upper bits set.
+    #[test]
+    fn long_programs_check_the_addresses_they_load_from() {
+        // As above, with v_nops between the V# and the load.
+        let nops = |n: usize| {
+            let mut words = vec![0x7e080500, 0x7e0a0501, 0xbe8603ff, 0x00000100, 0xbe8703ff, 0x00016204];
+            words.extend(std::iter::repeat_n(0x7e000000, n));
+            words.extend([0xf4240202, 0xfa000010, 0xbf810000]);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let m = rspirv::dr::load_words(&translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap().spirv).unwrap();
+            let anew = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.operands.contains(&Operand::MemoryAccess(spirv::MemoryAccess::VOLATILE))).count();
+            let checks = m.types_global_values.iter().any(|i| i.class.opcode == spirv::Op::Constant && i.operands == [Operand::LiteralBit64(0x1FFFF)]);
+            (anew, checks)
+        };
+        set_high_addresses(true);
+        let (short, long) = (nops(1), nops(FRESH_HEADER_INSTS));
+        set_high_addresses(false);
+        assert_eq!(short, (0, false));
+        assert!(long.0 > 0 && long.1, "{long:?}");
+    }
+
     /// A buffer whose V# comes from an array of structures (a light probe picked by a
     /// loop) is read through the V# in the program's registers and the guest page table, and
     /// written the same way.
@@ -8652,7 +8726,7 @@ pub(crate) mod tests {
                 .resources
                 .iter()
                 .map(|r| match r.kind {
-                    ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+                    ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
                     ResKind::Sampler => ResSpec::Sampler,
                     ResKind::Global => ResSpec::Global,
                     _ if r.runtime => ResSpec::Buffer { format: FORMAT_RT, dst_sel: 0 },
@@ -9426,7 +9500,7 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 8, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;
-        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 }).collect();
         let o = translate(&code, &plan, &spec).unwrap();
         assert!(o.warnings.is_empty(), "{:?}", o.warnings);
         assert!(o.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_))));
@@ -9462,7 +9536,7 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 8, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;
-        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }).collect();
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }).collect();
         assert_eq!(image_atomic_float_res(&code, &plan, &spec), 1);
         let o = translate(&code, &plan, &spec).unwrap();
         assert!(o.warnings.is_empty(), "{:?}", o.warnings);
@@ -9470,12 +9544,12 @@ pub(crate) mod tests {
         let m = rspirv::dr::load_words(&o.spirv).unwrap();
         let formats: Vec<_> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::TypeImage).map(|i| i.operands[6].clone()).collect();
         assert_eq!(formats, [rspirv::dr::Operand::ImageFormat(spirv::ImageFormat::R32ui)]);
-        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 }).collect();
         assert_eq!(image_atomic_float_res(&code, &plan, &spec), 0);
         let k = words.len() - 5;
         let code2 = crate::decode_program(&words[k..]).unwrap();
         let plan2 = crate::analysis::analyze(&code2, 8, 0);
-        spec.resources = plan2.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }).collect();
+        spec.resources = plan2.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }).collect();
         assert_eq!(image_atomic_float_res(&code2, &plan2, &spec), 0);
     }
 
@@ -9497,7 +9571,7 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 8, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;
-        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 }).collect();
         let o = translate(&code, &plan, &spec).unwrap();
         let mut ops = Vec::new();
         let mut i = 5;
@@ -9581,7 +9655,7 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 8, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;
-        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 }).collect();
         set_image_int64_atomics(true);
         let o = translate(&code, &plan, &spec);
         let mask = image_atomic64_res(&code, &plan);
@@ -9805,6 +9879,23 @@ pub(crate) mod tests {
         assert!(lane0_elections(&code, &cs_spec([8, 8, 1])).is_empty());
     }
 
+    /// A wave32 pixel program's whole-wave minimum is one subgroup reduction (OpGroupNonUniformUMin):
+    /// its lanes without a fragment are absent from the subgroup, and read step by step they gave 0,
+    /// a minimum no lane of the walk has.
+    #[test]
+    fn wave32_pixel_reductions_are_subgroup_reductions() {
+        let code = crate::decode_program(&crate::wavered::tests::MIN32).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = Spec { wave64: false, ..ps_spec(&[]) };
+        let out = translate(&code, &plan, &spec).unwrap();
+        let (mut i, mut mins) = (5, 0);
+        while i < out.spirv.len() {
+            mins += (out.spirv[i] & 0xFFFF == 354) as u32;
+            i += ((out.spirv[i] >> 16) as usize).max(1);
+        }
+        assert_eq!(mins, 1, "{:?}", out.warnings);
+    }
+
     /// A wave64 pixel program reading lane 63 of a lane-dependent VGPR (v_readlane_b32 s4, v0, 63;
     /// v_mov_b32 v1, s4; exp mrt0 v1 x4 done vm): its module asks for subgroups of 64
     /// (`WAVE_SUBGROUPS_MARK`), reads the lane through the subgroup's size (exact in one of 64,
@@ -9902,7 +9993,7 @@ mod census {
     }
     fn tests_spec() -> Spec {
         let mut s = super::tests::cs_spec([64, 1, 1]);
-        s.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }; 64];
+        s.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }; 64];
         s
     }
 }

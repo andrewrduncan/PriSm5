@@ -16,6 +16,8 @@
 //! s_or_b32 s0, s2, s3                     ; the OR over the lanes EXEC had on
 //! ```
 //!
+//! (Waves of 32 the same with the `_b32` forms, a lane mask then one SGPR, not a pair.)
+//!
 //! No instruction sequence is matched: [`find`] runs the section's lanes symbolically, each
 //! value the set of input lanes it combines, and accepts a section when an SGPR ends up
 //! combining every lane of the wave exactly as its operation needs (once each for a sum, at
@@ -197,7 +199,7 @@ pub fn find(code: &[Inst], wave64: bool) -> Vec<Section> {
     let starts = crate::translate::block_starts(code);
     let mut out = Vec::new();
     for k in 0..code.len() {
-        if let Some(saved) = widens(code, k) {
+        if let Some(saved) = widens(code, k, wave64) {
             if let Ok(s) = run(code, &starts, k, saved, if wave64 { 64 } else { 32 }) {
                 out.push(s);
             }
@@ -242,12 +244,13 @@ pub fn partials_live_at(code: &[Inst], s: &Section) -> Option<u32> {
     // (Instructions between a widening and its restore, in its block: every lane on.)
     let starts = crate::translate::block_starts(code);
     let mut all_on = vec![false; code.len()];
+    let wave64 = code[s.widen].base_name().is_some_and(|n| n.ends_with("b64"));
     for k in 0..code.len() {
-        let Some(saved) = widens(code, k) else { continue };
+        let Some(saved) = widens(code, k, wave64) else { continue };
         let mut m = k + 1;
         while m < code.len() && !starts.contains(&code[m].pc) {
             let x = &code[m];
-            if x.enc == Enc::Sop1 && x.base_name() == Some("s_mov_b64") && x.sdst() == OP_EXEC_LO && x.ssrc0() == saved {
+            if x.enc == Enc::Sop1 && x.base_name() == Some(mask_mov(wave64)) && x.sdst() == OP_EXEC_LO && x.ssrc0() == saved {
                 break;
             }
             if crate::translate::may_write_sgpr(x, OP_EXEC_LO) || crate::translate::may_write_sgpr(x, saved) {
@@ -265,7 +268,7 @@ pub fn partials_live_at(code: &[Inst], s: &Section) -> Option<u32> {
         let reads_v: Vec<u16> = vs.iter().copied().filter(|&v| vgpr_read(i, v)).collect();
         let reads_s: Vec<u16> = ss.iter().copied().filter(|&r| reads_sgpr(i, r)).collect();
         for v in reads_v {
-            if !written_back(code, &cfg, &preds, &block_of, &all_on, j, s.result, Some(v), None) {
+            if !written_back(code, wave64, &cfg, &preds, &block_of, &all_on, j, s.result, Some(v), None) {
                 if std::env::var_os("WAVERED_DEBUG").is_some() {
                     eprintln!("v{v} live at {:#x}: {}", i.pc, crate::disasm(i));
                 }
@@ -273,7 +276,7 @@ pub fn partials_live_at(code: &[Inst], s: &Section) -> Option<u32> {
             }
         }
         for r in reads_s {
-            if !written_back(code, &cfg, &preds, &block_of, &all_on, j, s.result, None, Some(r)) {
+            if !written_back(code, wave64, &cfg, &preds, &block_of, &all_on, j, s.result, None, Some(r)) {
                 if std::env::var_os("WAVERED_DEBUG").is_some() {
                     eprintln!("s{r} live at {:#x}: {}", i.pc, crate::disasm(i));
                 }
@@ -287,7 +290,7 @@ pub fn partials_live_at(code: &[Inst], s: &Section) -> Option<u32> {
 /// Whether every path back from `code[j]` (a read of VGPR `v` or SGPR `sr`, its lane on) meets a
 /// write of it before instruction `result`, or reaches the program's start ([`partials_dead`]).
 #[allow(clippy::too_many_arguments)]
-fn written_back(code: &[Inst], cfg: &crate::uniform::Cfg, preds: &[Vec<usize>], block_of: &dyn Fn(usize) -> usize, all_on: &[bool], j: usize, result: usize, v: Option<u16>, sr: Option<u16>) -> bool {
+fn written_back(code: &[Inst], wave64: bool, cfg: &crate::uniform::Cfg, preds: &[Vec<usize>], block_of: &dyn Fn(usize) -> usize, all_on: &[bool], j: usize, result: usize, v: Option<u16>, sr: Option<u16>) -> bool {
     // (Position: the instruction before which the walk stands; lane known on there; SGPR pairs
     // known to hold the lane's bit.)
     type St = (usize, bool, Vec<u16>);
@@ -338,13 +341,13 @@ fn written_back(code: &[Inst], cfg: &crate::uniform::Cfg, preds: &[Vec<usize>], 
             }
             // EXEC, followed back: the lane on after `i` says what about before it.
             let n = i.base_name().unwrap_or("");
-            let writes_exec = crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1) || n.starts_with("v_cmpx");
+            let writes_exec = writes_mask(i, OP_EXEC_LO, wave64) || n.starts_with("v_cmpx");
             // (A save of EXEC into a pair known to hold the lane's bit: on before.)
-            let save = (i.enc == Enc::Sop1 && n == "s_mov_b64" && i.ssrc0() == OP_EXEC_LO).then(|| i.sdst()).or_else(|| n.contains("saveexec").then(|| i.sdst()));
+            let save = (i.enc == Enc::Sop1 && n == mask_mov(wave64) && i.ssrc0() == OP_EXEC_LO).then(|| i.sdst()).or_else(|| n.contains("saveexec").then(|| i.sdst()));
             if writes_exec {
                 if narrows_exec(i) {
                     // (On after: on before.)
-                } else if i.enc == Enc::Sop1 && n == "s_mov_b64" && i.sdst() == OP_EXEC_LO && i.ssrc0() < 106 {
+                } else if i.enc == Enc::Sop1 && n == mask_mov(wave64) && i.sdst() == OP_EXEC_LO && i.ssrc0() < 106 {
                     if on && !bits.contains(&i.ssrc0()) {
                         bits.push(i.ssrc0());
                         bits.sort_unstable();
@@ -360,7 +363,7 @@ fn written_back(code: &[Inst], cfg: &crate::uniform::Cfg, preds: &[Vec<usize>], 
                 }
             }
             // Pairs written otherwise no longer tell.
-            bits.retain(|&p| save == Some(p) || !(crate::translate::may_write_sgpr(i, p) || crate::translate::may_write_sgpr(i, p + 1)));
+            bits.retain(|&p| save == Some(p) || !writes_mask(i, p, wave64));
             if save.is_some_and(|d| bits.contains(&d)) {
                 bits.retain(|&p| Some(p) != save);
             }
@@ -439,74 +442,84 @@ pub fn refusals(code: &[Inst], wave64: bool) -> Vec<(u32, u32, &'static str)> {
     let starts = crate::translate::block_starts(code);
     (0..code.len())
         .filter_map(|k| {
-            let saved = widens(code, k)?;
+            let saved = widens(code, k, wave64)?;
             let (j, why) = run(code, &starts, k, saved, if wave64 { 64 } else { 32 }).err()?;
             Some((code[k].pc, code.get(j).map_or(u32::MAX, |i| i.pc), why))
         })
         .collect()
 }
 
-/// Whether the SGPR pair `m` holds lanes of EXEC only before the widening at `code[k]`: earlier
-/// in the block `s_and_b64 m, exec, x` (either order) wrote it, and neither it nor EXEC changed
-/// after. An input selected with it then takes the identity in every lane the saved EXEC has
-/// off, as with the saved EXEC itself (a subset of the lanes, such as those still to visit).
-fn within_exec(code: &[Inst], k: usize, m: u16) -> bool {
+/// The move of a lane mask, and whether `i` may write the mask at `r` (an SGPR pair in waves of
+/// 64, one SGPR in waves of 32, where EXEC_HI and the SGPR after a mask are something else).
+fn mask_mov(wave64: bool) -> &'static str {
+    if wave64 { "s_mov_b64" } else { "s_mov_b32" }
+}
+fn writes_mask(i: &Inst, r: u16, wave64: bool) -> bool {
+    crate::translate::may_write_sgpr(i, r) || wave64 && crate::translate::may_write_sgpr(i, r + 1)
+}
+
+/// Whether the mask at `m` holds lanes of EXEC only before the widening at `code[k]`: earlier
+/// in the block `s_and_b64 m, exec, x` (either order, or a register equal to EXEC) wrote it, and
+/// neither it nor EXEC changed after. An input selected with it then takes the identity in every
+/// lane the saved EXEC has off, as with the saved EXEC itself (a subset of the lanes, such as
+/// those still to visit).
+fn within_exec(code: &[Inst], k: usize, m: u16, wave64: bool) -> bool {
     let starts = crate::translate::block_starts(code);
-    if m > 104 && m != OP_VCC_LO {
+    if m > 104 && m != OP_VCC_LO && (wave64 || m != OP_VCC_LO + 1) {
         return false;
     }
+    let and = if wave64 { "s_and_b64" } else { "s_and_b32" };
     let mut j = k;
     while j > 0 && !starts.contains(&code[j].pc) {
         j -= 1;
         let i = &code[j];
-        let w = |r: u16| crate::translate::may_write_sgpr(i, r);
-        if w(m) || w(m + 1) {
-            return i.enc == Enc::Sop2 && i.base_name() == Some("s_and_b64") && i.sdst() == m && (i.ssrc0() == OP_EXEC_LO || i.ssrc1() == OP_EXEC_LO);
+        if writes_mask(i, m, wave64) {
+            let exec = |s: u16| s == OP_EXEC_LO || equals_exec(code, j, s, wave64);
+            return i.enc == Enc::Sop2 && i.base_name() == Some(and) && i.sdst() == m && (exec(i.ssrc0()) || exec(i.ssrc1()));
         }
-        if w(OP_EXEC_LO) || w(OP_EXEC_LO + 1) || i.base_name().is_some_and(|n| n.starts_with("v_cmpx")) {
+        if writes_mask(i, OP_EXEC_LO, wave64) || i.base_name().is_some_and(|n| n.starts_with("v_cmpx")) {
             return false;
         }
     }
     false
 }
 
-/// The SGPR pair the instruction at `k` saves EXEC in, if it turns every lane on.
-fn widens(code: &[Inst], k: usize) -> Option<u16> {
+/// The mask the instruction at `k` saves EXEC in, if it turns every lane on.
+fn widens(code: &[Inst], k: usize, wave64: bool) -> Option<u16> {
     let i = &code[k];
     if i.enc != Enc::Sop1 {
         return None;
     }
-    match i.base_name()? {
-        "s_or_saveexec_b64" if const_value(i, i.ssrc0()) == Some(u32::MAX) => Some(i.sdst()),
-        "s_orn2_saveexec_b64" if i.ssrc0() == OP_EXEC_LO || equals_exec(code, k, i.ssrc0()) => Some(i.sdst()),
-        _ => None,
-    }
+    let (or, orn2) = if wave64 { ("s_or_saveexec_b64", "s_orn2_saveexec_b64") } else { ("s_or_saveexec_b32", "s_orn2_saveexec_b32") };
+    let n = i.base_name()?;
+    let all = n == or && const_value(i, i.ssrc0()) == Some(u32::MAX) || n == orn2 && (i.ssrc0() == OP_EXEC_LO || equals_exec(code, k, i.ssrc0(), wave64));
+    all.then(|| i.sdst())
 }
 
-/// Whether the SGPR pair at `s` holds EXEC before `code[k]`: earlier in the block, EXEC was
+/// Whether the mask at `s` holds EXEC before `code[k]`: earlier in the block, EXEC was
 /// moved from it or it from EXEC, and neither changed after.
-fn equals_exec(code: &[Inst], k: usize, s: u16) -> bool {
+fn equals_exec(code: &[Inst], k: usize, s: u16, wave64: bool) -> bool {
     let starts = crate::translate::block_starts(code);
     let mut j = k;
     while j > 0 {
         j -= 1;
         let i = &code[j];
-        let copy = i.enc == Enc::Sop1 && i.base_name() == Some("s_mov_b64") && (i.sdst() == OP_EXEC_LO && i.ssrc0() == s || i.sdst() == s && i.ssrc0() == OP_EXEC_LO);
+        let copy = i.enc == Enc::Sop1 && i.base_name() == Some(mask_mov(wave64)) && (i.sdst() == OP_EXEC_LO && i.ssrc0() == s || i.sdst() == s && i.ssrc0() == OP_EXEC_LO);
         if copy {
             return true;
         }
-        let w = |r: u16| crate::translate::may_write_sgpr(i, r);
-        if w(s) || w(s + 1) || w(OP_EXEC_LO) || w(OP_EXEC_LO + 1) || starts.contains(&i.pc) {
+        if writes_mask(i, s, wave64) || writes_mask(i, OP_EXEC_LO, wave64) || i.base_name().is_some_and(|n| n.starts_with("v_cmpx")) || starts.contains(&i.pc) {
             return false;
         }
     }
     false
 }
 
-/// Runs the section that starts at `k` (EXEC saved in the pair at `saved`) to the end of its
+/// Runs the section that starts at `k` (EXEC saved in the mask at `saved`) to the end of its
 /// block.
 fn run(code: &[Inst], starts: &std::collections::BTreeSet<u32>, k: usize, saved: u16, lanes: usize) -> Result<Section, (usize, &'static str)> {
-    let full: u64 = if lanes == 64 { u64::MAX } else { (1u64 << lanes) - 1 };
+    let wave64 = lanes == 64;
+    let full: u64 = if wave64 { u64::MAX } else { (1u64 << lanes) - 1 };
     let mut sim = Sim { lanes, v: Default::default(), s: Default::default(), op: None };
     let mut all_on = true;
     let mut input: Option<(usize, u16)> = None;
@@ -524,7 +537,7 @@ fn run(code: &[Inst], starts: &std::collections::BTreeSet<u32>, k: usize, saved:
                 Enc::Vop3 if i.vop3_abs() == 0 && i.vop3_neg() == 0 => (i.src(0), i.src(1), i.src(2)),
                 _ => (0, 0, 0),
             };
-            if (m == saved || within_exec(code, k, m)) && x >= OP_VGPR0 {
+            if (m == saved || within_exec(code, k, m, wave64)) && x >= OP_VGPR0 {
                 if let Some(id) = const_value(i, c) {
                     let ok_ = [RedOp::Or, RedOp::And, RedOp::MaxI, RedOp::MinI].iter().any(|o| o.identity() == id);
                     if ok_ {
@@ -568,7 +581,7 @@ fn run(code: &[Inst], starts: &std::collections::BTreeSet<u32>, k: usize, saved:
             continue;
         }
         // EXEC back to the saved mask.
-        if matches!(name, "s_mov_b64") && i.enc == Enc::Sop1 && i.sdst() == OP_EXEC_LO && i.ssrc0() == saved {
+        if name == mask_mov(wave64) && i.enc == Enc::Sop1 && i.sdst() == OP_EXEC_LO && i.ssrc0() == saved {
             all_on = false;
             j += 1;
             continue;
@@ -581,7 +594,7 @@ fn run(code: &[Inst], starts: &std::collections::BTreeSet<u32>, k: usize, saved:
         // what the section tracks; what they overwrite is no longer tracked.
         if !all_on {
             let reads = sim.s.keys().any(|&r| reads_sgpr(i, r)) || sim.v.keys().any(|&v| reads_vgpr(i, v));
-            let exec = crate::translate::may_write_sgpr(i, OP_EXEC_LO) || crate::translate::may_write_sgpr(i, OP_EXEC_LO + 1);
+            let exec = writes_mask(i, OP_EXEC_LO, wave64);
             if reads || exec {
                 return Err((j, "an instruction reading a partial value"));
             }
@@ -592,7 +605,7 @@ fn run(code: &[Inst], starts: &std::collections::BTreeSet<u32>, k: usize, saved:
         }
         // Anything else: it must not read or write what the section tracks, the saved EXEC,
         // or EXEC.
-        if touches(i, &sim, saved) {
+        if touches(i, &sim, saved, wave64) {
             return Err((j, if input.is_none() { "an instruction before the input" } else { "an instruction the section cannot step" }));
         }
         j += 1;
@@ -600,16 +613,15 @@ fn run(code: &[Inst], starts: &std::collections::BTreeSet<u32>, k: usize, saved:
     Err((j, "no whole result by the end of the block"))
 }
 
-/// Whether `i` may read or write a tracked register, the saved EXEC pair, or EXEC.
-fn touches(i: &Inst, sim: &Sim, saved: u16) -> bool {
+/// Whether `i` may read or write a tracked register, the saved EXEC, or EXEC.
+fn touches(i: &Inst, sim: &Sim, saved: u16, wave64: bool) -> bool {
+    let masks: &[u16] = if wave64 { &[saved, saved + 1, OP_EXEC_LO, OP_EXEC_LO + 1] } else { &[saved, OP_EXEC_LO] };
     // Spill slots (a constant lane, EXEC ignored): exactly their operands.
     if let Some((write, vgpr, _)) = i.const_lane_op() {
         let sgpr = if write { i.src(0) } else { i.vdst() };
-        let hit_s = sgpr == saved || sgpr == saved + 1 || sgpr >= OP_EXEC_LO && sgpr <= OP_EXEC_LO + 1 || sim.s.contains_key(&sgpr);
-        return hit_s || sim.v.contains_key(&vgpr);
+        return masks.contains(&sgpr) || sim.s.contains_key(&sgpr) || sim.v.contains_key(&vgpr);
     }
-    let regs_s: Vec<u16> = sim.s.keys().copied().chain([saved, saved + 1, OP_EXEC_LO, OP_EXEC_LO + 1]).collect();
-    if regs_s.iter().any(|&r| crate::translate::may_write_sgpr(i, r) || reads_sgpr(i, r)) {
+    if sim.s.keys().chain(masks).any(|&r| crate::translate::may_write_sgpr(i, r) || reads_sgpr(i, r)) {
         return true;
     }
     sim.v.keys().any(|&v| touches_vgpr(i, v))
@@ -1043,7 +1055,7 @@ fn step(sim: &mut Sim, i: &Inst, name: &str, all_on: bool, lanes: usize, vgprs: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The light-mask OR of a tiled lighting pass (row_shr DPP, v_permlanex16, v_readlane of
@@ -1091,6 +1103,31 @@ mod tests {
         let code2 = crate::decode_program(&w2).unwrap();
         assert_eq!(code2[0].base_name(), Some("s_mov_b64"));
         assert!(find(&code2, true).is_empty());
+    }
+
+    /// A wave32 light-list walk's minimum: EXEC put back from s73, the mask `s_and_b32 s30, s73,
+    /// s80` within it, `s_orn2_saveexec_b32`, the input `v_cndmask v79, -1, v76, s30`.
+    pub const MIN32: [u32; 23] = [
+        0xBEFE_0349, 0x871E_5049, 0x7E9A_0284, 0xBEEA_4049, 0xBF8C_3F70, 0xD501_004F, 0x007A_98C1,
+        0x269E_9EFA, 0xFF01_114F, 0x269E_9EFA, 0xFF01_124F, 0x269E_9EFA, 0xFF01_144F, 0x269E_9EFA,
+        0xFF01_184F, 0xBEFE_036A, 0xD760_001E, 0x0001_1F4F, 0xD760_001F, 0x0001_3F4F, 0x83CA_1F1E,
+        0x901E_884A, 0xBF81_0000,
+    ];
+    #[test]
+    fn finds_a_wave32_min() {
+        let code = crate::decode_program(&MIN32).unwrap();
+        let secs = find(&code, false);
+        assert_eq!(secs.len(), 1, "{secs:?}");
+        let s = &secs[0];
+        assert_eq!((s.op, s.dst, s.input_vgpr, code[s.result].base_name()), (RedOp::MinU, 74, 79, Some("s_min_u32")));
+        assert!(partials_dead(&code, s), "{s:?}");
+        // (No widening of a wave of 64: EXEC_LO is half its mask.)
+        assert!(find(&code, true).is_empty());
+        // EXEC from another register than the mask's s73: the mask may hold lanes EXEC has off.
+        let mut w2 = MIN32;
+        assert_eq!(w2[0], 0xBEFE_0349);
+        w2[0] = 0xBEFE_034A;
+        assert!(find(&crate::decode_program(&w2).unwrap(), false).is_empty());
     }
 }
 

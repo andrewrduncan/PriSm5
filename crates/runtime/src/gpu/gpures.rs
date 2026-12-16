@@ -27,7 +27,7 @@ const LEARN_RUNS: u32 = 4;
 pub fn root_of_ptr(p: &Ptr) -> Option<Root> {
     match p {
         Ptr::User(k) => Some((*k, None)),
-        Ptr::Mem(inner, off) => match &**inner {
+        Ptr::Mem(inner, off) | Ptr::Base(inner, off) => match &**inner {
             Ptr::User(k) => Some((*k, Some(*off))),
             other => root_of_ptr(other),
         },
@@ -57,6 +57,8 @@ pub fn res_roots(r: &Resource) -> Option<Vec<Root>> {
                 Some(x) => x,
                 None => continue,
             },
+            // (A word of a record only a lane knows.)
+            Prov::Record(_) => return None,
             Prov::Expr(e) => {
                 // Every user dword and pointer the draw-time value reads.
                 let mut roots = Vec::new();
