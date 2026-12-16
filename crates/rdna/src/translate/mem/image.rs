@@ -1,0 +1,748 @@
+//! Image instructions (MIMG) other than sampling.
+
+use super::*;
+
+/// Coordinate count of an instruction DIM (MIMG dim field).
+pub(super) fn inst_dim(d: u32) -> ImageDim {
+    match d {
+        0 => ImageDim::D1,
+        1 => ImageDim::D2,
+        2 => ImageDim::D3,
+        3 => ImageDim::Cube,
+        4 => ImageDim::D1Array,
+        5 => ImageDim::D2Array,
+        6 => ImageDim::D2Msaa,
+        _ => ImageDim::D2MsaaArray,
+    }
+}
+
+pub(super) fn coord_count(dim: ImageDim) -> u32 {
+    match dim {
+        ImageDim::D1 => 1,
+        ImageDim::D2 | ImageDim::D1Array => 2,
+        ImageDim::D3 | ImageDim::D3OrD2 | ImageDim::Cube | ImageDim::D2Array | ImageDim::D2Msaa | ImageDim::CubeArray => 3,
+        ImageDim::D2MsaaArray => 4,
+    }
+}
+
+pub(super) fn is_array(dim: ImageDim) -> bool {
+    matches!(dim, ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray | ImageDim::CubeArray)
+}
+
+/// Address VGPR `k` of an image instruction (NSA or contiguous).
+pub(in crate::translate) fn addr_vgpr(ins: &Inst, k: u32) -> u32 {
+    let nsa = bits(ins.w0, 1, 2);
+    if nsa == 0 || k == 0 { bits(ins.w1, 0, 8) + if nsa == 0 { k } else { 0 } } else { ins.nsa[(k - 1) as usize] as u32 }
+}
+
+pub(super) struct Addr<'i> {
+    pub(super) ins: &'i Inst,
+    pub(super) next: u32,
+}
+
+impl Addr<'_> {
+    pub(super) fn take(&mut self, tr: &mut T) -> R<Word> {
+        let r = addr_vgpr(self.ins, self.next);
+        self.next += 1;
+        tr.vreg(r)
+    }
+
+    /// The next integer address component of an A16 instruction: 16-bit
+    /// values packed two per address VGPR (low half first), zero-extended.
+    pub(super) fn take_u16(&mut self, tr: &mut T) -> R<Word> {
+        let u = tr.t.u32;
+        let r = addr_vgpr(self.ins, self.next / 2);
+        let hi = self.next % 2 == 1;
+        self.next += 1;
+        let v = tr.vreg(r)?;
+        if hi {
+            let k16 = tr.u(16);
+            e(tr.b.shift_right_logical(u, None, v, k16))
+        } else {
+            let m = tr.u(0xFFFF);
+            e(tr.b.bitwise_and(u, None, v, m))
+        }
+    }
+
+    /// The next integer address component (A16 or 32-bit).
+    pub(super) fn take_int(&mut self, tr: &mut T, a16: bool) -> R<Word> {
+        if a16 { self.take_u16(tr) } else { self.take(tr) }
+    }
+}
+
+/// D16 store data: component `k` (of the enabled ones) is the 16-bit half
+/// `k % 2` of data VGPR `vd + k / 2`, converted for the image class (f16 to
+/// f32, zero- or sign-extended integers).
+pub(super) fn d16_component(tr: &mut T, vd: u32, k: u32, class: NumClass) -> R<Word> {
+    let u = tr.t.u32;
+    let raw = tr.store_vreg(vd + k / 2)?;
+    let hi = k % 2 == 1;
+    Ok(match class {
+        NumClass::Float => crate::translate::alu::half_to_f(tr, raw, hi)?,
+        NumClass::Uint => {
+            if hi {
+                let k16 = tr.u(16);
+                e(tr.b.shift_right_logical(u, None, raw, k16))?
+            } else {
+                let m = tr.u(0xFFFF);
+                e(tr.b.bitwise_and(u, None, raw, m))?
+            }
+        }
+        NumClass::Sint => {
+            let i = tr.to_i(raw)?;
+            let off = tr.u(if hi { 16 } else { 0 });
+            let w16 = tr.u(16);
+            e(tr.b.bit_field_s_extract(tr.t.i32, None, i, off, w16))?
+        }
+    })
+}
+
+/// Integer coordinates (instruction layout) adapted to the host image type:
+/// 1D images are 2D on the host (y = 0); array layers are dropped or added.
+pub(super) fn int_coord(tr: &mut T, idim: ImageDim, rdim: ImageDim, cs: Vec<Word>) -> R<Word> {
+    let mut xy: Vec<Word> = Vec::new();
+    let n_space = match idim {
+        ImageDim::D1 | ImageDim::D1Array => 1,
+        ImageDim::D3 | ImageDim::Cube => 3,
+        _ => 2,
+    };
+    for c in cs.iter().take(n_space) {
+        xy.push(*c);
+    }
+    let layer = if idim == ImageDim::Cube && rdim == ImageDim::D2Array {
+        // gfx10 integer cube addressing already supplies face_id = slice * 6 + face.
+        cs.get(2).copied()
+    } else if is_array(idim) { cs.get(n_space).copied() } else { None };
+    if matches!(rdim, ImageDim::D1 | ImageDim::D1Array | ImageDim::D2 | ImageDim::D2Array | ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
+        while xy.len() < 2 {
+            xy.push(tr.i(0));
+        }
+        xy.truncate(2);
+    }
+    // A 3D resource addressed by a 1D or 2D instruction (a 2D-array one in a
+    // learned spec of cs 0xe890e8e2b31bf06f): its slice is the depth, else 0.
+    if rdim == ImageDim::D3 && xy.len() < 3 {
+        if let Some(l) = layer.filter(|_| xy.len() == 2) {
+            xy.push(l);
+        }
+        while xy.len() < 3 {
+            xy.push(tr.i(0));
+        }
+    }
+    if is_array(rdim) {
+        let l = match layer {
+            Some(l) => l,
+            None => tr.i(0),
+        };
+        xy.push(l);
+    }
+    let cty = match xy.len() {
+        1 => tr.t.i32,
+        2 => tr.t.v2i,
+        3 => tr.t.v3i,
+        _ => tr.t.v4i,
+    };
+    if xy.len() == 1 { Ok(xy[0]) } else { e(tr.b.composite_construct(cty, None, xy)) }
+}
+
+/// Sample 0 of a multisampled image at the texel normalized coordinates
+/// (u, v[, layer]) fall in (clamped to the image), for sampling
+/// instructions on multisampled resources.
+pub(super) fn ms_fetch(tr: &mut T, image: Word, coord: Word, arrayed: bool, res_ty: Word) -> R<Word> {
+    let (f, i) = (tr.t.f32, tr.t.i32);
+    let sty = if arrayed { tr.t.v3i } else { tr.t.v2i };
+    let (zero, one) = (tr.i(0), tr.i(1));
+    // (Declared single-sampled, `mod.rs`: level 0 stands for sample 0.)
+    let size = e(tr.b.image_query_size_lod(sty, None, image, zero))?;
+    let mut parts = Vec::new();
+    for k in 0..2 {
+        let n = e(tr.b.composite_extract(i, None, size, [k]))?;
+        let nf = e(tr.b.convert_s_to_f(f, None, n))?;
+        let c = e(tr.b.composite_extract(f, None, coord, [k]))?;
+        let s = e(tr.b.f_mul(f, None, c, nf))?;
+        let fl = tr.glsl1(f, GLOp::Floor, s)?;
+        let v = e(tr.b.convert_f_to_s(i, None, fl))?;
+        let hi = e(tr.b.i_sub(i, None, n, one))?;
+        parts.push(tr.glsl3(i, GLOp::SClamp, v, zero, hi)?);
+    }
+    if arrayed {
+        let c = e(tr.b.composite_extract(f, None, coord, [2]))?;
+        let r = tr.glsl1(f, GLOp::RoundEven, c)?;
+        parts.push(e(tr.b.convert_f_to_s(i, None, r))?);
+    }
+    let ic = e(tr.b.composite_construct(sty, None, parts))?;
+    e(tr.b.image_fetch(res_ty, None, image, ic, Some(ImageOperands::LOD), [Operand::IdRef(zero)]))
+}
+
+/// Cube coordinates (s+1.5, t+1.5, face) -> direction vector.
+pub(super) fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
+    let f = tr.t.f32;
+    let bt = tr.t.bool_;
+    let k15 = tr.f(1.5);
+    let two = tr.f(2.0);
+    let sc0 = e(tr.b.f_sub(f, None, s, k15))?;
+    let tc0 = e(tr.b.f_sub(f, None, t, k15))?;
+    let sc = e(tr.b.f_mul(f, None, sc0, two))?;
+    let tc = e(tr.b.f_mul(f, None, tc0, two))?;
+    let one = tr.f(1.0);
+    let m1 = tr.f(-1.0);
+    let nsc = e(tr.b.f_negate(f, None, sc))?;
+    let ntc = e(tr.b.f_negate(f, None, tc))?;
+    let fr = tr.glsl1(f, GLOp::RoundEven, face)?;
+    // face: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z
+    let faces = [[one, ntc, nsc], [m1, ntc, sc], [sc, one, tc], [sc, m1, ntc], [sc, ntc, one], [nsc, ntc, m1]];
+    let mut out = Vec::new();
+    for c in 0..3 {
+        let mut v = faces[5][c];
+        for k in (0..5).rev() {
+            let kf = tr.f(k as f32);
+            let is = e(tr.b.f_ord_equal(bt, None, fr, kf))?;
+            v = e(tr.b.select(f, None, is, faces[k][c], v))?;
+        }
+        out.push(v);
+    }
+    e(tr.b.composite_construct(tr.t.v3f, None, out))
+}
+
+pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
+    if ins.name().is_some_and(|n| n.starts_with("image_bvh")) {
+        return crate::translate::bvh::intersect(tr, ins);
+    }
+    // An `ImageDim::D3OrD2` resource: the 3D variable when the T#'s TYPE
+    // (word 3 bits 28-31) is 3D (10), else its 2D one.
+    if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
+        if let Some(alt) = tr.image_alts.get(&ri).copied() {
+            let main = tr.images[&ri];
+            let (u, bt) = (tr.t.u32, tr.t.bool_);
+            let w3 = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
+            let k28 = tr.u(28);
+            let ty = e(tr.b.shift_right_logical(u, None, w3, k28))?;
+            let k10 = tr.u(10);
+            let is3d = e(tr.b.i_equal(bt, None, ty, k10))?;
+            let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+            ok(tr.b.branch_conditional(is3d, then_b, else_b, []))?;
+            e(tr.b.begin_block(Some(then_b)))?;
+            image_with(tr, ins)?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(else_b)))?;
+            tr.images.insert(ri, alt);
+            let r = image_with(tr, ins);
+            tr.images.insert(ri, main);
+            r?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(merge)))?;
+            return Ok(());
+        }
+    }
+    image_with(tr, ins)
+}
+
+/// An image instruction on the variable `tr.images` holds for its resource.
+pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
+    let name = ins.name().unwrap_or("");
+    let u = tr.t.u32;
+    let f = tr.t.f32;
+    let Some(&(ri, si)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
+    let (var, img_ty, rdim, class, storage, depth, mips) = {
+        let ir = &tr.images[&ri];
+        (ir.var, ir.img_ty, ir.dim, ir.class, ir.storage, ir.depth, ir.mips)
+    };
+    if matches!(name, "image_load" | "image_load_mip") && matches!(rdim, ImageDim::Cube | ImageDim::CubeArray) {
+        // OpImageFetch cannot take Dim Cube, even for float results. Keep the cube variable
+        // for sampling, and read exactly the same texels through a 2D-array alias. No filtering,
+        // float conversion of data or change to LOD, swizzle, class or base array/mip range.
+        if storage || tr.image_tables.contains_key(&ri) {
+            return Err(format!("{:#x}: cube texel load through a storage image/table is unsupported", ins.pc));
+        }
+        let main = tr.images[&ri];
+        let faces = match tr.cube_faces.get(&ri).copied() {
+            Some(v) => v,
+            None => {
+                let sampled = match class { NumClass::Float => tr.t.f32, NumClass::Sint => tr.t.i32, NumClass::Uint => tr.t.u32 };
+                let ty = tr.b.type_image(sampled, spirv::Dim::Dim2D, 0, 1, 0, 1, spirv::ImageFormat::Unknown, None);
+                let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, ty);
+                let v = tr.global_var(pt, StorageClass::UniformConstant);
+                let b = tr.alloc_binding(crate::translate::BindingKind::CubeFaces(ri));
+                tr.decorate_binding(v, b);
+                let faces = crate::translate::ImageRes { var: v, img_ty: ty, dim: ImageDim::D2Array, class, storage: false, depth, mips: false };
+                tr.cube_faces.insert(ri, faces);
+                faces
+            }
+        };
+        tr.images.insert(ri, faces);
+        let result = image_with(tr, ins);
+        tr.images.insert(ri, main);
+        return result;
+    }
+    // 16-bit addresses (A16) and data (D16): loads, stores, samples and gathers.
+    let (a16, d16) = (ins.mimg_a16(), ins.mimg_d16());
+    let packed_ok = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip" | "image_get_lod") || name.starts_with("image_sample") || name.starts_with("image_gather4");
+    if (a16 || d16) && !packed_ok {
+        tr.warn(format!("{:#x}: {name} with a16/d16 unsupported", ins.pc));
+        return Ok(());
+    }
+    let idim = inst_dim(ins.mimg_dim());
+    if ins.mimg_tfe_lwe() != 0 {
+        tr.warn(format!("{:#x}: {name} with tfe/lwe {} (residency status not written)", ins.pc, ins.mimg_tfe_lwe()));
+    }
+    let vd = ins.vdst() as u32;
+    let dmask = ins.mimg_dmask();
+    let res_ty = match class {
+        NumClass::Float => tr.t.v4f,
+        NumClass::Sint => tr.t.v4i,
+        NumClass::Uint => tr.t.v4u,
+    };
+    let comp_ty = match class {
+        NumClass::Float => f,
+        NumClass::Sint => tr.t.i32,
+        NumClass::Uint => u,
+    };
+    let table = tr.image_tables.get(&ri).copied();
+    let image = match table {
+        Some(pc) => {
+            // The T# came from a table at a run-time offset: index the array
+            // of its entries (32 bytes each), per invocation.
+            let idx = table_index(tr, ins, ri, pc)?;
+            let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+            let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
+            tr.b.decorate(p, Decoration::NonUniform, []);
+            let img = e(tr.b.load(img_ty, None, p, None, []))?;
+            tr.b.decorate(img, Decoration::NonUniform, []);
+            img
+        }
+        // A storage image bound per mip level: the first view (the T#'s
+        // base level); image_store_mip and image_load_mip select their own.
+        None if mips => {
+            let z = tr.u(0);
+            let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+            let p = e(tr.b.access_chain(pt, None, var, [z]))?;
+            e(tr.b.load(img_ty, None, p, None, []))?
+        }
+        None => e(tr.b.load(img_ty, None, var, None, []))?,
+    };
+    // Writes dmask-selected components of a vec4 result to consecutive VGPRs.
+    // Gathers return four texels (four VGPRs) of the component dmask selects.
+    let out_mask = if name.starts_with("image_gather4") { 0xF } else { dmask };
+    let write_result = |tr: &mut T, res: Word| -> R<()> {
+        if d16 {
+            // D16: the enabled components as 16-bit halves, two per VGPR (low half first):
+            // floats converted to f16, integers their low 16 bits.
+            let mut halves = Vec::new();
+            for c in 0..4 {
+                if out_mask & (1 << c) == 0 {
+                    continue;
+                }
+                let x = e(tr.b.composite_extract(comp_ty, None, res, [c]))?;
+                let h = match class {
+                    NumClass::Float => crate::translate::alu::f_to_half_sat(tr, x)?,
+                    _ => {
+                        let xu = tr.to_u(x)?;
+                        let m = tr.u(0xFFFF);
+                        e(tr.b.bitwise_and(u, None, xu, m))?
+                    }
+                };
+                halves.push(h);
+            }
+            for (k, pair) in halves.chunks(2).enumerate() {
+                let v = if pair.len() == 2 {
+                    let k16 = tr.u(16);
+                    let hi = e(tr.b.shift_left_logical(u, None, pair[1], k16))?;
+                    e(tr.b.bitwise_or(u, None, pair[0], hi))?
+                } else {
+                    pair[0]
+                };
+                tr.set_vreg(vd + k as u32, v)?;
+            }
+            return Ok(());
+        }
+        let mut k = 0;
+        for c in 0..4 {
+            if out_mask & (1 << c) != 0 {
+                let x = e(tr.b.composite_extract(comp_ty, None, res, [c]))?;
+                let xu = tr.to_u(x)?;
+                tr.set_vreg(vd + k, xu)?;
+                k += 1;
+            }
+        }
+        Ok(())
+    };
+    let mut ad = Addr { ins, next: 0 };
+    match name {
+        "image_load" | "image_load_mip" => {
+            let mut cs = Vec::new();
+            for _ in 0..coord_count(idim) {
+                let v = ad.take_int(tr, a16)?;
+                cs.push(tr.to_i(v)?);
+            }
+            let coord = int_coord(tr, idim, rdim, cs)?;
+            let res = if storage {
+                // image_load_mip reads the level its operand selects.
+                let img = if mips && name == "image_load_mip" {
+                    let lod = ad.take_int(tr, a16)?;
+                    mip_view(tr, var, img_ty, lod)?
+                } else {
+                    image
+                };
+                if tr.image64.contains(&ri) {
+                    // An image declared R64 for its 64-bit atomics (`image_atomic64_res`): the
+                    // texel read as one 64-bit value, its low and high dwords the first two
+                    // components (as the console returns a 64-bit texel).
+                    let w64 = tr.b.type_int(64, (class == NumClass::Sint) as u32);
+                    let v4w = tr.b.type_vector(w64, 4);
+                    let u64t = tr.b.type_int(64, 0);
+                    let t = e(tr.b.image_read(v4w, None, img, coord, None, []))?;
+                    let x = e(tr.b.composite_extract(w64, None, t, [0]))?;
+                    let x = if class == NumClass::Sint { e(tr.b.bitcast(u64t, None, x))? } else { x };
+                    let lo = e(tr.b.u_convert(u, None, x))?;
+                    let k32 = tr.b.constant_bit64(u64t, 32);
+                    let h = e(tr.b.shift_right_logical(u64t, None, x, k32))?;
+                    let hi = e(tr.b.u_convert(u, None, h))?;
+                    let z = tr.u(0);
+                    let mut cs = Vec::new();
+                    for v in [lo, hi, z, z] {
+                        cs.push(if class == NumClass::Sint { e(tr.b.bitcast(comp_ty, None, v))? } else { v });
+                    }
+                    e(tr.b.composite_construct(res_ty, None, cs))?
+                } else {
+                    e(tr.b.image_read(res_ty, None, img, coord, None, []))?
+                }
+            } else if matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
+                // (Single-sampled on the host: level 0 for sample 0.)
+                let l = tr.i(0);
+                e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::LOD), [Operand::IdRef(l)]))?
+            } else {
+                let lod = if name == "image_load_mip" {
+                    let v = ad.take_int(tr, a16)?;
+                    tr.to_i(v)?
+                } else {
+                    tr.i(0)
+                };
+                e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::LOD), [Operand::IdRef(lod)]))?
+            };
+            if d16 {
+                // Enabled components packed as 16-bit halves, two per VGPR.
+                let mut halves = Vec::new();
+                for c in 0..4 {
+                    if dmask & (1 << c) == 0 {
+                        continue;
+                    }
+                    let x = e(tr.b.composite_extract(comp_ty, None, res, [c]))?;
+                    let h = match class {
+                        NumClass::Float => crate::translate::alu::f_to_half_sat(tr, x)?,
+                        _ => {
+                            let xu = tr.to_u(x)?;
+                            let m = tr.u(0xFFFF);
+                            e(tr.b.bitwise_and(u, None, xu, m))?
+                        }
+                    };
+                    halves.push(h);
+                }
+                for (k, pair) in halves.chunks(2).enumerate() {
+                    let v = if pair.len() == 2 {
+                        let k16 = tr.u(16);
+                        let hi = e(tr.b.shift_left_logical(u, None, pair[1], k16))?;
+                        e(tr.b.bitwise_or(u, None, pair[0], hi))?
+                    } else {
+                        pair[0]
+                    };
+                    tr.set_vreg(vd + k as u32, v)?;
+                }
+                return Ok(());
+            }
+            write_result(tr, res)
+        }
+        "image_store" | "image_store_mip" => {
+            if !storage {
+                return Err(format!("{:#x}: image_store to a non-storage image", ins.pc));
+            }
+            let mut cs = Vec::new();
+            for _ in 0..coord_count(idim) {
+                let v = ad.take_int(tr, a16)?;
+                cs.push(tr.to_i(v)?);
+            }
+            // image_store_mip writes the level its operand selects, counted
+            // from the T#'s base level; past its last level nothing is
+            // written.
+            let mut target = image;
+            let mut in_range = None;
+            if name == "image_store_mip" {
+                let lod = ad.take_int(tr, a16)?;
+                if mips {
+                    target = mip_view(tr, var, img_ty, lod)?;
+                    in_range = Some(mip_in_range(tr, ins, lod)?);
+                } else {
+                    tr.warn(format!("{:#x}: image_store_mip writes the bound mip level", ins.pc));
+                }
+            }
+            let coord = int_coord(tr, idim, rdim, cs)?;
+            let mut comps = Vec::new();
+            let mut k = 0;
+            for c in 0..4 {
+                if d16 {
+                    let v = if dmask & (1 << c) != 0 {
+                        let x = d16_component(tr, vd, k, class)?;
+                        k += 1;
+                        x
+                    } else {
+                        match class {
+                            NumClass::Float => tr.f(0.0),
+                            NumClass::Sint => tr.i(0),
+                            NumClass::Uint => tr.u(0),
+                        }
+                    };
+                    comps.push(v);
+                    continue;
+                }
+                let v = if dmask & (1 << c) != 0 {
+                    let x = tr.store_vreg(vd + k)?;
+                    k += 1;
+                    x
+                } else {
+                    tr.u(0)
+                };
+                comps.push(match class {
+                    NumClass::Float => tr.to_f(v)?,
+                    NumClass::Sint => tr.to_i(v)?,
+                    NumClass::Uint => v,
+                });
+            }
+            let texel = if tr.image64.contains(&ri) {
+                // (R64, `image_load`: the first two dwords the texel's low and high halves.)
+                let w64 = tr.b.type_int(64, (class == NumClass::Sint) as u32);
+                let v4w = tr.b.type_vector(w64, 4);
+                let u64t = tr.b.type_int(64, 0);
+                let lo = tr.to_u(comps[0])?;
+                let hi = tr.to_u(comps[1])?;
+                let l = e(tr.b.u_convert(u64t, None, lo))?;
+                let h = e(tr.b.u_convert(u64t, None, hi))?;
+                let k32 = tr.b.constant_bit64(u64t, 32);
+                let h = e(tr.b.shift_left_logical(u64t, None, h, k32))?;
+                let x = e(tr.b.bitwise_or(u64t, None, l, h))?;
+                let x = if class == NumClass::Sint { e(tr.b.bitcast(w64, None, x))? } else { x };
+                let z = tr.b.constant_bit64(w64, 0);
+                e(tr.b.composite_construct(v4w, None, [x, z, z, z]))?
+            } else {
+                e(tr.b.composite_construct(res_ty, None, comps))?
+            };
+            let mut act = tr.active()?;
+            if let Some(k) = in_range {
+                act = e(tr.b.logical_and(tr.t.bool_, None, act, k))?;
+            }
+            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))
+        }
+        "image_get_resinfo" => {
+            // [width, height, depth or layers, levels]
+            let lodv = ad.take(tr)?;
+            let lod = tr.to_i(lodv)?;
+            let (n, sty) = match rdim {
+                ImageDim::D1 | ImageDim::D2 | ImageDim::Cube | ImageDim::D2Msaa => (2, tr.t.v2i),
+                // Cube arrays report (w, h, layers) where layers count cubes.
+                _ => (3, tr.t.v3i),
+            };
+            let ms = matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray);
+            // (Multisampled resources are single-sampled host images: their level 0.)
+            let size = if storage {
+                e(tr.b.image_query_size(sty, None, image))?
+            } else {
+                let lod = if ms { tr.i(0) } else { lod };
+                e(tr.b.image_query_size_lod(sty, None, image, lod))?
+            };
+            let levels = if storage || ms { tr.i(1) } else { e(tr.b.image_query_levels(tr.t.i32, None, image))? };
+            // 1D images are 2D on the host: 1D arrays report (width, layers).
+            let order: [u32; 3] = if rdim == ImageDim::D1Array { [0, 2, 1] } else { [0, 1, 2] };
+            let mut vals = Vec::new();
+            for (pos, c) in order.into_iter().enumerate() {
+                let one_d = matches!(rdim, ImageDim::D1) && pos == 1;
+                if c < n && !one_d {
+                    vals.push(e(tr.b.composite_extract(tr.t.i32, None, size, [c]))?);
+                } else {
+                    vals.push(tr.i(1));
+                }
+            }
+            vals.push(levels);
+            let mut k = 0;
+            for (c, v) in vals.iter().enumerate() {
+                if dmask & (1 << c) != 0 {
+                    let x = tr.to_u(*v)?;
+                    tr.set_vreg(vd + k, x)?;
+                    k += 1;
+                }
+            }
+            Ok(())
+        }
+        n if n.starts_with("image_sample") || n.starts_with("image_gather4") || n == "image_get_lod" => sample(tr, ins, name, image, img_ty, si, idim, rdim, depth, res_ty, &write_result),
+        n if n.starts_with("image_atomic_") => {
+            // Data in vdata (cmpswap: the new value, then the compare value); with GLC the texel's
+            // value before the operation comes back in vdata. Through a texel pointer on the
+            // storage image, declared R32 (`atomic_res` in `translate`).
+            let op = &n["image_atomic_".len()..];
+            // RDNA_SKIP_ATOMIC64=1: 64-bit image atomics (dmask 0x3) left out (diagnosis).
+            if ins.mimg_dmask() == 3 && std::env::var("RDNA_SKIP_ATOMIC64").is_ok_and(|v| v == "1") {
+                return Ok(());
+            }
+            if !storage {
+                return Err(format!("{:#x}: {name} on a non-storage image", ins.pc));
+            }
+            let mut cs = Vec::new();
+            for _ in 0..coord_count(idim) {
+                let v = ad.take_int(tr, a16)?;
+                cs.push(tr.to_i(v)?);
+            }
+            let coord = int_coord(tr, idim, rdim, cs)?;
+            let ptr_img = if mips {
+                let z = tr.u(0);
+                let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+                e(tr.b.access_chain(pt, None, var, [z]))?
+            } else {
+                var
+            };
+            let v_raw = tr.vreg(vd)?;
+            let c_raw = if matches!(op, "cmpswap" | "fcmpswap") { Some(tr.vreg(vd + 1)?) } else { None };
+            let glc = ins.glc();
+            let act = tr.active()?;
+            let act = not_helper(tr, act)?;
+            let op = op.to_string();
+            let name = name.to_string();
+            // A 64-bit atomic on an image declared R64 (`image_atomic64_res`): the value from
+            // two VGPRs (cmpswap: the new value, then the compare value, two each), the old
+            // value back in two.
+            if tr.image64.contains(&ri) && crate::translate::is_image_atomic64(ins) {
+                let signed = class == NumClass::Sint;
+                let ty = tr.b.type_int(64, signed as u32);
+                let u64t = tr.b.type_int(64, 0);
+                let v_hi = tr.vreg(vd + 1)?;
+                let c_raw = if matches!(op.as_str(), "cmpswap") { Some((tr.vreg(vd + 2)?, tr.vreg(vd + 3)?)) } else { None };
+                return tr.guarded(act, &mut |tr| {
+                    let join = |tr: &mut T, lo: Word, hi: Word| -> R<Word> {
+                        let l = e(tr.b.u_convert(u64t, None, lo))?;
+                        let h = e(tr.b.u_convert(u64t, None, hi))?;
+                        let k32 = tr.u(32);
+                        let h = e(tr.b.shift_left_logical(u64t, None, h, k32))?;
+                        let w = e(tr.b.bitwise_or(u64t, None, l, h))?;
+                        if signed { e(tr.b.bitcast(ty, None, w)) } else { Ok(w) }
+                    };
+                    let pt = tr.b.type_pointer(None, StorageClass::Image, ty);
+                    let zero = tr.u(0);
+                    let p = e(tr.b.image_texel_pointer(pt, None, ptr_img, coord, zero))?;
+                    let v = join(tr, v_raw, v_hi)?;
+                    let c = match c_raw {
+                        Some((lo, hi)) => Some(join(tr, lo, hi)?),
+                        None => None,
+                    };
+                    match atomic_op_ty(tr, ty, &op, p, spirv::Scope::Device, v, c)? {
+                        Some(old) if glc => {
+                            let w = if signed { e(tr.b.bitcast(u64t, None, old))? } else { old };
+                            let lo = e(tr.b.u_convert(u, None, w))?;
+                            let k32 = tr.u(32);
+                            let h = e(tr.b.shift_right_logical(u64t, None, w, k32))?;
+                            let hi = e(tr.b.u_convert(u, None, h))?;
+                            tr.set_vreg_raw(vd, lo)?;
+                            tr.set_vreg_raw(vd + 1, hi)?;
+                        }
+                        Some(_) => {}
+                        None => tr.warn(format!("{:#x}: unsupported 64-bit {name}", ins.pc)),
+                    }
+                    Ok(())
+                });
+            }
+            tr.guarded(act, &mut |tr| {
+                let pt = tr.b.type_pointer(None, StorageClass::Image, comp_ty);
+                let zero = tr.u(0);
+                let p = e(tr.b.image_texel_pointer(pt, None, ptr_img, coord, zero))?;
+                let old = match class {
+                    NumClass::Uint => match atomic_op(tr, &op, p, spirv::Scope::Device, v_raw, c_raw)? {
+                        Some(o) => Some(o),
+                        None => atomic_emulated(tr, &op, p, v_raw)?,
+                    },
+                    NumClass::Sint => {
+                        let i = tr.t.i32;
+                        let v = e(tr.b.bitcast(i, None, v_raw))?;
+                        let c = match c_raw {
+                            Some(c) => Some(e(tr.b.bitcast(i, None, c))?),
+                            None => None,
+                        };
+                        match atomic_op_ty(tr, i, &op, p, spirv::Scope::Device, v, c)? {
+                            Some(o) => Some(e(tr.b.bitcast(u, None, o))?),
+                            None => None,
+                        }
+                    }
+                    // Float texels: exchange only (core SPIR-V on a float pointer).
+                    NumClass::Float if op == "swap" => {
+                        let scope = tr.u(spirv::Scope::Device as u32);
+                        let sem = tr.u(0);
+                        let v = e(tr.b.bitcast(f, None, v_raw))?;
+                        let o = e(tr.b.atomic_exchange(f, None, p, scope, sem, v))?;
+                        Some(e(tr.b.bitcast(u, None, o))?)
+                    }
+                    NumClass::Float => None,
+                };
+                match old {
+                    Some(old) if glc => tr.set_vreg_raw(vd, old)?,
+                    Some(_) => {}
+                    None => tr.warn(format!("{:#x}: unsupported {name} on a {class:?} image", ins.pc)),
+                }
+                Ok(())
+            })
+        }
+        _ => {
+            tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
+            Ok(())
+        }
+    }
+}
+
+/// View `lod` (clamped to the views bound) of a storage image bound as one
+/// view per mip level (`BindingKind::StorageImageMips`), per invocation.
+pub(super) fn mip_view(tr: &mut T, var: Word, img_ty: Word, lod: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let max = tr.u(crate::translate::MIP_VIEWS - 1);
+    let idx = tr.glsl2(u, GLOp::UMin, lod, max)?;
+    tr.b.decorate(idx, Decoration::NonUniform, []);
+    let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+    let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
+    tr.b.decorate(p, Decoration::NonUniform, []);
+    let img = e(tr.b.load(img_ty, None, p, None, []))?;
+    tr.b.decorate(img, Decoration::NonUniform, []);
+    Ok(img)
+}
+
+/// Whether mip `lod` (from BASE_LEVEL) of an image instruction's T# is at
+/// most its LAST_LEVEL (T# dword 3 bits 12..15 and 16..19).
+pub(super) fn mip_in_range(tr: &mut T, ins: &Inst, lod: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let w3 = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
+    let (k12, k16, k4) = (tr.u(12), tr.u(16), tr.u(4));
+    let base = e(tr.b.bit_field_u_extract(u, None, w3, k12, k4))?;
+    let last = e(tr.b.bit_field_u_extract(u, None, w3, k16, k4))?;
+    // Clamped first: base + lod must not wrap.
+    let l = tr.glsl2(u, GLOp::UMin, lod, k16)?;
+    let level = e(tr.b.i_add(u, None, base, l))?;
+    e(tr.b.u_less_than_equal(tr.t.bool_, None, level, last))
+}
+
+/// Index of the image table entry the T# of table load `pc` selects (per
+/// invocation; clamped to the bound entries).
+pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> {
+    let u = tr.t.u32;
+    let layout = tr.plan.resources[r].layout;
+    let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let off = e(tr.b.load(u, None, ov, None, []))?;
+    let off = if layout.add != 0 {
+        let k = tr.u(layout.add as u32);
+        e(tr.b.i_add(u, None, off, k))?
+    } else {
+        off
+    };
+    let idx = if layout.stride.is_power_of_two() {
+        let k = tr.u(layout.stride.trailing_zeros());
+        e(tr.b.shift_right_logical(u, None, off, k))?
+    } else {
+        let k = tr.u(layout.stride);
+        e(tr.b.u_div(u, None, off, k))?
+    };
+    let max = tr.u(crate::translate::IMAGE_TABLE_LEN - 1);
+    let idx = tr.glsl2(u, GLOp::UMin, idx, max)?;
+    tr.b.decorate(idx, Decoration::NonUniform, []);
+    Ok(idx)
+}

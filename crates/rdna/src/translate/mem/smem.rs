@@ -1,0 +1,169 @@
+//! Scalar memory loads (SMEM).
+
+use super::*;
+
+pub(super) fn smem_dwords(name: &str) -> u32 {
+    for (suf, n) in [("x16", 16), ("x8", 8), ("x4", 4), ("x2", 2)] {
+        if name.ends_with(suf) {
+            return n;
+        }
+    }
+    1
+}
+
+pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
+    // (glc loads: coherent across workgroups, `T::volatile_loads`.)
+    tr.volatile_loads = ins.glc();
+    let r = smem_inner(tr, ins);
+    tr.volatile_loads = false;
+    r
+}
+
+pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
+    let name = ins.name().unwrap_or("");
+    let u = tr.t.u32;
+    let d = ins.sdst() as u32;
+    // Dynamic-offset s_load from a known base: read through its binding
+    // (same path as s_buffer_load).
+    let dynamic_load = name.starts_with("s_load_dword") && !tr.plan.inst_load.contains_key(&ins.pc) && tr.plan.inst_res.contains_key(&ins.pc);
+    if name.starts_with("s_load_dword") && !dynamic_load {
+        let n = smem_dwords(name);
+        let Some(&k) = tr.plan.inst_load.get(&ins.pc) else {
+            // (An address only known when the program runs: read through the guest page table,
+            // `Output::guest_reads`.)
+            return gpu_smem(tr, ins, d, n);
+        };
+        if k < 64 && tr.spec.gpu_loads & (1u64 << k) != 0 {
+            return gpu_smem(tr, ins, d, n);
+        }
+        let base = tr.load_offsets[k];
+        for j in 0..n {
+            let v = tr.sgpr_data(base + j)?;
+            tr.set_sreg(d + j, v)?;
+        }
+        return Ok(());
+    }
+    if name.starts_with("s_buffer_load_dword") || dynamic_load {
+        let n = smem_dwords(name);
+        let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else {
+            // (A V# only known when the program runs: `gpu_sbuf`.)
+            return gpu_sbuf(tr, ins, d, n);
+        };
+        let var = tr.buffers[&r];
+        let mut off = tr.u(ins.smem_offset() as u32);
+        let mut dynamic = None;
+        if ins.smem_soffset() != crate::OP_NULL {
+            let so = tr.operand(ins, ins.smem_soffset())?;
+            dynamic = Some(so);
+            off = e(tr.b.i_add(u, None, off, so))?;
+        }
+        if let Some(&v) = tr.table_offsets.get(&ins.pc) {
+            // The table entry this load reads (an image table's index): the
+            // offset into a V#'s range, or for a T#-sized s_load the offset
+            // register alone (its table starts at the immediate offset).
+            let pointer_table = tr.plan.table_loads.get(&ins.pc).is_some_and(|d| d.len() == 2);
+            let x = match (pointer_table, dynamic) {
+                (true, Some(so)) => so,
+                _ => off,
+            };
+            ok(tr.b.store(v, x, None, []))?;
+        }
+        let km = tr.u(!3);
+        let off = e(tr.b.bitwise_and(u, None, off, km))?;
+        if gpu_resolved(tr, r) {
+            // The V# in the base SGPRs, as the instruction reads it.
+            let v = rt_vsharp(tr, r, ins.smem_sbase() as u32)?;
+            check_rt_base(tr, v)?;
+            let ut = tr.t.u32;
+            for j in 0..n {
+                let kb = tr.u(4 * j);
+                let o = e(tr.b.i_add(u, None, off, kb))?;
+                let o = e(tr.b.i_add(u, None, o, v.bias))?;
+                let (p, inr) = rt_ref(tr, v, o, ut, 4)?;
+                let (ma, ops) = aligned(4);
+                let x = e(tr.b.load(u, None, p, ma, ops))?;
+                let z = tr.u(0);
+                let x = e(tr.b.select(u, None, inr, x, z))?;
+                tr.set_sreg(d + j, x)?;
+            }
+            return Ok(());
+        }
+        let bias = tr.res_info(r, 0)?;
+        // Out-of-range dwords read 0: checked here, or by the device past the
+        // binding's range (`Spec::hw_bounds`, a buffer only scalar loads
+        // read: the runtime binds it to end where these checks would,
+        // `Output::unchecked_res`).
+        let unchecked = tr.spec.hw_bounds && r < 64 && tr.scalar_only & (1u64 << r) != 0;
+        if unchecked {
+            tr.unchecked_res |= 1u64 << r;
+        }
+        let size = if unchecked { None } else { Some(tr.res_info(r, 2)?) };
+        let addr = e(tr.b.i_add(u, None, off, bias))?;
+        let two = tr.u(2);
+        let idx0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
+        for j in 0..n {
+            let kj = tr.u(j);
+            let idx = e(tr.b.i_add(u, None, idx0, kj))?;
+            let v = load_dword(tr, var, idx)?;
+            let v = match size {
+                Some(size) => {
+                    let kb = tr.u(4 * j);
+                    let o = e(tr.b.i_add(u, None, off, kb))?;
+                    let inr = e(tr.b.u_less_than(tr.t.bool_, None, o, size))?;
+                    let z = tr.u(0);
+                    e(tr.b.select(u, None, inr, v, z))?
+                }
+                None => v,
+            };
+            tr.set_sreg(d + j, v)?;
+        }
+        return Ok(());
+    }
+    match name {
+        "s_dcache_inv" | "s_gl1_inv" | "s_dcache_wb" | "s_dcache_discard" | "s_dcache_discard_x2" | "s_atc_probe" | "s_atc_probe_buffer" => {}
+        "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => {
+            let z = tr.u(0);
+            let clock = if name == "s_memrealtime" { real_time(tr)? } else { None };
+            let [lo, hi] = clock.unwrap_or([z, z]);
+            tr.set_sreg(d, lo)?;
+            if name != "s_get_waveid_in_workgroup" {
+                tr.set_sreg(d + 1, hi)?;
+            }
+        }
+        _ => tr.warn(format!("{:#x}: unsupported {name}", ins.pc)),
+    }
+    Ok(())
+}
+
+/// The device's clock now in the console's 100 MHz ticks (low, high), one value for the wave's
+/// lanes; None without a device clock (`crate::translate::shader_clock_div`), or where a wave is several
+/// subgroups in lockstep, whose halves would read different times and part at a branch on it.
+/// Titles wait on it: Ratchet & Clank holds its graphics queue until a time the CPU chose.
+pub(super) fn real_time(tr: &mut T) -> R<Option<[Word; 2]>> {
+    let div = crate::translate::shader_clock_div();
+    let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+    if div == 0 || tr.lockstep && threads > if tr.spec.wave_sg64 { 64 } else { 32 } {
+        return Ok(None);
+    }
+    tr.b.capability(spirv::Capability::ShaderClockKHR);
+    tr.b.capability(spirv::Capability::GroupNonUniformBallot);
+    tr.b.extension("SPV_KHR_shader_clock");
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let device = tr.u(spirv::Scope::Device as u32);
+    let mut t = e(tr.b.read_clock_khr(u64t, None, device))?;
+    if div > 1 {
+        let k = tr.u64c(div as u64);
+        t = e(tr.b.u_div(u64t, None, t, k))?;
+    }
+    let w = e(tr.b.bitcast(tr.t.v2u, None, t))?;
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    let mut out = [0; 2];
+    for (k, o) in out.iter_mut().enumerate() {
+        let x = e(tr.b.composite_extract(u, None, w, [k as u32]))?;
+        *o = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, x))?;
+    }
+    Ok(Some(out))
+}
+
+// ---------------------------------------------------------------------------
+// Attribute interpolation

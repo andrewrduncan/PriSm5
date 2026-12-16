@@ -72,6 +72,8 @@ pub mod mesh;
 mod mem;
 pub mod native;
 mod relative;
+#[cfg(test)]
+mod wellformed;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -3830,6 +3832,14 @@ pub fn sampled_images(code: &[Inst], plan: &Plan) -> (Vec<(u32, u32)>, u64) {
 }
 
 fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<Output> {
+    let out = translate_unchecked(code, plan, spec, subvotes)?;
+    // (In tests every translation is checked, whatever the test is about.)
+    #[cfg(test)]
+    wellformed::check(&out.spirv)?;
+    Ok(out)
+}
+
+fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -7306,6 +7316,30 @@ pub(crate) mod tests {
             let dw = |a: usize| u32::from_le_bytes(g.gds[a..a + 4].try_into().unwrap());
             assert_eq!(dw(at), count, "offset {offset:#x}");
             assert_eq!(dw(0x28), 0);
+        }
+    }
+
+    /// ds_ordered_count in lockstep, with one wave a workgroup and with two, waits for the wave's turn
+    /// (`mem::ds`'s ordered count): the loop is there and the module is well formed.
+    #[test]
+    fn ordered_count_waits_for_its_turn() {
+        let words = [
+            0xbefc_0380,              // s_mov_b32 m0, 0
+            0x7e02_0281,              // v_mov_b32 v1, 1
+            0xd8fe_0300, 0x0200_0001, // ds_ordered_count v2, v1 offset1:3 gds (release, done)
+            0xd834_0000, 0x0000_0201, // ds_write_b32 v1, v2 (shared memory: lockstep)
+            0xbf81_0000,              // s_endpgm
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[2].name(), Some("ds_ordered_count"));
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        for size in [[64, 1, 1], [128, 1, 1]] {
+            let mut spec = cs_spec(size);
+            spec.wave64 = true;
+            spec.cs_rsrc2 |= 1 << 15; // 128 dwords of LDS
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(!out.warnings.iter().any(|w| w.contains("approximated")), "{:?}", out.warnings);
+            assert!(wellformed::ops(&out.spirv).any(|(op, _)| op == 246), "OpLoopMerge");
         }
     }
 
