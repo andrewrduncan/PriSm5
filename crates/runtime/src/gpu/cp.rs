@@ -1180,8 +1180,15 @@ fn cpu_timestamp(a: u64) {
     TS_CPU.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The title's timestamps written (`cpu_timestamp`).
+/// The title's timestamps written (`cpu_timestamp`, COPY_DATA from a clock).
 pub static TS_CPU: AtomicU64 = AtomicU64::new(0);
+
+/// COPY_DATA from the GPU clock or a performance counter written when the command processor
+/// meets it (default; `DS_TS_COPY_NOW=0`: a CPU effect after the work before it).
+fn ts_copy_now() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TS_COPY_NOW").ok().as_deref() != Some("0"))
+}
 
 /// GPU timestamp (100 MHz, like the console's GPU clock counter).
 pub fn gpu_clock() -> u64 {
@@ -7720,6 +7727,31 @@ impl Cp {
             1 | 2 | 5 => {
                 if !valid(dst_a, 8) {
                     crate::error!("gpu[{}]: COPY_DATA to {dst_a:#x} outside guest memory", self.name);
+                    return;
+                }
+                // A copy of the GPU clock or a performance counter is a timestamp: written now,
+                // by the command processor that meets it, as RELEASE_MEM timestamps are
+                // (`cpu_timestamp`). As a CPU effect after the work before it, every one ended
+                // its batch, and the next found that batch's effects pending and became one
+                // too: STAR WARS Galactic Racer's per-pass timestamps (draw, label, wait on
+                // the label, clock copy) made one batch per pass, ~370 a frame, 75 ms frames
+                // at the logos where the GPU was busy 27 ms. `DS_TS_COPY_NOW=0` reverts.
+                if matches!(src, 4 | 9) && ts_copy_now() {
+                    let n = if wide { 8 } else { 4 };
+                    super::fe2::c4_cp_target(dst_a, n);
+                    let value = read();
+                    if wide { unsafe { wr64(dst_a, value) } } else { unsafe { wr32(dst_a, value as u32) } }
+                    if super::resident::mirror_mode() {
+                        super::resident::cp_wrote(dst_a, n);
+                    } else if super::fe2::on() {
+                        super::fe2::invalidate(dst_a, n);
+                    }
+                    super::replay::note_cp_write(dst_a, n);
+                    super::forward::written(dst_a, n);
+                    if super::smalltrack::on() {
+                        super::smalltrack::cp_write(dst_a, n, false);
+                    }
+                    TS_CPU.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
                 let (name, at) = (self.name.clone(), self.cur_packet);
