@@ -150,7 +150,9 @@ pub unsafe fn read_memory(from: u64, to: *mut c_void, len: usize) -> isize {
     {
         let local = libc::iovec { iov_base: to, iov_len: len };
         let remote = libc::iovec { iov_base: from as *mut c_void, iov_len: len };
-        unsafe { libc::syscall(libc::SYS_process_vm_readv, libc::getpid(), &local, 1, &remote, 1, 0) as isize }
+        // (The typed call: through `syscall` the flags, its sixth argument, go on the stack, where an
+        // `i32` zero leaves the upper half undefined and the kernel refuses the call at random.)
+        unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) }
     }
     #[cfg(target_os = "macos")]
     {

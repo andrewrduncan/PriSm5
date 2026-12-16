@@ -66,7 +66,7 @@ mod tests {
         let memory = crate::platform::vm::Reservation::new_at(0, 8192).unwrap();
         memory.protect(0, 4096, crate::platform::vm::READ | crate::platform::vm::WRITE).unwrap();
         let mut words = [0; 2];
-        assert!(read_words(memory.base() as u64, &mut words));
+        assert!(read_words(memory.base() as u64, &mut words), "at {:#x}: {}", memory.base() as u64, std::io::Error::last_os_error());
         assert_eq!(words, [0, 0]);
         assert!(!read_words(memory.base() as u64 + 4096, &mut words));
         assert!(!read_words(memory.base() as u64 + 4096 - 8, &mut words));
