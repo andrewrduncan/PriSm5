@@ -446,6 +446,30 @@ pub fn refusals(code: &[Inst], wave64: bool) -> Vec<(u32, u32, &'static str)> {
         .collect()
 }
 
+/// Whether the SGPR pair `m` holds lanes of EXEC only before the widening at `code[k]`: earlier
+/// in the block `s_and_b64 m, exec, x` (either order) wrote it, and neither it nor EXEC changed
+/// after. An input selected with it then takes the identity in every lane the saved EXEC has
+/// off, as with the saved EXEC itself (a subset of the lanes, such as those still to visit).
+fn within_exec(code: &[Inst], k: usize, m: u16) -> bool {
+    let starts = crate::translate::block_starts(code);
+    if m > 104 && m != OP_VCC_LO {
+        return false;
+    }
+    let mut j = k;
+    while j > 0 && !starts.contains(&code[j].pc) {
+        j -= 1;
+        let i = &code[j];
+        let w = |r: u16| crate::translate::may_write_sgpr(i, r);
+        if w(m) || w(m + 1) {
+            return i.enc == Enc::Sop2 && i.base_name() == Some("s_and_b64") && i.sdst() == m && (i.ssrc0() == OP_EXEC_LO || i.ssrc1() == OP_EXEC_LO);
+        }
+        if w(OP_EXEC_LO) || w(OP_EXEC_LO + 1) || i.base_name().is_some_and(|n| n.starts_with("v_cmpx")) {
+            return false;
+        }
+    }
+    false
+}
+
 /// The SGPR pair the instruction at `k` saves EXEC in, if it turns every lane on.
 fn widens(code: &[Inst], k: usize) -> Option<u16> {
     let i = &code[k];
@@ -500,7 +524,7 @@ fn run(code: &[Inst], starts: &std::collections::BTreeSet<u32>, k: usize, saved:
                 Enc::Vop3 if i.vop3_abs() == 0 && i.vop3_neg() == 0 => (i.src(0), i.src(1), i.src(2)),
                 _ => (0, 0, 0),
             };
-            if m == saved && x >= OP_VGPR0 {
+            if (m == saved || within_exec(code, k, m)) && x >= OP_VGPR0 {
                 if let Some(id) = const_value(i, c) {
                     let ok_ = [RedOp::Or, RedOp::And, RedOp::MaxI, RedOp::MinI].iter().any(|o| o.identity() == id);
                     if ok_ {
@@ -1042,6 +1066,30 @@ mod tests {
         w2[at] = 0x7E00_0301;
         w2[at + 1] = 0xBF80_0000;
         let code2 = crate::decode_program(&w2).unwrap();
+        assert!(find(&code2, true).is_empty());
+    }
+
+    /// A minimum over the lanes of a mask taken from EXEC before the widening (Ghost of
+    /// Yotei's light-list walk: `s_and_b64 s6, exec, s24`, the input `v_cndmask v13, -1, v11,
+    /// s6`) is a whole-wave reduction as well; with a mask not made from EXEC, no section.
+    #[test]
+    fn finds_a_wave_min_over_a_mask_within_exec() {
+        let words = [
+            0x8786187E, 0x361404FF, 0x000000FF, 0xD553000B, 0x04261708, 0xBEEA287E, 0xD501000D, 0x001A16C1, 0x261A1AFA, 0xFF01110D, 0x261A1AFA, 0xFF01120D, 0x261A1AFA, 0xFF01140D, 0x261A1AFA,
+            0xFF01180D, 0xD778100C, 0x0305830D, 0x261A190D, 0xBEFE046A, 0xD7600006, 0x00013F0D, 0xD7600007, 0x00017F0D, 0x83880706, 0x7D8A16F9, 0x06868608, 0xBF810000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[0].base_name(), Some("s_and_b64"));
+        let secs = find(&code, true);
+        assert_eq!(secs.len(), 1, "{secs:?}");
+        let s = &secs[0];
+        assert_eq!((s.op, s.dst, s.input_vgpr, code[s.result].base_name()), (RedOp::MinU, 8, 13, Some("s_min_u32")));
+        assert!(partials_dead(&code, s), "{s:?}");
+        // s6 a copy of s24 instead (lanes EXEC may have off): refused.
+        let mut w2 = words;
+        w2[0] = 0xBE86_0418;
+        let code2 = crate::decode_program(&w2).unwrap();
+        assert_eq!(code2[0].base_name(), Some("s_mov_b64"));
         assert!(find(&code2, true).is_empty());
     }
 }

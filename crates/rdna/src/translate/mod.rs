@@ -3917,6 +3917,23 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     for n in &plan.notes {
         tr.warn(n.clone());
     }
+    // Fragment programs in subgroups of 64 (`wants_wave_subgroups`): each whole-wave reduction
+    // as one subgroup reduction too. Lanes without a fragment are absent from the subgroup and
+    // read 0 there, where the hardware's lanes outside EXEC give the operation's identity: a
+    // minimum walked to its end found 0 forever (Ghost of Yotei's light lists).
+    if spec.stage == Stage::Fragment && tr.wave_sg {
+        let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s)).collect();
+        let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
+        for sec in &secs {
+            let var = tr.global_var(pt, StorageClass::Private);
+            tr.wave_red.insert(code[sec.input].pc, WaveRed::Input { op: sec.op, vgpr: sec.input_vgpr, var });
+            let scc = crate::uniform::writes_scc(&code[sec.result]);
+            tr.wave_red.insert(code[sec.result].pc, WaveRed::Result { dst: sec.dst, var, scc: scc && matches!(code[sec.result].base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32")) });
+        }
+        if !secs.is_empty() {
+            tr.warn(format!("fragment program in subgroups of 64: {} whole-wave reduction(s) as subgroup reductions", secs.len()));
+        }
+    }
     if let Some(p) = &wave_plan {
         let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
         for sec in &p.sections {
