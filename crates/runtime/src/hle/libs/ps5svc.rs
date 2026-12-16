@@ -73,6 +73,10 @@ fn cstr_or(p: *const u8) -> String {
 /// list and compares each entry's label with its own, `DEMONSSOULSGIFT1` and `...2`, the
 /// pre-order gifts; it reads nothing else of an entry.)
 const ADDCONT_ENTRY: usize = 28;
+/// An add-on the player does not have (`sceNpEntitlementAccessGetAddcontEntitlementInfo`). The
+/// value is not confirmed (the library's other errors are 0x817D00xx); titles seen only test
+/// for non-zero.
+const NP_ENTITLEMENT_ACCESS_ERROR_NO_ENTITLEMENT: i32 = 0x817D_0007u32 as i32;
 
 /// The add-on labels the title asks for (its caller's own two, 2026-11-24: the pre-order and the
 /// Digital Deluxe content), named in the scan's log line.
@@ -328,6 +332,12 @@ sysv! {
     fn sceNpRegisterStateCallbackA(cb: u64, arg: u64) -> i32 { stub_log("sceNpRegisterStateCallbackA (offline: state stays signed out)", 1); 1 }
     fn sceNpUnregisterStateCallbackA(id: i32) -> i32 { 0 }
     fn sceNpSessionSignalingInitialize(param: u64) -> i32 { stub_log("sceNpSessionSignalingInitialize (offline)", 0); 0 }
+    /// A request id for preparing signaling on a context: given, but with no peers the request
+    /// never completes (no callback follows).
+    fn sceNpSessionSignalingRequestPrepare(ctx: u32, req: *mut u32) -> i32 {
+        if !req.is_null() { *req = next_id() as u32; }
+        0
+    }
     /// libSceUserServicePlatformPrivacyWs1 export D-CzAxQL0XI (unnamed): reported OK.
     fn ds_user_service_platform_privacy(a: u64, b: u64, c: u64) -> i32 {
         stub_log("libSceUserServicePlatformPrivacyWs1 D-CzAxQL0XI (unnamed; returns 0)", 0);
@@ -362,6 +372,22 @@ sysv! {
             let what = if owned.is_empty() { "none (the add-ons line says where they were looked for)".to_string() } else { owned.join(", ") };
             crate::info!("sceNpEntitlementAccessGetAddcontEntitlementInfoList ({}, {num} asked): {n} add-on(s) reported as owned: {what}", if list.is_null() { "the count" } else { "the list" });
         }
+        0
+    }
+
+    /// One add-on by its label: the entry of the list above (28 bytes, the label first, the
+    /// download status at 0x18: 4 installed) when the player has it, else an error. Ghost of
+    /// Yotei asks this for each of its add-ons and counts any non-zero return as not owned, a
+    /// zero return with status 0 or 4 as owned.
+    fn sceNpEntitlementAccessGetAddcontEntitlementInfo(label: u32, entitlement: *const u8, info: *mut u8) -> i32 {
+        if entitlement.is_null() || info.is_null() { return 0x817D_0002u32 as i32; }
+        let want = crate::hle::cstr(entitlement).to_string();
+        if !addon_labels().iter().any(|l| *l == want) {
+            return NP_ENTITLEMENT_ACCESS_ERROR_NO_ENTITLEMENT;
+        }
+        std::ptr::write_bytes(info, 0, ADDCONT_ENTRY);
+        std::ptr::copy_nonoverlapping(want.as_ptr(), info, want.len().min(16));
+        *(info.add(0x18) as *mut u32) = 4; // installed
         0
     }
 
@@ -546,9 +572,12 @@ pub fn register(r: &mut Registry) {
     r.func_nid("libSceShare", "Sygnk9dr5WQ", "Sygnk9dr5WQ (unnamed: registers a callback)", ds_share_register_callback as *const () as u64);
     r.func_nid("libSceContentExport", "0GnN4QCgIfs", "0GnN4QCgIfs (unnamed: init with allocator callbacks)", ds_content_export_init as *const () as u64);
     reg!(r, "libSceNpManager", [sceNpRegisterStateCallbackA, sceNpUnregisterStateCallbackA]);
-    reg!(r, "libSceNpSessionSignaling", [sceNpSessionSignalingInitialize]);
+    reg!(r, "libSceNpSessionSignaling", [sceNpSessionSignalingInitialize, sceNpSessionSignalingRequestPrepare]);
     r.func_nid("libSceUserServicePlatformPrivacyWs1", "D-CzAxQL0XI", "D-CzAxQL0XI (unnamed)", ds_user_service_platform_privacy as *const () as u64);
-    reg!(r, "libSceNpEntitlementAccess", [sceNpEntitlementAccessInitialize, sceNpEntitlementAccessGetAddcontEntitlementInfoList]);
+    reg!(r, "libSceNpEntitlementAccess", [
+        sceNpEntitlementAccessInitialize, sceNpEntitlementAccessGetAddcontEntitlementInfoList,
+        sceNpEntitlementAccessGetAddcontEntitlementInfo,
+    ]);
     reg!(r, "libSceNpUniversalDataSystem", [
         sceNpUniversalDataSystemInitialize, sceNpUniversalDataSystemCreateContext, sceNpUniversalDataSystemCreateHandle,
         sceNpUniversalDataSystemRegisterContext, sceNpUniversalDataSystemDestroyHandle, sceNpUniversalDataSystemGetMemoryStat,
