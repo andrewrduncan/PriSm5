@@ -143,7 +143,6 @@ fixed! {
     _sceKernelRtldThreadAtexitDecrement => 0,
     sceKernelUtimes => 0,
     sceKernelChmod => 0,
-    _umtx_op => 0,
     // Http / Http2 / Ssl (offline: requests are never sent).
     sceHttpSetChunkedTransferEnabled => 0,
     sceHttpAbortRequest => 0,
@@ -267,7 +266,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
         scePthreadCondSignalto, _nanosleep, sceKernelDirectMemoryQuery, sceKernelInternalMemoryGetModuleSegmentInfo,
         sceKernelMlock, sceKernelDebugWriteCppExceptionInfo, _sceKernelRtldThreadAtexitIncrement,
-        _sceKernelRtldThreadAtexitDecrement, sceKernelUtimes, sceKernelChmod, _umtx_op,
+        _sceKernelRtldThreadAtexitDecrement, sceKernelUtimes, sceKernelChmod,
     ]);
     reg!(r, "libSceHttp", [sceHttpSetChunkedTransferEnabled, sceHttpAbortRequest, sceHttpUriEscape]);
     reg!(r, "libSceHttp2", [sceHttp2SendRequest, sceHttp2ReadData]);
@@ -323,6 +322,8 @@ mod tests {
     fn census_imports_resolve() {
         let mut r = crate::hle::Registry::default();
         super::register(&mut r);
+        // (_umtx_op, 04AjkP0jO9U, is the kernel's futex now: `kernel::sync`.)
+        crate::hle::kernel::sync::register(&mut r);
         for (lib, nid) in [
             ("libScePsml", "3WVD91e12ZQ"), ("libSceVoiceChat", "spdS-hedavE"), ("libkernel", "04AjkP0jO9U"), ("libSceVideoOut", "HXzjK9yI30k"),
             ("libSceOpenPsId", "DLORcroUqbc"), ("libSceMsgDialog", "Lr8ovHH9l6A"), ("libScePngDec", "WC216DD3El4"), ("libSceRudp", "rZqWV3eXgOA"),

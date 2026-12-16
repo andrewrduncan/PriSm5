@@ -901,7 +901,124 @@ sysv! {
     }
 }
 
+// ---------------------------------------------------------------------------
+// _umtx_op: FreeBSD's user mutex system call, a futex. Unity's PS5Util waits and wakes with it
+// (op WAIT with a relative timeout, op WAKE with a count); its callers spin on it if a wait
+// returns at once.
+
+/// Waiters of the umtx words that hash to a bucket: (word address, ticket, woken).
+struct UmtxBucket {
+    waiters: Mutex<Vec<(u64, u64, bool)>>,
+    cv: Condvar,
+}
+
+const UMTX_BUCKETS: usize = 64;
+static UMTX: [UmtxBucket; UMTX_BUCKETS] = [const { UmtxBucket { waiters: Mutex::new(Vec::new()), cv: Condvar::new() } }; UMTX_BUCKETS];
+static UMTX_TICKET: AtomicU64 = AtomicU64::new(1);
+
+fn umtx_bucket(addr: u64) -> &'static UmtxBucket {
+    &UMTX[((addr >> 2) as usize ^ (addr >> 12) as usize) % UMTX_BUCKETS]
+}
+
+/// The timeout of a wait: `size` 0 or a timespec's size: `ts` is a relative timespec; larger:
+/// a `struct _umtx_time {timespec timeout; u32 flags; u32 clockid}`, absolute on that clock
+/// when flags has UMTX_ABSTIME (1). Err: a malformed timespec (EINVAL).
+unsafe fn umtx_deadline(size: u64, ts: *const i64) -> Result<Option<Instant>, i32> {
+    if ts.is_null() {
+        return Ok(None);
+    }
+    let (sec, nsec) = unsafe { (*ts, *ts.add(1)) };
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(EINVAL);
+    }
+    let d = Duration::new(sec as u64, nsec as u32);
+    if size > 16 {
+        let (flags, clock) = unsafe { (*(ts.add(2) as *const u32), *(ts.add(2) as *const u32).add(1)) };
+        if flags & 1 != 0 {
+            let now = super::time::clock_value(clock as i32).ok_or(EINVAL)?;
+            return Ok(Some(Instant::now() + d.saturating_sub(now)));
+        }
+    }
+    Ok(Some(Instant::now() + d))
+}
+
+/// Sleeps while the word at `addr` (64-bit when `wide`) holds `expected`, until woken or the
+/// deadline: 0 (woken, or the word differed), or an errno.
+fn umtx_wait(addr: u64, expected: u64, wide: bool, deadline: Option<Instant>) -> i32 {
+    let b = umtx_bucket(addr);
+    let mut w = b.waiters.lock();
+    // (Read under the bucket's lock: a waker stores the word before it wakes, under that lock.)
+    let now = unsafe { if wide { *(addr as *const u64) } else { *(addr as *const u32) as u64 } };
+    if now != if wide { expected } else { expected as u32 as u64 } {
+        return 0;
+    }
+    let ticket = UMTX_TICKET.fetch_add(1, Ordering::Relaxed);
+    w.push((addr, ticket, false));
+    let _wait = crate::thread::waiting("umtx", addr, None);
+    loop {
+        if let Some(i) = w.iter().position(|e| e.1 == ticket) && w[i].2 {
+            w.swap_remove(i);
+            return 0;
+        }
+        let timed_out = crate::hle::kernel::guest_exception::wait_until(&b.cv, &mut w, deadline);
+        if timed_out && !w.iter().any(|e| e.1 == ticket && e.2) {
+            w.retain(|e| e.1 != ticket);
+            return ETIMEDOUT;
+        }
+    }
+}
+
+/// Wakes up to `n` waiters of the word at `addr`, the longest waiting first.
+fn umtx_wake(addr: u64, n: u64) {
+    let b = umtx_bucket(addr);
+    let mut w = b.waiters.lock();
+    let mut left = n;
+    // (Tickets grow, so the lowest unwoken ones of this word waited longest.)
+    let mut mine: Vec<usize> = (0..w.len()).filter(|&i| w[i].0 == addr && !w[i].2).collect();
+    mine.sort_by_key(|&i| w[i].1);
+    for i in mine {
+        if left == 0 {
+            break;
+        }
+        w[i].2 = true;
+        left -= 1;
+    }
+    drop(w);
+    if left != n {
+        b.cv.notify_all();
+    }
+}
+
+sysv! {
+    /// `_umtx_op(obj, op, val, uaddr, uaddr2)`: the futex operations (FreeBSD numbering): WAIT
+    /// (2, a long), WAIT_UINT (11) and WAIT_UINT_PRIVATE (15) (an int), with uaddr the timeout's
+    /// size and uaddr2 the timeout; WAKE (3) and WAKE_PRIVATE (16) wake `val` waiters;
+    /// NWAKE_PRIVATE (21) wakes every waiter of `val` words listed at `obj`. -1 with errno on
+    /// failure, as the system call's libc stub.
+    fn _umtx_op(obj: u64, op: i32, val: u64, uaddr: u64, uaddr2: *const i64) -> i32 {
+        let fail = |e: i32| { super::set_errno(e); -1 };
+        match op {
+            2 | 11 | 15 => {
+                if obj == 0 { return fail(EFAULT); }
+                let deadline = match umtx_deadline(uaddr, uaddr2) { Ok(d) => d, Err(e) => return fail(e) };
+                match umtx_wait(obj, val, op == 2, deadline) { 0 => 0, e => fail(e) }
+            }
+            3 | 16 => { umtx_wake(obj, val.min(i32::MAX as u64)); 0 }
+            21 => {
+                if obj == 0 { return fail(EFAULT); }
+                for i in 0..val.min(128) { umtx_wake(*(obj as *const u64).add(i as usize), i32::MAX as u64); }
+                0
+            }
+            _ => {
+                crate::warn!("_umtx_op: operation {op} is not implemented (obj {obj:#x} val {val:#x})");
+                fail(EINVAL)
+            }
+        }
+    }
+}
+
 pub fn register(r: &mut Registry) {
+    reg!(r, "libkernel", [_umtx_op]);
     reg!(r, "libkernel", [
         scePthreadMutexattrInit, scePthreadMutexattrDestroy, scePthreadMutexattrSettype, scePthreadMutexattrGettype,
         scePthreadMutexattrSetprotocol, scePthreadMutexattrSetpshared, scePthreadMutexInit, scePthreadMutexDestroy,

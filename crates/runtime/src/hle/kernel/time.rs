@@ -65,7 +65,7 @@ const CLOCK_SECOND: i32 = 13;
 const CLOCK_THREAD_CPUTIME_ID: i32 = 14;
 const CLOCK_PROCESS_CPUTIME_ID: i32 = 15;
 
-fn clock_value(id: i32) -> Option<Duration> {
+pub(crate) fn clock_value(id: i32) -> Option<Duration> {
     Some(match id {
         CLOCK_REALTIME | CLOCK_REALTIME_PRECISE | CLOCK_REALTIME_FAST => realtime(),
         CLOCK_SECOND => Duration::from_secs(realtime().as_secs()),
