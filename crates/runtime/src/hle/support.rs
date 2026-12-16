@@ -14,10 +14,12 @@ macro_rules! sysv {
                 let __traced = $crate::log::TRACE_HLE.load(std::sync::atomic::Ordering::Relaxed)
                     && $crate::hle::trace_call(stringify!($name), &[ $( $crate::hle::ArgFmt::fmt_arg(&$arg) ),* ]);
                 let __body = move || $( -> $ret )? { unsafe { $body } };
+                $crate::hle::kernel::guest_exception::hle_enter();
                 let __r = match $crate::hle::libs::fiber::on_fiber_stack() {
                     Some(fiber) => unsafe { $crate::hle::libs::fiber::on_host_stack(fiber, __body) },
                     None => __body(),
                 };
+                $crate::hle::kernel::guest_exception::hle_exit();
                 if __traced { $crate::hle::trace_return(stringify!($name), &__r); }
                 __r
             }
@@ -153,7 +155,10 @@ pub unsafe fn call_guest(addr: u64, args: &[u64]) -> u64 {
         type F6 = unsafe extern "sysv64" fn(u64, u64, u64, u64, u64, u64) -> u64;
         let f: F6 = std::mem::transmute(addr as usize);
         let g = |i: usize| args.get(i).copied().unwrap_or(0);
-        libs::fiber::guest_callback(|| f(g(0), g(1), g(2), g(3), g(4), g(5)))
+        let depth = crate::hle::kernel::guest_exception::guest_call_begin();
+        let r = libs::fiber::guest_callback(|| f(g(0), g(1), g(2), g(3), g(4), g(5)));
+        crate::hle::kernel::guest_exception::guest_call_end(depth);
+        r
     }
 }
 

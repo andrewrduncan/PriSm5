@@ -3,6 +3,7 @@
 pub mod aio;
 pub mod equeue;
 pub mod fs;
+pub mod guest_exception;
 pub mod memory;
 pub mod misc;
 pub mod modules;

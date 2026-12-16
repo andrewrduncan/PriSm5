@@ -198,7 +198,7 @@ fn once(ctl: *mut i32, init: u64) -> i32 {
             }
             _ => {
                 let _w = crate::thread::waiting("pthread_once", state as *const _ as u64, None);
-                ONCE_CV.wait(&mut g)
+                crate::hle::kernel::guest_exception::wait(&ONCE_CV, &mut g)
             }
         }
     }

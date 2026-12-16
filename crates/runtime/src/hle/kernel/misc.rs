@@ -225,6 +225,16 @@ sysv! {
     fn _exit(code: i32) { exit_process(code) }
     fn getpid() -> i32 { 0x42 }
     fn getppid() -> i32 { 1 }
+    /// A handler for a guest exception (a signal) and its raising on a thread
+    /// (`guest_exception`: Unity's garbage collector stops the world with them).
+    fn sceKernelInstallExceptionHandler(sig: i32, handler: u64) -> i32 { super::guest_exception::install(sig, handler) }
+    fn sceKernelRemoveExceptionHandler(sig: i32) -> i32 { super::guest_exception::remove(sig) }
+    fn sceKernelRaiseException(thread: u64, sig: i32) -> i32 {
+        match crate::thread::from_handle(thread) {
+            Some(t) => super::guest_exception::raise(t, sig),
+            None => 0x8002_0003u32 as i32, // ESRCH
+        }
+    }
     fn signal(sig: i32, handler: u64) -> u64 {
         crate::debug!("signal({sig}, {handler:#x}) ignored");
         0
@@ -297,7 +307,7 @@ pub fn register(r: &mut Registry) {
         sceKernelGetModuleInfoFromAddr, sceKernelGetModuleInfoForUnwind, sceKernelGetModuleInfo,
         sceKernelGetModuleList, __elf_phdr_match_addr, __pthread_cxa_finalize, _is_signal_return, sceKernelIsNeoMode,
         sceKernelHasNeoMode, sceKernelIsTrinityMode, sceKernelGetCompiledSdkVersion, sceKernelGetCpumode, sceKernelDebugRaiseException,
-        sceKernelDebugRaiseExceptionOnReleaseMode, _exit, getpid, getppid, signal, sigaction, sigfillset,
+        sceKernelDebugRaiseExceptionOnReleaseMode, sceKernelInstallExceptionHandler, sceKernelRemoveExceptionHandler, sceKernelRaiseException, _exit, getpid, getppid, signal, sigaction, sigfillset,
         sigemptyset, sigaddset, sigdelset, sigprocmask, _sigprocmask, getrusage, sysctl,
         sceKernelGetSanitizerMallocReplaceExternal, sceKernelGetSanitizerNewReplaceExternal,
         sceKernelIsAddressSanitizerEnabled, sceKernelSetThreadDtors, _sceKernelSetThreadDtors,

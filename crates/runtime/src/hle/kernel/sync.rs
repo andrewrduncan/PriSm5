@@ -102,12 +102,12 @@ impl GMutex {
             }
             match deadline {
                 Some(d) => {
-                    if self.cv.wait_until(&mut s, d).timed_out() && s.0 != 0 {
+                    if crate::hle::kernel::guest_exception::wait_until(&self.cv, &mut s, Some(d)) && s.0 != 0 {
                         super::note_timeout("mutex", self as *const _ as u64, &self.name, 0);
                         return ETIMEDOUT;
                     }
                 }
-                None => self.cv.wait(&mut s),
+                None => crate::hle::kernel::guest_exception::wait(&self.cv, &mut s),
             }
         }
         *s = (me, 1);
@@ -148,7 +148,7 @@ impl GMutex {
         let mut s = self.state.lock();
         let _w = if s.0 != 0 { Some(crate::thread::waiting("mutex (after cond wait)", self as *const _ as u64, Some(mutex_detail))) } else { None };
         while s.0 != 0 {
-            self.cv.wait(&mut s);
+            crate::hle::kernel::guest_exception::wait(&self.cv, &mut s);
         }
         *s = (me, count);
     }
@@ -314,12 +314,12 @@ impl GCond {
         loop {
             match deadline {
                 Some(d) => {
-                    if self.cv.wait_until(&mut g, d).timed_out() {
+                    if crate::hle::kernel::guest_exception::wait_until(&self.cv, &mut g, Some(d)) {
                         timed_out = *g == start;
                         break;
                     }
                 }
-                None => self.cv.wait(&mut g),
+                None => crate::hle::kernel::guest_exception::wait(&self.cv, &mut g),
             }
             if *g != start {
                 break;
@@ -409,12 +409,12 @@ impl GRwLock {
             }
             match deadline {
                 Some(d) => {
-                    if self.cv.wait_until(&mut s, d).timed_out() && s.1 != 0 {
+                    if crate::hle::kernel::guest_exception::wait_until(&self.cv, &mut s, Some(d)) && s.1 != 0 {
                         super::note_timeout("rwlock (read)", self as *const _ as u64, "", 0);
                         return ETIMEDOUT;
                     }
                 }
-                None => self.cv.wait(&mut s),
+                None => crate::hle::kernel::guest_exception::wait(&self.cv, &mut s),
             }
         }
         s.0 += 1;
@@ -436,12 +436,12 @@ impl GRwLock {
             }
             match deadline {
                 Some(d) => {
-                    if self.cv.wait_until(&mut s, d).timed_out() && (s.0 != 0 || s.1 != 0) {
+                    if crate::hle::kernel::guest_exception::wait_until(&self.cv, &mut s, Some(d)) && (s.0 != 0 || s.1 != 0) {
                         super::note_timeout("rwlock (write)", self as *const _ as u64, "", 0);
                         return ETIMEDOUT;
                     }
                 }
-                None => self.cv.wait(&mut s),
+                None => crate::hle::kernel::guest_exception::wait(&self.cv, &mut s),
             }
         }
         s.1 = me;
@@ -535,11 +535,11 @@ fn posix_sem_wait(addr: u64, deadline: Option<Instant>) -> i32 {
     while *c < 1 {
         match deadline {
             Some(d) => {
-                if s.cv.wait_until(&mut c, d).timed_out() && *c < 1 {
+                if crate::hle::kernel::guest_exception::wait_until(&s.cv, &mut c, Some(d)) && *c < 1 {
                     return posix_err(ETIMEDOUT);
                 }
             }
-            None => s.cv.wait(&mut c),
+            None => crate::hle::kernel::guest_exception::wait(&s.cv, &mut c),
         }
     }
     *c -= 1;
@@ -756,13 +756,13 @@ sysv! {
         while *c < need || !turn(s) {
             match deadline {
                 Some(d) => {
-                    if s.cv.wait_until(&mut c, d).timed_out() && (*c < need || !turn(s)) {
+                    if crate::hle::kernel::guest_exception::wait_until(&s.cv, &mut c, Some(d)) && (*c < need || !turn(s)) {
                         super::note_timeout("sema", h, &s.name, *timeout as u64);
                         *timeout = 0;
                         return sce(ETIMEDOUT);
                     }
                 }
-                None => s.cv.wait(&mut c),
+                None => crate::hle::kernel::guest_exception::wait(&s.cv, &mut c),
             }
             if s.deleted.load(Ordering::Relaxed) { return sce(EACCES); }
             if s.cancels.load(Ordering::Relaxed) != epoch { return sce(ECANCELED); }
@@ -878,14 +878,14 @@ sysv! {
         while !ef_satisfied(*b, pat, mode) {
             match deadline {
                 Some(d) => {
-                    if e.cv.wait_until(&mut b, d).timed_out() && !ef_satisfied(*b, pat, mode) {
+                    if crate::hle::kernel::guest_exception::wait_until(&e.cv, &mut b, Some(d)) && !ef_satisfied(*b, pat, mode) {
                         super::note_timeout("event flag", h, &e.name, *timeout as u64);
                         if !result.is_null() { *result = *b; }
                         *timeout = 0;
                         return sce(ETIMEDOUT);
                     }
                 }
-                None => e.cv.wait(&mut b),
+                None => crate::hle::kernel::guest_exception::wait(&e.cv, &mut b),
             }
         }
         if !result.is_null() { *result = *b; }

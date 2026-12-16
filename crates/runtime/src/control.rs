@@ -1513,6 +1513,10 @@ pub fn thread_summary_ex(with_stacks: bool) -> String {
             if let Some(w) = thread::describe_wait(t) {
                 s.push_str(&format!("        {w}\n"));
             }
+            let pending = t.exc_pending.load(std::sync::atomic::Ordering::Relaxed);
+            if pending != 0 {
+                s.push_str(&format!("        guest exceptions pending: {pending:#x}\n"));
+            }
         }
         if with_stacks && state == "running" {
             if let Some(st) = exception::sample_thread(tid as u32, 16) {
@@ -1527,6 +1531,7 @@ pub fn thread_summary_ex(with_stacks: bool) -> String {
     } else {
         s.push_str("    gpu: no Vulkan device yet\n");
     }
+    s.push_str(&format!("    {}\n", hle::kernel::guest_exception::stats()));
     s.push_str(&displayclock::status_line());
     if crate::gpu::hal::ready() {
         s.push_str(&gpu::present::stats_line());

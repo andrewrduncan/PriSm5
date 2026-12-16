@@ -74,6 +74,12 @@ pub struct GuestThread {
     pub wait: Mutex<Option<WaitInfo>>,
     /// Milliseconds since process start when the thread exited (0 = running).
     pub exit_ms: AtomicU64,
+    /// Guest exceptions raised on this thread and not yet handled, a bit per signal
+    /// (`hle::kernel::guest_exception`).
+    pub exc_pending: AtomicU64,
+    /// The condition variable of the kernel sync object this thread waits on (0: none), so a
+    /// raised exception can wake it.
+    pub wait_cv: Mutex<usize>,
 }
 
 /// What a guest thread is blocked on inside an HLE wait.
@@ -174,6 +180,8 @@ pub fn new_thread(name: &str, entry: u64, arg: u64, stack_size: u64, priority: i
         host_tid: AtomicU64::new(0),
         wait: Mutex::new(None),
         exit_ms: AtomicU64::new(0),
+        exc_pending: AtomicU64::new(0),
+        wait_cv: Mutex::new(0),
     }));
     let tp = crate::tls::alloc_thread_area(t.handle());
     t.tp.store(tp, Ordering::SeqCst);
@@ -321,7 +329,7 @@ pub fn join(t: &'static GuestThread) -> u64 {
     let mut g = t.exited.lock();
     let _w = if g.is_none() { Some(waiting("join", t.handle(), Some(|h| format!("thread {}", unsafe { &*(h as *const GuestThread) }.name())))) } else { None };
     while g.is_none() {
-        t.exit_cv.wait(&mut g);
+        crate::hle::kernel::guest_exception::wait(&t.exit_cv, &mut g);
     }
     g.unwrap()
 }

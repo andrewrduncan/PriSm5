@@ -88,7 +88,7 @@ pub fn sleep_us(us: u64) {
     if us == 0 {
         std::thread::yield_now();
     } else {
-        crate::thread::short_sleep(Duration::from_micros(us));
+        crate::hle::kernel::guest_exception::sleep(Duration::from_micros(us), crate::thread::short_sleep);
     }
 }
 
@@ -131,11 +131,11 @@ sysv! {
     fn sceKernelReadTsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
     fn sceKernelGetTscFrequency() -> u64 { tsc_hz() }
     fn sceKernelUsleep(us: u32) -> i32 { sleep_us(us as u64); 0 }
-    fn sceKernelSleep(s: u32) -> i32 { std::thread::sleep(Duration::from_secs(s as u64)); 0 }
+    fn sceKernelSleep(s: u32) -> i32 { crate::hle::kernel::guest_exception::sleep(Duration::from_secs(s as u64), std::thread::sleep); 0 }
     fn sceKernelNanosleep(req: *const i64, rem: *mut i64) -> i32 {
         if req.is_null() { return sce(EINVAL); }
         let _c = crate::hle::waitcensus::scope(|| "nanosleep".into(), (*req).max(0) as u64 * 1_000_000 + (*req.add(1)).clamp(0, 999_999_999) as u64 / 1000);
-        crate::thread::short_sleep(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32));
+        crate::hle::kernel::guest_exception::sleep(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32), crate::thread::short_sleep);
         if !rem.is_null() { *rem = 0; *rem.add(1) = 0; }
         0
     }
@@ -178,12 +178,12 @@ sysv! {
     fn nanosleep(req: *const i64, rem: *mut i64) -> i32 {
         if req.is_null() { super::set_errno(EINVAL); return -1; }
         let _c = crate::hle::waitcensus::scope(|| "nanosleep".into(), (*req).max(0) as u64 * 1_000_000 + (*req.add(1)).clamp(0, 999_999_999) as u64 / 1000);
-        crate::thread::short_sleep(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32));
+        crate::hle::kernel::guest_exception::sleep(Duration::new((*req).max(0) as u64, (*req.add(1)).clamp(0, 999_999_999) as u32), crate::thread::short_sleep);
         if !rem.is_null() { *rem = 0; *rem.add(1) = 0; }
         0
     }
     fn usleep(us: u32) -> i32 { sleep_us(us as u64); 0 }
-    fn sleep(s: u32) -> u32 { std::thread::sleep(Duration::from_secs(s as u64)); 0 }
+    fn sleep(s: u32) -> u32 { crate::hle::kernel::guest_exception::sleep(Duration::from_secs(s as u64), std::thread::sleep); 0 }
 }
 
 pub fn register(r: &mut Registry) {

@@ -102,7 +102,7 @@ impl Equeue {
             }
             match deadline {
                 Some(d) => {
-                    if self.cv.wait_until(&mut e, d).timed_out() {
+                    if crate::hle::kernel::guest_exception::wait_until(&self.cv, &mut e, Some(d)) {
                         // One last check after the timeout.
                         let mut n = 0;
                         for x in e.iter_mut() {
@@ -115,7 +115,7 @@ impl Equeue {
                         return n;
                     }
                 }
-                None => self.cv.wait(&mut e),
+                None => crate::hle::kernel::guest_exception::wait(&self.cv, &mut e),
             }
         }
     }
