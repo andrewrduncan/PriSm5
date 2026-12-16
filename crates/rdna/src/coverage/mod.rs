@@ -371,6 +371,7 @@ pub fn emulate(row: &Row, words: &[u32]) -> Level {
         rsrc2: (USER_SGPRS as u32) << 1,
         user: vec![0; USER_SGPRS as usize],
         group: [0; 3],
+        threads: [0; 3],
         lds_bytes: 64 * 1024,
         code_base: 0x1000,
         float_mode: crate::conformance::FLOAT_MODE,

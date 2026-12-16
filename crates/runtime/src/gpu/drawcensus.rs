@@ -33,7 +33,7 @@ fn roots_of(plan: &Plan) -> Vec<Root> {
                 Ptr::User(k) => Some((*k, Some(*off))),
                 other => of_ptr(other),
             },
-            Ptr::Pc(_) => None,
+            Ptr::Pc(_) | Ptr::Pair(..) => None,
         }
     }
     let mut roots: Vec<Root> = Vec::new();

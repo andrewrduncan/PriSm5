@@ -31,7 +31,7 @@ pub fn root_of_ptr(p: &Ptr) -> Option<Root> {
             Ptr::User(k) => Some((*k, Some(*off))),
             other => root_of_ptr(other),
         },
-        Ptr::Pc(_) => None,
+        Ptr::Pc(_) | Ptr::Pair(..) => None,
     }
 }
 

@@ -4444,7 +4444,7 @@ pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) ->
             })*
         };
     }
-    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, early_tests, early_ok, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo);
+    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, partial, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, early_tests, early_ok, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo);
     if a.resources.len() != b.resources.len() {
         d.push(format!("resources {:?} -> {:?}", a.resources, b.resources));
     } else {
@@ -7891,8 +7891,8 @@ fn merge_pipe() -> Result<&'static MergePipe, String> {
 fn clamp_pipe() -> Result<&'static MergePipe, String> {
     static PIPE: std::sync::OnceLock<Result<MergePipe, String>> = std::sync::OnceLock::new();
     PIPE.get_or_init(|| {
-        let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(2), false).map_err(|e| format!("indirect clamp {e}"))?;
-        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 16 }]).map_err(|e| format!("indirect clamp {e}"))?;
+        let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(3), false).map_err(|e| format!("indirect clamp {e}"))?;
+        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 20 }]).map_err(|e| format!("indirect clamp {e}"))?;
         let code = rdna::kernels::indirect_clamp();
         let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: true, dispatch_base: false, store: None }).map_err(|e| format!("indirect clamp {e}"))?;
         Ok(MergePipe { pipeline, layout, set_layout })
@@ -7901,7 +7901,7 @@ fn clamp_pipe() -> Result<&'static MergePipe, String> {
     .map_err(|e| e.clone())
 }
 
-/// Slots of `Exec::clamp_args` (16 bytes each), used in turn: far more than the indirect dispatches
+/// Slots of `Exec::clamp_args` (16 bytes each, one more for sizes no program reads), used in turn: far more than the indirect dispatches
 /// clamped in the batches a slot's frames have in flight.
 const CLAMP_SLOTS: u32 = 4096;
 /// The most workgroups a clamped indirect dispatch keeps (`rdna::kernels::indirect_clamp`): past
@@ -13252,6 +13252,12 @@ pub struct Exec {
     /// (`past_current_for`).
     past_ranges: Vec<(u64, u64)>,
     past_up: HashSet<u64>,
+    /// A parallel worker's executor: the guest memory the CPU read for its chunk's commands
+    /// (descriptors, constants, sizes), checked at the chunk's turn (`par::commit`).
+    pub chunk_reads: Vec<(u64, u64)>,
+    /// The main command processor's executor: where its batches' writes are noted for the
+    /// chunks of the parallel run it last planned (`par::Run::writes`).
+    pub par_writes: Option<std::sync::Arc<Mutex<super::ranges::Ranges>>>,
     /// The runs that check found written since the stretch's checks (`tune past_repair`), and
     /// whether an upload of one failed; a repair batch is the last closed one
     /// (`submit_repair_first`).
@@ -15068,6 +15074,8 @@ impl Exec {
                 past_want_min: u32::MAX,
                 past_ranges: Vec::new(),
                 past_up: HashSet::new(),
+                par_writes: None,
+                chunk_reads: Vec::new(),
                 past_stale: Vec::new(),
                 past_stale_err: false,
                 repair: false,
@@ -15840,6 +15848,9 @@ impl Exec {
             actions.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
         }
         let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &self.pending, ups: &self.fe2_up, dep: self.xq_dep, why: self.xq_why, images: self.xq_img, pre_on_c });
+        if let Some(w) = &self.par_writes {
+            w.lock().extend(&self.pending);
+        }
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
         let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, move |seq| {
@@ -17694,15 +17705,16 @@ impl Exec {
     /// the slot, for the dispatch to read. A dispatch whose arguments are wrong where the GPU
     /// reads them then runs nothing instead of holding the queue until the device is lost.
     /// `local`: a workgroup's size when the arguments are in threads (USE_THREAD_DIMENSIONS).
-    fn clamp_indirect(&mut self, buf: hal::Buffer, off: u64, cs: u64, local: Option<[u32; 3]>) -> Result<(hal::Buffer, u64), String> {
+    /// `limit`: where the program reads the size in threads (`Spec::partial`), if it does.
+    fn clamp_indirect(&mut self, buf: hal::Buffer, off: u64, cs: u64, local: Option<[u32; 3]>, limit: Option<(hal::Buffer, u64)>) -> Result<(hal::Buffer, u64), String> {
         if off % 4 != 0 {
             return Ok((buf, off));
         }
         if self.clamp_args.is_none() {
             // (Host-visible: the CPU reads a slot's zeroed flag when the slot comes round again,
             // its dispatch long complete.)
-            let (b, m, ptr) = hal::host_buffer(CLAMP_SLOTS as u64 * 16, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT)?;
-            unsafe { std::ptr::write_bytes(ptr, 0, CLAMP_SLOTS as usize * 16) };
+            let (b, m, ptr) = hal::host_buffer((CLAMP_SLOTS as u64 + 1) * 16, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT)?;
+            unsafe { std::ptr::write_bytes(ptr, 0, (CLAMP_SLOTS as usize + 1) * 16) };
             self.clamp_args = Some((b, m, ptr));
             self.clamp_cs = vec![0; CLAMP_SLOTS as usize];
         }
@@ -17723,6 +17735,8 @@ impl Exec {
         let align = hal::caps().min_storage_align.max(4);
         let base = off - off % align;
         let src = ((off - base) / 4) as u32;
+        let (lbuf, loff) = limit.unwrap_or((dst, CLAMP_SLOTS as u64 * 16));
+        let lbase = loff - loff % align;
         let set = self.alloc_set(pipe.set_layout)?;
         let cmd = self.cmd();
         // (Earlier work of this batch may write the arguments.)
@@ -17732,11 +17746,12 @@ impl Exec {
         let writes = [
             (0u32, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: buf, offset: base, range: (off - base) + 12 }),
             (1u32, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: dst, offset: 0, range: hal::WHOLE_SIZE }),
+            (2u32, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: lbuf, offset: lbase, range: (loff - lbase) + 12 }),
         ];
         hal::write_set(set, &writes, &[]);
         hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, pipe.layout, set);
         let [lx, ly, lz] = local.unwrap_or([1, 1, 1]).map(|l| l.clamp(1, 0x7FF));
-        let pc: Vec<u8> = [src, slot * 4, CLAMP_MAX_GROUPS, lx | ly << 11 | lz << 22].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let pc: Vec<u8> = [src, slot * 4, CLAMP_MAX_GROUPS, lx | ly << 11 | lz << 22, ((loff - lbase) / 4) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
         hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc);
         hal::Cmd::raw(cmd).dispatch(1, 1, 1);
         global_barrier(cmd);
@@ -19331,6 +19346,9 @@ impl Exec {
     }
 
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        if self.deferred && !self.held {
+            self.chunk_reads.extend_from_slice(reads);
+        }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ResourceSync);
         if self.sync_quick(reads) {
             if laps() {
@@ -21292,7 +21310,17 @@ impl Exec {
         self.closed.len()
     }
 
-    /// What the closed batches write.
+    /// Whether the CPU read something for the chunk that `writes` writes.
+    pub fn chunk_reads_over(&self, writes: &super::ranges::Ranges) -> bool {
+        self.chunk_reads.iter().any(|&(a, n)| n > 0 && writes.overlaps(a, n))
+    }
+
+    /// Whether a closed batch copies pages into the mirror that `writes` writes.
+    pub fn closed_uploads_over(&self, writes: &super::ranges::Ranges) -> bool {
+        self.closed.iter().any(|b| b.fe2_up.iter().any(|&(a, e)| writes.overlaps(a, e - a)))
+    }
+
+    /// What the batches this deferred executor closed write.
     pub fn closed_writes(&self) -> super::ranges::Ranges {
         let mut r = super::ranges::Ranges::new();
         for b in &self.closed {
@@ -23409,6 +23437,12 @@ impl Exec {
                 self.cs_run = Some(run);
             }
         }
+        // A size in threads that ends inside a workgroup, or that only the GPU knows: the program
+        // in its partial form (`Spec::partial`).
+        let sized = initiator & (1 << 5) != 0 && (indirect.is_some() || (0..3).any(|k| groups[k] % (cp.reg(Space::Sh, 0x207 + k as u32) & 0xFFFF).max(1) != 0));
+        if sized {
+            shaders::mark_thread_sized(cs_addr(cp));
+        }
         // (Diagnosis: the replay memo, `tune prep_memo`.)
         let memo = super::tune::prep_memo();
         let memo = memo != 0 && super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
@@ -23417,6 +23451,10 @@ impl Exec {
             None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Compute, cp.packet_addr(), cp, wave64 as u64 | (indirect.is_some() as u64) << 1), || shaders::prepare_compute(cp, wave64))?,
             None => shaders::prepare_compute(cp, wave64)?,
         };
+        if sized && !p.tr.spec.partial {
+            // (Prepared ahead, before the program was known to need it.)
+            p = shaders::prepare_compute(cp, wave64)?;
+        }
         taa_probe(&p);
         if super::passmap::armed() {
             super::passmap::dispatch(&self.name, &p, groups);
@@ -23701,6 +23739,12 @@ impl Exec {
         let local = [cp.reg(Space::Sh, 0x207) & 0xFFFF, cp.reg(Space::Sh, 0x208) & 0xFFFF, cp.reg(Space::Sh, 0x209) & 0xFFFF];
         // Threads along X (USE_THREAD_DIMENSIONS gives threads, not groups).
         let threads_x = if initiator & (1 << 5) != 0 { groups[0] as u64 } else { groups[0] as u64 * local[0].max(1) as u64 };
+        if p.tr.spec.partial {
+            // (Read by the GPU: `clamp_indirect` writes them over these.)
+            let at = rdna::translate::thread_limit_offset(&p.tr.plan) as usize;
+            let limit = if !sized { [0; 3] } else if indirect.is_some() { [u32::MAX; 3] } else { groups };
+            p.sgpr_data[at..at + 3].copy_from_slice(&limit);
+        }
         if initiator & (1 << 5) != 0 {
             // USE_THREAD_DIMENSIONS: sizes are in threads.
             for k in 0..3 {
@@ -24202,7 +24246,9 @@ impl Exec {
                         let cpw = super::replay::recent_writes_near(a, 12).join("; ");
                         crate::info!("gpu[{}]: cs {:#x}: indirect arguments at {a:#x} shown as {:?} in guest memory: clamped on the GPU (zeroed past {} groups); images over them [{imgs}]; CP writes near [{cpw}]; front end 2's page: {}; written bindings over them (DS_WRITE_JOURNAL=1): [{}]", self.name, p.addr, shown, CLAMP_MAX_GROUPS, super::fe2::page_state(a, 0), journal_for(a, 12));
                     }
-                    Some(self.clamp_indirect(buffer, off, p.addr, threads)?)
+                    // (A partial program's data holds the size the kernel writes there.)
+                    let limit = p.tr.spec.partial.then(|| (ring, at + 4 * rdna::translate::thread_limit_offset(&p.tr.plan) as u64));
+                    Some(self.clamp_indirect(buffer, off, p.addr, threads, limit)?)
                 } else {
                     Some((buffer, off))
                 }

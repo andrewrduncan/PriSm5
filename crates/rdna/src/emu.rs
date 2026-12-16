@@ -37,6 +37,9 @@ pub struct Launch {
     pub rsrc2: u32,
     pub user: Vec<u32>,
     pub group: [u32; 3],
+    /// The dispatch's size in threads (USE_THREAD_DIMENSIONS; 0: no limit in that dimension):
+    /// lanes past it start with their EXEC bit off.
+    pub threads: [u32; 3],
     /// LDS bytes.
     pub lds_bytes: u32,
     /// Address of the program (s_getpc_b64).
@@ -442,11 +445,12 @@ impl<'a, E: Env> Group<'a, E> {
                 // TG_SIZE: wave id [5:0], wave count [11:6].
                 wave.s[sp] = w | (nw << 6);
             }
-            let [sx, sy, _] = launch.local_size.map(|x| x.max(1));
+            let [sx, sy, sz] = launch.local_size.map(|x| x.max(1));
             let mut exec = 0u64;
             for l in 0..lanes {
                 let t = w * lanes as u32 + l as u32;
-                if t < threads {
+                let id = [launch.group[0] * sx + t % sx, launch.group[1] * sy + (t / sx) % sy, launch.group[2] * sz + t / (sx * sy)];
+                if t < threads && (0..3).all(|k| launch.threads[k] == 0 || id[k] < launch.threads[k]) {
                     exec |= 1 << l;
                 }
                 wave.v[0][l] = t % sx;
@@ -2742,6 +2746,7 @@ mod volume_tests {
             rsrc2: 0,
             user: vec![],
             group: [0; 3],
+            threads: [0; 3],
             lds_bytes: 1024,
             code_base: 0,
             float_mode: 0xC0,
@@ -2910,7 +2915,7 @@ mod gds_tests {
         fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
     }
     fn launch() -> Launch {
-        Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], lds_bytes: 0, code_base: 0, float_mode: 0xC0, probe: None }
+        Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base: 0, float_mode: 0xC0, probe: None }
     }
     /// A GDS DS instruction: offset, VGPR address, data, destination.
     fn gds_ins(off: u32, addr: u32, data: u32, vdst: u32) -> Inst {

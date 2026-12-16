@@ -497,6 +497,7 @@ fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
 fn ptr_hash(p: &Ptr) -> u64 {
     match p {
         Ptr::User(i) => 0x9E37_79B9_7F4A_7C15 ^ *i as u64,
+        Ptr::Pair(lo, hi, clear) => 0xC2B2_AE3D_27D4_EB4F ^ ((*clear as u64) << 32 | (*hi as u64) << 16 | *lo as u64),
         Ptr::Mem(inner, off) => ptr_hash(inner).rotate_left(17) ^ (*off as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9),
         Ptr::Pc(o) => (*o ^ 0x94D0_49BB_1331_11EB).wrapping_mul(0x2545_F491_4F6C_DD1D),
     }
@@ -754,6 +755,7 @@ impl<'a> Reader<'a> {
                 self.ptrs.push((p, h, v));
                 Some(v)
             }
+            Ptr::Pair(lo, hi, clear) => Some((*user.get(*lo as usize)? & !clear) as u64 | (*user.get(*hi as usize)? as u64 & 0xFFFF) << 32),
             Ptr::Pc(o) => Some(self.code_base + *o),
         }
     }
@@ -1249,6 +1251,31 @@ static PENDING_BATCHED: [std::sync::atomic::AtomicU64; 64] = [const { std::sync:
 thread_local! {
     /// The program a compile worker prepares batched (`compile::submit_batched`).
     static FORCE_BATCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Programs dispatched with a size in threads that may end inside a workgroup: translated with
+/// `Spec::partial` from then on.
+static THREAD_SIZED: parking_lot::RwLock<Vec<u64>> = parking_lot::RwLock::new(Vec::new());
+
+fn thread_sized(addr: u64) -> bool {
+    addr != 0 && THREAD_SIZED.read().contains(&addr)
+}
+
+/// Marks program `addr` as dispatched with such a size (`DS_PARTIAL_GROUPS=0`: never, whole
+/// workgroups run; diagnosis).
+pub fn mark_thread_sized(addr: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_PARTIAL_GROUPS").as_deref() != Ok("0")) || thread_sized(addr) {
+        return;
+    }
+    let mut g = THREAD_SIZED.write();
+    if !g.contains(&addr) {
+        g.push(addr);
+        drop(g);
+        // (The templates hold specializations from before.)
+        BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::info!("gpu: cs {addr:#x} is dispatched by threads: its last workgroup may be partial");
+    }
 }
 
 /// Whether program `addr` is batched (never address 0: the free slots hold 0,
@@ -2410,12 +2437,23 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
+    if thread_sized(addr) {
+        // (Lanes off from the start: not the modes that take a subgroup's lanes as all on, nor
+        // batches, whose later commands' data is copied without the size.)
+        spec.partial = true;
+        spec.sg_waves = false;
+        spec.sg_appends = false;
+        spec.wave_sg64 = false;
+        spec.batched = false;
+        spec.addresses = false;
+    }
     if lockstep_hashes_log() {
         static SEEN: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
         if SEEN.lock().get_or_insert_with(Default::default).insert((code_hash, addr)) {
@@ -3121,6 +3159,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
@@ -3536,6 +3575,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        partial: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
         ngg_mesh: false,
@@ -3787,6 +3827,7 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
     fn walk_ptr(p: &Ptr, m: &mut u32) {
         match p {
             Ptr::User(i) => *m |= 3 << (*i).min(30),
+            Ptr::Pair(lo, hi, _) => *m |= 1 << (*lo).min(31) | 1 << (*hi).min(31),
             Ptr::Mem(inner, _) => walk_ptr(inner, m),
             Ptr::Pc(_) => {}
         }
@@ -4055,6 +4096,13 @@ pub(crate) fn d2_resources(insts: &[rdna::Inst], plan: &Plan) -> (u64, u64) {
         }
     }
     (d2 & !d2a & !other, d2a & !d2 & !other)
+}
+
+/// Bytes bound from the base of a buffer whose length the GPU computes (`Resource::open`),
+/// within the memory mapped there; accesses past them are dropped. DS_OPEN_BUFFER_KIB sets it.
+fn open_bytes() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_OPEN_BUFFER_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096u32).clamp(4, 1 << 18) << 10)
 }
 
 /// Why the program of `plan` cannot run, if it cannot: what its analysis could not resolve, or a
@@ -4720,6 +4768,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        partial: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
         ngg_mesh: false,
@@ -4785,6 +4834,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
@@ -4869,6 +4919,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
@@ -5141,7 +5192,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         }
         match res.kind {
             ResKind::Buffer => {
-                let v = Vsharp::decode(&w);
+                let mut v = Vsharp::decode(&w);
+                if res.open {
+                    v.num_records = open_bytes() / (v.stride as u32).max(1);
+                }
                 // Raw accesses do not read the format and swizzle (see
                 // `format_resources`).
                 // (Compute stages: read from the V# when the program runs

@@ -235,6 +235,10 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         // An empty (indirect) dispatch: nothing to compare.
         return None;
     }
+    // Sizes in threads (USE_THREAD_DIMENSIONS): the workgroups they make, the last one partial.
+    let sized = initiator & (1 << 5) != 0;
+    let threads = if sized { groups } else { [0; 3] };
+    let groups: [u32; 3] = std::array::from_fn(|k| if sized { groups[k].div_ceil((cp.reg(Space::Sh, 0x207 + k as u32) & 0xFFFF).max(1)) } else { groups[k] });
     let total = groups[0] as u64 * groups[1].max(1) as u64 * groups[2].max(1) as u64;
     if total < c.min_groups {
         return None;
@@ -327,6 +331,7 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         rsrc2,
         user,
         group: [0; 3],
+        threads,
         lds_bytes: ((rsrc2 >> 15) & 0x1FF) * 512,
         code_base: addr,
         float_mode: (sh(0x212) >> 12) & 0xFF,

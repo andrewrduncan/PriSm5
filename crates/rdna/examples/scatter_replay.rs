@@ -37,6 +37,7 @@ impl Snapshot {
                 }
                 Some(u64::from_le_bytes(b))
             }
+            Ptr::Pair(a, b, clear) => Some((user[*a as usize] & !clear) as u64 | (user[*b as usize] as u64 & 0xFFFF) << 32),
             Ptr::Pc(_) => None,
         }
     }
@@ -248,6 +249,7 @@ fn main() {
             rsrc2: spec.cs_rsrc2,
             user: user.clone(),
             group: [0, 0, z],
+            threads: [0; 3],
             lds_bytes: 32768,
             code_base: spec.code_base,
             float_mode: 0xC0,
@@ -297,7 +299,7 @@ fn main() {
     cmp.w0 = (cmp.w0 & !(255 << 17)) | (15 << 17);
     env.stores.clear();
     env.missing.clear();
-    let launch = Launch { wave64: true, local_size: [8, 8, 1], rsrc2: spec.cs_rsrc2, user: user.clone(), group: [0, 0, 0], lds_bytes: 32768, code_base: spec.code_base, float_mode: 0xC0, probe: None };
+    let launch = Launch { wave64: true, local_size: [8, 8, 1], rsrc2: spec.cs_rsrc2, user: user.clone(), group: [0, 0, 0], threads: [0; 3], lds_bytes: 32768, code_base: spec.code_base, float_mode: 0xC0, probe: None };
     let trace = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let t = trace.clone();
     let mut g = Group::new(&accept_nan, &mut env, launch);
@@ -337,6 +339,7 @@ fn main() {
                 rsrc2: spec.cs_rsrc2,
                 user: user.clone(),
                 group: [0, 0, z],
+                threads: [0; 3],
                 lds_bytes: 32768,
                 code_base: spec.code_base,
                 float_mode: 0xC0,

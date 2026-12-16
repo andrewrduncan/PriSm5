@@ -107,6 +107,8 @@ fn build_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
 /// memory showed the arguments absurd (pointers, a count in the billions) where the GPU was to
 /// read them: as read, one such dispatch keeps the queue busy past the driver's timeout and the
 /// device is lost (STAR WARS Galactic Racer's track load, 2026-12-14); zeroed, it runs nothing.
+/// The arguments as read also go to binding 2 (dword `limit`, the fifth push constant): the
+/// dispatch's size in threads, where its program reads it (`Spec::partial`).
 pub fn indirect_clamp() -> Vec<u32> {
     build_clamp().expect("indirect clamp kernel")
 }
@@ -128,14 +130,14 @@ fn build_clamp() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.member_decorate(st, 0, Decoration::Offset, [lit(0)]);
     let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
     let p_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
-    let pc = b.type_struct([u32t, u32t, u32t, u32t]);
+    let pc = b.type_struct([u32t, u32t, u32t, u32t, u32t]);
     b.decorate(pc, Decoration::Block, []);
-    for k in 0..4 {
+    for k in 0..5 {
         b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
     }
     let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
     let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
-    let mut bufs = [0; 2];
+    let mut bufs = [0; 3];
     for (i, v) in bufs.iter_mut().enumerate() {
         *v = global(&mut b, p_st, StorageClass::StorageBuffer);
         b.decorate(*v, Decoration::DescriptorSet, [lit(0)]);
@@ -158,12 +160,17 @@ fn build_clamp() -> Result<Vec<u32>, rspirv::dr::Error> {
     let max = pcw(&mut b, c2)?;
     let c3 = c(&mut b, 3);
     let local = pcw(&mut b, c3)?;
+    let c4 = c(&mut b, 4);
+    let limit = pcw(&mut b, c4)?;
     let mut v = [0; 3];
     for (k, d) in v.iter_mut().enumerate() {
         let kk = c(&mut b, k as u32);
         let i = b.i_add(u32t, None, src, kk)?;
         let p = b.access_chain(p_u, None, bufs[0], [c0, i])?;
         let w = b.load(u32t, None, p, None, [])?;
+        let i = b.i_add(u32t, None, limit, kk)?;
+        let p = b.access_chain(p_u, None, bufs[2], [c0, i])?;
+        b.store(p, w, None, [])?;
         // (Threads to workgroups: w / l, plus one for a remainder; l of 0 taken as 1.)
         let sh = c(&mut b, 11 * k as u32);
         let m = c(&mut b, 0x7FF);

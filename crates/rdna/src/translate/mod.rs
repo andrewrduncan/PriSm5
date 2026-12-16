@@ -534,6 +534,11 @@ pub struct Spec {
     /// fetch-inactive and first-lane reads outside whole-wave code. The runtime sets it from
     /// the device.
     pub wave_sg64: bool,
+    /// Compute: the dispatch is sized in threads (`COMPUTE_DISPATCH_INITIATOR.
+    /// USE_THREAD_DIMENSIONS`) and may end inside a workgroup. The hardware starts the last
+    /// workgroup with only the threads asked for; here whole workgroups run, and the lanes past
+    /// the size in the SGPR data ([`thread_limit_offset`]) start with their EXEC bit off.
+    pub partial: bool,
     /// Diagnosis (vertex stage): (a threshold as f32 bits, the program's code hash): every
     /// vertex whose exported position is finite with |x|, |y| or |w| above the threshold counts
     /// in the debug binding's slot of the hash ([`outlier_slot`], [`OUTLIER_STRIDE`]): the
@@ -824,6 +829,9 @@ impl std::hash::Hash for Spec {
         }
         if self.lds_device {
             0x4C44_5356u32.hash(state);
+        }
+        if self.partial {
+            0x5041_5254u32.hash(state);
         }
         if self.sg_appends {
             0x5347_4150u32.hash(state);
@@ -1277,9 +1285,15 @@ pub fn addr_info_offset(plan: &Plan) -> u32 {
     lod_info_offset(plan) + IMAGE_TABLE_LEN * plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
 }
 
+/// Dword offset of the dispatch's size in threads (x, y, z; 0: that dimension has no limit), for
+/// `Spec::partial`: after the address block.
+pub fn thread_limit_offset(plan: &Plan) -> u32 {
+    addr_info_offset(plan) + ADDR_HEADER_DWORDS + ADDR_INFO_DWORDS * plan.resources.len() as u32
+}
+
 /// Total dwords of the SGPR data buffer.
 pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
-    addr_info_offset(plan) + ADDR_HEADER_DWORDS + ADDR_INFO_DWORDS * plan.resources.len() as u32
+    thread_limit_offset(plan) + 3
 }
 
 pub(crate) struct Types {
@@ -3535,7 +3549,7 @@ fn bary_gs_io(code: &[Inst], spec: &Spec, pv: &BTreeSet<u32>) -> Option<gs::Bary
 
 /// Whether `p` may write VGPR `v`: Some(true) for an atomic returning the
 /// previous value into it, Some(false) for any other (possible) write.
-fn vgpr_def(p: &Inst, v: u16) -> Option<bool> {
+pub(crate) fn vgpr_def(p: &Inst, v: u16) -> Option<bool> {
     let name = p.base_name().unwrap_or("");
     let d = p.vdst();
     match p.enc {
@@ -3654,6 +3668,7 @@ impl Spec {
             pt_linear: false,
             lds_device: false,
             wave_sg64: false,
+            partial: false,
             outlier: None,
             pos_xform: 0,
             ngg_mesh: false,
@@ -3818,7 +3833,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
-    let wave_plan = if lockstep && one_wave && spec.wave_sg64 { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let wave_plan = if lockstep && one_wave && spec.wave_sg64 && !spec.partial { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -4289,7 +4304,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     }
     // Lockstep mode (see the module documentation).
     tr.lockstep = lockstep;
-    if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
+    if spec.known_active && !spec.partial && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
         tr.known_active = active::known_active(code, spec.wave64, &tr.sg);
     }
     if spec.wave64 && spec.stage == Stage::Compute && !tr.sg_waves {
@@ -4514,6 +4529,10 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
             Ok(())
         })?;
         tr.workgroup_barrier(Why::Init)?;
+    }
+
+    if spec.partial && spec.stage == Stage::Compute {
+        start_partial(&mut tr)?;
     }
 
     // Buffers only scalar loads read (`Spec::hw_bounds`: their loads go
@@ -4923,6 +4942,44 @@ fn whole_wave_pcs(code: &[Inst]) -> crate::HashSet<u32> {
         }
     }
     out
+}
+
+/// EXEC at the start of a dispatch sized in threads (`Spec::partial`): on in the lanes whose
+/// thread lies inside the dispatch, as the hardware starts a partial workgroup.
+fn start_partial(tr: &mut T) -> R<()> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let w = tr.wg_id.ok_or("a partial workgroup without its id")?;
+    let idx = tr.local_index.ok_or("a partial workgroup without lane indices")?;
+    let at = thread_limit_offset(tr.plan);
+    let z = tr.u(0);
+    let size = tr.spec.cs_local_size.map(|x| x.max(1));
+    let mut on = tr.bool_c(true);
+    let mut stride = 1;
+    for k in 0..3 {
+        // (The lane's thread id in this dimension, from its index: x fastest.)
+        let (s, n) = (tr.u(stride), tr.u(size[k as usize]));
+        let l = e(tr.b.u_div(u, None, idx, s))?;
+        let l = e(tr.b.u_mod(u, None, l, n))?;
+        stride *= size[k as usize];
+        let g = e(tr.b.composite_extract(u, None, w, [k]))?;
+        let g = e(tr.b.i_mul(u, None, g, n))?;
+        let id = e(tr.b.i_add(u, None, g, l))?;
+        let limit = tr.sgpr_data(at + k)?;
+        let inside = e(tr.b.u_less_than(bt, None, id, limit))?;
+        let none = e(tr.b.i_equal(bt, None, limit, z))?;
+        let ok_ = e(tr.b.logical_or(bt, None, inside, none))?;
+        on = e(tr.b.logical_and(bt, None, on, ok_))?;
+    }
+    let (lo, hi) = if tr.sg_waves {
+        tr.subgroup_ballot(on)?
+    } else if tr.wave_masks {
+        tr.wave_ballot(on)?
+    } else {
+        let one = tr.u(1);
+        (e(tr.b.select(u, None, on, one, z))?, z)
+    };
+    tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
+    tr.set_sreg(crate::OP_EXEC_HI as u32, hi)
 }
 
 /// Lockstep mode, and whether the workgroup is a single wave (see the
@@ -6676,6 +6733,7 @@ impl Spec {
             pt_linear,
             lds_device,
             wave_sg64,
+            partial,
             outlier,
             pos_xform,
             ngg_mesh,
@@ -6715,6 +6773,7 @@ impl Spec {
             *pt_linear,
             *lds_device,
             *wave_sg64,
+            *partial,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -6995,6 +7054,7 @@ impl Spec {
             pt_linear: f(31),
             lds_device: f(32),
             wave_sg64: f(33),
+            partial: f(34),
             outlier,
             pos_xform,
             ngg_mesh,
@@ -7073,6 +7133,7 @@ pub(crate) mod tests {
         s.pt_linear = b();
         s.lds_device = b();
         s.wave_sg64 = b();
+        s.partial = b();
         s.outlier = Some((11, 0xabc));
         s.pos_xform = POS_GL_Z | POS_NEG_X;
         let w = s.to_words();
@@ -7133,7 +7194,7 @@ pub(crate) mod tests {
                 fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
             }
             let mut env = NoMem;
-            let launch = crate::emu::Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], lds_bytes: 0, code_base: 0, float_mode: 0xC0, probe: None };
+            let launch = crate::emu::Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base: 0, float_mode: 0xC0, probe: None };
             let mut g = crate::emu::Group::new(&code, &mut env, launch);
             g.run(1000).unwrap();
             let dw = |a: usize| u32::from_le_bytes(g.gds[a..a + 4].try_into().unwrap());
@@ -7232,6 +7293,40 @@ pub(crate) mod tests {
         assert_eq!(e.into_iter().collect::<Vec<_>>(), vec![(0x9c, 1)]);
         // Not for groups of several waves.
         assert!(lane0_elections(&code, &cs_spec([16, 8, 1])).is_empty());
+    }
+
+    /// A dispatch sized in threads (`Spec::partial`): the size is read from the SGPR data and
+    /// EXEC starts as a compare against it, with and without wave masks; no instruction counts
+    /// as known active. `RDNA_GAPS_DUMP=<dir>` writes the modules there for spirv-val.
+    #[test]
+    fn partial_workgroups() {
+        let plain = vec![
+            0x7e02_0281,              // v_mov_b32 v1, 1
+            0xe070_2000, 0x8000_0100, // buffer_store_dword v1, v0, s[0:3], 0 idxen
+            0xbf81_0000,              // s_endpgm
+        ];
+        let masks = vec![
+            0x7d84_0080,              // v_cmp_eq_u32 vcc, 0, v0
+            0xbe84_0f6a,              // s_bcnt1_i32_b32 s4, vcc_lo
+            0x7e02_0204,              // v_mov_b32 v1, s4
+            0xe070_2000, 0x8000_0100, // buffer_store_dword v1, v0, s[0:3], 0 idxen
+            0xbf81_0000,              // s_endpgm
+        ];
+        for (name, words) in [("plain", plain), ("masks", masks)] {
+            let code = crate::decode_program(&words).unwrap();
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 4;
+            spec.wave64 = true;
+            spec.known_active = true;
+            spec.resources = vec![ResSpec::Buffer { format: 20, dst_sel: 0o7654 }];
+            let plan = crate::analysis::analyze(&code, 4, 0);
+            let whole = translate(&code, &plan, &spec).unwrap();
+            spec.partial = true;
+            let part = translate(&code, &plan, &spec).unwrap();
+            assert!(part.spirv.len() > whole.spirv.len(), "{name}");
+            assert_eq!(part.known_active, 0, "{name}");
+            gaps_dump(&format!("partial_{name}.spv"), &part);
+        }
     }
 
     /// The append kernel above done per subgroup (`Spec::sg_appends`): its
@@ -8948,7 +9043,7 @@ pub(crate) mod tests {
             fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
         }
         let mut env = NoMem;
-        let launch = crate::emu::Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], lds_bytes: 16, code_base: 0, float_mode: 0xC0, probe: None };
+        let launch = crate::emu::Launch { wave64: false, local_size: [4, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], threads: [0; 3], lds_bytes: 16, code_base: 0, float_mode: 0xC0, probe: None };
         let v1 = std::cell::Cell::new(0u32);
         let mut g = crate::emu::Group::new(&code, &mut env, launch);
         g.trace = Some(Box::new(|_, _, _, v| v1.set(v[1][0])));

@@ -143,6 +143,7 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
     match p {
         Ptr::User(k) => Some(Root::User(*k)),
         Ptr::Pc(o) => Some(Root::Pc(*o)),
+        Ptr::Pair(..) => None,
         Ptr::Mem(inner, off) => {
             if let Some(i) = nodes.iter().position(|(q, _)| q == p) {
                 return Some(Root::Node(i as u16));
@@ -190,7 +191,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let mut res = Vec::with_capacity(plan.resources.len());
     let mut ok = plan.errors.is_empty();
     for (i, r) in plan.resources.iter().enumerate() {
-        if r.kind == ResKind::ImageTable || r.runtime {
+        if r.kind == ResKind::ImageTable || r.runtime || r.open {
             ok = false;
         }
         let first = match r.dwords.first() {

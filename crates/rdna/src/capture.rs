@@ -176,6 +176,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         pt_linear: gpu_chains && std::env::var_os("RDNA_PT_LINEAR").is_some(),
         lds_device: false,
         wave_sg64: false,
+        partial: false,
         outlier: None,
         pos_xform: 0,
         // (A primitive shader making its own primitives: a mesh stage, as the runtime does

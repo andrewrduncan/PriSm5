@@ -17,6 +17,10 @@ use crate::HashMap;
 pub enum Ptr {
     /// User-data SGPR pair (lo index).
     User(u16),
+    /// Pointer whose low and high dwords are two user-data dwords (their numbers), the bits `.2`
+    /// of the low one and the high one's upper 16 cleared: halves apart, a flag kept in the low
+    /// bits, or other data above the address.
+    Pair(u16, u16, u32),
     /// Pointer loaded from memory: dword pair at `offset` from another pointer.
     Mem(Box<Ptr>, u32),
     /// Program-relative address (s_getpc_b64): byte offset from the
@@ -35,6 +39,7 @@ impl PartialEq for Ptr {
             (Ptr::User(a), Ptr::User(b)) => a == b,
             (Ptr::Mem(pa, oa), Ptr::Mem(pb, ob)) => oa == ob && pa == pb,
             (Ptr::Pc(a), Ptr::Pc(b)) => a == b,
+            (Ptr::Pair(a, b, m), Ptr::Pair(c, d, n)) => a == c && b == d && m == n,
             _ => false,
         }
     }
@@ -225,7 +230,13 @@ fn as_expr(p: &Prov) -> Option<Expr> {
 /// An expression as a provenance, unknown past the limits (and when it only
 /// uses constants: folded by the caller's constant rules instead).
 fn expr_prov(e: Expr) -> Prov {
-    if e.depth() > EXPR_MAX_DEPTH || e.nodes() > EXPR_MAX_NODES {
+    expr_within(e, false)
+}
+
+/// `expr_prov`; a thorough run (`State::thorough`) lets expressions grow twice as large.
+fn expr_within(e: Expr, thorough: bool) -> Prov {
+    let k = 1 + thorough as usize;
+    if e.depth() > k * EXPR_MAX_DEPTH || e.nodes() > k * EXPR_MAX_NODES {
         return Prov::Unknown;
     }
     // Constants only: the value itself.
@@ -313,6 +324,9 @@ pub struct Resource {
     /// V#s, or of structures holding them, picked by a loop): `dwords` are zeros, and the
     /// shader takes the V# from the instruction's SGPRs and goes through the guest page table.
     pub runtime: bool,
+    /// A buffer whose V# is known but for its NUM_RECORDS, which earlier GPU work computed (a
+    /// sort's count of keys): the runtime binds a range of its own choosing from the base.
+    pub open: bool,
 }
 
 /// The entries of an image table: entry `k`'s T# is `start + k * stride` bytes into the table
@@ -466,6 +480,16 @@ struct State {
     /// Numbers (above 1) that SGPRs not otherwise known are multiples of: an index times the
     /// size of what it indexes.
     mult: Vec<(u16, u32)>,
+    /// The thorough run (`analyze_opts`): values that differ where the two sides of a branch
+    /// join become a select (`Joins`), masked pointers are followed, and values the lanes share
+    /// through VGPRs.
+    thorough: bool,
+    /// VGPRs holding one known value in every lane the program started with.
+    same: Vec<(u16, Prov)>,
+    /// EXEC is as the program started (or all ones): a VGPR write reaches all those lanes.
+    full: bool,
+    /// SGPR pairs holding EXEC saved while `full`.
+    saved: Vec<u16>,
 }
 
 fn gcd(a: u32, b: u32) -> u32 {
@@ -509,11 +533,35 @@ impl State {
             self.scc = None;
             changed = true;
         }
+        let same = self.same.len();
+        self.same.retain(|v| o.same.contains(v));
+        changed |= self.same.len() != same;
+        let saved = self.saved.len();
+        self.saved.retain(|r| o.saved.contains(r));
+        changed |= self.saved.len() != saved;
+        if self.full && !o.full {
+            self.full = false;
+            changed = true;
+        }
         if self.carry.is_some() && self.carry != o.carry {
             self.carry = None;
             changed = true;
         }
         changed || self.lanes.len() != before
+    }
+    /// The state where two sides of a branch join, taken when `cond` holds (`t`) or not (`f`):
+    /// their merge, with a select for each SGPR whose two values are both known.
+    fn join(cond: &(CmpOp, Expr, u32), t: &State, f: &State) -> State {
+        let mut j = t.clone();
+        j.merge(f);
+        for ((a, b), x) in t.s.iter().zip(&f.s).zip(j.s.iter_mut()) {
+            if a != b {
+                if let (Some(a), Some(b)) = (as_expr(a), as_expr(b)) {
+                    *x = expr_within(Expr::Select(cond.0, Box::new(cond.1.clone()), cond.2, Box::new(a), Box::new(b)), true);
+                }
+            }
+        }
+        j
     }
     fn get(&self, r: u16) -> Prov {
         match r {
@@ -527,6 +575,9 @@ impl State {
     fn set(&mut self, r: u16, p: Prov) {
         if (r as usize) < self.s.len() && r != crate::OP_NULL {
             self.s[r as usize] = p;
+            if !self.saved.is_empty() {
+                self.saved.retain(|&x| x != r && x + 1 != r);
+            }
             if !self.mult.is_empty() {
                 self.mult.retain(|m| m.0 != r);
             }
@@ -542,13 +593,98 @@ impl State {
             _ => false,
         }
     }
+    /// A pointer from halves the program moved next to each other, the low one perhaps without
+    /// the flags in its low bits (`s_and_b32 lo, -2, lo`), the high one perhaps masked to an
+    /// address's 16 bits (`s_pack_ll_b32_b16 hi, hi, 0`).
+    fn moved_ptr(&self, lo: &Prov, hi: &Prov) -> Option<Ptr> {
+        let masked = |p: &Prov| match p {
+            Prov::User(a) => Some((*a, u32::MAX)),
+            Prov::Expr(e) => match &**e {
+                Expr::Bin(BinOp::And, x, m) => match (&**x, &**m) {
+                    (Expr::Leaf(Prov::User(a)), Expr::Leaf(Prov::Const(m))) | (Expr::Leaf(Prov::Const(m)), Expr::Leaf(Prov::User(a))) => Some((*a, *m)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let ((a, low), (b, high)) = (masked(lo)?, masked(hi)?);
+        if !low > 0xFF || !matches!(high, 0xFFFF | u32::MAX) {
+            return None;
+        }
+        Some(if b == a + 1 && low == u32::MAX && high == u32::MAX { Ptr::User(a) } else { Ptr::Pair(a, b, !low) })
+    }
     /// Interprets SGPR pair `r` as a pointer.
     fn ptr(&self, r: u16) -> Option<(Ptr, u32)> {
         match (self.get(r), self.get(r + 1)) {
             (Prov::User(a), Prov::User(b)) if b == a + 1 => Some((Ptr::User(a), 0)),
             (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && o2 == o + 4 => Some((Ptr::Mem(Box::new(p), o), 0)),
             (Prov::PtrLo(p, b), Prov::PtrHi(q, b2)) if p == q && b == b2 => Some((p, b)),
+            (lo, hi) if self.thorough => self.moved_ptr(&lo, &hi).map(|p| (p, 0)),
             _ => None,
+        }
+    }
+}
+
+/// Where the two sides of branches join: a block with two predecessors, each reached only
+/// through its own side of one two-way branch (an `if`, with or without `else`, nested ones
+/// included). Control there says which way the branch went.
+struct Joins {
+    /// By block: the block ending in the branch, and the predecessors reached by its target
+    /// and by falling through.
+    of: Vec<Option<(usize, usize, usize)>>,
+}
+
+impl Joins {
+    fn new(succ: &[Vec<usize>]) -> Joins {
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); succ.len()];
+        for (b, v) in succ.iter().enumerate() {
+            for &t in v {
+                preds[t].push(b);
+            }
+        }
+        let mut of: Vec<Option<(usize, usize, usize)>> = vec![None; succ.len()];
+        // Inner joins before the ones around them: again while any is found.
+        loop {
+            let mut found = false;
+            for j in 0..succ.len() {
+                if of[j].is_some() || j == 0 || preds[j].len() != 2 || preds[j][0] == preds[j][1] {
+                    continue;
+                }
+                let up = |b: usize| -> Option<usize> {
+                    match &of[b] {
+                        _ if b == 0 || b == j => None,
+                        Some((head, ..)) => Some(*head),
+                        None if preds[b].len() == 1 => Some(preds[b][0]),
+                        None => None,
+                    }
+                };
+                // Each side's blocks from the join up, with the block below each.
+                let chain = |p: usize| {
+                    let (mut v, mut b, mut below) = (Vec::new(), Some(p), j);
+                    while let Some(x) = b {
+                        if v.iter().any(|&(y, _)| y == x) {
+                            break;
+                        }
+                        v.push((x, below));
+                        below = x;
+                        b = up(x);
+                    }
+                    v
+                };
+                let (p, q) = (preds[j][0], preds[j][1]);
+                let (a, b) = (chain(p), chain(q));
+                let Some((head, via_p, via_q)) = a.iter().find_map(|&(x, u)| b.iter().find(|y| y.0 == x).map(|&(_, v)| (x, u, v))) else { continue };
+                of[j] = match succ[head][..] {
+                    [t, f] if t != f && via_p == t && via_q == f => Some((head, p, q)),
+                    [t, f] if t != f && via_p == f && via_q == t => Some((head, q, p)),
+                    _ => None,
+                };
+                found |= of[j].is_some();
+            }
+            if !found {
+                return Joins { of };
+            }
         }
     }
 }
@@ -589,7 +725,17 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
         p.number_chains();
         p
     };
-    let plan = run(code, user_sgprs, user_base, &HashSet::new());
+    let unresolved = |p: &Plan| p.errors.len() + p.resources.iter().filter(|r| r.runtime).count();
+    let mut thorough = false;
+    let mut plan = run(code, user_sgprs, user_base, &HashSet::new(), false);
+    // Again, following values through joins, for a program with a descriptor not resolved: the
+    // plans of the others stay as they are.
+    if unresolved(&plan) > 0 {
+        let p = run(code, user_sgprs, user_base, &HashSet::new(), true);
+        if unresolved(&p) < unresolved(&plan) {
+            (plan, thorough) = (p, true);
+        }
+    }
     if !gpu_data_loads || plan.loads.is_empty() {
         return with_data(plan);
     }
@@ -598,8 +744,8 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     if force.is_empty() {
         return with_data(plan);
     }
-    let p2 = run(code, user_sgprs, user_base, &force);
-    if p2.errors.len() > plan.errors.len() {
+    let p2 = run(code, user_sgprs, user_base, &force, thorough);
+    if p2.errors.len() > plan.errors.len() || thorough && unresolved(&p2) > unresolved(&plan) {
         return with_data(plan);
     }
     with_data(p2)
@@ -677,8 +823,8 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
-fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new() };
+fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool) -> Plan {
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), thorough, same: Vec::new(), full: true, saved: Vec::new() };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -747,6 +893,8 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
     let mut queued = vec![false; starts.len()];
     queued[0] = true;
     let mut scratch = Plan::default();
+    let joins = thorough.then(|| Joins::new(&succ));
+    let mut exits: Vec<Option<State>> = vec![None; if thorough { starts.len() } else { 0 }];
     while let Some(b) = work.pop_front() {
         queued[b] = false;
         let mut st = entry[b].clone().unwrap();
@@ -754,13 +902,39 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             step(&mut st, ins, &mut scratch, force);
         }
         scratch = Plan::default();
+        if thorough {
+            exits[b] = Some(st.clone());
+        }
         for &sb in &succ[b] {
+            // A join waits for both sides, then selects between their values by the branch's
+            // condition; a value that changes when a side is done again is unknown.
+            let joined = match joins.as_ref().and_then(|j| j.of[sb]) {
+                Some((head, t, f)) => {
+                    let (Some(h), Some(t), Some(f)) = (&exits[head], &exits[t], &exits[f]) else { continue };
+                    let on = match code[end(head) - 1].name() {
+                        Some("s_cbranch_scc1") => Some(true),
+                        Some("s_cbranch_scc0") => Some(false),
+                        _ => None,
+                    };
+                    match (&h.scc, on) {
+                        (Some(c), Some(true)) => Some(State::join(c, t, f)),
+                        (Some(c), Some(false)) => Some(State::join(c, f, t)),
+                        _ => {
+                            let mut m = t.clone();
+                            m.merge(f);
+                            Some(m)
+                        }
+                    }
+                }
+                None => None,
+            };
+            let next = joined.as_ref().unwrap_or(&st);
             let changed = match &mut entry[sb] {
                 None => {
-                    entry[sb] = Some(st.clone());
+                    entry[sb] = Some(next.clone());
                     true
                 }
-                Some(old) => old.merge(&st),
+                Some(old) => old.merge(next),
             };
             if changed && !queued[sb] {
                 queued[sb] = true;
@@ -797,6 +971,12 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
         }
     }
     for (i, r) in plan.resources.iter_mut().enumerate() {
+        let known = |p: &Prov| !matches!(p, Prov::Unknown | Prov::Table(..));
+        if thorough && r.kind == ResKind::Buffer && !known(&r.dwords[2]) && [0, 1, 3].iter().all(|&k| known(&r.dwords[k])) {
+            r.dwords[2] = Prov::Const(0);
+            r.open = true;
+            continue;
+        }
         if r.dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))) {
             if r.kind == ResKind::Sampler {
                 // A sampler the CPU cannot resolve (one of two S#s chosen by a branch on a
@@ -861,11 +1041,74 @@ fn wave32_by_code(code: &[Inst]) -> bool {
 /// Transfer function of one instruction (records resources/loads in `plan`).
 fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     let multiple = result_multiple(st, ins);
+    let shared = if st.thorough { step_same(st, ins) } else { None };
     step_values(st, ins, plan, force);
+    if st.thorough && st.full && ins.enc == Enc::Sop1 && ins.base_name() == Some("s_mov_b64") && ins.ssrc0() == crate::OP_EXEC_LO {
+        st.saved.push(ins.sdst());
+    }
+    if let Some(v) = shared {
+        st.set(ins.vdst(), v);
+    }
     if multiple > 1 && !matches!(st.get(ins.sdst()), Prov::Const(_)) {
         st.mult.push((ins.sdst(), multiple));
         st.mult.sort_unstable();
     }
+}
+
+/// Whether a scalar ALU instruction leaves SCC as it was: the moves and selects, and (in a
+/// thorough run) the others the RDNA2 ISA document gives no SCC result.
+fn keeps_scc(name: &str, thorough: bool) -> bool {
+    matches!(name, "s_mov_b32" | "s_mov_b64" | "s_cselect_b32" | "s_cselect_b64" | "s_movk_i32" | "s_cmovk_i32" | "s_cmov_b32" | "s_cmov_b64")
+        || thorough
+            && (matches!(name, "s_mul_i32" | "s_mulk_i32" | "s_mul_hi_u32" | "s_mul_hi_i32" | "s_getpc_b64")
+                || ["s_bitset", "s_bfm_", "s_brev_", "s_pack_", "s_sext_", "s_ff1_", "s_flbit_"].iter().any(|p| name.starts_with(p)))
+}
+
+/// Values all lanes share in VGPRs (`State::same`): a descriptor's words copied there and read
+/// back with v_readfirstlane_b32, whose result this returns. Runs before the instruction's SGPR
+/// effects.
+fn step_same(st: &mut State, ins: &Inst) -> Option<Prov> {
+    let name = ins.base_name().unwrap_or("");
+    let known = |st: &State, op: u16| match op.checked_sub(crate::OP_VGPR0) {
+        Some(v) => st.same.iter().find(|x| x.0 == v).map(|x| x.1.clone()),
+        None => Some(src_operand(st, ins, op)).filter(|p| as_expr(p).is_some()),
+    };
+    // The operands of a plain VOP1/VOP2, or of an SDWA one taking and giving whole dwords.
+    let operands = match (ins.enc, ins.ext) {
+        (Enc::Vop1 | Enc::Vop2, crate::Ext::None) => Some((ins.src(0), crate::OP_VGPR0 + ((ins.w0 >> 9) & 0xFF) as u16)),
+        (Enc::Vop1 | Enc::Vop2, crate::Ext::Sdwa(d)) if d & 0x3F3F_FF00 == 0x0606_0600 || d & 0x3F3F_FF00 == 0x0006_0600 && ins.enc == Enc::Vop1 => {
+            let reg = |r: u32, scalar: bool| r as u16 + if scalar { 0 } else { crate::OP_VGPR0 };
+            Some((reg(d & 0xFF, d >> 23 & 1 != 0), reg((ins.w0 >> 9) & 0xFF, d >> 31 != 0)))
+        }
+        _ => None,
+    };
+    if name == "v_readfirstlane_b32" {
+        let v = if ins.enc == Enc::Vop3 { ins.src(0) } else { operands?.0 };
+        return known(st, v);
+    }
+    let made = match (name, operands) {
+        _ if !st.full => None,
+        ("v_mov_b32", Some((a, _))) => known(st, a),
+        ("v_or_b32" | "v_and_b32", Some((a, b))) => known(st, a).zip(known(st, b)).and_then(|(a, b)| match (&a, &b) {
+            (Prov::Const(x), Prov::Const(y)) => Some(Prov::Const(if name == "v_or_b32" { x | y } else { x & y })),
+            _ => sop2_expr(if name == "v_or_b32" { "s_or_b32" } else { "s_and_b32" }, &a, &b).map(|e| expr_within(e, true)),
+        }),
+        _ => None,
+    };
+    if !st.same.is_empty() {
+        st.same.retain(|&(v, _)| crate::translate::vgpr_def(ins, v).is_none());
+    }
+    if let Some(p) = made {
+        st.same.push((ins.vdst(), p));
+    }
+    // EXEC written: all ones, or fewer lanes than before until it is put back. (Values kept stay
+    // good with more lanes than at the start: a program that reads the first lane then has
+    // written it.)
+    let scalar = matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk);
+    if scalar && (126..128).contains(&ins.sdst()) || name.contains("saveexec") || name.contains("wrexec") || name.starts_with("v_cmpx") {
+        st.full = name == "s_mov_b64" && (ins.ssrc0() == 193 || st.saved.contains(&ins.ssrc0()));
+    }
+    None
 }
 
 /// What the result of a scalar instruction that scales or sums offsets is a multiple of (1:
@@ -908,6 +1151,8 @@ fn result_multiple(st: &State, ins: &Inst) -> u32 {
 }
 
 fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
+    let thorough = st.thorough;
+    let expr_prov = |e| expr_within(e, thorough);
     // SGPR spills through VGPR lanes.
     if let Some((write, vgpr, lane)) = ins.const_lane_op() {
         if write {
@@ -928,7 +1173,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
     // SCC: kept by the moves and selects, set by comparisons with a constant
     // (below), unknown after any other scalar ALU instruction.
     let scc = if matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc) {
-        let keep = matches!(name, "s_mov_b32" | "s_mov_b64" | "s_cselect_b32" | "s_cselect_b64" | "s_movk_i32" | "s_cmovk_i32" | "s_cmov_b32" | "s_cmov_b64");
+        let keep = keeps_scc(name, thorough);
         let prev = st.scc.take();
         if keep {
             st.scc = prev.clone();
@@ -939,7 +1184,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
     };
     // (The carry an s_add_u32 leaves in SCC: kept by the same instructions.)
     let carry = if matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc) {
-        let keep = matches!(name, "s_mov_b32" | "s_mov_b64" | "s_cselect_b32" | "s_cselect_b64" | "s_movk_i32" | "s_cmovk_i32" | "s_cmov_b32" | "s_cmov_b64");
+        let keep = keeps_scc(name, thorough);
         let prev = st.carry.take();
         if keep {
             st.carry = prev.clone();
@@ -1101,6 +1346,11 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 ("s_lshl3_add_u32", Prov::Const(x), Prov::Const(y)) => Prov::Const((x << 3).wrapping_add(*y)),
                 ("s_lshl4_add_u32", Prov::Const(x), Prov::Const(y)) => Prov::Const((x << 4).wrapping_add(*y)),
                 ("s_pack_ll_b32_b16", Prov::Const(x), Prov::Const(y)) => Prov::Const((x & 0xFFFF) | (y << 16)),
+                ("s_andn2_b32", _, _) if thorough => {
+                    let not = as_expr(&b).map(|y| Expr::Bin(BinOp::Xor, Box::new(y), Box::new(Expr::Leaf(Prov::Const(u32::MAX)))));
+                    as_expr(&a).zip(not).map_or(Prov::Unknown, |(x, y)| expr_prov(Expr::Bin(BinOp::And, Box::new(x), Box::new(y))))
+                }
+                ("s_pack_ll_b32_b16", _, Prov::Const(0)) if st.thorough => sop2_expr("s_and_b32", &a, &Prov::Const(0xFFFF)).map_or(Prov::Unknown, expr_prov),
                 // s_and_b32 hi, ptr_hi, 0xffff (address masking keeps the pointer)
                 ("s_and_b32", Prov::PtrHi(p, bias), Prov::Const(0xFFFF)) => Prov::PtrHi(p.clone(), *bias),
                 // s_cselect_b32 on a comparison with a constant (or the same value either way).
@@ -1127,6 +1377,37 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         st.set(d + 1, Prov::Unknown);
                     }
                 }
+                return;
+            }
+            // A register pair shifted by a constant, or picked by a comparison.
+            if thorough && matches!(name, "s_lshl_b64" | "s_lshr_b64" | "s_cselect_b64") {
+                let high = |r: u16, low: &Prov| match low {
+                    _ if r < 127 => st.get(r + 1),
+                    Prov::Const(c) if r != crate::OP_LITERAL => Prov::Const(if (*c as i32) < 0 { u32::MAX } else { 0 }),
+                    Prov::Const(_) => Prov::Const(0),
+                    _ => Prov::Unknown,
+                };
+                let (ah, bh) = (high(ins.ssrc0(), &a), high(ins.ssrc1(), &b));
+                let leaf = |k: u32| Box::new(Expr::Leaf(Prov::Const(k)));
+                let words = match (name, as_expr(&a).zip(as_expr(&ah)), &b) {
+                    ("s_cselect_b64", Some((al, ah)), _) => as_expr(&b).zip(as_expr(&bh)).zip(scc.clone()).map(|((bl, bh), (c, x, k))| {
+                        let pick = |t, f| Expr::Select(c, Box::new(x.clone()), k, Box::new(t), Box::new(f));
+                        (pick(al, bl), pick(ah, bh))
+                    }),
+                    (_, Some((al, ah)), Prov::Const(k)) if (1..32).contains(&(k & 63)) => {
+                        let k = k & 63;
+                        let left = name == "s_lshl_b64";
+                        let (to, from) = if left { (BinOp::Shl, BinOp::Shr) } else { (BinOp::Shr, BinOp::Shl) };
+                        let (near, far) = if left { (al, ah) } else { (ah, al) };
+                        let alone = Expr::Bin(to, Box::new(near.clone()), leaf(k));
+                        let both = Expr::Bin(BinOp::Or, Box::new(Expr::Bin(to, Box::new(far), leaf(k))), Box::new(Expr::Bin(from, Box::new(near), leaf(32 - k))));
+                        Some(if left { (alone, both) } else { (both, alone) })
+                    }
+                    _ => None,
+                };
+                let (lo, hi) = words.map_or((Prov::Unknown, Prov::Unknown), |(l, h)| (expr_prov(l), expr_prov(h)));
+                st.set(d, lo);
+                st.set(d + 1, hi);
                 return;
             }
             st.set(d, result);
@@ -1204,7 +1485,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         // base is bound as a buffer and read at run time.
                         let dwords = vec![Prov::PtrLo(p.clone(), bias), Prov::PtrHi(p.clone(), bias)];
                         let extent = off.map(|o| o.saturating_add(4 * n));
-                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, layout: TableLayout::default(), runtime: false });
+                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, layout: TableLayout::default(), runtime: false, open: false });
                         plan.inst_res.insert(ins.pc, (r, None));
                         if n == 8 && off.is_none() {
                             // A T#-sized load at a run-time offset (the title's
@@ -1249,7 +1530,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 // a BVH node's address): no binding; the shader reads it from the SGPRs and
                 // the words through the guest page table (`translate::mem::gpu_sbuf`).
                 if !dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))) {
-                    let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false });
+                    let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false });
                     plan.inst_res.insert(ins.pc, (r, None));
                 }
                 for k in 0..n {
@@ -1267,7 +1548,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let store = name.contains("_store") || name.contains("_atomic");
             let atomic = name.contains("_atomic");
             let formatted = name.contains("_format") || ins.enc == Enc::Mtbuf;
-            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, layout: TableLayout::default(), runtime: false });
+            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         // Ray intersection: its descriptor (a BVH's address and size, often built from node
@@ -1288,13 +1569,13 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 _ => None,
             };
             let img = match table {
-                Some((pc, layout, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, layout, runtime: false }),
-                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false }),
+                Some((pc, layout, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, layout, runtime: false, open: false }),
+                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false }),
             };
             let samp = if name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod" {
                 let sb = ins.mimg_ssamp();
                 let sd = (0..4).map(|k| st.get(sb + k)).collect();
-                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false }))
+                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false }))
             } else {
                 None
             };
@@ -1334,7 +1615,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let dwords = vec![st.get(sa), st.get(sa + 1)];
             let store = name.starts_with("global_store") || name.starts_with("global_atomic");
             let atomic = name.starts_with("global_atomic");
-            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, layout: TableLayout::default(), runtime: false });
+            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         _ => {}
@@ -1518,6 +1799,7 @@ mod tests {
     impl Mem<'_> {
         fn ptr(&self, p: &Ptr) -> Option<u64> {
             match p {
+                Ptr::Pair(a, b, clear) => Some((*self.user.get(*a as usize)? & !clear) as u64 | (*self.user.get(*b as usize)? as u64 & 0xFFFF) << 32),
                 Ptr::User(i) => Some(*self.user.get(*i as usize)? as u64 | (*self.user.get(*i as usize + 1)? as u64) << 32),
                 Ptr::Mem(inner, off) => {
                     let b = self.ptr(inner)? + *off as u64;
@@ -1533,6 +1815,7 @@ mod tests {
                 Prov::User(i) => self.user.get(*i as usize).copied(),
                 Prov::Const(c) => Some(*c),
                 Prov::Mem(ptr, off) => self.mem.get(&(self.ptr(ptr)? + *off as u64)).copied(),
+                Prov::PtrLo(ptr, bias) => Some((self.ptr(ptr)? + *bias as u64) as u32),
                 _ => None,
             }
         }
@@ -1649,6 +1932,40 @@ mod tests {
 
     /// Evaluation is total: shift counts, bitfield offsets and widths out of range are
     /// clamped as on the hardware.
+    /// Descriptors a ray-tracing library's tree builders make in scalar code: an address picked
+    /// by an `if` on a user SGPR, and words passed through VGPRs to v_readfirstlane with a
+    /// length computed from GPU data (known base: `Resource::open`).
+    #[test]
+    fn descriptors_through_joins_and_lanes() {
+        // s_cmp_lg_u32 0, s2; s_cbranch_scc0 else; s_add_u32 s8, s3, 0x80; s_addc_u32 s9, s0, 0;
+        // s_branch join; else: s_mov_b32 s8, s4; s_mov_b32 s9, s5; join: s_mov_b32 s10, 4;
+        // s_mov_b32 s11, 0x16204; buffer_store_dword v0, v1, s[8:11], 0 idxen; s_endpgm
+        let cmp = 0xbf00_0000 | 0x07 << 16;
+        let words = [cmp | 0x02 << 8 | 0x80, 0xbf840004, 0x8008ff03, 0x80, 0x82098000, 0xbf820002, 0xbe880304, 0xbe890305, 0xbe8a0384, 0xbe8b03ff, 0x16204, 0xe0702000, 0x80020001, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names, ["s_cmp_lg_u32", "s_cbranch_scc0", "s_add_u32", "s_addc_u32", "s_branch", "s_mov_b32", "s_mov_b32", "s_mov_b32", "s_mov_b32", "buffer_store_dword", "s_endpgm"]);
+        let plan = analyze(&code, 8, 0);
+        let r = &plan.resources[0];
+        assert!(r.written && !r.runtime && !r.open, "{r:?}");
+        let lo = |user: &[u32]| {
+            let mem = HashMap::default();
+            let Prov::Expr(e) = &r.dwords[0] else { panic!("{r:?}") };
+            e.eval(&mut Mem { user, mem: &mem })
+        };
+        assert_eq!(lo(&[0, 0, 1, 0x1000, 0x2000, 0, 0, 0]), Some(0x1080));
+        assert_eq!(lo(&[0, 0, 0, 0x1000, 0x2000, 0, 0, 0]), Some(0x2000));
+        // v_mov_b32 v2, s4; v_mov_b32 v3, s5; buffer_load_dword v4, s[0:3], 0;
+        // v_readfirstlane_b32 s8, v2; s9, v3; s10, v4; s_mov_b32 s11, 0x16204;
+        // buffer_store_dword v0, v1, s[8:11], 0 idxen; s_endpgm
+        let words = [0x7e040204, 0x7e060205, 0xe0300000, 0x80000400, 0x7e100502, 0x7e120503, 0x7e140504, 0xbe8b03ff, 0x16204, 0xe0702000, 0x80020001, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 8, 0);
+        let r = plan.resources.iter().find(|r| r.written).unwrap();
+        assert!(r.open && !r.runtime, "{:?}", plan.resources);
+        assert_eq!(r.dwords[..2], [Prov::User(4), Prov::User(5)]);
+    }
+
     #[test]
     fn expressions_clamp_odd_fields() {
         let c = |x: u32| Box::new(Expr::Leaf(Prov::Const(x)));

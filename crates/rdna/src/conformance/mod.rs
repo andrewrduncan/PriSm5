@@ -138,6 +138,7 @@ pub fn run_emu(case: &Case) -> Result<Vec<u32>, String> {
         rsrc2: case.rsrc2(),
         user: case.user_data(INPUT_BASE, OUTPUT_BASE),
         group: [0; 3],
+        threads: [0; 3],
         lds_bytes: 0,
         code_base: 0,
         float_mode: FLOAT_MODE,
