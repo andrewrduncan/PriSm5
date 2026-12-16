@@ -5096,7 +5096,17 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         let block = plan.blocks.get(i).copied().unwrap_or(false) && src.is_some_and(|b| rd.read_into(b, &mut w[..n]));
         if !block {
             for (k, p) in res.dwords.iter().enumerate() {
-                w[k] = rd.eval(p, user).ok_or_else(|| format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({p:?})", spec.stage))?;
+                match rd.eval(p, user) {
+                    Some(v) => w[k] = v,
+                    // A buffer the program only reaches through a branch, behind a pointer to
+                    // nothing: this draw does not take the branch (on the console the read
+                    // would fault), so a null descriptor serves.
+                    None if plan.conditional.get(i).copied().unwrap_or(false) && matches!(res.kind, ResKind::Buffer | ResKind::Global | ResKind::Sampler) => {
+                        w = [0; 8];
+                        break;
+                    }
+                    None => return Err(format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({p:?})", spec.stage)),
+                }
             }
         }
         match res.kind {

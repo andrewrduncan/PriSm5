@@ -334,6 +334,11 @@ pub struct Plan {
     /// Per resource: its descriptor dwords are consecutive words behind one
     /// pointer (read as one block).
     pub blocks: Vec<bool>,
+    /// Per resource: the program can end without running any instruction that uses it
+    /// (all of them are behind branches). Its descriptor then may not exist: a vertex
+    /// program with two ways to fetch its vertices holds a null pointer for the way a
+    /// draw does not take, and the hardware never reads it.
+    pub conditional: Vec<bool>,
     /// Per entry of `loads`: data only (no dword it reads is a descriptor
     /// dword or a pointer; see `data_only_loads`). Such words may reach the
     /// shader by another route than the CPU reading them (the runtime copies
@@ -700,6 +705,18 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             _ => false,
         })
         .collect();
+    plan.conditional = vec![true; plan.resources.len()];
+    for b in 0..starts.len() {
+        if entry[b].is_none() {
+            continue;
+        }
+        let used: Vec<usize> = code[starts[b]..end(b)].iter().filter_map(|i| plan.inst_res.get(&i.pc)).flat_map(|&(r, s)| [Some(r), s]).flatten().filter(|&r| plan.conditional[r]).collect();
+        if !used.is_empty() && !avoidable(&succ, b) {
+            for r in used {
+                plan.conditional[r] = false;
+            }
+        }
+    }
     for (i, r) in plan.resources.iter_mut().enumerate() {
         if r.dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))) {
             if r.kind == ResKind::Sampler {
@@ -715,6 +732,22 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
         }
     }
     plan
+}
+
+/// Whether some path from the first block to an end of the program leaves out block `b`.
+fn avoidable(succ: &[Vec<usize>], b: usize) -> bool {
+    let mut seen = vec![false; succ.len()];
+    let mut work = vec![0usize];
+    while let Some(x) = work.pop() {
+        if x == b || std::mem::replace(&mut seen[x], true) {
+            continue;
+        }
+        if succ[x].is_empty() {
+            return true;
+        }
+        work.extend(&succ[x]);
+    }
+    false
 }
 
 /// A program that writes EXEC only with 32-bit scalar operations (`s_mov_b32 exec_lo`,
@@ -1188,6 +1221,27 @@ mod tests {
         // s_getpc_b64 is at pc 0xc: the next instruction's offset.
         let pc = Ptr::Pc(0xc + 4);
         assert_eq!(r.dwords, vec![Prov::PtrLo(pc.clone(), 0x474), Prov::PtrHi(pc, 0x474), Prov::Const(16), Prov::Const(0x1000_5004)]);
+    }
+
+    /// A V# used only behind a branch is `conditional` (the program may end without it); one
+    /// used on every path is not, nor is one used both ways.
+    #[test]
+    fn resources_behind_branches_are_conditional() {
+        // s_load_dwordx4 s[4:7], s[0:1], 0x0; s_load_dwordx4 s[8:11], s[0:1], 0x10;
+        // s_cmp_eq_u32 s2, 0; s_cbranch_scc1 +2; buffer_load_dword v1, v0, s[4:7], 0 offen;
+        // buffer_load_dword v1, v0, s[8:11], 0 offen; s_endpgm
+        let words = [0xf4080100, 0xfa000000, 0xf4080200, 0xfa000010, 0xbf068002, 0xbf850002, 0xe0301000, 0x80010100, 0xe0301000, 0x80020100, 0xbf810000];
+        let conditional = |words: &[u32]| {
+            let plan = analyze(&crate::decode_program(words).unwrap(), 3, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            let at = |off: u32| plan.resources.iter().position(|r| r.dwords[0] == Prov::Mem(Ptr::User(0), off)).unwrap();
+            (plan.conditional[at(0)], plan.conditional[at(0x10)])
+        };
+        assert_eq!(conditional(&words), (true, false));
+        // The V# at 0 also read after the branches meet.
+        let mut both = words[..10].to_vec();
+        both.extend([0xe0301000, 0x80010100, 0xbf810000]);
+        assert_eq!(conditional(&both), (false, false));
     }
 
     /// A V# and a data dword loaded through the same user pointer: with
