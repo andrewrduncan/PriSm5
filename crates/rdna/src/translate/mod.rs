@@ -2715,6 +2715,19 @@ impl<'a> T<'a> {
         if self.spec.stage != Stage::Compute {
             return Ok(());
         }
+        if self.sg_waves {
+            // Each wave one subgroup, its branches its own: the order its lanes keep is the
+            // subgroup's. Between waves only the program's s_barrier orders, as on the hardware.
+            if if write { self.lds_state != 0 } else { self.lds_state & 2 != 0 } {
+                let sc = self.u(spirv::Scope::Subgroup as u32);
+                let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | self.lds_semantics()).bits());
+                self.lds_fences += 1;
+                ok(self.b.control_barrier(sc, sc, sem))?;
+                self.lds_state = 0;
+            }
+            self.lds_state |= if write { 2 } else { 1 };
+            return Ok(());
+        }
         if !self.uniformity.is_uniform(pc) {
             // Lanes of a hardware wave run in lockstep: once a lane's LDS write completes
             // (s_waitcnt lgkmcnt), the wave's later LDS accesses see it. Divergent code can hold
@@ -3934,7 +3947,14 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // branch, `masked_skip` sparing most, against a ballot at every compare
     // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
     // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && (crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots) || crate::wavemask::lane_arith_exec(code) || crate::wavemask::lane_patterns(code, spec.wave64));
+    let needs_masks = || crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots) || crate::wavemask::lane_arith_exec(code) || crate::wavemask::lane_patterns(code, spec.wave64);
+    // A workgroup of several waves that needs whole masks: each wave one subgroup of 64.
+    // (A mesh stage's program opens by turning on its lanes: no mask read.)
+    let masked_waves = spec.stage == Stage::Compute && !spec.ngg_mesh && !lockstep && !one_wave && !exact_waves && needs_masks();
+    let masked_waves_why = if masked_waves { several_waves_refusal(spec, code, structured) } else { None };
+    let several_waves = masked_waves && masked_waves_why.is_none();
+    let lockstep = lockstep || several_waves;
+    let wave_masks = several_waves || lockstep && one_wave && wave_masks_wanted(spec.code_base) && needs_masks();
     // (In wave-mask mode the appends are exact.)
     let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
     let sg = if wave_masks { Appends::default() } else { sg };
@@ -3948,7 +3968,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     } else {
         sg_waves_refusal(spec, code, structured)
     };
-    let sg_waves = sg_waves_asked && sg_waves_why.is_none();
+    let sg_waves = several_waves || sg_waves_asked && sg_waves_why.is_none();
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
     let bary_io = if spec.bary_gs && !spec.barycentric && !pv_locs.is_empty() { bary_gs_io(code, spec, &pv_locs) } else { None };
     // (Too few free locations for the geometry shader: vertex 0's values.)
@@ -4069,7 +4089,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         in_locs: 0,
         wave_masks,
         sg_waves,
-        wave_sg: wants_wave_subgroups(code, spec) || wave_plan.is_some(),
+        wave_sg: wants_wave_subgroups(code, spec) || wave_plan.is_some() || several_waves,
         wave_red: HashMap::default(),
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
@@ -4134,6 +4154,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     if let Some(why) = sg_why {
         tr.warn(format!("wave-aggregated appends left as they were ({why})"));
+    }
+    if let Some(why) = masked_waves_why {
+        tr.warn(format!("several waves read lane masks as values, each lane seeing its own bit alone ({why})"));
     }
     if let Some(why) = sg_waves_why {
         tr.warn(format!("subgroup waves left out ({why})"));
@@ -4857,6 +4880,42 @@ fn sg_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'st
         return Some("s_barrier");
     }
     None
+}
+
+/// Why a workgroup of several waves that reads lane masks as values (or computes with EXEC)
+/// cannot run each wave as one subgroup of 64 lanes, if it cannot. Where it can, it runs in
+/// wave-mask mode as subgroup waves (`T::sg_waves`), and since a subgroup is then exactly a wave,
+/// every ballot, count, rank, election and lane read is the hardware's, whatever form the
+/// program gives them ([`subgroup_appends`] knows some forms only).
+///
+/// (Found with an engine's shadow page lists: groups of 256 threads append each wave's threads
+/// with one atomic, the lane elected by `s & -s` of a saved mask. Seeing its own bit alone, every
+/// lane elected itself and added 64, the list was filled past its end at its creation, and the
+/// shadows flickered for the rest of the run.)
+fn several_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'static str> {
+    if !spec.wave_sg64 {
+        return Some("no subgroups of 64");
+    }
+    if spec.per_lane || spec.lockstep_off {
+        return Some("another mode asked for");
+    }
+    if spec.cs_rsrc2 & (1 << 10) != 0 {
+        return Some("the wave's number in its group");
+    }
+    // (Plain LDS accesses and s_barrier are the hardware's here: `T::lds_order`.)
+    if code.iter().any(|i| i.enc == Enc::Ds && !i.name().is_some_and(plain_lds)) {
+        return Some("a lane exchange or append through LDS");
+    }
+    if spec.stage != Stage::Compute || !spec.wave64 {
+        return Some("waves of 32 lanes");
+    }
+    (!structured).then_some("a dispatcher translation")
+}
+
+/// Whether a DS instruction is an access at each lane's own address (not a lane exchange, an
+/// append or an ordered count).
+fn plain_lds(name: &str) -> bool {
+    !["ds_swizzle", "ds_permute", "ds_bpermute", "ds_append", "ds_consume", "ds_ordered", "ds_gws"].iter().any(|p| name.starts_with(p))
 }
 
 /// Why a compute program runs in lockstep mode (diagnosis, the compile bench's
@@ -7604,6 +7663,59 @@ pub(crate) mod tests {
         spec.sg_waves = true;
         let several = translate(&code, &plan, &spec).unwrap();
         assert!(!several.sg_waves && several.warnings.iter().any(|w| w.contains("subgroup waves left out")));
+    }
+
+    /// A group of four waves that appends each wave's lanes with one atomic, its lane elected by
+    /// `s & -s` of a saved mask (an engine's page list, filled once): with subgroups of 64 each
+    /// subgroup is a wave and the masks are whole; without them the program is reported.
+    #[test]
+    fn several_waves_with_whole_masks() {
+        let words = include!("../several_waves_append_words.in");
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 12, 0);
+        let mut spec = cs_spec([256, 1, 1]);
+        spec.user_sgprs = 12;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        let alone = translate(&code, &plan, &spec).unwrap();
+        assert!(!alone.sg_waves && alone.warnings.iter().any(|w| w.contains("several waves read lane masks")), "{:?}", alone.warnings);
+        spec.wave_sg64 = true;
+        let waves = translate(&code, &plan, &spec).unwrap();
+        assert!(waves.sg_waves && waves.wave_masks && asks_wave_subgroups(&waves.spirv), "{:?}", waves.warnings);
+        assert!(!waves.warnings.iter().any(|w| w.contains("several waves")), "{:?}", waves.warnings);
+        assert_eq!(barrier_scopes(&waves.spirv), []);
+    }
+
+    /// The same mode with LDS (a library's running sum over 256 values, its waves' sums passed
+    /// through LDS): the program's two s_barriers stay the workgroup's, and what orders a wave's
+    /// own accesses is the subgroup's, as only some waves run the block between them.
+    #[test]
+    fn several_waves_order_their_own_lds() {
+        let words = include!("../several_waves_scan_words.in");
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = cs_spec([256, 1, 1]);
+        spec.cs_rsrc2 = 0x8084;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        spec.wave_sg64 = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.sg_waves, "{:?}", out.warnings);
+        let scopes = barrier_scopes(&out.spirv);
+        assert_eq!(scopes.iter().filter(|&&s| s == spirv::Scope::Workgroup as u32).count(), 2, "{scopes:?}");
+        assert!(scopes.contains(&(spirv::Scope::Subgroup as u32)), "{scopes:?}");
+    }
+
+    /// The execution scopes of a module's control barriers, in order.
+    fn barrier_scopes(w: &[u32]) -> Vec<u32> {
+        let (mut consts, mut out, mut i) = (crate::HashMap::default(), Vec::new(), 5);
+        while i < w.len() {
+            match w[i] & 0xFFFF {
+                43 => drop(consts.insert(w[i + 2], w[i + 3])),
+                224 => out.push(consts[&w[i + 1]]),
+                _ => {}
+            }
+            i += (w[i] >> 16).max(1) as usize;
+        }
+        out
     }
 
     /// `Spec::addresses`: the append kernel above without buffer
