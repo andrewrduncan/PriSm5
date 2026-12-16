@@ -190,7 +190,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let mut res = Vec::with_capacity(plan.resources.len());
     let mut ok = plan.errors.is_empty();
     for (i, r) in plan.resources.iter().enumerate() {
-        if r.kind == ResKind::ImageTable {
+        if r.kind == ResKind::ImageTable || r.runtime {
             ok = false;
         }
         let first = match r.dwords.first() {

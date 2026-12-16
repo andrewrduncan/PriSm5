@@ -4057,6 +4057,20 @@ pub(crate) fn d2_resources(insts: &[rdna::Inst], plan: &Plan) -> (u64, u64) {
     (d2 & !d2a & !other, d2a & !d2 & !other)
 }
 
+/// The dimension the image instructions of resource `r` address (their DIM field), for an image
+/// table that has no T# to take it from.
+fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
+    let dim = insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).find(|i| plan.inst_res.get(&i.pc).is_some_and(|&(x, _)| x == r)).map(|i| i.mimg_dim());
+    match dim {
+        Some(0) => ImageDim::D1,
+        Some(2) => ImageDim::D3,
+        Some(3) => ImageDim::Cube,
+        Some(4) => ImageDim::D1Array,
+        Some(5) => ImageDim::D2Array,
+        _ => ImageDim::D2,
+    }
+}
+
 /// Whether compute images bound as 2D or 2D arrays are keyed by their instructions'
 /// dimension (`d2_resources`; `DS_IMG_DIM_INST=0`: by the T#'s type, as before 2026-11-15).
 pub(crate) fn dim_by_instructions() -> bool {
@@ -5119,7 +5133,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // FINDINGS.md 2026-11-02 late afternoon. Stored buffers too
                 // since 2026-11-18: `rdna::translate::FORMAT_RT` packs
                 // stores.)
-                let (format, dst_sel) = if fmt_mask & (1 << i.min(63)) == 0 {
+                let (format, dst_sel) = if res.runtime {
+                    // (Its V# is in the program's registers, format included.)
+                    if res.formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
+                } else if fmt_mask & (1 << i.min(63)) == 0 {
                     (0, 0)
                 } else if spec.stage == Stage::Compute && translate::rt_format_entry(v.format as u16) != 0 {
                     if fmt_census_on() {
@@ -5208,14 +5225,20 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     }
                 } else {
                     let v = Vsharp::decode(&w);
-                    (v.base, (v.extent() / 32).min(len), false)
+                    let l = &res.layout;
+                    // Entries whose whole T# lies in the V#'s range.
+                    let n = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
+                    (v.base, n.min(l.count.map_or(len, |c| c as u64)).min(len), false)
                 };
+                let (tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
                 let mut entries = Vec::with_capacity(n as usize);
                 let mut first: Option<(ImageDim, u16)> = None;
+                let mut null = true;
                 for k in 0..n {
-                    let a = tbase + 32 * k;
+                    let a = tbase + tstride * k;
                     let mut d = [0u32; 8];
                     let ok = rd.read_into(a, &mut d);
+                    null &= ok && d == [0; 8];
                     let t = Tsharp::decode(&d);
                     if ok {
                         super::lodstats::note(&t.raw);
@@ -5230,8 +5253,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     }
                     entries.push(usable.then_some(t));
                 }
-                let (dim, format) = first.ok_or_else(|| format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage))?;
-                spec.resources.push(ResSpec::Image { dim, class: num_class(format), depth: false });
+                let (dim, class) = match first {
+                    Some((dim, format)) => (dim, num_class(format)),
+                    // Nothing but null T#s, which read 0 (records without a texture, such as
+                    // lights that project none): the dimension is the instructions'.
+                    None if null => (table_dim(&insts, &plan, i), rdna::translate::NumClass::Float),
+                    None => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
+                };
+                spec.resources.push(ResSpec::Image { dim, class, depth: false });
                 resources.push(Resolved::ImageTable(entries));
             }
         }

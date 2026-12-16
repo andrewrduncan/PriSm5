@@ -3670,7 +3670,7 @@ pub fn translate_forms(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_votes: 
 /// (`Output::guest_reads`): GLOBAL without an SGPR base the plan bound, FLAT, or an s_load whose
 /// address the plan could not resolve.
 pub fn guest_access(code: &[Inst], plan: &Plan) -> bool {
-    code.iter().any(|i| match i.enc {
+    plan.resources.iter().any(|r| r.runtime) || code.iter().any(|i| match i.enc {
         Enc::Global => !plan.inst_res.contains_key(&i.pc),
         Enc::Flat => true,
         Enc::Smem => i.name().is_some_and(|n| n.starts_with("s_load_dword")) && !plan.inst_load.contains_key(&i.pc) && !plan.inst_res.contains_key(&i.pc) || i.name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) && !plan.inst_res.contains_key(&i.pc),
@@ -4065,6 +4065,12 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
         match (r.kind, spec.resources.get(i)) {
+            (ResKind::Buffer, _) if r.runtime => {
+                // (No binding: each access takes the V# from its SGPRs.)
+                let v = tr.b.id();
+                tr.buffer_res.insert(v, i);
+                tr.buffers.insert(i, v);
+            }
             (ResKind::Buffer | ResKind::Global, _) if spec.addresses => {
                 // A placeholder id in place of a variable (`T::buffer_res`).
                 let v = tr.b.id();
@@ -7920,6 +7926,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// A buffer whose V# comes from an array of structures (a light probe picked by a
+    /// loop) is read through the V# in the program's registers and the guest page table, and
+    /// written the same way.
+    #[test]
+    fn buffers_from_descriptor_arrays_are_read_at_run_time() {
+        // s_mul_i32 vcc_lo, s43, 0xc4; s_buffer_load_dwordx4 s[32:35], s[28:31], 0x0 + vcc_lo;
+        // buffer_load_format_xy v1, v0, s[32:35], 0 idxen; buffer_load_dword v3, v0, s[32:35], 0 idxen
+        let words = [0x936aff2b, 0xc4, 0xf428080e, 0xd4000000, 0xe0042000, 0x80080100, 0xe0302000, 0x80080300, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[2].name(), Some("buffer_load_format_xy"));
+        let plan = crate::analysis::analyze(&code, 4, 28);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let r = plan.resources.iter().position(|r| r.runtime).unwrap();
+        assert!(plan.resources[r].formatted && guest_access(&code, &plan));
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.resources = plan.resources.iter().map(|x| ResSpec::Buffer { format: if x.runtime { FORMAT_RT } else { 0 }, dst_sel: 0 }).collect();
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
+        assert!(!out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Buffer(i) | BindingKind::Address(i) if i == r)), "{:?}", out.bindings);
+        if let Ok(dir) = std::env::var("RDNA_GS_DUMP") {
+            let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/rt_buffers.spv"), bytes).unwrap();
+        }
+        // buffer_store_dword v3, v0, s[32:35], 0 idxen
+        let mut store = words;
+        store[6] = 0xe0702000;
+        let code = crate::decode_program(&store).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 28);
+        assert!(plan.errors.is_empty() && plan.resources.iter().any(|r| r.runtime && r.written), "{:?}", plan.resources);
+        spec.resources.resize(plan.resources.len(), ResSpec::Buffer { format: 0, dst_sel: 0 });
+        assert!(translate(&code, &plan, &spec).unwrap().warnings.is_empty());
+    }
+
     /// `RDNA_TRY_DIR=<dir>` (development): every compute program `*.bin` there analysed with
     /// `RDNA_TRY_USER` user SGPRs (default 16) and translated with default resource specs; the
     /// modules written beside them as `.spv` (for spirv-val), the failures listed.
@@ -7950,6 +7990,7 @@ pub(crate) mod tests {
                     ResKind::Image | ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
                     ResKind::Sampler => ResSpec::Sampler,
                     ResKind::Global => ResSpec::Global,
+                    _ if r.runtime => ResSpec::Buffer { format: FORMAT_RT, dst_sel: 0 },
                     _ => ResSpec::Buffer { format: 0, dst_sel: 0xFAC },
                 })
                 .collect();

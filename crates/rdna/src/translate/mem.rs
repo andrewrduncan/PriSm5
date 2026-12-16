@@ -512,9 +512,10 @@ fn check_rt_base(tr: &mut T, v: super::RtVsharp) -> R<()> {
     report_miss(tr, miss, v.base)
 }
 
-/// Whether resource `r` is GPU-resolved (`Spec::gpu_res`).
+/// Whether resource `r` is GPU-resolved (`Spec::gpu_res`)
+/// or has its V# only in the program's registers (`Resource::runtime`).
 fn gpu_resolved(tr: &T, r: usize) -> bool {
-    r < 64 && tr.spec.gpu_res & (1u64 << r) != 0
+    r < 64 && tr.spec.gpu_res & (1u64 << r) != 0 || tr.plan.resources[r].runtime
 }
 
 /// A GPU-resolved s_load (`Spec::gpu_loads`): `n` dwords from the address
@@ -640,7 +641,7 @@ fn gpu_sbuf(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
 pub fn preload_addresses(tr: &mut T) -> R<()> {
     let mut rs: Vec<usize> = tr.buffer_res.values().copied().collect();
     rs.sort_unstable();
-    for r in rs {
+    for r in rs.into_iter().filter(|&r| !tr.plan.resources[r].runtime).collect::<Vec<_>>() {
         let lo = tr.addr_info(r, 0)?;
         let hi = tr.addr_info(r, 1)?;
         let range = tr.addr_info(r, 2)?;
@@ -3602,7 +3603,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
             // of its entries (32 bytes each), per invocation.
-            let idx = table_index(tr, ins, pc)?;
+            let idx = table_index(tr, ins, ri, pc)?;
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
             tr.b.decorate(p, Decoration::NonUniform, []);
@@ -4022,12 +4023,24 @@ fn mip_in_range(tr: &mut T, ins: &Inst, lod: Word) -> R<Word> {
 
 /// Index of the image table entry the T# of table load `pc` selects (per
 /// invocation; clamped to the bound entries).
-fn table_index(tr: &mut T, ins: &Inst, pc: u32) -> R<Word> {
+fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> {
     let u = tr.t.u32;
+    let layout = tr.plan.resources[r].layout;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
-    let k5 = tr.u(5);
-    let idx = e(tr.b.shift_right_logical(u, None, off, k5))?;
+    let off = if layout.add != 0 {
+        let k = tr.u(layout.add as u32);
+        e(tr.b.i_add(u, None, off, k))?
+    } else {
+        off
+    };
+    let idx = if layout.stride.is_power_of_two() {
+        let k = tr.u(layout.stride.trailing_zeros());
+        e(tr.b.shift_right_logical(u, None, off, k))?
+    } else {
+        let k = tr.u(layout.stride);
+        e(tr.b.u_div(u, None, off, k))?
+    };
     let max = tr.u(super::IMAGE_TABLE_LEN - 1);
     let idx = tr.glsl2(u, GLOp::UMin, idx, max)?;
     tr.b.decorate(idx, Decoration::NonUniform, []);
@@ -4103,7 +4116,7 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
     let bt = tr.t.bool_;
     let info = match tr.image_tables.get(&r).copied() {
         Some(pc) => {
-            let idx = table_index(tr, ins, pc)?;
+            let idx = table_index(tr, ins, r, pc)?;
             let base = tr.u(super::lod_info_offset(&tr.plan) + super::IMAGE_TABLE_LEN * super::table_slot(&tr.plan, r));
             let i = e(tr.b.i_add(u, None, base, idx))?;
             let i = tr.sgpr_index(i)?;

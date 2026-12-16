@@ -307,6 +307,51 @@ pub struct Resource {
     /// are at constant offsets (data loads read by the shader, see
     /// `analyze_opts`), None when one is at a dynamic offset or writes.
     pub extent: Option<u32>,
+    /// Image tables: where the entries lie in the table and which one a load picks.
+    pub layout: TableLayout,
+    /// A buffer whose V# is only known when the program runs (one of an array of
+    /// V#s, or of structures holding them, picked by a loop): `dwords` are zeros, and the
+    /// shader takes the V# from the instruction's SGPRs and goes through the guest page table.
+    pub runtime: bool,
+}
+
+/// The entries of an image table: entry `k`'s T# is `start + k * stride` bytes into the table
+/// (from the V#'s base, or the pointer of `Plan::table_loads`); a load whose offset the
+/// translation kept as `x` picks entry `(x + add) / stride`. T#s are often members of larger
+/// structures (a shadow cascade or light probe with its textures, buffers and constants), whose
+/// size the multiplication that makes the offset names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TableLayout {
+    pub start: u32,
+    pub stride: u32,
+    pub add: i32,
+    /// The only entries loads pick (a constant offset: one).
+    pub count: Option<u32>,
+}
+
+impl Default for TableLayout {
+    /// T#s one after the other.
+    fn default() -> Self {
+        TableLayout { start: 0, stride: 32, add: 0, count: None }
+    }
+}
+
+impl TableLayout {
+    /// `at`: the load's immediate offset, part of the kept offset `x` unless the table starts
+    /// there (`pointer`); `constant`: its whole offset when that is one; `first`: the dword of
+    /// the load the T# begins at; `multiple`: a number its offset register is a multiple of.
+    fn of(pointer: bool, at: u32, constant: Option<u32>, first: u32, multiple: u32) -> Self {
+        let f = 4 * first;
+        match constant {
+            Some(c) if !pointer => return TableLayout { start: c.wrapping_add(f), stride: 32, add: (c as i32).wrapping_neg(), count: Some(1) },
+            _ => {}
+        }
+        let at = if pointer { 0 } else { at };
+        if multiple > 32 {
+            return TableLayout { start: at.wrapping_add(f), stride: multiple, add: (at as i32).wrapping_neg(), count: None };
+        }
+        TableLayout { start: at.wrapping_add(f) % 32, stride: 32, add: f as i32, count: None }
+    }
 }
 
 /// A scalar memory load whose dwords are resolved on the CPU at draw time.
@@ -331,6 +376,9 @@ pub struct Plan {
     pub notes: Vec<String>,
     /// s_buffer_load pc -> provenance of the V# it reads through.
     pub table_loads: HashMap<u32, Vec<Prov>>,
+    /// Per such load: its immediate offset, its whole offset when constant, and a number its
+    /// offset register is known to be a multiple of (`TableLayout::of`).
+    pub table_offsets: HashMap<u32, (u32, Option<u32>, u32)>,
     /// Per resource: its descriptor dwords are consecutive words behind one
     /// pointer (read as one block).
     pub blocks: Vec<bool>,
@@ -384,7 +432,7 @@ impl Plan {
     }
 
     fn resource(&mut self, r: Resource) -> usize {
-        if let Some(i) = self.resources.iter().position(|x| x.kind == r.kind && x.dwords == r.dwords && x.table == r.table) {
+        if let Some(i) = self.resources.iter().position(|x| x.kind == r.kind && x.dwords == r.dwords && x.table == r.table && x.layout == r.layout) {
             let x = &mut self.resources[i];
             x.written |= r.written;
             x.read |= r.read;
@@ -415,12 +463,40 @@ struct State {
     /// Lane masks (compare results) are SGPR pairs: false only for a program that
     /// writes EXEC with 32-bit operations alone (wave32, see `wave32_by_code`).
     mask_pairs: bool,
+    /// Numbers (above 1) that SGPRs not otherwise known are multiples of: an index times the
+    /// size of what it indexes.
+    mult: Vec<(u16, u32)>,
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 impl State {
+    /// A number register or inline constant `r` is a multiple of (0: the value is 0).
+    fn multiple(&self, p: &Prov, r: u16) -> u32 {
+        match p {
+            Prov::Const(c) => *c,
+            _ => self.mult.iter().find(|m| m.0 == r).map_or(1, |m| m.1),
+        }
+    }
     /// Merges another path's state into this one; returns whether it changed.
     fn merge(&mut self, o: &State) -> bool {
         let mut changed = false;
+        let mut mult = Vec::new();
+        if !self.mult.is_empty() || !o.mult.is_empty() {
+            for r in 0..self.s.len() as u16 {
+                let (a, b) = (&self.s[r as usize], &o.s[r as usize]);
+                let m = gcd(self.multiple(a, r), o.multiple(b, r));
+                if m > 1 && !matches!((a, b), (Prov::Const(x), Prov::Const(y)) if x == y) {
+                    mult.push((r, m));
+                }
+            }
+        }
+        if mult != self.mult {
+            self.mult = mult;
+            changed = true;
+        }
         for (a, b) in self.s.iter_mut().zip(o.s.iter()) {
             if a != b && *a != Prov::Unknown {
                 *a = Prov::Unknown;
@@ -451,6 +527,9 @@ impl State {
     fn set(&mut self, r: u16, p: Prov) {
         if (r as usize) < self.s.len() && r != crate::OP_NULL {
             self.s[r as usize] = p;
+            if !self.mult.is_empty() {
+                self.mult.retain(|m| m.0 != r);
+            }
         }
     }
     /// Whether `hi` is the high word of the pointer whose (biased) low word SGPR `r` holds.
@@ -534,7 +613,7 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
 fn table_extents(plan: &mut Plan) {
     for i in 0..plan.resources.len() {
         let r = &plan.resources[i];
-        if !matches!(r.kind, ResKind::ImageTable) {
+        if !matches!(r.kind, ResKind::ImageTable) || r.layout != TableLayout::default() {
             continue;
         }
         let Some(v) = r.table.and_then(|pc| plan.table_loads.get(&pc)) else { continue };
@@ -599,7 +678,7 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code) };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new() };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -728,6 +807,11 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
                 r.dwords = DEFAULT_SAMPLER.iter().map(|&w| Prov::Const(w)).collect();
                 continue;
             }
+            if r.kind == ResKind::Buffer {
+                r.dwords = vec![Prov::Const(0); 4];
+                r.runtime = true;
+                continue;
+            }
             plan.errors.push(format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords));
         }
     }
@@ -776,6 +860,54 @@ fn wave32_by_code(code: &[Inst]) -> bool {
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
 fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
+    let multiple = result_multiple(st, ins);
+    step_values(st, ins, plan, force);
+    if multiple > 1 && !matches!(st.get(ins.sdst()), Prov::Const(_)) {
+        st.mult.push((ins.sdst(), multiple));
+        st.mult.sort_unstable();
+    }
+}
+
+/// What the result of a scalar instruction that scales or sums offsets is a multiple of (1:
+/// not known, or another instruction).
+fn result_multiple(st: &State, ins: &Inst) -> u32 {
+    let of = |r: u16| st.multiple(&src_operand(st, ins, r), r);
+    // (A product past 2^16 is no structure's size, and near 2^32 it would wrap.)
+    let times = |a: u32, b: u32| a.checked_mul(b).filter(|&m| m <= 1 << 16).unwrap_or(1);
+    let m = match ins.enc {
+        Enc::Sop1 if ins.base_name() == Some("s_mov_b32") => of(ins.ssrc0()),
+        Enc::Sop2 => {
+            let (a, b) = (ins.ssrc0(), ins.ssrc1());
+            let shifted = |x: u32, by: u32| if by < 16 { times(x, 1 << by) } else { 1 };
+            match ins.base_name().unwrap_or("") {
+                "s_mul_i32" => times(of(a), of(b)),
+                "s_lshl_b32" => match src_operand(st, ins, b) {
+                    Prov::Const(k) => shifted(of(a), k & 31),
+                    _ => 1,
+                },
+                "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32" | "s_cselect_b32" => gcd(of(a), of(b)),
+                "s_lshl1_add_u32" => gcd(shifted(of(a), 1), of(b)),
+                "s_lshl2_add_u32" => gcd(shifted(of(a), 2), of(b)),
+                "s_lshl3_add_u32" => gcd(shifted(of(a), 3), of(b)),
+                "s_lshl4_add_u32" => gcd(shifted(of(a), 4), of(b)),
+                _ => 1,
+            }
+        }
+        Enc::Sopk => {
+            let d = ins.sdst();
+            let k = (ins.simm16() as i16).unsigned_abs() as u32;
+            match ins.base_name().unwrap_or("") {
+                "s_mulk_i32" => times(of(d), k),
+                "s_addk_i32" => gcd(of(d), k),
+                _ => 1,
+            }
+        }
+        _ => 1,
+    };
+    if m > 1 << 16 { 1 } else { m }
+}
+
+fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     // SGPR spills through VGPR lanes.
     if let Some((write, vgpr, lane)) = ins.const_lane_op() {
         if write {
@@ -1072,7 +1204,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                         // base is bound as a buffer and read at run time.
                         let dwords = vec![Prov::PtrLo(p.clone(), bias), Prov::PtrHi(p.clone(), bias)];
                         let extent = off.map(|o| o.saturating_add(4 * n));
-                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent });
+                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, layout: TableLayout::default(), runtime: false });
                         plan.inst_res.insert(ins.pc, (r, None));
                         if n == 8 && off.is_none() {
                             // A T#-sized load at a run-time offset (the title's
@@ -1082,6 +1214,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                             // bytes per entry; `table_extents`).
                             let at = bias.wrapping_add(ins.smem_offset() as u32);
                             plan.table_loads.insert(ins.pc, vec![Prov::PtrLo(p.clone(), at), Prov::PtrHi(p, at)]);
+                            plan.table_offsets.insert(ins.pc, (0, None, st.multiple(&st.get(soff), soff)));
                             for k in 0..n {
                                 st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
                             }
@@ -1111,11 +1244,12 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
                 // time: a T# loaded this way is a table entry (ImageTable).
                 let dwords: Vec<Prov> = (0..4).map(|k| st.get(ins.smem_sbase() + k)).collect();
                 plan.table_loads.insert(ins.pc, dwords.clone());
+                plan.table_offsets.insert(ins.pc, (ins.smem_offset() as u32, off, if off.is_some() { 1 } else { st.multiple(&st.get(soff), soff) }));
                 // A V# the CPU cannot resolve (built from data when the program runs, e.g. from
                 // a BVH node's address): no binding; the shader reads it from the SGPRs and
                 // the words through the guest page table (`translate::mem::gpu_sbuf`).
                 if !dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))) {
-                    let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None });
+                    let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false });
                     plan.inst_res.insert(ins.pc, (r, None));
                 }
                 for k in 0..n {
@@ -1133,7 +1267,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
             let store = name.contains("_store") || name.contains("_atomic");
             let atomic = name.contains("_atomic");
             let formatted = name.contains("_format") || ins.enc == Enc::Mtbuf;
-            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None });
+            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, layout: TableLayout::default(), runtime: false });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         // Ray intersection: its descriptor (a BVH's address and size, often built from node
@@ -1145,18 +1279,22 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
             let dwords: Vec<Prov> = (0..8).map(|k| st.get(base + k)).collect();
             let store = name.starts_with("image_store") || name.starts_with("image_atomic");
             // A whole T# from one table load: an image table.
+            // (Or one of several descriptors a wider load reads.)
             let table = match dwords.first() {
-                Some(&Prov::Table(pc, 0)) if dwords.iter().enumerate().all(|(k, p)| *p == Prov::Table(pc, k as u8)) => plan.table_loads.get(&pc).cloned().map(|v| (pc, v)),
+                Some(&Prov::Table(pc, first)) if dwords.iter().enumerate().all(|(k, p)| *p == Prov::Table(pc, first + k as u8)) => plan.table_loads.get(&pc).cloned().map(|v| {
+                    let (at, constant, multiple) = plan.table_offsets.get(&pc).copied().unwrap_or((0, None, 1));
+                    (pc, TableLayout::of(v.len() == 2, at, constant, first as u32, multiple), v)
+                }),
                 _ => None,
             };
             let img = match table {
-                Some((pc, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None }),
-                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None }),
+                Some((pc, layout, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, layout, runtime: false }),
+                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false }),
             };
             let samp = if name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod" {
                 let sb = ins.mimg_ssamp();
                 let sd = (0..4).map(|k| st.get(sb + k)).collect();
-                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None }))
+                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false }))
             } else {
                 None
             };
@@ -1196,7 +1334,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
             let dwords = vec![st.get(sa), st.get(sa + 1)];
             let store = name.starts_with("global_store") || name.starts_with("global_atomic");
             let atomic = name.starts_with("global_atomic");
-            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None });
+            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, layout: TableLayout::default(), runtime: false });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         _ => {}
@@ -1221,6 +1359,34 @@ mod tests {
         // s_getpc_b64 is at pc 0xc: the next instruction's offset.
         let pc = Ptr::Pc(0xc + 4);
         assert_eq!(r.dwords, vec![Prov::PtrLo(pc.clone(), 0x474), Prov::PtrHi(pc, 0x474), Prov::Const(16), Prov::Const(0x1000_5004)]);
+    }
+
+    /// T#s that are members of structures: the multiplication that makes the load's offset
+    /// names the structure's size, and a load of 16 dwords holds two T#s, each a table of its
+    /// own (a cascade's two shadow textures, structures of 0x1b8 bytes).
+    #[test]
+    fn image_tables_in_structures() {
+        // s_mul_i32 s86, s83, 0x1b8; s_buffer_load_dwordx16 s[0:15], s[36:39], 0x0 + s86;
+        // image_sample_lz v7, [v12], s[0:7], s[32:35]; image_sample_lz v11, [v12], s[8:15], ...
+        let words = [0x9356ff53, 0x1b8, 0xf4300012, 0xac000000, 0xf09c0108, 0x0100070c, 0xf09c0108, 0x01020b0c, 0xbf810000];
+        let tables = |words: &[u32]| -> Vec<TableLayout> {
+            let plan = analyze(&crate::decode_program(words).unwrap(), 32, 8);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).map(|r| r.layout).collect()
+        };
+        let at = |start, stride, add, count| TableLayout { start, stride, add, count };
+        assert_eq!(tables(&words), [at(0, 0x1b8, 0, None), at(32, 0x1b8, 0, None)]);
+        // The same loads 0x28 bytes into the structure.
+        let mut inner = words;
+        inner[3] += 0x28;
+        assert_eq!(tables(&inner), [at(0x28, 0x1b8, -0x28, None), at(0x48, 0x1b8, -0x28, None)]);
+        // An offset of unknown origin: T#s one after the other.
+        let mut unknown = words.to_vec();
+        unknown.drain(..2);
+        assert_eq!(tables(&unknown), [at(0, 32, 0, None), at(0, 32, 32, None)]);
+        // A constant offset (no offset register): that entry alone.
+        unknown[1] = 0xfa000148;
+        assert_eq!(tables(&unknown), [at(0x148, 32, -0x148, Some(1)), at(0x168, 32, -0x148, Some(1))]);
     }
 
     /// A V# used only behind a branch is `conditional` (the program may end without it); one
@@ -1291,7 +1457,7 @@ mod tests {
         assert_eq!(buf.dwords[0], Prov::Mem(Ptr::User(2), 0));
         let w64 = crate::decode_program(&program(0xbe8a246a)).unwrap();
         assert_eq!(w64[0].name(), Some("s_and_saveexec_b64"));
-        assert!(!analyze(&w64, 4, 0).errors.is_empty());
+        assert!(analyze(&w64, 4, 0).resources.iter().any(|r| r.runtime));
     }
 
     /// Opcode of `name` in one of the decoder's tables (test encoding).
@@ -1429,7 +1595,7 @@ mod tests {
         let mut mem = HashMap::default();
         mem.insert(0x1000u64 + 0x9c, 0x200u32);
         assert_eq!(e.eval(&mut Mem { user: &user, mem: &mem }), Some(0x12));
-        assert_eq!(hi(&program(true)), Prov::Unknown);
+        assert!(analyze(&program(true), 6, 0).resources.iter().any(|r| r.runtime));
     }
 
     #[test]

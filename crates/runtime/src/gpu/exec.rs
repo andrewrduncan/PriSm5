@@ -22253,7 +22253,11 @@ impl Exec {
                         bound.imgs.push((b.binding, hal::DescKind::Sampler, hal::sampler_binding(smp)));
                     }
                     (BindingKind::ImageArray(_), Some(Resolved::ImageTable(entries))) => {
-                        let dim = entries.iter().flatten().find_map(|t| rdna::translate::ImageDim::from_type(t.ty, t.depth)).ok_or("image table without entries")?;
+                        // (The translation's dimension: a table may hold null T#s only.)
+                        let dim = match b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)) {
+                            Some(rdna::translate::ResSpec::Image { dim, .. }) => *dim,
+                            _ => return Err("image table without a dimension".into()),
+                        };
                         let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
                         for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
                             let view = match entries.get(k).copied().flatten() {
