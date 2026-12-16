@@ -230,6 +230,32 @@ pub struct Pending {
 /// Interprets a sample of the dispatch's workgroups (call before the GPU
 /// dispatch, with earlier GPU work completed).
 pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
+    // (The calling thread may flush denormals, as the title's do; the interpreter's arithmetic
+    // is Rust's, with the program's own modes on top.)
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    let (before, _back) = {
+        use crate::platform::fpu;
+        struct Back(fpu::Controls);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                // SAFETY: the controls this thread had.
+                unsafe { fpu::set(self.0) }
+            }
+        }
+        let c = fpu::controls();
+        // SAFETY: the defaults: exceptions masked, rounding to nearest, denormals kept.
+        unsafe { fpu::set(fpu::GUEST) };
+        (c.mxcsr, Back(c))
+    };
+    let p = interpret(cp, groups, initiator);
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    if p.is_some() && before & 0x8040 != 0 {
+        crate::info!("emu check: this thread flushes denormals (MXCSR {before:#x}); the interpreter did not");
+    }
+    p
+}
+
+fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     let c = cfg()?;
     if groups.contains(&0) {
         // An empty (indirect) dispatch: nothing to compare.
@@ -341,6 +367,7 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
     let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0 };
     let mut errors = Vec::new();
     let mut steps = 0;
+    let mut per_group: Vec<(u64, [u32; 3])> = Vec::new();
     let t0 = std::time::Instant::now();
     // Register dump of one group (DS_DUMP): interpreted with a trace hook;
     // the GPU writes its dump into the cleared debug buffer.
@@ -419,6 +446,7 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
             std::mem::swap(&mut grp.gds, gds);
         }
         steps += grp.steps;
+        per_group.push((grp.steps, g));
         for (w, regs) in seen.lock().unwrap().iter() {
             for (r, vals) in dump_v.iter().zip(regs) {
                 let words: Vec<String> = vals.iter().map(|x| format!("{x:08x}")).collect();
@@ -433,7 +461,10 @@ pub fn prepare(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         }
         return None;
     }
-    crate::info!("emu check: cs {addr:#x}: interpreted {n} of {total} groups ({steps} instructions, {} ms)", t0.elapsed().as_millis());
+    // (How uneven the groups are: one that walks on for long holds the whole dispatch.)
+    per_group.sort_unstable_by(|a, b| b.cmp(a));
+    let median = per_group.get(per_group.len() / 2).map_or(0, |x| x.0);
+    crate::info!("emu check: cs {addr:#x}: interpreted {n} of {total} groups ({steps} instructions, {} ms; a group's median {median}, most {:?})", t0.elapsed().as_millis(), &per_group[..per_group.len().min(3)]);
     if stop == "interp" {
         return None;
     }

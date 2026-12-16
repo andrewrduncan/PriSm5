@@ -1,0 +1,403 @@
+//! Ray intersection: `image_bvh_intersect_ray` and `image_bvh64_intersect_ray` (RDNA2).
+//!
+//! The instruction tests one ray against one node of a bounding volume hierarchy; the program
+//! walks the tree (it keeps the stack, steps into instances and transforms the ray). Hosts offer
+//! no access to this unit for trees in the console's format, so the test is done in arithmetic,
+//! as the hardware documents it:
+//!
+//! - A node pointer is the node's offset in 64-byte units times 8, its kind in the low 3 bits:
+//!   0-3 a triangle of a triangle node, 4 a box node with 16-bit bounds, 5 one with 32-bit
+//!   bounds; 6 and 7 (instances, procedural geometry) are the program's to handle and answer as
+//!   a box node with nothing hit.
+//! - A box node holds four child pointers, then four boxes (minimum and maximum corner). The
+//!   result: the pointers of the children whose box the ray enters before its extent, nearest
+//!   first when the descriptor asks for sorting, 0xFFFFFFFF in the other places.
+//! - A triangle node holds five vertices and, in its last dword, a byte per triangle that names
+//!   the corners whose weights are returned as I and J. The result, not yet divided: the hit
+//!   distance's numerator (+infinity for a miss) and denominator, then I and J, or with the
+//!   descriptor's return mode 0 the triangle's id byte and whether it was hit. The denominator's
+//!   sign is the facing.
+//!
+//! The triangle test is the watertight one of Woop, Benthin and Wald (JCGT 2013), so that rays
+//! do not slip between triangles that share an edge.
+//!
+//! One SPIR-V function per module ([`emit_function`]) does the test; every instruction calls it.
+
+use super::mem::{addr_vgpr, aligned, guest_ptr, load_mirror_address, page_table, report_miss, zero_page};
+use super::{e, ok, R, T};
+use crate::Inst;
+use rspirv::spirv::{self, GlslStd450Op as GLOp, StorageClass, Word};
+
+/// The module's intersection function: its id and its type, made at the first use and defined
+/// after the program's own function.
+#[derive(Clone, Copy)]
+pub(crate) struct BvhFn {
+    id: Word,
+    ty: Word,
+}
+
+const MISS: u32 = u32::MAX;
+
+/// Translates one intersection instruction: a call of the module's function.
+pub(super) fn intersect(tr: &mut T, ins: &Inst) -> R<()> {
+    let (u, f, u64t, v3f, v4u, b) = (tr.t.u32, tr.t.f32, tr.t.u64, tr.t.v3f, tr.t.v4u, tr.t.bool_);
+    let wide = ins.name().is_some_and(|n| n.starts_with("image_bvh64"));
+    let a16 = ins.mimg_a16();
+    let mut regs = (0..).map(|k| addr_vgpr(ins, k));
+    let mut next = |tr: &mut T| -> R<Word> { tr.vreg(regs.next().expect("endless")) };
+    let node_lo = next(tr)?;
+    let node_hi = if wide { next(tr)? } else { tr.u(0) };
+    let extent = next(tr)?;
+    let extent = tr.to_f(extent)?;
+    let vec3 = |tr: &mut T, next: &mut dyn FnMut(&mut T) -> R<Word>| -> R<Word> {
+        let mut c = [0; 3];
+        for x in &mut c {
+            let v = next(tr)?;
+            *x = tr.to_f(v)?;
+        }
+        e(tr.b.composite_construct(v3f, None, c))
+    };
+    let origin = vec3(tr, &mut next)?;
+    let (dir, inv) = if a16 {
+        // (Direction and inverse direction as six 16-bit floats in three VGPRs.)
+        let mut h = Vec::new();
+        for _ in 0..3 {
+            let v = next(tr)?;
+            let p = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, v)?;
+            for k in 0..2 {
+                h.push(e(tr.b.composite_extract(f, None, p, [k]))?);
+            }
+        }
+        (e(tr.b.composite_construct(v3f, None, [h[0], h[1], h[2]]))?, e(tr.b.composite_construct(v3f, None, [h[3], h[4], h[5]]))?)
+    } else {
+        (vec3(tr, &mut next)?, vec3(tr, &mut next)?)
+    };
+    // The descriptor: the tree's base (256-byte units, 40 bits), whether hit boxes are sorted
+    // (word 1 bit 31) and the triangle return mode (word 3 bit 24).
+    let sr = ins.mimg_srsrc() as u32;
+    let (w0, w1, w3) = (tr.sreg(sr)?, tr.sreg(sr + 1)?, tr.sreg(sr + 3)?);
+    let (k8, k24, k31, one, z) = (tr.u(8), tr.u(24), tr.u(31), tr.u(1), tr.u(0));
+    let bit = |tr: &mut T, w: Word, at: Word| -> R<Word> {
+        let x = e(tr.b.bit_field_u_extract(u, None, w, at, one))?;
+        e(tr.b.i_not_equal(b, None, x, z))
+    };
+    let sorted = bit(tr, w1, k31)?;
+    let weights = bit(tr, w3, k24)?;
+    let hi8 = e(tr.b.bit_field_u_extract(u, None, w1, z, k8))?;
+    let wide_of = |tr: &mut T, lo: Word, hi: Word, shift: u64| -> R<Word> {
+        let l = e(tr.b.u_convert(u64t, None, lo))?;
+        let h = e(tr.b.u_convert(u64t, None, hi))?;
+        let k32 = tr.u64c(32);
+        let h = e(tr.b.shift_left_logical(u64t, None, h, k32))?;
+        let x = e(tr.b.bitwise_or(u64t, None, l, h))?;
+        let s = tr.u64c(shift);
+        e(tr.b.shift_left_logical(u64t, None, x, s))
+    };
+    let base = wide_of(tr, w0, hi8, 8)?;
+    let m7 = tr.u(!7);
+    let at = e(tr.b.bitwise_and(u, None, node_lo, m7))?;
+    let off = wide_of(tr, at, node_hi, 3)?;
+    let addr = e(tr.b.i_add(u64t, None, base, off))?;
+    let k7 = tr.u(7);
+    let kind = e(tr.b.bitwise_and(u, None, node_lo, k7))?;
+
+    let func = match tr.bvh_fn {
+        Some(x) => x,
+        None => {
+            let ty = tr.b.type_function(v4u, [u64t, u, f, v3f, v3f, v3f, b, b, u64t, u64t]);
+            let x = BvhFn { id: tr.b.id(), ty };
+            tr.bvh_fn = Some(x);
+            x
+        }
+    };
+    // (A lane that is off asks for a kind that reads nothing; its registers stay as they are.)
+    let act = tr.active()?;
+    let kind = e(tr.b.select(u, None, act, kind, k7))?;
+    let (pt, zero) = (page_table(tr)?, zero_page(tr)?);
+    let r = e(tr.b.function_call(v4u, None, func.id, [addr, kind, extent, origin, dir, inv, sorted, weights, pt, zero]))?;
+    let vd = ins.vdst() as u32;
+    for k in 0..4 {
+        let c = e(tr.b.composite_extract(u, None, r, [k]))?;
+        tr.set_vreg(vd + k, c)?;
+    }
+    Ok(())
+}
+
+/// Defines the module's intersection function (after the program's own function ended).
+pub(super) fn emit_function(tr: &mut T) -> R<()> {
+    let Some(func) = tr.bvh_fn else { return Ok(()) };
+    let (u, f, u64t, v3f, v4u, b) = (tr.t.u32, tr.t.f32, tr.t.u64, tr.t.v3f, tr.t.v4u, tr.t.bool_);
+    e(tr.b.begin_function(v4u, Some(func.id), spirv::FunctionControl::NONE, func.ty))?;
+    let mut p = [0; 10];
+    for (x, t) in p.iter_mut().zip([u64t, u, f, v3f, v3f, v3f, b, b, u64t, u64t]) {
+        *x = e(tr.b.function_parameter(t))?;
+    }
+    let [addr, kind, extent, origin, dir, inv, sorted, weights, pt, zero] = p;
+    e(tr.b.begin_block(None))?;
+    let p_v4u = tr.b.type_pointer(None, StorageClass::Function, v4u);
+    let miss = tr.u(MISS);
+    let nothing = tr.b.constant_composite(v4u, [miss; 4]);
+    let result = tr.b.variable(p_v4u, None, StorageClass::Function, Some(nothing));
+    // (Values the program's function loaded do not exist here: these come as parameters.)
+    (tr.pt_addr, tr.zero_addr) = (Some(pt), Some(zero));
+    tr.mirror_addr = Some(load_mirror_address(tr, pt)?);
+    let xyz = |tr: &mut T, v: Word| -> R<[Word; 3]> {
+        let mut c = [0; 3];
+        for (k, x) in c.iter_mut().enumerate() {
+            *x = e(tr.b.composite_extract(f, None, v, [k as u32]))?;
+        }
+        Ok(c)
+    };
+    let ray = Ray { origin: xyz(tr, origin)?, dir: xyz(tr, dir)?, inv: xyz(tr, inv)?, extent };
+    let (k3, k4, k5) = (tr.u(3), tr.u(4), tr.u(5));
+    let reads = e(tr.b.u_less_than_equal(b, None, kind, k5))?;
+    tr.guarded(reads, &mut |tr| {
+        // Every node kind's first 64 bytes; a page the guest does not map answers as a miss (and
+        // is reported, so that it is mapped from then on).
+        let mut mapped = tr.bool_c(true);
+        let head = load_rows(tr, addr, 4, &mut mapped)?;
+        let absent = e(tr.b.logical_not(b, None, mapped))?;
+        report_miss(tr, absent, addr)?;
+        let tri = e(tr.b.u_less_than_equal(b, None, kind, k3))?;
+        tr.guarded(tri, &mut |tr| {
+            let r = triangle(tr, &head, kind, &ray, weights, mapped)?;
+            ok(tr.b.store(result, r, None, []))
+        })?;
+        for half in [false, true] {
+            let is = e(tr.b.i_equal(b, None, kind, if half { k4 } else { k5 }))?;
+            let go = e(tr.b.logical_and(b, None, is, mapped))?;
+            tr.guarded(go, &mut |tr| {
+                let mut rows = head.clone();
+                let mut all = mapped;
+                if !half {
+                    let k64 = tr.u64c(64);
+                    let a = e(tr.b.i_add(u64t, None, addr, k64))?;
+                    rows.extend(load_rows(tr, a, 3, &mut all)?);
+                }
+                let r = boxes(tr, &rows, half, &ray, sorted, all)?;
+                ok(tr.b.store(result, r, None, []))
+            })?;
+        }
+        Ok(())
+    })?;
+    let r = e(tr.b.load(v4u, None, result, None, []))?;
+    ok(tr.b.ret_value(r))?;
+    ok(tr.b.end_function())?;
+    Ok(())
+}
+
+struct Ray {
+    origin: [Word; 3],
+    dir: [Word; 3],
+    inv: [Word; 3],
+    extent: Word,
+}
+
+/// `n` rows of four dwords at guest address `addr` (at most 64 bytes, which no page boundary
+/// splits: nodes are 64-byte aligned); `mapped` stays set while the guest maps them.
+fn load_rows(tr: &mut T, addr: Word, n: u32, mapped: &mut Word) -> R<Vec<Word>> {
+    let (u64t, v4u, b) = (tr.t.u64, tr.t.v4u, tr.t.bool_);
+    let (first, ok_) = guest_ptr(tr, addr, v4u)?;
+    *mapped = e(tr.b.logical_and(b, None, *mapped, ok_))?;
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, v4u);
+    let at = e(tr.b.convert_ptr_to_u(u64t, None, first))?;
+    let (ma, ops) = aligned(16);
+    let mut rows = Vec::new();
+    for k in 0..n {
+        let q = tr.u64c(16 * k as u64);
+        let a = e(tr.b.i_add(u64t, None, at, q))?;
+        let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+        rows.push(e(tr.b.load(v4u, None, p, ma, ops.clone()))?);
+    }
+    Ok(rows)
+}
+
+/// Dword `k` of a node's rows.
+fn dword(tr: &mut T, rows: &[Word], k: u32) -> R<Word> {
+    let u = tr.t.u32;
+    e(tr.b.composite_extract(u, None, rows[(k / 4) as usize], [k % 4]))
+}
+
+/// The box node in `rows`: the children the ray enters (module documentation).
+fn boxes(tr: &mut T, rows: &[Word], half: bool, ray: &Ray, sorted: Word, mapped: Word) -> R<Word> {
+    let (u, f, b, v4u) = (tr.t.u32, tr.t.f32, tr.t.bool_, tr.t.v4u);
+    let (miss, zero, inf) = (tr.u(MISS), tr.f(0.0), tr.f(f32::INFINITY));
+    // (The hardware widens boxes by its rounding; here the exit distance by one part in 2^22.)
+    let grow = tr.f(1.0 + f32::EPSILON * 2.0);
+    // A ray with a NaN enters no box. (Were its slabs' NaNs dropped as those below, it would
+    // enter every one, and walk the whole tree.)
+    let mut sane = mapped;
+    let mut behind = [0; 3];
+    for x in ray.origin.iter().chain(&ray.inv).chain([&ray.extent]) {
+        let is = e(tr.b.f_ord_equal(b, None, *x, *x))?;
+        sane = e(tr.b.logical_and(b, None, sane, is))?;
+    }
+    for c in 0..3 {
+        behind[c] = e(tr.b.f_ord_less_than(b, None, ray.inv[c], zero))?;
+    }
+    let mut hits: Vec<(Word, Word)> = Vec::new();
+    for i in 0..4 {
+        let child = dword(tr, rows, i)?;
+        let mut corner = [[0; 3]; 2];
+        for m in 0..2 {
+            for c in 0..3 {
+                let k = i * 6 + m * 3 + c;
+                corner[m as usize][c as usize] = if half {
+                    let w = dword(tr, rows, 4 + k / 2)?;
+                    let p = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, w)?;
+                    e(tr.b.composite_extract(f, None, p, [k % 2]))?
+                } else {
+                    let w = dword(tr, rows, 4 + k)?;
+                    tr.to_f(w)?
+                };
+            }
+        }
+        // The slabs, near and far plane by the direction's sign: an empty box (minimum over
+        // maximum) is entered after it is left.
+        let (mut near, mut far) = (zero, ray.extent);
+        for c in 0..3 {
+            let mut t = [0; 2];
+            for m in 0..2 {
+                let d = e(tr.b.f_sub(f, None, corner[m][c], ray.origin[c]))?;
+                t[m] = e(tr.b.f_mul(f, None, d, ray.inv[c]))?;
+            }
+            let a = e(tr.b.select(f, None, behind[c], t[1], t[0]))?;
+            let z = e(tr.b.select(f, None, behind[c], t[0], t[1]))?;
+            let z = e(tr.b.f_mul(f, None, z, grow))?;
+            // (NMin / NMax drop the NaN of a ray that runs inside a slab's plane.)
+            near = tr.glsl2(f, GLOp::NMax, near, a)?;
+            far = tr.glsl2(f, GLOp::NMin, far, z)?;
+        }
+        let enters = e(tr.b.f_ord_less_than_equal(b, None, near, far))?;
+        let used = e(tr.b.i_not_equal(b, None, child, miss))?;
+        // (A NaN minimum marks an unused box.)
+        let real = e(tr.b.f_ord_equal(b, None, corner[0][0], corner[0][0]))?;
+        let mut hit = sane;
+        for x in [enters, used, real] {
+            hit = e(tr.b.logical_and(b, None, hit, x))?;
+        }
+        hits.push((e(tr.b.select(f, None, hit, near, inf))?, e(tr.b.select(u, None, hit, child, miss))?));
+    }
+    // A sorting network; without sorting the children keep their places.
+    for (i, j) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+        let ((da, ca), (db, cb)) = (hits[i], hits[j]);
+        let later = e(tr.b.f_ord_greater_than(b, None, da, db))?;
+        let swap = e(tr.b.logical_and(b, None, later, sorted))?;
+        hits[i] = (e(tr.b.select(f, None, swap, db, da))?, e(tr.b.select(u, None, swap, cb, ca))?);
+        hits[j] = (e(tr.b.select(f, None, swap, da, db))?, e(tr.b.select(u, None, swap, ca, cb))?);
+    }
+    let c: Vec<Word> = hits.iter().map(|h| h.1).collect();
+    e(tr.b.composite_construct(v4u, None, c))
+}
+
+/// Triangle `kind` (0-3) of the triangle node in `rows` (module documentation).
+fn triangle(tr: &mut T, rows: &[Word], kind: Word, ray: &Ray, weights: Word, mapped: Word) -> R<Word> {
+    let (u, f, b, v4u) = (tr.t.u32, tr.t.f32, tr.t.bool_, tr.t.v4u);
+    let (zero, k8) = (tr.f(0.0), tr.u(8));
+    // The triangles' corners among the node's five vertices.
+    const CORNERS: [[u32; 4]; 3] = [[0, 1, 2, 2], [1, 3, 3, 4], [2, 2, 4, 0]];
+    let ks: Vec<Word> = (0..4).map(|k| tr.u(k)).collect();
+    let is: Vec<Word> = ks.iter().map(|&k| e(tr.b.i_equal(b, None, kind, k))).collect::<R<_>>()?;
+    // The direction's largest axis becomes z; x and y follow, exchanged for a negative z so that
+    // the winding stays.
+    let mut mag = [0; 3];
+    for c in 0..3 {
+        mag[c] = tr.glsl1(f, GLOp::FAbs, ray.dir[c])?;
+    }
+    let x_y = e(tr.b.f_ord_greater_than_equal(b, None, mag[0], mag[1]))?;
+    let x_z = e(tr.b.f_ord_greater_than_equal(b, None, mag[0], mag[2]))?;
+    let y_z = e(tr.b.f_ord_greater_than_equal(b, None, mag[1], mag[2]))?;
+    let z_is_x = e(tr.b.logical_and(b, None, x_y, x_z))?;
+    let not_x = e(tr.b.logical_not(b, None, z_is_x))?;
+    let z_is_y = e(tr.b.logical_and(b, None, not_x, y_z))?;
+    let turn = |tr: &mut T, v: [Word; 3]| -> R<[Word; 3]> {
+        // (kx, ky, kz) = (y, z, x), (z, x, y) or (x, y, z).
+        let mut out = [0; 3];
+        for (k, o) in out.iter_mut().enumerate() {
+            let s = e(tr.b.select(f, None, z_is_y, v[(k + 2) % 3], v[k]))?;
+            *o = e(tr.b.select(f, None, z_is_x, v[(k + 1) % 3], s))?;
+        }
+        Ok(out)
+    };
+    let d = turn(tr, ray.dir)?;
+    let back = e(tr.b.f_ord_less_than(b, None, d[2], zero))?;
+    let exchange = |tr: &mut T, v: [Word; 3]| -> R<[Word; 3]> { Ok([e(tr.b.select(f, None, back, v[1], v[0]))?, e(tr.b.select(f, None, back, v[0], v[1]))?, v[2]]) };
+    let d = exchange(tr, d)?;
+    let one = tr.f(1.0);
+    let sz = e(tr.b.f_div(f, None, one, d[2]))?;
+    let sx = e(tr.b.f_mul(f, None, d[0], sz))?;
+    let sy = e(tr.b.f_mul(f, None, d[1], sz))?;
+    let mut v = [[0; 3]; 3];
+    for (i, which) in CORNERS.iter().enumerate() {
+        let mut p = [0; 3];
+        for (c, x) in p.iter_mut().enumerate() {
+            let mut w = dword(tr, rows, which[0] * 3 + c as u32)?;
+            for k in 1..4 {
+                let o = dword(tr, rows, which[k] * 3 + c as u32)?;
+                w = e(tr.b.select(u, None, is[k], o, w))?;
+            }
+            let w = tr.to_f(w)?;
+            *x = e(tr.b.f_sub(f, None, w, ray.origin[c]))?;
+        }
+        let p = turn(tr, p)?;
+        let p = exchange(tr, p)?;
+        let shear = |tr: &mut T, s: Word, a: Word| -> R<Word> {
+            let m = e(tr.b.f_mul(f, None, s, p[2]))?;
+            e(tr.b.f_sub(f, None, a, m))
+        };
+        v[i] = [shear(tr, sx, p[0])?, shear(tr, sy, p[1])?, e(tr.b.f_mul(f, None, sz, p[2]))?];
+    }
+    // The edge functions: the weights of corners 0, 1 and 2.
+    let edge = |tr: &mut T, p: [Word; 3], q: [Word; 3]| -> R<Word> {
+        let a = e(tr.b.f_mul(f, None, p[0], q[1]))?;
+        let c = e(tr.b.f_mul(f, None, p[1], q[0]))?;
+        e(tr.b.f_sub(f, None, a, c))
+    };
+    let w = [edge(tr, v[2], v[1])?, edge(tr, v[0], v[2])?, edge(tr, v[1], v[0])?];
+    let (mut neg, mut pos) = (tr.bool_c(false), tr.bool_c(false));
+    let (mut det, mut t) = (zero, zero);
+    for k in 0..3 {
+        let n = e(tr.b.f_ord_less_than(b, None, w[k], zero))?;
+        neg = e(tr.b.logical_or(b, None, neg, n))?;
+        let p = e(tr.b.f_ord_greater_than(b, None, w[k], zero))?;
+        pos = e(tr.b.logical_or(b, None, pos, p))?;
+        det = e(tr.b.f_add(f, None, det, w[k]))?;
+        let m = e(tr.b.f_mul(f, None, w[k], v[k][2]))?;
+        t = e(tr.b.f_add(f, None, t, m))?;
+    }
+    let both = e(tr.b.logical_and(b, None, neg, pos))?;
+    let inside = e(tr.b.logical_not(b, None, both))?;
+    let solid = e(tr.b.f_ord_not_equal(b, None, det, zero))?;
+    // In front of the origin and before the extent: 0 <= t / det <= extent.
+    let dist = e(tr.b.f_div(f, None, t, det))?;
+    let ahead = e(tr.b.f_ord_greater_than_equal(b, None, dist, zero))?;
+    let near = e(tr.b.f_ord_less_than_equal(b, None, dist, ray.extent))?;
+    let mut hit = mapped;
+    for x in [inside, solid, ahead, near] {
+        hit = e(tr.b.logical_and(b, None, hit, x))?;
+    }
+    // This triangle's byte of the node's last dword.
+    let ids = dword(tr, rows, 15)?;
+    let at = e(tr.b.i_mul(u, None, kind, k8))?;
+    let id = e(tr.b.bit_field_u_extract(u, None, ids, at, k8))?;
+    let mut ij = [0; 2];
+    for (k, o) in ij.iter_mut().enumerate() {
+        let (s, two) = (tr.u(2 * k as u32), tr.u(2));
+        let n = e(tr.b.bit_field_u_extract(u, None, id, s, two))?;
+        let (k1, k2) = (tr.u(1), tr.u(2));
+        let is1 = e(tr.b.i_equal(b, None, n, k1))?;
+        let is2 = e(tr.b.i_equal(b, None, n, k2))?;
+        let x = e(tr.b.select(f, None, is2, w[2], w[0]))?;
+        let x = e(tr.b.select(f, None, is1, w[1], x))?;
+        *o = tr.to_u(x)?;
+    }
+    let inf = tr.f(f32::INFINITY);
+    let num = e(tr.b.select(f, None, hit, t, inf))?;
+    let den = e(tr.b.select(f, None, hit, det, one))?;
+    let (num, den) = (tr.to_u(num)?, tr.to_u(den)?);
+    let (u0, u1) = (tr.u(0), tr.u(1));
+    let hit_u = e(tr.b.select(u, None, hit, u1, u0))?;
+    let r2 = e(tr.b.select(u, None, weights, ij[0], id))?;
+    let r3 = e(tr.b.select(u, None, weights, ij[1], hit_u))?;
+    e(tr.b.composite_construct(v4u, None, [num, den, r2, r3]))
+}

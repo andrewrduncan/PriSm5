@@ -6,6 +6,10 @@
 //! (`exec::import_span`): mapped when a window is imported, cleared when it
 //! is dropped after a remap.
 //!
+//! A page front end 2 holds current in the mirror is read there instead, in
+//! video memory (`point_at_mirror`, before each command that reads through
+//! the table at addresses it computes).
+//!
 //! Updates are queued (`map`, `unmap`) and copied into the table by a command
 //! buffer submitted on the main queue right before the next batch
 //! (`submit_pending`, from `exec::submit_batch`, which runs in sequence
@@ -17,7 +21,7 @@
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
-use rdna::translate::{PT_BASE, PT_END, PT_FEEDBACK, PT_PAGE_SHIFT};
+use rdna::translate::{PT_BASE, PT_END, PT_FEEDBACK, PT_IN_MIRROR, PT_MIRROR, PT_PAGE_SHIFT};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -95,6 +99,9 @@ fn table() -> Option<&'static Table> {
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 hal::Cmd::raw(cmd).update_buffer(buf, PT_FEEDBACK, &fva.to_le_bytes());
+                let mirror = super::resident::mirror_address();
+                MIRROR_AT.store(mirror, Ordering::Relaxed);
+                hal::Cmd::raw(cmd).update_buffer(buf, PT_MIRROR, &mirror.to_le_bytes());
                 hal::end(cmd).ok();
                 if hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() {
                     hal::wait_fence_done(fence, u64::MAX).ok();
@@ -150,7 +157,10 @@ pub fn map(guest: u64, len: u64, dev: u64) {
     let Some((first, n, lo)) = pages(guest, len) else { return };
     // The device address of page `lo` (import windows start on a page).
     let d = dev.wrapping_add(lo.wrapping_sub(guest));
-    PENDING.lock().push((first, n, d));
+    let mut p = PENDING.lock();
+    p.push((first, n, d));
+    not_mirrored(first, n);
+    drop(p);
     STATS[0].fetch_add(n, Ordering::Relaxed);
 }
 
@@ -162,6 +172,7 @@ pub fn unmap(guest: u64, len: u64) {
     let Some((first, n, _)) = pages(guest, len) else { return };
     let mut p = PENDING.lock();
     p.push((first, n, 0));
+    not_mirrored(first, n);
     super::dmempool::note(first, n, false);
     drop(p);
     STATS[1].fetch_add(n, Ordering::Relaxed);
@@ -178,6 +189,7 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     if len > 0 {
         if let Some((first, n, _)) = pages(guest, len) {
             p.push((first, n, 0));
+            not_mirrored(first, n);
             super::dmempool::note(first, n, false);
             STATS[1].fetch_add(n, Ordering::Relaxed);
         }
@@ -185,12 +197,133 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     for &(g, l, dev) in maps {
         if let Some((first, n, lo)) = pages(g, l) {
             p.push((first, n, dev.wrapping_add(lo.wrapping_sub(g))));
+            not_mirrored(first, n);
             super::dmempool::note(first, n, true);
             STATS[0].fetch_add(n, Ordering::Relaxed);
         }
     }
 }
 
+/// The mirror's address the table holds (`PT_MIRROR`; 0: there was no mirror, nothing is flagged).
+static MIRROR_AT: AtomicU64 = AtomicU64::new(0);
+
+/// In place of a device address in `PENDING`: the pages' entries gain or lose [`PT_IN_MIRROR`].
+const FLAG_ON: u64 = 1;
+const FLAG_OFF: u64 = 2;
+
+/// The entries as of the last update submitted, for the flags' updates (its lock held by the
+/// submitter alone; address space for the whole table, memory for the pages mapped).
+static ENTRIES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Applies one queued update to `entries`, those of its pages.
+fn apply(entries: &mut [u64], dev: u64) {
+    for (k, x) in entries.iter_mut().enumerate() {
+        *x = match dev {
+            0 => 0,
+            FLAG_ON if *x != 0 => *x | PT_IN_MIRROR,
+            FLAG_ON => 0,
+            FLAG_OFF => *x & !PT_IN_MIRROR,
+            _ => dev + k as u64 * PAGE,
+        };
+    }
+}
+
+/// The pages of one of front end 2's chunks whose entries say they are in the mirror, 64 a word, and
+/// the count of changes to its valid bits they reflect (None: look at it again).
+struct Mirrored {
+    seen: Option<u32>,
+    bits: Vec<u64>,
+}
+
+/// By the chunk's first page (`point_at_mirror`). Locked after `PENDING`.
+static MIRRORED: Mutex<std::collections::BTreeMap<u64, Mirrored>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The entries of pages [first, first+n) are written by someone else now: no longer ours.
+fn not_mirrored(first: u64, n: u64) {
+    let end = first + n;
+    for (&at, m) in MIRRORED.lock().range_mut(..end) {
+        let last = at + 64 * m.bits.len() as u64;
+        if last <= first {
+            continue;
+        }
+        m.seen = None;
+        for w in (first.max(at) - at) / 64..(end.min(last) - at).div_ceil(64) {
+            let base = at + 64 * w;
+            let (a, b) = (first.max(base) - base, end.min(base + 64) - base);
+            m.bits[w as usize] &= !((u64::MAX >> (64 - (b - a))) << a);
+        }
+    }
+}
+
+/// Whether pages are flagged (`DS_PT_MIRROR=0`: guest memory itself is read).
+fn mirror_entries() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PT_MIRROR").ok().as_deref() != Some("0"))
+}
+
+/// For a command that reads guest memory through the table, as it is recorded (`want`: the epoch
+/// whose CPU writes it must see, `ep`: the epoch now, both as for `fe2::ensure`): the pages the
+/// mirror holds current are flagged so, the others not. A ray walks hundreds of tree nodes; from
+/// system memory each is a transfer over the bus, and what earlier commands of the batch built
+/// is in the mirror alone.
+pub fn point_at_mirror(want: u32, ep: u32) {
+    let va = super::resident::mirror_address();
+    if !made() || va == 0 || va != MIRROR_AT.load(Ordering::Relaxed) || !mirror_entries() || !super::fe2::on() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    // (A page is valid until a take finds the CPU's write to it.)
+    let (takes, pages) = super::fe2::check_valid(want, ep);
+    let checked = t0.elapsed();
+    for (k, v) in [takes, pages, checked.as_micros() as u64].into_iter().enumerate() {
+        MIRROR_STATS[4 + k].fetch_add(v, Ordering::Relaxed);
+    }
+    flag_valid_pages();
+    MIRROR_STATS[0].fetch_add(1, Ordering::Relaxed);
+    MIRROR_STATS[3].fetch_add((t0.elapsed() - checked).as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Queues the flags of the pages whose validity changed since the last call.
+fn flag_valid_pages() {
+    let mut p = PENDING.lock();
+    let mut m = MIRRORED.lock();
+    // (Runs of pages to change, joined across words: (first page, pages, into the mirror).)
+    let mut runs: Vec<(u64, u64, bool)> = Vec::new();
+    super::fe2::valid_chunks(|at, changes, valid| {
+        let first = (at - PT_BASE) >> PT_PAGE_SHIFT;
+        let m = m.entry(first).or_insert_with(|| Mirrored { seen: None, bits: vec![0; valid.len()] });
+        if m.seen == Some(changes) {
+            return;
+        }
+        m.seen = Some(changes);
+        for (w, (had, valid)) in m.bits.iter_mut().zip(valid).enumerate() {
+            let valid = valid.load(Ordering::Acquire);
+            let mut diff = *had ^ valid;
+            *had = valid;
+            while diff != 0 {
+                let k = diff.trailing_zeros() as u64;
+                let on = valid >> k & 1 != 0;
+                let same = if on { diff & valid } else { diff & !valid };
+                let n = (!(same >> k)).trailing_zeros().min(64 - k as u32) as u64;
+                diff &= !((u64::MAX >> (64 - n)) << k);
+                let page = first + 64 * w as u64 + k;
+                match runs.last_mut() {
+                    Some(r) if r.0 + r.1 == page && r.2 == on => r.1 += n,
+                    _ => runs.push((page, n, on)),
+                }
+            }
+        }
+    });
+    p.extend(runs.iter().map(|&(first, n, on)| (first, n, if on { FLAG_ON } else { FLAG_OFF })));
+    drop(m);
+    drop(p);
+    MIRROR_STATS[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+    MIRROR_STATS[2].fetch_add(runs.iter().map(|r| r.1).sum(), Ordering::Relaxed);
+}
+
+/// `point_at_mirror`: calls, runs and pages changed, microseconds; takes of its
+/// checks (`fe2::check_valid`), pages taken, microseconds.
+static MIRROR_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// Copies the queued updates into the table on the main queue, before the
 /// batch about to be submitted (called in sequence order, `submit_batch`),
 /// after batch `cwait` of the compute family's queue (ordered async
@@ -228,14 +361,18 @@ pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
     let total: u64 = runs.iter().map(|r| r.1).sum();
     let bytes = (total * 8).max(8);
     let (staging, mem, ptr) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_SRC)?;
+    let mut entries = ENTRIES.lock();
+    if entries.is_empty() {
+        *entries = vec![0; PAGES as usize];
+    }
     let mut regions = Vec::with_capacity(runs.len());
     let mut at = 0u64;
     unsafe {
         let words = ptr as *mut u64;
         for &(first, n, dev) in &runs {
-            for k in 0..n {
-                words.add((at + k) as usize).write(if dev == 0 { 0 } else { dev + k * PAGE });
-            }
+            let now = &mut entries[first as usize..(first + n) as usize];
+            apply(now, dev);
+            std::ptr::copy_nonoverlapping(now.as_ptr(), words.add(at as usize), n as usize);
             regions.push(hal::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 });
             at += n;
         }
@@ -247,6 +384,10 @@ pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
         // Later runs of the same pages win: copies in order, each behind
         // the last when they overlap (rare: a window dropped and imported
         // again before a batch).
+        // (After the work before it: that reads the entries as they are, and a page flagged now may
+        // still be on its way into the mirror.)
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         let mut done: Vec<(u64, u64)> = Vec::new();
         for r in &regions {
             let (a, b) = (r.dst_offset, r.dst_offset + r.size);
@@ -295,11 +436,11 @@ pub fn page_in_misses() {
     if n == 0 || LAST.swap(last, Ordering::Relaxed) == last {
         return;
     }
-    if super::exec::import_missed(last) {
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
-            crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far), imported");
-        }
+    let what = super::exec::import_missed(last);
+    static LOGGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    if LOGGED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
+        let entry = if what == super::exec::Missed::Window { read_entry(last) } else { None };
+        crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far): {what:?}{}", entry.map_or(String::new(), |e| format!(", its entry {e:#x}")));
     }
 }
 
@@ -344,7 +485,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why})\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); entries into the mirror: {} updates, {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -357,6 +498,13 @@ pub fn status() -> String {
         super::exec::COLD_EVICTED[2].load(Ordering::Relaxed),
         super::exec::TRIM_EVICTED[0].load(Ordering::Relaxed),
         super::exec::TRIM_EVICTED[1].load(Ordering::Relaxed) >> 20,
-        super::exec::TRIM_EVICTED[2].load(Ordering::Relaxed)
+        super::exec::TRIM_EVICTED[2].load(Ordering::Relaxed),
+        MIRROR_STATS[0].load(Ordering::Relaxed),
+        MIRROR_STATS[1].load(Ordering::Relaxed),
+        MIRROR_STATS[2].load(Ordering::Relaxed),
+        MIRROR_STATS[3].load(Ordering::Relaxed) / 1000,
+        MIRROR_STATS[4].load(Ordering::Relaxed),
+        MIRROR_STATS[5].load(Ordering::Relaxed),
+        MIRROR_STATS[6].load(Ordering::Relaxed) / 1000
     )
 }

@@ -52,7 +52,7 @@ Every translated program also passed `spirv-val`, the SPIR-V validator. That sho
 Keep in mind:
 
 - **The count assumes a graphics card with the optional features the translator can use**, such as 64-bit float math and 64-bit image atomics. Without them, those instructions are left out.
-- **The two ray tracing instructions count as translated, but every ray misses** (see below).
+- **The two ray tracing instructions** are translated as a shader function, not run on the graphics card's ray units (see below).
 - **64 image sampling rows translate without their minimum-level clamp.** The translator warns and ignores it.
 - **Conformance is counted by use.** Every instruction in a conformance case's program counts, its helper instructions too. All cases pass in the interpreter. They were not run on a GPU for this page.
 
@@ -78,7 +78,7 @@ What is missing, by size:
 | NGG vertex shaders | Done | Run as ordinary vertex shaders. | [shaders](../crates/runtime/src/gpu/shaders.rs) |
 | NGG shaders that make their own primitives (mesh) | Partial | Run as Vulkan mesh shaders, for point lists without indices only. Needs `VK_EXT_mesh_shader`. Not on Metal. | [mesh](../crates/rdna/src/translate/mesh.rs) |
 | Hardware tessellation | Missing | The setup is recorded. Draws of patches are skipped. | [agcdriver](../crates/runtime/src/hle/libs/agcdriver.rs), [draw](../crates/runtime/src/gpu/exec/draw.rs) |
-| Ray tracing | Missing | The ray instructions answer "no hit" for every ray. | [mem](../crates/rdna/src/translate/mem.rs) (`image`) |
+| Ray tracing | Partial | Box and triangle tests run as ordinary shader code on the game's own tree. Shaders that call a material function through an address they load from memory skip the call, so those hits come back empty. | [bvh](../crates/rdna/src/translate/bvh.rs) |
 | Async compute queues | Partial | Each queue has its own command processor. By default their work shares one host queue with graphics, so it does not overlap as on the console. A second host queue is off by default. | [design](design/async-compute.md) |
 | DCC fast clears | Partial | Known clear codes are applied to the image. Other codes are reported and skipped. | [exec](../crates/runtime/src/gpu/exec.rs) (`dcc_clear_color`) |
 | CMASK fast clears | Partial | Full clears work. Other codes are reported and skipped. | [images](../crates/runtime/src/gpu/images.rs), test `a_clear_takes_the_words_of_the_target_that_uses_it` |

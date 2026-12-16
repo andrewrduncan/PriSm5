@@ -230,6 +230,12 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
                 }
                 return true;
             }
+            // (A constant lane field sliced at each lane, as above.)
+            if super::native::slices_exec_constant(ins) {
+                st[OP_EXEC_LO as usize] = V { b0: Tri::U, rest: Tri::Z };
+                st[OP_EXEC_HI as usize] = ZERO;
+                return true;
+            }
             let (alo, ahi) = src(st, ins, ins.ssrc0());
             let (blo, bhi) = src(st, ins, ins.ssrc1());
             let stem = name.strip_suffix("_b64").or_else(|| name.strip_suffix("_b32")).map(|s| s.trim_start_matches("s_"));

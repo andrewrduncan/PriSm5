@@ -948,7 +948,10 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
     let toff = b.i_mul(u64t, None, page64, c8_64)?;
     let ta = b.i_add(u64t, None, table, toff)?;
     let tp = b.convert_u_to_ptr(p_dev64, None, ta)?;
-    let dest = b.load(u64t, None, tp, Some(spirv::MemoryAccess::ALIGNED), [lit(8)])?;
+    let entry = b.load(u64t, None, tp, Some(spirv::MemoryAccess::ALIGNED), [lit(8)])?;
+    // (Guest memory itself, also where shaders read the page in the mirror.)
+    let address = b.constant_bit64(u64t, !crate::translate::PT_IN_MIRROR);
+    let dest = b.bitwise_and(u64t, None, entry, address)?;
     let mapped = b.i_not_equal(bool_, None, dest, c0_64)?;
     let mapped = b.logical_and(bool_, None, mapped, page_in)?;
     let moff = b.i_mul(u64t, None, page64, c4096_64)?;

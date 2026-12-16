@@ -15,6 +15,7 @@ pub const SOURCE_HASH: &str = env!("RDNA_SOURCE_HASH");
 
 pub mod analysis;
 pub mod asm;
+pub mod bvh;
 pub mod capture;
 pub mod conformance;
 pub mod coverage;
@@ -230,9 +231,18 @@ impl Inst {
         self.enc == Enc::Sopp && self.op == 1
     }
 
-    /// Branch target byte offset (SOPP branches): pc + 4 + simm16 * 4.
+    /// Whether this is a branch the hardware takes only under a debugger (`s_cbranch_cdbg*`: the
+    /// conditional-debug bits, 0 in a game's run). It is no branch here: programs jump through it
+    /// to a debugger's block after their end, which jumps back in, an edge that never runs and
+    /// that would make the whole program one loop.
+    pub fn is_debug_branch(&self) -> bool {
+        self.enc == Enc::Sopp && self.name().is_some_and(|n| n.starts_with("s_cbranch_cdbg"))
+    }
+
+    /// Branch target byte offset (SOPP branches): pc + 4 + simm16 * 4. None for a debugger's
+    /// ([`Self::is_debug_branch`]).
     pub fn branch_target(&self) -> Option<u32> {
-        if self.enc != Enc::Sopp {
+        if self.enc != Enc::Sopp || self.is_debug_branch() {
             return None;
         }
         let n = self.name()?;
@@ -732,7 +742,7 @@ pub fn decode_program(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
         i += inst.len as usize;
         let name = inst.name();
         let branch = match (inst.enc, name) {
-            (Enc::Sopp, Some(n)) => n.starts_with("s_branch") || n.starts_with("s_cbranch"),
+            (Enc::Sopp, Some(n)) => (n.starts_with("s_branch") || n.starts_with("s_cbranch")) && !inst.is_debug_branch(),
             (Enc::Sopk, Some("s_call_b64")) => true,
             _ => false,
         };
@@ -1087,5 +1097,17 @@ mod name_tests {
         let p = decode_program(&words).unwrap();
         let names: Vec<_> = p.iter().map(|i| i.name().unwrap_or("?")).collect();
         assert_eq!(names, ["s_waitcnt", "s_setpc_b64"]);
+    }
+
+    /// A debugger's branch is no edge: the block it names after the program's end, which jumps
+    /// back in, is not part of the program (Ratchet's ray traversal, whose every block that
+    /// block's jump put in one loop).
+    #[test]
+    fn debug_branches() {
+        // 0: s_cbranch_cdbgsys_or_user 0xc ; 4: v_mov_b32 v0, v0 ; 8: s_endpgm ; c: s_branch 4
+        let p = decode_program(&[0xBF99_0002, 0x7E00_0300, 0xBF81_0000, 0xBF82_FFFD]).unwrap();
+        let names: Vec<_> = p.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names, ["s_cbranch_cdbgsys_or_user", "v_mov_b32", "s_endpgm"]);
+        assert_eq!(p[0].branch_target(), None);
     }
 }

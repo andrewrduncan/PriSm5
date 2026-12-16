@@ -324,8 +324,31 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
     Ok((p, inr))
 }
 
+/// The guest page table's device address ([`super::PT_BASE`]).
+pub(super) fn page_table(tr: &mut T) -> R<Word> {
+    match tr.pt_addr {
+        Some(p) => Ok(p),
+        None => {
+            let lo = tr.addr_header(2)?;
+            let hi = tr.addr_header(3)?;
+            u64_of(tr, lo, hi)
+        }
+    }
+}
+
+/// The mirror's device address, kept behind the page table's entries ([`super::PT_MIRROR`]).
+pub(super) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word> {
+    let u64t = tr.t.u64;
+    let off = tr.u64c(super::PT_MIRROR);
+    let a = e(tr.b.i_add(u64t, None, pt, off))?;
+    let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
+    let p = e(tr.b.convert_u_to_ptr(pty, None, a))?;
+    let (ma, ops) = aligned(8);
+    e(tr.b.load(u64t, None, p, ma, ops))
+}
+
 /// The zero page's device address (loaded once in the entry block).
-fn zero_page(tr: &mut T) -> R<Word> {
+pub(super) fn zero_page(tr: &mut T) -> R<Word> {
     match tr.zero_addr {
         Some(z) => Ok(z),
         None => {
@@ -346,16 +369,23 @@ fn zero_page(tr: &mut T) -> R<Word> {
 /// block header's dwords 2-3, which then hold the mirror's device address
 /// in place of the page table's (since 2026-11-18: before, loads read
 /// through the page table of host import windows, across PCIe).
+///
+/// A page flagged [`super::PT_IN_MIRROR`] is read in the mirror.
 fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Word)> {
-    let (u64t, b) = (tr.t.u64, tr.t.bool_);
-    let pt = match tr.pt_addr {
-        Some(p) => p,
-        None => {
-            let lo = tr.addr_header(2)?;
-            let hi = tr.addr_header(3)?;
-            u64_of(tr, lo, hi)?
-        }
+    let (home, mirrored, ok_) = pt_lookup(tr, a, linear)?;
+    let dev = match mirrored {
+        Some((flag, m)) => e(tr.b.select(tr.t.u64, None, flag, m, home))?,
+        None => home,
     };
+    Ok((dev, ok_))
+}
+
+/// `pt_translate`'s parts: the address in guest memory itself (its import), whether the mirror
+/// holds the page current and the address there, and whether the table maps it.
+#[allow(clippy::type_complexity)]
+fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Option<(Word, Word)>, Word)> {
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let pt = page_table(tr)?;
     let lo_c = tr.u64c(super::PT_BASE);
     let hi_c = tr.u64c(super::PT_END);
     let ge = e(tr.b.u_greater_than_equal(b, None, a, lo_c))?;
@@ -374,7 +404,7 @@ fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Word)> {
             None => pt,
         };
         let dev = e(tr.b.i_add(u64t, None, base, rel))?;
-        return Ok((dev, inside));
+        return Ok((dev, None, inside));
     }
     let sh = tr.u64c(super::PT_PAGE_SHIFT as u64);
     let page = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
@@ -389,8 +419,17 @@ fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Word)> {
     let ok_ = e(tr.b.logical_and(b, None, inside, mapped))?;
     let m = tr.u64c((1u64 << super::PT_PAGE_SHIFT) - 1);
     let low = e(tr.b.bitwise_and(u64t, None, a, m))?;
-    let dev = e(tr.b.i_add(u64t, None, entry, low))?;
-    Ok((dev, ok_))
+    let one = tr.u64c(super::PT_IN_MIRROR);
+    let flag = e(tr.b.bitwise_and(u64t, None, entry, one))?;
+    let flagged = e(tr.b.i_not_equal(b, None, flag, z64))?;
+    let page_at = e(tr.b.i_sub(u64t, None, entry, flag))?;
+    let home = e(tr.b.i_add(u64t, None, page_at, low))?;
+    let base = match tr.mirror_addr {
+        Some(x) => x,
+        None => load_mirror_address(tr, pt)?,
+    };
+    let there = e(tr.b.i_add(u64t, None, base, rel))?;
+    Ok((home, Some((flagged, there)), ok_))
 }
 
 /// `addr_ref` for a GPU-resolved resource (`Spec::gpu_res`): byte `off` of
@@ -461,19 +500,12 @@ fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<super::RtVsharp> {
 /// there, and the u64 at its feedback offset is guest data (a command
 /// chunk's first words, used as an atomic's address, lost the device on
 /// 2026-11-18); reads outside the span read zeros, uncounted.
-fn report_miss(tr: &mut T, miss: Word, guest: Word) -> R<()> {
+pub(super) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> R<()> {
     if tr.spec.pt_linear {
         return Ok(());
     }
     let (u, u64t) = (tr.t.u32, tr.t.u64);
-    let pt = match tr.pt_addr {
-        Some(p) => p,
-        None => {
-            let lo = tr.addr_header(2)?;
-            let hi = tr.addr_header(3)?;
-            u64_of(tr, lo, hi)?
-        }
-    };
+    let pt = page_table(tr)?;
     tr.guarded(miss, &mut |tr| {
         let off = tr.u64c(super::PT_FEEDBACK);
         let fa = e(tr.b.i_add(u64t, None, pt, off))?;
@@ -654,7 +686,11 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
     if tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0 {
         let lo = tr.addr_header(2)?;
         let hi = tr.addr_header(3)?;
-        tr.pt_addr = Some(u64_of(tr, lo, hi)?);
+        let pt = u64_of(tr, lo, hi)?;
+        tr.pt_addr = Some(pt);
+        if !tr.spec.pt_linear {
+            tr.mirror_addr = Some(load_mirror_address(tr, pt)?);
+        }
     }
     Ok(())
 }
@@ -713,7 +749,7 @@ fn vol(tr: &T, ma: Option<spirv::MemoryAccess>) -> Option<spirv::MemoryAccess> {
 }
 
 /// The Aligned memory operand of a device-pointer access of `n` bytes.
-fn aligned(n: u32) -> (Option<spirv::MemoryAccess>, [Operand; 1]) {
+pub(super) fn aligned(n: u32) -> (Option<spirv::MemoryAccess>, [Operand; 1]) {
     (Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(n)])
 }
 
@@ -2280,8 +2316,28 @@ fn guest_dword_ptr(tr: &mut T, a: Word) -> R<(Word, Word)> {
     guest_ptr(tr, a, u)
 }
 
+/// Where a store to the dword at guest address `a` goes: its pointers, each with whether to store
+/// there. Guest memory itself, so that the CPU sees it, and the mirror's copy where later GPU
+/// reads find it (the write-back knows nothing of stores through pointers).
+fn guest_store_ptrs(tr: &mut T, a: Word) -> R<Vec<(Word, Word)>> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let (home, mirrored, ok_) = pt_lookup(tr, a, None)?;
+    let z = zero_page(tr)?;
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let mut to = vec![(home, ok_)];
+    if let Some((flag, there)) = mirrored {
+        to.push((there, e(tr.b.logical_and(b, None, ok_, flag))?));
+    }
+    to.into_iter()
+        .map(|(dev, go)| {
+            let d = e(tr.b.select(u64t, None, go, dev, z))?;
+            Ok((e(tr.b.convert_u_to_ptr(pt, None, d))?, go))
+        })
+        .collect()
+}
+
 /// `guest_dword_ptr` to a `ty` (its alignment is the caller's).
-fn guest_ptr(tr: &mut T, a: Word, ty: Word) -> R<(Word, Word)> {
+pub(super) fn guest_ptr(tr: &mut T, a: Word, ty: Word) -> R<(Word, Word)> {
     let u64t = tr.t.u64;
     let (dev, ok_) = pt_translate(tr, a, None)?;
     let z = zero_page(tr)?;
@@ -2293,14 +2349,65 @@ fn guest_ptr(tr: &mut T, a: Word, ty: Word) -> R<(Word, Word)> {
 /// GLOBAL with a 64-bit VGPR address (or an SGPR base the plan did not bind) and FLAT: each
 /// lane's guest address through the guest page table (`Output::guest_reads`). Loads from pages
 /// it does not map read 0 and count as misses (`report_miss`, the last such address kept);
-/// stores and atomics there are dropped. FLAT addresses in the LDS or scratch apertures are
-/// not told apart from global ones.
+/// stores and atomics there are dropped. FLAT dword loads and stores in the LDS or scratch
+/// apertures go to that memory ([`Aperture`]); atomics and narrower accesses there are dropped.
 pub fn guest_global(tr: &mut T, ins: &Inst) -> R<()> {
     // (glc loads: coherent across workgroups, `T::volatile_loads`.)
     tr.volatile_loads = ins.glc();
     let r = guest_global_inner(tr, ins);
     tr.volatile_loads = false;
     r
+}
+
+/// The aperture a FLAT address may lie in: whether it does (and the memory exists), and the
+/// dword index there. A program's own stack of tree nodes runs from LDS over into scratch this
+/// way. (No ordering barrier as for DS instructions: an invocation sees its own stores.)
+struct Aperture {
+    inside: Word,
+    dword: Word,
+    scratch: bool,
+}
+
+impl Aperture {
+    /// The apertures guest address `a` is tested against: LDS when the program has any, scratch
+    /// when it has SCRATCH instructions.
+    fn of(tr: &mut T, ins: &Inst, a: Word) -> R<Vec<Aperture>> {
+        let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+        let mut out = Vec::new();
+        if ins.enc != Enc::Flat {
+            return Ok(out);
+        }
+        let k32 = tr.u64c(32);
+        let hi = e(tr.b.shift_right_logical(u64t, None, a, k32))?;
+        let hi = e(tr.b.u_convert(u, None, hi))?;
+        let lo = e(tr.b.u_convert(u, None, a))?;
+        let two = tr.u(2);
+        let dword = e(tr.b.shift_right_logical(u, None, lo, two))?;
+        for (base, scratch, there) in [(super::SHARED_BASE, false, tr.lds.is_some()), (super::PRIVATE_BASE, true, tr.has_scratch)] {
+            if there {
+                let k = tr.u(base);
+                out.push(Aperture { inside: e(tr.b.i_equal(b, None, hi, k))?, dword, scratch });
+            }
+        }
+        Ok(out)
+    }
+
+    /// A pointer to dword `j` of the access; outside the aperture, to the memory's first dword.
+    fn ptr(&self, tr: &mut T, j: u32) -> R<Word> {
+        let (u, b) = (tr.t.u32, tr.t.bool_);
+        let (kj, z) = (tr.u(j), tr.u(0));
+        let d = e(tr.b.i_add(u, None, self.dword, kj))?;
+        let d = e(tr.b.select(u, None, self.inside, d, z))?;
+        if !self.scratch {
+            return tr.lds_ptr(d);
+        }
+        let arr = tr.scratch_var();
+        let cap = tr.u(super::SCRATCH_DWORDS);
+        let inr = e(tr.b.u_less_than(b, None, d, cap))?;
+        let i = e(tr.b.select(u, None, inr, d, cap))?;
+        let pp = tr.b.type_pointer(None, StorageClass::Private, u);
+        e(tr.b.access_chain(pp, None, arr, [i]))
+    }
 }
 
 fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
@@ -2321,6 +2428,7 @@ fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
     };
     let act = tr.active()?;
     let (ma, ops) = aligned(4);
+    let apertures = Aperture::of(tr, ins, a)?;
     let dwords = |k: &str| match k {
         "dword" => Some(1),
         "dwordx2" => Some(2),
@@ -2338,10 +2446,20 @@ fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
                 let (p, ok_) = guest_dword_ptr(tr, aj)?;
                 let nok = e(tr.b.logical_not(b, None, ok_))?;
                 miss = e(tr.b.logical_or(b, None, miss, nok))?;
-                vals.push(e(tr.b.load(u, None, p, ma, ops.clone()))?);
+                let mut v = e(tr.b.load(u, None, p, ma, ops.clone()))?;
+                for ap in &apertures {
+                    let p = ap.ptr(tr, j)?;
+                    let x = e(tr.b.load(u, None, p, None, []))?;
+                    v = e(tr.b.select(u, None, ap.inside, x, v))?;
+                }
+                vals.push(v);
             }
             for (j, v) in vals.into_iter().enumerate() {
                 tr.set_vreg(rdst + j as u32, v)?;
+            }
+            for ap in &apertures {
+                let out = e(tr.b.logical_not(b, None, ap.inside))?;
+                miss = e(tr.b.logical_and(b, None, miss, out))?;
             }
             let miss = e(tr.b.logical_and(b, None, miss, act))?;
             return report_miss(tr, miss, a);
@@ -2372,14 +2490,25 @@ fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
             for j in 0..n {
                 vals.push(tr.store_vreg(vd + j)?);
             }
+            for ap in &apertures {
+                let go = e(tr.b.logical_and(b, None, act, ap.inside))?;
+                tr.guarded(go, &mut |tr| {
+                    for (j, &v) in vals.iter().enumerate() {
+                        let p = ap.ptr(tr, j as u32)?;
+                        ok(tr.b.store(p, v, None, []))?;
+                    }
+                    Ok(())
+                })?;
+            }
             for (j, v) in vals.into_iter().enumerate() {
                 let aj = at(tr, j as u32)?;
-                let (p, ok_) = guest_dword_ptr(tr, aj)?;
-                let go = e(tr.b.logical_and(b, None, act, ok_))?;
-                tr.guarded(go, &mut |tr| {
-                    let (ma, ops) = aligned(4);
-                    ok(tr.b.store(p, v, ma, ops))
-                })?;
+                for (p, ok_) in guest_store_ptrs(tr, aj)? {
+                    let go = e(tr.b.logical_and(b, None, act, ok_))?;
+                    tr.guarded(go, &mut |tr| {
+                        let (ma, ops) = aligned(4);
+                        ok(tr.b.store(p, v, ma, ops))
+                    })?;
+                }
             }
             return Ok(());
         }
@@ -2409,15 +2538,17 @@ fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
         let bits_ = e(tr.b.shift_left_logical(u, None, v, sh))?;
         let mask = e(tr.b.shift_left_logical(u, None, fm, sh))?;
         let keep = e(tr.b.not(u, None, mask))?;
-        let (p, ok_) = guest_dword_ptr(tr, a4)?;
-        let go = e(tr.b.logical_and(b, None, act, ok_))?;
-        return tr.guarded(go, &mut |tr| {
-            let scope = tr.u(spirv::Scope::Device as u32);
-            let sem = tr.u(0);
-            e(tr.b.atomic_and(u, None, p, scope, sem, keep))?;
-            e(tr.b.atomic_or(u, None, p, scope, sem, bits_))?;
-            Ok(())
-        });
+        for (p, ok_) in guest_store_ptrs(tr, a4)? {
+            let go = e(tr.b.logical_and(b, None, act, ok_))?;
+            tr.guarded(go, &mut |tr| {
+                let scope = tr.u(spirv::Scope::Device as u32);
+                let sem = tr.u(0);
+                e(tr.b.atomic_and(u, None, p, scope, sem, keep))?;
+                e(tr.b.atomic_or(u, None, p, scope, sem, bits_))?;
+                Ok(())
+            })?;
+        }
+        return Ok(());
     }
     if let Some(op) = kind.strip_prefix("atomic_") {
         if let Some(op) = op.strip_suffix("_x2").filter(|_| super::buffer_int64_atomics()) {
@@ -3423,7 +3554,7 @@ fn is_array(dim: ImageDim) -> bool {
 }
 
 /// Address VGPR `k` of an image instruction (NSA or contiguous).
-fn addr_vgpr(ins: &Inst, k: u32) -> u32 {
+pub(super) fn addr_vgpr(ins: &Inst, k: u32) -> u32 {
     let nsa = bits(ins.w0, 1, 2);
     if nsa == 0 || k == 0 { bits(ins.w1, 0, 8) + if nsa == 0 { k } else { 0 } } else { ins.nsa[(k - 1) as usize] as u32 }
 }
@@ -3598,19 +3729,8 @@ fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
 }
 
 pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
-    // Ray intersection (image_bvh_intersect_ray, image_bvh64_intersect_ray): no traversal yet;
-    // every ray misses. The hardware's miss result: all four returned node pointers invalid
-    // (0xFFFFFFFF), which traversal loops take as "nothing to visit" and finish.
     if ins.name().is_some_and(|n| n.starts_with("image_bvh")) {
-        static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tr.warn(format!("{:#x}: {} answers every ray as a miss (no BVH traversal)", ins.pc, ins.name().unwrap_or("")));
-        }
-        let none = tr.u(u32::MAX);
-        for k in 0..4 {
-            tr.set_vreg(ins.vdst() as u32 + k, none)?;
-        }
-        return Ok(());
+        return super::bvh::intersect(tr, ins);
     }
     // An `ImageDim::D3OrD2` resource: the 3D variable when the T#'s TYPE
     // (word 3 bits 28-31) is 3D (10), else its 2D one.
@@ -5803,7 +5923,7 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
                 o => o.to_string(),
             };
             let mut unsupported = false;
-            tr.guarded(act, &mut |tr| {
+            tr.in_lane_order(ins.pc, rtn, act, &mut |tr| {
                 let a = add(tr, addr, off16)?;
                 let p = elem(tr, a)?;
                 let v = tr.vreg(d0)?;

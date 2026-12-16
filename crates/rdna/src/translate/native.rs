@@ -11,33 +11,44 @@ fn exec_consts_off() -> bool {
     *OFF.get_or_init(|| std::env::var("DS_EXEC_CONSTS").ok().as_deref() == Some("0"))
 }
 
-/// The constant [`exec_constant_slice`] slices at each lane, if `ins` is a
-/// move of one into EXEC: (low, high dword, 64-bit move). 0 and all lanes
-/// are the same in every lane and are left to the plain move.
+/// The constant [`exec_constant_slice`] slices at each lane, if `ins` writes
+/// one into EXEC, by a move or as a bit field (`s_bfm_b64 exec, 32, 32`: the
+/// upper half of a wave64, where a scan adds the lower half's total): (low,
+/// high dword, 64-bit write). 0 and all lanes are the same in every lane and
+/// are left to the plain instruction.
 fn sliced_constant(ins: &Inst) -> Option<(u32, u32, bool)> {
-    if exec_consts_off() || ins.enc != crate::Enc::Sop1 {
+    if exec_consts_off() || !matches!(ins.sdst(), crate::OP_EXEC_LO | crate::OP_EXEC_HI) {
         return None;
     }
-    let name = ins.name()?;
-    if !matches!(name, "s_mov_b64" | "s_mov_b32") || !matches!(ins.sdst(), crate::OP_EXEC_LO | crate::OP_EXEC_HI) {
-        return None;
-    }
-    let s = ins.ssrc0();
     // (As the translator widens 64-bit operands: inline integers sign-extended, literals zero-extended.)
-    let (lo, hi): (u32, u32) = match s {
-        129..=192 => ((s - 128) as u32, 0),
-        193..=208 => ((-((s - 192) as i32)) as u32, u32::MAX),
-        crate::OP_LITERAL => (ins.lit?, 0),
+    let constant = |s: u16| -> Option<(u32, u32)> {
+        match s {
+            128 => Some((0, 0)),
+            129..=192 => Some(((s - 128) as u32, 0)),
+            193..=208 => Some(((-((s - 192) as i32)) as u32, u32::MAX)),
+            crate::OP_LITERAL => Some((ins.lit?, 0)),
+            _ => None,
+        }
+    };
+    let (lo, hi) = match (ins.enc, ins.name()?) {
+        (crate::Enc::Sop1, "s_mov_b64" | "s_mov_b32") => constant(ins.ssrc0())?,
+        (crate::Enc::Sop2, n @ ("s_bfm_b64" | "s_bfm_b32")) => {
+            let k = if n == "s_bfm_b64" { 63 } else { 31 };
+            let (size, at) = (constant(ins.ssrc0())?.0 & k, constant(ins.ssrc1())?.0 & k);
+            let m = ((1u64 << size) - 1) << at;
+            (m as u32, if k == 63 { (m >> 32) as u32 } else { 0 })
+        }
         _ => return None,
     };
-    let wide = name == "s_mov_b64";
+    let name = ins.name()?;
+    let wide = name.ends_with("_b64");
     if (wide && ((lo == 0 && hi == 0) || (lo == u32::MAX && hi == u32::MAX))) || (!wide && (lo == 0 || lo == u32::MAX)) {
         return None;
     }
     Some((lo, hi, wide))
 }
 
-/// For the per-invocation analyses (`active::known_active`): `ins` moves a
+/// For the per-invocation analyses (`active::known_active`): `ins` writes a
 /// constant into EXEC that [`exec_constant_slice`] slices, so this lane's
 /// bit is not known after it.
 pub(crate) fn slices_exec_constant(ins: &Inst) -> bool {
@@ -45,7 +56,7 @@ pub(crate) fn slices_exec_constant(ins: &Inst) -> bool {
 }
 
 /// Per lane (EXEC holding this lane's bit in bit 0, outside wave-mask mode),
-/// `s_mov_b64 exec, <constant>` gives each lane its own bit of the
+/// `s_mov_b64 exec, <constant>` (or a constant bit field) gives each lane its own bit of the
 /// hardware-layout constant (bit L for lane L) and `s_mov_b32 exec_lo|hi,
 /// <constant>` the lanes of that half theirs, the other half keeping its
 /// own: the lanes the constant leaves out stop executing, as on the
@@ -86,4 +97,25 @@ pub(crate) fn exec_constant_slice(tr: &mut T, ins: &Inst, _name: &str) -> R<bool
     let z = tr.u(0);
     tr.set_sreg(crate::OP_EXEC_HI as u32, z)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sliced_constant;
+
+    /// EXEC written with a constant field of lanes is sliced like a constant move; a field of
+    /// every lane, of a size only the run knows, or for another register is not.
+    #[test]
+    fn constant_lane_fields_are_sliced() {
+        let one = |w: u32| crate::decode_program(&[w, 0xBF81_0000]).unwrap()[0];
+        let bfm64 = |dst: u32, size: u32, at: u32| {
+            let op = crate::tables::SOP2.iter().find(|(_, n)| *n == "s_bfm_b64").unwrap().0 as u32;
+            one(0x8000_0000 | op << 23 | dst << 16 | at << 8 | size)
+        };
+        assert_eq!(bfm64(126, 160, 160).name(), Some("s_bfm_b64"));
+        assert_eq!(sliced_constant(&bfm64(126, 160, 160)), Some((0, u32::MAX, true)));
+        assert_eq!(sliced_constant(&bfm64(126, 132, 128)), Some((15, 0, true)));
+        assert_eq!(sliced_constant(&bfm64(126, 3, 128)), None);
+        assert_eq!(sliced_constant(&bfm64(106, 160, 160)), None);
+    }
 }

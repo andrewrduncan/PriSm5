@@ -75,8 +75,8 @@ Any other PS5 game can be chosen, but it is untested.
 ### Ratchet & Clank: Rift Apart
 
 - **How far it gets:** title screen, save slot menu and, from a save, gameplay in a city street, where the character walks and jumps (2026-12-16; runs of 160 seconds).
-- **Frame rate:** 7 to 12 fps in that street on the RX 9070 XT (2026-12-16).
-- **Known problems:** characters and the ground are far too dark. The large stretched triangles seen over the city in some builds are fixed (2026-12-16). Ray tracing is missing ([GPU coverage](gpu-coverage.md#hardware-features)). Some menu sounds are silent, because their audio layout is not decoded yet (2026-12-13). A buzz in the sound was being worked on on 2026-12-15 and is not confirmed fixed.
+- **Frame rate:** 12 to 13 fps in that street on the RX 9070 XT, with ray tracing running (2026-12-16).
+- **Known problems:** characters and the ground are far too dark. The large stretched triangles seen over the city in some builds are fixed (2026-12-16). Ray traced reflections stay empty, because their material shaders are not called yet ([GPU coverage](gpu-coverage.md#hardware-features)). The boot movies show as plain green. Some menu sounds are silent, because their audio layout is not decoded yet (2026-12-13). A buzz in the sound was being worked on on 2026-12-15 and is not confirmed fixed.
 - **Build:** `dc315e96`.
 
 ### Ghost of Yōtei

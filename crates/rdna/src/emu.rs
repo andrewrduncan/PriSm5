@@ -526,6 +526,7 @@ impl<'a, E: Env> Group<'a, E> {
             246 => u(4.0),
             247 => u(-4.0),
             248 => 0x3E22_F983,
+            235 | 237 => 0,
             251 => (wv.s64(VCC) == 0) as u32,
             252 => (wv.exec() == 0) as u32,
             253 => wv.scc as u32,
@@ -552,6 +553,8 @@ impl<'a, E: Env> Group<'a, E> {
                 x.to_bits()
             }
             251..=253 => self.sop(w, ins, op)? as u64,
+            235 => (crate::translate::SHARED_BASE as u64) << 32,
+            237 => (crate::translate::PRIVATE_BASE as u64) << 32,
             255 => self.lit(ins) as u64,
             _ => return Err(format!("{:#x}: unsupported 64-bit operand {op}", ins.pc)),
         })
@@ -577,7 +580,7 @@ impl<'a, E: Env> Group<'a, E> {
             Enc::Vop3p => self.vop3p(w, &ins, name)?,
             Enc::Ds => self.ds(w, &ins, name)?,
             Enc::Mubuf | Enc::Mtbuf => self.buffer(w, &ins, name)?,
-            Enc::Global => self.global(w, &ins, name)?,
+            Enc::Global | Enc::Flat => self.global(w, &ins, name)?,
             Enc::Scratch => self.scratch(w, &ins, name)?,
             Enc::Mimg => self.image(w, &ins, name)?,
             _ => return Err(format!("{:#x}: {name} ({:?}) not emulated", ins.pc, ins.enc)),
@@ -631,7 +634,9 @@ impl<'a, E: Env> Group<'a, E> {
                 }
                 return Ok(());
             }
-            "s_nop" | "s_waitcnt" | "s_sleep" | "s_setprio" | "s_sendmsg" | "s_sendmsghalt" | "s_icache_inv" | "s_inst_prefetch" | "s_clause" | "s_code_end" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_ttracedata" | "s_ttracedata_imm" | "s_incperflevel" | "s_decperflevel" | "s_wait_idle" => return Ok(()),
+            "s_nop" | "s_waitcnt" | "s_sleep" | "s_setprio" | "s_sendmsg" | "s_sendmsghalt" | "s_icache_inv" | "s_inst_prefetch" | "s_clause" | "s_code_end" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_ttracedata" | "s_ttracedata_imm" | "s_incperflevel" | "s_decperflevel" | "s_wait_idle" | "s_trap" => return Ok(()),
+            // (No debugger.)
+            "s_cbranch_cdbgsys" | "s_cbranch_cdbguser" | "s_cbranch_cdbgsys_or_user" | "s_cbranch_cdbgsys_and_user" => false,
             _ => return Err(format!("{:#x}: {name} not emulated", ins.pc)),
         };
         if take {
@@ -1059,6 +1064,9 @@ impl<'a, E: Env> Group<'a, E> {
     /// VOP3P: the mixed-precision FMAs (f32 sources, or f16 halves picked by
     /// op_sel when op_sel_hi is set; neg_hi is abs, as in the translator).
     fn vop3p(&mut self, w: usize, ins: &Inst, name: &str) -> R<()> {
+        if matches!(name, "v_pk_add_i16" | "v_pk_add_u16" | "v_pk_sub_i16" | "v_pk_sub_u16") && bits(ins.w0, 15, 1) == 0 {
+            return self.pk_add16(w, ins, name.starts_with("v_pk_sub"));
+        }
         if !matches!(name, "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
             return Err(format!("{:#x}: {name} (Vop3p) not emulated", ins.pc));
         }
@@ -1095,6 +1103,29 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_fma_mixlo_f16" => (old & 0xFFFF_0000) | f32_to_half(r) as u32,
                 _ => (old & 0xFFFF) | ((f32_to_half(r) as u32) << 16),
             };
+        }
+        Ok(())
+    }
+
+    /// v_pk_add / v_pk_sub of 16-bit integers, without clamp: each half on its own, op_sel naming
+    /// the sources' halves for the low result and op_sel_hi for the high one, neg and neg_hi
+    /// flipping the half's top bit (`translate::alu::pk_isrc`).
+    fn pk_add16(&mut self, w: usize, ins: &Inst, sub: bool) -> R<()> {
+        let v = Vop { dst: ins.vdst(), src: [ins.src(0), ins.src(1), ins.src(1)], abs: 0, neg: 0, clamp: false, omod: 0, opsel: 0, sdst: VCC as u16, vop3: true, sdwa: None, dpp16: None, dpp8: None, ftz: self.f32_flush() };
+        let sel = [bits(ins.w0, 11, 2), bits(ins.w1, 27, 2)];
+        let neg = [bits(ins.w1, 29, 2), bits(ins.w0, 8, 2)];
+        for l in 0..self.lanes {
+            if !self.lane_writes(w, &v, l) {
+                continue;
+            }
+            let raw = [self.vsrc(w, ins, &v, 0, l)?, self.vsrc(w, ins, &v, 1, l)?];
+            let mut r = 0;
+            for h in 0..2 {
+                let x = |k: usize| (raw[k] >> (16 * (sel[h] >> k & 1))) as u16 ^ ((neg[h] >> k & 1) as u16) << 15;
+                let y = if sub { x(0).wrapping_sub(x(1)) } else { x(0).wrapping_add(x(1)) };
+                r |= (y as u32) << (16 * h);
+            }
+            self.waves[w].v[(v.dst & 255) as usize][l] = r;
         }
         Ok(())
     }
@@ -1342,6 +1373,24 @@ impl<'a, E: Env> Group<'a, E> {
         self.waves[w].v[d][l] = x;
     }
 
+    /// The 64 bits of source `k`: a register pair or a constant (`sop64`).
+    fn src64(&self, w: usize, ins: &Inst, v: &Vop, k: usize, l: usize) -> R<u64> {
+        let op = v.src[k];
+        if op < 256 {
+            return self.sop64(w, ins, op);
+        }
+        let r = op as usize - 256;
+        Ok(self.waves[w].v[r][l] as u64 | (self.waves[w].v[r + 1][l] as u64) << 32)
+    }
+
+    /// The double of source `k` (a literal is its high dword), then abs and neg.
+    fn fsrc64(&self, w: usize, ins: &Inst, v: &Vop, k: usize, l: usize) -> R<f64> {
+        let bits = self.src64(w, ins, v, k, l)?;
+        let x = f64::from_bits(if v.src[k] == 255 { bits << 32 } else { bits });
+        let x = if v.abs >> k & 1 != 0 { x.abs() } else { x };
+        Ok(if v.neg >> k & 1 != 0 { -x } else { x })
+    }
+
     fn valu(&mut self, w: usize, ins: &Inst, name: &str) -> R<()> {
         let v = self.vop(ins);
         let lanes = self.lanes;
@@ -1375,6 +1424,11 @@ impl<'a, E: Env> Group<'a, E> {
                         let (a, b) = if ty == "i16" { (sext(a, 16), sext(b, 16)) } else { (a, b) };
                         int_cmp(cmp, a, b, ty == "i16").ok_or_else(|| format!("{:#x}: {name} not emulated", ins.pc))?
                     }
+                    "f64" if cmp != "class" => {
+                        let a = self.fsrc64(w, ins, &v, 0, l)?;
+                        let b = self.fsrc64(w, ins, &v, 1, l)?;
+                        fcmp(cmp, a, b).ok_or_else(|| format!("{:#x}: {name} not emulated", ins.pc))?
+                    }
                     "f16" if cmp != "class" => {
                         let a = self.fsrc16(w, ins, &v, 0, l)?;
                         let b = self.fsrc16(w, ins, &v, 1, l)?;
@@ -1395,6 +1449,19 @@ impl<'a, E: Env> Group<'a, E> {
             return Ok(());
         }
         match name {
+            "v_lshlrev_b64" | "v_lshrrev_b64" => {
+                let d = (v.dst & 255) as usize;
+                for l in 0..lanes {
+                    if !self.lane_writes(w, &v, l) {
+                        continue;
+                    }
+                    let by = self.vsrc(w, ins, &v, 0, l)? & 63;
+                    let x = self.src64(w, ins, &v, 1, l)?;
+                    let x = if name == "v_lshlrev_b64" { x << by } else { x >> by };
+                    (self.waves[w].v[d][l], self.waves[w].v[d + 1][l]) = (x as u32, (x >> 32) as u32);
+                }
+                return Ok(());
+            }
             "v_readfirstlane_b32" => {
                 let exec = self.waves[w].exec();
                 let l = if exec == 0 { 0 } else { exec.trailing_zeros() as usize };
@@ -1981,7 +2048,7 @@ impl<'a, E: Env> Group<'a, E> {
                     let x = self.lds_rd(a.wrapping_add(off16), n) as u32;
                     self.waves[w].v[vd][l] = if name.contains("_i") { sext(x, 8 * n as u32) } else { x };
                 }
-                n if n.ends_with("_u32") || n.ends_with("_i32") || n.ends_with("_b32") => {
+                n if n.ends_with("_u32") || n.ends_with("_i32") || n.ends_with("_b32") || matches!(n, "ds_min_f32" | "ds_max_f32" | "ds_min_rtn_f32" | "ds_max_rtn_f32") => {
                     let rtn = n.contains("_rtn_");
                     let op = n.trim_start_matches("ds_").replace("_rtn", "");
                     let ea = a.wrapping_add(off16);
@@ -1998,6 +2065,9 @@ impl<'a, E: Env> Group<'a, E> {
                         "max_i32" => (old as i32).max(x as i32) as u32,
                         "min_u32" => old.min(x),
                         "max_u32" => old.max(x),
+                        // (A NaN loses to a number, as `f32::min` and `max` have it.)
+                        "min_f32" => f32::from_bits(old).min(f32::from_bits(x)).to_bits(),
+                        "max_f32" => f32::from_bits(old).max(f32::from_bits(x)).to_bits(),
                         "and_b32" => old & x,
                         "or_b32" => old | x,
                         "xor_b32" => old ^ x,
@@ -2208,6 +2278,28 @@ impl<'a, E: Env> Group<'a, E> {
             }
             let base = if saddr != 0x7D && saddr != 0x7F && saddr < 106 { self.waves[w].s64(saddr as usize).wrapping_add(self.waves[w].v[va][l] as u64) } else { self.waves[w].v[va][l] as u64 | (self.waves[w].v[va + 1][l] as u64) << 32 };
             let a = (base as i64 + off) as u64;
+            // FLAT: LDS and the lane's scratch memory have address ranges of their own.
+            let aperture = if ins.enc == Enc::Flat { (a >> 32) as u32 } else { 0 };
+            let at = (a as u32 & !3) as usize;
+            if matches!(aperture, crate::translate::SHARED_BASE | crate::translate::PRIVATE_BASE) {
+                let shared = aperture == crate::translate::SHARED_BASE;
+                let words = crate::translate::SCRATCH_DWORDS as usize;
+                for k in 0..n / 4 {
+                    let i = at + 4 * k;
+                    if name.contains("_load") {
+                        self.waves[w].v[vd + k][l] = if shared { self.lds_rd(i as u32, 4) as u32 } else { self.scratch.get(&(w, l)).and_then(|m| m.get(i / 4)).copied().unwrap_or(0) };
+                    } else {
+                        let x = self.waves[w].v[data + k][l];
+                        if shared {
+                            self.lds_wr(i as u32, 4, x as u64);
+                        } else if let Some(d) = self.scratch.entry((w, l)).or_insert_with(|| vec![0; words]).get_mut(i / 4) {
+                            *d = x;
+                        }
+                    }
+                }
+                continue;
+            }
+            let name = name.replacen("flat_", "global_", 1);
             if name.starts_with("global_load") {
                 let b = self.rd(a, n);
                 for k in 0..n / 4 {
@@ -2314,7 +2406,47 @@ impl<'a, E: Env> Group<'a, E> {
     // -----------------------------------------------------------------------
     // Images
 
+    /// image_bvh_intersect_ray / image_bvh64_intersect_ray ([`crate::bvh`]).
+    fn intersect_ray(&mut self, w: usize, ins: &Inst, wide: bool) -> R<()> {
+        let sr = ins.mimg_srsrc() as usize;
+        let t: [u32; 4] = std::array::from_fn(|k| self.waves[w].s[sr + k]);
+        let base = (t[0] as u64) << 8 | ((t[1] & 0xFF) as u64) << 40;
+        let vd = ins.vdst() as usize;
+        let exec = self.waves[w].exec();
+        for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+            let mut k = 0;
+            let mut next = || {
+                let r = crate::translate::address_vgpr(ins, k);
+                k += 1;
+                self.waves[w].v[r as usize][l]
+            };
+            let node = next() as u64 | if wide { (next() as u64) << 32 } else { 0 };
+            let extent = f(next());
+            let origin = std::array::from_fn(|_| f(next()));
+            let (dir, inv) = if ins.mimg_a16() {
+                let p: [u32; 3] = std::array::from_fn(|_| next());
+                let h = |k: usize| half_to_f32((p[k / 2] >> (16 * (k % 2))) as u16);
+                (std::array::from_fn(h), std::array::from_fn(|c| h(3 + c)))
+            } else {
+                (std::array::from_fn(|_| f(next())), std::array::from_fn(|_| f(next())))
+            };
+            let kind = node as u32 & 7;
+            let mut bytes = vec![0; crate::bvh::node_bytes(kind)];
+            let mapped = self.env.read(base.wrapping_add((node & !7) << 3), &mut bytes);
+            let n: Vec<u32> = if mapped { bytes.chunks(4).map(|c| u32::from_le_bytes(c.try_into().expect("4 bytes"))).collect() } else { Vec::new() };
+            let ray = crate::bvh::Ray { extent, origin, dir, inv };
+            let r = crate::bvh::intersect(&n, kind, &ray, t[1] >> 31 != 0, t[3] >> 24 & 1 != 0);
+            for (k, x) in r.into_iter().enumerate() {
+                self.waves[w].v[vd + k][l] = x;
+            }
+        }
+        Ok(())
+    }
+
     fn image(&mut self, w: usize, ins: &Inst, name: &str) -> R<()> {
+        if name.starts_with("image_bvh") {
+            return self.intersect_ray(w, ins, name.starts_with("image_bvh64"));
+        }
         let lanes = self.lanes;
         let exec = self.waves[w].exec();
         let r = ins.mimg_srsrc() as usize;
@@ -2328,7 +2460,8 @@ impl<'a, E: Env> Group<'a, E> {
         let dim = ins.mimg_dim();
         let fm = format::gfx10(t.format);
         let float = fm.is_some_and(|f| f.num.is_float());
-        if ins.mimg_d16() || ins.mimg_a16() {
+        let d16 = ins.mimg_d16() && matches!(name, "image_store" | "image_store_mip" | "image_load" | "image_load_mip");
+        if (ins.mimg_d16() && !d16) || ins.mimg_a16() {
             return Err(format!("{:#x}: 16-bit image data/addresses not emulated", ins.pc));
         }
         // Address VGPRs (NSA or consecutive).
@@ -2375,6 +2508,16 @@ impl<'a, E: Env> Group<'a, E> {
                         None => [0; 4],
                     };
                     let mut k = 0;
+                    if d16 {
+                        // Two components a register, the low half first.
+                        for c in (0..4).filter(|c| dmask >> c & 1 != 0) {
+                            let h = if float { f32_to_half(f32::from_bits(vals[c])) as u32 } else { vals[c] & 0xFFFF };
+                            let r = &mut self.waves[w].v[vd + k / 2][l];
+                            *r = if k % 2 == 0 { h } else { *r & 0xFFFF | h << 16 };
+                            k += 1;
+                        }
+                        continue;
+                    }
                     for c in 0..4 {
                         if dmask >> c & 1 != 0 {
                             self.waves[w].v[vd + k][l] = vals[c];
@@ -2391,7 +2534,12 @@ impl<'a, E: Env> Group<'a, E> {
                     let mut k = 0;
                     for (c, v) in vals.iter_mut().enumerate() {
                         if dmask >> c & 1 != 0 {
-                            *v = self.sdata(w, vd + k, l);
+                            *v = if d16 {
+                                let h = (self.sdata(w, vd + k / 2, l) >> (16 * (k % 2))) as u16;
+                                if float { half_to_f32(h).to_bits() } else { h as u32 }
+                            } else {
+                                self.sdata(w, vd + k, l)
+                            };
                             k += 1;
                         }
                     }
@@ -2615,8 +2763,8 @@ fn int_cmp(cmp: &str, a: u32, b: u32, signed: bool) -> Option<bool> {
     })
 }
 
-fn fcmp(c: &str, a: f32, b: f32) -> Option<bool> {
-    let un = a.is_nan() || b.is_nan();
+fn fcmp<F: PartialOrd>(c: &str, a: F, b: F) -> Option<bool> {
+    let un = a.partial_cmp(&b).is_none();
     Some(match c {
         "f" => false,
         "lt" => a < b,
@@ -2901,6 +3049,43 @@ pub fn gds_address(m0: u32, rel: u32) -> Option<u32> {
 #[cfg(test)]
 mod gds_tests {
     use super::*;
+
+    /// `RDNA_TRY_DIR=<dir>` (development): the instructions of the programs `*.bin` there that
+    /// this interpreter lacks, each tried alone.
+    #[test]
+    fn missing_instructions_of_saved_programs() {
+        let Ok(dir) = std::env::var("RDNA_TRY_DIR") else { return };
+        let mut missing = std::collections::BTreeMap::<String, u32>::new();
+        for path in std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "bin")) {
+            let words: Vec<u32> = std::fs::read(&path).unwrap().chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            for ins in crate::decode_program(&words).unwrap_or_default() {
+                let alone = [ins];
+                let mut env = Nothing;
+                let launch = Launch { wave64: false, local_size: [32, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], threads: [0; 3], lds_bytes: 4096, code_base: 0, float_mode: 0xC0, probe: None };
+                let mut g = Group::new(&alone, &mut env, launch);
+                if let Err(m) = g.step(0) {
+                    if m.contains("emulated") || m.contains("unsupported") {
+                        let what = m.split_once(": ").map_or(m.as_str(), |x| x.1);
+                        *missing.entry(what.to_string()).or_default() += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("missing: {missing:#?}");
+    }
+
+    struct Nothing;
+    impl Env for Nothing {
+        fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+            false
+        }
+        fn write(&mut self, _: u64, _: &[u8]) {}
+        fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+            None
+        }
+        fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+    }
+
     struct NoMem;
     impl Env for NoMem {
         fn read(&mut self, _: u64, _: &mut [u8]) -> bool {

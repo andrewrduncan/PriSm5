@@ -12,6 +12,10 @@ fn s64(tr: &mut T, ins: &Inst, op: u16) -> R<(Word, Word)> {
     if op < 128 {
         return Ok((tr.sreg(op as u32)?, tr.sreg(op as u32 + 1)?));
     }
+    // src_shared_base, src_private_base: the aperture's base in the upper half.
+    if let 235 | 237 = op {
+        return Ok((tr.u(0), tr.u(if op == 235 { super::SHARED_BASE } else { super::PRIVATE_BASE })));
+    }
     let lo = tr.operand(ins, op)?;
     // Inline integer constants are sign-extended; literals and float constants zero-extended.
     let hi = if (193..=208).contains(&op) { tr.u(0xFFFF_FFFF) } else { tr.u(0) };
@@ -208,6 +212,8 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     }
     match name {
         "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sendmsg" | "s_sendmsghalt" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
+        // (No debugger: `Inst::is_debug_branch`.)
+        _ if ins.is_debug_branch() => {}
         "s_barrier" => {
             if tr.spec.stage == Stage::Compute {
                 let _wg = tr.u(spirv::Scope::Workgroup as u32);
@@ -727,6 +733,10 @@ fn sop2(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         let lo = tr.bool_to_u(c)?;
         tr.set_scc(act)?;
         return if name.ends_with("_b64") { set_s64(tr, d, lo, z) } else { tr.set_sreg(d as u32, lo) };
+    }
+    // (A constant field of lanes as EXEC: this lane's bit of it.)
+    if super::native::exec_constant_slice(tr, ins, name)? {
+        return Ok(());
     }
     // 64-bit bitwise ops.
     if let Some(stem) = name.strip_prefix("s_").and_then(|n| n.strip_suffix("_b64")) {
@@ -2100,6 +2110,22 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 let a = to64(tr, alo, ahi)?;
                 let b = to64(tr, blo, bhi)?;
                 int_cmp(tr, a, b, cmp, ty == "i64")?
+            }
+            // Doubles, with the device's Float64 (ordered and unordered by OpIsNan: `fcmp` looks at
+            // the bits of an f32).
+            (_, "f64") if cmp != "class" && super::float64() => {
+                tr.b.capability(spirv::Capability::Float64);
+                let a = f64src(tr, ins, &v, 0)?;
+                let b = f64src(tr, ins, &v, 1)?;
+                match cmp {
+                    "o" | "u" => {
+                        let na = e(tr.b.is_nan(bt, None, a))?;
+                        let nb = e(tr.b.is_nan(bt, None, b))?;
+                        let un = e(tr.b.logical_or(bt, None, na, nb))?;
+                        Some(if cmp == "u" { un } else { e(tr.b.logical_not(bt, None, un))? })
+                    }
+                    _ => fcmp(tr, a, b, cmp)?,
+                }
             }
             // 16-bit compares (f16 halves widen exactly to f32).
             (_, "f16") if cmp != "class" && ops16() => {

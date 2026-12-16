@@ -158,6 +158,12 @@ struct Chunk {
     /// own: every range-cache hit over the chunk reads it, and it lay beside
     /// the summary that scans store.
     cgen: Line<AtomicU32>,
+    /// Bumped after every change of `valid` in the chunk (`valid_chunks`).
+    vgen: Line<AtomicU32>,
+    /// `check_valid`: the view and the generations every valid page was found current for, and the
+    /// host's events on the chunk then.
+    checked: AtomicU64,
+    sum_checked: AtomicU64,
     /// The chunk's summary: every page of it needed no check as of (`cgen`
     /// << 32 | the requirement it met (`ensure`'s `want`: met for any lower
     /// one too), or SUM_ARMED for every page armed: any) and the host's
@@ -1337,6 +1343,9 @@ fn make_chunk(slot: &'static AtomicPtr<Chunk>) -> &'static Chunk {
         use_ep: std::array::from_fn(|_| AtomicU32::new(0)),
         seen: std::array::from_fn(|_| AtomicU64::new(0)),
         cgen: Line(AtomicU32::new(0)),
+        vgen: Line(AtomicU32::new(0)),
+        checked: AtomicU64::new(u64::MAX),
+        sum_checked: AtomicU64::new(0),
         sum: AtomicU64::new(0),
         sum_host: AtomicU64::new(0),
         hold_until: AtomicU64::new(0),
@@ -2974,6 +2983,73 @@ pub fn page_valid(p: u64) -> bool {
     chunk(p, false).is_some_and(|c| c.valid[idx(p) / 64].load(Ordering::Acquire) >> (idx(p) % 64) & 1 != 0)
 }
 
+/// The chunks made, for who follows the pages the mirror holds current: `f(first page address,
+/// the count of changes to the chunk's valid bits, the bits 64 pages a word)`. A change after the
+/// count was read bumps it again.
+pub fn valid_chunks(mut f: impl FnMut(u64, u32, &[AtomicU64])) {
+    for k in 0..CHUNKS as u64 {
+        let base = MIRROR_BASE + (k << CHUNK_SHIFT);
+        if let Some(c) = chunk(base, false) {
+            f(base, c.vgen.load(Ordering::Acquire), &c.valid);
+        }
+    }
+}
+
+/// The check `ensure` makes of a binding's pages, for all pages valid now: a command is recorded
+/// that may read any of them (through the guest page table, `pagetable::point_at_mirror`). Those
+/// not known to reflect every CPU write before epoch `want` are taken; the ones found written are
+/// valid no more. `ep`: the epoch now, read before the call. (Takes, pages taken.)
+pub fn check_valid(want: u32, ep: u32) -> (u64, u64) {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for k in 0..CHUNKS as u64 {
+        let base = MIRROR_BASE + (k << CHUNK_SHIFT);
+        let Some(c) = chunk(base, false) else { continue };
+        // (Before the scan, as `summary_ok` compares them.)
+        let (g, h) = (c.cgen.load(Ordering::Acquire), c.vgen.load(Ordering::Acquire));
+        let key = (want as u64) << 32 | (g ^ h.rotate_left(16)) as u64;
+        if c.checked.load(Ordering::Acquire) == key && c.sum_checked.load(Ordering::Acquire) == crate::hosted::leaf_events(base) {
+            continue;
+        }
+        let host = crate::hosted::leaf_events(base);
+        let before = runs.len();
+        for w in 0..c.valid.len() {
+            let a = base + w as u64 * 64 * PAGE;
+            let mut r = c.valid[w].load(Ordering::Acquire);
+            if r != 0 {
+                r &= !word_ok(c, a, a + 64 * PAGE, want);
+            }
+            while r != 0 {
+                let b = r.trailing_zeros() as u64;
+                let n = (!(r >> b)).trailing_zeros().min(64 - b as u32) as u64;
+                r &= !((u64::MAX >> (64 - n)) << b);
+                let (x, y) = (a + b * PAGE, a + (b + n) * PAGE);
+                match runs.last_mut() {
+                    Some(l) if l.1 + TAKE_GAP * PAGE >= x => l.1 = y,
+                    _ => runs.push((x, y)),
+                }
+            }
+        }
+        if runs.len() == before && runs.last().is_none_or(|l| l.1 <= base) {
+            c.sum_checked.store(host, Ordering::Release);
+            c.checked.store(key, Ordering::Release);
+        }
+    }
+    let mut written = Vec::new();
+    for &(a, b) in &runs {
+        written.clear();
+        let _taking = Taking::new(a, b, ep);
+        if super::precache::take_written_for(a, b - a, &mut written, None, crate::mem::WW_WHO_FE2).is_none() {
+            invalidate(a, b - a);
+        }
+        set_clean(a, b, ep, false);
+        // (Pages quiet for long are armed behind: they need no take then.)
+        if crate::hosted::on() {
+            behind_queue(a, b);
+        }
+    }
+    (runs.len() as u64, runs.iter().map(|r| (r.1 - r.0) / PAGE).sum())
+}
+
 /// Whether every page of [a, a+n) is armed now (front end 2's bit and the
 /// host's): a CPU write to it faults first (R2's census of what stage
 /// preparations read, `DS_R2_ARMED_CENSUS`).
@@ -3263,7 +3339,9 @@ fn set_clean(a: u64, b: u64, ep: u32, validate: bool) {
             c.seen[w].fetch_or(unseen, Ordering::AcqRel);
         }
         if validate {
-            c.valid[w].fetch_or(mask, Ordering::AcqRel);
+            if c.valid[w].fetch_or(mask, Ordering::AcqRel) & mask != mask {
+                c.vgen.fetch_add(1, Ordering::AcqRel);
+            }
         }
         stamp(x, e, if validate { STAMP_VALID } else { STAMP_CLEAN });
         if whole {
@@ -4491,6 +4569,7 @@ pub fn cpu_written(pages: &[u64]) {
         // found fine cover valid pages only, and every thread's range cache
         // reads it; an upload in flight still sees the word's generation.)
         if c.valid[w].fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
+            c.vgen.fetch_add(1, Ordering::AcqRel);
             c.cgen.fetch_add(1, Ordering::AcqRel);
         }
         c.wgen[w].fetch_add(1, Ordering::AcqRel);
@@ -4528,6 +4607,7 @@ pub fn invalidate(base: u64, len: u64) {
             // (The chunk's generation only where a page was valid, as
             // `cpu_written`.)
             if c.valid[w].fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
+                c.vgen.fetch_add(1, Ordering::AcqRel);
                 c.cgen.fetch_add(1, Ordering::AcqRel);
             }
             c.wgen[w].fetch_add(1, Ordering::AcqRel);

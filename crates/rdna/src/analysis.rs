@@ -992,6 +992,14 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 r.runtime = true;
                 continue;
             }
+            if r.kind == ResKind::Global {
+                // A base the program computes (an instance's data, met while walking a ray
+                // tracing tree): the accesses take the guest page table, as those without a
+                // base do; the resource stays as a run-time buffer nothing is bound for.
+                (r.kind, r.dwords, r.runtime) = (ResKind::Buffer, vec![Prov::Const(0); 4], true);
+                plan.inst_res.retain(|_, x| x.0 != i);
+                continue;
+            }
             plan.errors.push(format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords));
         }
     }
@@ -1640,6 +1648,19 @@ mod tests {
         // s_getpc_b64 is at pc 0xc: the next instruction's offset.
         let pc = Ptr::Pc(0xc + 4);
         assert_eq!(r.dwords, vec![Prov::PtrLo(pc.clone(), 0x474), Prov::PtrHi(pc, 0x474), Prov::Const(16), Prov::Const(0x1000_5004)]);
+    }
+
+    /// A global load whose base is a lane's value: no error, no binding (the translation reads
+    /// through the guest page table).
+    #[test]
+    fn global_load_with_a_computed_base() {
+        // v_readfirstlane_b32 s4, v0; v_readfirstlane_b32 s5, v1;
+        // global_load_dword v2, s[4:5], v3; s_endpgm
+        let code = crate::decode_program(&[0x7e08_0500, 0x7e0a_0501, 0xdc30_8000, 0x0204_0003, 0xbf81_0000]).unwrap();
+        assert_eq!((code[2].name(), code[2].flat_saddr()), (Some("global_load_dword"), 4));
+        let plan = analyze(&code, 0, 0);
+        assert!(plan.errors.is_empty() && plan.inst_res.is_empty(), "{:?}", plan.errors);
+        assert!(crate::translate::guest_access(&code, &plan));
     }
 
     /// T#s that are members of structures: the multiplication that makes the load's offset

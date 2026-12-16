@@ -65,6 +65,7 @@
 
 mod active;
 mod alu;
+mod bvh;
 pub use alu::set_native_f16;
 pub mod gs;
 pub mod mesh;
@@ -594,6 +595,12 @@ pub const PT_PAGE_SHIFT: u32 = 12;
 /// its feedback words (u32: reads through unmapped pages, then the last
 /// such guest address, low and high).
 pub const PT_FEEDBACK: u64 = ((PT_END - PT_BASE) >> PT_PAGE_SHIFT) * 8;
+/// Byte offset, from the table's address, of the mirror's device address (u64: that of guest
+/// PT_BASE in the buffer that holds the whole span at guest offsets).
+pub const PT_MIRROR: u64 = PT_FEEDBACK + 8;
+/// Set in an entry (a page's address, its low bits free): the mirror holds the page current, for
+/// reads. The write-back stores to the entry's address all the same.
+pub const PT_IN_MIRROR: u64 = 1;
 
 /// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
 /// Vulkan guarantees maxUniformBufferRange >= 16 KiB).
@@ -860,6 +867,10 @@ pub const SPILL_SLOTS: u32 = 64;
 /// size (COMPUTE_TMPRING_SIZE) is not in the spec. Compilers spill and keep local arrays
 /// there: hundreds of bytes per lane is usual.
 pub const SCRATCH_DWORDS: u32 = 1024;
+/// The upper half of FLAT addresses in LDS (`src_shared_base`) and in scratch memory
+/// (`src_private_base`): the console's, which its compiler also writes as literals.
+pub const SHARED_BASE: u32 = 0x8000_0000;
+pub const PRIVATE_BASE: u32 = 0x7000_0000;
 
 /// Entries of an image table bound as one array of sampled images
 /// (`ResKind::ImageTable`); later entries are not reachable.
@@ -1396,6 +1407,8 @@ pub(crate) struct T<'a> {
     pub out_mrt: HashMap<u32, (Word, Word)>,
     /// `Output::guest_reads`: decided from the code before translation ([`guest_access`]).
     pub guest_access: bool,
+    /// The program has SCRATCH instructions (FLAT addresses may then lead there too).
+    pub has_scratch: bool,
     pub out_depth: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
@@ -1584,6 +1597,8 @@ pub(crate) struct T<'a> {
     /// load and store (the gate ran 35% slower, GPU-bound).
     pub addr_vals: HashMap<usize, (Word, Word)>,
     pub zero_addr: Option<Word>,
+    /// The ray intersection function, once an instruction calls it (`bvh`).
+    pub bvh_fn: Option<bvh::BvhFn>,
     /// `Spec::batched`: this workgroup's x within its command, and its
     /// WorkgroupId as loaded (loaded once in the entry block).
     pub batch_wg: Option<(Word, Word)>,
@@ -1592,6 +1607,8 @@ pub(crate) struct T<'a> {
     /// translated when its resource is GPU-resolved (resource, base u64,
     /// stride, index limit, range in bytes), and u64 constants.
     pub pt_addr: Option<Word>,
+    /// The mirror's device address ([`PT_MIRROR`]), once loaded where every use sees it.
+    pub mirror_addr: Option<Word>,
     pub rt_vsharp: Option<RtVsharp>,
     pub consts64: HashMap<u64, Word>,
 }
@@ -1931,6 +1948,8 @@ impl<'a> T<'a> {
                 self.bool_to_u(s)?
             }
             crate::OP_LITERAL => self.u(ins.lit.unwrap_or(0)),
+            // (The apertures' 64-bit values have their base in the upper half: `alu::s64`.)
+            235 | 237 => self.u(0),
             256..=511 => self.vreg((op - 256) as u32)?,
             _ => {
                 self.warn(format!("{:#x}: unsupported operand {}", ins.pc, crate::operand_name(op)));
@@ -2696,6 +2715,32 @@ impl<'a> T<'a> {
         Ok(())
     }
 
+    /// `guarded` for an LDS atomic. The hardware serves a wave's lanes in lane order, and
+    /// programs rely on the values that come back (`returns`): the old counts rank a radix
+    /// sort's keys, whose order among equal digits the later passes keep. A wave64 runs as two
+    /// subgroups of 32 that would reach the memory in either order, so where every lane arrives
+    /// the lower half goes first and a barrier holds the upper one back. Divergent code can hold
+    /// no barrier: there the halves stay unordered.
+    pub fn in_lane_order(&mut self, pc: u32, returns: bool, act: Word, f: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
+        let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+        let halves = returns && self.spec.stage == Stage::Compute && self.spec.wave64 && !self.sg_waves && threads > 32;
+        if !halves || !self.uniformity.is_uniform(pc) {
+            return self.guarded(act, f);
+        }
+        let b = self.t.bool_;
+        let lane = self.lane()?;
+        let k32 = self.u(32);
+        let lower = e(self.b.u_less_than(b, None, lane, k32))?;
+        let upper = e(self.b.logical_not(b, None, lower))?;
+        let first = e(self.b.logical_and(b, None, act, lower))?;
+        self.guarded(first, f)?;
+        self.workgroup_barrier(Why::Lds)?;
+        let second = e(self.b.logical_and(b, None, act, upper))?;
+        self.guarded(second, f)?;
+        self.lds_state |= 2;
+        Ok(())
+    }
+
     /// The vote slot after `k` (0, 1, 2 in turn: the counter starts at 0 and only these step it).
     fn ring_next(&mut self, k: Word) -> R<Word> {
         let u = self.t.u32;
@@ -3274,7 +3319,7 @@ pub fn subgroup_appends(code: &[Inst], spec: &Spec) -> Result<Appends, &'static 
         return Err("not a compute program");
     }
     let wave64 = spec.wave64;
-    let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec));
+    let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec));
     let starts = block_starts(code);
     // Whether code[i..j] lies in one block.
     let one_block = |i: usize, j: usize| code[i + 1..=j].iter().all(|p| !starts.contains(&p.pc));
@@ -3392,7 +3437,7 @@ fn wave_ranks(code: &[Inst], spec: &Spec) -> Option<Appends> {
         return None;
     }
     let ballots = crate::wavemask::ballots_for(code, false, &reads)?;
-    let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec));
+    let u = crate::uniform::analyze_with(code, wave_dependent_sgprs(spec), starts_full(spec));
     if !ballots.iter().chain(&reads).all(|&pc| u.is_uniform(pc)) || crate::wavemask::reads_mask_values_except(code, false, &ballots) {
         return None;
     }
@@ -3606,9 +3651,17 @@ pub(crate) fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     s
 }
 
-/// Whether the program moves the program counter through SGPRs or calls (`crate::pcflow`).
+/// Whether the program moves the program counter through SGPRs or calls to code the translation
+/// has (`crate::pcflow`), which takes the dispatcher. A call none of whose callees could be
+/// linked is skipped (`PcFlow::successors`), so a program with only such calls runs straight
+/// through them and keeps its structured control flow: in the dispatcher every register lives
+/// across every block, and the driver spills what a large program does not fit.
 fn has_pc_ops(code: &[Inst]) -> bool {
-    code.iter().any(crate::pcflow::is_pc_op)
+    let mut ops = code.iter().filter(|i| crate::pcflow::is_pc_op(i)).peekable();
+    if ops.peek().is_none() {
+        return false;
+    }
+    !ops.all(|i| i.name() == Some("s_swappc_b64")) || crate::pcflow::PcFlow::of(code).is_some_and(|f| !f.regions.is_empty())
 }
 
 impl Spec {
@@ -3711,6 +3764,11 @@ pub fn translate_forms(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_votes: 
     translate_with(code, plan, spec, subgroup_votes)
 }
 
+/// Address VGPR `k` of an image instruction (the emulator's way to it).
+pub(crate) fn address_vgpr(ins: &Inst, k: u32) -> u32 {
+    mem::addr_vgpr(ins, k)
+}
+
 /// Whether the program reaches guest memory at addresses only known when it runs
 /// (`Output::guest_reads`): GLOBAL without an SGPR base the plan bound, FLAT, or an s_load whose
 /// address the plan could not resolve.
@@ -3718,6 +3776,8 @@ pub fn guest_access(code: &[Inst], plan: &Plan) -> bool {
     plan.resources.iter().any(|r| r.runtime) || code.iter().any(|i| match i.enc {
         Enc::Global => !plan.inst_res.contains_key(&i.pc),
         Enc::Flat => true,
+        // (Ray intersection reads tree nodes at addresses in registers.)
+        Enc::Mimg => i.name().is_some_and(|n| n.starts_with("image_bvh")),
         Enc::Smem => i.name().is_some_and(|n| n.starts_with("s_load_dword")) && !plan.inst_load.contains_key(&i.pc) && !plan.inst_res.contains_key(&i.pc) || i.name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) && !plan.inst_res.contains_key(&i.pc),
         _ => false,
     })
@@ -3912,6 +3972,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
         guest_access,
+        has_scratch: code.iter().any(|i| i.enc == Enc::Scratch),
         out_depth: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
@@ -3935,7 +3996,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         xchg: None,
         xchg_first: None,
         xchg_ctr: None,
-        uniformity: crate::uniform::analyze_with(code, wave_dependent_sgprs(&spec)),
+        uniformity: crate::uniform::analyze_with(code, wave_dependent_sgprs(&spec), starts_full(&spec)),
         lockstep: false,
         fmt_table: None,
         rt_word3: None,
@@ -4000,8 +4061,10 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         addr_info_at: addr_info_offset(plan),
         addr_vals: HashMap::default(),
         zero_addr: None,
+        bvh_fn: None,
         batch_wg: None,
         pt_addr: None,
+        mirror_addr: None,
         rt_vsharp: None,
         consts64: HashMap::default(),
     };
@@ -4561,6 +4624,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     let starts = block_starts(code);
     if has_pc_ops(code) {
         // Jumps to addresses in SGPRs: only the dispatcher follows them.
+        tr.warn("dispatcher translation (calls or computed jumps)".into());
         emit_dispatch_loop(&mut tr, code, &starts)?;
     } else if starts.len() == 1 {
         for ins in code {
@@ -4573,10 +4637,14 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     } else {
         match loop_ranges(code, &starts) {
             Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops) => emit_structured(&mut tr, code, &starts, &loops)?,
-            _ => emit_dispatch_loop(&mut tr, code, &starts)?,
+            _ => {
+                tr.warn("dispatcher translation (its loops do not nest)".into());
+                emit_dispatch_loop(&mut tr, code, &starts)?;
+            }
         }
     }
     ok(tr.b.end_function())?;
+    bvh::emit_function(&mut tr)?;
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,
@@ -5013,11 +5081,12 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
     (lockstep, one_wave)
 }
 
-/// Pcs of the cross-lane operations ([`crate::cross_lane`]) in blocks a
-/// program's invocations may not all run, lane reads of values every lane
-/// holds alike left out: outside lockstep a wave64 reads only its 32-lane
-/// subgroup there, and other lanes' values from invocations that may be
-/// elsewhere (such single waves run in lockstep).
+/// Whether every lane of the workgroup is on when the program starts: compute, but for a
+/// dispatch that may end inside a workgroup ([`Spec::partial`]).
+fn starts_full(spec: &Spec) -> bool {
+    spec.stage == Stage::Compute && !spec.partial
+}
+
 /// SGPRs a program starts with that differ between the waves of its workgroup: an NGG
 /// subgroup's merged wave info (s3, its wave in [27:24]) when it runs as a mesh stage
 /// (`Spec::ngg_mesh`, `mem::ngg_inputs`). Each wave branches on it as one, the workgroup does not:
@@ -5026,6 +5095,11 @@ fn wave_dependent_sgprs(spec: &Spec) -> &'static [u16] {
     if spec.ngg_mesh { &[3] } else { &[] }
 }
 
+/// Pcs of the cross-lane operations ([`crate::cross_lane`]) in blocks a
+/// program's invocations may not all run, lane reads of values every lane
+/// holds alike left out: outside lockstep a wave64 reads only its 32-lane
+/// subgroup there, and other lanes' values from invocations that may be
+/// elsewhere (such single waves run in lockstep).
 pub fn divergent_lane_ops(code: &[Inst]) -> Vec<u32> {
     if code.is_empty() {
         return Vec::new();
@@ -6215,20 +6289,26 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
     let p3 = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i3]))?;
     ok(tr.b.store(p3, at, None, []))?;
     // Its SGPRs as they were when it stopped (a loop's bound read from
-    // memory, the user data's pointers).
-    for k in 0..WATCHDOG_SGPRS {
-        let v = tr.sreg(k)?;
-        let i = tr.u(WATCHDOG_SGPRS_AT + k);
-        let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i]))?;
-        ok(tr.b.store(p, v, None, []))?;
-    }
-    if watchdog_vgprs() {
-        for k in 0..WATCHDOG_VGPRS {
-            let v = tr.vreg(k)?;
-            let i = tr.u(WATCHDOG_VGPRS_AT + k);
+    // memory, the user data's pointers). With the VGPRs, only a lane that EXEC has on writes
+    // them: lanes that are done stop too, with their wave.
+    let regs = |tr: &mut T| -> R<()> {
+        let (z, n) = (tr.u(0), if watchdog_vgprs() { WATCHDOG_VGPRS } else { 0 });
+        for k in 0..WATCHDOG_SGPRS + n {
+            let (v, at) = match k.checked_sub(WATCHDOG_SGPRS) {
+                None => (tr.sreg(k)?, WATCHDOG_SGPRS_AT + k),
+                Some(j) => (tr.vreg(j)?, WATCHDOG_VGPRS_AT + j),
+            };
+            let i = tr.u(at);
             let p = e(tr.b.access_chain(tr.t.sb_u32, None, wd, [z, i]))?;
             ok(tr.b.store(p, v, None, []))?;
         }
+        Ok(())
+    };
+    if watchdog_vgprs() {
+        let on = tr.active()?;
+        tr.guarded(on, &mut |tr| regs(tr))?;
+    } else {
+        regs(tr)?;
     }
     ok(tr.b.branch(end))?;
     e(tr.b.begin_block(Some(end)))?;
@@ -7243,6 +7323,43 @@ pub(crate) mod tests {
         }
     }
 
+    /// A returning LDS atomic of a wave64 runs for lanes 0-31, then past a workgroup barrier for
+    /// lanes 32-63: its results rank the lanes in their order. One that returns nothing, or a
+    /// wave32's, is a single atomic.
+    #[test]
+    fn returning_lds_atomics_run_in_lane_order() {
+        use crate::tables::*;
+        let op = |n: &str| DS.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let count = |name: &str, wave64: bool| {
+            let words = [(0x36 << 26) | (op(name) << 18), 0x0200_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[0].name(), Some(name));
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let mut spec = cs_spec([256, 1, 1]);
+            spec.wave64 = wave64;
+            spec.cs_rsrc2 = 1 << 15;
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (mut atomics, mut between, mut barriers, mut i) = (0, 0, 0, 5);
+            while i < out.spirv.len() {
+                match out.spirv[i] & 0xFFFF {
+                    234 => {
+                        atomics += 1;
+                        between = if atomics == 2 { barriers } else { 0 };
+                        barriers = 0;
+                    }
+                    224 => barriers += 1,
+                    _ => {}
+                }
+                i += ((out.spirv[i] >> 16) as usize).max(1);
+            }
+            (atomics, between)
+        };
+        assert_eq!(count("ds_add_rtn_u32", true), (2, 1));
+        assert_eq!(count("ds_add_u32", true), (1, 0));
+        assert_eq!(count("ds_add_rtn_u32", false), (1, 0));
+    }
+
     #[test]
     fn med3_takes_the_hardware_nan_rule() {
         let words = [0xd557_0000, 0x0202_00ff, 0x428e_0000, 0xbf81_0000];
@@ -8080,6 +8197,87 @@ pub(crate) mod tests {
         let mut loader = rspirv::dr::Loader::new();
         rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
         assert_eq!(loader.module().all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ReadClockKHR).count(), 1);
+    }
+
+    /// A traversal stack that runs from LDS over into scratch: FLAT stores through the apertures'
+    /// addresses, DS and SCRATCH loads. No warnings, valid SPIR-V; the emulator reads back what
+    /// was stored through either aperture, and src_shared_base names the one of LDS.
+    #[test]
+    fn flat_apertures() {
+        let words = [
+            0xBE80_04EB, //                         s_mov_b64 s[0:1], src_shared_base
+            0x7E02_0201, //                         v_mov_b32 v1, s1
+            0x7E00_0290, //                         v_mov_b32 v0, 16
+            0x7E04_02FF, 0x1234, //                 v_mov_b32 v2, 0x1234
+            0xDC70_0000, 0x007D_0200, //            flat_store_dword v[0:1], v2
+            0xD8D8_0000, 0x0300_0000, //            ds_read_b32 v3, v0
+            0xBE80_04ED, //                         s_mov_b64 s[0:1], src_private_base
+            0x7E02_0201, //                         v_mov_b32 v1, s1
+            0xDC70_0000, 0x007D_0200, //            flat_store_dword v[0:1], v2
+            0xDC30_4000, 0x047D_0000, //            scratch_load_dword v4, v0
+            0xDC30_0000, 0x057D_0000, //            flat_load_dword v5, v[0:1]
+            0xBF81_0000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names[4..], ["flat_store_dword", "ds_read_b32", "s_mov_b64", "v_mov_b32", "flat_store_dword", "scratch_load_dword", "flat_load_dword", "s_endpgm"], "{names:?}");
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([32, 1, 1]);
+        spec.cs_rsrc2 = 8 << 15;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
+        gaps_dump("flat_apertures.spv", &out);
+        spirv_val(&out.spirv).unwrap();
+        struct NoMem;
+        impl crate::emu::Env for NoMem {
+            fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+                false
+            }
+            fn write(&mut self, a: u64, _: &[u8]) {
+                panic!("store to {a:#x}")
+            }
+            fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+                None
+            }
+            fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+        }
+        let mut env = NoMem;
+        let launch = crate::emu::Launch { wave64: false, local_size: [32, 1, 1], rsrc2: 0, user: vec![], group: [0; 3], threads: [0; 3], lds_bytes: 4096, code_base: 0, float_mode: 0xC0, probe: None };
+        let last = std::cell::Cell::new([0u32; 3]);
+        let mut g = crate::emu::Group::new(&code, &mut env, launch);
+        g.trace = Some(Box::new(|_, _, _, v| last.set([v[3][7], v[4][7], v[5][7]])));
+        g.run(1000).unwrap();
+        drop(g);
+        assert_eq!(last.get(), [0x1234; 3]);
+    }
+
+    /// Ray intersection, both forms and the one with 16-bit directions: no binding, nodes read
+    /// through the page table, one function for all calls; valid SPIR-V.
+    #[test]
+    fn ray_intersection() {
+        // image_bvh_intersect_ray v[0:3], [v16, v26, v32, ...], s[28:31] and the 64-bit form, as
+        // the assembler gives them: opcodes 0xE6 and 0xE7, dmask 0xF, unorm.
+        let mimg = |op: u32, nsa: u32, a16: bool| [0x3C << 26 | (op & 0x7F) << 18 | 1 << 12 | 0xF << 8 | nsa << 1 | op >> 7, (a16 as u32) << 30 | 7 << 16 | 16];
+        let mut words = Vec::new();
+        for (op, nsa, a16) in [(0xE6, 0, false), (0xE7, 0, false), (0xE6, 0, true), (0xE7, 3, false)] {
+            words.extend(mimg(op, nsa, a16));
+            words.extend((0..nsa).map(|k| 0x14131211 + 0x04040404 * k));
+        }
+        words.push(0xBF810000);
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names[..4], ["image_bvh_intersect_ray", "image_bvh64_intersect_ray", "image_bvh_intersect_ray", "image_bvh64_intersect_ray"]);
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        assert!(plan.resources.is_empty() && guest_access(&code, &plan));
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
+        gaps_dump("ray_intersection.spv", &out);
+        spirv_val(&out.spirv).unwrap();
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let module = loader.module();
+        assert_eq!(module.functions.len(), 2);
+        assert_eq!(module.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::FunctionCall).count(), 4);
     }
 
     /// An s_buffer_load through a V# built when the program runs (from a lane's value) gets no
@@ -9166,14 +9364,14 @@ pub(crate) mod tests {
     }
 
     /// f64 arithmetic (Ghost of Yotei's (a * b) / c - b in doubles: v_cvt_f64_i32, v_rcp_f64,
-    /// v_mul_f64, v_fma_f64 with a negated source, then v_cvt_f32_f64) with `float64`: Float64
+    /// v_mul_f64, v_fma_f64 with a negated source, then v_cvt_f32_f64; a compare with 0) with `float64`: Float64
     /// operations, no warnings, valid SPIR-V; without it they are unsupported.
     #[test]
     fn f64_arithmetic() {
-        let words = [0x7E06_0907, 0x7E0A_0901, 0x7E02_090A, 0x7E06_5F03, 0xD565_0005, 0x0002_0305, 0xD54C_0001, 0x8406_0705, 0x7E02_1F01, 0xBF81_0000];
+        let words = [0x7E06_0907, 0x7E0A_0901, 0x7E02_090A, 0x7E06_5F03, 0xD565_0005, 0x0002_0305, 0xD54C_0001, 0x8406_0705, 0x7E02_1F01, 0xD422_006B, 0x0000_C880, 0xBF81_0000];
         let code = crate::decode_program(&words).unwrap();
         let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
-        assert_eq!(names, ["v_cvt_f64_i32", "v_cvt_f64_i32", "v_cvt_f64_i32", "v_rcp_f64", "v_mul_f64", "v_fma_f64", "v_cvt_f32_f64", "s_endpgm"]);
+        assert_eq!(names, ["v_cvt_f64_i32", "v_cvt_f64_i32", "v_cvt_f64_i32", "v_rcp_f64", "v_mul_f64", "v_fma_f64", "v_cvt_f32_f64", "v_cmp_eq_f64", "s_endpgm"]);
         let plan = crate::analysis::analyze(&code, 0, 0);
         let spec = cs_spec([64, 1, 1]);
         set_float64(true);

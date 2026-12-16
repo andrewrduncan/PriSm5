@@ -2055,23 +2055,44 @@ pub(super) fn window_of(a: u64) -> Option<(u64, u64, u64)> {
     window_buffer_of(a).map(|(s, e, va, _, _)| (s, e, va))
 }
 
+/// Names each program that reads guest memory through the page table once, with why.
+fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
+    static SEEN: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+    if SEEN.lock().insert(addr) {
+        crate::info!("gpu: program {addr:#x} reads guest memory through the page table (addresses it computes: {}, scalar loads {:#x}, resources {:#x})", tr.out.guest_reads, tr.spec.gpu_loads, tr.spec.gpu_res);
+    }
+}
+
 /// The valid import window over guest address `a`: (start, end, device
 /// address, buffer, the flip it was imported at), without importing.
 pub(super) fn window_buffer_of(a: u64) -> Option<(u64, u64, u64, hal::Buffer, u64)> {
     spans_read().iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, hal::buffer_address(s.buffer), s.buffer, s.born))
 }
 
+/// What became of a page shaders read through the guest page table without a mapping
+/// ([`import_missed`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Missed {
+    /// Imported now: later commands find it.
+    Imported,
+    /// In a valid import window already (imported since the read, or its entry cleared).
+    Window,
+    /// Nothing the title has mapped: the shader computed a wrong address.
+    Unmapped,
+    Failed,
+}
+
 /// Imports the guest memory around `a` (a page shaders read through the guest page table
 /// without a mapping, `pagetable::page_in_misses`), so that later commands find it mapped:
-/// the 64 KiB around it, within what the title has mapped. Whether it was imported.
-pub(super) fn import_missed(a: u64) -> bool {
+/// the 64 KiB around it, within what the title has mapped.
+pub(super) fn import_missed(a: u64) -> Missed {
     if window_of(a).is_some() {
-        return false;
+        return Missed::Window;
     }
     let lo = a & !0xFFFF;
-    let Some(v) = crate::mem::MEM.lock().find(a).map(|v| (v.start, v.end())) else { return false };
+    let Some(v) = crate::mem::MEM.lock().find(a).map(|v| (v.start, v.end())) else { return Missed::Unmapped };
     let (s, e) = (lo.max(v.0), (lo + 0x1_0000).min(v.1));
-    e > s && import_span(s, e - s).is_some()
+    if e > s && import_span(s, e - s).is_some() { Missed::Imported } else { Missed::Failed }
 }
 
 /// Maps every import window into the guest page table (when it is made).
@@ -3039,6 +3060,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
             }
             let mut first: Vec<String> = Vec::new();
             for (i, &e) in t.iter().enumerate() {
+                let e = e & !rdna::translate::PT_IN_MIRROR;
                 if e == 0 {
                     continue;
                 }
@@ -21607,11 +21629,19 @@ impl Exec {
             }
             let gpu_res = found.tr.spec.gpu_res;
             // (And programs that reach guest memory at addresses they compute,
-            // `Output::guest_reads`: through the table, never the mirror.)
+            // `Output::guest_reads`: through the table, whose entries lead into the mirror where
+            // it is current, `pagetable::point_at_mirror`.)
             if gpu_res != 0 || found.tr.spec.gpu_loads != 0 || found.tr.out.guest_reads {
                 // (`Spec::pt_linear`: the mirror's device address, which GPU-resolved scalar
                 // loads read at guest offsets; else the guest page table's.)
                 let pt = if found.tr.spec.pt_linear { super::resident::mirror_address() } else { super::pagetable::address() };
+                if !found.tr.spec.pt_linear {
+                    note_table_reader(p.addr, &found.tr);
+                    let ep = super::precache::epoch() as u32;
+                    let want = self.fe2_want(ep);
+                    self.fe2_min_want = self.fe2_min_want.min(want);
+                    super::pagetable::point_at_mirror(want, ep);
+                }
                 p.sgpr_data[addr_at + 2] = pt as u32;
                 p.sgpr_data[addr_at + 3] = (pt >> 32) as u32;
             }

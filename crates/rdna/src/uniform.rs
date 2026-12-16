@@ -191,6 +191,102 @@ pub(crate) fn step(st: &mut Dep, ins: &Inst) {
     }
 }
 
+/// The VGPRs that hold one value in every lane of the workgroup, while EXEC has every lane on:
+/// a buffer load with neither index nor offset VGPR (an element count read into a VGPR), moves
+/// and 32-bit arithmetic of such values and uniform scalars. Compares of them give every lane
+/// the same bit, so branches on the result keep the workgroup together.
+#[derive(Clone, PartialEq)]
+struct Lanes {
+    /// EXEC is known to have every lane on.
+    full: bool,
+    same: [bool; 256],
+}
+
+impl Lanes {
+    /// What holds on both paths into a block.
+    fn join(&mut self, o: &Lanes) -> bool {
+        let before = self.clone();
+        self.full &= o.full;
+        self.same.iter_mut().zip(&o.same).for_each(|(a, b)| *a &= b);
+        *self != before
+    }
+
+    fn same_src(&self, st: &Dep, op: u16) -> bool {
+        if op >= crate::OP_VGPR0 { self.same[(op - crate::OP_VGPR0) as usize & 255] } else { !dep_of(st, op, false) }
+    }
+
+    /// The instruction's effect, with the scalar state `st` before it; a compare whose mask is
+    /// the same bit in every lane returns the SGPR the mask goes to.
+    fn step(&mut self, st: &Dep, ins: &Inst) -> Option<u16> {
+        let name = ins.base_name().unwrap_or("");
+        let plain = matches!(ins.ext, crate::Ext::None | crate::Ext::Sdwa(_));
+        // (SDWA: source 0 is in the extension, which says of both whether they are SGPRs.)
+        let src = |k: usize| match ins.ext {
+            crate::Ext::Sdwa(d) => {
+                let r = if k == 0 { crate::bits(d, 0, 8) } else { crate::bits(ins.w0, 9, 8) } as u16;
+                if crate::bits(d, 23 + 8 * k as u32, 1) != 0 { r } else { crate::OP_VGPR0 + r }
+            }
+            _ => ins.src(k),
+        };
+        let srcs = |n: usize| (0..n).all(|k| self.same_src(st, src(k)));
+        let compare = ins.enc == Enc::Vopc || ins.enc == Enc::Vop3 && crate::vop3_kind(ins.op) == crate::Vop3Kind::FromVopc;
+        if compare {
+            if name.starts_with("v_cmpx_") {
+                self.full = false;
+            } else if self.full && plain && !name.contains("64") && srcs(2) {
+                return Some(if ins.enc == Enc::Vopc { ins.sdwa_sdst().unwrap_or(crate::OP_VCC_LO) } else { ins.vdst() });
+            }
+            return None;
+        }
+        match ins.enc {
+            Enc::Sop1 | Enc::Sop2 | Enc::Sopk => {
+                let d = ins.sdst();
+                if name.contains("saveexec") || name.contains("wrexec") || d == crate::OP_EXEC_LO || d == crate::OP_EXEC_LO + 1 {
+                    // (-1: every lane, whatever was on.)
+                    self.full = matches!(name, "s_mov_b64" | "s_mov_b32") && d == crate::OP_EXEC_LO && ins.ssrc0() == MINUS_ONE && (name == "s_mov_b64" || self.full);
+                }
+                return None;
+            }
+            Enc::Sopc | Enc::Sopp | Enc::Smem => return None,
+            _ => {}
+        }
+        // (Writes of registers the encoding does not name.)
+        if name.contains("movrel") || name.contains("swap") {
+            self.same = [false; 256];
+            return None;
+        }
+        let same = self.full
+            && match (ins.enc, name) {
+                (Enc::Mubuf, n) if n.starts_with("buffer_load_dword") => {
+                    let d = ins.buf_srsrc();
+                    !ins.buf_idxen() && !ins.buf_offen() && !ins.glc() && (0..4).all(|k| !dep_of(st, d + k, false)) && !dep_of(st, ins.buf_soffset(), false)
+                }
+                (_, "v_mov_b32") => plain && srcs(1),
+                (Enc::Vop2 | Enc::Vop3, "v_add_u32" | "v_sub_u32" | "v_subrev_u32" | "v_and_b32" | "v_or_b32" | "v_xor_b32" | "v_lshlrev_b32" | "v_lshrrev_b32" | "v_min_u32" | "v_max_u32") => plain && srcs(2),
+                _ => false,
+            };
+        for v in 0..256u16 {
+            let reach = ins.vdst() <= v && v < ins.vdst() + 5 && !matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vintrp);
+            if reach || crate::translate::vgpr_def(ins, v).is_some() {
+                self.same[v as usize] = same && crate::translate::vgpr_def(ins, v).is_some();
+            }
+        }
+        None
+    }
+}
+
+/// The inline constant -1 as a scalar source.
+const MINUS_ONE: u16 = 193;
+
+/// An instruction's effect on the scalar state and the lanes' registers.
+fn step_both(st: &mut Dep, lanes: &mut Lanes, ins: &Inst) {
+    let mask = lanes.step(st, ins);
+    step(st, ins);
+    if let Some(d) = mask {
+        set(st, d, false, true);
+    }
+}
+
 /// Whether a block-ending conditional branch depends on lane state.
 fn branch_divergent(st: &Dep, ins: &Inst) -> bool {
     match ins.name().unwrap_or("") {
@@ -286,13 +382,14 @@ impl Cfg {
 }
 
 pub fn analyze(code: &[Inst]) -> Uniformity {
-    analyze_with(code, &[])
+    analyze_with(code, &[], false)
 }
 
 /// [`analyze`] with SGPRs `lane_sgprs` lane dependent at entry: inputs that differ between
 /// the waves of a workgroup (an NGG subgroup's merged wave info, `Spec::ngg_mesh`), so branches
-/// on them split the workgroup even though each wave takes them together.
-pub fn analyze_with(code: &[Inst], lane_sgprs: &[u16]) -> Uniformity {
+/// on them split the workgroup even though each wave takes them together. `full`: the program
+/// starts with every lane of the workgroup on (a compute program's whole workgroups).
+pub fn analyze_with(code: &[Inst], lane_sgprs: &[u16], full: bool) -> Uniformity {
     let mut block_of = HashMap::default();
     let mut divergent_branches = HashSet::default();
     if code.is_empty() {
@@ -316,17 +413,23 @@ pub fn analyze_with(code: &[Inst], lane_sgprs: &[u16]) -> Uniformity {
         start[r as usize] = true;
     }
     entry[0] = Some(start);
+    let mut lanes: Vec<Option<Lanes>> = vec![None; nb];
+    lanes[0] = Some(Lanes { full, same: [false; 256] });
     let mut changed = true;
     while changed {
         changed = false;
         for b in 0..nb {
-            let Some(mut st) = entry[b] else { continue };
+            let (Some(mut st), Some(mut ln)) = (entry[b], lanes[b].clone()) else { continue };
             for ins in &code[starts[b]..end(b)] {
-                step(&mut st, ins);
+                step_both(&mut st, &mut ln, ins);
             }
             for &s in &succ[b] {
                 if s == exit {
                     continue;
+                }
+                match &mut lanes[s] {
+                    None => lanes[s] = Some(ln.clone()),
+                    Some(old) => changed |= old.join(&ln),
                 }
                 match &mut entry[s] {
                     None => {
@@ -394,9 +497,9 @@ pub fn analyze_with(code: &[Inst], lane_sgprs: &[u16]) -> Uniformity {
                 continue;
             }
             let last = &code[end(x) - 1];
-            let mut st = entry[x].unwrap();
+            let (mut st, mut ln) = (entry[x].unwrap(), lanes[x].clone().unwrap());
             for ins in &code[starts[x]..end(x) - 1] {
-                step(&mut st, ins);
+                step_both(&mut st, &mut ln, ins);
             }
             let lane_dependent = branch_divergent(&st, last);
             if lane_dependent {
@@ -429,6 +532,40 @@ pub fn analyze_with(code: &[Inst], lane_sgprs: &[u16]) -> Uniformity {
 mod tests {
     use crate::asm::{Asm, Src::*};
 
+    /// A branch on a compare of a count every lane loads alike (no index, no offset VGPR) keeps
+    /// the workgroup together; the same load by index, or with some lanes off at the start, may
+    /// split it.
+    #[test]
+    fn a_count_loaded_alike_keeps_the_workgroup_together() {
+        let program = |idxen: u32| {
+            [
+                0xe030_0000 | idxen << 13, 0x8003_0d00, // buffer_load_dword v13, v0, s[12:15], 0
+                0x7d8a_1a80,                             // v_cmp_ne_u32 vcc, 0, v13
+                0xbf86_0001,                             // s_cbranch_vccz +1
+                0x7e04_0280,                             // v_mov_b32 v2, 0
+                0xbf81_0000,                             // s_endpgm
+            ]
+        };
+        for (idxen, full, together) in [(0, true, true), (1, true, false), (0, false, false)] {
+            let code = crate::decode_program(&program(idxen)).unwrap();
+            assert_eq!(code[0].name(), Some("buffer_load_dword"));
+            assert_eq!(code[2].name(), Some("s_cbranch_vccz"));
+            assert_eq!(super::analyze_with(&code, &[], full).is_uniform(0x10), together, "idxen {idxen}, full {full}");
+        }
+    }
+
+    /// The sources of an SDWA compare: an SGPR keeps the workgroup together, a VGPR may split it.
+    #[test]
+    fn sdwa_sources_are_read_from_the_extension() {
+        // v_cmp_lt_u32 vcc, 0, s14 / v14 (SDWA; bit 31: source 1 is an SGPR); s_cbranch_vccz +1
+        for (word, together) in [(0x8686_0080, true), (0x0686_0080, false)] {
+            let words = [0x7d82_1cf9, word, 0xbf86_0001, 0x7e04_0280, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!((code[0].name(), code[0].len), (Some("v_cmp_lt_u32"), 2));
+            assert_eq!(super::analyze_with(&code, &[], true).is_uniform(0xc), together, "{word:#x}");
+        }
+    }
+
     /// A block behind a branch on an SGPR the waves of a workgroup hold differently (an NGG
     /// subgroup's wave in s3) is not uniform: no workgroup barrier may be placed there.
     #[test]
@@ -441,7 +578,7 @@ mod tests {
         a.end(); // 0x14
         let code = crate::decode_program(&a.words()).unwrap();
         assert!(super::analyze(&code).is_uniform(0x10));
-        let u = super::analyze_with(&code, &[3]);
+        let u = super::analyze_with(&code, &[3], true);
         assert!(!u.is_uniform(0x10));
         assert!(u.divergent_branches.contains(&0x0c));
         assert!(u.is_uniform(0x14));
