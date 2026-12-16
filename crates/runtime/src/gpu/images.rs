@@ -201,9 +201,10 @@ pub fn zero_code_words(cmask: bool, clear: [u32; 2]) -> [u32; 2] {
 /// (0, 0, 0, 1)) got the (0, 0, 0, 0) of a DCC target that had its address before, which says
 /// "under a black decal" everywhere: the compute-shaded scenery went black for one frame in 16
 /// (2026-12-16). Only in the frame of the clear, and while a CMASK target was not drawn to since
-/// (the entry goes then).
-fn clear_owed(c: &ZeroClear, base: u64, words: [u32; 2], frame: u64) -> bool {
-    c.base == base && c.frame == frame && c.words != words
+/// (the entry goes then; so a CMASK target also takes a clear that went to another image, the
+/// block's last one).
+fn clear_owed(c: &ZeroClear, base: u64, cmask: bool, clear: [u32; 2], frame: u64) -> bool {
+    c.frame == frame && if c.base == base { c.words != zero_code_words(cmask, clear) } else { cmask }
 }
 
 /// Notes a pending fast clear of `key` (its metadata at `meta`; `v` the value a fill gave,
@@ -361,14 +362,16 @@ mod clear_tests {
 
     #[test]
     fn a_clear_takes_the_words_of_the_target_that_uses_it() {
-        let c = ZeroClear { base: 0x1000, words: [0, 0], frame: 7 };
-        assert!(clear_owed(&c, 0x1000, [0xff00_0000, 0], 7));
-        assert!(!clear_owed(&c, 0x1000, [0, 0], 7), "the same colour is there already");
-        assert!(!clear_owed(&c, 0x2000, [0xff00_0000, 0], 7), "another target's clear");
-        assert!(!clear_owed(&c, 0x1000, [0xff00_0000, 0], 8), "an earlier frame's clear");
+        const ALPHA: [u32; 2] = [0xff00_0000, 0];
         // Read as the DCC of the block's last target, used as the CMASK of the next.
-        assert_eq!(zero_code_words(false, [0xff00_0000, 0]), [0, 0]);
-        assert_eq!(zero_code_words(true, [0xff00_0000, 0]), [0xff00_0000, 0]);
+        let c = ZeroClear { base: 0x1000, words: zero_code_words(false, ALPHA), frame: 7 };
+        assert!(clear_owed(&c, 0x1000, true, ALPHA, 7));
+        assert!(!clear_owed(&c, 0x1000, false, ALPHA, 7), "DCC's zero is zero whatever the words");
+        assert!(!clear_owed(&c, 0x1000, true, [0, 0], 7), "the same colour is there already");
+        assert!(!clear_owed(&c, 0x1000, true, ALPHA, 8), "an earlier frame's clear");
+        // It went to the image that had the block before.
+        assert!(clear_owed(&c, 0x2000, true, [0, 0], 7));
+        assert!(!clear_owed(&c, 0x2000, false, [0, 0], 7), "a DCC target may have been drawn to since");
     }
 
     #[test]
@@ -1952,7 +1955,8 @@ fn r11g11b10(v: u32) -> [f32; 3] {
 
 /// A display buffer's 10:10:10:2 texels holding HDR10 (PQ-encoded BT.2020) as opaque sRGB RGBA8 for
 /// screenshots: PQ decoded to nits, 203 nits (BT.2408 reference white) as 1.0, BT.2020 to BT.709
-/// primaries, a Reinhard roll-off above 1.0. Shown as raw values the picture is a washed-out
+/// primaries, highlights rolled off by the brightest channel (all three scaled alike: clipped one
+/// by one, a bright orange became yellow). Shown as raw values the picture is a washed-out
 /// grey, and the buffer's 2-bit alpha (0 where the title leaves it) made it transparent: white in
 /// a viewer.
 pub fn hdr10_to_srgb8(format: hal::Format, raw: &[u8]) -> Option<Vec<u8>> {
@@ -1972,9 +1976,7 @@ pub fn hdr10_to_srgb8(format: hal::Format, raw: &[u8]) -> Option<Vec<u8>> {
         })
         .collect();
     let srgb = |v: f32| {
-        let v = v.max(0.0);
-        let v = v / (1.0 + (v - 1.0).max(0.0) * 0.5);
-        let v = v.min(1.0);
+        let v = v.clamp(0.0, 1.0);
         let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
         (e * 255.0 + 0.5) as u8
     };
@@ -1988,7 +1990,11 @@ pub fn hdr10_to_srgb8(format: hal::Format, raw: &[u8]) -> Option<Vec<u8>> {
                 let r7 = 1.660_5 * r - 0.587_6 * g - 0.072_8 * b;
                 let g7 = -0.124_6 * r + 1.132_9 * g - 0.008_3 * b;
                 let b7 = -0.018_2 * r - 0.100_6 * g + 1.118_7 * b;
-                [srgb(r7), srgb(g7), srgb(b7), 255]
+                // (As is to KNEE, then towards 1.0.)
+                const KNEE: f32 = 0.7;
+                let m = r7.max(g7).max(b7);
+                let k = if m > KNEE { (KNEE + (1.0 - KNEE) * (1.0 - (-(m - KNEE) / (2.0 * (1.0 - KNEE))).exp())) / m } else { 1.0 };
+                [srgb(r7 * k), srgb(g7 * k), srgb(b7 * k), 255]
             })
             .collect(),
     )
@@ -3672,6 +3678,9 @@ pub struct Images {
     /// The colour each metadata block's last fast clear of code 0 was applied with, until its
     /// CMASK target is drawn to (`clear_owed`).
     zero_clears: super::fx::Map<u64, ZeroClear>,
+    /// Fills of blocks that no target known had as metadata: address -> (value, frame)
+    /// (`Images::unclaimed_fill`).
+    loose_fills: super::fx::Map<u64, (u32, u64)>,
     /// Images whose re-upload a thread left for after the lock
     /// (`RefreshJob`).
     refreshing: HashMap<ImageKey, std::sync::Arc<RefreshWait>>,
@@ -5066,7 +5075,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -7443,6 +7452,10 @@ impl Images {
     }
 
     pub fn note_meta_writes(&mut self, writes: &[(u64, u64)]) {
+        if !self.loose_fills.is_empty() {
+            // (Written since by something else: no longer the fill's.)
+            self.loose_fills.retain(|&m, _| !writes.iter().any(|&(b, n)| m >= b && m < b.saturating_add(n)));
+        }
         if self.meta_of.is_empty() {
             return;
         }
@@ -7651,6 +7664,7 @@ impl Images {
     /// clears pending on metadata inside it read `v` (after `note_writes`
     /// for the same dispatch, which marked them unknown).
     pub fn note_meta_fill(&mut self, base: u64, len: u64, v: u32) {
+        self.note_loose_fill(base, len, v);
         if self.meta_of.is_empty() {
             return;
         }
@@ -7670,6 +7684,31 @@ impl Images {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// A fill of a block no target known has as metadata, kept for the frame: the target it is
+    /// for may be one never bound yet (`unclaimed_fill`).
+    fn note_loose_fill(&mut self, base: u64, len: u64, v: u32) {
+        // (Metadata blocks: page-aligned, a few KiB to a few MiB.)
+        if base & 0xFFF != 0 || !(0x1000..=16 << 20).contains(&len) || self.meta_of.contains_key(&base) {
+            return;
+        }
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if self.loose_fills.len() >= 256 {
+            self.loose_fills.retain(|_, f| f.1 == now);
+        }
+        self.loose_fills.insert(base, (v, now));
+        mark_note_pages(base, 4);
+    }
+
+    /// The value this frame's fill gave the metadata at `meta` before any target was bound with
+    /// it. An engine fast-clears a target by filling its metadata, then binds it: when its
+    /// transient heap moves, every target of the frame is one never seen, and their clears were
+    /// lost (the new images start as zeros, which is another colour than the clear's for STAR
+    /// WARS Galactic Racer's decal buffers: the whole picture black for a frame, 2026-12-16).
+    fn unclaimed_fill(&mut self, meta: u64) -> Option<u32> {
+        let (v, frame) = self.loose_fills.remove(&meta)?;
+        (frame == super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)).then_some(v)
     }
 
     /// Whether `meta` is a colour target's CMASK (`Surface::cmask`).
@@ -8994,6 +9033,7 @@ impl Images {
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+            super::capture::note_new_target(key.width);
             // DS_CAPTURE_NEW_RT=<hex base>: capture the frame after a render
             // target at or above that address is created.
             static TRIGGER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -9058,9 +9098,20 @@ impl Images {
             self.cmask_expanded.remove(&s.meta);
         }
         if s.meta != 0
+            && !self.loose_fills.is_empty()
+            && let Some(v) = self.unclaimed_fill(s.meta)
+            && meta_layer_bytes(&k).is_none()
+        {
+            merge_clear(&mut self.pending_clears, k, s.meta, Some(v), 0);
+            self.pending_change += 1;
+            if trace_clears() {
+                crate::info!("trace clears: {:#x} ({:?} {}x{}) first bound with metadata {:#x}: takes the fill of {v:#x} before it", k.base, k.format, k.width, k.height, s.meta);
+            }
+        }
+        if s.meta != 0
             && !is_depth(s.format)
             && let Some(c) = self.zero_clears.get(&s.meta)
-            && clear_owed(c, s.base, zero_code_words(s.cmask, s.clear), super::FRAMES.load(std::sync::atomic::Ordering::Relaxed))
+            && clear_owed(c, s.base, s.cmask, s.clear, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed))
         {
             self.zero_clears.remove(&s.meta);
             merge_clear(&mut self.pending_clears, k, s.meta, Some(0), 0);
@@ -9073,6 +9124,7 @@ impl Images {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+        let img = self.map.get_mut(&k).unwrap();
         img.source = None;
         img.source_gen = None;
         self.index_owned(k);

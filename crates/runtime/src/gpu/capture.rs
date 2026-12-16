@@ -39,6 +39,10 @@ pub fn init_from_env() {
     if let Some(n) = std::env::var("DS_CAPTURE").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
         ARMED.store(n, Ordering::SeqCst);
         crate::info!("capture armed for flip {n}");
+        // (`DS_CAPTURE_UNTIL_NEW=1`: as `capture at=<n> until-new-targets`.)
+        if std::env::var("DS_CAPTURE_UNTIL_NEW").is_ok_and(|v| v == "1") {
+            until_new_targets();
+        }
     }
 }
 
@@ -52,6 +56,26 @@ pub fn arm_next() {
 pub fn arm_at(n: u64) {
     ARMED.store(n, Ordering::SeqCst);
     crate::info!("capture armed for flip {n}");
+}
+
+/// Control `capture until-new-targets`: frames are captured (text only) until one in which the
+/// title makes several full-size render targets, as when its transient heap moves; that one is
+/// the last, with its images.
+static UNTIL_NEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NEW_TARGETS: AtomicU64 = AtomicU64::new(0);
+
+pub fn until_new_targets() {
+    NEW_TARGETS.store(0, Ordering::SeqCst);
+    UNTIL_NEW.store(true, Ordering::SeqCst);
+}
+
+/// A render target was made (`Images::surface_image`).
+pub fn note_new_target(width: u32) {
+    if width >= 1920 && capturing() && UNTIL_NEW.load(Ordering::Acquire) && NEW_TARGETS.fetch_add(1, Ordering::SeqCst) >= 2 {
+        UNTIL_NEW.store(false, Ordering::SeqCst);
+        MORE.store(0, Ordering::SeqCst);
+        crate::info!("capture: this frame makes new targets: the last");
+    }
 }
 
 #[cfg(unix)]
@@ -96,6 +120,7 @@ pub fn on_flip(flip: u64) {
     let mut g = ACTIVE.lock();
     if let Some(c) = g.take() {
         // Consecutive captures: text only (no texture, target or draw dumps).
+        NEW_TARGETS.store(0, Ordering::SeqCst);
         let more = MORE.load(Ordering::SeqCst);
         let last = more == 0;
         CAPTURE_ON.store(!last, Ordering::SeqCst);
@@ -109,7 +134,7 @@ pub fn on_flip(flip: u64) {
     let armed = ARMED.load(Ordering::SeqCst);
     if armed != u64::MAX && flip >= armed {
         ARMED.store(u64::MAX, Ordering::SeqCst);
-        MORE.store(if SCENE_PROBE.load(Ordering::Acquire) { 0 } else { std::env::var("DS_CAPTURE_COUNT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).saturating_sub(1) }, Ordering::SeqCst);
+        MORE.store(if SCENE_PROBE.load(Ordering::Acquire) { 0 } else if UNTIL_NEW.load(Ordering::Acquire) { 120 } else { std::env::var("DS_CAPTURE_COUNT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).saturating_sub(1) }, Ordering::SeqCst);
         *g = Some(Capture { flip, text: format!("# frame after flip {flip}\n"), shaders: BTreeSet::new(), events: 0, textures: Default::default(), targets: Default::default() });
         CAPTURE_ON.store(true, Ordering::SeqCst);
         crate::info!("capture: recording the frame after flip {flip}");

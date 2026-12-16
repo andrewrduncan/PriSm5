@@ -859,6 +859,8 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     if let Some(n) = arg.strip_prefix("at=").and_then(|v| v.parse::<u64>().ok()) {
                         // ... the frame after flip `n` instead of the next.
                         at = Some(n);
+                    } else if arg == "until-new-targets" {
+                        gpu::capture::until_new_targets();
                     } else if arg == "dispatches" {
                         gpu::capture::set_dispatch_dumps(true);
                     } else if let Some(p) = arg.strip_prefix("pixel=") {
@@ -1352,7 +1354,7 @@ fn debug_addr(spec: &str) -> Result<u64, String> {
     let mut steps = spec.split(',');
     let first = steps.next().unwrap_or("");
     let mut a = match first.strip_prefix("eboot+") {
-        Some(o) => pcsettings::convar::base().checked_add(hex(o)?).filter(|_| pcsettings::convar::base() != 0).ok_or("the executable's address is not known yet")?,
+        Some(o) => crate::loader::main_module().ok_or("the executable is not loaded yet")?.base.wrapping_add(hex(o)?),
         None => hex(first)?,
     };
     for s in steps {

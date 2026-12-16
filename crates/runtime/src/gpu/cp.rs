@@ -1181,9 +1181,35 @@ pub static TS_CPU: AtomicU64 = AtomicU64::new(0);
 
 /// GPU timestamp (100 MHz, like the console's GPU clock counter).
 pub fn gpu_clock() -> u64 {
+    let s = clock_start();
+    let now = (s.elapsed().as_nanos() / 10) as u64;
+    // `DS_GPU_TIME_DIV=<n>` (a test): the time since the last flip counts for 1/n. Timestamps are
+    // written as commands are translated, so a title that sets its render size by its GPU time
+    // sees our CPU time.
+    static DIV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    match *DIV.get_or_init(|| std::env::var("DS_GPU_TIME_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1)) {
+        0 | 1 => now,
+        n => {
+            let flip = FLIP_CLOCK.load(Ordering::Relaxed).min(now);
+            flip + (now - flip) / n
+        }
+    }
+}
+
+fn clock_start() -> Instant {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    let s = START.get_or_init(Instant::now);
-    (s.elapsed().as_nanos() / 10) as u64
+    *START.get_or_init(Instant::now)
+}
+
+/// `gpu_clock` unscaled at the last flip (`DS_GPU_TIME_DIV`).
+static FLIP_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+fn note_flip_clock() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("DS_GPU_TIME_DIV").is_some()) {
+        // (From the scaled clock, real time goes on: never backwards.)
+        FLIP_CLOCK.store(clock_start().elapsed().as_nanos() as u64 / 10, Ordering::Relaxed);
+    }
 }
 
 /// Command buffers up to this size are copied when execution starts.
@@ -8409,6 +8435,7 @@ impl Cp {
                 }
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if super::capture::needs_boundary_sync(n) { self.sync(); }
+                note_flip_clock();
                 super::capture::on_flip(n);
                 if !self.compute {
                     super::note_run_ahead();
@@ -8446,6 +8473,7 @@ impl Cp {
                     crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({r:#x}); packet at {at:#x}: args {} (memory now: {}), submitted {} ms ago", self.name, words.join(" "), now.join(" "), self.submitted_at.map_or(0, |t| t.elapsed().as_millis()));
                 }
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+                note_flip_clock();
                 super::capture::on_flip(n);
             }
             pop::WAIT_SAFE_FOR_RENDERING => {
