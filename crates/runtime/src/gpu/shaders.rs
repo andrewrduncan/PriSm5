@@ -4057,6 +4057,22 @@ pub(crate) fn d2_resources(insts: &[rdna::Inst], plan: &Plan) -> (u64, u64) {
     (d2 & !d2a & !other, d2a & !d2 & !other)
 }
 
+/// Why the program of `plan` cannot run, if it cannot: what its analysis could not resolve, or a
+/// write through a V# that is only known when the program runs (`Resource::runtime`). The
+/// executor learns of no such write, so nothing orders the dispatches that read it after it and
+/// its pages are not marked as the GPU's. A ray-tracing library's bounding-box refit, which walks
+/// up a tree other dispatches made, then loops without end and the device is lost (Galactic
+/// Racer, Ratchet). `DS_RUNTIME_BUFFER_WRITES=1` runs such programs (development).
+fn refused(plan: &Plan) -> Option<String> {
+    static WRITES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !plan.errors.is_empty() {
+        return Some(plan.errors.join("; "));
+    }
+    let i = plan.resources.iter().position(|r| r.runtime && r.written)?;
+    let on = *WRITES.get_or_init(|| std::env::var("DS_RUNTIME_BUFFER_WRITES").is_ok_and(|v| v == "1"));
+    (!on).then(|| format!("resource {i} is written through a descriptor only known when the program runs"))
+}
+
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
 /// table that has no T# to take it from.
 fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
@@ -4224,8 +4240,8 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
     let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
     let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = Arc::new(rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, crate::gpu::shaders::gpu_data_loads()));
-    if !plan.errors.is_empty() {
-        return Err(plan.errors.join("; "));
+    if let Some(why) = refused(&plan) {
+        return Err(why);
     }
     let spec_hash = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4284,8 +4300,8 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
         Some(i) => i,
         None => rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?,
     };
-    if !plan.errors.is_empty() {
-        return Err(plan.errors.join("; "));
+    if let Some(why) = refused(&plan) {
+        return Err(why);
     }
     translate_kept(0, &insts, &plan, plan_key, spec_hash, &key_spec.clone(), key_spec)
 }
@@ -4323,8 +4339,8 @@ pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(
             p
         }
     };
-    if !plan.errors.is_empty() {
-        return Err(plan.errors.join("; "));
+    if let Some(why) = refused(&plan) {
+        return Err(why);
     }
     Ok((insts, plan, code_hash))
 }
@@ -5064,12 +5080,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             r.plan = Some(plan.clone());
         }
     }
-    if !plan.errors.is_empty() {
+    if let Some(why) = refused(&plan) {
         // (The refused program saved once, as `capture::save_program` allows: development
         // checkouts or DS_CAPTURE_CODE=1.)
         static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
         let saved = if SAVED.lock().get_or_insert_with(Default::default).insert(addr) { super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default() } else { String::new() };
-        return Err(format!("{:?} shader {addr:#x}: {}{saved}", spec.stage, plan.errors.join("; ")));
+        return Err(format!("{:?} shader {addr:#x}: {}{saved}", spec.stage, why));
     }
     prep_lap(3);
     prep_lap(4);
