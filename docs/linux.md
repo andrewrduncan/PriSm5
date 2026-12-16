@@ -123,9 +123,10 @@ under the cache and executable directories; avoid those locations when you need 
 preparation settings.
 
 Some games also ask about content you bought that has no package in your dump, or about the base
-game itself (Ghost of Yotei does not start without it). Say what you own with `DS_OWNED_ADDONS`:
-`all`, or the labels separated by commas. The log names each label a game asks for. Nothing is
-taken as owned unless you say so.
+game itself (Ghost of Yotei does not start without it). If you own it, tick the box on the setup
+app's Game page, or write `<title id> = game, all` (or the labels instead of `all`) in
+`owned.txt` in the settings folder. `DS_OWNED_ADDONS` replaces that for one run. The log
+names each label a game asks for. Nothing is taken as owned unless you say so.
 
 To import a decrypted PS5 save, **copy** its folders into `PS5 Saves` under the settings
 folder. Each `SAVEDATA...` or `sdimg_SAVEDATA...` folder must contain `USR-DATA`; an enclosing

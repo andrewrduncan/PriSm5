@@ -155,8 +155,9 @@ pub fn installed_box(app: &mut App, ui: &mut egui::Ui, i: &Installed, size: u64)
             ui.label(egui::RichText::new(format!("Menu entry: {}", setup_core::short(m, 70))).small().weak());
         }
         ui.horizontal(|ui| {
-            let playing = app.playing();
-            if ui.add_enabled(!playing, egui::Button::new("Play")).on_disabled_hover_text("The game is running.").clicked() {
+            let (playing, owned) = (app.playing(), app.game.owned());
+            let why = if owned { "The game is running." } else { crate::app::NOT_OWNED };
+            if ui.add_enabled(!playing && owned, egui::Button::new("Play")).on_disabled_hover_text(why).clicked() {
                 app.play_command(i.command(), &i.name);
             }
             if ui.button(file_manager()).clicked() {
@@ -229,6 +230,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     app.install.measure(&g, &ctx);
     let busy = app.install.busy();
+    let owned = app.game.owned();
     let page = &mut app.install;
 
     ui.add_enabled_ui(!busy, |ui| {
@@ -335,7 +337,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         } else if let Some(p) = plan {
-            let ok = problem.is_none();
+            if !owned {
+                ui.label(egui::RichText::new(crate::app::NOT_OWNED).color(ui.visuals().warn_fg_color));
+            }
+            let ok = problem.is_none() && owned;
             if ui.add_enabled(ok, egui::Button::new(egui::RichText::new("Install").strong()).min_size(egui::vec2(96.0, 28.0))).clicked() {
                 start(page, p, &ctx);
             }

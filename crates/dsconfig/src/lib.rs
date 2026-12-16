@@ -1,8 +1,10 @@
 //! What the port's runtime (`prism5`) and its launcher share: where the port keeps its files
-//! (`paths`), the game folder's checks (`game`), the import of saves made elsewhere (`saves`).
+//! (`paths`), the game folder's checks (`game`), what the player
+//! owns (`owned`), the import of saves made elsewhere (`saves`).
 
 pub mod display;
 pub mod game;
+pub mod owned;
 pub mod paths;
 pub mod saves;
 pub mod self_file;

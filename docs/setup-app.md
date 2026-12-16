@@ -25,6 +25,9 @@ line). The pages are the Win32 launcher's pages, kept so that players and docs c
    The result is the runtime's own wording (`dsconfig::game::Problem`): green when it is
    ready, amber when it runs with a warning (another release, an untested executable), red
    with what is missing. A game that passes is kept in `game.txt` (`Paths::set_game`).
+   Two boxes then ask what the player owns: the game (Play and Install wait for it) and, if
+   they have it, its add-on content. Both are off until ticked, and kept by game in `owned.txt`
+   (`dsconfig::owned`).
    Below that, **This computer** / **This Mac**: processor, memory and advice for this
    system (Windows: memory and page file; Linux: the open-files limit; Mac: Apple silicon,
    Rosetta 2, the game's ~22 GB of memory). Windows also has the **safe mode for one start**

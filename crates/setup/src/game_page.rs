@@ -1,8 +1,9 @@
 //! The Game page: the game folder or its `.zar` archive, checked on a thread of its own when
 //! chosen (`setup_core::game::check`, which reads the executable) and kept in game.txt once it
-//! passes; what this computer brings; safe mode for the next start (Windows).
+//! passes; what the player says they own of it; what this computer brings; safe mode for the next start (Windows).
 
 use crate::app::App;
+use dsconfig::owned::Owned;
 use dsconfig::paths::Paths;
 use eframe::egui;
 use setup_core::game::Checked;
@@ -18,11 +19,13 @@ pub struct GamePage {
     job: Option<(Arc<Mutex<Option<Checked>>>, bool)>,
     /// Safe mode for the next start only (Windows).
     pub safe_mode: bool,
+    /// What the player says they own of the checked game.
+    owned: Owned,
 }
 
 impl GamePage {
     pub fn new(paths: &Paths, ctx: &egui::Context) -> GamePage {
-        let mut p = GamePage { ctx: ctx.clone(), field: String::new(), checked: None, job: None, safe_mode: dsconfig::paths::Launch::load(paths).safe_mode };
+        let mut p = GamePage { ctx: ctx.clone(), field: String::new(), checked: None, job: None, safe_mode: dsconfig::paths::Launch::load(paths).safe_mode, owned: Owned::default() };
         if let Some(d) = paths.chosen_game().filter(|d| d.exists()) {
             p.field = d.display().to_string();
             p.start_check(false);
@@ -32,6 +35,11 @@ impl GamePage {
 
     pub fn ok(&self) -> bool {
         self.checked.as_ref().is_some_and(Checked::ok)
+    }
+
+    /// The player said they own the checked game.
+    pub fn owned(&self) -> bool {
+        self.owned.game
     }
 
     pub fn busy(&self) -> bool {
@@ -74,6 +82,7 @@ impl GamePage {
                 });
             }
         }
+        self.owned = c.id().map(|id| Owned::load(&Paths::current(), id)).unwrap_or_default();
         self.checked = Some(c);
         status
     }
@@ -141,6 +150,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     });
 
+    if let Some(id) = app.game.checked().filter(|c| c.ok()).and_then(|c| c.id()).map(str::to_string) {
+        ui.add_space(8.0);
+        ownership(app, ui, &id);
+    }
+
     // The installed copy, when there is one.
     if let Some((i, size)) = app.game.checked().and_then(|c| c.id()).and_then(|id| app.install.of(id)).cloned() {
         ui.add_space(10.0);
@@ -176,5 +190,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.status = format!("Could not save the launch options: {e}");
             }
         }
+    }
+}
+
+/// What the player says they own of the checked game: the game, without which it is neither
+/// played nor installed from here, and its add-on content. Asked once a game and kept.
+fn ownership(app: &mut App, ui: &mut egui::Ui, id: &str) {
+    let owned = &mut app.game.owned;
+    let game = ui.checkbox(&mut owned.game, "I own this game, and this copy was made from it. (Needed before you can play or install it.)");
+    let addons = ui.add_enabled(owned.game, egui::Checkbox::new(&mut owned.all_addons, "I also own its add-on content (DLC, Deluxe or Complete Edition). Some games need this to start."));
+    if !game.changed() && !addons.changed() {
+        return;
+    }
+    owned.all_addons &= owned.game;
+    if let Err(e) = owned.save(&app.paths, id) {
+        app.status = format!("Could not save what you own: {e}");
     }
 }
