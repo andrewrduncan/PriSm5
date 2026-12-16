@@ -34,6 +34,13 @@ const STATE_STOP: u32 = 1;
 const STATE_READY: u32 = 2;
 const STATE_PLAY: u32 = 3;
 const STATE_PAUSE: u32 = 4;
+/// A warning: the event's data points to the warning code (an SCE_AVPLAYER_WARNING_* value).
+const WARNING_ID: u32 = 0x20;
+/// The warning that ends a jump (sceAvPlayerJumpToTime): the frames at the new position are
+/// ready. Unity's VideoPlayer waits for it after seeking (15 s, then carries on), holding its
+/// video paused until it comes. Queued as the code itself (the high bit tells it from a state
+/// event) and delivered as WARNING_ID.
+const WARNING_JUMP_COMPLETE: u32 = 0x806A_00A3;
 
 /// SceAvPlayerStreamType as PS5 titles read it: video is 1 (Astro Bot enables the stream whose
 /// type is 1 and sizes NV12 frames from its details), not the PS4 SDK's 0. Audio's value is not
@@ -883,8 +890,15 @@ unsafe extern "sysv64" fn event_thread(arg: u64, _unused: u64) -> u64 {
         drop(g);
         match ev {
             Some(ev) => {
-                crate::debug!("avplayer: event {ev} to {:#x}", p.callback);
-                unsafe { crate::hle::call_guest(p.callback, &[p.event_object, ev as u64, 0, 0]) };
+                crate::debug!("avplayer: event {ev:#x} to {:#x}", p.callback);
+                if ev & 0x8000_0000 != 0 {
+                    // (The code stays where the callback reads it for the whole call.)
+                    let code = Box::new(ev);
+                    let data = &*code as *const u32 as u64;
+                    unsafe { crate::hle::call_guest(p.callback, &[p.event_object, WARNING_ID as u64, 0, data]) };
+                } else {
+                    unsafe { crate::hle::call_guest(p.callback, &[p.event_object, ev as u64, 0, 0]) };
+                }
             }
             None => p.stop(State::Ended, "end of stream"),
         }
@@ -1369,6 +1383,7 @@ sysv! {
                 g.seek_frame[kind] = true;
             }
         }
+        p.post(&mut g, &[WARNING_JUMP_COMPLETE]);
         p.cv.notify_one();
         0
     }
