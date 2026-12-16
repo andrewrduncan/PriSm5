@@ -23,6 +23,8 @@ fn main() {
     let t: Vec<_> = line.split_whitespace().collect();
     let from = t.iter().position(|w| *w == "s1").unwrap();
     let spec = Spec::from_words(&t[from..t.len() - 1].join(" ")).expect("spec words");
+    translate::set_buffer_int64_atomics(true);
+    translate::set_float64(true);
     println!("{} instructions; {:?} {:?} wave64 {} sg64 {}", code.len(), spec.stage, spec.cs_local_size, spec.wave64, spec.wave_sg64);
     println!("{}", translate::lockstep_census(&spec, &code));
     let plan = rdna::analysis::analyze_opts(&code, spec.user_sgprs, spec.user_base, true);

@@ -689,6 +689,24 @@ fn dword_ref(tr: &mut T, var: Word, idx: Word) -> R<(Word, Option<Word>)> {
     Ok((dword_ptr(tr, var, idx)?, None))
 }
 
+/// A pointer to the u64 at dword `idx` (even: the hardware wants 64-bit atomics aligned) of
+/// buffer `var`, with `dword_ref`'s range check; None when the buffer has no such view.
+fn u64_ref(tr: &mut T, var: Word, idx: Word) -> R<Option<(Word, Option<Word>)>> {
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let one = tr.u(1);
+    let i = e(tr.b.shift_right_logical(u, None, idx, one))?;
+    if let Some(r) = addressed(tr, var) {
+        let three = tr.u(3);
+        let off = e(tr.b.shift_left_logical(u, None, i, three))?;
+        let (p, inr) = addr_ref(tr, r, off, u64t, 8)?;
+        return Ok(Some((p, Some(inr))));
+    }
+    let Some(view) = tr.vec_view(var, super::U64_VIEW) else { return Ok(None) };
+    let pt = tr.b.type_pointer(None, StorageClass::StorageBuffer, u64t);
+    let z = tr.u(0);
+    Ok(Some((e(tr.b.access_chain(pt, None, view, [z, i]))?, None)))
+}
+
 /// `ma` with Volatile added while a glc load is translated (`T::volatile_loads`).
 fn vol(tr: &T, ma: Option<spirv::MemoryAccess>) -> Option<spirv::MemoryAccess> {
     if tr.volatile_loads { Some(ma.unwrap_or(spirv::MemoryAccess::NONE) | spirv::MemoryAccess::VOLATILE) } else { ma }
@@ -1111,14 +1129,46 @@ fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
         "s_dcache_inv" | "s_gl1_inv" | "s_dcache_wb" | "s_dcache_discard" | "s_dcache_discard_x2" | "s_atc_probe" | "s_atc_probe_buffer" => {}
         "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => {
             let z = tr.u(0);
-            tr.set_sreg(d, z)?;
+            let clock = if name == "s_memrealtime" { real_time(tr)? } else { None };
+            let [lo, hi] = clock.unwrap_or([z, z]);
+            tr.set_sreg(d, lo)?;
             if name != "s_get_waveid_in_workgroup" {
-                tr.set_sreg(d + 1, z)?;
+                tr.set_sreg(d + 1, hi)?;
             }
         }
         _ => tr.warn(format!("{:#x}: unsupported {name}", ins.pc)),
     }
     Ok(())
+}
+
+/// The device's clock now in the console's 100 MHz ticks (low, high), one value for the wave's
+/// lanes; None without a device clock (`super::shader_clock_div`), or where a wave is several
+/// subgroups in lockstep, whose halves would read different times and part at a branch on it.
+/// Titles wait on it: Ratchet & Clank holds its graphics queue until a time the CPU chose.
+fn real_time(tr: &mut T) -> R<Option<[Word; 2]>> {
+    let div = super::shader_clock_div();
+    let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+    if div == 0 || tr.lockstep && threads > if tr.spec.wave_sg64 { 64 } else { 32 } {
+        return Ok(None);
+    }
+    tr.b.capability(spirv::Capability::ShaderClockKHR);
+    tr.b.capability(spirv::Capability::GroupNonUniformBallot);
+    tr.b.extension("SPV_KHR_shader_clock");
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let device = tr.u(spirv::Scope::Device as u32);
+    let mut t = e(tr.b.read_clock_khr(u64t, None, device))?;
+    if div > 1 {
+        let k = tr.u64c(div as u64);
+        t = e(tr.b.u_div(u64t, None, t, k))?;
+    }
+    let w = e(tr.b.bitcast(tr.t.v2u, None, t))?;
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    let mut out = [0; 2];
+    for (k, o) in out.iter_mut().enumerate() {
+        let x = e(tr.b.composite_extract(u, None, w, [k as u32]))?;
+        *o = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, x))?;
+    }
+    Ok(Some(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -1975,9 +2025,24 @@ fn atomic_emulated(tr: &mut T, op: &str, p: Word, v: Word) -> R<Option<Word>> {
     Ok(Some(r))
 }
 
-/// A 64-bit atomic (`*_x2`) on two dwords (`lo`, `hi` pointers): read, combine, write back.
-/// Not atomic as a whole (no 64-bit atomics on the u32 views); `cmpswap_x2` compares both
-/// dwords. The old value (low, high).
+/// A 64-bit atomic on the u64 at `p` (`super::buffer_int64_atomics`). The old value (low, high).
+fn atomic_u64(tr: &mut T, op: &str, p: Word, v: [Word; 2], cmp: Option<[Word; 2]>) -> R<Option<(Word, Word)>> {
+    tr.b.capability(spirv::Capability::Int64Atomics);
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let x = u64_of(tr, v[0], v[1])?;
+    let c = match cmp {
+        Some(c) => Some(u64_of(tr, c[0], c[1])?),
+        None => None,
+    };
+    let Some(old) = atomic_op_ty(tr, u64t, op, p, spirv::Scope::Device, x, c)? else { return Ok(None) };
+    let w = e(tr.b.bitcast(tr.t.v2u, None, old))?;
+    Ok(Some((e(tr.b.composite_extract(u, None, w, [0]))?, e(tr.b.composite_extract(u, None, w, [1]))?)))
+}
+
+/// A 64-bit atomic (`*_x2`) on two dwords (`lo`, `hi` pointers) where the device has no 64-bit
+/// atomics: read, combine, write back. Not atomic as a whole. Nothing is written when the value
+/// stays the same: programs poll with `or_x2` of 0, and writing back what was read undid what
+/// another wave had published since. `cmpswap_x2` compares both dwords. The old value (low, high).
 fn atomic_x2(tr: &mut T, op: &str, lo: Word, hi: Word, v: [Word; 2], cmp: Option<[Word; 2]>) -> R<Option<(Word, Word)>> {
     let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let (ma, ops) = aligned(4);
@@ -2008,8 +2073,11 @@ fn atomic_x2(tr: &mut T, op: &str, lo: Word, hi: Word, v: [Word; 2], cmp: Option
     let nv = e(tr.b.bitcast(tr.t.v2u, None, new))?;
     let nl = e(tr.b.composite_extract(u, None, nv, [0]))?;
     let nh = e(tr.b.composite_extract(u, None, nv, [1]))?;
-    ok(tr.b.store(lo, nl, ma, ops.clone()))?;
-    ok(tr.b.store(hi, nh, ma, ops))?;
+    let changed = e(tr.b.i_not_equal(bt, None, new, old))?;
+    tr.guarded(changed, &mut |tr| {
+        ok(tr.b.store(lo, nl, ma, ops.clone()))?;
+        ok(tr.b.store(hi, nh, ma, ops.clone()))
+    })?;
     Ok(Some((ol, oh)))
 }
 
@@ -2208,11 +2276,17 @@ fn guest_address(tr: &mut T, ins: &Inst) -> R<Word> {
 /// A u32 device pointer for guest address `a` (dword aligned) and whether the page table maps
 /// it; unmapped, the pointer is the zero page's (loads read 0, writes are skipped by callers).
 fn guest_dword_ptr(tr: &mut T, a: Word) -> R<(Word, Word)> {
+    let u = tr.t.u32;
+    guest_ptr(tr, a, u)
+}
+
+/// `guest_dword_ptr` to a `ty` (its alignment is the caller's).
+fn guest_ptr(tr: &mut T, a: Word, ty: Word) -> R<(Word, Word)> {
     let u64t = tr.t.u64;
     let (dev, ok_) = pt_translate(tr, a, None)?;
     let z = zero_page(tr)?;
     let d = e(tr.b.select(u64t, None, ok_, dev, z))?;
-    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, tr.t.u32);
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
     Ok((e(tr.b.convert_u_to_ptr(pt, None, d))?, ok_))
 }
 
@@ -2346,6 +2420,28 @@ fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
         });
     }
     if let Some(op) = kind.strip_prefix("atomic_") {
+        if let Some(op) = op.strip_suffix("_x2").filter(|_| super::buffer_int64_atomics()) {
+            let v = [tr.vreg(vd)?, tr.vreg(vd + 1)?];
+            let cmp = if op == "cmpswap" { Some([tr.vreg(vd + 2)?, tr.vreg(vd + 3)?]) } else { None };
+            let (glc, rdst) = (bits(ins.w0, 16, 1) != 0, ins.vdst() as u32);
+            let m7 = tr.u64c(!7u64);
+            let a8 = e(tr.b.bitwise_and(u64t, None, a, m7))?;
+            let (p, ok_) = guest_ptr(tr, a8, u64t)?;
+            let act = not_helper(tr, act)?;
+            let go = e(tr.b.logical_and(b, None, act, ok_))?;
+            let op = op.to_string();
+            return tr.guarded(go, &mut |tr| {
+                match atomic_u64(tr, &op, p, v, cmp)? {
+                    Some((l, h)) if glc => {
+                        tr.set_vreg_raw(rdst, l)?;
+                        tr.set_vreg_raw(rdst + 1, h)?;
+                    }
+                    Some(_) => {}
+                    None => tr.warn(format!("{:#x}: unsupported 64-bit atomic {op}", ins.pc)),
+                }
+                Ok(())
+            });
+        }
         if op.ends_with("_x2") {
             tr.warn(format!("{:#x}: {name} through the guest page table unsupported", ins.pc));
             return Ok(());
@@ -3230,12 +3326,16 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
         };
         let ret = if ins.enc == Enc::Global { rdst } else { vd };
         if let Some(op) = op.strip_suffix("_x2") {
-            // 64-bit: two dwords, read-modify-write (`atomic_x2`).
+            // 64-bit: a u64 of the buffer (`atomic_u64`), or two dwords (`atomic_x2`).
             let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
             let one = tr.u(1);
             let idx1 = e(tr.b.i_add(u, None, idx, one))?;
             let (p0, inr) = dword_ref(tr, var, idx)?;
-            let (p1, _) = dword_ref(tr, var, idx1)?;
+            let wide = if super::buffer_int64_atomics() { u64_ref(tr, var, idx)? } else { None };
+            let (p1, inr) = match wide {
+                Some((_, inr64)) => (p0, inr64.or(inr)),
+                None => (dword_ref(tr, var, idx1)?.0, inr),
+            };
             let v = [tr.vreg(vd)?, tr.vreg(vd + 1)?];
             let cmp = if op == "cmpswap" { Some([tr.vreg(vd + 2)?, tr.vreg(vd + 3)?]) } else { None };
             let act = tr.active()?;
@@ -3246,7 +3346,11 @@ fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Wor
             };
             let op = op.to_string();
             tr.guarded(act, &mut |tr| {
-                match atomic_x2(tr, &op, p0, p1, v, cmp)? {
+                let old = match wide {
+                    Some((p, _)) => atomic_u64(tr, &op, p, v, cmp)?,
+                    None => atomic_x2(tr, &op, p0, p1, v, cmp)?,
+                };
+                match old {
                     Some((l, h)) if glc => {
                         tr.set_vreg_raw(ret, l)?;
                         tr.set_vreg_raw(ret + 1, h)?;

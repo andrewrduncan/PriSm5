@@ -30,6 +30,8 @@ fn coverage_report() {
     let tsv = std::env::var("RDNACOV_TSV").ok();
     // The optional device features the translator uses when the host has them (RADV does).
     crate::translate::set_float64(true);
+    crate::translate::set_buffer_int64_atomics(true);
+    crate::translate::set_shader_clock_div(1);
     crate::translate::set_image_int64_atomics(true);
     let gaps = std::env::var_os("RDNACOV_GAPS").is_some();
     let spirv_val = std::process::Command::new("spirv-val").arg("--version").output().is_ok();

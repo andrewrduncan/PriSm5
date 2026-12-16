@@ -798,6 +798,29 @@ fn init_inner() -> Result<(), String> {
         if img64 {
             dexts.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr());
         }
+        // The device's clock in shaders (`s_memrealtime`, `rdna::translate::shader_clock_div`), with
+        // calibrated timestamps, which put the title's GPU timestamps in the same clock
+        // (`cp::gpu_clock`). DS_SHADER_CLOCK=0 keeps it off.
+        let has_clock = calibrated
+            && std::env::var("DS_SHADER_CLOCK").ok().as_deref() != Some("0")
+            && instance
+                .enumerate_device_extension_properties(pdev)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::shader_clock::NAME);
+        let mut clock_supported = vk::PhysicalDeviceShaderClockFeaturesKHR::default();
+        if has_clock {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut clock_supported);
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let ticks = 10.0 / instance.get_physical_device_properties(pdev).limits.timestamp_period;
+        let clock_on = has_clock && clock_supported.shader_device_clock != 0 && ticks > 0.9 && (ticks - ticks.round()).abs() < 0.05 * ticks;
+        let mut clock_f = vk::PhysicalDeviceShaderClockFeaturesKHR::default().shader_device_clock(clock_on);
+        if clock_on {
+            dexts.push(ash::khr::shader_clock::NAME.as_ptr());
+            rdna::translate::set_shader_clock_div(ticks.round() as u32);
+        }
+        crate::info!("device clock in shaders: {clock_on} ({ticks:.3} ticks per 10 ns)");
         // Mesh stages (NGG primitive shaders that make their own primitives: Nanite's raster).
         let has_mesh = std::env::var("DS_MESH").ok().as_deref() != Some("0")
             && instance
@@ -1152,7 +1175,7 @@ fn init_inner() -> Result<(), String> {
         // GTX 1080 Ti, which has no shaderFloat16, failed vkCreateDevice: issue #34. Under an
         // overlay's Vulkan layer that does not look at vkCreateDevice's result, such a failure
         // was a crash in vulkan-1.dll instead: the user's log of 2026-12-01.)
-        let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+        let f12 = vk::PhysicalDeviceVulkan12Features::default()
             .sampler_mirror_clamp_to_edge(mirror_clamp)
             .buffer_device_address(device_addresses)
             .host_query_reset(host_query_reset)
@@ -1165,6 +1188,12 @@ fn init_inner() -> Result<(), String> {
             .storage_buffer8_bit_access(f12_supported.storage_buffer8_bit_access != 0)
             .uniform_and_storage_buffer8_bit_access(f12_supported.uniform_and_storage_buffer8_bit_access != 0)
             .shader_int8(f12_supported.shader_int8 != 0);
+        // 64-bit buffer atomics (`rdna::translate::buffer_int64_atomics`); DS_BUFFER_INT64=0 keeps
+        // them off.
+        let buffer64 = f12_supported.shader_buffer_int64_atomics != 0 && std::env::var("DS_BUFFER_INT64").ok().as_deref() != Some("0");
+        let mut f12 = f12.shader_buffer_int64_atomics(buffer64);
+        rdna::translate::set_buffer_int64_atomics(buffer64);
+        crate::info!("64-bit buffer atomics: {buffer64}");
         // 16-bit float results convert on the device (`rdna::translate::set_native_f16`).
         rdna::translate::set_native_f16(f12_supported.shader_float16 != 0);
         // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
@@ -1328,6 +1357,9 @@ fn init_inner() -> Result<(), String> {
         }
         if mesh_on {
             dci = dci.push_next(&mut mesh_f);
+        }
+        if clock_on {
+            dci = dci.push_next(&mut clock_f);
         }
         if has_pw {
             dci = dci.push_next(&mut pid_f).push_next(&mut pw_f);

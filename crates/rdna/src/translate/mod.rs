@@ -1026,6 +1026,31 @@ pub fn float64() -> bool {
     FLOAT64.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether 64-bit buffer atomics (`*_x2`) translate as such (`Int64Atomics` on a u64 view of the
+/// buffer; the runtime sets it once with the device's `shaderBufferInt64Atomics`); else each is a
+/// read and a write of two dwords, which other waves' atomics can come between.
+static BUFFER_INT64_ATOMICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_buffer_int64_atomics(on: bool) {
+    BUFFER_INT64_ATOMICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn buffer_int64_atomics() -> bool {
+    BUFFER_INT64_ATOMICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Device clock ticks (`OpReadClockKHR`, device scope) per tick of the console GPU's 100 MHz
+/// clock, for `s_memrealtime`; 0: the device has no such clock and the instruction gives 0. The
+/// runtime sets it once, and writes the title's GPU timestamps in the same clock.
+static SHADER_CLOCK_DIV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn set_shader_clock_div(ticks: u32) {
+    SHADER_CLOCK_DIV.store(ticks, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn shader_clock_div() -> u32 {
+    SHADER_CLOCK_DIV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `T::vec_view`'s element count for the view of 64-bit integers.
+pub(crate) const U64_VIEW: u32 = 64;
+
 /// Whether 64-bit image atomics (dmask 0x3, cmpswap 0xF) translate as such
 /// (`Int64ImageEXT` on an R64 view; the runtime sets it once with the device's
 /// `shaderImageInt64Atomics`); else they act on the texel's low 32 bits.
@@ -2117,7 +2142,7 @@ impl<'a> T<'a> {
         self.global_var(pt, StorageClass::StorageBuffer)
     }
 
-    /// `struct { uvecN data[]; }` view (N = 2 or 4) of the binding of raw
+    /// `struct { uvecN data[]; }` view (N = 2 or 4; `U64_VIEW`: of u64) of the binding of raw
     /// buffer variable `var`, for aligned 8/16-byte accesses.
     pub fn vec_view(&mut self, var: Word, n: u32) -> Option<Word> {
         if let Some(&v) = self.buffer_views.get(&(var, n)) {
@@ -2127,7 +2152,12 @@ impl<'a> T<'a> {
         let st = match self.view_structs.get(&n) {
             Some(&s) => s,
             None => {
-                let vt = if n == 2 { self.t.v2u } else { self.t.v4u };
+                let vt = match n {
+                    U64_VIEW => self.t.u64,
+                    2 => self.t.v2u,
+                    _ => self.t.v4u,
+                };
+                let n = if n == U64_VIEW { 2 } else { n };
                 let rta = self.b.type_runtime_array(vt);
                 self.b.decorate(rta, Decoration::ArrayStride, [Operand::LiteralBit32(4 * n)]);
                 let st = self.b.type_struct([rta]);
@@ -7901,6 +7931,60 @@ pub(crate) mod tests {
             let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
             std::fs::write(format!("{dir}/atomics.spv"), bytes).unwrap();
         }
+    }
+
+    /// 64-bit buffer atomics act on a u64 as one, on a bound buffer and through the guest page
+    /// table: a chained prefix sum (Ratchet & Clank) publishes each partition with swap_x2 and
+    /// polls the ones before it with or_x2 of 0, which must not write back what it read.
+    #[test]
+    fn buffer_atomics_64bit_are_atomic() {
+        // buffer_atomic_swap_x2 v[9:10], v19, s[0:3], 0 idxen; buffer_atomic_or_x2 ... glc;
+        // global_atomic_add_x2 v[4:5], v[0:1], v[2:3], off glc
+        let words = [0xe1402000, 0x80000913, 0xe1686000, 0x80000913, 0xdd498000, 0x047d0200, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(&names[..3], ["buffer_atomic_swap_x2", "buffer_atomic_or_x2", "global_atomic_add_x2"], "{names:?}");
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
+        set_buffer_int64_atomics(true);
+        let out = translate(&code, &plan, &spec);
+        set_buffer_int64_atomics(false);
+        let out = out.unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        spirv_val(&out.spirv).unwrap();
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let m = loader.module();
+        let wide = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id).unwrap();
+        let atomics: Vec<_> = m.all_inst_iter().filter(|i| i.result_type == Some(wide)).map(|i| i.class.opcode).collect();
+        for op in [spirv::Op::AtomicExchange, spirv::Op::AtomicOr, spirv::Op::AtomicIAdd] {
+            assert_eq!(atomics.iter().filter(|&&o| o == op).count(), 1, "{op:?}");
+        }
+    }
+
+    /// s_memrealtime reads the device's clock, again at each execution: a program that waits for a
+    /// time (Ratchet & Clank's `s_memrealtime; v_cmp_lt_u64; s_cbranch`) ends.
+    #[test]
+    fn memrealtime_reads_the_device_clock() {
+        // s_memrealtime s[12:13]; v_mov_b32 v4, s12; buffer_store_dword v4, v0, s[0:3], 0 idxen
+        let words = [0xf4940300, 0xfa000000, 0x7e08020c, 0xe0702000, 0x80000400, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[0].name(), Some("s_memrealtime"));
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let mut spec = cs_spec([1, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
+        set_shader_clock_div(10);
+        let out = translate(&code, &plan, &spec);
+        set_shader_clock_div(0);
+        let out = out.unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        spirv_val(&out.spirv).unwrap();
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        assert_eq!(loader.module().all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ReadClockKHR).count(), 1);
     }
 
     /// An s_buffer_load through a V# built when the program runs (from a lane's value) gets no

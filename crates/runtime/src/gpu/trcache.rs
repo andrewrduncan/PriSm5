@@ -126,7 +126,14 @@ fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
     let wide = if rdna::translate::image_int64_atomics() { "-i64" } else { "" };
     // (And those made with Float64 on.)
     let f64s = if rdna::translate::float64() { "-f64" } else { "" };
-    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}.tr")))
+    // (And with 64-bit buffer atomics on.)
+    let b64s = if rdna::translate::buffer_int64_atomics() { "-b64" } else { "" };
+    // (And with a device clock to read, by its rate.)
+    let clock = match rdna::translate::shader_clock_div() {
+        0 => String::new(),
+        n => format!("-c{n}"),
+    };
+    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}.tr")))
 }
 
 /// `DS_TRCACHE_VERIFY=1`: translations loaded are made again and compared.

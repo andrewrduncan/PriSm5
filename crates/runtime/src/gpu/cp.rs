@@ -1190,10 +1190,38 @@ fn ts_copy_now() -> bool {
     *ON.get_or_init(|| std::env::var("DS_TS_COPY_NOW").ok().as_deref() != Some("0"))
 }
 
+/// The device's clock (the console's 100 MHz ticks) at a moment of the host's, so that the
+/// title's timestamps and its shaders' `s_memrealtime` are one clock (None: shaders read no
+/// clock, and timestamps count from the start).
+fn device_epoch() -> Option<(u64, Instant)> {
+    let div = rdna::translate::shader_clock_div();
+    if div == 0 {
+        return None;
+    }
+    /// The clocks drift apart by some microseconds a second.
+    const AGAIN: Duration = Duration::from_secs(1);
+    static EPOCH: parking_lot::RwLock<Option<(u64, Instant)>> = parking_lot::RwLock::new(None);
+    let known = *EPOCH.read();
+    if known.is_some_and(|(_, at)| at.elapsed() < AGAIN) {
+        return known;
+    }
+    let Some((ticks, _)) = super::hal::calibrate() else { return known };
+    let new = Some((ticks / div as u64, Instant::now()));
+    *EPOCH.write() = new;
+    new
+}
+
+/// `gpu_clock` without `DS_GPU_TIME_DIV`.
+fn real_clock() -> u64 {
+    match device_epoch() {
+        Some((ticks, at)) => ticks + (at.elapsed().as_nanos() / 10) as u64,
+        None => (clock_start().elapsed().as_nanos() / 10) as u64,
+    }
+}
+
 /// GPU timestamp (100 MHz, like the console's GPU clock counter).
 pub fn gpu_clock() -> u64 {
-    let s = clock_start();
-    let now = (s.elapsed().as_nanos() / 10) as u64;
+    let now = real_clock();
     // `DS_GPU_TIME_DIV=<n>` (a test): the time since the last flip counts for 1/n. Timestamps are
     // written as commands are translated, so a title that sets its render size by its GPU time
     // sees our CPU time.
@@ -1219,7 +1247,7 @@ fn note_flip_clock() {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("DS_GPU_TIME_DIV").is_some()) {
         // (From the scaled clock, real time goes on: never backwards.)
-        FLIP_CLOCK.store(clock_start().elapsed().as_nanos() as u64 / 10, Ordering::Relaxed);
+        FLIP_CLOCK.store(real_clock(), Ordering::Relaxed);
     }
 }
 
