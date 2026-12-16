@@ -196,12 +196,15 @@ pub(super) fn ordered_count(tr: &mut T, gds: Word, p: Word, index: u32, done: bo
     let me = e(tr.b.i_equal(bt, None, lead, li))?;
     let tix = tr.u(crate::translate::GDS_BYTES / 4 + (index & 63));
     let turn = dword_ptr(tr, gds, tix)?;
-    let polls = tr.b.variable(tr.t.fn_u32, None, spirv::StorageClass::Function, Some(z));
     let v = tr.vreg(d0)?;
     tr.guarded(me, &mut |tr| {
         let (hdr, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+        let before = tr.current_label()?;
         ok(tr.b.branch(hdr))?;
         e(tr.b.begin_block(Some(hdr)))?;
+        // The polls so far (a phi: a variable may only be declared where the function begins).
+        let k1 = tr.b.id();
+        let k = e(tr.b.phi(u, None, [(z, before), (k1, cont)]))?;
         ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
         ok(tr.b.branch(body))?;
         e(tr.b.begin_block(Some(body)))?;
@@ -209,7 +212,6 @@ pub(super) fn ordered_count(tr: &mut T, gds: Word, p: Word, index: u32, done: bo
         // Acquire | UniformMemory.
         let acq = tr.u(0x42);
         let t = e(tr.b.atomic_load(u, None, turn, scope, acq))?;
-        let k = e(tr.b.load(u, None, polls, None, []))?;
         let mine = e(tr.b.i_equal(bt, None, t, ord))?;
         let z = tr.u(0);
         let first = e(tr.b.i_equal(bt, None, ord, z))?;
@@ -220,8 +222,7 @@ pub(super) fn ordered_count(tr: &mut T, gds: Word, p: Word, index: u32, done: bo
         ok(tr.b.branch_conditional(go, merge, cont, []))?;
         e(tr.b.begin_block(Some(cont)))?;
         let one = tr.u(1);
-        let k1 = e(tr.b.i_add(u, None, k, one))?;
-        ok(tr.b.store(polls, k1, None, []))?;
+        e(tr.b.i_add(u, Some(k1), k, one))?;
         ok(tr.b.branch(hdr))?;
         e(tr.b.begin_block(Some(merge)))?;
         let scope = tr.u(spirv::Scope::Device as u32);
