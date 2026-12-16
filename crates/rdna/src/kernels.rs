@@ -2368,6 +2368,13 @@ fn build_gate() -> Result<Vec<u32>, rspirv::dr::Error> {
 #[cfg(test)]
 mod gate_tests {
     #[test]
+    fn draw_args_assembles() {
+        crate::translate::tests::spirv_val(&super::draw_args()).unwrap();
+        // The mesh words are past the indirect command, inside the record.
+        assert!(super::ARGS_MESH_AT >= 3 && super::ARGS_MESH_AT + 3 <= super::ARGS_RECORD);
+    }
+
+    #[test]
     fn clear_gate_assembles() {
         crate::translate::tests::spirv_val(&super::clear_gate()).unwrap();
         // The areas do not overlap.
@@ -2385,6 +2392,143 @@ mod gate_tests {
         assert!(super::GATE_WANTED_AT + 3 * super::GATE_ARGS <= super::GATE_OPEN_AT);
         assert!(super::GATE_OPEN_AT + 3 * super::GATE_ARGS <= super::GATE_COUNTERS_AT);
     }
+}
+
+/// What `draw_args` makes of a draw's arguments: a plain draw's, an indexed one's, or a mesh
+/// draw's workgroups ([`crate::translate::mesh`]).
+pub const ARGS_PLAIN: u32 = 0;
+pub const ARGS_INDEXED: u32 = 1;
+pub const ARGS_MESH: u32 = 2;
+/// Dwords of its push constants and of the record it writes; where in the record a mesh draw's
+/// [point count, first vertex, first instance] is (dwords).
+pub const ARGS_PC_WORDS: u32 = 8;
+pub const ARGS_RECORD: u32 = 8;
+pub const ARGS_MESH_AT: u32 = 4;
+/// Vertices one such draw may have (as `exec::draw` drops a draw of absurd size), and the mesh
+/// workgroups Vulkan guarantees per dimension and in all.
+pub const ARGS_MAX_VERTICES: u32 = 1 << 30;
+const ARGS_MESH_DIM: u32 = 65535;
+const ARGS_MESH_GROUPS: u32 = 1 << 22;
+
+/// An indirect draw's arguments, which GPU work wrote, checked and written as Vulkan takes them:
+/// the command processor need not wait for that work to read them. Push constants: the arguments'
+/// device address (low, high), the record's (low, high), the kind (`ARGS_*`), a mesh draw's points
+/// per workgroup, the index buffer's size in indices (0: not known), unused. Arguments no draw has
+/// (too many vertices, or indices past their buffer: words read before anything wrote them) become
+/// a draw of nothing.
+pub fn draw_args() -> Vec<u32> {
+    build_draw_args().expect("draw arguments kernel")
+}
+
+fn build_draw_args() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let pc = b.type_struct([u32t; ARGS_PC_WORDS as usize]);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..ARGS_PC_WORDS {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c: Vec<Word> = (0..8).map(|v| b.constant_bit32(u32t, v)).collect();
+    let k32 = b.constant_bit64(u64t, 32);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut w = [0; 7];
+    for (k, d) in w.iter_mut().enumerate() {
+        let p = b.access_chain(p_pcu, None, pcv, [c[k]])?;
+        *d = b.load(u32t, None, p, None, [])?;
+    }
+    let join = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
+        let (lo, hi) = (b.u_convert(u64t, None, lo)?, b.u_convert(u64t, None, hi)?);
+        let hi = b.shift_left_logical(u64t, None, hi, k32)?;
+        b.bitwise_or(u64t, None, lo, hi)
+    };
+    let src = join(&mut b, w[0], w[1])?;
+    let dst = join(&mut b, w[2], w[3])?;
+    let (kind, group, indices) = (w[4], w[5], w[6]);
+    let at = |b: &mut Builder, base: Word, k: u32| -> Result<Word, rspirv::dr::Error> {
+        let o = b.constant_bit64(u64t, 4 * k as u64);
+        let a = b.i_add(u64t, None, base, o)?;
+        b.convert_u_to_ptr(p_dev, None, a)
+    };
+    let indexed = b.i_equal(bool_, None, kind, c[ARGS_INDEXED as usize])?;
+    let mesh = b.i_equal(bool_, None, kind, c[ARGS_MESH as usize])?;
+    let mut a = [0; 5];
+    for (k, d) in a.iter_mut().enumerate().take(4) {
+        let p = at(&mut b, src, k as u32)?;
+        *d = b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    }
+    // (The fifth word is an indexed draw's alone: the fourth read again for the others.)
+    let o4 = b.select(u32t, None, indexed, c[4], c[3])?;
+    let four = b.constant_bit32(u32t, 4);
+    let o4 = b.i_mul(u32t, None, o4, four)?;
+    let o4 = b.u_convert(u64t, None, o4)?;
+    let p4 = b.i_add(u64t, None, src, o4)?;
+    let p4 = b.convert_u_to_ptr(p_dev, None, p4)?;
+    a[4] = b.load(u32t, None, p4, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    let (count, inst) = (a[0], a[1]);
+    let none = b.i_equal(bool_, None, inst, c[0])?;
+    let each = b.select(u32t, None, none, c[1], inst)?;
+    let max = b.constant_bit32(u32t, ARGS_MAX_VERTICES);
+    let most = b.u_div(u32t, None, max, each)?;
+    let mut ok = b.u_less_than_equal(bool_, None, count, most)?;
+    // Indices past their buffer.
+    let unknown = b.i_equal(bool_, None, indices, c[0])?;
+    let starts = b.u_less_than_equal(bool_, None, a[2], indices)?;
+    let room = b.i_sub(u32t, None, indices, a[2])?;
+    let ends = b.u_less_than_equal(bool_, None, count, room)?;
+    let inside = b.logical_and(bool_, None, starts, ends)?;
+    let inside = b.logical_or(bool_, None, inside, unknown)?;
+    let not_indexed = b.logical_not(bool_, None, indexed)?;
+    let inside = b.logical_or(bool_, None, inside, not_indexed)?;
+    ok = b.logical_and(bool_, None, ok, inside)?;
+    // A mesh draw's workgroups: subgroups of points by instances.
+    let g0 = b.i_equal(bool_, None, group, c[0])?;
+    let g = b.select(u32t, None, g0, c[1], group)?;
+    let q = b.u_div(u32t, None, count, g)?;
+    let r = b.u_mod(u32t, None, count, g)?;
+    let more = b.i_not_equal(bool_, None, r, c[0])?;
+    let more = b.select(u32t, None, more, c[1], c[0])?;
+    let gx = b.i_add(u32t, None, q, more)?;
+    let dim = b.constant_bit32(u32t, ARGS_MESH_DIM);
+    let all = b.constant_bit32(u32t, ARGS_MESH_GROUPS);
+    let (x_ok, y_ok) = (b.u_less_than_equal(bool_, None, gx, dim)?, b.u_less_than_equal(bool_, None, inst, dim)?);
+    let most = b.u_div(u32t, None, all, each)?;
+    let t_ok = b.u_less_than_equal(bool_, None, gx, most)?;
+    let m_ok = b.logical_and(bool_, None, x_ok, y_ok)?;
+    let m_ok = b.logical_and(bool_, None, m_ok, t_ok)?;
+    let not_mesh = b.logical_not(bool_, None, mesh)?;
+    let m_ok = b.logical_or(bool_, None, m_ok, not_mesh)?;
+    ok = b.logical_and(bool_, None, ok, m_ok)?;
+    let first = b.select(u32t, None, mesh, gx, count)?;
+    let first = b.select(u32t, None, ok, first, c[0])?;
+    let second = b.select(u32t, None, ok, inst, c[0])?;
+    let third = b.select(u32t, None, mesh, c[1], a[2])?;
+    let fourth = b.select(u32t, None, mesh, c[0], a[3])?;
+    let fifth = b.select(u32t, None, mesh, count, a[4])?;
+    for (k, v) in [first, second, third, fourth, fifth, a[2], a[3], c[0]].into_iter().enumerate() {
+        let p = at(&mut b, dst, k as u32)?;
+        b.store(p, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    }
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", []);
+    b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
+    Ok(b.module().assemble())
 }
 
 /// Conditions one `clear_gate` decides (`clear_gate`).

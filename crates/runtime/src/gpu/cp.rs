@@ -585,6 +585,8 @@ struct Unheld {
 /// flushes or cache actions, its signature (packet headers), why it ends and where.
 struct PlanScan {
     ends: Vec<u64>,
+    /// `args` has counts or dispatch arguments, which the CPU reads.
+    cpu_args: bool,
     args: Vec<(u64, u64)>,
     passed: Vec<(u64, u64, bool)>,
     own_waits: Vec<u64>,
@@ -3720,6 +3722,8 @@ impl Cp {
         // The run's commands, its end and the indirect arguments read in it.
         let mut ends: Vec<u64> = Vec::new();
         let mut args: Vec<(u64, u64)> = Vec::new();
+        // (A count or a dispatch among them: the CPU reads those.)
+        let mut cpu_args = false;
         let (mut draw_base, mut disp_base) = (self.draw_indirect_base, self.dispatch_indirect_base);
         let mut c = from;
         let mut why = 0x130usize;
@@ -3783,6 +3787,7 @@ impl Cp {
                     op::DRAW_INDIRECT => args.push((draw_base + p(0) as u64, 16)),
                     op::DRAW_INDEX_INDIRECT => args.push((draw_base + p(0) as u64, 20)),
                     op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI => {
+                        cpu_args = true;
                         // Its count (from memory) and its records at their
                         // largest count.
                         if p(3) & (1 << 30) != 0 {
@@ -3800,7 +3805,10 @@ impl Cp {
                     // (one per run start cost queue 0x50's runs a GPU round
                     // trip of ~2.5 ms, twice per flip with parallel runs).
                     op::DISPATCH_INDIRECT if gpu_dispatch_args => {}
-                    op::DISPATCH_INDIRECT => args.push((if n >= 3 { addr64(p(0), p(1)) } else { disp_base + p(0) as u64 }, 12)),
+                    op::DISPATCH_INDIRECT => {
+                        cpu_args = true;
+                        args.push((if n >= 3 { addr64(p(0), p(1)) } else { disp_base + p(0) as u64 }, 12))
+                    }
                     _ => {}
                 }
                 if ends.len() >= PAR_MAX {
@@ -3847,7 +3855,7 @@ impl Cp {
             }
             c = next;
         };
-        PlanScan { ends, args, passed, own_waits, cp_writes, sync, sig, why, run_end }
+        PlanScan { ends, args, cpu_args, passed, own_waits, cp_writes, sync, sig, why, run_end }
     }
 
     /// A split run's chunks (`par_plan`, `plan_ahead`) and the walks of the command stream for
@@ -4075,7 +4083,7 @@ impl Cp {
             None => (self.plan_scan(f, from, end), None),
         };
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
-        let PlanScan { ends, mut args, passed, own_waits, cp_writes, sync, sig, why, run_end } = scan;
+        let PlanScan { ends, mut args, cpu_args, passed, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
@@ -4166,7 +4174,9 @@ impl Cp {
                     _ => merged.push((a, n)),
                 }
             }
-            self.sync_reads(&merged);
+            if cpu_args || !self.args_submitted(&merged) {
+                self.sync_reads(&merged);
+            }
         } else if !args.is_empty() {
             // The records come from a few arrays, interleaved (sorting
             // thousands per run was ~13% of the graphics CP's busy time at
@@ -4192,7 +4202,9 @@ impl Cp {
                     _ => merged.push((a, e - a)),
                 }
             }
-            self.sync_reads(&merged);
+            if cpu_args || !self.args_submitted(&merged) {
+                self.sync_reads(&merged);
+            }
         }
         lap.mark(3);
         // (Held: a fast clear or a read of its own held work stopped the stretch here; it
@@ -5749,6 +5761,13 @@ impl Cp {
         }
     }
 
+    /// Indirect draws' arguments (`reads`) that GPU work is still to write, for a parallel run
+    /// whose draws take them on the GPU (`Exec::args_pending`): that work is submitted and not
+    /// waited for. False: the caller waits (`sync_reads`).
+    fn args_submitted(&mut self, reads: &[(u64, u64)]) -> bool {
+        self.past_wait.is_none() && self.held.is_none() && !super::capture::capturing() && self.exec.as_mut().is_some_and(|e| e.submit_args(reads))
+    }
+
     /// Makes memory the CP reads now current: completes this queue's GPU
     /// work (and deferred CP writes) that writes into `reads`. Indirect
     /// arguments are typically written by a culling dispatch shortly before;
@@ -6142,11 +6161,11 @@ impl Cp {
             }
         }
         let _full = FullLap(laps);
-        self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: Some((inst_loc - GS_USER_DATA) as u16) });
+        self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: Some((inst_loc - GS_USER_DATA) as u16), gpu: None });
         if self.last_draw == super::exec::NEEDS_CPU_ARGS {
             // The start instance in its register, as before.
             self.set_reg(Space::Sh, inst_loc, w[4]);
-            self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None });
+            self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None, gpu: None });
             return std::mem::take(&mut self.last_draw).into_owned();
         }
         self.repeat_ok = super::tune::draw_repeat() && self.exec.as_ref().is_some_and(|e| e.repeat_ready());
@@ -6324,9 +6343,9 @@ impl Cp {
                 w
             };
             let (args, bv, si) = if indexed {
-                (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None }, w[3], w[4])
+                (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, gpu: None }, w[3], w[4])
             } else {
-                (super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None }, w[2], w[3])
+                (super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, gpu: None }, w[2], w[3])
             };
             if vtx_loc != 0 {
                 self.set_reg(Space::Sh, vtx_loc, bv);
@@ -7074,10 +7093,10 @@ impl Cp {
                 let mut multi: Option<String> = None;
                 let mut indirect: Option<String> = None;
                 let args = match opcode {
-                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None }),
-                    op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None }),
-                    op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None }),
-                    op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
+                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, gpu: None }),
+                    op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None }),
+                    op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None }),
+                    op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => 'args: {
                         // Arguments may have been written by earlier GPU work.
                         let a = self.draw_indirect_base + p(0) as u64;
                         let ta = super::exec::draw::trace_args_addr();
@@ -7091,6 +7110,19 @@ impl Cp {
                             IDRAW_GROUP.with(|g| g.set(if !self.main_gfx { 2 } else if self.past_wait.is_some() { 1 } else { 0 }));
                             Instant::now()
                         });
+                        // Arguments that GPU work is still to write stay on the GPU: no
+                        // shader register takes a word of them here.
+                        if p(1) == 0 && self.instance_offset_loc() == 0 && !super::capture::capturing() && !super::verify::args_check_on() {
+                            let indexed = opcode == op::DRAW_INDEX_INDIRECT;
+                            let size = if indexed { self.index_size().filter(|_| self.index_count != 0) } else { Some(0) };
+                            if let Some(sz) = size {
+                                if self.exec.as_mut().is_some_and(|e| e.args_pending(a, if indexed { 20 } else { 16 })) {
+                                    let index = indexed.then_some((self.index_base, sz));
+                                    let count = if indexed { self.index_count } else { 3 };
+                                    break 'args Some(super::exec::DrawArgs { count, instances: 1, index, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: Some(a) });
+                                }
+                            }
+                        }
                         self.sync_reads(&[(a, if opcode == op::DRAW_INDEX_INDIRECT { 20 } else { 16 })]);
                         idraw_part(0, laps);
                         let laps = laps.map(|_| Instant::now());
@@ -7108,7 +7140,7 @@ impl Cp {
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
-                            Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None }, w[2], w[3]))
+                            Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, gpu: None }, w[2], w[3]))
                         } else if let Some(w) = (opcode == op::DRAW_INDEX_INDIRECT && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
                             if super::verify::args_check_on() {
                                 self.args_checked = Some((a, w));
@@ -7130,7 +7162,7 @@ impl Cp {
                                     multi = Some(self.draw_cpu_args_base(w, sz, inst_loc));
                                     None
                                 }
-                                sz => sz.map(|sz| (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None }, w[3], w[4])),
+                                sz => sz.map(|sz| (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, gpu: None }, w[3], w[4])),
                             }
                         } else {
                             None
@@ -7539,7 +7571,8 @@ impl Cp {
     /// packets ran after the jump back (an earlier frame's draws, their constants freed: half the
     /// screen black, the other half streaks). `DS_BRANCH_CALL=1`: run as a call.
     fn branch(&mut self, at: u64, a: &dyn Fn(u64) -> u32) -> Flow {
-            self.sync();
+            // (Only the work that writes what it compares, and below what it jumps to, is waited
+            // for: every earlier command, as before 2026-12-16, left the GPU idle twice a frame.)
             let ctl = a(0);
             let cmp = addr64(a(1), a(2));
             self.sync_reads(&[(cmp, 8)]);
@@ -7567,6 +7600,9 @@ impl Cp {
             let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
             let target = addr64(lo, hi);
             let size = s & 0xF_FFFF;
+            if target != 0 && size != 0 {
+                self.sync_reads(&[(target, size as u64 * 4)]);
+            }
             // `DS_BRANCH_DUMP=1` (diagnosis): the words a taken branch runs (GPU-built lists).
             if std::env::var("DS_BRANCH_DUMP").is_ok() && target != 0 && super::cp::guest_readable(target, size as u64 * 4) {
                 let w = unsafe { std::slice::from_raw_parts(target as *const u32, (size as usize).min(400)) };
@@ -7859,6 +7895,10 @@ impl Cp {
         if dst_sel == 1 && !das {
             // Into GDS: now, after this queue's earlier GPU work (the shaders after it read it).
             let n = if daic { 1 } else { (bytes / 4).max(1) };
+            // (From GDS: what the shaders before leave there.)
+            if src_sel == 1 && !sas && self.exec.as_ref().is_some_and(|e| e.busy()) {
+                self.sync();
+            }
             let words: Vec<u32> = match src_sel {
                 2 => vec![src as u32; n as usize],
                 1 if !sas => (0..n).map(|i| gds_read(src + if saic { 0 } else { 4 * i })).collect(),
@@ -7867,13 +7907,16 @@ impl Cp {
                         crate::error!("gpu[{}]: DMA_DATA from {src:#x}+{bytes:#x} outside guest memory", self.name);
                         return;
                     }
-                    if self.exec.as_ref().is_some_and(|e| e.busy()) {
-                        self.sync();
-                    }
+                    self.sync_reads(&[(src, if saic { 4 } else { 4 * n })]);
                     (0..n).map(|i| unsafe { rd32(src + if saic { 0 } else { 4 * i }) }).collect()
                 }
                 _ => vec![if sas { self.reg_by_addr(src as u32) } else { 0 }; n as usize],
             };
+            // (Written in order by the GPU where it can be: the CPU waited for all the work before.)
+            let words = if daic { vec![words.last().copied().unwrap_or(0)] } else { words };
+            if self.exec.as_mut().is_some_and(|e| e.gds_update(dst, &words)) {
+                return;
+            }
             if self.exec.as_ref().is_some_and(|e| e.busy()) {
                 self.sync();
             }
@@ -8957,7 +9000,7 @@ mod whole_run_tests {
     }
     #[test]
     fn whole_run_excludes_each_ordering_hazard() {
-        let mut s = PlanScan { ends: vec![4, 8], args: vec![], passed: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
+        let mut s = PlanScan { ends: vec![4, 8], args: vec![], cpu_args: false, passed: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
         assert!(s.pure_direct());
         s.args.push((1, 4)); assert!(!s.pure_direct()); s.args.clear();
         s.passed.push((1, 2, false)); assert!(!s.pure_direct()); s.passed.clear();

@@ -517,6 +517,9 @@ pub const NGG_SKIP_BODY: u32 = 1 << 31;
 pub const NGG_NO_OUTPUTS: u32 = 1 << 30;
 pub const NGG_CULL_ALL: u32 = 1 << 29;
 pub const NGG_SHRINK: u32 = 1 << 28;
+/// Fourth push word: the first two are the device address (low, high) of the draw's [input points,
+/// first vertex, first instance], which the GPU wrote (`kernels::draw_args`).
+pub const NGG_WORDS_AT: u32 = 1 << 27;
 pub const NGG_PUSH_BYTES: u32 = 16;
 
 /// Whether an NGG program makes its own primitives: it asks for its subgroup's output
@@ -672,6 +675,15 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
         s
     };
     let push = global(&mut b, push_block, StorageClass::PushConstant);
+    // (Or where the GPU wrote them, `NGG_WORDS_AT`.)
+    if !b.module_ref().capabilities.iter().any(|i| i.operands[0] == Operand::Capability(Capability::PhysicalStorageBufferAddresses)) {
+        b.capability(Capability::PhysicalStorageBufferAddresses);
+        b.extension("SPV_KHR_physical_storage_buffer");
+        if let Some(m) = b.module_mut().memory_model.as_mut() {
+            m.operands[0] = Operand::AddressingModel(spirv::AddressingModel::PhysicalStorageBuffer64);
+        }
+    }
+    let draw_words: [u32; 3] = std::array::from_fn(|_| global(&mut b, u32t, StorageClass::Private));
     // Mesh outputs.
     let per_vertex_block = {
         let id = b.id();
@@ -748,6 +760,38 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     let shrink = b.shift_right_logical(u32t, None, pcw[3], k28s).map_err(er)?;
     let shrink = b.bitwise_and(u32t, None, shrink, k1).map_err(er)?;
     let shrink = b.i_not_equal(boolt, None, shrink, k0).map_err(er)?;
+    // First vertex, points, first instance: pushed, or where the GPU wrote them.
+    for k in 0..3 {
+        b.store(draw_words[k], pcw[k], None, []).map_err(er)?;
+    }
+    let k_at = c(&mut b, NGG_WORDS_AT);
+    let written = b.bitwise_and(u32t, None, pcw[3], k_at).map_err(er)?;
+    let written = b.i_not_equal(boolt, None, written, k0).map_err(er)?;
+    {
+        let (l_then, l_merge) = (b.id(), b.id());
+        b.selection_merge(l_merge, spirv::SelectionControl::NONE).map_err(er)?;
+        b.branch_conditional(written, l_then, l_merge, []).map_err(er)?;
+        b.begin_block(Some(l_then)).map_err(er)?;
+        let u64t = b.type_int(64, 0);
+        let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+        let k32 = b.constant_bit64(u64t, 32);
+        let lo = b.u_convert(u64t, None, pcw[0]).map_err(er)?;
+        let hi = b.u_convert(u64t, None, pcw[1]).map_err(er)?;
+        let hi = b.shift_left_logical(u64t, None, hi, k32).map_err(er)?;
+        let at = b.bitwise_or(u64t, None, lo, hi).map_err(er)?;
+        for (k, to) in [1usize, 0, 2].into_iter().enumerate() {
+            let o = b.constant_bit64(u64t, 4 * k as u64);
+            let a = b.i_add(u64t, None, at, o).map_err(er)?;
+            let p = b.convert_u_to_ptr(p_dev, None, a).map_err(er)?;
+            let v = b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]).map_err(er)?;
+            b.store(draw_words[to], v, None, []).map_err(er)?;
+        }
+        b.branch(l_merge).map_err(er)?;
+        b.begin_block(Some(l_merge)).map_err(er)?;
+    }
+    for k in 0..3 {
+        pcw[k] = b.load(u32t, None, draw_words[k], None, []).map_err(er)?;
+    }
     let base = b.i_mul(u32t, None, gx, kg).map_err(er)?;
     let first = b.i_add(u32t, None, pcw[0], base).map_err(er)?;
     let left = b.i_sub(u32t, None, pcw[1], base).map_err(er)?;

@@ -7421,7 +7421,7 @@ fn flush_for_line(flips: u64) -> String {
             format!("{} for {who} {:.2} ms ({:.2}; last {:#x}+{:#x})", if why.is_empty() { "sync" } else { why }, per(x[1]) / 1e6, per(x[0]), x[2], x[3])
         })
         .collect();
-    format!("    waits for own batches per flip by what for: {}\n", parts.join(", "))
+    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed))
 }
 
 fn flush_site_lines(flips: u64) -> String {
@@ -7965,6 +7965,28 @@ fn clamp_pipe() -> Result<&'static MergePipe, String> {
         let code = rdna::kernels::indirect_clamp();
         let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: true, dispatch_base: false, store: None }).map_err(|e| format!("indirect clamp {e}"))?;
         Ok(MergePipe { pipeline, layout, set_layout })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+/// Draw argument records an executor uses in turn (`Exec::args_record`): more than its unfinished batches draw with.
+const ARGS_SLOTS: u64 = 1 << 15;
+/// Indirect draws that took their arguments on the GPU: plain, indexed, mesh.
+pub(super) static ARGS_ON_GPU: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn args_on_gpu() -> bool {
+    super::tune::draw_args_gpu() && super::fe2::on() && super::resident::mirror_address() != 0 && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
+}
+
+/// The pipeline of `rdna::kernels::draw_args`.
+fn args_pipe() -> Result<&'static super::images::DetilePipe, String> {
+    static PIPE: std::sync::OnceLock<Result<super::images::DetilePipe, String>> = std::sync::OnceLock::new();
+    PIPE.get_or_init(|| {
+        let layout = hal::create_pipeline_layout(None, &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 * rdna::kernels::ARGS_PC_WORDS }]).map_err(|e| format!("draw arguments {e}"))?;
+        let code = rdna::kernels::draw_args();
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).map_err(|e| format!("draw arguments {e}"))?;
+        Ok(super::images::DetilePipe { pipeline, layout })
     })
     .as_ref()
     .map_err(|e| e.clone())
@@ -10513,7 +10535,7 @@ pub fn profiling_on() -> bool {
     profiling()
 }
 
-fn profiling() -> bool {
+pub(super) fn profiling() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_PROFILE_GPU").ok().as_deref() == Some("1"))
 }
@@ -13512,6 +13534,12 @@ pub struct Exec {
     /// barrier): mirror mode's copies of written ranges from the batch's
     /// start (`record_mirror_writeback`).
     pre_after: Vec<(hal::Buffer, hal::Buffer, hal::BufferCopy)>,
+    /// Draw arguments checked on the GPU after the prologue's copies (`args_record`): the push
+    /// constants of each `rdna::kernels::draw_args`.
+    pre_args: Vec<[u32; rdna::kernels::ARGS_PC_WORDS as usize]>,
+    /// Where those records are written (`ARGS_SLOTS` of them, used in turn) and its address.
+    args_buf: Option<(hal::Buffer, u64)>,
+    args_next: u64,
     /// Mirror mode: placements (page ranges) that deferred CP writes not yet
     /// performed write into: the batch is submitted after them, and their
     /// pages those writes changed are copied into the mirror at its close.
@@ -15228,6 +15256,9 @@ impl Exec {
                 extra_used: 0,
                 mm_copy: Vec::new(),
                 pre_after: Vec::new(),
+                pre_args: Vec::new(),
+                args_buf: None,
+                args_next: 0,
                 mm_cp: Vec::new(),
                 clamp_args: None,
                 clamp_next: 0,
@@ -16089,6 +16120,7 @@ impl Exec {
         self.owned.clear();
         self.eager_action = None;
         self.pre_after.clear();
+        self.pre_args.clear();
         self.mm_cp.clear();
         self.res_mine.clear();
         self.stage_used = 0;
@@ -16476,16 +16508,30 @@ impl Exec {
         if !std::mem::take(&mut self.pre_open) {
             self.pre_copies.clear();
             self.pre_after.clear();
+            self.pre_args.clear();
             return None;
         }
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
         record_copies(pre, &mut self.pre_copies);
         // (Its trailing barrier marked for merged prologues when no copies
         // follow a middle barrier of its own.)
-        let mark = self.batch_lists && !seg_stamps() && self.pre_after.is_empty();
+        let mark = self.batch_lists && !seg_stamps() && self.pre_after.is_empty() && self.pre_args.is_empty();
         if !self.pre_after.is_empty() {
             global_barrier(pre);
             record_copies(pre, &mut self.pre_after);
+        }
+        if !self.pre_args.is_empty() {
+            // (Read where the copies before may have put them.)
+            global_barrier(pre);
+            if let Ok(pipe) = args_pipe() {
+                hal::Cmd::raw(pre).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+                for w in &self.pre_args {
+                    let pc: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    hal::Cmd::raw(pre).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc);
+                    hal::Cmd::raw(pre).dispatch(1, 1, 1);
+                }
+            }
+            self.pre_args.clear();
         }
         {
             if mark {
@@ -19272,6 +19318,63 @@ impl Exec {
         }
     }
 
+    /// Whether the GPU can take indirect draws' arguments at `reads` itself (`args_record`): what
+    /// `flush_if_writes` would wait for is submitted, not waited for.
+    pub fn submit_args(&mut self, reads: &[(u64, u64)]) -> bool {
+        if self.deferred || self.held || self.past_grow || !args_on_gpu() || reads.iter().any(|&(a, n)| !super::fe2::in_span(a, n) || super::homes::overlaps(a, n)) {
+            return false;
+        }
+        if self.pending.overlaps_any(reads) {
+            self.submit_for("draw arguments");
+        }
+        true
+    }
+
+    /// Whether an indirect draw's arguments at [a, a + n) are still to be written by submitted
+    /// GPU work, and the draw may take them on the GPU.
+    pub fn args_pending(&mut self, a: u64, n: u64) -> bool {
+        let r = [(a, n)];
+        if self.held || self.past_grow || self.batch_c || !args_on_gpu() || !super::fe2::in_span(a, n) || super::homes::overlaps(a, n) {
+            return false;
+        }
+        let open = self.pending.overlaps_any(&r);
+        if !open && INFLIGHT.latest(&r).is_none() {
+            return false;
+        }
+        // (What this batch writes comes after its prologue.)
+        if open {
+            if self.deferred {
+                return false;
+            }
+            self.submit_for("draw arguments");
+        }
+        true
+    }
+
+    /// A record `rdna::kernels::draw_args` makes, in this batch's prologue, of the indirect
+    /// arguments at guest `a`: the buffer, its offset there and its device address.
+    pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32) -> Result<(hal::Buffer, u64, u64), String> {
+        args_pipe()?;
+        let bytes = if kind == rdna::kernels::ARGS_INDEXED { 20 } else { 16 };
+        let (_, off, _) = self.fe2_place(a, bytes, false).ok_or_else(|| format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)"))?;
+        let src = super::resident::mirror_address() + off;
+        let each = 4 * rdna::kernels::ARGS_RECORD as u64;
+        let (buf, va) = match self.args_buf {
+            Some(b) => b,
+            None => {
+                let (b, _, va) = hal::device_buffer_addressed(ARGS_SLOTS * each, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT)?;
+                *self.args_buf.insert((b, va))
+            }
+        };
+        let at = self.args_next % ARGS_SLOTS * each;
+        self.args_next += 1;
+        let dst = va + at;
+        let _ = self.open_pre();
+        self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, 0]);
+        ARGS_ON_GPU[kind as usize].fetch_add(1, Ordering::Relaxed);
+        Ok((buf, at, dst))
+    }
+
     /// Completes this queue's recorded and in-flight work when any of it
     /// writes into `reads` (memory the CP reads now: indirect arguments,
     /// draw counts); returns whether it waited.
@@ -19320,6 +19423,22 @@ impl Exec {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
         }
         self.barrier();
+    }
+
+    /// `words` into GDS at byte `off`, by the GPU in order with the work recorded so far. False:
+    /// nothing is outstanding, or it cannot be done here; the CPU writes them once the GPU is done.
+    pub fn gds_update(&mut self, off: u64, words: &[u32]) -> bool {
+        let off = off & (rdna::translate::GDS_BYTES as u64 - 1) & !3;
+        let bytes = 4 * words.len() as u64;
+        if !self.busy() || self.deferred || self.held || self.past_grow || words.is_empty() || bytes > 65536 || off + bytes > rdna::translate::GDS_BYTES as u64 || sync_mode() || verify::enabled() {
+            return false;
+        }
+        self.begin();
+        self.end_rendering_then_barrier();
+        let data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        hal::Cmd::raw(self.cmd()).update_buffer(fixed().gds, off, &data);
+        self.barrier();
+        true
     }
 
     /// Whether deferred CP effects are still pending (later CP memory writes

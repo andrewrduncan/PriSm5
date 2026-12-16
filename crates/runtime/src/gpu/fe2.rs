@@ -3001,6 +3001,10 @@ pub fn gpu_wrote(lo: u64, hi: u64) {
     }
 }
 
+/// `mirror_pages`' takes while profiling: pages valid, of them placed for GPU writes, marked GPU-written, neither; pages found
+/// written by the CPU, takes that found some.
+pub static LOOSE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// What `mirror_pages` found in a chunk: the chunk's changes and the host's events it reflects, and
 /// whether some page depends on the view it was asked for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3081,6 +3085,22 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
         let _taking = Taking::new(a, b, ep);
         if super::precache::take_written_for(a, b - a, &mut written, None, crate::mem::WW_WHO_FE2).is_none() {
             invalidate(a, b - a);
+        }
+        if super::exec::profiling() {
+            let mut x = a;
+            while x < b {
+                let e = word_end(x, b);
+                if let Some(c) = chunk(x, false) {
+                    let (w, m) = (idx(x) / 64, word_mask(x, e));
+                    let (v, o, g) = (c.valid[w].load(Ordering::Relaxed) & m, c.ours[w].load(Ordering::Relaxed) & m, c.gpu[w].load(Ordering::Relaxed) & m);
+                    for (k, n) in [v.count_ones(), (v & o).count_ones(), (v & g).count_ones(), (v & !o & !g).count_ones()].into_iter().enumerate() {
+                        LOOSE[k].fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                }
+                x = e;
+            }
+            LOOSE[4].fetch_add(written.len() as u64, Ordering::Relaxed);
+            LOOSE[5].fetch_add(!written.is_empty() as u64, Ordering::Relaxed);
         }
         set_clean(a, b, ep, false);
         // (Pages quiet for long are armed behind: they need no take then.)

@@ -505,8 +505,10 @@ pub struct DrawArgs {
     /// read, drawn with `first_instance` as Vulkan's first instance (`tune
     /// cpu_args_base`); None: any start instance is in that word's register.
     pub base_inst: Option<u16>,
+    /// The arguments' guest address when the GPU takes them (`Exec::args_pending`): the counts
+    /// here are then the most the draw may have (indices) or stand for any.
+    pub gpu: Option<u64>,
 }
-
 
 /// `DS_MESH_DUMP` (diagnosis): every 64th mesh draw, the dumped invocations' registers so far
 /// (per lane: v0-v31, s0-s47) appended to mesh_dump.txt in the run's directory (up to 8 MiB);
@@ -2452,7 +2454,7 @@ impl Exec {
             self.scale_ui_layer(cp);
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
-        set_snap_verts(if args.index.is_none() && args.instances == 1 { Some((args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, args.count as u64)) } else { None });
+        set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, args.count as u64)) } else { None });
         let r = self.draw_inner(cp, &args, false);
         set_snap_verts(None);
         self.ui_sub = None;
@@ -3182,7 +3184,7 @@ impl Exec {
         // GPU-resolved draws (`gpures`, stage G4): a pair whose per-item
         // chains the shaders resolve runs batched, its draws after a run's
         // first appended with their user data alone (no preparation).
-        let direct = !fg_composite && ps_addr != 0 && !rect && self.recording && !sync_mode();
+        let direct = !fg_composite && a.gpu.is_none() && ps_addr != 0 && !rect && self.recording && !sync_mode();
         let mut gpu_pair = if direct && matches!(super::super::tune::gpu_chains(), 1 | 3) && hal::caps().draw_indirect_count && hal::caps().device_addresses { super::super::gpures::draw_decided(vs_addr, ps_addr) } else { None };
         if gpu_pair.is_some() && self.draw_same {
             if let Some(drawn) = self.draw_gpu_append(cp, a, vs_addr, ps_addr)? {
@@ -3974,6 +3976,14 @@ impl Exec {
                 return Err("the index buffer's video-memory home was dropped during the draw (draw skipped)".into());
             }
         }
+        // Arguments the GPU takes: checked in this batch's prologue.
+        let mesh_group = (cp.reg(Space::Uc, 0x25B) & 0x1FF).max(1);
+        let gpu_args = match a.gpu {
+            Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, mesh_group, 0)?),
+            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, 0, a.count)?),
+            Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, 0, 0)?),
+            None => None,
+        };
         // Indices in guest memory that a resident shadow holds newer data for.
         if let Some((addr, size)) = a.index {
             let t = profiling().then(std::time::Instant::now);
@@ -4435,7 +4445,7 @@ impl Exec {
             let ti = self.batch_shaders.len() as u32;
             // Full-screen passes (a triangle or quad, one instance) count as
             // large: their cost is the pixels they shade.
-            let work = if a.count <= 4 && a.instances == 1 {
+            let work = if a.gpu.is_some() || a.count <= 4 && a.instances == 1 {
                 u64::MAX
             } else {
                 a.count as u64 * a.instances as u64
@@ -4508,7 +4518,7 @@ impl Exec {
                     crate::info!("gpu[{}]: mesh draw vs {:#x}: {} points x{} in groups of {}", self.name, vs.addr, a.count, a.instances, cp.reg(Space::Uc, 0x25B) & 0x1FF);
                 }
                 // The console's subgroups of GE_CNTL.PRIM_GRP_SIZE points (`mesh::ngg_to_mesh`).
-                let group = (cp.reg(Space::Uc, 0x25B) & 0x1FF).max(1);
+                let group = mesh_group;
                 // DS_MESH_MODE (diagnosis): 1 leaves the program out, 2 its outputs, 3 culls its primitives, 4 shrinks
                 // them 64 times about the centre.
                 static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -4519,10 +4529,19 @@ impl Exec {
                     4 => rdna::translate::mesh::NGG_SHRINK,
                     _ => 0,
                 };
-                let words = [base_vertex as u32, a.count, a.first_instance, group | mode];
+                let words = match gpu_args {
+                    Some((_, _, va)) => {
+                        let at = va + 4 * rdna::kernels::ARGS_MESH_AT as u64;
+                        [at as u32, (at >> 32) as u32, 0, group | mode | rdna::translate::mesh::NGG_WORDS_AT]
+                    }
+                    None => [base_vertex as u32, a.count, a.first_instance, group | mode],
+                };
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 hal::Cmd::raw(cmd).push_constants(layout, hal::ShaderStages::MESH, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
-                hal::Cmd::raw(cmd).draw_mesh_tasks(a.count.div_ceil(group), a.instances.max(1), 1);
+                match gpu_args {
+                    Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_mesh_tasks_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
+                    None => hal::Cmd::raw(cmd).draw_mesh_tasks(a.count.div_ceil(group), a.instances.max(1), 1),
+                }
                 if super::super::shaders::mesh_dump().is_some() {
                     mesh_dump_report(vs.addr);
                 }
@@ -4539,7 +4558,10 @@ impl Exec {
                     super::INDEX_SNAP_BYTES.fetch_add(a.count as u64 * size as u64, Ordering::Relaxed);
                     let ty = if size == 4 { hal::IndexType::U32 } else { hal::IndexType::U16 };
                     hal::Cmd::raw(cmd).bind_index_buffer(sbuf, soff + sbias, ty);
-                    hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance);
+                    match gpu_args {
+                        Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indexed_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
+                        None => hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance),
+                    }
                 }
                 Some((addr, size)) => {
                     let bytes = a.count as u64 * size as u64;
@@ -4552,9 +4574,15 @@ impl Exec {
                         self.submit_after = self.submit_after.max(s);
                     }
                     hal::Cmd::raw(cmd).bind_index_buffer(buffer, addr - start, ty);
-                    hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance);
+                    match gpu_args {
+                        Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indexed_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
+                        None => hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance),
+                    }
                 }
-                None => hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance),
+                None => match gpu_args {
+                    Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
+                    None => hal::Cmd::raw(cmd).draw(a.count, a.instances, base_vertex as u32, a.first_instance),
+                },
             }
             }
             }
@@ -4601,7 +4629,7 @@ impl Exec {
         // (Not after a batched draw: its pipeline's vertex stage reads its
         // SGPR data from the run's table by draw index.)
         let repeat = match (&index_home, a.index) {
-            _ if batched || fg_composite || redone => None,
+            _ if batched || fg_composite || redone || a.gpu.is_some() => None,
             (Some(ih), Some((_, size))) if a.base_inst.is_some() && untimed && no_writes && self.recording && super::super::tune::draw_repeat() && !sync_mode() => {
                 Some(Repeat { batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ih.0, index_off: ih.1 })
             }

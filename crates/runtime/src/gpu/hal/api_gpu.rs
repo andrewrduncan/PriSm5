@@ -609,6 +609,10 @@ pub trait GpuBackend: super::Backend {
     fn draw_mesh_tasks(cmd: Self::Cmd, x: u32, y: u32, z: u32) {
         let _ = (cmd, x, y, z);
     }
+    /// `draw_mesh_tasks` with the workgroups read from `buf`.
+    fn draw_mesh_tasks_indirect(cmd: Self::Cmd, buf: Self::Buffer, offset: u64, count: u32, stride: u32) {
+        let _ = (cmd, buf, offset, count, stride);
+    }
 
     fn write_timestamp(cmd: Self::Cmd, pool: Self::QueryPool, index: u32);
 

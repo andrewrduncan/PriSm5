@@ -40,7 +40,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 194] = [
+    static ALL: [Tunable; 195] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -240,6 +240,7 @@ pub mod tune {
         Tunable { name: "submit_hold", env: "DS_SUBMIT_HOLD", default: 3000, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_reload_gpu", env: "DS_IMAGE_RELOAD_GPU", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_gpu", env: "DS_CLEAR_GPU", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_args_gpu", env: "DS_DRAW_ARGS_GPU", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -284,6 +285,13 @@ pub mod tune {
     #[inline]
     pub fn clear_gpu() -> bool {
         get(193) != 0
+    }
+
+    /// Indirect draws whose arguments GPU work is still to write take them on the GPU
+    /// (`Exec::args_pending`; 0: the CPU waits for that work and reads them).
+    #[inline]
+    pub fn draw_args_gpu() -> bool {
+        get(194) != 0
     }
 
     /// Label promises (`Cp::wait`).

@@ -568,6 +568,9 @@ impl GpuBackend for Vulkan {
         // may still be in this thread's list, `vk::defer`.)
         crate::gpu::vk::defer::draw_mesh_tasks(cmd, x, y, z);
     }
+    fn draw_mesh_tasks_indirect(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count: u32, stride: u32) {
+        crate::gpu::vk::defer::draw_mesh_tasks_indirect(cmd, buf, offset, count, stride);
+    }
     fn draw_indirect(cmd: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count: u32, stride: u32) {
         unsafe { ctx().device.cmd_draw_indirect(cmd, buf, offset, count, stride) };
     }

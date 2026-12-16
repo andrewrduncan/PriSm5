@@ -323,6 +323,13 @@ pub fn point_at_mirror(want: u32, ep: u32) {
     if !news.is_empty() {
         flag_pages(&news);
     }
+    if super::exec::profiling() {
+        let name = std::thread::current().name().unwrap_or("?").to_string();
+        let mut m = BY_THREAD.lock();
+        let e = m.entry(name).or_default();
+        e.0 += 1;
+        e.1 += checked.as_micros() as u64;
+    }
     for (k, v) in [1, 0, 0, (t0.elapsed() - checked).as_micros() as u64, takes, pages, checked.as_micros() as u64].into_iter().enumerate() {
         MIRROR_STATS[k].fetch_add(v, Ordering::Relaxed);
     }
@@ -365,6 +372,9 @@ fn flag_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS])]) 
     MIRROR_STATS[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
     MIRROR_STATS[2].fetch_add(runs.iter().map(|r| r.1).sum(), Ordering::Relaxed);
 }
+
+/// `point_at_mirror` by thread while profiling: calls, microseconds checking.
+static BY_THREAD: Mutex<std::collections::BTreeMap<String, (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// `point_at_mirror`: calls, runs and pages changed, microseconds; takes of its
 /// checks (`fe2::mirror_pages`), pages taken, microseconds.
@@ -530,7 +540,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 2 MiB; entries into the mirror: {} updates, {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 2 MiB; entries into the mirror: {} updates, {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -551,6 +561,13 @@ pub fn status() -> String {
         MIRROR_STATS[3].load(Ordering::Relaxed) / 1000,
         MIRROR_STATS[4].load(Ordering::Relaxed),
         MIRROR_STATS[5].load(Ordering::Relaxed),
-        MIRROR_STATS[6].load(Ordering::Relaxed) / 1000
+        MIRROR_STATS[6].load(Ordering::Relaxed) / 1000,
+        BY_THREAD.lock().iter().map(|(n, (c, us))| format!("{n} {c} {} ms", us / 1000)).collect::<Vec<_>>().join(", "),
+        super::fe2::LOOSE[0].load(Ordering::Relaxed),
+        super::fe2::LOOSE[1].load(Ordering::Relaxed),
+        super::fe2::LOOSE[2].load(Ordering::Relaxed),
+        super::fe2::LOOSE[3].load(Ordering::Relaxed),
+        super::fe2::LOOSE[4].load(Ordering::Relaxed),
+        super::fe2::LOOSE[5].load(Ordering::Relaxed)
     )
 }

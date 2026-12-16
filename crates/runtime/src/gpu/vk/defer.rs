@@ -46,7 +46,7 @@ fn record_class(op: &Op) -> usize {
         Op::Begin(_) | Op::End => 0,
         Op::BindPipeline(..) => 1,
         Op::PushDescriptors(..) | Op::BindSets(..) | Op::PushConstants(..) => 2,
-        Op::Draw(..) | Op::DrawIndexed(..) | Op::DrawIndirect(..) | Op::DrawIndexedIndirect(..) | Op::DrawIndirectCount(..) | Op::DrawIndexedIndirectCount(..) | Op::DrawMeshTasks(..) => 3,
+        Op::Draw(..) | Op::DrawIndexed(..) | Op::DrawIndirect(..) | Op::DrawIndexedIndirect(..) | Op::DrawIndirectCount(..) | Op::DrawIndexedIndirectCount(..) | Op::DrawMeshTasks(..) | Op::DrawMeshTasksIndirect(..) => 3,
         Op::Dispatch(..) | Op::DispatchBase(..) | Op::DispatchIndirect(..) => 4,
         Op::CopyBuffer(..) | Op::CopyImage(..) | Op::BlitImage(..) | Op::CopyBufferToImage(..) | Op::CopyImageToBuffer(..) | Op::UpdateBuffer(..) | Op::FillBuffer(..) | Op::ClearColorImage(..) | Op::ClearDepthStencilImage(..) | Op::ClearAttachments(..) => 5,
         Op::Barrier(..) => 6,
@@ -101,6 +101,7 @@ enum Op {
     DrawIndirectCount(vk::Buffer, vk::DeviceSize, vk::Buffer, vk::DeviceSize, u32, u32),
     DrawIndexedIndirectCount(vk::Buffer, vk::DeviceSize, vk::Buffer, vk::DeviceSize, u32, u32),
     DrawMeshTasks(u32, u32, u32),
+    DrawMeshTasksIndirect(vk::Buffer, vk::DeviceSize, u32, u32),
     Dispatch(u32, u32, u32),
     DispatchBase([u32; 6]),
     DispatchIndirect(vk::Buffer, vk::DeviceSize),
@@ -739,6 +740,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::DrawIndirectCount(..) => "DrawIndirectCount",
         Op::DrawIndexedIndirectCount(..) => "DrawIndexedIndirectCount",
         Op::DrawMeshTasks(..) => "DrawMeshTasks",
+        Op::DrawMeshTasksIndirect(..) => "DrawMeshTasksIndirect",
         Op::ClearAttachments(..) => "ClearAttachments",
         Op::Dispatch(..) | Op::DispatchBase(..) | Op::DispatchIndirect(..) => "Dispatch",
         Op::Barrier(..) => "Barrier",
@@ -777,7 +779,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
             match op {
                 Op::Begin(..) | Op::EndRendering => in_pass = false,
                 Op::BeginRendering(..) => in_pass = true,
-                Op::Draw(..) | Op::DrawIndexed(..) | Op::DrawIndirect(..) | Op::DrawIndexedIndirect(..) | Op::DrawIndirectCount(..) | Op::DrawIndexedIndirectCount(..) | Op::DrawMeshTasks(..) | Op::ClearAttachments(..) if !in_pass && cuts.iter().all(|c| (k as u32) < c.0 || (k as u32) >= c.1) => {
+                Op::Draw(..) | Op::DrawIndexed(..) | Op::DrawIndirect(..) | Op::DrawIndexedIndirect(..) | Op::DrawIndirectCount(..) | Op::DrawIndexedIndirectCount(..) | Op::DrawMeshTasks(..) | Op::DrawMeshTasksIndirect(..) | Op::ClearAttachments(..) if !in_pass && cuts.iter().all(|c| (k as u32) < c.0 || (k as u32) >= c.1) => {
                     let n = OUTSIDE_PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if n < 8 || n.is_power_of_two() {
                         let prev: Vec<String> = l.ops[k.saturating_sub(6)..k].iter().map(|o| format!("{}", op_name(o))).collect();
@@ -837,6 +839,11 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::DrawMeshTasks(x, y, z) => {
                     if let Some(m) = c.mesh.as_ref() {
                         m.cmd_draw_mesh_tasks(cb, x, y, z);
+                    }
+                }
+                Op::DrawMeshTasksIndirect(b, o, n, s) => {
+                    if let Some(m) = c.mesh.as_ref() {
+                        m.cmd_draw_mesh_tasks_indirect(cb, b, o, n, s);
                     }
                 }
                 Op::DrawIndexedIndirectCount(b, o, k, ko, m, s) => {
@@ -1125,6 +1132,16 @@ pub fn draw_mesh_tasks(cb: vk::CommandBuffer, x: u32, y: u32, z: u32) {
         }
         if let Some(m) = super::ctx().mesh.as_ref() {
             unsafe { m.cmd_draw_mesh_tasks(cb, x, y, z) };
+        }
+    }
+}
+
+/// `vkCmdDrawMeshTasksIndirectEXT`, as `draw_mesh_tasks`.
+pub fn draw_mesh_tasks_indirect(cb: vk::CommandBuffer, buf: vk::Buffer, offset: u64, count: u32, stride: u32) {
+    if !record(cb, |l| l.ops.push(Op::DrawMeshTasksIndirect(buf, offset, count, stride))) {
+        direct(cb);
+        if let Some(m) = super::ctx().mesh.as_ref() {
+            unsafe { m.cmd_draw_mesh_tasks_indirect(cb, buf, offset, count, stride) };
         }
     }
 }

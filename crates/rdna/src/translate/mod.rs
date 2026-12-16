@@ -8422,6 +8422,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// A primitive shader that makes its own primitive becomes a valid mesh stage, which takes the
+    /// draw's words from its push constants or from where the GPU wrote them
+    /// (`mesh::NGG_WORDS_AT`).
+    #[test]
+    fn primitive_shader_becomes_a_mesh_stage() {
+        // s_mov_b32 m0, 0x1003; s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done;
+        // s_endpgm
+        let words = [0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80008CF, 0x0302_0100, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        assert!(mesh::makes_primitives(&code));
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.ngg_mesh = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+    }
+
     /// GLOBAL with a 64-bit VGPR address (SADDR off) and an s_load from an address only known when
     /// the program runs: read and written through the guest page table (`Output::guest_reads`,
     /// device addresses declared), no warnings. `RDNA_GS_DUMP=<dir>` writes the module for
