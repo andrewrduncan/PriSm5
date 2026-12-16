@@ -206,6 +206,16 @@ sysv! {
         next_id()
     }
 
+    /// As the WithURL calls, from a server name, scheme and port, and a path.
+    fn sceHttpCreateConnection(tmpl: i32, server: *const u8, scheme: *const u8, port: u32, keep: i32) -> i32 {
+        crate::info!("sceHttpCreateConnection({}://{}:{port}) (network is offline)", cstr(scheme), cstr(server));
+        next_id()
+    }
+    fn sceHttpCreateRequest(conn: i32, method: i32, path: *const u8, len: u64) -> i32 {
+        crate::info!("sceHttpCreateRequest(method {method}, {}) (network is offline)", cstr(path));
+        next_id()
+    }
+
     // ---- Dialogs
     fn sceMsgDialogOpen(param: *const u8) -> i32 {
         if !param.is_null() {
@@ -389,6 +399,7 @@ fixed! {
     sceHttpGetStatusCode => HTTP_ERROR_NETWORK,
     sceHttpGetResponseContentLength => HTTP_ERROR_NETWORK,
     sceHttpReadData => HTTP_ERROR_NETWORK,
+    sceHttpGetAllResponseHeaders => HTTP_ERROR_NETWORK,
     sceSslInit => 1,
     sceSslTerm => 0,
     // Dialogs
@@ -483,6 +494,7 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libSceHttp", [
         sceHttpCreateEpoll, sceHttpWaitRequest, sceHttpCreateConnectionWithURL, sceHttpCreateRequestWithURL,
+        sceHttpCreateConnection, sceHttpCreateRequest, sceHttpGetAllResponseHeaders,
         sceHttpInit, sceHttpTerm, sceHttpCreateTemplate, sceHttpDeleteTemplate, sceHttpSetNonblock,
         sceHttpDestroyEpoll, sceHttpsEnableOption, sceHttpsDisableOption, sceHttpsSetSslCallback, sceHttpAddRequestHeader,
         sceHttpSetRequestContentLength, sceHttpSetConnectTimeOut, sceHttpSetEpoll, sceHttpUnsetEpoll,
