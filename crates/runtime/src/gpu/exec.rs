@@ -8094,6 +8094,24 @@ fn merge_pipe() -> Result<&'static MergePipe, String> {
 }
 
 /// Mirror mode's write-back kernel (`rdna::kernels::mirror_gather`).
+fn record_clamp(cmd: hal::CmdBuffer, pipe: &MergePipe, set: hal::DescSet, pc: &[u8]) {
+    hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+    hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, pipe.layout, set);
+    hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, pc);
+    hal::Cmd::raw(cmd).dispatch(1, 1, 1);
+}
+
+/// Clamps of indirect arguments recorded [in a batch's prologue, among its dispatches with one
+/// barrier, with two].
+static CLAMPED_HOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `DS_CLAMP_EARLY=0`: every clamp among the dispatches, between two barriers, as before
+/// 2026-12-17.
+fn clamp_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CLAMP_EARLY").ok().as_deref() != Some("0"))
+}
+
 fn clamp_pipe() -> Result<&'static MergePipe, String> {
     static PIPE: std::sync::OnceLock<Result<MergePipe, String>> = std::sync::OnceLock::new();
     PIPE.get_or_init(|| {
@@ -13230,6 +13248,8 @@ pub fn shader_profile() -> String {
         let f = FIX_STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
         let fed = FED.each_ref().map(|c| c.load(Ordering::Relaxed));
         s.push_str(&format!("    batches sent because the GPU had nothing left {}, one batch left {} (`DS_FEED_GPU`)\n", fed[0], fed[1]));
+        let c = CLAMPED_HOW.each_ref().map(|c| c.load(Ordering::Relaxed));
+        s.push_str(&format!("    indirect dispatch sizes clamped in a prologue {}, among dispatches with one barrier {}, with two {} (`DS_CLAMP_EARLY`)\n", c[0], c[1], c[2]));
         s.push_str(&format!("    image fixes whose batch went on (`DS_FIXES_OPEN`): {}; uses in another queue that waited for one {} ({:.1} ms), given up {}\n", f[0], f[1], f[2] as f64 / 1e3, f[3]));
         s.push_str(&format!("    batches by what ended them: {} (command-buffer ends left open: {})\n", list.join(", "), super::cp::CMDBUF_MERGED.load(Ordering::Relaxed)));
     }
@@ -13800,6 +13820,9 @@ pub struct Exec {
     /// Draw arguments checked on the GPU after the prologue's copies (`args_record`): the push
     /// constants of each `rdna::kernels::draw_args`.
     pre_args: Vec<[u32; rdna::kernels::ARGS_PC_WORDS as usize]>,
+    /// Clamps of indirect dispatch arguments its prologue makes (`clamp_indirect`): their
+    /// descriptors and constants.
+    pre_clamps: Vec<(hal::DescSet, Vec<u8>)>,
     /// Where those records are written (`ARGS_SLOTS` of them, used in turn) and its address.
     args_buf: Option<(hal::Buffer, u64)>,
     args_next: u64,
@@ -15527,6 +15550,7 @@ impl Exec {
                 mm_copy: Vec::new(),
                 pre_after: Vec::new(),
                 pre_args: Vec::new(),
+                pre_clamps: Vec::new(),
                 args_buf: None,
                 args_next: 0,
                 mm_cp: Vec::new(),
@@ -16129,7 +16153,7 @@ impl Exec {
         }
         let (cmd, fence) = (self.slots[i].cmd, self.slots[i].fence);
         let bq = self.slots[i].bq;
-        let pre_reads = !self.pre_args.is_empty();
+        let pre_reads = !self.pre_args.is_empty() || !self.pre_clamps.is_empty();
         let pre = self.end_pre();
         // (A compute batch's prologue on the compute queue, `tune xq_pre_c`.)
         let pre_on_c = pre.is_some() && self.slots[i].pre_on_c;
@@ -16404,6 +16428,7 @@ impl Exec {
         self.eager_action = None;
         self.pre_after.clear();
         self.pre_args.clear();
+        self.pre_clamps.clear();
         self.mm_cp.clear();
         self.res_mine.clear();
         self.stage_used = 0;
@@ -16784,20 +16809,28 @@ impl Exec {
             self.pre_copies.clear();
             self.pre_after.clear();
             self.pre_args.clear();
+            self.pre_clamps.clear();
             return None;
         }
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
         record_copies(pre, &mut self.pre_copies);
         // (Its trailing barrier marked for merged prologues when no copies
         // follow a middle barrier of its own.)
-        let mark = self.batch_lists && !seg_stamps() && self.pre_after.is_empty() && self.pre_args.is_empty();
+        let mark = self.batch_lists && !seg_stamps() && self.pre_after.is_empty() && self.pre_args.is_empty() && self.pre_clamps.is_empty();
         if !self.pre_after.is_empty() {
             global_barrier(pre);
             record_copies(pre, &mut self.pre_after);
         }
-        if !self.pre_args.is_empty() {
+        if !self.pre_args.is_empty() || !self.pre_clamps.is_empty() {
             // (Read where the copies before may have put them.)
             global_barrier(pre);
+        }
+        if let (false, Ok(pipe)) = (self.pre_clamps.is_empty(), clamp_pipe()) {
+            for (set, pc) in self.pre_clamps.drain(..) {
+                record_clamp(pre, pipe, set, &pc);
+            }
+        }
+        if !self.pre_args.is_empty() {
             if let Ok(pipe) = args_pipe() {
                 hal::Cmd::raw(pre).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
                 for w in &self.pre_args {
@@ -18112,7 +18145,10 @@ impl Exec {
     /// reads them then runs nothing instead of holding the queue until the device is lost.
     /// `local`: a workgroup's size when the arguments are in threads (USE_THREAD_DIMENSIONS).
     /// `limit`: where the program reads the size in threads (`Spec::partial`), if it does.
-    fn clamp_indirect(&mut self, buf: hal::Buffer, off: u64, cs: u64, local: Option<[u32; 3]>, limit: Option<(hal::Buffer, u64)>) -> Result<(hal::Buffer, u64), String> {
+    ///
+    /// In the batch's prologue when nothing in the batch writes the arguments: between the batch's
+    /// dispatches it takes two full barriers, some 190 times a frame in Galactic Racer.
+    fn clamp_indirect(&mut self, a: u64, buf: hal::Buffer, off: u64, cs: u64, local: Option<[u32; 3]>, limit: Option<(hal::Buffer, u64)>) -> Result<(hal::Buffer, u64), String> {
         if off % 4 != 0 {
             return Ok((buf, off));
         }
@@ -18144,23 +18180,32 @@ impl Exec {
         let (lbuf, loff) = limit.unwrap_or((dst, CLAMP_SLOTS as u64 * 16));
         let lbase = loff - loff % align;
         let set = self.alloc_set(pipe.set_layout)?;
-        let cmd = self.cmd();
-        // (Earlier work of this batch may write the arguments.)
-        global_barrier(cmd);
-        hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
-        self.dyncache.cs_pipeline = pipe.pipeline;
         let writes = [
             (0u32, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: buf, offset: base, range: (off - base) + 12 }),
             (1u32, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: dst, offset: 0, range: hal::WHOLE_SIZE }),
             (2u32, hal::DescKind::StorageBuffer, hal::BufferRange { buffer: lbuf, offset: lbase, range: (loff - lbase) + 12 }),
         ];
         hal::write_set(set, &writes, &[]);
-        hal::Cmd::raw(cmd).bind_set(hal::BindPoint::Compute, pipe.layout, set);
         let [lx, ly, lz] = local.unwrap_or([1, 1, 1]).map(|l| l.clamp(1, 0x7FF));
         let pc: Vec<u8> = [src, slot * 4, CLAMP_MAX_GROUPS, lx | ly << 11 | lz << 22, ((loff - lbase) / 4) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
-        hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc);
-        hal::Cmd::raw(cmd).dispatch(1, 1, 1);
-        global_barrier(cmd);
+        let r = [(a, 12u64)];
+        if clamp_early() && !self.held && !self.past_grow && !self.batch_c && !self.pending.overlaps_any(&r) && !self.written_since_barrier(a, 12) && !self.cpw_overlaps(a, 12) {
+            let _ = self.open_pre();
+            self.pre_clamps.push((set, pc));
+            CLAMPED_HOW[0].fetch_add(1, Ordering::Relaxed);
+        } else {
+            let cmd = self.cmd();
+            // (Work since the last barrier may write the arguments.)
+            if !clamp_early() || self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12) {
+                global_barrier(cmd);
+                CLAMPED_HOW[2].fetch_add(1, Ordering::Relaxed);
+            } else {
+                CLAMPED_HOW[1].fetch_add(1, Ordering::Relaxed);
+            }
+            record_clamp(cmd, pipe, set, &pc);
+            self.dyncache.cs_pipeline = pipe.pipeline;
+            global_barrier(cmd);
+        }
         CLAMPED[0].fetch_add(1, Ordering::Relaxed);
         Ok((dst, slot as u64 * 16))
     }
@@ -25181,7 +25226,7 @@ impl Exec {
                     }
                     // (A partial program's data holds the size the kernel writes there.)
                     let limit = p.tr.spec.partial.then(|| (ring, at + 4 * rdna::translate::thread_limit_offset(&p.tr.plan) as u64));
-                    Some(self.clamp_indirect(buffer, off, p.addr, threads, limit)?)
+                    Some(self.clamp_indirect(a, buffer, off, p.addr, threads, limit)?)
                 } else {
                     Some((buffer, off))
                 }
