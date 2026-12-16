@@ -373,6 +373,52 @@ fn append_of_several_waves(wave64: bool) -> Case {
     Case { name: format!("append of several waves, wave{lanes}"), wave64, waves: 4, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
+/// One wave started with 11 of its lanes off, as by a dispatch sized in threads that ends inside its
+/// workgroup: they store nothing, the masks, counts and ranks of EXEC are without them, they add
+/// nothing in LDS and a backward permute reads 0 from them. The size in threads is beside the case.
+/// (An engine's update of its ray-tracing boxes is dispatched so.)
+/// Slots: EXEC's count; the lane's rank; the sum of the lanes' inputs, made in LDS; lane ^ 1's input.
+fn started_in_part(wave64: bool) -> (Case, u32) {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let size = lanes - 11;
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.sop1(&mask_op("s_mov", wave64), 8, Code(crate::OP_EXEC_LO));
+    a.sop1(if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" }, 14, S(8));
+    a.vop1("v_mov_b32", 3, S(14));
+    store(&mut a, 3, 0, lanes);
+    rank(&mut a, 5, 8, wave64);
+    store(&mut a, 5, 1, lanes);
+    a.vop1("v_mov_b32", 7, I(0));
+    a.ds("ds_write_b32", 0, 7, 7, 0, 0);
+    a.ds("ds_add_u32", 0, 7, 2, 0, 0);
+    a.ds("ds_read_b32", 6, 7, 0, 0, 0);
+    a.sopp("s_waitcnt", 0);
+    store(&mut a, 6, 2, lanes);
+    a.vop2("v_xor_b32", 8, I(1), 0);
+    a.vop2("v_lshlrev_b32", 8, I(2), 8);
+    a.ds("ds_bpermute_b32", 9, 8, 2, 0, 0);
+    a.sopp("s_waitcnt", 0);
+    store(&mut a, 9, 3, lanes);
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| 1000 + l * l).collect();
+    let sum = input[..size as usize].iter().sum();
+    let mut expect = unwritten(4, lanes);
+    for l in 0..size {
+        let other = if l ^ 1 < size { input[(l ^ 1) as usize] } else { 0 };
+        for (slot, v) in [size, l, sum, other].into_iter().enumerate() {
+            expect[slot * lanes as usize + l as usize] = v;
+        }
+    }
+    let name = format!("a wave started in part, wave{lanes}");
+    (Case { name, wave64, waves: 1, lds: 512, code: a.words(), input, expect, slots: vec![] }, size)
+}
+
+/// The cases dispatched with a size in threads, and that size.
+pub(super) fn sized() -> Vec<(Case, u32)> {
+    vec![started_in_part(false), started_in_part(true)]
+}
+
 /// Every lane of four waves stores runs of 1 to 4 dwords, a byte and a short at its own place, 29
 /// dwords from its neighbour's: over several pages, across the ends of pages and of groups of 32
 /// dwords. Whoever tracks what a program wrote must miss none of it, and the dwords between stay

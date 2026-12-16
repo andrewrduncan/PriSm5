@@ -101,6 +101,12 @@ pub fn cases() -> Vec<Case> {
     v
 }
 
+/// Cases for a dispatch sized in threads that ends inside its workgroup, with that size (the GPU
+/// only: the interpreter starts whole workgroups).
+pub fn sized_cases() -> Vec<(Case, u32)> {
+    cases::sized()
+}
+
 /// The interpreter's run of `case`: the output buffer.
 pub fn run_emu(case: &Case) -> Result<Vec<u32>, String> {
     struct Mem {
@@ -255,11 +261,13 @@ mod tests {
     #[test]
     fn cases_translate() {
         let mut failures = Vec::new();
-        for c in super::cases() {
+        let whole = super::cases().into_iter().map(|c| (c, false));
+        for (c, partial) in whole.chain(super::sized_cases().into_iter().map(|(c, _)| (c, true))) {
             let code = crate::decode_program(&c.code).unwrap();
             let plan = crate::analysis::analyze(&code, 8, 0);
             let mut spec = crate::translate::tests::cs_spec([c.threads(), 1, 1]);
             spec.wave_sg64 = true;
+            spec.partial = partial;
             spec.user_sgprs = 8;
             spec.wave64 = c.wave64;
             spec.cs_rsrc2 = c.rsrc2();
@@ -272,6 +280,10 @@ mod tests {
                     let apart = code.iter().all(|i| matches!(i.enc, Mubuf | Sopp | Vop1 | Vop2));
                     if c.waves > 1 && !out.sg_waves && !apart {
                         failures.push(format!("{}: waves without whole masks: {:?}", c.name, out.warnings));
+                    }
+                    // (Its LDS in order without workgroup barriers: the wave is one subgroup.)
+                    if partial && !out.sg_waves {
+                        failures.push(format!("{}: a started-in-part wave not as a subgroup: {:?}", c.name, out.warnings));
                     }
                     if let Err(e) = crate::translate::tests::spirv_val(&out.spirv) {
                         failures.push(format!("{}: spirv-val: {e}", c.name));

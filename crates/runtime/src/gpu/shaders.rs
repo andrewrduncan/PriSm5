@@ -2515,11 +2515,11 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
     apply_modes(&mut spec, code_hash);
     if thread_sized(addr) {
         // (Lanes off from the start: not the modes that take a subgroup's lanes as all on, nor
-        // batches, whose later commands' data is copied without the size.)
+        // batches, whose later commands' data is copied without the size. Waves that are
+        // subgroups (`Spec::wave_sg64`) stay: there EXEC starts as a ballot of the lanes inside.)
         spec.partial = true;
         spec.sg_waves = false;
         spec.sg_appends = false;
-        spec.wave_sg64 = false;
         spec.batched = false;
         spec.addresses = false;
     }

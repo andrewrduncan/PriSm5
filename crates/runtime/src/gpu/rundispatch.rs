@@ -100,6 +100,8 @@ pub struct Dispatch {
     pub rsrc2: u32,
     pub threads: [u32; 3],
     pub groups: [u32; 3],
+    /// The size in threads instead (`USE_THREAD_DIMENSIONS`): the last workgroup may be partial.
+    pub sized: Option<[u32; 3]>,
     /// LDS bytes.
     pub lds: u32,
     pub code_orig: u64,
@@ -139,7 +141,7 @@ impl Dispatch {
             let bytes: Vec<u8> = r.take(len.div_ceil(4))?.iter().flat_map(|w| w.to_le_bytes()).take(len).collect();
             buffers.push((orig, bytes));
         }
-        Ok(Dispatch { wave64, rsrc1, rsrc2, threads, groups, lds, code_orig, code, user, buffers })
+        Ok(Dispatch { wave64, rsrc1, rsrc2, threads, groups, sized: None, lds, code_orig, code, user, buffers })
     }
 
     /// Runs the dispatch on the GPU; the buffers' contents after it.
@@ -177,8 +179,8 @@ impl Dispatch {
         if !user.is_empty() {
             ok &= set(USER_DATA_0, &user) != 0;
         }
-        let modifier = if self.wave64 { 0 } else { 0x8000 };
-        let g = self.groups.map(|n| n.max(1));
+        let modifier = if self.wave64 { 0 } else { 0x8000 } | if self.sized.is_some() { 1 << 5 } else { 0 };
+        let g = self.sized.unwrap_or(self.groups).map(|n| n.max(1));
         ok &= unsafe { agc_cmd::sceAgcCbDispatch(cbp, g[0], g[1], g[2], modifier) } != 0;
         // End of pipe (BOTTOM_OF_PIPE_TS), 32-bit data, no interrupt.
         ok &= unsafe { agc_cmd::sceAgcCbReleaseMem(cbp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } != 0;
@@ -225,14 +227,16 @@ fn one(req: &[u32]) -> Result<Vec<u32>, String> {
 pub fn conformance() -> i32 {
     use rdna::conformance as c;
     let mut failed = 0;
-    let cases = c::cases();
-    for case in &cases {
+    let whole = c::cases().into_iter().map(|c| (c, None));
+    let cases: Vec<_> = whole.chain(c::sized_cases().into_iter().map(|(c, n)| (c, Some([n, 1, 1])))).collect();
+    for (case, sized) in &cases {
         let d = Dispatch {
             wave64: case.wave64,
             rsrc1: RSRC1_TITLE,
             rsrc2: case.rsrc2(),
             threads: [case.threads(), 1, 1],
             groups: [1, 1, 1],
+            sized: *sized,
             lds: case.lds,
             code_orig: 0,
             code: case.code.clone(),
