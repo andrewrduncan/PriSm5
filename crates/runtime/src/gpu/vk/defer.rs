@@ -757,6 +757,17 @@ fn narrow_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NARROW_BARRIERS").ok().as_deref() != Some("0"))
 }
 
+/// Measurement only (`DS_KEEP_L2=1`, off by default): barriers after nothing but dispatches order
+/// them and refresh the shaders' own caches, and leave out that their writes are made available.
+/// RADV then keeps the GPU's L2, which it otherwise writes back and invalidates at each one.
+/// Vulkan does not allow reading those writes after such a barrier; it holds where every reader
+/// goes through L2 (RDNA2 to RDNA3.5 with RADV, not RDNA4's command processor), so this tells
+/// what the invalidation costs and no more.
+fn keep_l2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_KEEP_L2").ok().as_deref() == Some("1"))
+}
+
 /// Full barriers replayed, and stretches of nothing but dispatches between two of them
 /// (`narrow_barriers`).
 static NARROWED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -808,6 +819,7 @@ fn narrow_barriers(l: &mut List, cuts: &[(u32, u32, bool)]) {
     // (A barrier merged with one for the CPU keeps that part.)
     let host_stage = vk::PipelineStageFlags::HOST;
     let host_access = vk::AccessFlags::HOST_READ | vk::AccessFlags::HOST_WRITE;
+    let written = if keep_l2() { vk::AccessFlags::empty() } else { vk::AccessFlags::SHADER_WRITE };
     let (mut full, mut narrowed) = (0, 0);
     let mut last: Option<usize> = None;
     let mut only_compute = false;
@@ -833,7 +845,7 @@ fn narrow_barriers(l: &mut List, cuts: &[(u32, u32, bool)]) {
                         *src = (*src & host_stage) | STAGES;
                         let m = *m;
                         let x = &mut l.items::<vk::MemoryBarrier<'static>>(m)[0];
-                        x.src_access_mask = (x.src_access_mask & host_access) | vk::AccessFlags::SHADER_WRITE;
+                        x.src_access_mask = (x.src_access_mask & host_access) | written;
                     }
                 }
                 last = Some(k);
