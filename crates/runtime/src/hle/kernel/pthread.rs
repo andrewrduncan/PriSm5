@@ -223,6 +223,9 @@ sysv! {
     fn scePthreadAttrSetstack(attr: *mut u64, addr: u64, size: u64) -> i32 {
         match attr_ref(attr) { Some(a) if addr != 0 && size != 0 => { a.stack_addr = addr; a.stack_size = size; 0 } _ => sce(EINVAL) }
     }
+    fn scePthreadAttrGetstackaddr(attr: *mut u64, addr: *mut u64) -> i32 {
+        match attr_ref(attr) { Some(a) if !addr.is_null() => { *addr = a.stack_addr; 0 } _ => sce(EINVAL) }
+    }
     fn scePthreadAttrGetstack(attr: *mut u64, addr: *mut u64, size: *mut u64) -> i32 {
         match attr_ref(attr) { Some(a) if !addr.is_null() && !size.is_null() => { *addr = a.stack_addr; *size = a.stack_size; 0 } _ => sce(EINVAL) }
     }
@@ -376,6 +379,12 @@ sysv! {
         t.priority.store(*param, Ordering::Relaxed);
         0
     }
+    fn scePthreadGetschedparam(t: u64, policy: *mut i32, param: *mut i32) -> i32 {
+        let Some(t) = target(t) else { return sce(ESRCH) };
+        if !policy.is_null() { *policy = 2; } // as pthread_getschedparam
+        if !param.is_null() { *param = t.priority.load(Ordering::Relaxed); }
+        0
+    }
     fn pthread_setprio(t: u64, prio: i32) -> i32 {
         let Some(t) = target(t) else { return ESRCH };
         t.priority.store(prio, Ordering::Relaxed);
@@ -430,14 +439,14 @@ sysv! {
 pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
         scePthreadAttrInit, scePthreadAttrDestroy, scePthreadAttrSetstacksize, scePthreadAttrGetstacksize,
-        scePthreadAttrSetstackaddr, scePthreadAttrSetstack, scePthreadAttrGetstack, scePthreadAttrSetdetachstate, scePthreadAttrGetdetachstate,
+        scePthreadAttrSetstackaddr, scePthreadAttrSetstack, scePthreadAttrGetstack, scePthreadAttrGetstackaddr, scePthreadAttrSetdetachstate, scePthreadAttrGetdetachstate,
         scePthreadAttrSetschedpolicy, scePthreadAttrGetschedpolicy, scePthreadAttrSetschedparam,
         scePthreadAttrGetschedparam, scePthreadAttrSetinheritsched, scePthreadAttrSetaffinity,
         scePthreadAttrGetaffinity, scePthreadAttrSetguardsize, scePthreadAttrGet, scePthreadCreate,
         scePthreadSelf, scePthreadEqual, scePthreadYield, scePthreadExit, scePthreadJoin, scePthreadDetach,
         scePthreadRename, scePthreadGetname, scePthreadGetprio, scePthreadSetprio, scePthreadGetaffinity,
         scePthreadSetaffinity, scePthreadGetthreadid, scePthreadOnce, scePthreadKeyCreate, scePthreadKeyDelete,
-        scePthreadGetspecific, scePthreadSetspecific, scePthreadSetschedparam,
+        scePthreadGetspecific, scePthreadSetspecific, scePthreadSetschedparam, scePthreadGetschedparam,
     ]);
     reg!(r, "libScePosix", [
         pthread_setschedparam, pthread_getschedparam, pthread_setprio, pthread_rename_np,
