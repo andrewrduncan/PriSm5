@@ -2252,6 +2252,22 @@ fn link_missing_vertex_outputs() {
     }
 }
 
+/// A binding number listed twice: two stages' resources would read one descriptor.
+fn shared_binding(bindings: &[hal::BindingDesc]) -> Option<u32> {
+    let mut n: Vec<u32> = bindings.iter().map(|b| b.binding).collect();
+    n.sort_unstable();
+    n.windows(2).find(|w| w[0] == w[1]).map(|w| w[0])
+}
+
+#[cfg(test)]
+#[test]
+fn stages_share_no_binding() {
+    let stage = |base: u32, n: u32, stages| (base..base + n).map(move |binding| hal::BindingDesc { binding, kind: hal::DescKind::StorageBuffer, count: 1, stages });
+    let pair = |base| stage(0, 36, hal::ShaderStages::VERTEX).chain(stage(base, 8, hal::ShaderStages::FRAGMENT)).collect::<Vec<_>>();
+    assert_eq!(shared_binding(&pair(32)), Some(32));
+    assert_eq!(shared_binding(&pair(super::super::shaders::PS_BINDING_BASE)), None);
+}
+
 fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool) -> Result<Pipe, String> {
     let c = hal::caps();
     let batch = if vs.0.out.batched { 1u32 << rdna::translate::BATCH_VARYING } else { 0 };
@@ -2296,6 +2312,9 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     for (tr, st) in [(Some(vs.0), geo_stage), (ps.map(|p| p.0), hal::ShaderStages::FRAGMENT)] {
         let Some(tr) = tr else { continue };
         bindings.extend(super::descriptor_bindings(&tr.out).map(|b| hal::BindingDesc { binding: b.binding, kind: descriptor_type(b.kind), count: super::binding_count(b.kind), stages: st }));
+    }
+    if let Some(n) = shared_binding(&bindings) {
+        return Err(format!("vs {:#x} and ps {:#x} both use binding {n}", vs.1, ps.map_or(0, |p| p.1)));
     }
     // (The SGPR data offsets of both stages, 8 bytes, when either reads them: the push constant range passed to the backend.)
     let pc = [hal::PushRange { stages: hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT, offset: 0, size: 8 }];

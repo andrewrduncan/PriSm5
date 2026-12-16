@@ -3324,8 +3324,11 @@ pub(crate) fn dump_for(addr: u64) -> Option<(u32, [u32; 3])> {
     })
 }
 
-/// Binding numbers of the pixel stage start here (vertex stage from 0).
-pub const PS_BINDING_BASE: u32 = 32;
+/// Binding numbers of the pixel stage start here (vertex stage from 0). Both stages share one
+/// set, a binding per resource: the base lies above what a vertex stage needs (32 until
+/// 2026-12-16: one with 34 buffers and images read the pixel stage's texture descriptors as
+/// its own buffers', and the device was lost). `exec::draw::shared_binding` checks each pair.
+pub const PS_BINDING_BASE: u32 = 128;
 
 /// NGG primitive shader: program in the ES registers, resources and user
 /// data in the GS ones (gfx10.3 register database).
