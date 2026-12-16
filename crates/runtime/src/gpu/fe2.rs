@@ -102,6 +102,14 @@ const HOT_PAGES: u64 = 16;
 /// other queries in flight, to make).
 const TAKE_GAP: u64 = 256;
 
+/// `TAKE_GAP` for `mirror_pages`, whose checks go over gigabytes in pieces of 256 KiB: some 370
+/// takes a frame in Galactic Racer, 16 us each with what surrounds the query, while the query
+/// itself walks 1 MiB in under 1 us. `DS_MIRROR_TAKE_GAP`: other pages (256: as for the others).
+fn mirror_gap() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_MIRROR_TAKE_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(2048u64).clamp(1, 1 << 16))
+}
+
 // The host's armed-page words cover the same 64 pages as ours.
 const _: () = assert!((MIRROR_BASE - crate::mem::GUEST_BASE) % (64 * PAGE) == 0);
 
@@ -3053,6 +3061,7 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
         }
         (armed | ours, 0)
     };
+    let gap = mirror_gap() * PAGE;
     // The runs of `chunks` to check now.
     let due = |chunks: &[u64]| -> Vec<(u64, u64)> {
         let mut runs: Vec<(u64, u64)> = Vec::new();
@@ -3071,7 +3080,7 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
                     r &= !((u64::MAX >> (64 - n)) << b);
                     let (x, y) = (a + b * PAGE, a + (b + n) * PAGE);
                     match runs.last_mut() {
-                        Some(l) if l.1 + TAKE_GAP * PAGE >= x => l.1 = y,
+                        Some(l) if l.1 + gap >= x => l.1 = y,
                         _ => runs.push((x, y)),
                     }
                 }
