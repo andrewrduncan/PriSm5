@@ -22221,10 +22221,17 @@ impl Exec {
                         }
                         // (A 64-bit atomic's image: an R64 view of its 8-byte texels.)
                         let wide = storage && b.kind_resource().is_some_and(|i| i < 64 && found.tr.atomic64_res & (1 << i) != 0);
+                        // (A float image's 32-bit atomics: an R32_UINT view of its 4-byte texels,
+                        // `rdna::translate::image_atomic_float_res`.)
+                        let raw32 = storage
+                            && b.kind_resource().is_some_and(|i| i < 64 && found.tr.atomic_float_res & (1 << i) != 0)
+                            && super::images::vk_format(t.format).is_some_and(|f| super::images::texel_bytes(f) == 4);
                         let (view, image) = if wide {
                             let sint = matches!(b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)), Some(rdna::translate::ResSpec::Image { class: rdna::translate::NumClass::Sint, .. }));
                             let f = if sint { hal::Format::R64_SINT } else { hal::Format::R64_UINT };
                             im.view_as_format(t, storage, frame, want, Some(f))?
+                        } else if raw32 {
+                            im.view_as_format(t, storage, frame, want, Some(hal::Format::R32_UINT))?
                         } else {
                             im.view_as(t, storage, frame, want)?
                         };

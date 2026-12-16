@@ -1045,6 +1045,21 @@ pub fn image_atomic64_res(code: &[Inst], plan: &Plan) -> u64 {
     code.iter().filter(|i| is_image_atomic64(i)).filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri)).filter(|&ri| ri < 64).fold(0, |m, ri| m | 1 << ri)
 }
 
+/// Image resources (bit n: resource n) of float images that 32-bit image atomics use: declared
+/// R32 unsigned and bound through an R32_UINT view of their texels (the runtime's
+/// `view_as_format`). The hardware's image atomics act on the texel's 32 bits: the integer
+/// ones (add, min, cmpswap...) on its bits, fmin / fmax / fcmpswap on them as a float, whatever
+/// the T#'s number format. A Vulkan float image takes no integer atomics and its float ones
+/// need device extensions (add, min / max): through an integer view they are integer atomics,
+/// the float ones compare-exchange loops (`atomic_emulated`).
+pub fn image_atomic_float_res(code: &[Inst], plan: &Plan, spec: &Spec) -> u64 {
+    code.iter()
+        .filter(|i| i.name().is_some_and(|n| n.starts_with("image_atomic_")) && !(image_int64_atomics() && is_image_atomic64(i)))
+        .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
+        .filter(|&ri| ri < 64 && matches!(spec.resources.get(ri), Some(ResSpec::Image { class: NumClass::Float, .. })))
+        .fold(0, |m, ri| m | 1 << ri)
+}
+
 pub const LOOP_LIMIT: u32 = 1 << 16;
 /// The limit translations use: LOOP_LIMIT unless set (`set_loop_limit`;
 /// diagnosis of device losses, `DS_LOOP_LIMIT`: a lower limit names a
@@ -4030,6 +4045,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         .collect();
     // Images with 64-bit atomics: declared R64 (`image_int64_atomics`).
     let atomic64 = image_atomic64_res(code, plan);
+    let atomic_float = image_atomic_float_res(code, plan, spec);
     // Images with atomics: declared R32 (a texel pointer needs a 32-bit format).
     let atomic_res: BTreeSet<usize> = code
         .iter()
@@ -4078,6 +4094,8 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
             }
             (ResKind::Image, Some(ResSpec::Image { dim, class, depth })) => {
                 let (dim, class, depth) = (*dim, *class, *depth);
+                // (A float image with 32-bit atomics: its raw bits, `image_atomic_float_res`.)
+                let class = if class == NumClass::Float && r.written && i < 64 && atomic_float & (1 << i) != 0 { NumClass::Uint } else { class };
                 let wide = i < 64 && atomic64 & (1 << i) != 0 && class != NumClass::Float;
                 let sampled_ty = match class {
                     _ if wide => {
@@ -8685,6 +8703,45 @@ pub(crate) mod tests {
         }
         assert_eq!(ops.iter().filter(|&&x| x == rspirv::spirv::Op::ImageTexelPointer as u32).count(), 3);
         gaps_dump("image_atomics.spv", &o);
+    }
+
+    /// 32-bit atomics on a float image (fmax, add on its bits, fmin, cmpswap) with a load and a
+    /// store of it: the image declared R32 unsigned (`image_atomic_float_res`, bound through an
+    /// R32_UINT view), no warnings, valid SPIR-V; the same program on an unsigned image keeps
+    /// its declaration and an image without atomics is not named.
+    #[test]
+    fn float_image_atomics_on_raw_bits() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mimg = |o: u32, dmask: u32| [(0x3C << 26) | (o << 18) | (1 << 13) | (dmask << 8) | (1 << 3), 4 << 8];
+        let mut words = Vec::new();
+        words.extend(mimg(op(MIMG, "image_atomic_fmax"), 1));
+        words.extend(mimg(op(MIMG, "image_atomic_add"), 1));
+        words.extend(mimg(op(MIMG, "image_atomic_fmin"), 1));
+        words.extend(mimg(op(MIMG, "image_atomic_cmpswap"), 3));
+        words.extend(mimg(op(MIMG, "image_load"), 1));
+        words.extend(mimg(op(MIMG, "image_store"), 1));
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[0].name(), Some("image_atomic_fmax"));
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }).collect();
+        assert_eq!(image_atomic_float_res(&code, &plan, &spec), 1);
+        let o = translate(&code, &plan, &spec).unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        spirv_val(&o.spirv).unwrap();
+        let m = rspirv::dr::load_words(&o.spirv).unwrap();
+        let formats: Vec<_> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::TypeImage).map(|i| i.operands[6].clone()).collect();
+        assert_eq!(formats, [rspirv::dr::Operand::ImageFormat(spirv::ImageFormat::R32ui)]);
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }).collect();
+        assert_eq!(image_atomic_float_res(&code, &plan, &spec), 0);
+        let k = words.len() - 5;
+        let code2 = crate::decode_program(&words[k..]).unwrap();
+        let plan2 = crate::analysis::analyze(&code2, 8, 0);
+        spec.resources = plan2.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }).collect();
+        assert_eq!(image_atomic_float_res(&code2, &plan2, &spec), 0);
     }
 
     /// A work item stored, s_waitcnt_vscnt, the atomic that publishes it: a device memory barrier
