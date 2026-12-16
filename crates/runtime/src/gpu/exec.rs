@@ -7780,6 +7780,39 @@ fn begin_stats_line() -> String {
 /// behind (performed now), (unused), memory the GPU cannot write here
 /// (video-memory home, not importable, too large)].
 pub static GPU_CP_REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Images whose reload or fast clear is recorded in a batch not submitted yet, with the owning
+/// executor's submit request: it goes on recording (a batch ended at each cost the GPU a drain,
+/// some twelve a frame), and another executor about to use one asks for the batch and waits until
+/// it is queued (`Exec::await_fixes`).
+static OPEN_FIXES: Mutex<Vec<(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = Mutex::new(Vec::new());
+/// `OPEN_FIXES`' length, read without its lock.
+static OPEN_FIXES_N: AtomicU64 = AtomicU64::new(0);
+/// Signalled when some of them are queued.
+static OPEN_FIXES_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+/// [Fixes whose batch went on, uses by another executor that waited, microseconds they waited,
+/// waits given up].
+static FIX_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// How long a use waits for the batch at most. (Its owner submits at its next packet, or before
+/// it blocks.)
+const FIX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// `DS_FIXES_OPEN=0`: a batch ends at each reload and fast clear, as before 2026-12-17.
+fn fixes_open() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FIXES_OPEN").ok().as_deref() != Some("0"))
+}
+
+/// Whether `fixes` holds one of `keys` of another executor than the one whose request is `mine`;
+/// that executor is asked to submit.
+fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)], keys: &[super::images::ImageKey], mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+    let mut found = false;
+    for (_, owner) in fixes.iter().filter(|(k, o)| !std::sync::Arc::ptr_eq(o, mine) && keys.contains(k)) {
+        owner.store(true, Ordering::SeqCst);
+        found = true;
+    }
+    found
+}
+
 /// Labels written GPU-side in batches not yet submitted (address & !7 ->
 /// the owning queue's submit request): a command processor about to block on
 /// one asks the owner to submit, which registers its promise.
@@ -8941,6 +8974,29 @@ impl RangeLog {
     fn stats_text(&self) -> String {
         let v: Vec<u64> = self.stats.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         format!("{} lookups ({} with nothing unfinished, {} with no bucket overlapping, {} under the lock, {} of them finding a batch)", v[0], v[1], v[2], v[3], v[4])
+    }
+}
+
+#[cfg(test)]
+mod open_fixes_tests {
+    use super::*;
+    use crate::gpu::images::ImageKey;
+
+    #[test]
+    fn only_the_owner_of_a_used_image_is_asked() {
+        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let [a, b, c] = [(); 3].map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let fixes = vec![(key(0x1000), a.clone()), (key(0x2000), b.clone())];
+        let asked = || [&a, &b, &c].map(|x| x.swap(false, Ordering::SeqCst));
+        // Its own fixes come before its use in its own batch.
+        assert!(!ask_for_fixes(&fixes, &[key(0x1000)], &a));
+        assert_eq!(asked(), [false, false, false]);
+        // Another's: that one is asked, not the owner of an image left alone.
+        assert!(ask_for_fixes(&fixes, &[key(0x1000), key(0x3000)], &c));
+        assert_eq!(asked(), [true, false, false]);
+        assert!(ask_for_fixes(&fixes, &[key(0x1000), key(0x2000)], &a));
+        assert_eq!(asked(), [false, true, false]);
+        assert!(!ask_for_fixes(&fixes, &[key(0x3000)], &c));
     }
 }
 
@@ -13139,6 +13195,8 @@ pub fn shader_profile() -> String {
         let mut v: Vec<(&(String, &'static str), &u64)> = w.iter().collect();
         v.sort_by(|a, b| b.1.cmp(a.1));
         let list: Vec<String> = v.iter().map(|((q, why), n)| format!("{q} {why} {n}")).collect();
+        let f = FIX_STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        s.push_str(&format!("    image fixes whose batch went on (`DS_FIXES_OPEN`): {}; uses in another queue that waited for one {} ({:.1} ms), given up {}\n", f[0], f[1], f[2] as f64 / 1e3, f[3]));
         s.push_str(&format!("    batches by what ended them: {} (command-buffer ends left open: {})\n", list.join(", "), super::cp::CMDBUF_MERGED.load(Ordering::Relaxed)));
     }
     if let Some(st) = STARVED.lock().as_ref() {
@@ -13292,6 +13350,8 @@ pub struct Exec {
     pending_promises: Vec<(u64, u64, u8)>,
     /// Set by a command processor waiting for one of those labels.
     submit_request: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The batch being recorded holds image fixes other executors may ask for (`OPEN_FIXES`).
+    fixes_here: bool,
     /// Guest ranges written by the batch being recorded, and in write order
     /// for the self-checks (`verify`, only when enabled).
     pending: super::ranges::Ranges,
@@ -15270,6 +15330,7 @@ impl Exec {
                 begun_cycles: 0,
                 pending_promises: Vec::new(),
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fixes_here: false,
                 pending: Default::default(),
                 pending_log: Vec::new(),
                 actions: Vec::new(),
@@ -16240,6 +16301,7 @@ impl Exec {
             m.retain(|_, f| !std::sync::Arc::ptr_eq(f, &self.submit_request));
         }
         self.submit_request.store(false, Ordering::SeqCst);
+        self.fixes_queued();
         st.mark(7);
         // Shared copies made by batches submitted before this one precede
         // its writes on the GPU (see `precache`).
@@ -16275,6 +16337,7 @@ impl Exec {
     /// so the work may lack its inputs). The slot stays free.
     fn discard(&mut self) {
         self.label_close();
+        self.fixes_queued();
         if self.closed.is_empty() {
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
@@ -18663,12 +18726,92 @@ impl Exec {
         Ok(true)
     }
 
+    /// The images `keys` were fixed (reloaded, cleared) in the batch being recorded. It goes on, or
+    /// ends with `why` where it cannot be asked for. Called before they stop counting as pending,
+    /// so that no other executor takes them for fixed in between.
+    fn fixed_here(&mut self, keys: impl Iterator<Item = super::images::ImageKey>, why: &'static str) {
+        if !fixes_open() || self.held || self.deferred {
+            self.submit_for(why);
+            return;
+        }
+        let mut g = OPEN_FIXES.lock();
+        g.extend(keys.map(|k| (k, self.submit_request.clone())));
+        OPEN_FIXES_N.store(g.len() as u64, Ordering::SeqCst);
+        FIX_STATS[0].fetch_add(1, Ordering::Relaxed);
+        self.fixes_here = true;
+    }
+
+    /// Whether the batch being recorded holds fixes other executors may ask for.
+    pub fn fixes_recorded(&self) -> bool {
+        self.fixes_here
+    }
+
+    /// The batch with this executor's fixes is queued (or dropped).
+    fn fixes_queued(&mut self) {
+        if !std::mem::take(&mut self.fixes_here) {
+            return;
+        }
+        let mut g = OPEN_FIXES.lock();
+        g.retain(|(_, o)| !std::sync::Arc::ptr_eq(o, &self.submit_request));
+        OPEN_FIXES_N.store(g.len() as u64, Ordering::SeqCst);
+        drop(g);
+        OPEN_FIXES_CV.notify_all();
+    }
+
+    /// Whether another executor fixed one of the images `keys` in a batch not queued yet; it is
+    /// asked for that batch.
+    fn fixes_elsewhere(&self, keys: &[super::images::ImageKey]) -> bool {
+        OPEN_FIXES_N.load(Ordering::SeqCst) != 0 && ask_for_fixes(&OPEN_FIXES.lock(), keys, &self.submit_request)
+    }
+
+    /// Before a use of the images `keys`: those another executor fixed in a batch it still records
+    /// are waited for until that batch is queued (what is submitted here then follows it).
+    fn await_fixes(&mut self, keys: &[super::images::ImageKey]) {
+        if OPEN_FIXES_N.load(Ordering::SeqCst) == 0 || keys.is_empty() {
+            return;
+        }
+        let mut g = OPEN_FIXES.lock();
+        if !ask_for_fixes(&g, keys, &self.submit_request) {
+            return;
+        }
+        if self.fixes_here {
+            // (The other one may wait for this one's: not both with a batch open.)
+            drop(g);
+            self.submit_for("image fixes");
+            g = OPEN_FIXES.lock();
+        }
+        let t = std::time::Instant::now();
+        while ask_for_fixes(&g, keys, &self.submit_request) {
+            if super::shutting_down() || DEVICE_LOST.load(Ordering::Relaxed) {
+                break;
+            }
+            if t.elapsed() > FIX_WAIT {
+                if FIX_STATS[3].fetch_add(1, Ordering::Relaxed) < 20 {
+                    crate::warn!("gpu[{}]: an image fixed in another queue's open batch used after {} ms without that batch", self.name, FIX_WAIT.as_millis());
+                }
+                break;
+            }
+            OPEN_FIXES_CV.wait_for(&mut g, std::time::Duration::from_millis(1));
+        }
+        drop(g);
+        FIX_STATS[1].fetch_add(1, Ordering::Relaxed);
+        FIX_STATS[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+
     /// Performs the fast clears pending for `keys` before they are used: the
     /// title clears DCC and HTILE surfaces by writing only their metadata
     /// (e.g. zero-filling a HUD layer's DCC each frame); images here are
     /// never compressed, so the metadata is read back and the image cleared.
     /// Runs before a draw or dispatch reserves its slot (it flushes).
     pub(crate) fn resolve_fast_clears(&mut self, keys: &[super::images::ImageKey]) {
+        // Before, for what is done here to follow another executor's fixes of them; after, as one
+        // noted since no longer shows as pending.
+        self.await_fixes(keys);
+        self.resolve_pending_clears(keys);
+        self.await_fixes(keys);
+    }
+
+    fn resolve_pending_clears(&mut self, keys: &[super::images::ImageKey]) {
         // (Diagnosis, `DS_TRACE_CLEARS`: which path resolves; the draw's and the dispatch's set it.)
         if self.held && !keys.is_empty() {
             // Clears of the work before the stretch are not its to take; its
@@ -18853,7 +18996,7 @@ impl Exec {
         }
         self.barrier();
         // (As for `reload_on_gpu`: what another queue submits once they are not pending follows.)
-        self.submit_for("fast clear decided on the GPU");
+        self.fixed_here(list.iter().map(|g| g.key), "fast clear decided on the GPU");
         super::images::with(|im| im.gated_done(&list));
         true
     }
@@ -19202,7 +19345,7 @@ impl Exec {
         // what it submits then must follow this reload.
         match super::tune::image_reload_gpu() {
             2 => self.flush_for("image reload"),
-            _ => self.submit_for("image reload"),
+            _ => self.fixed_here(keys.iter().copied(), "image reload"),
         }
         super::images::with(|im| im.reloaded_on_gpu(keys));
         true
@@ -19229,6 +19372,12 @@ impl Exec {
     /// writers have completed. Runs before a draw or dispatch reserves its
     /// slot (it flushes).
     pub(crate) fn resolve_overwrites(&mut self, keys: &[super::images::ImageKey]) {
+        self.await_fixes(keys);
+        self.resolve_pending_overwrites(keys);
+        self.await_fixes(keys);
+    }
+
+    fn resolve_pending_overwrites(&mut self, keys: &[super::images::ImageKey]) {
         if self.held && keys.iter().any(|k| self.held_over.contains(k)) {
             self.stop("overwritten image (its own)");
             return;
@@ -20739,7 +20888,8 @@ impl Exec {
     /// waits for one of its labels, or the batch has recorded for `tune
     /// label_latency`.
     pub fn submit_requested(&self) -> bool {
-        self.recording && !self.pending_promises.is_empty() && (self.submit_request.load(Ordering::Relaxed) || self.begun_at.elapsed() > super::tune::label_latency())
+        self.recording && self.fixes_here && self.submit_request.load(Ordering::Relaxed)
+            || self.recording && !self.pending_promises.is_empty() && (self.submit_request.load(Ordering::Relaxed) || self.begun_at.elapsed() > super::tune::label_latency())
     }
 
     /// Held past a run: whether another queue waits for a label of a batch
@@ -24515,6 +24665,8 @@ impl Exec {
             self.resolve_fast_clears(&keys);
             self.resolve_overwrites(&keys);
             self.sync_block_textures(&keys);
+        } else {
+            self.await_fixes(&keys);
         }
         if !self.stopped {
             self.sync_depth_feeds(&p);

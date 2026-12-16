@@ -3019,7 +3019,7 @@ impl Exec {
         if images::LOOKUP_GEN.load(Ordering::Acquire) != f.lookup_gen {
             return Err(4);
         }
-        if images::pending_hit(&d.used) {
+        if images::pending_hit(&d.used) || self.fixes_elsewhere(&d.used) {
             return Err(5);
         }
         if !d.textures.is_empty() {
@@ -3962,6 +3962,8 @@ impl Exec {
                     if self.stopped {
                         return Err(super::STOPPED.into());
                     }
+                } else {
+                    self.await_fixes(&used);
                 }
                 // After its fast clears: a CMASK target's metadata marks every quad drawn (the
                 // image holds the clear colour itself, `record_fast_clears`).

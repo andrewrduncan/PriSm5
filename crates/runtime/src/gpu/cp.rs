@@ -4297,6 +4297,10 @@ impl Cp {
             PLAN_MAIN_WRITES[3].fetch_add(left.map_or(ranges.len(), |v| v.len()) as u64, Ordering::Relaxed);
         }
         lap.mark(7);
+        // (Workers may use the images it reloaded or cleared: they would wait for it.)
+        if self.exec.as_ref().is_some_and(|e| e.fixes_recorded()) {
+            self.submit_gpu("parallel run");
+        }
         if !main_writes.is_empty() {
             // (A batch with no command that writes only labels and stamps goes
             // on as this command processor's own part of the run: a batch,
