@@ -87,6 +87,25 @@ fn main() {
         }
         return;
     }
+    // --wavered <file.bin>...: whole-wave reductions found (wave64) and the sections refused,
+    // with the instruction and reason (`wavered::refusals`).
+    if files.first().is_some_and(|f| f == "--wavered") {
+        for f in &files[1..] {
+            let bytes = std::fs::read(f).expect("read shader");
+            let code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let Ok(insts) = rdna::decode_program(&code) else {
+                println!("{f}: decode failed");
+                continue;
+            };
+            for s in rdna::wavered::find(&insts, true) {
+                println!("{f}: section {:#x}..{:#x} {:?} input v{} -> s{} (partials dead: {})", insts[s.widen].pc, insts[s.result].pc, s.op, s.input_vgpr, s.dst, rdna::wavered::partials_dead(&insts, &s));
+            }
+            for (w, at, why) in rdna::wavered::refusals(&insts, true) {
+                println!("{f}: refused {w:#x} at {at:#x}: {why}");
+            }
+        }
+        return;
+    }
     // --analyze: descriptor/scalar-load provenance per file (32 user SGPRs assumed).
     let analyze = files.first().is_some_and(|f| f == "--analyze");
     if analyze {
