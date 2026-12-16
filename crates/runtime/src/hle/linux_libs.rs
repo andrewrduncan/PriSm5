@@ -53,6 +53,7 @@ pub fn register(r: &mut super::Registry) {
     agc_cmd::register(r);
     agcdriver::register(r);
     videoout::register(r);
+    videodec2::register(r);
     missing::register(r);
     ime_dialog::register(r);
     font::register(r);
@@ -77,6 +78,8 @@ pub mod agcdriver;
 
 #[path = "libs/videoout.rs"]
 pub mod videoout;
+#[path = "libs/videodec2.rs"]
+pub mod videodec2;
 
 #[path = "libs/ime_dialog.rs"]
 pub mod ime_dialog;

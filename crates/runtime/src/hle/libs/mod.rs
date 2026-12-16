@@ -30,6 +30,7 @@ pub mod rtc;
 pub mod savedata;
 pub mod sysmodule;
 pub mod videoout;
+pub mod videodec2;
 
 use crate::hle::Registry;
 
@@ -57,5 +58,6 @@ pub fn register(r: &mut Registry) {
     random::register(r);
     savedata::register(r);
     videoout::register(r);
+    videodec2::register(r);
     missing::register(r);
 }

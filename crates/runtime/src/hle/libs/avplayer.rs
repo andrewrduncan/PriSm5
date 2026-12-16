@@ -1543,7 +1543,7 @@ pub mod decode {
     /// I420 planes into an NV12 frame of `pitch` x `height` luma rows (black past the picture),
     /// in bands on a few threads (a 4K frame is 12 MiB: on one thread a good part of a 60 fps
     /// frame's time).
-    fn nv12(yuv: &impl openh264::formats::YUVSource, width: u32, pitch: u32, height: u32) -> Vec<u8> {
+    pub(crate) fn nv12(yuv: &impl openh264::formats::YUVSource, width: u32, pitch: u32, height: u32) -> Vec<u8> {
         let (pitch, height) = (pitch as usize, height as usize);
         let mut out = vec![16u8; pitch * height];
         out.resize(pitch * height * 3 / 2, 128);
