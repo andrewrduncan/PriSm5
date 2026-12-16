@@ -82,6 +82,11 @@ const CODEC_AT9: u32 = 1;
 /// implemented yet: their jobs fail with a codec error, logged once each.
 const CODEC_AAC: u32 = 2;
 const CODEC_OPUS: u32 = 24;
+/// Vorbis, the codec of Wwise's hardware Vorbis sources (Marvel's Wolverine: the engine's Vorbis
+/// accelerator names it and gives it packets from .wem files). Wwise registers ATRAC9, Opus and
+/// this one together and gives up its whole start when one is refused, which leaves the title
+/// without its sound objects. Not decoded yet either.
+const CODEC_VORBIS: u32 = 14;
 
 fn codec_name(codec: u32) -> &'static str {
     match codec {
@@ -89,12 +94,13 @@ fn codec_name(codec: u32) -> &'static str {
         CODEC_AT9 => "ATRAC9",
         CODEC_AAC => "AAC",
         CODEC_OPUS => "Opus",
+        CODEC_VORBIS => "Vorbis",
         _ => "unknown",
     }
 }
 
 fn codec_known(codec: u32) -> bool {
-    matches!(codec, CODEC_MP3 | CODEC_AT9 | CODEC_AAC | CODEC_OPUS)
+    matches!(codec, CODEC_MP3 | CODEC_AT9 | CODEC_AAC | CODEC_OPUS | CODEC_VORBIS)
 }
 
 const FLAG_RUN_GET_CODEC_INFO: u64 = 1 << 11;
@@ -545,8 +551,12 @@ unsafe fn decode(inst: &mut Instance, input: &[u8], out_cap: usize, multiple: bo
                 used = info.frame_bytes as usize;
             }
             Decoder::None => {
-                if inst.codec == CODEC_AAC || inst.codec == CODEC_OPUS {
-                    let msg = if inst.codec == CODEC_AAC { "ajm: AAC decode job failed (AAC decoding not implemented)" } else { "ajm: Opus decode job failed (Opus decoding not implemented)" };
+                if matches!(inst.codec, CODEC_AAC | CODEC_OPUS | CODEC_VORBIS) {
+                    let msg = match inst.codec {
+                        CODEC_AAC => "ajm: AAC decode job failed (AAC decoding not implemented)",
+                        CODEC_OPUS => "ajm: Opus decode job failed (Opus decoding not implemented)",
+                        _ => "ajm: Vorbis decode job failed (Vorbis decoding not implemented)",
+                    };
                     crate::hle::stub_log(msg, RESULT_CODEC_ERROR as i64);
                     o.result |= RESULT_CODEC_ERROR;
                 } else if inst.parse_riff && input.len() == o.consumed {
@@ -788,7 +798,7 @@ unsafe fn control_job(p: u64) {
                         inst.skipped = 0;
                         0
                     }
-                    CODEC_AAC | CODEC_OPUS => 0,
+                    CODEC_AAC | CODEC_OPUS | CODEC_VORBIS => 0,
                     _ => RESULT_INVALID_PARAMETER,
                 },
                 OP_CLEAR => {
@@ -848,7 +858,7 @@ sysv! {
         if ctx != 1 { return ERR_INVALID_CONTEXT; }
         match codec {
             CODEC_MP3 | CODEC_AT9 => 0,
-            CODEC_AAC | CODEC_OPUS => {
+            CODEC_AAC | CODEC_OPUS | CODEC_VORBIS => {
                 crate::warn!("ajm: {} module registered, but {} decoding is not implemented yet (its jobs will fail)", codec_name(codec), codec_name(codec));
                 0
             }
