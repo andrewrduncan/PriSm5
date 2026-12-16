@@ -1436,6 +1436,12 @@ pub(crate) struct T<'a> {
     /// Lane reads that take the invocation's own value (see
     /// [`atomic_result_reads`]).
     pub own_lane_reads: BTreeSet<u32>,
+    /// Lane reads whose lane is the first set bit of a lane mask (`s_ff1` of the
+    /// mask SGPR pair, [`first_lane_reads`]): v_readlane pc -> the mask's first SGPR.
+    /// Outside wave-mask mode masks hold only the invocation's own bit (bit 0), so
+    /// such a lane index is no hardware lane; the read takes the value of the
+    /// subgroup's first invocation whose bit of the mask is set.
+    pub first_lane_reads: HashMap<u32, u16>,
     /// Lane-0 elections: compare pc -> source operand (0/1) holding the lane
     /// index, compared as lane 0 (see [`lane0_elections`]).
     pub elections: HashMap<u32, usize>,
@@ -2206,6 +2212,20 @@ impl<'a> T<'a> {
             self.present = here.map(|h| (h, w));
         }
         Ok(w)
+    }
+
+    /// Value of `v` in the subgroup's first invocation whose bit of the lane mask (lo, hi) is
+    /// set ([`T::first_lane_reads`]); the invocation's own value where none has it.
+    pub fn first_masked_read(&mut self, v: Word, lo: Word, hi: Word) -> R<Word> {
+        self.b.capability(Capability::GroupNonUniformBallot);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let bit = self.mask_bit(lo, hi)?;
+        let ballot = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, bit))?;
+        let idx = e(self.b.group_non_uniform_ballot_find_lsb(self.t.u32, None, sg, ballot))?;
+        let any = e(self.b.group_non_uniform_any(self.t.bool_, None, sg, bit))?;
+        self.b.capability(Capability::GroupNonUniformVote);
+        let (x, _) = self.lane_fetch(v, idx)?;
+        e(self.b.select(self.t.u32, None, any, x, v))
     }
 
     /// Lane fetch that also requires the source lane's EXEC bit.
@@ -3873,6 +3893,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
         own_lane_reads: if wave_masks || exact_waves { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
+        first_lane_reads: if wave_masks || exact_waves { HashMap::default() } else { first_lane_reads(code) },
         elections: if wave_masks { HashMap::default() } else { lane0_elections(code, spec).into_iter().filter(|(pc, _)| !sg.lane0_compares.contains(pc)).collect() },
         sg,
         leader: None,
@@ -4950,6 +4971,44 @@ fn waterfall_read(code: &[Inst], starts: &BTreeSet<u32>, k: usize) -> bool {
         j += 1;
     }
     saved && code[j..].iter().any(|i| i.name() == Some("s_cbranch_execnz") && i.branch_target().is_some_and(|t| t <= r.pc))
+}
+
+/// Lane reads whose lane is the first set bit of a lane mask: `v_readlane_b32 d, v, L` where,
+/// earlier in its block, `s_ff1_i32_b64 L, M` (or `_b32`) wrote L, and neither L nor the mask M
+/// changed in between. Returns readlane pc -> M. Waterfall loops walk a mask of the lanes left
+/// this way (take the first lane's value, run the lanes holding it, clear them from the mask).
+pub fn first_lane_reads(code: &[Inst]) -> HashMap<u32, u16> {
+    let starts = block_starts(code);
+    let mut out = HashMap::default();
+    for (k, r) in code.iter().enumerate() {
+        if r.base_name() != Some("v_readlane_b32") || r.const_lane_op().is_some() {
+            continue;
+        }
+        let l = r.src(1);
+        if l > 105 && l != crate::OP_VCC_LO && l != crate::OP_VCC_LO + 1 {
+            continue;
+        }
+        let mut j = k;
+        while j > 0 && !starts.contains(&code[j].pc) {
+            j -= 1;
+            let i = &code[j];
+            if i.enc == Enc::Sop1 && matches!(i.base_name(), Some("s_ff1_i32_b64" | "s_ff1_i32_b32")) && i.sdst() == l {
+                let m = i.ssrc0();
+                let wide = i.base_name() == Some("s_ff1_i32_b64");
+                let changed = code[j + 1..k].iter().any(|x| may_write_sgpr(x, m) || wide && may_write_sgpr(x, m + 1));
+                if m <= 105 || m == crate::OP_VCC_LO || m == crate::OP_EXEC_LO {
+                    if !changed {
+                        out.insert(r.pc, m);
+                    }
+                }
+                break;
+            }
+            if may_write_sgpr(i, l) {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// A `v_cmp_eq_u32` / `v_cmp_eq_i32` without modifiers on whole dwords: (mask SGPR, src0, src1),
@@ -8401,6 +8460,27 @@ pub(crate) mod tests {
                 assert_eq!(got, want, "{b:#018x} ({})", f64::from_bits(b));
             }
         }
+    }
+
+    /// A v_readlane whose lane is s_ff1 of a mask (a waterfall loop's walk, Ghost of Yotei's
+    /// `s_ff1_i32_b64 vcc_lo, s[2:3]` ; `v_readlane_b32 vcc_hi, v7, vcc_lo`) is a first-lane
+    /// read of that mask; with the lane SGPR written in between, or a constant lane, it is not.
+    #[test]
+    fn readlane_of_ff1_reads_the_masks_first_lane() {
+        let words = [0xBEEA_1402, 0xD760_006B, 0x0000_D507, 0x7D84_0EF9, 0x0686_8A6B, 0xBEAA_240A, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(names, ["s_ff1_i32_b64", "v_readlane_b32", "v_cmp_eq_u32", "s_and_saveexec_b64", "s_endpgm"]);
+        let r = first_lane_reads(&code);
+        assert_eq!(r.get(&0x04), Some(&2), "{r:?}");
+        // s_mov_b32 vcc_lo, 5 between the s_ff1 and the read: no longer the mask's first lane.
+        let w2 = [0xBEEA_1402, 0xBEEA_0385, 0xD760_006B, 0x0000_D507, 0xBF81_0000];
+        let code2 = crate::decode_program(&w2).unwrap();
+        assert_eq!(code2[1].base_name(), Some("s_mov_b32"));
+        assert!(first_lane_reads(&code2).is_empty());
+        // A constant lane (a spill slot): not one.
+        let w3 = [0xD760_006B, 0x0001_0707, 0xBF81_0000];
+        assert!(first_lane_reads(&crate::decode_program(&w3).unwrap()).is_empty());
     }
 
     /// A waterfall loop's v_readfirstlane in a block not every invocation runs is no divergent

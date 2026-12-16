@@ -2140,6 +2140,14 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     tr.leader_read(x)?
                 }
                 None if tr.own_lane_reads.contains(&ins.pc) => tr.operand(ins, v.src[0])?,
+                // (Lane from s_ff1 of a mask that holds only this invocation's bit: the first
+                // invocation of the subgroup with the mask's bit, `first_lane_reads`.)
+                None if tr.first_lane_reads.contains_key(&ins.pc) => {
+                    let m = tr.first_lane_reads[&ins.pc];
+                    let x = tr.operand(ins, v.src[0])?;
+                    let (lo, hi) = if tr.spec.wave64 { s64(tr, ins, m)? } else { (tr.operand(ins, m)?, tr.u(0)) };
+                    tr.first_masked_read(x, lo, hi)?
+                }
                 None => {
                     let x = tr.operand(ins, v.src[0])?;
                     let l = tr.operand(ins, v.src[1])?;
