@@ -39,6 +39,8 @@ pub static SYNC_BY_OPCODE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256]
 pub static DEFERRED_BY_OPCODE: [[AtomicU64; 3]; 256] = [const { [const { AtomicU64::new(0) }; 3] }; 256];
 /// RELEASE_MEM packets by DATA_SEL and INT_SEL (8 x 8).
 pub static RELEASE_KINDS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+/// COPY_DATA packets by source and destination selection (16 x 16; diagnostics).
+pub static COPY_KINDS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 /// Waits passed on a value the waiting queue's own recording batch writes
 /// on the GPU (`tune gpu_cp_writes`).
 pub static OPEN_PROMISED: AtomicU64 = AtomicU64::new(0);
@@ -60,9 +62,11 @@ pub fn sync_summary() -> String {
     d.sort_by(|a, b| b.cmp(a));
     let deferred = d.iter().take(6).map(|(_, op, x)| format!("{op:#x}: {} end of pipe / {} after sync / {} behind deferred", x[0], x[1], x[2])).collect::<Vec<_>>().join(", ");
     let kinds: Vec<String> = RELEASE_KINDS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(i, c)| format!("data {} int {}: {}", i / 8, i % 8, c.load(Ordering::Relaxed))).collect();
+    let copies: Vec<String> = COPY_KINDS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(i, c)| format!("src {} dst {}: {}", i / 16, i % 16, c.load(Ordering::Relaxed))).collect();
     format!(
-        "{waits}; deferred CP effects {deferred}; RELEASE_MEM by kind {}; waits passed on the own batch's GPU writes {}; label writes recorded while another queue waited (submitted at once) {}",
+        "{waits}; deferred CP effects {deferred}; RELEASE_MEM by kind {}; COPY_DATA by kind {}; waits passed on the own batch's GPU writes {}; label writes recorded while another queue waited (submitted at once) {}",
         kinds.join(", "),
+        copies.join(", "),
         OPEN_PROMISED.load(Ordering::Relaxed),
         super::exec::LABEL_EARLY.load(Ordering::Relaxed)
     )
@@ -7681,6 +7685,7 @@ impl Cp {
         let src = c & 0xF;
         let dst = (c >> 8) & 0xF;
         let wide = (c >> 16) & 1 != 0;
+        COPY_KINDS[(src * 16 + dst) as usize].fetch_add(1, Ordering::Relaxed);
         let src_v = addr64(p(1), p(2));
         let dst_a = addr64(p(3), p(4));
         if matches!(src, 1 | 2) && !valid(src_v, 8) {
