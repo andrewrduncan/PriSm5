@@ -79,9 +79,14 @@ const WORK_MEMORY: u64 = 64 << 10;
 const PICTURE_INFO_ROOM: u64 = 0x100;
 const FRAME_BUFFER_ALIGNMENT: u32 = 0x100;
 
-/// The frame layout for a picture: (pitch, aligned height, bytes).
+/// The frame layout for a picture: (pitch, aligned height, bytes). The decoder writes NV12
+/// as two linear GPU textures one after the other, which is how titles sample it: an R8 luma
+/// plane of the reported width and height, then the R8G8 chroma plane at half of each. RDNA2
+/// linear textures have their rows 256 bytes apart at least, so that is the pitch of both
+/// planes (Ghost of Yotei builds its T#s with the library's linear texture layout and checks
+/// that the frame buffer holds it: 1920 wide needs a 2048-byte pitch, chroma at 2048 x 1088).
 fn layout(width: u32, height: u32) -> (u32, u32, u64) {
-    let pitch = width.next_multiple_of(64);
+    let pitch = width.next_multiple_of(256);
     let rows = height.next_multiple_of(16);
     (pitch, rows, pitch as u64 * rows as u64 * 3 / 2)
 }
