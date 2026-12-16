@@ -463,7 +463,7 @@ impl Plan {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct State {
     s: Vec<Prov>,
     /// SGPR values spilled into VGPR lanes (v_writelane with constant lanes).
@@ -887,8 +887,23 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         })
         .collect();
     // Fixpoint over block entry states (records are discarded here).
+    // An entry is the meet of what its predecessors now leave, not of all they ever left: a value
+    // may change its kind while a loop converges (a load indexed by the loop's counter is first a
+    // load at the counter's first value), and the old one merged in would make it unknown. Past
+    // `REVISITS` visits the states only accumulate, which ends.
+    const REVISITS: u32 = 8;
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); starts.len()];
+    for (b, next) in succ.iter().enumerate() {
+        for &sb in next {
+            if !preds[sb].contains(&b) {
+                preds[sb].push(b);
+            }
+        }
+    }
+    let mut left: Vec<Option<State>> = vec![None; starts.len()];
+    let mut visits = vec![0u32; starts.len()];
     let mut entry: Vec<Option<State>> = vec![None; starts.len()];
-    entry[0] = Some(init);
+    entry[0] = Some(init.clone());
     let mut work: VecDeque<usize> = VecDeque::from([0]);
     let mut queued = vec![false; starts.len()];
     queued[0] = true;
@@ -905,6 +920,8 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         if thorough {
             exits[b] = Some(st.clone());
         }
+        visits[b] += 1;
+        left[b] = Some(st);
         for &sb in &succ[b] {
             // A join waits for both sides, then selects between their values by the branch's
             // condition; a value that changes when a side is done again is unknown.
@@ -928,13 +945,23 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 }
                 None => None,
             };
-            let next = joined.as_ref().unwrap_or(&st);
-            let changed = match &mut entry[sb] {
-                None => {
-                    entry[sb] = Some(next.clone());
+            let changed = match (&mut entry[sb], joined) {
+                (Some(old), Some(next)) => old.merge(&next),
+                (old, Some(next)) => {
+                    *old = Some(next);
                     true
                 }
-                Some(old) => old.merge(next),
+                (Some(old), None) if visits[sb] >= REVISITS => old.merge(left[b].as_ref().unwrap()),
+                (old, None) => {
+                    let mut states = preds[sb].iter().filter_map(|&p| left[p].as_ref()).chain((sb == 0).then_some(&init));
+                    let mut now = states.next().unwrap().clone();
+                    for o in states {
+                        now.merge(o);
+                    }
+                    let changed = old.as_ref() != Some(&now);
+                    *old = Some(now);
+                    changed
+                }
             };
             if changed && !queued[sb] {
                 queued[sb] = true;
@@ -1689,6 +1716,21 @@ mod tests {
         // A constant offset (no offset register): that entry alone.
         unknown[1] = 0xfa000148;
         assert_eq!(tables(&unknown), [at(0x148, 32, -0x148, Some(1)), at(0x168, 32, -0x148, Some(1))]);
+    }
+
+    /// A loop over a table of T#s, the T# used past a branch inside the loop: the load is at the
+    /// counter's first value when the loop is first walked, then at a run-time offset, and the
+    /// blocks after the branch keep nothing of the former.
+    #[test]
+    fn image_table_in_a_loop_with_branches() {
+        // s_mov_b32 s16, 0; L: s_lshl_b32 vcc_lo, s16, 5; s_load_dwordx8 s[4:11], s[0:1], vcc_lo;
+        // s_cbranch_execz +1; s_nop; image_load v30, [v38], s[4:11]; s_add_i32 s16, s16, 1;
+        // s_cmp_lt_i32 s16, 6; s_cbranch_scc1 L; s_endpgm
+        let words = [0xbe900380, 0x8f6a8510, 0xf40c0100, 0xd4000000, 0xbf880001, 0xbf800000, 0xf0000708, 0x00011e26, 0x81108110, 0xbf048610, 0xbf85fff6, 0xbf810000];
+        let plan = analyze(&crate::decode_program(&words).unwrap(), 2, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 1, "{:?}", plan.resources);
+        assert!(!plan.resources.iter().any(|r| r.kind == ResKind::Image));
     }
 
     /// A V# used only behind a branch is `conditional` (the program may end without it); one
