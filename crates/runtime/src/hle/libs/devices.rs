@@ -421,6 +421,28 @@ sysv! {
         *info.add(12) = 1; // connected
         0
     }
+    /// The controller's device class and its class data: a standard controller (class 0), which
+    /// has no class data. {i32 class, u8 reserved[4], class data} — the class and reserved bytes
+    /// are written; a standard controller's class data is not read.
+    fn scePadDeviceClassGetExtendedInformation(h: i32, info: *mut u8) -> i32 {
+        if h != 1 { return 0x80920003u32 as i32; }
+        if info.is_null() { return 0x80920001u32 as i32; }
+        std::ptr::write_bytes(info, 0, 8);
+        0
+    }
+    /// A special device class's data (wheel, guitar, ...) parsed from a pad read. A standard
+    /// controller has none: an error (invalid argument), and the caller reads the standard pad
+    /// data, as Unity does on a non-zero result.
+    fn scePadDeviceClassParseData(h: i32, data: *const u8, out: *mut u8) -> i32 {
+        if h != 1 { return 0x80920003u32 as i32; }
+        0x80920001u32 as i32
+    }
+    /// The light bar back to the system's own colour for the user.
+    fn scePadResetLightBar(h: i32) -> i32 {
+        if h != 1 { return 0x80920003u32 as i32; }
+        crate::pspad::set_lightbar(None);
+        0
+    }
     /// The vibration mode (compatible or advanced haptics): accepted; rumble stays as it is.
     fn scePadSetVibrationMode(h: i32, mode: i32) -> i32 {
         if h != 1 { return 0x80920003u32 as i32; }
@@ -477,7 +499,7 @@ pub fn register(r: &mut Registry) {
         scePadInit, scePadOpen, scePadClose, scePadReadState, scePadGetControllerInformation, scePadSetVibration,
         scePadRead, scePadGetHandle, scePadSetLightBar, scePadSetTriggerEffect, scePadGetTriggerEffectState, scePadSetMotionSensorState,
         scePadResetOrientation, scePadSetAngularVelocityDeadbandState, scePadSetTiltCorrectionState,
-        scePadSetVibrationMode, scePadIsRemoteController,
+        scePadSetVibrationMode, scePadIsRemoteController, scePadDeviceClassGetExtendedInformation, scePadDeviceClassParseData, scePadResetLightBar,
     ]);
     reg!(r, "libSceMouse", [sceMouseInit, sceMouseOpen, sceMouseClose, sceMouseRead]);
     reg!(r, "libSceAudioIn", [sceAudioInOpen, sceAudioInClose, sceAudioInInput]);
