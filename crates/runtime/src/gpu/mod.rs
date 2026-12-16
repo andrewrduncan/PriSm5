@@ -245,7 +245,7 @@ pub mod tune {
         Tunable { name: "adopt_written", env: "DS_ADOPT_WRITTEN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_cp", env: "DS_FORWARD_CP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cleared_reads", env: "DS_CLEARED_READS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "marks_lean", env: "DS_MARKS_LEAN", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "marks_lean", env: "DS_MARKS_LEAN", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
