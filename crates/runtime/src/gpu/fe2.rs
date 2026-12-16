@@ -3004,6 +3004,9 @@ pub fn gpu_wrote(lo: u64, hi: u64) {
 /// `mirror_pages`' takes while profiling: pages valid, of them placed for GPU writes, marked GPU-written, neither; pages found
 /// written by the CPU, takes that found some.
 pub static LOOSE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// `mirror_pages`' checks made one thread at a time: pages a thread came to check and found checked
+/// by the one before it, the calls that found all of theirs so, microseconds waiting for it.
+pub static SHARED_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// What `mirror_pages` found in a chunk: the chunk's changes and the host's events it reflects, and
 /// whether some page depends on the view it was asked for.
@@ -3050,7 +3053,32 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
         }
         (armed | ours, 0)
     };
-    let mut runs: Vec<(u64, u64)> = Vec::new();
+    // The runs of `chunks` to check now.
+    let due = |chunks: &[u64]| -> Vec<(u64, u64)> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for &base in chunks {
+            let Some(c) = chunk(base, false) else { continue };
+            for w in 0..WORDS {
+                let loose = word(c, base, w).1;
+                if loose == 0 {
+                    continue;
+                }
+                let a = base + w as u64 * 64 * PAGE;
+                let mut r = loose & !word_ok(c, a, a + 64 * PAGE, want);
+                while r != 0 {
+                    let b = r.trailing_zeros() as u64;
+                    let n = (!(r >> b)).trailing_zeros().min(64 - b as u32) as u64;
+                    r &= !((u64::MAX >> (64 - n)) << b);
+                    let (x, y) = (a + b * PAGE, a + (b + n) * PAGE);
+                    match runs.last_mut() {
+                        Some(l) if l.1 + TAKE_GAP * PAGE >= x => l.1 = y,
+                        _ => runs.push((x, y)),
+                    }
+                }
+            }
+        }
+        runs
+    };
     let mut changed: Vec<u64> = Vec::new();
     for k in 0..CHUNKS as u64 {
         let base = MIRROR_BASE + (k << CHUNK_SHIFT);
@@ -3060,25 +3088,26 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
             continue;
         }
         changed.push(base);
-        for w in 0..WORDS {
-            let loose = word(c, base, w).1;
-            if loose == 0 {
-                continue;
-            }
-            let a = base + w as u64 * 64 * PAGE;
-            let mut r = loose & !word_ok(c, a, a + 64 * PAGE, want);
-            while r != 0 {
-                let b = r.trailing_zeros() as u64;
-                let n = (!(r >> b)).trailing_zeros().min(64 - b as u32) as u64;
-                r &= !((u64::MAX >> (64 - n)) << b);
-                let (x, y) = (a + b * PAGE, a + (b + n) * PAGE);
-                match runs.last_mut() {
-                    Some(l) if l.1 + TAKE_GAP * PAGE >= x => l.1 = y,
-                    _ => runs.push((x, y)),
-                }
-            }
-        }
     }
+    let mut runs = due(&changed);
+    // One thread checks at a time: the recorders of a run come here together, for the same pages and
+    // epoch, and the kernel's queries for them slow each other down (tens of microseconds each in
+    // place of a few). The next finds the pages stamped clean. (A lock of this function's alone: no
+    // check under it asks for another.)
+    static ONE: Mutex<()> = Mutex::new(());
+    let one = (!runs.is_empty() && super::tune::share_checks()).then(|| {
+        let t = std::time::Instant::now();
+        let g = ONE.try_lock().map(|g| (g, false)).unwrap_or_else(|| (ONE.lock(), true));
+        if g.1 {
+            let pages = |r: &[(u64, u64)]| r.iter().map(|r| (r.1 - r.0) / PAGE).sum::<u64>();
+            let before = pages(&runs);
+            runs = due(&changed);
+            SHARED_CHECKS[0].fetch_add(before.saturating_sub(pages(&runs)), Ordering::Relaxed);
+            SHARED_CHECKS[1].fetch_add(runs.is_empty() as u64, Ordering::Relaxed);
+            SHARED_CHECKS[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        g.0
+    });
     let mut written = Vec::new();
     for &(a, b) in &runs {
         written.clear();
@@ -3108,6 +3137,7 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
             behind_queue(a, b);
         }
     }
+    drop(one);
     for &base in &changed {
         let Some(c) = chunk(base, false) else { continue };
         // (Read before the bits: a change after them shows the next time.)

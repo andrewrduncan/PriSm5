@@ -361,18 +361,87 @@ fn pack_spirv(out: &mut Output) -> Option<Arc<[u8]>> {
     Some(z)
 }
 
-/// `DS_GPU_DATA_LOADS=1`: data-only scalar loads read by the shader on the GPU instead of
-/// resolved on the CPU when the command is recorded (`rdna::analysis::analyze_opts`): GPU work
-/// writing per-view constants just before then costs the recording thread no wait for it.
-pub(crate) fn gpu_data_loads() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_GPU_DATA_LOADS").is_ok_and(|v| v == "1"))
+/// Whether the data-only scalar loads of the program with code hash `code` are read by the shader
+/// on the GPU instead of resolved on the CPU when the command is recorded
+/// (`rdna::analysis::analyze_opts`): GPU work writing such data (per-view constants, counts) just
+/// before then costs the recording thread no wait for it. Programs seen waiting so are
+/// (`note_data_wait`); `DS_GPU_DATA_LOADS=1`: all, 0: none.
+pub(crate) fn gpu_data_loads(code: u64) -> bool {
+    match data_loads_mode() {
+        Some(all) => all,
+        None => DATA_WAITERS_ANY.load(std::sync::atomic::Ordering::Acquire) && DATA_WAITERS.read().contains_key(&code),
+    }
 }
 
-/// Salt of plan keys (and so of the translation cache) for `gpu_data_loads`: the two kinds of
-/// plan translate to different programs.
-pub(crate) fn plan_mode() -> u64 {
-    if gpu_data_loads() { 0x9e37_79b9_7f4a_7c15 } else { 0 }
+fn data_loads_mode() -> Option<bool> {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("DS_GPU_DATA_LOADS").ok().map(|v| v == "1"))
+}
+
+/// Programs (by code hash) whose recording waited for GPU work that writes data they only load:
+/// their data loads are read on the GPU from then on.
+static DATA_WAITERS: parking_lot::RwLock<std::collections::BTreeMap<u64, u64>> = parking_lot::RwLock::new(std::collections::BTreeMap::new());
+static DATA_WAITERS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Waits for a program's data before it counts as one: a wait now and then costs less than the
+/// second translation. (Compute programs only: a draw's pipelines are kept for the next session by
+/// specs its plan then would not have.)
+const DATA_WAITS: u32 = 8;
+
+/// The recording of `p` waited for GPU work writing [c.0, c.0+c.1), which it read. Counted when
+/// only its data loads read it (a descriptor or pointer there is needed on the CPU as before).
+pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
+    if data_loads_mode().is_some() || gpu_data_loads(p.code_hash) {
+        return;
+    }
+    let hit = |a: u64, n: u64| a < c.0 + c.1 && c.0 < a + n;
+    let data = p.data_loads.iter().filter(|l| hit(l.addr, 4 * l.dwords as u64)).count();
+    // (The loads, data or not, that read it.)
+    let loads = read_sources(p).iter().filter(|(_, a, n)| hit(*a, *n)).count();
+    static WAITS: Mutex<std::collections::BTreeMap<u64, (u32, bool)>> = Mutex::new(std::collections::BTreeMap::new());
+    let mut g = WAITS.lock();
+    let w = g.entry(p.code_hash).or_default();
+    if data == 0 || loads > data {
+        if !std::mem::replace(&mut w.1, true) {
+            crate::info!("gpu: {:?} shader {:#x} waits for GPU-written descriptors or pointers at {:#x}+{:#x} ({data} data loads of {loads} reads)", p.stage, p.addr, c.0, c.1);
+        }
+        return;
+    }
+    w.0 += 1;
+    if w.0 < DATA_WAITS {
+        return;
+    }
+    drop(g);
+    if DATA_WAITERS.write().insert(p.code_hash, p.addr).is_none() {
+        DATA_WAITERS_ANY.store(true, std::sync::atomic::Ordering::Release);
+        // (The templates and memos hold plans from before.)
+        BATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::info!("gpu: {:?} shader {:#x} waited {DATA_WAITS} times for data GPU work writes ({:#x}+{:#x}): the GPU reads its data loads from now on", p.stage, p.addr, c.0, c.1);
+    }
+}
+
+/// Salt of the plan keys (and so of the translation cache) of the program with code hash `code` for
+/// `gpu_data_loads`: the two kinds of plan translate to different programs.
+pub(crate) fn plan_mode(code: u64) -> u64 {
+    if gpu_data_loads(code) { GPU_LOADS_SALT } else { 0 }
+}
+
+const GPU_LOADS_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Whether `plan_key` was made with `plan_mode`'s salt: the plan made for it goes by its key (a
+/// program can be found waiting between the two).
+fn salted(plan_key: u64, code: u64, user_sgprs: u16, user_base: u16) -> bool {
+    plan_key != code ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56
+}
+
+/// The code hash in `k`, a plan key without its user-data bits: with or without the salt.
+pub(crate) fn unsalted(k: u64) -> u64 {
+    if gpu_data_loads(k ^ GPU_LOADS_SALT) { k ^ GPU_LOADS_SALT } else { k }
+}
+
+/// Whether the program found waiting (`note_data_wait`) is `code`: its specs then are not those of
+/// a session's start, and are not kept for the next one's.
+pub(crate) fn data_waiter(code: u64) -> bool {
+    data_loads_mode().is_none() && gpu_data_loads(code)
 }
 
 pub(crate) fn hash_words(w: &[u32]) -> u64 {
@@ -4369,9 +4438,9 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
-    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, crate::gpu::shaders::gpu_data_loads()));
+    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base)));
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
@@ -4406,7 +4475,7 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
-    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     // (Decoded only when needed: the plan is cached, the program here.)
     let mut insts = None;
@@ -4414,7 +4483,7 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
         Some(p) => p,
         None => {
             let i = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-            let p = Arc::new(rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, crate::gpu::shaders::gpu_data_loads()));
+            let p = Arc::new(rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base)));
             PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
             insts = Some(i);
             p
@@ -4461,12 +4530,12 @@ pub(crate) fn program_hash_uncached(addr: u64) -> Result<u64, String> {
 /// data loads).
 pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(Arc<Local<Vec<rdna::Inst>>>, Arc<Plan>, u64), String> {
     let (insts, code_hash) = program_local(addr)?;
-    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
+    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     let plan = match cached {
         Some(p) => p,
         None => {
-            let p = Arc::new(rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, crate::gpu::shaders::gpu_data_loads()));
+            let p = Arc::new(rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base)));
             PLANS.lock().get_or_insert_with(HashMap::new).insert(plan_key, p.clone());
             p
         }
@@ -4482,7 +4551,7 @@ pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(
 /// kept where `prepare` looks for it.
 pub(crate) fn translate_for_spec(addr: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
     let (insts, plan, code_hash) = stage_plan(addr, key_spec.user_sgprs, key_spec.user_base)?;
-    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
+    let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let spec_hash = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key_spec.hash(&mut h);
@@ -4506,7 +4575,7 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
     let wave64 = !insts.iter().any(|i| i.name().is_some_and(|n| n.ends_with("_saveexec_b32") || n.ends_with("_wrexec_b32")));
     let fmt = format_resources(insts, plan);
     let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
-    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ crate::gpu::shaders::plan_mode();
+    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ crate::gpu::shaders::plan_mode(code_hash);
     let cmp = super::tune::cmp_emulate().then(|| compare_images(plan_key, insts, plan)).unwrap_or(0);
     let resources = plan
         .resources
@@ -5190,7 +5259,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     });
     // The plan depends only on the program and the user-data layout (data
     // loads read by the CPU).
-    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode();
+    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     // R2: this plan's per-thread record (`PlanRec`), put back on return.
     let mut rec = PlanRecGuard::take(super::tune::r2(), plan_key);
     let cached = rec.get().and_then(|r| r.plan.clone()).or_else(|| LOCAL_PLANS.with(|c| c.borrow().get(&plan_key).cloned())).or_else(|| {
@@ -5202,7 +5271,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         Some(p) => p,
         None => {
             let t0 = std::time::Instant::now();
-            let p = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, crate::gpu::shaders::gpu_data_loads()));
+            let p = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base)));
             let ms = t0.elapsed().as_millis();
             if ms >= 100 {
                 crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());
@@ -5740,4 +5809,14 @@ fn pc_census(addr: u64, stage: impl std::fmt::Debug, insts: &[rdna::Inst]) {
     }
     let saved = super::capture::save_program(addr).map(|f| format!("; saved to {}", f.display())).unwrap_or_default();
     crate::info!("pc census: {stage:?} shader {addr:#x}: {} instructions, {} sites{saved}\n    {}", insts.len(), lines.len(), lines.join("\n    "));
+}
+
+#[test]
+fn a_plan_goes_by_its_key() {
+    let (code, users, base) = (0x1234_5678_9abc_def0u64, 16u16, 8u16);
+    let key = code ^ (users as u64) << 48 ^ (base as u64) << 56;
+    assert!(!salted(key, code, users, base));
+    assert!(salted(key ^ GPU_LOADS_SALT, code, users, base));
+    // (No program waits here: a hash comes back as it is.)
+    assert_eq!(unsalted(code), code);
 }

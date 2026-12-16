@@ -9083,6 +9083,8 @@ pub fn write_logs_line() -> String {
 #[derive(Clone, Copy)]
 enum CpData<'a> {
     Words(&'a [u32]),
+    /// This dword all over.
+    Fill(u32),
     /// The guest memory at this address.
     Copy(u64),
     /// The GDS bytes at this offset (`gds_range`).
@@ -13437,6 +13439,8 @@ pub struct Exec {
     sync_readers: [u64; 2],
     /// The read a traced wait collided with (the caller explains it).
     pub(super) sync_culprit: Option<(u64, u64)>,
+    /// The read this queue's own unfinished work made the last check wait for (`sync_for_reads`).
+    pub(super) waited_on: Option<(u64, u64)>,
     /// Worker executor of a parallel run (`gpu::par`): batches are closed
     /// for the main command processor to submit in program order
     /// (`submit_closed`), never submitted or waited for here; anything that
@@ -15327,6 +15331,7 @@ impl Exec {
                 resident: Vec::new(),
                 sync_readers: [0; 2],
                 sync_culprit: None,
+                waited_on: None,
                 deferred: false,
                 par_worker: false,
                 ui_sub: None,
@@ -20160,6 +20165,7 @@ impl Exec {
         if reads.is_empty() {
             return None;
         }
+        self.waited_on = None;
         let mut waited: Option<std::time::Instant> = None;
         let prof = profiling();
         let t0 = prof.then(std::time::Instant::now);
@@ -20322,8 +20328,9 @@ impl Exec {
                         .collect();
                     crate::info!("gpu[{}]: held work reads its own held writes: {} (stages {:#x} {:#x})", self.name, hits.join(", "), self.sync_readers[0], self.sync_readers[1]);
                 }
+                self.waited_on = reads.iter().copied().find(|&r| self.overlaps_pending_ro(&[r]));
                 if profiling() {
-                    let hit = reads.iter().copied().find(|&r| self.overlaps_pending(&[r])).unwrap_or_default();
+                    let hit = self.waited_on.unwrap_or_default();
                     self.flush_what = (0, hit.0, hit.1);
                     self.note_own_wait(hit);
                 }
@@ -20452,6 +20459,12 @@ impl Exec {
         super::fe2::on() && !self.held && !self.deferred && super::fe2::in_span(src, bytes) && self.gpu_cp_store(a, bytes, CpData::Copy(src), None, false)
     }
 
+    /// A CP fill of [a, a + bytes) with the dword `v` that follows earlier GPU work, performed as
+    /// `gpu_cp_copy`'s copies are. False: not possible here.
+    pub fn gpu_cp_fill(&mut self, a: u64, v: u32, bytes: u64) -> bool {
+        bytes % 4 == 0 && super::fe2::on() && !self.held && !self.deferred && self.gpu_cp_store(a, bytes, CpData::Fill(v), None, false)
+    }
+
     /// Readers of `a` take `words`, which the GPU has just been recorded to store there
     /// (`gpu_cp_write`), without waiting for it (`forward::add_cp`).
     pub fn forward_cp_write(&mut self, a: u64, words: Vec<u32>) {
@@ -20472,7 +20485,7 @@ impl Exec {
     fn gpu_cp_store(&mut self, a: u64, bytes: u64, what: CpData, label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
         let data = match what {
             CpData::Words(w) => w,
-            CpData::Copy(_) | CpData::Gds(_) => &[],
+            CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) => &[],
         };
         // (A written range without an import in the batch: its GPU writes reach guest memory when
         // the CPU stores them at the batch's completion; a label written here by the GPU would
@@ -20514,7 +20527,7 @@ impl Exec {
             return false;
         }
         let from = match what {
-            CpData::Words(_) => None,
+            CpData::Words(_) | CpData::Fill(_) => None,
             CpData::Copy(src) => match self.fe2_place(src, bytes, false) {
                 Some((b, off, len)) if len >= bytes => Some((b, off)),
                 _ => return false,
@@ -20582,7 +20595,10 @@ impl Exec {
         let raw: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
         let store = |cmd: hal::CmdBuffer, to: hal::Buffer, at: u64| match from {
             Some((b, off)) => hal::Cmd::raw(cmd).copy_buffer(b, to, &[hal::BufferCopy { src_offset: off, dst_offset: at, size: bytes }]),
-            None => hal::Cmd::raw(cmd).update_buffer(to, at, &raw),
+            None => match what {
+                CpData::Fill(v) => hal::Cmd::raw(cmd).fill_buffer(to, at, bytes, v),
+                _ => hal::Cmd::raw(cmd).update_buffer(to, at, &raw),
+            },
         };
         self.effect_writes.insert(a, bytes);
         let to_mirror = |cmd: hal::CmdBuffer| {
@@ -24366,6 +24382,9 @@ impl Exec {
                 if let Some(c) = self.sync_culprit.take() {
                     explain_wait(&self.name, c, &[&p]);
                 }
+                if let Some(c) = self.waited_on.take() {
+                    shaders::note_data_wait(&p, c);
+                }
                 READ_WAIT_WORDS[if shaders::words_unchanged(&p) { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
             } else if !read_early(read_from, &p) {
                 break;
@@ -25620,12 +25639,15 @@ pub fn status() -> String {
             SHADOWS_SHARED[4].load(Ordering::Relaxed)
         )
         + &format!(
-            "    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
+            "    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
             BLOCK_COPIES.load(Ordering::Relaxed),
             BLOCK_TAIL_COPIES.load(Ordering::Relaxed),
             super::images::GPU_PARTS_KEPT[0].load(Ordering::Relaxed),
             super::images::GPU_PARTS_KEPT[1].load(Ordering::Relaxed),
             super::images::GPU_PARTS_KEPT[2].load(Ordering::Relaxed),
+            super::images::PART_HASHES[0].load(Ordering::Relaxed),
+            super::images::PART_HASHES[2].load(Ordering::Relaxed) / 1_000_000,
+            super::images::PART_HASHES[1].load(Ordering::Relaxed),
             DEPTH_COPIES.load(Ordering::Relaxed),
             MIP_VIEW_BINDINGS.load(Ordering::Relaxed),
             draw::ATTACHLESS.load(Ordering::Relaxed)

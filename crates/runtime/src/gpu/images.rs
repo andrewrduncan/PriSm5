@@ -2411,6 +2411,9 @@ pub struct Image {
     /// re-upload leaves such a part as it is while its guest bytes stay
     /// the same (`choose_2d`).
     gpu_parts: Vec<(u32, u32, u64)>,
+    /// `track::settled_gen` of `source` just before a part's hash in `gpu_parts` was taken, by
+    /// (mip, layer): while it stands nothing is known to have written those bytes.
+    part_gens: Vec<(u32, u32, u32)>,
     /// GPU-written images: the write generation of each mip level a
     /// storage view last had as its base (a storage view writes its base
     /// level only), 0 for levels never bound so (`block_copies`).
@@ -2431,6 +2434,25 @@ pub struct Image {
     mem: hal::ImageMemory,
     bytes: u64,
     used: UseStamp,
+}
+
+impl Image {
+    /// GPU work stores the (mip, layer)s `want`, laid out in guest memory as `t` says: they are its
+    /// own (`gpu_parts`) while the guest bytes under them stay as they are now.
+    fn note_stored_parts(&mut self, t: &Tsharp, want: Vec<(u32, u32)>) {
+        // (Taken before the bytes are read: a write meanwhile moves it.)
+        let now = self.source.and_then(super::track::settled_gen);
+        let due = parts_to_hash(&self.part_gens, now, want);
+        if due.is_empty() {
+            return;
+        }
+        let parts = own_parts(&self.key, t, due);
+        self.part_gens.retain(|g| !parts.iter().any(|p| (p.0, p.1) == (g.0, g.1)));
+        if let Some(g) = now {
+            self.part_gens.extend(parts.iter().map(|p| (p.0, p.1, g)));
+        }
+        note_gpu_parts(&mut self.gpu_parts, parts);
+    }
 }
 
 /// An image's use stamp: the frame of its last lookup, memoized lookups
@@ -4261,14 +4283,35 @@ fn own_parts(key: &ImageKey, t: &Tsharp, want: impl IntoIterator<Item = (u32, u3
     let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { return Vec::new() };
     let elem = 1u64 << el;
     let _readers = crate::mem::guest_readers();
-    want.into_iter()
+    let t0 = std::time::Instant::now();
+    let out = want
+        .into_iter()
         .filter(|&(m, _)| (m as usize) < lay.mips.len())
         .filter_map(|(m, l)| {
             let (s, n) = part_range(&lay, elem, m as usize, l);
             (super::cp::valid(t.base + s, n) && crate::mem::os_readable(t.base + s, n)).then(|| (m, l, own_part_hash(&lay, elem, t.base, m as usize, l)))
         })
-        .collect()
+        .collect();
+    PART_HASHES[2].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    out
 }
+
+/// The parts among `want` whose own guest bytes must be hashed for `Image::gpu_parts`: those whose
+/// hash was not taken at the generation the memory's write tracking is at (`track::settled_gen`;
+/// None: a write is pending, or no tracking). A texture the GPU encodes a piece of each frame (a
+/// virtual texture's pages) had all its bytes read again for each, 9 ms under the cache's lock.
+fn parts_to_hash(gens: &[(u32, u32, u32)], now: Option<u32>, want: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let now = now.filter(|_| super::tune::keep_part_hashes());
+    let n = want.len();
+    let left: Vec<(u32, u32)> = want.into_iter().filter(|w| !now.is_some_and(|g| gens.contains(&(w.0, w.1, g)))).collect();
+    use std::sync::atomic::Ordering::Relaxed;
+    PART_HASHES[0].fetch_add(left.len() as u64, Relaxed);
+    PART_HASHES[1].fetch_add((n - left.len()) as u64, Relaxed);
+    left
+}
+
+/// Parts the GPU wrote: [their guest bytes hashed, an earlier hash held, ns hashing].
+pub static PART_HASHES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Adds `parts` to an image's `gpu_parts`, a part written again taking its new hash.
 fn note_gpu_parts(have: &mut Vec<(u32, u32, u64)>, parts: Vec<(u32, u32, u64)>) {
@@ -4378,6 +4421,15 @@ fn lower_level_stores_leave_the_top_level_to_memory() {
     let mut have = vec![(1, 0, 10)];
     note_gpu_parts(&mut have, vec![(2, 0, 20), (1, 0, 11)]);
     assert_eq!(have, [(1, 0, 11), (2, 0, 20)]);
+}
+
+#[test]
+fn stored_parts_are_hashed_again_only_after_a_write() {
+    let gens = [(0, 0, 3), (1, 0, 2)];
+    let want = || vec![(0, 0), (1, 0), (2, 0)];
+    assert_eq!(parts_to_hash(&gens, Some(3), want()), [(1, 0), (2, 0)], "one hashed before the last write, one never");
+    assert_eq!(parts_to_hash(&gens, Some(4), want()), want(), "written since");
+    assert_eq!(parts_to_hash(&gens, None, want()), want(), "a write is pending, or no tracking");
 }
 
 /// Re-uploads' parts that GPU work wrote through block views (`Image::gpu_parts`):
@@ -7422,7 +7474,7 @@ impl Images {
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         });
-        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         // (Its planes are noted again at its next bind as a target.)
         self.planes.drop_image(&old);
         for v in self.stencil_of.values_mut() {
@@ -7541,7 +7593,7 @@ impl Images {
             None => {
                 let Ok((image, mem, bytes)) = self.create_texture(key, true) else { return Some(false) };
                 self.to_general(image, key.format);
-                self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+                self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             }
             Some((k, "exact")) if k == key && dropped(&key) == 0 && !self.refreshing.contains_key(&key) => {
                 let Some(img) = self.map.get_mut(&key).filter(|i| !i.gpu_written && i.gpu_parts.is_empty()) else { return None };
@@ -7668,10 +7720,11 @@ impl Images {
             if traced_image(c.key.base) {
                 trace_image_event(&c.key, format_args!("block copy into it, mips {:?} layers {}", c.mips, c.layers));
             }
-            let parts = Self::block_copy_parts(c, self.map.get(&c.key).and_then(|i| i.layout));
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = c.seq;
-                note_gpu_parts(&mut i.gpu_parts, parts);
+                if let Some(t) = i.layout {
+                    i.note_stored_parts(&t, Self::block_copy_parts(c));
+                }
             }
         }
         for k in &whole {
@@ -7680,10 +7733,8 @@ impl Images {
         out
     }
 
-    /// The (mip, layer)s a block copy writes, with their own guest bytes'
-    /// hashes now (`Image::gpu_parts`; parts not mapped now are left out).
-    fn block_copy_parts(c: &BlockCopy, t: Option<Tsharp>) -> Vec<(u32, u32, u64)> {
-        let Some(t) = t else { return Vec::new() };
+    /// The (mip, layer)s a block copy writes (`Image::gpu_parts`).
+    fn block_copy_parts(c: &BlockCopy) -> Vec<(u32, u32)> {
         let mut want: Vec<(u32, u32)> = Vec::new();
         if c.src != hal::Image::default() {
             for &m in &c.mips {
@@ -7695,7 +7746,7 @@ impl Images {
         if let Some((_, regs)) = &c.tail {
             want.extend(regs.iter().map(|r| (r.0, 0)));
         }
-        own_parts(&c.key, &t, want)
+        want
     }
 
     /// Whether `depth_copies` may find something for `keys` (depth
@@ -8510,7 +8561,7 @@ impl Images {
             self.refreshing.insert(key, wait.clone());
             FIRST_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new() }));
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -8562,7 +8613,7 @@ impl Images {
                 ms(t_watched, now)
             );
         }
-        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), hashes: Some(hashes), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), hashes: Some(hashes), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
         self.note_layout(key, t);
         Ok(key)
     }
@@ -9801,7 +9852,7 @@ impl Images {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             let first = self.first_depth(s);
             self.to_general_as(image, key.format, first);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             super::capture::note_new_target(key.width);
@@ -11120,8 +11171,7 @@ impl Images {
             let follows = !img.gpu_written && img.source.is_some() && img.layout.is_some() && !self.refreshing.get(&key).is_some_and(|w| w.background) && follows_memory(&key, t.base_level);
             if follows {
                 // Guest memory stays the source of its other levels; this one is the GPU's.
-                let parts = own_parts(&key, t, (base_layer..base_layer + layer_count).map(|l| (t.base_level, l)));
-                note_gpu_parts(&mut img.gpu_parts, parts);
+                img.note_stored_parts(t, (base_layer..base_layer + layer_count).map(|l| (t.base_level, l)).collect());
                 LOWER_LEVELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
                 if !img.gpu_written {
@@ -11133,6 +11183,7 @@ impl Images {
                 img.source = None;
                 img.source_gen = None;
                 img.gpu_parts.clear();
+                img.part_gens.clear();
                 self.gpu_bases.insert(key.base);
                 self.index_owned(key);
             }
@@ -11423,7 +11474,7 @@ mod refresh_completion_tests {
         im.map.insert(key, Image {
             key, image, views: Default::default(), gpu_written: false, source: Some(region),
             hashes: Some([42; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0,
-            gpu_parts: vec![], mip_gens: vec![], span: 4096, layout: Some(t), overwritten: false,
+            gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 4096, layout: Some(t), overwritten: false,
             writer: 0, source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
         });
         let job = RefreshJob { key, image, t, region, range: (base, 4096), parts: Some(vec![(base, 1)]),

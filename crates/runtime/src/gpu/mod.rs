@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 199] = [
+    static ALL: [Tunable; 201] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -246,6 +246,8 @@ pub mod tune {
         Tunable { name: "forward_cp", env: "DS_FORWARD_CP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cleared_reads", env: "DS_CLEARED_READS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "marks_lean", env: "DS_MARKS_LEAN", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "keep_part_hashes", env: "DS_KEEP_PART_HASHES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "share_checks", env: "DS_SHARE_CHECKS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -327,6 +329,18 @@ pub mod tune {
     #[inline]
     pub fn marks_lean() -> bool {
         get(198) != 0
+    }
+
+    /// Hashes of the guest bytes under parts of a texture the GPU wrote stand until a write to them
+    /// is noticed (`images::parts_to_hash`); 0: taken again at each store.
+    pub fn keep_part_hashes() -> bool {
+        get(199) != 0
+    }
+
+    /// Recorders that need the same pages checked for CPU writes let one of them do it
+    /// (`fe2::mirror_pages`); 0: each checks them itself.
+    pub fn share_checks() -> bool {
+        get(200) != 0
     }
 
     /// Label promises (`Cp::wait`).

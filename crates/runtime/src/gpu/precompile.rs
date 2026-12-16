@@ -357,8 +357,11 @@ pub(crate) fn note_compute_pipeline(addr: u64, tr: &super::shaders::Translated) 
     }
     load();
     let sh = spec_hash_of(&tr.spec);
-    let plan_key = tr.key ^ sh.rotate_left(1) ^ crate::gpu::shaders::plan_mode();
-    let h = plan_key ^ (tr.spec.user_sgprs as u64) << 48 ^ (tr.spec.user_base as u64) << 56;
+    let plan_key = tr.key ^ sh.rotate_left(1);
+    let h = crate::gpu::shaders::unsalted(plan_key ^ (tr.spec.user_sgprs as u64) << 48 ^ (tr.spec.user_base as u64) << 56);
+    if crate::gpu::shaders::data_waiter(h) {
+        return;
+    }
     {
         let mut g = EXACT.lock();
         let m = g.get_or_insert_with(HashMap::new);
@@ -1177,7 +1180,7 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
         let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
             Some(k) => k,
             None => {
-                plans.push((user_sgprs, rdna::analysis::analyze_opts(&insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads())));
+                plans.push((user_sgprs, rdna::analysis::analyze_opts(&insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads(h))));
                 plans.len() - 1
             }
         };
@@ -1212,7 +1215,7 @@ fn run_code(h: u64) {
             let k = match plans.iter().position(|(u, _)| *u == user_sgprs) {
                 Some(k) => k,
                 None => {
-                    plans.push((user_sgprs, rdna::analysis::analyze_opts(insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads())));
+                    plans.push((user_sgprs, rdna::analysis::analyze_opts(insts, user_sgprs, 0, crate::gpu::shaders::gpu_data_loads(h))));
                     plans.len() - 1
                 }
             };
@@ -1261,6 +1264,10 @@ static FORMATS: Mutex<Option<HashMap<(u8, u16), u64>>> = Mutex::new(None);
 /// and the first time per program it is compared with the guess from its
 /// shader object.
 pub fn first_translation(addr: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, code_hash: u64, actual: &Spec) {
+    // (Its plan is another one at a session's start.)
+    if super::shaders::data_waiter(code_hash) {
+        return;
+    }
     // A program whose specs were learned: why its translation was not made
     // ahead (the same key spec from a learned one, or none).
     if let Some(seen) = learned(|m| m.get(&code_hash).map(|e| e.1.clone())) {

@@ -661,7 +661,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 2 MiB; entries into the mirror: {} updates, {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 2 MiB; entries into the mirror: {} updates, {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -689,7 +689,10 @@ pub fn status() -> String {
         super::fe2::LOOSE[2].load(Ordering::Relaxed),
         super::fe2::LOOSE[3].load(Ordering::Relaxed),
         super::fe2::LOOSE[4].load(Ordering::Relaxed),
-        super::fe2::LOOSE[5].load(Ordering::Relaxed)
+        super::fe2::LOOSE[5].load(Ordering::Relaxed),
+        super::fe2::SHARED_CHECKS[0].load(Ordering::Relaxed),
+        super::fe2::SHARED_CHECKS[1].load(Ordering::Relaxed),
+        super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000
     )
 }
 

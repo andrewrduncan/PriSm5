@@ -5685,6 +5685,19 @@ impl Cp {
     /// A memory copy that would be deferred behind earlier GPU work, done by the GPU in order
     /// with it (`Exec::gpu_cp_copy`); false: take the CPU path. (`DS_GPU_DMA=0`: always.)
     fn gpu_cp_copy(&mut self, dst: u64, src: u64, bytes: u64) -> bool {
+        self.gpu_dma(dst, bytes, |e| e.gpu_cp_copy(dst, src, bytes))
+    }
+
+    /// A fill with the dword `v`, as `gpu_cp_copy`'s copies: an engine resets its transient
+    /// targets' metadata so each frame, and the next work that touches them waited for the CPU to.
+    fn gpu_cp_fill(&mut self, dst: u64, v: u32, bytes: u64) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*OFF.get_or_init(|| std::env::var("DS_GPU_FILL").ok().as_deref() == Some("0")) && self.gpu_dma(dst, bytes, |e| e.gpu_cp_fill(dst, v, bytes))
+    }
+
+    /// `record`: the GPU's form of a write of [dst, dst + bytes), taken where the write would wait
+    /// for earlier GPU work.
+    fn gpu_dma(&mut self, dst: u64, bytes: u64, record: impl FnOnce(&mut super::exec::Exec) -> bool) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if self.held.is_some() || *OFF.get_or_init(|| std::env::var("DS_GPU_DMA").ok().as_deref() == Some("0")) {
             return false;
@@ -5693,7 +5706,7 @@ impl Cp {
         if !(e.busy() && (self.fence_pending || e.deferred_pending())) {
             return false;
         }
-        if !e.gpu_cp_copy(dst, src, bytes) {
+        if !record(e) {
             return false;
         }
         self.fence_pending = false;
@@ -8072,6 +8085,9 @@ impl Cp {
             2 => {
                 // Fill with the immediate dword.
                 let v = src as u32;
+                if self.gpu_cp_fill(dst, v, if daic { 4 } else { bytes }) {
+                    return;
+                }
                 self.effect(
                     false,
                     range,

@@ -489,7 +489,10 @@ fn only_new_remap_marks_are_taken_by_a_worker() {
     let a = (0x7890_0000, 32);
     let b = (a.0 + 128, 16);
     assert!(take_pending_remap(id).is_none());
+    let settled = settled_gen(id);
+    assert!(settled.is_some() && settled == settled_gen(id));
     mark(Why::HostWrite(a.0), a);
+    assert_eq!(settled_gen(id), None);
     assert!(take_pending_remap(id).is_none());
     mark(Why::Remap(b.0, b.1, REMAP_COMMIT), b);
     assert_eq!(take_pending_remap(id).unwrap().1.unwrap(), [a, b]);
@@ -502,6 +505,7 @@ fn only_new_remap_marks_are_taken_by_a_worker() {
     assert!(take_pending_remap(id).is_none());
     assert!(take_gpu_written(id));
     assert_eq!(take_dirty(id).unwrap().1.unwrap(), [a]);
+    assert!(settled_gen(id).is_some_and(|g| Some(g) != settled), "the writes taken, not forgotten");
     unwatch(id);
 }
 
@@ -595,12 +599,20 @@ pub fn is_dirty(id: u32) -> bool {
     g.as_ref().and_then(|t| t.regions.get(id as usize)).and_then(|r| r.as_ref()).is_some_and(|r| r.dirty)
 }
 
-/// A region's guest range.
+/// Region `id`'s generation, None while a write to it waits to be taken (another one then need not
+/// move it): as long as this answers the same, no write to the region was announced or noticed.
+pub fn settled_gen(id: u32) -> Option<u32> {
+    let g = TRACK.lock();
+    let r = g.as_ref()?.regions.get(id as usize)?.as_ref()?;
+    (!r.dirty && !r.gpu).then(|| r.generation.load(Ordering::Acquire))
+}
+
 /// Region `id`'s generation (it moves whenever the region turns dirty or GPU-written).
 pub fn gen_of(id: u32) -> Option<&'static std::sync::atomic::AtomicU32> {
     TRACK.lock().as_ref().and_then(|t| t.regions.get(id as usize)).and_then(|r| r.as_ref()).map(|r| r.generation)
 }
 
+/// A region's guest range.
 pub fn range(id: u32) -> Option<(u64, u64)> {
     let g = TRACK.lock();
     g.as_ref()?.regions.get(id as usize)?.as_ref().map(|r| (r.base, r.size))
