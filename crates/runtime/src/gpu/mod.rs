@@ -53,7 +53,7 @@ pub mod tune {
         Tunable { name: "block_chain", env: "DS_BLOCK_CHAIN", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "gpu_indirect", env: "DS_GPU_INDIRECT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy_wait_submit", env: "DS_LAZY_WAIT_SUBMIT", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "slots", env: "DS_GPU_SLOTS", default: 4, value: AtomicU64::new(UNSET) },
+        Tunable { name: "slots", env: "DS_GPU_SLOTS", default: 12, value: AtomicU64::new(UNSET) },
         Tunable { name: "lod_stats", env: "DS_LOD_STATS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "cmp_emulate", env: "DS_CMP_EMULATE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_waits", env: "DS_TEX_WAITS", default: 1, value: AtomicU64::new(UNSET) },
@@ -458,7 +458,9 @@ pub mod tune {
     }
 
     /// Batch slots a queue cycles through (`exec::MAX_SLOTS` at most): it
-    /// records one batch while the batches of the others execute.
+    /// records one batch while the batches of the others execute. 12 as for the graphics queue
+    /// since 2026-12-17: with 4, Galactic Racer's compute queue waited some 5-8 ms a frame for one
+    /// while the GPU idled.
     #[inline]
     pub fn slots() -> u64 {
         get(11)

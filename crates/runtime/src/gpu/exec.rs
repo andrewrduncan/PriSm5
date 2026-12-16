@@ -8245,11 +8245,11 @@ fn texture_bytes(t: &super::desc::Tsharp) -> u64 {
     })
 }
 
-/// Ordinary rotation limit outside the main graphics CP (`tune slots`, default 4): one batch recording
+/// Ordinary rotation limit outside the main graphics CP (`tune slots`, default 12): one batch recording
 /// while the batches of the others execute. A queue reuses a slot only after
 /// its batch completed, so more slots let a command processor run further
 /// ahead of the GPU. Slots are created when first used.
-pub const MAX_SLOTS: usize = 8;
+pub const MAX_SLOTS: usize = 12;
 
 /// Graphics can opt into the same depth its held recording already supports.
 fn rotation_limit(name: &str) -> usize {
