@@ -212,6 +212,51 @@ fn const_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     (dword_components(d.format) == Some(1) && d.stride == 4 && d.dst_sel & 7 == 4).then_some(((d.base, d.num_records as u64 * 4), v))
 }
 
+/// The constant-buffer fill kernel: the element index (`v_lshl_add_u32`, as the fill kernel's),
+/// the word loaded from the start of the constant buffer s[4:7], and one `buffer_store_format_x`
+/// of it at that index through the V# in s[0:3]. Unreal Engine 5 clears a buffer of one 32-bit
+/// component so, and through it the DCC of its transient targets: their clears were unknown
+/// until read back, and lost for a target first bound after its clear (`Images::unclaimed_fill`:
+/// STAR WARS Galactic Racer's separate translucency kept transparency 0, so the scene behind it
+/// went black for a frame each time the render size changed, 2026-12-16).
+const CB_FILL: &[&str] = &["v_lshl_add_u32", "s_buffer_load_dword", "s_waitcnt", "v_mov_b32", "buffer_store_format_x", "s_endpgm"];
+
+/// Whether a program is the constant-buffer fill kernel (`CB_FILL`), its operands included.
+fn is_cb_fill(insts: &[rdna::Inst]) -> bool {
+    if !matches(insts, CB_FILL) {
+        return false;
+    }
+    let (ix, load, mov, st) = (&insts[0], &insts[1], &insts[3], &insts[4]);
+    let no_soffset = matches!(load.smem_soffset(), 128 | rdna::OP_NULL);
+    load.smem_sbase() == 4
+        && load.smem_offset() == 0
+        && no_soffset
+        && mov.src(0) == load.sdst()
+        && st.vdst() == mov.vdst()
+        && st.buf_vaddr() == ix.vdst()
+        && mov.vdst() != ix.vdst()
+        && st.buf_srsrc() == 0
+        && st.buf_idxen()
+}
+
+/// The constant-buffer fill kernel's word and destination (`CB_FILL`), through a V# as
+/// `const_fill_value`'s. The word is read from guest memory when the dispatch is recorded, as
+/// `pattern_fill`'s are (a constant the title wrote with its commands).
+fn cb_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
+    if p.user.len() < 8 || !is_cb_fill(&p.insts) {
+        return None;
+    }
+    let (d, cb) = (Vsharp::decode(&p.user[0..4]), Vsharp::decode(&p.user[4..8]));
+    if dword_components(d.format) != Some(1) || d.stride != 4 || d.dst_sel & 7 != 4 {
+        return None;
+    }
+    if (cb.num_records as u64) * (cb.stride.max(1) as u64) < 4 || !super::cp::guest_readable(cb.base, 4) {
+        return None;
+    }
+    let v = unsafe { std::ptr::read_volatile(cb.base as *const u32) };
+    Some(((d.base, d.num_records as u64 * 4), v))
+}
+
 /// A dispatch of the fill kernel storing one value in every component
 /// (s4..s7 equal; 0 or all ones, the same 32-bit words in any format, or any
 /// word through a format that stores it unchanged): its
@@ -219,7 +264,7 @@ fn const_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
 /// this way (cs 0x80271be00 in the executable), so the value a fast clear
 /// reads back is known when the dispatch is recorded.
 pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
-    if let Some(f) = const_fill_value(p) {
+    if let Some(f) = const_fill_value(p).or_else(|| cb_fill_value(p)) {
         return Some(f);
     }
     if p.user.len() < 8 || !is_fill(p) {
@@ -399,8 +444,8 @@ fn full_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u
         return Err("no workgroup id X");
     }
     let tgid_x = ((rsrc2 >> 1) & 0x1F) as u16;
-    // (The fill kernel indexes through v4 and stores last but one; the constant fill kernel
-    // indexes through the register its store reads.)
+    // (The fill kernel indexes through v4 and stores last but one; the constant and the
+    // constant-buffer fill kernels index through the register their store reads.)
     let (ix, st) = (&p.insts[0], &p.insts[p.insts.len() - 2]);
     if ix.vdst() != st.buf_vaddr() || ix.src(0) != tgid_x || ix.src(1) != 128 + lx.trailing_zeros() as u16 || ix.src(2) != rdna::OP_VGPR0 {
         return Err("index not (workgroup id X << log2(group size)) + thread id X");
@@ -629,4 +674,27 @@ fn copy(c: &Check) -> Result<String, String> {
 
 pub fn status() -> String {
     format!("verify {} passed, {} failed, {} unverifiable", PASSED.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed), UNCHECKED.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v0 = (s8 << 6) + v0; vcc_lo = s[4:7][0]; v1 = vcc_lo; s[0:3][v0] = v1.
+    const CB_FILL_CODE: [u32; 9] = [0xd746_0000, 0x0401_0c08, 0xf420_1a82, 0xfa00_0000, 0xbf8c_c07f, 0x7e02_026a, 0xe010_2000, 0x8000_0100, 0xbf81_0000];
+
+    fn decode(code: &[u32]) -> Vec<rdna::Inst> {
+        rdna::decode_program(code).expect("decodes")
+    }
+
+    #[test]
+    fn the_constant_buffer_fill_is_known_by_its_operands() {
+        assert!(is_cb_fill(&decode(&CB_FILL_CODE)));
+        // The word at another offset, from another buffer, and another register stored.
+        for (at, word) in [(3, 0xfa00_0004), (2, 0xf420_1a80), (5, 0x7e02_026b)] {
+            let mut code = CB_FILL_CODE;
+            code[at] = word;
+            assert!(!is_cb_fill(&decode(&code)), "word {at} = {word:#x}");
+        }
+    }
 }

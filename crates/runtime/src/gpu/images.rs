@@ -207,6 +207,25 @@ fn clear_owed(c: &ZeroClear, base: u64, cmask: bool, clear: [u32; 2], frame: u64
     c.frame == frame && if c.base == base { c.words != zero_code_words(cmask, clear) } else { cmask }
 }
 
+/// A fill of a block no target known has as metadata (`Images::note_loose_fill`).
+#[derive(Clone, Copy)]
+struct LooseFill {
+    /// The word stored all over the block.
+    word: u32,
+    /// `FRAMES` at the fill.
+    frame: u64,
+    /// A later write's range covers the block: what it holds is read when the fill is used.
+    doubted: bool,
+}
+
+impl LooseFill {
+    /// Whether the fill may be of the frame recorded at `now`: `FRAMES` moves when a frame is
+    /// shown, so also between a fill and the bind it is for.
+    fn recent(&self, now: u64) -> bool {
+        now.saturating_sub(self.frame) <= 1
+    }
+}
+
 /// Notes a pending fast clear of `key` (its metadata at `meta`; `v` the value a fill gave,
 /// None: a write of unknown data; `layers` the layers it covers, 0 all), replacing the one
 /// pending but for its layers, which add up; a fill's value an unknown write replaces at the
@@ -3687,9 +3706,9 @@ pub struct Images {
     /// The colour each metadata block's last fast clear of code 0 was applied with, until its
     /// CMASK target is drawn to (`clear_owed`).
     zero_clears: super::fx::Map<u64, ZeroClear>,
-    /// Fills of blocks that no target known had as metadata: address -> (value, frame)
+    /// Fills of blocks that no target known had as metadata, by address
     /// (`Images::unclaimed_fill`).
-    loose_fills: super::fx::Map<u64, (u32, u64)>,
+    loose_fills: super::fx::Map<u64, LooseFill>,
     /// Images whose re-upload a thread left for after the lock
     /// (`RefreshJob`).
     refreshing: HashMap<ImageKey, std::sync::Arc<RefreshWait>>,
@@ -7462,8 +7481,11 @@ impl Images {
 
     pub fn note_meta_writes(&mut self, writes: &[(u64, u64)]) {
         if !self.loose_fills.is_empty() {
-            // (Written since by something else: no longer the fill's.)
-            self.loose_fills.retain(|&m, _| !writes.iter().any(|&(b, n)| m >= b && m < b.saturating_add(n)));
+            // (A write's range is what its descriptor spans, often a whole transient heap: the
+            // fill stands unless its memory says otherwise when used, as `merge_clear`'s kept.)
+            for (&m, f) in self.loose_fills.iter_mut() {
+                f.doubted |= writes.iter().any(|&(b, n)| m >= b && m < b.saturating_add(n));
+            }
         }
         if self.meta_of.is_empty() {
             return;
@@ -7705,20 +7727,20 @@ impl Images {
         }
         let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         if self.loose_fills.len() >= 256 {
-            self.loose_fills.retain(|_, f| f.1 == now);
+            self.loose_fills.retain(|_, f| f.recent(now));
         }
-        self.loose_fills.insert(base, (v, now));
+        self.loose_fills.insert(base, LooseFill { word: v, frame: now, doubted: false });
         mark_note_pages(base, 4);
     }
 
-    /// The value this frame's fill gave the metadata at `meta` before any target was bound with
-    /// it. An engine fast-clears a target by filling its metadata, then binds it: when its
-    /// transient heap moves, every target of the frame is one never seen, and their clears were
+    /// The fill that gave the metadata at `meta` its value before any target was bound with it.
+    /// An engine fast-clears a target by filling its metadata, then binds it: when its transient
+    /// heap moves, every target of the frame is one never seen, and their clears were
     /// lost (the new images start as zeros, which is another colour than the clear's for STAR
     /// WARS Galactic Racer's decal buffers: the whole picture black for a frame, 2026-12-16).
-    fn unclaimed_fill(&mut self, meta: u64) -> Option<u32> {
-        let (v, frame) = self.loose_fills.remove(&meta)?;
-        (frame == super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)).then_some(v)
+    fn unclaimed_fill(&mut self, meta: u64) -> Option<LooseFill> {
+        let f = self.loose_fills.remove(&meta)?;
+        f.recent(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)).then_some(f)
     }
 
     /// Whether `meta` is a colour target's CMASK (`Surface::cmask`).
@@ -9149,13 +9171,16 @@ impl Images {
         }
         if s.meta != 0
             && !self.loose_fills.is_empty()
-            && let Some(v) = self.unclaimed_fill(s.meta)
+            && let Some(f) = self.unclaimed_fill(s.meta)
             && meta_layer_bytes(&k).is_none()
         {
-            merge_clear(&mut self.pending_clears, k, s.meta, Some(v), 0);
+            merge_clear(&mut self.pending_clears, k, s.meta, Some(f.word), 0);
+            if f.doubted {
+                merge_clear(&mut self.pending_clears, k, s.meta, None, 0);
+            }
             self.pending_change += 1;
             if trace_clears() {
-                crate::info!("trace clears: {:#x} ({:?} {}x{}) first bound with metadata {:#x}: takes the fill of {v:#x} before it", k.base, k.format, k.width, k.height, s.meta);
+                crate::info!("trace clears: {:#x} ({:?} {}x{}) first bound with metadata {:#x}: takes the fill of {:#x} before it (doubted {})", k.base, k.format, k.width, k.height, s.meta, f.word, f.doubted);
             }
         }
         if s.meta != 0
