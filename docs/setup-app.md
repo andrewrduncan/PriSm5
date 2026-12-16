@@ -173,11 +173,12 @@ Rosetta 2 reports the AVX and AVX2 it translates (without it the game's CPU chec
   Built on Ubuntu 22.04 (glibc 2.35) so it runs on most current distributions; SDL3 is
   built from the same source the macOS game links statically (the `sdl3-src` crate) and loads
   X11, Wayland, PipeWire, PulseAudio and ALSA at run time.
-- macOS: signed ad hoc. Gatekeeper then asks players to allow it in System Settings >
-  Privacy & Security. A Developer ID certificate and notarization remove that (a user step:
-  `MACOS_SIGN_IDENTITY` names the identity; notarization needs an App Store Connect key).
+- macOS: a release is signed with the Developer ID identity (hardened runtime; the game's
+  entitlements in `scripts/macos/prism5.entitlements`), notarized and stapled, so Gatekeeper
+  opens it without asking (docs/setup-app-runner.md, "Signing"). Development packages are
+  signed ad hoc: Gatekeeper asks players to allow them in System Settings > Privacy & Security.
   `LSMinimumSystemVersion` is 13.0 for now: the Metal backend's real minimum is to be
-  confirmed. The app has no icon yet (`assets/prism5.ico` converted to `.icns` is next).
+  confirmed.
 - Third-party notices: `scripts/notices.py --target <triple> --programs setup,prism5` (the
   Windows file stays as before). The egui stack brings about 50 crates that ship no license
   file of their own (accesskit, egui, objc2, the ICU crates under Unicode-3.0, ...).

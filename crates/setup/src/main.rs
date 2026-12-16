@@ -77,8 +77,13 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+    let mut viewport = eframe::egui::ViewportBuilder::default().with_title(TITLE).with_app_id("prism5-setup").with_inner_size([820.0, 560.0]).with_min_inner_size([640.0, 440.0]);
+    // PriSm5's icon for the window, the taskbar and the dock (assets/prism5-icon.svg rendered).
+    if let Some(icon) = setup_core::icon::decode(include_bytes!("../../../assets/prism5-icon.png")) {
+        viewport = viewport.with_icon(eframe::egui::IconData { rgba: icon.px, width: icon.w, height: icon.h });
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_title(TITLE).with_inner_size([820.0, 560.0]).with_min_inner_size([640.0, 440.0]),
+        viewport,
         ..Default::default()
     };
     match eframe::run_native(TITLE, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot.map(|f| (f, std::time::Duration::from_secs_f64(shot_after))), page))))) {

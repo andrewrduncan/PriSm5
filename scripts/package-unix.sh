@@ -5,7 +5,7 @@
 #            Contents/MacOS/prism5-setup   the setup app (Apple silicon, native)
 #            Contents/MacOS/prism5         the game (x86_64 with the Metal backend, runs
 #                                             under Rosetta 2)
-#            Contents/Resources/              README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
+#            Contents/Resources/              PriSm5.icns, README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
 #   Linux: dist/PriSm5-<version>-linux-x86_64.tar.gz holding PriSm5-<version>/:
 #            prism5-setup, prism5, lib/libSDL3.so.0 (the game finds it by its rpath),
 #            README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
@@ -21,7 +21,11 @@
 # (scripts/notices.py --lenient); a release is built without it.
 # Linux: SDL3 comes from pkg-config (`sdl3`); SDL_LICENSE names its source's LICENSE.txt.
 # macOS signing: ad hoc (`codesign -s -`) unless MACOS_SIGN_IDENTITY names a Developer ID
-# identity in the keychain (docs/setup-app.md: notarization is a step of the user's).
+# Application identity (MACOS_SIGN_KEYCHAIN: the keychain holding it, else the search list).
+# With an identity the programs get the hardened runtime and a secure timestamp (the game its
+# entitlements, scripts/macos/prism5.entitlements), and with MACOS_NOTARY_PROFILE (a
+# `notarytool store-credentials` profile in that keychain) the app and then the disk image are
+# notarized and their tickets stapled, so Gatekeeper opens them without asking.
 set -euo pipefail
 
 os="${1:-}"
@@ -66,7 +70,7 @@ if [ "$build" = 1 ]; then
   game_flags="$remap"
   # (Linux: the package's own libSDL3 in lib/ beside the game.)
   [ "$os" = linux ] && game_flags="$game_flags -C link-arg=-Wl,-rpath,\$ORIGIN/lib"
-  RUSTFLAGS="$game_flags" cargo build --locked --profile "$profile" --target "$game_target" --target-dir "$target_dir" -p prism5 "${game_features[@]}"
+  RUSTFLAGS="$game_flags" cargo build --locked --profile "$profile" --target "$game_target" --target-dir "$target_dir" -p prism5 ${game_features[@]+"${game_features[@]}"}
 fi
 setup_bin="$target_dir/$setup_target/$profile/prism5-setup"
 game_bin="$target_dir/$game_target/$profile/prism5"
@@ -98,7 +102,7 @@ mkdir -p "$stage"
 
 notices() {
   local out="$1"
-  local args=(--programs setup,prism5 --target "$game_target" --out "$out" "${lenient[@]}")
+  local args=(--programs setup,prism5 --target "$game_target" --out "$out" ${lenient[@]+"${lenient[@]}"})
   [ "$os" = linux ] && args+=(--sdl-license "${SDL_LICENSE:?SDL_LICENSE must name the LICENSE.txt of the bundled SDL3}")
   "$python" -I scripts/notices.py "${args[@]}"
 }
@@ -108,14 +112,15 @@ readme() {
   local system="Linux x86-64"
   [ "$os" = macos ] && system="macOS on Apple silicon"
   cat <<EOF
-PriSm5 $ver - an unofficial port of Demon's Souls (PS5) for $system
+PriSm5 $ver - runs PS5 games natively, for $system
 
-Start prism5-setup. On its Game page choose your own copy of the game (PPSA01341 or
-PPSA01342, version 01.007.000, with its executable and libraries decrypted): a folder, or a .zar
-archive of it. The setup app checks it and says what is missing; then press Play.
+Start prism5-setup. On its Game page choose your own copy of a PS5 game, with its executable and
+libraries decrypted: a folder, or a .zar archive of it. The setup app checks it and says what is
+missing; then press Play. Tested so far: Demon's Souls (PPSA01341 or PPSA01342, version
+01.007.000); other games run on the shared layer alone and are untested.
 
-Nothing of the game is included. Not affiliated with, endorsed or sponsored by Sony Interactive
-Entertainment, Bluepoint Games, FromSoftware or any other rights holder.
+No game is included. Not affiliated with, endorsed or sponsored by Sony Interactive
+Entertainment or any game's developer, publisher or other rights holder.
 
 Third-party notices: THIRD_PARTY_NOTICES.txt. License: GNU General Public License, version 3 or
 later (LICENSE).
@@ -133,6 +138,7 @@ if [ "$os" = macos ]; then
     strip -S "$app/Contents/MacOS/$f"
   done
   check_paths "$app/Contents/MacOS/prism5-setup" "$app/Contents/MacOS/prism5"
+  cp assets/prism5.icns "$app/Contents/Resources/PriSm5.icns"
   cp LICENSE "$app/Contents/Resources/LICENSE"
   readme > "$app/Contents/Resources/README.txt"
   notices "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
@@ -148,6 +154,7 @@ if [ "$os" = macos ]; then
   <key>CFBundleShortVersionString</key><string>$ver</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>prism5-setup</string>
+  <key>CFBundleIconFile</key><string>PriSm5</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -158,20 +165,49 @@ EOF
 Contents/MacOS/prism5
 Contents/MacOS/prism5-setup
 Contents/Resources/LICENSE
+Contents/Resources/PriSm5.icns
 Contents/Resources/README.txt
 Contents/Resources/THIRD_PARTY_NOTICES.txt"
   got="$(cd "$app" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"
   [ "$got" = "$expected" ] || { echo "unexpected files in the app: $got"; exit 1; }
   # Signing: the inner programs first, then the bundle (no --deep).
   identity="${MACOS_SIGN_IDENTITY:--}"
-  codesign --force --sign "$identity" --timestamp=none "$app/Contents/MacOS/prism5"
-  codesign --force --sign "$identity" --timestamp=none "$app/Contents/MacOS/prism5-setup"
-  codesign --force --sign "$identity" --timestamp=none "$app"
+  kc=()
+  [ -n "${MACOS_SIGN_KEYCHAIN:-}" ] && kc=(--keychain "$MACOS_SIGN_KEYCHAIN")
+  if [ "$identity" = - ]; then
+    sign=(codesign --force --sign - --timestamp=none)
+    game_sign=("${sign[@]}")
+  else
+    sign=(codesign --force --sign "$identity" ${kc[@]+"${kc[@]}"} --timestamp --options runtime)
+    game_sign=("${sign[@]}" --entitlements scripts/macos/prism5.entitlements)
+  fi
+  "${game_sign[@]}" "$app/Contents/MacOS/prism5"
+  "${sign[@]}" "$app/Contents/MacOS/prism5-setup"
+  "${sign[@]}" "$app"
   codesign --verify --strict "$app"
+  notarize() { # <file>: submitted, waited for, refused unless Apple accepts it
+    xcrun notarytool submit "$1" --keychain-profile "$MACOS_NOTARY_PROFILE" ${kc[@]+"${kc[@]}"} --wait --timeout 1h --output-format json > "$symbols/notary.json"
+    grep -q '"status" *: *"Accepted"' "$symbols/notary.json" || { cat "$symbols/notary.json"; echo "notarization of $1 failed"; exit 1; }
+  }
+  if [ "$identity" != - ] && [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
+    # The app itself, so it opens without asking once it is copied out of the disk image.
+    ditto -c -k --keepParent "$app" "$symbols/PriSm5-notarize.zip"
+    notarize "$symbols/PriSm5-notarize.zip"
+    rm -f "$symbols/PriSm5-notarize.zip"
+    xcrun stapler staple "$app"
+  fi
   ln -s /Applications "$stage/Applications"
   out="$dist/PriSm5-$ver-macos.dmg"
   rm -f "$out"
   hdiutil create -volname "PriSm5 $ver" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$out" >/dev/null
+  if [ "$identity" != - ]; then
+    codesign --force --sign "$identity" ${kc[@]+"${kc[@]}"} --timestamp "$out"
+    if [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
+      notarize "$out"
+      xcrun stapler staple "$out"
+      spctl --assess --type open --context context:primary-signature -v "$out"
+    fi
+  fi
 else
   dir="$stage/PriSm5-$ver"
   mkdir -p "$dir/lib"

@@ -35,7 +35,8 @@ SHIPPED = {'prism5': 'prism5', 'launcher': 'prism5-launcher', 'setup': 'prism5-s
 # The game's (third_party) C code and derived code are in these notices only with prism5.
 EXTRA = []
 # Where a crate offers several licenses, the first of these it offers is used.
-PREFERENCE = ('MIT', 'ISC', 'Zlib', '0BSD', 'Apache-2.0', 'BSD-3-Clause')
+PREFERENCE = ('MIT', 'ISC', 'Zlib', '0BSD', 'Apache-2.0', 'BSD-3-Clause', 'BSD-2-Clause', 'Unicode-3.0',
+              'BSL-1.0')
 EXT = r'(\.(md|txt))?'
 LICENSE_FILES = {
     'MIT': [rf'licen[cs]e[-_.]?mit{EXT}', rf'mit[-_.]licen[cs]e{EXT}'],
@@ -44,22 +45,37 @@ LICENSE_FILES = {
     '0BSD': [rf'licen[cs]e[-_.]?0bsd{EXT}'],
     'Apache-2.0': [rf'licen[cs]e[-_.]?apache(-2\.0)?{EXT}'],
     'BSD-3-Clause': [rf'licen[cs]e[-_.]?bsd[-_.]?3[-_.]?clause{EXT}'],
+    'BSD-2-Clause': [rf'licen[cs]e[-_.]?bsd[-_.]?2[-_.]?clause{EXT}'],
+    'Unicode-3.0': [rf'licen[cs]e[-_.]?unicode{EXT}'],
+    'BSL-1.0': [rf'licen[cs]e[-_.]?(bsl|boost)(-1\.0)?{EXT}'],
 }
 # Crates whose license expression joins licenses that all apply: the expression decided on and
 # the crate's files that carry them, all included (a new expression fails, to be decided again).
 BY_HAND = {
     # (Its own code BSD-3-Clause; the zstd sources' legacy decoders BSD-2-Clause.)
     'zstd-sys': ('BSD-3-Clause AND BSD-2-Clause', ['LICENSE', 'LICENSE.BSD-2-Clause']),
+    # (Its own code Apache-2.0; the libm code it carries MIT.)
+    'dpi': ('Apache-2.0 AND MIT', ['LICENSE', 'LICENSE-LIBM-MIT']),
+    # (MIT chosen for the code; the Unicode data tables Unicode-3.0.)
+    'unicode-ident': ('(MIT OR Apache-2.0) AND Unicode-3.0', ['LICENSE-MIT', 'LICENSE-UNICODE']),
+    'unicode-properties': ('(MIT OR Apache-2.0) AND Unicode-3.0', ['LICENSE-MIT', 'LICENSE-UNICODE']),
+    # (MIT chosen for the code, which ships no license file: '@MIT' is the standard text with
+    # its authors; the fonts' own licenses are in the fonts section, egui_fonts_notice.)
+    'epaint_default_fonts': ('(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0', ['@MIT']),
 }
 # Accepted as well when the crate has a single license.
 SINGLE_FILES = [rf'licen[cs]e{EXT}', rf'copying{EXT}']
 NOTICE_FILE = rf'notice{EXT}'
 # License texts of crates that ship none: iced's from its repository; rspirv and spirv are
-# Apache-2.0 with no NOTICE file upstream, so the license text itself.
+# Apache-2.0 with no NOTICE file upstream, so the license text itself. openh264-sys2 keeps
+# Cisco's OpenH264 license in upstream/LICENSE; the openh264 wrapper ships none (its README:
+# BSD-2-Clause, Ralf Biedert).
 UPSTREAM_TEXTS = {
     'iced-x86': ('MIT', 'third_party/licenses/iced-x86.txt'),
     'rspirv': ('Apache-2.0', 'third_party/licenses/Apache-2.0.txt'),
     'spirv': ('Apache-2.0', 'third_party/licenses/Apache-2.0.txt'),
+    'openh264': ('BSD-2-Clause', 'third_party/licenses/openh264-rs.txt'),
+    'openh264-sys2': ('BSD-2-Clause', 'third_party/licenses/openh264.txt'),
 }
 WIDTH = 78
 
@@ -80,6 +96,25 @@ FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TOR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 """
+
+
+# Crates that ship no license file (many egui, objc2 and accesskit crates: the license only in
+# Cargo.toml): the license's standard text, an MIT one headed with the crate's authors as the
+# copyright holders, and a note that says so.
+STANDARD_TEXTS = {
+    'MIT': None,
+    'Apache-2.0': 'third_party/licenses/Apache-2.0.txt',
+    'BSL-1.0': 'third_party/licenses/BSL-1.0.txt',
+}
+
+
+def standard_text(lic, p):
+    note = f"(The crate ships no license file: the standard {lic} text"
+    if lic != 'MIT':
+        return note + '.)\n\n' + read(ROOT / STANDARD_TEXTS[lic])
+    authors = ', '.join(re.sub(r'\s*<[^>]*>', '', a).strip() for a in p.get('authors') or []) \
+        or f"the {p['name']} authors"
+    return f"{note}, the copyright holders from its Cargo.toml authors.)\n\nCopyright (c) {authors}\n\n{MIT_TEXT}"
 
 
 class Missing(Exception):
@@ -143,8 +178,10 @@ def license_text(p):
         if expr != decided:
             fail(f"{name}: '{expr}' is not the expression decided on ('{decided}')", True)
         d = Path(p['manifest_path']).parent
-        return expr, '\n'.join(read(d / f) for f in files)
-    if ' AND ' in expr or ' WITH ' in expr:
+        return expr, '\n'.join(standard_text('MIT', p) if f == '@MIT' else read(d / f) for f in files)
+    # An AND joins licenses that all apply: decided by hand (BY_HAND). A WITH is never among
+    # PREFERENCE, so an alternative with an exception is passed over for a plain one.
+    if ' AND ' in expr:
         fail(f"{name}: '{expr}' needs a decision by hand", True)
     offered = [o.strip(' ()') for o in re.split(r'\s+OR\s+|/', expr)]
     lic = next((x for x in PREFERENCE if x in offered), None)
@@ -158,6 +195,8 @@ def license_text(p):
         text = read(d / found[0])
     elif UPSTREAM_TEXTS.get(p['name'], (None,))[0] == lic:
         text = read(ROOT / UPSTREAM_TEXTS[p['name']][1])
+    elif lic in STANDARD_TEXTS:
+        text = standard_text(lic, p)
     else:
         fail(f'{name}: no {lic} license file among {files}', True)
     if lic == 'Apache-2.0':
@@ -274,7 +313,7 @@ INTRO = """\
 Third-party notices: prism5.exe and prism5-launcher.exe
 -------------------------------------------------------------
 
-PriSm5, an unofficial PC port of Demon's Souls, is free software under the GNU General Public
+PriSm5, which runs PS5 games natively on PC and Mac, is free software under the GNU General Public
 License, version 3 or (at your option) any later version (LICENSE). Besides its own code,
 the two programs contain the third-party code below, used under the licenses shown, all of
 which allow it in a program under the GPL version 3. Where a component offers a choice of

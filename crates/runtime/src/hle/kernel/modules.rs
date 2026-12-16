@@ -54,6 +54,7 @@ fn load(path: &str) -> Result<(Arc<LoadedModule>, bool), i32> {
         crate::error!("loading module {path}: {e}");
         ENOEXEC
     })?;
+    #[cfg(unix)]
     crate::platform::signals::modules(loader::MODULES.read().iter().map(|m| (m.base, m.base + m.size, m.name.clone())).collect());
     let stats = loader::relocate(&m).map_err(|e| {
         crate::error!("linking module {path}: {e}");
