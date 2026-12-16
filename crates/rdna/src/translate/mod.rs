@@ -4187,11 +4187,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     for n in &plan.notes {
         tr.warn(n.clone());
     }
-    // Fragment programs in subgroups of 64 (`wants_wave_subgroups`): each whole-wave reduction
-    // as one subgroup reduction too. Lanes without a fragment are absent from the subgroup and
+    // Fragment programs in subgroups of their waves (64 lanes: `wants_wave_subgroups`; 32: the
+    // runtime's size for the others): each whole-wave reduction as one subgroup reduction too. Lanes without a fragment are absent from the subgroup and
     // read 0 there, where the hardware's lanes outside EXEC give the operation's identity: a
-    // minimum walked to its end found 0 forever (Ghost of Yotei's light lists).
-    if spec.stage == Stage::Fragment && tr.wave_sg {
+    // minimum walked to its end found 0 forever (the light lists of Ghost of Yotei and, in waves
+    // of 32, Marvel's Wolverine: tiles of a face left black by the loop watchdog).
+    if spec.stage == Stage::Fragment && (tr.wave_sg || !spec.wave64) {
         let secs: Vec<_> = crate::wavered::find(code, spec.wave64).into_iter().filter(|s| crate::wavered::partials_dead(code, s) && result_scc_ok(code, s)).collect();
         let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
         for sec in &secs {
@@ -4201,7 +4202,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             tr.wave_red.insert(code[sec.result].pc, WaveRed::Result { dst: sec.dst, var, scc: scc && matches!(code[sec.result].base_name(), Some("s_or_b32" | "s_and_b32" | "s_xor_b32")) });
         }
         if !secs.is_empty() {
-            tr.warn(format!("fragment program in subgroups of 64: {} whole-wave reduction(s) as subgroup reductions", secs.len()));
+            tr.warn(format!("fragment program in subgroups of {}: {} whole-wave reduction(s) as subgroup reductions", if spec.wave64 { 64 } else { 32 }, secs.len()));
         }
     }
     if let Some(p) = &wave_plan {
@@ -9847,6 +9848,23 @@ pub(crate) mod tests {
         let Some(words) = crate::title_words("count_kernel") else { return };
         let code = crate::decode_program(&words).unwrap();
         assert!(lane0_elections(&code, &cs_spec([8, 8, 1])).is_empty());
+    }
+
+    /// A wave32 pixel program's whole-wave minimum is one subgroup reduction (OpGroupNonUniformUMin):
+    /// its lanes without a fragment are absent from the subgroup, and read step by step they gave 0,
+    /// a minimum no lane of the walk has.
+    #[test]
+    fn wave32_pixel_reductions_are_subgroup_reductions() {
+        let code = crate::decode_program(&crate::wavered::tests::MIN32).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = Spec { wave64: false, ..ps_spec(&[]) };
+        let out = translate(&code, &plan, &spec).unwrap();
+        let (mut i, mut mins) = (5, 0);
+        while i < out.spirv.len() {
+            mins += (out.spirv[i] & 0xFFFF == 354) as u32;
+            i += ((out.spirv[i] >> 16) as usize).max(1);
+        }
+        assert_eq!(mins, 1, "{:?}", out.warnings);
     }
 
     /// A wave64 pixel program reading lane 63 of a lane-dependent VGPR (v_readlane_b32 s4, v0, 63;

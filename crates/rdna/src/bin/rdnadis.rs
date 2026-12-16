@@ -92,7 +92,7 @@ fn main() {
         }
         return;
     }
-    // --wavered <file.bin>...: whole-wave reductions found (wave64) and the sections refused,
+    // --wavered <file.bin>...: whole-wave reductions found (as wave64, then wave32) and the sections refused,
     // with the instruction and reason (`wavered::refusals`).
     if files.first().is_some_and(|f| f == "--wavered") {
         for f in &files[1..] {
@@ -102,11 +102,11 @@ fn main() {
                 println!("{f}: decode failed");
                 continue;
             };
-            for s in rdna::wavered::find(&insts, true) {
-                println!("{f}: section {:#x}..{:#x} {:?} input v{} -> s{} (partials dead: {})", insts[s.widen].pc, insts[s.result].pc, s.op, s.input_vgpr, s.dst, rdna::wavered::partials_dead(&insts, &s));
+            for (wave64, s) in [true, false].into_iter().flat_map(|w| rdna::wavered::find(&insts, w).into_iter().map(move |s| (w, s))) {
+                println!("{f}: wave{} section {:#x}..{:#x} {:?} input v{} -> s{} (partials dead: {})", if wave64 { 64 } else { 32 }, insts[s.widen].pc, insts[s.result].pc, s.op, s.input_vgpr, s.dst, rdna::wavered::partials_dead(&insts, &s));
             }
-            for (w, at, why) in rdna::wavered::refusals(&insts, true) {
-                println!("{f}: refused {w:#x} at {at:#x}: {why}");
+            for (wave64, (w, at, why)) in [true, false].into_iter().flat_map(|w| rdna::wavered::refusals(&insts, w).into_iter().map(move |r| (w, r))) {
+                println!("{f}: wave{} refused {w:#x} at {at:#x}: {why}", if wave64 { 64 } else { 32 });
             }
         }
         return;
