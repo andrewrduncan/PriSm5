@@ -1747,17 +1747,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                     let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false });
                     plan.inst_res.insert(ins.pc, (r, None));
                 }
-                let mut followed = plan.buffer_words.get(&ins.pc).filter(|w| st.follow && !w.contains(&Prov::Unknown)).cloned();
-                // A T# the records of a buffer name: the table stays, with those entries.
-                plan.table_picks.remove(&ins.pc);
-                if n >= 8 {
-                    if let Some(Prov::Expr(e)) = followed.as_ref().map(|w| &w[0]) {
-                        if let (Some(_), Expr::Buf(l)) = (e.record(), &**e) {
-                            plan.table_picks.insert(ins.pc, (**l).clone());
-                            followed = None;
-                        }
-                    }
-                }
+                let followed = plan.buffer_words.get(&ins.pc).filter(|w| st.follow && !w.contains(&Prov::Unknown)).cloned();
                 for k in 0..n {
                     st.set(d + k as u16, followed.as_ref().map_or(Prov::Table(ins.pc, k as u8), |w| w[k as usize].clone()));
                 }
@@ -1782,8 +1772,21 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
         Enc::Mimg if name.starts_with("image_bvh") => {}
         Enc::Mimg => {
             let base = ins.mem_srsrc();
-            let dwords: Vec<Prov> = (0..8).map(|k| st.get(base + k)).collect();
+            let mut dwords: Vec<Prov> = (0..8).map(|k| st.get(base + k)).collect();
             let store = name.starts_with("image_store") || name.starts_with("image_atomic");
+            // A T# the records of a buffer name: the table it was loaded from stays, with those
+            // entries. (Known here, not at the load: engines load material data as wide as T#s.)
+            if let Prov::Table(pc, _) = dwords[0] {
+                plan.table_picks.remove(&pc);
+            } else if of_record(&dwords[0]) {
+                let load = plan.buffer_words.iter().filter(|(_, w)| w.len() == 8 && **w == dwords).map(|(&pc, _)| pc).min();
+                if let (Some(pc), Prov::Expr(e)) = (load, &dwords[0]) {
+                    if let Expr::Buf(l) = &**e {
+                        plan.table_picks.insert(pc, (**l).clone());
+                        dwords = (0..8).map(|k| Prov::Table(pc, k)).collect();
+                    }
+                }
+            }
             // A whole T# from one table load: an image table.
             // (Or one of several descriptors a wider load reads.)
             let table = match dwords.first() {
@@ -1990,6 +1993,15 @@ mod tests {
         assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 8 }));
         assert_eq!(pick.base, Ptr::Pair(4, 5, 0));
         assert_eq!(crate::translate::pick_info_offset(&plan, r), Some(crate::translate::lod_info_offset(&plan) + crate::translate::IMAGE_TABLE_LEN));
+        // The index in material data that a load as wide as a T# reads, s_buffer_load_dwordx8
+        // s[40:47], s[4:7], s12 ahead of s_lshl_b32 s12, s41, 5: the load of the T# alone is a table.
+        let mut wide = words.to_vec();
+        wide.splice(4..5, [0xf42c_0a02, 0x1800_0000, 0x8f0c_8529]);
+        let plan = analyze(&crate::decode_program(&wide).unwrap(), 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.table_picks.len(), 1);
+        let pick = &plan.table_picks[&plan.resources.iter().find_map(|r| r.table).unwrap()];
+        assert!(matches!(&pick.reg, Expr::Bin(BinOp::Shl, a, _) if matches!(&**a, Expr::Buf(l) if l.at == 4 && l.reg.record().is_some())), "{:?}", pick.reg);
         // The register written again in between: nothing known of it.
         let mut other = words.to_vec();
         other.insert(2, 0x7e10_0280); // v_mov_b32 v8, 0

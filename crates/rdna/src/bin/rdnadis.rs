@@ -48,6 +48,11 @@ fn main() {
         for (pc, r, s) in uses {
             println!("use {pc:#x}: resource {r}{}", s.map(|x| format!(", sampler {x}")).unwrap_or_default());
         }
+        let mut picks: Vec<_> = plan.table_picks.iter().collect();
+        picks.sort_by_key(|p| p.0);
+        for (pc, l) in picks {
+            println!("table of {pc:#x}: entries picked by {:?} + {:#x}", l.reg, l.at);
+        }
         for e in &plan.errors {
             println!("error: {e}");
         }
