@@ -4506,7 +4506,7 @@ impl Exec {
                             return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                         };
                         if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
-                            self.submit_after = self.submit_after.max(s);
+                            self.submit_behind(s);
                         }
                         Some(Some((buffer, addr - start, size)))
                     }
@@ -4590,7 +4590,7 @@ impl Exec {
                     };
                     let ty = if size == 4 { hal::IndexType::U32 } else { hal::IndexType::U16 };
                     if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
-                        self.submit_after = self.submit_after.max(s);
+                        self.submit_behind(s);
                     }
                     hal::Cmd::raw(cmd).bind_index_buffer(buffer, addr - start, ty);
                     match gpu_args {
@@ -5231,7 +5231,7 @@ impl Exec {
                             return Ok(None);
                         };
                         if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
-                            self.submit_after = self.submit_after.max(s);
+                            self.submit_behind(s);
                         }
                         (buffer, addr - start)
                     }

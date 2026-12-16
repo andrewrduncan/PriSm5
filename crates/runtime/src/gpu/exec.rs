@@ -8975,6 +8975,36 @@ pub fn write_logs_line() -> String {
     format!("    write logs: in-flight batches' writes {}; deferred CP writes {}; batches waiting on the GPU for an earlier batch's deferred effects {}\n", INFLIGHT.stats_text(), CP_WRITES.stats_text(), CPU_WAITS_GPU.load(Ordering::Relaxed))
 }
 
+/// What a CP write the GPU performs stores (`Exec::gpu_cp_store`).
+#[derive(Clone, Copy)]
+enum CpData<'a> {
+    Words(&'a [u32]),
+    /// The guest memory at this address.
+    Copy(u64),
+}
+
+/// The timeline's record of the last deferred CP writes: batch, opcode, range.
+static CP_WRITE_NAMES: std::sync::Mutex<std::collections::VecDeque<(u64, u32, u64, u64)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Notes that the CP packet `op`'s write of `w` runs after batch `seq` (timeline only).
+pub(super) fn name_cp_write(seq: u64, op: u32, w: (u64, u64)) {
+    if super::timeline::on() {
+        let mut l = CP_WRITE_NAMES.lock().unwrap();
+        if l.len() == 4096 {
+            l.pop_front();
+        }
+        l.push_back((seq, op, w.0, w.1));
+    }
+}
+
+/// The CP writes noted after batch `seq`: the first few's opcodes and ranges.
+fn cp_write_of(seq: u64) -> String {
+    let l = CP_WRITE_NAMES.lock().unwrap();
+    let of: Vec<_> = l.iter().filter(|w| w.0 == seq).collect();
+    let first: Vec<String> = of.iter().take(3).map(|w| format!("op {:#x} to {:#x}+{:#x}", w.1, w.2, w.3)).collect();
+    format!("{} writes: {}", of.len(), first.join(", "))
+}
+
 /// What submitted, unfinished batches of every queue write (shader buffer
 /// writes and deferred CP writes): a queue that passed a label wait on a
 /// promise (`Cp::wait`) runs ahead of the batch writing the label and must
@@ -13169,6 +13199,8 @@ pub struct Exec {
     /// The next submission waits for this sequence (deferred CP writes that
     /// later GPU work may read).
     submit_after: u64,
+    /// What asked for `submit_after` (the timeline's name of the wait).
+    submit_after_for: u32,
     /// An end-of-pipe label write in the batch that later work is not
     /// ordered after (light end-of-pipe writes, `Exec::gpu_cp_write`): a wait passing on it orders it
     /// (`order_after_open_writes`).
@@ -15131,6 +15163,7 @@ impl Exec {
                 last_seq: 0,
                 last_action_seq: 0,
                 submit_after: 0,
+                submit_after_for: 0,
                 eop_unordered: false,
                 gpu_writes_open: false,
                 last_gpu_write_seq: 0,
@@ -15713,6 +15746,16 @@ impl Exec {
         }
     }
 
+    /// The next submission waits for batch `seq` and its CPU effects: its work may read what
+    /// they write.
+    #[track_caller]
+    pub(super) fn submit_behind(&mut self, seq: u64) {
+        if seq > self.submit_after {
+            self.submit_after = seq;
+            self.submit_after_for = std::panic::Location::caller().line();
+        }
+    }
+
     /// Submits the recorded batch without waiting for it (its actions run
     /// when it completes).
     /// Submits the recorded batch; `why` (profiling): what ended it.
@@ -15747,7 +15790,7 @@ impl Exec {
             let tw = super::timeline::wait_start();
             let t = std::time::Instant::now();
             wait_done(self.submit_after);
-            waited = tw.end(&self.name, || format!("wait: deferred CP writes (#{})", self.submit_after));
+            waited = tw.end(&self.name, || format!("wait: deferred CP writes (#{}) asked at line {}, {}", self.submit_after, self.submit_after_for, cp_write_of(self.submit_after)));
             super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("deferred CP writes (batch {})", self.submit_after));
             st.restart();
         }
@@ -16806,7 +16849,7 @@ impl Exec {
     #[inline]
     fn fe2_memo_answer(&mut self, base: u64, size: u64, written: bool, want: u32) {
         if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
-            self.submit_after = self.submit_after.max(s);
+            self.submit_behind(s);
         }
         self.fe2_min_want = self.fe2_min_want.min(want);
         if written {
@@ -17222,7 +17265,7 @@ impl Exec {
         // Deferred CP writes into the range not performed yet: the batch is
         // queued after them (its prologue's copies read what they wrote).
         if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
-            self.submit_after = self.submit_after.max(s);
+            self.submit_behind(s);
         }
         if lp {
             miss_parts(m1.wrapping_sub(m0), m2.wrapping_sub(m1), super::fe2::last_fine(), unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(m2));
@@ -17397,7 +17440,7 @@ impl Exec {
                 // into them still order the batch.
                 if (b - a <= F3_MINE_PAGES * PAGE && (a & !(PAGE - 1)..b).step_by(PAGE as usize).all(|p| self.fe2_mine.contains(&p))) || self.f3_placed.contains(&(a, b, want)) {
                     if let Some(s) = CP_WRITES.latest(&[(a, b - a)]) {
-                        self.submit_after = self.submit_after.max(s);
+                        self.submit_behind(s);
                     }
                     mine += 1;
                     continue;
@@ -17729,7 +17772,7 @@ impl Exec {
         // Deferred CP writes into the range not performed yet: the batch is
         // submitted after them and copies what they changed at its close.
         if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
-            self.submit_after = self.submit_after.max(s);
+            self.submit_behind(s);
             self.mm_cp.push((lo, hi));
         }
         res::served((hi - lo) / res::PAGE);
@@ -20255,6 +20298,23 @@ impl Exec {
     /// queue). `label`: a value other queues may wait for (promised when the
     /// batch is submitted). False: not possible here.
     pub fn gpu_cp_write(&mut self, a: u64, data: &[u32], label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
+        let bytes = 4 * data.len() as u64;
+        bytes <= 65536 && self.gpu_cp_store(a, bytes, CpData::Words(data), label, end_of_pipe)
+    }
+
+    /// A CP memory copy of `bytes` from `src` to `a` (apart from each other) that follows earlier
+    /// GPU work, performed by the GPU in order with it as `gpu_cp_write` is: later work that reads
+    /// it need not wait for the batch to complete and the CPU to copy. False: not possible here.
+    pub fn gpu_cp_copy(&mut self, a: u64, src: u64, bytes: u64) -> bool {
+        // (The source is read where the GPU's earlier writes of it are: front end 2's mirror.)
+        super::fe2::on() && !self.held && !self.deferred && super::fe2::in_span(src, bytes) && self.gpu_cp_store(a, bytes, CpData::Copy(src), None, false)
+    }
+
+    fn gpu_cp_store(&mut self, a: u64, bytes: u64, what: CpData, label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
+        let data = match what {
+            CpData::Words(w) => w,
+            CpData::Copy(_) => &[],
+        };
         // (A written range without an import in the batch: its GPU writes reach guest memory when
         // the CPU stores them at the batch's completion; a label written here by the GPU would
         // be seen before them.)
@@ -20264,8 +20324,7 @@ impl Exec {
             return false;
         }
         watch_note(|| format!("{} CP write {:x?}", self.name, &data[..data.len().min(8)]), a, 4 * data.len() as u64);
-        let bytes = 4 * data.len() as u64;
-        if bytes == 0 || bytes > 65536 || a % 4 != 0 || DEVICE_LOST.load(Ordering::Relaxed) || super::homes::overlaps(a, bytes) {
+        if bytes == 0 || a % 4 != 0 || DEVICE_LOST.load(Ordering::Relaxed) || super::homes::overlaps(a, bytes) {
             return false;
         }
         if super::census::on() {
@@ -20295,6 +20354,13 @@ impl Exec {
         if !self.recording {
             return false;
         }
+        let from = match what {
+            CpData::Words(_) => None,
+            CpData::Copy(src) => match self.fe2_place(src, bytes, false) {
+                Some((b, off, len)) if len >= bytes => Some((b, off)),
+                _ => return false,
+            },
+        };
         self.gpu_writes_open = true;
         if hal::labels_on() {
             let l = format!("{} cp write", self.name);
@@ -20354,10 +20420,14 @@ impl Exec {
         }
         let cmd = self.cmd();
         let raw: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let store = |cmd: hal::CmdBuffer, to: hal::Buffer, at: u64| match from {
+            Some((b, off)) => hal::Cmd::raw(cmd).copy_buffer(b, to, &[hal::BufferCopy { src_offset: off, dst_offset: at, size: bytes }]),
+            None => hal::Cmd::raw(cmd).update_buffer(to, at, &raw),
+        };
         self.effect_writes.insert(a, bytes);
         let to_mirror = |cmd: hal::CmdBuffer| {
             if let Some((m, off)) = fe2_mirror {
-                hal::Cmd::raw(cmd).update_buffer(m, off, &raw);
+                store(cmd, m, off);
             }
             // (Guest memory's copy written: its zero-known bits cleared where set.)
             super::zk::clear(cmd, a, bytes);
@@ -20379,13 +20449,13 @@ impl Exec {
                 } else if after_scatter {
                     EOP_LIGHT[3].fetch_add(1, Ordering::Relaxed);
                 }
-                hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
+                store(cmd, buffer, a - start);
                 to_mirror(cmd);
                 // Diagnosis (`tune skip_copies` 1024, timing only): written
                 // twice, with a barrier between (what one more costs).
                 if super::tune::skip_copies() & 1024 != 0 {
                     hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-                    hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
+                    store(cmd, buffer, a - start);
                 }
             }
             self.eop_unordered = true;
@@ -20393,7 +20463,7 @@ impl Exec {
         } else if super::tune::skip_barriers() & 4 != 0 {
             self.ops[OP_CP_WRITES] += 1;
             self.ops[OP_CP_WRITES_WAITED] += waited as u64;
-            hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
+            store(cmd, buffer, a - start);
             to_mirror(cmd);
         } else {
             // (`tune cpw_lazy`: the barrier before it only for the title's
@@ -20414,7 +20484,7 @@ impl Exec {
             // by it).
             self.ops[OP_CP_WRITES] += 1;
             self.ops[OP_CP_WRITES_WAITED] += waited as u64;
-            hal::Cmd::raw(cmd).update_buffer(buffer, a - start, &raw);
+            store(cmd, buffer, a - start);
             to_mirror(cmd);
             if lazy {
                 self.cpw_open.push((a, bytes));
@@ -20466,7 +20536,7 @@ impl Exec {
         if self.held || !self.deferred {
             self.cpu_wait = self.cpu_wait.max(cpu);
         } else {
-            self.submit_after = self.submit_after.max(cpu);
+            self.submit_behind(cpu);
         }
     }
 
@@ -22380,7 +22450,7 @@ impl Exec {
                             info = hal::BufferRange { buffer: mbuf, offset: off, range };
                             bound_size = size;
                             if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
-                                self.submit_after = self.submit_after.max(s);
+                                self.submit_behind(s);
                             }
                         } else if size > 0 {
                             match span {
@@ -22404,7 +22474,7 @@ impl Exec {
                                     // A pending CP write into this buffer is
                                     // performed before the batch is submitted.
                                     if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
-                                        self.submit_after = self.submit_after.max(s);
+                                        self.submit_behind(s);
                                     }
                                     if found.tr.plan.resources[i].written {
                                         trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
@@ -24688,14 +24758,14 @@ impl Exec {
             } => {
                 let (buffer, off, _) = self.mirror_place(a, 12, false).expect("placed");
                 if let Some(s) = CP_WRITES.latest(&[(a, 12)]) {
-                    self.submit_after = self.submit_after.max(s);
+                    self.submit_behind(s);
                 }
                 Some((buffer, off))
             }
             Some(a) => {
                 let (buffer, base, _) = span(a, 12).ok_or_else(|| format!("cs {:#x}: indirect arguments {a:#x} are not mapped GPU memory (dispatch skipped)", p.addr))?;
                 if let Some(s) = CP_WRITES.latest(&[(a, 12)]) {
-                    self.submit_after = self.submit_after.max(s);
+                    self.submit_behind(s);
                 }
                 Some((buffer, a - base))
             }

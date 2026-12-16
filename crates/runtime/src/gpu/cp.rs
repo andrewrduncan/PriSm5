@@ -2668,6 +2668,52 @@ fn set_state(name: &str, s: String) {
     }
 }
 
+/// How a DMA_DATA copy of guest memory is carried out.
+#[derive(Debug, PartialEq)]
+enum DmaCopy {
+    /// Onto itself: how titles bring memory (a shader's code) into the cache; nothing changes.
+    Nothing,
+    /// Apart from its source, in whole dwords: a GPU copy can do it.
+    Gpu,
+    /// By the CPU: an address that stays in place, an overlap, or odd bytes.
+    Cpu,
+}
+
+fn dma_copy(src: u64, dst: u64, bytes: u64, stepped: bool) -> DmaCopy {
+    if stepped {
+        DmaCopy::Cpu
+    } else if src == dst {
+        DmaCopy::Nothing
+    } else if src.abs_diff(dst) < bytes || (src | dst | bytes) % 4 != 0 {
+        DmaCopy::Cpu
+    } else {
+        DmaCopy::Gpu
+    }
+}
+
+/// `DS_DMA_CENSUS=1` (diagnosis): the memory copies of DMA_DATA by queue, size and whether each
+/// was put behind GPU work, with one example's addresses; logged every 2,000 copies.
+fn dma_census(queue: &str, src: u64, dst: u64, bytes: u64, stepped: bool, behind: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_DMA_CENSUS").ok().as_deref() == Some("1")) {
+        return;
+    }
+    type Seen = std::collections::HashMap<(String, u64, bool, bool), (u64, u64, u64)>;
+    static SEEN: std::sync::Mutex<Option<(u64, Seen)>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap();
+    let (n, kinds) = seen.get_or_insert_with(Default::default);
+    kinds.entry((queue.to_string(), bytes, stepped, behind)).and_modify(|k| *k = (k.0 + 1, src, dst)).or_insert((1, src, dst));
+    *n += 1;
+    if *n % 2_000 == 0 {
+        let mut v: Vec<_> = kinds.iter().collect();
+        v.sort_by_key(|(_, k)| std::cmp::Reverse(k.0));
+        for ((q, bytes, stepped, behind), (count, src, dst)) in v.into_iter().take(24) {
+            crate::info!("dma census {n}: {q} {bytes:#x} bytes{} {}: {count} (last {src:#x} -> {dst:#x})", if *stepped { " stepped" } else { "" }, if *behind { "behind GPU work" } else { "at once" });
+        }
+        kinds.clear();
+    }
+}
+
 impl Cp {
     pub fn new(name: &str, compute: bool) -> Cp {
         Cp {
@@ -5637,6 +5683,26 @@ impl Cp {
         }
     }
 
+    /// A memory copy that would be deferred behind earlier GPU work, done by the GPU in order
+    /// with it (`Exec::gpu_cp_copy`); false: take the CPU path. (`DS_GPU_DMA=0`: always.)
+    fn gpu_cp_copy(&mut self, dst: u64, src: u64, bytes: u64) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.held.is_some() || *OFF.get_or_init(|| std::env::var("DS_GPU_DMA").ok().as_deref() == Some("0")) {
+            return false;
+        }
+        let Some(e) = self.exec.as_mut() else { return false };
+        if !(e.busy() && (self.fence_pending || e.deferred_pending())) || !e.gpu_cp_copy(dst, src, bytes) {
+            return false;
+        }
+        self.fence_pending = false;
+        super::replay::note_cp_write(dst, bytes);
+        super::forward::written(dst, bytes);
+        if super::smalltrack::on() {
+            super::smalltrack::cp_write(dst, bytes, false);
+        }
+        true
+    }
+
     /// Runs a CP memory effect now, or after this queue's outstanding GPU
     /// work and earlier deferred effects. `end_of_pipe` effects (RELEASE_MEM)
     /// always follow the GPU work; other CP writes follow it only after a
@@ -5746,7 +5812,11 @@ impl Cp {
                     }
                     _ => f,
                 };
-                e.after_gpu(f, write, !end_of_pipe)
+                let seq = e.after_gpu(f, write, !end_of_pipe);
+                if let (Some(s), Some(w)) = (seq, write) {
+                    super::exec::name_cp_write(s, self.cur_opcode as u32, w);
+                }
+                seq
             }
             _ => {
                 if needs_prior {
@@ -7937,6 +8007,10 @@ impl Cp {
             crate::error!("gpu[{}]: DMA_DATA to {dst:#x}+{bytes:#x} outside guest memory", self.name);
             return;
         }
+        let copy = matches!(src_sel, 0 | 3) && !sas;
+        if copy && dma_copy(src, dst, bytes, saic || daic) == DmaCopy::Nothing {
+            return;
+        }
         let (name, at) = (self.name.clone(), self.cur_packet);
         let range = Some((dst, if daic { 4 } else { bytes }));
         super::precache::invalidate(dst, if daic { 4 } else { bytes });
@@ -7990,6 +8064,9 @@ impl Cp {
                     crate::error!("gpu[{}]: DMA_DATA from {src:#x}+{bytes:#x} outside guest memory", self.name);
                     return;
                 }
+                if dma_copy(src, dst, bytes, saic || daic) == DmaCopy::Gpu && self.gpu_cp_copy(dst, src, bytes) {
+                    return;
+                }
                 let seq = self.effect(
                     false,
                     range,
@@ -8011,6 +8088,7 @@ impl Cp {
                 if let Some(s) = seq {
                     super::exec::note_cp_source(s, (src, if saic { 4 } else { bytes }));
                 }
+                dma_census(&self.name, src, dst, bytes, saic || daic, seq.is_some());
             }
             1 if !sas => {
                 // From GDS: after the GPU work before it (the shaders that count there).
@@ -8804,6 +8882,19 @@ enum Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DMA_DATA copies the GPU may do: apart and in dwords; a copy onto itself does nothing.
+    #[test]
+    fn dma_copies() {
+        assert_eq!(dma_copy(0x1000, 0x1000, 0xd2c0, false), DmaCopy::Nothing);
+        assert_eq!(dma_copy(0x1000, 0x2000, 0x1000, false), DmaCopy::Gpu);
+        assert_eq!(dma_copy(0x2000, 0x1000, 0x1000, false), DmaCopy::Gpu);
+        assert_eq!(dma_copy(0x1000, 0x1ffc, 0x1000, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1ffc, 0x1000, 0x1000, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x2000, 6, false), DmaCopy::Cpu);
+        assert_eq!(dma_copy(0x1000, 0x1000, 4, true), DmaCopy::Cpu);
+    }
+
 
     #[test]
     fn early_submit_only_for_a_releasing_value() {
