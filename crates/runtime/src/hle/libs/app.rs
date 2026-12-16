@@ -337,6 +337,13 @@ sysv! {
         *entries = 0; // nothing left to install
         0
     }
+    /// The chunks a title wants installed next: all of the package is already installed, so the
+    /// list is accepted and there is nothing to reorder (GetToDoList stays empty).
+    fn scePlayGoSetToDoList(handle: i32, todo: *const u8, n: u32) -> i32 {
+        if handle != PLAYGO_HANDLE { return PG_BAD_HANDLE; }
+        if n != 0 && todo.is_null() { return PG_BAD_POINTER; }
+        0
+    }
     fn scePlayGoPrefetch(handle: i32, ids: *const u16, n: u32, min_locus: i32) -> i32 {
         if handle != PLAYGO_HANDLE { return PG_BAD_HANDLE; }
         if ids.is_null() { return PG_BAD_POINTER; }
@@ -427,7 +434,7 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libScePlayGo", [
         scePlayGoInitialize, scePlayGoOpen, scePlayGoGetLocus, scePlayGoGetChunkId, scePlayGoSetInstallSpeed,
-        scePlayGoGetInstallSpeed, scePlayGoGetEta, scePlayGoGetToDoList, scePlayGoPrefetch, scePlayGoClose, scePlayGoTerminate,
+        scePlayGoGetInstallSpeed, scePlayGoGetEta, scePlayGoGetToDoList, scePlayGoSetToDoList, scePlayGoPrefetch, scePlayGoClose, scePlayGoTerminate,
         scePlayGoGetInstallChunkId, scePlayGoGetSupportedOptionalChunk, scePlayGoGetProgress,
     ]);
     reg!(r, "libSceIme", [sceImeKeyboardOpen, sceImeKeyboardClose, sceImeUpdate, sceImeKeyboardGetResourceId, sceImeKeyboardGetInfo]);
