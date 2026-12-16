@@ -340,6 +340,26 @@ struct SaveParam {
     reserved: [u8; 32],
 }
 
+/// The bytes `sceSaveDataGetParam` gives for a parameter type: 0 all, 1 title, 2 subtitle,
+/// 3 detail (strings with their NUL), 4 the title's own number, 5 the time of the last change.
+fn param_bytes(p: &SaveParam, kind: u32) -> Option<Vec<u8>> {
+    let string = |s: &[u8]| {
+        let n = s.iter().position(|&c| c == 0).unwrap_or(s.len() - 1);
+        let mut v = s[..n].to_vec();
+        v.push(0);
+        v
+    };
+    Some(match kind {
+        0 => unsafe { std::slice::from_raw_parts(p as *const SaveParam as *const u8, std::mem::size_of::<SaveParam>()) }.to_vec(),
+        1 => string(&p.title),
+        2 => string(&p.sub_title),
+        3 => string(&p.detail),
+        4 => p.user_param.to_le_bytes().to_vec(),
+        5 => p.mtime.to_le_bytes().to_vec(),
+        _ => return None,
+    })
+}
+
 fn memory_file(user: i32) -> PathBuf {
     memory_slot_file(user, 0)
 }
@@ -496,6 +516,21 @@ sysv! {
         let bytes = std::slice::from_raw_parts(&p as *const _ as *const u8, std::mem::size_of::<SaveParam>());
         let _ = std::fs::create_dir_all(dir.join("sce_sys"));
         if std::fs::write(&file, bytes).is_err() { return ERR_INTERNAL; }
+        0
+    }
+    /// A mounted save's parameters (`param_bytes`), cut to the buffer; `got` (if any) the bytes
+    /// given. Marvel's Wolverine shows each save's date in its slot list by it.
+    fn sceSaveDataGetParam(mp: *const u8, kind: u32, buf: *mut u8, size: u64, got: *mut u64) -> i32 {
+        if mp.is_null() || buf.is_null() { return ERR_PARAMETER; }
+        let Some(dir) = mounted_dir(mp) else { return ERR_NOT_MOUNTED };
+        let p = read_param(&dir).unwrap_or_else(|| std::mem::zeroed());
+        let Some(b) = param_bytes(&p, kind) else { return ERR_PARAMETER };
+        // (All, a number and the time are whole or nothing.)
+        if !matches!(kind, 1..=3) && size < b.len() as u64 { return ERR_PARAMETER; }
+        let n = b.len().min(size as usize);
+        std::ptr::copy_nonoverlapping(b.as_ptr(), buf, n);
+        if matches!(kind, 1..=3) && n > 0 { *buf.add(n - 1) = 0; }
+        if !got.is_null() { *got = n as u64; }
         0
     }
     fn sceSaveDataSaveIcon(mp: *const u8, icon: *const u64) -> i32 {
@@ -785,7 +820,7 @@ fixed! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceSaveData", [
-        sceSaveDataMount, sceSaveDataUmount, sceSaveDataDirNameSearch, sceSaveDataSetParam, sceSaveDataSaveIcon, sceSaveDataSaveIconByPath, sceSaveDataBackup, sceSaveDataGetEventResult,
+        sceSaveDataMount, sceSaveDataUmount, sceSaveDataDirNameSearch, sceSaveDataSetParam, sceSaveDataGetParam, sceSaveDataSaveIcon, sceSaveDataSaveIconByPath, sceSaveDataBackup, sceSaveDataGetEventResult,
         sceSaveDataDelete, sceSaveDataSetupSaveDataMemory, sceSaveDataGetSaveDataMemory, sceSaveDataSetSaveDataMemory,
         sceSaveDataInitialize, sceSaveDataInitialize3, sceSaveDataTerminate, sceSaveDataMount3, sceSaveDataUmount2,
         sceSaveDataCreateTransactionResource, sceSaveDataDeleteTransactionResource, sceSaveDataPrepare, sceSaveDataCommit,
@@ -1325,6 +1360,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn saved_parameters_read_back() {
+        let mut p: SaveParam = unsafe { std::mem::zeroed() };
+        p.title[..4].copy_from_slice(b"Slot");
+        p.user_param = 7;
+        p.mtime = 1_700_000_000;
+        // The structure's size and where the time lies in it are the title's: it passes 0x530.
+        let all = param_bytes(&p, 0).unwrap();
+        assert_eq!((all.len(), &all[0x508..0x510]), (0x530, &1_700_000_000i64.to_le_bytes()[..]));
+        assert_eq!(param_bytes(&p, 1).unwrap(), b"Slot\0");
+        assert_eq!(param_bytes(&p, 2).unwrap(), b"\0");
+        assert_eq!(param_bytes(&p, 4).unwrap(), 7u32.to_le_bytes());
+        assert_eq!(param_bytes(&p, 5).unwrap(), p.mtime.to_le_bytes());
+        assert!(param_bytes(&p, 6).is_none());
+    }
     #[test]
     fn commit_and_recovery() {
         let base = std::env::temp_dir().join(format!("dsport-savedata-{}", std::process::id()));
