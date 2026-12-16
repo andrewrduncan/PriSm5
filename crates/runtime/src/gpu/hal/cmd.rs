@@ -452,6 +452,8 @@ pub mod mark {
     pub const BATCH: u64 = 6;
     /// A GPU-resolved draw run's multi-draw, by its number (`exec::draw`'s run log).
     pub const RUN: u64 = 7;
+    /// Where a command buffer begins (value 0) and ends (1).
+    pub const EDGE: u64 = 8;
 }
 
 // ---- memory ----

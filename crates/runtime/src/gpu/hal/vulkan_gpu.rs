@@ -257,9 +257,12 @@ impl GpuBackend for Vulkan {
     }
     fn begin(cmd: vk::CommandBuffer, once: bool) -> Result<(), String> {
         let flags = if once { vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT } else { vk::CommandBufferUsageFlags::empty() };
-        unsafe { ctx().device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(flags)) }.map_err(|e| format!("begin: {e}"))
+        unsafe { ctx().device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(flags)) }.map_err(|e| format!("begin: {e}"))?;
+        crate::gpu::vk::checkpoint(cmd, crate::gpu::vk::mark::EDGE, 0);
+        Ok(())
     }
     fn end(cmd: vk::CommandBuffer) -> Result<(), String> {
+        crate::gpu::vk::checkpoint(cmd, crate::gpu::vk::mark::EDGE, 1);
         unsafe { ctx().device.end_command_buffer(cmd) }.map_err(|e| format!("end: {e}"))
     }
     fn reset(cmd: vk::CommandBuffer) -> Result<(), String> {
