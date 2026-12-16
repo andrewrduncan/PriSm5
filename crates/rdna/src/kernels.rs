@@ -950,7 +950,7 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
     let tp = b.convert_u_to_ptr(p_dev64, None, ta)?;
     let entry = b.load(u64t, None, tp, Some(spirv::MemoryAccess::ALIGNED), [lit(8)])?;
     // (Guest memory itself, also where shaders read the page in the mirror.)
-    let address = b.constant_bit64(u64t, !crate::translate::PT_IN_MIRROR);
+    let address = b.constant_bit64(u64t, !crate::translate::PT_FLAGS);
     let dest = b.bitwise_and(u64t, None, entry, address)?;
     let mapped = b.i_not_equal(bool_, None, dest, c0_64)?;
     let mapped = b.logical_and(bool_, None, mapped, page_in)?;
@@ -2256,6 +2256,125 @@ fn build_detile() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [DETILE_LOCAL_SIZE, 1, 1]);
     Ok(b.module().assemble())
+}
+
+/// Workgroup size of `changed_gate`.
+pub const GATE_LOCAL_SIZE: u32 = 64;
+/// Dispatches one `changed_gate` opens at most.
+pub const GATE_ARGS: u32 = 16;
+/// Where its buffer holds (dwords): the sum, the dispatches' arguments, the same arguments as
+/// opened (0 before), the counters.
+pub const GATE_SUM_AT: u32 = 0;
+pub const GATE_WANTED_AT: u32 = 4;
+pub const GATE_OPEN_AT: u32 = 64;
+pub const GATE_COUNTERS_AT: u32 = 128;
+/// Its push constants (dwords): 0 to sum or 1 to open, the counters or argument words, the sum
+/// they had.
+pub const GATE_PC_WORDS: usize = 3;
+
+/// Opens indirect dispatches when any of some counters changed, counters that only ever grow: run
+/// once over the counters it adds them up (one per invocation); run again it copies the
+/// dispatches' arguments to where they are read from, unless the sum is still the one given.
+/// Everything lies in binding 0 (`GATE_SUM_AT` and on).
+pub fn changed_gate() -> Vec<u32> {
+    build_gate().expect("changed gate kernel")
+}
+
+fn build_gate() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.extension("SPV_KHR_storage_buffer_storage_class");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let v3 = b.type_vector(u32t, 3);
+    let rta = b.type_runtime_array(u32t);
+    b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [lit(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let pc = b.type_struct(vec![u32t; GATE_PC_WORDS]);
+    b.decorate(pc, Decoration::Block, []);
+    for i in 0..GATE_PC_WORDS as u32 {
+        b.member_decorate(pc, i, Decoration::Offset, [lit(4 * i)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let buf = global(&mut b, p_st, StorageClass::StorageBuffer);
+    b.decorate(buf, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(buf, Decoration::Binding, [lit(0)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let [z, one, two] = [0, 1, 2].map(|i| b.constant_bit32(u32t, i));
+    let [sum_at, wanted_at, open_at, counters_at] = [GATE_SUM_AT, GATE_WANTED_AT, GATE_OPEN_AT, GATE_COUNTERS_AT].map(|i| b.constant_bit32(u32t, i));
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut pcw = Vec::with_capacity(GATE_PC_WORDS);
+    for i in [z, one, two] {
+        let p = b.access_chain(p_pcu, None, pcv, [i])?;
+        pcw.push(b.load(u32t, None, p, None, [])?);
+    }
+    let g = b.load(v3, None, gid, None, [])?;
+    let i = b.composite_extract(u32t, None, g, [0])?;
+    let inside = b.u_less_than(bool_, None, i, pcw[1])?;
+    let p_sum = b.access_chain(p_u, None, buf, [z, sum_at])?;
+    let (l_in, l_sum, l_test, l_open, l_tested, l_end) = (b.id(), b.id(), b.id(), b.id(), b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_in, l_end, [])?;
+    b.begin_block(Some(l_in))?;
+    let summing = b.i_equal(bool_, None, pcw[0], z)?;
+    b.selection_merge(l_tested, SelectionControl::NONE)?;
+    b.branch_conditional(summing, l_sum, l_test, [])?;
+    b.begin_block(Some(l_sum))?;
+    let at = b.i_add(u32t, None, counters_at, i)?;
+    let p = b.access_chain(p_u, None, buf, [z, at])?;
+    let v = b.load(u32t, None, p, None, [])?;
+    b.atomic_i_add(u32t, None, p_sum, one, z, v)?;
+    b.branch(l_tested)?;
+    b.begin_block(Some(l_test))?;
+    let sum = b.load(u32t, None, p_sum, None, [])?;
+    let changed = b.i_not_equal(bool_, None, sum, pcw[2])?;
+    let l_shut = b.id();
+    b.selection_merge(l_shut, SelectionControl::NONE)?;
+    b.branch_conditional(changed, l_open, l_shut, [])?;
+    b.begin_block(Some(l_open))?;
+    let at = b.i_add(u32t, None, wanted_at, i)?;
+    let p = b.access_chain(p_u, None, buf, [z, at])?;
+    let v = b.load(u32t, None, p, None, [])?;
+    let at = b.i_add(u32t, None, open_at, i)?;
+    let p = b.access_chain(p_u, None, buf, [z, at])?;
+    b.store(p, v, None, [])?;
+    b.branch(l_shut)?;
+    b.begin_block(Some(l_shut))?;
+    b.branch(l_tested)?;
+    b.begin_block(Some(l_tested))?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [GATE_LOCAL_SIZE, 1, 1]);
+    Ok(b.module().assemble())
+}
+
+#[cfg(test)]
+mod gate_tests {
+    #[test]
+    fn changed_gate_assembles() {
+        let w = super::changed_gate();
+        crate::translate::tests::spirv_val(&w).unwrap();
+        // The areas do not overlap.
+        assert!(super::GATE_WANTED_AT + 3 * super::GATE_ARGS <= super::GATE_OPEN_AT);
+        assert!(super::GATE_OPEN_AT + 3 * super::GATE_ARGS <= super::GATE_COUNTERS_AT);
+    }
 }
 
 /// Workgroup size of `latency_test`.

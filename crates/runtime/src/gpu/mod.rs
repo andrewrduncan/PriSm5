@@ -40,7 +40,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 192] = [
+    static ALL: [Tunable; 193] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -238,6 +238,7 @@ pub mod tune {
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
         Tunable { name: "fast_read", env: "DS_FAST_READ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_hold", env: "DS_SUBMIT_HOLD", default: 3000, value: AtomicU64::new(UNSET) },
+        Tunable { name: "image_reload_gpu", env: "DS_IMAGE_RELOAD_GPU", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -268,6 +269,13 @@ pub mod tune {
         let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(t.default);
         t.value.store(v, Ordering::Relaxed);
         v
+    }
+
+    /// Images whose memory GPU buffer writes covered get its bytes in the command stream (0:
+    /// after a drain, through the CPU; 2: a drain after it, diagnosis).
+    #[inline]
+    pub fn image_reload_gpu() -> u64 {
+        get(192)
     }
 
     /// Label promises (`Cp::wait`).

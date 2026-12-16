@@ -3060,7 +3060,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
             }
             let mut first: Vec<String> = Vec::new();
             for (i, &e) in t.iter().enumerate() {
-                let e = e & !rdna::translate::PT_IN_MIRROR;
+                let e = e & !rdna::translate::PT_FLAGS;
                 if e == 0 {
                     continue;
                 }
@@ -7377,6 +7377,28 @@ struct Shadow {
 /// waited: [count, ns].
 static FLUSH_SITES: Mutex<Option<HashMap<(&'static str, u32, bool), [u64; 2]>>> = Mutex::new(None);
 
+/// The same waits by what they were for: (reason, a packet's opcode, the programs reading) ->
+/// [count, ns, the last one's guest address, its bytes].
+static FLUSH_FOR: Mutex<Option<HashMap<(&'static str, u64, [u64; 2]), [u64; 4]>>> = Mutex::new(None);
+
+/// `FLUSH_FOR`, the longest first.
+fn flush_for_line(flips: u64) -> String {
+    let g = FLUSH_FOR.lock();
+    let Some(m) = g.as_ref() else { return String::new() };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+    let per = |x: u64| x as f64 / flips.max(1) as f64;
+    let parts: Vec<String> = v
+        .iter()
+        .take(16)
+        .map(|((why, op, by), x)| {
+            let who = if *op != 0 { format!("packet {op:#x}") } else { format!("{:#x}/{:#x}", by[0], by[1]) };
+            format!("{} for {who} {:.2} ms ({:.2}; last {:#x}+{:#x})", if why.is_empty() { "sync" } else { why }, per(x[1]) / 1e6, per(x[0]), x[2], x[3])
+        })
+        .collect();
+    format!("    waits for own batches per flip by what for: {}\n", parts.join(", "))
+}
+
 fn flush_site_lines(flips: u64) -> String {
     let g = FLUSH_SITES.lock();
     let Some(m) = g.as_ref() else { return String::new() };
@@ -7397,7 +7419,7 @@ fn flush_site_lines(flips: u64) -> String {
         let who = if gfx { "graphics command processor" } else { "other command processors" };
         s.push_str(&format!("    waits for own batches per flip, {who} ({:.2} ms in all): {}\n", per(total) / 1e6, parts.join(", ")));
     }
-    s
+    s + &flush_for_line(flips)
 }
 
 /// Shadow merges by window (DS_PROFILE_GPU): (guest, range) -> [merges,
@@ -12731,6 +12753,7 @@ pub fn reset_shader_profile() {
     *FILL_BY.lock() = None;
     *ZF_CENSUS.lock() = None;
     *FLUSH_SITES.lock() = None;
+    *FLUSH_FOR.lock() = None;
     MERGE_FROM.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
     *SEG_EMPTY.lock() = None;
     *SEG_PAIRS.lock() = None;
@@ -13291,6 +13314,8 @@ pub struct Exec {
     /// value when known) and GPU-owned images overwritten by its work.
     held_clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
     held_over: HashSet<super::images::ImageKey>,
+    /// `reload_on_gpu`'s buffers with their sizes: the tiled bytes', the rows', the gate's.
+    reload_bufs: [Vec<(hal::Buffer, u64)>; 3],
     /// The images its commands used.
     held_keys: HashSet<super::images::ImageKey>,
     /// A held executor's stretch: what the held runs' chunks it collected write (their batches
@@ -13313,6 +13338,8 @@ pub struct Exec {
     /// Why (statistics), and the reason a caller gives a flush that follows.
     pub(crate) stop_why: &'static str,
     flush_why: &'static str,
+    /// What it is for (profile, `FLUSH_FOR`): a packet's opcode, or 0 and the guest range read.
+    pub(super) flush_what: (u64, u64, u64),
     closed: Vec<Closed>,
     /// SPAN_GEN when its oldest batch not yet submitted began (u64::MAX:
     /// none), registered in EXEC_GENS (`reap_spans`).
@@ -15103,6 +15130,7 @@ impl Exec {
                 repair: false,
                 held_clears: HashMap::new(),
                 held_over: HashSet::new(),
+                reload_bufs: Default::default(),
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
                 held_run_writes: None,
@@ -15113,6 +15141,7 @@ impl Exec {
                 stopped: false,
                 stop_why: "",
                 flush_why: "",
+                flush_what: (0, 0, 0),
                 closed: Vec::new(),
                 open_gen: {
                     let g = std::sync::Arc::new(AtomicU64::new(u64::MAX));
@@ -16680,6 +16709,7 @@ impl Exec {
         }
         self.fe2_min_want = self.fe2_min_want.min(want);
         if written {
+            super::fe2::gpu_wrote(base & !(4096 - 1), (base + size).next_multiple_of(4096));
             self.fe2_marked = true;
             if wb_empty_census() && !super::fe2::c4_all_held(base, base + size) {
                 self.wb_unheld |= 1u64 << crate::engine::owner(base).min(63);
@@ -17022,6 +17052,9 @@ impl Exec {
         let pe = pt();
         let r = super::fe2::ensure(lo, hi, want, ep, written, &|p| (!mine.is_empty() && mine.contains(&p)) || (run.0 != 0 && super::fe2::run_shared(p, run.0, run.1)), mine_any, &mut |a, b| self.fe2_upload(mbuf, a, b, &mut up), &fe2_armable);
         super::fe2::probe_ns(super::fe2::P_ENSURE_NS, pe);
+        if written {
+            super::fe2::gpu_wrote(lo, hi);
+        }
         // Past a label wait the CPU may write the pages it rewrites every
         // frame again before the label (FINDINGS.md 2026-10-29): a small
         // binding's such pages are uploaded as they are when the stretch
@@ -18229,6 +18262,7 @@ impl Exec {
             self.dispatched = false;
         }
         hal::Cmd::raw(cmd).fill_buffer(m, base - super::resident::MIRROR_BASE, len, v);
+        super::fe2::gpu_wrote(base & !4095, (base + len).next_multiple_of(4096));
         if audit_ms() != 0 {
             note_mirror_only(base, len);
         }
@@ -18736,6 +18770,78 @@ impl Exec {
         }
     }
 
+    /// Gives the overwritten images among `keys` their guest bytes in the batch being recorded:
+    /// read from the mirror, as a shader would read them now, and detiled, after the writers and
+    /// before what is recorded next. The title's transient memory holds buffers and textures in
+    /// turns, several full-screen ones a frame; each such turn drained the GPU, then read and
+    /// hashed the bytes on the CPU. False: nothing recorded, the caller reloads them after a drain.
+    fn reload_on_gpu(&mut self, keys: &[super::images::ImageKey]) -> bool {
+        // (A parallel recorder's earlier neighbours may still be recording uses of the image: it
+        // stops at the drain, and the reload is done in order.)
+        if self.held || self.deferred || super::tune::image_reload_gpu() == 0 || !super::fe2::on() || super::homes::any() {
+            return false;
+        }
+        let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return false };
+        self.begin();
+        if !self.recording {
+            return false;
+        }
+        let mut from = Vec::with_capacity(list.len());
+        let mut need = [0; 3];
+        for r in &list {
+            match self.fe2_place(r.base, r.size, false) {
+                Some((buf, at, n)) if n >= r.size && !self.stopped => from.push((buf, at)),
+                _ => return false,
+            }
+            let (t, l) = r.buffer_sizes();
+            need = [need[0].max(t), need[1].max(l), need[2].max(r.gate_size())];
+        }
+        let Some(bufs) = self.reload_buffers(need) else { return false };
+        self.begin();
+        if !self.recording {
+            return false;
+        }
+        // (The write-back counts the pages it lists; it is a full barrier of its own.)
+        if !(list.iter().any(|r| r.wants_write_back()) && self.fe2_marked && self.fe2_scatter()) {
+            self.barrier();
+        }
+        for (r, (buf, at)) in list.iter().zip(from) {
+            match r.record(self.cmd(), buf, at, bufs) {
+                // The next dispatch binds its own pipeline and pushes all its descriptors: these
+                // were pushed over the last one's.
+                Ok(pipe) => {
+                    self.dyncache.cs_pipeline = pipe;
+                    self.dyncache.pushed[1] = PushedSet::default();
+                }
+                Err(_) => return false,
+            }
+        }
+        // Another queue's command processor uses the images as they are once their marks are gone:
+        // what it submits then must follow this reload.
+        match super::tune::image_reload_gpu() {
+            2 => self.flush_for("image reload"),
+            _ => self.submit_for("image reload"),
+        }
+        super::images::with(|im| im.reloaded_on_gpu(keys));
+        true
+    }
+
+    /// Video-memory buffers of at least `need` bytes for `reload_on_gpu`: this executor's, used by
+    /// one reload after the other. Outgrown ones stay (batches under way use them; sizes double).
+    fn reload_buffers(&mut self, need: [u64; 3]) -> Option<[hal::Buffer; 3]> {
+        let get = |v: &mut Vec<(hal::Buffer, u64)>, n: u64| {
+            if let Some(&(b, _)) = v.last().filter(|b| b.1 >= n) {
+                return Some(b);
+            }
+            let n = n.next_power_of_two().max(1 << 20);
+            let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::INDIRECT | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).ok()?;
+            v.push((b, n));
+            Some(b)
+        };
+        let [t, l, g] = &mut self.reload_bufs;
+        Some([get(t, need[0])?, get(l, need[1])?, get(g, need[2])?])
+    }
+
     /// Reloads images among `keys` whose guest bytes GPU buffer writes or CP
     /// DMA covered since their last use (`Images::note_overwrites`), once the
     /// writers have completed. Runs before a draw or dispatch reserves its
@@ -18749,6 +18855,9 @@ impl Exec {
             return;
         }
         self.end_rendering();
+        if self.reload_on_gpu(keys) || self.stopped {
+            return;
+        }
         // Writers that bound a video-memory home left their data there: it
         // is written back before the flush the reload waits for (guest memory
         // is what the reload reads).
@@ -18984,6 +19093,12 @@ impl Exec {
         self.inflight.clear();
         if let Some(t0) = t0 {
             let l = std::panic::Location::caller();
+            let (op, at, n) = std::mem::take(&mut self.flush_what);
+            let by = if op != 0 { [0; 2] } else { self.sync_readers };
+            let mut w = FLUSH_FOR.lock();
+            let x = w.get_or_insert_with(HashMap::new).entry((self.flush_why, op, by)).or_default();
+            *x = [x[0] + 1, x[1] + t.elapsed().as_nanos() as u64, at, n];
+            drop(w);
             let mut g = FLUSH_SITES.lock();
             let e = g.get_or_insert_with(HashMap::new).entry((l.file(), l.line(), self.name == "gpu-gfx")).or_insert([0; 2]);
             e[0] += 1;
@@ -19727,6 +19842,10 @@ impl Exec {
                         })
                         .collect();
                     crate::info!("gpu[{}]: held work reads its own held writes: {} (stages {:#x} {:#x})", self.name, hits.join(", "), self.sync_readers[0], self.sync_readers[1]);
+                }
+                if profiling() {
+                    let hit = reads.iter().copied().find(|&r| self.overlaps_pending(&[r])).unwrap_or_default();
+                    self.flush_what = (0, hit.0, hit.1);
                 }
                 self.flush_for("reads own writes");
             }

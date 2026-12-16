@@ -774,6 +774,7 @@ mod tests {
             // An unavailable optional kernel mechanism is covered by the low-level test;
             // the external relay separately fails instead of silently substituting modes.
             if mode == "uffd" && Watch::new().is_err() { return; }
+            crate::hle::kernel::time::init();
             check().unwrap();
             return;
         }

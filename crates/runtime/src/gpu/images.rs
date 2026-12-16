@@ -93,6 +93,12 @@ impl ViewMemo {
     }
 }
 
+/// Overwritten images given their guest bytes in the command stream (`Exec::reload_on_gpu`).
+static OVERWRITE_IN_STREAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Reloads left to the CPU (`Images::gpu_reloads`): [only marked writes covered the image, depth or
+/// no layout, a layout or parts of its own, not mapped whole].
+static RELOAD_REFUSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Fast clears and overwritten images pending (published at the end of
 /// every `with`): draws check them without the lock while both are 0.
 static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3529,6 +3535,20 @@ fn detile_pipe() -> Result<&'static DetilePipe, String> {
     .map_err(|e| e.clone())
 }
 
+/// The pipeline of `rdna::kernels::changed_gate` (push descriptors: binding 0 its buffer).
+fn gate_pipe() -> Result<&'static DetilePipe, String> {
+    static PIPE: std::sync::OnceLock<Result<DetilePipe, String>> = std::sync::OnceLock::new();
+    PIPE.get_or_init(|| {
+        let set_layout = hal::create_bind_layout(&hal::kernel_storage_bindings(1), true).map_err(|e| format!("gate {e}"))?;
+        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 * rdna::kernels::GATE_PC_WORDS as u32 }]).map_err(|e| format!("gate {e}"))?;
+        let code = rdna::kernels::changed_gate();
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).map_err(|e| format!("gate {e}"))?;
+        Ok(DetilePipe { pipeline, layout })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
 /// Hashes of (index, guest address, bytes) parts, `threads` groups at a
 /// time on the helper pool (`pool`).
 fn hash_parts(todo: &[(usize, u64, u64)], threads: usize) -> Vec<(usize, u64)> {
@@ -4462,15 +4482,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
             let off = total as u64;
             parts.push((mip, layer, total, len));
             total += len;
-            let (w, h) = (m.texel_w, m.texel_h);
-            regions.push(
-                hal::BufferImageCopy::default()
-                    .buffer_offset(off)
-                    .buffer_row_length(if block { m.width * 4 } else { m.width })
-                    .buffer_image_height(if block { m.height * 4 } else { m.height })
-                    .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: mip as u32, base_array_layer: layer, layer_count: 1 })
-                    .image_extent(hal::Extent3D { width: w, height: h, depth: 1 }),
-            );
+            regions.push(part_region(&lay, block, mip, layer, off));
         }
     }
     if regions.is_empty() && zeroed.is_empty() {
@@ -4494,6 +4506,217 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     let (detiled, zero_off) = (total, total);
     total += zero_len;
     Ok(Chose::Parts(Chosen { lay, layers, elem, block, size, precise, held, gpu, windows, readers, sums_on, sums, end, regions, zeroed, parts, total, zero_len, zero_off, detiled, skipped, parts_done, parts_left, t_detile, t_table, t_locked, t_chosen, take_ms, t_start, c4_ms }))
+}
+
+/// What detiling (mip, layer)s of a 2D (array) texture on the GPU takes, wherever their tiled
+/// bytes come from (`detile_plan`): they are copied packed into one buffer, detiled into rows in
+/// another and copied from there into the image.
+pub(super) struct DetilePlan {
+    /// The tiled bytes: (guest address, bytes, offset in the tiled buffer).
+    tiled: Vec<(u64, u64, u64)>,
+    /// Bytes of the tiled buffer and of the rows' buffer.
+    t_total: u64,
+    l_total: u64,
+    /// Each part's rows (offset in the rows' buffer).
+    l_at: Vec<u64>,
+    /// The zero area in the rows' buffer (offset, bytes).
+    zero: (u64, u64),
+    /// The rows' copies into the image.
+    regions: Vec<hal::BufferImageCopy>,
+    /// Each part's dispatch: push constants and groups.
+    dispatches: Vec<(Vec<u8>, u32, u32)>,
+    /// Bytes detiled.
+    detiled: u64,
+}
+
+impl DetilePlan {
+    /// Records the detiling and the copy into `image`, the tiled bytes being in `tb`
+    /// (written by transfers), the rows going to `lb`.
+    /// With `args`, each dispatch takes its groups from there (12 bytes each, in order): the rows
+    /// of one with none stay what they were.
+    fn record(&self, cmd: hal::CmdBuffer, pipe: &DetilePipe, tb: hal::Buffer, lb: hal::Buffer, image: hal::Image, args: Option<(hal::Buffer, u64)>, checked: impl FnOnce(hal::CmdBuffer)) {
+        if self.zero.1 > 0 {
+            hal::Cmd::raw(cmd).fill_buffer(lb, self.zero.0, self.zero.1, 0);
+        }
+        let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
+        hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+        let bufs = [(0, hal::DescKind::StorageBuffer, hal::buffer_range(tb, 0, hal::WHOLE_SIZE)), (1, hal::DescKind::StorageBuffer, hal::buffer_range(lb, 0, hal::WHOLE_SIZE))];
+        hal::Cmd::raw(cmd).push_bindings(hal::BindPoint::Compute, pipe.layout, &bufs, &[]);
+        for (i, (pc, gx, gy)) in self.dispatches.iter().enumerate() {
+            hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, pc);
+            match args {
+                Some((buf, at)) => hal::Cmd::raw(cmd).dispatch_indirect(buf, at + 12 * i as u64),
+                None => hal::Cmd::raw(cmd).dispatch(*gx, *gy, 1),
+            }
+        }
+        let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE | hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE | hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[m], &[]);
+        checked(cmd);
+        hal::Cmd::raw(cmd).copy_buffer_to_image(lb, image, hal::Layout::General, &self.regions);
+        let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
+    }
+}
+
+/// The copy of a part's rows at `offset` of a buffer into its (mip, layer).
+fn part_region(lay: &tiling::Layout, block: bool, mip: usize, layer: u32, offset: u64) -> hal::BufferImageCopy {
+    let m = &lay.mips[mip];
+    hal::BufferImageCopy::default()
+        .buffer_offset(offset)
+        .buffer_row_length(if block { m.width * 4 } else { m.width })
+        .buffer_image_height(if block { m.height * 4 } else { m.height })
+        .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: mip as u32, base_array_layer: layer, layer_count: 1 })
+        .image_extent(hal::Extent3D { width: m.texel_w, height: m.texel_h, depth: 1 })
+}
+
+/// The plan for `parts` ((mip, layer, _, bytes of rows)) of the texture at `base`, and for its
+/// `zeroed` ones, filled with zeros. Err: no swizzle pattern, or too large.
+fn detile_plan(lay: &tiling::Layout, base: u64, block: bool, parts: &[(usize, u32, usize, usize)], zeroed: &[(usize, u32, usize)], range: &dyn Fn(usize, u32) -> (u64, u64)) -> Result<DetilePlan, String> {
+    use rdna::kernels::{DETILE_LOCAL_SIZE, DETILE_PC_WORDS};
+    let pat = tiling::pattern(lay.sw, lay.elem_log2).ok_or("no swizzle pattern")?;
+    let mut masks = [0u32; 16];
+    for (i, m) in masks.iter_mut().enumerate().take(lay.block_log2 as usize) {
+        *m = (pat[i] & 0xFFFF) as u32 | (((pat[i] >> 16) & 0xFFFF) as u32) << 16;
+    }
+    // The parts' tiled bytes, packed (a layer's mip-tail mips share its
+    // tail block).
+    let mut tiled: Vec<(u64, u64, u64)> = Vec::new();
+    let mut t_of: HashMap<u64, u64> = HashMap::default();
+    let mut t_total = 0u64;
+    let mut src_at = Vec::with_capacity(parts.len());
+    for &(mip, layer, _, _) in parts {
+        let (s, n) = range(mip, layer);
+        let at = match t_of.get(&s) {
+            Some(&at) => at,
+            None => {
+                let at = t_total;
+                tiled.push((base + s, n, at));
+                t_of.insert(s, at);
+                t_total = (t_total + n).next_multiple_of(256);
+                at
+            }
+        };
+        src_at.push(at);
+    }
+    if t_total > u32::MAX as u64 {
+        return Err(format!("{t_total} tiled bytes"));
+    }
+    // Packed rows at 16-byte offsets (whole dwords per part whatever the
+    // element size), then the zero area.
+    let mut l_at = Vec::with_capacity(parts.len());
+    let mut l_total = 0u64;
+    for &(_, _, _, len) in parts {
+        l_at.push(l_total);
+        l_total = (l_total + len as u64).next_multiple_of(16);
+    }
+    let zero_len = zeroed.iter().map(|z| z.2 as u64).max().unwrap_or(0).next_multiple_of(16);
+    let zero_at = l_total;
+    l_total += zero_len;
+    let mut regions: Vec<hal::BufferImageCopy> = parts.iter().zip(&l_at).map(|(&(mip, layer, _, _), &o)| part_region(lay, block, mip, layer, o)).collect();
+    regions.extend(zeroed.iter().map(|&(mip, layer, _)| part_region(lay, block, mip, layer, zero_at)));
+    // Each part's dispatch: its push constants and grid.
+    let (lw, lh) = (lay.block_w.trailing_zeros(), lay.block_h.trailing_zeros());
+    let mut dispatches: Vec<(Vec<u8>, u32, u32)> = Vec::with_capacity(parts.len());
+    let mut detiled = 0u64;
+    for (i, &(mip, _, _, len)) in parts.iter().enumerate() {
+        let m = &lay.mips[mip];
+        let (tx, ty) = m.tail.unwrap_or((0, 0));
+        let count = (len as u64).div_ceil(4);
+        let groups = count.div_ceil(DETILE_LOCAL_SIZE as u64).max(1);
+        let gx = groups.min(65535);
+        let gy = groups.div_ceil(gx);
+        let mut pc = [0u32; DETILE_PC_WORDS];
+        pc[0] = src_at[i] as u32;
+        pc[1] = (l_at[i] / 4) as u32;
+        pc[2] = m.width;
+        pc[3] = m.height;
+        pc[4] = tx;
+        pc[5] = ty;
+        pc[6] = (m.pitch / lay.block_w).max(1);
+        pc[7] = lay.block_log2 | lw << 8 | lh << 16 | lay.elem_log2 << 24;
+        pc[8] = count as u32;
+        pc[9] = (gx * DETILE_LOCAL_SIZE as u64) as u32;
+        pc[10] = t_total as u32;
+        pc[12..28].copy_from_slice(&masks);
+        dispatches.push((pc.iter().flat_map(|w| w.to_le_bytes()).collect(), gx as u32, gy as u32));
+        detiled += len as u64;
+    }
+    Ok(DetilePlan { tiled, t_total, l_total, l_at, zero: (zero_at, zero_len), regions, dispatches, detiled })
+}
+
+/// An image whose guest bytes the GPU overwrote, to be given them in the command stream
+/// (`Images::gpu_reloads`, `Exec::reload_on_gpu`).
+pub(super) struct GpuReload {
+    image: hal::Image,
+    /// Its guest range.
+    pub base: u64,
+    pub size: u64,
+    plan: DetilePlan,
+    /// Only marked writes covered it: the counters of its pages written back with their sum
+    /// before those writes (`WrittenWatch::counters`). It stands unless one changed.
+    unless_unwritten: Option<(hal::Buffer, u64, u32, u32)>,
+}
+
+impl GpuReload {
+    /// Whether the batch's write-back must run first (its counters are looked at).
+    pub fn wants_write_back(&self) -> bool {
+        self.unless_unwritten.is_some()
+    }
+
+    /// Bytes of the gate's buffer (`rdna::kernels::changed_gate`).
+    pub fn gate_size(&self) -> u64 {
+        self.unless_unwritten.map_or(0, |g| 4 * (rdna::kernels::GATE_COUNTERS_AT + g.2) as u64)
+    }
+
+    /// Records the gate into `gb`: the detiling's dispatches get their groups when a counter
+    /// changed, else none, and the rows begin as the image's own. Returns where the groups are.
+    fn record_gate(&self, cmd: hal::CmdBuffer, (counters, at, n, sum): (hal::Buffer, u64, u32, u32), gb: hal::Buffer, lb: hal::Buffer) -> Result<(hal::Buffer, u64), String> {
+        use rdna::kernels::{GATE_COUNTERS_AT, GATE_LOCAL_SIZE, GATE_OPEN_AT, GATE_WANTED_AT};
+        let pipe = gate_pipe()?;
+        let wanted: Vec<u8> = self.plan.dispatches.iter().flat_map(|d| [d.1, d.2, 1]).flat_map(|w| w.to_le_bytes()).collect();
+        let c = hal::Cmd::raw(cmd);
+        c.copy_image_to_buffer(self.image, hal::Layout::General, lb, &self.plan.regions);
+        c.fill_buffer(gb, 0, 4 * GATE_WANTED_AT as u64, 0);
+        c.update_buffer(gb, 4 * GATE_WANTED_AT as u64, &wanted);
+        c.fill_buffer(gb, 4 * GATE_OPEN_AT as u64, wanted.len() as u64, 0);
+        c.copy_buffer(counters, gb, &[hal::BufferCopy { src_offset: at, dst_offset: 4 * GATE_COUNTERS_AT as u64, size: 4 * n as u64 }]);
+        let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
+        c.barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
+        c.bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+        c.push_bindings(hal::BindPoint::Compute, pipe.layout, &[(0, hal::DescKind::StorageBuffer, hal::buffer_range(gb, 0, hal::WHOLE_SIZE))], &[]);
+        for pc in [[0, n, sum], [1, wanted.len() as u32 / 4, sum]] {
+            let bytes: Vec<u8> = pc.iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
+            c.push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &bytes);
+            c.dispatch(pc[1].div_ceil(GATE_LOCAL_SIZE), 1, 1);
+            let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE | hal::Access::MEMORY_READ);
+            c.barrier(hal::Stages::COMPUTE, hal::Stages::COMPUTE | hal::Stages::DRAW_INDIRECT, &[m], &[]);
+        }
+        Ok((gb, 4 * GATE_OPEN_AT as u64))
+    }
+
+    /// Bytes its tiled data and its rows take.
+    pub fn buffer_sizes(&self) -> (u64, u64) {
+        (self.plan.t_total.max(256), self.plan.l_total.max(16))
+    }
+
+    /// Records the reload: the image's tiled bytes from `src` (`at`: where `base` lies in it),
+    /// detiled through `tb` and `lb`, `gb` being the gate's (`gate_size`). The caller ordered it
+    /// after the writers (and their write-back, `wants_write_back`); all later work follows it.
+    /// Returns the pipeline it leaves bound.
+    pub fn record(&self, cmd: hal::CmdBuffer, src: hal::Buffer, at: u64, [tb, lb, gb]: [hal::Buffer; 3]) -> Result<hal::Pipeline, String> {
+        let pipe = detile_pipe()?;
+        hal::checkpoint(cmd, hal::mark::UPLOAD, self.base);
+        upload_barrier(cmd, self.image, false);
+        let args = match self.unless_unwritten {
+            Some(g) => Some(self.record_gate(cmd, g, gb, lb)?),
+            None => None,
+        };
+        let copies: Vec<hal::BufferCopy> = self.plan.tiled.iter().map(|&(g, n, o)| hal::BufferCopy { src_offset: at + (g - self.base), dst_offset: o, size: n }).collect();
+        hal::Cmd::raw(cmd).copy_buffer(src, tb, &copies);
+        self.plan.record(cmd, pipe, tb, lb, self.image, args, |_| {});
+        Ok(pipe.pipeline)
+    }
 }
 
 /// Detiles the chosen (mip, layer)s of `src` straight into `dst` at their
@@ -5986,8 +6209,7 @@ impl Images {
     /// detiled on the GPU (`tune gpu_detile`): their tiled bytes copied from
     /// the guest-memory import windows into video memory, detiled there into
     /// packed rows (`rdna::kernels::detile`, the CPU detiler's addresses)
-    /// and copied into `image` with `part_regions` (one per part, in order;
-    /// their buffer offsets are replaced), the unmapped parts of a first
+    /// and copied into `image` (`detile_plan`), the unmapped parts of a first
     /// upload (`zeroed`) from a zero-filled area, the bytes read through the
     /// import `windows` (start, end, buffer) made before the guest-reader
     /// lock, which the caller holds (nothing here may take the mapping
@@ -5997,42 +6219,15 @@ impl Images {
     /// `DS_GPU_DETILE_CHECK=1`. Err: nothing was recorded (the caller
     /// detiles on the CPU). Returns the bytes detiled.
     #[allow(clippy::too_many_arguments)]
-    fn upload_gpu(&mut self, image: hal::Image, first: bool, lay: &tiling::Layout, t: &Tsharp, block: bool, parts: &[(usize, u32, usize, usize)], zeroed: &[(usize, u32, usize)], part_regions: &[hal::BufferImageCopy], range: &dyn Fn(usize, u32) -> (u64, u64), windows: &[(u64, u64, hal::Buffer)]) -> Result<u64, String> {
+    fn upload_gpu(&mut self, image: hal::Image, first: bool, lay: &tiling::Layout, t: &Tsharp, block: bool, parts: &[(usize, u32, usize, usize)], zeroed: &[(usize, u32, usize)], range: &dyn Fn(usize, u32) -> (u64, u64), windows: &[(u64, u64, hal::Buffer)]) -> Result<u64, String> {
         use std::sync::atomic::Ordering::Relaxed;
-        use rdna::kernels::{DETILE_LOCAL_SIZE, DETILE_PC_WORDS};
         let t0 = std::time::Instant::now();
         let pipe = detile_pipe()?;
-        let pat = tiling::pattern(lay.sw, lay.elem_log2).ok_or("no swizzle pattern")?;
-        let mut masks = [0u32; 16];
-        for (i, m) in masks.iter_mut().enumerate().take(lay.block_log2 as usize) {
-            *m = (pat[i] & 0xFFFF) as u32 | (((pat[i] >> 16) & 0xFFFF) as u32) << 16;
-        }
-        // The parts' tiled bytes, packed (a layer's mip-tail mips share its
-        // tail block).
-        let mut tiled: Vec<(u64, u64, u64)> = Vec::new();
-        let mut t_of: HashMap<u64, u64> = HashMap::default();
-        let mut t_total = 0u64;
-        let mut src_at = Vec::with_capacity(parts.len());
-        for &(mip, layer, _, _) in parts {
-            let (s, n) = range(mip, layer);
-            let at = match t_of.get(&s) {
-                Some(&at) => at,
-                None => {
-                    let at = t_total;
-                    tiled.push((t.base + s, n, at));
-                    t_of.insert(s, at);
-                    t_total = (t_total + n).next_multiple_of(256);
-                    at
-                }
-            };
-            src_at.push(at);
-        }
-        if t_total > u32::MAX as u64 {
-            return Err(format!("{t_total} tiled bytes"));
-        }
+        let plan = detile_plan(lay, t.base, block, parts, zeroed, range)?;
+        let (tiled, l_at, t_total, l_total, detiled) = (&plan.tiled, &plan.l_at, plan.t_total, plan.l_total, plan.detiled);
         // Their copies from the import windows, split at window boundaries.
         let mut copies: Vec<(hal::Buffer, hal::BufferCopy)> = Vec::new();
-        for &(g, n, at) in &tiled {
+        for &(g, n, at) in tiled {
             let end = g + n;
             let mut x = g;
             while x < end {
@@ -6041,56 +6236,6 @@ impl Images {
                 copies.push((buf, hal::BufferCopy { src_offset: x - start, dst_offset: at + (x - g), size: e - x }));
                 x = e;
             }
-        }
-        // Packed rows at 16-byte offsets (whole dwords per part whatever the
-        // element size), then the zero area.
-        let mut l_at = Vec::with_capacity(parts.len());
-        let mut l_total = 0u64;
-        for &(_, _, _, len) in parts {
-            l_at.push(l_total);
-            l_total = (l_total + len as u64).next_multiple_of(16);
-        }
-        let zero_len = zeroed.iter().map(|z| z.2 as u64).max().unwrap_or(0).next_multiple_of(16);
-        let zero_at = l_total;
-        l_total += zero_len;
-        let mut regions: Vec<hal::BufferImageCopy> = part_regions.iter().zip(&l_at).map(|(r, &o)| r.buffer_offset(o)).collect();
-        for &(mip, layer, _) in zeroed {
-            let m = &lay.mips[mip];
-            regions.push(
-                hal::BufferImageCopy::default()
-                    .buffer_offset(zero_at)
-                    .buffer_row_length(if block { m.width * 4 } else { m.width })
-                    .buffer_image_height(if block { m.height * 4 } else { m.height })
-                    .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: mip as u32, base_array_layer: layer, layer_count: 1 })
-                    .image_extent(hal::Extent3D { width: m.texel_w, height: m.texel_h, depth: 1 }),
-            );
-        }
-        // Each part's dispatch: its push constants and grid.
-        let (lw, lh) = (lay.block_w.trailing_zeros(), lay.block_h.trailing_zeros());
-        let mut dispatches: Vec<(Vec<u8>, u32, u32)> = Vec::with_capacity(parts.len());
-        let mut detiled = 0u64;
-        for (i, &(mip, _, _, len)) in parts.iter().enumerate() {
-            let m = &lay.mips[mip];
-            let (tx, ty) = m.tail.unwrap_or((0, 0));
-            let count = (len as u64).div_ceil(4);
-            let groups = count.div_ceil(DETILE_LOCAL_SIZE as u64).max(1);
-            let gx = groups.min(65535);
-            let gy = groups.div_ceil(gx);
-            let mut pc = [0u32; DETILE_PC_WORDS];
-            pc[0] = src_at[i] as u32;
-            pc[1] = (l_at[i] / 4) as u32;
-            pc[2] = m.width;
-            pc[3] = m.height;
-            pc[4] = tx;
-            pc[5] = ty;
-            pc[6] = (m.pitch / lay.block_w).max(1);
-            pc[7] = lay.block_log2 | lw << 8 | lh << 16 | lay.elem_log2 << 24;
-            pc[8] = count as u32;
-            pc[9] = (gx * DETILE_LOCAL_SIZE as u64) as u32;
-            pc[10] = t_total as u32;
-            pc[12..28].copy_from_slice(&masks);
-            dispatches.push((pc.iter().flat_map(|w| w.to_le_bytes()).collect(), gx as u32, gy as u32));
-            detiled += len as u64;
         }
         let tbuf = self.detile_take(t_total.max(256))?;
         let lbuf = match self.detile_take(l_total.max(16)) {
@@ -6139,29 +6284,14 @@ impl Images {
             if on_copy.is_none() {
                 record_copies(cmd);
             }
-            if zero_len > 0 {
-                hal::Cmd::raw(cmd).fill_buffer(lb, zero_at, zero_len, 0);
-            }
-            let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
-            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
-            hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
-            let bufs = [(0, hal::DescKind::StorageBuffer, hal::buffer_range(tb, 0, hal::WHOLE_SIZE)), (1, hal::DescKind::StorageBuffer, hal::buffer_range(lb, 0, hal::WHOLE_SIZE))];
-            hal::Cmd::raw(cmd).push_bindings(hal::BindPoint::Compute, pipe.layout, &bufs, &[]);
-            for (pc, gx, gy) in &dispatches {
-                hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, pc);
-                hal::Cmd::raw(cmd).dispatch(*gx, *gy, 1);
-            }
-            let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE | hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ);
-            hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE | hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[m], &[]);
-            if let Some(rb) = rb {
-                hal::Cmd::raw(cmd).copy_buffer(lb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: l_total.max(16) }]);
-                hal::Cmd::raw(cmd).copy_buffer(tb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: rows_bytes, size: t_total.max(256) }]);
-                let h = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
-                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[h], &[]);
-            }
-            hal::Cmd::raw(cmd).copy_buffer_to_image(lb, image, hal::Layout::General, &regions);
-            let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
+            plan.record(cmd, pipe, tb, lb, image, None, |cmd| {
+                if let Some(rb) = rb {
+                    hal::Cmd::raw(cmd).copy_buffer(lb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: l_total.max(16) }]);
+                    hal::Cmd::raw(cmd).copy_buffer(tb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: rows_bytes, size: t_total.max(256) }]);
+                    let h = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[h], &[]);
+                }
+            });
         };
         // Submitted without waiting (the one queue runs it after the work
         // submitted before and before batches submitted later; its barriers
@@ -6197,7 +6327,7 @@ impl Images {
             let end = tiled.iter().map(|&(g, n, _)| g + n - t.base).max().unwrap_or(0);
             let mut src = vec![0u8; end as usize];
             let mut changed = 0u64;
-            for &(g, n, at) in &tiled {
+            for &(g, n, at) in tiled {
                 let (s, n) = ((g - t.base) as usize, n as usize);
                 let mine = &copied[at as usize..at as usize + n];
                 src[s..s + n].copy_from_slice(mine);
@@ -6289,7 +6419,7 @@ impl Images {
         // (Only while no mapping changed since the windows were made.)
         if gpu && held {
             let t_gpu = std::time::Instant::now();
-            match self.upload_gpu(image, first, &lay, t, block, &parts, &zeroed, &regions, &range, &windows) {
+            match self.upload_gpu(image, first, &lay, t, block, &parts, &zeroed, &range, &windows) {
                 Ok(bytes) => {
                     let t_recorded = std::time::Instant::now();
                     // A first upload's sums, as the CPU path makes them (a
@@ -8621,6 +8751,77 @@ impl Images {
         self.marked_only.remove(k);
     }
 
+    /// The reloads of the overwritten images among `keys`, for the GPU to do in its command stream
+    /// without the CPU looking at the bytes. None: one of them needs that look (`reload_overwritten`):
+    /// depth images, whose bytes are only known as zeros; partly mapped ones or ones with parts of
+    /// their own.
+    pub(super) fn gpu_reloads(&self, keys: &[ImageKey]) -> Option<Vec<GpuReload>> {
+        let mut out = Vec::new();
+        for k in keys {
+            let Some(img) = self.map.get(k).filter(|i| i.overwritten) else { continue };
+            if out.iter().any(|r: &GpuReload| r.image == img.image) {
+                continue;
+            }
+            let refused = |why: usize| {
+                RELOAD_REFUSED[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            };
+            let unless_unwritten = match self.marked_only.get(k) {
+                Some(w) => match w.counters() {
+                    Some(c) if k.levels * k.layers <= rdna::kernels::GATE_ARGS => Some(c),
+                    _ => {
+                        refused(0);
+                        return None;
+                    }
+                },
+                None => None,
+            };
+            let Some(t) = img.layout.as_ref().filter(|_| !is_depth(k.format)) else {
+                refused(1);
+                return None;
+            };
+            if k.ty3d || is_rgb32(t.format) || !host_bits_same(t.format) || !img.gpu_parts.is_empty() || dropped(k) != 0 {
+                refused(2);
+                return None;
+            }
+            let (el, block) = (elem_log2(t.format)?, is_block(t.format));
+            let lay = tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, block)?;
+            let size = lay.size(k.layers);
+            if t.base != k.base || !super::cp::valid(k.base, size) || !crate::mem::host_readable(k.base, size) {
+                refused(3);
+                return None;
+            }
+            let parts: Vec<(usize, u32, usize, usize)> = (0..k.levels as usize)
+                .flat_map(|mip| (0..k.layers).map(move |layer| (mip, layer)))
+                .map(|(mip, layer)| (mip, layer, 0, (lay.mips[mip].width as usize * lay.mips[mip].height as usize) << el))
+                .collect();
+            let plan = detile_plan(&lay, k.base, block, &parts, &[], &|mip, layer| part_range(&lay, 1 << el, mip, layer)).ok()?;
+            out.push(GpuReload { image: img.image, base: k.base, size, plan, unless_unwritten });
+        }
+        Some(out)
+    }
+
+    /// The overwritten images among `keys` were reloaded in the command stream (`gpu_reloads`).
+    pub(super) fn reloaded_on_gpu(&mut self, keys: &[ImageKey]) {
+        for k in keys {
+            let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
+            img.overwritten = false;
+            if traced_image(k.base) {
+                trace_image_event(k, format_args!("reloaded in the command stream (overwritten)"));
+            }
+            self.overwritten_keys.remove(k);
+            self.marked_only.remove(k);
+            self.pending_change += 1;
+            self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            // (What its parts' bytes are now is not known here.)
+            if let Some(m) = SUB_SUMS.lock().as_mut() {
+                m.remove(k);
+            }
+            OVERWRITE_IN_STREAM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Gives the images among `keys` that `note_overwrites` marked their
     /// guest contents (the writers have completed): all-zero bytes clear the
     /// image, other contents are uploaded with the layout of its T#.
@@ -10649,7 +10850,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &format!("    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; uploaded again, by image: {}; {}\n", self.overwrite_superseded, Images::overwrite_census(), super::fe2::written_line())
+        ) + &zero_census_line() + &format!("    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n", self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line())
     }
 }
 

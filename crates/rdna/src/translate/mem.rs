@@ -422,7 +422,9 @@ fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Option<(Wor
     let one = tr.u64c(super::PT_IN_MIRROR);
     let flag = e(tr.b.bitwise_and(u64t, None, entry, one))?;
     let flagged = e(tr.b.i_not_equal(b, None, flag, z64))?;
-    let page_at = e(tr.b.i_sub(u64t, None, entry, flag))?;
+    report_region(tr, pt, entry, rel, ok_)?;
+    let address = tr.u64c(!super::PT_FLAGS);
+    let page_at = e(tr.b.bitwise_and(u64t, None, entry, address))?;
     let home = e(tr.b.i_add(u64t, None, page_at, low))?;
     let base = match tr.mirror_addr {
         Some(x) => x,
@@ -430,6 +432,37 @@ fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Option<(Wor
     };
     let there = e(tr.b.i_add(u64t, None, base, rel))?;
     Ok((home, Some((flagged, there)), ok_))
+}
+
+/// Tells the runtime that programs read the region of the byte `rel` into the table's span, where
+/// its `entry` (mapped: `ok_`) says it does not know ([`super::PT_KNOWN`]).
+fn report_region(tr: &mut T, pt: Word, entry: Word, rel: Word, ok_: Word) -> R<()> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let z64 = tr.u64c(0);
+    let known = tr.u64c(super::PT_KNOWN);
+    let known = e(tr.b.bitwise_and(u64t, None, entry, known))?;
+    let unknown = e(tr.b.i_equal(b, None, known, z64))?;
+    let news = e(tr.b.logical_and(b, None, unknown, ok_))?;
+    tr.guarded(news, &mut |tr| {
+        let off = tr.u64c(super::PT_FEEDBACK);
+        let at = e(tr.b.i_add(u64t, None, pt, off))?;
+        let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
+        let p = e(tr.b.convert_u_to_ptr(p64, None, at))?;
+        let (ma, ops) = aligned(8);
+        let words = e(tr.b.load(u64t, None, p, ma, ops))?;
+        let sh = tr.u64c(super::PT_REGION_SHIFT as u64);
+        let region = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
+        let two = tr.u64c(2);
+        let k = e(tr.b.shift_left_logical(u64t, None, region, two))?;
+        let first = tr.u64c(super::PT_REGIONS);
+        let k = e(tr.b.i_add(u64t, None, k, first))?;
+        let a = e(tr.b.i_add(u64t, None, words, k))?;
+        let pu = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+        let p = e(tr.b.convert_u_to_ptr(pu, None, a))?;
+        let one = tr.u(1);
+        let (ma, ops) = aligned(4);
+        ok(tr.b.store(p, one, ma, ops))
+    })
 }
 
 /// `addr_ref` for a GPU-resolved resource (`Spec::gpu_res`): byte `off` of

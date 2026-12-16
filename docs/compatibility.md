@@ -60,22 +60,22 @@ Any other PS5 game can be chosen, but it is untested.
 ### STAR WARS: Galactic Racer
 
 - **How far it gets:** menus and races render.
-- **Frame rate:** 8 to 14 fps in a race on the RX 9070 XT, with the race view drawn at roughly a third of 4K in each direction (2026-12-16). About 21 fps on the title screen on the Radeon 8060S (2026-12-16).
-- **Known problems:** flickering shadows, and sunlight that at times goes out for two or three frames. Ray tracing is missing ([GPU coverage](gpu-coverage.md#hardware-features)). The single black frames seen earlier are fixed (none in 379 frames, 2026-12-16).
+- **Frame rate:** 9 to 15 fps in a race on the RX 9070 XT, with the race view drawn at roughly a third of 4K in each direction (2026-12-16). About 21 fps on the title screen on the Radeon 8060S (2026-12-16).
+- **Known problems:** flickering shadows, and sunlight that at times goes out for two or three frames. Ray tracing has been added since, but its effect in this game has not been checked ([GPU coverage](gpu-coverage.md#hardware-features)). The single black frames seen earlier are fixed (none in 379 frames, 2026-12-16).
 - **Builds:** `dc315e96` (RX 9070 XT), `105f8e91` (Radeon 8060S; a development commit).
 
 ### Astro Bot
 
 - **How far it gets:** title screen, opening scenes and the first steps on the crash-site desert (2026-12-12). A check on 2026-12-16 ran two minutes into the opening scenes without errors.
 - **Frame rate:** 45 to 60 fps from the title through the opening scenes on the RX 9070 XT (2026-12-16).
-- **Known problems, as of 2026-12-12 and not checked since:** a black sky in the desert, crashes in some runs, and no way found past the rock wall after the first walk. Ray tracing is missing ([GPU coverage](gpu-coverage.md#hardware-features)).
+- **Known problems, as of 2026-12-12 and not checked since:** a black sky in the desert, crashes in some runs, and no way found past the rock wall after the first walk. Ray tracing has been added since, but its effect in this game has not been checked ([GPU coverage](gpu-coverage.md#hardware-features)).
 - **Builds:** `dc315e96` (2026-12-16), `48cd06c7` (2026-12-13).
 - **macOS:** does not run ([why](../README.md#known-issues)).
 
 ### Ratchet & Clank: Rift Apart
 
 - **How far it gets:** title screen, save slot menu and, from a save, gameplay in a city street, where the character walks and jumps (2026-12-16; runs of 160 seconds).
-- **Frame rate:** 12 to 13 fps in that street on the RX 9070 XT, with ray tracing running (2026-12-16).
+- **Frame rate:** 14 to 16 fps in that street on the RX 9070 XT, with ray tracing running; 5 to 6 fps in runs where an early update of the ray tracing tree is cut short, a known fault (2026-12-16).
 - **Known problems:** characters and the ground are far too dark. The large stretched triangles seen over the city in some builds are fixed (2026-12-16). Ray traced reflections stay empty, because their material shaders are not called yet ([GPU coverage](gpu-coverage.md#hardware-features)). The boot movies show as plain green. Some menu sounds are silent, because their audio layout is not decoded yet (2026-12-13). A buzz in the sound was being worked on on 2026-12-15 and is not confirmed fixed.
 - **Build:** `dc315e96`.
 

@@ -46,6 +46,31 @@ pub(crate) fn m0_sets(code: &[Inst]) -> Option<HashMap<u32, Vec<u32>>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Selects a program's relative reads may emit in all before its register files become arrays.
+const MAX_SELECTS: usize = 4096;
+
+/// VGPRs the hardware may fill before a program starts: part of `read_candidates`, written or not.
+const INITIAL: u32 = 32;
+
+/// For a program whose relative addressing only reads VGPRs (`v_movrels_b32`), at offsets not
+/// known (`m0_sets` gave none): the registers such a read can find something in, those some
+/// instruction may write and the first ones. Each read then selects among them, and every register
+/// stays a variable of its own; an array of the register file goes to scratch memory, all of it,
+/// and with it each access to any register. None: too many selects, or relative writes, whose
+/// targets no instruction names.
+pub(crate) fn read_candidates(code: &[Inst]) -> Option<Vec<u32>> {
+    let relative = |n: &str| n.contains("movrel");
+    let mut sites = 0;
+    for n in code.iter().filter_map(|i| i.name()).filter(|n| relative(n)) {
+        if n != "v_movrels_b32" {
+            return None;
+        }
+        sites += 1;
+    }
+    let regs: Vec<u32> = (0..256).filter(|&v| v < INITIAL || code.iter().any(|i| super::may_write_vgpr(i, v as u16))).collect();
+    (sites * regs.len() <= MAX_SELECTS).then_some(regs)
+}
+
 /// The branches to each target pc (their indices).
 type Jumps = HashMap<u32, Vec<usize>>;
 

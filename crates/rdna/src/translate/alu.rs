@@ -201,6 +201,29 @@ fn unsupported(tr: &mut T, ins: &Inst) {
     tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>")));
 }
 
+/// The VGPR with number `idx` (its low 8 bits) of those in `regs` (ascending, alike above `bit`,
+/// not empty): a tree of selects on the index's bits, from `bit` down. Another number gives one of
+/// them: nothing in the program writes that register.
+fn select_vreg(tr: &mut T, idx: Word, regs: &[u32], bit: u32) -> R<Word> {
+    if let [r] = regs {
+        return tr.vreg(*r);
+    }
+    let (low, high) = regs.split_at(regs.partition_point(|r| r >> bit & 1 == 0));
+    match (low, high) {
+        (some, []) | ([], some) => select_vreg(tr, idx, some, bit - 1),
+        _ => {
+            let a = if bit == 0 { tr.vreg(low[0])? } else { select_vreg(tr, idx, low, bit - 1)? };
+            let b = if bit == 0 { tr.vreg(high[0])? } else { select_vreg(tr, idx, high, bit - 1)? };
+            let (u, bt) = (tr.t.u32, tr.t.bool_);
+            let m = tr.u(1 << bit);
+            let z = tr.u(0);
+            let x = e(tr.b.bitwise_and(u, None, idx, m))?;
+            let set = e(tr.b.i_not_equal(bt, None, x, z))?;
+            e(tr.b.select(u, None, set, b, a))
+        }
+    }
+}
+
 fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     // `Spec::ngg_mesh`: GS_ALLOC_REQ (message 9) gives the subgroup's vertex and primitive
     // counts in M0 ([11:0], [22:12]); the mesh stage declares its output from them.
@@ -2223,6 +2246,14 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let pt = tr.t.fn_u32;
             let k255 = tr.u(255);
             let val = match (soff, v.src[0]) {
+                (Some(off), sv) if sv >= 256 && !tr.rel_reads.is_empty() => {
+                    let base = tr.u((sv - 256) as u32);
+                    let idx = e(tr.b.i_add(u, None, base, off))?;
+                    let regs = std::mem::take(&mut tr.rel_reads);
+                    let r = select_vreg(tr, idx, &regs, 7);
+                    tr.rel_reads = regs;
+                    r?
+                }
                 (Some(off), sv) if sv >= 256 => {
                     let base = tr.u((sv - 256) as u32);
                     let idx = e(tr.b.i_add(u, None, base, off))?;

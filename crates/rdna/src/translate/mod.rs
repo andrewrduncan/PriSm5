@@ -601,6 +601,16 @@ pub const PT_MIRROR: u64 = PT_FEEDBACK + 8;
 /// Set in an entry (a page's address, its low bits free): the mirror holds the page current, for
 /// reads. The write-back stores to the entry's address all the same.
 pub const PT_IN_MIRROR: u64 = 1;
+/// Set in an entry: the runtime knows that programs read the page's region (below). A program that
+/// finds it clear in a mapped entry stores 1 into the region's word, so reads cost that only until
+/// the runtime has looked.
+pub const PT_KNOWN: u64 = 2;
+/// The entry's bits that are no address.
+pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN;
+/// The regions reads are reported by: 2 MiB each, a u32 per region from [`PT_REGIONS`] bytes into
+/// the feedback words.
+pub const PT_REGION_SHIFT: u32 = 21;
+pub const PT_REGIONS: u64 = 64;
 
 /// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
 /// Vulkan guarantees maxUniformBufferRange >= 16 KiB).
@@ -1357,6 +1367,9 @@ pub(crate) struct T<'a> {
     /// The values M0 takes at each VGPR relative move (by pc) where the register files stay
     /// variables of their own (`relative::m0_sets`): each move selects among its candidates.
     pub m0_sets: std::collections::HashMap<u32, Vec<u32>>,
+    /// The registers relative reads at unknown offsets select among, ascending
+    /// (`relative::read_candidates`), where those files stay variables too.
+    pub rel_reads: Vec<u32>,
     /// This lane's EXEC bit as computed in a block (function, block): reused
     /// there until EXEC is written (it was recomputed for every VGPR write).
     active_cache: Option<((usize, usize), Word)>,
@@ -3945,6 +3958,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         sregs: Vec::new(),
         vregs: Vec::new(),
         m0_sets: Default::default(),
+        rel_reads: Vec::new(),
         active_cache: None,
         scc: 0,
         consts: HashMap::default(),
@@ -4337,7 +4351,8 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     // (Unless each relative move's M0 has few known values: then they select among their
     // candidate registers, `relative::m0_sets`; arrays went to scratch memory.)
     let sets = if relative && spec.reg_vars { relative::m0_sets(code) } else { None };
-    if (relative && sets.is_none()) || !spec.reg_vars {
+    let reads = if relative && spec.reg_vars && sets.is_none() { relative::read_candidates(code) } else { None };
+    if (relative && sets.is_none() && reads.is_none()) || !spec.reg_vars {
         tr.sgpr = tr.b.variable(p_arr_s, None, StorageClass::Function, None);
         tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
     } else {
@@ -4345,6 +4360,7 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
         tr.sregs = (0..128).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
         tr.vregs = (0..256).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
         tr.m0_sets = sets.unwrap_or_default();
+        tr.rel_reads = reads.unwrap_or_default();
     }
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
@@ -8197,6 +8213,27 @@ pub(crate) mod tests {
         let mut loader = rspirv::dr::Loader::new();
         rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
         assert_eq!(loader.module().all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ReadClockKHR).count(), 1);
+    }
+
+    /// A relative read at an unknown offset selects among the registers the program fills: no
+    /// register file as an array, which the driver would keep in memory whole.
+    #[test]
+    fn relative_reads_keep_registers() {
+        // s_mov_b32 m0, s0 ; v_mov_b32 v40, s1 ; v_mov_b32 v41, s0 ; v_movrels_b32 v0, v40 ;
+        // v_mov_b32 v1, v0 ; s_endpgm
+        let words = [0xBEFC_0300, 0x7E50_0201, 0x7E52_0200, 0x7E00_8728, 0x7E02_0300, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names, ["s_mov_b32", "v_mov_b32", "v_mov_b32", "v_movrels_b32", "v_mov_b32", "s_endpgm"]);
+        let regs = relative::read_candidates(&code).unwrap();
+        assert!(regs.contains(&40) && regs.contains(&41) && !regs.contains(&60), "{regs:?}");
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let arrays = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::TypeArray).count();
+        let vars = m.functions[0].blocks[0].instructions.iter().filter(|i| i.class.opcode == spirv::Op::Variable).count();
+        assert!(vars > 256, "{vars} variables, {arrays} arrays");
     }
 
     /// A traversal stack that runs from LDS over into scratch: FLAT stores through the apertures'

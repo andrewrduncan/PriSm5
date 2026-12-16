@@ -5619,6 +5619,7 @@ impl Cp {
             if e.busy() {
                 let k = (self.cur_opcode as usize).min(255);
                 SYNC_BY_OPCODE[k].fetch_add(1, Ordering::Relaxed);
+                e.flush_what = (self.cur_opcode as u64, 0, 0);
             }
             e.flush();
         }
