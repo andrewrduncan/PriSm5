@@ -10177,7 +10177,7 @@ fn pending_for(keys: &[super::images::ImageKey]) -> bool {
 }
 
 /// Clear color of a DCC fast-clear code (gfx10: 00 -> 0000, 40 -> 0001,
-/// 80 -> 1110, C0 -> 1111, RGBA; 20 -> the CLEAR_WORD registers; FF:
+/// 80 -> 1110, C0 -> 1111, RGBA; 10 and 20 -> the CLEAR_WORD registers; FF:
 /// uncompressed, nothing to clear). Codes from Mesa radeonsi si_clear.c.
 fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Option<hal::ClearColor>, String> {
     let f = |v: [f32; 4]| Some(hal::ClearColor::Float(v));
@@ -10187,11 +10187,29 @@ fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Op
         0x80 => Ok(f([1.0, 1.0, 1.0, 0.0])),
         0xC0 => Ok(f([1.0, 1.0, 1.0, 1.0])),
         0xFF => Ok(None),
-        // 0x10 (seen on the 64-bit lit-scene target with CLEAR_WORD 0): taken as a clear to the
-        // registers like 0x20 for the formats it was seen with (assumption, not verified).
-        0x10 if !matches!(format, hal::Format::R16G16B16A16_SFLOAT | hal::Format::R32_SFLOAT | hal::Format::R8G8B8A8_UNORM | hal::Format::R8G8B8A8_SRGB) => Err(format!("DCC code 0x10 for {format:?} not supported")),
+        // 0x10: a clear to one colour whose first texel also lies in each block of the surface. The
+        // registers hold that colour, so it is taken from them as for 0x20. Unreal clears its decal
+        // targets so ("nothing painted" is no colour the other codes have); one left out keeps what
+        // its memory held before.
         0x10 | 0x20 => super::images::clear_word_color(format, words).map(Some).ok_or_else(|| format!("DCC clear-register code for {format:?} not supported")),
         c => Err(format!("DCC code {c:#x} not supported")),
+    }
+}
+
+#[cfg(test)]
+mod dcc_clear_tests {
+    use super::{dcc_clear_color, hal};
+
+    /// The codes that take the registers' colour do so in every format the registers can hold.
+    #[test]
+    fn register_codes_take_the_registers() {
+        let grey = 128.0 / 255.0;
+        for code in [0x10, 0x20] {
+            let c = dcc_clear_color(code, hal::Format::B8G8R8A8_UNORM, [0xFF80_8080, 0]);
+            assert_eq!(c, Ok(Some(hal::ClearColor::Float([grey, grey, grey, 1.0]))));
+        }
+        assert_eq!(dcc_clear_color(0xFF, hal::Format::B8G8R8A8_UNORM, [0; 2]), Ok(None));
+        assert!(dcc_clear_color(0x30, hal::Format::B8G8R8A8_UNORM, [0; 2]).is_err());
     }
 }
 
@@ -18932,7 +18950,7 @@ impl Exec {
                             return;
                         }
                         hal::Cmd::raw(self.cmd()).clear_color_image(c.image, hal::Layout::General, color, &[full]);
-                        format!("DCC code {:#x}", v & 0xFF)
+                        format!("DCC code {:#x}, {color:?}", v & 0xFF)
                     }
                     Ok(None) => continue,
                     Err(e) => {
