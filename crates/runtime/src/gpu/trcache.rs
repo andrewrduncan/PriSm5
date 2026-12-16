@@ -124,7 +124,9 @@ pub fn set_dir(base: PathBuf) {
 fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
     // (Translations made with 64-bit image atomics on, a device setting: kept apart.)
     let wide = if rdna::translate::image_int64_atomics() { "-i64" } else { "" };
-    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}.tr")))
+    // (And those made with Float64 on.)
+    let f64s = if rdna::translate::float64() { "-f64" } else { "" };
+    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}.tr")))
 }
 
 /// `DS_TRCACHE_VERIFY=1`: translations loaded are made again and compared.

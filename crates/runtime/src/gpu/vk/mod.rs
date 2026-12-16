@@ -1086,6 +1086,11 @@ fn init_inner() -> Result<(), String> {
                 crate::warn!("Vulkan: the device lacks {} (the programs or states that need them fail or draw wrong; untested)", missing.join(", "));
             }
         }
+        // f64 VALU operations as Float64 arithmetic (`rdna::translate::float64`; MoltenVK has
+        // none). DS_FLOAT64=0 keeps them off (unsupported, as before).
+        let float64 = core.shader_float64 != 0 && std::env::var("DS_FLOAT64").ok().as_deref() != Some("0");
+        rdna::translate::set_float64(float64);
+        crate::info!("f64 arithmetic (shaderFloat64): {float64}");
         // Gathers with offsets declare ImageGatherExtended (the validation
         // layer reported every such module without it).
         let mut features = vk::PhysicalDeviceFeatures::default()
@@ -1112,6 +1117,7 @@ fn init_inner() -> Result<(), String> {
             .fragment_stores_and_atomics(core.fragment_stores_and_atomics != 0)
             .multi_draw_indirect(core.multi_draw_indirect != 0)
             .sample_rate_shading(core.sample_rate_shading != 0)
+            .shader_float64(float64)
             .sparse_binding(sparse_buffers)
             .sparse_residency_buffer(sparse_buffers)
             .sparse_residency_image2_d(sparse_images);

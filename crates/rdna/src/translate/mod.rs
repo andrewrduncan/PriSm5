@@ -1016,6 +1016,16 @@ pub const GDS_ORDER_BYTES: u32 = 256;
 /// running on a wrong count took ~450 ms of GPU to reach 2^20 blocks (~430
 /// ns a block), a walk's 584 ms frame; level loads (2026-10-12/13) and a
 /// 9-level tour (2026-11-11) at 2^14 stopped nothing.
+/// Whether f64 VALU operations translate as Float64 arithmetic (the runtime sets it once with
+/// the device's `shaderFloat64`; Metal has none); else they are unsupported (a warning).
+static FLOAT64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_float64(on: bool) {
+    FLOAT64.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn float64() -> bool {
+    FLOAT64.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether 64-bit image atomics (dmask 0x3, cmpswap 0xF) translate as such
 /// (`Int64ImageEXT` on an R64 view; the runtime sets it once with the device's
 /// `shaderImageInt64Atomics`); else they act on the texel's low 32 bits.
@@ -8933,6 +8943,29 @@ pub(crate) mod tests {
         assert_eq!(super::mem::load_dwords_for_test("tbuffer_load_format_xyz"), Some(3));
         assert_eq!(super::mem::load_dwords_for_test("buffer_load_dwordx4"), Some(4));
         assert_eq!(super::mem::load_dwords_for_test("buffer_load_sbyte"), Some(1));
+    }
+
+    /// f64 arithmetic (Ghost of Yotei's (a * b) / c - b in doubles: v_cvt_f64_i32, v_rcp_f64,
+    /// v_mul_f64, v_fma_f64 with a negated source, then v_cvt_f32_f64) with `float64`: Float64
+    /// operations, no warnings, valid SPIR-V; without it they are unsupported.
+    #[test]
+    fn f64_arithmetic() {
+        let words = [0x7E06_0907, 0x7E0A_0901, 0x7E02_090A, 0x7E06_5F03, 0xD565_0005, 0x0002_0305, 0xD54C_0001, 0x8406_0705, 0x7E02_1F01, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(names, ["v_cvt_f64_i32", "v_cvt_f64_i32", "v_cvt_f64_i32", "v_rcp_f64", "v_mul_f64", "v_fma_f64", "v_cvt_f32_f64", "s_endpgm"]);
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = cs_spec([64, 1, 1]);
+        set_float64(true);
+        let o = translate(&code, &plan, &spec);
+        set_float64(false);
+        let o = o.unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        spirv_val(&o.spirv).unwrap();
+        let m = rspirv::dr::load_words(&o.spirv).unwrap();
+        assert!(m.capabilities.iter().any(|i| i.operands[0] == rspirv::dr::Operand::Capability(spirv::Capability::Float64)));
+        let o = translate(&code, &plan, &spec).unwrap();
+        assert!(o.warnings.iter().any(|w| w.contains("unsupported v_rcp_f64")), "{:?}", o.warnings);
     }
 
     /// 64-bit LDS atomics (add and subtract with the low dword's carry into the high one, the

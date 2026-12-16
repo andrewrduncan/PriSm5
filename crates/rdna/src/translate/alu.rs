@@ -1484,6 +1484,128 @@ fn vsrc64(tr: &mut T, ins: &Inst, op: u16) -> R<(Word, Word)> {
     s64(tr, ins, op)
 }
 
+/// The f64 value of source `k` (`f64_op`): a VGPR or SGPR pair; an inline integer constant
+/// sign-extended to 64 bits (read as a double's bits, as the hardware does), an inline float
+/// constant as that double, a literal as the high dword (the low one zero); then abs and neg.
+fn f64src(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
+    let op = v.src[k];
+    let f64t = tr.b.type_float(64, None);
+    let (lo, hi) = match op {
+        240..=248 => {
+            let x: f64 = [0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 0.15915494309189535][(op - 240) as usize];
+            let b = x.to_bits();
+            (tr.u(b as u32), tr.u((b >> 32) as u32))
+        }
+        255 => {
+            let l = tr.operand(ins, op)?;
+            (tr.u(0), l)
+        }
+        _ => vsrc64(tr, ins, op)?,
+    };
+    let w = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
+    let mut x = e(tr.b.bitcast(f64t, None, w))?;
+    if v.abs >> k & 1 != 0 {
+        x = tr.glsl1(f64t, GLOp::FAbs, x)?;
+    }
+    if v.neg >> k & 1 != 0 {
+        x = e(tr.b.f_negate(f64t, None, x))?;
+    }
+    Ok(x)
+}
+
+/// f64 VALU operations (`super::float64`): sources as doubles (`f64src`; 32-bit ones for the
+/// conversions from i32 / u32 / f32), the double result (clamped to [0, 1] with the clamp bit)
+/// to the destination pair, or a 32-bit one for the conversions to integers (saturating, NaN 0,
+/// as the hardware's).
+fn f64_op(tr: &mut T, ins: &Inst, v: &V, name: &str) -> R<()> {
+    tr.b.capability(spirv::Capability::Float64);
+    let (u, i) = (tr.t.u32, tr.t.i32);
+    let f64t = tr.b.type_float(64, None);
+    let cf = |tr: &mut T, x: f64| tr.b.constant_bit64(f64t, x.to_bits());
+    let r = match name {
+        "v_cvt_f64_i32" => {
+            let a = usrc(tr, ins, v, 0)?;
+            let a = tr.to_i(a)?;
+            e(tr.b.convert_s_to_f(f64t, None, a))?
+        }
+        "v_cvt_f64_u32" => {
+            let a = usrc(tr, ins, v, 0)?;
+            e(tr.b.convert_u_to_f(f64t, None, a))?
+        }
+        "v_cvt_f64_f32" => {
+            let a = fsrc(tr, ins, v, 0)?;
+            e(tr.b.f_convert(f64t, None, a))?
+        }
+        "v_cvt_i32_f64" | "v_cvt_u32_f64" => {
+            let a = f64src(tr, ins, v, 0)?;
+            let signed = name == "v_cvt_i32_f64";
+            let (lo, hi) = if signed { (i32::MIN as f64, i32::MAX as f64) } else { (0.0, u32::MAX as f64) };
+            let (klo, khi) = (cf(tr, lo), cf(tr, hi));
+            let c = tr.glsl3(f64t, GLOp::FClamp, a, klo, khi)?;
+            let r = if signed {
+                let x = e(tr.b.convert_f_to_s(i, None, c))?;
+                tr.to_u(x)?
+            } else {
+                e(tr.b.convert_f_to_u(u, None, c))?
+            };
+            let bt = tr.t.bool_;
+            let nan = e(tr.b.is_nan(bt, None, a))?;
+            let z = tr.u(0);
+            let r = e(tr.b.select(u, None, nan, z, r))?;
+            return uout(tr, v, r);
+        }
+        _ => {
+            let a = f64src(tr, ins, v, 0)?;
+            match name {
+                "v_rcp_f64" => {
+                    let one = cf(tr, 1.0);
+                    e(tr.b.f_div(f64t, None, one, a))?
+                }
+                "v_rsq_f64" => tr.glsl1(f64t, GLOp::InverseSqrt, a)?,
+                "v_sqrt_f64" => tr.glsl1(f64t, GLOp::Sqrt, a)?,
+                "v_trunc_f64" => tr.glsl1(f64t, GLOp::Trunc, a)?,
+                "v_floor_f64" => tr.glsl1(f64t, GLOp::Floor, a)?,
+                "v_ceil_f64" => tr.glsl1(f64t, GLOp::Ceil, a)?,
+                "v_rndne_f64" => tr.glsl1(f64t, GLOp::RoundEven, a)?,
+                "v_fract_f64" => {
+                    let fl = tr.glsl1(f64t, GLOp::Floor, a)?;
+                    let d = e(tr.b.f_sub(f64t, None, a, fl))?;
+                    let below = cf(tr, f64::from_bits(0x3FEF_FFFF_FFFF_FFFF));
+                    tr.glsl2(f64t, GLOp::FMin, d, below)?
+                }
+                _ => {
+                    let b = f64src(tr, ins, v, 1)?;
+                    match name {
+                        "v_mul_f64" => e(tr.b.f_mul(f64t, None, a, b))?,
+                        "v_add_f64" => e(tr.b.f_add(f64t, None, a, b))?,
+                        "v_min_f64" => tr.glsl2(f64t, GLOp::NMin, a, b)?,
+                        "v_max_f64" => tr.glsl2(f64t, GLOp::NMax, a, b)?,
+                        _ => {
+                            let c = f64src(tr, ins, v, 2)?;
+                            tr.glsl3(f64t, GLOp::Fma, a, b, c)?
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let r = if v.clamp {
+        let (z, one) = (cf(tr, 0.0), cf(tr, 1.0));
+        tr.glsl3(f64t, GLOp::FClamp, r, z, one)?
+    } else {
+        r
+    };
+    let p = e(tr.b.bitcast(tr.t.v2u, None, r))?;
+    let en = write_enable(tr, v)?;
+    for k in 0..2u32 {
+        let x = e(tr.b.composite_extract(u, None, p, [k]))?;
+        let old = tr.vreg(v.dst as u32 + k)?;
+        let nv = e(tr.b.select(u, None, en, x, old))?;
+        tr.set_vreg_raw(v.dst as u32 + k, nv)?;
+    }
+    Ok(())
+}
+
 /// Lane write enable: EXEC bit and DPP validity.
 fn write_enable(tr: &mut T, v: &V) -> R<Word> {
     let act = tr.active()?;
@@ -3365,6 +3487,13 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 r = e(tr.b.bitwise_or(u, None, r, xs))?;
             }
             uout(tr, &v, r)?;
+        }
+        // ---- f64 arithmetic, with the device's Float64 (`super::float64`; Metal has none): the
+        // operands' register pairs as doubles, the result back in a pair.
+        "v_cvt_f64_i32" | "v_cvt_f64_u32" | "v_cvt_f64_f32" | "v_cvt_i32_f64" | "v_cvt_u32_f64" | "v_rcp_f64" | "v_rsq_f64" | "v_sqrt_f64" | "v_mul_f64" | "v_add_f64" | "v_fma_f64" | "v_min_f64" | "v_max_f64" | "v_trunc_f64" | "v_floor_f64" | "v_ceil_f64" | "v_rndne_f64" | "v_fract_f64"
+            if super::float64() =>
+        {
+            f64_op(tr, ins, &v, name)?;
         }
         "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
             let s = usrc(tr, ins, &v, 0)?;
