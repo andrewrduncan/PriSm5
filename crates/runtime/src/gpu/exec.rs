@@ -19969,7 +19969,7 @@ impl Exec {
             if !(self.deferred && (!self.held || self.par_worker)) {
                 UNSUBMITTED_LABELS.lock().get_or_insert_with(HashMap::new).insert(a & !7, self.submit_request.clone());
                 // Another queue already blocks on it: submit at the next packet.
-                if super::tune::label_early() && super::cp::waited_now(a) {
+                if super::tune::label_early() && super::cp::waited_now_for(a, v, n) {
                     self.submit_request.store(true, Ordering::SeqCst);
                     LABEL_EARLY.fetch_add(1, Ordering::Relaxed);
                 }

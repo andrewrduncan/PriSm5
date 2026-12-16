@@ -1658,13 +1658,36 @@ fn label_sampler() {
     }
 }
 
-/// Whether a queue blocks on the label-sized word at `a` now.
-pub(super) fn waited_now(a: u64) -> bool {
+/// Whether a queue blocking on the label-sized word at `a` now would pass on the
+/// `bytes`-byte value `v` written at `a` (`tune label_early`): a counter written
+/// at every pass while another queue waits for a later value must not submit
+/// the writer's batch at each write. A write covering only part of the waited
+/// word counts as a match (its other bytes are not known here).
+pub(super) fn waited_now_for(a: u64, v: u64, bytes: u8) -> bool {
     if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let a = a & !7;
-    ACTIVE_WAITS.lock().iter().any(|w| w.addr & !7 == a)
+    ACTIVE_WAITS.lock().iter().any(|w| write_may_release(w.addr, w.wide, w.func, w.mask, w.reference, a, v, bytes))
+}
+
+/// Whether the `bytes`-byte write of `v` at `a` can satisfy a wait on [`wa`] (4 or 8
+/// bytes, `wide`) with `func`, `mask` and `reference`.
+#[allow(clippy::too_many_arguments)]
+fn write_may_release(wa: u64, wide: bool, func: u32, mask: u64, reference: u64, a: u64, v: u64, bytes: u8) -> bool {
+    if wa & !7 != a & !7 {
+        return false;
+    }
+    let wn = if wide { 8 } else { 4 };
+    let n = bytes.min(8) as u64;
+    if a >= wa + wn || wa >= a + n {
+        return false;
+    }
+    if a > wa || wa + wn > a + n {
+        return true;
+    }
+    let shifted = v >> (8 * (wa - a));
+    let seen = if wide { shifted } else { shifted & 0xFFFF_FFFF };
+    compare(func, seen & mask, reference & mask)
 }
 /// Waits satisfied by a latched CP write whose value was gone by the time
 /// the waiter looked again (diagnostics).
@@ -8655,6 +8678,24 @@ enum Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_submit_only_for_a_releasing_value() {
+        // A 32-bit counter waited for >= 0x100: earlier counts do not release it.
+        assert!(!write_may_release(0x1000, false, 5, u64::MAX, 0x100, 0x1000, 0xff, 4));
+        assert!(write_may_release(0x1000, false, 5, u64::MAX, 0x100, 0x1000, 0x100, 4));
+        // Equality: only the value itself.
+        assert!(!write_may_release(0x1000, false, 3, 0xFFFF_FFFF, 7, 0x1000, 8, 4));
+        assert!(write_may_release(0x1000, false, 3, 0xFFFF_FFFF, 7, 0x1000, 7, 4));
+        // The other half of the slot, or another slot: never.
+        assert!(!write_may_release(0x1004, false, 5, u64::MAX, 0, 0x1000, 1, 4));
+        assert!(!write_may_release(0x1008, false, 5, u64::MAX, 0, 0x1000, 1, 4));
+        // An 8-byte write covering a 4-byte wait in its upper half.
+        assert!(write_may_release(0x1004, false, 3, u64::MAX, 2, 0x1000, 2 << 32 | 9, 8));
+        assert!(!write_may_release(0x1004, false, 3, u64::MAX, 9, 0x1000, 2 << 32 | 9, 8));
+        // Part of a 64-bit wait: the other half is unknown, so it may release.
+        assert!(write_may_release(0x1000, true, 3, u64::MAX, 1 << 40, 0x1000, 0, 4));
+    }
 
     fn history(addr: u64, values: &[u64]) {
         let mut g = LABEL_WRITES.lock();
