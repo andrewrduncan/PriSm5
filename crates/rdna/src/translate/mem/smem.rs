@@ -74,17 +74,23 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
             // The V# in the base SGPRs, as the instruction reads it.
             let v = rt_vsharp(tr, r, ins.smem_sbase() as u32)?;
             check_rt_base(tr, v)?;
-            let ut = tr.t.u32;
-            for j in 0..n {
-                let kb = tr.u(4 * j);
-                let o = e(tr.b.i_add(u, None, off, kb))?;
-                let o = e(tr.b.i_add(u, None, o, v.bias))?;
-                let (p, inr) = rt_ref(tr, v, o, ut, 4)?;
-                let (ma, ops) = aligned(4);
-                let x = e(tr.b.load(u, None, p, ma, ops))?;
-                let z = tr.u(0);
+            let (u64t, b) = (tr.t.u64, tr.t.bool_);
+            let first = e(tr.b.i_add(u, None, off, v.bias))?;
+            let o64 = e(tr.b.u_convert(u64t, None, first))?;
+            let a = e(tr.b.i_add(u64t, None, v.base, o64))?;
+            let am = tr.u64c(!3);
+            let a = e(tr.b.bitwise_and(u64t, None, a, am))?;
+            // (As `rt_ref`: a V# only in the program's registers has no address entry.)
+            let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
+            let (vals, _) = guest_dwords(tr, a, n, entry)?;
+            let range = e(tr.b.u_convert(u64t, None, v.range))?;
+            let z = tr.u(0);
+            for (j, x) in vals.into_iter().enumerate() {
+                let past = tr.u64c(4 * (j as u64 + 1));
+                let end = e(tr.b.i_add(u64t, None, o64, past))?;
+                let inr = e(tr.b.u_less_than_equal(b, None, end, range))?;
                 let x = e(tr.b.select(u, None, inr, x, z))?;
-                tr.set_sreg(d + j, x)?;
+                tr.set_sreg(d + j as u32, x)?;
             }
             return Ok(());
         }

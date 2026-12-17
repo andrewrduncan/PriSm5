@@ -8867,6 +8867,33 @@ pub(crate) mod tests {
         assert!(!guest_access(&plain, &crate::analysis::analyze(&plain, 0, 0)));
     }
 
+    /// A load of several dwords looks its address up once, and again only (in a branch of its own)
+    /// where it runs onto the next page: the entries read do not grow with the dwords.
+    #[test]
+    fn wide_loads_look_their_address_up_once() {
+        // v_readfirstlane_b32 s4, v0; v_readfirstlane_b32 s5, v1; then the load; s_endpgm
+        let lookups = |load: [u32; 2], name: &str| {
+            let words = [0x7e080500, 0x7e0a0501, load[0], load[1], 0xbf810000];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[2].name(), Some(name));
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+            assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
+            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+        };
+        // s_load_dword / x2 / x8 / x16 s8, s[4:5], 0
+        let one = lookups([0xf4000202, 0xfa000000], "s_load_dword");
+        let two = lookups([0xf4040202, 0xfa000000], "s_load_dwordx2");
+        assert!(two > one, "the page after");
+        assert_eq!(lookups([0xf40c0202, 0xfa000000], "s_load_dwordx8"), two);
+        assert_eq!(lookups([0xf4100202, 0xfa000000], "s_load_dwordx16"), two);
+        // global_load_dwordx4 v4, v[0:1], off
+        assert_eq!(lookups([0xdc388000, 0x047d0000], "global_load_dwordx4"), two);
+    }
+
     /// The values a vertex program stores to its position: each stored component's expression
     /// evaluated with `leaf` giving the values of the ids it bottoms out in (the exported
     /// registers), the NaN guard's select taken as finite.

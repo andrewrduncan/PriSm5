@@ -59,6 +59,95 @@ pub(super) fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Wor
     Ok((dev, ok_))
 }
 
+/// The values `f` gives where `cond` holds, else those `g` gives (of the types `tys`), each computed
+/// in a block of its own.
+fn either(tr: &mut T, cond: Word, tys: &[Word], f: &mut dyn FnMut(&mut T) -> R<Vec<Word>>, g: &mut dyn FnMut(&mut T) -> R<Vec<Word>>) -> R<Vec<Word>> {
+    let (merge, yes, no) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(cond, yes, no, []))?;
+    e(tr.b.begin_block(Some(yes)))?;
+    let vf = f(tr)?;
+    let yes_end = tr.current_label()?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(no)))?;
+    let vg = g(tr)?;
+    let no_end = tr.current_label()?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    tys.iter().zip(vf.into_iter().zip(vg)).map(|(&t, (x, y))| e(tr.b.phi(t, None, [(x, yes_end), (y, no_end)]))).collect()
+}
+
+/// The `n` dwords at guest address `a` (dword aligned) through the page table, 0 where it does
+/// not map them, and whether it maps them all. At most two pages hold them, and nearly always one
+/// does: then one lookup serves them all, and the driver sees `n` loads side by side. (A lookup
+/// for each dword made the costliest programs of STAR WARS Galactic Racer ten times as long as
+/// the title's, 2026-12-17.)
+pub(super) fn guest_dwords(tr: &mut T, a: Word, n: u32, linear: Option<usize>) -> R<(Vec<Word>, Word)> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let (dev0, ok0) = pt_translate(tr, a, linear)?;
+    let z = zero_page(tr)?;
+    let zero = tr.u(0);
+    let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let read = |tr: &mut T, dev: Word| -> R<Word> {
+        let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
+        let (ma, ops) = aligned(4);
+        e(tr.b.load(u, None, p, vol(tr, ma), ops))
+    };
+    // One page: from the first dword's address.
+    let one_page = &mut |tr: &mut T| -> R<Vec<Word>> {
+        let base = e(tr.b.select(u64t, None, ok0, dev0, z))?;
+        let base = checked_address(tr, base)?;
+        let mut out = Vec::with_capacity(n as usize + 1);
+        for j in 0..n {
+            let k = tr.u64c(4 * j as u64);
+            let at = if j == 0 { base } else { e(tr.b.i_add(u64t, None, base, k))? };
+            let v = read(tr, at)?;
+            out.push(e(tr.b.select(u, None, ok0, v, zero))?);
+        }
+        out.push(ok0);
+        Ok(out)
+    };
+    if n == 1 {
+        let mut v = one_page(tr)?;
+        v.truncate(1);
+        return Ok((v, ok0));
+    }
+    let pm = tr.u64c((1u64 << crate::translate::PT_PAGE_SHIFT) - 1);
+    let low = e(tr.b.bitwise_and(u64t, None, a, pm))?;
+    let low = e(tr.b.u_convert(u, None, low))?;
+    let last_fit = tr.u((1 << crate::translate::PT_PAGE_SHIFT) - 4 * n);
+    let one = e(tr.b.u_less_than_equal(b, None, low, last_fit))?;
+    let mut tys = vec![u; n as usize];
+    tys.push(b);
+    let mut v = either(tr, one, &tys, one_page, &mut |tr| {
+        let k = tr.u64c(4 * (n as u64 - 1));
+        let al = e(tr.b.i_add(u64t, None, a, k))?;
+        let (dev1, ok1) = pt_translate(tr, al, linear)?;
+        let mut out = Vec::with_capacity(n as usize + 1);
+        for j in 0..n {
+            // Dword j: on the first page unless low + 4j reaches the next.
+            let k = tr.u(4 * j);
+            let at = e(tr.b.i_add(u, None, low, k))?;
+            let page = tr.u(1 << crate::translate::PT_PAGE_SHIFT);
+            let first = e(tr.b.u_less_than(b, None, at, page))?;
+            let o0 = tr.u64c(4 * j as u64);
+            let d0 = e(tr.b.i_add(u64t, None, dev0, o0))?;
+            let o1 = tr.u64c(4 * (n - 1 - j) as u64);
+            let d1 = e(tr.b.i_sub(u64t, None, dev1, o1))?;
+            let dev = e(tr.b.select(u64t, None, first, d0, d1))?;
+            let ok_ = e(tr.b.select(b, None, first, ok0, ok1))?;
+            let dev = e(tr.b.select(u64t, None, ok_, dev, z))?;
+            let dev = checked_address(tr, dev)?;
+            let v = read(tr, dev)?;
+            out.push(e(tr.b.select(u, None, ok_, v, zero))?);
+        }
+        out.push(e(tr.b.logical_and(b, None, ok0, ok1))?);
+        Ok(out)
+    })?;
+    let all = v.pop().ok_or("no values")?;
+    Ok((v, all))
+}
+
 /// `pt_translate`'s parts: the address in guest memory itself (its import), whether the mirror
 /// holds the page current and the address there, and whether the table maps it.
 #[allow(clippy::type_complexity)]
@@ -86,36 +175,44 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
         return Ok((dev, None, inside));
     }
     let sh = tr.u64c(crate::translate::PT_PAGE_SHIFT as u64);
-    let page = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
     let three = tr.u64c(3);
-    let eoff = e(tr.b.shift_left_logical(u64t, None, page, three))?;
-    let ea = e(tr.b.i_add(u64t, None, pt, eoff))?;
     let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
-    // Outside the table's span: the entry in the leaf the directory names (`PT_DIR`), the
-    // directory's entry 0 (always 0) where there is none.
-    let space = tr.u64c(crate::translate::PT_SPACE);
-    let below = e(tr.b.u_less_than(b, None, a, space))?;
-    let flat = e(tr.b.logical_not(b, None, inside))?;
-    let far = e(tr.b.logical_and(b, None, flat, below))?;
-    let dsh = tr.u64c(crate::translate::PT_DIR_SHIFT as u64);
-    let d = e(tr.b.shift_right_logical(u64t, None, a, dsh))?;
-    let d = e(tr.b.select(u64t, None, far, d, z64))?;
-    let doff = e(tr.b.shift_left_logical(u64t, None, d, three))?;
-    let dir = tr.u64c(crate::translate::PT_DIR);
-    let da0 = e(tr.b.i_add(u64t, None, pt, dir))?;
-    let da = e(tr.b.i_add(u64t, None, da0, doff))?;
-    let da = checked_address(tr, da)?;
-    let dp = e(tr.b.convert_u_to_ptr(pty, None, da))?;
-    let (ma, ops) = aligned(8);
-    let leaf = e(tr.b.load(u64t, None, dp, ma, ops))?;
-    let has = e(tr.b.i_not_equal(b, None, leaf, z64))?;
-    let ap = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
-    let lm = tr.u64c((1u64 << (crate::translate::PT_DIR_SHIFT - crate::translate::PT_PAGE_SHIFT)) - 1);
-    let li = e(tr.b.bitwise_and(u64t, None, ap, lm))?;
-    let loff = e(tr.b.shift_left_logical(u64t, None, li, three))?;
-    let la = e(tr.b.i_add(u64t, None, leaf, loff))?;
-    let la = e(tr.b.select(u64t, None, has, la, da0))?;
-    let ea = e(tr.b.select(u64t, None, inside, ea, la))?;
+    // (The directory's walk only for addresses outside the span: they are rare, and it is a load
+    // and most of a lookup's instructions.)
+    let ea = either(
+        tr,
+        inside,
+        &[u64t],
+        &mut |tr| {
+            let page = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
+            let eoff = e(tr.b.shift_left_logical(u64t, None, page, three))?;
+            Ok(vec![e(tr.b.i_add(u64t, None, pt, eoff))?])
+        },
+        &mut |tr| {
+            // The entry in the leaf the directory names (`PT_DIR`), the directory's entry 0
+            // (always 0) where there is none.
+            let space = tr.u64c(crate::translate::PT_SPACE);
+            let far = e(tr.b.u_less_than(b, None, a, space))?;
+            let dsh = tr.u64c(crate::translate::PT_DIR_SHIFT as u64);
+            let d = e(tr.b.shift_right_logical(u64t, None, a, dsh))?;
+            let d = e(tr.b.select(u64t, None, far, d, z64))?;
+            let doff = e(tr.b.shift_left_logical(u64t, None, d, three))?;
+            let dir = tr.u64c(crate::translate::PT_DIR);
+            let da0 = e(tr.b.i_add(u64t, None, pt, dir))?;
+            let da = e(tr.b.i_add(u64t, None, da0, doff))?;
+            let da = checked_address(tr, da)?;
+            let dp = e(tr.b.convert_u_to_ptr(pty, None, da))?;
+            let (ma, ops) = aligned(8);
+            let leaf = e(tr.b.load(u64t, None, dp, ma, ops))?;
+            let has = e(tr.b.i_not_equal(b, None, leaf, z64))?;
+            let ap = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
+            let lm = tr.u64c((1u64 << (crate::translate::PT_DIR_SHIFT - crate::translate::PT_PAGE_SHIFT)) - 1);
+            let li = e(tr.b.bitwise_and(u64t, None, ap, lm))?;
+            let loff = e(tr.b.shift_left_logical(u64t, None, li, three))?;
+            let la = e(tr.b.i_add(u64t, None, leaf, loff))?;
+            Ok(vec![e(tr.b.select(u64t, None, has, la, da0))?])
+        },
+    )?[0];
     let ea = checked_address(tr, ea)?;
     let ep = e(tr.b.convert_u_to_ptr(pty, None, ea))?;
     let (ma, ops) = aligned(8);
@@ -331,47 +428,11 @@ pub(super) fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     }
     let am = tr.u64c(!3u64);
     let a = e(tr.b.bitwise_and(u64t, None, a, am))?;
-    let (dev0, ok0) = pt_translate(tr, a, None)?;
-    let (dev1, ok1) = if n > 1 {
-        let last = tr.u64c(4 * (n as u64 - 1));
-        let al = e(tr.b.i_add(u64t, None, a, last))?;
-        pt_translate(tr, al, None)?
-    } else {
-        (dev0, ok0)
-    };
-    let both = e(tr.b.logical_and(b, None, ok0, ok1))?;
-    let miss = e(tr.b.logical_not(b, None, both))?;
+    let (vals, all) = guest_dwords(tr, a, n, None)?;
+    let miss = e(tr.b.logical_not(b, None, all))?;
     report_miss(tr, miss, a)?;
-    let pm = tr.u64c((1u64 << crate::translate::PT_PAGE_SHIFT) - 1);
-    let low = e(tr.b.bitwise_and(u64t, None, a, pm))?;
-    let low = e(tr.b.u_convert(u, None, low))?;
-    let z = zero_page(tr)?;
-    let zero = tr.u(0);
-    for j in 0..n {
-        // Dword j: on the first page unless low + 4j reaches the next.
-        let (dev, ok_) = if n > 1 {
-            let k = tr.u(4 * j);
-            let at = e(tr.b.i_add(u, None, low, k))?;
-            let page = tr.u(1 << crate::translate::PT_PAGE_SHIFT);
-            let first = e(tr.b.u_less_than(b, None, at, page))?;
-            let o0 = tr.u64c(4 * j as u64);
-            let d0 = e(tr.b.i_add(u64t, None, dev0, o0))?;
-            let o1 = tr.u64c(4 * (n - 1 - j) as u64);
-            let d1 = e(tr.b.i_sub(u64t, None, dev1, o1))?;
-            let dev = e(tr.b.select(u64t, None, first, d0, d1))?;
-            let ok_ = e(tr.b.select(b, None, first, ok0, ok1))?;
-            (dev, ok_)
-        } else {
-            (dev0, ok0)
-        };
-        let dev = e(tr.b.select(u64t, None, ok_, dev, z))?;
-        let dev = checked_address(tr, dev)?;
-        let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
-        let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
-        let (ma, ops) = aligned(4);
-        let v = e(tr.b.load(u, None, p, vol(tr, ma), ops))?;
-        let v = e(tr.b.select(u, None, ok_, v, zero))?;
-        tr.set_sreg(d + j, v)?;
+    for (j, v) in vals.into_iter().enumerate() {
+        tr.set_sreg(d + j as u32, v)?;
     }
     Ok(())
 }
@@ -406,25 +467,17 @@ pub(super) fn gpu_sbuf(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     }
     let km = tr.u(!3);
     let off = e(tr.b.bitwise_and(u, None, off, km))?;
-    let z = zero_page(tr)?;
-    let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
-    for j in 0..n {
-        let kj = tr.u(4 * j);
-        let o = e(tr.b.i_add(u, None, off, kj))?;
-        let o64 = e(tr.b.u_convert(u64t, None, o))?;
-        let four = tr.u64c(4);
-        let end = e(tr.b.i_add(u64t, None, o64, four))?;
+    let o64 = e(tr.b.u_convert(u64t, None, off))?;
+    let a = e(tr.b.i_add(u64t, None, base, o64))?;
+    let am = tr.u64c(!3);
+    let a = e(tr.b.bitwise_and(u64t, None, a, am))?;
+    let (vals, _) = guest_dwords(tr, a, n, None)?;
+    for (j, v) in vals.into_iter().enumerate() {
+        let past = tr.u64c(4 * (j as u64 + 1));
+        let end = e(tr.b.i_add(u64t, None, o64, past))?;
         let inr = e(tr.b.u_less_than_equal(b, None, end, limit))?;
-        let a = e(tr.b.i_add(u64t, None, base, o64))?;
-        let (dev, mapped) = pt_translate(tr, a, None)?;
-        let ok_ = e(tr.b.logical_and(b, None, inr, mapped))?;
-        let dev = e(tr.b.select(u64t, None, ok_, dev, z))?;
-        let dev = checked_address(tr, dev)?;
-        let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
-        let (ma, ops) = aligned(4);
-        let v = e(tr.b.load(u, None, p, vol(tr, ma), ops))?;
-        let v = e(tr.b.select(u, None, ok_, v, zero))?;
-        tr.set_sreg(d + j, v)?;
+        let v = e(tr.b.select(u, None, inr, v, zero))?;
+        tr.set_sreg(d + j as u32, v)?;
     }
     Ok(())
 }

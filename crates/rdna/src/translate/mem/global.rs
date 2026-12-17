@@ -155,20 +155,14 @@ pub(super) fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
     if let Some(k) = kind.strip_prefix("load_") {
         let rdst = ins.vdst() as u32;
         if let Some(n) = dwords(k) {
-            let mut miss = tr.bool_c(false);
-            let mut vals = Vec::new();
-            for j in 0..n {
-                let aj = at(tr, j)?;
-                let (p, ok_) = guest_dword_ptr(tr, aj)?;
-                let nok = e(tr.b.logical_not(b, None, ok_))?;
-                miss = e(tr.b.logical_or(b, None, miss, nok))?;
-                let mut v = e(tr.b.load(u, None, p, ma, ops.clone()))?;
+            let (mut vals, all) = guest_dwords(tr, a4, n, None)?;
+            let mut miss = e(tr.b.logical_not(b, None, all))?;
+            for (j, v) in vals.iter_mut().enumerate() {
                 for ap in &apertures {
-                    let p = ap.ptr(tr, j)?;
+                    let p = ap.ptr(tr, j as u32)?;
                     let x = e(tr.b.load(u, None, p, None, []))?;
-                    v = e(tr.b.select(u, None, ap.inside, x, v))?;
+                    *v = e(tr.b.select(u, None, ap.inside, x, *v))?;
                 }
-                vals.push(v);
             }
             for (j, v) in vals.into_iter().enumerate() {
                 tr.set_vreg(rdst + j as u32, v)?;
