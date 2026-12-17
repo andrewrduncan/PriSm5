@@ -2673,7 +2673,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
 
 
 /// The backing granule in pages (`tune fe2_back_granule`; 0, the default:
-/// 16 pages (1 MiB) with a device-local heap of 16 GiB or more, else 1: at
+/// 16 pages (1 MiB) on a big card, `slab::BIG_CARD`, else 1: at
 /// Castlewall's arrival 1 MiB granules cut the backings' thread time 55%
 /// for 30% more video memory in the mirror, FINDINGS.md 2026-11-01).
 fn back_granule() -> u64 {
@@ -2682,7 +2682,7 @@ fn back_granule() -> u64 {
             static AUTO: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             // (The card's size as `vk::card_size` sees it: under `DS_SIM_VRAM_MIB` the smaller
             // card's single pages, as on a real one.)
-            *AUTO.get_or_init(|| if super::hal::card_size() >= 16 << 30 { 16 } else { 1 })
+            *AUTO.get_or_init(|| if super::hal::card_size() >= super::slab::BIG_CARD { 16 } else { 1 })
         }
         g => g.clamp(1, 4096).next_power_of_two(),
     }

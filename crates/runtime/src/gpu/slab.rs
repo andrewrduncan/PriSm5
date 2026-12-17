@@ -136,14 +136,18 @@ static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Images the driver required / preferred an allocation of their own for.
 static DEDICATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// A slab's size: a 64th of the video memory, 64-256 MiB.
-/// Slabs in use: a device-local heap of 16 GiB or more (at most `vram_cap`), or a driver that
+/// The device-local heap a card of 16 GB or more has at least: part of its memory is the driver's
+/// and the firmware's (an RX 9070 XT reports 16,304 MiB, so a test for 16 GiB took it for a
+/// small card).
+pub(crate) const BIG_CARD: u64 = 15 << 30;
+
+/// Slabs in use: a device-local heap of a big card ([`BIG_CARD`], at most `vram_cap`), or a driver that
 /// limits the number of allocations (AMD's Windows driver allows 4,096: a boot holds ~3,100
 /// images, so each with an allocation of its own would run out; NVIDIA states no limit).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // (`DS_GPU_COMPAT` takes AMD's or Intel's limit as given.)
-    *ON.get_or_init(|| card_size() >= 16 << 30 || ctx().limits.max_memory_allocation_count < 1 << 20 || super::vk::gpu_compat().is_some())
+    *ON.get_or_init(|| card_size() >= BIG_CARD || ctx().limits.max_memory_allocation_count < 1 << 20 || super::vk::gpu_compat().is_some())
 }
 
 /// The card's video memory as these choices see it (`vk::card_size`: under `DS_SIM_VRAM_MIB` the
@@ -154,6 +158,7 @@ fn card_size() -> u64 {
     super::vk::card_size()
 }
 
+/// A slab's size: a 64th of the video memory, 64-256 MiB.
 fn slab_size() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| (card_size() / 64).clamp(64 << 20, 256 << 20) & !((1 << 20) - 1))
