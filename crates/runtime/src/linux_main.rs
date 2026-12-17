@@ -28,8 +28,24 @@ fn shutdown(code: i32) -> ! {
     // Guest, Vulkan and SDL workers have process lifetime. libc exit runs DSO finalizers
     // concurrently with those workers (the relay faulted on a worker during that teardown).
     // Do not unload their code/data underneath them. Persist explicitly above, then exit_group.
+    pgo_write();
     unsafe { libc::_exit(code) }
 }
+
+/// A profile-instrumented build (`-Cprofile-generate` with `--cfg prism5_pgo_gen`,
+/// scripts/pgo-linux.sh) writes its counters here: `_exit` skips the profile runtime's exit hook.
+fn pgo_write() {
+    #[cfg(prism5_pgo_gen)]
+    unsafe {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        let r = __llvm_profile_write_file();
+        info!("profile counters written (status {r})");
+        log::flush();
+    }
+}
+
 fn fatal_exit(code: u32, why: &str) -> ! {
     error!("{why}; exit {code:#x}");
     crate::bench::save_on_exit();
