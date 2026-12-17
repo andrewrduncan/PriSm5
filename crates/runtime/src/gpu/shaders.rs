@@ -782,6 +782,12 @@ impl<'a> Reader<'a> {
             self.unread.push((addr, 4));
             return None;
         }
+        Some(self.word(addr))
+    }
+
+    /// The word at `addr`, aligned and known to be readable.
+    #[inline(always)]
+    fn word(&mut self, addr: u64) -> u32 {
         match self.reads.last_mut() {
             Some(r) if r.0 + r.1 == addr => r.1 += 4,
             _ => self.reads.push((addr, 4)),
@@ -790,7 +796,7 @@ impl<'a> Reader<'a> {
         let mem = unsafe { std::ptr::read_volatile(addr as *const u32) };
         let w = if super::tune::fast_read() != 0 { super::forward::word_or_memo(&mut self.fwd, addr, mem) } else { super::forward::word_or(addr, mem) };
         self.words.push(w);
-        Some(w)
+        w
     }
 
     /// Reads `out.len()` consecutive dwords at `addr` with one readability
@@ -875,8 +881,10 @@ impl<'a> Reader<'a> {
         let len = rdna::translate::IMAGE_TABLE_LEN as usize;
         let n = l.reg.record().and_then(|w| Some(w.count(self.eval(&w.word1, user)?, self.eval(&w.records, user)?))).unwrap_or(0).min(RECORDS);
         let mut v: Vec<u32> = Vec::new();
+        let mut env = RecordReader { rd: self, user, record: 0, leaves: Vec::new(), records: Vec::new() };
         for record in 0..n {
-            let Some(Some(at)) = l.place(32, &mut ExprReader { rd: self, user, record }) else { continue };
+            env.record = record;
+            let Some(Some(at)) = l.place(32, &mut env) else { continue };
             if v.last() == Some(&at) {
                 continue;
             }
@@ -942,6 +950,114 @@ impl<'a> rdna::analysis::ExprEnv<'a> for ExprReader<'_, 'a, '_> {
         let b = self.rd.ptr(ptr, self.user)?;
         self.rd.u32(b.wrapping_add(offset as u64))
     }
+}
+
+/// An expression's values for one record of a draw after another: what is the same for each of
+/// them is read once (the descriptors of the buffers, a whole buffer's readability). Read anew
+/// for every record it was a third of the graphics thread in Wolverine, whose draws name their
+/// textures in up to 1024 records (2026-12-17).
+struct RecordReader<'r, 'a, 'u> {
+    rd: &'r mut Reader<'a>,
+    user: &'u [u32],
+    record: u32,
+    /// Leaves of no record, by their place in the plan, and their values.
+    leaves: Vec<(&'a Prov, Option<u32>)>,
+    records: Vec<(&'a rdna::analysis::RecordWord, Option<RecordWords>)>,
+}
+
+/// Where the records' words lie.
+#[derive(Clone, Copy)]
+struct RecordWords {
+    base: u64,
+    word1: u32,
+    records: u32,
+    /// The bytes known to be readable.
+    span: (u64, u64),
+}
+
+impl<'a> RecordReader<'_, 'a, '_> {
+    fn record_words(&mut self, w: &'a rdna::analysis::RecordWord) -> Option<RecordWords> {
+        if let Some(&(_, v)) = self.records.iter().find(|e| std::ptr::eq(e.0, w)) {
+            return v;
+        }
+        let v = (|| {
+            let (word1, records) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?);
+            let base = self.rd.ptr(&w.base, self.user)?;
+            // (Asked for the whole buffer at once; a part of it alone: word by word.)
+            let end = base.saturating_add(records as u64 * ((word1 >> 16 & 0x3FFF) as u64).max(1));
+            let span = if end > base && base % 4 == 0 && self.rd.readable(base, end - base) { (base, end) } else { (0, 0) };
+            Some(RecordWords { base, word1, records, span })
+        })();
+        self.records.push((w, v));
+        v
+    }
+}
+
+impl<'a> rdna::analysis::ExprEnv<'a> for RecordReader<'_, 'a, '_> {
+    fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
+        match p {
+            Prov::User(i) => self.user.get(*i as usize).copied(),
+            Prov::Const(c) => Some(*c),
+            Prov::Record(w) => {
+                let r = self.record_words(w)?;
+                // (Past the last record a read gives 0.)
+                let Some(at) = w.place(self.record, r.word1, r.records) else { return Some(0) };
+                let a = r.base + at;
+                if a % 4 == 0 && a >= r.span.0 && a + 4 <= r.span.1 {
+                    Some(self.rd.word(a))
+                } else {
+                    self.rd.u32(a)
+                }
+            }
+            _ => {
+                if let Some(&(_, v)) = self.leaves.iter().find(|e| std::ptr::eq(e.0, p)) {
+                    return v;
+                }
+                let v = self.rd.eval(p, self.user);
+                self.leaves.push((p, v));
+                v
+            }
+        }
+    }
+    fn load(&mut self, ptr: &'a Ptr, offset: u32) -> Option<u32> {
+        let b = self.rd.ptr(ptr, self.user)?;
+        self.rd.u32(b.wrapping_add(offset as u64))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn records_name_their_textures_as_read_one_by_one() {
+    use rdna::analysis::{BinOp, BufLoad, Expr, RecordWord};
+    // 100 records of 16 bytes, the second word of each a texture's number; a table of 40 T#s.
+    let mem: Vec<u32> = (0..400u32).map(|i| if i % 4 == 1 { i * 7 % 45 } else { 0xFFFF_FFFF }).collect();
+    let base = mem.as_ptr() as u64;
+    let user = [base as u32, (base >> 32) as u32, 16 << 16, 100];
+    let number = Prov::Record(Box::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0 }));
+    let l = BufLoad {
+        base: Ptr::User(0),
+        word1: Prov::Const(32 << 16),
+        records: Prov::Const(40),
+        at: 0,
+        reg: Expr::Bin(BinOp::Shl, Box::new(Expr::Leaf(number)), Box::new(Expr::Leaf(Prov::Const(5)))),
+    };
+    let reader = || {
+        let mut rd = Reader::new(0);
+        rd.spans[0] = (base, base + 1600);
+        rd
+    };
+    let mut want: Vec<u32> = Vec::new();
+    let mut one = reader();
+    for record in 0..100 {
+        want.extend(l.place(32, &mut ExprReader { rd: &mut one, user: &user, record }).flatten());
+    }
+    want.sort_unstable();
+    want.dedup();
+    let mut rd = reader();
+    assert_eq!(rd.record_picks(&l, &user), want);
+    assert!(want.len() > 20 && want.iter().all(|at| at % 32 == 0 && *at < 40 * 32));
+    // Every record's word is among the reads, for the hazards and the staleness check.
+    assert_eq!((rd.reads.len(), rd.words.len()), (100, 100));
 }
 
 #[derive(Clone, Debug, PartialEq)]
