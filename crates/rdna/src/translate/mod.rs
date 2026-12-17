@@ -3727,6 +3727,13 @@ fn bary_gs_io(code: &[Inst], spec: &Spec, pv: &BTreeSet<u32>) -> Option<gs::Bary
 /// Whether `p` may write VGPR `v`: Some(true) for an atomic returning the
 /// previous value into it, Some(false) for any other (possible) write.
 pub(crate) fn vgpr_def(p: &Inst, v: u16) -> Option<bool> {
+    let (defs, returns) = vgpr_defs(p)?;
+    defs.contains(&v).then_some(returns && defs.start == v)
+}
+
+/// The VGPRs `p` may write, and whether it is an atomic returning the previous value into the
+/// first of them (`vgpr_def` for all registers at once: it goes by the instruction's name).
+pub(crate) fn vgpr_defs(p: &Inst) -> Option<(std::ops::Range<u16>, bool)> {
     let name = p.base_name().unwrap_or("");
     let d = p.vdst();
     match p.enc {
@@ -3734,10 +3741,7 @@ pub(crate) fn vgpr_def(p: &Inst, v: u16) -> Option<bool> {
             let atomic = name.contains("atomic") && (p.enc == Enc::Ds || p.glc()) || name.contains("_rtn");
             let returns = atomic && (p.enc != Enc::Ds || name.contains("_rtn"));
             let store = name.contains("store") || name.contains("write") || name.contains("atomic") && !returns;
-            if store || !(d..d + 4).contains(&v) {
-                return None;
-            }
-            Some(returns && d == v)
+            (!store).then_some((d..d + 4, returns))
         }
         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vintrp => {
             // Compares and lane reads write SGPRs; 64-bit results two
@@ -3753,7 +3757,7 @@ pub(crate) fn vgpr_def(p: &Inst, v: u16) -> Option<bool> {
             } else {
                 1
             };
-            (d <= v && v < d + n).then_some(false)
+            Some((d..d + n, false))
         }
         _ => None,
     }

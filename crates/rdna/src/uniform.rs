@@ -265,11 +265,12 @@ impl Lanes {
                 (Enc::Vop2 | Enc::Vop3, "v_add_u32" | "v_sub_u32" | "v_subrev_u32" | "v_and_b32" | "v_or_b32" | "v_xor_b32" | "v_lshlrev_b32" | "v_lshrrev_b32" | "v_min_u32" | "v_max_u32") => plain && srcs(2),
                 _ => false,
             };
-        for v in 0..256u16 {
-            let reach = ins.vdst() <= v && v < ins.vdst() + 5 && !matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vintrp);
-            if reach || crate::translate::vgpr_def(ins, v).is_some() {
-                self.same[v as usize] = same && crate::translate::vgpr_def(ins, v).is_some();
-            }
+        // (Memory instructions may write a fifth register: the residency word.)
+        let reach = if matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vintrp) { 0 } else { 5 };
+        let first = ins.vdst();
+        let defs = crate::translate::vgpr_defs(ins).map_or(first..first, |(d, _)| d);
+        for v in first..defs.end.max(first + reach).min(256) {
+            self.same[v as usize] = same && defs.contains(&v);
         }
         None
     }
