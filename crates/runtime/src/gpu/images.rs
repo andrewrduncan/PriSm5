@@ -4225,6 +4225,8 @@ pub struct Images {
     /// `pending_hit` reads), and a count of changes to both (published at
     /// the end of `with` when it moved).
     overwritten_keys: super::fx::Set<ImageKey>,
+    /// Textures only read, the GPU's while GPU work writes their memory (`borrow_written`).
+    borrowed: HashMap<ImageKey, Borrowed>,
     /// Overwritten images whose reload a whole-surface fast clear made unneeded.
     overwrite_superseded: u64,
     /// Overwritten images that only writes through front end 2's mirror by marking shaders
@@ -4719,6 +4721,30 @@ fn follows_memory(key: &ImageKey, level: u32) -> bool {
 /// (`Images::adopt_written`), and those left to the upload: of another kind, not mapped, in the
 /// cache in another way, stored into by a parallel recorder or a held stretch.
 pub static ADOPTED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A texture `Images::borrow_written` took: the write tracking of its guest bytes, and the frame
+/// the CPU's writes to them were last looked for.
+struct Borrowed {
+    region: u32,
+    checked: u64,
+}
+
+/// How many `Images::borrowed` holds (read without the cache's lock).
+static BORROWED_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Textures borrowed, given back after a CPU write, and kept as targets or storage images.
+static BORROWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether any texture is borrowed (`Images::borrow_written`).
+pub fn any_borrowed() -> bool {
+    BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// `DS_BORROW_WRITTEN=0`: a texture GPU work writes through buffers is uploaded by the CPU once
+/// that work is done, as before 2026-12-17.
+pub fn borrow_written_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_BORROW_WRITTEN").map_or(true, |v| v != "0"))
+}
 
 /// Whether `Images::adopt_written` takes images like `k` of T# `t`: stored into at the top level,
 /// and of a kind whose guest bytes the command stream can load (`Images::gpu_reloads`).
@@ -6247,7 +6273,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -8235,6 +8261,86 @@ impl Images {
         true
     }
 
+    /// A texture about to be read whose guest memory GPU work under way still writes (a clear or a
+    /// copy through a buffer, then a pass that samples it): taken over as `adopt_written` takes
+    /// one that is stored into, so that the bytes reach it in the command stream. Guest memory
+    /// stays what it shows: any later GPU write over it has it loaded again
+    /// (`note_overwrites_marked`), and a CPU write gives it back (`check_borrowed`).
+    pub(super) fn borrow_written(&mut self, t: &Tsharp) -> bool {
+        let Some(key) = Self::key_of(t).filter(|k| adoptable(k, t)) else { return false };
+        if self.borrowed.contains_key(&key) {
+            return false;
+        }
+        // (The region that watched it as an uploaded texture, else one of its own.)
+        let had = self.map.get(&key).and_then(|i| i.source);
+        if !self.adopt_written(t) {
+            return false;
+        }
+        let span = self.map.get(&key).map_or(0, |i| i.span);
+        let Some(region) = had.or_else(|| super::track::watch(key.base, span)) else { return true };
+        // (The reload reads memory as the CPU left it: writes before it are no news.)
+        super::track::take_dirty(region);
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        self.borrowed.insert(key, Borrowed { region, checked: frame });
+        BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
+        BORROWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Before the textures `ts` are read: a borrowed one the CPU wrote since (looked for once a
+    /// frame, as for uploaded textures) is uploaded from guest memory again.
+    pub(super) fn check_borrowed<'a>(&mut self, ts: impl Iterator<Item = &'a Tsharp>) {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        for t in ts {
+            let Some(key) = Self::key_of(t) else { continue };
+            let Some(b) = self.borrowed.get_mut(&key) else { continue };
+            let region = b.region;
+            let Some(img) = self.map.get(&key).filter(|i| i.gpu_written) else {
+                // (The image is gone, or made anew.)
+                super::track::unwatch(region);
+                self.end_borrow(&key);
+                continue;
+            };
+            let span = img.span;
+            if std::mem::replace(&mut b.checked, frame) != frame {
+                let _ = super::precache::take_written_for(key.base, span, &mut Vec::new(), None, 3);
+            }
+            // (One to be loaded again anyway takes the CPU's bytes with the rest.)
+            if !super::track::is_dirty(region) || img.overwritten {
+                continue;
+            }
+            let img = self.map.get_mut(&key).unwrap();
+            img.gpu_written = false;
+            img.source = Some(region);
+            img.source_gen = super::track::gen_of(region);
+            img.hashes = Some([0; SLICES]);
+            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            gpu_images_changed();
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.end_borrow(&key);
+            BORROWS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `key` is no longer borrowed: given back, gone, or drawn or stored into (then the GPU's).
+    fn end_borrow(&mut self, key: &ImageKey) -> Option<u32> {
+        let b = self.borrowed.remove(key)?;
+        BORROWED_NOW.store(self.borrowed.len(), std::sync::atomic::Ordering::Relaxed);
+        Some(b.region)
+    }
+
+    /// `key` is drawn or stored into: the GPU's from here on.
+    fn keep_borrowed(&mut self, key: &ImageKey) {
+        if self.borrowed.is_empty() {
+            return;
+        }
+        if let Some(region) = self.end_borrow(key) {
+            super::track::unwatch(region);
+            BORROWS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Makes the image of `key` (T# `t`) the GPU's, as a view to store into it would, its bytes
     /// not loaded: the caller says what it holds. None: the cache holds it in another way (the
     /// GPU's already, an alias, a reload under way); Some(false): no image could be made.
@@ -9454,6 +9560,13 @@ impl Images {
         for &(b, n) in writes {
             keys.clear();
             self.owned.covered(b, n, |k| keys.push(k));
+            // (A borrowed texture shows its memory: a write over part of it counts too.)
+            for (k, _) in self.borrowed.iter() {
+                let span = self.map.get(k).map_or(0, |i| i.span);
+                if k.base < b.saturating_add(n) && b < k.base + span && !keys.contains(k) {
+                    keys.push(*k);
+                }
+            }
             for &k in &keys {
                 let Some(img) = self.map.get_mut(&k).filter(|i| i.gpu_written) else { continue };
                 let span = img.span;
@@ -10828,6 +10941,7 @@ impl Images {
         img.source = None;
         img.source_gen = None;
         self.index_owned(k);
+        self.keep_borrowed(&k);
         Ok(k)
     }
 
@@ -12083,6 +12197,7 @@ impl Images {
                 img.part_gens.clear();
                 self.gpu_bases.insert(key.base);
                 self.index_owned(key);
+                self.keep_borrowed(&key);
             }
         }
         let img = self.map.get_mut(&key).unwrap();
@@ -12328,7 +12443,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &reloads_line() + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 

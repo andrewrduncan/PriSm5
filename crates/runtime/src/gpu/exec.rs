@@ -20460,6 +20460,9 @@ impl Exec {
         if textures.iter().all(|(r, _)| self.tex_clean.contains(r)) {
             return false;
         }
+        if super::images::any_borrowed() && !self.held {
+            super::images::with(|im| im.check_borrowed(textures.iter().map(|x| &x.1)));
+        }
         let done = done_seq();
         self.inflight.prune(done);
         let written = |s: &Self, r: (u64, u64)| s.pending.overlaps(r.0, r.1) || s.inflight.latest(&[r], done).is_some() || INFLIGHT.latest(&[r]).is_some();
@@ -20486,7 +20489,10 @@ impl Exec {
             _ => false,
         } && !self.held
             && !self.deferred;
-        let fine: Vec<(u64, u64)> = super::images::with(|im| hit.into_iter().filter(|t| im.reads_guest(t) && !(claim && im.claim_cleared(t))).map(|t| (t.base, super::images::guest_size(t).unwrap_or((t.width as u64 * t.height as u64 * t.depth.max(1) as u64 * 16).min(1 << 30)))).collect());
+        // (As for a texture stored into, `adopt_stored_textures`: its bytes are loaded in the
+        // command stream with the command's pending reloads, `resolve_overwrites`.)
+        let borrow = !self.held && !self.deferred && super::images::borrow_written_on() && super::tune::image_reload_gpu() != 0 && super::fe2::on() && !super::homes::any();
+        let fine: Vec<(u64, u64)> = super::images::with(|im| hit.into_iter().filter(|t| im.reads_guest(t) && !(claim && im.claim_cleared(t)) && !(borrow && im.borrow_written(t))).map(|t| (t.base, super::images::guest_size(t).unwrap_or((t.width as u64 * t.height as u64 * t.depth.max(1) as u64 * 16).min(1 << 30)))).collect());
         self.sync_for(&fine, why)
     }
 
