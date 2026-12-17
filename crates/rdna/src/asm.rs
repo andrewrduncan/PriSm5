@@ -68,7 +68,7 @@ fn opcode(t: Table, name: &str) -> u16 {
 
 /// The VOP3 opcode of `name` (native VOP3 forms, some tabled with an `_e64` suffix, and the
 /// VOP1/VOP2/VOPC ones promoted).
-fn vop3_opcode(name: &str) -> u16 {
+pub(crate) fn vop3_opcode(name: &str) -> u16 {
     let is = |x: &str| x == name || x.strip_suffix("_e64") == Some(name);
     (0..1024u16).find(|&op| crate::vop3_name(op).is_some_and(|n| n.split('/').any(is))).unwrap_or_else(|| panic!("asm: no VOP3 opcode {name}"))
 }

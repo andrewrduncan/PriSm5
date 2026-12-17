@@ -21,6 +21,7 @@ pub mod conformance;
 pub mod coverage;
 pub mod emu;
 pub mod format;
+mod laneloop;
 pub mod kernels;
 pub mod pcflow;
 pub mod translate;
@@ -721,6 +722,15 @@ pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
 /// tables, constants placed after a function's return) and end it too. Relative calls
 /// (`s_call_b64`) count as branch targets, so their callees are decoded.
 pub fn decode_program(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
+    let insts = decode_words(code)?;
+    match laneloop::fold(code, &insts) {
+        Some(folded) => decode_words(&folded),
+        None => Ok(insts),
+    }
+}
+
+/// [`decode_program`] without its rewriting of loops over the lanes ([`laneloop`]).
+pub(crate) fn decode_words(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
     let mut out: Vec<Inst> = Vec::new();
     let mut i = 0usize;
     let mut max_target = 0usize;

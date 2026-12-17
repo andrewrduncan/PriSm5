@@ -2955,6 +2955,37 @@ mod volume_tests {
         }
     }
 
+    /// A loop over the lanes' own indices and what `laneloop` makes of it leave the same registers,
+    /// for lanes of both indices and of EXEC off.
+    #[test]
+    fn a_folded_lane_loop_gives_what_the_loop_gives() {
+        let words = crate::laneloop::example();
+        let (looped, folded) = (crate::decode_words(&words).unwrap(), crate::decode_program(&words).unwrap());
+        assert!(folded.iter().all(|i| i.name() != Some("v_movrels_b32")));
+        for exec in [0xFFFF_FFFFu64, 0x8421_F00F, 0x1, 0] {
+            let after = |p: &[Inst]| {
+                let mut e = Volume { nan: false };
+                let mut g = Group::new(p, &mut e, Launch { wave64: false, ..launch() });
+                g.waves[0].s[24] = 0x00FF_FF00;
+                for l in 0..32 {
+                    g.waves[0].v[0][l] = 1000 + l as u32;
+                    g.waves[0].v[1][l] = 2000 + l as u32;
+                    g.waves[0].v[31][l] = 3000 + l as u32;
+                    g.waves[0].v[26][l] = (if l % 3 == 0 { -1.0f32 } else { 1.0 }).to_bits();
+                }
+                g.waves[0].set_exec(exec);
+                g.run(1000).unwrap();
+                let w = &g.waves[0];
+                (w.v[31][..32].to_vec(), w.v[9][..32].to_vec(), w.s[17], w.s[crate::OP_EXEC_LO as usize])
+            };
+            let (a, b) = (after(&looped), after(&folded));
+            assert_eq!(a, b, "exec {exec:#x}");
+            if exec == 0xFFFF_FFFF {
+                assert!(a.0.iter().any(|&x| x < 2000) && a.0.iter().any(|&x| (2000..3000).contains(&x)), "{:?}", a.0);
+            }
+        }
+    }
+
     /// A compare in a wave of 32 writes one SGPR; in a wave of 64 the pair.
     #[test]
     fn compare_masks_are_as_wide_as_the_wave() {
