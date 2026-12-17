@@ -48,7 +48,7 @@ fn record_class(op: &Op) -> usize {
         Op::PushDescriptors(..) | Op::BindSets(..) | Op::PushConstants(..) => 2,
         Op::Draw(..) | Op::DrawIndexed(..) | Op::DrawIndirect(..) | Op::DrawIndexedIndirect(..) | Op::DrawIndirectCount(..) | Op::DrawIndexedIndirectCount(..) | Op::DrawMeshTasks(..) | Op::DrawMeshTasksIndirect(..) => 3,
         Op::Dispatch(..) | Op::DispatchBase(..) | Op::DispatchIndirect(..) => 4,
-        Op::CopyBuffer(..) | Op::CopyImage(..) | Op::BlitImage(..) | Op::CopyBufferToImage(..) | Op::CopyImageToBuffer(..) | Op::UpdateBuffer(..) | Op::FillBuffer(..) | Op::ClearColorImage(..) | Op::ClearDepthStencilImage(..) | Op::ClearAttachments(..) => 5,
+        Op::CopyBuffer(..) | Op::CopyImage(..) | Op::BlitImage(..) | Op::CopyBufferToImage(..) | Op::CopyImageToBuffer(..) | Op::UpdateBuffer(..) | Op::Marker(..) | Op::FillBuffer(..) | Op::ClearColorImage(..) | Op::ClearDepthStencilImage(..) | Op::ClearAttachments(..) => 5,
         Op::Barrier(..) => 6,
         Op::BeginRendering(..) | Op::EndRendering => 7,
         Op::Viewports(..) | Op::Scissors(..) | Op::LineWidth(..) | Op::DepthBias(..) | Op::DepthBounds(..) | Op::BlendConstants(..) | Op::StencilCompareMask(..) | Op::StencilWriteMask(..) | Op::StencilReference(..) | Op::CullMode(..) | Op::FrontFace(..) | Op::Topology(..) | Op::DepthTestEnable(..) | Op::DepthWriteEnable(..) | Op::DepthCompareOp(..) | Op::DepthBoundsTestEnable(..) | Op::StencilTestEnable(..) | Op::StencilOp(..) | Op::RasterizerDiscardEnable(..) | Op::DepthBiasEnable(..) | Op::PrimitiveRestartEnable(..) => 8,
@@ -111,6 +111,8 @@ enum Op {
     CopyBufferToImage(vk::Buffer, vk::Image, vk::ImageLayout, Span),
     CopyImageToBuffer(vk::Image, vk::ImageLayout, vk::Buffer, Span),
     UpdateBuffer(vk::Buffer, vk::DeviceSize, Span),
+    /// `write_marker`.
+    Marker(vk::Buffer, vk::DeviceSize, u32),
     FillBuffer(vk::Buffer, vk::DeviceSize, vk::DeviceSize, u32),
     ClearColorImage(vk::Image, vk::ImageLayout, vk::ClearColorValue, Span),
     ClearDepthStencilImage(vk::Image, vk::ImageLayout, vk::ClearDepthStencilValue, Span),
@@ -971,6 +973,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::FillBuffer(b, o, n, v) => (f0.cmd_fill_buffer)(cb, b, o, n, v),
                 Op::ClearColorImage(i, lay, v, r) => (f0.cmd_clear_color_image)(cb, i, lay, &v, r.n, at(r).cast()),
                 Op::ClearDepthStencilImage(i, lay, v, r) => (f0.cmd_clear_depth_stencil_image)(cb, i, lay, &v, r.n, at(r).cast()),
+                Op::Marker(b, o, v) => marker(cb, b, o, v),
                 Op::BeginConditional(b, o) => conditional_begin(cb, b, o),
                 Op::EndConditional => conditional_end(cb),
                 Op::ClearAttachments(a, r) => (f0.cmd_clear_attachments)(cb, a.n, at(a).cast(), r.n, at(r).cast()),
@@ -1209,6 +1212,21 @@ fn conditional_end(cb: vk::CommandBuffer) {
     if let Some(c) = super::ctx().conditional.as_ref() {
         // SAFETY: ends the section `conditional_begin` opened in `cb`.
         unsafe { (c.fp().cmd_end_conditional_rendering_ext)(cb) };
+    }
+}
+
+fn marker(cb: vk::CommandBuffer, b: vk::Buffer, o: vk::DeviceSize, v: u32) {
+    if let Some(d) = super::ctx().marker.as_ref() {
+        unsafe { (d.fp().cmd_write_buffer_marker_amd)(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, b, o, v) };
+    }
+}
+
+/// `vkCmdWriteBufferMarkerAMD` at the bottom of the pipe, as `draw_mesh_tasks`: `v` written to
+/// `b` at `o` when all work before it has ended (`Ctx::marker`).
+pub fn write_marker(cb: vk::CommandBuffer, b: vk::Buffer, o: vk::DeviceSize, v: u32) {
+    if !record(cb, |l| l.ops.push(Op::Marker(b, o, v))) {
+        direct(cb);
+        marker(cb, b, o, v);
     }
 }
 

@@ -5646,6 +5646,28 @@ fn dispatch_barrier_diag() -> u64 {
     *M.get_or_init(|| std::env::var("DS_DISPATCH_BARRIER").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// `DS_WAIT_LAZY=1`: a wait on a label this batch writes asks for the barrier ([`lazy_barriers`])
+/// instead of recording it at once.
+fn wait_lazy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| skip_free() || std::env::var("DS_WAIT_LAZY").ok().as_deref() == Some("1"))
+}
+
+/// `DS_EOP_MARKER=1`: end-of-pipe labels after dispatches are written with
+/// VK_AMD_buffer_marker where the driver has it.
+fn eop_marker() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_EOP_MARKER").ok().as_deref() == Some("1") && super::vk::ctx().marker.is_some())
+}
+
+/// `DS_SKIP_FREE=1`: the title's barrier before a dispatch that touches nothing the work since the
+/// last full barrier wrote, and writes nothing it read (`Exec::dispatch_hazard`), is not recorded.
+/// It stays wanted: every later command is checked the same way, or records it.
+fn skip_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SKIP_FREE").ok().as_deref() == Some("1"))
+}
+
 fn lazy_barriers() -> bool {
     super::tune::lazy_barriers()
 }
@@ -7907,8 +7929,10 @@ static EARLY_MERGES: AtomicU64 = AtomicU64::new(0);
 /// dispatch after it touches (`Exec::dispatch_hazard`: nothing the work
 /// since the last full barrier wrote or read, not known, ranges written,
 /// ranges read and now written, images or the global data share).
-static TITLE_BARRIERS: [[AtomicU64; 5]; 4] = [const { [const { AtomicU64::new(0) }; 5] }; 4];
-static TITLE_BARRIERS_LAST: Mutex<[[u64; 5]; 4]> = Mutex::new([[0; 5]; 4]);
+static TITLE_BARRIERS: [[AtomicU64; 6]; 4] = [const { [const { AtomicU64::new(0) }; 6] }; 4];
+/// Of them those not recorded (`skip_free`).
+static TITLE_BARRIERS_FREE: AtomicU64 = AtomicU64::new(0);
+static TITLE_BARRIERS_LAST: Mutex<[[u64; 6]; 4]> = Mutex::new([[0; 6]; 4]);
 
 /// The window's title barriers before dispatches per flip (frame windows;
 /// counted while profiling).
@@ -7916,15 +7940,15 @@ pub(crate) fn title_barriers_clause(flips: u64) -> String {
     if !profiling() {
         return String::new();
     }
-    let now: Vec<[u64; 5]> = TITLE_BARRIERS.iter().map(|c| std::array::from_fn(|k| c[k].load(Ordering::Relaxed))).collect();
+    let now: Vec<[u64; 6]> = TITLE_BARRIERS.iter().map(|c| std::array::from_fn(|k| c[k].load(Ordering::Relaxed))).collect();
     let mut last = TITLE_BARRIERS_LAST.lock();
     let f = flips.max(1) as f64;
     let mut parts = Vec::new();
     for (q, name) in ["graphics CP", "compute queues", "queue 0x50", "workers"].iter().enumerate() {
-        let d: Vec<f64> = (0..5).map(|k| now[q][k].saturating_sub(last[q][k]) as f64 / f).collect();
+        let d: Vec<f64> = (0..6).map(|k| now[q][k].saturating_sub(last[q][k]) as f64 / f).collect();
         let all: f64 = d.iter().sum();
         if all > 0.0 {
-            parts.push(format!("{name} {all:.0} (none {:.0}, unknown {:.0}, written {:.0}, read {:.0}, images {:.0})", d[0], d[1], d[2], d[3], d[4]));
+            parts.push(format!("{name} {all:.0} (none {:.0}, unknown {:.0}, written {:.0}, read {:.0}, images {:.0}, addresses computed {:.0})", d[0], d[1], d[2], d[3], d[4], d[5]));
         }
         last[q] = now[q];
     }
@@ -13212,6 +13236,8 @@ pub fn shader_profile() -> String {
                 let all: u64 = sites.iter().map(|x| *x.1).sum();
                 let list: Vec<String> = sites.iter().take(10).map(|((_, f, l), n)| format!("{}:{l} {n}", f.rsplit(['/', '\\']).next().unwrap_or(f))).collect();
                 s.push_str(&format!("    batch barriers of the {name}: {all}; by site: {}\n", list.join(", ")));
+                let t: Vec<u64> = TITLE_BARRIERS[q].iter().map(|c| c.load(Ordering::Relaxed)).collect();
+                s.push_str(&format!("    title barriers before dispatches of the {name}: {} (guard nothing {}, not known {}, ranges written {}, ranges read {}, images {}, addresses computed {}; not recorded, all queues {})\n", t.iter().sum::<u64>(), t[0], t[1], t[2], t[3], t[4], t[5], TITLE_BARRIERS_FREE.load(Ordering::Relaxed)));
             }
         }
     }
@@ -13783,6 +13809,10 @@ pub struct Exec {
     since_img_r: Vec<hal::Image>,
     since_img_w: Vec<hal::Image>,
     since_gds: bool,
+    /// Work since the last full barrier touched memory these lists do not hold (a program that
+    /// computes addresses, commands appended without their reads, an earlier batch part whose
+    /// barrier may be cut).
+    since_unknown: bool,
     since_draws: bool,
     /// The batch's barrier segments so far (`seg_stamps`).
     segs: Vec<SegMark>,
@@ -15552,6 +15582,7 @@ impl Exec {
                 since_img_r: Vec::new(),
                 since_img_w: Vec::new(),
                 since_gds: false,
+                since_unknown: false,
                 since_draws: false,
                 segs: Vec::new(),
                 seg_wb: 0,
@@ -15940,6 +15971,8 @@ impl Exec {
             self.barrier();
             if mark {
                 super::defer::seam_mark(self.cmd(), super::defer::SEAM_LEAD, false);
+                // (The barrier may be cut at a seam: what ran before it is not in the lists.)
+                self.since_unknown = true;
             }
         }
         self.barrier_wanted = false;
@@ -20888,7 +20921,17 @@ impl Exec {
             // later transfers wait for it. A wait on it in this batch orders
             // the work after it (`order_after_open_writes`).
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
-            {
+            // (`eop_marker`: the words written by the GPU itself once that work has ended; the
+            // barrier would hold back all later work until then. After draws the barrier also
+            // writes their caches back.)
+            if eop_marker() && !after_scatter && !self.since_draws && (1..=2).contains(&data.len()) && from.is_none() && !super::zk::clears(a, bytes) {
+                for (b, at) in [Some((buffer, a - start)), fe2_mirror].into_iter().flatten() {
+                    for (k, &v) in data.iter().enumerate().rev() {
+                        super::vk::defer::write_marker(cmd, b, at + 4 * k as u64, v);
+                    }
+                }
+                EOP_LIGHT[1].fetch_add(1, Ordering::Relaxed);
+            } else {
                 // (Right after front end 2's write-back none: its last
                 // barrier holds all later work, its first all earlier work.)
                 if super::tune::skip_barriers() & 256 == 0 && !after_scatter {
@@ -20994,7 +21037,12 @@ impl Exec {
     /// (and everything before it), as the wait makes it on the console.
     pub fn order_after_open_writes(&mut self) {
         if std::mem::take(&mut self.eop_unordered) {
-            self.end_rendering_then_barrier();
+            if wait_lazy() && lazy_barriers() {
+                // (Recorded with the next work, which knows what it touches.)
+                self.barrier_wanted = true;
+            } else {
+                self.end_rendering_then_barrier();
+            }
             EOP_LIGHT[2].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -21488,6 +21536,7 @@ impl Exec {
         self.since_img_r.clear();
         self.since_img_w.clear();
         self.since_gds = false;
+        self.since_unknown = false;
         self.since_draws = false;
     }
 
@@ -21496,17 +21545,22 @@ impl Exec {
     /// writes what it read: 0 no, 1 not known (a rendering instance, a list
     /// over SINCE_MAX), 2 it reads or writes a range written, 3 it writes a
     /// range read, 4 images or the global data share (`TITLE_BARRIERS`).
-    fn dispatch_hazard(&self, bound: &Bound, args: Option<u64>) -> usize {
+    /// `writes`: the ranges it writes (taken out of `bound` by then); `unknown`: it reaches memory
+    /// `bound` does not list (5, also when earlier work did).
+    fn dispatch_hazard(&self, bound: &Bound, writes: &[(u64, u64)], args: Option<u64>, unknown: bool) -> usize {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Barrier);
         let (Some(w), Some(r)) = (self.since_barrier.as_ref(), self.since_reads.as_ref()) else { return 1 };
         if self.since_draws {
             return 1;
         }
+        if unknown || self.since_unknown {
+            return 5;
+        }
         let over = |v: &[(u64, u64)], a: u64, n: u64| v.iter().any(|&(x, m)| x < a.saturating_add(n) && a < x.saturating_add(m));
-        if bound.reads.iter().chain(args.map(|a| (a, 12)).iter()).any(|&(a, n)| over(w, a, n)) || bound.writes.iter().any(|&(a, n)| over(w, a, n)) {
+        if bound.reads.iter().chain(args.map(|a| (a, 12)).iter()).any(|&(a, n)| over(w, a, n)) || writes.iter().any(|&(a, n)| over(w, a, n)) {
             return 2;
         }
-        if bound.writes.iter().any(|&(a, n)| over(r, a, n)) {
+        if writes.iter().any(|&(a, n)| over(r, a, n)) {
             return 3;
         }
         if (bound.gds && self.since_gds) || bound.images.iter().any(|i| self.since_img_w.contains(i)) || bound.stored.iter().any(|i| self.since_img_r.contains(i)) {
@@ -24140,6 +24194,7 @@ impl Exec {
             r.args.write(r.groups);
         }
         let t4 = tsc();
+        self.since_unknown = true;
         // The run's writes (this command's written resources are its first command's), as
         // `dispatch_inner` notes them for a command it appends.
         let gens = note_gens();
@@ -25062,22 +25117,33 @@ impl Exec {
                 self.barrier_wanted = true;
             }
         }
+        // (Memory `bound` does not list: addresses the program computes, shadows' copies, linear
+        // images written back.)
+        let unknown = p.tr.out.guest_reads || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
         if lazy_barriers() && self.barrier_wanted {
-            if profiling() {
+            let mut free = false;
+            if profiling() || skip_free() {
                 let class = if self.deferred { 3 } else if self.name == "gpu-acb0x50" { 2 } else if self.compute_cp { 1 } else { 0 };
-                TITLE_BARRIERS[class][self.dispatch_hazard(&bound, indirect)].fetch_add(1, Ordering::Relaxed);
+                let hazard = self.dispatch_hazard(&bound, &writes_here, indirect, unknown);
+                TITLE_BARRIERS[class][hazard].fetch_add(1, Ordering::Relaxed);
+                free = hazard == 0 && skip_free() && !self.deferred;
             }
-            if super::tune::skip_barriers() & 16 == 0 {
-                self.barrier();
+            if free {
+                TITLE_BARRIERS_FREE.fetch_add(1, Ordering::Relaxed);
+            } else {
+                if super::tune::skip_barriers() & 16 == 0 {
+                    self.barrier();
+                }
+                self.barrier_wanted = false;
+                self.dispatched = false;
             }
-            self.barrier_wanted = false;
-            self.dispatched = false;
         }
         if unordered_diag() {
             self.note_unordered_mirror(&bound, p.addr);
         }
-        if profiling() || unordered_diag() {
+        if profiling() || unordered_diag() || skip_free() {
             self.note_since_reads(&bound, indirect);
+            self.since_unknown |= unknown;
         }
         for ls in &bound.linear_stores {
             if !self.linear_written.iter().any(|x| x.image == ls.image && x.level == ls.level) {
@@ -25907,8 +25973,9 @@ pub fn status() -> String {
             SEAM_ORDER[3].load(Ordering::Relaxed)
         )
         + &format!(
-            "    end-of-pipe writes without a full barrier: {} labels; {} waits ordered the work after them; {} CP writes right after front end 2's write-back with no barrier before them; CP writes without end of pipe the GPU performed, graphics / compute queues, by (neither, after a flush or acquire, held past a label wait, both): {:?} / {:?}; after a flush by what asked for it: graphics {}; compute queues {}\n",
+            "    end-of-pipe writes without a full barrier: {} labels, {} of them written by the GPU once the work before had ended; {} waits ordered the work after them; {} CP writes right after front end 2's write-back with no barrier before them; CP writes without end of pipe the GPU performed, graphics / compute queues, by (neither, after a flush or acquire, held past a label wait, both): {:?} / {:?}; after a flush by what asked for it: graphics {}; compute queues {}\n",
             EOP_LIGHT[0].load(Ordering::Relaxed),
+            EOP_LIGHT[1].load(Ordering::Relaxed),
             EOP_LIGHT[2].load(Ordering::Relaxed),
             EOP_LIGHT[3].load(Ordering::Relaxed),
             CPW_KINDS[0].iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),

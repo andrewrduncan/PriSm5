@@ -187,19 +187,31 @@ fn record_clear_pages(cmd: hal::CmdBuffer, z: &Zk, p0: u64, p1: u64) {
 /// fill, a CP write, a home's write-back, a held page's release): the pages' bits cleared in
 /// GPU order where a zero store may have set them.
 pub fn clear(cmd: hal::CmdBuffer, base: u64, len: u64) {
-    let Some(z) = get() else { return };
+    clear_if(Some(cmd), base, len);
+}
+
+/// Whether `clear` would record commands for [base, base + len).
+pub fn clears(base: u64, len: u64) -> bool {
+    clear_if(None, base, len)
+}
+
+fn clear_if(cmd: Option<hal::CmdBuffer>, base: u64, len: u64) -> bool {
+    let Some(z) = get() else { return false };
     if len == 0 || base >= MIRROR_END || base.saturating_add(len) <= MIRROR_BASE {
-        return;
+        return false;
     }
     let (lo, hi) = (base.max(MIRROR_BASE), base.saturating_add(len).min(MIRROR_END));
     let (p0, p1) = (page_of(lo), page_of(hi - 1) + 1);
     // (Tracked words, and the render-target pool's memory: a writer recorded beside the first
     // zero store of a word, before it marked the word tracked, still clears in GPU order.)
     if !tracked(p0 / 32, p1.div_ceil(32)) && !rt_touched(lo, hi) {
-        return;
+        return false;
     }
-    STATS[3].fetch_add(1, Ordering::Relaxed);
-    record_clear_pages(cmd, z, p0, p1);
+    if let Some(cmd) = cmd {
+        STATS[3].fetch_add(1, Ordering::Relaxed);
+        record_clear_pages(cmd, z, p0, p1);
+    }
+    true
 }
 
 /// Pages a write-watch take found written by the CPU (`mem::take_written`): their bits cleared

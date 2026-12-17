@@ -73,6 +73,9 @@ pub struct Ctx {
     pub ext_fd: Option<ash::khr::external_memory_fd::Device>,
     /// Markers read back after a device loss (DS_GPU_CHECKPOINTS=1, `markers`).
     pub checkpoints: Option<markers::Markers>,
+    /// VK_AMD_buffer_marker: a word written when the work before it has ended, holding nothing
+    /// back (`defer::write_marker`).
+    pub marker: Option<ash::amd::buffer_marker::Device>,
     /// VK_EXT_conditional_rendering: fast clears decided on the GPU (`Exec::clear_on_gpu`).
     pub conditional: Option<ash::ext::conditional_rendering::Device>,
     /// VK_KHR_pipeline_executable_properties (DS_PIPELINE_STATS=1, `gpu::pstats`).
@@ -771,6 +774,11 @@ fn init_inner() -> Result<(), String> {
             dexts.push(ash::amd::buffer_marker::NAME.as_ptr());
         } else if want_ckpt {
             crate::warn!("DS_GPU_CHECKPOINTS=1 but neither VK_NV_device_diagnostic_checkpoints nor VK_AMD_buffer_marker is available");
+        }
+        let has_marker = ckpt_amd
+            || instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::amd::buffer_marker::NAME);
+        if has_marker && !ckpt_amd {
+            dexts.push(ash::amd::buffer_marker::NAME.as_ptr());
         }
         let want_stats = std::env::var("DS_PIPELINE_STATS").ok().as_deref() == Some("1");
         let has_stats = want_stats
@@ -1564,6 +1572,7 @@ fn init_inner() -> Result<(), String> {
             } else {
                 ckpt_amd.then(|| markers::Markers::Amd(ash::amd::buffer_marker::Device::new(&instance, &device), Default::default()))
             },
+            marker: has_marker.then(|| ash::amd::buffer_marker::Device::new(&instance, &device)),
             conditional: conditional.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device)),
             exec_props: has_stats.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device)),
             calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
