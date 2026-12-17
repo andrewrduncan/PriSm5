@@ -21155,7 +21155,26 @@ impl Exec {
     /// it need not wait for the batch to complete and the CPU to copy. False: not possible here.
     pub fn gpu_cp_copy(&mut self, a: u64, src: u64, bytes: u64) -> bool {
         // (The source is read where the GPU's earlier writes of it are: front end 2's mirror.)
-        super::fe2::on() && !self.held && !self.deferred && super::fe2::in_span(src, bytes) && self.gpu_cp_store(a, bytes, CpData::Copy(src), None, false)
+        // A source no GPU work still writes holds now what the copy will take (`tune
+        // forward_cp_copies`): its readers take those words without waiting for the copy, as a
+        // write's are (Wolverine's compute programs read 1 KiB tables copied so before each
+        // pass, waiting ~40 ms at times, 2026-12-17). Checked after the batch (`forward::completed`).
+        let known = super::tune::forward_cp_copies() && super::forward::takes_cp(a, bytes) && self.source_settled(src, bytes);
+        let words: Option<Vec<u32>> = known.then(|| (0..bytes / 4).map(|k| unsafe { std::ptr::read_volatile((src + 4 * k) as *const u32) }).collect());
+        let ok = super::fe2::on() && !self.held && !self.deferred && super::fe2::in_span(src, bytes) && self.gpu_cp_store(a, bytes, CpData::Copy(src), None, false);
+        if ok {
+            if let Some(w) = words {
+                self.forward_cp_write(a, w);
+            }
+        }
+        ok
+    }
+
+    /// Whether guest memory holds the final words of [src, src + bytes): readable, and written by
+    /// no GPU work of any queue that has not completed (nor by a forwarded copy's).
+    fn source_settled(&mut self, src: u64, bytes: u64) -> bool {
+        let r = [(src, bytes)];
+        super::cp::guest_readable(src, bytes) && !self.overlaps_pending(&r) && INFLIGHT.latest(&r).is_none_or(|s| s <= done_seq()) && super::forward::uncovered(&r).is_none_or(|l| l == r)
     }
 
     /// A CP fill of [a, a + bytes) with the dword `v` that follows earlier GPU work, performed as

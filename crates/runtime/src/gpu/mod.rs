@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 204] = [
+    static ALL: [Tunable; 205] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -251,6 +251,7 @@ pub mod tune {
         Tunable { name: "forward_claims", env: "DS_FORWARD_CLAIMS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "granule_spans", env: "DS_GRANULE_SPANS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_picks", env: "DS_SHARED_PICKS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "forward_cp_copies", env: "DS_FORWARD_CP_COPIES", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -364,6 +365,12 @@ pub mod tune {
     /// of them (`shaders::picks_get`); 0: each thread keeps its own.
     pub fn shared_picks() -> bool {
         get(203) != 0
+    }
+
+    /// A command processor's memory copy whose source no GPU work still writes is forwarded to
+    /// its readers like a write of the words (`Exec::gpu_cp_copy`); 0: they wait for the copy.
+    pub fn forward_cp_copies() -> bool {
+        get(204) != 0
     }
 
     /// Label promises (`Cp::wait`).
