@@ -58,6 +58,44 @@ struct Context {
     last_push: Option<std::time::Instant>,
     levels: [u64; 9],
     gaps: [u64; 7],
+    stretch: Stretch,
+}
+
+/// Grains a context's queue takes beyond the title's depth and the PC's `slack` while the title
+/// keeps coming late. Engines fill the queue once a frame: with 64 ms of sound in it and frames of
+/// 80 ms (Wolverine at 12 fps) every frame ended in silence, some ten holes a second. Grown to what
+/// the last late push would have needed once two came within `NEAR`, a grain less for every `CALM`
+/// without one: no delay is added where frames are short.
+#[derive(Default)]
+struct Stretch {
+    grains: u32,
+    last_dry: Option<std::time::Instant>,
+    /// When it last grew, shrank or was needed.
+    since: Option<std::time::Instant>,
+}
+
+impl Stretch {
+    const NEAR: std::time::Duration = std::time::Duration::from_secs(2);
+    const CALM: std::time::Duration = std::time::Duration::from_secs(20);
+    /// A longer gap is a stall (a load), which no queue covers.
+    const STALL_MS: f64 = 200.0;
+
+    /// A push at `now`, `gap_ms` after the one before, that found the queue empty or not; the queue
+    /// takes `depth` grains of `grain_ms` without the stretch.
+    fn pushed(&mut self, now: std::time::Instant, empty: bool, gap_ms: f64, depth: u32, grain_ms: f64) {
+        if empty && gap_ms < Self::STALL_MS {
+            if self.last_dry.is_some_and(|t| now.duration_since(t) < Self::NEAR) {
+                // (A grain more: the device takes 21 ms at once.)
+                let need = (gap_ms / grain_ms).ceil() as u32 + 1;
+                self.grains = self.grains.max(need.saturating_sub(depth));
+            }
+            self.last_dry = Some(now);
+            self.since = Some(now);
+        } else if self.grains > 0 && self.since.is_none_or(|t| now.duration_since(t) >= Self::CALM) {
+            self.grains -= 1;
+            self.since = Some(now);
+        }
+    }
 }
 
 /// Each context's 3D-field renderer (its filters' state is the context's own).
@@ -344,8 +382,8 @@ pub fn status() -> String {
     if let Some(cs) = CONTEXTS.try_lock() {
         for (h, c) in cs.iter().flat_map(|m| m.iter()).filter(|(_, c)| c.pushes > 0) {
             out.push_str(&format!(
-                "    AudioOut2 context {h}: {} pushes ({} frames each, queue depth {}); the queue each found (grains 0..8+): {:?}; gaps between pushes (<2, <6, <12, <25, <50, <100 ms, longer): {:?}\n",
-                c.pushes, c.num_grains, c.queue_depth, c.levels, c.gaps
+                "    AudioOut2 context {h}: {} pushes ({} frames each, queue depth {}, {} more while frames are slow); the queue each found (grains 0..8+): {:?}; gaps between pushes (<2, <6, <12, <25, <50, <100 ms, longer): {:?}\n",
+                c.pushes, c.num_grains, c.queue_depth, c.stretch.grains, c.levels, c.gaps
             ));
         }
     }
@@ -830,7 +868,7 @@ sysv! {
         let depth = if *p.add(3) == 0 { 4 } else { *p.add(3) };
         let grains = if *p.add(4) == 0 { 512 } else { *p.add(4) };
         let h = NEXT.fetch_add(1, Ordering::Relaxed);
-        CONTEXTS.lock().get_or_insert_with(HashMap::new).insert(h, Context { num_grains: grains, queue_depth: depth, stream: crate::audio::new_stream(), pushes: 0, last_push: None, levels: [0; 9], gaps: [0; 7] });
+        CONTEXTS.lock().get_or_insert_with(HashMap::new).insert(h, Context { num_grains: grains, queue_depth: depth, stream: crate::audio::new_stream(), pushes: 0, last_push: None, levels: [0; 9], gaps: [0; 7], stretch: Stretch::default() });
         crate::info!("sceAudioOut2ContextCreate -> {h} ({grains} samples/grain, queue depth {depth}, max ports {}, objects {})", *p, *p.add(1));
         *out = h;
         0
@@ -874,6 +912,8 @@ sysv! {
                 let gap = now.duration_since(t).as_secs_f64() * 1000.0;
                 let k = [2.0, 6.0, 12.0, 25.0, 50.0, 100.0].iter().position(|&b| gap < b).unwrap_or(6);
                 c.gaps[k] += 1;
+                let n = c.num_grains;
+                c.stretch.pushed(now, level == 0 && c.pushes > 100, gap, c.queue_depth + slack(n), n.max(1) as f64 / 48.0);
                 if level == 0 && c.pushes > 100 {
                     static LATE: AtomicU32 = AtomicU32::new(0);
                     if LATE.fetch_add(1, Ordering::Relaxed) < 40 {
@@ -882,11 +922,10 @@ sysv! {
                 }
             }
             c.last_push = Some(now);
-            (c.num_grains as usize, c.queue_depth, c.stream)
+            (c.num_grains as usize, c.queue_depth + slack(c.num_grains) + c.stretch.grains, c.stream)
         }) else {
             return ERR_INVALID_PARAM;
         };
-        let depth = depth + slack(n as u32);
         if blocking == 0 && crate::audio::queued_grains(stream) >= depth as usize {
             return ERR_NOT_READY;
         }
@@ -972,12 +1011,12 @@ sysv! {
     /// The title's own view: at most its depth queued, room until the depth and the PC's slack
     /// are full (`slack`), at most its depth.
     fn sceAudioOut2ContextGetQueueLevel(ctx: u32, level: *mut u32, available: *mut u32) -> i32 {
-        let (depth, stream, grains) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get(&ctx).map(|c| (c.queue_depth, c.stream, c.num_grains)).unwrap_or((4, usize::MAX, 512));
+        let (depth, stream, slack) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get(&ctx).map(|c| (c.queue_depth, c.stream, slack(c.num_grains) + c.stretch.grains)).unwrap_or((4, usize::MAX, 512));
         let q = crate::audio::queued_grains(stream) as u32;
         // (The slack's grains are not told: a producer that only tops up to its depth, as Bink's
         // sound thread does, would never fill them, and the device takes 21 ms at once.)
-        if !level.is_null() { *level = q.saturating_sub(slack(grains)).min(depth); }
-        if !available.is_null() { *available = (depth + slack(grains)).saturating_sub(q).min(depth); }
+        if !level.is_null() { *level = q.saturating_sub(slack).min(depth); }
+        if !available.is_null() { *available = (depth + slack).saturating_sub(q).min(depth); }
         0
     }
     fn sceAudioOut2UserCreate(user: u32, out: *mut u32) -> i32 {
@@ -1147,5 +1186,35 @@ mod port_tests {
         assert_eq!(p.latched, 0);
         assert_eq!(port(0x881, 256).grain_bytes(), 256 * 8 * 2);
         assert_eq!(port(0x880, 512).grain_bytes(), 512 * 8 * 4);
+    }
+}
+
+#[cfg(test)]
+mod stretch_tests {
+    use super::Stretch;
+    use std::time::{Duration, Instant};
+
+    /// Late pushes one frame after another deepen the queue to their gap; a single one, or a
+    /// stall, does not; calm seconds take it back.
+    #[test]
+    fn queue_follows_slow_frames() {
+        let (t0, grain) = (Instant::now(), 512.0 / 48.0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = Stretch::default();
+        s.pushed(at(0), true, 85.0, 6, grain);
+        assert_eq!(s.grains, 0);
+        s.pushed(at(85), true, 85.0, 6, grain);
+        // 85 ms are 8 grains, and one more; the queue takes 6.
+        assert_eq!(s.grains, 3);
+        s.pushed(at(170), true, 900.0, 6, grain);
+        assert_eq!(s.grains, 3);
+        s.pushed(at(1000), false, 10.0, 6, grain);
+        assert_eq!(s.grains, 3);
+        s.pushed(at(20_200), false, 10.0, 6, grain);
+        s.pushed(at(20_300), false, 10.0, 6, grain);
+        assert_eq!(s.grains, 2);
+        s.pushed(at(40_300), false, 10.0, 6, grain);
+        s.pushed(at(60_400), false, 10.0, 6, grain);
+        assert_eq!(s.grains, 0);
     }
 }
