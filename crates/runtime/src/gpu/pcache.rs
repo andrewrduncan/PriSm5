@@ -994,7 +994,7 @@ fn background_thread() -> bool {
             return v;
         }
         let n = crate::log::thread_name();
-        let v = ["gpu-prep", "gpu-precompile", "gpu-compile", "gpu-async", "gpu-gfxasync"].iter().any(|p| n.starts_with(p));
+        let v = ["gpu-prep", "gpu-precompile", "gpu-compile", "gpu-async", "gpu-gfxasync", "gpu-fmt-rt"].iter().any(|p| n.starts_with(p));
         b.set(Some(v));
         v
     })

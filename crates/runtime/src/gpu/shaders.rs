@@ -4238,6 +4238,38 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
     }
 }
 
+/// Whether a learned spec's images can be what the program's instructions address: a cube read by
+/// cube or 2D-array instructions, 1D images by 1D ones. Stores written before 2026-12-17 hold specs
+/// taken from reused descriptor tables (`compile::run_batched_rt`), and the driver's compiler
+/// crashed on a program made for one.
+pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSpec]) -> bool {
+    insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).all(|i| {
+        let Some(&(r, _)) = plan.inst_res.get(&i.pc) else { return true };
+        match resources.get(r) {
+            Some(ResSpec::Image { dim, .. }) if plan.resources.get(r).is_some_and(|x| x.kind == ResKind::Image) => dim_fits(i.mimg_dim(), *dim),
+            _ => true,
+        }
+    })
+}
+
+/// `learned_fits` for an instruction's DIM field.
+fn dim_fits(inst: u32, dim: ImageDim) -> bool {
+    match dim {
+        ImageDim::Cube => matches!(inst, 3 | 5),
+        ImageDim::D1 | ImageDim::D1Array => matches!(inst, 0 | 4),
+        _ => true,
+    }
+}
+
+#[test]
+fn learned_images_fit_their_instructions() {
+    assert!(dim_fits(3, ImageDim::Cube) && dim_fits(5, ImageDim::Cube), "a cube, and its faces as an array");
+    assert!(!dim_fits(1, ImageDim::Cube), "2D coordinates name no face: the crash of 2026-12-17");
+    assert!(!dim_fits(1, ImageDim::D1) && !dim_fits(2, ImageDim::D1Array));
+    assert!(dim_fits(0, ImageDim::D1) && dim_fits(4, ImageDim::D1Array));
+    assert!([ImageDim::D2, ImageDim::D2Array, ImageDim::D3].iter().all(|&d| (0..6).all(|i| dim_fits(i, d))), "left to the translation, as before");
+}
+
 /// The resources of `plan` its image instructions address only as 2D, and those they address
 /// only as 2D arrays (their DIM fields; a bit per resource, none past 64). A compute program's
 /// sampled or loaded image is keyed by that dimension whatever the T# binds of the two

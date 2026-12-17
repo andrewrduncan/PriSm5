@@ -1095,6 +1095,9 @@ fn run(addr: u64) {
         // (Keyed as a preparation keys them now.)
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
+            if !fits(code_hash, &insts, &plan, &s) {
+                continue;
+            }
             super::shaders::key_learned(code_hash, &insts, &plan, &mut s.resources);
         }
         let spec = super::shaders::compute_spec(addr, code_hash, s.rsrc2, s.local, s.wave64, s.resources, s.batched);
@@ -1195,6 +1198,15 @@ pub(crate) fn keyed_learned_specs(h: u64, code: &[u32]) -> Vec<Spec> {
     done
 }
 
+/// `shaders::learned_fits`, said in the log when it does not.
+fn fits(code_hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, s: &Seen) -> bool {
+    let ok = super::shaders::learned_fits(insts, plan, &s.resources);
+    if !ok {
+        crate::info!("gpu: a learned spec of program {code_hash:#018x} names images its instructions cannot address: left out ({:?})", s.resources);
+    }
+    ok
+}
+
 /// Makes the learned compute pipelines of a program from its kept code.
 fn run_code(h: u64) {
     let Some(code) = code_of(h) else { return };
@@ -1219,6 +1231,9 @@ fn run_code(h: u64) {
                     plans.len() - 1
                 }
             };
+            if !fits(h, insts, &plans[k].1, &s) {
+                continue;
+            }
             super::shaders::key_learned(h, insts, &plans[k].1, &mut s.resources);
         }
         let spec = super::shaders::compute_spec(0, h, s.rsrc2, s.local, s.wave64, s.resources, s.batched);
