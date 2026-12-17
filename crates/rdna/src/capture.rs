@@ -138,6 +138,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         lod_lean: std::env::var_os("RDNA_LOD_LEAN").is_some(),
         early_tests: false,
         early_ok: false,
+        depth_side: Default::default(),
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,

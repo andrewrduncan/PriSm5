@@ -261,6 +261,28 @@ pub enum ResSpec {
     Global,
 }
 
+/// On which side of the interpolated depth a pixel program's own lies (`Spec::depth_side`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DepthSide {
+    #[default]
+    Any,
+    /// At or below it.
+    Less,
+    /// At or above it.
+    Greater,
+}
+
+impl DepthSide {
+    /// From DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT.
+    pub fn of(field: u32) -> Self {
+        match field {
+            1 => DepthSide::Less,
+            2 => DepthSide::Greater,
+            _ => DepthSide::Any,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub stage: Stage,
@@ -365,6 +387,12 @@ pub struct Spec {
     /// valid-mask export then drops the fragment's colors only, as the
     /// hardware's export without KILL_ENABLE does.
     pub early_ok: bool,
+    /// Pixel stage: what the title promises of the depth its program exports
+    /// (DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT, D3D's SV_DepthLessEqual and
+    /// SV_DepthGreaterEqual). With the promise the hardware drops what is
+    /// hidden before the program runs, as it does for a program without a
+    /// depth export; without it every covered pixel runs the program.
+    pub depth_side: DepthSide,
     /// Compute: translate per lane, each invocation a wave of one, even when
     /// the program would run in lockstep or wave-mask mode: for programs
     /// whose cross-lane operations only scalarize per-lane work (their
@@ -794,6 +822,9 @@ impl std::hash::Hash for Spec {
         self.early_tests.hash(state);
         if self.early_ok {
             0x4541_524Cu32.hash(state);
+        }
+        if self.depth_side != DepthSide::Any {
+            (0x4453_4944u32, self.depth_side).hash(state);
         }
         self.per_lane.hash(state);
         self.lane_votes.hash(state);
@@ -3837,6 +3868,7 @@ impl Spec {
             lod_lean: false,
             early_tests: false,
             early_ok: false,
+            depth_side: DepthSide::Any,
             per_lane: false,
             lane_votes: false,
             lockstep_off: false,
@@ -4941,6 +4973,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             tr.b.execution_mode(func, ExecutionMode::OriginUpperLeft, []);
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
+                match spec.depth_side {
+                    DepthSide::Any => {}
+                    DepthSide::Less => tr.b.execution_mode(func, ExecutionMode::DepthLess, []),
+                    DepthSide::Greater => tr.b.execution_mode(func, ExecutionMode::DepthGreater, []),
+                }
             } else if spec.early_tests || (spec.early_ok && !writes_memory(code)) {
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             }
@@ -7086,6 +7123,7 @@ impl Spec {
             lod_lean,
             early_tests,
             early_ok,
+            depth_side,
             per_lane,
             lane_votes,
             lockstep_off,
@@ -7155,6 +7193,8 @@ impl Spec {
             *wave_sg64,
             *partial,
             *marks_lean,
+            *depth_side == DepthSide::Less,
+            *depth_side == DepthSide::Greater,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -7411,6 +7451,7 @@ impl Spec {
             lod_lean: f(10),
             early_tests: f(11),
             early_ok: f(12),
+            depth_side: DepthSide::of(f(36) as u32 | (f(37) as u32) << 1),
             per_lane: f(13),
             lane_votes: f(14),
             lockstep_off: f(15),
@@ -7519,6 +7560,7 @@ pub(crate) mod tests {
         s.wave_sg64 = b();
         s.partial = b();
         s.marks_lean = b();
+        s.depth_side = DepthSide::Greater;
         s.outlier = Some((11, 0xabc));
         s.pos_xform = POS_GL_Z | POS_NEG_X;
         let w = s.to_words();
@@ -9451,6 +9493,28 @@ pub(crate) mod tests {
         // buffer_store_dword v1, v0, s[0:3], 0 idxen; s_endpgm
         let store = crate::decode_program(&[0xE0702000, 0x80000100, 0xbf810000]).unwrap();
         assert!(writes_memory(&store));
+    }
+
+    /// The title's promise about an exported depth (`Spec::depth_side`) becomes the module's
+    /// (DepthGreater 14, DepthLess 15, beside DepthReplacing 12); it says nothing of a program
+    /// that exports none.
+    #[test]
+    fn exported_depth_keeps_its_side() {
+        // exp mrtz v0, off, off, off done vm; s_endpgm
+        let depth = crate::decode_program(&[0xf800_1881, 0, 0xbf81_0000]).unwrap();
+        // exp mrt0 v0, v0, v0, v0 done vm; s_endpgm
+        let color = crate::decode_program(&[0xf800_180f, 0, 0xbf81_0000]).unwrap();
+        let modes = |code: &[Inst], side: DepthSide| {
+            let mut spec = ps_spec(&[]);
+            spec.depth_side = side;
+            let mut m = execution_modes(&translate(code, &crate::analysis::analyze(code, 0, 0), &spec).unwrap().spirv);
+            m.retain(|m| [12, 14, 15].contains(m));
+            m
+        };
+        assert_eq!(modes(&depth, DepthSide::Any), [12]);
+        assert_eq!(modes(&depth, DepthSide::Greater), [12, 14]);
+        assert_eq!(modes(&depth, DepthSide::Less), [12, 15]);
+        assert_eq!(modes(&color, DepthSide::Less), []);
     }
 
     /// 16-bit instructions of the title's compute shaders (cs 0x100898d500's

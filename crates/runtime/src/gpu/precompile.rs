@@ -88,6 +88,7 @@ struct StageSeen {
     mrt: [MrtSpec; 8],
     early_tests: bool,
     early_ok: bool,
+    depth_side: rdna::translate::DepthSide,
     /// A pixel stage of a draw measuring LOD statistics where they are
     /// decided per draw (`shaders::lod_per_draw`: its depth tests stay after
     /// the shader and it keeps them; the other draws' variant has none).
@@ -100,7 +101,7 @@ struct StageSeen {
 impl StageSeen {
     fn of(s: &Spec) -> StageSeen {
         let lod_measure = s.stage == rdna::translate::Stage::Fragment && s.lod_stats && !s.batched && !s.early_tests && !s.early_ok && super::shaders::lod_per_draw();
-        StageSeen { user_sgprs: s.user_sgprs, wave64: s.wave64, base_instance: s.base_instance_sgpr, ps_input_addr: s.ps_input_addr, ps_inputs: s.ps_inputs.clone(), mrt: s.mrt, early_tests: s.early_tests, early_ok: s.early_ok, lod_measure, resources: s.resources.clone(), pos_xform: s.pos_xform }
+        StageSeen { user_sgprs: s.user_sgprs, wave64: s.wave64, base_instance: s.base_instance_sgpr, ps_input_addr: s.ps_input_addr, ps_inputs: s.ps_inputs.clone(), mrt: s.mrt, early_tests: s.early_tests, early_ok: s.early_ok, depth_side: s.depth_side, lod_measure, resources: s.resources.clone(), pos_xform: s.pos_xform }
     }
 }
 
@@ -948,7 +949,7 @@ fn run_gfx(i: usize, keep_ok: bool) {
         }
         let Some(vs_spec) = super::shaders::vertex_spec(vs_addr, v.user_sgprs, v.wave64, v.base_instance, v.resources.clone(), v.pos_xform) else { return Ok(None) };
         let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
-        let ps_spec = |p: &StageSeen, measure: bool| super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.resources.clone(), measure);
+        let ps_spec = |p: &StageSeen, measure: bool| super::shaders::pixel_spec(ps_addr, p.user_sgprs, p.wave64, p.ps_input_addr, p.ps_inputs.clone(), p.mrt, p.early_tests, p.early_ok, p.depth_side, p.resources.clone(), measure);
         let ps_tr = match &r.ps_seen {
             Some(p) if r.ps != 0 => Some((stage(r.ps, ps_addr, ps_spec(p, p.lod_measure))?, ps_addr)),
             _ => None,
@@ -1467,7 +1468,7 @@ fn res_token(t: &str) -> Option<ResSpec> {
 
 /// A stage: user data, wave64, base-instance SGPR (- none), PS_INPUT_ADDR,
 /// early tests (bit 0 asked for, bit 1 allowed: `Spec::early_ok`; bit 2 a
-/// draw measuring LOD statistics in rotation), `m` the targets' (export format, class) pairs, then `p`
+/// draw measuring LOD statistics in rotation; bits 3-4 `Spec::depth_side`), `m` the targets' (export format, class) pairs, then `p`
 /// pixel inputs (param/flat/default, 9 none) and the resources.
 fn format_stage(s: &StageSeen) -> String {
     // (Each target's channel order after the pairs, only when one is reordered: stores written
@@ -1477,7 +1478,7 @@ fn format_stage(s: &StageSeen) -> String {
         mrt.extend(s.mrt.iter().map(|m| m.swizzle.to_string()));
     }
     let inputs = s.ps_inputs.iter().map(|i| if i.custom { format!("p{}/{}/{}/1", i.param, i.flat as u8, i.default.unwrap_or(9)) } else { format!("p{}/{}/{}", i.param, i.flat as u8, i.default.unwrap_or(9)) });
-    let mut t = vec![s.user_sgprs.to_string(), (s.wave64 as u8).to_string(), s.base_instance.map_or("-".to_string(), |b| b.to_string()), format!("{:x}", s.ps_input_addr), (s.early_tests as u8 | (s.early_ok as u8) << 1 | (s.lod_measure as u8) << 2).to_string(), format!("m{}", mrt.join("/"))];
+    let mut t = vec![s.user_sgprs.to_string(), (s.wave64 as u8).to_string(), s.base_instance.map_or("-".to_string(), |b| b.to_string()), format!("{:x}", s.ps_input_addr), (s.early_tests as u8 | (s.early_ok as u8) << 1 | (s.lod_measure as u8) << 2 | (s.depth_side as u8) << 3).to_string(), format!("m{}", mrt.join("/"))];
     t.extend(inputs);
     t.extend(res_tokens(&s.resources));
     if s.pos_xform != 0 {
@@ -1497,6 +1498,7 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
     let ps_input_addr = u32::from_str_radix(it.next()?, 16).ok()?;
     let early: u8 = it.next()?.parse().ok()?;
     let (early_tests, early_ok, lod_measure) = (early & 1 != 0, early & 2 != 0, early & 4 != 0);
+    let depth_side = rdna::translate::DepthSide::of((early >> 3 & 3) as u32);
     let m: Vec<u8> = it.next()?.strip_prefix('m')?.split('/').map(|x| x.parse().ok()).collect::<Option<Vec<u8>>>()?;
     if m.len() != 16 && m.len() != 24 {
         return None;
@@ -1519,7 +1521,7 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
             resources.push(res_token(t)?);
         }
     }
-    Some(StageSeen { user_sgprs, wave64, base_instance, ps_input_addr, ps_inputs, mrt, early_tests, early_ok, lod_measure, resources, pos_xform })
+    Some(StageSeen { user_sgprs, wave64, base_instance, ps_input_addr, ps_inputs, mrt, early_tests, early_ok, depth_side, lod_measure, resources, pos_xform })
 }
 
 /// `G <vs hash> <ps hash> ; <vertex stage> ; <pixel stage | -> ; <state>`;
@@ -1808,6 +1810,7 @@ mod tests {
             mrt: std::array::from_fn(|k| MrtSpec { export_format: if ps && k < 2 { 9 } else { 0 }, class: if k == 1 { 2 } else { 0 }, swizzle: 0 }),
             early_tests: ps,
             early_ok: ps,
+            depth_side: rdna::translate::DepthSide::of(2 * ps as u32),
             lod_measure: ps,
             resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }, ResSpec::Sampler],
             pos_xform: if ps { 0 } else { 5 },

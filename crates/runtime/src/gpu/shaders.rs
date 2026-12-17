@@ -2811,6 +2811,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         lod_lean: super::tune::lod_stats() == 4,
         early_tests: false,
         early_ok: false,
+        depth_side: Default::default(),
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
@@ -3177,7 +3178,7 @@ const SPI_PS_INPUT_ADDR: u32 = 0x286D0;
 const SPI_PS_IN_CONTROL: u32 = 0x286D8;
 /// DB_SHADER_CONTROL (bit 12 DEPTH_BEFORE_SHADER: `Spec::early_tests`;
 /// bits 0-2 depth and stencil exports, 6 KILL_ENABLE, 7-8 coverage
-/// exports: `Spec::early_ok`).
+/// exports: `Spec::early_ok`; bits 13-14: `Spec::depth_side`).
 const DB_SHADER_CONTROL: u32 = 0x2880C;
 /// Depth and stencil state (`Spec::early_ok`): DB_DEPTH_CONTROL (bit 0
 /// stencil test, 1 depth test, 2 depth writes), DB_STENCIL_CONTROL (the
@@ -3204,6 +3205,18 @@ fn early_ok(ctx: &dyn Fn(u32) -> u32) -> bool {
     let exports = dsc & (0x7 | 0x3 << 7) != 0;
     let may_kill = dsc & (1 << 6) != 0 || ctx(DB_ALPHA_TO_MASK) & 1 != 0;
     super::tune::early_auto() && !exports && (!may_kill || !(z_write || s_write))
+}
+
+/// What the title promises of the depth a pixel program exports (`Spec::depth_side`:
+/// DB_SHADER_CONTROL bit 0 Z_EXPORT_ENABLE, bits 13-14 CONSERVATIVE_Z_EXPORT).
+/// `DS_DEPTH_SIDE=0`: nothing, as before it was passed on.
+fn depth_side(ctx: &dyn Fn(u32) -> u32) -> translate::DepthSide {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dsc = ctx(DB_SHADER_CONTROL);
+    if dsc & 1 == 0 || !*ON.get_or_init(|| std::env::var("DS_DEPTH_SIDE").ok().as_deref() != Some("0")) {
+        return translate::DepthSide::Any;
+    }
+    translate::DepthSide::of(dsc >> 13 & 3)
 }
 
 /// Translations mark the dwords their stores write for front end 2's
@@ -3539,6 +3552,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         lod_lean: super::tune::lod_stats() == 4,
         early_tests: ctx(DB_SHADER_CONTROL) & (1 << 12) != 0,
         early_ok: early_ok(ctx),
+        depth_side: depth_side(ctx),
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
@@ -3959,6 +3973,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         lod_lean: super::tune::lod_stats() == 4,
         early_tests: false,
         early_ok: false,
+        depth_side: Default::default(),
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
@@ -4807,7 +4822,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
         let saved = super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default();
         let from = program_hash(addr).ok().and_then(super::particles::origin).map(|d| format!("; from {d}")).unwrap_or_default();
         crate::info!(
-            "{:?} shader {addr:#x}: {} instructions -> {} SPIR-V words ({:.0} per instruction; wave64 {}, per lane {}, lane votes {}, local size {:?}){from}{saved}",
+            "{:?} shader {addr:#x}: {} instructions -> {} SPIR-V words ({:.0} per instruction; wave64 {}, per lane {}, lane votes {}, local size {:?}{}){from}{saved}",
             spec.stage,
             insts.len(),
             out.spirv.len(),
@@ -4815,7 +4830,13 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
             spec.wave64,
             spec.per_lane,
             spec.lane_votes,
-            spec.cs_local_size
+            spec.cs_local_size,
+            match spec.depth_side {
+                translate::DepthSide::Any if out.writes_depth => ", its own depth anywhere",
+                translate::DepthSide::Less => ", its own depth never above the surface's",
+                translate::DepthSide::Greater => ", its own depth never below the surface's",
+                translate::DepthSide::Any => "",
+            }
         );
     }
     for w in &out.warnings {
@@ -5347,6 +5368,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         lod_lean: super::tune::lod_stats() == 4,
         early_tests: false,
         early_ok: false,
+        depth_side: Default::default(),
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
@@ -5385,7 +5407,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
 /// with these registers and descriptors, under the current switches
 /// (`measure`: a draw measuring LOD statistics in rotation).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr: u32, ps_inputs: Vec<PsInput>, mrt: [MrtSpec; 8], early_tests: bool, early_ok: bool, resources: Vec<ResSpec>, measure: bool) -> Spec {
+pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr: u32, ps_inputs: Vec<PsInput>, mrt: [MrtSpec; 8], early_tests: bool, early_ok: bool, depth_side: translate::DepthSide, resources: Vec<ResSpec>, measure: bool) -> Spec {
     let lod = matches!(super::tune::lod_stats(), 3 | 4) && (early_tests || early_ok || late_stats(measure));
     Spec {
         stage: Stage::Fragment,
@@ -5414,6 +5436,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         lod_lean: lod && super::tune::lod_stats() == 4,
         early_tests,
         early_ok,
+        depth_side,
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
@@ -5500,6 +5523,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         lod_lean: super::tune::lod_stats() == 4,
         early_tests: false,
         early_ok: false,
+        depth_side: Default::default(),
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,

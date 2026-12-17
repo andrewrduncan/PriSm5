@@ -1337,6 +1337,21 @@ fn maps_generation() -> (u64, u64) {
     (crate::mem::MAP_GEN.load(Ordering::SeqCst), crate::mem::VIEW_GEN.load(Ordering::SeqCst))
 }
 
+/// What a program writes of its buffer `i`, bound as [base, base+size): the dwords its stores reach
+/// when their offsets are constant (`rdna::analysis::Plan::store_spans`), else all of it. The other
+/// words of such a record (pointers next to a count the program fills in) are then no GPU work's:
+/// the CPU reads them without waiting. `DS_STORE_SPANS=0`: always all of it.
+fn stored_range(plan: &rdna::analysis::Plan, i: usize, res: &Resolved, base: u64, size: u64) -> (u64, u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    /// Word 1 of a V#: CACHE_SWIZZLE and SWIZZLE_ENABLE.
+    const SWIZZLE: u32 = 3 << 30;
+    let plain = matches!(res, Resolved::Buffer(v) if !v.add_tid && v.raw[1] & SWIZZLE == 0);
+    match plan.store_spans.get(i).copied().flatten() {
+        Some((a, b)) if plain && b as u64 <= size && *ON.get_or_init(|| std::env::var("DS_STORE_SPANS").ok().as_deref() != Some("0")) => (base + a as u64, (b - a) as u64),
+        _ => (base, size),
+    }
+}
+
 /// Where the mapped run at `base` ends when it ends before `end`, so that no import can cover
 /// [base, end) (Some(None): nothing is mapped at `base`); None: it is mapped whole. A title binds
 /// the 4 GiB around its heap at hundreds of commands a frame, which was asked and refused anew at
@@ -4696,7 +4711,7 @@ pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) ->
             })*
         };
     }
-    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, partial, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, early_tests, early_ok, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo);
+    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, partial, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo);
     if a.resources.len() != b.resources.len() {
         d.push(format!("resources {:?} -> {:?}", a.resources, b.resources));
     } else {
@@ -23383,6 +23398,7 @@ impl Exec {
                             bound_size = size;
                             if found.tr.plan.resources[i].written {
                                 trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
+                                let (base, size) = stored_range(&found.tr.plan, i, res_i, base, size);
                                 bound.writes.push((base, size));
                                 if write_journal_on() {
                                     let marks = facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks), |f| f.marks);
@@ -23442,6 +23458,7 @@ impl Exec {
                                     }
                                     if found.tr.plan.resources[i].written {
                                         trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
+                                        let (base, size) = stored_range(&found.tr.plan, i, res_i, base, size);
                                         bound.writes.push((base, size));
                                         if write_journal_on() {
                                             journal_write(base, size, &self.name, p.addr, i as u32, "host", false);
