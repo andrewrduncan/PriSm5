@@ -5,6 +5,11 @@ use super::*;
 /// The guest address a GLOBAL/FLAT instruction's lanes reach: VADDR's 64-bit pair, or with an
 /// SADDR the SGPR pair plus VADDR's 32-bit offset, plus the instruction offset.
 pub(super) fn guest_address(tr: &mut T, ins: &Inst) -> R<Word> {
+    guest_address_at(tr, ins, ins.flat_offset())
+}
+
+/// [`guest_address`] with `offset` for the instruction's.
+fn guest_address_at(tr: &mut T, ins: &Inst, offset: i32) -> R<Word> {
     let (u, u64t) = (tr.t.u32, tr.t.u64);
     let va = ins.flat_addr() as u32;
     let sa = ins.flat_saddr();
@@ -21,7 +26,7 @@ pub(super) fn guest_address(tr: &mut T, ins: &Inst) -> R<Word> {
         u64_of(tr, lo, hi)?
     };
     let _ = u;
-    let k = tr.u64c(ins.flat_offset() as i64 as u64);
+    let k = tr.u64c(offset as i64 as u64);
     e(tr.b.i_add(u64t, None, base, k))
 }
 
@@ -130,6 +135,16 @@ pub(super) fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let kind = name.strip_prefix("global_").or_else(|| name.strip_prefix("flat_")).unwrap_or(name);
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    if tr.page_runs.contains_key(&ins.pc) {
+        let n = smem_dwords(name);
+        let act = tr.active()?;
+        if let Some(vals) = run_dwords(tr, ins.pc, n, act, &mut |tr, min| guest_address_at(tr, ins, min))? {
+            for (j, v) in vals.into_iter().enumerate() {
+                tr.set_vreg(ins.vdst() as u32 + j as u32, v)?;
+            }
+            return Ok(());
+        }
+    }
     let a = guest_address(tr, ins)?;
     let m3 = tr.u64c(!3u64);
     let a4 = e(tr.b.bitwise_and(u64t, None, a, m3))?;

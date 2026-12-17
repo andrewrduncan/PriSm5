@@ -1567,6 +1567,10 @@ pub(crate) struct T<'a> {
     /// written or loaded there, and bitcast pairs (f32 <-> u32) made there,
     /// reused instead of another load or a bitcast back.
     vcache: HashMap<u32, Word>,
+    /// The block's runs of loads from one base address, by pc, and the pages of those begun
+    /// (`mem::page_runs`).
+    pub page_runs: HashMap<u32, mem::Member>,
+    pub page_spans: HashMap<u32, mem::Span>,
     bitcasts: HashMap<Word, Word>,
     /// SPV_AMD_shader_trinary_minmax's import, made at its first use.
     trinary: Option<Word>,
@@ -4160,6 +4164,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         vote_subgroup: false,
         sub_regions: Vec::new(),
         vcache: HashMap::default(),
+        page_runs: HashMap::default(),
+        page_spans: HashMap::default(),
         bitcasts: HashMap::default(),
         trinary: None,
         strict_fma: false,
@@ -4787,6 +4793,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.warn("dispatcher translation (calls or computed jumps)".into());
         emit_dispatch_loop(&mut tr, code, &starts)?;
     } else if starts.len() == 1 {
+        tr.page_runs = mem::page_runs(code.iter());
         for ins in code {
             if ins.is_endpgm() {
                 break;
@@ -5966,6 +5973,8 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
 fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
     // LDS accesses of other blocks are unknown here.
     tr.lds_state = 3;
+    tr.page_runs = mem::page_runs(code.iter().filter(|i| (start..end).contains(&i.pc)));
+    tr.page_spans.clear();
     let mut next_pc = PC_EXIT;
     let mut terminated = false;
     let mut first = None;
@@ -8892,6 +8901,40 @@ pub(crate) mod tests {
         assert_eq!(lookups([0xf4100202, 0xfa000000], "s_load_dwordx16"), two);
         // global_load_dwordx4 v4, v[0:1], off
         assert_eq!(lookups([0xdc388000, 0x047d0000], "global_load_dwordx4"), two);
+    }
+
+    /// Loads at constant offsets from registers that do not change look their pages up once for
+    /// all of them; a write of the base, or of EXEC, begins anew.
+    #[test]
+    fn loads_from_one_base_share_a_lookup() {
+        let lookups = |loads: &[u32]| {
+            let words: Vec<u32> = loads.iter().copied().chain([0xbf810000]).collect();
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+            assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
+            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+        };
+        // global_load_dwordx4 v4, v[0:1], off; global_load_dword v8, v[0:1], off offset:0x7c;
+        // global_load_dwordx2 v10, v[0:1], off offset:0x28
+        let (wide, one, two) = ([0xdc388000, 0x047d0000], [0xdc30807c, 0x087d0000], [0xdc348028, 0x0a7d0000]);
+        let run = lookups(&[wide, one].concat());
+        assert_eq!(lookups(&[wide, one, two].concat()), run, "a third load adds no lookup");
+        // v_mov_b32 v0, v8 and s_mov_b64 exec, -1 before the third.
+        for end in [0x7e000308, 0xbefe04c1] {
+            assert!(lookups(&[&wide[..], &one, &[end], &two].concat()) > run, "{end:#x} ends the run");
+        }
+        // s_load_dword s8, s[4:5], 0 and 0x1000: more than a page. (global_load's whole offset range
+        // is one: offset:0x7fc and offset:-0x800.)
+        let m = |words: &[u32]| mem::page_runs(crate::decode_program(words).unwrap().iter());
+        assert_eq!(m(&[wide, one, two].concat()).len(), 3);
+        assert!(m(&[0xf4000202, 0xfa000000, 0xf4000202, 0xfa001000]).is_empty());
+        assert_eq!(m(&[0xdc3087fc, 0x087d0000, 0xdc308800, 0x097d0000]).len(), 2);
+        // A load over its own base is its run's last.
+        assert!(m(&[&[0xdc308000, 0x007d0000][..], &one].concat()).is_empty());
     }
 
     /// The values a vertex program stores to its position: each stored component's expression

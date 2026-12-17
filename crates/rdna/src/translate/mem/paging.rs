@@ -61,7 +61,7 @@ pub(super) fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Wor
 
 /// The values `f` gives where `cond` holds, else those `g` gives (of the types `tys`), each computed
 /// in a block of its own.
-fn either(tr: &mut T, cond: Word, tys: &[Word], f: &mut dyn FnMut(&mut T) -> R<Vec<Word>>, g: &mut dyn FnMut(&mut T) -> R<Vec<Word>>) -> R<Vec<Word>> {
+pub(super) fn either(tr: &mut T, cond: Word, tys: &[Word], f: &mut dyn FnMut(&mut T) -> R<Vec<Word>>, g: &mut dyn FnMut(&mut T) -> R<Vec<Word>>) -> R<Vec<Word>> {
     let (merge, yes, no) = (tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
     ok(tr.b.branch_conditional(cond, yes, no, []))?;
@@ -419,6 +419,17 @@ pub(super) fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     let m16 = tr.u(0xFFFF);
     let hi = e(tr.b.bitwise_and(u, None, hi, m16))?;
     let base = u64_of(tr, lo, hi)?;
+    let act = tr.bool_c(true);
+    let found = run_dwords(tr, ins.pc, n, act, &mut |tr, min| {
+        let k = tr.u64c(min as i64 as u64);
+        e(tr.b.i_add(u64t, None, base, k))
+    })?;
+    if let Some(vals) = found {
+        for (j, v) in vals.into_iter().enumerate() {
+            tr.set_sreg(d + j as u32, v)?;
+        }
+        return Ok(());
+    }
     let off = tr.u64c(ins.smem_offset() as i64 as u64);
     let mut a = e(tr.b.i_add(u64t, None, base, off))?;
     if ins.smem_soffset() != crate::OP_NULL {
