@@ -3677,8 +3677,8 @@ impl Batched {
 }
 
 /// Records an upload (`f`) into the shared open command buffer; its staging
-/// (buffer, memory) is freed once that completes.
-fn record_batched(staging: (hal::Buffer, hal::Memory), bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<(), String> {
+/// (buffer, memory), if it has one, is freed once that completes.
+fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<(), String> {
     let mut g = BATCHED.lock();
     if g.is_none() {
         let pool = hal::create_cmd_pool(hal::Queue::Main, true).map_err(|e| format!("batched uploads' pool: {e}"))?;
@@ -3700,7 +3700,7 @@ fn record_batched(staging: (hal::Buffer, hal::Memory), bytes: u64, f: &dyn Fn(ha
     }
     let Some(o) = b.open.as_mut() else { return Err("no open command buffer".into()) };
     f(o.0);
-    o.2.push(staging);
+    o.2.extend(staging);
     o.3 += bytes;
     BATCHED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if o.3 >= BATCHED_OPEN_BYTES {
@@ -6434,6 +6434,7 @@ impl Images {
         }
     }
 
+    #[track_caller]
     fn one_shot(&mut self, f: impl FnOnce(hal::CmdBuffer)) {
         self.one_shot_after(None, f)
     }
@@ -6445,7 +6446,9 @@ impl Images {
 
     /// `one_shot` after the copy queue's timeline reaches `wait` (semaphore,
     /// value) when given.
+    #[track_caller]
     fn one_shot_after(&mut self, wait: Option<(hal::Timeline, u64)>, f: impl FnOnce(hal::CmdBuffer)) {
+        let at = std::panic::Location::caller();
         // (Its timestamps: `stamp`, `note_upload_span`. After the batched
         // uploads recorded before it, `tune upload_batch`.)
         flush_uploads();
@@ -6463,7 +6466,7 @@ impl Images {
                 Ok(()) => {
                     let t0 = std::time::Instant::now();
                     let r = hal::wait_fence_done(self.fence, 10_000_000_000);
-                    super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || "a texture cache one-shot (upload or transition)".to_string());
+                    super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("a texture cache one-shot (upload or transition; images.rs:{})", at.line()));
                     if r.is_ok() {
                         note_upload_span(self.qp, || ": texture cache one-shot (upload or transition)".to_string());
                     }
@@ -6878,9 +6881,12 @@ impl Images {
         self.to_general_as(image, format, (0.0, 0));
     }
 
-    /// `to_general`, a depth image's contents `depth` and `stencil`.
+    /// `to_general`, a depth image's contents `depth` and `stencil`. Submitted ahead of the next
+    /// batch with the batched uploads (`tune upload_batch`): the image is new, so only what is
+    /// recorded from here on uses it. (Waiting for it was waiting for all the card had queued,
+    /// 5 to 56 ms in each frame whose transient targets moved.)
     fn to_general_as(&mut self, image: hal::Image, format: hal::Format, (depth, stencil): (f32, u32)) {
-        self.one_shot(|cmd| {
+        let record = |cmd: hal::CmdBuffer| {
             let range = hal::Subresources { aspects: aspects(format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
             let b = hal::ImageBarrier::new(image, range, hal::Layout::Undefined, hal::Layout::General)
                 .access(hal::Access::empty(), hal::Access::TRANSFER_WRITE);
@@ -6892,7 +6898,14 @@ impl Images {
             }
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
-        });
+        };
+        if super::tune::upload_batch() {
+            match record_batched(None, 0, &record) {
+                Ok(()) => return,
+                Err(e) => self.report(format!("a new image's clear: {e}; waited for")),
+            }
+        }
+        self.one_shot(record);
     }
 
     /// Uploads all mips/layers of a guest texture (detiled) into `image`.
@@ -7297,7 +7310,7 @@ impl Images {
         // (`tune upload_batch`: into the command buffer the uploads share,
         // not waited for; its own staging freed once that completes.)
         if super::tune::upload_batch() {
-            match record_batched((st.buf, st.mem), st.cap, &record) {
+            match record_batched(Some((st.buf, st.mem)), st.cap, &record) {
                 Ok(()) => {
                     UPLOAD_SPLIT[2].fetch_add(t_copy.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     // Batched uploads of 50 ms or more: where their time went (diagnosis).
@@ -10110,7 +10123,7 @@ impl Images {
             }
             let (image, buf, base, first) = (job.image, st.buf, job.t.base, job.first);
             let record = |cmd: hal::CmdBuffer| record_upload(cmd, image, first, buf, &regions, base);
-            if let Err(e) = record_batched((st.buf, st.mem), st.cap, &record) {
+            if let Err(e) = record_batched(Some((st.buf, st.mem)), st.cap, &record) {
                 static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !WARNED.swap(true, Relaxed) {
                     crate::warn!("images: upload not batched: {e}");
