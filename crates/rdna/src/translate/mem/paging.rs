@@ -150,19 +150,24 @@ pub(super) fn guest_dwords(tr: &mut T, a: Word, n: u32, linear: Option<usize>) -
 
 /// `pt_translate`'s parts: the address in guest memory itself (its import), whether the mirror
 /// holds the page current and the address there, and whether the table maps it.
+///
+/// Nearly every lookup is of an address in the table's span whose region the runtime knows is
+/// read ([`crate::translate::PT_KNOWN`]): that way is one load and one branch not taken, its
+/// place in the table worked out in 32 bits (which a driver adds to the table's address in the
+/// load itself). All else is behind the branch ([`rare_entry`]).
 #[allow(clippy::type_complexity)]
 pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Option<(Word, Word)>, Word)> {
-    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    use crate::translate::{PT_BASE, PT_DIR, PT_END, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_PAGE_SHIFT};
+    const { assert!(PT_DIR <= u32::MAX as u64) };
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let pt = page_table(tr)?;
-    let lo_c = tr.u64c(crate::translate::PT_BASE);
-    let hi_c = tr.u64c(crate::translate::PT_END);
-    let ge = e(tr.b.u_greater_than_equal(b, None, a, lo_c))?;
-    let lt = e(tr.b.u_less_than(b, None, a, hi_c))?;
-    let inside = e(tr.b.logical_and(b, None, ge, lt))?;
-    let rel = e(tr.b.i_sub(u64t, None, a, lo_c))?;
+    let first = tr.u64c(PT_BASE);
+    let rel = e(tr.b.i_sub(u64t, None, a, first))?;
+    let span = tr.u64c(PT_END - PT_BASE);
+    let inside = e(tr.b.u_less_than(b, None, rel, span))?;
     let z64 = tr.u64c(0);
-    let rel = e(tr.b.select(u64t, None, inside, rel, z64))?;
     if tr.spec.pt_linear {
+        let rel = e(tr.b.select(u64t, None, inside, rel, z64))?;
         let base = match linear {
             Some(r) => {
                 let lo = tr.addr_info(r, 0)?;
@@ -174,59 +179,29 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
         let dev = e(tr.b.i_add(u64t, None, base, rel))?;
         return Ok((dev, None, inside));
     }
-    let sh = tr.u64c(crate::translate::PT_PAGE_SHIFT as u64);
-    let three = tr.u64c(3);
-    let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
-    // (The directory's walk only for addresses outside the span: they are rare, and it is a load
-    // and most of a lookup's instructions.)
-    let ea = either(
-        tr,
-        inside,
-        &[u64t],
-        &mut |tr| {
-            let page = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
-            let eoff = e(tr.b.shift_left_logical(u64t, None, page, three))?;
-            Ok(vec![e(tr.b.i_add(u64t, None, pt, eoff))?])
-        },
-        &mut |tr| {
-            // The entry in the leaf the directory names (`PT_DIR`), the directory's entry 0
-            // (always 0) where there is none.
-            let space = tr.u64c(crate::translate::PT_SPACE);
-            let far = e(tr.b.u_less_than(b, None, a, space))?;
-            let dsh = tr.u64c(crate::translate::PT_DIR_SHIFT as u64);
-            let d = e(tr.b.shift_right_logical(u64t, None, a, dsh))?;
-            let d = e(tr.b.select(u64t, None, far, d, z64))?;
-            let doff = e(tr.b.shift_left_logical(u64t, None, d, three))?;
-            let dir = tr.u64c(crate::translate::PT_DIR);
-            let da0 = e(tr.b.i_add(u64t, None, pt, dir))?;
-            let da = e(tr.b.i_add(u64t, None, da0, doff))?;
-            let da = checked_address(tr, da)?;
-            let dp = e(tr.b.convert_u_to_ptr(pty, None, da))?;
-            let (ma, ops) = aligned(8);
-            let leaf = e(tr.b.load(u64t, None, dp, ma, ops))?;
-            let has = e(tr.b.i_not_equal(b, None, leaf, z64))?;
-            let ap = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
-            let lm = tr.u64c((1u64 << (crate::translate::PT_DIR_SHIFT - crate::translate::PT_PAGE_SHIFT)) - 1);
-            let li = e(tr.b.bitwise_and(u64t, None, ap, lm))?;
-            let loff = e(tr.b.shift_left_logical(u64t, None, li, three))?;
-            let la = e(tr.b.i_add(u64t, None, leaf, loff))?;
-            Ok(vec![e(tr.b.select(u64t, None, has, la, da0))?])
-        },
-    )?[0];
-    let ea = checked_address(tr, ea)?;
-    let ep = e(tr.b.convert_u_to_ptr(pty, None, ea))?;
-    let (ma, ops) = aligned(8);
-    let entry = e(tr.b.load(u64t, None, ep, ma, ops))?;
+    // (Outside the span: the directory's entry 0, always 0.)
+    let sh = tr.u64c(PT_PAGE_SHIFT as u64);
+    let page = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
+    let page = e(tr.b.u_convert(u, None, page))?;
+    let three = tr.u(3);
+    let at = e(tr.b.shift_left_logical(u, None, page, three))?;
+    let none = tr.u(PT_DIR as u32);
+    let at = e(tr.b.select(u, None, inside, at, none))?;
+    let at = e(tr.b.u_convert(u64t, None, at))?;
+    let ea = e(tr.b.i_add(u64t, None, pt, at))?;
+    let found = load_entry(tr, ea)?;
+    let known = tr.u64c(PT_KNOWN);
+    let known = e(tr.b.bitwise_and(u64t, None, found, known))?;
+    let rare = e(tr.b.i_equal(b, None, known, z64))?;
+    let entry = either(tr, rare, &[u64t], &mut |tr| Ok(vec![rare_entry(tr, pt, a, rel, inside, found)?]), &mut |_| Ok(vec![found]))?[0];
     let mapped = e(tr.b.i_not_equal(b, None, entry, z64))?;
-    let m = tr.u64c((1u64 << crate::translate::PT_PAGE_SHIFT) - 1);
+    let m = tr.u64c((1u64 << PT_PAGE_SHIFT) - 1);
     let low = e(tr.b.bitwise_and(u64t, None, a, m))?;
-    let one = tr.u64c(crate::translate::PT_IN_MIRROR);
+    // (The mirror is the span's: entries outside it carry no flags.)
+    let one = tr.u64c(PT_IN_MIRROR);
     let flag = e(tr.b.bitwise_and(u64t, None, entry, one))?;
     let flagged = e(tr.b.i_not_equal(b, None, flag, z64))?;
-    // (Regions and the mirror are the span's: entries outside it carry no flags.)
-    let reported = e(tr.b.logical_and(b, None, inside, mapped))?;
-    report_region(tr, pt, entry, rel, reported)?;
-    let address = tr.u64c(!crate::translate::PT_FLAGS);
+    let address = tr.u64c(!PT_FLAGS);
     let page_at = e(tr.b.bitwise_and(u64t, None, entry, address))?;
     let home = e(tr.b.i_add(u64t, None, page_at, low))?;
     let base = match tr.mirror_addr {
@@ -235,6 +210,58 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     };
     let there = e(tr.b.i_add(u64t, None, base, rel))?;
     Ok((home, Some((flagged, there)), mapped))
+}
+
+/// The table's entry at device address `at`.
+fn load_entry(tr: &mut T, at: Word) -> R<Word> {
+    let u64t = tr.t.u64;
+    let at = checked_address(tr, at)?;
+    let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
+    let p = e(tr.b.convert_u_to_ptr(pty, None, at))?;
+    let (ma, ops) = aligned(8);
+    e(tr.b.load(u64t, None, p, ma, ops))
+}
+
+/// The entry of guest address `a` where the table's own, `found`, does not say its region is
+/// known: in the span (`inside`) that entry all the same, its region reported; outside it the one
+/// in the leaf the directory names (`PT_DIR`), or the directory's entry 0 (always 0).
+fn rare_entry(tr: &mut T, pt: Word, a: Word, rel: Word, inside: Word, found: Word) -> R<Word> {
+    use crate::translate::{PT_DIR, PT_DIR_SHIFT, PT_PAGE_SHIFT, PT_SPACE};
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let z64 = tr.u64c(0);
+    let v = either(
+        tr,
+        inside,
+        &[u64t],
+        &mut |tr| {
+            let mapped = e(tr.b.i_not_equal(b, None, found, z64))?;
+            report_region(tr, pt, rel, mapped)?;
+            Ok(vec![found])
+        },
+        &mut |tr| {
+            let three = tr.u64c(3);
+            let space = tr.u64c(PT_SPACE);
+            let far = e(tr.b.u_less_than(b, None, a, space))?;
+            let dsh = tr.u64c(PT_DIR_SHIFT as u64);
+            let d = e(tr.b.shift_right_logical(u64t, None, a, dsh))?;
+            let d = e(tr.b.select(u64t, None, far, d, z64))?;
+            let doff = e(tr.b.shift_left_logical(u64t, None, d, three))?;
+            let dir = tr.u64c(PT_DIR);
+            let da0 = e(tr.b.i_add(u64t, None, pt, dir))?;
+            let da = e(tr.b.i_add(u64t, None, da0, doff))?;
+            let leaf = load_entry(tr, da)?;
+            let has = e(tr.b.i_not_equal(b, None, leaf, z64))?;
+            let sh = tr.u64c(PT_PAGE_SHIFT as u64);
+            let ap = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
+            let lm = tr.u64c((1u64 << (PT_DIR_SHIFT - PT_PAGE_SHIFT)) - 1);
+            let li = e(tr.b.bitwise_and(u64t, None, ap, lm))?;
+            let loff = e(tr.b.shift_left_logical(u64t, None, li, three))?;
+            let la = e(tr.b.i_add(u64t, None, leaf, loff))?;
+            let la = e(tr.b.select(u64t, None, has, la, da0))?;
+            Ok(vec![load_entry(tr, la)?])
+        },
+    )?;
+    Ok(v[0])
 }
 
 /// Device address `a` for a load, in long programs (`T::fresh_header`) of a driver whose device
@@ -255,14 +282,9 @@ pub(in crate::translate) fn checked_address(tr: &mut T, a: Word) -> R<Word> {
 }
 
 /// Tells the runtime that programs read the region of the byte `rel` into the table's span, where
-/// its `entry` (mapped: `ok_`) says it does not know ([`crate::translate::PT_KNOWN`]).
-pub(super) fn report_region(tr: &mut T, pt: Word, entry: Word, rel: Word, ok_: Word) -> R<()> {
-    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
-    let z64 = tr.u64c(0);
-    let known = tr.u64c(crate::translate::PT_KNOWN);
-    let known = e(tr.b.bitwise_and(u64t, None, entry, known))?;
-    let unknown = e(tr.b.i_equal(b, None, known, z64))?;
-    let news = e(tr.b.logical_and(b, None, unknown, ok_))?;
+/// `news` (its entry is mapped and does not say so: [`crate::translate::PT_KNOWN`]).
+fn report_region(tr: &mut T, pt: Word, rel: Word, news: Word) -> R<()> {
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
     tr.guarded(news, &mut |tr| {
         let off = tr.u64c(crate::translate::PT_FEEDBACK);
         let at = e(tr.b.i_add(u64t, None, pt, off))?;
