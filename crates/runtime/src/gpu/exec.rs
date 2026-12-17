@@ -1263,29 +1263,47 @@ static SPAN_GEN: AtomicU64 = AtomicU64::new(1);
 /// Advances when an import leaves the list (`SPAN_CACHE`).
 static CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 
-/// One thread's known imports by the window their reader's base lies in, each valid for one
-/// `CACHE_GEN`. (The 16 used last were kept before: with 2,700 windows listed, a frame walked the
-/// whole list 1,440 times, 1.3 ms over the threads, 2026-12-17.)
-struct SpanSlots(Vec<(u64, u64, u64, hal::Buffer)>);
+/// One thread's known imports by the address read, each valid for one `CACHE_GEN`: whole windows by
+/// the window the read's base lies in, smaller imports (many may lie in one window) by its 64 KiB.
+/// (The 16 used last were kept before: with 2,700 windows listed, a frame walked the whole list
+/// 1,440 times, 1.3 ms over the threads, 2026-12-17.)
+struct SpanSlots {
+    whole: Vec<SpanSlot>,
+    small: Vec<SpanSlot>,
+}
+
+/// (generation, start, end, buffer)
+type SpanSlot = (u64, u64, u64, hal::Buffer);
 
 impl SpanSlots {
-    const LEN: usize = 1024;
+    const WHOLE: usize = 1024;
+    const SMALL: usize = 4096;
 
-    fn slot(base: u64) -> usize {
-        (base / window_bytes()) as usize % Self::LEN
+    const fn new() -> Self {
+        Self { whole: Vec::new(), small: Vec::new() }
+    }
+
+    fn slot(base: u64, piece: u64, len: usize) -> usize {
+        (base / piece) as usize % len
     }
 
     /// The import over [base, end) kept at `generation`: (buffer, start, end).
     fn get(&self, generation: u64, base: u64, end: u64) -> Option<(hal::Buffer, u64, u64)> {
-        self.0.get(Self::slot(base)).filter(|x| x.0 == generation && x.1 <= base && end <= x.2).map(|x| (x.3, x.1, x.2))
+        let of = |v: &[SpanSlot], i: usize| v.get(i).filter(|x| x.0 == generation && x.1 <= base && end <= x.2).map(|x| (x.3, x.1, x.2));
+        of(&self.whole, Self::slot(base, window_bytes(), Self::WHOLE)).or_else(|| of(&self.small, Self::slot(base, 64 << 10, Self::SMALL)))
     }
 
     /// Keeps import [start, end), found for `base` at `generation`.
     fn put(&mut self, generation: u64, base: u64, start: u64, end: u64, buffer: hal::Buffer) {
-        if self.0.is_empty() {
-            self.0.resize(Self::LEN, (0, 0, 0, buffer));
+        let (v, i, len) = if end - start >= window_bytes() {
+            (&mut self.whole, Self::slot(base, window_bytes(), Self::WHOLE), Self::WHOLE)
+        } else {
+            (&mut self.small, Self::slot(base, 64 << 10, Self::SMALL), Self::SMALL)
+        };
+        if v.is_empty() {
+            v.resize(len, (0, 0, 0, buffer));
         }
-        self.0[Self::slot(base)] = (generation, start, end, buffer);
+        v[i] = (generation, start, end, buffer);
     }
 }
 
@@ -1340,7 +1358,7 @@ fn mapped_short(base: u64, end: u64) -> Option<Option<u64>> {
 
 thread_local! {
     /// The imports this thread used.
-    static SPAN_CACHE: std::cell::RefCell<SpanSlots> = const { std::cell::RefCell::new(SpanSlots(Vec::new())) };
+    static SPAN_CACHE: std::cell::RefCell<SpanSlots> = const { std::cell::RefCell::new(SpanSlots::new()) };
     /// The ranges it asked for that none can cover.
     static UNMAPPABLE: std::cell::RefCell<Unmappable> = std::cell::RefCell::new(Unmappable::default());
     /// The code whose `span` lookup is importing now (hitch notes).
@@ -9277,14 +9295,10 @@ mod float_modes_tests {
 mod span_lookup_tests {
     use super::*;
 
-    fn slots() -> SpanSlots {
-        SpanSlots(Vec::new())
-    }
-
     #[test]
     fn a_known_import_is_found_for_any_range_inside_it() {
         let (w, b) = (window_bytes(), hal::Buffer::default());
-        let mut s = slots();
+        let mut s = SpanSlots::new();
         assert!(s.get(1, 4 * w, 4 * w + 16).is_none());
         s.put(1, 4 * w + 64, 4 * w, 5 * w, b);
         assert_eq!(s.get(1, 4 * w + 4096, 5 * w), Some((b, 4 * w, 5 * w)));
@@ -9293,11 +9307,28 @@ mod span_lookup_tests {
         assert!(s.get(1, 3 * w, 4 * w + 4).is_none());
         assert!(s.get(2, 4 * w + 4096, 5 * w).is_none());
         // Another window of the same slot takes its place, and is never taken for it.
-        let far = 4 * w + SpanSlots::LEN as u64 * w;
+        let far = 4 * w + SpanSlots::WHOLE as u64 * w;
         assert!(s.get(1, far, far + 4).is_none());
         s.put(1, far, far, far + w, b);
         assert!(s.get(1, 4 * w, 4 * w + 4).is_none());
         assert!(s.get(1, far, far + 4).is_some());
+    }
+
+    #[test]
+    fn small_imports_of_one_window_are_kept_side_by_side() {
+        let (w, k, b) = (window_bytes(), 64u64 << 10, hal::Buffer::default());
+        let mut s = SpanSlots::new();
+        for i in 0..8 {
+            s.put(1, 4 * w + i * k, 4 * w + i * k, 4 * w + (i + 1) * k, b);
+        }
+        // (A whole window elsewhere takes none of their places.)
+        s.put(1, 9 * w, 9 * w, 10 * w, b);
+        for i in 0..8 {
+            let a = 4 * w + i * k;
+            assert_eq!(s.get(1, a + 256, a + k), Some((b, a, a + k)));
+            assert!(s.get(1, a + 256, a + k + 4).is_none());
+        }
+        assert!(s.get(1, 9 * w + 5, 9 * w + 6).is_some());
     }
 
     #[test]
