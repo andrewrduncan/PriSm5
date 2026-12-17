@@ -83,9 +83,9 @@ Any other PS5 game can be chosen, but it is untested.
 ### Marvel's Wolverine
 
 - **How far it gets:** the title screen, menus, the intro and free play at Trask Outpost, with a fight of two minutes (2026-12-16). It was read from a .zar archive throughout.
-- **Frame rate:** about 5 fps on the Radeon 8060S and 3 to 6 on the RX 9070 XT (2026-12-17). In a first run the screen stays black for up to half a minute at a time while shaders are translated and compiled.
-- **Known problems:** the fire above burning cars shows as a patch of noise, and some plants are missing, because a vertex program that writes to one of several images is not supported yet. Single frames of the boot movies are still green. Sound in Vorbis and Opus is silent, because neither is decoded yet. Scenes with the picture blurred show the seams of their tiles and small black squares. The longest ray tracing programs lost the graphics card in 10 of 13 runs until they were made to check the addresses they read (2026-12-16); the cause is not known, and a freeze around the title screen was still seen in some runs after that.
-- **Builds:** `de726066`, `29ef23c7`.
+- **Frame rate:** about 5 fps on the Radeon 8060S, and 7.6 to 7.9 on the RX 9070 XT standing at the start of Trask Outpost (2026-12-17; 3 to 6 before its textures' records were read faster). In a first run the screen stays black for up to half a minute at a time while shaders are translated and compiled.
+- **Known problems:** the fire above burning cars shows as a patch of noise, because its compressed 3D textures are not loaded yet. Some plants may be missing: a vertex program that bends foliage writes to one of several images, which is not supported yet. Single frames of the boot movies are still green. Sound in Vorbis and Opus is silent, because neither is decoded yet. Scenes with the picture blurred show the seams of their tiles and small black squares. The longest ray tracing programs lost the graphics card in 10 of 13 runs until they were made to check the addresses they read (2026-12-16); the cause is not known, and a freeze around the title screen was still seen in some runs after that.
+- **Builds:** `de726066`, `29ef23c7`, `7a7b95eb`.
 
 ### Ghost of Yōtei
 
