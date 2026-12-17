@@ -5807,11 +5807,22 @@ pub(super) struct SubmitSpec {
     /// Its prologue reads what earlier batches write (`Exec::args_record`): not moved before
     /// them, as a fused group's later prologues are (`seamless_replay`).
     pre_reads: bool,
+    /// Its executor waits for it as soon as it is queued (`Exec::flush`): the last of its group.
+    awaited: bool,
     xwait: u64,
     /// The batch whose deferred effects must have run first (0: none;
     /// `Exec::order_after_cpu`).
     cpu_wait: u64,
     name: String,
+}
+
+/// Groups ended at a batch a thread waits for (`submit_specs`).
+static SPLIT_AWAITED: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_SPLIT_AWAITED=0`: batches are submitted together whoever waits for one, as before 2026-12-17.
+fn split_awaited() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SPLIT_AWAITED").ok().as_deref() != Some("0"))
 }
 
 /// Batches submitted in one vkQueueSubmit2 with others (`tune
@@ -6054,6 +6065,13 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         }
     };
     let plain = |s: &SubmitSpec| s.xpre.is_none() && !s.on_c && s.cpu_wait == 0;
+    // (A group signals once, after its last batch: a thread waiting for an earlier one went on
+    // only when the others had run too, 1.5 to 2.7 ms later at Galactic Racer's command lists.)
+    let ends_group = |(seq, s): &(u64, SubmitSpec)| {
+        let ends = split_awaited() && (s.awaited || HOLD_BREAK.load(Ordering::Acquire) == *seq);
+        SPLIT_AWAITED.fetch_add(ends as u64, Ordering::Relaxed);
+        ends
+    };
     let max = (super::tune::submit_coalesce() as usize).max(1);
     let mut i = 0;
     while i < specs.len() {
@@ -6062,7 +6080,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         }
         let mut j = i + 1;
         if plain(&specs[i].1) {
-            while j < specs.len() && j - i < max && plain(&specs[j].1) && !specs[j].1.pre_reads {
+            while j < specs.len() && j - i < max && plain(&specs[j].1) && !specs[j].1.pre_reads && !ends_group(&specs[j - 1]) {
                 j += 1;
             }
         }
@@ -13250,6 +13268,7 @@ pub fn shader_profile() -> String {
         s.push_str(&format!("    batches sent because the GPU had nothing left {}, one batch left {} (`DS_FEED_GPU`)\n", fed[0], fed[1]));
         let c = CLAMPED_HOW.each_ref().map(|c| c.load(Ordering::Relaxed));
         s.push_str(&format!("    indirect dispatch sizes clamped in a prologue {}, among dispatches with one barrier {}, with two {} (`DS_CLAMP_EARLY`)\n", c[0], c[1], c[2]));
+        s.push_str(&format!("    submissions ended at a batch a thread waited for {} (`DS_SPLIT_AWAITED`)\n", SPLIT_AWAITED.load(Ordering::Relaxed)));
         s.push_str(&format!("    image fixes whose batch went on (`DS_FIXES_OPEN`): {}; uses in another queue that waited for one {} ({:.1} ms), given up {}\n", f[0], f[1], f[2] as f64 / 1e3, f[3]));
         s.push_str(&format!("    batches by what ended them: {} (command-buffer ends left open: {})\n", list.join(", "), super::cp::CMDBUF_MERGED.load(Ordering::Relaxed)));
     }
@@ -13823,6 +13842,8 @@ pub struct Exec {
     /// Clamps of indirect dispatch arguments its prologue makes (`clamp_indirect`): their
     /// descriptors and constants.
     pre_clamps: Vec<(hal::DescSet, Vec<u8>)>,
+    /// The batch being submitted is waited for right after (`SubmitSpec::awaited`).
+    await_next: bool,
     /// Where those records are written (`ARGS_SLOTS` of them, used in turn) and its address.
     args_buf: Option<(hal::Buffer, u64)>,
     args_next: u64,
@@ -15551,6 +15572,7 @@ impl Exec {
                 pre_after: Vec::new(),
                 pre_args: Vec::new(),
                 pre_clamps: Vec::new(),
+                await_next: false,
                 args_buf: None,
                 args_next: 0,
                 mm_cp: Vec::new(),
@@ -16153,6 +16175,7 @@ impl Exec {
         }
         let (cmd, fence) = (self.slots[i].cmd, self.slots[i].fence);
         let bq = self.slots[i].bq;
+        let awaited = std::mem::take(&mut self.await_next);
         let pre_reads = !self.pre_args.is_empty() || !self.pre_clamps.is_empty();
         let pre = self.end_pre();
         // (A compute batch's prologue on the compute queue, `tune xq_pre_c`.)
@@ -16276,7 +16299,7 @@ impl Exec {
             }
             // (Deferred recording: `submit_specs` plays the lists.)
             let _ = seq;
-            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, xwait: 0, cpu_wait, name })
+            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited, xwait: 0, cpu_wait, name })
         });
         note_batch_disp(&self.name, seq, std::mem::take(&mut self.batch_disp));
         if !self.watch_tags.is_empty() {
@@ -19694,7 +19717,9 @@ impl Exec {
             super::runprobe::stop("flush");
         }
         let t0 = profiling().then(std::time::Instant::now);
+        self.await_next = true;
         self.submit_for("sync");
+        self.await_next = false;
         let tw = super::timeline::wait_start();
         let t = std::time::Instant::now();
         wait_done(self.last_seq);
@@ -22365,7 +22390,7 @@ impl Exec {
                     return None;
                 }
                 // (Deferred recording: `submit_specs` plays the lists.)
-                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, xwait: 0, cpu_wait, name })
+                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited: false, xwait: 0, cpu_wait, name })
             });
             if !b.watch_tags.is_empty() {
                 crate::info!("watch batch #{seq} [{}] (closed): {}", self.name, b.watch_tags.join("; "));
