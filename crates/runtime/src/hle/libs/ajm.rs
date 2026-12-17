@@ -229,6 +229,38 @@ unsafe fn run_split(info: *mut u64, instance: u32, flags: u64, inputs: u64, num_
     }
 }
 
+/// The operations of a general control job, (op, its two arguments): the flags' control bits 13
+/// (reset), 14 (initialize) and 15 (resample). With bit 45 the input sideband begins with a
+/// SceAjmSidebandGaplessDecode (8 bytes), the codec's parameters after it: read as one, every
+/// ATRAC9 stream of Ghost of Yotei was refused (the sample count taken for the configuration)
+/// and its 0-byte frames ended in a division by zero in the title (2026-12-17).
+fn general_control_ops(flags: u64, sb_in: u64, sb_in_size: u64) -> Vec<(u32, u64, u64)> {
+    const RESET: u64 = 1 << 13;
+    const INITIALIZE: u64 = 1 << 14;
+    const RESAMPLE: u64 = 1 << 15;
+    const GAPLESS_SIZE: u64 = 8;
+    let mut ops = Vec::new();
+    if flags & RESET != 0 {
+        ops.push((OP_CLEAR, 0, 0));
+    }
+    let (mut at, mut left) = (sb_in, sb_in_size);
+    if flags & FLAG_SIDEBAND_GAPLESS != 0 && sb_in != 0 && left >= GAPLESS_SIZE {
+        ops.push((OP_GAPLESS, at, 0));
+        (at, left) = (at + GAPLESS_SIZE, left - GAPLESS_SIZE);
+    }
+    if flags & INITIALIZE != 0 {
+        // (Nothing left for the codec's parameters: none given.)
+        ops.push((OP_INIT, if left == 0 { 0 } else { at }, left));
+    }
+    if flags & RESAMPLE != 0 {
+        ops.push((OP_RESAMPLE, 0, 0));
+    }
+    if ops.is_empty() {
+        ops.push((0, 0, 0));
+    }
+    ops
+}
+
 unsafe fn control(info: *mut u64, op: u32, instance: u32, a: u64, b: u64, result: u64, extra: u64) -> i32 {
     unsafe {
         let Some(p) = reserve(info, CONTROL_SIZE) else { return ERR_JOB_CREATION };
@@ -309,6 +341,33 @@ fn at9_multi_config(cfg: [u8; 4]) -> Option<(usize, [u8; 4])> {
     }
     let (rate, streams, frame_m1, sf_index) = ((v >> 20) & 0xf, ((v >> 14) & 0x3f) as usize + 1, (v >> 2) & 0x7ff, v & 3);
     Some((streams, ((0xFE << 24) | (rate << 20) | (frame_m1 << 5) | (sf_index << 3)).to_be_bytes()))
+}
+
+/// What the 4 configuration bytes of a standard ATRAC9 header say, without a decoder:
+/// sync byte 0xFE, 4 bits sample rate index, 3 bits channel configuration, a zero
+/// validation bit, 11 bits frame bytes - 1, 2 bits superframe index. The channel count
+/// is 0 for a configuration index the decoder has no layout for (6 and 7). The
+/// header parse of sceAjmDecAt9ParseConfigData: it only reads the fields, so it
+/// answers for configurations the decoder refuses to open.
+fn at9_header_info(cfg: [u8; 4]) -> Option<At9Info> {
+    const RATES: [i32; 16] = [11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 44100, 48000, 64000, 88200, 96000, 128000, 176400, 192000];
+    const FRAME_SAMPLES_POWER: [u32; 16] = [6, 6, 7, 7, 7, 8, 8, 8, 6, 6, 7, 7, 7, 8, 8, 8];
+    const CHANNELS: [i32; 6] = [1, 2, 2, 6, 8, 4];
+    let v = u32::from_be_bytes(cfg);
+    if cfg[0] != 0xFE || (v >> 16) & 1 != 0 {
+        return None;
+    }
+    let (rate, config_index, frame_bytes, sf_index) = ((v >> 20) & 0xf, ((v >> 17) & 7) as usize, ((v >> 5) & 0x7ff) as i32 + 1, (v >> 3) & 3);
+    Some(At9Info {
+        channels: CHANNELS.get(config_index).copied().unwrap_or(0),
+        channel_config_index: config_index as i32,
+        sampling_rate: RATES[rate as usize],
+        superframe_size: frame_bytes << sf_index,
+        frames_in_superframe: 1 << sf_index,
+        frame_samples: 1 << FRAME_SAMPLES_POWER[rate as usize],
+        wlength: 0,
+        config: cfg,
+    })
 }
 
 /// A fresh ATRAC9 decoder for 4 config bytes, standard or multi-stream.
@@ -890,6 +949,10 @@ sysv! {
         };
         with_instances(|m| m.insert(id, inst));
         *out = id;
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 {
+            crate::info!("ajm: instance {id} created: codec {} ({}), flags {flags:#x}", codec, codec_name(codec));
+        }
         0
     }
     fn sceAjmInstanceDestroy(ctx: u32, instance: u32) -> i32 {
@@ -926,24 +989,20 @@ sysv! {
     fn sceAjmBatchJobGetStatistics(info: *mut u64, interval: f32, result: u64) -> i32 {
         control(info, OP_STATISTICS, 0, 0, 0, result, 0)
     }
-    /// The general control job (the named ones above are forms of it): the flags' control
-    /// bits (13 reset, 14 initialize with the input sideband as the codec's parameters, 15
-    /// resample) run in that order, then the result goes to the output sideband, whose other
-    /// requested parts (gapless state, bit 45) read as zero. Ghost of Yotei resets and
-    /// initializes its decoders this way.
+    /// The general control job (the named ones above are forms of it): `general_control_ops`,
+    /// then the result goes to the output sideband, whose other requested parts read as zero.
+    /// Ghost of Yotei resets and initializes its decoders this way.
     fn sceAjmBatchJobControl(info: *mut u64, instance: u32, flags: u64, sb_in: u64, sb_in_size: u64, sb_out: u64, sb_out_size: u64) -> i32 {
-        const RESET: u64 = 1 << 13;
-        const INITIALIZE: u64 = 1 << 14;
-        const RESAMPLE: u64 = 1 << 15;
         if info.is_null() { return ERR_INVALID_PARAMETER; }
         if sb_out != 0 && sb_out_size != 0 {
             std::ptr::write_bytes(sb_out as *mut u8, 0, sb_out_size.min(64) as usize);
         }
-        let mut ops = Vec::new();
-        if flags & RESET != 0 { ops.push((OP_CLEAR, 0, 0)); }
-        if flags & INITIALIZE != 0 { ops.push((OP_INIT, sb_in, sb_in_size)); }
-        if flags & RESAMPLE != 0 { ops.push((OP_RESAMPLE, 0, 0)); }
-        if ops.is_empty() { ops.push((0, 0, 0)); }
+        let ops = general_control_ops(flags, sb_in, sb_in_size);
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 {
+            let head: Vec<String> = (0..sb_in_size.min(24)).map(|i| format!("{:02x}", *((sb_in + i) as *const u8))).collect();
+            crate::info!("ajm: control job on instance {instance}: flags {flags:#x}, input sideband {sb_in_size} byte(s): {}, ops {:?}", head.join(""), ops.iter().map(|o| o.0).collect::<Vec<_>>());
+        }
         let last = ops.len() - 1;
         for (i, (op, a, b)) in ops.into_iter().enumerate() {
             let r = control(info, op, instance, a, b, if i == last { sb_out } else { 0 }, 0);
@@ -1008,21 +1067,34 @@ sysv! {
         if config.is_null() || out.is_null() { return ERR_INVALID_PARAMETER; }
         let mut cfg = [0u8; 4];
         std::ptr::copy_nonoverlapping(config, cfg.as_mut_ptr(), 4);
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 {
+            crate::info!("ajm: sceAjmDecAt9ParseConfigData config {:02x?}", cfg);
+        }
         // Decoder setup writes libatrac9's shared tables: under the lock the
         // decoders run under.
         let info = {
             let _g = crate::platform::loader_hooks::ajm_lock(&INSTANCES);
             match new_at9(cfg) {
                 Some(Decoder::At9 { info, .. }) | Some(Decoder::At9Multi { info, .. }) => info,
-                _ => return ERR_INVALID_PARAMETER,
+                // A header the decoder cannot open (a channel configuration it has no
+                // layout for) is still a header: a title that sizes its buffers from the
+                // answer would otherwise divide by what it never got.
+                _ => match at9_header_info(cfg) {
+                    Some(info) => info,
+                    None => return ERR_INVALID_PARAMETER,
+                },
             }
         };
-        if info.channels <= 0 { return ERR_INVALID_PARAMETER; }
         *out = info.channels as u32;
         *out.add(1) = info.sampling_rate as u32;
         *out.add(2) = info.frame_samples as u32;
         *out.add(3) = (info.frame_samples * info.frames_in_superframe) as u32;
         *out.add(4) = info.superframe_size as u32;
+        static DONE: AtomicU32 = AtomicU32::new(0);
+        if DONE.fetch_add(1, Ordering::Relaxed) < 24 {
+            crate::info!("ajm: sceAjmDecAt9ParseConfigData -> 0: {} ch, {} Hz, {} samples a frame, superframe {} bytes", info.channels, info.sampling_rate, info.frame_samples, info.superframe_size);
+        }
         0
     }
 }
@@ -1138,6 +1210,28 @@ mod tests {
             println!("offsets from {start} that decode a first frame: {:?}", &ok[..ok.len().min(24)]);
             Atrac9ReleaseHandle(h);
         }
+    }
+
+    #[test]
+    fn a_general_control_job_finds_its_parameters_after_the_gapless_part() {
+        const YOTEI: u64 = 0x2000_0000_6000;
+        assert_eq!(general_control_ops(YOTEI, 0x1000, 16), [(OP_CLEAR, 0, 0), (OP_GAPLESS, 0x1000, 0), (OP_INIT, 0x1008, 8)]);
+        assert_eq!(general_control_ops(YOTEI, 0x1000, 8), [(OP_CLEAR, 0, 0), (OP_GAPLESS, 0x1000, 0), (OP_INIT, 0, 0)], "gapless data alone");
+        assert_eq!(general_control_ops(0x4000, 0x1000, 8), [(OP_INIT, 0x1000, 8)], "no gapless part");
+        assert_eq!(general_control_ops(0x2000, 0, 0), [(OP_CLEAR, 0, 0)]);
+        assert_eq!(general_control_ops(0, 0, 0), [(0, 0, 0)]);
+    }
+
+    /// Yotei's second stream gives a header the decoder refuses (channel configuration 7): the
+    /// parse still answers with the header's fields, a damaged header does not.
+    #[test]
+    fn at9_header_without_a_decoder() {
+        let info = at9_header_info([0xfe, 0x7e, 0x03, 0xf0]).expect("a header");
+        assert_eq!((info.channels, info.sampling_rate, info.frame_samples, info.frames_in_superframe, info.superframe_size), (0, 48000, 256, 4, 128));
+        let std = at9_header_info([0xfe, 0x70, 0x0b, 0xf0]).expect("the multi-stream mono header");
+        assert_eq!((info.sampling_rate, std.channels, std.superframe_size), (48000, 1, 96 * 4));
+        assert!(at9_header_info([0xfd, 0x70, 0x0b, 0xf0]).is_none(), "no sync byte");
+        assert!(at9_header_info([0xfe, 0x71, 0x0b, 0xf0]).is_none(), "validation bit set");
     }
 
     /// The title's multi-stream configurations (16-, 9- and 4-channel
