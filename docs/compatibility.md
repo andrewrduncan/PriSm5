@@ -36,7 +36,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 | [STAR WARS: Galactic Racer](#star-wars-galactic-racer) | PPSA28416 | 01.003.001 | **In game** | 2026-12-17 | RX 9070 XT, Radeon 8060S |
 | [Astro Bot](#astro-bot) | PPSA21567 | 01.019.000 | **In game** | 2026-12-16 | RX 9070 XT |
 | [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | PPSA01474 | 01.005.003 | **In game** | 2026-12-16 | RX 9070 XT |
-| [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | not noted | **In game** | 2026-12-17 | Radeon 8060S |
+| [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | not noted | **In game** | 2026-12-17 | RX 9070 XT, Radeon 8060S |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-17 | Radeon 8060S |
 
 Any other PS5 game can be chosen, but it is untested.
@@ -83,15 +83,15 @@ Any other PS5 game can be chosen, but it is untested.
 ### Marvel's Wolverine
 
 - **How far it gets:** the title screen, menus, the intro and free play at Trask Outpost, with a fight of two minutes (2026-12-16). It was read from a .zar archive throughout.
-- **Frame rate:** about 5 fps on the Radeon 8060S, and 7.6 to 7.9 on the RX 9070 XT standing at the start of Trask Outpost (2026-12-17; 3 to 6 before its textures' records were read faster). In a first run the screen stays black for up to half a minute at a time while shaders are translated and compiled.
-- **Known problems:** the fire above burning cars shows as a patch of noise, because its compressed 3D textures are not loaded yet. Some plants may be missing: a vertex program that bends foliage writes to one of several images, which is not supported yet. Single frames of the boot movies are still green. Sound in Vorbis and Opus is silent, because neither is decoded yet. Scenes with the picture blurred show the seams of their tiles and small black squares. The longest ray tracing programs lost the graphics card in 10 of 13 runs until they were made to check the addresses they read (2026-12-16); the cause is not known, and a freeze around the title screen was still seen in some runs after that.
-- **Builds:** `de726066`, `29ef23c7`, `7a7b95eb`.
+- **Frame rate:** about 5 fps on the Radeon 8060S, and 11 to 12.5 on the RX 9070 XT standing at the start of Trask Outpost (2026-12-17; 7.6 to 7.9 the same morning, 3 to 6 before that). Fights with many enemies and explosions are slower. In a first run the screen stays black for up to half a minute at a time while shaders are translated and compiled.
+- **Known problems:** sound is choppy while the frame rate is low. Some plants may be missing: a vertex program that bends foliage writes to one of several images, which is not supported yet. Single frames of the boot movies are still green. Sound in Vorbis and Opus is silent, because neither is decoded yet. Scenes with the picture blurred show the seams of their tiles and small black squares. The longest ray tracing programs lost the graphics card in 10 of 13 runs until they were made to check the addresses they read (2026-12-16); the cause is not known, and a freeze around the title screen was still seen in some runs after that.
+- **Builds:** `de726066`, `29ef23c7`, `7a7b95eb`, `5b2dc40d`.
 
 ### Ghost of Yōtei
 
 - **How far it gets:** the boot movies, the brightness screen, the difficulty and graphics setup screens, and the opening cutscene, whose characters and scenery now have their right shapes. It ran for 300 seconds without losing the graphics card. The title menu has not been reached. A crash at the start, over a sound stream whose header names a layout the decoder does not know, is fixed (2026-12-17).
 - **Frame rate:** 1 to 6 fps in the opening cutscene on the Radeon 8060S (2026-12-16). Three runs of 137 seconds on 2026-12-17 reached the opening cutscene with no errors, at 2 to 3 fps.
-- **Known problems:** the sky is black, the mountains are flat grey, and the characters are only partly lit. Tessellated geometry is skipped, and five shader programs are refused.
+- **Known problems:** the sky is black, the mountains are flat grey, and the characters are only partly lit. Tessellated geometry is skipped, and five shader programs are refused. Some runs freeze for good in the opening cutscene (2 of 23 on 2026-12-17): the game waits for one of its own jobs that never finishes, and the cause is not known.
 - **Builds:** `29ef23c7`; the graphics notes are from `df0305da` (a development commit). It needs its base edition marked as owned on the setup app's Game page ([Linux guide](linux.md)).
 
 ## Tell us about a game

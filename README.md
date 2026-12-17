@@ -15,7 +15,7 @@ PriSm5 is not tied to one game. The PS5 system layer, the graphics translation a
 | Demon's Souls | PPSA01341, PPSA01342 | 01.007.000 | Playable on Linux, at low frame rates on macOS; the Windows build is not yet retested: the first title |
 | God of War Sons of Sparta | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight |
 | STAR WARS: Galactic Racer | PPSA28416 | 01.003.001 | In game: races can be driven, at about 45 fps while driving and 60 parked on a Radeon RX 9070 XT, with stutter at crashes |
-| Marvel's Wolverine | PPSA03671 | not noted | In game: the intro and the first fights, at about 8 fps on a Radeon RX 9070 XT |
+| Marvel's Wolverine | PPSA03671 | not noted | In game: the intro and the first fights, at about 12 fps on a Radeon RX 9070 XT |
 | Astro Bot | PPSA21567 | 01.019.000 | In game: the first steps after the opening |
 | Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark, with faulty collisions |
 | Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work; the opening cutscene runs but is too dark and very slow |
@@ -56,7 +56,7 @@ In progress:
 - Stutter: short freezes, at worst over two seconds, where a game builds many large images at once with video memory nearly full (a crash or a camera cut in Galactic Racer), and at level loads. Galactic Racer now sends fewer large images to the card again at such moments, which has not removed the freezes. A track driven for the first time also stutters, most of all in its first lap, while its shaders are translated and compiled; they are kept for later runs. Wolverine shows a black screen for up to half a minute in its first run for the same reason.
 - Memory: games with large data (Demon's Souls) use 2 to 3 GB more than before 2026-12-17, made ready ahead so that loads stutter less.
 - Graphical glitches: faint flicker in places, a rare white-out at the start of a race in Galactic Racer, missing effects in the newer games.
-- Audio dropouts in long sessions.
+- Audio dropouts in long sessions, and where a game runs slowly (Wolverine).
 
 ### Windows (Vulkan)
 
