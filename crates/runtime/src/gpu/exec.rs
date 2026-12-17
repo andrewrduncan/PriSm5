@@ -8034,6 +8034,24 @@ fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::at
 /// Labels written GPU-side in batches not yet submitted (address & !7 ->
 /// the owning queue's submit request): a command processor about to block on
 /// one asks the owner to submit, which registers its promise.
+/// Plain labels [held back, written again before that, left to the CPU] (`Exec::late_label`).
+pub static LATE_LABELS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Plain labels are held back, and the graphics queue's runs go over them (`DS_LATE_LABELS=0`:
+/// each written in its place, ending the run).
+pub fn late_labels_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LATE_LABELS").map_or(true, |v| v != "0"))
+}
+
+/// The status line's part for `LATE_LABELS` (empty while none was held back).
+fn late_labels_part() -> String {
+    let v: Vec<u64> = LATE_LABELS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v[0] == 0 {
+        return String::new();
+    }
+    format!("; plain labels held back {}, {} of them written again before their batch wrote them, {} left to the CPU", v[0] + v[1], v[1], v[2])
+}
+
 static UNSUBMITTED_LABELS: Mutex<Option<HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>> = Mutex::new(None);
 /// GPU-side label writes recorded while another queue blocked on the label
 /// (`tune label_early`: their batches were submitted at the next packet).
@@ -13703,6 +13721,8 @@ pub struct Exec {
     /// Label values the recording batch writes GPU-side (address, value,
     /// bytes): promised when it is submitted.
     pending_promises: Vec<(u64, u64, u8)>,
+    /// Plain labels not written yet (`late_label`): address, value, bytes.
+    late_labels: Vec<(u64, u64, u8)>,
     /// Set by a command processor waiting for one of those labels.
     submit_request: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The batch being recorded holds image fixes other executors may ask for (`OPEN_FIXES`).
@@ -15698,6 +15718,7 @@ impl Exec {
                 begun_mark: None,
                 begun_cycles: 0,
                 pending_promises: Vec::new(),
+                late_labels: Vec::new(),
                 submit_request: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fixes_here: false,
                 pending: Default::default(),
@@ -16327,6 +16348,7 @@ impl Exec {
             self.discard();
             return;
         }
+        self.write_late_labels();
         let t_submit = profiling().then(std::time::Instant::now);
         // (Chunk batches of parallel workers close here without a submission.)
         let mut st = StepTimer(t_submit.filter(|_| !self.deferred), why == "parallel run");
@@ -16725,6 +16747,7 @@ impl Exec {
         self.end_rendering();
         hal::end(self.cmd()).ok();
         self.actions.clear();
+        self.late_labels.clear();
         self.gpu_writes_open = false;
         self.checks.clear();
         self.race_pending.clear();
@@ -20220,6 +20243,7 @@ impl Exec {
     /// read; `CP_WRITES`). Returns the batch
     /// sequence it runs after (None: performed now).
     pub fn after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool) -> Option<u64> {
+        self.write_late_labels();
         // (A CPU action's target is never held: released first, and not held
         // again; the completion thread must never wait on a held page.)
         if let Some(w) = write {
@@ -21136,7 +21160,72 @@ impl Exec {
         gds_range(off, bytes).is_some_and(|off| !sync_mode() && !verify::enabled() && self.gpu_cp_store(a, bytes, CpData::Gds(off), None, false))
     }
 
+    /// A plain label (an end-of-pipe write that asks for no cache action and raises no interrupt)
+    /// held back until something can tell: written by the batch being recorded at its end, or
+    /// before a later label, CP write or wait of this queue that it must come before
+    /// (`write_late_labels`). Nothing the title records orders later work after such a write, and
+    /// the hardware may take as long as it likes over it, so a value written again before then is
+    /// never written: engines leave a trail of them for crash reports (Wolverine about 1,500 a
+    /// frame into eight words), each of which ended a render pass here. False: write it now.
+    pub fn late_label(&mut self, a: u64, v: u64, bytes: u8) -> bool {
+        if !self.recording || !self.actions.is_empty() || !late_labels_on() {
+            return false;
+        }
+        if let Some(i) = self.late_labels.iter().position(|l| l.0 == a && l.2 == bytes) {
+            self.late_labels.remove(i);
+            self.late_labels.push((a, v, bytes));
+            LATE_LABELS[1].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        // (One a queue of ours waits for is written in its place and asked for as ever.)
+        if a % 4 != 0 || self.late_labels.len() >= 64 || super::cp::cp_waited(a) || super::homes::overlaps(a, bytes as u64) || span(a, bytes as u64).is_none() {
+            return false;
+        }
+        self.late_labels.push((a, v, bytes));
+        // (A queue that comes to wait for it has the batch sent, as for a label written:
+        // `gpu_cp_store`.)
+        if !(self.deferred && (!self.held || self.par_worker)) {
+            UNSUBMITTED_LABELS.lock().get_or_insert_with(HashMap::new).insert(a & !7, self.submit_request.clone());
+        }
+        LATE_LABELS[0].fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Writes the labels held back (`late_label`), in the order of their last values.
+    pub fn write_late_labels(&mut self) {
+        if self.late_labels.is_empty() {
+            return;
+        }
+        for (a, v, bytes) in std::mem::take(&mut self.late_labels) {
+            let words = [v as u32, (v >> 32) as u32];
+            if self.recording && self.actions.is_empty() && self.gpu_cp_write(a, &words[..bytes as usize / 4], Some((v, bytes)), true) {
+                continue;
+            }
+            // (Not by the GPU: by the CPU once the batch completed.)
+            LATE_LABELS[2].fetch_add(1, Ordering::Relaxed);
+            self.actions.push(Box::new(move || {
+                unsafe {
+                    match bytes {
+                        4 => (a as *mut u32).write_volatile(v as u32),
+                        _ => (a as *mut u64).write_unaligned(v),
+                    }
+                }
+                super::resident::cp_wrote(a, bytes as u64);
+                if super::fe2::on() {
+                    super::fe2::invalidate(a, bytes as u64);
+                }
+            }));
+            self.pending_promises.push((a, v, bytes));
+        }
+    }
+
+    /// Whether a label at `a` is held back (`late_label`).
+    pub fn label_is_late(&self, a: u64) -> bool {
+        self.late_labels.iter().any(|l| l.0 & !7 == a & !7)
+    }
+
     fn gpu_cp_store(&mut self, a: u64, bytes: u64, what: CpData, label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
+        self.write_late_labels();
         let data = match what {
             CpData::Words(w) => w,
             CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) => &[],
@@ -21419,7 +21508,7 @@ impl Exec {
     /// waits for one of its labels, or the batch has recorded for `tune
     /// label_latency`.
     pub fn submit_requested(&self) -> bool {
-        self.recording && self.fixes_here && self.submit_request.load(Ordering::Relaxed)
+        self.recording && (self.fixes_here || !self.late_labels.is_empty()) && self.submit_request.load(Ordering::Relaxed)
             || self.recording && !self.pending_promises.is_empty() && (self.submit_request.load(Ordering::Relaxed) || self.begun_at.elapsed() > super::tune::label_latency())
             || self.recording && !self.batch_shaders.is_empty() && self.gpu_hungry()
     }
@@ -26330,7 +26419,7 @@ pub fn status() -> String {
             SEAM_ORDER[3].load(Ordering::Relaxed)
         )
         + &format!(
-            "    end-of-pipe writes without a full barrier: {} labels, {} of them written by the GPU once the work before had ended; {} waits ordered the work after them; {} CP writes right after front end 2's write-back with no barrier before them; CP writes without end of pipe the GPU performed, graphics / compute queues, by (neither, after a flush or acquire, held past a label wait, both): {:?} / {:?}; after a flush by what asked for it: graphics {}; compute queues {}\n",
+            "    end-of-pipe writes without a full barrier: {} labels, {} of them written by the GPU once the work before had ended; {} waits ordered the work after them; {} CP writes right after front end 2's write-back with no barrier before them; CP writes without end of pipe the GPU performed, graphics / compute queues, by (neither, after a flush or acquire, held past a label wait, both): {:?} / {:?}; after a flush by what asked for it: graphics {}; compute queues {}{}\n",
             EOP_LIGHT[0].load(Ordering::Relaxed),
             EOP_LIGHT[1].load(Ordering::Relaxed),
             EOP_LIGHT[2].load(Ordering::Relaxed),
@@ -26338,7 +26427,8 @@ pub fn status() -> String {
             CPW_KINDS[0].iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),
             CPW_KINDS[1].iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),
             cpw_fences(0),
-            cpw_fences(1)
+            cpw_fences(1),
+            late_labels_part()
         )
         + &format!(
             "    shadows shared after their merge: {}, copies in from them {}; not shared: {} written in place meanwhile, {} CPU-written, {} no entry\n",

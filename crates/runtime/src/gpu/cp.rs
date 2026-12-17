@@ -1036,6 +1036,28 @@ const RUN_PASS_TS: u8 = 1;
 const RUN_PASS_WAIT: u8 = 2;
 const COMPUTE_PASS_WRITE: u8 = 3;
 const RUN_PASS_WAIT_OWN: u8 = 4;
+/// A plain label (`plain_label`).
+const RUN_PASS_LABEL: u8 = 5;
+
+/// The label a RELEASE_MEM writes (address, value, bytes) when it is plain: at the bottom of the
+/// pipe (event 0x28), with no cache action (GCR_CNTL) and no interrupt. Nothing but a wait on the
+/// label orders anything after it, and nothing waits for what the caches hold at it.
+fn plain_label(p: &dyn Fn(u64) -> u32) -> Option<(u64, u64, u8)> {
+    plain_label_words(p).filter(|l| valid(l.0, 8))
+}
+
+fn plain_label_words(p: &dyn Fn(u64) -> u32) -> Option<(u64, u64, u8)> {
+    let (c0, c1) = (p(0), p(1));
+    if c0 & 0x3F != 0x28 || (c0 >> 12) & 0x1FFF != 0 || !matches!((c1 >> 24) & 7, 0 | 3) {
+        return None;
+    }
+    let a = addr64(p(2) & !3, p(3));
+    match (c1 >> 29) & 7 {
+        1 => Some((a, p(4) as u64, 4)),
+        2 => Some((a, addr64(p(4), p(5)), 8)),
+        _ => None,
+    }
+}
 /// Runs' held packets (`Cp::run_pass`, `Cp::compute_pass`): CP writes
 /// workers performed, label waits passed by split runs (their effect
 /// applied when planned), timestamps and label waits workers recorded in
@@ -2338,8 +2360,9 @@ fn cb_census_on() -> bool {
 
 /// Diagnosis (`DS_CB_SHAPE=<flip>`): the graphics command processor's
 /// stream during that flip, logged as `cb shape:` lines (buffers entered
-/// and left with their depth, top-level packets, runs gone past and the
-/// stops of recording past them; at most 1,500 lines).
+/// and left with their depth, commands and the packets that order them,
+/// runs gone past and the stops of recording past them; at most 30,000
+/// lines).
 fn cb_shape_flip() -> u64 {
     static F: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *F.get_or_init(|| std::env::var("DS_CB_SHAPE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX))
@@ -2879,7 +2902,7 @@ impl Cp {
 
     /// Whether the shape trace logs now (`DS_CB_SHAPE`).
     fn shape(&self) -> bool {
-        self.main_gfx && super::FRAMES.load(Ordering::Relaxed) == cb_shape_flip() && CB_SHAPE_LINES.fetch_add(1, Ordering::Relaxed) < 1500
+        self.main_gfx && super::FRAMES.load(Ordering::Relaxed) == cb_shape_flip() && CB_SHAPE_LINES.fetch_add(1, Ordering::Relaxed) < 30_000
     }
 
     fn held_tag(&self) -> &'static str {
@@ -3172,7 +3195,11 @@ impl Cp {
         match opc {
             op::RELEASE_MEM => {
                 let c = p(1);
-                ((c >> 29) & 7 == 3 && matches!((c >> 24) & 7, 0 | 3)).then_some(RUN_PASS_TS)
+                if (c >> 29) & 7 == 3 && matches!((c >> 24) & 7, 0 | 3) {
+                    return Some(RUN_PASS_TS);
+                }
+                // (Its chunk's batch writes it: `Cp::plain_label_late`.)
+                (super::exec::late_labels_on() && plain_label(p).is_some()).then_some(RUN_PASS_LABEL)
             }
             op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
                 let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
@@ -3193,6 +3220,13 @@ impl Cp {
     /// on from it).
     fn chunk_pass(&mut self, opcode: u32, at: u64, p: &dyn Fn(u64) -> u32) -> bool {
         if opcode == op::RELEASE_MEM {
+            if let Some((a, v, n)) = plain_label(p) {
+                if self.plain_label_late(a, v, n) {
+                    return true;
+                }
+                let words = [v as u32, (v >> 32) as u32];
+                return self.exec.as_mut().is_some_and(|e| e.gpu_cp_write(a, &words[..n as usize / 4], Some((v, n)), true));
+            }
             let c = p(1);
             if (c >> 29) & 7 != 3 || !matches!((c >> 24) & 7, 0 | 3) {
                 return false;
@@ -3812,6 +3846,8 @@ impl Cp {
         let mut own_waits: Vec<u64> = Vec::new();
         let mut cwrites: Vec<(u64, u64, u8)> = Vec::new();
         let mut cp_writes: Vec<(u64, u64, u64)> = Vec::new();
+        // (The labels it writes: `RUN_PASS_LABEL`.)
+        let mut labels: Vec<u64> = Vec::new();
         let run_end = loop {
             if c >= end || !valid(c, 4) {
                 break c;
@@ -3896,6 +3932,17 @@ impl Cp {
             } else if par_event(opc, self.compute) {
                 sync = true;
             } else if let Some(k) = self.run_pass(opc, &p) {
+                if k == RUN_PASS_LABEL {
+                    let a = addr64(p(2) & !3, p(3)) & !7;
+                    if !labels.contains(&a) {
+                        labels.push(a);
+                    }
+                }
+                // (A wait for a label the run writes: after the run.)
+                if k == RUN_PASS_WAIT && labels.contains(&(addr64(p(1), p(2)) & !7)) {
+                    why = opc as usize;
+                    break c;
+                }
                 if k == RUN_PASS_WAIT {
                     passed.push((at, addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64));
                 }
@@ -6792,8 +6839,10 @@ impl Cp {
                 let p = |i: u64| f.rd(at + 4 * (1 + i));
                 op_census(opcode, self.depth, self.held_refuses(opcode, n, &p));
             }
-            if self.depth == 1 && self.shape() {
-                crate::info!("cb shape: packet {} at {cur:#x}{}", op_name(opcode), self.held_tag());
+            // (The packets between state: commands, and what orders them with its words.)
+            if !is_state(opcode) && opcode != op::NOP && self.shape() {
+                let words: Vec<u32> = if is_command(opcode) { Vec::new() } else { (0..n.min(8)).map(|i| f.rd(cur + 4 * (1 + i))).collect() };
+                crate::info!("cb shape: packet {} at {cur:#x} {words:x?}{}", op_name(opcode), self.held_tag());
             }
             self.cur_packet = cur;
             if super::exec::replay_census_on() {
@@ -8244,7 +8293,27 @@ impl Cp {
         }
     }
 
+    /// A plain label held back in the batch being recorded (`Exec::late_label`), noted as this
+    /// queue's write as `gpu_cp_write` notes it. False: to be written now.
+    fn plain_label_late(&mut self, a: u64, v: u64, bytes: u8) -> bool {
+        if super::labelhold::would_hold(&self.name, a, v) || !self.exec.as_mut().is_some_and(|e| e.late_label(a, v, bytes)) {
+            return false;
+        }
+        super::replay::note_cp_write(a, bytes as u64);
+        if self.held.is_none() {
+            let queue = self.name.rsplit_once("-par").map_or(self.name.as_str(), |x| x.0).to_string();
+            LAST_WRITE.lock().get_or_insert_with(Default::default).insert(a & !7, (queue, v, self.cur_packet, a));
+        }
+        true
+    }
+
     fn release_mem(&mut self, p: &dyn Fn(u64) -> u32) {
+        if let Some((a, v, n)) = plain_label(p) {
+            if self.plain_label_late(a, v, n) {
+                RELEASE_KINDS[((p(1) >> 29 & 7) * 8 + (p(1) >> 24 & 7)) as usize].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
         if let Some(e) = self.exec.as_mut() {
             e.note_sync();
         }
@@ -8346,6 +8415,9 @@ impl Cp {
     /// Polls `addr` until the comparison holds (WAIT_REG_MEM).
     fn wait(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64, at: u64) -> Flow {
         super::labelhold::reached(&self.name, at, a);
+        if let Some(e) = self.exec.as_mut().filter(|e| e.label_is_late(a)) {
+            e.write_late_labels();
+        }
         if self.held.is_some() {
             return self.held_wait(control, a, wide, reference, mask);
         }
@@ -9296,6 +9368,19 @@ fn eop_source(name: &str) -> u32 {
 
 #[cfg(test)]
 mod eop_tests {
+    #[test]
+    fn plain_labels() {
+        let l = |w: [u32; 7]| super::plain_label_words(&|i| w[i as usize]);
+        // Wolverine's trail of what it draws: 64 bits at the bottom of the pipe, nothing else.
+        assert_eq!(l([0x600_0528, 0x4001_0000, 0x6DE0, 0x12, 0x747_44EA, 8, 0]), Some((0x12_0000_6DE0, 0x8_0747_44EA, 8)));
+        assert_eq!(l([0x528, 0x2000_0000, 0x6DE0, 0x12, 7, 0, 0]), Some((0x12_0000_6DE0, 7, 4)));
+        // Its timestamps, a label with an interrupt, with a cache action, with the caches' flush.
+        assert_eq!(l([0x528, 0x6001_0000, 0x4B_6A80, 0x12, 0, 0, 0]), None);
+        assert_eq!(l([0x528, 0x4201_0000, 0x6DE0, 0x12, 7, 0, 0]), None);
+        assert_eq!(l([0x528 | 1 << 14, 0x4001_0000, 0x6DE0, 0x12, 7, 0, 0]), None);
+        assert_eq!(l([0x514, 0x4001_0000, 0x6DE0, 0x12, 7, 0, 0]), None);
+    }
+
     #[test]
     fn eop_source_by_queue() {
         assert_eq!(super::eop_source("gpu-gfx"), 0);
