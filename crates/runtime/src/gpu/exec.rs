@@ -4124,8 +4124,11 @@ fn import_union() -> bool {
 /// Windows imported over the same pages before one (start..end, the last listed) that
 /// contains them: replaced by it, dropped as cold windows are (`drop_cold_imports`; their pages
 /// are mapped by the new window, which covers them: `reimport_dropped` buries them once no
-/// recorded work can use them). Takes the list's lock.
-fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, start: u64, end: u64) {
+/// recorded work can use them). Takes the list's lock, and the import's registration (`me`): the
+/// re-imports below may import over the new window again when a mapping change dropped it from the
+/// list meanwhile, and would then wait for this thread's own registration without end (a race load
+/// of STAR WARS Galactic Racer stopped so, both queues waiting, 2026-12-17).
+fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me: Registered, start: u64, end: u64) {
     let last = g.len().saturating_sub(1);
     let mut chosen: Vec<usize> = (0..last).filter(|&i| g[i].valid && start <= g[i].start && g[i].end <= end).collect();
     if chosen.is_empty() {
@@ -4146,6 +4149,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, st
     DROP_GEN.fetch_add(1, Ordering::AcqRel);
     CACHE_GEN.fetch_add(1, Ordering::AcqRel);
     drop(g);
+    drop(me);
     UNION_RETIRED.fetch_add(dead.len() as u64, Ordering::Relaxed);
     if import_log() {
         for d in &dead {
@@ -4381,7 +4385,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
             // The windows it contains leave the list (`import_union`): later bindings find this
             // one; work recorded with them keeps them until it completes (the graveyard).
             if union {
-                retire_contained(g, start, end);
+                retire_contained(g, me, start, end);
             } else {
                 drop(g);
             }
