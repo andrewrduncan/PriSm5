@@ -60,10 +60,10 @@ Any other PS5 game can be chosen, but it is untested.
 
 ### STAR WARS: Galactic Racer
 
-- **How far it gets:** the opening movies, the menus and races, which can be driven with a controller. Checked over the first lap of one track.
+- **How far it gets:** the opening movies, the menus and races, which can be driven with a controller. Most tests drive the first lap of one track; every track open in Arcade was driven by hand on 2026-12-17, with a newer development build.
 - **Frame rate:** on the RX 9070 XT, about 45 fps while driving at full throttle, and the game's own limit of 60 with the car parked (2026-12-17). The day before it ran at 9 to 15 fps there. About 20 fps parked on the Radeon 8060S (2026-12-16, not measured since). The game picks its own render size: the race was drawn at 1280x720 and scaled to 4K by the game.
-- **Known problems:** short freezes, in some runs over a second, where the view cuts: a crash, and the start of a race. In a few runs the picture turns white at the start of the race and stays so; the cause is not known. After a crash the car shows as a coarse grid of dots instead of a smooth fade. Digits of the speed display are missing at times. The flicker of shadows and lights seen until 2026-12-16 is mostly gone.
-- **Builds:** `82eb611c` (RX 9070 XT), `132ca7c2` (Radeon 8060S).
+- **Known problems:** short freezes, in some runs over a second, where the view cuts: a crash, and the start of a race; up to three seconds while a race loads or ends. A track driven for the first time stutters through its first lap while its shaders are translated (13 fps over the worst half minute, 2026-12-17), and less after it. The game takes most of itself as not installed yet, so the campaign is closed; a fix is being tested. In a few runs the picture turns white at the start of the race and stays so; the cause is not known. After a crash the car shows as a coarse grid of dots instead of a smooth fade. Digits of the speed display are missing at times. The flicker of shadows and lights seen until 2026-12-16 is mostly gone.
+- **Builds:** `82eb611c` and a development build on top of `ff4d293c` (RX 9070 XT), `132ca7c2` (Radeon 8060S).
 
 ### Astro Bot
 
