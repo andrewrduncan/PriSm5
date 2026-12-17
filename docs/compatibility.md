@@ -31,13 +31,13 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 
 | Game | Title ID | Version | Status | Last check | Machine |
 |---|---|---|---|---|---|
-| [Demon's Souls](#demons-souls) | PPSA01341, PPSA01342 | 01.007.000 | **Playable** | 2026-12-16 | Radeon 8060S, RX 9070 XT, M4 Max |
-| [God of War Sons of Sparta](#god-of-war-sons-of-sparta) | PPSA28997 | 01.008.001 | **In game** | 2026-12-16 | RX 9070 XT, Radeon 8060S |
-| [STAR WARS: Galactic Racer](#star-wars-galactic-racer) | PPSA28416 | 01.003.001 | **In game** | 2026-12-16 | RX 9070 XT, Radeon 8060S |
+| [Demon's Souls](#demons-souls) | PPSA01341, PPSA01342 | 01.007.000 | **Playable** | 2026-12-17 | Radeon 8060S, RX 9070 XT, M4 Max |
+| [God of War Sons of Sparta](#god-of-war-sons-of-sparta) | PPSA28997 | 01.008.001 | **In game** | 2026-12-17 | RX 9070 XT, Radeon 8060S |
+| [STAR WARS: Galactic Racer](#star-wars-galactic-racer) | PPSA28416 | 01.003.001 | **In game** | 2026-12-17 | RX 9070 XT, Radeon 8060S |
 | [Astro Bot](#astro-bot) | PPSA21567 | 01.019.000 | **In game** | 2026-12-16 | RX 9070 XT |
 | [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | PPSA01474 | 01.005.003 | **In game** | 2026-12-16 | RX 9070 XT |
-| [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | not noted | **In game** | 2026-12-16 | Radeon 8060S |
-| [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-16 | Radeon 8060S |
+| [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | not noted | **In game** | 2026-12-17 | Radeon 8060S |
+| [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-17 | Radeon 8060S |
 
 Any other PS5 game can be chosen, but it is untested.
 
@@ -46,24 +46,24 @@ Any other PS5 game can be chosen, but it is untested.
 ### Demon's Souls
 
 - **How far it gets:** gameplay, with saves resumed. It is the only game with a profile of its own.
-- **Frame rate:** in the Outpost Passage, 60 fps on the RX 9070 XT and about 31 fps on the Radeon 8060S (2026-12-16). 27.4 fps at 1080p, and 31.5 fps at 720p with MetalFX, on the M4 Max (2026-12-13).
-- **Known problems:** a faint random flicker in the first level's opening tunnel (RX 9070 XT, 2026-12-15). More are in [known issues](known-issues.md).
-- **Builds:** `9fa26b11` with the change that is now `dd1a9b0c` (Radeon 8060S), `8f8de606` (RX 9070 XT), `bb4ae772` (M4 Max).
+- **Frame rate:** in the Outpost Passage, 60 fps on the RX 9070 XT (2026-12-16) and about 39 fps on the Radeon 8060S (2026-12-17). 27.4 fps at 1080p, and 31.5 fps at 720p with MetalFX, on the M4 Max (2026-12-13).
+- **Known problems:** a faint flicker in the first level's opening tunnel, now rare (RX 9070 XT, 2026-12-17). More are in [known issues](known-issues.md).
+- **Builds:** `de726066` (Radeon 8060S), `8f8de606` (RX 9070 XT), `bb4ae772` (M4 Max).
 - **Windows:** inherited from Regaliant. PriSm5's own changes have not been tested on Windows hardware.
 
 ### God of War Sons of Sparta
 
 - **How far it gets:** from boot through the logos, title, save and difficulty menus and the opening scene to the fight with the Cyclops. Scripted button presses drove the runs. Nothing after that fight has been tested.
-- **Frame rate:** a steady 60 fps on the RX 9070 XT and about 58 fps on the Radeon 8060S, both over a run from boot to the fight (2026-12-16).
+- **Frame rate:** a steady 60 fps from boot to the fight on the RX 9070 XT (2026-12-16), and 60 fps in the fight on the Radeon 8060S (2026-12-17).
 - **Known problems:** the log reports graphics command buffers running out of space. No damage was seen in the screenshots, and the cause has not been looked into.
-- **Builds:** `5e5bdd99` (RX 9070 XT), `e409c299` (Radeon 8060S; a development commit).
+- **Builds:** `5e5bdd99` (RX 9070 XT), `de726066` (Radeon 8060S).
 
 ### STAR WARS: Galactic Racer
 
-- **How far it gets:** menus and races render.
-- **Frame rate:** about 20 fps with the car parked in a race on the Radeon 8060S, up from about 15 the same day (2026-12-16). 9 to 15 fps in a race on the RX 9070 XT with an older build (2026-12-16). The game picks its own render size; in an earlier check that day it drew the race at roughly a third of 4K in each direction.
-- **Known problems:** flickering shadows, and sunlight that at times goes out for two or three frames. In a crash, one frame of the explosion can lose everything but its embers. After the crash the car blinks in and out for about two seconds, as a coarse grid of dots instead of a smooth fade. With the car parked in a race there were no black frames (none in 421, 2026-12-16), but a wall there changes its brightness from one frame to the next now and then.
-- **Builds:** `5e5bdd99` (RX 9070 XT), `132ca7c2` (Radeon 8060S).
+- **How far it gets:** the opening movies, the menus and races, which can be driven with a controller. Checked over the first lap of one track.
+- **Frame rate:** on the RX 9070 XT, about 45 fps while driving at full throttle, and the game's own limit of 60 with the car parked (2026-12-17). The day before it ran at 9 to 15 fps there. About 20 fps parked on the Radeon 8060S (2026-12-16, not measured since). The game picks its own render size: the race was drawn at 1280x720 and scaled to 4K by the game.
+- **Known problems:** short freezes, in some runs over a second, where the view cuts: a crash, and the start of a race. In a few runs the picture turns white at the start of the race and stays so; the cause is not known. After a crash the car shows as a coarse grid of dots instead of a smooth fade. Digits of the speed display are missing at times. The flicker of shadows and lights seen until 2026-12-16 is mostly gone.
+- **Builds:** `de726066` (RX 9070 XT), `132ca7c2` (Radeon 8060S).
 
 ### Astro Bot
 
@@ -83,14 +83,14 @@ Any other PS5 game can be chosen, but it is untested.
 ### Marvel's Wolverine
 
 - **How far it gets:** the title screen, menus, the intro and free play at Trask Outpost, with a fight of two minutes (2026-12-16). It was read from a .zar archive throughout.
-- **Frame rate:** about 4 fps on the Radeon 8060S (2026-12-16).
+- **Frame rate:** about 5 fps on the Radeon 8060S (2026-12-17).
 - **Known problems:** single frames of the boot movies are still green. Sound in Vorbis and Opus is silent, because neither is decoded yet. Scenes with the picture blurred show the seams of their tiles and small black squares. The longest ray tracing programs lost the graphics card in 10 of 13 runs until they were made to check the addresses they read (2026-12-16); the cause is not known, and a freeze around the title screen was still seen in some runs after that.
-- **Build:** `f7159bc5` (a development commit, now part of main).
+- **Build:** `de726066`.
 
 ### Ghost of Yōtei
 
 - **How far it gets:** the boot movies, the brightness screen, the difficulty and graphics setup screens, and the opening cutscene, whose characters and scenery now have their right shapes. It ran for 300 seconds without losing the graphics card. The title menu has not been reached.
-- **Frame rate:** 1 to 6 fps in the opening cutscene on the Radeon 8060S (2026-12-16).
+- **Frame rate:** 1 to 6 fps in the opening cutscene on the Radeon 8060S (2026-12-16). Runs on 2026-12-17 were short: they ended in the dark opening, with no errors.
 - **Known problems:** the sky is black, the mountains are flat grey, and the characters are only partly lit. Tessellated geometry is skipped, and five shader programs are refused.
 - **Build:** `df0305da` (a development commit; its graphics fixes are in `5e5bdd99`, which has not been run with this game). It needs its base edition marked as owned on the setup app's Game page ([Linux guide](linux.md)).
 
