@@ -792,11 +792,17 @@ impl<'a> Reader<'a> {
             Some(r) if r.0 + r.1 == addr => r.1 += 4,
             _ => self.reads.push((addr, 4)),
         }
-        // A copy recorded earlier leaves other words there (`gpu::forward`).
-        let mem = unsafe { std::ptr::read_volatile(addr as *const u32) };
-        let w = if super::tune::fast_read() != 0 { super::forward::word_or_memo(&mut self.fwd, addr, mem) } else { super::forward::word_or(addr, mem) };
+        let w = self.peek(addr);
         self.words.push(w);
         w
+    }
+
+    /// `word`, not noted as read.
+    #[inline(always)]
+    fn peek(&mut self, addr: u64) -> u32 {
+        // A copy recorded earlier leaves other words there (`gpu::forward`).
+        let mem = unsafe { std::ptr::read_volatile(addr as *const u32) };
+        if super::tune::fast_read() != 0 { super::forward::word_or_memo(&mut self.fwd, addr, mem) } else { super::forward::word_or(addr, mem) }
     }
 
     /// Reads `out.len()` consecutive dwords at `addr` with one readability
@@ -875,13 +881,47 @@ impl<'a> Reader<'a> {
     /// The offsets into a table of T#s that the records of a draw's buffer name
     /// (`Plan::table_picks`), in rising order, each once: at most as many as a table binds. An
     /// offset whose T# does not lie in the table is left out.
-    fn record_picks(&mut self, l: &'a rdna::analysis::BufLoad, user: &[u32]) -> Vec<u32> {
+    ///
+    /// `id`: the plan and the table's load. The same answer as the last time for the same buffers
+    /// stands while every word it was made from does (`RecordPicks`).
+    fn record_picks(&mut self, id: (u64, u32), l: &'a rdna::analysis::BufLoad, user: &[u32]) -> Vec<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
         /// The most records looked at for a draw.
         const RECORDS: u32 = 1024;
         let len = rdna::translate::IMAGE_TABLE_LEN as usize;
         let n = l.reg.record().and_then(|w| Some(w.count(self.eval(&w.word1, user)?, self.eval(&w.records, user)?))).unwrap_or(0).min(RECORDS);
-        let mut v: Vec<u32> = Vec::new();
         let mut env = RecordReader { rd: self, user, record: 0, leaves: Vec::new(), records: Vec::new() };
+        let key = env.same_for_all(l).map(|mut k| {
+            k.extend([id.0, id.1 as u64, n as u64]);
+            k
+        });
+        let hash = key.as_ref().map_or(0, |k| {
+            let mut h = super::fx::FxHasher::default();
+            k.hash(&mut h);
+            h.finish()
+        });
+        PICK_STATS[0].fetch_add(1, Relaxed);
+        if let Some(k) = &key {
+            let known = RECORD_PICKS.with(|c| {
+                let c = c.borrow();
+                let m = c.get(&hash).filter(|m| m.key == *k)?;
+                if !env.rd.unchanged(&m.reads, &m.words) {
+                    PICK_STATS[2].fetch_add(1, Relaxed);
+                    return None;
+                }
+                env.rd.reads.extend_from_slice(&m.reads);
+                env.rd.words.extend_from_slice(&m.words);
+                Some(m.picks.clone())
+            });
+            if let Some(p) = known {
+                PICK_STATS[1].fetch_add(1, Relaxed);
+                return p;
+            }
+        }
+        PICK_STATS[3].fetch_add(n as u64, Relaxed);
+        // (What the records are read from, apart from what was read before.)
+        let before = (std::mem::take(&mut env.rd.reads), std::mem::take(&mut env.rd.words), env.rd.unread.len());
+        let mut v: Vec<u32> = Vec::new();
         for record in 0..n {
             env.record = record;
             let Some(Some(at)) = l.place(32, &mut env) else { continue };
@@ -897,7 +937,28 @@ impl<'a> Reader<'a> {
                 v.insert(i, at);
             }
         }
+        let whole = self.unread.len() == before.2;
+        let reads = std::mem::replace(&mut self.reads, before.0);
+        let words = std::mem::replace(&mut self.words, before.1);
+        self.reads.extend_from_slice(&reads);
+        self.words.extend_from_slice(&words);
+        if let Some(key) = key.filter(|_| whole) {
+            RECORD_PICKS.with(|c| {
+                let mut c = c.borrow_mut();
+                // (Wolverine's frames ask for ~2500 tables.)
+                if c.len() >= 16384 {
+                    c.clear();
+                }
+                c.insert(hash, RecordPicks { key, reads, words, picks: v.clone() });
+            });
+        }
         v
+    }
+
+    /// Whether the words at `reads` are still `words`, as this reader would take them.
+    fn unchanged(&mut self, reads: &[(u64, u64)], words: &[u32]) -> bool {
+        let mut w = words.iter();
+        reads.iter().all(|&(a, n)| self.readable(a, n) && (a..a + n).step_by(4).all(|a| w.next() == Some(&self.peek(a))))
     }
 
     /// The dwords of a descriptor read whole from a buffer at one run-time offset
@@ -975,7 +1036,69 @@ struct RecordWords {
     span: (u64, u64),
 }
 
+/// The textures a draw's records named, and what that was read from. Draw after draw takes its
+/// records from the same few buffers, and walking them was a quarter of the graphics thread in
+/// Wolverine; comparing the words again costs a twentieth of it (2026-12-17).
+struct RecordPicks {
+    /// `RecordReader::same_for_all`, the plan, the load and the number of records.
+    key: Vec<u64>,
+    reads: Vec<(u64, u64)>,
+    words: Vec<u32>,
+    picks: Vec<u32>,
+}
+
+thread_local! {
+    static RECORD_PICKS: std::cell::RefCell<HashMap<u64, RecordPicks, std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
+}
+
+/// [draws asked for, answered as before, not for a changed word, records walked].
+static PICK_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Status line of `RecordPicks`.
+pub(crate) fn record_picks_line() -> String {
+    let [asked, kept, changed, walked] = [0, 1, 2, 3].map(|i| PICK_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
+    if asked == 0 {
+        return String::new();
+    }
+    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word; {walked} records walked\n")
+}
+
 impl<'a> RecordReader<'_, 'a, '_> {
+    /// The values `l` takes from no record: where its buffers lie and how large they are, read
+    /// once here. With the records' words they decide every answer. None: one cannot be read.
+    fn same_for_all(&mut self, l: &'a rdna::analysis::BufLoad) -> Option<Vec<u64>> {
+        use rdna::analysis::ExprEnv;
+        let unread = self.rd.unread.len();
+        let mut v: Vec<u64> = Vec::new();
+        let mut known = true;
+        let mut note = |p: Option<&'a Prov>, q: Option<&'a Ptr>| {
+            let mut put = |x: Option<u64>| match x {
+                Some(x) => v.push(x),
+                None => known = false,
+            };
+            match p {
+                Some(Prov::Record(w)) => {
+                    let r = self.record_words(w);
+                    put(r.map(|r| r.base));
+                    put(r.map(|r| (r.word1 as u64) << 32 | r.records as u64));
+                }
+                Some(p) => put(self.leaf(p).map(u64::from)),
+                None => {}
+            }
+            if let Some(q) = q {
+                put(self.rd.ptr(q, self.user));
+            }
+        };
+        note(Some(&l.word1), None);
+        note(Some(&l.records), None);
+        l.reg.visit(&mut note);
+        if !known {
+            // (Perhaps of a branch no record takes: not a read that failed.)
+            self.rd.unread.truncate(unread);
+        }
+        known.then_some(v)
+    }
+
     fn record_words(&mut self, w: &'a rdna::analysis::RecordWord) -> Option<RecordWords> {
         if let Some(&(_, v)) = self.records.iter().find(|e| std::ptr::eq(e.0, w)) {
             return v;
@@ -1030,7 +1153,7 @@ impl<'a> rdna::analysis::ExprEnv<'a> for RecordReader<'_, 'a, '_> {
 fn records_name_their_textures_as_read_one_by_one() {
     use rdna::analysis::{BinOp, BufLoad, Expr, RecordWord};
     // 100 records of 16 bytes, the second word of each a texture's number; a table of 40 T#s.
-    let mem: Vec<u32> = (0..400u32).map(|i| if i % 4 == 1 { i * 7 % 45 } else { 0xFFFF_FFFF }).collect();
+    let mut mem: Vec<u32> = (0..400u32).map(|i| if i % 4 == 1 { i * 7 % 45 } else { 0xFFFF_FFFF }).collect();
     let base = mem.as_ptr() as u64;
     let user = [base as u32, (base >> 32) as u32, 16 << 16, 100];
     let number = Prov::Record(Box::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0 }));
@@ -1054,10 +1177,18 @@ fn records_name_their_textures_as_read_one_by_one() {
     want.sort_unstable();
     want.dedup();
     let mut rd = reader();
-    assert_eq!(rd.record_picks(&l, &user), want);
+    assert_eq!(rd.record_picks((1, 2), &l, &user), want);
     assert!(want.len() > 20 && want.iter().all(|at| at % 32 == 0 && *at < 40 * 32));
     // Every record's word is among the reads, for the hazards and the staleness check.
     assert_eq!((rd.reads.len(), rd.words.len()), (100, 100));
+    // Asked again: the same, with the same reads; and not once a word has changed.
+    let mut again = reader();
+    assert_eq!(again.record_picks((1, 2), &l, &user), want);
+    assert_eq!((&again.reads, &again.words), (&rd.reads, &rd.words));
+    for k in 0..100 {
+        unsafe { std::ptr::write_volatile(mem.as_mut_ptr().add(4 * k + 1), 3) };
+    }
+    assert_eq!(reader().record_picks((1, 2), &l, &user), [3 * 32]);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5798,7 +5929,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // Entries that a draw's records name, wherever they lie in the table (a title's
                 // thousands of textures).
                 let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
-                let picked = pick.map(|l| rd.record_picks(l, user));
+                let picked = pick.map(|l| rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user));
                 let n = picked.as_ref().map_or(n, |p| p.len() as u64);
                 if picked.is_some() {
                     tbase = Vsharp::decode(&w).base;

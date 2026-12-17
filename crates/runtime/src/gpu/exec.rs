@@ -13508,6 +13508,7 @@ pub fn shader_profile() -> String {
     s.push_str(&draw::draw_diff_line());
     s.push_str(&draw::delta_line());
     s.push_str(&draw::prep_repeat_line());
+    s.push_str(&shaders::record_picks_line());
     s.push_str(&bind_steps_line());
     s.push_str(&pre_steps_line());
     s.push_str(&pre_repeat_line());
@@ -26264,6 +26265,7 @@ pub fn status() -> String {
         + &draw::draw_diff_line()
         + &draw::delta_line()
         + &draw::prep_repeat_line()
+        + &shaders::record_picks_line()
         + &draw::batch_line()
         + &super::xwait::status()
         + &super::xwait::critpath_status()
