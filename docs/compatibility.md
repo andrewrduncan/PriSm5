@@ -2,7 +2,7 @@
 
 [Back to the main page](../README.md)
 
-The games PriSm5 is being worked on with, and how far each one gets. Last updated 2026-12-16.
+The games PriSm5 is being worked on with, and how far each one gets. Last updated 2026-12-17.
 
 You need your own games: PriSm5 contains no game data, and it decrypts nothing ([install guide](install.md)).
 
@@ -36,6 +36,7 @@ A frame rate belongs to its machine and scene. Don't compare it with another row
 | [STAR WARS: Galactic Racer](#star-wars-galactic-racer) | PPSA28416 | 01.003.001 | **In game** | 2026-12-16 | RX 9070 XT, Radeon 8060S |
 | [Astro Bot](#astro-bot) | PPSA21567 | 01.019.000 | **In game** | 2026-12-16 | RX 9070 XT |
 | [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | PPSA01474 | 01.005.003 | **In game** | 2026-12-16 | RX 9070 XT |
+| [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | not noted | **In game** | 2026-12-16 | Radeon 8060S |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-16 | Radeon 8060S |
 
 Any other PS5 game can be chosen, but it is untested.
@@ -60,9 +61,9 @@ Any other PS5 game can be chosen, but it is untested.
 ### STAR WARS: Galactic Racer
 
 - **How far it gets:** menus and races render.
-- **Frame rate:** 9 to 15 fps in a race on the RX 9070 XT (2026-12-16). The game picks its own render size; in an earlier check that day it drew the race at roughly a third of 4K in each direction. About 21 fps on the title screen on the Radeon 8060S (2026-12-16).
-- **Known problems:** flickering shadows, and sunlight that at times goes out for two or three frames. In a crash, one frame of the explosion can lose everything but its embers. After the crash the car blinks in and out for about two seconds, as a coarse grid of dots instead of a smooth fade. With the car parked in a race there were no black frames (none in 421, 2026-12-16).
-- **Builds:** `5e5bdd99` (RX 9070 XT), `105f8e91` (Radeon 8060S; a development commit).
+- **Frame rate:** about 20 fps with the car parked in a race on the Radeon 8060S, up from about 15 the same day (2026-12-16). 9 to 15 fps in a race on the RX 9070 XT with an older build (2026-12-16). The game picks its own render size; in an earlier check that day it drew the race at roughly a third of 4K in each direction.
+- **Known problems:** flickering shadows, and sunlight that at times goes out for two or three frames. In a crash, one frame of the explosion can lose everything but its embers. After the crash the car blinks in and out for about two seconds, as a coarse grid of dots instead of a smooth fade. With the car parked in a race there were no black frames (none in 421, 2026-12-16), but a wall there changes its brightness from one frame to the next now and then.
+- **Builds:** `5e5bdd99` (RX 9070 XT), `132ca7c2` (Radeon 8060S).
 
 ### Astro Bot
 
@@ -76,8 +77,15 @@ Any other PS5 game can be chosen, but it is untested.
 
 - **How far it gets:** title screen, save slot menu and, from a save, gameplay in a city street, where the character walks and jumps (2026-12-16; runs of 160 seconds).
 - **Frame rate:** about 21 fps in that street on the RX 9070 XT, with ray tracing running (2026-12-16). The fault that cut an early update of the ray tracing tree short in some runs is fixed.
-- **Known problems:** the character can fall through floors and walk through stairs; the cause is not known. Loading can stall: 15 and 35 seconds in two runs on 2026-12-16, while textures were created. Characters and the ground are far too dark. The large stretched triangles seen over the city in some builds are fixed (2026-12-16). Ray traced reflections stay empty, because their material shaders are not called yet ([GPU coverage](gpu-coverage.md#hardware-features)). The boot movies show as plain green. Some menu sounds are silent, because their audio layout is not decoded yet (2026-12-13). A buzz in the sound was being worked on on 2026-12-15 and is not confirmed fixed.
+- **Known problems:** the character can fall through floors and walk through stairs; the cause is not known. Loading can stall: 15 and 35 seconds in two runs on 2026-12-16, while textures were created. Characters and the ground are far too dark. The large stretched triangles seen over the city in some builds are fixed (2026-12-16). Ray traced reflections stay empty, because their material shaders are not called yet ([GPU coverage](gpu-coverage.md#hardware-features)). The boot movies showed as plain green; the same fault was fixed for Marvel's Wolverine, and this game has not been checked since. Some menu sounds are silent, because their audio layout is not decoded yet (2026-12-13). A buzz in the sound was being worked on on 2026-12-15 and is not confirmed fixed.
 - **Build:** `5e5bdd99`.
+
+### Marvel's Wolverine
+
+- **How far it gets:** the title screen, menus, the intro and free play at Trask Outpost, with a fight of two minutes (2026-12-16). It was read from a .zar archive throughout.
+- **Frame rate:** about 4 fps on the Radeon 8060S (2026-12-16).
+- **Known problems:** single frames of the boot movies are still green. Sound in Vorbis and Opus is silent, because neither is decoded yet. Scenes with the picture blurred show the seams of their tiles and small black squares. The longest ray tracing programs lost the graphics card in 10 of 13 runs until they were made to check the addresses they read (2026-12-16); the cause is not known, and a freeze around the title screen was still seen in some runs after that.
+- **Build:** `f7159bc5` (a development commit, now part of main).
 
 ### Ghost of Yōtei
 
