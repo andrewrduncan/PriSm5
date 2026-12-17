@@ -19478,6 +19478,23 @@ impl Exec {
         }
     }
 
+    /// Moves one GPU-written image from system memory back to video memory when there is room
+    /// (`images::written_to_promote`), after the work that used it.
+    pub fn promote_written(&mut self) {
+        if self.held || self.deferred || self.stopped {
+            return;
+        }
+        let Some(key) = super::images::written_to_promote() else { return };
+        self.end_rendering();
+        self.flush_for("image to video memory");
+        if self.stopped {
+            return;
+        }
+        if let Err(e) = super::images::with(|im| im.promote_image(key)) {
+            self.report(format!("images: moving image {:#x} to video memory: {e}", key.base));
+        }
+    }
+
     /// Gives the overwritten images among `keys` their guest bytes in the batch being recorded:
     /// read from the mirror, as a shader would read them now, and detiled, after the writers and
     /// before what is recorded next. The title's transient memory holds buffers and textures in

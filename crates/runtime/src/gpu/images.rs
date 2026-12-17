@@ -2894,6 +2894,49 @@ fn free_left_targets(frame: u64) {
         super::exec::bury_images(out);
     }
 }
+/// Flips within which a GPU-written image was used for `promote_written` to take it.
+const PROMOTE_USED: u64 = 4;
+/// When `written_to_promote` looks next (`pressure_clock_ms`): later after a move that got no video
+/// memory.
+static PROMOTE_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The GPU-written image to move back from system memory now, if any (`DS_PROMOTE_WRITTEN=1`;
+/// off by default). Images made while video memory was short (a level's load) stay in system memory
+/// for as long as they live: a texture comes back by an eviction and an upload (`promote`), but an
+/// image the GPU wrote has its contents nowhere else. Off: in the race it was made for, the images
+/// left there were ones the title had stopped using, and the frame rate was the same (2026-12-17).
+/// Asked once a flip by the graphics command processor; looks every `PROMOTE_EVERY_MS`, and
+/// only while no pressure is on and the image fits under the eviction mark (`tune vram_high`).
+pub fn written_to_promote() -> Option<ImageKey> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const PROMOTE_EVERY_MS: u64 = 250;
+    let on = *ON.get_or_init(|| std::env::var("DS_PROMOTE_WRITTEN").is_ok_and(|v| v == "1"));
+    if hal::memory_stats().system_bytes == 0 {
+        return None;
+    }
+    let ms = pressure_clock_ms();
+    // (What is there and why it stays, every 10 s while profiling.)
+    static SAY_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if super::exec::profiling() && ms >= SAY_NEXT_MS.load(Relaxed) {
+        SAY_NEXT_MS.store(ms + 10_000, Relaxed);
+        let census = IMAGES.try_lock().and_then(|g| g.as_ref().map(|im| im.system_census(super::FRAMES.load(Relaxed), 14)));
+        let (used, budget) = hal::device_budget().unwrap_or_default();
+        crate::info!("images: in system memory at flip {}: {}; video memory {} of {} MiB ({} MiB idle in slabs), mark {} MiB, under pressure {}", super::FRAMES.load(Relaxed), census.unwrap_or_default(), used >> 20, budget >> 20, hal::idle_image_bytes() >> 20, (budget / 100 * super::tune::vram_high()) >> 20, under_pressure());
+    }
+    if !on || under_pressure() {
+        return None;
+    }
+    if ms < PROMOTE_NEXT_MS.load(Relaxed) {
+        return None;
+    }
+    PROMOTE_NEXT_MS.store(ms + PROMOTE_EVERY_MS, Relaxed);
+    let (used, budget) = hal::device_budget()?;
+    let room = (budget / 100 * super::tune::vram_high()).saturating_sub(used);
+    let g = IMAGES.try_lock()?;
+    g.as_ref()?.written_to_promote(super::FRAMES.load(Relaxed), room)
+}
+
 /// Textures moved back from system memory a check at most (`promote`), bytes: each comes back at
 /// its next use as an upload.
 const PROMOTE_MAX: u64 = 128 << 20;
@@ -9244,6 +9287,48 @@ impl Images {
             }
         }
         out
+    }
+
+    /// The GPU-written image in system memory to move back to video memory next: the largest of at
+    /// most `room` bytes that work used in the last `PROMOTE_USED` flips (`promote_written`).
+    fn written_to_promote(&self, frame: u64, room: u64) -> Option<ImageKey> {
+        self.map
+            .iter()
+            .filter(|(k, i)| {
+                <hal::B as hal::Backend>::in_system(&i.mem) && i.gpu_written && i.bytes <= room && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !big_on_small_card(k)
+            })
+            .max_by_key(|(_, i)| i.bytes)
+            .map(|(k, _)| *k)
+    }
+
+    /// The images in system memory, largest first, with what decides whether they move back.
+    fn system_census(&self, frame: u64, n: usize) -> String {
+        let mut v: Vec<(&ImageKey, &Image)> = self.map.iter().filter(|(_, i)| <hal::B as hal::Backend>::in_system(&i.mem)).collect();
+        v.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes));
+        let one = |(k, i): &(&ImageKey, &Image)| {
+            format!("{:#x} {}x{}x{} {:?} {} MiB {}used {} flips ago{}", k.base, k.width, k.height, k.layers, k.format, i.bytes >> 20, if i.gpu_written { "GPU-written " } else if !i.gpu_parts.is_empty() { "GPU-written in part " } else { "" }, frame.saturating_sub(i.used.get()), if self.refreshing.contains_key(*k) { " refreshing" } else { "" })
+        };
+        format!("{} images, {} MiB: {}", v.len(), v.iter().map(|x| x.1.bytes).sum::<u64>() >> 20, v.iter().take(n).map(one).collect::<Vec<_>>().join("; "))
+    }
+
+    /// Makes GPU-written image `key` again in video memory, with its contents: what is known of it
+    /// stays. The caller has completed the work that used it. False: no video memory was had.
+    pub fn promote_image(&mut self, key: ImageKey) -> Result<bool, String> {
+        let Some(i) = self.map.get(&key) else { return Ok(false) };
+        let (bytes, span, layout, mip_gens, block_gen, overwritten, writer) = (i.bytes, i.span, i.layout, i.mip_gens.clone(), i.block_gen, i.overwritten, i.writer);
+        self.grow_layers(key, key.layers)?;
+        let Some(i) = self.map.get_mut(&key) else { return Ok(false) };
+        (i.span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer) = (span, layout, mip_gens, block_gen, overwritten, writer);
+        let moved = !<hal::B as hal::Backend>::in_system(&i.mem);
+        if moved {
+            hal::note_promoted(1);
+        } else {
+            PROMOTE_NEXT_MS.store(pressure_clock_ms() + 10_000, std::sync::atomic::Ordering::Relaxed);
+        }
+        LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        gpu_images_changed();
+        crate::info!("images: GPU-written {:#x} {}x{}x{} {:?} ({} MiB) {}", key.base, key.width, key.height, key.layers, key.format, bytes >> 20, if moved { "moved back to video memory" } else { "stays in system memory: no video memory was had" });
+        Ok(moved)
     }
 
     /// `DS_PURGEABLE`: uploaded textures unused for `EVICT_AGE` flips leave the cache as eviction

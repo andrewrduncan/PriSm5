@@ -8702,6 +8702,11 @@ impl Cp {
                     super::itemcensus::flip();
                 }
                 label_event(&self.name, b'F', 0, self.sub_index, 0, at);
+                if self.is_main_gfx() {
+                    if let Some(e) = self.exec.as_mut() {
+                        e.promote_written();
+                    }
+                }
                 // Queued now, shown once this queue's GPU work before it
                 // completed (as the hardware's CP queues it) instead of the
                 // command processor waiting for that work here.
