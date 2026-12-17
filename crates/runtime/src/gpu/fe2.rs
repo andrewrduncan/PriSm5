@@ -1264,17 +1264,16 @@ pub fn wanted() -> bool {
 /// the graphics CP's takes with the host's bit. `DS_FE2_ARM_GPU=0`: never
 /// armed (the fallback; they are the pages the GPU writes through their
 /// imports); `=2`: protected but kept unarmed in front end 2's records
-/// (`arm_gpu_os`, diagnosis). On Linux they are never armed unless
-/// `DS_FE2_ARM_GPU=1`: armed there, textures flickered for the first ~30 s of
-/// a level (2026-11-26, watched; not seen in two watched runs without them,
-/// 2026-11-28). Cause open: a GPU write to such a page does not fault, so a
-/// page found clean can be served from a stale copy.
+/// (`arm_gpu_os`, diagnosis). On Linux too since 2026-12-17: armed there, textures had flickered
+/// for the first ~30 s of a level (2026-11-26), before armed pages were trusted only once a take
+/// had followed their arming (`arm_taken`). Unarmed, every command that reads guest memory at
+/// addresses it computes had them checked again (`mirror_pages`: 1.3 to 1.9 ms for each of
+/// Galactic Racer's ray tracing dispatches; 59.4 against 57.4 fps in three pairs of races).
 fn arm_gpu() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *W.get_or_init(|| match std::env::var("DS_FE2_ARM_GPU").ok().as_deref() {
         Some("0") | Some("2") => false,
-        Some("1") => true,
-        _ => !cfg!(unix),
+        _ => true,
     })
 }
 
