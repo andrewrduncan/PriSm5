@@ -1331,7 +1331,7 @@ pub fn guest_size(t: &Tsharp) -> Option<u64> {
     }
     let el = elem_log2(t.format)?;
     if key.ty3d {
-        return tiling::layout_3d_mips(t.sw_mode, el, key.width, key.height, key.layers, key.levels).map(|l| l[0].size());
+        return tiling::layout_3d_of(t.sw_mode, el, key.width, key.height, key.layers, key.levels, is_block(t.format)).map(|l| l[0].size());
     }
     tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)).map(|l| l.size(key.layers))
 }
@@ -7660,11 +7660,9 @@ impl Images {
 
     /// Uploads a 3D texture (thick standard swizzle or linear, every mip).
     fn upload_3d(&mut self, image: hal::Image, key: ImageKey, t: &Tsharp, first: bool) -> Result<(u64, u64), String> {
-        if is_block(t.format) {
-            return Err(format!("3D texture layout not implemented (swizzle mode {}, {} mips)", t.sw_mode, key.levels));
-        }
+        let block = is_block(t.format);
         let el = elem_log2(t.format).ok_or("unknown element size")?;
-        let mips = tiling::layout_3d_mips(t.sw_mode, el, key.width, key.height, key.layers, key.levels).ok_or_else(|| format!("3D swizzle mode {} not supported", t.sw_mode))?;
+        let mips = tiling::layout_3d_of(t.sw_mode, el, key.width, key.height, key.layers, key.levels, block).ok_or_else(|| format!("3D swizzle mode {} not supported", t.sw_mode))?;
         let lay = &mips[0];
         let size = lay.size();
         // As for 2D textures: the mapping table before the lock, the
@@ -7675,7 +7673,8 @@ impl Images {
         let want_gpu = match super::tune::gpu_detile() {
             0 => false,
             n => size >= n << 20,
-        } && host_bits_same(t.format);
+        } && !block
+            && host_bits_same(t.format);
         // (One mip only: a chain's slabs interleave its mips.)
         let masks = if want_gpu && mips.len() == 1 { lay.gpu_masks() } else { None };
         if want_gpu && masks.is_none() && GPU_DETILE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -7737,7 +7736,11 @@ impl Images {
                 hal::BufferImageCopy::default()
                     .buffer_offset(len as u64)
                     .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: i as u32, base_array_layer: 0, layer_count: 1 })
-                    .image_extent(hal::Extent3D { width: m.width, height: m.height, depth: m.depth }),
+                    .image_extent(if block {
+                        hal::Extent3D { width: (key.width >> i).max(1), height: (key.height >> i).max(1), depth: m.depth }
+                    } else {
+                        hal::Extent3D { width: m.width, height: m.height, depth: m.depth }
+                    }),
             );
             len += (m.width as usize * m.height as usize * m.depth as usize) << el;
             len = len.next_multiple_of(16);

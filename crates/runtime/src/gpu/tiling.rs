@@ -147,8 +147,18 @@ pub fn layout_3d(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32) -
 /// dimensions, while no more remain than the tail can hold; a slab of the
 /// chain is the tail block, then the other mips' slabs from the smallest up.
 pub fn layout_3d_mips(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32, levels: u32) -> Option<Vec<Layout3d>> {
+    layout_3d_of(sw, elem_log2, width, height, depth, levels, false)
+}
+
+/// `layout_3d_mips` of a block-compressed volume (`bc`; `width` and `height` in texels): an
+/// element is a block of 4x4 texels of one slice. The chain is laid out by the elements of mip 0
+/// (addrlib's surface size), each mip holding the blocks its own texels need.
+pub fn layout_3d_of(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u32, levels: u32, bc: bool) -> Option<Vec<Layout3d>> {
+    let texels = (width.max(1), height.max(1));
+    let (width, height) = if bc { (width.div_ceil(4), height.div_ceil(4)) } else { (width, height) };
     if sw == 0 {
-        return Some(linear_3d(elem_log2, width, height, depth, levels));
+        // (A linear chain of blocks: not seen.)
+        return (!bc || levels <= 1).then(|| linear_3d(elem_log2, width, height, depth, levels));
     }
     if !is_thick_3d(sw) {
         return thin_3d(sw, elem_log2, width, height, depth, levels);
@@ -207,7 +217,13 @@ pub fn layout_3d_mips(sw: u32, elem_log2: u32, width: u32, height: u32, depth: u
     let (mut tail_pitch, mut tail_ph) = (tail_w, tail_h);
     for i in 0..levels {
         // Logical sizes are max(1, size >> mip); padding uses the ceil-shifted ones.
-        let (lw, lh, ld) = if levels > 1 { ((width >> i).max(1), (height >> i).max(1), (depth >> i).max(1)) } else { (width, height, depth) };
+        let (lw, lh, ld) = if bc {
+            ((texels.0 >> i).max(1).div_ceil(4), (texels.1 >> i).max(1).div_ceil(4), (depth >> i).max(1))
+        } else if levels > 1 {
+            ((width >> i).max(1), (height >> i).max(1), (depth >> i).max(1))
+        } else {
+            (width, height, depth)
+        };
         let (pw, ph, pd) = (shift_ceil(width, i), shift_ceil(height, i), shift_ceil(depth, i));
         let (tail, pitch, padded_height) = if i >= first_tail {
             let m = max_in_tail - 1 - (i - first_tail);
@@ -1019,6 +1035,33 @@ mod tests {
         // One mip: the single-mip layout unchanged.
         let one = layout_3d_mips(9, 2, 100, 70, 9, 1).unwrap();
         assert_eq!((one[0].stride, one[0].base), (one[0].slab_size(), 0));
+    }
+
+    #[test]
+    fn block_compressed_volumes_count_in_blocks() {
+        // Wolverine's smoke and fire volumes (BC4, 256x256x64, 6 mips, SW_4KB_S) lie this far
+        // apart in its memory.
+        let ls = layout_3d_of(5, 3, 256, 256, 64, 6, true).unwrap();
+        assert_eq!(ls[0].size(), 0x2B_0000);
+        let sizes: Vec<_> = ls.iter().map(|l| (l.width, l.height, l.depth)).collect();
+        assert_eq!(sizes, [(64, 64, 64), (32, 32, 32), (16, 16, 16), (8, 8, 8), (4, 4, 4), (2, 2, 2)]);
+        // Sizes that are no multiple of a block: a mip holds the blocks of its own texels, and
+        // every element of every mip lies in the volume, at a place of its own.
+        for (w, h, d, n) in [(36u32, 20u32, 9u32, 5u32), (64, 256, 32, 4), (13, 7, 3, 1)] {
+            let ls = layout_3d_of(5, 4, w, h, d, n, true).unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for (i, l) in ls.iter().enumerate() {
+                assert_eq!((l.width, l.height), ((w >> i).max(1).div_ceil(4), (h >> i).max(1).div_ceil(4)));
+                for z in 0..l.depth {
+                    for y in 0..l.height {
+                        for x in 0..l.width {
+                            let o = l.offset(x, y, z);
+                            assert!(o + 16 <= ls[0].size() && seen.insert(o), "{w}x{h}x{d} mip {i} at ({x}, {y}, {z})");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
