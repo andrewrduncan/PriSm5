@@ -1258,8 +1258,11 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_SHADER_COL_FORMAT, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
         ps_ctx.extend((0..32).map(|n| SPI_PS_INPUT_CNTL_0 + 4 * n));
         ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
+        // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
+        // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
+        let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C];
         let cs_sh: Vec<u32> = [CS_PGM_LO, CS_PGM_LO + 1, CS_RSRC2, CS_NUM_THREAD, CS_NUM_THREAD + 1, CS_NUM_THREAD + 2].into_iter().chain(CS_USER_DATA..CS_USER_DATA + 16).collect();
-        let mut v = [(vs_sh, vec![VGT_SHADER_STAGES_EN]), (ps_sh, ps_ctx), (cs_sh, Vec::new())];
+        let mut v = [(vs_sh, vs_ctx), (ps_sh, ps_ctx), (cs_sh, Vec::new())];
         for (sh, ctx) in v.iter_mut() {
             sh.sort_unstable();
             ctx.sort_unstable();
@@ -6004,4 +6007,24 @@ fn a_plan_goes_by_its_key() {
     assert!(salted(key ^ loads_salt(), code, users, base));
     // (No program waits here: a hash comes back as it is.)
     assert_eq!(unsalted(code), code);
+}
+
+/// A vertex stage prepared ahead reads its registers from a snapshot; one it reads outside the
+/// list voids the preparation, and with it every pipeline made ahead of its draw.
+#[test]
+fn a_vertex_snapshot_holds_what_its_preparation_reads() {
+    struct Live;
+    impl RegRead for Live {
+        fn sh(&self, i: u32) -> u32 {
+            i
+        }
+        fn ctx(&self, a: u32) -> u32 {
+            a
+        }
+    }
+    let r = StageRegs::capture(StageKind::Vertex, &Live);
+    for a in [VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C] {
+        assert_eq!(r.ctx(a), a);
+    }
+    assert!(!r.missed.load(std::sync::atomic::Ordering::Relaxed));
 }
