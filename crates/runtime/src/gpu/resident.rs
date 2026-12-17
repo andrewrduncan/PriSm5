@@ -2025,7 +2025,7 @@ fn refill_spare(m: &Mirror) {
         let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
         let ta = std::time::Instant::now();
         SPARE_ALLOCATING.store(true, Release);
-        let r = unsafe { c.device.allocate_memory(&ai, None) };
+        let r = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai) };
         SPARE_ALLOCATING.store(false, Release);
         if let Ok(mem) = r {
             super::vk::note_alloc("a spare mirror block", BLOCK, ta);
@@ -2153,7 +2153,7 @@ fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
     if c.past_budget(m.mem_type, BLOCK) {
         return Err(format!("vkAllocateMemory (mirror block): {} (refused: past this process's video memory budget)", super::vk::SIM_OOM));
     }
-    let mem = unsafe { c.device.allocate_memory(&ai, None) }.map_err(|e| {
+    let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai) }.map_err(|e| {
         c.note_alloc_fail(m.mem_type, BLOCK);
         format!("vkAllocateMemory (mirror block): {e}")
     })?;
@@ -2208,9 +2208,13 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
         let r = unsafe { c.device.queue_bind_sparse(*q, &[info], fence) };
         drop(q);
         super::vk::note_submit("vkQueueBindSparse", t0, t1);
+        super::vk::mem_time("bind, with the queue's lock", 0, t0);
+        super::vk::mem_time("bind, the call", 0, t1);
         r
     };
+    let tf = std::time::Instant::now();
     let r = r.map_err(|e| format!("vkQueueBindSparse{what}: {e}")).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("bind fence: {e}")));
+    super::vk::mem_time("bind, its fence", 0, tf);
     hal::destroy_fence(fence);
     r
 }

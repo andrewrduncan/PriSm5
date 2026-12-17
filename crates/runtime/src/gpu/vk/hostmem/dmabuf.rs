@@ -271,7 +271,9 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
             return Ok(None);
         }
         let key: ChunkKey = (st.st_dev as u64, st.st_ino as u64, k);
+        let asked = std::time::Instant::now();
         let mut g = CHUNKS.lock();
+        let locked = std::time::Instant::now();
         let chunks = g.get_or_insert_with(Chunks::default);
         if !chunks.by_key.contains_key(&key) {
             let fd = match udmabuf_list(&[(p.fd.as_raw_fd(), chunk_off, chunk_len)]) {
@@ -281,6 +283,7 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
                     return Err(e);
                 }
             };
+            let pinned = std::time::Instant::now();
             let mut props = vk::MemoryFdPropertiesKHR::default();
             let r = (ext.fp().get_memory_fd_properties_khr)(c.device.handle(), ht, fd.as_raw_fd(), &mut props);
             if r != vk::Result::SUCCESS {
@@ -314,9 +317,9 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
             chunks.by_mem.insert(vk::Handle::as_raw(mem), key);
             chunks.by_key.insert(key, Chunk { mem, ty, refs: 0, len: chunk_len });
             let made = CHUNK_STATS[0].fetch_add(1, Ordering::Relaxed);
-            if made < 4 || made.is_power_of_two() {
-                crate::info!("gpu: dma-buf chunk {} made ({} MiB of section inode {} at {chunk_off:#x}); {} live", made + 1, chunk_len >> 20, st.st_ino, chunks.by_key.len());
-            }
+            let ms = |a: std::time::Instant, b: std::time::Instant| b.saturating_duration_since(a).as_secs_f64() * 1e3;
+            crate::info!("gpu: dma-buf chunk {} made ({} MiB of section inode {} at {chunk_off:#x}); {} live; ms: lock {:.1}, pages {:.1}, import {:.1}", made + 1, chunk_len >> 20, st.st_ino, chunks.by_key.len(),
+                ms(asked, locked), ms(locked, pinned), ms(pinned, std::time::Instant::now()));
         }
         let ch = chunks.by_key.get_mut(&key).expect("chunk");
         if req.memory_type_bits & (1 << ch.ty) == 0 {

@@ -173,7 +173,7 @@ fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, vk::Result> {
     }
     let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
     let t0 = std::time::Instant::now();
-    let r = unsafe { ctx().device.allocate_memory(&ai, None) };
+    let r = unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai) };
     match r {
         Ok(m) => super::vk::track_mem(m, Some("image slabs"), std::panic::Location::caller(), size, ctx().is_local(ty)),
         Err(_) => ctx().note_alloc_fail(ty, size),

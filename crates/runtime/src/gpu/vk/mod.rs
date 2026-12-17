@@ -1885,12 +1885,39 @@ static TRACKED: parking_lot::Mutex<Option<std::collections::HashMap<u64, (&'stat
 
 /// Notes an allocation for the census: `name` for a fixed owner, else the caller's place
 /// (`alloc` and the buffer helpers are `#[track_caller]`).
+/// `vkAllocateMemory`, its slow and large calls logged with `DS_MEM_TIMES=1` (diagnosis).
+pub unsafe fn timed_alloc(d: &ash::Device, ai: &vk::MemoryAllocateInfo) -> Result<vk::DeviceMemory, vk::Result> {
+    let t0 = std::time::Instant::now();
+    let r = unsafe { d.allocate_memory(ai, None) };
+    mem_time("alloc", ai.allocation_size, t0);
+    r
+}
+
+/// `DS_MEM_TIMES=1`.
+fn mem_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MEM_TIMES").ok().as_deref() == Some("1"))
+}
+
+/// Logs a memory call since `t0` that took 5 ms or was for 16 MiB or more (`DS_MEM_TIMES=1`).
+pub fn mem_time(what: &str, bytes: u64, t0: std::time::Instant) {
+    if mem_times() {
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        if ms >= 5.0 || bytes >= 16 << 20 {
+            crate::info!("memtime: {what} {} KiB {ms:.1} ms", bytes >> 10);
+        }
+    }
+}
+
 pub fn track_mem(mem: vk::DeviceMemory, name: Option<&'static str>, at: &'static std::panic::Location<'static>, size: u64, local: bool) {
     let (tag, line) = match name {
         Some(n) => (n, 0),
         None => (at.file(), at.line()),
     };
     TRACKED.lock().get_or_insert_with(std::collections::HashMap::new).insert(vk::Handle::as_raw(mem), (tag, line, size, local));
+    if mem_times() && size >= 1 << 20 {
+        crate::info!("memtime: made {} KiB, {} for {tag}:{line}", size >> 10, if local { "card" } else { "host" });
+    }
 }
 
 /// MoltenVK hands Metal every buffer with a device address on each dispatch that uses device
@@ -1994,13 +2021,17 @@ impl FreeTracked for ash::Device {
                 PENDING_FREES.lock().push(vk::Handle::as_raw(mem));
                 return;
             }
+            let t0 = std::time::Instant::now();
             unsafe { self.free_memory(mem, cb) };
+            mem_time("free", 0, t0);
             drop(g);
             drain_pending_frees();
             return;
         }
         #[allow(unreachable_code)]
+        let t0 = std::time::Instant::now();
         unsafe { self.free_memory(mem, cb) };
+        mem_time("free", 0, t0);
     }
 }
 
@@ -2840,7 +2871,7 @@ impl Ctx {
         let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
         let ai = if addressed && self.device_addresses { ai.push_next(&mut fl) } else { ai };
         let t0 = std::time::Instant::now();
-        let r = unsafe { self.device.allocate_memory(&ai, None) };
+        let r = unsafe { timed_alloc(&self.device, &ai) };
         note_alloc("system memory for want of video memory", size, t0);
         match r {
             Ok(m) => {
@@ -2869,7 +2900,7 @@ impl Ctx {
         }
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         let t0 = std::time::Instant::now();
-        let r = unsafe { self.device.allocate_memory(&ai, None) }.map_err(|e| {
+        let r = unsafe { timed_alloc(&self.device, &ai) }.map_err(|e| {
             self.note_alloc_fail(ty, req.size);
             format!("vkAllocateMemory({}): {e}", req.size)
         });
@@ -2894,7 +2925,7 @@ impl Ctx {
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl);
         let t0 = std::time::Instant::now();
-        let r = unsafe { self.device.allocate_memory(&ai, None) }.map_err(|e| {
+        let r = unsafe { timed_alloc(&self.device, &ai) }.map_err(|e| {
             self.note_alloc_fail(ty, req.size);
             format!("vkAllocateMemory({}): {e}", req.size)
         });
@@ -2942,7 +2973,7 @@ impl Ctx {
             }
             let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl);
-            let mem = match self.device.allocate_memory(&ai, None) {
+            let mem = match timed_alloc(&self.device, &ai) {
                 Ok(m) => m,
                 Err(e) => {
                     self.note_alloc_fail(ty, req.size);
@@ -3037,7 +3068,7 @@ impl Ctx {
             let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut imp);
             let ai = if self.device_addresses { ai.push_next(&mut fl) } else { ai };
-            let mem = match self.device.allocate_memory(&ai, None) {
+            let mem = match timed_alloc(&self.device, &ai) {
                 Ok(m) => m,
                 Err(e) => {
                     self.device.destroy_buffer(buf, None);
@@ -3141,7 +3172,7 @@ impl Ctx {
                 ai = ai.push_next(&mut fl);
             }
             let t0 = std::time::Instant::now();
-            let mem = match self.device.allocate_memory(&ai, None) {
+            let mem = match timed_alloc(&self.device, &ai) {
                 Ok(m) => m,
                 Err(e) => {
                     self.device.destroy_buffer(buf, None);
