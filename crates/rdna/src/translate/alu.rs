@@ -2060,8 +2060,10 @@ fn fma(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
 /// Of halves it is AMD's own instruction, of f32 a pair ([`trinary`]); neither serves for both.
 /// As pairs, the halves' medians made a UE5 title's walls brighten by 5% for single frames, always
 /// at the same step of its 16-frame cycle (2026-12-17: in every race, and in none with the
-/// instruction; testing the NaNs on bits changed nothing, which operands differ is not known). The
-/// f32 instruction turns the same title's races black once denormals are left to it.
+/// instruction). The f32 instruction turns the same title's races black once denormals are left to
+/// it. Alone in a program both forms give the console's result for every triple of NaN, zeros,
+/// infinities, denormals and ordinary values (RX 9070 XT, RADV 26.3.2): what differs is what the
+/// driver makes of them among a program's other instructions.
 fn native_med3(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
     let bt = tr.t.bool_;
     let mid = if ty == tr.t.f32 {
