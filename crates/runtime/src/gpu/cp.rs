@@ -1173,13 +1173,16 @@ fn trace_cs_list() -> &'static [u64] {
 
 /// The title's timestamp at `a` written now by the CPU (its page never
 /// held by front end 4; the store is a CPU write front end 2's takes find).
-fn cpu_timestamp(a: u64) {
+/// Returns the value written; `Exec::title_stamp` has it replaced by the GPU's time.
+fn cpu_timestamp(a: u64) -> Option<u64> {
     if !valid(a, 8) {
-        return;
+        return None;
     }
     super::fe2::c4_cp_target(a, 8);
-    unsafe { wr64(a, gpu_clock()) };
+    let t = gpu_clock();
+    unsafe { wr64(a, t) };
     TS_CPU.fetch_add(1, Ordering::Relaxed);
+    Some(t)
 }
 
 /// The title's timestamps written (`cpu_timestamp`, COPY_DATA from a clock).
@@ -3118,7 +3121,10 @@ impl Cp {
         if opc == op::RELEASE_MEM && !self.compute && self.main_gfx {
             let c = p(1);
             if (c >> 29) & 7 == 3 && matches!((c >> 24) & 7, 0 | 3) {
-                cpu_timestamp(addr64(p(2) & !3, p(3)));
+                let a = addr64(p(2) & !3, p(3));
+                if let (Some(t), Some(e)) = (cpu_timestamp(a), self.exec.as_ref()) {
+                    e.title_stamp(a, t, true);
+                }
             }
         }
         if matches!(opc, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) && !self.compute && self.main_gfx {
@@ -7925,6 +7931,9 @@ impl Cp {
                         super::smalltrack::cp_write(dst_a, n, false);
                     }
                     TS_CPU.fetch_add(1, Ordering::Relaxed);
+                    if let Some(e) = self.exec.as_ref() {
+                        e.title_stamp(dst_a, value, wide);
+                    }
                     return;
                 }
                 if src == 3 && self.gds_to_memory(dst_a, src_v, if wide { 8 } else { 4 }, false) {
@@ -8229,7 +8238,9 @@ impl Cp {
         // swamp x1.037, the vista x1.026 against bottom-of-pipe queries stored
         // by a kernel; the title does not react to the values, 2026-11-04).
         if matches!(data_sel, 3 | 4) && (int_sel == 0 || int_sel == 3) {
-            cpu_timestamp(a);
+            if let (Some(t), Some(e)) = (cpu_timestamp(a), self.exec.as_ref()) {
+                e.title_stamp(a, t, true);
+            }
             self.fence_pending = false;
             return;
         }

@@ -12962,6 +12962,7 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
     let mut pre = [0u64; 2];
     let got_be = hal::query_ticks(bq, BQ_BATCH, &mut be, false) == Ok(true);
     let got_pre = hal::query_ticks(bq, BQ_PRE, &mut pre, false) == Ok(true);
+    super::titlestamps::batch_done(bq, seq, got_be.then_some(be), shaders.len() as u32);
     if got_be {
         let start = if got_pre && pre[0] != 0 && pre[0] < be[0] { pre[0] } else { be[0] };
         super::hitch::gpu_batch(queue, seq, start, be[1], shaders.len() as u32, batch_key(shaders), || {
@@ -13189,6 +13190,7 @@ pub fn shader_profile() -> String {
     s.push_str(&fill_by_lines(super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed))));
     s.push_str(&zero_fill_census_line());
     s.push_str(&flush_site_lines(super::FRAMES.load(Ordering::Relaxed).saturating_sub(MERGE_FROM.load(Ordering::Relaxed))));
+    s.push_str(&super::titlestamps::report());
     s.push_str(&batch_by_lines());
     s.push_str(&begin_stats_line());
     {
@@ -19818,6 +19820,22 @@ impl Exec {
     /// Whether GPU work is recorded or not yet completed.
     pub fn busy(&self) -> bool {
         self.recording || self.last_seq > done_seq()
+    }
+
+    /// The title's timestamp at `addr`, written as `first` when it was met: given the GPU's time
+    /// once the work before it completed (`titlestamps`).
+    pub fn title_stamp(&self, addr: u64, first: u64, wide: bool) {
+        use super::titlestamps as ts;
+        if !ts::on() {
+            return;
+        }
+        let s = ts::Stamp { addr, first, wide, after: self.batch_shaders.len() as u32 };
+        let bq = self.slots.get(self.cur).map_or_else(Default::default, |s| s.bq);
+        if self.recording && bq != hal::QueryPool::default() {
+            ts::in_batch(bq, s);
+        } else if self.last_seq > done_seq() {
+            ts::after_batch(self.last_seq, s);
+        }
     }
 
     /// GetLodStats with statistics measured by the GPU (`tune lod_stats 3`):

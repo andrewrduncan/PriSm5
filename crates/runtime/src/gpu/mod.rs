@@ -2321,6 +2321,7 @@ pub mod resident;
 #[cfg(gpu_vulkan)]
 pub mod slab;
 pub mod timeline;
+pub mod titlestamps;
 pub mod replay;
 pub mod threadcpu;
 
