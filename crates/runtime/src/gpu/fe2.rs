@@ -1565,6 +1565,8 @@ pub fn adopt_armed(page: u64) {
     }
     let Some(c) = chunk(page, false) else { return };
     let i = idx(page);
+    // (Taken as it was armed: trusted at once, `guarded`.)
+    c.varmed[i / 64].fetch_or(1u64 << (i % 64), Ordering::AcqRel);
     c.armed[i / 64].fetch_or(1u64 << (i % 64), Ordering::AcqRel);
     c.vgen.fetch_add(1, Ordering::AcqRel);
     STATS[S_ADOPTED].fetch_add(1, Ordering::Relaxed);
@@ -1579,6 +1581,48 @@ pub fn note_unscatterable() {
     STATS[S_UNSCATTERABLE].fetch_add(1, Ordering::Relaxed);
 }
 
+/// `DS_ARM_TAKEN=0`: armed pages are trusted before the take that follows their arming, as before
+/// 2026-12-17.
+fn arm_taken() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_ARM_TAKEN").ok().as_deref() != Some("0"))
+}
+
+/// Those of the pages `of` of word `w` (at `wa`) whose next CPU write faults, and whose writes
+/// before that were looked for: armed (our bit and the host's) and taken since
+/// (`Chunk::varmed`). Between a page's arming and the take after it, a write from before the
+/// arming is not found yet, and a check that trusted the page gave its caller the old contents,
+/// once: a one-frame flicker, the likelier the more pages are armed.
+#[inline]
+fn guarded(c: &Chunk, w: usize, wa: u64, of: u64) -> u64 {
+    guarded_as(c, w, of, arm_taken(), || crate::hosted::armed_word(wa))
+}
+
+#[inline]
+fn guarded_as(c: &Chunk, w: usize, of: u64, taken: bool, host: impl FnOnce() -> u64) -> u64 {
+    // (Our bit before `varmed`: `arm_part` clears that one first.)
+    let mut set = c.armed[w].load(Ordering::Acquire) & of;
+    if set != 0 && taken {
+        set &= c.varmed[w].load(Ordering::Acquire);
+    }
+    if set != 0 { set & host() } else { 0 }
+}
+
+#[cfg(test)]
+#[test]
+fn armed_pages_are_trusted_once_taken() {
+    let c = make_chunk(Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut()))));
+    let trusted = |host: u64| guarded_as(c, 1, u64::MAX, true, || host);
+    // As `arm_part` leaves pages 0 to 3: armed, the writes from before that not looked for yet.
+    c.armed[1].store(0xF, Ordering::Release);
+    assert_eq!(trusted(0xF), 0);
+    assert_eq!(guarded_as(c, 1, u64::MAX, false, || 0xF), 0xF);
+    // The take after it covered pages 0 to 2; page 1 was written (faulted) since.
+    c.varmed[1].store(0x7, Ordering::Release);
+    assert_eq!(trusted(0xD), 0x5);
+    assert_eq!(guarded_as(c, 1, 0x4, true, || 0xD), 0x4);
+}
+
 /// Pages of [a, e) (one word) that need no check for requirement `want`:
 /// valid, and armed (the host's bit still set) or found clean at or after
 /// epoch `want`.
@@ -1590,8 +1634,7 @@ fn word_ok(c: &Chunk, a: u64, e: u64, want: u32) -> u64 {
     if v == 0 {
         return 0;
     }
-    let ours = c.armed[w].load(Ordering::Acquire) & v;
-    let armed = if ours != 0 { ours & crate::hosted::armed_word(a & !(64 * PAGE - 1)) } else { 0 };
+    let armed = guarded(c, w, a & !(64 * PAGE - 1), v);
     let rest = v & !armed;
     if rest == 0 {
         return armed;
@@ -2030,7 +2073,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
             }
             let need = word_mask(a, e) & !word_ok(c, a, e, want);
             if all_armed && need == 0 {
-                let armed = c.armed[w].load(Ordering::Acquire) & crate::hosted::armed_word(a & !(64 * PAGE - 1));
+                let armed = guarded(c, w, a & !(64 * PAGE - 1), u64::MAX);
                 all_armed = armed & word_mask(a, e) == word_mask(a, e);
             }
             if let Some(wh) = whole.as_mut() {
@@ -2038,7 +2081,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
                     wh.3 = false;
                 } else if wh.4 {
                     // Every page of the word armed (the host's bit set)?
-                    let armed = c.armed[w].load(Ordering::Acquire) & crate::hosted::armed_word(a & !(64 * PAGE - 1));
+                    let armed = guarded(c, w, a & !(64 * PAGE - 1), u64::MAX);
                     wh.4 = armed == u64::MAX;
                 }
             }
@@ -2677,7 +2720,10 @@ fn hole_check(written: &[u64]) {
             let w = idx(wa) / 64;
             let live = now & c.armed[w].load(Ordering::Acquire) & crate::hosted::armed_word(wa);
             if live != 0 {
-                c.varmed[w].fetch_or(live, Ordering::AcqRel);
+                if c.varmed[w].fetch_or(live, Ordering::AcqRel) & live != live {
+                    // (Trusted from now on: `guarded`.)
+                    c.vgen.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
     });
@@ -3081,8 +3127,7 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
         if v | ours == 0 {
             return (0, 0);
         }
-        let set = c.armed[w].load(Ordering::Acquire) & v;
-        let armed = if set != 0 { set & crate::hosted::armed_word(base + w as u64 * 64 * PAGE) } else { 0 };
+        let armed = guarded(c, w, base + w as u64 * 64 * PAGE, v);
         if known(base + w as u64 * 64 * PAGE) {
             return (v | ours, v & !armed);
         }
@@ -3222,7 +3267,7 @@ pub fn range_armed(a: u64, n: u64) -> bool {
         let e = word_end(x, hi);
         let Some(c) = chunk(x, false) else { return false };
         let m = word_mask(x, e);
-        let armed = c.armed[idx(x) / 64].load(Ordering::Acquire) & crate::hosted::armed_word(x & !(64 * PAGE - 1));
+        let armed = guarded(c, idx(x) / 64, x & !(64 * PAGE - 1), m);
         if armed & m != m {
             return false;
         }
