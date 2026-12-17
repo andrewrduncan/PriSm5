@@ -1572,6 +1572,8 @@ pub(crate) struct T<'a> {
     pub page_runs: HashMap<u32, mem::Member>,
     pub page_spans: HashMap<u32, mem::Span>,
     bitcasts: HashMap<Word, Word>,
+    /// SPV_AMD_shader_trinary_minmax's import, made at its first use.
+    trinary: Option<Word>,
     /// SPV_KHR_fma is declared (`alu::fma`).
     strict_fma: bool,
     vcache_block: Option<(usize, usize)>,
@@ -2066,6 +2068,16 @@ impl<'a> T<'a> {
     }
     pub fn to_i(&mut self, v: Word) -> R<Word> {
         e(self.b.bitcast(self.t.i32, None, v))
+    }
+    /// SPV_AMD_shader_trinary_minmax's instructions (`alu::native_med3`).
+    pub fn trinary_set(&mut self) -> Word {
+        if let Some(x) = self.trinary {
+            return x;
+        }
+        self.b.extension("SPV_AMD_shader_trinary_minmax");
+        let x = self.b.ext_inst_import("SPV_AMD_shader_trinary_minmax");
+        self.trinary = Some(x);
+        x
     }
     pub fn glsl1(&mut self, ty: Word, op: spirv::GlslStd450Op, a: Word) -> R<Word> {
         e(self.b.ext_inst(ty, None, self.glsl, op as u32, [Operand::IdRef(a)]))
@@ -4155,6 +4167,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         page_runs: HashMap::default(),
         page_spans: HashMap::default(),
         bitcasts: HashMap::default(),
+        trinary: None,
         strict_fma: false,
         vcache_block: None,
         sg_lane_var: None,

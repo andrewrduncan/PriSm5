@@ -1997,7 +1997,7 @@ static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// [`NATIVE_PARTS`] by default; `DS_TR_NATIVE_FLOAT` names other parts ([`Native`]'s bits; 0: none).
 /// Until 2026-12-17 only min, max and the f16 parts were on: the medians left a UE5 title's races
 /// black. Every one of these instructions needs its `NoContraction` (the end of the translation)
-/// and none may be AMD's trinary extension's (`trinary`).
+/// and only the medians of halves may be AMD's trinary extension's (`trinary`, `native_med3`).
 pub fn set_native_float(on: bool) {
     let parts = std::env::var("DS_TR_NATIVE_FLOAT").ok().and_then(|v| v.parse().ok()).unwrap_or(NATIVE_PARTS);
     NATIVE_FLOAT.store(if on { parts } else { 0 }, std::sync::atomic::Ordering::Relaxed);
@@ -2056,9 +2056,21 @@ fn fma(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
 
 /// Median of three of `ty` where float instructions are native: with a NaN among them the
 /// smallest of the others, as [`fmed3`] (RDNA4's own gives another operand there).
+///
+/// Of halves it is AMD's own instruction, of f32 a pair ([`trinary`]); neither serves for both.
+/// As pairs, the halves' medians made a UE5 title's walls brighten by 5% for single frames, always
+/// at the same step of its 16-frame cycle (2026-12-17: in every race, and in none with the
+/// instruction; testing the NaNs on bits changed nothing, which operands differ is not known). The
+/// f32 instruction turns the same title's races black once denormals are left to it.
 fn native_med3(tr: &mut T, ty: Word, a: Word, b: Word, c: Word) -> R<Word> {
     let bt = tr.t.bool_;
-    let mid = trinary(tr, ty, Trinary::Mid, a, b, c)?;
+    let mid = if ty == tr.t.f32 {
+        trinary(tr, ty, Trinary::Mid, a, b, c)?
+    } else {
+        const FMID3_AMD: u32 = 7;
+        let set = tr.trinary_set();
+        e(tr.b.ext_inst(ty, None, set, FMID3_AMD, [a, b, c].map(rspirv::dr::Operand::IdRef)))?
+    };
     let least = trinary(tr, ty, Trinary::Min, a, b, c)?;
     let mut ordered = e(tr.b.f_ord_equal(bt, None, a, a))?;
     for x in [b, c] {
