@@ -1331,6 +1331,23 @@ fn upload_scan_cap() -> u64 {
     *CAP.get_or_init(|| std::env::var("DS_NAN_UPLOAD_SCAN_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(32) << 20)
 }
 
+/// Diagnosis (`DS_POISON_FIRST=<value>`, `nan` or a number; `DS_POISON_FROM=<flip>`, default 0;
+/// `DS_POISON_ONLY=<width>x<height>`): float images made for the GPU to write start out full of
+/// `value` instead of what guest memory held, so a title that reads one before writing it shows it
+/// in every run and not by what happened to lie there.
+fn poison_first(key: &ImageKey) -> Option<f32> {
+    static SET: std::sync::OnceLock<Option<(f32, u64, Option<(u32, u32)>)>> = std::sync::OnceLock::new();
+    let (value, from, only) = (*SET.get_or_init(|| {
+        let var = |n: &str| std::env::var(n).ok();
+        let value = var("DS_POISON_FIRST")?.trim().to_ascii_lowercase().parse::<f32>().ok()?;
+        let only = var("DS_POISON_ONLY").and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?))));
+        Some((value, var("DS_POISON_FROM").and_then(|v| v.trim().parse().ok()).unwrap_or(0), only))
+    }))?;
+    let float = format!("{:?}", key.format).contains("FLOAT") && !is_compressed(key.format) && !is_depth(key.format);
+    let asked = float && super::FRAMES.load(std::sync::atomic::Ordering::Relaxed) >= from && only.is_none_or(|o| o == (key.width, key.height));
+    asked.then_some(value)
+}
+
 fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)> {
     static REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if REPORTS.load(std::sync::atomic::Ordering::Relaxed) >= 64 || is_compressed(key.format) {
@@ -8897,7 +8914,8 @@ impl Images {
         // from now on, its write tracking armed before its bytes are read;
         // threads binding it meanwhile wait for its copy before their work
         // can be submitted, and its hashes are stored with the copy.
-        let deferred = REFRESH_DEFER.with(|d| d.get()) && reupload_on_cpu(&key, t);
+        let poison = if storage { poison_first(&key) } else { None };
+        let deferred = poison.is_none() && REFRESH_DEFER.with(|d| d.get()) && reupload_on_cpu(&key, t);
         let size = deferred.then(|| elem_log2(t.format).and_then(|el| tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)))).flatten().map(|lay| lay.size(key.layers));
         if let Some(region) = size.and_then(|n| super::track::watch(t.base, n)) {
             let n = size.unwrap_or(0);
@@ -8925,6 +8943,17 @@ impl Images {
                 None
             }
         };
+        if let Some(v) = poison {
+            crate::info!("images: {:#x} {}x{}x{}{} {:?} starts full of {v} at flip {frame} (DS_POISON_FIRST)", key.base, key.width, key.height, key.layers, if key.ty3d { " 3D" } else { "" }, key.format);
+            self.one_shot(|cmd| {
+                let range = hal::Subresources { aspects: aspects(key.format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: 0, layers: hal::Subresources::REMAINING };
+                let before = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+                hal::Cmd::raw(cmd).clear_color_image(image, hal::Layout::General, hal::ClearColor::Float([v; 4]), &[range]);
+                let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            });
+        }
         let _ = frame;
         // CPU writes to the source re-upload it (write tracking).
         let ts = timed();

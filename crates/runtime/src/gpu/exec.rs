@@ -5872,7 +5872,12 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     // Guest page table updates queued before this batch, ahead of it (after
     // the compute family's queue's batches, which read the old entries),
     // and texture uploads recorded batched (`tune upload_batch`).
-    super::pagetable::submit_pending(XQ_SUBMITTED.load(Ordering::Acquire))?;
+    let table = if on_c {
+        super::pagetable::submit_pending(XQ_SUBMITTED.load(Ordering::Acquire))?;
+        None
+    } else {
+        super::pagetable::pending_for(seq, XQ_SUBMITTED.load(Ordering::Acquire))?
+    };
     super::images::flush_uploads();
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let tl = hal::timelines();
@@ -5921,17 +5926,10 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
             waits.push((cq, xwait, all));
         }
     }
-    let both;
-    let cmds: &[hal::CmdBuffer] = match pre {
-        Some(p) => {
-            both = [p, cmd];
-            &both
-        }
-        None => std::slice::from_ref(&cmd),
-    };
+    let cmds: Vec<hal::CmdBuffer> = table.into_iter().chain(pre).chain([cmd]).collect();
     // On the main queue every batch signals the batch timeline with its
     // sequence (the completion thread waits for that value).
-    hal::submit(hal::Queue::Main, cmds, &waits, &[(tl.batches, seq)], None)?;
+    hal::submit(hal::Queue::Main, &cmds, &waits, &[(tl.batches, seq)], None)?;
     Ok(())
 }
 
@@ -6287,15 +6285,18 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             // run's pure parts cut: `seamless_replay`.)
             let lists: Vec<super::defer::Lists> = (i..j).map(|k| specs[k].1.lists.take().expect("lists")).collect();
             let group_pre: Option<Option<hal::CmdBuffer>> = Some(seamless_replay(lists, first_cmd));
-            if let Err(e) = super::pagetable::submit_pending(XQ_SUBMITTED.load(Ordering::Acquire)) {
-                fail(e, &specs[i].1.name);
-                return;
-            }
+            let table = match super::pagetable::pending_for(specs[j - 1].0, XQ_SUBMITTED.load(Ordering::Acquire)) {
+                Ok(t) => t,
+                Err(e) => {
+                    fail(e, &specs[i].1.name);
+                    return;
+                }
+            };
             super::images::flush_uploads();
             let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
             let cmds: Vec<hal::CmdBuffer> = match group_pre {
-                Some(p) => p.into_iter().chain([first_cmd]).collect(),
-                None => specs[i].1.pre.into_iter().chain([first_cmd]).collect(),
+                Some(p) => table.into_iter().chain(p).chain([first_cmd]).collect(),
+                None => table.into_iter().chain(specs[i].1.pre).chain([first_cmd]).collect(),
             };
             let wait = specs[i..j].iter().map(|(_, s)| s.wait).max().unwrap_or(0);
             let xwait = specs[i..j].iter().map(|(_, s)| s.xwait).max().unwrap_or(0);
@@ -6317,14 +6318,20 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 replay_main(l, has_pre);
             }
         }
-        if let Err(e) = super::pagetable::submit_pending(XQ_SUBMITTED.load(Ordering::Acquire)) {
-            fail(e, &specs[i].1.name);
-            return;
-        }
+        let table = match super::pagetable::pending_for(specs[j - 1].0, XQ_SUBMITTED.load(Ordering::Acquire)) {
+            Ok(t) => t,
+            Err(e) => {
+                fail(e, &specs[i].1.name);
+                return;
+            }
+        };
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
         super::images::flush_uploads();
-        let cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
+        let mut cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
+        if let Some(t) = table {
+            cmds[0].insert(0, t);
+        }
         let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
         // (One submission for the group when no later batch of it waits for work not done yet,
         // as fusion requires: its command buffers in order, the group's waits on the first, the
@@ -8563,7 +8570,7 @@ static RELEASED_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 /// driver's own reset included), on 10 s without a completion on either
 /// queue, or after WAIT_CAP_S in all.
 /// The main queue's completed batch sequence now.
-fn batch_value() -> u64 {
+pub(super) fn batch_value() -> u64 {
     hal::timeline_value(hal::timelines().batches)
 }
 

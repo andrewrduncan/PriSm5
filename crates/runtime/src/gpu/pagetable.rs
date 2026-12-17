@@ -183,11 +183,18 @@ fn push_outside(guest: u64, len: u64, dev: u64) -> u64 {
     pages
 }
 
-/// Update submissions still running: (command buffer, fence, staging
-/// buffer, its memory), freed once their fence signalled.
+/// What tells that an update has run: the fence of its own submission, or the main queue's batch
+/// it went with.
+enum Landed {
+    Fence(hal::Fence),
+    Batch(u64),
+}
+
+/// Updates still running: (command buffer, when it has run, staging
+/// buffer, its memory), freed then.
 struct Flight {
     cmd: hal::CmdBuffer,
-    fence: hal::Fence,
+    landed: Landed,
     staging: hal::Buffer,
     mem: hal::Memory,
 }
@@ -489,21 +496,56 @@ static BY_THREAD: Mutex<std::collections::BTreeMap<String, (u64, u64)>> = Mutex:
 /// `point_at_mirror`: calls, runs and pages changed, microseconds; takes of its
 /// checks (`fe2::mirror_pages`), pages taken, microseconds.
 static MIRROR_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// `DS_PT_RIDE=0`: every update is a submission of its own.
+fn ride() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PT_RIDE").ok().as_deref() != Some("0"))
+}
+
+/// The queued updates as a command buffer to go first in the main queue's batch `seq` (the
+/// submission that signals it); None: none queued, or they went to the queue by themselves
+/// (`submit_pending`). On their own they were 11 submissions a frame in Galactic Racer, 0.45 ms of
+/// the submitting thread, each one cutting the batches around it apart (2026-12-17).
+pub(super) fn pending_for(seq: u64, cwait: u64) -> Result<Option<hal::CmdBuffer>, String> {
+    // (With a compute queue the update waits for that queue's work, the batch need not.)
+    if !ride() || hal::timelines().compute.is_some() {
+        return submit_pending(cwait).map(|_| None);
+    }
+    let _trace = super::timeline::section("record pagetable");
+    let mut u = UPDATER.lock();
+    let Some((cmd, staging, mem)) = record_pending(&mut u)? else { return Ok(None) };
+    u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Batch(seq), staging, mem });
+    Ok(Some(cmd))
+}
+
 /// Copies the queued updates into the table on the main queue, before the
 /// batch about to be submitted (called in sequence order, `submit_batch`),
 /// after batch `cwait` of the compute family's queue (ordered async
 /// compute: its shaders read the old entries; 0: none).
 pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
     let _trace = super::timeline::section("submit pagetable");
+    let mut u = UPDATER.lock();
+    let Some((cmd, staging, mem)) = record_pending(&mut u)? else { return Ok(()) };
+    let fence = hal::create_fence(false).map_err(|e| format!("page table fence: {e}"))?;
+    match hal::timelines().compute {
+        Some(t) if cwait > hal::timeline_value(t) => hal::submit(hal::Queue::Main, &[cmd], &[(t, cwait, hal::Wait::All)], &[], Some(fence))?,
+        _ => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence))?,
+    }
+    u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Fence(fence), staging, mem });
+    Ok(())
+}
+
+/// The queued updates recorded: the command buffer, the buffer it copies from and its memory
+/// (None: none queued). Frees the earlier ones that have run.
+fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal::Buffer, hal::Memory)>, String> {
     if !made() {
-        return Ok(());
+        return Ok(None);
     }
     let runs = std::mem::take(&mut *PENDING.lock());
     if runs.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let t = table().ok_or("no page table")?;
-    let mut u = UPDATER.lock();
     let up = match u.as_mut() {
         Some(x) => x,
         None => {
@@ -512,14 +554,18 @@ pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
         }
     };
     // Earlier updates that completed: freed.
+    let batches = super::exec::batch_value();
     up.flights.retain(|f| {
-        let done = hal::fence_status(f.fence).unwrap_or(false);
+        let done = match f.landed {
+            Landed::Fence(fence) => hal::fence_status(fence).unwrap_or(false),
+            Landed::Batch(seq) => batches >= seq,
+        };
         if done {
-            {
-                hal::destroy_fence(f.fence);
-                hal::free_cmds(up.pool, &[f.cmd]);
-                hal::free_buffer(f.staging, f.mem);
+            if let Landed::Fence(fence) = f.landed {
+                hal::destroy_fence(fence);
             }
+            hal::free_cmds(up.pool, &[f.cmd]);
+            hal::free_buffer(f.staging, f.mem);
         }
         !done
     });
@@ -550,7 +596,6 @@ pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
         }
     }
     let cmd = hal::allocate_cmds(up.pool, 1).map_err(|e| format!("page table command buffer: {e}"))?[0];
-    let fence = hal::create_fence(false).map_err(|e| format!("page table fence: {e}"))?;
     {
         hal::begin(cmd, true).ok();
         // Later runs of the same pages win: copies in order, each behind
@@ -577,14 +622,9 @@ pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
         hal::end(cmd).ok();
     }
-    match hal::timelines().compute {
-        Some(t) if cwait > hal::timeline_value(t) => hal::submit(hal::Queue::Main, &[cmd], &[(t, cwait, hal::Wait::All)], &[], Some(fence))?,
-        _ => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence))?,
-    }
-    up.flights.push(Flight { cmd, fence, staging, mem });
     STATS[2].fetch_add(1, Ordering::Relaxed);
     STATS[3].fetch_add(bytes, Ordering::Relaxed);
-    Ok(())
+    Ok(Some((cmd, staging, mem)))
 }
 
 /// Reads through unmapped pages the shaders counted, and the last one's
