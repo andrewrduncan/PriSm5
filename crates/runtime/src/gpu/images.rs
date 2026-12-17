@@ -2436,6 +2436,33 @@ impl<K: Copy + PartialEq> SpanIndex<K> {
 }
 
 #[cfg(test)]
+mod meta_now_tests {
+    use super::*;
+
+    fn key(base: u64) -> ImageKey {
+        ImageKey { base, width: 64, height: 64, layers: 1, levels: 1, format: hal::Format::R8G8B8A8_UNORM, ty3d: false, cube: false }
+    }
+
+    #[test]
+    fn images_are_found_by_the_metadata_they_have_now() {
+        let mut m = MetaNow::default();
+        m.insert(key(1), (0x1000, 1));
+        m.insert(key(2), (0x1000, 1));
+        m.insert(key(3), (0, 1));
+        assert_eq!(m.at(0x1000), [key(1), key(2)]);
+        assert!(m.at(0).is_empty() && m.contains_key(&key(3)));
+        // Bound again: the frame alone, then another address.
+        m.insert(key(1), (0x1000, 2));
+        assert_eq!((m.at(0x1000).len(), m.get(&key(1))), (2, Some(&(0x1000, 2))));
+        m.insert(key(1), (0x2000, 3));
+        assert_eq!((m.at(0x1000), m.at(0x2000)), (&[key(2)][..], &[key(1)][..]));
+        assert_eq!(m.remove(&key(2)), Some((0x1000, 1)));
+        assert_eq!(m.remove(&key(2)), None);
+        assert!(m.at(0x1000).is_empty());
+    }
+}
+
+#[cfg(test)]
 mod span_index_tests {
     use super::SpanIndex;
 
@@ -3898,7 +3925,7 @@ pub struct Images {
     meta_of: std::collections::BTreeMap<u64, (ImageKey, [u32; 2])>,
     /// Each surface's metadata address at its last bind as a target (0: none) and that
     /// frame (`metamap`).
-    meta_now: HashMap<ImageKey, (u64, u64)>,
+    meta_now: MetaNow,
     /// The writes `note_writes` last applied, with LOOKUP_GEN and note_gen
     /// then: the per-item culls report the same two ranges thousands of
     /// times per frame, and noting them again changes nothing until a
@@ -5468,6 +5495,58 @@ fn remap_sender() -> &'static std::sync::mpsc::Sender<RefreshJob> {
     })
 }
 
+/// Each image's fast-clear metadata as last bound (its address, 0 for none, and the frame), and
+/// the images by that address: a write reaching one block asks for the few that share it, hundreds
+/// of times a frame.
+#[derive(Default)]
+struct MetaNow {
+    of: HashMap<ImageKey, (u64, u64)>,
+    by: HashMap<u64, Vec<ImageKey>>,
+}
+
+impl MetaNow {
+    fn get(&self, k: &ImageKey) -> Option<&(u64, u64)> {
+        self.of.get(k)
+    }
+
+    fn contains_key(&self, k: &ImageKey) -> bool {
+        self.of.contains_key(k)
+    }
+
+    fn insert(&mut self, k: ImageKey, (meta, frame): (u64, u64)) {
+        let old = self.of.insert(k, (meta, frame));
+        if old.map(|o| o.0) != Some(meta) {
+            if let Some((m, _)) = old {
+                self.drop_at(m, &k);
+            }
+            // (Images without any are asked for by no write.)
+            if meta != 0 {
+                self.by.entry(meta).or_default().push(k);
+            }
+        }
+    }
+
+    fn remove(&mut self, k: &ImageKey) -> Option<(u64, u64)> {
+        let old = self.of.remove(k)?;
+        self.drop_at(old.0, k);
+        Some(old)
+    }
+
+    fn drop_at(&mut self, meta: u64, k: &ImageKey) {
+        if let Some(v) = self.by.get_mut(&meta) {
+            v.retain(|x| x != k);
+            if v.is_empty() {
+                self.by.remove(&meta);
+            }
+        }
+    }
+
+    /// The images whose metadata is at `meta`.
+    fn at(&self, meta: u64) -> &[ImageKey] {
+        self.by.get(&meta).map_or(&[], |v| v)
+    }
+}
+
 impl Images {
     fn queue_background(&mut self, job: RefreshJob, tx: &std::sync::mpsc::Sender<RefreshJob>) -> Result<(), String> {
         use std::sync::atomic::Ordering::Relaxed;
@@ -5893,7 +5972,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -8245,12 +8324,9 @@ impl Images {
         if !out.is_empty() {
             let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
             let mut more = Vec::new();
-            for (&k2, &(m2, _)) in self.meta_now.iter() {
-                if m2 == 0 || out.iter().any(|o| o.1 == k2) {
-                    continue;
-                }
-                let Some(holder) = out.iter().find(|o| o.0 == m2) else { continue };
-                if holder.1.format != k2.format {
+            // (`out` holds each address once.)
+            for (m2, holder, k2) in out.iter().filter(|o| o.0 != 0).flat_map(|o| self.meta_now.at(o.0).iter().map(|&k2| (o.0, o.1, k2))) {
+                if holder.format != k2.format || out.iter().any(|o| o.1 == k2) {
                     continue;
                 }
                 let Some(img) = self.map.get(&k2) else { continue };
