@@ -37,6 +37,31 @@ pub static ON: AtomicBool = AtomicBool::new(false);
 /// The flip count of the frame being presented (`videoout`'s, set before each present): each
 /// recorded frame's goes to `<run dir>/frames-flip.bin` (u64 per frame, in frames-luma.bin's order).
 pub static SHOWN_FLIP: AtomicU64 = AtomicU64::new(0);
+/// The widest 16:9 viewport of a depth-tested draw since the last frame presented: the size a title
+/// with dynamic resolution draws its scene at (its targets keep the largest size, so they do not
+/// tell). Each recorded frame's goes to `<run dir>/frames-scene.bin` (u64 per frame).
+static SCENE_WIDTH: AtomicU64 = AtomicU64::new(0);
+
+/// A depth-tested draw's viewport (`SCENE_WIDTH`).
+#[inline]
+pub fn note_viewport(w: f32, h: f32) {
+    if ON.load(Relaxed) && is_scene(w, h) {
+        SCENE_WIDTH.fetch_max(w as u64, Relaxed);
+    }
+}
+
+/// Whether a viewport has a picture's shape (not a shadow map's or a probe's).
+fn is_scene(w: f32, h: f32) -> bool {
+    let h = h.abs();
+    w >= 640.0 && h > 0.0 && (w / h - 16.0 / 9.0).abs() < 0.02
+}
+
+#[test]
+fn only_picture_shaped_viewports_tell_the_scene_size() {
+    assert!(is_scene(1280.0, 720.0) && is_scene(2304.0, -1296.0) && is_scene(1534.0, 863.0));
+    assert!(!is_scene(2048.0, 2048.0) && !is_scene(320.0, 180.0) && !is_scene(1280.0, 0.0));
+}
+
 /// Large flashes' frames saved (`DS_FRAME_WATCH=2`).
 pub static SAVE: AtomicBool = AtomicBool::new(false);
 const RING: usize = 8;
@@ -238,6 +263,9 @@ pub struct Watch {
     /// budget) when each frame was presented (`<run dir>/frames-leftout.bin`, same order).
     pending_left: Vec<u64>,
     left_file: Option<std::fs::File>,
+    /// `SCENE_WIDTH` when each frame was presented.
+    pending_scene: Vec<u64>,
+    scene_file: Option<std::fs::File>,
     grids: VecDeque<(f64, [u8; CELLS])>,
     file: Option<std::fs::File>,
     logged: u32,
@@ -284,6 +312,7 @@ impl Watch {
             let flip_file = crate::run_dir().and_then(|d| std::fs::File::create(d.join("frames-flip.bin")).ok());
             let draws_file = crate::run_dir().and_then(|d| std::fs::File::create(d.join("frames-draws.bin")).ok());
             let left_file = crate::run_dir().and_then(|d| std::fs::File::create(d.join("frames-leftout.bin")).ok());
+            let scene_file = crate::run_dir().and_then(|d| std::fs::File::create(d.join("frames-scene.bin")).ok());
             let mut ring = Vec::new();
             let (mut pool, mut one_shot, mut ring_buf) = (None, None, None);
             if SAVE.load(Relaxed) {
@@ -303,7 +332,7 @@ impl Watch {
             }
             crate::info!("frame watch: on (each presented frame's 16x9 brightness grid; one-frame flashes logged; frames-luma.bin{})", if ring.is_empty() { "" } else { "; large flashes' frames saved" });
             let fine_wanted = std::env::var("DS_FRAME_WATCH_FINE").ok().as_deref() == Some("1");
-            Ok(Watch { fine: None, fine_wanted, fine_slots: vec![false; slots], image, memory, bufs, pending: vec![None; slots], pending_flip: vec![0; slots], flip_file, pending_draws: vec![0; slots], draws_file, pending_left: vec![0; slots], left_file, grids: VecDeque::new(), file, logged: 0, ring_t: vec![-1.0; ring.len()], ring, ring_next: 0, saved: 0, pool, one_shot, ring_buf })
+            Ok(Watch { fine: None, fine_wanted, fine_slots: vec![false; slots], image, memory, bufs, pending: vec![None; slots], pending_flip: vec![0; slots], flip_file, pending_draws: vec![0; slots], draws_file, pending_left: vec![0; slots], left_file, pending_scene: vec![0; slots], scene_file, grids: VecDeque::new(), file, logged: 0, ring_t: vec![-1.0; ring.len()], ring, ring_next: 0, saved: 0, pool, one_shot, ring_buf })
         }
     }
 
@@ -397,6 +426,7 @@ impl Watch {
         self.pending[slot] = Some(t);
         self.pending_flip[slot] = SHOWN_FLIP.load(Relaxed);
         self.pending_draws[slot] = crate::gpu::cp::DRAWS.load(Relaxed);
+        self.pending_scene[slot] = SCENE_WIDTH.swap(0, Relaxed);
         self.pending_left[slot] = crate::gpu::exec::draw::ASYNC_GFX_STATS[0].load(Relaxed) + crate::gpu::exec::draw::INLINE_STATS[2].load(Relaxed);
     }
 
@@ -481,6 +511,9 @@ impl Watch {
         }
         if let Some(f) = self.left_file.as_mut() {
             let _ = f.write_all(&self.pending_left[slot].to_le_bytes());
+        }
+        if let Some(f) = self.scene_file.as_mut() {
+            let _ = f.write_all(&self.pending_scene[slot].to_le_bytes());
         }
         self.grids.push_back((t, grid));
         if self.grids.len() > 3 {

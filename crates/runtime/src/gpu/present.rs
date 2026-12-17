@@ -104,6 +104,13 @@ pub fn shot_next() {
     super::present_metal::shot_next();
 }
 
+/// A depth-tested draw's viewport, for the frame watch's scene size.
+#[inline]
+pub fn note_viewport(_w: f32, _h: f32) {
+    #[cfg(gpu_vulkan)]
+    super::vk::framewatch::note_viewport(_w, _h);
+}
+
 /// The frame watch (`vk::framewatch`: the presented frames compared as they go; Vulkan only).
 pub fn watch(on: bool) {
     #[cfg(gpu_vulkan)]

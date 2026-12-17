@@ -4280,6 +4280,9 @@ impl Exec {
         let vte = reg(0x28818);
         let (xs, xo, ys, yo, zs, zo) = (f32r(reg(0x2843C)), f32r(reg(0x28440)), f32r(reg(0x28444)), f32r(reg(0x28448)), f32r(reg(0x2844C)), f32r(reg(0x28450)));
         let (vp, approx) = window_transform(&|r| reg(r), area);
+        if reg(0x28800) & 2 != 0 {
+            super::super::present::note_viewport(vp.width, vp.height);
+        }
         if let Some(m) = approx {
             self.report(m);
         }
