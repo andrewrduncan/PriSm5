@@ -100,6 +100,9 @@ pub struct ImageDesc {
     pub cube: bool,
     /// Viewable in other formats of the same texel size (colour formats).
     pub mutable_format: bool,
+    /// A block-compressed image whose blocks are also stored through views of their size, a texel a
+    /// block (`Images::placed`).
+    pub block_views: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

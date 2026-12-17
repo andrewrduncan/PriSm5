@@ -829,6 +829,9 @@ fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, 
     if d.cube {
         flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
     }
+    if d.block_views {
+        flags |= vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE;
+    }
     let (ty, extent, layers) = match d.dim {
         super::ImageDim::D3 => (vk::ImageType::TYPE_3D, vk::Extent3D { width: d.width, height: d.height, depth: d.depth_or_layers }, 1),
         super::ImageDim::D2 => (vk::ImageType::TYPE_2D, vk::Extent3D { width: d.width, height: d.height, depth: 1 }, d.depth_or_layers),

@@ -19829,14 +19829,17 @@ impl Exec {
         self.end_rendering_then_barrier();
         let cmd = self.cmd();
         for b in &copies {
-            if !b.mips.is_empty() {
+            if b.placed {
+                // (Stored there: the barriers here are all it needs.)
+                super::images::PLACED[2].fetch_add(1, Ordering::Relaxed);
+            } else if !b.mips.is_empty() {
                 let regions: Vec<hal::ImageCopy> = b
                     .mips
                     .iter()
                     .map(|&l| {
                         let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: l, base_array_layer: 0, layer_count: b.layers };
                         // Extent in texels of the (uncompressed) source.
-                        hal::ImageCopy { src_subresource: sub, src_offset: hal::Offset3D::default(), dst_subresource: sub, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: (b.width >> l).max(1), height: (b.height >> l).max(1), depth: 1 } }
+                        hal::ImageCopy { src_subresource: sub, src_offset: hal::Offset3D::default(), dst_subresource: sub, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: (b.width >> l).max(1) * b.scale, height: (b.height >> l).max(1) * b.scale, depth: 1 } }
                     })
                     .collect();
                 hal::Cmd::raw(cmd).copy_image(b.src, hal::Layout::General, b.dst, hal::Layout::General, &regions);
@@ -26309,7 +26312,10 @@ pub fn status() -> String {
             SHADOWS_SHARED[4].load(Ordering::Relaxed)
         )
         + &format!(
-            "    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
+            "    block views stored in their textures: {} made so, {} split again, {} uses with nothing to copy\n    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
+            super::images::PLACED[0].load(Ordering::Relaxed),
+            super::images::PLACED[1].load(Ordering::Relaxed),
+            super::images::PLACED[2].load(Ordering::Relaxed),
             BLOCK_COPIES.load(Ordering::Relaxed),
             BLOCK_TAIL_COPIES.load(Ordering::Relaxed),
             super::images::GPU_PARTS_KEPT[0].load(Ordering::Relaxed),

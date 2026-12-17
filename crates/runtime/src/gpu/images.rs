@@ -2329,7 +2329,57 @@ pub struct BlockCopy {
     /// there): the view and, per tail mip, (mip, x, y, width, height) in
     /// blocks (where the mip sits inside the tail block).
     pub tail: Option<(hal::Image, Vec<(u32, u32, u32, u32, u32)>)>,
+    /// The blocks were stored in the texture itself (`Images::placed`): nothing to copy, the stores
+    /// are waited for as the copy would have waited.
+    pub placed: bool,
+    /// Texels of `src` per block and side (4: it is block-compressed itself).
+    pub scale: u32,
+    from: Option<ImageKey>,
     seq: u64,
+}
+
+/// A block view whose blocks were copied into a texture of the same size (`Images::copied`): from
+/// its next store on it can be a view of that texture, once the copy is behind that store.
+struct Copied {
+    into: ImageKey,
+    image: hal::Image,
+    /// The view's write generation copied.
+    seq: u64,
+    /// The thread that records the copy: what it records later follows it.
+    thread: std::thread::ThreadId,
+    ticket: super::exec::QuietTicket,
+}
+
+/// Block views made views of their textures, split from them again ([0], [1]), and texture uses
+/// that needed no copy ([2]).
+pub static PLACED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `DS_BLOCK_VIEWS=0`: block views keep an image of their own, copied into the texture (before
+/// 2026-12-17).
+fn block_views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(gpu_vulkan) && std::env::var("DS_BLOCK_VIEWS").map_or(true, |v| v != "0"))
+}
+
+/// Whether a texture's image is made to take block stores itself: a block-compressed 2D pool of one
+/// level (streamed pages are stored into such; textures with levels keep the copies, whose levels
+/// and tails have views of their own).
+fn block_viewable(k: &ImageKey) -> bool {
+    block_views_on() && is_compressed(k.format) && !k.ty3d && !k.cube && k.levels == 1 && k.layers == 1 && k.width % 4 == 0 && k.height % 4 == 0 && k.width as u64 * k.height as u64 >= 1 << 22
+}
+
+#[test]
+fn only_single_level_pools_take_block_stores() {
+    let pool = ImageKey { width: 11440, height: 11440, layers: 1, levels: 1, format: hal::Format::BC3_UNORM_BLOCK, base: 0x1000, ty3d: false, cube: false };
+    if !block_views_on() {
+        return;
+    }
+    assert!(block_viewable(&pool));
+    assert!(!block_viewable(&ImageKey { levels: 5, ..pool }), "levels and tails have views of their own");
+    assert!(!block_viewable(&ImageKey { layers: 2, ..pool }));
+    assert!(!block_viewable(&ImageKey { width: 11442, ..pool }), "a partial block");
+    assert!(!block_viewable(&ImageKey { format: hal::Format::R32G32B32A32_UINT, ..pool }));
+    assert!(!block_viewable(&ImageKey { width: 512, height: 512, ..pool }));
 }
 
 /// UNORM equivalent of sRGB formats (storage views cannot be sRGB).
@@ -3979,6 +4029,13 @@ fn all_hashes(base: u64, size: u64) -> [u64; SLICES] {
 
 pub struct Images {
     map: HashMap<ImageKey, Image>,
+    /// Block views (uncompressed images over a block-compressed texture's memory, a texel a block)
+    /// that are views of that texture (`block_viewable`): its key and image (`place_of`).
+    placed: HashMap<ImageKey, (ImageKey, hal::Image)>,
+    /// Block views that may become so at their next store.
+    copied: HashMap<ImageKey, Copied>,
+    /// Block views something draws to: they keep images of their own.
+    never_placed: std::collections::HashSet<ImageKey>,
     /// The keys of `map` by base address (`alias` lookups).
     by_base: HashMap<u64, Vec<ImageKey>>,
     /// Addresses with a GPU-written image (render targets, storage images,
@@ -6041,7 +6098,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -6299,6 +6356,9 @@ impl Images {
         if caps.contains(hal::FormatCaps::DEPTH_TARGET) {
             usage |= hal::ImageUsage::DEPTH_TARGET;
         }
+        if block_viewable(&key) {
+            usage |= hal::ImageUsage::STORAGE;
+        }
         let d = hal::ImageDesc {
             format: key.format,
             dim: if key.ty3d { hal::ImageDim::D3 } else { hal::ImageDim::D2 },
@@ -6309,6 +6369,7 @@ impl Images {
             usage,
             cube: key.cube && key.layers % 6 == 0,
             mutable_format: !is_depth(key.format),
+            block_views: block_viewable(&key),
         };
         hal::B::create_image(&d, system_first).map_err(|e| format!("{e} ({key:?})"))
     }
@@ -8146,6 +8207,9 @@ impl Images {
         // block copies then write that level too.)
         let whole: Vec<ImageKey> = out.iter().filter(|c| { let d = dropped(&c.key); d > 0 && c.mips.iter().any(|&m| (m as u32) < d) }).map(|c| c.key).collect();
         for c in &out {
+            if let Some(f) = c.from.filter(|f| !self.meta_now.contains_key(f) && !c.placed && c.scale == 1 && c.tail.is_none() && c.mips == [0] && block_viewable(&c.key) && f.levels == 1 && f.layers == 1 && !self.never_placed.contains(f)) {
+                self.copied.insert(f, Copied { into: c.key, image: c.dst, seq: c.seq, thread: std::thread::current().id(), ticket: super::exec::quiet_ticket() });
+            }
             if traced_image(c.key.base) {
                 trace_image_event(&c.key, format_args!("block copy into it, mips {:?} layers {}", c.mips, c.layers));
             }
@@ -8160,6 +8224,81 @@ impl Images {
             self.make_whole(k, "a block copy reaches its dropped levels");
         }
         out
+    }
+
+    /// The texture block view `k` is a view of (`placed`), if any. At a store (`storage`, its write
+    /// not counted yet) a view whose blocks are all in its texture becomes one: the title's memory
+    /// is the same for both, so its stores need no copy from then on. (A pool of 130 MB was copied
+    /// whole for each page streamed into it: ~1 ms of GPU time a frame.)
+    fn place_of(&mut self, k: &ImageKey, storage: bool) -> Option<(ImageKey, hal::Image)> {
+        if let Some(&p) = self.placed.get(k) {
+            if self.map.get(&p.0).is_some_and(|d| d.image == p.1) {
+                return Some(p);
+            }
+            crate::warn!("images: {:#x} {}x{}: the texture its blocks were stored in is gone", k.base, k.width, k.height);
+            self.unplace(k, false, "its texture is gone");
+            return None;
+        }
+        if !storage {
+            return None;
+        }
+        let c = self.copied.get_mut(k)?;
+        let (now, there) = (self.map.get(k).map(|i| i.write_gen), self.map.get(&c.into).is_some_and(|d| d.image == c.image && !d.gpu_written));
+        if now != Some(c.seq) || !there {
+            return None;
+        }
+        // The copy must be behind this store: recorded earlier by this thread, or done.
+        if c.thread != std::thread::current().id() && !super::exec::quiet_done(&mut c.ticket) {
+            return None;
+        }
+        let p = (c.into, c.image);
+        self.copied.remove(k);
+        self.placed.insert(*k, p);
+        self.place_changed(k);
+        if PLACED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            crate::info!("images: {:#x} {}x{} {:?}: its blocks are stored in the {}x{} {:?} texture itself from now on", k.base, k.width, k.height, k.format, p.0.width, p.0.height, p.0.format);
+        }
+        Some(p)
+    }
+
+    /// Lookups of `k` remembered before name another image.
+    fn place_changed(&mut self, k: &ImageKey) {
+        base_gen(k.base).fetch_add(1, std::sync::atomic::Ordering::Release);
+        LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        gpu_images_changed();
+    }
+
+    /// Block view `k` has an image of its own again; `keep`: with the blocks stored so far (else the
+    /// caller replaces all of it).
+    fn unplace(&mut self, k: &ImageKey, keep: bool, why: &str) {
+        self.copied.remove(k);
+        let Some((into, src)) = self.placed.remove(k) else { return };
+        self.place_changed(k);
+        if PLACED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            crate::info!("images: {:#x} {}x{} {:?}: an image of its own again ({why})", k.base, k.width, k.height, k.format);
+        }
+        let Some(dst) = self.map.get(k).map(|i| i.image).filter(|_| keep) else { return };
+        self.one_shot(|cmd| {
+            let cmd = hal::Cmd::raw(cmd);
+            let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let region = hal::ImageCopy { src_subresource: sub, src_offset: hal::Offset3D::default(), dst_subresource: sub, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: into.width, height: into.height, depth: 1 } };
+            let any = hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE;
+            cmd.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[hal::MemoryBarrier::new(any, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE)], &[]);
+            cmd.copy_image(src, hal::Layout::General, dst, hal::Layout::General, &[region]);
+            cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, any)], &[]);
+        });
+    }
+
+    /// The block views placed in texture `into` get images of their own before its guest bytes are
+    /// uploaded over it.
+    fn unplace_into(&mut self, into: &ImageKey) {
+        if self.placed.is_empty() {
+            return;
+        }
+        let views: Vec<ImageKey> = self.placed.iter().filter(|(_, p)| p.0 == *into).map(|(k, _)| *k).collect();
+        for k in views {
+            self.unplace(&k, true, "its texture is uploaded again");
+        }
     }
 
     /// The (mip, layer)s a block copy writes (`Image::gpu_parts`).
@@ -8361,13 +8500,18 @@ impl Images {
             if mips.is_empty() && tail_mips.is_empty() {
                 continue;
             }
+            let place = src.and_then(|s| self.placed.get(&s.key)).filter(|p| self.map.get(&p.0).is_some_and(|d| d.image == p.1));
             let tail = tail.filter(|_| !tail_mips.is_empty()).map(|(img, _, r)| (img, r.into_iter().filter(|x| tail_mips.contains(&x.0)).collect::<Vec<_>>()));
             out.push(BlockCopy {
                 key: *k,
-                src: if mips.is_empty() { hal::Image::default() } else { src.map_or(hal::Image::default(), |s| s.image) },
+                // (A view placed in another texture: its blocks are there.)
+                src: if mips.is_empty() { hal::Image::default() } else { place.map_or(src.map_or(hal::Image::default(), |s| s.image), |p| p.1) },
                 dst: dst.image,
                 width: bw,
                 height: bh,
+                placed: place.is_some_and(|p| p.1 == dst.image),
+                scale: if place.is_some() { 4 } else { 1 },
+                from: src.map(|s| s.key),
                 mips,
                 layers: src.map_or(1, |s| s.key.layers.min(k.layers).max(1)),
                 tail,
@@ -8573,7 +8717,7 @@ impl Images {
 
     /// The GPU-owned images a zero fill of [base, base+len) clears as
     /// `zero_filled` chooses them, nothing noted (held executors).
-    pub fn zero_fill_targets(&self, base: u64, len: u64) -> Vec<(ImageKey, hal::Image, hal::Format)> {
+    pub fn zero_fill_targets(&mut self, base: u64, len: u64) -> Vec<(ImageKey, hal::Image, hal::Format)> {
         let mut out = Vec::new();
         if len == 0 || self.owned.is_empty() {
             return out;
@@ -8584,6 +8728,9 @@ impl Images {
                 out.push((k, img.image, k.format));
             }
         });
+        for (k, _, _) in &out {
+            self.unplace(k, true, "cleared by a fill");
+        }
         out
     }
 
@@ -9220,10 +9367,11 @@ impl Images {
         let mut keys = Vec::new();
         self.owned.covered(base, len, |k| keys.push(k));
         for k in keys {
-            let Some(img) = self.map.get_mut(&k) else { continue };
-            if !img.gpu_written || is_compressed(k.format) || self.planes.has_depth(&k) {
+            if !self.map.get(&k).is_some_and(|i| i.gpu_written) || is_compressed(k.format) || self.planes.has_depth(&k) {
                 continue;
             }
+            self.unplace(&k, false, "cleared by a fill");
+            let Some(img) = self.map.get_mut(&k) else { continue };
             if img.overwritten {
                 img.overwritten = false;
                 self.overwritten_keys.remove(&k);
@@ -9742,6 +9890,9 @@ impl Images {
         let mut out = Vec::new();
         for k in keys {
             let Some(img) = self.map.get(k).filter(|i| i.overwritten) else { continue };
+            if self.placed.contains_key(k) {
+                return None;
+            }
             if out.iter().any(|r: &GpuReload| r.image == img.image) {
                 continue;
             }
@@ -9855,6 +10006,7 @@ impl Images {
                 continue;
             }
             let (image, span, layout) = (img.image, img.span, img.layout);
+            self.unplace(k, false, "overwritten");
             if !super::cp::guest_readable(k.base, span) {
                 self.report(format!("image {:#x} overwritten through a buffer: guest memory not readable", k.base));
                 continue;
@@ -9983,6 +10135,7 @@ impl Images {
                 baseline.is_none_or(|h| slice_hash(b, n, s) != h)
             };
             if changed {
+                self.unplace_into(&key);
                 self.reuploads += 1;
                 self.report(format!("texture {:#x} {}x{} re-uploaded (CPU write)", t.base, t.width, t.height));
                 trace_reupload(t, "CPU write (hash)", frame, changed_pages.len(), !self.map[&key].gpu_parts.is_empty());
@@ -10010,6 +10163,7 @@ impl Images {
             }
             // Re-armed first: writes during the upload mark it dirty again.
             super::track::rearm(region);
+            self.unplace_into(&key);
             self.reuploads += 1;
             trace_reupload(t, &format!("dirty {why:?}"), frame, parts.as_ref().map_or(0, |p| p.len()), !self.map[&key].gpu_parts.is_empty());
             if self.reuploads <= 12 {
@@ -10246,6 +10400,8 @@ impl Images {
         match self.map.insert(key, img) {
             None => self.by_base.entry(key.base).or_default().push(key),
             Some(old) => {
+                self.placed.remove(&key);
+                self.copied.remove(&key);
                 if traced_image(key.base) {
                     trace_image_event(&key, format_args!("replaced (the previous image is buried)"));
                 }
@@ -10259,6 +10415,8 @@ impl Images {
 
     fn map_remove(&mut self, key: &ImageKey) -> Option<Image> {
         let img = self.map.remove(key)?;
+        self.placed.remove(key);
+        self.copied.remove(key);
         self.rewritten.remove(key);
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         IMAGE_BYTES.fetch_sub(img.bytes, std::sync::atomic::Ordering::Relaxed);
@@ -10424,6 +10582,10 @@ impl Images {
     pub fn target(&mut self, s: &Surface) -> Result<Target, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
         let k = self.surface_image(s)?;
+        if self.placed.contains_key(&k) || self.copied.contains_key(&k) {
+            self.unplace(&k, true, "drawn to");
+            self.never_placed.insert(k);
+        }
         let img = self.map.get_mut(&k).unwrap();
         img.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         let mip = s.mip.min(img.key.levels - 1);
@@ -11631,6 +11793,7 @@ impl Images {
             self.write_seq += 1;
         }
         let seq = self.write_seq;
+        let place = if self.placed.is_empty() && self.copied.is_empty() { None } else { self.place_of(&key, storage) };
         if storage && self.newer_depth(&key).is_some() {
             // (Reads are of this view again, until the depth image takes these writes.)
             depth_side_changed(key.base);
@@ -11672,6 +11835,16 @@ impl Images {
         }
         let img = self.map.get_mut(&key).unwrap();
         img.used.stamp(frame);
+        // (A view of the texture that holds its blocks, kept with that texture's views: another
+        // format, so no key of its own.)
+        let img = match place {
+            Some((into, _)) => {
+                let d = self.map.get_mut(&into).unwrap();
+                d.used.stamp(frame);
+                d
+            }
+            None => self.map.get_mut(&key).unwrap(),
+        };
         if let Some(&v) = img.views.get(&vkey) {
             return Ok((v, img.image, img.used));
         }
