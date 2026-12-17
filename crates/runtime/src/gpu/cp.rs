@@ -398,6 +398,9 @@ pub struct Cp {
     /// Recording past a label wait (`Cp::past_wait_ok`), and whether such a
     /// stretch is settling (its wait is waited for normally then).
     past_wait: Option<Box<PastWait>>,
+    /// Lists dumped, and whether the last one's end is to be (`DS_LIST_DUMP`).
+    list_dumps: u32,
+    list_dumped: bool,
     settling: bool,
     /// Label waits the stretch past a label wait passed on memory (`held_wait`, a held run's
     /// planning): label, 64-bit, compare function, mask, reference. A write of one by a batch
@@ -830,6 +833,17 @@ fn past_backoff_note(a: u64, dropped: bool) {
 /// 0-271 stops a window by boot, ~1 ms each, FINDINGS.md 2026-10-29).
 static PAST_CONFLICTS: parking_lot::Mutex<Option<HashMap<u64, Vec<PastConflict>>>> = parking_lot::Mutex::new(None);
 const PAST_CONFLICTS_MAX: usize = 16;
+
+/// `DS_LIST_DUMP` and `DS_LIST_DUMP_FROM` (`Cp::list_dump_before`).
+fn list_dump() -> Option<(&'static str, u64)> {
+    static D: std::sync::OnceLock<Option<(String, u64)>> = std::sync::OnceLock::new();
+    D.get_or_init(|| {
+        let dir = std::env::var("DS_LIST_DUMP").ok().filter(|v| !v.is_empty())?;
+        Some((dir, std::env::var("DS_LIST_DUMP_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(2800)))
+    })
+    .as_ref()
+    .map(|(d, f)| (d.as_str(), *f))
+}
 
 #[derive(Clone, Copy)]
 struct PastConflict {
@@ -2782,6 +2796,8 @@ impl Cp {
             main_gfx: name == "gpu-gfx",
             past: None,
             past_wait: None,
+            list_dumps: 0,
+            list_dumped: false,
             settling: false,
             held_polls: Vec::new(),
             cur_buf: 0,
@@ -6621,6 +6637,9 @@ impl Cp {
             crate::error!("gpu[{}]: indirect buffer nesting too deep at {addr:#x}", self.name);
             return;
         }
+        if self.list_dumped {
+            self.list_dump_after(addr, size);
+        }
         self.depth += 1;
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
@@ -7703,6 +7722,7 @@ impl Cp {
             if target != 0 && size != 0 {
                 self.sync_reads(&[(target, size as u64 * 4)]);
             }
+            self.list_dump_before(at, target, size);
             // `DS_BRANCH_DUMP=1` (diagnosis): the words a taken branch runs (GPU-built lists).
             if std::env::var("DS_BRANCH_DUMP").is_ok() && target != 0 && super::cp::guest_readable(target, size as u64 * 4) {
                 let w = unsafe { std::slice::from_raw_parts(target as *const u32, (size as usize).min(400)) };
@@ -7720,6 +7740,40 @@ impl Cp {
             } else {
                 Flow::Next
             }
+    }
+
+    /// `DS_LIST_DUMP=<folder>` (diagnosis): the first lists of over 16 KiB that branches of the
+    /// graphics queue take from flip `DS_LIST_DUMP_FROM` on (default 2800), with the registers
+    /// before them (`list_dump_after`: and after them, and the buffer that follows).
+    fn list_dump_before(&mut self, at: u64, target: u64, size: u32) {
+        let Some((dir, from)) = list_dump() else { return };
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        if !self.main_gfx || frame < from || size < 4096 || self.list_dumps >= 12 || !guest_readable(target, 4 * size as u64) {
+            return;
+        }
+        self.list_dumps += 1;
+        let n = self.list_dumps;
+        let words = unsafe { std::slice::from_raw_parts(target as *const u8, 4 * size as usize) };
+        let _ = std::fs::write(format!("{dir}/list{n:02}.bin"), words);
+        let _ = std::fs::write(format!("{dir}/list{n:02}.before"), self.list_dump_regs());
+        crate::info!("list dump {n}: flip {frame}, branch at {at:#x}, depth {}, list {target:#x} of {size} dwords", self.depth);
+        self.list_dumped = true;
+    }
+
+    fn list_dump_regs(&self) -> Vec<u8> {
+        self.regs.ctx.iter().chain(self.regs.sh.iter()).chain(self.regs.uc.iter()).flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn list_dump_after(&mut self, addr: u64, size: u32) {
+        if !std::mem::take(&mut self.list_dumped) {
+            return;
+        }
+        let (Some((dir, _)), n) = (list_dump(), self.list_dumps) else { return };
+        let _ = std::fs::write(format!("{dir}/list{n:02}.after"), self.list_dump_regs());
+        if guest_readable(addr, 4 * size as u64) {
+            let _ = std::fs::write(format!("{dir}/list{n:02}.next"), unsafe { std::slice::from_raw_parts(addr as *const u8, 4 * size as usize) });
+        }
+        crate::info!("list dump {n}: then {addr:#x} of {size} dwords at depth {}; registers {} context, {} shader, {} other", self.depth, self.regs.ctx.len(), self.regs.sh.len(), self.regs.uc.len());
     }
 
     fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {

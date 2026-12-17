@@ -3277,14 +3277,15 @@ pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::
 
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
+    let split = video_memory_line();
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
     // (Textures without their top level, `TOP_OUT`: on a small card whatever the pressure.)
     let top = top_out_line().map(|l| format!("    {l}
 ")).unwrap_or_default();
     if n == 0 {
-        return top;
+        return split + &top;
     }
-    top + &format!(
+    split + &top + &format!(
         "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements without the mirror (then a fallback: {} bindings through the guest memory's import, {} read as zeros after every fallback), {} images not made\n",
         ZERO_PLACEMENTS.load(std::sync::atomic::Ordering::Relaxed),
         BINDINGS_FALLBACK[0].load(std::sync::atomic::Ordering::Relaxed),
@@ -3296,6 +3297,22 @@ pub fn pressure_line() -> String {
 /// Whether video memory is under pressure now (`PRESSURE_UNTIL_MS`).
 pub fn under_pressure() -> bool {
     PRESSURE_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed) > pressure_clock_ms()
+}
+
+/// The status line of what holds video memory: images (with what is kept of freed ones), the
+/// mirror's blocks, the batch slots, in MiB.
+pub fn video_memory_line() -> String {
+    let mib = |b: Option<u64>| b.map_or("? (busy)".to_string(), |b| format!("{}", b >> 20));
+    let (used, budget) = hal::device_budget().unwrap_or((0, 0));
+    format!(
+        "    video memory: {} of {} MiB: images {} ({} of it idle), the mirror {}, batch slots {}\n",
+        used >> 20,
+        budget >> 20,
+        mib(hal::image_bytes()),
+        hal::idle_image_bytes() >> 20,
+        mib(super::resident::mirror_bytes()),
+        super::exec::slot_device_bytes() >> 20
+    )
 }
 
 /// What holds this process's video memory when it is over its budget: images (slabs and their
