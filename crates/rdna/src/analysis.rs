@@ -515,6 +515,11 @@ pub struct Plan {
     /// program with two ways to fetch its vertices holds a null pointer for the way a
     /// draw does not take, and the hardware never reads it.
     pub conditional: Vec<bool>,
+    /// Per resource: the bytes from a written buffer's base that its stores reach, first and end in
+    /// whole dwords, when all of them are at constant offsets (`store_spans`): a counter or a
+    /// result put into a record whose other words the program leaves alone. None: anywhere in the
+    /// buffer. (For V#s that neither swizzle nor add the thread id.)
+    pub store_spans: Vec<Option<(u32, u32)>>,
     /// Per entry of `loads`: data only (no dword it reads is a descriptor
     /// dword or a pointer; see `data_only_loads`). Such words may reach the
     /// shader by another route than the CPU reading them (the runtime copies
@@ -928,6 +933,51 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     with_data(p2)
 }
 
+/// `Plan::store_spans`.
+fn store_spans(code: &[Inst], plan: &Plan) -> Vec<Option<(u32, u32)>> {
+    // First and end byte of the stores met so far; `Some(None)`: one may be anywhere.
+    let mut spans: Vec<Option<Option<(u32, u32)>>> = vec![None; plan.resources.len()];
+    for ins in code {
+        let Some(&(r, _)) = plan.inst_res.get(&ins.pc) else { continue };
+        let Some(name) = ins.name() else { continue };
+        if !(name.contains("_store") || name.contains("_atomic")) {
+            continue;
+        }
+        let at = constant_store(ins, name);
+        spans[r] = Some(match (spans[r], at) {
+            (None, at) => at,
+            (Some(Some((a, b))), Some((c, d))) => Some((a.min(c), b.max(d))),
+            _ => None,
+        });
+    }
+    spans.into_iter().map(Option::flatten).collect()
+}
+
+/// The dwords a buffer store or atomic writes, as bytes from its buffer's base, when neither an
+/// index nor an offset from a register adds to them.
+fn constant_store(ins: &Inst, name: &str) -> Option<(u32, u32)> {
+    if ins.enc != Enc::Mubuf || ins.buf_idxen() || ins.buf_offen() || name.contains("_format") {
+        return None;
+    }
+    let soffset = match ins.buf_soffset() {
+        crate::OP_NULL => 0,
+        k @ 128..=192 => k as u32 - 128,
+        _ => return None,
+    };
+    let bytes = if name.contains("_atomic") {
+        if name.ends_with("_x2") { 8 } else { 4 }
+    } else {
+        match name.rsplit('_').find(|w| ["byte", "short", "dword", "dwordx2", "dwordx3", "dwordx4"].contains(w))? {
+            "dwordx2" => 8,
+            "dwordx3" => 12,
+            "dwordx4" => 16,
+            _ => 4,
+        }
+    };
+    let at = soffset + ins.buf_offset();
+    Some((at & !3, (at + bytes).next_multiple_of(4)))
+}
+
 /// Image tables read by T#-sized s_loads at run-time offsets (a pointer,
 /// `table_loads` of two dwords): their length in bytes (`Resource::extent`)
 /// from the loads at constant offsets that read the same entries in order
@@ -966,11 +1016,17 @@ fn open_lengths(plan: &mut Plan) -> bool {
         _ => false,
     };
     let mut any = false;
+    // (Tables of T#s: the CPU reads their entries.)
+    let of_images: HashSet<u32> = plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).filter_map(|r| r.table).collect();
     for r in &mut plan.resources {
         if r.kind != ResKind::Buffer || r.runtime || r.open || r.dwords.len() != 4 {
             continue;
         }
         if loaded(&r.dwords[2]) && matches!(r.dwords[3], Prov::Const(_)) && !matches!(r.dwords[0], Prov::Unknown | Prov::Table(..)) && !matches!(r.dwords[1], Prov::Unknown | Prov::Table(..)) {
+            // (The s_buffer_loads through the same V#.)
+            for (_, v) in plan.table_loads.iter_mut().filter(|(pc, v)| !of_images.contains(pc) && **v == r.dwords) {
+                v[2] = Prov::Const(0);
+            }
             r.dwords[2] = Prov::Const(0);
             r.open = true;
             any = true;
@@ -1190,6 +1246,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
             _ => false,
         })
         .collect();
+    plan.store_spans = store_spans(code, &plan);
     plan.conditional = vec![true; plan.resources.len()];
     for b in 0..starts.len() {
         if entry[b].is_none() {
@@ -2425,11 +2482,47 @@ mod tests {
         assert!(gpu.loads.is_empty() && gpu.errors.is_empty(), "{:?} {:?}", gpu.loads, gpu.errors);
         let r = gpu.resources.iter().find(|r| r.written).unwrap();
         assert!(r.open && !r.runtime && r.dwords[..2] == [Prov::User(2), Prov::User(3)], "{r:?}");
+        // Read by a scalar load too (s_buffer_load_dword s12, s[8:11], 8): still only a length.
+        let words = [0xf400_0280, 0xfa00_0010, 0xbe88_0302, 0xbe89_0303, 0xbe8b_03ff, 0x16204, 0xf420_0304, 0xfa00_0008, 0xe070_2000, 0x8002_0001, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[4].name(), Some("s_buffer_load_dword"));
+        let cpu = analyze_opts(&code, 4, 0, true, false);
+        assert_eq!((cpu.load_data.as_slice(), cpu.load_lengths.as_slice()), (&[false][..], &[true][..]));
+        let gpu = analyze_opts(&code, 4, 0, true, true);
+        assert!(gpu.loads.is_empty() && gpu.errors.is_empty(), "{:?} {:?}", gpu.loads, gpu.errors);
         // A V# loaded whole keeps its length.
         let words = [0xf408_0200, 0xfa00_0000, 0xe070_2000, 0x8002_0001, 0xbf81_0000];
         let plan = analyze_opts(&crate::decode_program(&words).unwrap(), 4, 0, true, true);
         assert_eq!(plan.load_lengths, [false]);
         assert!(plan.resources.iter().all(|r| !r.open), "{:?}", plan.resources);
+    }
+
+    /// Stores and atomics at constant offsets reach their own dwords of a record (a ray-tracing
+    /// library's error flags lie next to the pointers the CPU reads); one with an index may be
+    /// anywhere in the buffer.
+    #[test]
+    fn stores_at_constant_offsets() {
+        let spans = |stores: &[[u32; 2]]| {
+            let mut words: Vec<u32> = stores.concat();
+            words.push(0xbf81_0000);
+            let plan = analyze(&crate::decode_program(&words).unwrap(), 4, 0);
+            assert_eq!(plan.resources.len(), 1, "{:?}", plan.resources);
+            plan.store_spans[0]
+        };
+        // buffer_store_dwordx2 v11, v0, s[0:3], 0 offset:124; buffer_store_dword ... offset:140;
+        // buffer_store_dword v0, v1, s[0:3], 0 idxen; buffer_load_dword ... offset:200
+        let (pair, one, indexed, load) = ([0xe074_007c, 0x8000_0b00], [0xe070_008c, 0x8000_0b00], [0xe070_2000, 0x8000_0001], [0xe030_00c8, 0x8000_0b00]);
+        assert_eq!(spans(&[pair]), Some((124, 132)));
+        assert_eq!(spans(&[pair, one, load]), Some((124, 144)));
+        assert_eq!(spans(&[pair, indexed]), None);
+        // buffer_atomic_or_x2 v0, v0, s[0:3], 0 offset:24; buffer_atomic_or ... offset:24
+        let (wide, flag) = ([0xe168_0018, 0x8000_0000], [0xe0e8_0018, 0x8000_0000]);
+        assert_eq!(crate::decode_program(&[wide[0], wide[1], 0xbf81_0000]).unwrap()[0].name(), Some("buffer_atomic_or_x2"));
+        assert_eq!(spans(&[wide]), Some((24, 32)));
+        assert_eq!(spans(&[flag]), Some((24, 28)));
+        assert_eq!(spans(&[load]), None);
+        // An SGPR added to the offset: anywhere.
+        assert_eq!(spans(&[[pair[0], 0x0400_0b00]]), None);
     }
 
     /// Evaluation is total: shift counts, bitfield offsets and widths out of range are
