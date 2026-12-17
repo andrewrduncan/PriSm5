@@ -312,7 +312,8 @@ fn run_batched(slot: &Arc<Slot>) {
             } else if r == Some(false) {
                 STATS[PRESENT].fetch_add(1, Ordering::Relaxed);
             }
-            r.map(|_| p.tr.key)
+            // (`Some(None)`: made, and nothing of it is keyed by a format.)
+            r.map(|_| shaders::run_time_spec(&p.tr.spec).map(|spec| (p.code_hash, spec)))
         }
         _ => None,
     };
@@ -330,25 +331,26 @@ fn run_batched(slot: &Arc<Slot>) {
     // 830k SPIR-V words against 440k, 12.5 s against 6.4 s) ran while the area's first
     // dispatches waited for it (`shaders::fmt_run_time` takes a variant in flight), as at the
     // Phalanx's death (a 21 s frame, 2026-11-30).
-    if let Some(key) = made {
+    if let Some(Some((code_hash, spec))) = made {
         if rt_delay().is_zero() {
-            run_batched_rt(slot, addr, key);
+            run_batched_rt(addr, code_hash, spec);
         } else {
-            rt_later(slot.clone(), addr, key);
+            rt_later(addr, code_hash, spec);
         }
     }
 }
 
-fn run_batched_rt(slot: &Slot, addr: u64, key: u64) {
-    let regs = slot.regs();
-    if let Ok(q) = shaders::with_fmt_rt(|| shaders::with_batched(addr, || shaders::prepare_compute(regs, slot.wave64()))) {
-        if !regs.missed.load(Ordering::Relaxed) && q.tr.spec.batched && q.tr.key != key {
-            let t = std::time::Instant::now();
-            if super::exec::precompile(&q) == Some(true) {
-                STATS[BATCHED_RT].fetch_add(1, Ordering::Relaxed);
-                STATS[COMPILE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
-        }
+/// Makes the run-time variant `spec` of the batched program at `addr`. Its spec was taken when the
+/// program was prepared: by now its descriptor tables may hold something else, and what they said
+/// then is all it depends on. (Until 2026-12-17 the stage was prepared again here, from its old
+/// registers: a table reused meanwhile named any image type, programs were made for those, and the
+/// driver's compiler crashed on one.)
+fn run_batched_rt(addr: u64, code_hash: u64, spec: rdna::translate::Spec) {
+    let t = std::time::Instant::now();
+    let Ok(tr) = shaders::translate_code_at(addr, code_hash, spec) else { return };
+    if super::exec::precompile_translation(&tr, addr) == Some(true) {
+        STATS[BATCHED_RT].fetch_add(1, Ordering::Relaxed);
+        STATS[COMPILE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -360,16 +362,16 @@ fn rt_delay() -> std::time::Duration {
     *D.get_or_init(|| std::time::Duration::from_millis(std::env::var("DS_FMT_RT_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000)))
 }
 
-/// Run-time variants waiting to be made: (due, slot, program, specialized key).
-static RT_LATER: Mutex<VecDeque<(std::time::Instant, Arc<Slot>, u64, u64)>> = Mutex::new(VecDeque::new());
+/// Run-time variants waiting to be made: (due, program, its code's hash, spec).
+static RT_LATER: Mutex<VecDeque<(std::time::Instant, u64, u64, rdna::translate::Spec)>> = Mutex::new(VecDeque::new());
 static RT_CV: Condvar = Condvar::new();
 static RT_WORKER: std::sync::Once = std::sync::Once::new();
 static RT_NO_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Queues a run-time variant for the one `gpu-fmt-rt` thread, which makes
 /// them one at a time below normal priority once due.
-fn rt_later(slot: Arc<Slot>, addr: u64, key: u64) {
-    RT_LATER.lock().push_back((std::time::Instant::now() + rt_delay(), slot, addr, key));
+fn rt_later(addr: u64, code_hash: u64, spec: rdna::translate::Spec) {
+    RT_LATER.lock().push_back((std::time::Instant::now() + rt_delay(), addr, code_hash, spec));
     RT_CV.notify_one();
     RT_WORKER.call_once(|| {
         let r = crate::thread::spawn_host(
@@ -383,7 +385,7 @@ fn rt_later(slot: Arc<Slot>, addr: u64, key: u64) {
                     crate::platform::os::Win32::System::Threading::SetThreadPriority(crate::platform::os::Win32::System::Threading::GetCurrentThread(), crate::platform::os::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
                 }
                 loop {
-                    let (slot, addr, key) = {
+                    let (addr, code_hash, spec) = {
                         let mut q = RT_LATER.lock();
                         loop {
                             match q.front().map(|j| j.0) {
@@ -398,7 +400,7 @@ fn rt_later(slot: Arc<Slot>, addr: u64, key: u64) {
                             }
                         }
                     };
-                    run_batched_rt(&slot, addr, key);
+                    run_batched_rt(addr, code_hash, spec);
                 }
             }),
         );
@@ -409,8 +411,8 @@ fn rt_later(slot: Arc<Slot>, addr: u64, key: u64) {
     });
     if RT_NO_WORKER.load(Ordering::Acquire) {
         let jobs: Vec<_> = RT_LATER.lock().drain(..).collect();
-        for (_, slot, addr, key) in jobs {
-            run_batched_rt(&slot, addr, key);
+        for (_, addr, code_hash, spec) in jobs {
+            run_batched_rt(addr, code_hash, spec);
         }
     }
 }

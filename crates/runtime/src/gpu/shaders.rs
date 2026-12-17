@@ -4579,6 +4579,41 @@ pub(crate) fn translate_for_spec(addr: u64, key_spec: Spec) -> Result<Arc<Transl
     translate_kept(addr, &insts, &plan, plan_key, spec_hash, &spec, key_spec)
 }
 
+/// `translate_for_spec` while the program at `addr` is still the one with `code_hash`.
+pub(crate) fn translate_code_at(addr: u64, code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
+    if stage_plan(addr, key_spec.user_sgprs, key_spec.user_base)?.2 != code_hash {
+        return Err("another program is there now".into());
+    }
+    translate_for_spec(addr, key_spec)
+}
+
+/// The key spec of a program's run-time variant (`with_fmt_rt`) from that of any of its
+/// translations: formatted buffers read their format when they run. None: it has none keyed by it.
+pub(crate) fn run_time_spec(spec: &Spec) -> Option<Spec> {
+    let mut rt = spec.clone();
+    for r in rt.resources.iter_mut() {
+        if let ResSpec::Buffer { format, dst_sel } = r
+            && *format != translate::FORMAT_RT
+            && translate::rt_format_entry(*format as u16) != 0
+        {
+            (*format, *dst_sel) = (translate::FORMAT_RT, 0);
+        }
+    }
+    (rt != *spec).then_some(rt)
+}
+
+#[test]
+fn run_time_variants_follow_the_spec_alone() {
+    let image = ResSpec::Image { dim: ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false, order: 0 };
+    let raw = ResSpec::Buffer { format: 0, dst_sel: 0 };
+    let of = |resources: Vec<ResSpec>| Spec { resources, ..Spec::compute([8, 8, 1]) };
+    assert_eq!(run_time_spec(&of(vec![raw.clone(), image.clone(), image.clone()])), None, "nothing keyed by a format: no variant");
+    let typed = (1u32..255).find(|&f| translate::rt_format_entry(f as u16) != 0).expect("a format read at run time");
+    let rt = run_time_spec(&of(vec![ResSpec::Buffer { format: typed as _, dst_sel: 0xFAC }, image.clone()])).expect("a variant");
+    assert_eq!(rt.resources, [ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 }, image], "its images stay as they were bound");
+    assert_eq!(run_time_spec(&rt), None, "its own variant");
+}
+
 /// The translation spec of a compute program at `addr` guessed from its
 /// shader object (`gpu::precompile`): the user-data count, RSRC2 and thread
 /// group size it carries; wave64 unless the code saves EXEC in 32 bits;
