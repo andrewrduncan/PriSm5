@@ -4357,10 +4357,114 @@ pub(crate) fn d3_resources(insts: &[rdna::Inst], plan: &Plan) -> u64 {
     m
 }
 
+/// A translation being made: whether it is done, and the thread making it when that one runs at
+/// the lowest priority (raised by who waits, as for pipelines: `exec::PipeFlight`).
+struct Flight {
+    done: Mutex<bool>,
+    cv: parking_lot::Condvar,
+    owner: Option<isize>,
+}
+
+type Flights = Mutex<Option<HashMap<(u64, u64), Arc<Flight>>>>;
+
+/// Ends a flight, also when its translation panics.
+struct Landing<'a>(&'a Flights, (u64, u64), Arc<Flight>);
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.0.lock().as_mut() {
+            m.remove(&self.1);
+        }
+        *self.2.done.lock() = true;
+        self.2.cv.notify_all();
+    }
+}
+
+/// `have` if it finds one, else `make`; of threads that come for one `key` at a time, the first
+/// makes it and the others wait for it. Whoever waited longer than `patience`, or finds nothing
+/// after it, makes its own: the wait can cost time, never a deadlock.
+fn once_at_a_time<T>(flights: &Flights, key: (u64, u64), patience: std::time::Duration, have: impl Fn() -> Option<T>, make: impl FnOnce() -> T) -> T {
+    let (mine, flight) = {
+        let mut g = flights.lock();
+        match g.get_or_insert_with(HashMap::new).entry(key) {
+            std::collections::hash_map::Entry::Occupied(f) => (false, f.get().clone()),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let f = Arc::new(Flight { done: Mutex::new(false), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread() });
+                (true, v.insert(f).clone())
+            }
+        }
+    };
+    let _landing = if mine {
+        Some(Landing(flights, key, flight))
+    } else {
+        if let Some(h) = flight.owner {
+            super::precompile::boost(h);
+        }
+        let until = std::time::Instant::now() + patience;
+        let mut done = flight.done.lock();
+        while !*done && !flight.cv.wait_until(&mut done, until).timed_out() {}
+        None
+    };
+    // (The first one too: another may have landed just before it looked.)
+    have().unwrap_or_else(make)
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn threads_that_come_together_make_one() {
+        let (flights, kept, made) = (Flights::new(None), Mutex::new(None), AtomicU32::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let v = once_at_a_time(&flights, (1, 2), Duration::from_secs(60), || *kept.lock(), || {
+                        std::thread::sleep(Duration::from_millis(30));
+                        made.fetch_add(1, Ordering::Relaxed);
+                        *kept.lock() = Some(7);
+                        7
+                    });
+                    assert_eq!(v, 7);
+                });
+            }
+        });
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        assert!(flights.lock().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_waiter_makes_its_own_after_a_panic_or_too_long() {
+        let flights = Flights::new(None);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| once_at_a_time(&flights, (1, 2), Duration::ZERO, || None::<u32>, || panic!("expected by the test"))));
+        assert!(r.is_err() && flights.lock().as_ref().unwrap().is_empty());
+        // One within its own making, as a stuck one would look to it.
+        let v = once_at_a_time(&flights, (1, 2), Duration::ZERO, || None, || 1 + once_at_a_time(&flights, (1, 2), Duration::from_millis(1), || None, || 1));
+        assert_eq!(v, 2);
+    }
+}
+
+/// Translates `insts` (`translate_now`), or takes the translation another thread is making of the
+/// same program and spec: the recording threads and the compile workers came for one program at
+/// once and each translated it (12 of the 82 slow ones of a new track's first lap, 2026-12-17).
+fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
+    static FLIGHTS: Flights = Mutex::new(None);
+    let key = (plan_key, spec_hash);
+    once_at_a_time(
+        &FLIGHTS,
+        key,
+        std::time::Duration::from_secs(2),
+        || TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&key).cloned()).map(Ok),
+        || translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec),
+    )
+}
+
 /// Translates `insts` (planned as `plan`) for `spec` and keeps the
 /// translation under (plan_key, spec_hash) for `key_spec` (the spec it is
 /// kept for: the code base left out).
-fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
+fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
     let t0 = std::time::Instant::now();
     // (Kept across runs: `gpu::trcache`.)
     let out = match super::trcache::load(plan_key, spec_hash) {
