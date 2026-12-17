@@ -747,6 +747,25 @@ fn memo_raw(t: &Tsharp) -> [u32; 8] {
     r
 }
 
+/// `memo_raw` for a view as `want` (`Images::view_as`), in the bits it leaves out: a 2D texture's
+/// own view handed to a program that declares a 2D array reads as anything (Wolverine's sparks
+/// were plain squares, 2026-12-17).
+#[inline]
+fn view_key(t: &Tsharp, want: Option<hal::ViewDim>) -> [u32; 8] {
+    let mut r = memo_raw(t);
+    r[6] |= want.map_or(0, |d| d as u32 + 1);
+    r
+}
+
+#[cfg(test)]
+#[test]
+fn a_view_of_another_dimension_has_its_own_memo() {
+    let t = Tsharp::decode(&[0x1234, 0, 0, 9 << 28, 0, 1 << 25, 0x1FF, 0]);
+    assert_eq!(view_key(&t, None), memo_raw(&t));
+    let keys = [view_key(&t, None), view_key(&t, Some(hal::ViewDim::D2)), view_key(&t, Some(hal::ViewDim::D2Array))];
+    assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
+}
+
 /// A memo of T# lookups made with room for MEMO_CAP entries.
 fn memo_map<K, V>() -> HashMap<K, V> {
     memo_map_of(MEMO_CAP)
@@ -857,10 +876,10 @@ pub fn memo_stats_line() -> String {
     )
 }
 
-/// `Images::view` from this thread's memo (sampled views only).
-pub fn view_hit(t: &Tsharp, frame: u64) -> Option<(hal::ImageView, hal::Image)> {
+/// `Images::view_as` from this thread's memo (sampled views only).
+pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(hal::ImageView, hal::Image)> {
     let any_frame = scrubbing();
-    let e = tls(|m| m.views.get(&memo_raw(t)).copied());
+    let e = tls(|m| m.views.get(&view_key(t, want)).copied());
     let k = e.map_or(1, |e| e.miss(t, frame, any_frame));
     memo_note(k);
     if k == 1 && tsharp_diff_on() {
@@ -11865,11 +11884,10 @@ impl Images {
         if format.is_some() {
             return self.view_full(t, storage, frame, want, format).map(|r| (r.0, r.1));
         }
-        // (A view of another type than the T#'s: the full lookup, no memo (keyed by the T#).)
         if want.is_some() {
             KEYED_VIEWS[(want == Some(hal::ViewDim::D2)) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if storage || want.is_some() {
+        if storage {
             return self.view_full(t, storage, frame, want, None).map(|r| (r.0, r.1));
         }
         // Generations read first, the image's region's too when the image
@@ -11880,7 +11898,7 @@ impl Images {
         let key = Self::key_of(t);
         let region_before = key.and_then(|k| self.map.get(&k)).and_then(|i| i.source_gen);
         let rgen = region_before.map_or(0, |g| g.load(Acquire));
-        let mk = memo_raw(t);
+        let mk = view_key(t, want);
         if let Some(m) = self.view_memo.get(&mk).copied() {
             // (An image whose upload a thread left for after the lock goes
             // the full way, whose `refresh` waits for it: a memo another
@@ -11899,7 +11917,7 @@ impl Images {
                 return Ok((m.view, m.image));
             }
         }
-        let r = self.view_full(t, storage, frame, None, None)?;
+        let r = self.view_full(t, storage, frame, want, None)?;
         // The region of the image found (an alias of another format, or a
         // GPU-written image, has none): known before the lookup, or the
         // entry is good for this call only.

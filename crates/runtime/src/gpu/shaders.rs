@@ -4274,12 +4274,14 @@ fn learned_images_fit_their_instructions() {
 }
 
 /// The resources of `plan` its image instructions address only as 2D, and those they address
-/// only as 2D arrays (their DIM fields; a bit per resource, none past 64). A compute program's
+/// only as 2D arrays (their DIM fields; a bit per resource, none past 64). A program's
 /// sampled or loaded image is keyed by that dimension whatever the T# binds of the two
 /// (`dim_by_instructions`): the hardware reads a 2D texture's only slice for a 2D-array
 /// address and an array's base slice for a 2D one, as a 1-layer array view and a 2D view of the
 /// base slice do, so one translation serves both (2026-11-15 night: the fog scatter's resource
-/// 11, 2D-array-addressed, came bound as 2D and as a 2D array: two keys, 1.1-2.0 s compiles).
+/// 11, 2D-array-addressed, came bound as 2D and as a 2D array: two keys, 1.1-2.0 s compiles). Every stage since
+/// 2026-12-17: 103 pixel programs of Wolverine's first minutes differed from an earlier
+/// translation in this alone.
 pub(crate) fn d2_resources(insts: &[rdna::Inst], plan: &Plan) -> (u64, u64) {
     let (mut d2, mut d2a, mut other) = (0u64, 0u64, 0u64);
     for i in insts {
@@ -4336,7 +4338,7 @@ fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
     }
 }
 
-/// Whether compute images bound as 2D or 2D arrays are keyed by their instructions'
+/// Whether images bound as 2D or 2D arrays are keyed by their instructions'
 /// dimension (`d2_resources`; `DS_IMG_DIM_INST=0`: by the T#'s type, as before 2026-11-15).
 pub(crate) fn dim_by_instructions() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4454,12 +4456,12 @@ mod flight_tests {
 /// once and each translated it (12 of the 82 slow ones of a new track's first lap, 2026-12-17).
 fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
     static FLIGHTS: Flights = Mutex::new(None);
-    let key = (plan_key, spec_hash);
-    once_at_a_time(
     /// Why a translation failed: it goes by the program and its spec alone, so it fails again. Made
     /// anew at every draw, one unsupported vertex program took the graphics thread 0.5-1 s of each
     /// frame (Wolverine, 2026-12-17).
     static FAILED: Mutex<Option<HashMap<(u64, u64), Arc<str>>>> = Mutex::new(None);
+    let key = (plan_key, spec_hash);
+    once_at_a_time(
         &FLIGHTS,
         key,
         std::time::Duration::from_secs(2),
@@ -5627,9 +5629,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 } else {
                     dim
                 };
-                // (Compute: a sampled or loaded 2D or 2D-array texture keyed by the dimension
+                // (A sampled or loaded 2D or 2D-array texture keyed by the dimension
                 // its instructions address, `d2_resources`; the binding's view follows the key.)
-                let dim = if spec.stage == Stage::Compute && matches!(dim, ImageDim::D2 | ImageDim::D2Array) && !res.written && dim_by_instructions() {
+                let dim = if matches!(dim, ImageDim::D2 | ImageDim::D2Array) && !res.written && dim_by_instructions() {
                     let (only2d, only2da) = match rec.get_mut() {
                         Some(r) => *r.dim2.get_or_insert_with(|| LOCAL_DIM2.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| d2_resources(&insts, &plan)))),
                         None => LOCAL_DIM2.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| d2_resources(&insts, &plan))),

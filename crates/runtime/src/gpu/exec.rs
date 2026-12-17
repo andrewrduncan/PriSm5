@@ -4655,6 +4655,25 @@ static AHEAD_KEYS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 /// differs (`spec_diff`).
 static AHEAD_SPECS: Mutex<Option<HashMap<u64, Vec<(u64, u64, rdna::translate::Spec)>>>> = Mutex::new(None);
 
+/// The view an image binding's variable takes where it is not the T#'s own: a cube's faces as a
+/// 2D array, and a 2D texture or 2D array in the dimension the program's instructions address
+/// (`shaders::d2_resources`).
+fn keyed_view(spec: &rdna::translate::Spec, b: &rdna::translate::Binding, t: &super::desc::Tsharp) -> Option<hal::ViewDim> {
+    use rdna::translate::{ImageDim, ResSpec};
+    if matches!(b.kind, BindingKind::CubeFaces(_)) {
+        return Some(hal::ViewDim::D2Array);
+    }
+    let dim = b.kind_resource().and_then(|i| match spec.resources.get(i)? {
+        ResSpec::Image { dim, .. } => Some(*dim),
+        _ => None,
+    });
+    match (dim, t.ty) {
+        (Some(ImageDim::D2Array), 9) => Some(hal::ViewDim::D2Array),
+        (Some(ImageDim::D2), 13) => Some(hal::ViewDim::D2),
+        _ => None,
+    }
+}
+
 /// What differs between a spec made ahead and the one of execution
 /// (`DS_COMPILE_TRACE`).
 /// Whether binding `kind` of resource `i` takes the T#'s view: always,
@@ -23556,7 +23575,7 @@ impl Exec {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
                         bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
                     }
-                    (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) => match super::images::view_hit(t, frame) {
+                    (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) => match super::images::view_hit(t, keyed_view(&found.tr.spec, b, t), frame) {
                         Some((view, image)) => {
                             bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(view)));
                             bound.images.push(image);
@@ -23624,11 +23643,7 @@ impl Exec {
                         let storage = matches!(b.kind, BindingKind::StorageImage(_));
                         // (A translation keyed by its instructions' dimension, `shaders::d2_resources`:
                         // the view its variable takes.)
-                        let want = if matches!(b.kind, BindingKind::CubeFaces(_)) { Some(hal::ViewDim::D2Array) } else { match b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)) {
-                            Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2Array, .. }) if t.ty == 9 => Some(hal::ViewDim::D2Array),
-                            Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2, .. }) if t.ty == 13 => Some(hal::ViewDim::D2),
-                            _ => None,
-                        } };
+                        let want = keyed_view(&found.tr.spec, b, t);
                         // (A texture without its top levels read outside a sampler's clamp: made
                         // whole first, `images::dropped`.)
                         if !storage && super::images::dropping() && b.kind_resource().is_some_and(|i| i < 64 && found.tr.out.lod_free & (1 << i) != 0) {

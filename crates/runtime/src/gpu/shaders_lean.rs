@@ -220,7 +220,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let compute = stage == Stage::Compute;
     let any_image = plan.resources.iter().any(|r| r.kind == ResKind::Image);
     let dim3 = if compute && any_image { super::LOCAL_DIM3.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::d3_resources(insts, &plan))) } else { 0 };
-    let dim2 = if compute && any_image { super::LOCAL_DIM2.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::d2_resources(insts, &plan))) } else { (0, 0) };
+    let dim2 = if any_image { super::LOCAL_DIM2.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::d2_resources(insts, &plan))) } else { (0, 0) };
     let cmp = if any_image { super::compare_images(key, insts, &plan) } else { 0 };
     let n = plan.resources.len();
     let lp = Rc::new(LeanPlan {
@@ -510,7 +510,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     return None;
                 };
                 let dim = if compute && matches!(t.ty, 9 | 10) && !r.written && lp.dim3 & (1 << i.min(63)) != 0 { ImageDim::D3OrD2 } else { dim };
-                let dim = if compute && matches!(dim, ImageDim::D2 | ImageDim::D2Array) && !r.written && super::dim_by_instructions() {
+                let dim = if matches!(dim, ImageDim::D2 | ImageDim::D2Array) && !r.written && super::dim_by_instructions() {
                     let bit = 1u64 << i.min(63);
                     if lp.dim2.1 & bit != 0 {
                         ImageDim::D2Array
