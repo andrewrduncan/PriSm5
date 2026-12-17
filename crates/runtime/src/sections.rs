@@ -438,6 +438,45 @@ pub fn dmem_view() -> Result<u64, String> {
     Err("Linux only".into())
 }
 
+/// How [0, n) is split to be zeroed by at most `threads` threads: parts of whole 2 MiB, none under
+/// `ZERO_PART`.
+#[cfg(unix)]
+fn zero_parts(n: u64, threads: u64) -> Vec<(u64, u64)> {
+    const ZERO_PART: u64 = 16 << 20;
+    let k = (n / ZERO_PART).clamp(1, threads.max(1));
+    let part = n.div_ceil(k).next_multiple_of(2 << 20);
+    (0..k).map(|i| ((i * part).min(n), ((i + 1) * part).min(n))).filter(|p| p.0 < p.1).collect()
+}
+
+/// Zeroes mapped memory [at, at+n), large ranges on several threads: the caller holds the mapping
+/// guard, and every recording thread waits behind it (STAR WARS Galactic Racer maps 816 MiB used
+/// before at a race load: 68 ms on one thread, 2026-12-17).
+///
+/// # Safety
+/// The range is mapped writable and nothing else uses it.
+#[cfg(unix)]
+unsafe fn zero(at: u64, n: u64) {
+    static THREADS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let threads = *THREADS.get_or_init(|| {
+        let most = std::env::var("DS_ZERO_THREADS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8);
+        most.min(std::thread::available_parallelism().map_or(1, |p| p.get() as u64 / 2)).max(1)
+    });
+    if n == 0 {
+        return;
+    }
+    let parts = zero_parts(n, threads);
+    let part = |(a, e): (u64, u64)| unsafe { std::ptr::write_bytes((at + a) as *mut u8, 0, (e - a) as usize) };
+    std::thread::scope(|s| {
+        for &p in &parts[1..] {
+            // (No thread to be had: here.)
+            if std::thread::Builder::new().name("zero".into()).spawn_scoped(s, move || part(p)).is_err() {
+                part(p);
+            }
+        }
+        part(parts[0]);
+    });
+}
+
 /// Direct memory's pages made before the title maps them. The kernel makes and clears a page of
 /// the section at its first use, and the first GPU import over a 256 MiB stretch uses all of it at
 /// once: ~21 ms on the thread that records the frame, three in a row where STAR WARS Galactic
@@ -529,6 +568,31 @@ mod ahead {
     }
 }
 
+#[cfg(all(test, unix))]
+mod zero_tests {
+    use super::{zero, zero_parts};
+
+    #[test]
+    fn parts_cover_the_range_once() {
+        for n in [1, 4096, 16 << 20, (33 << 20) + 4096, (128 << 20) + 4096, 816 << 20] {
+            let p = zero_parts(n, 8);
+            assert!(p.len() <= 8 && p[0].0 == 0 && p.last().unwrap().1 == n, "{n}: {p:?}");
+            assert!(p.windows(2).all(|w| w[0].1 == w[1].0), "{n}: {p:?}");
+        }
+        assert_eq!(zero_parts(20 << 20, 8).len(), 1, "small ranges on the caller's thread");
+        assert_eq!(zero_parts(816 << 20, 8).len(), 8);
+    }
+
+    #[test]
+    fn zeroes_the_range_and_nothing_beside_it() {
+        let n = (40 << 20) + 4096;
+        let mut v = vec![0xa5u8; n + 2 * 4096];
+        unsafe { zero(v.as_mut_ptr() as u64 + 4096, n as u64) };
+        assert!(v[..4096].iter().chain(&v[4096 + n..]).all(|&b| b == 0xa5));
+        assert!(v[4096..4096 + n].iter().all(|&b| b == 0));
+    }
+}
+
 /// Maps a view of `sec` at [va, va+n) (offset `off`) into placeholders,
 /// commits its pages and gives it protection `prot`.
 pub fn map_view(va: u64, n: u64, sec: Sec, off: u64, prot: u32) -> Result<(), String> {
@@ -590,7 +654,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
         }
         let t = std::time::Instant::now();
         for (a, e) in stale {
-            std::ptr::write_bytes((va + (a - off)) as *mut u8, 0, (e - a) as usize);
+            zero(va + (a - off), e - a);
             ZEROED[(sec == Sec::Anon) as usize].fetch_add(e - a, Ordering::Relaxed);
         }
         let t_zero = t.elapsed().as_micros() as u64;
