@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 201] = [
+    static ALL: [Tunable; 202] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -248,6 +248,7 @@ pub mod tune {
         Tunable { name: "marks_lean", env: "DS_MARKS_LEAN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "keep_part_hashes", env: "DS_KEEP_PART_HASHES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "share_checks", env: "DS_SHARE_CHECKS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "forward_claims", env: "DS_FORWARD_CLAIMS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -342,6 +343,13 @@ pub mod tune {
     /// (`fe2::mirror_pages`); 0: each checks them itself.
     pub fn share_checks() -> bool {
         get(200) != 0
+    }
+
+    /// Structures a command processor wrote stay known to their readers past a program that binds
+    /// a much larger buffer over them, once it was found to leave them alone
+    /// (`forward::claimed`); 0: every reader after it waits for it.
+    pub fn forward_claims() -> bool {
+        get(201) != 0
     }
 
     /// Label promises (`Cp::wait`).

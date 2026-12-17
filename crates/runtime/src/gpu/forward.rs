@@ -625,6 +625,149 @@ pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
     })
 }
 
+/// What is known of a program whose bound buffer covers structures a command processor wrote
+/// (`claimed`): the times it was found to have left them alone, or that it did write one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Claim {
+    Harmless(u32),
+    Writes,
+}
+
+impl Claim {
+    /// Times a program must have left such structures alone before they outlive its writes.
+    const LEARN: u32 = 16;
+    fn trusted(self) -> bool {
+        matches!(self, Claim::Harmless(n) if n >= Self::LEARN)
+    }
+    /// After a look at a structure once the program ran: its words the same, or not.
+    fn seen(self, same: bool) -> Claim {
+        match (self, same) {
+            (Claim::Harmless(n), true) => Claim::Harmless(n.saturating_add(1)),
+            _ => Claim::Writes,
+        }
+    }
+}
+
+/// A structure looked at once the batch `seq` (0: not submitted yet), in which `program` ran with
+/// a buffer over it, has completed.
+struct Trial {
+    id: u64,
+    seq: u64,
+    base: u64,
+    words: Arc<[u32]>,
+    program: u64,
+    /// Another program's buffer covered it since: a difference says nothing about this one.
+    mixed: bool,
+}
+
+static CLAIMS: Mutex<Option<HashMap<u64, Claim>>> = Mutex::new(None);
+static TRIALS: Mutex<Vec<Trial>> = Mutex::new(Vec::new());
+static TRIAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+const MAX_TRIALS: usize = 256;
+/// [structures kept past a program's buffer, looked at: the same, different, different but not
+/// this program's doing for sure].
+static CLAIM_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether a buffer [a, a + n) bound for writing is so much larger than a structure inside it that
+/// it says little about a write to it: a ray tracing build binds its whole scratch memory, with
+/// the structures its programs are steered by in it.
+fn covers_loosely(base: u64, bytes: u64, a: u64, n: u64) -> bool {
+    a <= base && base + bytes <= a.saturating_add(n) && n >= 16 * bytes
+}
+
+/// `written` for the buffers a program binds for writing, [a, a + n) being all it could reach
+/// (`tune forward_claims`). A command processor's structures inside a much larger buffer stay
+/// forwarded once the program was found to leave them alone `Claim::LEARN` times; they are looked
+/// at again after every such batch, and the first difference ends that for the program. Returns
+/// the ids to date with the batch (`submitted`).
+#[track_caller]
+pub fn claimed(program: u64, a: u64, n: u64) -> Vec<u64> {
+    let mut ids = Vec::new();
+    if program == 0 {
+        written(a, n);
+        return ids;
+    }
+    if super::tune::forward_claims() && COUNT.load(Ordering::Acquire) != 0 {
+        let fits = |e: &Entry| e.program == 0 && covers_loosely(e.base, 4 * e.words.len() as u64, a, n);
+        let mut over: Vec<(u64, u64, Arc<[u32]>)> = Vec::new();
+        HELD.with(|h| {
+            let h = h.borrow();
+            let hidden: &[u64] = h.as_ref().map_or(&[], |x| &x.hidden);
+            over.extend(ENTRIES.read().iter().filter(|e| fits(e) && !hidden.contains(&e.id)).map(|e| (e.id, e.base, e.words.clone())));
+            if let Some(x) = h.as_ref() {
+                over.extend(x.entries.iter().filter(|e| fits(e)).map(|e| (e.id, e.base, e.words.clone())));
+            }
+        });
+        if !over.is_empty() {
+            let state = *CLAIMS.lock().get_or_insert_with(HashMap::new).entry(program).or_insert(Claim::Harmless(0));
+            if state != Claim::Writes {
+                let mut t = TRIALS.lock();
+                for (_, base, words) in &over {
+                    for x in t.iter_mut().filter(|x| x.base == *base) {
+                        x.mixed = true;
+                    }
+                    if t.len() < MAX_TRIALS {
+                        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                        t.push(Trial { id, seq: 0, base: *base, words: words.clone(), program, mixed: false });
+                        ids.push(id);
+                    }
+                }
+                TRIAL_COUNT.store(t.len(), Ordering::Release);
+            }
+            if state.trusted() {
+                // (Retired with the program's batch, not with the write's: until then the
+                // program's buffer has their readers wait.)
+                let keep: Vec<u64> = over.iter().map(|x| x.0).collect();
+                if !held() {
+                    for e in ENTRIES.write().iter_mut().filter(|e| keep.contains(&e.id)) {
+                        e.seq = 0;
+                    }
+                }
+                CLAIM_STATS[0].fetch_add(keep.len() as u64, Ordering::Relaxed);
+                written_but(a, n, &keep);
+                ids.extend(keep);
+                return ids;
+            }
+        }
+    }
+    written_but(a, n, &[]);
+    ids
+}
+
+/// Looks at the structures whose programs' batches up to `done` completed (`claimed`).
+fn complete_trials(done: u64) {
+    let due: Vec<Trial> = {
+        let mut t = TRIALS.lock();
+        let (due, keep) = std::mem::take(&mut *t).into_iter().partition(|x| x.seq != 0 && x.seq <= done);
+        *t = keep;
+        TRIAL_COUNT.store(t.len(), Ordering::Release);
+        due
+    };
+    for x in due {
+        if !super::cp::guest_readable(x.base, 4 * x.words.len() as u64) {
+            continue;
+        }
+        // SAFETY: readable just now; a race with a writer shows as a difference.
+        let same = x.words.iter().enumerate().all(|(k, &w)| unsafe { std::ptr::read_volatile((x.base + 4 * k as u64) as *const u32) } == w);
+        if !same && x.mixed {
+            CLAIM_STATS[3].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        CLAIM_STATS[1 + !same as usize].fetch_add(1, Ordering::Relaxed);
+        let mut g = CLAIMS.lock();
+        let c = g.get_or_insert_with(HashMap::new).entry(x.program).or_insert(Claim::Harmless(0));
+        let was = *c;
+        *c = was.seen(same);
+        if c.trusted() != was.trusted() {
+            crate::info!(
+                "gpu: program {:#x}, whose buffer covers structures the command processor wrote: {}",
+                x.program,
+                if same { "left them alone so far; their readers no longer wait for it" } else { "wrote one; their readers wait for it again" }
+            );
+        }
+    }
+}
+
 /// The words of a block of `len` at `base` before and after those a write of [a, a + n) touches.
 fn words_beside(base: u64, len: usize, a: u64, n: u64) -> [Option<std::ops::Range<usize>>; 2] {
     let first = (a.saturating_sub(base) / 4).min(len as u64) as usize;
@@ -636,6 +779,18 @@ fn words_beside(base: u64, len: usize, a: u64, n: u64) -> [Option<std::ops::Rang
 /// entries it overlaps end.
 #[track_caller]
 pub fn written(a: u64, n: u64) {
+    // (Words written over a structure being looked at: its look is off.)
+    if n != 0 && TRIAL_COUNT.load(Ordering::Acquire) != 0 {
+        let mut t = TRIALS.lock();
+        t.retain(|x| !(x.base < a.saturating_add(n) && a < x.base + 4 * x.words.len() as u64));
+        TRIAL_COUNT.store(t.len(), Ordering::Release);
+    }
+    written_but(a, n, &[]);
+}
+
+/// `written`, the entries `spare` left as they are.
+#[track_caller]
+fn written_but(a: u64, n: u64, spare: &[u64]) {
     if n != 0 && CHECK_COUNT.load(Ordering::Acquire) != 0 && (n > 1024 << 16 || check_pages(a, n).any(|slot| slot.load(Ordering::Acquire) != 0)) {
         let mut g = CHECKS.lock();
         let before = g.len();
@@ -658,10 +813,10 @@ pub fn written(a: u64, n: u64) {
         let Some(x) = h.as_mut() else { return false };
         let hit = |b: u64, len: usize| b < a + n && a < b + 4 * len as u64;
         let before = x.entries.len();
-        x.entries.retain(|e| !hit(e.base, e.words.len()));
+        x.entries.retain(|e| !hit(e.base, e.words.len()) || spare.contains(&e.id));
         let mut changed = x.entries.len() != before;
         if COUNT.load(Ordering::Acquire) != 0 {
-            for e in ENTRIES.read().iter().filter(|e| hit(e.base, e.words.len())) {
+            for e in ENTRIES.read().iter().filter(|e| hit(e.base, e.words.len()) && !spare.contains(&e.id)) {
                 if !x.hidden.contains(&e.id) {
                     x.hidden.push(e.id);
                     changed = true;
@@ -681,7 +836,7 @@ pub fn written(a: u64, n: u64) {
     // every recording thread took the write lock and walked the entries, ~2% of the graphics
     // workers' busy samples at Castlewall, 2026-11-16 night; an entry added meanwhile is one
     // the write lock would have seen only by the same race.)
-    if super::tune::lane() && !ENTRIES.read().iter().any(|e| e.base < a + n && a < e.base + 4 * e.words.len() as u64) {
+    if super::tune::lane() && !ENTRIES.read().iter().any(|e| e.base < a + n && a < e.base + 4 * e.words.len() as u64 && !spare.contains(&e.id)) {
         return;
     }
     let mut g = ENTRIES.write();
@@ -695,7 +850,7 @@ pub fn written(a: u64, n: u64) {
         // The next copy into the same destination takes them as words memory
         // may hold before it runs (usually this write is that copy's own).
         let mut r = RECENT.lock();
-        for e in g.iter().filter(|e| e.base < a + n && a < e.base + 4 * e.words.len() as u64) {
+        for e in g.iter().filter(|e| e.base < a + n && a < e.base + 4 * e.words.len() as u64 && !spare.contains(&e.id)) {
             r.retain(|x| x.0 != e.base);
             let mut v: Vec<Arc<[u32]>> = e.earlier.iter().cloned().collect();
             v.push(e.words.clone());
@@ -713,7 +868,7 @@ pub fn written(a: u64, n: u64) {
     let mut left: Vec<Entry> = Vec::new();
     let mut ended = 0u64;
     g.retain(|e| {
-        let keep = !(e.base < a + n && a < e.base + 4 * e.words.len() as u64);
+        let keep = !(e.base < a + n && a < e.base + 4 * e.words.len() as u64) || spare.contains(&e.id);
         if !keep {
             ended += 1;
             if e.program == 0 {
@@ -1117,6 +1272,11 @@ pub fn add_check(base: u64, words: Vec<u32>, what: &'static str, queue: &str) ->
 /// Drops the entries of batches that were never submitted (what the
 /// graphics command processor recorded past a label wait, dropped).
 pub fn drop_entries(ids: &[u64]) {
+    if !ids.is_empty() && TRIAL_COUNT.load(Ordering::Acquire) != 0 {
+        let mut t = TRIALS.lock();
+        t.retain(|x| !ids.contains(&x.id));
+        TRIAL_COUNT.store(t.len(), Ordering::Release);
+    }
     if ids.is_empty() || COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -1162,6 +1322,11 @@ pub fn submitted(ids: &[u64], seq: u64) {
             }
         }
     }
+    if TRIAL_COUNT.load(Ordering::Acquire) != 0 {
+        for x in TRIALS.lock().iter_mut().filter(|x| ids.contains(&x.id)) {
+            x.seq = seq;
+        }
+    }
     let mut g = ENTRIES.write();
     for e in g.iter_mut() {
         if ids.contains(&e.id) {
@@ -1178,6 +1343,9 @@ pub fn submitted(ids: &[u64], seq: u64) {
 pub fn completed(done: u64) {
     if CHECK_COUNT.load(Ordering::Acquire) != 0 {
         complete_checks(done);
+    }
+    if TRIAL_COUNT.load(Ordering::Acquire) != 0 {
+        complete_trials(done);
     }
     if COUNT.load(Ordering::Acquire) == 0 {
         return;
@@ -1421,7 +1589,17 @@ pub fn status_line() -> String {
         HELD_STATS[1].load(Ordering::Relaxed),
         HELD_STATS[2].load(Ordering::Relaxed),
         owners.join(", ")
-    ) + &memo_line()
+    ) + &claim_line() + &memo_line()
+}
+
+/// `tune forward_claims` ("" before any).
+fn claim_line() -> String {
+    let s: Vec<u64> = CLAIM_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if s.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    let (ok, bad) = CLAIMS.lock().as_ref().map_or((0, 0), |m| (m.values().filter(|c| c.trusted()).count(), m.values().filter(|c| **c == Claim::Writes).count()));
+    format!("    structures under a program's larger buffer: {} kept forwarded; looked at after it ran: {} the same, {} different ({} more with another program's buffer over them too); programs trusted {ok}, refused {bad}\n", s[0], s[1], s[2], s[3])
 }
 
 /// `DS_FAST_READ=2`: the readers' memo answers checked ("" otherwise).
@@ -1453,6 +1631,34 @@ fn a_forwarded_cp_write_covers_its_readers_until_written_again() {
     written(dst + 4, 4);
     assert!(uncovered(&[(dst + 4, 4)]).is_none_or(|l| !l.is_empty()), "a later write ends what it covers");
     assert!(uncovered(&[(dst, 4), (dst + 8, 8)]).is_some_and(|l| l.is_empty()), "and leaves the words beside it");
+    drop_entries(&[id]);
+}
+
+#[test]
+fn a_structure_outlives_a_larger_buffer_once_its_program_is_known() {
+    assert!(covers_loosely(0x1020, 0xe0, 0x1000, 0x40_0000), "a build's scratch memory");
+    assert!(!covers_loosely(0x1020, 0xe0, 0x1020, 0xe0), "the structure itself");
+    assert!(!covers_loosely(0x1020, 0xe0, 0x1030, 0x40_0000), "a part of it outside");
+    let mut c = Claim::Harmless(0);
+    for _ in 0..Claim::LEARN {
+        assert!(!c.trusted());
+        c = c.seen(true);
+    }
+    assert!(c.trusted());
+    c = c.seen(false);
+    assert!(!c.trusted() && !c.seen(true).trusted(), "one write ends it for good");
+}
+
+#[test]
+fn a_structure_spared_by_a_write_still_covers_its_readers() {
+    let to = vec![0u32; 4];
+    let dst = to.as_ptr() as u64;
+    enable_here();
+    let id = add_cp(dst, vec![1, 2, 3, 4], "test");
+    written_but(dst - 64, 4096, &[id]);
+    assert!(uncovered(&[(dst, 16)]).is_some_and(|l| l.is_empty()));
+    written_but(dst - 64, 4096, &[]);
+    assert!(uncovered(&[(dst, 16)]).is_none_or(|l| !l.is_empty()));
     drop_entries(&[id]);
 }
 

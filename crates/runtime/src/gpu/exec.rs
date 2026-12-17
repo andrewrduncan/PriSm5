@@ -21056,7 +21056,7 @@ impl Exec {
             }
         }
         super::precache::invalidate_gpu(a, n);
-        super::forward::written(a, n);
+        self.forward_ids.extend(super::forward::claimed(self.noting, a, n));
         GPU_PAGES.mark(a, n);
         if profiling() {
             let l = std::panic::Location::caller();
@@ -24670,7 +24670,7 @@ impl Exec {
             self.own_gen += 1;
             self.clean_evict(j.writes.iter().copied());
             for &(b, n) in &j.writes {
-                super::forward::written(b, n);
+                self.forward_ids.extend(super::forward::claimed(addr, b, n));
                 GPU_PAGES.mark(b, n);
                 self.pending.insert(b, n);
                 self.note_since(b, n);
@@ -26135,7 +26135,7 @@ impl Exec {
             self.own_gen += 1;
             self.clean_evict(writes_here.iter().copied());
             for &(b, n) in &writes_here {
-                super::forward::written(b, n);
+                self.forward_ids.extend(super::forward::claimed(p.addr, b, n));
                 if super::tune::race_checks() {
                     self.note_open_write(b, n);
                 }
