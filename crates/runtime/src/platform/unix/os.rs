@@ -619,6 +619,21 @@ pub(crate) fn split_section_view(base: usize, at: usize, end: usize) -> bool {
     true
 }
 
+/// Drops the page table entries of a view [a, end) in pieces before it is unmapped. One call over
+/// a large view holds the kernel's locks for all its pages, and every other thread's page scan
+/// waits for it (816 MiB: 12-19 ms against 0.04 ms in pieces, 2026-12-17). The section keeps the
+/// contents: only shared views come here.
+unsafe fn empty_view(a: usize, end: usize) {
+    const PIECE: usize = 16 << 20;
+    if end - a <= PIECE {
+        return;
+    }
+    for x in (a..end).step_by(PIECE) {
+        // (A failure leaves the entries to the unmap.)
+        unsafe { libc::madvise(x as *mut c_void, PIECE.min(end - x), libc::MADV_DONTNEED) };
+    }
+}
+
 pub unsafe fn UnmapViewOfFile2(
     _process: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
@@ -639,6 +654,7 @@ pub unsafe fn UnmapViewOfFile2(
         .map(|v| v.end)
         .max()
         .unwrap_or(r.end);
+    unsafe { empty_view(a, r.end) };
     if flags & MEM_PRESERVE_PLACEHOLDER != 0 {
         let p = unsafe {
             libc::mmap(
