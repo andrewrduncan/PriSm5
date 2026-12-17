@@ -425,9 +425,10 @@ pub fn point_at_mirror(want: u32, ep: u32) {
     let first_of = |at: u64| (at - PT_BASE) >> PT_PAGE_SHIFT;
     // (Chunks whose pages changed, with their bits: looked up without the locks, which the takes
     // would hold for long.)
-    let have: std::collections::HashMap<u64, super::fe2::MirrorSeen> = MIRRORED.lock().iter().filter_map(|(&k, m)| m.seen.map(|s| (k, s))).collect();
+    // (In the order of the chunks, which the map has them in.)
+    let have: Vec<(u64, super::fe2::MirrorSeen)> = MIRRORED.lock().iter().filter_map(|(&k, m)| m.seen.map(|s| (k, s))).collect();
     let mut news = Vec::new();
-    let (takes, pages) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at| have.get(&first_of(at)).copied(), |at, seen, bits| news.push((first_of(at), seen, *bits)));
+    let (takes, pages) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at| have.binary_search_by_key(&first_of(at), |h| h.0).ok().map(|i| have[i].1), |at, seen, bits| news.push((first_of(at), seen, *bits)));
     let checked = t0.elapsed();
     if !news.is_empty() {
         flag_pages(&news);

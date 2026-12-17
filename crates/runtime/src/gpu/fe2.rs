@@ -110,6 +110,33 @@ fn mirror_gap() -> u64 {
     *N.get_or_init(|| std::env::var("DS_MIRROR_TAKE_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(2048u64).clamp(1, 1 << 16))
 }
 
+/// `DS_CHECK_AHEAD=0`: `mirror_pages` checks pages for its caller's view alone, as before 2026-12-17.
+fn check_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CHECK_AHEAD").ok().as_deref() != Some("0"))
+}
+
+/// The view pages are checked for: the newest asked for by any thread, none past the epoch now
+/// (what the check can promise), and never older than the caller's.
+fn check_upto(want: u32, wanted: u32, ep: u32) -> u32 {
+    wanted.min(ep).max(want)
+}
+
+#[cfg(test)]
+mod check_ahead_tests {
+    use super::check_upto;
+
+    #[test]
+    fn checks_for_the_newest_view_the_epoch_allows() {
+        assert_eq!(check_upto(5, 5, 9), 5);
+        assert_eq!(check_upto(5, 8, 9), 8);
+        // Asked for after the epoch was read: that thread checks again.
+        assert_eq!(check_upto(5, 10, 9), 9);
+        // A queue behind the others still gets its own.
+        assert_eq!(check_upto(5, 3, 9), 5);
+    }
+}
+
 // The host's armed-page words cover the same 64 pages as ours.
 const _: () = assert!((MIRROR_BASE - crate::mem::GUEST_BASE) % (64 * PAGE) == 0);
 
@@ -3063,7 +3090,7 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
     };
     let gap = mirror_gap() * PAGE;
     // The runs of `chunks` to check now.
-    let due = |chunks: &[u64]| -> Vec<(u64, u64)> {
+    let due = |chunks: &[u64], want: u32| -> Vec<(u64, u64)> {
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for &base in chunks {
             let Some(c) = chunk(base, false) else { continue };
@@ -3098,25 +3125,45 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
         }
         changed.push(base);
     }
-    let mut runs = due(&changed);
+    let mut runs = due(&changed, want);
     // One thread checks at a time: the recorders of a run come here together, for the same pages and
     // epoch, and the kernel's queries for them slow each other down (tens of microseconds each in
-    // place of a few). The next finds the pages stamped clean. (A lock of this function's alone: no
-    // check under it asks for another.)
+    // place of a few). It checks for the newest view any of them asked for, as of the epoch now, so
+    // that the next find the pages stamped clean: checking for its own view alone left each of
+    // them, a label further on, pages to check again, one after the other (23 of the 39 seconds
+    // spent here in a run of Galactic Racer were spent waiting). (A lock of this function's alone:
+    // no check under it asks for another.)
     static ONE: Mutex<()> = Mutex::new(());
-    let one = (!runs.is_empty() && super::tune::share_checks()).then(|| {
-        let t = std::time::Instant::now();
-        let g = ONE.try_lock().map(|g| (g, false)).unwrap_or_else(|| (ONE.lock(), true));
-        if g.1 {
-            let pages = |r: &[(u64, u64)]| r.iter().map(|r| (r.1 - r.0) / PAGE).sum::<u64>();
-            let before = pages(&runs);
-            runs = due(&changed);
-            SHARED_CHECKS[0].fetch_add(before.saturating_sub(pages(&runs)), Ordering::Relaxed);
-            SHARED_CHECKS[1].fetch_add(runs.is_empty() as u64, Ordering::Relaxed);
-            SHARED_CHECKS[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    static WANTED: AtomicU32 = AtomicU32::new(0);
+    let (mut ep, mut upto) = (ep, want);
+    let mut one = None;
+    if !runs.is_empty() && super::tune::share_checks() {
+        let ahead = check_ahead();
+        if ahead {
+            WANTED.fetch_max(want, Ordering::AcqRel);
         }
-        g.0
-    });
+        let t = std::time::Instant::now();
+        let pages = |r: &[(u64, u64)]| r.iter().map(|r| (r.1 - r.0) / PAGE).sum::<u64>();
+        while one.is_none() && !runs.is_empty() {
+            one = ONE.try_lock();
+            if one.is_none() {
+                let g = ONE.lock();
+                // (Looked at again with the lock free: the other waiters can too.)
+                if ahead { drop(g) } else { one = Some(g) }
+                let before = pages(&runs);
+                runs = due(&changed, want);
+                SHARED_CHECKS[0].fetch_add(before.saturating_sub(pages(&runs)), Ordering::Relaxed);
+                SHARED_CHECKS[1].fetch_add(runs.is_empty() as u64, Ordering::Relaxed);
+            }
+        }
+        SHARED_CHECKS[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if ahead && one.is_some() {
+            // (Read before the pages are: what was written before it is found.)
+            ep = super::precache::epoch() as u32;
+            upto = check_upto(want, WANTED.load(Ordering::Acquire), ep);
+            runs = due(&changed, upto);
+        }
+    }
     let mut written = Vec::new();
     for &(a, b) in &runs {
         written.clear();
@@ -3157,7 +3204,7 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
             any |= loose != 0;
             all
         });
-        f(base, MirrorSeen { changes, host, loose: any.then_some(want) }, &bits);
+        f(base, MirrorSeen { changes, host, loose: any.then_some(upto) }, &bits);
     }
     (runs.len() as u64, runs.iter().map(|r| (r.1 - r.0) / PAGE).sum())
 }
