@@ -760,6 +760,13 @@ impl<'a> Reader<'a> {
         // lock (other answers go the table's way: a mapping in progress is
         // waited for there).
         if self.span_gen != u64::MAX && crate::mem::rg_readable(addr, n) == Some(true) {
+            // Its granules are readable as a whole while the mappings stay as they are: kept as a
+            // span, the next read beside it answers above (the map was asked again for every read
+            // of a table no span held, ~7% of Wolverine's graphics thread, 2026-12-17).
+            if super::tune::granule_spans() {
+                self.spans[self.next_span] = crate::mem::rg_span(addr, n);
+                self.next_span = (self.next_span + 1) % self.spans.len();
+            }
             return true;
         }
         match crate::mem::readable_span(addr) {

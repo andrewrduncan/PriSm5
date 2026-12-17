@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 202] = [
+    static ALL: [Tunable; 203] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -249,6 +249,7 @@ pub mod tune {
         Tunable { name: "keep_part_hashes", env: "DS_KEEP_PART_HASHES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "share_checks", env: "DS_SHARE_CHECKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_claims", env: "DS_FORWARD_CLAIMS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "granule_spans", env: "DS_GRANULE_SPANS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -350,6 +351,12 @@ pub mod tune {
     /// (`forward::claimed`); 0: every reader after it waits for it.
     pub fn forward_claims() -> bool {
         get(201) != 0
+    }
+
+    /// A shader input reader keeps the readable granules the readability map answered for as
+    /// spans of its own (`Reader::readable_full`); 0: it asks the map at every such read.
+    pub fn granule_spans() -> bool {
+        get(202) != 0
     }
 
     /// Label promises (`Cp::wait`).

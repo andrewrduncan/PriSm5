@@ -675,6 +675,20 @@ pub fn rg_readable(a: u64, len: u64) -> Option<bool> {
     }
 }
 
+/// The whole granules [a, a + len) lies in: readable as a whole when `rg_readable` said so for
+/// it.
+pub fn rg_span(a: u64, len: u64) -> (u64, u64) {
+    let end = a.saturating_add(len.max(1));
+    (a & !(RG_GRAN - 1), (end - 1) / RG_GRAN * RG_GRAN + RG_GRAN)
+}
+
+#[test]
+fn a_granule_span_holds_the_read() {
+    assert_eq!(rg_span(0x3_0001_0004, 8), (0x3_0001_0000, 0x3_0002_0000));
+    assert_eq!(rg_span(0x3_0001_fffc, 8), (0x3_0001_0000, 0x3_0003_0000), "across two");
+    assert_eq!(rg_span(0x3_0002_0000, 0x1_0000), (0x3_0002_0000, 0x3_0003_0000), "exactly one");
+}
+
 /// `rg_readable`'s decided answer `b` (`DS_R2_CHECK=1`: checked against the
 /// table's: `readable_span`, else `mapped`).
 fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
