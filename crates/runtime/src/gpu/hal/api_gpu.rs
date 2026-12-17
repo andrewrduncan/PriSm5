@@ -646,7 +646,7 @@ pub trait GpuBackend: super::Backend {
         false
     }
     /// Gives kept image memory back: what nothing took for a while, or `all` of it.
-    fn trim_image_memory(_all: bool) {}
+    fn trim_image_memory(_excess: u64) {}
     /// `n` textures moved back from system memory (statistics).
     fn note_promoted(n: u64);
     /// Allocation health counters.

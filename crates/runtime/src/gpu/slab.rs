@@ -193,12 +193,34 @@ fn keep(m: &Mem) -> bool {
     true
 }
 
-/// Gives kept memory back to the driver: what no image took for `KEEP_MS`, or `all` of it.
-pub fn trim_kept(all: bool) {
+/// Which of `kept` (size, freed at) go back to the driver at `now`: what no image took for
+/// `KEEP_MS`, and of the rest the longest kept until `excess` bytes are given back.
+fn to_trim(kept: &[(u64, u64)], now: u64, excess: u64) -> Vec<bool> {
+    let mut out: Vec<bool> = kept.iter().map(|&(_, at)| now >= at + KEEP_MS).collect();
+    let mut freed: u64 = kept.iter().zip(&out).filter(|(_, o)| **o).map(|(k, _)| k.0).sum();
+    let mut rest: Vec<usize> = (0..kept.len()).filter(|&i| !out[i]).collect();
+    rest.sort_by_key(|&i| kept[i].1);
+    for i in rest {
+        if freed >= excess {
+            break;
+        }
+        out[i] = true;
+        freed += kept[i].0;
+    }
+    out
+}
+
+/// Gives kept memory back to the driver: what no image took for `KEEP_MS`, and at least `excess`
+/// bytes of it (u64::MAX: all).
+pub fn trim_kept(excess: u64) {
     let now = clock_ms();
     let out: Vec<Kept> = {
         let mut g = KEPT.lock();
-        let (out, left) = std::mem::take(&mut *g).into_iter().partition(|k| all || now >= k.at + KEEP_MS);
+        let go = to_trim(&g.iter().map(|k| (k.size, k.at)).collect::<Vec<_>>(), now, excess);
+        let (mut out, mut left) = (Vec::new(), Vec::new());
+        for (k, go) in std::mem::take(&mut *g).into_iter().zip(go) {
+            if go { out.push(k) } else { left.push(k) }
+        }
         *g = left;
         out
     };
@@ -572,6 +594,16 @@ mod tests {
         assert_eq!(best(0b01, mib(64)), Some(1));
         assert_eq!(best(0b01, mib(40)), None, "a quarter of its size wasted at most");
         assert_eq!(best(0b01, mib(129)), None);
+    }
+
+    #[test]
+    fn kept_memory_goes_back_oldest_first() {
+        let kept = [(10, 5_000), (20, 1_000), (30, 3_000)];
+        assert_eq!(to_trim(&kept, 6_000, 0), [false, false, false]);
+        assert_eq!(to_trim(&kept, 6_000, 15), [false, true, false]);
+        assert_eq!(to_trim(&kept, 6_000, 21), [false, true, true]);
+        assert_eq!(to_trim(&kept, 6_000, u64::MAX), [true, true, true]);
+        assert_eq!(to_trim(&kept, 1_000 + KEEP_MS, 0), [false, true, false], "kept too long without a taker");
     }
 
     #[test]

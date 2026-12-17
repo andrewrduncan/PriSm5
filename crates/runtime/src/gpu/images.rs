@@ -2556,6 +2556,18 @@ mod meta_now_tests {
 }
 
 #[cfg(test)]
+mod retire_tests {
+    use super::{MOVED_AGE, MOVED_FROM, RETIRE_AGE, retire_age};
+
+    #[test]
+    fn replaced_images_go_sooner_after_a_move() {
+        // (Targets written over in turn while driving: 450 MB, used again every 16 flips.)
+        assert_eq!(retire_age(450 << 20), RETIRE_AGE);
+        assert_eq!(retire_age(MOVED_FROM), MOVED_AGE);
+    }
+}
+
+#[cfg(test)]
 mod span_index_tests {
     use super::SpanIndex;
 
@@ -2846,10 +2858,17 @@ const SUPERSEDED_AGE_PRESSURE: u64 = 4;
 const EVICT_CHECK_MS: u64 = 500;
 /// `Images::retire`: flips unused, the least bytes of an image, the most bytes a check.
 const RETIRE_AGE: u64 = 30;
-/// Percent of the video-memory budget past which no freed image's memory is kept.
+/// `RETIRE_AGE` once replaced images of at least `MOVED_FROM` bytes wait: the title moved its
+/// transient targets (a cut, a crash), and the next move needs the room.
+const MOVED_AGE: u64 = 4;
+const MOVED_FROM: u64 = 1 << 30;
+/// `Images::retire` at most this often.
+const RETIRE_CHECK_MS: u64 = 50;
+/// Percent of the video-memory budget past which freed images' memory goes back to the driver,
+/// as much as is over it.
 const KEEP_UNDER_PCT: u64 = 95;
 const RETIRE_FROM: u64 = 8 << 20;
-const RETIRE_MAX: u64 = 1 << 30;
+const RETIRE_MAX: u64 = 4 << 30;
 /// [images retired, their bytes].
 pub static RETIRED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -3277,7 +3296,7 @@ pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::
 
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
-    let split = video_memory_line();
+    let split = video_memory_line() + "    " + &hal::memory_status_lines()[3] + "\n";
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
     // (Textures without their top level, `TOP_OUT`: on a small card whatever the pressure.)
     let top = top_out_line().map(|l| format!("    {l}
@@ -3365,6 +3384,11 @@ fn others_taken(others: u64, used: u64, heap: u64, margin: u64, floor: u64) -> O
     others_room(others, used.min(mark), heap)
 }
 
+/// How many flips replaced images stay (`Images::retire`) while `held` bytes of them wait.
+fn retire_age(held: u64) -> u64 {
+    if held >= MOVED_FROM { MOVED_AGE } else { RETIRE_AGE }
+}
+
 /// When this process uses more video memory than `tune vram_high` percent of
 /// the device-local budget, evicts the least recently used images until
 /// about `vram_low` percent (completion thread, at most every
@@ -3381,24 +3405,36 @@ pub fn maybe_evict() {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + EVICT_CHECK_MS;
-    if ms < LAST.load(Relaxed) + EVICT_CHECK_MS {
-        return;
-    }
-    LAST.store(ms, Relaxed);
     let frame = super::FRAMES.load(Relaxed);
-    free_left_targets(frame);
-    if hal::keeps_image_memory() {
+    static LAST_RETIRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if ms >= LAST_RETIRE.load(Relaxed) + RETIRE_CHECK_MS && hal::keeps_image_memory() {
+        LAST_RETIRE.store(ms, Relaxed);
         if let Some(mut g) = IMAGES.try_lock() {
+            // (Nearly full: what the large images are, at most every 2 s.)
+            static LARGE_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if ms >= LARGE_LOG.load(Relaxed) + 2000 && hal::device_budget().is_some_and(|(u, b)| b > 0 && u > b / 100 * 90) {
+                LARGE_LOG.store(ms, Relaxed);
+                if let Some(im) = g.as_ref() {
+                    crate::info!("images: flip {frame}: {}; {}", im.large_line(frame), video_memory_line().trim());
+                }
+            }
             let out = g.as_mut().map_or(Vec::new(), |im| im.retire(frame));
             drop(g);
             super::exec::bury_images(out);
         }
     }
+    if ms < LAST.load(Relaxed) + EVICT_CHECK_MS {
+        return;
+    }
+    LAST.store(ms, Relaxed);
+    free_left_targets(frame);
     let Some((raw_used, budget)) = hal::device_budget() else { return };
-    // (The memory kept of freed images: all of it given back when the card is nearly full, for
-    // what else asks for some, the mirror's blocks above all.)
+    // (The memory kept of freed images: what is over the mark given back when the card is nearly
+    // full, for what else asks for some, the mirror's blocks above all; all of it under pressure.
+    // Until 2026-12-17 all of it went past the mark, just before the next move asked for it.)
     if hal::keeps_image_memory() {
-        hal::trim_image_memory(under_pressure() || (budget > 0 && raw_used > budget / 100 * KEEP_UNDER_PCT));
+        let over = if budget > 0 { raw_used.saturating_sub(budget / 100 * KEEP_UNDER_PCT) } else { 0 };
+        hal::trim_image_memory(if under_pressure() { u64::MAX } else { over });
     }
     // (Cold textures parked, their memory purgeable: at most the budget of them kept.)
     if purgeable() {
@@ -9828,7 +9864,10 @@ impl Images {
     /// targets the title makes next (`slab::keeping`). At most `RETIRE_MAX` bytes.
     fn retire(&mut self, frame: u64) -> Vec<Evicted> {
         let (mut out, mut bytes) = (Vec::new(), 0u64);
-        for (_, k) in self.superseded_for(frame, RETIRE_AGE) {
+        let waiting = self.superseded_for(frame, MOVED_AGE);
+        let held: u64 = waiting.iter().filter_map(|(_, k)| self.map.get(k)).map(|i| i.bytes).filter(|&b| b >= RETIRE_FROM).sum();
+        let age = retire_age(held);
+        for (_, k) in waiting.into_iter().filter(|&(used, _)| frame.saturating_sub(used) >= age) {
             if bytes >= RETIRE_MAX || self.map.get(&k).is_none_or(|i| i.bytes < RETIRE_FROM) {
                 continue;
             }
@@ -9840,6 +9879,35 @@ impl Images {
         RETIRED[0].fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
         RETIRED[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         out
+    }
+
+    /// The large images (`RETIRE_FROM`) by how many flips ago they were last used: how much of the
+    /// video memory they hold the title still needs (a status line and, with the card nearly
+    /// full, the log).
+    fn large_line(&self, frame: u64) -> String {
+        const AGES: [u64; 5] = [2, 10, 30, 120, u64::MAX];
+        let over: std::collections::HashSet<ImageKey> = self.superseded_for(frame, 0).into_iter().map(|(_, k)| k).collect();
+        // [images, MiB, of them written over since, MiB] per age.
+        let mut t = [[0u64; 4]; AGES.len()];
+        let mut rest = [0u64; 2];
+        for (k, i) in self.map.iter().filter(|(_, i)| i.bytes >= RETIRE_FROM) {
+            if !i.gpu_written {
+                rest[0] += 1;
+                rest[1] += i.bytes;
+                continue;
+            }
+            let b = &mut t[AGES.iter().position(|&a| frame.saturating_sub(i.used.get()) <= a).unwrap_or(AGES.len() - 1)];
+            b[0] += 1;
+            b[1] += i.bytes;
+            if over.contains(k) {
+                b[2] += 1;
+                b[3] += i.bytes;
+            }
+        }
+        let names = ["2 flips", "10", "30", "120", "longer"];
+        let parts: Vec<String> =
+            names.iter().zip(t).map(|(n, b)| format!("{n}: {} ({} MiB; written over since {}, {} MiB)", b[0], b[1] >> 20, b[2], b[3] >> 20)).collect();
+        format!("large GPU-written images by last use within {}; other large images {} ({} MiB)", parts.join(", "), rest[0], rest[1] >> 20)
     }
 
     /// `superseded` by images written since, and unused for `age` flips.

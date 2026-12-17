@@ -1896,11 +1896,29 @@ static TRACKED: parking_lot::Mutex<Option<std::collections::HashMap<u64, (&'stat
 /// Notes an allocation for the census: `name` for a fixed owner, else the caller's place
 /// (`alloc` and the buffer helpers are `#[track_caller]`).
 /// `vkAllocateMemory`, its slow and large calls logged with `DS_MEM_TIMES=1` (diagnosis).
+#[track_caller]
 pub unsafe fn timed_alloc(d: &ash::Device, ai: &vk::MemoryAllocateInfo) -> Result<vk::DeviceMemory, vk::Result> {
     let t0 = std::time::Instant::now();
     let r = unsafe { d.allocate_memory(ai, None) };
     mem_time("alloc", ai.allocation_size, t0);
+    note_slow_alloc(ai.allocation_size, ai.memory_type_index, std::panic::Location::caller(), t0);
     r
+}
+
+/// An allocation the driver took 50 ms or more for (with the card full it moves other memory out
+/// first): what holds the video memory at that moment, at most once a second.
+fn note_slow_alloc(bytes: u64, ty: u32, at: &std::panic::Location<'_>, t0: std::time::Instant) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ms = t0.elapsed().as_millis() as u64;
+    let now = gate_clock_ms();
+    let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    if ms < 50 || (last != 0 && now < last + 1000) {
+        return;
+    }
+    LAST.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+    let heap = if CTX.get().is_some_and(|c| c.is_local(ty)) { "video" } else { "system" };
+    crate::info!("gpu: allocating {} MiB of {heap} memory (type {ty}, for {}:{}) took {ms} ms; {}", bytes >> 20, at.file().rsplit('/').next().unwrap_or(""), at.line(), mem_owners_line());
+    crate::info!("gpu: {}", super::images::video_memory_line().trim());
 }
 
 /// `DS_MEM_TIMES=1`.
