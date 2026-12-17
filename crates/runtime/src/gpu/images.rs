@@ -2844,6 +2844,14 @@ const EVICT_AGE_PRESSURE: u64 = 30;
 const SUPERSEDED_AGE_PRESSURE: u64 = 4;
 /// Video-memory budget checks at most this often.
 const EVICT_CHECK_MS: u64 = 500;
+/// `Images::retire`: flips unused, the least bytes of an image, the most bytes a check.
+const RETIRE_AGE: u64 = 30;
+/// Percent of the video-memory budget past which no freed image's memory is kept.
+const KEEP_UNDER_PCT: u64 = 95;
+const RETIRE_FROM: u64 = 8 << 20;
+const RETIRE_MAX: u64 = 1 << 30;
+/// [images retired, their bytes].
+pub static RETIRED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Render sizes the title left (`note_left_size`, from `dispmode`'s mode pulses): (width, height,
 /// the frame the change began). The title makes its render targets anew at the new size, and the
@@ -3362,7 +3370,19 @@ pub fn maybe_evict() {
     LAST.store(ms, Relaxed);
     let frame = super::FRAMES.load(Relaxed);
     free_left_targets(frame);
+    if hal::keeps_image_memory() {
+        if let Some(mut g) = IMAGES.try_lock() {
+            let out = g.as_mut().map_or(Vec::new(), |im| im.retire(frame));
+            drop(g);
+            super::exec::bury_images(out);
+        }
+    }
     let Some((raw_used, budget)) = hal::device_budget() else { return };
+    // (The memory kept of freed images: all of it given back when the card is nearly full, for
+    // what else asks for some, the mirror's blocks above all.)
+    if hal::keeps_image_memory() {
+        hal::trim_image_memory(under_pressure() || (budget > 0 && raw_used > budget / 100 * KEEP_UNDER_PCT));
+    }
     // (Cold textures parked, their memory purgeable: at most the budget of them kept.)
     if purgeable() {
         if let Some(mut g) = IMAGES.try_lock() {
@@ -9784,7 +9804,29 @@ impl Images {
     /// alone (a level load's data drawn much later, `EVICT_AGE`), not one with GPU-written
     /// blocks (`gpu_parts`), not one whose overlapping images only read it.
     fn superseded(&self, frame: u64) -> Vec<(u64, ImageKey)> {
-        let age = if under_pressure() { SUPERSEDED_AGE_PRESSURE } else { EVICT_AGE };
+        self.superseded_for(frame, if under_pressure() { SUPERSEDED_AGE_PRESSURE } else { EVICT_AGE })
+    }
+
+    /// Drops the large images `superseded_for` `RETIRE_AGE` flips: their memory goes to the
+    /// targets the title makes next (`slab::keeping`). At most `RETIRE_MAX` bytes.
+    fn retire(&mut self, frame: u64) -> Vec<Evicted> {
+        let (mut out, mut bytes) = (Vec::new(), 0u64);
+        for (_, k) in self.superseded_for(frame, RETIRE_AGE) {
+            if bytes >= RETIRE_MAX || self.map.get(&k).is_none_or(|i| i.bytes < RETIRE_FROM) {
+                continue;
+            }
+            if let Some((e, n, _)) = self.drop_image(&k) {
+                bytes += n;
+                out.push(e);
+            }
+        }
+        RETIRED[0].fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        RETIRED[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
+    /// `superseded` by images written since, and unused for `age` flips.
+    fn superseded_for(&self, frame: u64, age: u64) -> Vec<(u64, ImageKey)> {
         let mut v: Vec<(u64, u64, &ImageKey, &Image)> = self
             .map
             .iter()

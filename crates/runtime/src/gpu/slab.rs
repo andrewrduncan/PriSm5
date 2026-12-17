@@ -26,16 +26,19 @@ pub struct Mem {
     size: u64,
     /// Its slab's index, or OWN.
     slab: u32,
+    /// The memory type of an allocation of its own (NO_TYPE: not known, or a slab's).
+    ty: u32,
 }
 
 const OWN: u32 = u32::MAX;
+const NO_TYPE: u32 = u32::MAX;
 /// An allocation of its own in system memory (`vk::SYSTEM_STATS`: video memory was full).
 const SYS: u32 = u32::MAX - 1;
 
 impl Mem {
     #[cfg(test)]
     pub(super) fn test_empty() -> Self {
-        Self { memory: ash::vk::DeviceMemory::null(), offset: 0, size: 0, slab: OWN }
+        Self { memory: ash::vk::DeviceMemory::null(), offset: 0, size: 0, slab: OWN, ty: NO_TYPE }
     }
 
     /// Whether it is system memory (`SYS`), not video memory.
@@ -129,6 +132,87 @@ impl State {
 }
 static WAKE: Condvar = Condvar::new();
 
+/// The memory of a large image that was freed, kept for the next one (`KEPT`).
+struct Kept {
+    memory: ash::vk::DeviceMemory,
+    ty: u32,
+    size: u64,
+    /// `clock_ms` when it was freed.
+    at: u64,
+}
+
+/// Memory of freed images too large for a slab, for new ones to take. A title whose transient
+/// targets move makes every one of them again in one frame (STAR WARS Galactic Racer at each
+/// crash and cut: 3-5 GB of 3840x2160 ones), and with the card nearly full the driver moves other
+/// memory out for each allocation: 540 ms for one image, over a second for the frame (2026-12-17).
+/// Counted as idle (`idle_bytes`), so the image cache's marks see it as free.
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+/// The least and most kept, bytes, and for how long without a taker.
+const KEEP_FROM: u64 = 8 << 20;
+const KEEP_MAX: u64 = 2 << 30;
+const KEEP_MS: u64 = 30_000;
+/// [images that took kept memory, their bytes, kept memory given back to the driver, its bytes].
+static KEPT_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether freed images' memory is kept (big cards; `DS_KEEP_IMAGE_MEMORY=0`: given back at once).
+pub fn keeping() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| card_size() >= BIG_CARD && std::env::var("DS_KEEP_IMAGE_MEMORY").ok().as_deref() != Some("0"))
+}
+
+/// The smallest of `kept` (type, size) an image of `size` bytes and memory types `bits` fits in
+/// without wasting more than a quarter of its size.
+fn best_kept(kept: impl Iterator<Item = (u32, u64)>, bits: u32, size: u64) -> Option<usize> {
+    kept.enumerate().filter(|&(_, (ty, n))| bits & (1 << ty) != 0 && n >= size && n - size <= size / 4).min_by_key(|&(_, (_, n))| n).map(|(i, _)| i)
+}
+
+/// Kept memory for `req`, if any fits.
+fn take_kept(req: &vk::MemoryRequirements) -> Option<Mem> {
+    if req.size < KEEP_FROM || !keeping() {
+        return None;
+    }
+    let mut g = KEPT.lock();
+    let i = best_kept(g.iter().map(|k| (k.ty, k.size)), req.memory_type_bits, req.size)?;
+    let k = g.swap_remove(i);
+    drop(g);
+    KEPT_STATS[0].fetch_add(1, Relaxed);
+    KEPT_STATS[1].fetch_add(k.size, Relaxed);
+    Some(Mem { memory: k.memory, offset: 0, size: k.size, slab: OWN, ty: k.ty })
+}
+
+/// Keeps the memory of a freed image; false: the driver is to have it back.
+fn keep(m: &Mem) -> bool {
+    if m.size < KEEP_FROM || m.ty == NO_TYPE || !keeping() {
+        return false;
+    }
+    let mut g = KEPT.lock();
+    if g.iter().map(|k| k.size).sum::<u64>() + m.size > KEEP_MAX {
+        return false;
+    }
+    g.push(Kept { memory: m.memory, ty: m.ty, size: m.size, at: clock_ms() });
+    true
+}
+
+/// Gives kept memory back to the driver: what no image took for `KEEP_MS`, or `all` of it.
+pub fn trim_kept(all: bool) {
+    let now = clock_ms();
+    let out: Vec<Kept> = {
+        let mut g = KEPT.lock();
+        let (out, left) = std::mem::take(&mut *g).into_iter().partition(|k| all || now >= k.at + KEEP_MS);
+        *g = left;
+        out
+    };
+    for k in out {
+        unsafe { ctx().device.free_tracked(k.memory, None) };
+        KEPT_STATS[2].fetch_add(1, Relaxed);
+        KEPT_STATS[3].fetch_add(k.size, Relaxed);
+    }
+}
+
+fn kept_bytes() -> u64 {
+    KEPT.lock().iter().map(|k| k.size).sum()
+}
+
 /// [images in slabs now, their bytes, images with memory of their own now, their bytes, slabs
 /// made, slabs made by the thread that needed one (no spare), its ns, the helper's ns, slabs
 /// freed, allocations of their own made, their ns].
@@ -186,6 +270,11 @@ fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, vk::Result> {
 /// (`system`).
 fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     let t0 = std::time::Instant::now();
+    if let Some(m) = take_kept(&req) {
+        STATS[2].fetch_add(1, Relaxed);
+        STATS[3].fetch_add(m.size, Relaxed);
+        return Ok(m);
+    }
     // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27.)
     if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
         if ctx().past_budget(ty, req.size) && super::images::past_budget_to_system() {
@@ -200,7 +289,8 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     STATS[10].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     STATS[2].fetch_add(1, Relaxed);
     STATS[3].fetch_add(req.size, Relaxed);
-    Ok(Mem { memory, offset: 0, size: req.size, slab: OWN })
+    let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap_or(NO_TYPE);
+    Ok(Mem { memory, offset: 0, size: req.size, slab: OWN, ty })
 }
 
 /// An image's memory in system memory, video memory being full (`vk::SYSTEM_STATS`): slower for
@@ -213,7 +303,7 @@ fn system(req: vk::MemoryRequirements) -> Option<Mem> {
     let now = super::vk::SYSTEM_STATS[0].fetch_add(req.size, Relaxed) + req.size;
     super::vk::SYSTEM_PEAK.fetch_max(now, Relaxed);
     super::vk::SYSTEM_COUNT.fetch_add(1, Relaxed);
-    Some(Mem { memory, offset: 0, size: req.size, slab: SYS })
+    Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: NO_TYPE })
 }
 
 /// Memory for an image with requirements `req` (bound at `offset` of `memory`); with
@@ -312,7 +402,7 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
 fn placed(i: usize, memory: ash::vk::DeviceMemory, at: u64, size: u64) -> Mem {
     STATS[0].fetch_add(1, Relaxed);
     STATS[1].fetch_add(size, Relaxed);
-    Mem { memory, offset: at, size, slab: i as u32 }
+    Mem { memory, offset: at, size, slab: i as u32, ty: NO_TYPE }
 }
 
 /// Asks the helper for a spare slab of memory type `ty` (none yet).
@@ -363,7 +453,9 @@ pub fn free(m: Mem) {
         return;
     }
     if m.slab == OWN {
-        unsafe { ctx().device.free_tracked(m.memory, None) };
+        if !keep(&m) {
+            unsafe { ctx().device.free_tracked(m.memory, None) };
+        }
         STATS[2].fetch_sub(1, Relaxed);
         STATS[3].fetch_sub(m.size, Relaxed);
         return;
@@ -393,7 +485,7 @@ pub fn held_bytes() -> Option<u64> {
     let own = STATS[3].load(Relaxed);
     // (Not waited for: the reaper asks, which must not stand behind an allocation.)
     let g = STATE.try_lock()?;
-    Some(own + g.slabs.iter().flatten().map(|s| s.size).sum::<u64>() + g.spare.len() as u64 * slab_size())
+    Some(own + kept_bytes() + g.slabs.iter().flatten().map(|s| s.size).sum::<u64>() + g.spare.len() as u64 * slab_size())
 }
 
 /// Video memory the slabs hold but no image uses (free ranges and spares), bytes: memory that
@@ -404,7 +496,7 @@ pub fn idle_bytes() -> u64 {
     }
     let g = STATE.lock();
     let holes: u64 = g.slabs.iter().flatten().map(|s| s.size - s.used).sum();
-    holes + g.spare.len() as u64 * slab_size()
+    holes + g.spare.len() as u64 * slab_size() + kept_bytes()
 }
 
 /// Status line part.
@@ -419,7 +511,7 @@ pub fn status() -> String {
     let used: u64 = slabs.iter().map(|s| s.used).sum();
     let hole = slabs.iter().flat_map(|s| s.free.iter().map(|f| f.1)).max().unwrap_or(0);
     format!(
-        "image memory: {} images in {} slabs of {} MiB ({} MiB, {} MiB of it used, largest hole {} MiB; {} spare), {} with their own ({} MiB); slabs made {} ({} on the thread that needed one, {} ms; the helper's {} ms), freed {}; allocations of their own {} ({} ms); the driver required one of their own for {} images, preferred it for {}",
+        "image memory: {} images in {} slabs of {} MiB ({} MiB, {} MiB of it used, largest hole {} MiB; {} spare), {} with their own ({} MiB; {} MiB kept of freed ones, {} images took such memory ({} MiB), {} given back); slabs made {} ({} on the thread that needed one, {} ms; the helper's {} ms), freed {}; allocations of their own {} ({} ms); the driver required one of their own for {} images, preferred it for {}",
         st[0],
         slabs.len(),
         slab_size() >> 20,
@@ -429,6 +521,10 @@ pub fn status() -> String {
         g.spare.len(),
         st[2],
         st[3] >> 20,
+        kept_bytes() >> 20,
+        KEPT_STATS[0].load(Relaxed),
+        KEPT_STATS[1].load(Relaxed) >> 20,
+        KEPT_STATS[2].load(Relaxed),
         st[4],
         st[5],
         st[6] / 1_000_000,
@@ -464,6 +560,18 @@ mod tests {
         s.release(c, 100);
         assert_eq!(s.used, 0);
         assert_eq!(s.free, vec![(0, 1 << 20)]);
+    }
+
+    #[test]
+    fn kept_memory_goes_to_the_closest_size() {
+        let mib = |n: u64| n << 20;
+        let kept = [(0, mib(128)), (0, mib(64)), (1, mib(33)), (0, mib(36))];
+        let best = |bits, size| best_kept(kept.iter().copied(), bits, size);
+        assert_eq!(best(0b11, mib(32)), Some(2));
+        assert_eq!(best(0b01, mib(32)), Some(3), "a memory type the image cannot use");
+        assert_eq!(best(0b01, mib(64)), Some(1));
+        assert_eq!(best(0b01, mib(40)), None, "a quarter of its size wasted at most");
+        assert_eq!(best(0b01, mib(129)), None);
     }
 
     #[test]

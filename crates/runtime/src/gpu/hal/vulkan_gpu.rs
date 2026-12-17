@@ -629,6 +629,12 @@ impl GpuBackend for Vulkan {
     fn idle_image_bytes() -> u64 {
         crate::gpu::slab::idle_bytes()
     }
+    fn keeps_image_memory() -> bool {
+        crate::gpu::slab::keeping()
+    }
+    fn trim_image_memory(all: bool) {
+        crate::gpu::slab::trim_kept(all)
+    }
     fn note_promoted(n: u64) {
         crate::gpu::vk::SYSTEM_STATS[3].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }

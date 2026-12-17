@@ -501,6 +501,12 @@ pub fn image_bytes() -> Option<u64> {
 pub fn idle_image_bytes() -> u64 {
     G::idle_image_bytes()
 }
+pub fn keeps_image_memory() -> bool {
+    G::keeps_image_memory()
+}
+pub fn trim_image_memory(all: bool) {
+    G::trim_image_memory(all)
+}
 pub fn note_promoted(n: u64) {
     G::note_promoted(n)
 }

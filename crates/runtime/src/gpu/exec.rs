@@ -26321,7 +26321,9 @@ pub fn status() -> String {
             SHADOWS_SHARED[4].load(Ordering::Relaxed)
         )
         + &format!(
-            "    new images begun as zeros, their guest bytes zeros under GPU-written images: {} ({} MiB not uploaded)\n    block views stored in their textures: {} made so, {} split again, {} uses with nothing to copy\n    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
+            "    targets retired once others were written over their memory: {} ({} MiB)\n    new images begun as zeros, their guest bytes zeros under GPU-written images: {} ({} MiB not uploaded)\n    block views stored in their textures: {} made so, {} split again, {} uses with nothing to copy\n    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
+            super::images::RETIRED[0].load(Ordering::Relaxed),
+            super::images::RETIRED[1].load(Ordering::Relaxed) >> 20,
             super::images::NEW_ZEROS[0].load(Ordering::Relaxed),
             super::images::NEW_ZEROS[1].load(Ordering::Relaxed) >> 20,
             super::images::PLACED[0].load(Ordering::Relaxed),

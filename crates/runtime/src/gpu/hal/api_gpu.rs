@@ -641,6 +641,12 @@ pub trait GpuBackend: super::Backend {
     fn image_bytes() -> Option<u64>;
     /// Bytes held for images but used by none (free for new ones).
     fn idle_image_bytes() -> u64;
+    /// Whether freed images' memory is kept for new ones (counted in `idle_image_bytes`).
+    fn keeps_image_memory() -> bool {
+        false
+    }
+    /// Gives kept image memory back: what nothing took for a while, or `all` of it.
+    fn trim_image_memory(_all: bool) {}
     /// `n` textures moved back from system memory (statistics).
     fn note_promoted(n: u64);
     /// Allocation health counters.
