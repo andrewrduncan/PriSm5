@@ -2004,6 +2004,10 @@ pub fn same_backing(a: u64, lo: u64, hi: u64) -> (u64, u64) {
     (lo.max(s), hi.min(e))
 }
 
+/// Advances when a window becomes a view or private memory (`set_view`): what `same_backing` says
+/// holds for one value.
+pub static VIEW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn set_view(w: u64, on: bool) {
     use std::sync::atomic::Ordering;
     let i = ((w - GUEST_BASE) >> mixed_shift()) as usize;
@@ -2012,6 +2016,7 @@ fn set_view(w: u64, on: bool) {
     } else {
         MIXED_VIEW[i / 64].fetch_and(!(1 << (i % 64)), Ordering::AcqRel);
     }
+    VIEW_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 /// The parts of guest [a, e) outside view windows.

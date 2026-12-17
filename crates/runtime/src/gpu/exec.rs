@@ -1262,12 +1262,87 @@ static SPANS: parking_lot::RwLock<Vec<Span>> = parking_lot::RwLock::new(Vec::new
 static SPAN_GEN: AtomicU64 = AtomicU64::new(1);
 /// Advances when an import leaves the list (`SPAN_CACHE`).
 static CACHE_GEN: AtomicU64 = AtomicU64::new(1);
-const SPAN_CACHE_LEN: usize = 16;
+
+/// One thread's known imports by the window their reader's base lies in, each valid for one
+/// `CACHE_GEN`. (The 16 used last were kept before: with 2,700 windows listed, a frame walked the
+/// whole list 1,440 times, 1.3 ms over the threads, 2026-12-17.)
+struct SpanSlots(Vec<(u64, u64, u64, hal::Buffer)>);
+
+impl SpanSlots {
+    const LEN: usize = 1024;
+
+    fn slot(base: u64) -> usize {
+        (base / window_bytes()) as usize % Self::LEN
+    }
+
+    /// The import over [base, end) kept at `generation`: (buffer, start, end).
+    fn get(&self, generation: u64, base: u64, end: u64) -> Option<(hal::Buffer, u64, u64)> {
+        self.0.get(Self::slot(base)).filter(|x| x.0 == generation && x.1 <= base && end <= x.2).map(|x| (x.3, x.1, x.2))
+    }
+
+    /// Keeps import [start, end), found for `base` at `generation`.
+    fn put(&mut self, generation: u64, base: u64, start: u64, end: u64, buffer: hal::Buffer) {
+        if self.0.is_empty() {
+            self.0.resize(Self::LEN, (0, 0, 0, buffer));
+        }
+        self.0[Self::slot(base)] = (generation, start, end, buffer);
+    }
+}
+
+/// One thread's ranges no import can cover, their memory being mapped in part: where each one's
+/// mapped run ends (None: nothing at its base). Good until a mapping changes (`maps_generation`).
+#[derive(Default)]
+struct Unmappable {
+    generation: (u64, u64),
+    ranges: Vec<(u64, u64, Option<u64>)>,
+}
+
+impl Unmappable {
+    const LEN: usize = 16;
+
+    fn get(&self, generation: (u64, u64), base: u64, end: u64) -> Option<Option<u64>> {
+        (self.generation == generation).then(|| self.ranges.iter().find(|x| (x.0, x.1) == (base, end)).map(|x| x.2)).flatten()
+    }
+
+    fn put(&mut self, generation: (u64, u64), base: u64, end: u64, run_end: Option<u64>) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.ranges.clear();
+        }
+        self.ranges.insert(0, (base, end, run_end));
+        self.ranges.truncate(Self::LEN);
+    }
+}
+
+/// What the guest's mappings are told apart by: any change of them advances it.
+fn maps_generation() -> (u64, u64) {
+    (crate::mem::MAP_GEN.load(Ordering::SeqCst), crate::mem::VIEW_GEN.load(Ordering::SeqCst))
+}
+
+/// Where the mapped run at `base` ends when it ends before `end`, so that no import can cover
+/// [base, end) (Some(None): nothing is mapped at `base`); None: it is mapped whole. A title binds
+/// the 4 GiB around its heap at hundreds of commands a frame, which was asked and refused anew at
+/// each.
+fn mapped_short(base: u64, end: u64) -> Option<Option<u64>> {
+    // (Read before the mappings are looked at: a change meanwhile leaves a value already past.)
+    let generation = maps_generation();
+    if let Some(known) = UNMAPPABLE.with(|u| u.borrow().get(generation, base, end)) {
+        return Some(known);
+    }
+    let w = window_bytes();
+    let run_end = mapping_run(base, base & !(w - 1), end.checked_next_multiple_of(w).unwrap_or(end)).map(|r| r.1);
+    if run_end.is_some_and(|e| e >= end) {
+        return None;
+    }
+    UNMAPPABLE.with(|u| u.borrow_mut().put(generation, base, end, run_end));
+    Some(run_end)
+}
 
 thread_local! {
-    /// Recently used imports of this thread (start, end, buffer), valid for
-    /// one `CACHE_GEN`, most recent first.
-    static SPAN_CACHE: std::cell::RefCell<(u64, Vec<(u64, u64, hal::Buffer)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+    /// The imports this thread used.
+    static SPAN_CACHE: std::cell::RefCell<SpanSlots> = const { std::cell::RefCell::new(SpanSlots(Vec::new())) };
+    /// The ranges it asked for that none can cover.
+    static UNMAPPABLE: std::cell::RefCell<Unmappable> = std::cell::RefCell::new(Unmappable::default());
     /// The code whose `span` lookup is importing now (hitch notes).
     static IMPORT_SITE: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
 }
@@ -2990,33 +3065,14 @@ pub(super) fn import_window(base: u64, size: u64) -> Option<(hal::Buffer, u64, u
 
 /// This thread's cached import over guest [base, end) at `generation`.
 fn span_cached(generation: u64, base: u64, end: u64) -> Option<(hal::Buffer, u64, u64)> {
-    SPAN_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.0 != generation {
-            c.0 = generation;
-            c.1.clear();
-            return None;
-        }
-        let i = c.1.iter().position(|&(s, e, _)| s <= base && end <= e)?;
-        let x = c.1.remove(i);
-        c.1.insert(0, x);
-        Some((x.2, x.0, x.1))
-    })
+    SPAN_CACHE.with(|c| c.borrow().get(generation, base, end))
 }
 
-/// Caches import (start, end, buffer) for this thread, found at `generation`.
-fn span_cache_put(generation: u64, st: u64, e: u64, b: hal::Buffer) {
-    SPAN_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if CACHE_GEN.load(Ordering::Acquire) == generation {
-            if c.0 != generation {
-                c.0 = generation;
-                c.1.clear();
-            }
-            c.1.insert(0, (st, e, b));
-            c.1.truncate(SPAN_CACHE_LEN);
-        }
-    });
+/// Keeps import [st, e) for this thread, found for `base` at `generation`.
+fn span_cache_put(generation: u64, base: u64, st: u64, e: u64, b: hal::Buffer) {
+    if CACHE_GEN.load(Ordering::Acquire) == generation {
+        SPAN_CACHE.with(|c| c.borrow_mut().put(generation, base, st, e, b));
+    }
 }
 
 /// Diagnosis (`ptaudit`): the guest page table read back, every entry
@@ -3150,7 +3206,15 @@ fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
         note_window_use(st, e);
         return hit;
     }
+    if UNMAPPABLE.with(|u| u.borrow().get(maps_generation(), base, end)).is_some() {
+        return None;
+    }
+    let t_scan = profiling().then(std::time::Instant::now);
     let found = spans_read().iter().find(|s| s.valid && s.start <= base && end <= s.end).map(|s| (s.buffer, s.start, s.end));
+    if let Some(t) = t_scan {
+        SPAN_SCANS[0].fetch_add(1, Ordering::Relaxed);
+        SPAN_SCANS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     let site = std::panic::Location::caller();
     // Mirror mode: memory of the mirror's span is never imported (its pages
     // may be GPU-owned, no-access, which the driver cannot pin; an import
@@ -3160,11 +3224,17 @@ fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
         *g.get_or_insert_with(HashMap::new).entry((site.file(), site.line())).or_default() += 1;
         return None;
     }
+    if found.is_none() && mapped_short(base, end).is_some() {
+        return None;
+    }
     let r = found.or_else(|| {
         IMPORT_SITE.with(|c| c.set(Some(site)));
         let t0 = std::time::Instant::now();
         let r = import_span(base, size);
         IMPORT_SITE.with(|c| c.set(None));
+        if profiling() {
+            note_span_import(base, size, r.is_some(), t0.elapsed().as_nanos() as u64, site.line());
+        }
         if import_trim_flips() != 0 {
             note_trim_reimport(base, end, t0.elapsed());
         }
@@ -3177,10 +3247,50 @@ fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
         r
     });
     if let Some((b, st, e)) = r {
-        span_cache_put(generation, st, e, b);
+        span_cache_put(generation, base, st, e, b);
         note_window_use(st, e);
     }
     r
+}
+
+/// `span`'s walks of the import list while profiling: [walks, ns].
+static SPAN_SCANS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `span`'s imports while profiling, by range, whether one was had and the caller's line: [calls, ns].
+static SPAN_IMPORTS: Mutex<Option<HashMap<(u64, u64, bool, u32), [u64; 2]>>> = Mutex::new(None);
+
+fn note_span_import(base: u64, size: u64, had: bool, ns: u64, line: u32) {
+    let mut g = SPAN_IMPORTS.lock();
+    let e = g.get_or_insert_with(HashMap::new).entry((base, size, had, line)).or_default();
+    *e = [e[0] + 1, e[1] + ns];
+}
+
+/// `SPAN_SCANS` and the costliest of `SPAN_IMPORTS` per flip since the last report.
+fn span_import_line() -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = super::FRAMES.load(Ordering::Relaxed);
+    let flips = now.saturating_sub(LAST.swap(now, Ordering::Relaxed)).max(1) as f64;
+    let [walks, walk_ns] = [0, 1].map(|i| SPAN_SCANS[i].swap(0, Ordering::Relaxed) as f64 / flips);
+    let mut v: Vec<_> = SPAN_IMPORTS.lock().take().into_iter().flatten().collect();
+    v.sort_unstable_by_key(|x| std::cmp::Reverse(x.1[1]));
+    let sum = |had: bool| v.iter().filter(|x| x.0 .2 == had).fold([0.0; 2], |a, x| [a[0] + x.1[0] as f64 / flips, a[1] + x.1[1] as f64 / flips / 1e3]);
+    let (ok, no) = (sum(true), sum(false));
+    let refused = v.iter().filter(|x| !x.0 .2).count();
+    let top: Vec<String> = v
+        .iter()
+        .filter(|x| !x.0 .2)
+        .take(8)
+        .map(|(k, n)| format!("{:#x}+{:#x} at exec.rs:{} {:.1} times {:.1} us each", k.0, k.1, k.3, n[0] as f64 / flips, n[1] as f64 / 1e3 / n[0].max(1) as f64))
+        .collect();
+    format!(
+        "    import windows per flip ({} in the list): {walks:.1} walks of it {:.1} us; imports tried then: {:.1} had {:.1} us, {:.1} refused {:.1} us, of {refused} ranges: {}\n",
+        SPANS.read().len(),
+        walk_ns / 1e3,
+        ok[0],
+        ok[1],
+        no[0],
+        no[1],
+        top.join(", ")
+    )
 }
 
 /// Each import window's last use, the flip (`span`, which uploads, bindings without the mirror and
@@ -7545,7 +7655,7 @@ fn flush_for_line(flips: u64) -> String {
             format!("{} for {who} {:.2} ms ({:.2}; last {:#x}+{:#x})", if why.is_empty() { "sync" } else { why }, per(x[1]) / 1e6, per(x[0]), x[2], x[3])
         })
         .collect();
-    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed))
+    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed))
 }
 
 fn flush_site_lines(flips: u64) -> String {
@@ -9160,6 +9270,53 @@ mod float_modes_tests {
             let _ = std::fs::remove_file(&p);
             assert!(r.status.success(), "spirv-val: {}", String::from_utf8_lossy(&r.stderr));
         }
+    }
+}
+
+#[cfg(test)]
+mod span_lookup_tests {
+    use super::*;
+
+    fn slots() -> SpanSlots {
+        SpanSlots(Vec::new())
+    }
+
+    #[test]
+    fn a_known_import_is_found_for_any_range_inside_it() {
+        let (w, b) = (window_bytes(), hal::Buffer::default());
+        let mut s = slots();
+        assert!(s.get(1, 4 * w, 4 * w + 16).is_none());
+        s.put(1, 4 * w + 64, 4 * w, 5 * w, b);
+        assert_eq!(s.get(1, 4 * w + 4096, 5 * w), Some((b, 4 * w, 5 * w)));
+        // Past its end, before its start, and once an import left the list: looked up anew.
+        assert!(s.get(1, 4 * w + 4096, 5 * w + 4).is_none());
+        assert!(s.get(1, 3 * w, 4 * w + 4).is_none());
+        assert!(s.get(2, 4 * w + 4096, 5 * w).is_none());
+        // Another window of the same slot takes its place, and is never taken for it.
+        let far = 4 * w + SpanSlots::LEN as u64 * w;
+        assert!(s.get(1, far, far + 4).is_none());
+        s.put(1, far, far, far + w, b);
+        assert!(s.get(1, 4 * w, 4 * w + 4).is_none());
+        assert!(s.get(1, far, far + 4).is_some());
+    }
+
+    #[test]
+    fn a_range_mapped_in_part_is_remembered_until_a_mapping_changes() {
+        let mut u = Unmappable::default();
+        u.put((7, 0), 0x1000, 0x9000, Some(0x3000));
+        u.put((7, 0), 0, 0x38, None);
+        assert_eq!(u.get((7, 0), 0x1000, 0x9000), Some(Some(0x3000)));
+        assert_eq!(u.get((7, 0), 0, 0x38), Some(None));
+        // Another end is another question; a changed mapping or view forgets them all.
+        assert_eq!(u.get((7, 0), 0x1000, 0x3000), None);
+        assert_eq!(u.get((8, 0), 0x1000, 0x9000), None);
+        assert_eq!(u.get((7, 1), 0x1000, 0x9000), None);
+        u.put((8, 0), 0x5000, 0x9000, None);
+        assert_eq!(u.get((8, 0), 0x1000, 0x9000), None);
+        for i in 0..2 * Unmappable::LEN as u64 {
+            u.put((8, 0), i, i + 1, None);
+        }
+        assert_eq!(u.ranges.len(), Unmappable::LEN);
     }
 }
 
@@ -23018,8 +23175,8 @@ impl Exec {
                             // A descriptor reaching past the end of its mappings
                             // (generic sizes on ring allocations): the mapped part
                             // is bound, the rest reads 0.
-                            if let Some((_, end, _)) = mapping_run(base, base & !(window_bytes() - 1), (base + size).next_multiple_of(window_bytes())) {
-                                if end > base && end < base + size {
+                            if let Some(Some(end)) = mapped_short(base, base + size) {
+                                if end > base {
                                     size = end - base;
                                     span = self::span(base, size);
                                 }
