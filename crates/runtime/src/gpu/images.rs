@@ -1336,18 +1336,17 @@ pub fn guest_size(t: &Tsharp) -> Option<u64> {
     tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)).map(|l| l.size(key.layers))
 }
 
-/// Diagnosis (default on, cheap): a float image's first upload whose guest bytes hold NaN or
+/// Diagnosis (`DS_NAN_UPLOAD_SCAN_MIB=<n>`): a float image's first upload whose guest bytes hold NaN or
 /// infinity encodings. Such an image is often a render target or volume the GPU writes later
 /// (`becomes a storage image`): its first contents are whatever guest memory held, and a
 /// history buffer (temporal filters, volumetric fog) read before its first write carries a NaN
 /// forever: a channel of the picture then goes to zero from that frame on. Tiling moves whole
-/// texels, so the guest bytes classify per channel as the image's. Images up to 32 MiB (a gameplay-start hitch otherwise); at
-/// most 64 reports a session.
-/// Bytes a first upload's NaN scan reads (`DS_NAN_UPLOAD_SCAN_MIB=<n>`, default 32 MiB): a
-/// larger image is scanned in 64 KiB pieces spread evenly over it, its report saying so.
+/// texels, so the guest bytes classify per channel as the image's. At most 64 reports a session.
+/// The bytes a scan reads (0, the default: no scan): at least 32 MiB, and a larger
+/// image is scanned in 64 KiB pieces spread evenly over it, its report saying so.
 fn upload_scan_cap() -> u64 {
     static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| std::env::var("DS_NAN_UPLOAD_SCAN_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(32) << 20)
+    *CAP.get_or_init(|| std::env::var("DS_NAN_UPLOAD_SCAN_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) << 20)
 }
 
 /// Diagnosis (`DS_POISON_FIRST=<value>`, `nan` or a number; `DS_POISON_FROM=<flip>`, default 0;
@@ -1369,7 +1368,8 @@ fn poison_first(key: &ImageKey) -> Option<f32> {
 
 fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)> {
     static REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if REPORTS.load(std::sync::atomic::Ordering::Relaxed) >= 64 || is_compressed(key.format) {
+    // (Only when asked: every texel read on the thread that draws was 7% of it in Wolverine.)
+    if upload_scan_cap() == 0 || REPORTS.load(std::sync::atomic::Ordering::Relaxed) >= 64 || is_compressed(key.format) {
         return None;
     }
     let vkf = ash::vk::Format::from_raw(key.format.as_raw());
@@ -1382,7 +1382,7 @@ fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)>
     } else {
         tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, false).map(|l| l.size(key.layers))
     };
-    // (Past the default 32 MiB only when asked: `DS_NAN_UPLOAD_SCAN_MIB`.)
+    // (Past 32 MiB only when asked for more: `DS_NAN_UPLOAD_SCAN_MIB`.)
     let size = size.filter(|&n| n > 0 && (n <= 32 << 20 || upload_scan_cap() > 32 << 20))?;
     if !super::cp::guest_readable(t.base, size) {
         return None;
