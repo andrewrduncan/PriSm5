@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 203] = [
+    static ALL: [Tunable; 204] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -250,6 +250,7 @@ pub mod tune {
         Tunable { name: "share_checks", env: "DS_SHARE_CHECKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_claims", env: "DS_FORWARD_CLAIMS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "granule_spans", env: "DS_GRANULE_SPANS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "shared_picks", env: "DS_SHARED_PICKS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -357,6 +358,12 @@ pub mod tune {
     /// spans of its own (`Reader::readable_full`); 0: it asks the map at every such read.
     pub fn granule_spans() -> bool {
         get(202) != 0
+    }
+
+    /// The textures a draw's records name, worked out by one recording thread, are kept for all
+    /// of them (`shaders::picks_get`); 0: each thread keeps its own.
+    pub fn shared_picks() -> bool {
+        get(203) != 0
     }
 
     /// Label promises (`Cp::wait`).

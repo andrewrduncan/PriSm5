@@ -909,9 +909,7 @@ impl<'a> Reader<'a> {
         });
         PICK_STATS[0].fetch_add(1, Relaxed);
         if let Some(k) = &key {
-            let known = RECORD_PICKS.with(|c| {
-                let c = c.borrow();
-                let m = c.get(&hash).filter(|m| m.key == *k)?;
+            let known = picks_get(hash).filter(|m| m.key == *k).and_then(|m| {
                 if !env.rd.unchanged(&m.reads, &m.words) {
                     PICK_STATS[2].fetch_add(1, Relaxed);
                     return None;
@@ -926,6 +924,9 @@ impl<'a> Reader<'a> {
             }
         }
         PICK_STATS[3].fetch_add(n as u64, Relaxed);
+        if key.is_none() {
+            PICK_STATS[4].fetch_add(1, Relaxed);
+        }
         // (What the records are read from, apart from what was read before.)
         let before = (std::mem::take(&mut env.rd.reads), std::mem::take(&mut env.rd.words), env.rd.unread.len());
         let mut v: Vec<u32> = Vec::new();
@@ -950,14 +951,7 @@ impl<'a> Reader<'a> {
         self.reads.extend_from_slice(&reads);
         self.words.extend_from_slice(&words);
         if let Some(key) = key.filter(|_| whole) {
-            RECORD_PICKS.with(|c| {
-                let mut c = c.borrow_mut();
-                // (Wolverine's frames ask for ~2500 tables.)
-                if c.len() >= 16384 {
-                    c.clear();
-                }
-                c.insert(hash, RecordPicks { key, reads, words, picks: v.clone() });
-            });
+            picks_put(hash, RecordPicks { key, reads, words, picks: v.clone() });
         }
         v
     }
@@ -1055,19 +1049,54 @@ struct RecordPicks {
 }
 
 thread_local! {
-    static RECORD_PICKS: std::cell::RefCell<HashMap<u64, RecordPicks, std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
+    static RECORD_PICKS: std::cell::RefCell<HashMap<u64, Arc<RecordPicks>, std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
+}
+
+/// `RecordPicks` of every recording thread (`tune shared_picks`), in shards by hash: the parallel
+/// workers take a frame's draws in other shares each frame, so a thread's own answers mostly
+/// missed (31% of Wolverine's tables were answered as the last time, 2026-12-17).
+static SHARED_PICKS: [Mutex<Option<HashMap<u64, Arc<RecordPicks>, std::hash::BuildHasherDefault<super::fx::FxHasher>>>>; 16] = [const { Mutex::new(None) }; 16];
+
+/// The answer kept for `hash` (`record_picks`).
+fn picks_get(hash: u64) -> Option<Arc<RecordPicks>> {
+    if super::tune::shared_picks() {
+        return SHARED_PICKS[(hash >> 60) as usize].lock().as_ref()?.get(&hash).cloned();
+    }
+    RECORD_PICKS.with(|c| c.borrow().get(&hash).cloned())
+}
+
+/// Keeps an answer for `hash` (`record_picks`).
+fn picks_put(hash: u64, m: RecordPicks) {
+    // (Wolverine's frames ask for ~2500 tables.)
+    let m = Arc::new(m);
+    if super::tune::shared_picks() {
+        let mut g = SHARED_PICKS[(hash >> 60) as usize].lock();
+        let c = g.get_or_insert_with(HashMap::default);
+        if c.len() >= 16384 / 4 {
+            c.clear();
+        }
+        c.insert(hash, m);
+        return;
+    }
+    RECORD_PICKS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 16384 {
+            c.clear();
+        }
+        c.insert(hash, m);
+    });
 }
 
 /// [draws asked for, answered as before, not for a changed word, records walked].
-static PICK_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static PICK_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Status line of `RecordPicks`.
 pub(crate) fn record_picks_line() -> String {
-    let [asked, kept, changed, walked] = [0, 1, 2, 3].map(|i| PICK_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
+    let [asked, kept, changed, walked, keyless] = [0, 1, 2, 3, 4].map(|i| PICK_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
     if asked == 0 {
         return String::new();
     }
-    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word; {walked} records walked\n")
+    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked\n")
 }
 
 impl<'a> RecordReader<'_, 'a, '_> {
