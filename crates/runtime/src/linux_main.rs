@@ -220,7 +220,11 @@ fn run() -> Result<(), String> {
     game::set(game.source.clone());
     info!("game: {} {} {}", game.id, game.version, game.name.as_deref().unwrap_or("(no name in param.json)"));
     game::set_profile(game.profile);
-    if let Some(n) = std::env::var("DS_ZAR_THREADS").ok().and_then(|v| v.parse().ok()) { dsconfig::zar::set_threads(n); }
+    // Threads that decompress one large read (2 MiB or more) of a `.zar` game. With one, Galactic
+    // Racer loaded ~6 s slower from its archive than from its folder (2026-12-17); four read an
+    // archive five times as fast. `DS_ZAR_THREADS=1`: as before.
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    dsconfig::zar::set_threads(std::env::var("DS_ZAR_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or((cores / 4).clamp(1, 4)));
     let paths = PATHS.get_or_init(dsconfig::paths::Paths::current);
     let cache = platform::files::output_path(&paths.cache, &[&game.app]).map_err(|e| e.to_string())?;
     let user = platform::files::output_path(&paths.user, &[&game.app]).map_err(|e| e.to_string())?;
