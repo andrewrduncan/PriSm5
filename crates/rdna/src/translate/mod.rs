@@ -8960,6 +8960,34 @@ pub(crate) mod tests {
         assert!(m(&[&[0xdc308000, 0x007d0000][..], &one].concat()).is_empty());
     }
 
+    /// Every register of a load in such a run is written, whatever its width. (Those of three
+    /// dwords wrote their first only, 2026-12-17.)
+    #[test]
+    fn loads_in_a_run_write_all_their_registers() {
+        // global_load_dwordx4 v4, v[0:1], off; then dword / x2 / x3 / x4 v8, v[0:1], off offset:0x10;
+        // global_store_dword v[2:3], v8..v11, off; s_endpgm
+        let mut counts = Vec::new();
+        for (n, op) in [(1u32, 0xdc30_8010), (2, 0xdc34_8010), (3, 0xdc3c_8010), (4, 0xdc38_8010)] {
+            let mut words = vec![0xdc388000, 0x047d0000, op, 0x087d0000];
+            for k in 0..n {
+                words.extend([0xdc70_8000 + 4 * k, 0x007d_0802 + (k << 8)]);
+            }
+            words.push(0xbf810000);
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[1].name().map(|x| x.trim_start_matches("global_load_dword").to_string()), Some(if n == 1 { String::new() } else { format!("x{n}") }));
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let u32t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(32)).and_then(|i| i.result_id);
+            // (Loads from guest memory say their alignment; a register's do not.)
+            let loads = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u32t && i.operands.len() > 1).count();
+            counts.push((n, loads));
+        }
+        // Each dword more: one load more where the run lies on one page, and where it does not.
+        assert_eq!((counts[2].1 - counts[1].1, counts[3].1 - counts[2].1), (2, 2), "{counts:?}");
+    }
+
     /// The values a vertex program stores to its position: each stored component's expression
     /// evaluated with `leaf` giving the values of the ids it bottoms out in (the exported
     /// registers), the NaN guard's select taken as finite.
