@@ -2495,7 +2495,8 @@ mod span_index_tests {
             }
         }
         for _ in 0..2000 {
-            let (b, n) = (rnd(4096) << 16, rnd(1 << (9 + rnd(20))));
+            let bits = 9 + rnd(20);
+            let (b, n) = (rnd(4096) << 16, rnd(1 << bits));
             let end = b + n;
             let mut want: Vec<u32> = all.iter().filter(|&&(a, s, _)| b <= a && a < end && a + s <= end && n <= 2 * s + (64 << 10)).map(|x| x.2).collect();
             let mut got = Vec::new();
