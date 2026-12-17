@@ -763,8 +763,9 @@ fn mem_vgpr_rw(i: &Inst, v: u16) -> (bool, bool) {
             (at(w1(0), addrs) || stores && at(w1(8), data), returns && at(w1(24), data))
         }
         Enc::Ds => {
-            // (addtid forms address by the lane: no address VGPR; reads and appends take no data.)
-            let addr = !n.contains("addtid") && !n.contains("append") && !n.contains("consume") && !n.contains("gws") && !n.contains("swizzle_b32") || n.is_empty();
+            // (addtid forms address by the lane: no address VGPR; reads and appends take no data; a
+            // swizzle's source is in the address field.)
+            let addr = !n.contains("addtid") && !n.contains("append") && !n.contains("consume") && !n.contains("gws") || n.is_empty();
             let reads_data = !(n.starts_with("ds_read") || n.contains("append") || n.contains("consume")) || n.is_empty();
             let two = n.contains("2") || n.contains("cmpst") || n.contains("mskor") || n.contains("wrap") || n.is_empty();
             (addr && at(w1(0), 1) || reads_data && at(w1(8), data) || reads_data && two && at(w1(16), data), returns && at(w1(24), data * pair))
