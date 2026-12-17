@@ -4242,6 +4242,10 @@ impl Exec {
             if super::super::tune::race_checks() {
                 self.note_unordered(&bounds, &[vs.addr, ps_addr], true);
             }
+            if super::job_census_on() {
+                let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
+                super::job_note_reads(vs.addr, true, bounds.iter().flat_map(|b| b.reads.iter().copied()).chain(ib).collect());
+            }
             if super::unordered_diag() {
                 let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
                 self.note_draw_reads(&bounds, ib);

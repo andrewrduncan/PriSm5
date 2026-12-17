@@ -9437,6 +9437,25 @@ fn reaches_computed(o: &rdna::translate::Output) -> bool {
     o.guest_reads && !(hooks_only && o.hook_loads.iter().all(|&a| !super::cp::guest_readable(a, 16)))
 }
 
+/// `DS_JOB_CENSUS`: the last commands' reads, every executor's: (when recorded in order, the
+/// batches completed then, the program, draw, its ranges).
+static JOB_READERS: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, u64, bool, Vec<(u64, u64)>)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+fn job_note_reads(program: u64, draw: bool, reads: Vec<(u64, u64)>) {
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let mut q = JOB_READERS.lock();
+    if q.len() >= 6000 {
+        q.pop_front();
+    }
+    q.push_back((AT.fetch_add(1, Ordering::Relaxed), next_seq_hint(), program, draw, reads));
+}
+
+/// About the sequence the next batch gets (`DS_JOB_CENSUS`).
+fn next_seq_hint() -> u64 {
+    JOB_SEQ.load(Ordering::Relaxed) + 1
+}
+static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// `DS_JOB_CENSUS=1` (diagnosis): `Exec::job_census`, logged where the command processor waits to
 /// read a list its own queue's GPU work writes.
 fn job_census_on() -> bool {
@@ -13830,10 +13849,10 @@ pub struct Exec {
     /// barrier may be cut).
     since_unknown: bool,
     /// `DS_JOB_CENSUS`: what the open batch's dispatches read, the programs among them reaching
-    /// memory their bindings do not list, and the report of the last batch submitted (`job_census`).
+    /// memory their bindings do not list, and the reports of the last batches submitted, with what they write (`job_census`).
     job_reads: Vec<(u64, u64)>,
     job_unknown: Vec<u64>,
-    job_last: String,
+    job_reports: std::collections::VecDeque<(Vec<(u64, u64)>, String)>,
     since_draws: bool,
     /// The batch's barrier segments so far (`seg_stamps`).
     segs: Vec<SegMark>,
@@ -15606,7 +15625,7 @@ impl Exec {
                 since_unknown: false,
                 job_reads: Vec::new(),
                 job_unknown: Vec::new(),
-                job_last: String::new(),
+                job_reports: Default::default(),
                 since_draws: false,
                 segs: Vec::new(),
                 seg_wb: 0,
@@ -20665,13 +20684,18 @@ impl Exec {
                     self.flush_what = (0, hit.0, hit.1);
                     self.note_own_wait(hit);
                 }
-                if job_census_on() && reads.iter().any(|r| r.1 >= 0x4000) && super::FRAMES.load(Ordering::Relaxed) > 2500 {
+                let done = done_seq();
+                self.flush_for("reads own writes");
+                if job_census_on() && super::FRAMES.load(Ordering::Relaxed) > 2500 {
+                    // (After the flush: the job may have been the open batch.)
                     static SAID: AtomicU64 = AtomicU64::new(0);
-                    if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
-                        crate::info!("gpu[{}]: waits to read {:x?}; done #{}; last job {}", self.name, reads.iter().find(|r| r.1 >= 0x4000), done_seq(), self.job_last);
+                    if let Some(&l) = reads.iter().find(|r| (0x4000..0x100000).contains(&r.1)) {
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+                            let job = self.job_reports.iter().rev().find(|j| j.0.iter().any(|w| w.0 < l.0 + l.1 && l.0 < w.0 + w.1));
+                            crate::info!("gpu[{}]: waits to read {l:x?}; done #{done}; written by {}", self.name, job.map_or("no job kept", |j| &j.1));
+                        }
                     }
                 }
-                self.flush_for("reads own writes");
             }
         }
         lap(1, &mut t);
@@ -20765,7 +20789,23 @@ impl Exec {
             d
         };
         let (r, w) = (on(&mut reads.iter().copied()), on(&mut writes.iter()));
-        self.job_last = format!("#{seq}: {} unfinished before it; {} reads, of them on (batches back, range) {r:x?}; writes over {w:x?}; memory not listed {unknown:x?}", seq - 1 - done.min(seq - 1), reads.len());
+        // (Commands recorded since the oldest unfinished batch, this batch's own among them, that
+        // read what it writes: it may not run ahead of those before it.)
+        let mut readers: Vec<(u64, u64, bool, u64)> = Vec::new();
+        for (_, s, program, draw, v) in JOB_READERS.lock().iter().rev().take_while(|r| r.1 > done) {
+            if let Some(&(a, _)) = v.iter().find(|&&r| writes.overlaps_any(&[r])) {
+                let k = (seq.saturating_sub(*s), *program, *draw, a);
+                if readers.len() < 12 && !readers.contains(&k) {
+                    readers.push(k);
+                }
+            }
+        }
+        JOB_SEQ.fetch_max(seq, Ordering::Relaxed);
+        let report = format!("[read by (batches back, program, draw, range) {readers:x?}] #{seq}: {} unfinished before it; {} reads, of them on (batches back, range) {r:x?}; writes over {w:x?}; memory not listed {unknown:x?}", seq - 1 - done.min(seq - 1), reads.len());
+        if self.job_reports.len() >= 32 {
+            self.job_reports.pop_front();
+        }
+        self.job_reports.push_back((writes.iter().collect(), report));
     }
 
     fn note_own_wait(&self, hit: (u64, u64)) {
@@ -25174,6 +25214,7 @@ impl Exec {
         let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
+            job_note_reads(p.addr, false, bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))).collect());
             if unknown || !bound.images.is_empty() {
                 self.job_unknown.push(p.addr << 8 | reaches_computed(&p.tr.out) as u64 | ((p.tr.spec.gpu_loads != 0) as u64) << 1 | ((p.tr.spec.gpu_res != 0) as u64) << 2 | (!bound.shadows.is_empty() as u64) << 3 | (!bound.linear_stores.is_empty() as u64) << 4 | (!bound.images.is_empty() as u64) << 5 | (!bound.stored.is_empty() as u64) << 6);
             }
