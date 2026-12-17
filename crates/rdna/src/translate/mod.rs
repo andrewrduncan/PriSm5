@@ -1572,8 +1572,6 @@ pub(crate) struct T<'a> {
     pub page_runs: HashMap<u32, mem::Member>,
     pub page_spans: HashMap<u32, mem::Span>,
     bitcasts: HashMap<Word, Word>,
-    /// SPV_AMD_shader_trinary_minmax's import, made at its first use.
-    trinary: Option<Word>,
     /// SPV_KHR_fma is declared (`alu::fma`).
     strict_fma: bool,
     vcache_block: Option<(usize, usize)>,
@@ -2068,16 +2066,6 @@ impl<'a> T<'a> {
     }
     pub fn to_i(&mut self, v: Word) -> R<Word> {
         e(self.b.bitcast(self.t.i32, None, v))
-    }
-    /// SPV_AMD_shader_trinary_minmax's instructions (`alu::trinary`).
-    pub fn trinary_set(&mut self) -> Word {
-        if let Some(x) = self.trinary {
-            return x;
-        }
-        self.b.extension("SPV_AMD_shader_trinary_minmax");
-        let x = self.b.ext_inst_import("SPV_AMD_shader_trinary_minmax");
-        self.trinary = Some(x);
-        x
     }
     pub fn glsl1(&mut self, ty: Word, op: spirv::GlslStd450Op, a: Word) -> R<Word> {
         e(self.b.ext_inst(ty, None, self.glsl, op as u32, [Operand::IdRef(a)]))
@@ -4167,7 +4155,6 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         page_runs: HashMap::default(),
         page_spans: HashMap::default(),
         bitcasts: HashMap::default(),
-        trinary: None,
         strict_fma: false,
         vcache_block: None,
         sg_lane_var: None,
@@ -4830,6 +4817,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // are not fused): keep the driver from contracting them into FMAs, which
     // changes results in the last bit (texture coordinates on texel
     // boundaries select other texels).
+    // The multiply-adds, minima, maxima and medians likewise: without the decoration a driver may
+    // rewrite them by rules that hold only for ordinary numbers (RADV splits GLSL's Fma into a
+    // multiply and an add, and folds medians whose operands may be NaN).
     // (`fma_contract`: none, the translation variable.)
     let ids: Vec<Word> = if fma_contract() {
         Vec::new()
@@ -4840,7 +4830,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             .iter()
             .flat_map(|f| f.blocks.iter())
             .flat_map(|b| b.instructions.iter())
-            .filter(|i| matches!(i.class.opcode, spirv::Op::FAdd | spirv::Op::FSub | spirv::Op::FMul))
+            .filter(|i| matches!(i.class.opcode, spirv::Op::FAdd | spirv::Op::FSub | spirv::Op::FMul | spirv::Op::FmaKHR | spirv::Op::ExtInst))
             .filter_map(|i| i.result_id)
             .collect()
     };
@@ -8901,6 +8891,26 @@ pub(crate) mod tests {
         assert_eq!(lookups([0xf4100202, 0xfa000000], "s_load_dwordx16"), two);
         // global_load_dwordx4 v4, v[0:1], off
         assert_eq!(lookups([0xdc388000, 0x047d0000], "global_load_dwordx4"), two);
+    }
+
+    /// Every float instruction a driver might rewrite by rules for ordinary numbers says it may
+    /// not: the arithmetic, and GLSL's Fma, NMin and NMax (a UE5 title's races went black).
+    #[test]
+    fn float_instructions_are_not_contracted() {
+        // v_add_f32, v_mul_f32, v_max_f32 v4, v0, v1; v_fma_f32 v5, v0, v1, v2; v_med3_f32 v6, v0, v1, v2
+        let words = [0x06080300, 0x10080300, 0x20080300, 0xd54b0005, 0x040a0300, 0xd5570006, 0x040a0300, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let exact: std::collections::HashSet<_> = m.annotations.iter().filter(|i| i.operands.get(1) == Some(&Operand::Decoration(Decoration::NoContraction))).map(|i| i.operands[0].clone()).collect();
+        let float = |i: &&rspirv::dr::Instruction| matches!(i.class.opcode, spirv::Op::FAdd | spirv::Op::FMul | spirv::Op::FmaKHR | spirv::Op::ExtInst);
+        let ids: Vec<_> = m.all_inst_iter().filter(float).map(|i| i.result_id.unwrap()).collect();
+        assert!(m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ExtInst).count() >= 3, "fma, max and med3");
+        for id in ids {
+            assert!(exact.contains(&Operand::IdRef(id)), "%{id} may be contracted");
+        }
     }
 
     /// Loads at constant offsets from registers that do not change look their pages up once for

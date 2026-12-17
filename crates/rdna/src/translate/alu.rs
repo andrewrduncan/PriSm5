@@ -1972,14 +1972,18 @@ enum Native {
     MinMax = 4,
     Fract = 8,
     Half = 16,
-    /// Denormal inputs left to the instruction (fma, min, max, med3).
+    /// Denormal inputs left to the instruction: of min and max.
     Flush = 32,
     /// f16 min3, max3 and med3.
     Trinary16 = 64,
+    /// As `Flush`, of the multiply-add.
+    FlushFma = 128,
+    /// As `Flush`, of min3, max3 and med3.
+    FlushThree = 256,
 }
 
-/// The parts used where nothing else is asked for.
-const NATIVE_PARTS: u32 = Native::MinMax as u32 | Native::Half as u32 | Native::Trinary16 as u32;
+/// The parts used where nothing else is asked for: all.
+const NATIVE_PARTS: u32 = 511;
 
 static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1990,11 +1994,10 @@ static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// arithmetic (with `set_native_f16`) is done on halves instead of on their f32 widening. Set by
 /// the runtime before translating.
 ///
-/// [`NATIVE_PARTS`] by default; `DS_TR_NATIVE_FLOAT` names other parts ([`Native`]'s bits; 127: all; 0:
-/// none). The rest stay off because real programs go wrong with them though every conformance case
-/// passes: in a UE5 title's races [`Native::Fma`] alone gives a white picture and all the parts
-/// together a black and white one (again 2026-12-17). Why is not known.
-/// (`Half` has its own strict fma, whatever `Fma` says: the driver splits GLSL's.)
+/// [`NATIVE_PARTS`] by default; `DS_TR_NATIVE_FLOAT` names other parts ([`Native`]'s bits; 0: none).
+/// Until 2026-12-17 only min, max and the f16 parts were on: the medians left a UE5 title's races
+/// black. Every one of these instructions needs its `NoContraction` (the end of the translation)
+/// and none may be AMD's trinary extension's (`trinary`).
 pub fn set_native_float(on: bool) {
     let parts = std::env::var("DS_TR_NATIVE_FLOAT").ok().and_then(|v| v.parse().ok()).unwrap_or(NATIVE_PARTS);
     NATIVE_FLOAT.store(if on { parts } else { 0 }, std::sync::atomic::Ordering::Relaxed);
@@ -2009,18 +2012,31 @@ fn native(part: Native) -> bool {
     native_float() & part as u32 != 0
 }
 
-/// Three-operand min, max and median of SPV_AMD_shader_trinary_minmax (each one instruction).
+/// Three-operand min, max and median.
 #[derive(Clone, Copy)]
 enum Trinary {
-    Min = 1,
-    Max = 4,
-    Mid = 7,
+    Min,
+    Max,
+    Mid,
 }
 
+/// Min3, max3 or the median of three of `ty`, as pairs of GLSL's NMin / NMax. The instructions of
+/// SPV_AMD_shader_trinary_minmax leave a NaN operand undefined, and RADV compiles them without the module's NaN
+/// rule or a `NoContraction` (its vtn_amd.c), so a NaN came through. The driver makes one
+/// instruction of a pair where it can.
 fn trinary(tr: &mut T, ty: Word, op: Trinary, a: Word, b: Word, c: Word) -> R<Word> {
-    let set = tr.trinary_set();
-    let ids = [a, b, c].map(rspirv::dr::Operand::IdRef);
-    e(tr.b.ext_inst(ty, None, set, op as u32, ids))
+    let pair = match op {
+        Trinary::Min => GLOp::NMin,
+        Trinary::Max => GLOp::NMax,
+        Trinary::Mid => {
+            let low = tr.glsl2(ty, GLOp::NMin, a, b)?;
+            let high = tr.glsl2(ty, GLOp::NMax, a, b)?;
+            let high = tr.glsl2(ty, GLOp::NMin, high, c)?;
+            return tr.glsl2(ty, GLOp::NMax, low, high);
+        }
+    };
+    let ab = tr.glsl2(ty, pair, a, b)?;
+    tr.glsl2(ty, pair, ab, c)
 }
 
 /// A multiply-add rounded once, of `ty`. (GLSL's Fma may be split into a multiply and an add,
@@ -2186,8 +2202,8 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
 /// slice 71 where the console makes it 0.
 /// An f32 min / max input: a denormal flushed to a zero of its sign (the hardware flushes min /
 /// max / med3 inputs under the titles' FLOAT_MODE; Metal's min and max keep them).
-fn flush_in(tr: &mut T, x: Word) -> R<Word> {
-    if native(Native::Flush) {
+fn flush_in(tr: &mut T, x: Word, of: Native) -> R<Word> {
+    if native(of) {
         return Ok(x);
     }
     let (u, bt) = (tr.t.u32, tr.t.bool_);
@@ -2618,7 +2634,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     "v_mul_f32" => e(tr.b.f_mul(f, None, a, b))?,
                     "v_mul_legacy_f32" => legacy_mul(tr, a, b)?,
                     "v_min_f32" | "v_max_f32" => {
-                        let (a, b) = (flush_in(tr, a)?, flush_in(tr, b)?);
+                        let (a, b) = (flush_in(tr, a, Native::Flush)?, flush_in(tr, b, Native::Flush)?);
                         fminmax(tr, a, b, name == "v_max_f32")?
                     }
                     _ => unreachable!(),
@@ -2633,7 +2649,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let d = tr.to_f(dv)?;
             let r = match name {
                 "v_fmac_f32" => {
-                    let (a, b, d) = (flush_in(tr, a)?, flush_in(tr, b)?, flush_in(tr, d)?);
+                    let (a, b, d) = (flush_in(tr, a, Native::FlushFma)?, flush_in(tr, b, Native::FlushFma)?, flush_in(tr, d, Native::FlushFma)?);
                     fma(tr, f, a, b, d)?
                 }
                 "v_mac_f32" => {
@@ -2671,7 +2687,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 }
                 // Denormal inputs flushed (Metal's fma keeps them; its multiply and add do not).
                 "v_fma_f32" => {
-                    let (a, b, c) = (flush_in(tr, a)?, flush_in(tr, b)?, flush_in(tr, c)?);
+                    let (a, b, c) = (flush_in(tr, a, Native::FlushFma)?, flush_in(tr, b, Native::FlushFma)?, flush_in(tr, c, Native::FlushFma)?);
                     fma(tr, f, a, b, c)?
                 }
                 "v_div_fmas_f32" => fma(tr, f, a, b, c)?,
@@ -2686,7 +2702,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let a = fsrc(tr, ins, &v, 0)?;
             let b = fsrc(tr, ins, &v, 1)?;
             let c = fsrc(tr, ins, &v, 2)?;
-            let (a, b, c) = (flush_in(tr, a)?, flush_in(tr, b)?, flush_in(tr, c)?);
+            let (a, b, c) = (flush_in(tr, a, Native::FlushThree)?, flush_in(tr, b, Native::FlushThree)?, flush_in(tr, c, Native::FlushThree)?);
             let r = match name {
                 "v_min3_f32" | "v_max3_f32" => {
                     let max = name == "v_max3_f32";

@@ -825,17 +825,16 @@ fn init_inner() -> Result<(), String> {
         if img64 {
             dexts.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr());
         }
-        // Min, max and median of three in one instruction, as the console's (AMD's only), and
-        // multiply-adds that stay one (`rdna::translate::set_native_float` needs both).
+        // Multiply-adds that stay one, on AMD's devices, whose float instructions are the
+        // console's (`rdna::translate::set_native_float`).
         let mut fma_features = ShaderFmaFeatures::default();
-        let native_float = props.vendor_id == 0x1002 && dev_has(ash::amd::shader_trinary_minmax::NAME) && dev_has(SHADER_FMA) && {
+        let native_float = props.vendor_id == 0x1002 && dev_has(SHADER_FMA) && {
             let mut f2 = vk::PhysicalDeviceFeatures2::default();
             f2.p_next = (&raw mut fma_features).cast();
             instance.get_physical_device_features2(pdev, &mut f2);
             fma_features.float16 != 0 && fma_features.float32 != 0
         };
         if native_float {
-            dexts.push(ash::amd::shader_trinary_minmax::NAME.as_ptr());
             dexts.push(SHADER_FMA.as_ptr());
         }
         // The device's clock in shaders (`s_memrealtime`, `rdna::translate::shader_clock_div`), with
