@@ -382,6 +382,13 @@ fn add_frame(o: &mut [f32], och: usize, g: &[f32], gch: usize) {
 /// Mixes `frames` frames of `och` channels from all streams into `out` (zero-filled first).
 fn mix_into(out: &mut [f32], frames: usize, och: usize) {
     out[..och * frames].fill(0.0);
+    // (A movie's start, its flips late: the sound waits for the picture.)
+    if crate::moviesync::hold(frames) {
+        if CAPTURING.load(Ordering::Relaxed) {
+            capture(&vec![0f32; 2 * frames]);
+        }
+        return;
+    }
     let m = mixer();
     let mut s = m.streams.lock();
     let mut starved = false;

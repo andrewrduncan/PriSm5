@@ -15,6 +15,7 @@ mod ehframe;
 mod control;
 mod achievements;
 mod audio;
+mod moviesync;
 mod cpucheck;
 #[cfg_attr(unix, path = "platform/unix/exception.rs")]
 mod exception;

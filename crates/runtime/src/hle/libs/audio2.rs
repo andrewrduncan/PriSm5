@@ -974,7 +974,9 @@ sysv! {
     fn sceAudioOut2ContextGetQueueLevel(ctx: u32, level: *mut u32, available: *mut u32) -> i32 {
         let (depth, stream, grains) = CONTEXTS.lock().get_or_insert_with(HashMap::new).get(&ctx).map(|c| (c.queue_depth, c.stream, c.num_grains)).unwrap_or((4, usize::MAX, 512));
         let q = crate::audio::queued_grains(stream) as u32;
-        if !level.is_null() { *level = q.min(depth); }
+        // (The slack's grains are not told: a producer that only tops up to its depth, as Bink's
+        // sound thread does, would never fill them, and the device takes 21 ms at once.)
+        if !level.is_null() { *level = q.saturating_sub(slack(grains)).min(depth); }
         if !available.is_null() { *available = (depth + slack(grains)).saturating_sub(q).min(depth); }
         0
     }

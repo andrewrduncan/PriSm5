@@ -312,12 +312,18 @@ pub fn spawn(t: &'static GuestThread) -> std::io::Result<()> {
                 let n = MOVIE_THREADS.fetch_add(1, Ordering::SeqCst) + 1;
                 crate::info!("movie playing (Bink I/O thread {} began; {n} live)", t.id);
                 crate::input::rec::mark("movie");
+                crate::moviesync::began();
+            } else if t.name() == "Bink Snd" {
+                crate::moviesync::ended();
             }
             let v = run_entry(t, t.entry, t.arg, 0);
             run_key_destructors(t);
             if movie {
                 let n = MOVIE_THREADS.fetch_sub(1, Ordering::SeqCst) - 1;
                 crate::info!("movie ended (Bink I/O thread {} exited; {n} live)", t.id);
+                if n == 0 {
+                    crate::moviesync::ended();
+                }
             }
             finish(t, v);
         }),

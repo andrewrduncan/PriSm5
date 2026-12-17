@@ -457,6 +457,7 @@ fn vblank_thread() {
                     }
                 }
                 PACE_NS.store(pace.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                crate::moviesync::flip(now);
                 if p.count == 1 {
                     crate::input::rec::mark("first-frame");
                 }
