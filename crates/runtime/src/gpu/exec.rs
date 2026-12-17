@@ -20024,7 +20024,14 @@ impl Exec {
         let t = std::time::Instant::now();
         wait_done(self.last_seq);
         tw.end(&self.name, || format!("wait: own batches (#{}, reason {}, stages {:x?})", self.last_seq, self.flush_why, self.sync_readers));
-        super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("own batches for a CPU-side read ({})", self.flush_why));
+        super::hitch::note_since(super::hitch::Kind::GpuWait, t, || {
+            // (Which read it was, when one was found: `sync_for`.)
+            let of = self.waited_on.filter(|_| self.flush_why == "reads own writes").map_or(String::new(), |(a, n)| {
+                let by = self.sync_readers;
+                format!(" at {a:#x}+{n:#x} for a {} of {:#x}/{:#x}", SYNC_NAMES.get(self.sync_why).unwrap_or(&"read"), by[0], by[1])
+            });
+            format!("own batches for a CPU-side read ({}{of})", self.flush_why)
+        });
         self.inflight.clear();
         if let Some(t0) = t0 {
             let l = std::panic::Location::caller();
