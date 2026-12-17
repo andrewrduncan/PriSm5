@@ -1978,6 +1978,9 @@ enum Native {
     Trinary16 = 64,
 }
 
+/// The parts used where nothing else is asked for.
+const NATIVE_PARTS: u32 = Native::MinMax as u32 | Native::Half as u32 | Native::Trinary16 as u32;
+
 static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The device's float instructions are the console's own (AMD's, its driver in its default float
@@ -1987,13 +1990,13 @@ static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// arithmetic (with `set_native_f16`) is done on halves instead of on their f32 widening. Set by
 /// the runtime before translating.
 ///
-/// `Half` alone by default; `DS_TR_NATIVE_FLOAT` names other parts ([`Native`]'s bits; 127: all; 0:
-/// none), which stay off because real programs go wrong with them though every conformance case passes: in a UE5 title's races
-/// [`Native::Fma`] alone gives a white picture and all the other parts together a black one, while
-/// each of those alone renders, as do `MinMax`, `Half` and `Trinary16` together. Why is not known.
+/// [`NATIVE_PARTS`] by default; `DS_TR_NATIVE_FLOAT` names other parts ([`Native`]'s bits; 127: all; 0:
+/// none). The rest stay off because real programs go wrong with them though every conformance case
+/// passes: in a UE5 title's races [`Native::Fma`] alone gives a white picture and all the parts
+/// together a black and white one (again 2026-12-17). Why is not known.
 /// (`Half` has its own strict fma, whatever `Fma` says: the driver splits GLSL's.)
 pub fn set_native_float(on: bool) {
-    let parts = std::env::var("DS_TR_NATIVE_FLOAT").ok().and_then(|v| v.parse().ok()).unwrap_or(Native::Half as u32);
+    let parts = std::env::var("DS_TR_NATIVE_FLOAT").ok().and_then(|v| v.parse().ok()).unwrap_or(NATIVE_PARTS);
     NATIVE_FLOAT.store(if on { parts } else { 0 }, std::sync::atomic::Ordering::Relaxed);
 }
 
