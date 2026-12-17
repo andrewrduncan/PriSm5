@@ -1937,16 +1937,16 @@ pub(crate) fn f_to_half_sat(tr: &mut T, x: Word) -> R<Word> {
 
 /// x, or +-65504 for a finite x past it (NaN and infinity unchanged).
 fn saturate_half_range(b: &mut rspirv::dr::Builder, glsl: Word, t: (Word, Word), x: Word) -> R<Word> {
+    // (A clamp, and x itself where the compare fails: NaN and infinity. Three instructions on AMD;
+    // the sign times the limit, chosen by two compares, took eight for every channel a program
+    // reads into 16 bits.)
     let (f, bt) = t;
     let ax = e(b.ext_inst(f, None, glsl, GLOp::FAbs as u32, [rspirv::dr::Operand::IdRef(x)]))?;
-    let max = b.constant_bit32(f, 65504f32.to_bits());
     let inf = b.constant_bit32(f, f32::INFINITY.to_bits());
-    let over = e(b.f_ord_greater_than(bt, None, ax, max))?;
     let finite = e(b.f_ord_less_than(bt, None, ax, inf))?;
-    let sat = e(b.logical_and(bt, None, over, finite))?;
-    let signed = e(b.ext_inst(f, None, glsl, GLOp::FSign as u32, [rspirv::dr::Operand::IdRef(x)]))?;
-    let clamped = e(b.f_mul(f, None, signed, max))?;
-    e(b.select(f, None, sat, clamped, x))
+    let (low, high) = (b.constant_bit32(f, (-65504f32).to_bits()), b.constant_bit32(f, 65504f32.to_bits()));
+    let clamped = e(b.ext_inst(f, None, glsl, GLOp::FClamp as u32, [x, low, high].map(rspirv::dr::Operand::IdRef)))?;
+    e(b.select(f, None, finite, clamped, x))
 }
 
 static NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3997,14 +3997,11 @@ mod tests {
                         let a = fl(id(2));
                         match op {
                             x if x == GLOp::FAbs as u32 => a.abs().to_bits(),
-                            x if x == GLOp::FSign as u32 => (if a > 0.0 { 1.0f32 } else if a < 0.0 { -1.0 } else { a }).to_bits(),
+                            x if x == GLOp::FClamp as u32 => a.clamp(fl(id(3)), fl(id(4))).to_bits(),
                             op => panic!("ext inst {op}"),
                         }
                     }
-                    Op::FOrdGreaterThan => (fl(id(0)) > fl(id(1))) as u32,
                     Op::FOrdLessThan => (fl(id(0)) < fl(id(1))) as u32,
-                    Op::LogicalAnd => (id(0) != 0 && id(1) != 0) as u32,
-                    Op::FMul => (fl(id(0)) * fl(id(1))).to_bits(),
                     Op::Select => if id(0) != 0 { id(1) } else { id(2) },
                     Op::ReturnValue => return fl(id(0)),
                     op => panic!("unexpected {op:?}"),
