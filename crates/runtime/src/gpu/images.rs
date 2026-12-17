@@ -4963,18 +4963,24 @@ pub(super) struct DetilePlan {
 }
 
 impl DetilePlan {
+    /// The bytes from `base` on that the detiling reads, when its packed tiled bytes lie just as
+    /// they do from `base` on in guest memory (whole textures' do): it can read them in place.
+    fn in_place(&self, base: u64) -> Option<u64> {
+        self.tiled.iter().all(|&(g, _, o)| g.checked_sub(base) == Some(o)).then(|| self.tiled.iter().map(|&(_, n, o)| o + n).max()).flatten()
+    }
+
     /// Records the detiling and the copy into `image`, the tiled bytes being in `tb`
     /// (written by transfers), the rows going to `lb`.
     /// With `args`, each dispatch takes its groups from there (12 bytes each, in order): the rows
     /// of one with none stay what they were.
-    fn record(&self, cmd: hal::CmdBuffer, pipe: &DetilePipe, tb: hal::Buffer, lb: hal::Buffer, image: hal::Image, args: Option<(hal::Buffer, u64)>, checked: impl FnOnce(hal::CmdBuffer)) {
+    fn record(&self, cmd: hal::CmdBuffer, pipe: &DetilePipe, tb: hal::BufferRange, lb: hal::Buffer, image: hal::Image, args: Option<(hal::Buffer, u64)>, checked: impl FnOnce(hal::CmdBuffer)) {
         if self.zero.1 > 0 {
             hal::Cmd::raw(cmd).fill_buffer(lb, self.zero.0, self.zero.1, 0);
         }
         let m = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::SHADER_READ | hal::Access::SHADER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::COMPUTE, &[m], &[]);
         hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
-        let bufs = [(0, hal::DescKind::StorageBuffer, hal::buffer_range(tb, 0, hal::WHOLE_SIZE)), (1, hal::DescKind::StorageBuffer, hal::buffer_range(lb, 0, hal::WHOLE_SIZE))];
+        let bufs = [(0, hal::DescKind::StorageBuffer, tb), (1, hal::DescKind::StorageBuffer, hal::buffer_range(lb, 0, hal::WHOLE_SIZE))];
         hal::Cmd::raw(cmd).push_bindings(hal::BindPoint::Compute, pipe.layout, &bufs, &[]);
         for (i, (pc, gx, gy)) in self.dispatches.iter().enumerate() {
             hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, pc);
@@ -5078,6 +5084,35 @@ fn detile_plan(lay: &tiling::Layout, base: u64, block: bool, parts: &[(usize, u3
     Ok(DetilePlan { tiled, t_total, l_total, l_at, zero: (zero_at, zero_len), regions, dispatches, detiled })
 }
 
+/// `DS_RELOAD_IN_PLACE=0`: a reload in the command stream copies the tiled bytes before it detiles
+/// them, as before 2026-12-17.
+fn reload_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RELOAD_IN_PLACE").ok().as_deref() != Some("0"))
+}
+
+/// Reloads in the command stream, by image (base, size, format), what asked for it, and whether
+/// marked writes alone covered it: [count, bytes each].
+type ReloadsBy = std::collections::BTreeMap<(u64, u32, u32, String, &'static str, bool), [u64; 2]>;
+static RELOADS_BY: parking_lot::Mutex<ReloadsBy> = parking_lot::Mutex::new(ReloadsBy::new());
+
+/// The images reloaded most in the command stream, by bytes.
+fn reloads_line() -> String {
+    let g = RELOADS_BY.lock();
+    let mut v: Vec<_> = g.iter().collect();
+    v.sort_by_key(|(_, c)| std::cmp::Reverse(c[0] * c[1]));
+    let by = OVERWRITE_BY.lock();
+    let list: Vec<String> = v
+        .iter()
+        .take(12)
+        .map(|((b, w, h, f, site, marked), c)| {
+            let (wb, wn) = by.get(b).copied().unwrap_or_default();
+            format!("{b:#x} {w}x{h} {f} for a {site}{} {}x {} KiB (last write {wb:#x}+{wn:#x})", if *marked { ", marked writes" } else { "" }, c[0], c[1] >> 10)
+        })
+        .collect();
+    format!("    reloads in the command stream, most bytes first: {}\n", list.join("; "))
+}
+
 /// An image whose guest bytes the GPU overwrote, to be given them in the command stream
 /// (`Images::gpu_reloads`, `Exec::reload_on_gpu`).
 pub(super) struct GpuReload {
@@ -5145,9 +5180,16 @@ impl GpuReload {
             Some(g) => Some(self.record_gate(cmd, g, gb, lb)?),
             None => None,
         };
-        let copies: Vec<hal::BufferCopy> = self.plan.tiled.iter().map(|&(g, n, o)| hal::BufferCopy { src_offset: at + (g - self.base), dst_offset: o, size: n }).collect();
-        hal::Cmd::raw(cmd).copy_buffer(src, tb, &copies);
-        self.plan.record(cmd, pipe, tb, lb, self.image, args, |_| {});
+        // (Read where they are: a gate left closed then reads nothing either.)
+        let tiled = match self.plan.in_place(self.base) {
+            Some(n) if reload_in_place() && at % hal::caps().min_storage_align.max(4) == 0 && n % 4 == 0 && n <= self.size => hal::buffer_range(src, at, n),
+            _ => {
+                let copies: Vec<hal::BufferCopy> = self.plan.tiled.iter().map(|&(g, n, o)| hal::BufferCopy { src_offset: at + (g - self.base), dst_offset: o, size: n }).collect();
+                hal::Cmd::raw(cmd).copy_buffer(src, tb, &copies);
+                hal::buffer_range(tb, 0, hal::WHOLE_SIZE)
+            }
+        };
+        self.plan.record(cmd, pipe, tiled, lb, self.image, args, |_| {});
         Ok(pipe.pipeline)
     }
 }
@@ -6722,7 +6764,7 @@ impl Images {
             if on_copy.is_none() {
                 record_copies(cmd);
             }
-            plan.record(cmd, pipe, tb, lb, image, None, |cmd| {
+            plan.record(cmd, pipe, hal::buffer_range(tb, 0, hal::WHOLE_SIZE), lb, image, None, |cmd| {
                 if let Some(rb) = rb {
                     hal::Cmd::raw(cmd).copy_buffer(lb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: l_total.max(16) }]);
                     hal::Cmd::raw(cmd).copy_buffer(tb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: rows_bytes, size: t_total.max(256) }]);
@@ -9411,6 +9453,12 @@ impl Images {
         for k in keys {
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
+            if super::exec::profiling() {
+                let site = super::exec::RESOLVE_SITE.with(|s| s.get());
+                let mut by = RELOADS_BY.lock();
+                let c = by.entry((k.base, k.width, k.height, format!("{:?}", k.format), site, self.marked_only.contains_key(k))).or_default();
+                *c = [c[0] + 1, img.span];
+            }
             if traced_image(k.base) {
                 trace_image_event(k, format_args!("reloaded in the command stream (overwritten)"));
             }
@@ -11489,7 +11537,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read by dispatches after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &zero_census_line() + &reloads_line() + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read by dispatches after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
