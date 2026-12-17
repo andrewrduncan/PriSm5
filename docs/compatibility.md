@@ -46,7 +46,7 @@ Any other PS5 game can be chosen, but it is untested.
 ### Demon's Souls
 
 - **How far it gets:** gameplay, with saves resumed. It is the only game with a profile of its own.
-- **Frame rate:** in the Outpost Passage, 60 fps on the RX 9070 XT (2026-12-16) and about 39 fps on the Radeon 8060S (2026-12-17). 27.4 fps at 1080p, and 31.5 fps at 720p with MetalFX, on the M4 Max (2026-12-13).
+- **Frame rate:** in the Outpost Passage, 60 fps on the RX 9070 XT (2026-12-16; 57 to 60 read from a .zar archive, 2026-12-17) and about 39 fps on the Radeon 8060S (2026-12-17). 27.4 fps at 1080p, and 31.5 fps at 720p with MetalFX, on the M4 Max (2026-12-13).
 - **Known problems:** a faint flicker in the first level's opening tunnel, now rare (RX 9070 XT, 2026-12-17). More are in [known issues](known-issues.md).
 - **Builds:** `de726066` (Radeon 8060S), `8f8de606` (RX 9070 XT), `bb4ae772` (M4 Max).
 - **Windows:** inherited from Regaliant. PriSm5's own changes have not been tested on Windows hardware.
@@ -63,7 +63,7 @@ Any other PS5 game can be chosen, but it is untested.
 - **How far it gets:** the opening movies, the menus and races, which can be driven with a controller. Checked over the first lap of one track.
 - **Frame rate:** on the RX 9070 XT, about 45 fps while driving at full throttle, and the game's own limit of 60 with the car parked (2026-12-17). The day before it ran at 9 to 15 fps there. About 20 fps parked on the Radeon 8060S (2026-12-16, not measured since). The game picks its own render size: the race was drawn at 1280x720 and scaled to 4K by the game.
 - **Known problems:** short freezes, in some runs over a second, where the view cuts: a crash, and the start of a race. In a few runs the picture turns white at the start of the race and stays so; the cause is not known. After a crash the car shows as a coarse grid of dots instead of a smooth fade. Digits of the speed display are missing at times. The flicker of shadows and lights seen until 2026-12-16 is mostly gone.
-- **Builds:** `de726066` (RX 9070 XT), `132ca7c2` (Radeon 8060S).
+- **Builds:** `82eb611c` (RX 9070 XT), `132ca7c2` (Radeon 8060S).
 
 ### Astro Bot
 
