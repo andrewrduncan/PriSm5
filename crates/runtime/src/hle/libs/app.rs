@@ -96,18 +96,24 @@ const PG_BAD_CHUNK_ID: i32 = 0x80B2_000Cu32 as i32;
 const PG_BAD_SPEED: i32 = 0x80B2_000Du32 as i32;
 const PG_BAD_LOCUS: i32 = 0x80B2_0010u32 as i32;
 
-/// PS5 packages define chunks in `playgo-chunkdefs.xml` (packaging file at
-/// the application root). Every defined chunk is installed in the supplied
-/// tree, so all report as local. Returns the defined chunk ids, sorted.
+/// The chunks of the package: all installed (the whole tree is supplied), so all report as local.
+/// Sorted ids, from `playgo-chunkdefs.xml` (a packaging file some trees keep) or the package's own
+/// `playgo-chunk.dat`. A title told that a chunk of its is undefined takes it as not installed yet
+/// (STAR WARS Galactic Racer, 15 chunks, 2026-12-17).
 fn playgo_chunks() -> &'static [u16] {
     PLAYGO_CHUNKS.get_or_init(|| {
-        let mut ids: Vec<u16> = crate::hle::kernel::fs::read_file("/app0/playgo-chunkdefs.xml")
+        let read = crate::hle::kernel::fs::read_file;
+        let mut ids: Vec<u16> = read("/app0/playgo-chunkdefs.xml")
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .map(|x| {
                 x.split("<chunk id=\"").skip(1).filter_map(|t| t.split('"').next()?.parse::<u16>().ok()).collect()
             })
             .unwrap_or_default();
+        if ids.is_empty() {
+            let n = read("/app0/sce_sys/playgo-chunk.dat").ok().and_then(|b| chunk_dat_count(&b));
+            ids.extend(0..n.unwrap_or(0));
+        }
         ids.sort_unstable();
         ids.dedup();
         if ids.is_empty() {
@@ -116,6 +122,33 @@ fn playgo_chunks() -> &'static [u16] {
         crate::info!("PlayGo: {} chunk definition(s) (ids {}..={}), all reported installed (local)", ids.len(), ids[0], ids[ids.len() - 1]);
         ids
     })
+}
+
+/// The number of chunks a `playgo-chunk.dat` defines (their ids are their places in it): "plgx",
+/// the count as u16 at 0xA, the chunk table's {offset, size} as u32 at 0xC0, 0x20 bytes a chunk.
+/// None when the table does not hold that many.
+fn chunk_dat_count(b: &[u8]) -> Option<u16> {
+    let word = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize);
+    if b.get(..4)? != b"plgx" {
+        return None;
+    }
+    let n = u16::from_le_bytes(b.get(0xA..0xC)?.try_into().ok()?);
+    let (at, size) = (word(0xC0)?, word(0xC4)?);
+    (size == n as usize * 0x20 && at.checked_add(size)? <= b.len()).then_some(n)
+}
+
+#[test]
+fn the_package_chunk_table_is_counted() {
+    let mut b = vec![0u8; 0x100 + 15 * 0x20];
+    b[..4].copy_from_slice(b"plgx");
+    b[0xA] = 15;
+    b[0xC0..0xC4].copy_from_slice(&0x100u32.to_le_bytes());
+    b[0xC4..0xC8].copy_from_slice(&0x1E0u32.to_le_bytes());
+    assert_eq!(chunk_dat_count(&b), Some(15));
+    assert_eq!(chunk_dat_count(&b[..b.len() - 1]), None, "a cut table");
+    assert_eq!(chunk_dat_count(b"plgx"), None);
+    b[0] = 0;
+    assert_eq!(chunk_dat_count(&b), None, "another file");
 }
 
 fn chunk_defined(id: u16) -> bool {
