@@ -4456,11 +4456,26 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     static FLIGHTS: Flights = Mutex::new(None);
     let key = (plan_key, spec_hash);
     once_at_a_time(
+    /// Why a translation failed: it goes by the program and its spec alone, so it fails again. Made
+    /// anew at every draw, one unsupported vertex program took the graphics thread 0.5-1 s of each
+    /// frame (Wolverine, 2026-12-17).
+    static FAILED: Mutex<Option<HashMap<(u64, u64), Arc<str>>>> = Mutex::new(None);
         &FLIGHTS,
         key,
         std::time::Duration::from_secs(2),
-        || TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&key).cloned()).map(Ok),
-        || translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec),
+        || {
+            if let Some(t) = TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
+                return Some(Ok(t));
+            }
+            FAILED.lock().as_ref().and_then(|m| m.get(&key)).map(|e| Err(e.to_string()))
+        },
+        || {
+            translate_now(addr, insts, plan, plan_key, spec_hash, spec, key_spec).inspect_err(|e| {
+                // (Saved to be looked at: what it draws is missing.)
+                let _ = super::capture::save_program(addr);
+                FAILED.lock().get_or_insert_with(HashMap::new).insert(key, e.as_str().into());
+            })
+        },
     )
 }
 
