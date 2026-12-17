@@ -4523,15 +4523,15 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
             let _ = std::fs::write(dir.join("shaders").join(format!("{addr:012x}-{spec_hash:016x}.spv")), bytes);
         }
     }
-    // (A program's further specs: which fields split its pipelines.)
-    if stats >= 1 && spec.stage == Stage::Compute {
-        static LAST: Mutex<Option<HashMap<u64, Spec>>> = Mutex::new(None);
-        let mut g = LAST.lock();
-        let m = g.get_or_insert_with(HashMap::new);
-        if let Some(prev) = m.get(&plan_key) {
-            crate::info!("translate stats: Compute shader {addr:#x}: another spec ({})", super::exec::spec_diff(prev, &key_spec));
+    // (A program's further specs: which fields split its pipelines, against the closest before.)
+    if stats >= 1 {
+        static SEEN: Mutex<Option<HashMap<u64, Vec<Spec>>>> = Mutex::new(None);
+        let mut g = SEEN.lock();
+        let before = g.get_or_insert_with(HashMap::new).entry(plan_key).or_default();
+        if let Some(d) = before.iter().map(|b| super::exec::spec_diff(b, &key_spec)).min_by_key(|d| d.len()) {
+            crate::info!("translate stats: {:?} shader {addr:#x}: spec {} ({d})", spec.stage, before.len() + 1);
         }
-        m.insert(plan_key, key_spec.clone());
+        before.push(key_spec.clone());
     }
     if stats >= 1 {
         crate::info!(
