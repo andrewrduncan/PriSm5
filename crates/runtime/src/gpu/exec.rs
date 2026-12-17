@@ -8308,10 +8308,10 @@ fn small_buffers_are_snapshotted_when_recorded() {
 
 #[cfg(test)]
 #[test]
-fn only_main_graphics_can_rotate_through_twelve_slots() {
-    assert_eq!(rotation_limit("gpu-gfx"), 12);
-    assert_eq!(rotation_limit("gpu-gfx-par0"), 8);
-    assert_eq!(rotation_limit("gpu-acb0x50"), 8);
+fn every_command_processor_can_rotate_through_twelve_slots() {
+    for name in ["gpu-gfx", "gpu-gfx-par0", "gpu-acb0x20", "gpu-acb0x50"] {
+        assert_eq!(rotation_limit(name), 12, "{name}");
+    }
 }
 
 /// Largest read-only binding of memory the driver cannot import that is
