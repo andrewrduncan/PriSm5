@@ -449,6 +449,7 @@ fn run() -> Result<(), String> {
             log::set_thread_name("linux-gpu-diagnostics");
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(15));
+                if let Some(l) = session_stalled() { warn!("{l}"); }
                 info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), gpu::resident::status(), gpu::fe2::status(), gpu::present::stats_line());
                 info!("{}", gpu::resident::linux_fault_timing());
                 #[cfg(gpu_vulkan)]
@@ -500,6 +501,7 @@ fn run() -> Result<(), String> {
     let mut cpu_draining: Option<(u64, u32)> = None;
     let mut cpu_windows = 0u32;
     while !finished.load(std::sync::atomic::Ordering::Acquire) {
+        session_step(0);
         if let Some(dir) = crate::run_dir() {
             let trigger = dir.join("cpu-profile-now");
             if cpu_window.is_none() && cpu_draining.is_none() && trigger.exists() {
@@ -569,6 +571,7 @@ fn run() -> Result<(), String> {
             static SHOT_SECONDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             let every = *SHOT_SECONDS.get_or_init(|| std::env::var("DS_LINUX_SHOT_SECONDS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(5));
             if !headless && seconds % every == 0 && std::env::var("DS_LINUX_INTERVAL_SHOTS").ok().as_deref() != Some("0") {
+                session_step(1);
                 let mut shot = hle::libs::videoout::SHOT_REQUEST.lock();
                 if shot.is_none() { *shot = Some(format!("elapsed-{seconds:04}s")); }
                 // (This run's own shots: the newest `SHOTS_PER_RUN`.)
@@ -593,6 +596,7 @@ fn run() -> Result<(), String> {
             info!("relay thermal/cancellation stop requested; flushing completed saves");
             shutdown(75);
         }
+        session_step(2);
         if let Some((path, offset)) = control_file.as_mut() { control::poll_file(path, offset); }
         control::rpc::poll();
         if run_seconds.is_some_and(|limit| seconds >= limit) {
@@ -600,6 +604,7 @@ fn run() -> Result<(), String> {
             hle::libs::videoout::wait_shots();
             shutdown(0);
         }
+        session_step(3);
         if !headless && !gpu::window::poll() { info!("SDL window-close received; flushing completed saves"); quit::wait_for_saves(); shutdown(0); }
         if quit::REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
             info!("quit: the session ends (the player's Exit Game)");
@@ -612,6 +617,22 @@ fn run() -> Result<(), String> {
     shutdown(0)
 }
 
+/// Where the session's loop (heartbeats, pictures, control, window events) is, and since when
+/// (milliseconds of the log's clock): the game plays on when it stalls, and nothing else tells.
+static SESSION_STEP: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn session_step(step: u64) {
+    SESSION_STEP[0].store(step, std::sync::atomic::Ordering::Relaxed);
+    SESSION_STEP[1].store(log::elapsed_ms() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The session's loop has been in one step for ten seconds or more: which.
+fn session_stalled() -> Option<String> {
+    let [step, since] = SESSION_STEP.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+    let ms = (log::elapsed_ms() as u64).saturating_sub(since);
+    let what = ["heartbeat and statistics", "a picture's request", "control commands", "window events"].get(step as usize)?;
+    (since != 0 && ms >= 10_000).then(|| format!("the session's loop (heartbeats, pictures, control) has been in {what} for {} s", ms / 1000))
+}
 
 /// The "Linux play:" heartbeat's counters, cumulative (the RPC server's `status` too).
 pub fn play_counters() -> Vec<(&'static str, u64)> {
