@@ -20384,6 +20384,15 @@ impl Exec {
             let coarse: Vec<(u64, u64)> = textures.iter().map(|x| x.0).collect();
             return self.sync_for(&coarse, why);
         }
+        // An image cleared by its metadata and never drawn into is read as that clear also when
+        // nothing writes its memory any more: else the old bytes there were uploaded for it.
+        if super::tune::cleared_reads() >= 3 && !self.held && !self.deferred {
+            for (_, t) in textures {
+                if super::images::take_filled(t) {
+                    super::images::with(|im| im.reads_guest(t) && im.claim_cleared(t));
+                }
+            }
+        }
         // Ranges found unwritten stay so until this executor's writes or any
         // queue's in-flight writes grow (`own_gen`, the in-flight notes):
         // consecutive commands mostly sample the same textures, and each

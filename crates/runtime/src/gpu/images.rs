@@ -4644,6 +4644,37 @@ fn clearable(k: &ImageKey, t: &Tsharp) -> bool {
     t.base_level == 0 && t.base_array == 0 && k.layers == 1 && k.levels == 1 && !k.ty3d && !is_depth(k.format) && !is_block(t.format) && !is_rgb32(t.format) && t.base == k.base
 }
 
+/// The metadata blocks last filled with a plain colour's code, by a hash of their address: a read
+/// of an image with one of them looks for its clear (`claim_cleared`) without the cache's lock for
+/// every other. A block another displaced is a clear not looked for: the image is read as before.
+static FILLED: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+
+fn filled_slot(meta: u64) -> &'static std::sync::atomic::AtomicU64 {
+    &FILLED[((meta >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize]
+}
+
+fn mark_filled(meta: u64) {
+    filled_slot(meta).store(meta, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether T# `t`'s metadata was filled since the last call for it that said so.
+pub(super) fn take_filled(t: &Tsharp) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    let Some(m) = t.metadata() else { return false };
+    let s = filled_slot(m);
+    s.load(Acquire) == m && s.compare_exchange(m, 0, AcqRel, Relaxed).is_ok()
+}
+
+#[test]
+fn a_fill_is_taken_once_by_its_own_image() {
+    let t = Tsharp::decode(&[0x11de2600, 0xc4700000, 0x021bc3bf, 0x91b00fac, 0, 0x00700000, 0x006b0000, 0x0011e222]);
+    let m = t.metadata().expect("a compressed target");
+    mark_filled(m + 0x1000);
+    assert!(!take_filled(&t), "another block's fill");
+    mark_filled(m);
+    assert!(take_filled(&t) && !take_filled(&t));
+}
+
 /// Whether every byte of metadata word `w` is the DCC code of a colour that needs no registers
 /// (`exec::dcc_clear_color`): a read does not tell what they held.
 fn plain_clear_code(w: u32) -> bool {
@@ -7231,8 +7262,17 @@ impl Images {
                 let held = unsafe { std::slice::from_raw_parts(t.base as *const u8, *n as usize) };
                 let zeros = held.chunks(4096).filter(|c| c.iter().fold(0u8, |a, &x| a | x) == 0).count() as u64 * 409600 / (*n).max(1);
                 let over: Vec<String> = over.iter().take(3).map(|i| format!("{:#x} {}x{}x{} {:?}", i.key.base, i.key.width, i.key.height, i.key.layers, i.key.format)).collect();
+                // (What its metadata was last filled with, where that is known: a clear the upload
+                // puts old bytes over, `claim_cleared`.)
+                let flip = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                let clear = t.metadata().map_or("no metadata".to_string(), |m| {
+                    let loose = self.loose_fills.get(&m).map(|f| format!("{:#x} {} flips ago{}", f.word, flip.saturating_sub(f.frame), if f.doubted { ", doubted" } else { "" }));
+                    let noted: Vec<String> = self.pending_clears.iter().filter(|(_, v)| v.0 == m).map(|(k, v)| format!("{:?} of {:?} {}x{}", v.1.or(v.2), k.format, k.width, k.height)).collect();
+                    let first = if super::cp::guest_readable(m, 4) { unsafe { std::ptr::read_unaligned(m as *const u32) } } else { 0xdead_beef };
+                    format!("metadata {m:#x} reads {first:#x}, loose fill {loose:?}, pending {noted:?}")
+                });
                 crate::info!(
-                    "images: uploaded {:#x} {}x{}x{} {:?} ({} KiB, {} us) at flip {} for shader {:#x}: {}, cause {}, storage {}; {zeros}% zeros, {}% under GPU-written images ({dirty} of them overwritten): {over:?}",
+                    "images: uploaded {:#x} {}x{}x{} {:?} ({} KiB, {} us) at flip {} for shader {:#x}: {}, cause {}, storage {}; {zeros}% zeros, {}% under GPU-written images ({dirty} of them overwritten): {over:?}; {clear}",
                     key.base, key.width, key.height, key.layers, key.format, n >> 10, t0.elapsed().as_micros(), super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), BINDING_SHADER.with(|s| s.get()),
                     now.map_or("new", |i| if i.overwritten { "overwritten" } else if i.gpu_written { "GPU-written" } else { "known" }),
                     REUPLOAD_CAUSE.with(|c| c.get()), UPLOAD_STORAGE.with(|c| c.get()), covered * 100 / (*n).max(1)
@@ -8854,6 +8894,9 @@ impl Images {
     /// clears pending on metadata inside it read `v` (after `note_writes`
     /// for the same dispatch, which marked them unknown).
     pub fn note_meta_fill(&mut self, base: u64, len: u64, v: u32) {
+        if plain_clear_code(v) {
+            mark_filled(base);
+        }
         self.note_loose_fill(base, len, v);
         if self.meta_of.is_empty() {
             return;
