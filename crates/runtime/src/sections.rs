@@ -438,6 +438,97 @@ pub fn dmem_view() -> Result<u64, String> {
     Err("Linux only".into())
 }
 
+/// Direct memory's pages made before the title maps them. The kernel makes and clears a page of
+/// the section at its first use, and the first GPU import over a 256 MiB stretch uses all of it at
+/// once: ~21 ms on the thread that records the frame, three in a row where STAR WARS Galactic
+/// Racer maps its new 928 MiB heap at the start of a race (2 ms each once the pages exist). Titles
+/// take direct memory from the bottom up, so a helper keeps the pages up to `AHEAD` past the
+/// highest mapping made, while the machine has memory to spare (`DS_DMEM_AHEAD_MIB`; 0: off).
+#[cfg(target_os = "linux")]
+mod ahead {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const AHEAD: u64 = 1 << 30;
+    const STEP: u64 = 32 << 20;
+    /// Memory left to the rest of the machine.
+    const SPARE: u64 = 6 << 30;
+    /// The end of the highest mapping so far.
+    static TOP: AtomicU64 = AtomicU64::new(0);
+    static WAKE: (parking_lot::Mutex<()>, parking_lot::Condvar) = (parking_lot::Mutex::new(()), parking_lot::Condvar::new());
+
+    /// Up to where pages are to exist with the highest mapping ending at `top`.
+    pub(super) fn target(top: u64, ahead: u64, size: u64) -> u64 {
+        if top == 0 || ahead == 0 { 0 } else { (top + ahead).next_multiple_of(STEP).min(size) }
+    }
+
+    /// Direct memory up to `end` is being mapped.
+    pub(super) fn mapped(end: u64) {
+        if TOP.fetch_max(end, Relaxed) >= end {
+            return;
+        }
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(AHEAD, |m| m << 20);
+            if ahead > 0 {
+                let _ = std::thread::Builder::new().name("dmem-ahead".into()).spawn(move || helper(ahead));
+            }
+        });
+        let _g = WAKE.0.lock();
+        WAKE.1.notify_one();
+    }
+
+    /// Memory the kernel can give without swapping, bytes.
+    fn available() -> u64 {
+        let m = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        m.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()).unwrap_or(0) << 10
+    }
+
+    fn helper(ahead: u64) {
+        let Some(h) = super::handle(super::Sec::Dmem) else { return };
+        let fd = h as usize as i32 - 1;
+        let size = crate::mem::DMEM_SIZE;
+        let mut done = 0u64;
+        loop {
+            let want = target(TOP.load(Relaxed), ahead, size);
+            if done >= want {
+                let mut g = WAKE.0.lock();
+                if done >= target(TOP.load(Relaxed), ahead, size) {
+                    WAKE.1.wait(&mut g);
+                }
+                continue;
+            }
+            if available() < SPARE + STEP {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+            // (Pages that exist keep their bytes.)
+            let n = STEP.min(size - done);
+            if unsafe { libc::fallocate(fd, 0, done as libc::off_t, n as libc::off_t) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                crate::warn!("mem: direct memory not made ahead of use: {e}");
+                return;
+            }
+            done += n;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn pages_are_made_a_stretch_past_the_highest_mapping() {
+            use super::{STEP, target};
+            assert_eq!(target(0, 1 << 30, 12 << 30), 0, "nothing mapped yet");
+            assert_eq!(target(STEP, 1 << 30, 12 << 30), STEP + (1 << 30));
+            assert_eq!(target(STEP + 1, 1 << 30, 12 << 30), 2 * STEP + (1 << 30));
+            assert_eq!(target(12 << 30, 1 << 30, 12 << 30), 12 << 30, "never past the section");
+            assert_eq!(target(STEP, 0, 12 << 30), 0, "off");
+        }
+    }
+}
+
 /// Maps a view of `sec` at [va, va+n) (offset `off`) into placeholders,
 /// commits its pages and gives it protection `prot`.
 pub fn map_view(va: u64, n: u64, sec: Sec, off: u64, prot: u32) -> Result<(), String> {
@@ -467,6 +558,10 @@ fn stale_for(sec: Sec, off: u64, n: u64) -> Vec<(u64, u64)> {
 
 fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) -> Result<(), String> {
     let h = handle(sec).ok_or("sections not set up")?;
+    #[cfg(target_os = "linux")]
+    if sec == Sec::Dmem {
+        ahead::mapped(off + n);
+    }
     let t = std::time::Instant::now();
     isolate(va, n)?;
     let t_iso = t.elapsed().as_micros() as u64;
