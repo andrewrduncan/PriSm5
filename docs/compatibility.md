@@ -62,7 +62,7 @@ Any other PS5 game can be chosen, but it is untested.
 
 - **How far it gets:** the opening movies, the menus and races, which can be driven with a controller. Most tests drive the first lap of one track; every track open in Arcade was driven by hand on 2026-12-17, with a newer development build.
 - **Frame rate:** on the RX 9070 XT, about 45 fps while driving at full throttle, and the game's own limit of 60 with the car parked (2026-12-17). The day before it ran at 9 to 15 fps there. About 20 fps parked on the Radeon 8060S (2026-12-16, not measured since). The game picks its own render size: the race was drawn at 1280x720 and scaled to 4K by the game.
-- **Known problems:** short freezes, in some runs over a second, where the view cuts: a crash, and the start of a race; up to three seconds while a race loads or ends. A track driven for the first time stutters through its first lap while its shaders are translated (13 fps over the worst half minute, 2026-12-17), and less after it. The game takes most of itself as not installed yet, so the campaign is closed; a fix is being tested. In a few runs the picture turns white at the start of the race and stays so; the cause is not known. After a crash the car shows as a coarse grid of dots instead of a smooth fade. Digits of the speed display are missing at times. The flicker of shadows and lights seen until 2026-12-16 is mostly gone.
+- **Known problems:** short freezes, in some runs over a second, where the view cuts: a crash, and the start of a race; up to three seconds while a race loads or ends. A track driven for the first time stutters through its first lap while its shaders are translated (13 fps over the worst half minute, 2026-12-17), and less after it. The game now takes itself as fully installed, so the campaign is open in its menu (2026-12-17); it has not been played yet. In a few runs the picture turns white at the start of the race and stays so; the cause is not known. After a crash the car shows as a coarse grid of dots instead of a smooth fade. Digits of the speed display are missing at times. The flicker of shadows and lights seen until 2026-12-16 is mostly gone.
 - **Builds:** `82eb611c` and a development build on top of `ff4d293c` (RX 9070 XT), `132ca7c2` (Radeon 8060S).
 
 ### Astro Bot
@@ -83,16 +83,16 @@ Any other PS5 game can be chosen, but it is untested.
 ### Marvel's Wolverine
 
 - **How far it gets:** the title screen, menus, the intro and free play at Trask Outpost, with a fight of two minutes (2026-12-16). It was read from a .zar archive throughout.
-- **Frame rate:** about 5 fps on the Radeon 8060S (2026-12-17).
-- **Known problems:** single frames of the boot movies are still green. Sound in Vorbis and Opus is silent, because neither is decoded yet. Scenes with the picture blurred show the seams of their tiles and small black squares. The longest ray tracing programs lost the graphics card in 10 of 13 runs until they were made to check the addresses they read (2026-12-16); the cause is not known, and a freeze around the title screen was still seen in some runs after that.
-- **Build:** `de726066`.
+- **Frame rate:** about 5 fps on the Radeon 8060S and 3 to 6 on the RX 9070 XT (2026-12-17). In a first run the screen stays black for up to half a minute at a time while shaders are translated and compiled.
+- **Known problems:** the fire above burning cars shows as a patch of noise, and some plants are missing, because a vertex program that writes to one of several images is not supported yet. Single frames of the boot movies are still green. Sound in Vorbis and Opus is silent, because neither is decoded yet. Scenes with the picture blurred show the seams of their tiles and small black squares. The longest ray tracing programs lost the graphics card in 10 of 13 runs until they were made to check the addresses they read (2026-12-16); the cause is not known, and a freeze around the title screen was still seen in some runs after that.
+- **Builds:** `de726066`, `29ef23c7`.
 
 ### Ghost of Yōtei
 
-- **How far it gets:** the boot movies, the brightness screen, the difficulty and graphics setup screens, and the opening cutscene, whose characters and scenery now have their right shapes. It ran for 300 seconds without losing the graphics card. The title menu has not been reached.
-- **Frame rate:** 1 to 6 fps in the opening cutscene on the Radeon 8060S (2026-12-16). Runs on 2026-12-17 were short: they ended in the dark opening, with no errors.
+- **How far it gets:** the boot movies, the brightness screen, the difficulty and graphics setup screens, and the opening cutscene, whose characters and scenery now have their right shapes. It ran for 300 seconds without losing the graphics card. The title menu has not been reached. A crash at the start, over a sound stream whose header names a layout the decoder does not know, is fixed (2026-12-17).
+- **Frame rate:** 1 to 6 fps in the opening cutscene on the Radeon 8060S (2026-12-16). Three runs of 137 seconds on 2026-12-17 reached the opening cutscene with no errors, at 2 to 3 fps.
 - **Known problems:** the sky is black, the mountains are flat grey, and the characters are only partly lit. Tessellated geometry is skipped, and five shader programs are refused.
-- **Build:** `df0305da` (a development commit; its graphics fixes are in `5e5bdd99`, which has not been run with this game). It needs its base edition marked as owned on the setup app's Game page ([Linux guide](linux.md)).
+- **Builds:** `29ef23c7`; the graphics notes are from `df0305da` (a development commit). It needs its base edition marked as owned on the setup app's Game page ([Linux guide](linux.md)).
 
 ## Tell us about a game
 
