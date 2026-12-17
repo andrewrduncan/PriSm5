@@ -3815,7 +3815,15 @@ fn zero_census() -> bool {
     *ON.get_or_init(|| std::env::var("DS_ZERO_CENSUS").ok().as_deref() == Some("1"))
 }
 
+/// `DS_UPLOAD_LOG=<KiB>` (diagnosis): every upload of at least that much is logged with its reason.
+fn upload_log() -> Option<u64> {
+    static MIN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("DS_UPLOAD_LOG").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|k| k << 10))
+}
+
 thread_local! {
+    /// Whether the first upload in progress is of an image made to be written (`upload_log`).
+    static UPLOAD_STORAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The cause of the re-upload in progress (`ZERO_CENSUS`).
     static REUPLOAD_CAUSE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
@@ -7101,6 +7109,35 @@ impl Images {
         }
         if let Ok((_, n)) = &r {
             self.upload_bytes += n;
+            if upload_log().is_some_and(|min| *n >= min) {
+                let now = self.map.get(&key);
+                let end = t.base + n;
+                let mut over: Vec<&Image> = self.map.values().filter(|i| i.gpu_written && i.key != key && i.key.base < end && t.base < i.key.base + i.span.max(1)).collect();
+                over.sort_by_key(|i| i.key.base);
+                // (How much of it GPU-written images cover that no buffer write was noted over,
+                // and how much of it is zeros.)
+                let (mut at, mut covered, mut dirty) = (t.base, 0u64, 0);
+                for i in &over {
+                    if i.overwritten {
+                        dirty += 1;
+                        continue;
+                    }
+                    let (x, y) = (i.key.base.max(at), (i.key.base + i.span).min(end));
+                    if y > x {
+                        covered += y - x;
+                        at = y;
+                    }
+                }
+                let held = unsafe { std::slice::from_raw_parts(t.base as *const u8, *n as usize) };
+                let zeros = held.chunks(4096).filter(|c| c.iter().fold(0u8, |a, &x| a | x) == 0).count() as u64 * 409600 / (*n).max(1);
+                let over: Vec<String> = over.iter().take(3).map(|i| format!("{:#x} {}x{}x{} {:?}", i.key.base, i.key.width, i.key.height, i.key.layers, i.key.format)).collect();
+                crate::info!(
+                    "images: uploaded {:#x} {}x{}x{} {:?} ({} KiB, {} us) at flip {} for shader {:#x}: {}, cause {}, storage {}; {zeros}% zeros, {}% under GPU-written images ({dirty} of them overwritten): {over:?}",
+                    key.base, key.width, key.height, key.layers, key.format, n >> 10, t0.elapsed().as_micros(), super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), BINDING_SHADER.with(|s| s.get()),
+                    now.map_or("new", |i| if i.overwritten { "overwritten" } else if i.gpu_written { "GPU-written" } else { "known" }),
+                    REUPLOAD_CAUSE.with(|c| c.get()), UPLOAD_STORAGE.with(|c| c.get()), covered * 100 / (*n).max(1)
+                );
+            }
             super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("{}x{}x{}{} {:?} {} KiB", key.width, key.height, key.layers, if key.ty3d { " 3D" } else { "" }, key.format, n >> 10));
         }
         self.upload_ns += t0.elapsed().as_nanos() as u64;
@@ -8930,7 +8967,9 @@ impl Images {
         let ts = timed();
         let t_up = std::time::Instant::now();
         let uploaded = {
+            UPLOAD_STORAGE.with(|c| c.set(storage));
             let r = self.upload(image, key, t);
+            UPLOAD_STORAGE.with(|c| c.set(false));
             note_step(3, ts);
             r
         };
@@ -11851,7 +11890,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &reloads_line() + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read by dispatches after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &zero_census_line() + &reloads_line() + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 

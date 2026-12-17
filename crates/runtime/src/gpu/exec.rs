@@ -20410,9 +20410,15 @@ impl Exec {
         if hit.is_empty() {
             return false;
         }
-        // (A dispatch's: its images' clears are recorded after this, a draw's before it. One
-        // another executor is to note, or a held stretch's own, is not this one's to take.)
-        let claim = super::tune::cleared_reads() && why == SYNC_CS_TEXTURES && !self.held && !self.deferred;
+        // (The clear is recorded after this, with the command's other pending ones: a dispatch's and
+        // a draw's `resolve_fast_clears`. One another executor is to note, or a held stretch's own,
+        // is not this one's to take.)
+        let claim = match why {
+            SYNC_CS_TEXTURES => super::tune::cleared_reads() >= 1,
+            SYNC_DRAW_TEXTURES => super::tune::cleared_reads() >= 2,
+            _ => false,
+        } && !self.held
+            && !self.deferred;
         let fine: Vec<(u64, u64)> = super::images::with(|im| hit.into_iter().filter(|t| im.reads_guest(t) && !(claim && im.claim_cleared(t))).map(|t| (t.base, super::images::guest_size(t).unwrap_or((t.width as u64 * t.height as u64 * t.depth.max(1) as u64 * 16).min(1 << 30)))).collect());
         self.sync_for(&fine, why)
     }

@@ -244,7 +244,7 @@ pub mod tune {
         Tunable { name: "draw_args_gpu", env: "DS_DRAW_ARGS_GPU", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "adopt_written", env: "DS_ADOPT_WRITTEN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_cp", env: "DS_FORWARD_CP", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "cleared_reads", env: "DS_CLEARED_READS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "cleared_reads", env: "DS_CLEARED_READS", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "marks_lean", env: "DS_MARKS_LEAN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "keep_part_hashes", env: "DS_KEEP_PART_HASHES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "share_checks", env: "DS_SHARE_CHECKS", default: 1, value: AtomicU64::new(UNSET) },
@@ -316,11 +316,12 @@ pub mod tune {
         get(196) != 0
     }
 
-    /// Images read after a fast clear and no draw get the clear (`Images::claim_cleared`; 0: what
-    /// their memory holds, after a wait for its writers).
+    /// Images read after a fast clear and no draw get the clear (`Images::claim_cleared`): 1 those
+    /// dispatches read, 2 those draws read too; 0: what their memory holds, after a wait for its
+    /// writers.
     #[inline]
-    pub fn cleared_reads() -> bool {
-        get(197) != 0
+    pub fn cleared_reads() -> u64 {
+        get(197)
     }
 
     /// Each lane of a store marks its own words in the written-bit map, after a look whether they
