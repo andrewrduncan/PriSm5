@@ -56,7 +56,7 @@ In progress:
 - Stutter: short freezes, at worst over two seconds, where a game builds many large images at once with video memory nearly full (a crash or a camera cut in Galactic Racer), and at level loads. Galactic Racer now sends fewer large images to the card again at such moments, which has not removed the freezes. A track driven for the first time also stutters, most of all in its first lap, while its shaders are translated and compiled; they are kept for later runs. Wolverine shows a black screen for up to half a minute in its first run for the same reason.
 - Memory: games with large data (Demon's Souls) use 2 to 3 GB more than before 2026-12-17, made ready ahead so that loads stutter less.
 - Graphical glitches: faint flicker in places, a rare white-out at the start of a race in Galactic Racer, missing effects in the newer games.
-- Audio dropouts in long sessions, and where a game runs slowly (Wolverine).
+- Audio dropouts in long sessions. Where a game runs slowly the sound now has far fewer gaps (Wolverine); in one long run there it stopped altogether.
 
 ### Windows (Vulkan)
 
