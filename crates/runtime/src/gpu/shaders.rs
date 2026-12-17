@@ -4341,6 +4341,7 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
             }
             let mut o = o;
             (o.sampler_images, o.lod_free) = translate::sampled_images(insts, plan);
+            o.hook_loads = if o.guest_reads { translate::hook_loads(insts, plan) } else { Vec::new() };
             o
         }
         None => {

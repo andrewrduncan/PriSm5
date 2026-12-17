@@ -952,15 +952,25 @@ fn table_extents(plan: &mut Plan) {
 }
 
 /// Leaves the NUM_RECORDS of `plan`'s buffers open that the program took from a load of their own
-/// (a count of records GPU work made) and put into a V# it built: base and format are no words of
-/// the same load. Whether there are any.
+/// (a count of records GPU work made), as it is or after scalar arithmetic (one more record than the
+/// count), and put into a V# it built: base and format are no words of the same load. Whether there
+/// are any.
 fn open_lengths(plan: &mut Plan) -> bool {
+    let loaded = |p: &Prov| match p {
+        Prov::Mem(..) => true,
+        Prov::Expr(e) => {
+            let mut from_memory = false;
+            e.visit(&mut |leaf, ptr| from_memory |= ptr.is_some() || matches!(leaf, Some(Prov::Mem(..))));
+            from_memory
+        }
+        _ => false,
+    };
     let mut any = false;
     for r in &mut plan.resources {
         if r.kind != ResKind::Buffer || r.runtime || r.open || r.dwords.len() != 4 {
             continue;
         }
-        if matches!(r.dwords[2], Prov::Mem(..)) && matches!(r.dwords[3], Prov::Const(_)) && !matches!(r.dwords[0], Prov::Unknown | Prov::Table(..)) && !matches!(r.dwords[1], Prov::Unknown | Prov::Table(..)) {
+        if loaded(&r.dwords[2]) && matches!(r.dwords[3], Prov::Const(_)) && !matches!(r.dwords[0], Prov::Unknown | Prov::Table(..)) && !matches!(r.dwords[1], Prov::Unknown | Prov::Table(..)) {
             r.dwords[2] = Prov::Const(0);
             r.open = true;
             any = true;
@@ -2401,6 +2411,16 @@ mod tests {
         let cpu = analyze_opts(&code, 4, 0, true, false);
         assert_eq!((cpu.load_data.as_slice(), cpu.load_lengths.as_slice()), (&[false][..], &[true][..]));
         assert!(cpu.resources.iter().all(|r| !r.open), "{:?}", cpu.resources);
+        let gpu = analyze_opts(&code, 4, 0, true, true);
+        assert!(gpu.loads.is_empty() && gpu.errors.is_empty(), "{:?} {:?}", gpu.loads, gpu.errors);
+        let r = gpu.resources.iter().find(|r| r.written).unwrap();
+        assert!(r.open && !r.runtime && r.dwords[..2] == [Prov::User(2), Prov::User(3)], "{r:?}");
+        // One more than the count (s_add_i32 s10, s10, 1 after the load): the same.
+        let words = [0xf400_0280, 0xfa00_0010, 0x810a_810a, 0xbe88_0302, 0xbe89_0303, 0xbe8b_03ff, 0x16204, 0xe070_2000, 0x8002_0001, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[1].name(), Some("s_add_i32"));
+        let cpu = analyze_opts(&code, 4, 0, true, false);
+        assert_eq!((cpu.load_data.as_slice(), cpu.load_lengths.as_slice()), (&[false][..], &[true][..]));
         let gpu = analyze_opts(&code, 4, 0, true, true);
         assert!(gpu.loads.is_empty() && gpu.errors.is_empty(), "{:?} {:?}", gpu.loads, gpu.errors);
         let r = gpu.resources.iter().find(|r| r.written).unwrap();

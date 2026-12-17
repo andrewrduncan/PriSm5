@@ -31,7 +31,6 @@ use image::*;
 use marks::*;
 use paging::*;
 use runs::*;
-use smem::smem_dwords;
 use sample::*;
 
 // The entry points: one per encoding, and what starts a stage.
@@ -43,7 +42,7 @@ pub(super) use inputs::stage_inputs;
 pub(super) use interp::interp;
 pub(super) use lds::ds;
 pub(super) use runs::{page_runs, Member, Span};
-pub(super) use smem::smem;
+pub(super) use smem::{smem, smem_dwords};
 // For ray queries (`bvh`), which read guest memory themselves.
 pub(super) use access::aligned;
 pub(super) use global::guest_ptr;

@@ -1281,6 +1281,9 @@ pub struct Output {
     /// page table: the runtime fills the address block's header (the zero page, the table's
     /// device address) for it. Pages the table does not map read 0 and count as misses.
     pub guest_reads: bool,
+    /// The fixed addresses all of `guest_reads`' accesses start from ([`hook_loads`]; empty: others
+    /// too): while none is mapped, the program reads no memory its bindings do not list.
+    pub hook_loads: Vec<u64>,
 }
 
 /// Dwords of user data at the start of the SGPR data buffer.
@@ -3903,14 +3906,87 @@ pub(crate) fn address_vgpr(ins: &Inst, k: u32) -> u32 {
 /// (`Output::guest_reads`): GLOBAL without an SGPR base the plan bound, FLAT, or an s_load whose
 /// address the plan could not resolve.
 pub fn guest_access(code: &[Inst], plan: &Plan) -> bool {
-    plan.resources.iter().any(|r| r.runtime) || code.iter().any(|i| match i.enc {
+    plan.resources.iter().any(|r| r.runtime) || code.iter().any(|i| reads_guest(i, plan))
+}
+
+/// The fixed addresses a program's accesses to guest memory all start from (`Output::hook_loads`):
+/// an s_load at an address made of constants (a debugger's or a profiler's hook the title's
+/// libraries look for), and s_buffer_loads through the V# it returned. With no memory at those
+/// addresses each of them reads 0. Empty: an access whose address comes from elsewhere, or none.
+pub fn hook_loads(code: &[Inst], plan: &Plan) -> Vec<u64> {
+    if plan.resources.iter().any(|r| r.runtime) {
+        return Vec::new();
+    }
+    let targets: std::collections::HashSet<u32> = code.iter().filter_map(|i| i.branch_target()).collect();
+    // (What is known of registers holds along straight code of few kinds of instructions.)
+    let mut consts: HashMap<u16, u32> = HashMap::default();
+    let mut hooked: std::collections::HashSet<u16> = Default::default();
+    let mut found = Vec::new();
+    for i in code {
+        if targets.contains(&i.pc) {
+            consts.clear();
+            hooked.clear();
+        }
+        let name = i.name().unwrap_or("");
+        if i.enc == Enc::Smem && (name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword")) {
+            let (base, d) = (i.smem_sbase(), i.sdst());
+            let mut hook = false;
+            if reads_guest(i, plan) {
+                if i.smem_soffset() != crate::OP_NULL {
+                    return Vec::new();
+                }
+                if name.starts_with("s_load_dword") {
+                    let (Some(&lo), Some(&hi)) = (consts.get(&base), consts.get(&(base + 1))) else { return Vec::new() };
+                    found.push(((lo as u64 | (hi as u64 & 0xFFFF) << 32) as i64).wrapping_add(i.smem_offset() as i64) as u64 & !3);
+                } else if !(base..base + 4).all(|r| hooked.contains(&r)) {
+                    return Vec::new();
+                }
+                hook = true;
+            }
+            for r in d..d + mem::smem_dwords(name) as u16 {
+                consts.remove(&r);
+                hooked.remove(&r);
+                if hook {
+                    hooked.insert(r);
+                }
+            }
+            continue;
+        }
+        if reads_guest(i, plan) {
+            return Vec::new();
+        }
+        match name {
+            "s_mov_b32" => {
+                let d = i.sdst();
+                consts.remove(&d);
+                hooked.remove(&d);
+                match (i.w0 & 0xFF) as u16 {
+                    crate::OP_LITERAL => consts.extend(i.lit.map(|v| (d, v))),
+                    s @ 128..=192 => consts.extend([(d, s as u32 - 128)]),
+                    _ => {}
+                }
+            }
+            "s_nop" | "s_waitcnt" => {}
+            n if n.starts_with("s_cmp_") || n.starts_with("s_cbranch_") => {}
+            _ => {
+                consts.clear();
+                hooked.clear();
+            }
+        }
+    }
+    found
+}
+
+/// Whether the instruction reaches guest memory through the page table (`guest_access`).
+fn reads_guest(i: &Inst, plan: &Plan) -> bool {
+    match i.enc {
         Enc::Global => !plan.inst_res.contains_key(&i.pc),
         Enc::Flat => true,
         // (Ray intersection reads tree nodes at addresses in registers.)
         Enc::Mimg => i.name().is_some_and(|n| n.starts_with("image_bvh")),
         Enc::Smem => i.name().is_some_and(|n| n.starts_with("s_load_dword")) && !plan.inst_load.contains_key(&i.pc) && !plan.inst_res.contains_key(&i.pc) || i.name().is_some_and(|n| n.starts_with("s_buffer_load_dword")) && !plan.inst_res.contains_key(&i.pc),
         _ => false,
-    })
+    }
 }
 
 /// `Output::sampler_images` and `Output::lod_free` of `code` (also for a translation kept across
@@ -4903,7 +4979,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, guest_reads: tr.guest_access, sampler_images, lod_free })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, guest_reads: tr.guest_access, hook_loads: hook_loads(code, plan), sampler_images, lod_free })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -8695,6 +8771,35 @@ pub(crate) mod tests {
         let module = loader.module();
         assert_eq!(module.functions.len(), 2);
         assert_eq!(module.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::FunctionCall).count(), 4);
+    }
+
+    /// A look for a hook at a fixed address, as the title's libraries make it, is told from
+    /// accesses at addresses a program computes.
+    #[test]
+    fn hooks_at_fixed_addresses() {
+        // s_mov_b32 vcc_lo, 0xe0040000; s_mov_b32 vcc_hi, 15; s_load_dwordx4 s[4:7], vcc, 0;
+        // s_waitcnt; s_buffer_load_dwordx2 s[14:15], s[4:7], 0x20; s_cbranch_scc0 +2;
+        // s_buffer_load_dwordx2 s[16:17], s[4:7], 0x28; s_endpgm
+        let words = [0xbeea_03ff, 0xe004_0000, 0xbeeb_038f, 0xf408_0135, 0xfa00_0000, 0xbf8c_0000, 0xf424_0382, 0xfa00_0020, 0xbf84_0002, 0xf424_0402, 0xfa00_0028, 0xbf81_0000];
+        let hooks = |words: &[u32]| {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            (guest_access(&code, &plan), hook_loads(&code, &plan))
+        };
+        assert_eq!(hooks(&words), (true, vec![0xf_e004_0000]));
+        // The address from user data in part (s_mov_b32 vcc_lo, s2; s_nop), or changed on the way
+        // (s_add_u32 vcc_lo, vcc_lo, s2 for the wait).
+        let mut user = words;
+        (user[0], user[1]) = (0xbeea_0302, 0xbf80_0000);
+        assert_eq!(hooks(&user).1, Vec::<u64>::new());
+        let moved = [&words[..3], &[0x806a_026a], &words[3..]].concat();
+        assert_eq!(hooks(&moved).1, Vec::<u64>::new());
+        // Another access at an address only known when the program runs (through s[8:11], which
+        // v_readfirstlane_b32 made).
+        let more = [&words[..11], &[0x7e10_0500, 0xf424_0384, 0xfa00_0000], &words[11..]].concat();
+        assert_eq!(hooks(&more).1, Vec::<u64>::new());
+        // No such access at all.
+        assert_eq!(hooks(&[0xbf81_0000]), (false, Vec::new()));
     }
 
     /// An s_buffer_load through a V# built when the program runs (from a lane's value) gets no

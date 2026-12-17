@@ -9428,6 +9428,22 @@ fn xq_tracking() -> bool {
     super::tune::async_compute() != 0 || hal::timelines().compute.is_some()
 }
 
+/// Whether a program reaches guest memory at addresses it computes. Not for one that only looks for
+/// a hook at fixed addresses with no memory there (`Output::hook_loads`; `DS_HOOK_LOADS=0`: for it
+/// too).
+fn reaches_computed(o: &rdna::translate::Output) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hooks_only = !o.hook_loads.is_empty() && *ON.get_or_init(|| std::env::var("DS_HOOK_LOADS").ok().as_deref() != Some("0"));
+    o.guest_reads && !(hooks_only && o.hook_loads.iter().all(|&a| !super::cp::guest_readable(a, 16)))
+}
+
+/// `DS_JOB_CENSUS=1` (diagnosis): `Exec::job_census`, logged where the command processor waits to
+/// read a list its own queue's GPU work writes.
+fn job_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_JOB_CENSUS").is_ok_and(|v| v == "1"))
+}
+
 /// The compute queue id in an executor's name (`gpu-acb<id>`, a parallel
 /// worker's `gpu-acb<id>-par<n>` too; 0: none).
 fn acb_id(name: &str) -> u64 {
@@ -13813,6 +13829,11 @@ pub struct Exec {
     /// computes addresses, commands appended without their reads, an earlier batch part whose
     /// barrier may be cut).
     since_unknown: bool,
+    /// `DS_JOB_CENSUS`: what the open batch's dispatches read, the programs among them reaching
+    /// memory their bindings do not list, and the report of the last batch submitted (`job_census`).
+    job_reads: Vec<(u64, u64)>,
+    job_unknown: Vec<u64>,
+    job_last: String,
     since_draws: bool,
     /// The batch's barrier segments so far (`seg_stamps`).
     segs: Vec<SegMark>,
@@ -15583,6 +15604,9 @@ impl Exec {
                 since_img_w: Vec::new(),
                 since_gds: false,
                 since_unknown: false,
+                job_reads: Vec::new(),
+                job_unknown: Vec::new(),
+                job_last: String::new(),
                 since_draws: false,
                 segs: Vec::new(),
                 seg_wb: 0,
@@ -16396,6 +16420,9 @@ impl Exec {
         // ranges stay on the main queue, after this batch).
         let writes = std::mem::take(&mut self.pending);
         self.pending_log.clear();
+        if job_census_on() {
+            self.job_census(seq, &writes);
+        }
         INFLIGHT.note_ranges(seq, &writes);
         crate::cullread::note_submitted(seq, &writes);
         note_track_writes(seq, writes.iter());
@@ -20638,6 +20665,12 @@ impl Exec {
                     self.flush_what = (0, hit.0, hit.1);
                     self.note_own_wait(hit);
                 }
+                if job_census_on() && reads.iter().any(|r| r.1 >= 0x4000) && super::FRAMES.load(Ordering::Relaxed) > 2500 {
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+                        crate::info!("gpu[{}]: waits to read {:x?}; done #{}; last job {}", self.name, reads.iter().find(|r| r.1 >= 0x4000), done_seq(), self.job_last);
+                    }
+                }
                 self.flush_for("reads own writes");
             }
         }
@@ -20719,6 +20752,22 @@ impl Exec {
     }
 
     /// Diagnosis (profiling): which of this queue's own writes the read `hit` waits for.
+    /// Which unfinished batches, the one before the open batch `seq` or much earlier ones, write
+    /// what its dispatches read or write: how far ahead of the work before it it could run.
+    fn job_census(&mut self, seq: u64, writes: &super::ranges::Ranges) {
+        let (reads, unknown) = (std::mem::take(&mut self.job_reads), std::mem::take(&mut self.job_unknown));
+        let done = done_seq();
+        let on = |v: &mut dyn Iterator<Item = (u64, u64)>| {
+            let mut d: Vec<(u64, u64, u64)> = v.filter_map(|r| INFLIGHT.latest(&[r]).filter(|&s| s > done).map(|s| (seq - s, r.0, r.1))).collect();
+            d.sort_unstable();
+            d.dedup();
+            d.truncate(8);
+            d
+        };
+        let (r, w) = (on(&mut reads.iter().copied()), on(&mut writes.iter()));
+        self.job_last = format!("#{seq}: {} unfinished before it; {} reads, of them on (batches back, range) {r:x?}; writes over {w:x?}; memory not listed {unknown:x?}", seq - 1 - done.min(seq - 1), reads.len());
+    }
+
     fn note_own_wait(&self, hit: (u64, u64)) {
         let w = self.recent_writes.iter().rev().find(|w| w.0 < hit.0 + hit.1 && hit.0 < w.0 + w.1).copied().unwrap_or_default();
         let mut g = OWN_WAITS.lock();
@@ -22648,11 +22697,14 @@ impl Exec {
             // `Output::guest_reads`: through the table, whose entries lead into the mirror where
             // it is current, `pagetable::point_at_mirror`.)
             if gpu_res != 0 || found.tr.spec.gpu_loads != 0 || found.tr.out.guest_reads {
+                let reaches = gpu_res != 0 || found.tr.spec.gpu_loads != 0 || reaches_computed(&found.tr.out);
                 // (`Spec::pt_linear`: the mirror's device address, which GPU-resolved scalar
                 // loads read at guest offsets; else the guest page table's.)
                 let pt = if found.tr.spec.pt_linear { super::resident::mirror_address() } else { super::pagetable::address() };
                 if !found.tr.spec.pt_linear {
                     note_table_reader(p.addr, &found.tr);
+                }
+                if !found.tr.spec.pt_linear && reaches {
                     let ep = super::precache::epoch() as u32;
                     let want = self.fe2_want(ep);
                     self.fe2_min_want = self.fe2_min_want.min(want);
@@ -25119,7 +25171,13 @@ impl Exec {
         }
         // (Memory `bound` does not list: addresses the program computes, shadows' copies, linear
         // images written back.)
-        let unknown = p.tr.out.guest_reads || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
+        let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
+        if job_census_on() {
+            self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
+            if unknown || !bound.images.is_empty() {
+                self.job_unknown.push(p.addr << 8 | reaches_computed(&p.tr.out) as u64 | ((p.tr.spec.gpu_loads != 0) as u64) << 1 | ((p.tr.spec.gpu_res != 0) as u64) << 2 | (!bound.shadows.is_empty() as u64) << 3 | (!bound.linear_stores.is_empty() as u64) << 4 | (!bound.images.is_empty() as u64) << 5 | (!bound.stored.is_empty() as u64) << 6);
+            }
+        }
         if lazy_barriers() && self.barrier_wanted {
             let mut free = false;
             if profiling() || skip_free() {

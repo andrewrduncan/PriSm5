@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn smem_dwords(name: &str) -> u32 {
+pub(in crate::translate) fn smem_dwords(name: &str) -> u32 {
     for (suf, n) in [("x16", 16), ("x8", 8), ("x4", 4), ("x3", 3), ("x2", 2)] {
         if name.ends_with(suf) {
             return n;

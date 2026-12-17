@@ -5867,6 +5867,7 @@ impl Cp {
     /// work (and deferred CP writes) that writes into `reads`. Indirect
     /// arguments are typically written by a culling dispatch shortly before;
     /// the draws after the first then find nothing pending.
+    #[track_caller]
     fn sync_reads(&mut self, reads: &[(u64, u64)]) {
         // Past a label wait, a read that dropped a stretch on this label
         // before: the stretch stops before it (the packet runs again once
@@ -5884,6 +5885,11 @@ impl Cp {
         if let Some(e) = self.exec.as_mut() {
             if e.flush_if_writes(reads) {
                 let k = (self.cur_opcode as usize).min(255);
+                // (The first waits of each session past the menus, by the reader.)
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if super::FRAMES.load(Ordering::Relaxed) > 2500 && SAID.fetch_add(1, Ordering::Relaxed) < 24 {
+                    crate::info!("gpu[{}]: the command processor waited to read {:x?} (cp.rs:{}, packet {k:#x} at {:#x})", self.name, &reads[..reads.len().min(6)], std::panic::Location::caller().line(), self.cur_packet);
+                }
                 SYNC_BY_OPCODE[k].fetch_add(1, Ordering::Relaxed);
             }
         }
