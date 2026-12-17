@@ -5096,6 +5096,9 @@ fn reload_in_place() -> bool {
 type ReloadsBy = std::collections::BTreeMap<(u64, u32, u32, String, &'static str, bool), [u64; 2]>;
 static RELOADS_BY: parking_lot::Mutex<ReloadsBy> = parking_lot::Mutex::new(ReloadsBy::new());
 
+/// Reloads by dispatches alone (`GpuReload::record_stored`).
+static RELOADS_STORED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The images reloaded most in the command stream, by bytes.
 fn reloads_line() -> String {
     let g = RELOADS_BY.lock();
@@ -5110,7 +5113,7 @@ fn reloads_line() -> String {
             format!("{b:#x} {w}x{h} {f} for a {site}{} {}x {} KiB (last write {wb:#x}+{wn:#x})", if *marked { ", marked writes" } else { "" }, c[0], c[1] >> 10)
         })
         .collect();
-    format!("    reloads in the command stream, most bytes first: {}\n", list.join("; "))
+    format!("    reloads in the command stream ({} by dispatches alone), most bytes first: {}\n", RELOADS_STORED.load(std::sync::atomic::Ordering::Relaxed), list.join("; "))
 }
 
 /// An image whose guest bytes the GPU overwrote, to be given them in the command stream
@@ -5124,6 +5127,60 @@ pub(super) struct GpuReload {
     /// Only marked writes covered it: the counters of its pages written back with their sum
     /// before those writes (`WrittenWatch::counters`). It stands unless one changed.
     unless_unwritten: Option<(hal::Buffer, u64, u32, u32)>,
+    /// With that: how its rows are stored into it by a shader (`rdna::kernels::rows_to_image`).
+    store: Option<RowsStore>,
+}
+
+/// A whole image of one level and layer as `rows_to_image` writes it.
+#[derive(Clone, Copy)]
+struct RowsStore {
+    view: hal::ImageView,
+    width: u32,
+    height: u32,
+    /// Texels of a row in the buffer.
+    stride: u32,
+    elem_log2: u32,
+}
+
+impl RowsStore {
+    fn groups(&self) -> [u32; 2] {
+        [self.width, self.height].map(|n| n.div_ceil(rdna::kernels::ROWS_LOCAL_SIZE))
+    }
+}
+
+/// `DS_RELOAD_STORE=0`: a reload left out by its gate still copies the image out and back, as
+/// before 2026-12-17.
+fn reload_store() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RELOAD_STORE").ok().as_deref() != Some("0"))
+}
+
+/// The storage format that takes a texel of 1 << `elem_log2` bytes as it is.
+fn bits_format(elem_log2: u32) -> Option<hal::Format> {
+    Some(match elem_log2 {
+        0 => hal::Format::R8_UINT,
+        1 => hal::Format::R16_UINT,
+        2 => hal::Format::R32_UINT,
+        3 => hal::Format::R32G32_UINT,
+        4 => hal::Format::R32G32B32A32_UINT,
+        _ => return None,
+    })
+}
+
+/// The pipeline of `rdna::kernels::rows_to_image` (push descriptors: the rows, the image).
+fn rows_pipe() -> Result<&'static DetilePipe, String> {
+    static PIPE: std::sync::OnceLock<Result<DetilePipe, String>> = std::sync::OnceLock::new();
+    PIPE.get_or_init(|| {
+        let mut bindings = hal::kernel_storage_bindings(2);
+        bindings[1].kind = hal::DescKind::StorageImage;
+        let set_layout = hal::create_bind_layout(&bindings, true).map_err(|e| format!("rows {e}"))?;
+        let layout = hal::create_pipeline_layout(Some(set_layout), &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 * rdna::kernels::ROWS_PC_WORDS as u32 }]).map_err(|e| format!("rows {e}"))?;
+        let code = rdna::kernels::rows_to_image();
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).map_err(|e| format!("rows {e}"))?;
+        Ok(DetilePipe { pipeline, layout })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
 }
 
 impl GpuReload {
@@ -5138,13 +5195,17 @@ impl GpuReload {
     }
 
     /// Records the gate into `gb`: the detiling's dispatches get their groups when a counter
-    /// changed, else none, and the rows begin as the image's own. Returns where the groups are.
-    fn record_gate(&self, cmd: hal::CmdBuffer, (counters, at, n, sum): (hal::Buffer, u64, u32, u32), gb: hal::Buffer, lb: hal::Buffer) -> Result<(hal::Buffer, u64), String> {
+    /// changed, else none, and the rows begin as the image's own. With `store` the storing of the
+    /// rows is one more of those dispatches, and nothing is copied. Returns where the groups are.
+    fn record_gate(&self, cmd: hal::CmdBuffer, store: Option<RowsStore>, (counters, at, n, sum): (hal::Buffer, u64, u32, u32), gb: hal::Buffer, lb: hal::Buffer) -> Result<(hal::Buffer, u64), String> {
         use rdna::kernels::{GATE_COUNTERS_AT, GATE_LOCAL_SIZE, GATE_OPEN_AT, GATE_WANTED_AT};
         let pipe = gate_pipe()?;
-        let wanted: Vec<u8> = self.plan.dispatches.iter().flat_map(|d| [d.1, d.2, 1]).flat_map(|w| w.to_le_bytes()).collect();
+        let store = store.map(|s| s.groups()).map(|[x, y]| [x, y, 1]);
+        let wanted: Vec<u8> = self.plan.dispatches.iter().map(|d| [d.1, d.2, 1]).chain(store).flatten().flat_map(|w| w.to_le_bytes()).collect();
         let c = hal::Cmd::raw(cmd);
-        c.copy_image_to_buffer(self.image, hal::Layout::General, lb, &self.plan.regions);
+        if store.is_none() {
+            c.copy_image_to_buffer(self.image, hal::Layout::General, lb, &self.plan.regions);
+        }
         c.fill_buffer(gb, 0, 4 * GATE_WANTED_AT as u64, 0);
         c.update_buffer(gb, 4 * GATE_WANTED_AT as u64, &wanted);
         c.fill_buffer(gb, 4 * GATE_OPEN_AT as u64, wanted.len() as u64, 0);
@@ -5175,15 +5236,19 @@ impl GpuReload {
     pub fn record(&self, cmd: hal::CmdBuffer, src: hal::Buffer, at: u64, [tb, lb, gb]: [hal::Buffer; 3]) -> Result<hal::Pipeline, String> {
         let pipe = detile_pipe()?;
         hal::checkpoint(cmd, hal::mark::UPLOAD, self.base);
+        // (Read where they are: a gate left closed then reads nothing either.)
+        let there = self.plan.in_place(self.base).filter(|&n| reload_in_place() && at % hal::caps().min_storage_align.max(4) == 0 && n % 4 == 0 && n <= self.size).map(|n| hal::buffer_range(src, at, n));
+        if let (Some(g), Some(store), Some(tiled)) = (self.unless_unwritten, self.store, there) {
+            return self.record_stored(cmd, pipe, tiled, g, store, gb, lb);
+        }
         upload_barrier(cmd, self.image, false);
         let args = match self.unless_unwritten {
-            Some(g) => Some(self.record_gate(cmd, g, gb, lb)?),
+            Some(g) => Some(self.record_gate(cmd, None, g, gb, lb)?),
             None => None,
         };
-        // (Read where they are: a gate left closed then reads nothing either.)
-        let tiled = match self.plan.in_place(self.base) {
-            Some(n) if reload_in_place() && at % hal::caps().min_storage_align.max(4) == 0 && n % 4 == 0 && n <= self.size => hal::buffer_range(src, at, n),
-            _ => {
+        let tiled = match there {
+            Some(r) => r,
+            None => {
                 let copies: Vec<hal::BufferCopy> = self.plan.tiled.iter().map(|&(g, n, o)| hal::BufferCopy { src_offset: at + (g - self.base), dst_offset: o, size: n }).collect();
                 hal::Cmd::raw(cmd).copy_buffer(src, tb, &copies);
                 hal::buffer_range(tb, 0, hal::WHOLE_SIZE)
@@ -5191,6 +5256,33 @@ impl GpuReload {
         };
         self.plan.record(cmd, pipe, tiled, lb, self.image, args, |_| {});
         Ok(pipe.pipeline)
+    }
+
+    /// `record` behind a gate, by dispatches alone: closed, it moves no texel.
+    #[allow(clippy::too_many_arguments)]
+    fn record_stored(&self, cmd: hal::CmdBuffer, pipe: &DetilePipe, tiled: hal::BufferRange, gate: (hal::Buffer, u64, u32, u32), store: RowsStore, gb: hal::Buffer, lb: hal::Buffer) -> Result<hal::Pipeline, String> {
+        let rows = rows_pipe()?;
+        let (args, args_at) = self.record_gate(cmd, Some(store), gate, gb, lb)?;
+        let c = hal::Cmd::raw(cmd);
+        let lb = hal::buffer_range(lb, 0, hal::WHOLE_SIZE);
+        c.bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+        c.push_bindings(hal::BindPoint::Compute, pipe.layout, &[(0, hal::DescKind::StorageBuffer, tiled), (1, hal::DescKind::StorageBuffer, lb)], &[]);
+        for (i, (pc, _, _)) in self.plan.dispatches.iter().enumerate() {
+            c.push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, pc);
+            c.dispatch_indirect(args, args_at + 12 * i as u64);
+        }
+        let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::SHADER_READ);
+        let b = hal::ImageBarrier::new(self.image, hal::Subresources::COLOR, hal::Layout::General, hal::Layout::General).access(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::SHADER_WRITE);
+        c.barrier(hal::Stages::ALL, hal::Stages::COMPUTE, &[m], &[b]);
+        c.bind_pipeline(hal::BindPoint::Compute, rows.pipeline);
+        c.push_bindings(hal::BindPoint::Compute, rows.layout, &[(0, hal::DescKind::StorageBuffer, lb)], &[(1, hal::DescKind::StorageImage, &[hal::image_binding(store.view)])]);
+        let pc: Vec<u8> = [store.width, store.height, store.stride, store.elem_log2].iter().flat_map(|w| w.to_le_bytes()).collect();
+        c.push_constants(rows.layout, hal::ShaderStages::COMPUTE, 0, &pc);
+        c.dispatch_indirect(args, args_at + 12 * self.plan.dispatches.len() as u64);
+        let m = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        c.barrier(hal::Stages::COMPUTE, hal::Stages::ALL, &[m], &[]);
+        RELOADS_STORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(rows.pipeline)
     }
 }
 
@@ -9403,7 +9495,7 @@ impl Images {
     /// without the CPU looking at the bytes. None: one of them needs that look (`reload_overwritten`):
     /// depth images, whose bytes are only known as zeros; partly mapped ones or ones with parts of
     /// their own.
-    pub(super) fn gpu_reloads(&self, keys: &[ImageKey]) -> Option<Vec<GpuReload>> {
+    pub(super) fn gpu_reloads(&mut self, keys: &[ImageKey]) -> Option<Vec<GpuReload>> {
         let mut out = Vec::new();
         for k in keys {
             let Some(img) = self.map.get(k).filter(|i| i.overwritten) else { continue };
@@ -9423,7 +9515,8 @@ impl Images {
                 },
                 None => None,
             };
-            let Some(t) = img.layout.as_ref().filter(|_| !is_depth(k.format)) else {
+            let image = img.image;
+            let Some(t) = img.layout.filter(|_| !is_depth(k.format)) else {
                 refused(1);
                 return None;
             };
@@ -9443,7 +9536,10 @@ impl Images {
                 .map(|(mip, layer)| (mip, layer, 0, (lay.mips[mip].width as usize * lay.mips[mip].height as usize) << el))
                 .collect();
             let plan = detile_plan(&lay, k.base, block, &parts, &[], &|mip, layer| part_range(&lay, 1 << el, mip, layer)).ok()?;
-            out.push(GpuReload { image: img.image, base: k.base, size, plan, unless_unwritten });
+            let whole = unless_unwritten.is_some() && reload_store() && !block && k.levels == 1 && k.layers == 1 && plan.zero.1 == 0;
+            let m = &lay.mips[0];
+            let store = whole.then(|| self.bits_view(k, el)).flatten().map(|view| RowsStore { view, width: m.texel_w, height: m.texel_h, stride: m.width, elem_log2: el });
+            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store });
         }
         Some(out)
     }
@@ -10092,6 +10188,33 @@ impl Images {
         let view = self.attachment_view(k, s.format, mip, layer)?;
         let img = &self.map[&k];
         Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1) })
+    }
+
+    /// A storage view of image `k`'s first level and layer that stores its texels' bits
+    /// (`RowsStore`). None: the image cannot be stored to, or not so.
+    fn bits_view(&mut self, k: &ImageKey, elem_log2: u32) -> Option<hal::ImageView> {
+        use hal::Backend;
+        let format = bits_format(elem_log2)?;
+        let stores = |f| hal::B::format_caps(f).contains(hal::FormatCaps::STORAGE);
+        if k.ty3d || !stores(storage_format(k.format)) || !stores(format) {
+            return None;
+        }
+        let img = self.map.get_mut(k)?;
+        let vkey = (format, hal::ViewDim::D2, 0, 1, 0, 1, [4u8, 5, 6, 7], 1u32);
+        if let Some(&v) = img.views.get(&vkey) {
+            return Some(v);
+        }
+        let d = hal::ViewDesc {
+            format,
+            dim: hal::ViewDim::D2,
+            swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
+            range: hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 },
+            usage: hal::ViewUsage::Storage,
+            min_lod: 0.0,
+        };
+        let v = hal::B::create_view(img.image, &d).ok()?;
+        img.views.insert(vkey, v);
+        Some(v)
     }
 
     /// The attachment view of one mip level and layer of image `k` as `format`.

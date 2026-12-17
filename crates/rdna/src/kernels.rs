@@ -2260,6 +2260,121 @@ fn build_detile() -> Result<Vec<u32>, rspirv::dr::Error> {
 
 /// Workgroup size of `changed_gate`.
 pub const GATE_LOCAL_SIZE: u32 = 64;
+/// Workgroup size of `rows_to_image`, each way.
+pub const ROWS_LOCAL_SIZE: u32 = 8;
+/// Its push constants (dwords): the texels to store each way, the texels of a row in the buffer,
+/// log2 of a texel's bytes (0 to 4).
+pub const ROWS_PC_WORDS: usize = 4;
+
+/// Stores rows of texels (binding 0, packed, from its start on) into an image (binding 1, a storage
+/// view of as many unsigned channels as a texel has dwords, one for narrower texels). A buffer's
+/// copy into an image in a form the GPU can leave out: its groups may come from `changed_gate`.
+pub fn rows_to_image() -> Vec<u32> {
+    build_rows_to_image().expect("rows to image kernel")
+}
+
+fn build_rows_to_image() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::{Dim, ImageFormat};
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageWriteWithoutFormat);
+    b.extension("SPV_KHR_storage_buffer_storage_class");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let v2 = b.type_vector(u32t, 2);
+    let v3 = b.type_vector(u32t, 3);
+    let v4 = b.type_vector(u32t, 4);
+    let rta = b.type_runtime_array(u32t);
+    b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [lit(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let img = b.type_image(u32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Unknown, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let pc = b.type_struct(vec![u32t; ROWS_PC_WORDS]);
+    b.decorate(pc, Decoration::Block, []);
+    for i in 0..ROWS_PC_WORDS as u32 {
+        b.member_decorate(pc, i, Decoration::Offset, [lit(4 * i)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let src = global(&mut b, p_st, StorageClass::StorageBuffer);
+    b.decorate(src, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(src, Decoration::Binding, [lit(0)]);
+    b.decorate(src, Decoration::NonWritable, []);
+    let dst = global(&mut b, p_img, StorageClass::UniformConstant);
+    b.decorate(dst, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(dst, Decoration::Binding, [lit(1)]);
+    b.decorate(dst, Decoration::NonReadable, []);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let k: Vec<Word> = (0..=8).map(|i| b.constant_bit32(u32t, i)).collect();
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut pcw = [0; ROWS_PC_WORDS];
+    for (i, w) in pcw.iter_mut().enumerate() {
+        let p = b.access_chain(p_pcu, None, pcv, [k[i]])?;
+        *w = b.load(u32t, None, p, None, [])?;
+    }
+    let [w, h, stride, e] = pcw;
+    let g = b.load(v3, None, gid, None, [])?;
+    let x = b.composite_extract(u32t, None, g, [0])?;
+    let y = b.composite_extract(u32t, None, g, [1])?;
+    let in_x = b.u_less_than(bool_, None, x, w)?;
+    let in_y = b.u_less_than(bool_, None, y, h)?;
+    let inside = b.logical_and(bool_, None, in_x, in_y)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let row = b.i_mul(u32t, None, y, stride)?;
+    let el = b.i_add(u32t, None, row, x)?;
+    let byte = b.shift_left_logical(u32t, None, el, e)?;
+    let first = b.shift_right_logical(u32t, None, byte, k[2])?;
+    // The texel's dwords; those it does not have load its first one again (no channel holds them).
+    let bytes = b.shift_left_logical(u32t, None, k[1], e)?;
+    let mut words = [0; 4];
+    for (i, v) in words.iter_mut().enumerate() {
+        let at = b.shift_left_logical(u32t, None, k[i], k[2])?;
+        let has = b.u_less_than(bool_, None, at, bytes)?;
+        let i = b.select(u32t, None, has, k[i], k[0])?;
+        let at = b.i_add(u32t, None, first, i)?;
+        let p = b.access_chain(p_u, None, src, [k[0], at])?;
+        *v = b.load(u32t, None, p, None, [])?;
+    }
+    // A texel under a dword: its bits moved down, the others masked (an unsigned store clamps).
+    let within = b.bitwise_and(u32t, None, byte, k[3])?;
+    let shift = b.shift_left_logical(u32t, None, within, k[3])?;
+    let low = b.shift_right_logical(u32t, None, words[0], shift)?;
+    let bits = b.shift_left_logical(u32t, None, k[8], e)?;
+    let narrow = b.u_less_than(bool_, None, e, k[2])?;
+    let bits = b.select(u32t, None, narrow, bits, k[0])?;
+    let one = b.shift_left_logical(u32t, None, k[1], bits)?;
+    let mask = b.i_sub(u32t, None, one, k[1])?;
+    let low = b.bitwise_and(u32t, None, low, mask)?;
+    let r = b.select(u32t, None, narrow, low, words[0])?;
+    let texel = b.composite_construct(v4, None, [r, words[1], words[2], words[3]])?;
+    let at = b.composite_construct(v2, None, [x, y])?;
+    let i = b.load(img, None, dst, None, [])?;
+    b.image_write(i, at, texel, None, [])?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [ROWS_LOCAL_SIZE, ROWS_LOCAL_SIZE, 1]);
+    Ok(b.module().assemble())
+}
+
 /// Dispatches one `changed_gate` opens at most.
 pub const GATE_ARGS: u32 = 16;
 /// Where its buffer holds (dwords): the sum, the dispatches' arguments, the same arguments as
@@ -2382,6 +2497,11 @@ mod gate_tests {
         assert!(super::CLEAR_MASK_AT + super::CLEAR_SLOTS <= super::CLEAR_VALUE_AT);
         assert!(super::CLEAR_VALUE_AT + super::CLEAR_SLOTS <= super::CLEAR_OPEN_AT);
         assert!(super::CLEAR_OPEN_AT + super::CLEAR_SLOTS <= super::CLEAR_REGION);
+    }
+
+    #[test]
+    fn rows_to_image_assembles() {
+        crate::translate::tests::spirv_val(&super::rows_to_image()).unwrap();
     }
 
     #[test]
