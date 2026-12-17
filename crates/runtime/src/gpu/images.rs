@@ -2350,6 +2350,32 @@ struct Copied {
     ticket: super::exec::QuietTicket,
 }
 
+/// New images that started as zeros without an upload (`Images::only_gpu_zeros`): [images, bytes].
+pub static NEW_ZEROS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// The least guest bytes looked at for that.
+const NEW_ZEROS_MIN: u64 = 4 << 20;
+
+/// Whether the ranges `spans` ([start, end)) together cover all of [lo, hi).
+fn covers(spans: &mut [(u64, u64)], lo: u64, hi: u64) -> bool {
+    spans.sort_unstable();
+    let mut at = lo;
+    for &(b, e) in spans.iter() {
+        if b > at {
+            break;
+        }
+        at = at.max(e);
+    }
+    at >= hi
+}
+
+#[test]
+fn ranges_cover_only_without_a_gap() {
+    assert!(covers(&mut [(50, 120), (0, 60)], 10, 100), "in any order, past both ends");
+    assert!(covers(&mut [(0, 90), (10, 20), (90, 100)], 10, 100), "one inside another");
+    assert!(!covers(&mut [(0, 50), (51, 120)], 10, 100), "a byte between them");
+    assert!(!covers(&mut [(11, 120)], 10, 100) && !covers(&mut [(0, 99)], 10, 100) && !covers(&mut [], 10, 100));
+}
+
 /// Block views made views of their textures, split from them again ([0], [1]), and texture uses
 /// that needed no copy ([2]).
 pub static PLACED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -9096,6 +9122,14 @@ impl Images {
         let t_first = std::time::Instant::now();
         let (image, mem, bytes) = self.create_texture(key, storage)?;
         let t_created = std::time::Instant::now();
+        if storage && self.only_gpu_zeros(&key, t) {
+            self.to_general(image, key.format);
+            NEW_ZEROS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            NEW_ZEROS[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: vec![], part_gens: Vec::new(), mip_gens: vec![], span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.note_layout(key, t);
+            return Ok(key);
+        }
         if let Some(m) = first_upload_float_check(&key, t) {
             // (The GPU-written images over the same guest bytes: memory the title reuses for a new
             // target. Their contents never reach guest memory, so the new image starts from
@@ -9188,6 +9222,33 @@ impl Images {
         self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), hashes: Some(hashes), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
         self.note_layout(key, t);
         Ok(key)
+    }
+
+    /// Whether a new image the GPU is to store into starts as zeros without its guest bytes being
+    /// uploaded: every byte lies under images the GPU wrote, none of them written through a buffer
+    /// since (a transient target placed at another address of its heap), and they are zeros
+    /// wherever looked at. (Such targets came back every few frames, each sending up to 130 MB of
+    /// zeros over the bus: 5 ms of the card's time apiece, the hitches while driving.)
+    fn only_gpu_zeros(&self, key: &ImageKey, t: &Tsharp) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("DS_NEW_ZEROS").map_or(true, |v| v != "0")) || key.ty3d || is_compressed(key.format) || t.base_level != 0 || poison_first(key).is_some() {
+            return false;
+        }
+        let Some(size) = elem_log2(t.format).and_then(|el| tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, false)).map(|l| l.size(key.layers)) else { return false };
+        if size < NEW_ZEROS_MIN || !super::cp::guest_readable(t.base, size) {
+            return false;
+        }
+        let end = t.base + size;
+        let mut spans = Vec::new();
+        for i in self.map.values() {
+            if i.gpu_written && i.key.base < end && t.base < i.key.base + i.span {
+                if i.overwritten {
+                    return false;
+                }
+                spans.push((i.key.base, i.key.base + i.span));
+            }
+        }
+        covers(&mut spans, t.base, end) && (t.base..end - 256).step_by(64 << 10).all(|a| unsafe { std::slice::from_raw_parts(a as *const u64, 32) }.iter().all(|&w| w == 0))
     }
 
     /// Remembers the guest layout of an image from a T# that describes it
