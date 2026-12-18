@@ -670,6 +670,8 @@ struct State {
     written: Vec<u16>,
     /// What those hold: one constant or, over it, one noted word, `tested_default`.
     defaults: Vec<Defaulted>,
+    /// T#s half copied to other SGPRs, as `loaded`, with a bit per dword that is there.
+    copies: Vec<(u16, Vec<u32>, u8)>,
     /// EXEC, and the SGPR pairs known to hold a part of it or a saved copy, for a run that follows.
     exec: Lanes,
     masks: Vec<(u16, Lanes)>,
@@ -1000,6 +1002,9 @@ impl State {
         self.written.extend(o.written.iter().filter(|v| !self.written.contains(v)).copied().collect::<Vec<_>>());
         self.written.sort_unstable();
         changed |= self.written.len() != written;
+        let copies = self.copies.len();
+        self.copies.retain(|c| o.copies.contains(c));
+        changed |= self.copies.len() != copies;
         changed |= merge_lanes(&mut self.records, &o.records);
         changed |= merge_lanes(&mut self.starts, &o.starts);
         let saved = self.saved.len();
@@ -1080,6 +1085,10 @@ impl State {
             }
             if !self.loaded.is_empty() {
                 self.loaded.retain(|l| !(l.0..l.0 + 8).contains(&r));
+            }
+            if !self.copies.is_empty() {
+                self.copies.iter_mut().filter(|c| (c.0..c.0 + 8).contains(&r)).for_each(|c| c.2 &= !(1 << (r - c.0)));
+                self.copies.retain(|c| c.2 != 0);
             }
         }
     }
@@ -1479,7 +1488,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     // (The first may hold inputs: those that the program reads before it writes them.)
     let input = |v: u16| code.iter().find_map(|i| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { writes_vgpr(i, v).then_some(false) }) == Some(true);
     let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new() };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new() };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -1771,6 +1780,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     } else {
         None
     };
+    let copied = if st.loaded.is_empty() { None } else { copied_load(st, ins) };
     let (exec, mask) = if st.follow {
         // (EXEC about to be saved has a name by then: words noted under it later outlast its
         // return.)
@@ -1801,6 +1811,17 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
         }
         st.masks.extend(mask.map(|(r, l)| (r, fresh(l))));
     }
+    if let Some((base, loads, bits)) = copied {
+        let i = st.copies.iter().position(|c| c.0 == base && c.1 == loads).unwrap_or_else(|| {
+            st.copies.push((base, loads, 0));
+            st.copies.len() - 1
+        });
+        st.copies[i].2 |= bits;
+        if st.copies[i].2 == 0xFF {
+            let (base, loads, _) = st.copies.remove(i);
+            st.loaded.push((base, loads));
+        }
+    }
     if let Some(v) = record {
         st.set(ins.vdst(), v);
     }
@@ -1817,6 +1838,20 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     if let Some((from, m)) = sum.filter(|_| st.get(ins.sdst()) == Prov::Unknown) {
         st.sums.push((ins.sdst(), from, m));
     }
+}
+
+/// The dwords of a loaded T# (`State::loaded`) that a move copies: the first SGPR of the copy, the
+/// loads, and a bit for each of them.
+fn copied_load(st: &State, ins: &Inst) -> Option<(u16, Vec<u32>, u8)> {
+    let n = match ins.base_name() {
+        Some("s_mov_b32") if ins.enc == Enc::Sop1 => 1,
+        Some("s_mov_b64") if ins.enc == Enc::Sop1 => 2,
+        _ => return None,
+    };
+    let (from, to) = (ins.ssrc0(), ins.sdst());
+    let (base, loads) = st.loaded.iter().find(|l| l.0 <= from && from + n <= l.0 + 8)?;
+    let at = from - base;
+    Some((to.checked_sub(at)?, loads.clone(), ((1u16 << n) - 1 << at) as u8))
 }
 
 /// Whether a scalar ALU instruction leaves SCC as it was: the moves and selects, and (in a
@@ -2830,6 +2865,22 @@ mod tests {
         let loads: Vec<u32> = code.iter().filter(|i| i.base_name() == Some("s_buffer_load_dwordx8")).map(|i| i.pc).collect();
         let images: Vec<u32> = code.iter().filter(|i| i.enc == Enc::Mimg).map(|i| i.pc).collect();
         assert_eq!(plan.resources.iter().find_map(|r| r.table), Some(loads[0]));
+        assert_eq!((plan.inst_tables.get(&images[0]), plan.inst_tables.get(&images[1])), (None, Some(&loads[1])));
+    }
+
+    /// The second T# copied to other registers: its copy keeps its index too.
+    #[test]
+    fn a_copied_texture_keeps_its_index() {
+        // `loads_of_one_list_keep_their_indices`, then s_mov_b64 s[40:41], s[28:29] and so on; the
+        // second image_load from s[40:47].
+        let mut words = vec![0xe030_2008, 0x8000_080e, 0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xe030_2008, 0x8000_080f, 0x7e18_0508, 0x8f0c_850c, 0xf42c_0702, 0x1800_0000];
+        words.extend((0..4).map(|k| sop1("s_mov_b64", 40 + 2 * k, 28 + 2 * k)));
+        words.extend([0xf000_0708, 0x0005_1e26, 0xf000_0708, 0x000a_1e26, 0xbf81_0000]);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let loads: Vec<u32> = code.iter().filter(|i| i.base_name() == Some("s_buffer_load_dwordx8")).map(|i| i.pc).collect();
+        let images: Vec<u32> = code.iter().filter(|i| i.enc == Enc::Mimg).map(|i| i.pc).collect();
         assert_eq!((plan.inst_tables.get(&images[0]), plan.inst_tables.get(&images[1])), (None, Some(&loads[1])));
     }
 
