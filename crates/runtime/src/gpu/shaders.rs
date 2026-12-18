@@ -642,6 +642,9 @@ fn next_tmpl_id() -> u64 {
     })
 }
 
+/// The most records looked at for a draw's table (`Reader::record_picks`).
+const RECORDS: u32 = 1024;
+
 impl<'a> Reader<'a> {
     pub fn new(code_base: u64) -> Reader<'a> {
         Self::with_sizes(code_base, [0; 3])
@@ -885,6 +888,11 @@ impl<'a> Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// The records that `l` may read its offset from.
+    fn record_count(&mut self, l: &'a rdna::analysis::BufLoad, user: &[u32]) -> u32 {
+        l.reg.record().and_then(|w| Some(w.count(self.eval(&w.word1, user)?, self.eval(&w.records, user)?, self.eval(&w.from, user)?))).unwrap_or(0)
+    }
+
     /// The offsets into a table of T#s that the records of a draw's buffer name
     /// (`Plan::table_picks`), in rising order, each once: at most as many as a table binds. An
     /// offset whose T# does not lie in the table is left out.
@@ -893,10 +901,8 @@ impl<'a> Reader<'a> {
     /// stands while every word it was made from does (`RecordPicks`).
     fn record_picks(&mut self, id: (u64, u32), l: &'a rdna::analysis::BufLoad, user: &[u32]) -> Vec<u32> {
         use std::sync::atomic::Ordering::Relaxed;
-        /// The most records looked at for a draw.
-        const RECORDS: u32 = 1024;
         let len = rdna::translate::IMAGE_TABLE_LEN as usize;
-        let n = l.reg.record().and_then(|w| Some(w.count(self.eval(&w.word1, user)?, self.eval(&w.records, user)?, self.eval(&w.from, user)?))).unwrap_or(0).min(RECORDS);
+        let n = self.record_count(l, user).min(RECORDS);
         let mut env = RecordReader { rd: self, user, record: 0, leaves: Vec::new(), records: Vec::new() };
         let key = env.same_for_all(l).map(|mut k| {
             k.extend([id.0, id.1 as u64, n as u64]);
@@ -3074,7 +3080,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         mip_views: super::tune::mip_views(),
         lod_stats: matches!(super::tune::lod_stats(), 3 | 4),
         lod_lean: super::tune::lod_stats() == 4,
-        learn: false,
+        learn: translate::Learn::No,
         early_tests: false,
         early_ok: false,
         depth_side: Default::default(),
@@ -3822,7 +3828,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         mip_views: super::tune::mip_views(),
         lod_stats: matches!(super::tune::lod_stats(), 3 | 4),
         lod_lean: super::tune::lod_stats() == 4,
-        learn: false,
+        learn: translate::Learn::No,
         early_tests: ctx(DB_SHADER_CONTROL) & (1 << 12) != 0,
         early_ok: early_ok(ctx),
         depth_side: depth_side(ctx),
@@ -4263,7 +4269,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         mip_views: super::tune::mip_views(),
         lod_stats: matches!(super::tune::lod_stats(), 3 | 4),
         lod_lean: super::tune::lod_stats() == 4,
-        learn: false,
+        learn: translate::Learn::No,
         early_tests: false,
         early_ok: false,
         depth_side: Default::default(),
@@ -5015,8 +5021,8 @@ fn table_dim_kept(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) ->
 /// hold other data for most materials, and use those the material has. Each random format and type
 /// was a variant of its own: 322 programs of up to 14,000 instructions learned 2,050 new variants in
 /// one run, at 1 to 7 s each, and draws and dispatches waited for them. With it a sampled texture of
-/// a shape its instructions cannot address, of no format, or of integers where they only sample, is
-/// bound as none (`no_texture_of`, `table_keyed`), and
+/// a shape its instructions cannot address, or of no format, is bound as none (`no_texture_of`,
+/// `table_keyed`; integer textures are left alone: gathers read stencil and masks so), and
 /// compute programs of `MANY_RESOURCES` decode their buffers' formats as they run.
 fn odd_null() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5883,7 +5889,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         mip_views: super::tune::mip_views(),
         lod_stats: matches!(super::tune::lod_stats(), 3 | 4),
         lod_lean: super::tune::lod_stats() == 4,
-        learn: false,
+        learn: translate::Learn::No,
         early_tests: false,
         early_ok: false,
         depth_side: Default::default(),
@@ -5953,7 +5959,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         mip_views: super::tune::mip_views(),
         lod_stats: lod,
         lod_lean: lod && super::tune::lod_stats() == 4,
-        learn: false,
+        learn: translate::Learn::No,
         early_tests,
         early_ok,
         depth_side,
@@ -6042,7 +6048,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         mip_views: super::tune::mip_views(),
         lod_stats: matches!(super::tune::lod_stats(), 3 | 4),
         lod_lean: super::tune::lod_stats() == 4,
-        learn: false,
+        learn: translate::Learn::No,
         early_tests: false,
         early_ok: false,
         depth_side: Default::default(),
@@ -6332,7 +6338,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     // number; and the offsets of those bound whole, which `Spec::learn` lists too.
     let mut learned: Vec<(usize, Vec<u32>, u32)> = Vec::new();
     let mut bound_whole: Vec<usize> = Vec::new();
-    spec.learn = false;
+    spec.learn = translate::Learn::No;
     let many = plan.resources.len() >= MANY_RESOURCES && odd_null();
     for (i, res) in plan.resources.iter().enumerate() {
         let mut w = [0u32; 8];
@@ -6454,13 +6460,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let mut by_inst = None;
                 if !res.written && odd_null() {
                     let inst = table_dim_kept(plan_key, &insts, &plan, i);
-                    let (keyed, sampled) = table_keyed(plan_key, &insts, &plan, i);
+                    let (keyed, _) = table_keyed(plan_key, &insts, &plan, i);
                     let shape = match keyed {
                         Some(_) => matches!(dim, ImageDim::D2 | ImageDim::D2Array),
                         None => !no_texture_of(inst, dim),
                     };
-                    let class = !sampled || num_class(t.format) == rdna::translate::NumClass::Float;
-                    if !shape || !class || super::images::vk_format(t.format).is_none() {
+                    if !shape || super::images::vk_format(t.format).is_none() {
                         ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         spec.resources.push(ResSpec::Image { dim: inst, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
                         resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
@@ -6582,15 +6587,24 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // Entries that a draw's records name, wherever they lie in the table (a title's
                 // thousands of textures).
                 let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
-                let picked = pick.map(|l| rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user));
-                let learn = translate::learned_table(&plan, i);
+                // (Of more records than are looked at: those the program was seen to read.)
+                let pool = spec.stage == Stage::Compute
+                    && super::tune::learn_tables() > 1
+                    && translate::learned_table(&plan, i, translate::Learn::Pools)
+                    && pick.is_some_and(|l| rd.record_count(l, user) > RECORDS);
+                let picked = pick.filter(|_| !pool).map(|l| rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user));
+                let learn = translate::learned_table(&plan, i, translate::Learn::Tables);
                 let mut number = 0;
                 let picked = match picked {
-                    None if cut && learn && super::tune::learn_tables() => {
+                    None if pool || cut && learn && super::tune::learn_tables() > 0 => {
                         let v = Vsharp::decode(&w);
                         let (k, p) = super::tablelearn::list((plan_key, i as u32), v.base + res.layout.first() as u64, v.extent().saturating_sub(res.layout.first() as u64));
                         number = k;
-                        spec.learn = true;
+                        if pool {
+                            spec.learn = translate::Learn::Pools;
+                        } else if spec.learn == translate::Learn::No {
+                            spec.learn = translate::Learn::Tables;
+                        }
                         Some(p)
                     }
                     p => p,
@@ -6667,7 +6681,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
                 match picked {
-                    Some(p) if learn => learned.push((i, p, number)),
+                    Some(p) if learn || pool => learned.push((i, p, number)),
                     Some(p) => picks.push((i, p)),
                     None if learn => bound_whole.push(i),
                     None => {}
@@ -6675,7 +6689,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
     }
-    if spec.learn {
+    if spec.learn != translate::Learn::No {
+        for (i, p) in picks.iter().filter(|(i, _)| translate::learned_table(&plan, *i, spec.learn)) {
+            learned.push((*i, p.clone(), 0));
+        }
         for i in bound_whole {
             let l = &plan.resources[i].layout;
             let Some(Resolved::ImageTable(e)) = resources.get_mut(i) else { continue };
@@ -6878,10 +6895,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         list.fill(u32::MAX);
         list[..p.len()].copy_from_slice(p);
     }
-    if spec.learn {
-        sgpr_data.resize((translate::sgpr_data_dwords(&tr.plan) + translate::learn_dwords(&tr.plan)) as usize, 0);
+    if spec.learn != translate::Learn::No {
+        sgpr_data.resize((translate::sgpr_data_dwords(&tr.plan) + translate::learn_dwords(&tr.plan, spec.learn)) as usize, 0);
         for (r, p, number) in &learned {
-            let Some(at) = translate::learn_info_offset(&tr.plan, *r) else { continue };
+            let Some(at) = translate::learn_info_offset(&tr.plan, *r, spec.learn) else { continue };
             let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize + 1];
             list.fill(u32::MAX);
             list[..p.len()].copy_from_slice(p);

@@ -254,7 +254,7 @@ pub mod tune {
         Tunable { name: "forward_cp_copies", env: "DS_FORWARD_CP_COPIES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "picks_span", env: "DS_PICKS_SPAN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_views", env: "DS_TABLE_VIEWS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 2, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -377,9 +377,10 @@ pub mod tune {
     }
 
     /// Texture tables with more entries than are bound, read at offsets only the GPU knows, bind
-    /// the entries their programs were seen to use (`tablelearn`); 0: the table's first ones.
-    pub fn learn_tables() -> bool {
-        get(207) != 0
+    /// the entries their programs were seen to use (`tablelearn`); 0: the table's first ones. 2:
+    /// also in compute programs where the offsets come from more records than are looked at.
+    pub fn learn_tables() -> u64 {
+        get(207)
     }
 
     /// Label promises (`Cp::wait`).
