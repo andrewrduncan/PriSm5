@@ -1543,6 +1543,30 @@ pub mod decode {
         }
     }
 
+    /// The highest level the decoder accepts (5.2). Its sequence parameter sets name levels up to
+    /// 6.2 (8K); a 4K movie marked 6.0 (SAROS's opening, High profile) was refused whole ("no
+    /// parameter sets"). The level only states buffer and rate limits, which a 4K stream keeps
+    /// within 5.2, so a higher one is written as 5.2.
+    const MAX_LEVEL: u8 = 52;
+
+    /// Lowers the level of each sequence parameter set in `annex_b` (start-code form) to
+    /// `MAX_LEVEL`. level_idc is the set's third byte after its NAL header, fixed in place; the
+    /// smaller value cannot form a start code with its neighbours.
+    pub(crate) fn cap_level(annex_b: &mut [u8]) {
+        let mut i = 0;
+        while i + 3 < annex_b.len() {
+            if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+                let h = i + 3;
+                if annex_b[h] & 0x1f == 7 && h + 3 < annex_b.len() && annex_b[h + 3] > MAX_LEVEL {
+                    annex_b[h + 3] = MAX_LEVEL;
+                }
+                i = h;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// A sample's NAL units with start codes in place of their size fields.
     fn annex_b(sample: &[u8], nal_len: usize, out: &mut Vec<u8>) {
         out.clear();
@@ -1614,7 +1638,9 @@ pub mod decode {
             use openh264::decoder::{Decoder, DecoderConfig, Flush};
             let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
             let mut d = Decoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(|e| format!("decoder: {e}"))?;
-            d.decode(&avc.headers).map_err(|e| format!("parameter sets: {e}"))?;
+            let mut headers = avc.headers.clone();
+            cap_level(&mut headers);
+            d.decode(&headers).map_err(|e| format!("parameter sets: {e}"))?;
             Ok(d)
         };
         let mut dec = new_decoder()?;
@@ -1650,6 +1676,7 @@ pub mod decode {
             sample.resize(len as usize, 0);
             read(data, &mut file, off, &mut sample)?;
             annex_b(&sample, avc.nal_len as usize, &mut nal);
+            cap_level(&mut nal);
             let t = Instant::now();
             let mut frames = Vec::new();
             match dec.decode(&nal) {
@@ -1704,6 +1731,17 @@ mod tests {
         assert_eq!(super::source_tries("m.mp4"), vec!["m.mp4".to_string(), "/app0/m.mp4".to_string()]);
         let u = super::source_tries("file://../../../guest/content/movies/openingterminal.mp4");
         assert_eq!(u.last().unwrap(), "/app0/guest/content/movies/openingterminal.mp4");
+    }
+
+    #[test]
+    fn a_level_above_the_decoders_is_written_as_its_highest() {
+        // SPS (profile 100, level 60) then a PPS; the PPS's bytes stay as they are.
+        let mut b = vec![0, 0, 0, 1, 0x67, 100, 0, 60, 0xAC, 0, 0, 1, 0x68, 60, 0x3C];
+        super::decode::cap_level(&mut b);
+        assert_eq!(b, vec![0, 0, 0, 1, 0x67, 100, 0, 52, 0xAC, 0, 0, 1, 0x68, 60, 0x3C]);
+        let mut low = vec![0, 0, 1, 0x67, 77, 0, 40];
+        super::decode::cap_level(&mut low);
+        assert_eq!(low[6], 40);
     }
 
     use super::mp4::{self, Media};
