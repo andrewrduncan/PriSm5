@@ -477,6 +477,41 @@ fn context_defaults() -> &'static [(u32, u32)] {
     })
 }
 
+/// Context registers whose writes are logged (`DS_TRACE_CTX=<hex index>[,...]`, indices as in
+/// SET_CONTEXT_REG: 0x202 is CB_COLOR_CONTROL), the first 64 writes of each, with the packet
+/// that wrote them: to find out whether and where a title sets a register.
+/// CLEAR_STATE packets are logged too while any register is traced.
+fn ctx_trace_list() -> &'static [u32] {
+    static LIST: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("DS_TRACE_CTX")
+            .map(|v| v.split(',').filter_map(|t| u32::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn traced_ctx_reg(index: u32) -> bool {
+    ctx_trace_list().contains(&index)
+}
+
+fn trace_ctx_write(cp: &str, index: u32, value: u32, packet: u64) {
+    static COUNTS: parking_lot::Mutex<Vec<(u32, u32)>> = parking_lot::Mutex::new(Vec::new());
+    let mut c = COUNTS.lock();
+    let n = match c.iter_mut().find(|e| e.0 == index) {
+        Some(e) => {
+            e.1 += 1;
+            e.1
+        }
+        None => {
+            c.push((index, 1));
+            1
+        }
+    };
+    if n <= 64 {
+        crate::info!("ctx reg {index:#x} = {value:#x} on {cp} (packet {packet:#x}, write {n})");
+    }
+}
+
 /// `clear_context` on a walked state.
 fn walk_clear(st: &mut ChunkState) {
     st.regs.ctx.fill(0);
@@ -2758,8 +2793,12 @@ fn dma_census(queue: &str, src: u64, dst: u64, bytes: u64, stepped: bool, behind
 }
 
 impl Cp {
+    /// A command processor whose context registers hold the clear-state values, as a queue's
+    /// context does before its first packet: titles may draw without a CLEAR_STATE or a write
+    /// of registers whose defaults suit them (GTA 6 never sets CB_COLOR_CONTROL, whose
+    /// default is the normal colour mode; all zeros would disable colour writes).
     pub fn new(name: &str, compute: bool) -> Cp {
-        Cp {
+        let mut cp = Cp {
             name: name.to_string(),
             eop_source: eop_source(name),
             last_draw: std::borrow::Cow::Borrowed(""),
@@ -2829,7 +2868,9 @@ impl Cp {
             held_polls: Vec::new(),
             cur_buf: 0,
             rewind: None,
-        }
+        };
+        cp.clear_context();
+        cp
     }
 
     /// Where to run from next (buffer index and address) after a stretch
@@ -6619,6 +6660,9 @@ impl Cp {
     }
 
     fn set_reg(&mut self, space: Space, index: u32, value: u32) {
+        if space == Space::Ctx && traced_ctx_reg(index) {
+            trace_ctx_write(&self.name, index, value, self.cur_packet);
+        }
         if super::frameprobe::on() && self.name == "gpu-gfx" {
             super::frameprobe::reg_written(match space {
                 Space::Ctx => 0,
@@ -7218,7 +7262,12 @@ impl Cp {
             op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2)),
             op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
             op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
-            op::CLEAR_STATE => self.clear_context(),
+            op::CLEAR_STATE => {
+                if !ctx_trace_list().is_empty() {
+                    crate::info!("CLEAR_STATE on {} (packet {:#x})", self.name, self.cur_packet);
+                }
+                self.clear_context()
+            }
             op::CONTEXT_CONTROL | op::PFP_SYNC_ME => {}
             // Partial flushes, cache actions and acquires order later work
             // after earlier work: GPU work is already ordered by barriers, so
@@ -9110,6 +9159,14 @@ fn draw_index_reg(word: u32, i: u32) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    /// A new queue's context holds the clear-state values: colour writes in normal mode
+    /// (CB_COLOR_CONTROL 0x202) before any packet sets them.
+    #[test]
+    fn a_new_queue_starts_in_the_clear_state() {
+        let cp = super::Cp::new("test-gfx", false);
+        assert_eq!((cp.regs.ctx[0x202] >> 4) & 7, 1, "CB_COLOR_CONTROL mode");
+    }
+
     /// Two packets of three and two draws: each draw recorded alone has its packet's count in the
     /// register, and so has its row of a batched run over both, whose host index goes on to 4.
     #[test]
