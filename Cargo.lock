@@ -2934,6 +2934,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "recomp"
+version = "0.1.0"
+dependencies = [
+ "dsconfig",
+ "iced-x86",
+ "sce-elf",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

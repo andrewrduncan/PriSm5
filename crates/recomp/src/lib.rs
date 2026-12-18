@@ -1,0 +1,12 @@
+//! Ahead-of-time translation of a title's x86-64 code to the host's instruction set (arm64), so
+//! that on a host without an x86 translator (macOS after Rosetta) the title's code runs native.
+//!
+//! This first part is the analysis: a module's image as it is loaded, its functions (from its
+//! `.eh_frame`), every instruction decoded, and an inventory of what a translation has to cover
+//! (indirect branches, instruction sets, atomics, segment use).
+
+pub mod image;
+pub mod inventory;
+
+#[path = "../../runtime/src/ehframe.rs"]
+pub mod ehframe;

@@ -1,0 +1,12 @@
+[package]
+name = "recomp"
+version = "0.1.0"
+description = "Ahead-of-time translation of a title's x86-64 code to the host's (arm64): its analysis first"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dsconfig = { path = "../dsconfig" }
+sce-elf = { path = "../sce-elf" }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
