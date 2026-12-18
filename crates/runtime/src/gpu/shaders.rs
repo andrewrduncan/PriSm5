@@ -896,7 +896,7 @@ impl<'a> Reader<'a> {
         /// The most records looked at for a draw.
         const RECORDS: u32 = 1024;
         let len = rdna::translate::IMAGE_TABLE_LEN as usize;
-        let n = l.reg.record().and_then(|w| Some(w.count(self.eval(&w.word1, user)?, self.eval(&w.records, user)?))).unwrap_or(0).min(RECORDS);
+        let n = l.reg.record().and_then(|w| Some(w.count(self.eval(&w.word1, user)?, self.eval(&w.records, user)?, self.eval(&w.from, user)?))).unwrap_or(0).min(RECORDS);
         let mut env = RecordReader { rd: self, user, record: 0, leaves: Vec::new(), records: Vec::new() };
         let key = env.same_for_all(l).map(|mut k| {
             k.extend([id.0, id.1 as u64, n as u64]);
@@ -1046,8 +1046,8 @@ impl<'a> rdna::analysis::ExprEnv<'a> for ExprReader<'_, 'a, '_> {
     fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
         let Prov::Record(w) = p else { return self.rd.eval(p, self.user) };
         // (Past the last record a read gives 0.)
-        let (word1, records) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?);
-        let Some(at) = w.place(self.record, word1, records) else { return Some(0) };
+        let (word1, records, from) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?, self.rd.eval(&w.from, self.user)?);
+        let Some(at) = w.place(self.record, word1, records, from) else { return Some(0) };
         let b = self.rd.ptr(&w.base, self.user)?;
         self.rd.u32(b + at)
     }
@@ -1076,6 +1076,7 @@ struct RecordWords {
     base: u64,
     word1: u32,
     records: u32,
+    from: u32,
     /// The bytes known to be readable.
     span: (u64, u64),
 }
@@ -1235,6 +1236,7 @@ impl<'a> RecordReader<'_, 'a, '_> {
                     let r = self.record_words(w);
                     put(r.map(|r| r.base));
                     put(r.map(|r| (r.word1 as u64) << 32 | r.records as u64));
+                    put(r.map(|r| r.from as u64));
                 }
                 Some(p) => put(self.leaf(p).map(u64::from)),
                 None => {}
@@ -1258,12 +1260,12 @@ impl<'a> RecordReader<'_, 'a, '_> {
             return v;
         }
         let v = (|| {
-            let (word1, records) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?);
+            let (word1, records, from) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?, self.rd.eval(&w.from, self.user)?);
             let base = self.rd.ptr(&w.base, self.user)?;
             // (Asked for the whole buffer at once; a part of it alone: word by word.)
             let end = base.saturating_add(records as u64 * ((word1 >> 16 & 0x3FFF) as u64).max(1));
             let span = if end > base && base % 4 == 0 && self.rd.readable(base, end - base) { (base, end) } else { (0, 0) };
-            Some(RecordWords { base, word1, records, span })
+            Some(RecordWords { base, word1, records, from, span })
         })();
         self.records.push((w, v));
         v
@@ -1278,7 +1280,7 @@ impl<'a> rdna::analysis::ExprEnv<'a> for RecordReader<'_, 'a, '_> {
             Prov::Record(w) => {
                 let r = self.record_words(w)?;
                 // (Past the last record a read gives 0.)
-                let Some(at) = w.place(self.record, r.word1, r.records) else { return Some(0) };
+                let Some(at) = w.place(self.record, r.word1, r.records, r.from) else { return Some(0) };
                 let a = r.base + at;
                 if a % 4 == 0 && a >= r.span.0 && a + 4 <= r.span.1 {
                     Some(self.rd.word(a))
@@ -1310,7 +1312,7 @@ fn records_name_their_textures_as_read_one_by_one() {
     let mut mem: Vec<u32> = (0..400u32).map(|i| if i % 4 == 1 { i * 7 % 45 } else { 0xFFFF_FFFF }).collect();
     let base = mem.as_ptr() as u64;
     let user = [base as u32, (base >> 32) as u32, 16 << 16, 100];
-    let number = Prov::Record(Box::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0 }));
+    let number = Prov::Record(Box::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0, from: Prov::Const(0) }));
     let l = BufLoad {
         base: Ptr::User(0),
         word1: Prov::Const(32 << 16),
@@ -4505,6 +4507,7 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
                 walk_ptr(&w.base, m);
                 walk(&w.word1, m);
                 walk(&w.records, m);
+                walk(&w.from, m);
             }
             Prov::Mem(ptr, _) | Prov::PtrLo(ptr, _) | Prov::PtrHi(ptr, _) => walk_ptr(ptr, m),
             Prov::Expr(e) => e.visit(&mut |leaf, ptr| {
