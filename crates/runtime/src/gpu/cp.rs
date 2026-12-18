@@ -325,10 +325,10 @@ pub struct Cp {
     /// The queue's number of the title submission being run (set by the
     /// queue's worker), and where to run from again when what was recorded
     /// past a label wait in an earlier submission is dropped (`take_rewind_sub`:
-    /// submission, buffer, address; the worker keeps the submissions such a
-    /// stretch runs through).
+    /// submission, buffer, address, the end of the address's region (`region`); the worker
+    /// keeps the submissions such a stretch runs through).
     pub sub_index: u64,
-    rewind_sub: Option<(u64, usize, u64)>,
+    rewind_sub: Option<(u64, usize, u64, u64)>,
     /// Stage preparations made ahead for the commands after a label wait
     /// (`scan_through`), in packet order.
     ahead: std::collections::VecDeque<AheadCmd>,
@@ -412,12 +412,19 @@ pub struct Cp {
     /// The index of the submission's command buffer being run (set by the
     /// queue's worker), and where the worker is to run from next when what
     /// was recorded past a run is dropped in a later buffer than the run's
-    /// (`take_rewind`: buffer, address).
+    /// (`take_rewind`: buffer, address, the end of the address's region).
     pub cur_buf: usize,
-    rewind: Option<(usize, u64)>,
-    /// The submission's command buffer being run as the title gave it (start, end): a place
-    /// to go back to in a later buffer must lie in it (`back_in_top`).
-    top: (u64, u64),
+    rewind: Option<(usize, u64, u64)>,
+    /// The commands being run at depth 1 (start, end): the submission's command buffer as the
+    /// title gave it, or one it chained to. A chain does not return, so a place in either is
+    /// gone back to by running from it to its region's end, whose last packet chains on as
+    /// before. (A buffer the title called cannot be returned to that way: its caller's way
+    /// back is gone. Stretches past waits and runs begin at depth 1.) Until 2026-12-18 only
+    /// the title's buffer was gone back into, and a stretch past a wait in a chained one
+    /// settled at the buffer's end; Demon's Souls' graphics queue then waited ~5 ms a frame
+    /// for queue 0x50's label. (After a rewind the region starts at the place gone back to:
+    /// regions are told apart by their ends.)
+    region: (u64, u64),
 }
 
 /// The recording cost of a parallel run's commands as its workers measured
@@ -660,6 +667,8 @@ struct Past {
     end_unknown: Vec<u32>,
     /// Whether it may go on into the submission's later command buffers.
     across: bool,
+    /// The region the run lies in (`Cp::region`).
+    region: (u64, u64),
     stack: Vec<Vec<u32>>,
     markers: Vec<String>,
     pred: Option<Pred>,
@@ -677,10 +686,11 @@ struct PastWait {
     reference: u64,
     mask: u64,
     /// The wait's packet, the command buffer holding it and its
-    /// submission.
+    /// submission, and the region it lies in (`Cp::region`).
     at: u64,
     buf: usize,
     sub: u64,
+    region: (u64, u64),
     state: ChunkState,
     stack: Vec<Vec<u32>>,
     markers: Vec<String>,
@@ -2806,7 +2816,7 @@ impl Cp {
             rewind_sub: None,
             more_follows: None,
             next_in_submission: false,
-            top: (0, 0),
+            region: (0, 0),
             ahead: std::collections::VecDeque::new(),
             cur_ahead: std::cell::RefCell::new([None, None]),
             scan_regs: std::cell::RefCell::new((Vec::new(), Vec::new())),
@@ -2843,13 +2853,13 @@ impl Cp {
 
     /// Where to run from next (buffer index and address) after a stretch
     /// recorded past a run was dropped (`past_settle`).
-    pub fn take_rewind(&mut self) -> Option<(usize, u64)> {
+    pub fn take_rewind(&mut self) -> Option<(usize, u64, u64)> {
         self.rewind.take()
     }
 
     /// Where to run from after a stretch past a label wait that began in an
-    /// earlier submission was dropped: (submission, buffer, address).
-    pub fn take_rewind_sub(&mut self) -> Option<(u64, usize, u64)> {
+    /// earlier submission was dropped: (submission, buffer, address, its region's end).
+    pub fn take_rewind_sub(&mut self) -> Option<(u64, usize, u64, u64)> {
         self.rewind_sub.take()
     }
 
@@ -2866,20 +2876,19 @@ impl Cp {
     /// lost 2.8% in the old front end, FINDINGS.md 2026-10-23: longer
     /// stretches held work back from the GPU; removed on 2026-11-01.)
     ///
-    /// Only when the place to go back to lies in the buffer as the title gave it: one in a
-    /// buffer it called or chained to cannot be returned to from a later buffer (the call's
-    /// way back is gone), and the buffer ran again from its start, its commands twice (SAROS:
-    /// "rewind outside its command buffer", then the GPU stalled).
+    /// The place to go back to is run again to the end of its region (`region`), not of the
+    /// title's buffer: in one it chained to, the buffer had run again from its start, its
+    /// commands twice (SAROS: "rewind outside its command buffer", then the GPU stalled).
     fn past_goes_on(&self) -> bool {
         let more = || self.more_follows.as_ref().is_some_and(|f| f());
         self.depth == 1
             && (self.past.as_ref().is_some_and(|p| p.across && (self.next_in_submission || (super::tune::past_subs() && more())))
-                || (self.past_wait.as_ref().is_some_and(|w| self.back_in_top(w.at)) && (self.next_in_submission || more())))
+                || (self.past_wait.is_some() && (self.next_in_submission || more())))
     }
 
-    /// Whether `a` lies in the submission's command buffer being run (`top`), its end included.
-    fn back_in_top(&self, a: u64) -> bool {
-        a >= self.top.0 && a <= self.top.1
+    /// Whether `a` lies in `region`, its end included.
+    fn in_region(region: (u64, u64), a: u64) -> bool {
+        a >= region.0 && a <= region.1
     }
 
     /// Whether what this command processor records now may be recorded
@@ -4837,6 +4846,7 @@ impl Cp {
             at,
             buf: self.cur_buf,
             sub: self.sub_index,
+            region: self.region,
             state: self.chunk_state(),
             stack: self.ctx_stack.clone(),
             markers: self.markers.clone(),
@@ -5034,11 +5044,11 @@ impl Cp {
             self.fence_pending = w.fence_pending;
             self.drop_ahead();
             if w.sub != self.sub_index {
-                self.rewind_sub = Some((w.sub, w.buf, w.at));
+                self.rewind_sub = Some((w.sub, w.buf, w.at, w.region.1));
                 return None;
             }
-            if w.buf != self.cur_buf {
-                self.rewind = Some((w.buf, w.at));
+            if w.buf != self.cur_buf || w.region.1 != self.region.1 {
+                self.rewind = Some((w.buf, w.at, w.region.1));
                 return None;
             }
             return Some(w.at);
@@ -5125,8 +5135,9 @@ impl Cp {
         let end_unknown = std::mem::take(&mut pr.end_unknown);
         let end = pr.end;
         self.set_chunk_state(&end_state);
-        let across = self.depth == 1 && pr.starts.iter().chain([&pr.end]).all(|&a| self.back_in_top(a));
-        self.past = Some(Box::new(Past { pr, end_state, end_unknown, across, stack: self.ctx_stack.clone(), markers: self.markers.clone(), pred: self.pred.clone(), fence_pending: self.fence_pending, began: Instant::now() }));
+        let region = self.region;
+        let across = self.depth == 1 && pr.starts.iter().chain([&pr.end]).all(|&a| Self::in_region(region, a));
+        self.past = Some(Box::new(Past { pr, end_state, end_unknown, across, region, stack: self.ctx_stack.clone(), markers: self.markers.clone(), pred: self.pred.clone(), fence_pending: self.fence_pending, began: Instant::now() }));
         self.held = Some(Box::new(HeldCp { stop: None, commands: 0 }));
         if let Some(e) = self.exec.as_mut() {
             e.past_begin();
@@ -5146,6 +5157,7 @@ impl Cp {
     /// (or a stopped chunk's stop, as `par_collect` would). Returns where.
     fn past_settle(&mut self) -> Option<u64> {
         let past = self.past.take().unwrap();
+        let region = past.region;
         let held = self.held.take();
         let (why, at) = held.as_ref().and_then(|h| h.stop).unwrap_or(("stopped", past.pr.end));
         let t = Instant::now();
@@ -5248,11 +5260,11 @@ impl Cp {
             if N.fetch_add(1, Ordering::Relaxed) < 40 {
                 crate::info!("gpu[{}]: stretch past a run dropped ({}; stop: {why}) back into submission {run_sub} at {to:#x} from submission {} (the run gone past from {first_start:#x})", self.name, dropped.unwrap_or("?"), self.sub_index);
             }
-            self.rewind_sub = Some((run_sub, buf, to));
+            self.rewind_sub = Some((run_sub, buf, to, region.1));
             return None;
         }
-        if buf != self.cur_buf {
-            self.rewind = Some((buf, to));
+        if buf != self.cur_buf || region.1 != self.region.1 {
+            self.rewind = Some((buf, to, region.1));
             return None;
         }
         Some(to)
@@ -6716,7 +6728,7 @@ impl Cp {
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
         if self.depth == 1 {
-            self.top = (addr, end);
+            self.region = (addr, end);
         }
         if self.shape() {
             crate::info!("cb shape: enter {addr:#x} ({size} dwords), depth {}, next in submission {}{}", self.depth, self.next_in_submission, self.held_tag());
@@ -7116,6 +7128,9 @@ impl Cp {
                 Flow::Chain(a, s) => {
                     cur = a;
                     end = a + 4 * s as u64;
+                    if self.depth == 1 {
+                        self.region = (a, end);
+                    }
                     self.before_fetch(a, 4 * s as u64);
                     f = Fetched::new(a, s);
                     if cb_census_on() {
