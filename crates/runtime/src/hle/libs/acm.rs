@@ -288,6 +288,10 @@ fn note_pending(batch: u64, record: u64, used: u64) {
         }
         if p.len() >= MAX_PENDING {
             p.remove(0);
+            static FULL: AtomicU32 = AtomicU32::new(0);
+            if FULL.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("acm: more than {MAX_PENDING} jobs built before a batch starts: the oldest is left undone");
+            }
         }
         p.push((batch, record));
     });
