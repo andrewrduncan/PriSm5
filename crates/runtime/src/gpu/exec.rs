@@ -11299,6 +11299,18 @@ fn note_seg_use(deferred: bool, compute: bool, shadow: u64, pre: u64) {
     SEG_MAX[role][1].fetch_max(pre, Ordering::Relaxed);
 }
 
+/// Batches by the most their slot's ring and snapshot segment held: up to 128 KiB, 256, 512,
+/// 1 MiB, 2 MiB, more (sizing `RING_SEG` and `SNAP_SEG`).
+static RING_USE: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
+
+fn note_ring_use(ring: u64, snap: u64) {
+    for (h, n) in RING_USE.iter().zip([ring, snap]) {
+        if n > 0 {
+            h[(n.div_ceil(128 << 10).next_power_of_two().ilog2() as usize).min(5)].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The `batch slots` status line: what the executors' slots hold.
 /// Video memory the batch slots hold now (shadows, batch-start copies, snapshots, rings), bytes.
 pub fn slot_device_bytes() -> u64 {
@@ -11314,7 +11326,7 @@ fn slot_mem_line() -> String {
         .map(|(k, n)| format!("{n} {}/{} KiB", SEG_MAX[k][0].load(Ordering::Relaxed) >> 10, SEG_MAX[k][1].load(Ordering::Relaxed) >> 10))
         .collect();
     format!(
-        "    batch slots: {} ({} MiB of video memory: shadows {}, batch-start copy segments {}, snapshots {}, SGPR rings {} ({} commands' data in system memory for want of room there); {} MiB of host rings and staging, {} MiB of snapshots in system memory; the CPU-visible video heap's room {}); most a batch used of its shadow/copy segment: {}; slot waits {} ({:.0} ms), {} of them ({:.0} ms) with the GPU done with their batch at their start
+        "    batch slots: {} ({} MiB of video memory: shadows {}, batch-start copy segments {}, snapshots {}, SGPR rings {} ({} commands' data in system memory for want of room there); {} MiB of host rings and staging, {} MiB of snapshots in system memory; the CPU-visible video heap's room {}); most a batch used of its shadow/copy segment: {}; slot waits {} ({:.0} ms), {} of them ({:.0} ms) with the GPU done with their batch at their start; batches by ring use up to 128 KiB, 256, 512, 1 MiB, 2, more: {:?}, by snapshots {:?}
 ",
         v[0],
         device >> 20,
@@ -11330,7 +11342,9 @@ fn slot_mem_line() -> String {
         WAIT_NS[3].load(Ordering::Relaxed),
         WAIT_NS[2].load(Ordering::Relaxed) as f64 / 1e6,
         SLOT_LAG[0].load(Ordering::Relaxed),
-        SLOT_LAG[1].load(Ordering::Relaxed) as f64 / 1e6
+        SLOT_LAG[1].load(Ordering::Relaxed) as f64 / 1e6,
+        RING_USE[0].each_ref().map(|c| c.load(Ordering::Relaxed)),
+        RING_USE[1].each_ref().map(|c| c.load(Ordering::Relaxed))
     )
 }
 
@@ -16756,6 +16770,7 @@ impl Exec {
         self.effect_writes = Default::default();
         self.eop_unordered = false;
         note_seg_use(self.deferred, self.compute_cp, self.shadow_used, 0);
+        note_ring_use(self.ring_used[0], self.snap_used);
         self.shadow_used = 0;
         self.resident.clear();
         // Segments smaller than the executor now wants, or more than twice
