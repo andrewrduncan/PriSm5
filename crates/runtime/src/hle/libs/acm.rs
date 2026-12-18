@@ -32,7 +32,8 @@ const OP_STATUS: u64 = 0x0B;
 /// the argument lists}.
 const OP_DS_CONVOLVE: u64 = 0x4453_4143_0000_0001; // "DSAC" | 1
 const CONVOLVE_RECORD: u64 = 12 * 8;
-/// Private opcode of the FFT job records: {u64 OP_DS_FFT, u64 record bytes, u64 size, u64 count,
+/// Private opcode of the FFT job records: {u64 OP_DS_FFT, u64 record bytes, u32 size, u32 samples
+/// read per input (the rest of `size` is zeros), u64 count,
 /// count input pointers, count output pointers}. The lists are copied at the build: GTA VI's are
 /// on its stack.
 const OP_DS_FFT: u64 = 0x4453_4143_0000_0002; // "DSAC" | 2
@@ -237,19 +238,21 @@ fn convolve(_job: u64, a: [u64; 6]) {
     }
 }
 
-/// One transform of an FFT job: `n` real f32 samples to the packed half-float spectrum.
-unsafe fn fft_job(n: usize, input: u64, output: u64) {
+/// One transform of an FFT job: `samples` real f32 and zeros up to `n` to the packed half-float
+/// spectrum.
+unsafe fn fft_job(n: usize, samples: usize, input: u64, output: u64) {
     let readable = crate::platform::loader_hooks::guest_readable;
-    if !readable(input, 4 * n as u64) || !readable(output, 2 * n as u64) {
+    if !readable(input, 4 * samples as u64) || !readable(output, 2 * n as u64) {
         crate::hle::stub_log("acm: FFT job over unreadable memory left undone", n as i64);
         return;
     }
-    let (x, out) = unsafe { (std::slice::from_raw_parts(input as *const f32, n), std::slice::from_raw_parts_mut(output as *mut u16, n)) };
-    let (peak, top) = fft_packed(x, out);
+    let mut x = vec![0f32; n];
+    x[..samples].copy_from_slice(unsafe { std::slice::from_raw_parts(input as *const f32, samples) });
+    let out = unsafe { std::slice::from_raw_parts_mut(output as *mut u16, n) };
+    let (peak, top) = fft_packed(&x, out);
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 12 {
-        let second = x[n / 2..].iter().filter(|v| **v != 0.0).count();
-        crate::info!("acm: FFT of {n} at {input:#x} -> {output:#x}: input peak {peak:.4}, {second} samples of the second half not zero, largest bin {top:.4}");
+        crate::info!("acm: FFT of {n} at {input:#x} -> {output:#x}: {samples} samples read, input peak {peak:.4}, largest bin {top:.4}");
     }
 }
 
@@ -395,9 +398,9 @@ unsafe fn run_buffer(desc: *const u64) -> Result<(), String> {
             }
             OP_DS_FFT => {
                 let w = |i: u64| unsafe { *((rec + 8 * i) as *const u64) };
-                let (size, n, count) = (w(1), w(2) as usize, w(3));
+                let (size, n, samples, count) = (w(1), w(2) as u32 as usize, (w(2) >> 32) as usize, w(3));
                 for k in 0..count {
-                    unsafe { fft_job(n, w(4 + k), w(4 + count + k)) };
+                    unsafe { fft_job(n, samples, w(4 + k), w(4 + count + k)) };
                 }
                 off += size;
             }
@@ -470,6 +473,8 @@ sysv! {
     /// input format, input pointers, output format, output pointers, flags). GTA VI transforms
     /// its reverbs' impulse responses with it: 512 points, formats 0 -> 1, flags 1, taken as real
     /// f32 samples to the packed half-float spectra the convolver reads (`acm_fft`), unscaled.
+    /// With flags 1 an input is the first half only and zeros follow it: GTA's are 256 samples
+    /// apart, and what follows its last one is not audio (rig run 20261218-175022).
     /// Other formats are reported and left undone.
     fn ds_acm_batch_fft(batch: *mut u64, size: i32, count: i32, in_format: i32, inputs: *const u64, out_format: i32, outputs: *const u64, flags: u32) -> i32 {
         if batch.is_null() || inputs.is_null() || outputs.is_null() || count <= 0 || count > 1024 { return ERR_INVALID_PARAMETER; }
@@ -491,7 +496,8 @@ sysv! {
         let rec = (data + used) as *mut u64;
         *rec = OP_DS_FFT;
         *rec.add(1) = bytes;
-        *rec.add(2) = size as u64;
+        let samples = if flags & 1 != 0 { size / 2 } else { size };
+        *rec.add(2) = size as u64 | (samples as u64) << 32;
         *rec.add(3) = n;
         std::ptr::copy_nonoverlapping(inputs, rec.add(4), n as usize);
         std::ptr::copy_nonoverlapping(outputs, rec.add(4 + n as usize), n as usize);
@@ -572,7 +578,7 @@ mod tests {
             std::ptr::write_volatile(&mut lists, [[0; 3]; 2]);
             std::ptr::write_volatile(&mut one, [0; 3]);
         }
-        assert_eq!(buffer[..10], [OP_DS_FFT, 80, 512, 3, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(buffer[..10], [OP_DS_FFT, 80, 512 | 256 << 32, 3, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
         let c = &buffer[10..22];
         assert_eq!((c[0], c[1], c[2], c[3], c[4]), (OP_DS_CONVOLVE, CONVOLVE_RECORD, 1, 0x99, 1));
         let v = |p: u64| unsafe { *(p as *const u64) };

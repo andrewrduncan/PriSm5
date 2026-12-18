@@ -157,6 +157,8 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
     }
     let ones: Vec<f32> = if gains_at == 0 { vec![1.0; iparts] } else { Vec::new() };
     let pgain: &[f32] = if gains_at == 0 { &ones } else { unsafe { std::slice::from_raw_parts(gains_at as *const f32, iparts) } };
+    // (No partition sizes, a null pointer: every partition whole.)
+    let full = vec![(4 * block) as u16; 2 * iparts];
     // Per channel: the impulse response (spectra, partition sizes), output.
     let mut ir = Vec::with_capacity(channels);
     let mut outs = Vec::with_capacity(channels);
@@ -167,10 +169,16 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         }
         let (spec_at, sizes_at) = unsafe { (rd64(pair), rd64(pair + 8)) };
         let ob = unsafe { rd64(out_list + 8 * c as u64) };
-        if !readable(spec_at, (4 * block * iparts) as u64) || !readable(sizes_at, 4 * iparts as u64) || !readable(ob, 4 * (block as u64 + 4)) {
-            return Err(format!("channel {c}'s impulse response or output not readable"));
+        let bad = [
+            ("spectra", !readable(spec_at, (4 * block * iparts) as u64)),
+            ("partition sizes", sizes_at != 0 && !readable(sizes_at, 4 * iparts as u64)),
+            ("output", !readable(ob, 4 * (block as u64 + 4))),
+        ];
+        if let Some((what, _)) = bad.iter().find(|b| b.1) {
+            return Err(format!("channel {c}'s {what} not readable (pair {pair:#x}: spectra {spec_at:#x}, sizes {sizes_at:#x}; output {ob:#x}; {iparts} partitions of {block})"));
         }
-        ir.push(unsafe { (std::slice::from_raw_parts(spec_at as *const u16, 2 * block * iparts), std::slice::from_raw_parts(sizes_at as *const u16, 2 * iparts)) });
+        let sizes: &[u16] = if sizes_at == 0 { &full } else { unsafe { std::slice::from_raw_parts(sizes_at as *const u16, 2 * iparts) } };
+        ir.push(unsafe { (std::slice::from_raw_parts(spec_at as *const u16, 2 * block * iparts), sizes) });
         outs.push(unsafe { std::slice::from_raw_parts_mut(ob as *mut f32, block + 4) });
     }
     let mut dry = Vec::with_capacity(inputs);
@@ -182,8 +190,10 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         dry.push(unsafe { std::slice::from_raw_parts(d as *const f32, block) });
     }
     // The state buffer of input 0 (the title clears it at a reset).
-    let marker_at = unsafe { rd64(rd64(state_list)) };
-    let reset = !readable(marker_at, 8) || unsafe { rd64(marker_at) } != MARKER;
+    // (Without one there is no reset to see: the history is kept.)
+    let state_pair = unsafe { rd64(state_list) };
+    let marker_at = if readable(state_pair, 8) { unsafe { rd64(state_pair) } } else { 0 };
+    let reset = readable(marker_at, 8) && unsafe { rd64(marker_at) } != MARKER;
     // The convolver's state, out of the map while it is computed (the
     // title's job workers submit the convolvers' jobs concurrently).
     let job = STATS[0].load(Ordering::Relaxed) + STATS[1].load(Ordering::Relaxed);
