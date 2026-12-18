@@ -3380,8 +3380,8 @@ pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 
 /// The pixel stage's registers its specialization depends on (`ps_spec`), in
 /// a fixed order (R2's template key): SPI_PS_IN_CONTROL, its inputs'
-/// SPI_PS_INPUT_CNTL_n, SPI_SHADER_COL_FORMAT, the CB_COLORn_INFO number
-/// types, SPI_PS_INPUT_ADDR and `early_ok`'s depth and stencil state.
+/// SPI_PS_INPUT_CNTL_n, SPI_SHADER_COL_FORMAT, the CB_COLORn_INFO formats,
+/// number types and component swaps, SPI_PS_INPUT_ADDR and `early_ok`'s depth and stencil state.
 const PS_KEY_MAX: usize = 52;
 
 fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
@@ -3395,7 +3395,12 @@ fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
     k[n] = cp.ctx(SPI_SHADER_COL_FORMAT);
     n += 1;
     for m in 0..8u32 {
-        k[n] = cp.ctx(CB_COLOR0_INFO + 0x3C * m) & (7 << 8);
+        // FORMAT, NUMBER_TYPE and COMP_SWAP: the class and the channel order of its exports
+        // (`MrtSpec::swizzle`, `images::cb_perm`). (Checked: with the number type alone, GTA VI's
+        // interface programs drawing both to its RGBA layer and to an R8 clip mask with ALT_REV
+        // reused the layer's order, the mask took red instead of alpha, and every clipped list
+        // in the settings menus was blank.)
+        k[n] = cp.ctx(CB_COLOR0_INFO + 0x3C * m) & (0x1F << 2 | 7 << 8 | 3 << 11);
         n += 1;
     }
     for a in [SPI_PS_INPUT_ADDR, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_STENCIL_CONTROL, DB_ALPHA_TO_MASK] {
