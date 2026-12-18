@@ -6256,6 +6256,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // (at most 32: the title's waterfall loops select entries by
                 // a 32-bit mask).
                 let len = rdna::translate::IMAGE_TABLE_LEN as u64;
+                // More entries than are bound: the last one bound stands for all past it
+                // (`table_index`), which are other textures.
+                let mut cut = false;
                 let (tbase, n, stop) = if res.dwords.len() == 2 {
                     let b = w[0] as u64 | ((w[1] as u64) << 32);
                     match res.extent {
@@ -6267,7 +6270,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let l = &res.layout;
                     // Entries whose whole T# lies in the V#'s range.
                     let n = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
-                    (v.base, n.min(l.count.map_or(len, |c| c as u64)).min(len), false)
+                    let n = n.min(l.count.map_or(u64::MAX, |c| c as u64));
+                    cut = n > len;
+                    (v.base, n.min(len), false)
                 };
                 let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
                 // Entries that a draw's records name, wherever they lie in the table (a title's
@@ -6316,6 +6321,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         first = Some((dim.unwrap(), t.format));
                     }
                     entries.push(usable.then_some(t));
+                }
+                // An index past the bound entries reads 0 and not the last one's texture. (GTA VI's
+                // people, with entry 63 of its array a depth image of two channels, had yellow
+                // arms.)
+                if cut && picked.is_none() {
+                    if let Some(last) = entries.last_mut() {
+                        *last = None;
+                    }
                 }
                 let (dim, class) = match (keyed, first) {
                     (Some(k), Some((_, format))) => (k, want_class.unwrap_or(num_class(format))),
