@@ -1809,7 +1809,7 @@ mod tests {
         for learn in [Learn::Tables, Learn::Pools] {
             let s = Seen { learn, ..s.clone() };
             let (_, t) = parse(format_line(1, &s).trim_end()).unwrap();
-            assert!(t == s && t.spec(0, 1).learn == learn);
+            assert!(t == s && t.learn == learn);
         }
         assert!(!line.contains('L'), "a line as before: {line}");
         assert!(parse("zz 1 2 3 4 1").is_none());
