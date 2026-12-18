@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 212] = [
+    static ALL: [Tunable; 213] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -259,6 +259,7 @@ pub mod tune {
         Tunable { name: "still_reads", env: "DS_STILL_READS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "share_outside", env: "DS_SHARE_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "gpu_clock", env: "DS_GPU_CLOCK", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -408,7 +409,24 @@ pub mod tune {
 
     /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak.
     pub fn gpu_clock() -> u64 {
-        get(211)
+        get(GPU_CLOCK)
+    }
+
+    /// Ray tests run as the device's instruction where it offers one (`Spec::bvh_hw`); 0: in
+    /// arithmetic. Switching translates the programs that trace anew.
+    pub fn rt_hw() -> bool {
+        get(RT_HW) != 0
+    }
+
+    /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
+    const GPU_CLOCK: usize = 211;
+    const RT_HW: usize = 212;
+
+    #[cfg(test)]
+    #[test]
+    fn switches_read_their_own_place() {
+        assert_eq!(ALL[GPU_CLOCK].name, "gpu_clock");
+        assert_eq!(ALL[RT_HW].name, "rt_hw");
     }
 
     /// Label promises (`Cp::wait`).

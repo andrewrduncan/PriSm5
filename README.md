@@ -19,6 +19,7 @@ PriSm5 is not tied to one game. The PS5 system layer, the graphics translation a
 | Astro Bot | PPSA21567 | 01.019.000 | In game: the first steps after the opening |
 | Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark, with faulty collisions |
 | Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work; the opening cutscene runs but is too dark and very slow |
+| SAROS | PPSA07631 | 01.005.002 | Menus: the language screen, the logo movie and the pause menu work; the 4K opening cinematic decodes too slowly to be shown |
 
 The [compatibility list](docs/compatibility.md) says what each status means, what was tested, when and on which machine, and the known problems. The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
 
