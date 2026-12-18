@@ -421,12 +421,32 @@ fn handle(sec: Sec) -> Option<HANDLE> {
     })
 }
 
+#[cfg(unix)]
+static DMEM_VIEW: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
+
+/// The file and offset behind [a, a+n) of `dmem_view`, if all of it is in the view (which no
+/// section mapping records: without this its import as a dma-buf was refused, and every chunk
+/// of `gpu::dmempool` failed, 2026-12-18).
+#[cfg(unix)]
+pub fn dmem_view_piece(a: u64, n: u64) -> Option<(std::sync::Arc<std::os::fd::OwnedFd>, u64)> {
+    use std::os::fd::{BorrowedFd, OwnedFd};
+    static FD: std::sync::OnceLock<Option<std::sync::Arc<OwnedFd>>> = std::sync::OnceLock::new();
+    let base = *DMEM_VIEW.get()?.as_ref().ok()?;
+    let off = a.checked_sub(base).filter(|o| o.checked_add(n).is_some_and(|e| e <= crate::mem::DMEM_SIZE))?;
+    let fd = FD.get_or_init(|| {
+        let h = handle(Sec::Dmem)?;
+        // SAFETY: the section's file stays open for the process's life.
+        let fd = unsafe { BorrowedFd::borrow_raw(h as usize as i32 - 1) };
+        fd.try_clone_to_owned().ok().map(std::sync::Arc::new)
+    });
+    Some((fd.clone()?, off))
+}
+
 /// A view of all of direct memory of the port's own (offset = physical address), made once:
 /// never unmapped or protected, what `gpu::dmempool` imports.
 #[cfg(unix)]
 pub fn dmem_view() -> Result<u64, String> {
-    static VIEW: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
-    VIEW.get_or_init(|| {
+    DMEM_VIEW.get_or_init(|| {
         let h = handle(Sec::Dmem).ok_or("sections not set up")?;
         let p = unsafe { libc::mmap(std::ptr::null_mut(), crate::mem::DMEM_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_NORESERVE, h as usize as i32 - 1, 0) };
         if p == libc::MAP_FAILED { Err(format!("mapping direct memory: {}", std::io::Error::last_os_error())) } else { Ok(p as u64) }

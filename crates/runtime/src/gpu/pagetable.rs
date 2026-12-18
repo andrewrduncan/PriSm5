@@ -141,14 +141,20 @@ fn blocks(guest: u64, len: u64) -> Vec<(u64, u64, u64, u64)> {
 /// Updates for the parts of [guest, guest+len) outside the table's span, its first byte at
 /// device address `dev` (0: cleared); returns the pages they cover.
 fn push_outside(guest: u64, len: u64, dev: u64) -> u64 {
-    let parts = blocks(guest, len);
-    if parts.is_empty() {
+    if guest >= PT_BASE && guest.saturating_add(len) <= PT_END {
         return 0;
     }
     let mut l = LEAVES.lock();
-    let mut runs = Vec::with_capacity(parts.len());
+    let mut runs = Vec::new();
+    let pages = outside_runs(&mut l, &mut runs, guest, len, dev);
+    PENDING.lock().extend(runs);
+    pages
+}
+
+/// `push_outside`'s updates, added to `runs`.
+fn outside_runs(l: &mut Leaves, runs: &mut Vec<Run>, guest: u64, len: u64, dev: u64) -> u64 {
     let mut pages = 0;
-    for (block, first, n, at) in parts {
+    for (block, first, n, at) in blocks(guest, len) {
         let leaf = match l.of.get(&block) {
             Some(&x) => x,
             None if dev == 0 => continue,
@@ -179,7 +185,6 @@ fn push_outside(guest: u64, len: u64, dev: u64) -> u64 {
         runs.push(Run { buf: (leaf / POOL_LEAVES) as u32 + 1, first: leaf % POOL_LEAVES * LEAF + first, n, dev: d });
         pages += n;
     }
-    PENDING.lock().extend(runs);
     pages
 }
 
@@ -261,6 +266,7 @@ fn table() -> Option<&'static Table> {
             // The imports made before the table: mapped once.
             if !SYNCED.swap(true, Ordering::AcqRel) {
                 super::exec::map_imports_into_table();
+                super::dmempool::sync();
             }
         })
 }
@@ -324,14 +330,6 @@ pub fn unmap(guest: u64, len: u64) {
     STATS[1].fetch_add(n, Ordering::Relaxed);
 }
 
-/// `unmap` for the parts of the range outside the table's span (`dmempool`, which points pages
-/// at direct memory inside the span only).
-pub(super) fn unmap_outside(guest: u64, len: u64) {
-    if made() {
-        STATS[1].fetch_add(push_outside(guest, len, 0), Ordering::Relaxed);
-    }
-}
-
 /// Clears guest [guest, guest+len) and maps `maps` (guest, bytes, device
 /// address) over it as one update: a batch submitted between a clear and
 /// its maps would read nothing there. (`dmempool::repoint`.)
@@ -339,7 +337,15 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     if !made() {
         return;
     }
+    // (The parts outside the table's span in the same update. Lock order: the leaves, then the queue.)
+    let mut l = LEAVES.lock();
+    let mut runs = Vec::new();
+    STATS[1].fetch_add(outside_runs(&mut l, &mut runs, guest, len, 0), Ordering::Relaxed);
+    for &(g, n, dev) in maps {
+        STATS[0].fetch_add(outside_runs(&mut l, &mut runs, g, n, dev), Ordering::Relaxed);
+    }
     let mut p = PENDING.lock();
+    p.extend(runs);
     if len > 0 {
         if let Some((first, n, _)) = pages(guest, len) {
             p.push(Run::table(first, n, 0));
@@ -777,5 +783,7 @@ mod tests {
         // Part of a page is that page; nothing for block 0 or past the directory.
         assert_eq!(blocks(PT_END + 12, 8).iter().map(|x| (x.2, x.3)).collect::<Vec<_>>(), [(1, PT_END)]);
         assert!(blocks(0, block).is_empty() && blocks(PT_SPACE, PAGE).is_empty());
+        // (Where GTA VI maps its streamed memory.)
+        assert_eq!(blocks(0x405_D767_E000, PAGE), vec![(0x405_D767_E000 >> PT_DIR_SHIFT, 0x7E, 1, 0x405_D767_E000)]);
     }
 }
