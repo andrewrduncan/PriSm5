@@ -160,7 +160,11 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
         Some(ResSpec::Buffer { format, dst_sel }) => (*format as u16, *dst_sel),
         _ => (0, 0xFAC), // identity swizzle
     };
-    let fmt = if ins.enc == Enc::Mtbuf { ins.mtbuf_format() as u16 } else { vfmt };
+    // (A typed buffer instruction brings its own format, and the V#'s swizzle belongs to the
+    // V#'s format: tbuffer loads take the components as they are, as `emu` does. GTA VI's vertex
+    // programs read their streams this way through raw V#s of swizzle (x, 0, 0, 0): swizzled,
+    // every texture coordinate's y was 0, and textures were streaks along v.)
+    let (fmt, dst_sel) = if ins.enc == Enc::Mtbuf { (ins.mtbuf_format() as u16, 0xFAC) } else { (vfmt, dst_sel) };
     // (`FORMAT_RT`: the V#'s word 3 names the format when the program runs.)
     if fmt == crate::translate::FORMAT_RT as u16 {
         tr.rt_word3 = Some(tr.sreg(ins.buf_srsrc() as u32 + 3)?);

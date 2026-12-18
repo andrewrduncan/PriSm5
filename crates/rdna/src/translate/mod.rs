@@ -10141,6 +10141,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// The V#'s swizzle applies to buffer_load_format, not to tbuffer_load_format (its format is
+    /// the instruction's): through a V# of swizzle (x, 0, 0, 0) a typed load still gives y.
+    #[test]
+    fn typed_buffer_loads_ignore_the_swizzle() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // Format 24 (16_16 SNORM), v1 = index, v[2:3] = data, s[0:3] = V#.
+        let data = 1 | 2 << 8 | 0x80 << 24;
+        let mtbuf = [(0x3A << 26) | (24 << 19) | (op(MTBUF, "tbuffer_load_format_xy") << 16) | (1 << 13), data];
+        let mubuf = [(0x38 << 26) | (op(MUBUF, "buffer_load_format_xy") << 18) | (1 << 13), data];
+        let spirv = |words: [u32; 2], name: &str, dst_sel: u16| {
+            // The data kept live: stored raw through the same V#.
+            let store = [(0x38 << 26) | (op(MUBUF, "buffer_store_dwordx2") << 18) | (1 << 13), data];
+            let code = crate::decode_program(&[words[0], words[1], store[0], store[1], 0xBF81_0000]).unwrap();
+            assert_eq!(code[0].base_name(), Some(name));
+            let plan = crate::analysis::analyze(&code, 4, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 4;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 24, dst_sel }).collect();
+            let o = translate(&code, &plan, &spec).unwrap();
+            assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+            o.spirv
+        };
+        let t = |sel| spirv(mtbuf, "tbuffer_load_format_xy", sel);
+        let m = |sel| spirv(mubuf, "buffer_load_format_xy", sel);
+        assert_eq!(t(0x4), t(0xFAC), "a typed load is swizzled");
+        assert_ne!(m(0x4), m(0xFAC), "a formatted load is not swizzled");
+        assert_eq!(t(0xFAC), m(0xFAC), "the same format reads the same");
+    }
+
     /// Buffer loads with LDS (the dword goes to LDS at M0 + offset + lane * 4) and with TFE (a
     /// zero status VGPR after the data) translate without warnings.
     #[test]
