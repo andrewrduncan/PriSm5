@@ -919,6 +919,8 @@ fn source_data(path: &str) -> Option<Data> {
 
 /// The guest paths a source may be at, in order.
 fn source_tries(path: &str) -> Vec<String> {
+    // (A URL form of the same name: "file://../../../<project>/Content/Movies/...".)
+    let path = path.strip_prefix("file://").unwrap_or(path);
     let mut tries = vec![path.to_string()];
     if !path.starts_with('/') {
         tries.push(format!("/app0/{path}"));
@@ -1604,15 +1606,24 @@ pub mod decode {
     fn run(q: &(Mutex<Q>, Condvar), data: &Data, avc: &mp4::Avc, width: u32, pitch: u32, height: u32) -> Result<(), String> {
         use std::sync::atomic::Ordering::Relaxed;
         let (m, cv) = q;
+        // No flush after each sample: with B-frames a picture comes out only once the later
+        // frames it is shown before have been decoded, and a forced flush took pictures out of
+        // order and broke the stream ("out of memory", then no parameter sets: every frame of a
+        // Main-profile movie lost).
         let new_decoder = || -> Result<openh264::decoder::Decoder, String> {
-            let mut d = openh264::decoder::Decoder::new().map_err(|e| format!("decoder: {e}"))?;
+            use openh264::decoder::{Decoder, DecoderConfig, Flush};
+            let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+            let mut d = Decoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(|e| format!("decoder: {e}"))?;
             d.decode(&avc.headers).map_err(|e| format!("parameter sets: {e}"))?;
             Ok(d)
         };
         let mut dec = new_decoder()?;
         let (mut file, mut sample, mut nal) = (None, Vec::new(), Vec::new());
         let n = avc.samples.len() as u64;
+        // `pos`: the next sample (decoding order); `shown`: the next picture's frame number
+        // (display order: pictures leave the decoder in the order they are shown).
         let mut pos = 0u64;
+        let mut shown = 0u64;
         loop {
             {
                 let mut g = m.lock().unwrap();
@@ -1625,10 +1636,11 @@ pub mod decode {
                         g.ready.clear();
                         // (Frame numbers count on across loops: back to this loop's first frame.)
                         pos = g.want.saturating_sub(1) / n * n;
+                        shown = pos;
                         g.pos = pos;
                         dec = new_decoder()?;
                     }
-                    if g.ready.len() < AHEAD && pos < g.want + AHEAD as u64 {
+                    if g.ready.len() < AHEAD && shown < g.want + AHEAD as u64 {
                         break;
                     }
                     g = cv.wait(g).unwrap();
@@ -1639,25 +1651,44 @@ pub mod decode {
             read(data, &mut file, off, &mut sample)?;
             annex_b(&sample, avc.nal_len as usize, &mut nal);
             let t = Instant::now();
-            let frame = match dec.decode(&nal) {
-                Ok(Some(yuv)) => Some(nv12(&yuv, width, pitch, height)),
-                Ok(None) => None,
+            let mut frames = Vec::new();
+            match dec.decode(&nal) {
+                Ok(Some(yuv)) => frames.push(nv12(&yuv, width, pitch, height)),
+                Ok(None) => {}
                 Err(e) => {
-                    crate::debug!("avplayer: frame {pos}: {e}");
-                    None
+                    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if LOGGED.fetch_add(1, Relaxed) < 8 {
+                        crate::warn!("avplayer: sample {pos}: {e}");
+                    }
                 }
-            };
-            STATS[0].fetch_add(1, Relaxed);
+            }
+            let last = (pos + 1) % n == 0;
+            if last {
+                // The loop's last sample: the pictures still held for reordering, then a fresh
+                // decoder for the next loop.
+                if let Ok(rest) = dec.flush_remaining() {
+                    frames.extend(rest.iter().map(|yuv| nv12(yuv, width, pitch, height)));
+                }
+            }
+            STATS[0].fetch_add(frames.len() as u64, Relaxed);
             STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            if last {
+                dec = new_decoder()?;
+            }
             let mut g = m.lock().unwrap();
             if g.restart || g.stop {
                 continue;
             }
-            if let Some(f) = frame {
-                g.ready.push_back((pos, Arc::new(f)));
+            for f in frames {
+                g.ready.push_back((shown, Arc::new(f)));
+                shown += 1;
             }
             pos += 1;
-            g.pos = pos;
+            if last {
+                // (A picture the decoder never gave counts as shown: the next loop starts on time.)
+                shown = pos;
+            }
+            g.pos = shown;
             cv.notify_all();
         }
     }
@@ -1671,6 +1702,8 @@ mod tests {
         assert_eq!(t.last().unwrap(), "/app0/guest/Content/Movies/Logos.mp4");
         assert_eq!(super::source_tries("/app0/m.mp4"), vec!["/app0/m.mp4".to_string()]);
         assert_eq!(super::source_tries("m.mp4"), vec!["m.mp4".to_string(), "/app0/m.mp4".to_string()]);
+        let u = super::source_tries("file://../../../guest/content/movies/openingterminal.mp4");
+        assert_eq!(u.last().unwrap(), "/app0/guest/content/movies/openingterminal.mp4");
     }
 
     use super::mp4::{self, Media};
