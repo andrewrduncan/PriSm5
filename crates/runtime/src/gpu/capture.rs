@@ -1004,7 +1004,7 @@ pub fn draw(cp: &Cp, what: &str) {
                         if let super::shaders::Resolved::Image(t) = r {
                             let d = super::images::with(|im| {
                                 let d = im.describe(t);
-                                match im.gpu_zero_stats(t) {
+                                match zero_stats().then(|| im.gpu_zero_stats(t)).flatten() {
                                     Some(z) => format!("{d}; {z}"),
                                     None => d,
                                 }
@@ -1160,6 +1160,13 @@ pub fn packet(cp: &Cp, what: &str) {
     let mut g = ACTIVE.lock();
     let Some(c) = g.as_mut() else { return };
     let _ = writeln!(c.text, "packet [{}] {what}", cp.name);
+}
+
+/// `DS_CAPTURE_ZEROS=0`: no share of zero bytes per image of a draw. Each is the whole image read
+/// back at that draw: a GTA VI frame of 14,000 events did not finish in five minutes.
+fn zero_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CAPTURE_ZEROS").ok().as_deref() != Some("0"))
 }
 
 /// Records one dispatch.
