@@ -286,6 +286,79 @@ fn to_half(v: f32) -> u16 {
     s | (kept + (rest > 0x1000 || (rest == 0x1000 && kept & 1 == 1)) as u32).min(0x7BFF) as u16
 }
 
+thread_local! {
+    /// The job records this thread built since its last start of a batch (`run_pending`).
+    static PENDING: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Most records kept for `run_pending`.
+const MAX_PENDING: usize = 64;
+/// Private opcode of a record already run: {u64 OP_DS_DONE, u64 record bytes, ...}.
+const OP_DS_DONE: u64 = 0x4453_4143_0000_00FF;
+
+fn note_pending(record: u64) {
+    PENDING.with_borrow_mut(|p| {
+        if p.len() >= MAX_PENDING {
+            p.remove(0);
+        }
+        p.push(record);
+    });
+}
+
+/// GTA VI builds FFT and convolution jobs and then starts a batch of no buffers: the jobs this
+/// thread built since its last start are run, once (why it counts none is not known yet:
+/// `describe_start`).
+unsafe fn run_pending() {
+    for rec in PENDING.take() {
+        let (op, size) = unsafe { (*(rec as *const u64), *((rec + 8) as *const u64)) };
+        if !matches!(op, OP_DS_CONVOLVE | OP_DS_FFT) {
+            continue;
+        }
+        static NOTED: AtomicU32 = AtomicU32::new(0);
+        if NOTED.fetch_add(1, Ordering::Relaxed) < 2 {
+            crate::info!("acm: a batch of no buffers started: the jobs built since the last one are run");
+        }
+        if let Err(e) = unsafe { run_buffer([rec, size].as_ptr()) } {
+            crate::hle::stub_log("acm: a job built for a batch of no buffers not run (see error)", 0);
+            crate::error!("acm: {e}");
+        }
+        unsafe { *(rec as *mut u64) = OP_DS_DONE };
+    }
+}
+
+/// Diagnosis: the arguments of the first starts, the words `descs` points at, and the title's code
+/// around the call (the first stack words that are addresses in its program), to read how it
+/// fills them.
+#[inline(never)]
+fn describe_start(args: [u64; 5]) {
+    let words = |a: u64, n: u64| -> String {
+        // (The lists are on the title's stack, which `guest_readable` does not know.)
+        if a < 0x10000 { return "-".into() }
+        (0..n).map(|i| format!(" {:x}", unsafe { ((a + 8 * i) as *const u64).read_unaligned() })).collect()
+    };
+    let mut s = format!("acm: start({:#x}, {}, {:#x}, {:#x}, {:#x}); at the third:{}", args[0], args[1], args[2], args[3], args[4], words(args[2], 8));
+    let here = args.as_ptr() as u64 & !7;
+    let mut found = 0;
+    for i in 0..128u64 {
+        let v = unsafe { ((here + 8 * i) as *const u64).read_volatile() };
+        let at = crate::loader::describe_addr(v);
+        if !at.starts_with("eboot+") || v < 0x200 || !crate::platform::loader_hooks::guest_readable(v - 0x180, 0x200) {
+            continue;
+        }
+        let code = unsafe { std::slice::from_raw_parts((v - 0x180) as *const u8, 0x200) };
+        // (A return address follows a call: e8 rel32, or ff /2.)
+        if code[0x180 - 5] != 0xE8 && code[0x180 - 6] != 0xFF && code[0x180 - 2] != 0xFF && code[0x180 - 3] != 0xFF {
+            continue;
+        }
+        s.push_str(&format!("\n    returns to {at}; code from 0x180 before it: {}", code.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        found += 1;
+        if found == 2 {
+            break;
+        }
+    }
+    crate::info!("{s}");
+}
+
 /// Executes the records of one batch buffer descriptor.
 unsafe fn run_buffer(desc: *const u64) -> Result<(), String> {
     let (data, used) = unsafe { (*desc, *desc.add(1)) };
@@ -313,6 +386,13 @@ unsafe fn run_buffer(desc: *const u64) -> Result<(), String> {
                 convolve(job, [w(2), w(3), w(4), w(5), w(6), w(7)]);
                 off += size;
             }
+            OP_DS_DONE => {
+                let size = unsafe { *((rec + 8) as *const u64) };
+                if size < 16 {
+                    return Err(format!("bad record size {size:#x} at +{off:#x}"));
+                }
+                off += size;
+            }
             OP_DS_FFT => {
                 let w = |i: u64| unsafe { *((rec + 8 * i) as *const u64) };
                 let (size, n, count) = (w(1), w(2) as usize, w(3));
@@ -337,6 +417,15 @@ sysv! {
     fn sceAcmContextDestroy(ctx: u32) -> i32 { 0 }
     /// (ctx, buffer count, buffer descriptor pointers, flags, out batch id)
     fn sceAcmBatchStartBuffers(ctx: u32, count: u32, descs: *const u64, flags: u32, out_id: *mut u32) -> i32 {
+        if count == 0 {
+            run_pending();
+        } else {
+            PENDING.take();
+        }
+        static STARTS: AtomicU32 = AtomicU32::new(0);
+        if STARTS.load(Ordering::Relaxed) < 4 && STARTS.fetch_add(1, Ordering::Relaxed) < 4 {
+            describe_start([ctx as u64, count as u64, descs as u64, flags as u64, out_id as u64]);
+        }
         if descs.is_null() { return ERR_INVALID_PARAMETER; }
         static LOGGED: AtomicU32 = AtomicU32::new(0);
         if count > 0 && LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -407,6 +496,7 @@ sysv! {
         std::ptr::copy_nonoverlapping(inputs, rec.add(4), n as usize);
         std::ptr::copy_nonoverlapping(outputs, rec.add(4 + n as usize), n as usize);
         *batch.add(1) = used + bytes;
+        note_pending(rec as u64);
         0
     }
     /// sceAcm_ConvReverb_SharedInput (export u70oWo92SYQ): appends one convolution job.
@@ -444,6 +534,7 @@ sysv! {
             }
         }
         *batch.add(1) = used + CONVOLVE_RECORD;
+        note_pending(rec as u64);
         0
     }
 }
@@ -487,6 +578,24 @@ mod tests {
         let v = |p: u64| unsafe { *(p as *const u64) };
         assert_eq!((v(c[5]), v(c[6]), v(c[7]), batch[1]), (0x77, 0x3F80_0000, 0x88, 80 + CONVOLVE_RECORD));
         assert_eq!(unsafe { ds_acm_batch_fft(batch.as_mut_ptr(), 512, 100, 0, at(&one, 0) as *const u64, 1, at(&one, 0) as *const u64, 1) }, ERR_BUFFER_FULL);
+    }
+
+    /// A start of no buffers runs the jobs built before it, once; they are then skipped in a
+    /// batch that holds them.
+    #[test]
+    fn a_start_of_no_buffers_runs_the_jobs_built() {
+        let mut buffer = vec![0u64; 64];
+        let mut batch = [buffer.as_mut_ptr() as u64, 0, 512];
+        // (Over memory that is not the title's: the job itself is left undone.)
+        let list = [0x11u64];
+        unsafe {
+            assert_eq!(ds_acm_batch_fft(batch.as_mut_ptr(), 512, 1, 0, list.as_ptr(), 1, list.as_ptr(), 1), 0);
+            assert_eq!(buffer[0], OP_DS_FFT);
+            run_pending();
+            assert_eq!(buffer[0], OP_DS_DONE);
+            assert!(PENDING.take().is_empty());
+            assert_eq!(run_buffer(batch.as_ptr()), Ok(()));
+        }
     }
 
     #[test]
