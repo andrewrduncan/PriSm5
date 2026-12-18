@@ -766,6 +766,20 @@ static PAST_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a wait on label `a` may be gone past: while most of its recent
 /// stretches were dropped, only every `past_backoff`-th wait (a probe).
+/// Whether the graphics CP records past waits on labels queue `q` wrote last: queue 0x50's
+/// (Demon's Souls' compute ring, as on main), and with the ceiling switch `DS_PAST_WAIT_ACB`
+/// (on; `=0` off) every other ACB ring's too. Wolverine's async compute is ring 0x20: the
+/// graphics CP blocked ~45 ms a frame on one of its labels while 0x20 waited for graphics.
+/// Safe as for 0x50: the held work goes to the GPU only once the label's write is promised,
+/// and a CPU read of what the writer queue may still write stops the stretch.
+fn past_writer(q: &str) -> bool {
+    static ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    q == "gpu-acb0x50"
+        || (*ANY.get_or_init(|| std::env::var("DS_PAST_WAIT_ACB").ok().as_deref() != Some("0"))
+            && q.starts_with("gpu-acb")
+            && !q.contains("-par"))
+}
+
 fn past_backoff_pass(a: u64) -> bool {
     let probe = super::tune::past_backoff() as u32;
     if probe == 0 {
@@ -4783,14 +4797,14 @@ impl Cp {
             && self.depth == 1
             && self.exec.is_some()
             && !super::capture::capturing()
-            && last_write(a).is_some_and(|(q, _, _)| q == "gpu-acb0x50")
+            && last_write(a).is_some_and(|(q, _, _)| past_writer(&q))
             && past_backoff_pass(a)
     }
 
     /// Why a wait on a label queue 0x50 wrote last is not gone past (`past_wait_ok`'s first
     /// condition that fails; None: not the graphics CP's, or not 0x50's label).
     fn past_wait_not(&self, a: u64) -> Option<&'static str> {
-        if !self.main_gfx || !last_write(a).is_some_and(|(q, _, _)| q == "gpu-acb0x50") {
+        if !self.main_gfx || !last_write(a).is_some_and(|(q, _, _)| past_writer(&q)) {
             return None;
         }
         Some(if self.settling {
