@@ -377,7 +377,16 @@ pub mod tune {
     /// Ray tests run as the device's instruction where it offers one (`Spec::bvh_hw`); 0: in
     /// arithmetic. Switching translates the programs that trace anew.
     pub fn rt_hw() -> bool {
-        get(205) != 0
+        get(RT_HW) != 0
+    }
+
+    /// `rt_hw`'s place in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
+    const RT_HW: usize = 205;
+
+    #[cfg(test)]
+    #[test]
+    fn rt_hw_reads_its_own_switch() {
+        assert_eq!(ALL[RT_HW].name, "rt_hw");
     }
 
     /// Label promises (`Cp::wait`).
