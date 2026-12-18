@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 210] = [
+    static ALL: [Tunable; 211] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -257,6 +257,7 @@ pub mod tune {
         Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "open_lengths", env: "DS_OPEN_LENGTHS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "still_reads", env: "DS_STILL_READS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "share_outside", env: "DS_SHARE_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -395,6 +396,13 @@ pub mod tune {
     #[inline]
     pub fn still_reads() -> bool {
         get(209) != 0
+    }
+
+    /// Batch-start copies of memory outside front end 2's mirror are shared across batches
+    /// (`precache::shares`).
+    #[inline]
+    pub fn share_outside() -> bool {
+        get(210) != 0
     }
 
     /// Label promises (`Cp::wait`).

@@ -318,6 +318,15 @@ pub fn enabled() -> bool {
     super::tune::pre_share() && crate::mem::write_watched()
 }
 
+/// Whether a copy of memory at `base` is shared. Front end 2 turns sharing off (`enabled`): its
+/// mirror holds what the copies would. Not for memory past the mirror's end: GTA VI streams its
+/// models into 288 GiB of addresses at 0x400_0000_0000, and each batch copied what it bound of them
+/// again, 160 MB a frame and 12% of the GPU's time, none of it changed since the copy before
+/// (2026-12-18). With `tune share_outside` those copies are shared.
+pub fn shares(base: u64) -> bool {
+    enabled() || super::tune::share_outside() && base >= super::resident::MIRROR_END && super::fe2::on() && crate::mem::write_watched()
+}
+
 /// Whether a binding of `size` bytes is worth sharing (`tune pre_share_min`;
 /// smaller copies cost less than their checks).
 pub fn worth(size: u64) -> bool {

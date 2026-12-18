@@ -19015,7 +19015,7 @@ impl Exec {
             return Some((buf, at, bias));
         }
         let n = (bias + size).next_multiple_of(4);
-        let share = shares && super::precache::enabled() && super::precache::worth(size);
+        let share = shares && super::precache::shares(base) && super::precache::worth(size);
         if share {
             // Copied by an earlier submitted batch (`gpu::precache`).
             if let Some((chunk, at, made)) = super::precache::lookup(base, size) {
