@@ -566,6 +566,7 @@ impl Backend for Metal {
             max_workgroup_bytes: device().dev.maxThreadgroupMemoryLength() as u64,
             // (Metal's depth clip mode clamps or clips, not both.)
             viewport_clamp: false,
+            cheap_batches: false,
             import_align: import_align(),
         }
     }

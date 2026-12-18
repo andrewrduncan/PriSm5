@@ -188,6 +188,12 @@ pub struct Caps {
     /// Pipelines clamp fragment depth to the viewport's range while still clipping at the near
     /// and far planes (`GfxBuild::viewport_clamp`; Vulkan: VK_EXT_depth_clip_enable).
     pub viewport_clamp: bool,
+    /// A batch ended early costs little: the front end sends its open batch to a GPU about to
+    /// run out of work (`exec::feed_after`). Vulkan: some 20 us. Not Metal, where each command
+    /// buffer starts behind all earlier work on the queue and beginning and submitting one costs
+    /// the recording thread ~65 us under Rosetta: Demon's Souls ran 2-3 ms more GPU time a frame
+    /// with the feeding on (2026-12-18: 24.2/21.7 fps vs 25.2-25.9 without).
+    pub cheap_batches: bool,
 }
 
 /// How shaders are translated for the device (chosen when it opened; readable before that, as
