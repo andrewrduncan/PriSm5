@@ -7795,8 +7795,14 @@ impl Cp {
                     super::precache::end_scope(2);
                     self.fe2_sync(None);
                 }
-                // The parser stalls until the CPU marks the packet valid.
-                if p(0) & (1 << 31) == 0 {
+                // The parser stalls until the CPU marks the packet valid. The work before it goes
+                // to the GPU first, as at a wait: the CPU may mark it only after that work's
+                // labels (GTA 6 waits for a fence the work before the REWIND writes, then appends
+                // behind it; with the batch held open both sides waited for ever).
+                if p(0) & (1 << 31) == 0 && unsafe { rd32(at + 4) } & (1 << 31) == 0 {
+                    if self.held.is_none() {
+                        self.submit_gpu("rewind");
+                    }
                     return self.poll_until(at, &format!("REWIND at {at:#x} (waiting for the valid bit)"), || unsafe { rd32(at + 4) } & (1 << 31) != 0);
                 }
             }
