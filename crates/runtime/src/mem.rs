@@ -4099,6 +4099,37 @@ mod tests {
         assert!(!revalidate(&mut runs, g1, g2), "changes no longer all known");
     }
 
+    /// Memory mapped in 800 pieces: `readable_span` ends after 64 more than the first,
+    /// `readable_to` does not, with the readability map made or with the table alone.
+    #[test]
+    fn a_buffer_mapped_in_many_pieces_is_readable_to_its_end() {
+        let (a, n) = (0x7F0_4000_0000u64, 800u64);
+        let end = a + n * RG_GRAN;
+        {
+            let mut st = MEM.lock();
+            for k in 0..n {
+                let start = a + k * RG_GRAN;
+                st.vmas.insert(start, Vma { start, size: RG_GRAN, kind: VmaKind::Direct, prot: 0x30, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 });
+            }
+            bump_gen(a, end);
+        }
+        assert_eq!(readable_span(a), Some((a, a + 65 * RG_GRAN)), "what ended a binding after about 4 MiB");
+        assert_eq!(rg_readable(a, RG_GRAN), Some(false), "the map not made yet");
+        assert_eq!(readable_to(a, end), end, "by the table");
+        MEM.lock().rg_update(a, end);
+        assert_eq!(readable_to(a, end), end, "by the map");
+        assert_eq!(readable_to(a, end + 0x10_0000), end, "and no further");
+        {
+            let mut st = MEM.lock();
+            for k in 0..n {
+                st.vmas.remove(&(a + k * RG_GRAN));
+            }
+            st.rg_update(a, end);
+            bump_gen(a, end);
+        }
+        assert_eq!(readable_to(a, end), a, "gone again");
+    }
+
     /// `vma_bounds` answers as the mapping table does, and a mapping change
     /// empties its per-thread cache.
     #[test]
