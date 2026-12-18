@@ -52,7 +52,8 @@ mod linux {
         }
     }
     thread_local! {
-        static GFX: bool = crate::log::thread_name() == "gpu-gfx";
+        // (`DS_CPU_PROFILE_THREAD`: another queue's thread instead, e.g. gpu-acb0x20; development.)
+        static GFX: bool = crate::log::thread_name() == std::env::var("DS_CPU_PROFILE_THREAD").unwrap_or_else(|_| "gpu-gfx".into());
         static LOCAL: RefCell<Tally> = RefCell::new(Tally::default());
     }
     #[inline]
