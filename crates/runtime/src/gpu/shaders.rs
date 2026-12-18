@@ -3001,10 +3001,6 @@ const SG_WAVE_PROGRAMS: &[(u64, &str)] = &[
     (0x7f89_1d6a_4856_4598, "GI reinsert cs 0x10089f4d00"),
 ];
 
-/// A compute program's translation modes as this device takes them (`plain_modes`): per lane
-/// (with its lane votes), without lockstep, as subgroup waves, with per-subgroup appends. Also for
-/// the specs earlier sessions kept (`precompile::exact_work`): a preparation on a device whose modes
-/// changed then makes the variants its dispatches look up (the review of 2026-11-23 night).
 /// The programs that test rays against a tree (`image_bvh*_intersect_ray`), by code hash.
 static TRACING: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
 
@@ -3022,6 +3018,10 @@ fn bvh_hw() -> bool {
     crate::gpu::hal::translation().bvh_intersect_ray && !BVH_ARITHMETIC.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A compute program's translation modes as this device takes them (`plain_modes`): per lane
+/// (with its lane votes), without lockstep, as subgroup waves, with per-subgroup appends. Also for
+/// the specs earlier sessions kept (`precompile::exact_work`): a preparation on a device whose modes
+/// changed then makes the variants its dispatches look up (the review of 2026-11-23 night).
 pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     spec.per_lane = false;
     spec.lane_votes = false;
@@ -5779,8 +5779,16 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
     // (Only the programs that trace: every other key stays as it was.)
-    spec.bvh_hw = bvh_hw() && traces(code_hash, &insts);
-        let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
+    let tracing = traces(code_hash, &insts);
+    spec.bvh_hw = bvh_hw() && tracing;
+    if tracing {
+        // (Named once each: the profile's lines give programs by address.)
+        static NAMED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+        if NAMED.lock().insert(addr) {
+            crate::info!("gpu: {:?} program {addr:#x} (code {code_hash:#x}) tests rays: {}", spec.stage, if spec.bvh_hw { "the card's instruction" } else { "in arithmetic" });
+        }
+    }
+    let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
     // Diagnostics (DS_PROFILE_GPU with DS_PROFILE_REPEATS=1: hashing every
     // word read and a global set per preparation inflate the prepare times
     // the profile reports): the inputs that would key a cached preparation.
