@@ -1195,6 +1195,9 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
     // DB_STENCIL_READ_BASE: the stencil plane lives at its own address.
     let stencil_base = ((ctx_reg(cp, 0x2804C) as u64) << 8) | ((ctx_reg(cp, 0x2806C) as u64 & 0xFF) << 40);
     let base = if zinfo & 3 != 0 { ((ctx_reg(cp, 0x28048) as u64) << 8) | ((ctx_reg(cp, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
+    if format == hal::Format::D32_SFLOAT_S8_UINT && zinfo & 3 != 0 {
+        images::note_depth16(base, zinfo & 3 == 1);
+    }
     let size = ctx_reg(cp, 0x2801C);
     let view = ctx_reg(cp, 0x28008);
     let slice = (view & 0x7FF) | (((view >> 11) & 3) << 11);

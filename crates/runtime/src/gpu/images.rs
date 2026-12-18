@@ -1111,12 +1111,41 @@ pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
     flags.iter().any(|&f| f)
 }
 
+/// Depth surfaces of 16 bits with stencil, by address: they are held as D32_SFLOAT_S8_UINT (AMD
+/// has no D16_UNORM_S8_UINT), and their color views are still R16 unorm. GTA VI writes each
+/// pixel's material number through such a view and draws each material's tiles with depth equal
+/// to it: the depth image never got the numbers, and only material 0 was drawn.
+static DEPTH16: parking_lot::RwLock<Vec<u64>> = parking_lot::RwLock::new(Vec::new());
+static DEPTH16_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_depth16(base: u64) -> bool {
+    DEPTH16_ANY.load(std::sync::atomic::Ordering::Acquire) && DEPTH16.read().contains(&base)
+}
+
+/// The depth surface with stencil bound at `base` has 16-bit depth, or not.
+pub fn note_depth16(base: u64, yes: bool) {
+    if is_depth16(base) == yes {
+        return;
+    }
+    {
+        let mut g = DEPTH16.write();
+        g.retain(|&b| b != base);
+        if yes {
+            g.push(base);
+        }
+    }
+    DEPTH16_ANY.store(true, std::sync::atomic::Ordering::Release);
+    GPU_IMAGES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    depth_side_changed(base);
+}
+
 /// The color format GPU work writes a depth surface's depth plane through
 /// (the title's compute shaders store depth as R32 float texels under D32,
 /// R16 unorm under D16).
-fn depth_feed_format(depth: hal::Format) -> Option<hal::Format> {
+fn depth_feed_format(depth: &ImageKey) -> Option<hal::Format> {
     use hal::Format as F;
-    match depth {
+    match depth.format {
+        F::D32_SFLOAT_S8_UINT if is_depth16(depth.base) => Some(F::R16_UNORM),
         F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => Some(F::R32_SFLOAT),
         F::D16_UNORM | F::D16_UNORM_S8_UINT => Some(F::R16_UNORM),
         _ => None,
@@ -1126,7 +1155,7 @@ fn depth_feed_format(depth: hal::Format) -> Option<hal::Format> {
 /// Whether depth copies may be pending for `keys` (`depth_feed_possible`
 /// from this thread's memo of depth-feed bases).
 pub fn depth_copies_possible(keys: &[ImageKey]) -> bool {
-    let cands: Vec<u64> = keys.iter().filter(|k| depth_feed_format(k.format).is_some()).map(|k| k.base).collect();
+    let cands: Vec<u64> = keys.iter().filter(|k| depth_feed_format(k).is_some()).map(|k| k.base).collect();
     if cands.is_empty() {
         return false;
     }
@@ -1164,8 +1193,10 @@ pub struct DepthCopy {
     pub width: u32,
     pub height: u32,
     pub layers: u32,
-    /// Bytes per texel of the source (and of the buffer the copy passes through).
+    /// Bytes per texel of the color view (and of the buffer the copy passes through).
     pub texel: u32,
+    /// The depth image holds 16-bit depth as 32-bit floats (`is_depth16`): converted on the way.
+    pub convert: bool,
     pub seq: u64,
 }
 
@@ -8198,6 +8229,7 @@ impl Images {
         }
         let depths: &[hal::Format] = match key.format {
             F::R32_SFLOAT => &[F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT],
+            F::R16_UNORM if is_depth16(key.base) => &[F::D16_UNORM, F::D16_UNORM_S8_UINT, F::D32_SFLOAT_S8_UINT],
             F::R16_UNORM => &[F::D16_UNORM, F::D16_UNORM_S8_UINT],
             _ => return None,
         };
@@ -8450,7 +8482,7 @@ impl Images {
             .get(&key.base)?
             .iter()
             .filter_map(|k| self.map.get(k))
-            .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(i.key.format) == Some(key.format) && i.key.width == key.width && i.key.height == key.height && i.key.layers >= key.layers && i.block_gen >= f.write_gen)
+            .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(&i.key) == Some(key.format) && i.key.width == key.width && i.key.height == key.height && i.key.layers >= key.layers && i.block_gen >= f.write_gen)
             .max_by_key(|i| i.block_gen)
             .map(|i| i.key)
     }
@@ -8587,7 +8619,7 @@ impl Images {
     /// Whether `depth_copies` may find something for `keys` (depth
     /// attachments over memory GPU work wrote through a color view).
     pub fn depth_feed_possible(&self, keys: &[ImageKey]) -> bool {
-        !self.depth_feeds.is_empty() && keys.iter().any(|k| depth_feed_format(k.format).is_some() && self.depth_feeds.contains(&k.base))
+        !self.depth_feeds.is_empty() && keys.iter().any(|k| depth_feed_format(k).is_some() && self.depth_feeds.contains(&k.base))
     }
 
     /// Depth images among `keys` whose depth plane GPU work stored through a
@@ -8603,7 +8635,7 @@ impl Images {
     pub fn depth_copies(&self, keys: &[ImageKey]) -> Vec<DepthCopy> {
         let mut out: Vec<DepthCopy> = Vec::new();
         for k in keys {
-            let Some(feed) = depth_feed_format(k.format) else { continue };
+            let Some(feed) = depth_feed_format(k) else { continue };
             if k.ty3d || !self.depth_feeds.contains(&k.base) || out.iter().any(|c| c.key == *k) {
                 continue;
             }
@@ -8625,6 +8657,7 @@ impl Images {
                 height: k.height,
                 layers: k.layers.min(src.key.layers).max(1),
                 texel: if feed == hal::Format::R32_SFLOAT { 4 } else { 2 },
+                convert: feed == hal::Format::R16_UNORM && k.format == hal::Format::D32_SFLOAT_S8_UINT,
                 seq: src.write_gen,
             });
         }
@@ -8652,14 +8685,14 @@ impl Images {
             .into_iter()
             .flatten()
             .filter_map(|k| self.map.get(k))
-            .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(i.key.format) == Some(feed.format) && i.key.width == feed.width && i.key.height == feed.height)
+            .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(&i.key) == Some(feed.format) && i.key.width == feed.width && i.key.height == feed.height)
             .max_by_key(|i| i.block_gen)?;
         let pending = self.pending_clears.get(&d.key);
         let known = pending.is_some_and(|p| p.1.is_some());
         if f.write_gen > d.block_gen && !known {
             return None;
         }
-        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, seq: f.write_gen };
+        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen };
         Some((copy, pending.is_some()))
     }
 

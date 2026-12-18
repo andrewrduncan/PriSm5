@@ -991,7 +991,9 @@ pub fn draw(cp: &Cp, what: &str) {
         f(0x28B88),
         f(0x28B8C)
     );
-    for (name, r) in [("es", super::shaders::prepare_ngg(cp)), ("ps", super::shaders::prepare_ps(cp))] {
+    // (A mesh stage only where the draw takes one: point lists.)
+    let es = if cp.reg(Space::Uc, 0x242) & 0x3F == 1 { super::shaders::prepare_ngg(cp) } else { super::shaders::without_mesh(|| super::shaders::prepare_ngg(cp)) };
+    for (name, r) in [("es", es), ("ps", super::shaders::prepare_ps(cp))] {
         match r {
             Ok(p) => {
                 for l in super::shaders::describe_resources(&p) {

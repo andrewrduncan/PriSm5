@@ -7483,12 +7483,25 @@ static SCRATCH: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::
 /// Size of the buffer depth-plane copies pass through (`sync_depth_views`;
 /// a 2560x1440 D32 plane is 14 MiB).
 const DEPTH_COPY_BYTES: u64 = 16 << 20;
-static DEPTH_COPY_BUF: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
+static DEPTH_COPY_BUF: std::sync::OnceLock<Option<(hal::Buffer, u64)>> = std::sync::OnceLock::new();
 
 /// The graphics command processor's buffer for depth-plane copies (only it
 /// records them: parallel workers stop for them).
-fn depth_copy_buffer() -> Option<hal::Buffer> {
-    *DEPTH_COPY_BUF.get_or_init(|| hal::device_buffer(DEPTH_COPY_BYTES, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).ok().map(|(b, _)| b))
+fn depth_copy_buffer() -> Option<(hal::Buffer, u64)> {
+    *DEPTH_COPY_BUF.get_or_init(|| hal::device_buffer_addressed(DEPTH_COPY_BYTES, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::STORAGE).ok().map(|(b, _, va)| (b, va)))
+}
+
+/// The pipeline of `rdna::kernels::depth16_convert`.
+fn depth16_pipe() -> Result<&'static super::images::DetilePipe, String> {
+    static PIPE: std::sync::OnceLock<Result<super::images::DetilePipe, String>> = std::sync::OnceLock::new();
+    PIPE.get_or_init(|| {
+        let layout = hal::create_pipeline_layout(None, &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 * rdna::kernels::DEPTH16_PC_WORDS }]).map_err(|e| format!("16-bit depth {e}"))?;
+        let code = rdna::kernels::depth16_convert();
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).map_err(|e| format!("16-bit depth {e}"))?;
+        Ok(super::images::DetilePipe { pipeline, layout })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
 }
 
 /// Host memory nothing reads, for `tune skip_copies` 2048 (diagnosis).
@@ -20104,7 +20117,7 @@ impl Exec {
     fn copy_depth_planes(&mut self, copies: &[super::images::DepthCopy], back: bool) {
         let (from, to) = if back { (hal::Aspects::DEPTH, hal::Aspects::COLOR) } else { (hal::Aspects::COLOR, hal::Aspects::DEPTH) };
         self.xq_image_work();
-        let Some(buf) = depth_copy_buffer() else {
+        let Some((buf, va)) = depth_copy_buffer() else {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| crate::warn!("images: no buffer for depth-plane copies (depth surfaces written by compute keep stale depth)"));
             return;
@@ -20115,8 +20128,26 @@ impl Exec {
         let transfer = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE | hal::Access::TRANSFER_READ, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
         let mut first = true;
         for d in copies {
+            // (16-bit depth held as floats: the buffer's first third takes the unorm texels, the
+            // rest the floats, and a dispatch converts between them.)
+            let pipe = match d.convert.then(depth16_pipe) {
+                None => None,
+                Some(Ok(p)) if va != 0 => Some(p),
+                Some(r) => {
+                    let why = r.err().unwrap_or_else(|| "no device addresses".into());
+                    self.report(format!("images: 16-bit depth plane {:#x} not converted: {why}", d.key.base));
+                    continue;
+                }
+            };
+            const FLOATS_AT: u64 = DEPTH_COPY_BYTES / 3 & !255;
             let row = d.width as u64 * d.texel as u64;
-            let band = ((DEPTH_COPY_BYTES / row.max(1)) as u32).clamp(1, d.height.max(1));
+            let room = if pipe.is_some() { FLOATS_AT - 4 } else { DEPTH_COPY_BYTES };
+            let band = ((room / row.max(1)) as u32).clamp(1, d.height.max(1));
+            let (src_at, dst_at) = match (pipe.is_some(), back) {
+                (false, _) => (0, 0),
+                (true, false) => (0, FLOATS_AT),
+                (true, true) => (FLOATS_AT, 0),
+            };
             for layer in 0..d.layers {
                 let mut y = 0;
                 while y < d.height {
@@ -20126,8 +20157,8 @@ impl Exec {
                         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
                     }
                     first = false;
-                    let region = |aspect| hal::BufferImageCopy {
-                        buffer_offset: 0,
+                    let region = |aspect, buffer_offset| hal::BufferImageCopy {
+                        buffer_offset,
                         buffer_row_length: 0,
                         buffer_image_height: 0,
                         image_subresource: hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: layer, layer_count: 1 },
@@ -20135,9 +20166,24 @@ impl Exec {
                         image_extent: hal::Extent3D { width: d.width, height: h, depth: 1 },
                     };
                     {
-                        hal::Cmd::raw(cmd).copy_image_to_buffer(d.src, hal::Layout::General, buf, &[region(from)]);
-                        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
-                        hal::Cmd::raw(cmd).copy_buffer_to_image(buf, d.dst, hal::Layout::General, &[region(to)]);
+                        hal::Cmd::raw(cmd).copy_image_to_buffer(d.src, hal::Layout::General, buf, &[region(from, src_at)]);
+                        if let Some(p) = pipe {
+                            self.barrier();
+                            let pairs = (d.width * h).div_ceil(2);
+                            let floats = va + FLOATS_AT;
+                            let pc = [va as u32, (va >> 32) as u32, floats as u32, (floats >> 32) as u32, pairs, back as u32];
+                            let bytes: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, p.pipeline);
+                            hal::Cmd::raw(cmd).push_constants(p.layout, hal::ShaderStages::COMPUTE, 0, &bytes);
+                            hal::Cmd::raw(cmd).dispatch(pairs.div_ceil(rdna::kernels::DEPTH16_LOCAL_SIZE), 1, 1);
+                            // The next dispatch binds its own pipeline and pushes all its descriptors.
+                            self.dyncache.cs_pipeline = p.pipeline;
+                            self.dyncache.pushed[1] = PushedSet::default();
+                            self.barrier();
+                        } else {
+                            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[transfer], &[]);
+                        }
+                        hal::Cmd::raw(cmd).copy_buffer_to_image(buf, d.dst, hal::Layout::General, &[region(to, dst_at)]);
                     }
                     y += h;
                 }
