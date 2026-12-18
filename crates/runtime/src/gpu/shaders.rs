@@ -4655,6 +4655,77 @@ fn refused(plan: &Plan) -> Option<String> {
 
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
 /// table that has no T# to take it from.
+/// Image table resource `i` of `plan` from its descriptor words `w`: its spec, its entries and,
+/// for a table whose entries a draw's records pick, their offsets (`translate::pick_info_offset`).
+/// Shared by the full path and the lean one (`shaders_lean`, `DS_LEAN_TABLE`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn image_table<'a>(rd: &mut Reader<'a>, plan: &'a rdna::analysis::Plan, plan_key: u64, i: usize, w: &[u32; 8], user: &[u32], insts: &[rdna::Inst], addr: u64, stage: Stage) -> Result<(ResSpec, Resolved, Option<Vec<u32>>), String> {
+    let res = &plan.resources[i];
+    // Entries of 32 bytes (T#s) from the table's base: a V#'s
+    // range, or from a pointer (a T#-sized s_load at a run-time
+    // offset) as many as the analysis saw loaded at constant
+    // offsets, else up to the first entry that is no usable T#
+    // (at most 32: the title's waterfall loops select entries by
+    // a 32-bit mask).
+    let len = rdna::translate::IMAGE_TABLE_LEN as u64;
+    let (tbase, n, stop) = if res.dwords.len() == 2 {
+        let b = w[0] as u64 | ((w[1] as u64) << 32);
+        match res.extent {
+            Some(e) => (b, (e as u64 / 32).min(len), false),
+            None => (b, 32.min(len), true),
+        }
+    } else {
+        let v = Vsharp::decode(w);
+        let l = &res.layout;
+        // Entries whose whole T# lies in the V#'s range.
+        let n = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
+        (v.base, n.min(l.count.map_or(len, |c| c as u64)).min(len), false)
+    };
+    let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
+    // Entries that a draw's records name, wherever they lie in the table (a title's
+    // thousands of textures).
+    let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
+    let picked = pick.map(|l| rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user));
+    let n = picked.as_ref().map_or(n, |p| p.len() as u64);
+    if picked.is_some() {
+        tbase = Vsharp::decode(w).base;
+    }
+    let mut entries = Vec::with_capacity(n as usize);
+    let mut first: Option<(ImageDim, u16)> = None;
+    let mut null = true;
+    for k in 0..n {
+        let a = match &picked {
+            // (The second T# of a load of two, `TableLayout::of`.)
+            Some(p) => tbase + p[k as usize] as u64 + res.layout.first() as u64,
+            None => tbase + tstride * k,
+        };
+        let mut d = [0u32; 8];
+        let ok = rd.read_into(a, &mut d);
+        null &= ok && d == [0; 8];
+        let t = Tsharp::decode(&d);
+        if ok {
+            super::lodstats::note(&t.raw);
+        }
+        let dim = ImageDim::from_type(t.ty, t.depth);
+        let usable = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
+        if !usable && stop {
+            break;
+        }
+        if usable && first.is_none() {
+            first = Some((dim.unwrap(), t.format));
+        }
+        entries.push(usable.then_some(t));
+    }
+    let (dim, class) = match first {
+        Some((dim, format)) => (dim, num_class(format)),
+        // Nothing but null T#s, which read 0 (records without a texture, such as
+        // lights that project none): the dimension is the instructions'.
+        None if null || picked.is_some() => (table_dim(insts, plan, i), rdna::translate::NumClass::Float),
+        None => return Err(format!("{stage:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#")),
+    };
+    Ok((ResSpec::Image { dim, class, depth: false, order: 0 }, Resolved::ImageTable(entries), picked))
+}
+
 fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
     let dim = insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).find(|i| plan.inst_res.get(&i.pc).is_some_and(|&(x, _)| x == r)).map(|i| i.mimg_dim());
     match dim {
@@ -5982,70 +6053,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
             ResKind::ImageTable => {
-                // Entries of 32 bytes (T#s) from the table's base: a V#'s
-                // range, or from a pointer (a T#-sized s_load at a run-time
-                // offset) as many as the analysis saw loaded at constant
-                // offsets, else up to the first entry that is no usable T#
-                // (at most 32: the title's waterfall loops select entries by
-                // a 32-bit mask).
-                let len = rdna::translate::IMAGE_TABLE_LEN as u64;
-                let (tbase, n, stop) = if res.dwords.len() == 2 {
-                    let b = w[0] as u64 | ((w[1] as u64) << 32);
-                    match res.extent {
-                        Some(e) => (b, (e as u64 / 32).min(len), false),
-                        None => (b, 32.min(len), true),
-                    }
-                } else {
-                    let v = Vsharp::decode(&w);
-                    let l = &res.layout;
-                    // Entries whose whole T# lies in the V#'s range.
-                    let n = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
-                    (v.base, n.min(l.count.map_or(len, |c| c as u64)).min(len), false)
-                };
-                let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
-                // Entries that a draw's records name, wherever they lie in the table (a title's
-                // thousands of textures).
-                let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
-                let picked = pick.map(|l| rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user));
-                let n = picked.as_ref().map_or(n, |p| p.len() as u64);
-                if picked.is_some() {
-                    tbase = Vsharp::decode(&w).base;
-                }
-                let mut entries = Vec::with_capacity(n as usize);
-                let mut first: Option<(ImageDim, u16)> = None;
-                let mut null = true;
-                for k in 0..n {
-                    let a = match &picked {
-                        // (The second T# of a load of two, `TableLayout::of`.)
-                        Some(p) => tbase + p[k as usize] as u64 + res.layout.first() as u64,
-                        None => tbase + tstride * k,
-                    };
-                    let mut d = [0u32; 8];
-                    let ok = rd.read_into(a, &mut d);
-                    null &= ok && d == [0; 8];
-                    let t = Tsharp::decode(&d);
-                    if ok {
-                        super::lodstats::note(&t.raw);
-                    }
-                    let dim = ImageDim::from_type(t.ty, t.depth);
-                    let usable = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
-                    if !usable && stop {
-                        break;
-                    }
-                    if usable && first.is_none() {
-                        first = Some((dim.unwrap(), t.format));
-                    }
-                    entries.push(usable.then_some(t));
-                }
-                let (dim, class) = match first {
-                    Some((dim, format)) => (dim, num_class(format)),
-                    // Nothing but null T#s, which read 0 (records without a texture, such as
-                    // lights that project none): the dimension is the instructions'.
-                    None if null || picked.is_some() => (table_dim(&insts, &plan, i), rdna::translate::NumClass::Float),
-                    None => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
-                };
-                spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
-                resources.push(Resolved::ImageTable(entries));
+                let (s, r, picked) = image_table(&mut rd, &plan, plan_key, i, &w, user, &insts, addr, spec.stage)?;
+                spec.resources.push(s);
+                resources.push(r);
                 if let Some(p) = picked {
                     picks.push((i, p));
                 }
