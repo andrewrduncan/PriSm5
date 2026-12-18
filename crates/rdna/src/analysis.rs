@@ -1267,6 +1267,12 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
             continue;
         }
         if r.dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))) {
+            // (An S#'s last word is the border colour: unknown, it leaves the filters and
+            // addressing of the other three as they are.)
+            if r.kind == ResKind::Sampler && r.dwords[..3].iter().all(known) {
+                r.dwords[3] = Prov::Const(0);
+                continue;
+            }
             if r.kind == ResKind::Sampler {
                 // A sampler the CPU cannot resolve (one of two S#s chosen by a branch on a
                 // constant-buffer value, merged by the analysis): a default S# (linear filters,
@@ -1718,6 +1724,17 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 },
                 _ => sop2_expr(name, &a, &b).map_or(Prov::Unknown, expr_prov),
             };
+            if name == "s_bfm_b64" {
+                // A 64-bit field mask, ((1 << size) - 1) << offset: an S#'s first two words
+                // (`s_bfm_b64 s[56:57], 12, 44`: wrap, the whole LOD range).
+                let mask = match (&a, &b) {
+                    (Prov::Const(x), Prov::Const(y)) => Some(((1u64 << (x & 63)) - 1) << (y & 63)),
+                    _ => None,
+                };
+                st.set(d, mask.map_or(Prov::Unknown, |m| Prov::Const(m as u32)));
+                st.set(d + 1, mask.map_or(Prov::Unknown, |m| Prov::Const((m >> 32) as u32)));
+                return;
+            }
             if name == "s_bfe_u64" {
                 // A 64-bit field of a register pair at an offset and width computed at draw time.
                 let s0 = ins.ssrc0();
@@ -2155,6 +2172,21 @@ mod tests {
         other.insert(2, 0x7e10_0280); // v_mov_b32 v8, 0
         let plan = analyze(&crate::decode_program(&other).unwrap(), 8, 0);
         assert!(plan.table_picks.is_empty());
+    }
+
+    /// An S# built in the program, its first two words by a 64-bit field mask (GTA VI's pixel
+    /// shaders): its point filter is kept, also where only the border colour's word is unknown.
+    #[test]
+    fn a_sampler_built_with_a_field_mask_keeps_its_filter() {
+        // s_bfm_b64 s[56:57], 12, 44; s_mov_b64 s[58:59], 0x5000000; (v_readfirstlane_b32 s59, v0;)
+        // image_sample v5, v[20:21], s[0:7], s[56:59]; s_endpgm
+        for border in [None, Some(0x7e76_0500)] {
+            let words: Vec<u32> = [0x92b8_ac8c, 0xbeba_04ff, 0x0500_0000].into_iter().chain(border).chain([0xf080_0f08, 0x01c0_0514, 0xbf81_0000]).collect();
+            let plan = analyze(&crate::decode_program(&words).unwrap(), 8, 0);
+            let sampler = plan.resources.iter().find(|r| r.kind == ResKind::Sampler).expect("a sampler");
+            assert_eq!(sampler.dwords, [0, 0x00FF_F000, 0x0500_0000, 0].map(Prov::Const), "{border:x?}");
+            assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        }
     }
 
     /// A loop over a list of texture indices in a constant buffer, packed four to a vector as a
