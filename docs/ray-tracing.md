@@ -1,0 +1,45 @@
+# Ray tracing
+
+PS5 programs walk the tree of boxes and triangles themselves and use one instruction,
+`image_bvh_intersect_ray` (or its form with 64-bit node pointers), to test a ray against a node.
+PriSm5 translates it in one of two ways (`crates/rdna/src/translate/bvh.rs`):
+
+- **Arithmetic**, on every card: a function that does the test as the hardware documents it.
+- **The card's own instruction**, where the driver offers `VK_MESAX_shader_bvh_intersect_ray`:
+  AMD cards under RADV with the patch in [`drivers/radv-bvh`](../drivers/radv-bvh/README.md).
+  `DS_RT_HW=0` turns it off.
+
+The log says which one runs (`ray tests: ...`).
+
+## The card's instruction on the title's memory
+
+A node's address goes through the guest page table, like any address a program computes. The
+descriptor PriSm5 passes spans all memory, and the node pointer carries the whole device address.
+From the title's descriptor come the box growth, the sorting and the triangle return mode. The bits
+that later generations gave a meaning stay zero, as RDNA 2 asks for.
+
+- A node the title does not map answers as a miss, and is mapped from then on.
+- A box node with 32-bit bounds can lie across two 4 KiB pages. Where those are apart for the GPU,
+  the arithmetic does that test.
+- A hit past the ray's extent is made a miss, and with return mode 0 the id is made that triangle's
+  byte. The card leaves both to the program; the arithmetic does not.
+
+## How the two differ
+
+`prism5 --app GAME --bvh-check N` runs N rounds of random rays and nodes through the interpreter,
+the arithmetic and the card, for both forms, 16-bit directions and three descriptors. It checks
+every difference against the same test in 64 bits and names the reason (`rdna::conformance::rays::Why`).
+On a Radeon 8060S (RDNA 3.5), of 9.8 million rays:
+
+| Reason | Meaning |
+|---|---|
+| (equal) | 65 to 76 % of the rays, bit for bit |
+| Rounding | the same hit, other last bits in the four words |
+| MissWords | both miss; the weights of a miss differ |
+| Edge, Origin, Grazing, Extent | within rounding of an edge, the ray's origin, the triangle's plane or the extent, each hits by its own rule |
+| Nan | a NaN in the ray or the triangle |
+| NanBox | a box whose minimum is NaN and whose maximum is not: the card may enter it |
+| BoxRounding | a box within rounding of the ray, or boxes at the same distance in another order |
+| Unexplained | none; one would fail the check |
+
+The rays aim at edges, corners and special values on purpose, so a game sees far fewer of these.
