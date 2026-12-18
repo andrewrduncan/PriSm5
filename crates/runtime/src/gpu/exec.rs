@@ -5572,7 +5572,7 @@ fn descriptor_type(k: BindingKind) -> hal::DescKind {
         BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Address(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks | BindingKind::LdsSlices => hal::DescKind::StorageBuffer,
         BindingKind::SgprUniform => hal::DescKind::UniformBuffer,
         BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::ImageArray(_) => hal::DescKind::SampledImage,
-        BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) => hal::DescKind::StorageImage,
+        BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::StorageImageArray(_) => hal::DescKind::StorageImage,
         BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => hal::DescKind::Sampler,
     }
 }
@@ -5581,7 +5581,7 @@ fn descriptor_type(k: BindingKind) -> hal::DescKind {
 /// level are arrays).
 fn binding_count(k: BindingKind) -> u32 {
     match k {
-        BindingKind::ImageArray(_) => rdna::translate::IMAGE_TABLE_LEN,
+        BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_) => rdna::translate::IMAGE_TABLE_LEN,
         BindingKind::StorageImageMips(_) => rdna::translate::MIP_VIEWS,
         _ => 1,
     }
@@ -10802,8 +10802,9 @@ pub(crate) fn image_hazards(stages: &[&Prepared], v: &mut Vec<super::images::Ima
                     }
                 }
                 Resolved::ImageTable(e) => {
+                    let storage = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
                     for t in e.iter().flatten() {
-                        match super::images::key_hit(t, false) {
+                        match super::images::key_hit(t, storage) {
                             Some(k) => v.extend(k),
                             None => {
                                 missed = true;
@@ -10837,8 +10838,9 @@ pub(crate) fn image_hazards(stages: &[&Prepared], v: &mut Vec<super::images::Ima
                         }
                     }
                     Resolved::ImageTable(e) => {
+                        let storage = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
                         for t in e.iter().flatten() {
-                            if let Some(k) = im.resolved_key(t, false) {
+                            if let Some(k) = im.resolved_key(t, storage) {
                                 v.push(k);
                             }
                         }
@@ -23929,7 +23931,7 @@ impl Exec {
                             break;
                         }
                     },
-                    (BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_), _) => {
+                    (BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_), _) => {
                         all = false;
                         break;
                     }
@@ -23946,7 +23948,7 @@ impl Exec {
         }
         // Held batches: a storage image's binding marks it written in the
         // image cache, which the work before them would see.
-        if self.held && facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_))), |f| f.storage_image) {
+        if self.held && facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::StorageImageArray(_))), |f| f.storage_image) {
             self.stop("storage image");
             return Err(STOPPED.into());
         }
@@ -24056,6 +24058,22 @@ impl Exec {
                         }
                         bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos));
                     }
+                    // (A written table, `shaders::prepare`: views of one image, each at its entry's
+                    // place. The shader writes to none past them; the first stands there.)
+                    (BindingKind::StorageImageArray(_), Some(Resolved::ImageTable(entries))) => {
+                        let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
+                        for t in entries.iter().flatten().take(rdna::translate::IMAGE_TABLE_LEN as usize) {
+                            let (view, image) = im.view(t, true, frame)?;
+                            if !bound.stored.contains(&image) {
+                                bound.images.push(image);
+                                bound.stored.push(image);
+                            }
+                            infos.push(hal::image_binding(view));
+                        }
+                        let Some(&lead) = infos.first() else { return Err("written image table without entries".into()) };
+                        infos.resize(rdna::translate::IMAGE_TABLE_LEN as usize, lead);
+                        bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, infos));
+                    }
                     (BindingKind::StorageImageMips(_), Some(Resolved::Image(t))) => {
                         // One view per mip level from the T#'s base level;
                         // those past its last level repeat the last.
@@ -24085,7 +24103,7 @@ impl Exec {
                         bound.stored.push(image);
                         bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, infos));
                     }
-                    (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_), _) => return Err("binding/resource mismatch".into()),
+                    (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_), _) => return Err("binding/resource mismatch".into()),
                     _ => {}
                 }
             }

@@ -314,11 +314,16 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         NumClass::Uint => u,
     };
     let table = tr.image_tables.get(&ri).copied();
+    // Whether a written table binds the entry the instruction names.
+    let mut listed = None;
     let image = match table {
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
             // of its entries (32 bytes each), per invocation.
             let idx = table_index(tr, ins, ri, pc)?;
+            if storage {
+                listed = Some(table_listed(tr, ins, ri, pc, idx)?);
+            }
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
             tr.b.decorate(p, Decoration::NonUniform, []);
@@ -486,7 +491,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             // from the T#'s base level; past its last level nothing is
             // written.
             let mut target = image;
-            let mut in_range = None;
+            let mut in_range = listed;
             if name == "image_store_mip" {
                 let lod = ad.take_int(tr, a16)?;
                 if mips {
@@ -787,6 +792,21 @@ pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> 
     let idx = tr.glsl2(u, GLOp::UMin, idx, max)?;
     tr.b.decorate(idx, Decoration::NonUniform, []);
     Ok(idx)
+}
+
+/// Whether entry `idx` (`table_index`) of a table with a list of entries is the one the T# of table
+/// load `pc` was read from: an offset not in the list gets a neighbour's, which must not be written.
+fn table_listed(tr: &mut T, ins: &Inst, r: usize, pc: u32, idx: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let pc = tr.plan.inst_tables.get(&ins.pc).copied().unwrap_or(pc);
+    let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let list = crate::translate::pick_info_offset(&tr.plan, r).ok_or("written image table without a list")?;
+    let off = e(tr.b.load(u, None, ov, None, []))?;
+    let base = tr.u(list);
+    let at = e(tr.b.i_add(u, None, base, idx))?;
+    let at = tr.sgpr_index(at)?;
+    let key = tr.sgpr_raw(at)?;
+    e(tr.b.i_equal(tr.t.bool_, None, key, off))
 }
 
 /// For each memory component, the stored component that goes there: the first one whose DST_SEL

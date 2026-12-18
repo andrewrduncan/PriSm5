@@ -6390,6 +6390,45 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 spec.resources.push(ResSpec::Sampler);
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
+            // A table that is written: the views of the image that its list's first record names, and
+            // no others (the words past the list's end would name textures this program does not
+            // write). GTA VI's terrain clears and moves the levels of its page table so, a level
+            // per workgroup layer.
+            ResKind::ImageTable if res.written => {
+                let l = res.table.and_then(|pc| plan.table_picks.get(&pc)).ok_or_else(|| format!("{:?} shader {addr:#x}: image table {i} is written without a list of its entries", spec.stage))?;
+                let tbase = Vsharp::decode(&w).base;
+                let mut at = rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user);
+                let lead = match l.place(32, &mut ExprReader { rd: &mut rd, user, record: 0 }) {
+                    Some(Some(p)) => p,
+                    _ => return Err(format!("{:?} shader {addr:#x}: written image table {i} names no entry", spec.stage)),
+                };
+                let mut load = |p: u32| {
+                    let mut d = [0u32; 8];
+                    rd.read_into(tbase + p as u64 + res.layout.first() as u64, &mut d).then(|| Tsharp::decode(&d))
+                };
+                let t0 = load(lead).filter(|t| t.base != 0 && super::images::vk_format(t.format).is_some()).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has no usable T#", spec.stage))?;
+                let dim = ImageDim::from_type(t0.ty, t0.depth).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has type {}", spec.stage, t0.ty))?;
+                let named = at.len();
+                let mut entries = Vec::with_capacity(at.len());
+                at.retain(|&p| match load(p) {
+                    Some(t) if (t.base, t.format, t.ty, t.dst_sel) == (t0.base, t0.format, t0.ty, t0.dst_sel) => {
+                        entries.push(Some(t));
+                        true
+                    }
+                    _ => false,
+                });
+                static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+                let mut seen = SEEN.lock();
+                if !seen.contains(&addr) {
+                    seen.push(addr);
+                    let levels: Vec<u32> = entries.iter().flatten().map(|t: &Tsharp| t.base_level).collect();
+                    crate::info!("shaders: {addr:#x} writes image table {i}: {:#x} {}x{} format {}, levels {levels:?} of {named} entries named", t0.base, t0.width, t0.height, t0.format);
+                }
+                drop(seen);
+                spec.resources.push(ResSpec::Image { dim, class: num_class(t0.format), depth: false, order: super::images::shader_order(t0.format, t0.dst_sel) });
+                resources.push(Resolved::ImageTable(entries));
+                picks.push((i, at));
+            }
             ResKind::ImageTable => {
                 // Entries of 32 bytes (T#s) from the table's base: a V#'s
                 // range, or from a pointer (a T#-sized s_load at a run-time

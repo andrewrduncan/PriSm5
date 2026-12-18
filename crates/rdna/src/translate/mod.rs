@@ -1048,6 +1048,9 @@ pub enum BindingKind {
     StorageImageMips(usize),
     /// IMAGE_TABLE_LEN sampled images: the entries of an image table.
     ImageArray(usize),
+    /// IMAGE_TABLE_LEN storage images: the entries of an image table that is written, those its
+    /// list of records names (levels of one image; `table_listed`).
+    StorageImageArray(usize),
     /// A sampler resource's S# for its instructions without depth comparison.
     Sampler(usize),
     /// The same S# with depth comparison enabled, for its depth-compare
@@ -1261,7 +1264,7 @@ impl Binding {
     /// Plan resource index of a resource binding.
     pub fn kind_resource(&self) -> Option<usize> {
         match self.kind {
-            BindingKind::Buffer(i) | BindingKind::Address(i) | BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::CubeFaces(i) | BindingKind::StorageImage(i) | BindingKind::StorageImageMips(i) | BindingKind::ImageArray(i) | BindingKind::Sampler(i) | BindingKind::CompareSampler(i) => Some(i),
+            BindingKind::Buffer(i) | BindingKind::Address(i) | BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::CubeFaces(i) | BindingKind::StorageImage(i) | BindingKind::StorageImageMips(i) | BindingKind::ImageArray(i) | BindingKind::StorageImageArray(i) | BindingKind::Sampler(i) | BindingKind::CompareSampler(i) => Some(i),
             _ => None,
         }
     }
@@ -4577,8 +4580,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 tr.sampler_res.insert(i);
             }
             (ResKind::ImageTable, Some(ResSpec::Image { dim, class, .. })) => {
-                if r.written {
-                    return Err(format!("image table {i} is written (storage tables unsupported)"));
+                // (Written, its entries are storage images: those records name, so that an index
+                // that is none of theirs is known and writes nothing.)
+                let storage = r.written;
+                if storage && (pick_info_offset(&tr.plan, i).is_none() || atomic_res.contains(&i)) {
+                    return Err(format!("image table {i} is written (storage tables without a list of entries, or with atomics, unsupported)"));
                 }
                 let (dim, class) = (*dim, *class);
                 let sampled_ty = match class {
@@ -4595,15 +4601,15 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 };
                 tr.b.extension("SPV_EXT_descriptor_indexing");
                 tr.b.capability(Capability::ShaderNonUniform);
-                tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
-                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
+                tr.b.capability(if storage { Capability::StorageImageArrayNonUniformIndexing } else { Capability::SampledImageArrayNonUniformIndexing });
+                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
                 let n = tr.u(IMAGE_TABLE_LEN);
                 let arr = tr.b.type_array(img_ty, n);
                 let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
                 let v = tr.global_var(pt, StorageClass::UniformConstant);
-                let bnd = tr.alloc_binding(BindingKind::ImageArray(i));
+                let bnd = tr.alloc_binding(if storage { BindingKind::StorageImageArray(i) } else { BindingKind::ImageArray(i) });
                 tr.decorate_binding(v, bnd);
-                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false });
+                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage, depth: false, mips: false });
                 tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
             }
             (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
@@ -9052,6 +9058,41 @@ pub(crate) mod tests {
         assert!(plan.errors.is_empty() && plan.resources.iter().any(|r| r.runtime && r.written), "{:?}", plan.resources);
         spec.resources.resize(plan.resources.len(), ResSpec::Buffer { format: 0, dst_sel: 0 });
         assert!(translate(&code, &plan, &spec).unwrap().warnings.is_empty());
+    }
+
+    /// An image table that is written: storage images, those a list of records names, each store
+    /// made only where its offset is one of the list's.
+    #[test]
+    fn written_tables_store_to_listed_entries_only() {
+        // buffer_load_dword v8, v14, s[0:3], 0 offset:8 idxen; v_readfirstlane_b32 s12, v8; s_lshl_b32 s12, s12, 5;
+        // s_buffer_load_dwordx8 s[20:27], s[4:7], s12; image_load (or image_store) v30, [v38], s[20:27]; s_endpgm
+        let module = |image: u32| {
+            let words = [0xe030_2008, 0x8000_080e, 0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, image, 0x0005_1e26, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::ImageTable => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 },
+                    _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                })
+                .collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let stored = out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImageArray(_)));
+            let sampled = out.bindings.iter().any(|b| matches!(b.kind, BindingKind::ImageArray(_)));
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let count = |op| m.all_inst_iter().filter(|i| i.class.opcode == op).count();
+            (stored, sampled, count(spirv::Op::ImageWrite), count(spirv::Op::IEqual))
+        };
+        let (load, store) = (module(0xf000_0708), module(0xf020_0708));
+        assert_eq!((load.0, load.1, load.2), (false, true, 0));
+        assert_eq!((store.0, store.1, store.2), (true, false, 1));
+        assert!(store.3 > load.3, "the store's offset is compared with the list: {load:?} {store:?}");
     }
 
     /// `RDNA_TRY_DIR=<dir>` (development): every compute program `*.bin` there analysed with
