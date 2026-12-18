@@ -1620,6 +1620,11 @@ fn memo_line() -> String {
     format!("    forwarding memo of the shader-input readers (`DS_FAST_READ=2`): {n} answers checked against the full path, {d} differing\n")
 }
 
+/// Held by the tests that add entries: one that looks at the entries' span while another changes it
+/// may miss its own (harmless outside tests: its reads are waited for, `uncovered`).
+#[cfg(test)]
+static TEST_TURN: Mutex<()> = Mutex::new(());
+
 #[test]
 fn small_aligned_cp_writes_are_forwarded() {
     assert!(takes_cp(0x1000, 0xe0), "a build's structure");
@@ -1632,6 +1637,7 @@ fn small_aligned_cp_writes_are_forwarded() {
 fn a_forwarded_cp_write_covers_its_readers_until_written_again() {
     let to = vec![0u32; 4];
     let dst = to.as_ptr() as u64;
+    let _turn = TEST_TURN.lock();
     enable_here();
     let id = add_cp(dst, vec![7, 8, 9, 10], "test");
     let left = uncovered(&[(dst, 16)]);
@@ -1662,6 +1668,7 @@ fn a_structure_outlives_a_larger_buffer_once_its_program_is_known() {
 fn a_structure_spared_by_a_write_still_covers_its_readers() {
     let to = vec![0u32; 4];
     let dst = to.as_ptr() as u64;
+    let _turn = TEST_TURN.lock();
     enable_here();
     let id = add_cp(dst, vec![1, 2, 3, 4], "test");
     written_but(dst - 64, 4096, &[id]);
