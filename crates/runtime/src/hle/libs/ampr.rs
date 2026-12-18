@@ -50,8 +50,14 @@ const REC_SCATTER: u64 = 0x0C;
 const REC_GS: u64 = 0x10;
 const REC_GS_EXT: u64 = 0x14;
 const REC_RESET_GS: u64 = 0x04;
-const REC_KEVENT: u64 = 0x20;
-const REC_FIXED: u64 = 0x20;
+/// Write-address, write-counter and wait records, packed into 16 bytes: titles size their
+/// command buffers for the SDK's records without asking (GTA 6 filled a 0x18100-byte buffer
+/// to 0x180f8 with 0x20-byte records, then asserted on the refused one). The first word:
+/// opcode (byte 0), counter index or completion flag (byte 1), compare (3 bits from bit 16),
+/// the 8-aligned address >> 3 (45 bits from bit 19); the second, the value.
+const REC_FIXED: u64 = 0x10;
+/// Event-queue records: opcode (byte 0), event id (bytes 4..8), queue (8..16), data (16..24).
+const REC_KEVENT: u64 = 0x18;
 const REC_MAP_BEGIN: u64 = 0x0C;
 const REC_MAP_DIRECT_BEGIN: u64 = 0x10;
 const REC_MAP_END: u64 = 0x04;
@@ -619,16 +625,14 @@ fn execute(s: &Submission) -> (i32, u32) {
                 }
                 op::MAP_END => Ok(REC_MAP_END),
                 op::WRITE_ADDR | op::WRITE_ADDR_TIME | op::WRITE_ADDR_COUNTER | op::WRITE_ADDR_COUNTER_PAIR => {
-                    let rec = take(REC_FIXED)?;
-                    let a = u64::from_le_bytes(rec[8..16].try_into().unwrap());
-                    let v = u64::from_le_bytes(rec[16..24].try_into().unwrap());
+                    let (b1, _, a, v) = fixed_fields(take(REC_FIXED)?);
                     let value = match opc {
                         op::WRITE_ADDR => v,
                         op::WRITE_ADDR_TIME => unsafe { core::arch::x86_64::_rdtsc() },
-                        op::WRITE_ADDR_COUNTER => COUNTERS[rec[1] as usize].load(Ordering::Acquire) as u64,
+                        op::WRITE_ADDR_COUNTER => COUNTERS[b1 as usize].load(Ordering::Acquire) as u64,
                         _ => {
-                            let lo = COUNTERS[rec[1] as usize].load(Ordering::Acquire) as u64;
-                            let hi = COUNTERS[rec[1].wrapping_add(1) as usize].load(Ordering::Acquire) as u64;
+                            let lo = COUNTERS[b1 as usize].load(Ordering::Acquire) as u64;
+                            let hi = COUNTERS[b1.wrapping_add(1) as usize].load(Ordering::Acquire) as u64;
                             lo | (hi << 32)
                         }
                     };
@@ -636,22 +640,17 @@ fn execute(s: &Submission) -> (i32, u32) {
                     Ok(REC_FIXED)
                 }
                 op::WRITE_COUNTER => {
-                    let rec = take(REC_FIXED)?;
-                    let idx = rec[1] as usize;
-                    let v = u64::from_le_bytes(rec[16..24].try_into().unwrap()) as u32;
-                    COUNTERS[idx].store(v, Ordering::Release);
+                    let (idx, _, _, v) = fixed_fields(take(REC_FIXED)?);
+                    COUNTERS[idx as usize].store(v as u32, Ordering::Release);
                     Ok(REC_FIXED)
                 }
                 op::WAIT_ADDR | op::WAIT_COUNTER => {
-                    let rec = take(REC_FIXED)?;
-                    let cmp = rec[2];
-                    let a = u64::from_le_bytes(rec[8..16].try_into().unwrap());
-                    let v = u64::from_le_bytes(rec[16..24].try_into().unwrap());
+                    let (idx, cmp, a, v) = fixed_fields(take(REC_FIXED)?);
                     let mut spins = 0u64;
                     let start = std::time::Instant::now();
                     let mut warned = false;
                     loop {
-                        let cur = if opc == op::WAIT_ADDR { unsafe { rd64(a) } } else { COUNTERS[rec[1] as usize].load(Ordering::Acquire) as u64 };
+                        let cur = if opc == op::WAIT_ADDR { unsafe { rd64(a) } } else { COUNTERS[idx as usize].load(Ordering::Acquire) as u64 };
                         let bits = if opc == op::WAIT_ADDR { 64 } else { 32 };
                         if compare(cur, v, cmp, bits) {
                             break;
@@ -671,9 +670,9 @@ fn execute(s: &Submission) -> (i32, u32) {
                 }
                 op::KEVENT => {
                     let rec = take(REC_KEVENT)?;
+                    let id = i32::from_le_bytes(rec[4..8].try_into().unwrap());
                     let eq = u64::from_le_bytes(rec[8..16].try_into().unwrap());
-                    let id = i32::from_le_bytes(rec[16..20].try_into().unwrap());
-                    let data = u64::from_le_bytes(rec[24..32].try_into().unwrap());
+                    let data = u64::from_le_bytes(rec[16..24].try_into().unwrap());
                     match unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
                         Some(q) => {
                             use crate::hle::kernel::equeue::{EVFILT_AMPR, EVFILT_USER};
@@ -719,16 +718,28 @@ fn wait_done(id: u32) -> Result<(i32, u32), i32> {
 // ---------------------------------------------------------------------------
 // Record builders
 
-fn fixed(cb: u64, opc: u8, b1: u8, b2: u8, b3: u8, addr: u64, value: u64, extra: u64) -> i32 {
+/// A `REC_FIXED` record: `b1` a counter index or completion flag, `cmp` a compare (0..=6),
+/// `addr` 8-aligned below 2^48 (or 0).
+fn fixed_rec(opc: u8, b1: u8, cmp: u8, addr: u64, value: u64) -> [u8; REC_FIXED as usize] {
+    let w0 = opc as u64 | (b1 as u64) << 8 | ((cmp & 7) as u64) << 16 | (addr >> 3) << 19;
     let mut rec = [0u8; REC_FIXED as usize];
-    rec[0] = opc;
-    rec[1] = b1;
-    rec[2] = b2;
-    rec[3] = b3;
-    rec[8..16].copy_from_slice(&addr.to_le_bytes());
-    rec[16..24].copy_from_slice(&value.to_le_bytes());
-    rec[24..32].copy_from_slice(&extra.to_le_bytes());
-    append(cb, &rec)
+    rec[..8].copy_from_slice(&w0.to_le_bytes());
+    rec[8..].copy_from_slice(&value.to_le_bytes());
+    rec
+}
+
+/// A `REC_FIXED` record's (b1, compare, address, value).
+fn fixed_fields(rec: &[u8]) -> (u8, u8, u64, u64) {
+    let w0 = u64::from_le_bytes(rec[..8].try_into().unwrap());
+    ((w0 >> 8) as u8, (w0 >> 16) as u8 & 7, (w0 >> 19) << 3, u64::from_le_bytes(rec[8..16].try_into().unwrap()))
+}
+
+/// Appends a `REC_FIXED` record (`_flags`: the caller's other argument, logged, not kept).
+fn fixed(cb: u64, opc: u8, b1: u8, cmp: u8, _flags: u8, addr: u64, value: u64) -> i32 {
+    if addr % 8 != 0 || addr >> 48 != 0 {
+        return sce(EINVAL);
+    }
+    append(cb, &fixed_rec(opc, b1, cmp, addr, value))
 }
 
 // Read records reserve one flag bit after the opcode, not an entire byte. With
@@ -1121,6 +1132,16 @@ fn amm_decode(rec: &[u8]) -> (u8, i32, i32, u64, u64, u64) {
 mod amm_record_tests {
     use super::*;
 
+    /// Fixed records keep their fields in 16 bytes (the highest address APR accepts included).
+    #[test]
+    fn fixed_records_round_trip() {
+        let addr = MAX_ADDRESS - 8;
+        let rec = fixed_rec(op::WAIT_COUNTER, 254, 6, addr, u64::MAX - 1);
+        assert_eq!(rec.len() as u64, REC_FIXED);
+        assert_eq!(rec[0], op::WAIT_COUNTER);
+        assert_eq!(fixed_fields(&rec), (254, 6, addr, u64::MAX - 1));
+    }
+
     /// A PRT backing takes 0x10 bytes (4,096 in a 64 KiB buffer) and keeps its fields; a record
     /// with a second address 0x18.
     #[test]
@@ -1400,45 +1421,45 @@ sysv! {
 
     fn sceAmprCommandBufferWriteAddress_04_00(cb: u64, addr: u64, value: u64, on_completion: u32) -> i32 {
         if addr == 0 || addr % 8 != 0 { return sce(EINVAL); }
-        fixed(cb, op::WRITE_ADDR, on_completion as u8, 0, 0, addr, value, 0)
+        fixed(cb, op::WRITE_ADDR, on_completion as u8, 0, 0, addr, value)
     }
     fn sceAmprCommandBufferWriteAddressFromTimeCounter_04_00(cb: u64, addr: u64, on_completion: u32) -> i32 {
         if addr == 0 || addr % 8 != 0 { return sce(EINVAL); }
         once_log("WriteAddressFromTimeCounter", format!("addr {addr:#x} flag {on_completion} (writes the host TSC; unconfirmed time base)"));
-        fixed(cb, op::WRITE_ADDR_TIME, 0, 0, 0, addr, 0, 0)
+        fixed(cb, op::WRITE_ADDR_TIME, 0, 0, 0, addr, 0)
     }
     fn sceAmprCommandBufferWriteAddressFromCounter_04_00(cb: u64, addr: u64, index: u32, on_completion: u32) -> i32 {
         if addr == 0 || addr % 8 != 0 || index > 255 { return sce(EINVAL); }
         once_log("WriteAddressFromCounter", format!("addr {addr:#x} counter {index} flag {on_completion} (unconfirmed)"));
-        fixed(cb, op::WRITE_ADDR_COUNTER, index as u8, 0, 0, addr, 0, 0)
+        fixed(cb, op::WRITE_ADDR_COUNTER, index as u8, 0, 0, addr, 0)
     }
     fn sceAmprCommandBufferWriteAddressFromCounterPair_04_00(cb: u64, addr: u64, index: u32, on_completion: u32) -> i32 {
         if addr == 0 || addr % 8 != 0 || index > 254 { return sce(EINVAL); }
         once_log("WriteAddressFromCounterPair", format!("addr {addr:#x} counter {index} flag {on_completion} (unconfirmed)"));
-        fixed(cb, op::WRITE_ADDR_COUNTER_PAIR, index as u8, 0, 0, addr, 0, 0)
+        fixed(cb, op::WRITE_ADDR_COUNTER_PAIR, index as u8, 0, 0, addr, 0)
     }
     fn sceAmprCommandBufferWriteCounter_04_00(cb: u64, index: u32, access: u32, value: u64, op_: u32, on_completion: u32) -> i32 {
         if index > 255 { return sce(EINVAL); }
         once_log("WriteCounter", format!("counter {index} access {access} value {value:#x} op {op_} flag {on_completion} (unconfirmed: stores value)"));
-        fixed(cb, op::WRITE_COUNTER, index as u8, access as u8, op_ as u8, 0, value, 0)
+        fixed(cb, op::WRITE_COUNTER, index as u8, access as u8, op_ as u8, 0, value)
     }
     fn sceAmprCommandBufferWaitOnAddress_04_00(cb: u64, addr: u64, value: u64, cmp: u32, flags: u32) -> i32 {
         if addr == 0 || addr % 8 != 0 || cmp > 6 { return sce(EINVAL); }
         once_log("WaitOnAddress", format!("addr {addr:#x} value {value:#x} cmp {cmp} flags {flags} (unconfirmed compare encoding)"));
-        fixed(cb, op::WAIT_ADDR, 0, cmp as u8, flags as u8, addr, value, 0)
+        fixed(cb, op::WAIT_ADDR, 0, cmp as u8, flags as u8, addr, value)
     }
     fn sceAmprCommandBufferWaitOnCounter_04_00(cb: u64, index: u32, access: u32, value: u64, cmp: u32, a5: u32, a6: u32, a7: u32) -> i32 {
         if index > 255 || cmp > 6 { return sce(EINVAL); }
         once_log("WaitOnCounter", format!("counter {index} access {access} value {value:#x} cmp {cmp} args {a5} {a6} {a7} (unconfirmed)"));
-        fixed(cb, op::WAIT_COUNTER, index as u8, cmp as u8, access as u8, 0, value, 0)
+        fixed(cb, op::WAIT_COUNTER, index as u8, cmp as u8, access as u8, 0, value)
     }
     fn sceAmprCommandBufferWriteKernelEventQueue_04_00(cb: u64, eq: u64, id: u64, data: u64, a4: u64, a5: u64) -> i32 {
         once_log("WriteKernelEventQueue", format!("eq {eq:#x} id {id:#x} data {data:#x} args {a4:#x} {a5:#x} (triggers EVFILT_USER id)"));
         let mut rec = [0u8; REC_KEVENT as usize];
         rec[0] = op::KEVENT;
+        rec[4..8].copy_from_slice(&(id as i32).to_le_bytes());
         rec[8..16].copy_from_slice(&eq.to_le_bytes());
-        rec[16..20].copy_from_slice(&(id as i32).to_le_bytes());
-        rec[24..32].copy_from_slice(&data.to_le_bytes());
+        rec[16..24].copy_from_slice(&data.to_le_bytes());
         append(cb, &rec)
     }
 
@@ -1790,11 +1811,7 @@ mod io_tests {
             let destination = p as u64 + 31;
             let mut marker = 0u64;
             let mut records = read_rec(id, destination, bytes.len() as u64, 0);
-            let mut end = [0u8; REC_FIXED as usize];
-            end[0] = op::WRITE_ADDR;
-            end[8..16].copy_from_slice(&(&mut marker as *mut u64 as u64).to_le_bytes());
-            end[16..24].copy_from_slice(&1u64.to_le_bytes());
-            records.extend_from_slice(&end);
+            records.extend_from_slice(&fixed_rec(op::WRITE_ADDR, 0, 0, &mut marker as *mut u64 as u64, 1));
             let submission = Submission { id: 1, cb: 0, records, result: 0 };
             assert_eq!(execute(&submission), (0, 0));
             assert_eq!(marker, 1);
