@@ -7,8 +7,9 @@
 //!
 //! The kernel driver lets a process ask for a steady power state with a context of its own
 //! (AMDGPU_CTX_OP_SET_STABLE_PSTATE, what profilers use). It needs no rights, changes no system
-//! setting, and ends with the context: at exit, also after a crash. One context of a card at a time:
-//! another program's (EBUSY) leaves this one without.
+//! setting file, and ends with the context: at exit, also after a crash. The driver then goes back to
+//! `auto`, so a card whose level somebody set (`power_dpm_force_performance_level`: LACT, CoreCtrl)
+//! is left alone. One context of a card at a time: another program's (EBUSY) leaves this one without.
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,18 +35,25 @@ fn call(fd: &OwnedFd, mut args: CtxArgs) -> std::io::Result<CtxArgs> {
     }
 }
 
-/// The render node of the amdgpu card with the device id the renderer uses.
-fn node(device_id: u32) -> Option<std::path::PathBuf> {
+/// The render node of the amdgpu card with the device id the renderer uses, and the level its
+/// clocks are at now (empty: not known).
+fn node(device_id: u32) -> Option<(std::path::PathBuf, String)> {
     let read = |p: std::path::PathBuf| u32::from_str_radix(std::fs::read_to_string(p).ok()?.trim().trim_start_matches("0x"), 16).ok();
     std::fs::read_dir("/sys/class/drm").ok()?.flatten().find_map(|e| {
         let name = e.file_name().into_string().ok().filter(|n| n.starts_with("renderD"))?;
         let dev = e.path().join("device");
-        (read(dev.join("vendor")) == Some(0x1002) && read(dev.join("device")) == Some(device_id)).then(|| std::path::Path::new("/dev/dri").join(name))
+        (read(dev.join("vendor")) == Some(0x1002) && read(dev.join("device")) == Some(device_id)).then(|| {
+            let level = std::fs::read_to_string(dev.join("power_dpm_force_performance_level")).unwrap_or_default();
+            (std::path::Path::new("/dev/dri").join(name), level.trim().to_string())
+        })
     })
 }
 
 fn ask(device_id: u32, state: u32) -> Result<OwnedFd, String> {
-    let path = node(device_id).ok_or("no amdgpu render node of this card")?;
+    let (path, level) = node(device_id).ok_or("no amdgpu render node of this card")?;
+    if level != "auto" {
+        return Err(format!("left alone, its performance level is `{level}`"));
+    }
     let fd: OwnedFd = std::fs::File::options().read(true).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?.into();
     let ctx = call(&fd, [OP_ALLOC, 0, 0, 0]).map_err(|e| format!("no context: {e}"))?[0];
     call(&fd, [OP_SET_STABLE_PSTATE, state, ctx, 0]).map_err(|e| format!("refused: {e}"))?;

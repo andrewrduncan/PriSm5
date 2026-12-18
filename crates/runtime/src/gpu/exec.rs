@@ -21343,14 +21343,15 @@ impl Exec {
         *e = (e.0 + 1, hit, (w.0, w.1));
     }
 
-    /// `overlaps_pending` without pruning (a shared borrow).
     /// How far the program of `p` writes its buffer `i`, bound with `size` bytes: for one whose
     /// length the GPU reads (`Resource::open`, bound with `shaders::open_bytes`), that length, when
     /// the words it is made of are final now, with no GPU work still writing them. GTA VI builds
     /// its ray tracing trees in pools where each job's constants lie behind the last one's output:
-    /// with 4 MiB written by each job, preparing the next waited for it, ~15 times a frame.
+    /// with 4 MiB written by each job, preparing the next waited for it, ~15 times a frame. Not in
+    /// work recorded ahead (held, or a chunk of a parallel run): what comes before it and writes the
+    /// length may not be known here yet.
     fn open_written(&self, p: &Prepared, plan: &rdna::analysis::Plan, i: usize, res: &Resolved, size: u64) -> u64 {
-        if !plan.resources[i].open || !super::tune::open_lengths() {
+        if !plan.resources[i].open || self.held || self.deferred || !super::tune::open_lengths() {
             return size;
         }
         let Resolved::Buffer(v) = res else { return size };
@@ -21370,6 +21371,7 @@ impl Exec {
         ((records as u64 + 1) * (v.stride as u64).max(1)).next_multiple_of(4).min(size)
     }
 
+    /// `overlaps_pending` without pruning (a shared borrow).
     fn overlaps_pending_ro(&self, reads: &[(u64, u64)]) -> bool {
         self.pending.overlaps_any(reads) || self.inflight.latest(reads, done_seq()).is_some() || self.closed_overlap(reads)
     }
