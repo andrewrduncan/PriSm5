@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 208] = [
+    static ALL: [Tunable; 210] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -255,6 +255,8 @@ pub mod tune {
         Tunable { name: "picks_span", env: "DS_PICKS_SPAN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_views", env: "DS_TABLE_VIEWS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "open_lengths", env: "DS_OPEN_LENGTHS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "still_reads", env: "DS_STILL_READS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -381,6 +383,18 @@ pub mod tune {
     /// also where the offsets come from more records than are looked at.
     pub fn learn_tables() -> u64 {
         get(207)
+    }
+
+    /// A buffer whose length its program reads itself counts as written up to that length, where
+    /// no GPU work still writes it (`Exec::open_written`); 0: up to all that is bound.
+    pub fn open_lengths() -> bool {
+        get(208) != 0
+    }
+
+    /// Programs whose waits for GPU writes never changed a word they read do without (`still`).
+    #[inline]
+    pub fn still_reads() -> bool {
+        get(209) != 0
     }
 
     /// Label promises (`Cp::wait`).
@@ -2463,6 +2477,7 @@ pub mod images;
 pub mod png;
 pub mod track;
 pub mod shaders;
+mod still;
 pub mod swizzle_tables;
 pub mod tiling;
 #[cfg_attr(gpu_metal, path = "hal/metal/upscale.rs")]
@@ -4040,7 +4055,12 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&exec::status());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());
+    s.push_str(&still::line());
     let odd = shaders::ODD_NULLS.load(std::sync::atomic::Ordering::Relaxed);
+    let open = exec::OPEN_WRITTEN.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if open != [0; 2] {
+        s.push_str(&format!("    buffers whose length the GPU reads, written: {} counted up to their length, {} as bound (GPU work still writing the length) (`tune open_lengths`)\n", open[0], open[1]));
+    }
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
     }

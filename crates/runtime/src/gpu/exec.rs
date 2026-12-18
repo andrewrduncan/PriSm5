@@ -9752,6 +9752,9 @@ pub(crate) fn gpu_written_pages(a: u64, n: u64) -> (u64, u64) {
 static CP_WRITES: RangeLog = RangeLog::new(&CP_WRITES_SPAN);
 static CP_WRITES_SPAN: SpanMarks = SpanMarks::new();
 
+/// `Exec::open_written`: lengths known, lengths GPU work was still writing.
+pub static OPEN_WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Ordered async compute (`tune async_compute`; RENDERER.md "Ordered async
 /// compute"): the compute queues' batches (their executors `gpu-acb*`,
 /// parallel workers too) on the compute family's queue run after all
@@ -20826,6 +20829,22 @@ impl Exec {
         super::fe2::c4_reads_known(reads)
     }
 
+    /// `sync_for_stage` of a command of `programs`, left out where they never needed it (`still`).
+    pub(super) fn sync_for_programs(&mut self, programs: [u64; 2], reads: &[(u64, u64)], why: usize) -> bool {
+        if super::tune::still_reads()
+            && !self.deferred
+            && self.run_writes.is_empty()
+            && self.held_run_writes.is_none()
+            && super::still::trusted(programs)
+            && self.would_wait(reads)
+            && !super::homes::any_stale(reads)
+            && super::still::skip(programs)
+        {
+            return false;
+        }
+        self.sync_for_stage(reads, why)
+    }
+
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         if self.deferred && !self.held {
             self.chunk_reads.extend_from_slice(reads);
@@ -21325,6 +21344,32 @@ impl Exec {
     }
 
     /// `overlaps_pending` without pruning (a shared borrow).
+    /// How far the program of `p` writes its buffer `i`, bound with `size` bytes: for one whose
+    /// length the GPU reads (`Resource::open`, bound with `shaders::open_bytes`), that length, when
+    /// the words it is made of are final now, with no GPU work still writing them. GTA VI builds
+    /// its ray tracing trees in pools where each job's constants lie behind the last one's output:
+    /// with 4 MiB written by each job, preparing the next waited for it, ~15 times a frame.
+    fn open_written(&self, p: &Prepared, plan: &rdna::analysis::Plan, i: usize, res: &Resolved, size: u64) -> u64 {
+        if !plan.resources[i].open || !super::tune::open_lengths() {
+            return size;
+        }
+        let Resolved::Buffer(v) = res else { return size };
+        /// Word 1 of a V#: CACHE_SWIZZLE and SWIZZLE_ENABLE.
+        const SWIZZLE: u32 = 3 << 30;
+        if v.add_tid || v.raw[1] & SWIZZLE != 0 || !self.run_writes.is_empty() || self.held_run_writes.is_some() {
+            return size;
+        }
+        let Some((records, reads)) = super::shaders::open_length(p, plan, i) else { return size };
+        let done = done_seq();
+        if self.overlaps_pending_ro(&reads) || INFLIGHT.latest(&reads).is_some_and(|s| s > done) || CP_WRITES.latest(&reads).is_some_and(|s| s > done) {
+            OPEN_WRITTEN[1].fetch_add(1, Ordering::Relaxed);
+            return size;
+        }
+        OPEN_WRITTEN[0].fetch_add(1, Ordering::Relaxed);
+        // (A record more: an offset may reach past the last one's end.)
+        ((records as u64 + 1) * (v.stride as u64).max(1)).next_multiple_of(4).min(size)
+    }
+
     fn overlaps_pending_ro(&self, reads: &[(u64, u64)]) -> bool {
         self.pending.overlaps_any(reads) || self.inflight.latest(reads, done_seq()).is_some() || self.closed_overlap(reads)
     }
@@ -23621,6 +23666,7 @@ impl Exec {
                             if found.tr.plan.resources[i].written {
                                 trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
                                 let (base, size) = stored_range(&found.tr.plan, i, res_i, base, size);
+                                let size = self.open_written(p, &found.tr.plan, i, res_i, size);
                                 bound.writes.push((base, size));
                                 if write_journal_on() {
                                     let marks = facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks), |f| f.marks);
@@ -23681,6 +23727,7 @@ impl Exec {
                                     if found.tr.plan.resources[i].written {
                                         trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
                                         let (base, size) = stored_range(&found.tr.plan, i, res_i, base, size);
+                                let size = self.open_written(p, &found.tr.plan, i, res_i, size);
                                         bound.writes.push((base, size));
                                         if write_journal_on() {
                                             journal_write(base, size, &self.name, p.addr, i as u32, "host", false);
@@ -25451,7 +25498,7 @@ impl Exec {
         self.sync_readers = [p.addr, 0];
         // (Again after a new preparation: pointers it found changed lead to other reads.)
         for _ in 0..SYNC_ROUNDS {
-            if self.sync_for_stage(&p.reads, SYNC_CS_READS) {
+            if self.sync_for_programs([p.addr, 0], &p.reads, SYNC_CS_READS) {
                 if self.stopped {
                     return Err(STOPPED.into());
                 }
@@ -25461,7 +25508,9 @@ impl Exec {
                 if let Some(c) = self.waited_on.take() {
                     shaders::note_data_wait(&p, c);
                 }
-                READ_WAIT_WORDS[if shaders::words_unchanged(&p) { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+                let same = shaders::words_unchanged(&p);
+                super::still::note([p.addr, 0], same);
+                READ_WAIT_WORDS[if same { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
             } else if !read_early(read_from, &p) {
                 break;
             }

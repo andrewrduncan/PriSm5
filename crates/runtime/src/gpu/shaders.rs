@@ -4433,6 +4433,18 @@ pub fn gpu_chain_ranges(code_base: u64, plan: &Plan, spec: &Spec, user: &[u32], 
     Ok(())
 }
 
+/// The records of buffer `i`, whose length the program of `p` reads itself (`Plan::lengths`), by the
+/// words there now, and where those lie.
+pub(crate) fn open_length(p: &Prepared, plan: &Plan, i: usize) -> Option<(u32, Vec<(u64, u64)>)> {
+    let lengths = plan.lengths.get(i).filter(|l| !l.is_empty())?;
+    let mut rd = Reader::new(p.addr);
+    let mut most = 0;
+    for l in lengths {
+        most = most.max(rd.eval(l, &p.user)?);
+    }
+    Some((most, rd.reads))
+}
+
 pub fn read_sources(p: &Prepared) -> Vec<(String, u64, u64)> {
     let mut rd = Reader::new(p.addr);
     let mut v = Vec::new();
@@ -6127,6 +6139,37 @@ struct PlanRec {
     last_tr: Option<Arc<Local<Translated>>>,
     /// The stage template number `last_tr`'s spec came from (0: unknown).
     last_tmpl: u64,
+    /// `image_facts` by resource, as they were asked for.
+    images: Vec<Option<ImageFacts>>,
+}
+
+/// What a plan alone says of an image or image table: worked out once and kept in its record, as
+/// GTA VI's materials ask for each of theirs at each draw.
+#[derive(Clone, Copy)]
+struct ImageFacts {
+    /// `table_keyed`.
+    keyed: Option<ImageDim>,
+    sampled: bool,
+    /// `table_dim`.
+    dim: ImageDim,
+    /// Another resource reads the same table in another dimension.
+    mixed: bool,
+}
+
+fn image_facts(rec: Option<&mut PlanRec>, plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageFacts {
+    if let Some(f) = rec.as_ref().and_then(|x| x.images.get(r).copied().flatten()) {
+        return f;
+    }
+    let (keyed, sampled) = table_keyed(plan_key, insts, plan, r);
+    let res = &plan.resources[r];
+    let mixed = res.kind == ResKind::ImageTable
+        && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable && x.table == res.table && x.dwords == res.dwords && x.layout == res.layout && x.dim != res.dim);
+    let f = ImageFacts { keyed, sampled, dim: table_dim_kept(plan_key, insts, plan, r), mixed };
+    if let Some(x) = rec {
+        x.images.resize(plan.resources.len(), None);
+        x.images[r] = Some(f);
+    }
+    f
 }
 
 const PLAN_REC_SLOTS: usize = 2048;
@@ -6452,7 +6495,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
                 if !res.written && (null || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
-                    spec.resources.push(ResSpec::Image { dim: table_dim_kept(plan_key, &insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    spec.resources.push(ResSpec::Image { dim: image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
                 }
@@ -6466,7 +6509,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         crate::info!("shaders: {:?} shader {addr:#x} writes image resource {i} through a null T# (type {}): bound as a null storage view, its stores dropped", spec.stage, t.ty);
                     }
                     t = Tsharp::decode(&[0; 8]);
-                    spec.resources.push(ResSpec::Image { dim: table_dim_kept(plan_key, &insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    spec.resources.push(ResSpec::Image { dim: image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
                 }
@@ -6474,8 +6517,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // (Every image, where `d2_resources` knows the first 64.)
                 let mut by_inst = None;
                 if !res.written && odd_null() {
-                    let inst = table_dim_kept(plan_key, &insts, &plan, i);
-                    let (keyed, _) = table_keyed(plan_key, &insts, &plan, i);
+                    let ImageFacts { keyed, dim: inst, .. } = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
                     let shape = match keyed {
                         Some(_) => matches!(dim, ImageDim::D2 | ImageDim::D2Array),
                         None => !no_texture_of(inst, dim),
@@ -6632,11 +6674,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let mut null = true;
                 // (Keyed by its instructions where they address it only as 2D or only as a 2D
                 // array, `table_keyed`: 2D textures and 2D arrays both serve, in the keyed view.)
-                let (keyed, sampled) = table_keyed(plan_key, &insts, &plan, i);
+                let ImageFacts { keyed, sampled, dim: inst, mixed } = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
                 let want_class = sampled.then_some(rdna::translate::NumClass::Float);
-                // A table read in several dimensions (lights' projected textures, cubes and 2D
-                // ones): this resource's instructions take theirs, the others' stay null here.
-                let mixed = plan.resources.iter().any(|x| x.kind == ResKind::ImageTable && x.table == res.table && x.dwords == res.dwords && x.layout == res.layout && x.dim != res.dim);
+                // `mixed`: a table read in several dimensions (lights' projected textures, cubes and
+                // 2D ones): this resource's instructions take theirs, the others' stay null here.
                 let of_kind = |d: ImageDim| match res.dim {
                     3 => matches!(d, ImageDim::Cube | ImageDim::CubeArray),
                     2 => matches!(d, ImageDim::D3 | ImageDim::D3OrD2),
@@ -6658,7 +6699,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let dim = ImageDim::from_type(t.ty, t.depth);
                     let fits = match keyed {
                         Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
-                        None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(table_dim_kept(plan_key, &insts, &plan, i), d))),
+                        None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
                     };
                     let class_fits = match (want_class, first) {
                         (Some(c), _) => num_class(t.format) == c,
@@ -6689,7 +6730,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     (None, Some((dim, format))) => (dim, num_class(format)),
                     // Nothing but null T#s, which read 0 (records without a texture, such as
                     // lights that project none): the dimension is the instructions'.
-                    (None, None) if null || mixed || picked.is_some() => (table_dim_kept(plan_key, &insts, &plan, i), rdna::translate::NumClass::Float),
+                    (None, None) if null || mixed || picked.is_some() => (inst, rdna::translate::NumClass::Float),
                     (_, None) => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
                 };
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });

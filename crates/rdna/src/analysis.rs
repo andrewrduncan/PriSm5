@@ -545,6 +545,10 @@ pub struct Plan {
     /// result put into a record whose other words the program leaves alone. None: anywhere in the
     /// buffer. (For V#s that neither swizzle nor add the thread id.)
     pub store_spans: Vec<Option<(u32, u32)>>,
+    /// Per resource that `open_lengths` left open: the NUM_RECORDS its V#s had before, all of them
+    /// (the longest counts). Their words say how far the program writes, for who can read them
+    /// without waiting. Empty: not known. No entries at all in a plan without such resources.
+    pub lengths: Vec<Vec<Prov>>,
     /// Per entry of `loads`: data only (no dword it reads is a descriptor
     /// dword or a pointer; see `data_only_loads`). Such words may reach the
     /// shader by another route than the CPU reading them (the runtime copies
@@ -984,7 +988,27 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     if p2.errors.len() > plan.errors.len() || thorough && unresolved(&p2) > unresolved(&plan) {
         return with_data(plan);
     }
-    with_data(p2)
+    let mut p2 = with_data(p2);
+    if lengths {
+        p2.lengths = lengths_before(&p2, &plan);
+    }
+    p2
+}
+
+/// `Plan::lengths` of `open` from `closed`, the plan of the same program with its lengths.
+fn lengths_before(open: &Plan, closed: &Plan) -> Vec<Vec<Prov>> {
+    let mut v: Vec<Option<Vec<Prov>>> = open.resources.iter().map(|r| (r.open && r.kind == ResKind::Buffer).then(Vec::new)).collect();
+    for (pc, &(r, _)) in &open.inst_res {
+        let Some(known) = v[r].as_mut() else { continue };
+        let was = closed.inst_res.get(pc).map(|&(c, _)| &closed.resources[c]);
+        match was.filter(|c| c.kind == ResKind::Buffer && !c.open && !c.runtime && c.dwords.len() == 4 && !matches!(c.dwords[2], Prov::Unknown | Prov::Table(..))) {
+            Some(c) if !known.contains(&c.dwords[2]) => known.push(c.dwords[2].clone()),
+            Some(_) => {}
+            // (One not known: none of them says how far.)
+            None => v[r] = None,
+        }
+    }
+    v.into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// `Plan::store_spans`.
@@ -2829,6 +2853,10 @@ mod tests {
         assert!(gpu.loads.is_empty() && gpu.errors.is_empty(), "{:?} {:?}", gpu.loads, gpu.errors);
         let r = gpu.resources.iter().find(|r| r.written).unwrap();
         assert!(r.open && !r.runtime && r.dwords[..2] == [Prov::User(2), Prov::User(3)], "{r:?}");
+        // (What it was stays known, for who can read it.)
+        let at = gpu.resources.iter().position(|r| r.open).unwrap();
+        assert!(matches!(gpu.lengths[at].as_slice(), [Prov::Mem(Ptr::User(0), 0x10)]), "{:?}", gpu.lengths);
+        assert!(cpu.lengths.is_empty());
         // One more than the count (s_add_i32 s10, s10, 1 after the load): the same.
         let words = [0xf400_0280, 0xfa00_0010, 0x810a_810a, 0xbe88_0302, 0xbe89_0303, 0xbe8b_03ff, 0x16204, 0xe070_2000, 0x8002_0001, 0xbf81_0000];
         let code = crate::decode_program(&words).unwrap();
