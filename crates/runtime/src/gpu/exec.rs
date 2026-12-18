@@ -129,8 +129,16 @@ fn hash_skip(a: u64) -> bool {
     k != 0 && (mode < 8 || (mode >> 3) & (1 << (k - 1)) != 0)
 }
 
-/// Programs a title's ceiling switches leave out (none yet).
+/// Programs a title's ceiling switches leave out.
 fn title_skips() -> Vec<u64> {
+    let title = crate::hle::libs::savedata::title_id();
+    // Galactic Racer (`DS_SWR_NO_RT`, on; =0 keeps them): its six programs with BVH
+    // instructions, the ray-traced bounce light. Without them the graphics queue no longer waits
+    // for the compute ring's tracing (~4.4 ms a frame): evo 23.6-25.6 -> 27.9-29.8 fps while
+    // driving. The cost: shaded areas lose their warm bounce light and look darker (LOG.md).
+    if title == "PPSA28416" && std::env::var("DS_SWR_NO_RT").ok().as_deref() != Some("0") {
+        return vec![0x4ff1d5f6923d1232, 0x13b321190784f541, 0x8a4f7368073a11ae, 0xa426730a96abde13, 0xd0a649887a84d7ea, 0x5fe1d66969139e47];
+    }
     Vec::new()
 }
 
