@@ -115,15 +115,18 @@ fn hash_skip(a: u64) -> bool {
     if list.is_empty() || mode == 0 || (mode == 2 && super::capture::flips() % 2 == 0) {
         return false;
     }
-    static BY_ADDR: parking_lot::Mutex<Option<HashMap<u64, bool>>> = parking_lot::Mutex::new(None);
-    *BY_ADDR.lock().get_or_insert_with(HashMap::new).entry(a).or_insert_with(|| {
-        let Some(h) = code_hash(a) else { return false };
-        let hit = list.contains(&h);
-        if hit {
+    // The list entry the program is (+1; 0: none).
+    static BY_ADDR: parking_lot::Mutex<Option<HashMap<u64, usize>>> = parking_lot::Mutex::new(None);
+    let k = *BY_ADDR.lock().get_or_insert_with(HashMap::new).entry(a).or_insert_with(|| {
+        let Some(h) = code_hash(a) else { return 0 };
+        let k = list.iter().position(|&x| x == h).map_or(0, |i| i + 1);
+        if k != 0 {
             crate::info!("gpu: program {a:#x} (hash {h:#x}) not dispatched (DS_SKIP_HASH or a title default)");
         }
-        hit
-    })
+        k
+    });
+    // (Modes 8 and up: a bitmask of the list's entries, `mode >> 3`.)
+    k != 0 && (mode < 8 || (mode >> 3) & (1 << (k - 1)) != 0)
 }
 
 /// Programs a title's ceiling switches leave out (none yet).
