@@ -1029,6 +1029,14 @@ fn crashed_set() -> Option<&'static parking_lot::RwLock<Crashed>> {
                 let mut w = l.split_whitespace();
                 let (Some(k), Some(cid)) = (w.next(), w.next()) else { continue };
                 let suspect = w.next() == Some(SUSPECT_MARK);
+                // `DS_IGNORE_CRASH_SUSPECTS=1` (GTA 6 trick, gta-vo): suspects (in flight when a
+                // session ended) are not held against their pipelines. GTA 6's sessions ended at
+                // its own 30 s watchdog or a device loss for memory while its title's ~2 s
+                // compute compiles ran, which listed them; left out, they compiled again every
+                // launch. Crashes seen in the compile still count.
+                if suspect && ignore_crash_suspects() {
+                    continue;
+                }
                 let mut ch = k.chars();
                 if let (true, Some(kind @ ('g' | 'c')), Ok(key)) = (cid == id, ch.next(), u64::from_str_radix(ch.as_str(), 16)) {
                     // (Each listed line in the log: which pipeline and shaders, for a player's
@@ -1059,6 +1067,11 @@ fn crashed_set() -> Option<&'static parking_lot::RwLock<Crashed>> {
         }
         parking_lot::RwLock::new(s)
     }))
+}
+
+fn ignore_crash_suspects() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_IGNORE_CRASH_SUSPECTS").is_ok_and(|v| v == "1"))
 }
 
 /// `DS_SIM_COMPILER_CRASH=<n>` (a test): pipelines whose key n divides crash in their compile
