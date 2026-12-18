@@ -6654,7 +6654,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let picked = match picked {
                     None if pool || cut && learn && super::tune::learn_tables() > 0 => {
                         let v = Vsharp::decode(&w);
-                        let (k, p) = super::tablelearn::list((plan_key, i as u32), v.base + res.layout.first() as u64, v.extent().saturating_sub(res.layout.first() as u64));
+                        let l = &res.layout;
+                        let entries = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
+                        let at = |k: u64| u32::try_from(l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64).ok();
+                        let (k, p) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, at));
                         number = k;
                         if pool {
                             spec.learn = translate::Learn::Pools;

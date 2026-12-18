@@ -17,13 +17,18 @@ const KEPT: usize = IMAGE_TABLE_LEN as usize - 1;
 /// bound for that long; a note that could not be used is taken away after `AGE`, to come again.
 const AGE: Duration = Duration::from_secs(2);
 const TURN: u32 = 8;
+/// A table of at most this many entries starts with its first ones bound: its indices are often
+/// small, and a pass that runs once has no second chance. Of a larger one (every texture of GTA
+/// VI) the first mean nothing, and binding them costs each draw.
+const SEEDED: u64 = 1024;
 
 struct Table {
     /// Where the entry at offset 0 lies, and the bytes from there to the table's end.
     base: u64,
     room: u64,
-    /// Offsets in rising order, with when each was learned.
-    at: Vec<(u32, Instant)>,
+    /// Offsets in rising order, with when each was learned; none: bound from the start
+    /// (`SEEDED`), which gives way to any learned one, the highest first.
+    at: Vec<(u32, Option<Instant>)>,
     /// Entries given up since `turn`.
     given: u32,
     turn: Instant,
@@ -39,15 +44,17 @@ impl Table {
             if now.duration_since(self.turn) >= AGE {
                 (self.turn, self.given) = (now, 0);
             }
-            let Some((k, e)) = self.at.iter().enumerate().min_by_key(|(_, e)| e.1) else { return false };
-            if self.given >= TURN || now.duration_since(e.1) < AGE {
-                return false;
+            let Some((k, e)) = self.at.iter().enumerate().min_by_key(|(_, e)| (e.1, std::cmp::Reverse(e.0))) else { return false };
+            if let Some(learned) = e.1 {
+                if self.given >= TURN || now.duration_since(learned) < AGE {
+                    return false;
+                }
+                self.given += 1;
             }
-            self.given += 1;
             self.at.remove(k);
         }
         let k = self.at.partition_point(|e| e.0 < off);
-        self.at.insert(k, (off, now));
+        self.at.insert(k, (off, Some(now)));
         true
     }
 }
@@ -73,14 +80,15 @@ pub fn set_notes(p: *mut u32) {
 }
 
 /// The number of table `id` (plan, resource), whose offsets count from `base` and which has
-/// `room` bytes from there, and the offsets of the entries to bind.
-pub fn list(id: (u64, u32), base: u64, room: u64) -> (u32, Vec<u32>) {
+/// `room` bytes from there, and the offsets of the entries to bind. `of`: how many
+/// entries the table has, and the offset of the k-th (none: before offset 0).
+pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Option<u32>)) -> (u32, Vec<u32>) {
     let mut g = TABLES.lock();
     let t = g.get_or_insert_with(Tables::default);
     let n = match t.by.get(&id) {
         Some(&n) => n,
         None => {
-            t.all.push(Table { base, room, at: Vec::new(), given: 0, turn: Instant::now() });
+            t.all.push(Table { base, room, at: seeds(room, of.0, of.1), given: 0, turn: Instant::now() });
             let n = t.all.len() as u32;
             t.by.insert(id, n);
             n
@@ -89,6 +97,14 @@ pub fn list(id: (u64, u32), base: u64, room: u64) -> (u32, Vec<u32>) {
     let e = &mut t.all[n as usize - 1];
     (e.base, e.room) = (base, room);
     (n, e.at.iter().map(|x| x.0).collect())
+}
+
+/// The entries a table of `entries` starts with, the k-th at offset `at(k)`.
+fn seeds(room: u64, entries: u64, at: impl Fn(u64) -> Option<u32>) -> Vec<(u32, Option<Instant>)> {
+    if entries > SEEDED {
+        return Vec::new();
+    }
+    (0..entries).filter_map(at).filter(|&o| o as u64 + 32 <= room).take(KEPT).map(|o| (o, None)).collect()
 }
 
 /// Takes the notes the GPU left (after each completed batch).
@@ -180,6 +196,23 @@ mod tests {
         assert_eq!((took, t.at.len()), (TURN as usize, KEPT));
         // (The first ones learned were the highest.)
         assert!(t.at.iter().all(|e| e.0 < (KEPT as u32 - TURN) * 32 || e.0 >= 9000 * 32));
+    }
+
+    /// A table of moderate size starts with its first entries; they give way to learned ones at
+    /// once, the last first, and not to one another.
+    #[test]
+    fn first_entries_are_bound_from_the_start() {
+        let at = |k: u64| (k > 0).then(|| (k as u32 - 1) * 32);
+        assert!(seeds(1 << 20, SEEDED + 1, at).is_empty());
+        assert_eq!(seeds(100, 200, at).iter().map(|e| e.0).collect::<Vec<_>>(), [0, 32, 64]);
+        let t0 = Instant::now();
+        let mut t = Table { base: 0, room: 200 * 32, at: seeds(200 * 32, 200, at), given: 0, turn: t0 };
+        assert!(t.at.len() == KEPT && t.add(32, t0) && t.at[1].1.is_none());
+        // (More than `TURN` of them, with no wait.)
+        assert!((100..120).all(|k| t.add(k * 32, t0)));
+        assert_eq!(t.at.len(), KEPT);
+        assert!((0..KEPT as u32 - 20).all(|k| t.at[k as usize].0 == k * 32));
+        assert!((100..120).all(|k| t.at.iter().any(|e| e.0 == k * 32)));
     }
 
     /// Every slot lies in the binding.
