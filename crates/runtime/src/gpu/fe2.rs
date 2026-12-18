@@ -6056,7 +6056,9 @@ pub fn census_sample() {
     if k[7] != 0 && LAST_LOST.swap(k[7], Ordering::Relaxed) != k[7] && LOST_LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
         let a = rdna::translate::PT_BASE + (((k[7] - 1) as u64) << rdna::translate::PT_PAGE_SHIFT);
         crate::info!(
-            "fe2: write-back lost page {a:#x} (engine owner {}; its import window last used {}; a listed import over it now: {}; {} pages lost so far)",
+            "fe2: write-back lost page {a:#x} (the title's mapping now: {}; unmapped: {}; engine owner {}; its import window last used {}; a listed import over it now: {}; {} pages lost so far)",
+            crate::mem::MEM.try_lock().map_or("not known (the map busy)".to_string(), |st| st.find(a).map_or("none".to_string(), |v| format!("{:?} prot {:#x}, made at flip {}", v.kind, v.prot, v.born))),
+            crate::mem::unmaps_covering(a).first().cloned().unwrap_or_else(|| "no note".into()),
             crate::engine::owner(a),
             super::exec::window_age(a).map_or("never".to_string(), |n| format!("{n} flips ago")),
             super::exec::listed_over(a).map_or("not known (the list busy)".to_string(), |b| b.to_string()),

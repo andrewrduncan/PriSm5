@@ -65,6 +65,22 @@ fn in_reservation(st: &MemState, mut a: u64, e: u64) -> bool {
     true
 }
 
+/// `DS_GTA_LOW_HEAP=1` (GTA VI): where a reservation of 1 GiB or more goes whose hint lies above
+/// the GPU's mirror of guest memory: inside the mirror, above the title's other reservations.
+/// GTA VI reserves what is free up to 0xFC_0000_0000 (3.3 GiB after our thread stacks) and makes
+/// its render buffers there; outside the mirror every one of them was read across PCIe, shadowed
+/// or copied into video memory batch after batch (12 ms of GPU time a frame). It asks for a fixed
+/// address, and takes the one it is given back. None: as asked.
+fn mirrored_place(hint: u64, len: u64, align: u64) -> Option<u64> {
+    use crate::gpu::resident::MIRROR_END;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_GTA_LOW_HEAP").is_ok_and(|v| v == "1")) || len < 1 << 30 || hint < MIRROR_END {
+        return None;
+    }
+    // (The mirror's last GiB stays free: its self-tests use its last pages.)
+    MEM.lock().find_free(0x12_0000_0000, mem::align_up(len, PAGE), align.max(2 << 20), MIRROR_END - (1 << 30))
+}
+
 /// The name of the ranges sceKernelReserveVirtualRange reserves.
 const RESERVED_NAME: &str = "reserved";
 
@@ -292,7 +308,15 @@ sysv! {
         sceKernelMprotect(addr, len, prot)
     }
     fn sceKernelReserveVirtualRange(addr: *mut u64, len: u64, flags: i32, align: u64) -> i32 {
-        map_common(addr, len, 0, flags, VmaKind::Reserved, 0, align, RESERVED_NAME)
+        let asked = if addr.is_null() { 0 } else { *addr };
+        if let Some(at) = mirrored_place(asked, len, align) {
+            *addr = at;
+        }
+        let r = map_common(addr, len, 0, flags, VmaKind::Reserved, 0, align, RESERVED_NAME);
+        if len >= 1 << 30 {
+            crate::info!("memory: the title reserves {len:#x} bytes (hint {asked:#x}, flags {flags:#x}, alignment {align:#x}): {r:#x}, at {:#x}", if addr.is_null() { 0 } else { *addr });
+        }
+        r
     }
     /// Names a range for the console's memory tools; only logged here.
     fn sceKernelSetVirtualRangeName(addr: u64, len: u64, name: *const u8) -> i32 {
