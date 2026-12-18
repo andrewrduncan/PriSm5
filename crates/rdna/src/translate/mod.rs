@@ -8405,6 +8405,51 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every instruction dimension on every bound image kind translates (or is refused) and gives a
+    /// valid module: a scan ahead translates for descriptor tables the title has not written yet,
+    /// and a driver handed an invalid module may crash. (Checked where `spirv-val` is installed.)
+    #[test]
+    fn every_image_kind_under_every_instruction_is_valid() {
+        use crate::tables::*;
+        let names = [
+            "image_sample", "image_sample_l", "image_sample_lz", "image_sample_b", "image_sample_d", "image_sample_c_lz", "image_sample_lz_o", "image_gather4_lz", "image_gather4_l",
+            "image_gather4_c_lz", "image_gather4_lz_o", "image_load", "image_load_mip", "image_store", "image_store_mip", "image_get_resinfo", "image_get_lod", "image_atomic_add",
+        ];
+        use ImageDim::*;
+        let mut bad = Vec::new();
+        let mut made = 0;
+        for name in names {
+            let Some(op) = MIMG.iter().find(|(_, x)| x.split('/').next() == Some(name)) else { continue };
+            for inst in 0..8u32 {
+                for dim in [D1, D2, D3, Cube, D1Array, D2Array, D2Msaa, D2MsaaArray, CubeArray] {
+                    for class in [NumClass::Float, NumClass::Uint] {
+                        for pixel in [false, true] {
+                            let words = [(0x3C << 26) | ((op.0 as u32) << 18) | (1 << 8) | (inst << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
+                            let Ok(code) = crate::decode_program(&words) else { continue };
+                            let plan = crate::analysis::analyze(&code, 12, 0);
+                            let mut spec = cs_spec([64, 1, 1]);
+                            if pixel {
+                                spec.stage = Stage::Fragment;
+                            }
+                            spec.user_sgprs = 12;
+                            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                                ResKind::Image => ResSpec::Image { dim, class, depth: false, order: 0 },
+                                _ => ResSpec::Sampler,
+                            }).collect();
+                            let Ok(out) = translate(&code, &plan, &spec) else { continue };
+                            made += 1;
+                            if let Err(e) = spirv_val(&out.spirv) {
+                                bad.push(format!("{name} DIM {inst} on {dim:?} {class:?} pixel {pixel}: {}", e.lines().next().unwrap_or("")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(made > 1000, "{made} modules");
+        assert!(bad.is_empty(), "{} of {made} invalid:\n{}", bad.len(), bad.join("\n"));
+    }
+
     /// Gathers on a 3D image, which SPIR-V has not, give 0 and a valid module.
     #[test]
     fn gather_on_a_3d_image_is_valid() {
@@ -8421,7 +8466,7 @@ pub(crate) mod tests {
                 _ => ResSpec::Sampler,
             }).collect();
             let out = translate(&code, &plan, &spec).unwrap();
-            assert!(out.warnings.iter().any(|w| w.contains("gather on a 3D image")), "{name}: {:?}", out.warnings);
+            assert!(out.warnings.iter().any(|w| w.contains("on a 3D or integer image")), "{name}: {:?}", out.warnings);
             spirv_val(&out.spirv).unwrap();
         }
     }

@@ -321,6 +321,8 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
             tr.warn(format!("{:#x}: cube image sampled with dim {:?}", ins.pc, idim));
         }
         let face = cs.get(2).copied().unwrap_or_else(|| tr.f(0.0));
+        // (A 1D instruction names no y.)
+        let y = cs.get(1).copied().unwrap_or_else(|| tr.f(0.0));
         if rdim == ImageDim::CubeArray {
             // Face coordinate = slice * 8 + face.
             let k8 = tr.f(8.0);
@@ -328,13 +330,13 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
             let slice = tr.glsl1(f, GLOp::Floor, q)?;
             let s8 = e(tr.b.f_mul(f, None, slice, k8))?;
             let fc = e(tr.b.f_sub(f, None, face, s8))?;
-            let d = cube_dir(tr, cs[0], cs[1], fc)?;
+            let d = cube_dir(tr, cs[0], y, fc)?;
             let x = e(tr.b.composite_extract(f, None, d, [0]))?;
             let y = e(tr.b.composite_extract(f, None, d, [1]))?;
             let z = e(tr.b.composite_extract(f, None, d, [2]))?;
             e(tr.b.composite_construct(tr.t.v4f, None, [x, y, z, slice]))?
         } else {
-            cube_dir(tr, cs[0], cs[1], face)?
+            cube_dir(tr, cs[0], y, face)?
         }
     } else {
         let n_space = match idim {
@@ -344,7 +346,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
         };
         let mut v: Vec<Word> = cs.iter().take(n_space).copied().collect();
         let layer = if is_array(idim) { cs.get(n_space).copied() } else { None };
-        if matches!(rdim, ImageDim::D1 | ImageDim::D1Array | ImageDim::D2 | ImageDim::D2Array) {
+        if matches!(rdim, ImageDim::D1 | ImageDim::D1Array | ImageDim::D2 | ImageDim::D2Array | ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
             if v.len() == 1 {
                 // Row centre of the height-1 host image.
                 v.push(tr.f(0.5));
@@ -380,6 +382,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
             tr.warn(format!("{:#x}: image_get_lod outside fragment shaders returns 0", ins.pc));
             let z = tr.f(0.0);
             let r = e(tr.b.composite_construct(tr.t.v4f, None, [z, z, z, z]))?;
+            let r = if res_ty == tr.t.v4f { r } else { e(tr.b.bitcast(res_ty, None, r))? };
             return write_result(tr, r);
         }
         let l = e(tr.b.image_query_lod(tr.t.v2f, None, simg, coord))?;
@@ -387,6 +390,8 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
         let y = e(tr.b.composite_extract(f, None, l, [1]))?;
         let z = tr.f(0.0);
         let r = e(tr.b.composite_construct(tr.t.v4f, None, [x, y, z, z]))?;
+        // (Floats whatever the image holds: their bits in an integer image's result type.)
+        let r = if res_ty == tr.t.v4f { r } else { e(tr.b.bitcast(res_ty, None, r))? };
         return write_result(tr, r);
     }
     let implicit_ok = tr.spec.stage == Stage::Fragment;
@@ -404,6 +409,9 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
             // 1D images are 2D on the host: zero y gradient.
             let z = tr.f(0.0);
             (tr.t.v2f, vec![dx[0], z], vec![dy[0], z])
+        } else if gdims == 3 && !matches!(rdim, ImageDim::D3 | ImageDim::D3OrD2) {
+            // A 2D image under a 3D instruction: the gradients of the axes it has.
+            (tr.t.v2f, dx[..2].to_vec(), dy[..2].to_vec())
         } else {
             (if gdims == 2 { tr.t.v2f } else { tr.t.v3f }, dx.clone(), dy.clone())
         };
@@ -501,10 +509,12 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
         tr.warn(format!("{:#x}: min-lod clamp ignored", ins.pc));
     }
     let m = if mask == ImageOperands::NONE { None } else { Some(mask) };
-    let res = if gather && matches!(rdim, ImageDim::D3 | ImageDim::D3OrD2) {
-        // (SPIR-V gathers from 2D and cube images only; GTA VI's cs 4ee0a5ddfd2fdbe2 gathers 2D
-        // where some dispatches bind a 3D texture. The module was refused, and RADV crashed.)
-        tr.warn(format!("{:#x}: gather on a 3D image reads 0", ins.pc));
+    let d3 = matches!(rdim, ImageDim::D3 | ImageDim::D3OrD2);
+    let res = if (gather || has_c) && d3 || has_c && res_ty != tr.t.v4f {
+        // (SPIR-V gathers from 2D and cube images only, and compares on neither 3D nor integer
+        // ones; GTA VI's cs 4ee0a5ddfd2fdbe2 gathers 2D where some dispatches bind a 3D texture.
+        // The module was refused, and RADV crashed.)
+        tr.warn(format!("{:#x}: {name} on a 3D or integer image ({rdim:?}) reads 0", ins.pc));
         tr.b.constant_null(res_ty)
     } else if let (true, Some(zc)) = (manual_cmp, zcmp) {
         let zf = tr.to_f(zc)?;
