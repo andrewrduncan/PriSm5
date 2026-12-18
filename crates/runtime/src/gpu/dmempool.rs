@@ -201,7 +201,9 @@ pub(super) fn repoint(a: u64, n: u64, clear: bool, covered: Option<&mut Vec<(u64
 }
 
 /// The title mapped direct memory `phys` at guest [a, a+n) (under `MEM`): its entries, those in
-/// chunks not imported yet left to their first use (outside the table's span: to the helper).
+/// chunks not imported yet left to the helper. (Until 2026-12-18 only outside the table's span,
+/// inside it they were left to their first use: GTA VI's render heap, once moved into the mirror,
+/// had 29,000 written pages a run without an entry when the write-back came to them.)
 pub(crate) fn mapped(a: u64, n: u64, phys: u64) {
     if !on() || a >= PT_SPACE {
         return;
@@ -214,7 +216,7 @@ pub(crate) fn mapped(a: u64, n: u64, phys: u64) {
         None
     }));
     super::pagetable::repoint(a, 0, &maps);
-    if missing && outside(a, a + n) {
+    if missing {
         late(&[(a, a + n)]);
     }
 }
