@@ -569,27 +569,49 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
         }
         !done
     });
-    let total: u64 = runs.iter().map(|r| r.n).sum();
-    let bytes = (total * 8).max(8);
-    let (staging, mem, ptr) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_SRC)?;
+    // The table's own runs are applied to `entries` in order and copied once each as the union of
+    // the pages they touched (merged spans): the last run of a page wins either way. Copied run by
+    // run, GTA 6's title (2026-12-18) queued one update of 162 million entries, 1239 MiB of
+    // staging (7 times the whole table: regions noted known, mirror flags and remaps of the same
+    // pages again and again), which filled the GTT and lost the device.
     let mut entries = ENTRIES.lock();
     if entries.is_empty() {
         *entries = vec![0; PAGES as usize];
     }
-    let mut regions = Vec::with_capacity(runs.len());
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    let mut others: Vec<Run> = Vec::new();
+    for r in &runs {
+        if r.buf == 0 && r.first < PAGES {
+            apply(&mut entries[r.first as usize..(r.first + r.n) as usize], r.first, r.dev);
+            spans.push((r.first, r.first + r.n));
+        } else {
+            others.push(*r);
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let total: u64 = merged.iter().map(|&(a, b)| b - a).sum::<u64>() + others.iter().map(|r| r.n).sum::<u64>();
+    let bytes = (total * 8).max(8);
+    let (staging, mem, ptr) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_SRC)?;
+    let mut regions = Vec::with_capacity(merged.len() + others.len());
     let mut at = 0u64;
     unsafe {
         let words = ptr as *mut u64;
-        for &Run { buf, first, n, dev } in &runs {
-            if buf == 0 && first < PAGES {
-                let now = &mut entries[first as usize..(first + n) as usize];
-                apply(now, first, dev);
-                std::ptr::copy_nonoverlapping(now.as_ptr(), words.add(at as usize), n as usize);
-            } else {
-                // (The directory, or a leaf: no flags, so no copy of them is kept.)
-                for k in 0..n {
-                    words.add((at + k) as usize).write(if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS });
-                }
+        for &(a, b) in &merged {
+            std::ptr::copy_nonoverlapping(entries[a as usize..b as usize].as_ptr(), words.add(at as usize), (b - a) as usize);
+            regions.push((0u32, hal::BufferCopy { src_offset: at * 8, dst_offset: a * 8, size: (b - a) * 8 }));
+            at += b - a;
+        }
+        for &Run { buf, first, n, dev } in &others {
+            // (The directory, or a leaf: no flags, so no copy of them is kept.)
+            for k in 0..n {
+                words.add((at + k) as usize).write(if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS });
             }
             regions.push((buf, hal::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 }));
             at += n;
