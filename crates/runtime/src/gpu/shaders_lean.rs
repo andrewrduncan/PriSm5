@@ -158,14 +158,6 @@ fn lean_runtime() -> bool {
     *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() != Some("0"))
 }
 
-/// `DS_LEAN_TABLE=1` (off by default): plans with image tables take the lean path, their entries
-/// resolved by the full path's rules (`shaders::image_table`). Wolverine: 264k of 333k preparations
-/// left to the full path a run were for image tables (rec-speed).
-fn lean_table() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_TABLE").ok().as_deref() == Some("1"))
-}
-
 /// Lean preparations that fell back as unreadable or unevaluable, by where: [a resource's
 /// descriptor pointer, a descriptor word, an image of no known dimension, an image table, a
 /// scalar load's pointer] (`FAIL_NAMES`).
@@ -263,7 +255,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // (`DS_LEAN_RUNTIME`, on by default: read-only runtime buffers take the lean path.
         // Wolverine: 90% of the preparations left to the full path, 2.3 us there vs 0.9 here.)
         let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
-        if (r.kind == ResKind::ImageTable && !lean_table()) || (r.runtime && !runtime_ok) || r.open {
+        if r.kind == ResKind::ImageTable || (r.runtime && !runtime_ok) || r.open {
             if ok {
                 why = if r.kind == ResKind::ImageTable { 2 } else if r.runtime { 3 } else { 4 };
             }
@@ -522,8 +514,6 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     specs.clear();
     let compute = stage == Stage::Compute;
     let mut specialized = 0u64;
-    // The offsets of picked tables' entries, by resource (`translate::pick_info_offset`).
-    let mut picks: Vec<(usize, Vec<u32>)> = Vec::new();
     mark(0);
     let fail = |resources: Vec<Resolved>, res_addrs: Vec<Option<u64>>| {
         pool::put_resolved(resources);
@@ -638,21 +628,11 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 specs.push(ResSpec::Sampler);
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
-            ResKind::ImageTable => match super::image_table(&mut rd, &lp.plan, plan_key, i, &w, user, insts, addr, stage) {
-                // (`DS_LEAN_TABLE`: as the full path resolves them.)
-                Ok((s, r, picked)) => {
-                    specs.push(s);
-                    resources.push(r);
-                    if let Some(p) = picked {
-                        picks.push((i, p));
-                    }
-                }
-                Err(_) => {
-                    FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
-                    fail(resources, res_addrs);
-                    return None;
-                }
-            },
+            ResKind::ImageTable => {
+                FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
+                fail(resources, res_addrs);
+                return None;
+            }
         }
     }
     mark(1);
@@ -730,27 +710,10 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     for k in 0..te.nres {
         sgpr_data[te.res_info + translate::RES_INFO_DWORDS as usize * k + 3] = u32::MAX;
     }
-    for (r, p) in &picks {
-        let Some(at) = translate::pick_info_offset(&te.tr.plan, *r) else { continue };
-        let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize];
-        // (Past the last one: never at or below an offset.)
-        list.fill(u32::MAX);
-        list[..p.len()].copy_from_slice(p);
-    }
     for (k, r) in resources.iter().enumerate() {
-        match r {
-            Resolved::Image(t) => {
-                sgpr_data[te.res_info + translate::RES_INFO_DWORDS as usize * k] = super::super::lodstats::info(t);
-                super::super::lodstats::note(&t.raw);
-            }
-            // (Their entries were noted as they were read, `image_table`.)
-            Resolved::ImageTable(entries) => {
-                let at = (translate::lod_info_offset(&te.tr.plan) + translate::IMAGE_TABLE_LEN * translate::table_slot(&te.tr.plan, k)) as usize;
-                for (j, t) in entries.iter().enumerate().take(translate::IMAGE_TABLE_LEN as usize) {
-                    sgpr_data[at + j] = t.as_ref().map(super::super::lodstats::info).unwrap_or(0);
-                }
-            }
-            _ => {}
+        if let Resolved::Image(t) = r {
+            sgpr_data[te.res_info + translate::RES_INFO_DWORDS as usize * k] = super::super::lodstats::info(t);
+            super::super::lodstats::note(&t.raw);
         }
     }
     drop(trs);
@@ -1150,10 +1113,6 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
     }
     if STATS[6 + 2 * second as usize].fetch_add(1, Ordering::Relaxed) < 40 {
         crate::info!("lean check: {:?} {:#x}: the {} lean preparation differs in {}", a.stage, a.addr, if second { "second" } else { "first" }, diffs.join(", "));
-        if a.reads != b.reads && std::env::var("DS_LEAN_CHECK_DETAIL").is_ok() {
-            let k = a.reads.iter().zip(b.reads.iter()).position(|(x, y)| x != y).unwrap_or(a.reads.len().min(b.reads.len()));
-            crate::info!("lean check detail: reads lean {} full {}; first difference at {k}: lean {:x?} full {:x?}", a.reads.len(), b.reads.len(), &a.reads[k.saturating_sub(1)..(k + 3).min(a.reads.len())], &b.reads[k.saturating_sub(1)..(k + 3).min(b.reads.len())]);
-        }
     }
     false
 }
