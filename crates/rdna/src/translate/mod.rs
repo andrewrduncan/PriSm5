@@ -594,7 +594,9 @@ pub struct Spec {
     /// Vertex stage: what the console's clipper and viewport transform do with the exported
     /// position that the host's fixed ones do not, applied to the position (`POS_*` bits; 0
     /// none). The draw sets the host viewport to match (`gpu::exec::draw::window_transform`).
-    pub pos_xform: u8,
+    ///
+    /// From bit 8 on: the clip and cull distances among its exports ([`clip_bits`]).
+    pub pos_xform: u32,
     /// Vertex stage: an NGG primitive shader that makes its own primitives (it asks for its
     /// output with GS_ALLOC_REQ and exports them), run as a mesh stage ([`mesh::ngg_to_mesh`])
     /// for point-list draws. The program runs as the console's subgroup does, a workgroup of
@@ -606,20 +608,45 @@ pub struct Spec {
 /// `Spec::pos_xform`: clip-space z from -w to w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF clear) moved
 /// to the host's 0..w: z' = (z + w) / 2. The viewport's depth range then spans
 /// [offset - scale, offset + scale].
-pub const POS_GL_Z: u8 = 1;
+pub const POS_GL_Z: u32 = 1;
 /// `Spec::pos_xform`: a negative viewport X scale (a mirrored viewport; host viewports have
 /// positive widths): x' = -x, the viewport then |scale| wide. The mirrored screen-space winding
 /// is the console's.
-pub const POS_NEG_X: u8 = 2;
+pub const POS_NEG_X: u32 = 2;
 /// `Spec::pos_xform`: pre-transformed X and Y (PA_CL_VTE_CNTL without the X and Y scale and
 /// offset): x / w and y / w are already screen coordinates. The host viewport is
 /// [`SCREEN_EXTENT`] square from the origin: x' = 2x / SCREEN_EXTENT - w.
-pub const POS_SCREEN: u8 = 4;
+pub const POS_SCREEN: u32 = 4;
 /// `Spec::pos_xform` with [`POS_SCREEN`]: VTX_XY_FMT, X and Y not divided by w either:
 /// x' = w (2x / SCREEN_EXTENT - 1).
-pub const POS_XY_RAW: u8 = 8;
+pub const POS_XY_RAW: u32 = 8;
 /// `Spec::pos_xform`: VTX_Z_FMT, z not divided by w: z' = z w (before [`POS_GL_Z`]).
-pub const POS_Z_RAW: u8 = 16;
+pub const POS_Z_RAW: u32 = 16;
+/// The part of `Spec::pos_xform` that PA_CL_VS_OUT_CNTL gives: which of the eight distances clip
+/// (bits 0..8 of the register) and cull (8..16), and the vectors exported beside the position
+/// (21: point size, layer and viewport; 22 and 23: distances 0..4 and 4..8). 0 without any
+/// distance in use.
+pub fn clip_bits(vs_out_cntl: u32) -> u32 {
+    let vectors = vs_out_cntl >> 22 & 3;
+    let exported = (vectors & 1) * 0x0F0F | (vectors >> 1) * 0xF0F0;
+    match vs_out_cntl & exported {
+        0 => 0,
+        used => (used | vs_out_cntl & 0xE0_0000) << 8,
+    }
+}
+
+/// For position export `n` (1..4) under `Spec::pos_xform` `x`: the first of the four distances it
+/// holds, None when it holds something else.
+fn clip_export(x: u32, n: u32) -> Option<u32> {
+    let has = |bit: u32| x >> (8 + bit) & 1;
+    let at = n.checked_sub(1 + has(21))?;
+    match (has(22), has(23), at) {
+        (1, _, 0) => Some(0),
+        (0, 1, 0) | (1, 1, 1) => Some(4),
+        _ => None,
+    }
+}
+
 /// The host viewport's side for [`POS_SCREEN`] (a power of two: the scaling is exact; at least
 /// any target's size, so the host's viewport clipping cuts nothing a target holds).
 pub const SCREEN_EXTENT: f32 = 16384.0;
@@ -806,7 +833,10 @@ impl std::hash::Hash for Spec {
         }
         // (Only when set: translations without one keep their keys.)
         if self.pos_xform != 0 {
-            (0x7057_0000_u32 | self.pos_xform as u32).hash(state);
+            (0x7057_0000_u32 | self.pos_xform & 0xFF).hash(state);
+            if self.pos_xform > 0xFF {
+                (self.pos_xform >> 8).hash(state);
+            }
         }
         self.stage.hash(state);
         self.user_sgprs.hash(state);
@@ -1565,6 +1595,8 @@ pub(crate) struct T<'a> {
     /// (private) and GS_ALLOC_REQ's M0 (workgroup), named for `mesh::ngg_to_mesh`.
     pub ngg: Option<[Word; 3]>,
     pub out_pos: Option<Word>,
+    /// The clip and the cull distances (`clip_bits`), arrays of those in use.
+    pub out_clip: [Option<Word>; 2],
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
     /// `Output::guest_reads`: decided from the code before translation ([`guest_access`]).
@@ -4297,6 +4329,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         next_binding: 0,
         ngg: None,
         out_pos: None,
+        out_clip: [None; 2],
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
         guest_access,
@@ -7645,7 +7678,7 @@ pub(crate) mod tests {
         s.marks_lean = b();
         s.depth_side = DepthSide::Greater;
         s.outlier = Some((11, 0xabc));
-        s.pos_xform = POS_GL_Z | POS_NEG_X;
+        s.pos_xform = POS_GL_Z | POS_NEG_X | clip_bits(0x60_0301);
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -8544,6 +8577,39 @@ pub(crate) mod tests {
             // (GLSL.std.450 29: Exp2.)
             let n = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ExtInst && matches!(i.operands[1], rspirv::dr::Operand::LiteralExtInstInteger(29))).count();
             assert_eq!(n, exp2, "{name} {rdim:?}");
+        }
+    }
+
+    /// The exports after the position that PA_CL_VS_OUT_CNTL calls distances clip or cull, in a
+    /// vertex stage and in a mesh stage; others are left out.
+    #[test]
+    fn exported_distances_clip_and_cull() {
+        assert_eq!(clip_bits(0x20_0000), 0);
+        assert_eq!(clip_bits(0x00_0001), 0, "enabled but not exported");
+        assert_eq!((clip_export(clip_bits(0x40_0001), 1), clip_export(clip_bits(0x60_0001), 1), clip_export(clip_bits(0x60_0001), 2)), (Some(0), None, Some(0)));
+        assert_eq!((clip_export(clip_bits(0x80_0010), 1), clip_export(clip_bits(0xC0_0011), 2)), (Some(4), Some(4)));
+        // s_mov_b32 m0, 0x1003; s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3;
+        // exp pos1 v4, v5, off, off done; s_endpgm
+        let words = [0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80000CF, 0x0302_0100, 0xF80008D3, 0x0000_0504, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let module = |cntl: u32, mesh: bool| {
+            let mut spec = cs_spec(if mesh { [mesh::NGG_THREADS, 1, 1] } else { [1, 1, 1] });
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.ngg_mesh = mesh;
+            spec.pos_xform = clip_bits(cntl);
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let builtin = |b| m.annotations.iter().any(|a| a.operands.contains(&rspirv::dr::Operand::BuiltIn(b)));
+            (builtin(BuiltIn::ClipDistance), builtin(BuiltIn::CullDistance), out.warnings.len())
+        };
+        for mesh in [false, true] {
+            assert_eq!(module(0, mesh), (false, false, 1));
+            assert_eq!(module(0x40_0001, mesh), (true, false, 0));
+            assert_eq!(module(0x40_0100, mesh), (false, true, 0));
+            assert_eq!(module(0x40_0102, mesh), (true, true, 0));
         }
     }
 
@@ -9515,7 +9581,7 @@ pub(crate) mod tests {
             }
         }
         let leaf = |id: u32| leaves.get(&id).copied();
-        let at = |x: u8| {
+        let at = |x: u32| {
             let mut s = spec.clone();
             s.pos_xform = x;
             let out = stored_position(&translate(&code, &plan, &s).unwrap().spirv, &leaf);

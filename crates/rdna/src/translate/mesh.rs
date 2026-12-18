@@ -54,6 +54,8 @@ enum Kind {
     Position,
     /// A `gl_PerVertex`-style block: member n is the position.
     PositionMember(u32),
+    /// Clip or cull distances (`translate::clip_bits`).
+    Distances(BuiltIn),
     Location(u32),
 }
 
@@ -593,6 +595,7 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
         let pointee = m.types_global_values.iter().find(|i| i.result_id == Some(ptr)).map(|p| p.operands[1].unwrap_id_ref()).ok_or("ngg mesh: variable without pointer type")?;
         let kind = match builtin {
             Some(Operand::BuiltIn(BuiltIn::Position)) => Kind::Position,
+            Some(Operand::BuiltIn(d @ (BuiltIn::ClipDistance | BuiltIn::CullDistance))) => Kind::Distances(d),
             Some(o) => return Err(format!("ngg mesh: output built-in {o:?} not supported")),
             None => match deco(&m, id, Decoration::Location) {
                 Some(l) => Kind::Location(l[0].unwrap_literal_bit32()),
@@ -685,12 +688,16 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
     }
     let draw_words: [u32; 3] = std::array::from_fn(|_| global(&mut b, u32t, StorageClass::Private));
     // Mesh outputs.
+    let distances: Vec<(u32, u32, BuiltIn)> = vars.iter().filter_map(|v| if let Kind::Distances(d) = v.kind { Some((v.id, v.pointee, d)) } else { None }).collect();
     let per_vertex_block = {
         let id = b.id();
-        let s = b.type_struct_id(Some(id), [v4]);
+        let s = b.type_struct_id(Some(id), std::iter::once(v4).chain(distances.iter().map(|d| d.1)));
         b.decorate(s, Decoration::Block, []);
         b.member_decorate(s, 0, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
         b.member_decorate(s, 0, Decoration::Invariant, []);
+        for (k, d) in distances.iter().enumerate() {
+            b.member_decorate(s, k as u32 + 1, Decoration::BuiltIn, [Operand::BuiltIn(d.2)]);
+        }
         s
     };
     let verts_ty = fresh_array(&mut b, per_vertex_block, kn);
@@ -857,6 +864,13 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
         let val = b.f_mul(v4, None, val, scale).map_err(er)?;
         let p = b.access_chain(p_out_v4, None, mesh_verts, [li, k0]).map_err(er)?;
         b.store(p, val, None, []).map_err(er)?;
+        for (k, &(src, ty, _)) in distances.iter().enumerate() {
+            let val = b.load(ty, None, src, None, []).map_err(er)?;
+            let p_out = b.type_pointer(None, StorageClass::Output, ty);
+            let member = c(b, k as u32 + 1);
+            let p = b.access_chain(p_out, None, mesh_verts, [li, member]).map_err(er)?;
+            b.store(p, val, None, []).map_err(er)?;
+        }
         for &(ov, src, elem) in &params {
             let val = b.load(elem, None, src, None, []).map_err(er)?;
             let p_out = b.type_pointer(None, StorageClass::Output, elem);

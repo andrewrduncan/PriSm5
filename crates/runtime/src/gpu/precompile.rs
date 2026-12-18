@@ -95,7 +95,7 @@ struct StageSeen {
     lod_measure: bool,
     resources: Vec<ResSpec>,
     /// Vertex stage: `Spec::pos_xform` (token `x<n>`, written only when set).
-    pos_xform: u8,
+    pos_xform: u32,
 }
 
 impl StageSeen {

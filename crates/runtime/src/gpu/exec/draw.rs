@@ -1313,7 +1313,7 @@ pub(crate) fn fill_of(mode: u32) -> u8 {
 /// The vertex stage's position transform (`rdna::translate::Spec::pos_xform`) for PA_CL_VTE_CNTL
 /// `vte`, PA_CL_CLIP_CNTL `clip` and PA_CL_VPORT_XSCALE `xscale` (bits): what
 /// `window_transform`'s host viewport needs of it.
-pub(crate) fn pos_xform(vte: u32, clip: u32, xscale: u32) -> u8 {
+pub(crate) fn pos_xform(vte: u32, clip: u32, xscale: u32) -> u32 {
     use rdna::translate::{POS_GL_Z, POS_NEG_X, POS_SCREEN, POS_XY_RAW, POS_Z_RAW};
     let mut x = 0;
     // DX_CLIP_SPACE_DEF (bit 19) clear: z clips at -w..w.

@@ -1667,7 +1667,7 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
         // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
         // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
-        let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C];
+        let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL];
         let cs_sh: Vec<u32> = [CS_PGM_LO, CS_PGM_LO + 1, CS_RSRC2, CS_NUM_THREAD, CS_NUM_THREAD + 1, CS_NUM_THREAD + 2].into_iter().chain(CS_USER_DATA..CS_USER_DATA + 16).collect();
         let mut v = [(vs_sh, vs_ctx), (ps_sh, ps_ctx), (cs_sh, Vec::new())];
         for (sh, ctx) in v.iter_mut() {
@@ -4050,7 +4050,7 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
     prep_lap(1);
-    let pos_xform = super::exec::draw::pos_xform(cp.ctx(0x28818), cp.ctx(0x28810), cp.ctx(0x2843C));
+    let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
@@ -4075,7 +4075,7 @@ struct NggTmpl {
     tune_gen: u64,
     regs: u64,
     /// `Spec::pos_xform` of the draw it was made for.
-    pos_xform: u8,
+    pos_xform: u32,
     insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
     code_hash: u64,
     spec: Option<Box<Spec>>,
@@ -4106,7 +4106,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let regs = crate::hle::libs::agc::shader_registrations();
     // (The window transform's part the stage applies: PA_CL_VTE_CNTL, PA_CL_CLIP_CNTL, the
     // viewport's X scale.)
-    let pos_xform = super::exec::draw::pos_xform(cp.ctx(0x28818), cp.ctx(0x28810), cp.ctx(0x2843C));
+    let pos_xform = vertex_xform(cp);
     let set = ((addr >> 8) ^ (addr >> 19)) as usize & (NGG_TMPL_SLOTS / TMPL_WAYS - 1);
     let slot = NGG_TMPLS.with(|t| {
         let t = t.borrow();
@@ -4214,8 +4214,26 @@ fn mesh_wanted(addr: u64, n: usize) -> bool {
     on
 }
 
-fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u8) -> Spec {
+/// The vertices' exports beside the position: point size, layer, distances.
+const PA_CL_VS_OUT_CNTL: u32 = 0x2881C;
+
+/// `Spec::pos_xform` for the state of `cp`: the window transform's part, and the distances that
+/// clip or cull (`translate::clip_bits`) where the device has both.
+fn vertex_xform<R: RegRead + ?Sized>(cp: &R) -> u32 {
+    let x = super::exec::draw::pos_xform(cp.ctx(0x28818), cp.ctx(0x28810), cp.ctx(0x2843C));
+    let clip = translate::clip_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
+    if clip != 0 && CLIP_DISTANCES.load(std::sync::atomic::Ordering::Relaxed) { x | clip } else { x }
+}
+
+/// Whether the device takes clip and cull distances (set when it is made; `DS_CLIP_DISTANCES=0`:
+/// off).
+pub static CLIP_DISTANCES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u32) -> Spec {
     let user_sgprs = user_count(rsrc2);
+    // (The distances only for a program that exports more than its position.)
+    let more = insts.iter().any(|i| i.enc == rdna::Enc::Exp && matches!(i.exp_target(), 13..=15));
+    let pos_xform = if more { pos_xform } else { pos_xform & 0xFF };
     let (ps_inputs, resources) = spec_vecs();
     let mut spec = Spec {
         stage: Stage::Vertex,
@@ -5800,7 +5818,7 @@ fn guess_image_class(insts: &[rdna::Inst], plan: &Plan, r: usize) -> NumClass {
 /// program at `addr` drawn with these registers and descriptors, under the
 /// current switches (None while vertex dumps are on: they depend on the
 /// code).
-pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instance_sgpr: Option<u16>, resources: Vec<ResSpec>, pos_xform: u8) -> Option<Spec> {
+pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instance_sgpr: Option<u16>, resources: Vec<ResSpec>, pos_xform: u32) -> Option<Spec> {
     if super::capture::vs_dump().is_some() || super::capture::vs_dump_for(addr).is_some() {
         return None;
     }
