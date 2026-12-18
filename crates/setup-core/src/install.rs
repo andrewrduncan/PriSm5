@@ -14,7 +14,9 @@
 //!   `upscalers\`, `icon.ico`), a Start menu shortcut in `PriSm5\` with the icon.
 //!
 //! The game goes in as a `.zar` archive (Compact, the default: about two thirds of the folder's
-//! size) or as a copy of the folder. The install is made in a folder of its own beside the
+//! size) or as a copy of the folder. A `.zar` game is copied as it is; a `.pkg` package always goes
+//! in as a `.zar` made from its files (`dsconfig::zar::write_source`), as `dsconfig::convert`
+//! makes one, so the install reads as fast as any other. The install is made in a folder of its own beside the
 //! target (`.<name>.installing`) and moved into place when complete; a cancel or a failure
 //! removes it, so nothing half-made stays. The installed copy is checked with the game's check
 //! before its menu entry is made. Settings and saves stay in PriSm5's shared data folders. Each
@@ -200,13 +202,16 @@ pub struct Plan {
     pub id: String,
     /// The checked game's folder or archive (only read).
     pub source: PathBuf,
+    /// The game is an archive, a `.zar` or a `.pkg` (always installed Compact).
     pub source_is_archive: bool,
+    /// The game is a `.pkg` package (its files written into a `.zar`, not copied).
+    pub source_is_pkg: bool,
     pub format: Format,
     /// The install (macOS: the bundle).
     pub target: PathBuf,
     /// The game's place in it.
     pub data: PathBuf,
-    /// The game's bytes (the folder's, or the archive's).
+    /// The game's bytes (the folder's, the archive's, or a package's files' expanded).
     pub source_bytes: u64,
     /// The bytes the install needs (an estimate for Compact from a folder), the program's included.
     pub needed: u64,
@@ -230,9 +235,13 @@ impl Plan {
     }
 }
 
-/// The game's bytes (folder or archive; reads the whole folder tree: off the UI thread).
+/// The game's bytes (folder or archive; reads the whole folder tree: off the UI thread). A
+/// package's are its files' sizes, as they are written into the install's `.zar`: its own size
+/// says little, its blocks being compressed differently.
 pub fn source_bytes(g: &Game) -> io::Result<u64> {
-    if g.source.is_archive() {
+    if g.source.is_pkg() {
+        g.source.files_under("").iter().map(|f| g.source.len(f)).sum()
+    } else if g.source.is_archive() {
         Ok(std::fs::metadata(g.source.path())?.len())
     } else {
         dsconfig::zar::folder_size(&g.app).map(|(_, b)| b)
@@ -240,13 +249,15 @@ pub fn source_bytes(g: &Game) -> io::Result<u64> {
 }
 
 /// The plan for installing `g` in `parent` as `format` (a game from an archive is always
-/// Compact: its archive is copied). `source_bytes` and `runtime_bytes` as measured.
+/// Compact: a `.zar` is copied, a `.pkg`'s files written into one). `source_bytes` and
+/// `runtime_bytes` as measured.
 pub fn plan(g: &Game, parent: &Path, format: Format, source_bytes: u64, runtime_bytes: u64) -> Plan {
     let name = game_name(g);
     let archive = g.source.is_archive();
+    let pkg = g.source.is_pkg();
     let format = if archive { Format::Compact } else { format };
     let target = target_in(parent, &name, &g.id);
-    let data_bytes = match (format, archive) {
+    let data_bytes = match (format, archive && !pkg) {
         (Format::Compact, false) => (source_bytes as f64 * COMPACT_SHARE) as u64,
         _ => source_bytes,
     };
@@ -256,6 +267,7 @@ pub fn plan(g: &Game, parent: &Path, format: Format, source_bytes: u64, runtime_
         id: g.id.clone(),
         source: g.source.path().to_path_buf(),
         source_is_archive: archive,
+        source_is_pkg: pkg,
         format,
         free: free_space(&target),
         target,
@@ -542,10 +554,11 @@ pub fn install(plan: &Plan, runtime: &[PathBuf], places: &Places, progress: &dyn
         let data_rel = plan.data.strip_prefix(&plan.target).map_err(|_| "The game's place is not in the install.")?.to_path_buf();
         let data = staging.join(&data_rel);
         let mut done = 0u64;
-        match (plan.format, plan.source_is_archive) {
+        match (plan.format, plan.source_is_archive && !plan.source_is_pkg) {
             (Format::Compact, false) => {
-                let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
-                dsconfig::zar::write_folder(&plan.source, &data, dsconfig::zar::LEVEL, threads, &|d, t| progress(Step::Game, d, t)).map_err(|e| io(&plan.source, e))?;
+                let threads = dsconfig::convert::default_threads();
+                let src = dsconfig::zar::Source::open(&plan.source).map_err(|e| io(&plan.source, e))?;
+                dsconfig::zar::write_source(&src, &data, dsconfig::zar::LEVEL, threads, &|d, t| progress(Step::Game, d, t)).map_err(|e| io(&plan.source, e))?;
             }
             (_, true) => copy_file(&plan.source, &data, &mut done, &mut |d| progress(Step::Game, d, plan.source_bytes)).map_err(|e| io(&plan.source, e))?,
             (Format::Folder, false) => copy_tree(&plan.source, &data, &mut done, &mut |d| progress(Step::Game, d, plan.source_bytes)).map_err(|e| io(&plan.source, e))?,
@@ -758,6 +771,35 @@ mod tests {
         uninstall(&i, &pl).unwrap();
         assert!(!i.target.exists() && i.menu.iter().all(|m| !m.exists()) && installed(&pl).is_empty());
         assert!(g.app.join("eboot.bin").is_file());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn package_installs_as_zar() {
+        // A `.pkg` game goes in Compact, its files written into the install's `.zar` (not the
+        // package copied under that name); the package is left as it was.
+        let d = tmp("pkg");
+        std::fs::create_dir_all(&d).unwrap();
+        let pkg = d.join("Game.pkg");
+        let files = ps5pkg::testpkg::write(&pkg).unwrap();
+        let before = std::fs::read(&pkg).unwrap();
+        let source = dsconfig::zar::Source::open(&pkg).unwrap();
+        let g = Game { id: "TEST00001".into(), name: Some("Synthetic".into()), profile: None, modules: Vec::new(), app: pkg.clone(), code: pkg.clone(), source, code_dir: String::new(), version: "01.000.000".into() };
+        let pl = places(&d);
+        let rt = program(&d);
+        let bytes = source_bytes(&g).unwrap();
+        assert_eq!(bytes, g.source.files_under("").iter().map(|f| g.source.len(f).unwrap()).sum::<u64>());
+        let plan = plan(&g, &pl.recommended, Format::Folder, bytes, 0);
+        assert!(plan.format == Format::Compact && plan.source_is_archive && plan.source_is_pkg);
+        let i = install(&plan, &rt, &pl, &|_, _, _| true, &|_| Ok(())).unwrap();
+        let z = dsconfig::zar::Source::open(&i.data).unwrap();
+        assert!(z.is_archive() && !z.is_pkg());
+        for (p, data) in &files {
+            assert_eq!(&z.read(p).unwrap(), data, "{p}");
+        }
+        assert!(z.is_file("sce_sys/param.json"));
+        assert_eq!(std::fs::read(&pkg).unwrap(), before);
+        uninstall(&i, &pl).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

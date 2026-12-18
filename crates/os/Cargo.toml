@@ -20,6 +20,10 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 # The folder pickers in Settings (Linux: the XDG desktop portal).
 rfd = "0.18"
 
+[dev-dependencies]
+# The synthetic PS5 package for the test of packages in the games folder.
+ps5pkg = { path = "../ps5pkg", features = ["testpkg"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

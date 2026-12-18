@@ -179,6 +179,9 @@ impl eframe::App for App {
         if let Some(s) = self.game.poll() {
             self.status = s;
         }
+        if let Some(s) = self.game.poll_convert() {
+            self.status = s;
+        }
         if let Some(s) = self.install.poll() {
             self.status = s;
         }

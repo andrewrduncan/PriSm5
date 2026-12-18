@@ -5,7 +5,7 @@ use dsconfig::game::{Game, Problem};
 use std::path::{Path, PathBuf};
 
 /// Shown while no game folder is chosen.
-pub const PROMPT: &str = "Choose a PS5 game's folder or its .zar archive, with its executable and libraries decrypted.";
+pub const PROMPT: &str = "Choose a PS5 game's folder, its .zar archive or a debug (fake) .pkg package, with its executable and libraries decrypted.";
 
 /// A game folder or archive, checked.
 #[derive(Clone, Debug)]
@@ -33,6 +33,12 @@ impl Checked {
         self.game.as_ref().ok().filter(|g| !g.source.is_archive()).map(|g| g.app.as_path())
     }
 
+    /// The game's files when they can be converted into a `.zar` (a folder or a `.pkg` package:
+    /// `dsconfig::convert`), else None (a `.zar` already, or a game that did not pass).
+    pub fn convertible(&self) -> Option<&dsconfig::zar::Source> {
+        self.game.as_ref().ok().map(|g| &g.source).filter(|s| dsconfig::convert::convertible(s))
+    }
+
     /// What the game's start is given (`--app` on Linux and macOS, game.txt on Windows): the
     /// application folder or the archive.
     pub fn app(&self) -> Option<PathBuf> {
@@ -40,7 +46,8 @@ impl Checked {
     }
 }
 
-/// Checks the folder or `.zar` archive `dir` (reads the executable: call it off the UI thread).
+/// Checks the folder, `.zar` archive or `.pkg` package `dir` (reads the executable: call it off
+/// the UI thread).
 pub fn check(dir: &Path) -> Checked {
     match dsconfig::game::check(dir) {
         Ok(g) => {
@@ -54,7 +61,13 @@ pub fn check(dir: &Path) -> Checked {
 /// What the player is told about a game that passed the check, and whether part of it is a
 /// warning (another release, an executable that differs from the tested one).
 pub fn describe(g: &Game) -> (String, bool) {
-    let what = if g.source.is_archive() { "Found in the archive" } else { "Found in" };
+    let what = if g.source.is_pkg() {
+        "Found in the package"
+    } else if g.source.is_archive() {
+        "Found in the archive"
+    } else {
+        "Found in"
+    };
     let name = g.profile.map(|p| p.name.to_string()).or_else(|| g.name.clone()).unwrap_or_else(|| g.id.clone());
     let Some(p) = g.profile else {
         // (A game without a profile: PriSm5's general support only, nothing made for it.)

@@ -13,6 +13,10 @@ name = "setup_core"
 dsconfig = { path = "../dsconfig" }
 miniz_oxide = "0.8"
 
+[dev-dependencies]
+# The synthetic PS5 package for the test of a package's install.
+ps5pkg = { path = "../ps5pkg", features = ["testpkg"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 

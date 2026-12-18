@@ -1,6 +1,10 @@
-//! The games folder: each `.zar` archive or game folder in it, with its title from
+//! The games folder: each `.zar` archive, `.pkg` package or game folder in it, with its title from
 //! `sce_sys/param.json` and its own art from `sce_sys` (the icon and the background picture the
 //! PS5 shows for it), read from the player's copy in the background.
+//!
+//! A package is opened only while it is read here (about 0.03 s and 55 MB while open, for the
+//! headers and the file tree): its few `sce_sys` files are read and it is dropped again, so a
+//! folder of packages costs no memory once listed. The game's start opens it again.
 
 use dsconfig::zar::Source;
 use setup_core::icon::{self, Rgba};
@@ -35,14 +39,30 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// The folder name for its own saves: the file name without `.zar`.
+    /// The folder name for its own saves: the file name without `.zar` or `.pkg` (so a package
+    /// converted into a `.zar` keeps its saves).
     pub fn stem(&self) -> &str {
-        self.file.strip_suffix(".zar").unwrap_or(&self.file)
+        stem_of(&self.file)
+    }
+
+    /// Whether it can be converted into a `.zar` (a folder or a `.pkg` package).
+    pub fn convertible(&self) -> bool {
+        self.path.is_dir() || self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
     }
 }
 
-/// The games' archives and folders in `dir` (archives, and folders that hold `sce_sys` or a
-/// folder that does), by name.
+/// A game's file name without its archive extension, `.zar` or `.pkg` (letters' case ignored).
+pub fn stem_of(file: &str) -> &str {
+    let n = file.len();
+    if n > 4 && file.is_char_boundary(n - 4) && [".zar", ".pkg"].iter().any(|x| file[n - 4..].eq_ignore_ascii_case(x)) {
+        &file[..n - 4]
+    } else {
+        file
+    }
+}
+
+/// The games' archives and folders in `dir` (`.zar` archives, `.pkg` packages, and folders that
+/// hold `sce_sys` or a folder that does), by name.
 pub fn candidates(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut v: Vec<PathBuf> = rd
@@ -55,13 +75,19 @@ pub fn candidates(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Reads the game at `path` (its title, version and art).
+/// The game's files at `path`: an archive as it is, a folder at its application folder.
+pub fn source(path: &Path) -> std::io::Result<Source> {
+    let app = if path.is_dir() { dsconfig::game::locate(path).unwrap_or_else(|| path.to_path_buf()) } else { path.to_path_buf() };
+    Source::open(&app)
+}
+
+/// Reads the game at `path` (its title, version and art). A package is open only while this
+/// runs (`src` is dropped at its end).
 pub fn read(path: &Path) -> Entry {
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let size = path.is_file().then(|| path.metadata().map(|m| m.len()).ok()).flatten();
-    let mut e = Entry { path: path.to_path_buf(), file: file.clone(), title: file.trim_end_matches(".zar").replace(['-', '_'], " "), id: String::new(), version: String::new(), size, profile: None, icon: None, background: None, problem: None };
-    let app = if path.is_dir() { dsconfig::game::locate(path).unwrap_or_else(|| path.to_path_buf()) } else { path.to_path_buf() };
-    let src = match Source::open(&app) {
+    let mut e = Entry { path: path.to_path_buf(), file: file.clone(), title: stem_of(&file).replace(['-', '_'], " "), id: String::new(), version: String::new(), size, profile: None, icon: None, background: None, problem: None };
+    let src = match source(path) {
         Ok(s) => s,
         Err(err) => {
             e.problem = Some(err.to_string());
@@ -120,4 +146,50 @@ pub fn scan(dir: PathBuf, wake: impl Fn() + Send + 'static) -> mpsc::Receiver<Op
 /// "12.3 GB".
 pub fn size_text(b: u64) -> String {
     setup_core::gb(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("prism5-os-library-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn stems() {
+        assert_eq!(stem_of("GTA6-PPSA38500.pkg"), "GTA6-PPSA38500");
+        assert_eq!(stem_of("Demons-Souls.ZAR"), "Demons-Souls");
+        assert_eq!(stem_of("My Game v1.0"), "My Game v1.0");
+        assert_eq!(stem_of(".pkg"), ".pkg");
+    }
+
+    #[test]
+    fn packages_are_listed_and_read() {
+        let d = tmp("pkg");
+        ps5pkg::testpkg::write(&d.join("Synthetic-Game.pkg")).unwrap();
+        std::fs::write(d.join("notes.txt"), b"x").unwrap();
+        std::fs::write(d.join("Half.zar.partial"), b"x").unwrap();
+        let found = candidates(&d);
+        assert_eq!(found, [d.join("Synthetic-Game.pkg")]);
+        let e = read(&found[0]);
+        assert!(e.problem.is_none(), "{:?}", e.problem);
+        assert_eq!((e.file.as_str(), e.stem(), e.id.as_str()), ("Synthetic-Game.pkg", "Synthetic-Game", "TEST00001"));
+        // (No titles in its param.json: the file's name.)
+        assert_eq!(e.title, "Synthetic Game");
+        assert_eq!(e.size, Some(std::fs::metadata(&found[0]).unwrap().len()));
+        assert!(e.convertible());
+        // Converted, it is listed beside the package under the same stem (the same saves).
+        let src = source(&found[0]).unwrap();
+        let out = dsconfig::convert::zar_beside(&found[0]);
+        dsconfig::convert::convert(&src, &out, 2, &|_, _, _| true).unwrap();
+        let both = candidates(&d);
+        assert_eq!(both, [d.join("Synthetic-Game.pkg"), d.join("Synthetic-Game.zar")]);
+        let z = read(&both[1]);
+        assert!(z.problem.is_none() && !z.convertible() && z.stem() == e.stem() && z.id == e.id);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

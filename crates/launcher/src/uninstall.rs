@@ -4,9 +4,9 @@
 //! - Removed: the program files the package holds, by name only (`PACKAGE_FILES`: a player may
 //!   have put the package in a folder with other files, even the game's), the prepared shaders,
 //!   logs and the game's runtime folders (the cache folder), and the settings (the user folder).
-//! - Kept always: the game's folder and its .zar archive (PriSm5 only reads them), add-on
-//!   packages ("Add-ons" folders: the player's own), the player's own `nvngx_dlss.dll` and
-//!   `nvngx_dlssg.dll`.
+//! - Kept always: the game's folder, its .zar archive or .pkg package (PriSm5 only reads them),
+//!   add-on packages ("Add-ons" folders: the player's own), the player's own `nvngx_dlss.dll`
+//!   and `nvngx_dlssg.dll`.
 //! - Saves (each Save Folder's saves, the save backups, the PS5 Saves import folder, the trophy
 //!   progress): kept unless the player chooses to delete them.
 //!
@@ -113,11 +113,11 @@ fn kept_name(name: &str, keep: &[&str]) -> bool {
     keep.iter().any(|k| name.len() >= k.len() && name[..k.len()].eq_ignore_ascii_case(k))
 }
 
-/// Whether `p` must stay whatever folder it is in: a game archive (.zar), or the game folder the
-/// launcher uses or a folder holding it (a player may have put the game inside PriSm5's own
-/// folders; the review of 2026-11-25 night).
+/// Whether `p` must stay whatever folder it is in: a game archive (.zar or .pkg), or the game
+/// folder the launcher uses or a folder holding it (a player may have put the game inside
+/// PriSm5's own folders; the review of 2026-11-25 night).
 fn protected(p: &Path, game: Option<&Path>) -> bool {
-    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zar")) {
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zar") || e.eq_ignore_ascii_case("pkg")) {
         return true;
     }
     // (Game files by what they hold, whatever the records say: game.txt may be gone already.)
@@ -133,13 +133,13 @@ fn protected(p: &Path, game: Option<&Path>) -> bool {
 }
 
 /// Whether folder `dir` holds a game's files within `depth` levels: an `eboot.bin`, an `sce_sys`
-/// folder or a .zar archive.
+/// folder or a game archive (.zar or .pkg).
 fn holds_game(dir: &Path, depth: u32) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else { return false };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_lowercase();
         let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
-        if (!is_dir && (name == "eboot.bin" || name.ends_with(".zar"))) || (is_dir && name == "sce_sys") {
+        if (!is_dir && (name == "eboot.bin" || name.ends_with(".zar") || name.ends_with(".pkg"))) || (is_dir && name == "sce_sys") {
             return true;
         }
         if is_dir && depth > 1 && holds_game(&e.path(), depth - 1) {

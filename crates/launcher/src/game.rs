@@ -1,5 +1,5 @@
-//! The Game page: the game folder or its `.zar` archive (checked when chosen, kept in game.txt
-//! once it passes), the folder compressed into an archive, what this PC brings (graphics card,
+//! The Game page: the game folder, its `.zar` archive or a `.pkg` package (checked when chosen,
+//! kept in game.txt once it passes), the folder compressed into an archive, what this PC brings (graphics card,
 //! memory, processor) and safe mode for the next start.
 
 use crate::sys;
@@ -67,7 +67,7 @@ pub fn build(app: &mut App) {
         let r = (464, 63, 96, 26);
         app.put(0, b.button("Folder...", r, ID_BROWSE), r);
         let r = (568, 63, 96, 26);
-        app.put(0, b.button(".zar file...", r, ID_ZAR), r);
+        app.put(0, b.button(".zar/.pkg...", r, ID_ZAR), r);
         let r = (672, 63, 92, 26);
         app.put(0, b.button("Check", r, ID_CHECK), r);
         let r = (16, 102, 600, 90);
@@ -202,7 +202,7 @@ fn check_field(app: &mut App) {
     if t.is_empty() {
         app.game.ok = false;
         app.game.folder = None;
-        unsafe { ui::set_text(h(app.game.status), "Choose the game's folder or its .zar archive.") };
+        unsafe { ui::set_text(h(app.game.status), "Choose the game's folder, its .zar archive or a .pkg package.") };
         crate::shaders::refresh(app);
         update(app);
         app.update_play();
@@ -378,7 +378,7 @@ pub fn command(app: &mut App, id: i32, code: u32) {
             }
         }
         (ID_ZAR, 0) => {
-            if let Some(p) = ui::pick_file(app.hwnd, "A PS5 game as a .zar archive", ".zar archives", "*.zar", None) {
+            if let Some(p) = ui::pick_file(app.hwnd, "A PS5 game as a .zar archive or a .pkg package", ".zar archives and .pkg packages", "*.zar;*.pkg", None) {
                 unsafe { ui::set_text(h(app.game.dir), &p.display().to_string()) };
                 check_field(app);
             }

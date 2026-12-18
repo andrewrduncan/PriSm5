@@ -271,7 +271,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.radio_value(&mut page.format, Format::Compact, Format::Compact.label());
                 let archive = g.source.is_archive();
                 ui.add_enabled_ui(!archive, |ui| {
-                    ui.radio_value(&mut page.format, Format::Folder, Format::Folder.label()).on_disabled_hover_text("This game is a .zar archive: it is installed as it is.");
+                    let why = if g.source.is_pkg() { "This game is a .pkg package: it is installed as a .zar archive made from its files." } else { "This game is a .zar archive: it is installed as it is." };
+                    ui.radio_value(&mut page.format, Format::Folder, Format::Folder.label()).on_disabled_hover_text(why);
                 });
                 if archive {
                     page.format = Format::Compact;
@@ -306,7 +307,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     ui.monospace(setup_core::short(&p.target, 64));
                 });
                 let free = p.free.map_or("unknown".to_string(), setup_core::gb);
-                let about = if p.format == Format::Compact && !p.source_is_archive { "about " } else { "" };
+                let about = if p.format == Format::Compact && (!p.source_is_archive || p.source_is_pkg) { "about " } else { "" };
                 ui.label(format!("Needs {about}{} (the game is {}). Free there: {free}.", setup_core::gb(p.needed), setup_core::gb(p.source_bytes)));
                 if problem.is_none() {
                     problem = p.problem();

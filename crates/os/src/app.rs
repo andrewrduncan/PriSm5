@@ -1,15 +1,18 @@
 //! The home screen: the games as a row of tiles over the chosen game's own background, its title,
-//! Play and its options; Settings; the screen shown while a game runs. Drawn at any size from a
-//! 1920x1080 layout (`s`: the window's height over 1080).
+//! Play and its options (Convert to .zar among them, for a folder or `.pkg` game); Settings; the
+//! screen shown while a game runs. Drawn at any size from a 1920x1080 layout (`s`: the window's
+//! height over 1080).
 
 use crate::config::Config;
 use crate::library::{self, Entry};
 use crate::pad::{self, Action};
+use dsconfig::convert::Phase;
 use dsconfig::owned::Owned;
 use dsconfig::paths::Paths;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle};
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +38,14 @@ pub enum Screen {
     Confirm,
     Settings,
     Playing,
+    /// Convert to .zar asked for: what it does, Convert or Cancel.
+    ConvertAsk,
+    /// A conversion under way: its progress; Back stops it.
+    Converting,
+    /// A conversion done: keep the original or delete it.
+    Converted,
+    /// "Delete the original?" once more, Cancel first.
+    DeleteConfirm,
 }
 
 impl Screen {
@@ -45,6 +56,7 @@ impl Screen {
             "confirm" => Screen::Confirm,
             "settings" => Screen::Settings,
             "playing" => Screen::Playing,
+            "convert" => Screen::ConvertAsk,
             _ => return None,
         })
     }
@@ -54,6 +66,25 @@ struct Running {
     exit: Arc<Mutex<Option<i32>>>,
     title: String,
     log: PathBuf,
+}
+
+/// A game being converted into a `.zar` (`dsconfig::convert`) on a thread of its own, or one
+/// converted whose original the player has not decided about yet.
+struct Conversion {
+    title: String,
+    /// The game's file name in the games folder (its place among the recent ones).
+    file: String,
+    /// What the games folder lists: the package, or the game's folder.
+    entry: PathBuf,
+    /// The `.zar` made beside it.
+    out: PathBuf,
+    progress: Arc<Mutex<(Phase, u64, u64)>>,
+    stop: Arc<AtomicBool>,
+    /// The outcome, with the game's files that were converted (what Delete removes).
+    result: Arc<Mutex<Option<std::io::Result<PathBuf>>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Done: the converted files (the package, or the application folder).
+    source: Option<PathBuf>,
 }
 
 /// `--shot`: the window written to a PNG once the games are read and `after` has passed.
@@ -87,6 +118,9 @@ pub struct App {
     first: usize,
     /// A later start asked this one to come to the front (`single`).
     front: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    conversion: Option<Conversion>,
+    /// The game to choose once the games folder is read again (a `.zar` just made).
+    want: Option<String>,
 }
 
 impl App {
@@ -102,7 +136,7 @@ impl App {
         }
         let c2 = ctx.clone();
         let pad = pad::start(move || c2.request_repaint());
-        let mut app = App { paths, cfg, games: Vec::new(), scan: None, sel: 0, screen: Screen::Home, row: 0, fade_from: None, fade_since: Instant::now(), pad, running: None, toast: None, shot, started: Instant::now(), first: 0, scanned: None, front: Default::default() };
+        let mut app = App { paths, cfg, games: Vec::new(), scan: None, sel: 0, screen: Screen::Home, row: 0, fade_from: None, fade_since: Instant::now(), pad, running: None, toast: None, shot, started: Instant::now(), first: 0, scanned: None, front: Default::default(), conversion: None, want: None };
         if let Some(l) = single {
             let c3 = ctx.clone();
             crate::single::listen(l, app.front.clone(), move || c3.request_repaint());
@@ -139,7 +173,7 @@ impl App {
             let icon = tex(&e.icon, format!("icon {}", e.file));
             let background = tex(&e.background, format!("bg {}", e.file));
             let owned = !e.id.is_empty() && Owned::load(&self.paths, &e.id).game;
-            let chosen = self.games.get(self.sel).map(|g| g.e.file.clone());
+            let chosen = self.want.clone().or_else(|| self.games.get(self.sel).map(|g| g.e.file.clone()));
             self.games.push(Game { e: Entry { icon: None, background: None, ..e }, icon, background, owned });
             self.sort(chosen.as_deref());
         }
@@ -147,6 +181,7 @@ impl App {
             self.scan = Some(rx);
         } else {
             self.scanned = Some(Instant::now());
+            self.want = None;
             if let Some(s) = &self.shot {
                 self.sel = s.select.min(self.games.len().saturating_sub(1));
                 self.screen = s.screen;
@@ -298,8 +333,123 @@ impl App {
     }
 
     fn options_rows(&self) -> Vec<String> {
-        let owned = self.games.get(self.sel).is_some_and(|g| g.owned);
-        vec!["Play".into(), format!("I own this game: {}", if owned { "Yes" } else { "No" }), "Back".into()]
+        let g = self.games.get(self.sel);
+        let owned = g.is_some_and(|g| g.owned);
+        let mut v = vec!["Play".into(), format!("I own this game: {}", if owned { "Yes" } else { "No" })];
+        if g.is_some_and(|g| g.e.convertible() && g.e.problem.is_none()) {
+            v.push("Convert to .zar".into());
+        }
+        v.push("Back".into());
+        v
+    }
+
+    /// The rows of the conversion's list screens.
+    fn convert_rows(&self) -> Vec<String> {
+        match self.screen {
+            Screen::ConvertAsk => vec!["Convert".into(), "Cancel".into()],
+            Screen::Converted => vec!["Keep the original".into(), "Delete the original".into()],
+            Screen::DeleteConfirm => vec!["Cancel".into(), "Delete it".into()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The note shown with the conversion's screens.
+    fn convert_note(&self) -> String {
+        let fname = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match (self.screen, self.conversion.as_ref(), self.games.get(self.sel)) {
+            (Screen::ConvertAsk, _, Some(g)) => {
+                let out = dsconfig::convert::zar_beside(&g.e.path);
+                let what = if g.e.path.is_dir() { "this game's folder" } else { "this .pkg package" };
+                let free = setup_core::install::free_space(&out).map(|f| format!(" Free on that drive: {}.", setup_core::gb(f))).unwrap_or_default();
+                format!(
+                    "Makes {} beside it from {what}: one file that PriSm5 reads in place, and faster than a package. It is checked byte for byte against the original, which is kept until you choose. A package's archive can be larger than the package itself.{free}",
+                    fname(&out)
+                )
+            }
+            (Screen::Converted, Some(c), _) => format!("{} is ready and was checked byte for byte against the original. Keep the original, or delete it to free its space?", fname(&c.out)),
+            (Screen::DeleteConfirm, Some(c), _) => format!("Delete {}? This cannot be undone. Its .zar, {}, stays.", c.source.as_ref().unwrap_or(&c.entry).display(), fname(&c.out)),
+            _ => String::new(),
+        }
+    }
+
+    /// Converts the chosen game into a `.zar` beside it, on a thread of its own.
+    fn start_convert(&mut self, ctx: &egui::Context) {
+        let Some(g) = self.games.get(self.sel) else { return };
+        let entry = g.e.path.clone();
+        let out = dsconfig::convert::zar_beside(&entry);
+        let progress = Arc::new(Mutex::new((Phase::Writing, 0u64, 0u64)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let (p2, s2, r2, e2, o2, c2) = (progress.clone(), stop.clone(), result.clone(), entry.clone(), out.clone(), ctx.clone());
+        let thread = std::thread::spawn(move || {
+            let r = library::source(&e2).and_then(|src| {
+                dsconfig::convert::convert(&src, &o2, dsconfig::convert::default_threads(), &|phase, done, total| {
+                    *p2.lock().unwrap() = (phase, done, total);
+                    c2.request_repaint_after(Duration::from_millis(100));
+                    !s2.load(Ordering::Relaxed)
+                })
+                .map(|_| src.path().to_path_buf())
+            });
+            *r2.lock().unwrap() = Some(r);
+            c2.request_repaint();
+        });
+        self.conversion = Some(Conversion { title: g.e.title.clone(), file: g.e.file.clone(), entry, out, progress, stop, result, thread: Some(thread), source: None });
+        self.screen = Screen::Converting;
+    }
+
+    /// A conversion's end: done (the new `.zar` listed and chosen; the player asked about the
+    /// original), stopped or failed (said, back home).
+    fn poll_conversion(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.conversion.as_mut() else { return };
+        if c.source.is_some() {
+            return;
+        }
+        let Some(r) = c.result.lock().unwrap().take() else { return };
+        if let Some(t) = c.thread.take() {
+            let _ = t.join();
+        }
+        match r {
+            Ok(source) => {
+                c.source = Some(source);
+                let new_file = c.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let old_file = c.file.clone();
+                self.cfg.renamed(&old_file, &new_file);
+                self.save_cfg();
+                self.screen = Screen::Converted;
+                self.row = 0;
+                self.want = Some(new_file);
+                self.rescan(ctx);
+            }
+            Err(e) => {
+                let title = c.title.clone();
+                self.conversion = None;
+                self.screen = Screen::Home;
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    self.toast(format!("The conversion of {title} was stopped; nothing of it was kept."));
+                } else {
+                    self.toast(format!("{title} could not be converted: {e}. Nothing of it was kept."));
+                }
+            }
+        }
+    }
+
+    /// Deletes the converted original (the package, or the application folder, and the folder
+    /// the games folder listed when nothing else is left in it).
+    fn delete_original(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.conversion.take() else { return };
+        let Some(src) = c.source.clone() else { return };
+        let r = if src.is_dir() { std::fs::remove_dir_all(&src) } else { std::fs::remove_file(&src) };
+        match r {
+            Ok(()) => {
+                if c.entry != src && c.entry.is_dir() && std::fs::read_dir(&c.entry).is_ok_and(|mut d| d.next().is_none()) {
+                    let _ = std::fs::remove_dir(&c.entry);
+                }
+                self.toast(format!("The original of {} was deleted; its .zar stays.", c.title));
+            }
+            Err(e) => self.toast(format!("{} could not be deleted: {e}", src.display())),
+        }
+        self.want = c.out.file_name().map(|n| n.to_string_lossy().into_owned());
+        self.rescan(ctx);
     }
 
     fn set_owned(&mut self, on: bool) {
@@ -335,6 +485,43 @@ impl App {
                 }
                 _ => {}
             },
+            Screen::Converting => {
+                if matches!(a, Action::Back | Action::Options | Action::Menu) {
+                    if let Some(c) = &self.conversion {
+                        c.stop.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            Screen::ConvertAsk | Screen::Converted | Screen::DeleteConfirm => {
+                let rows = self.convert_rows().len();
+                match a {
+                    Action::Up => self.row = (self.row + rows - 1) % rows,
+                    Action::Down => self.row = (self.row + 1) % rows,
+                    // (Back keeps what is there: no conversion, the original kept.)
+                    Action::Back | Action::Options | Action::Menu => {
+                        if self.screen != Screen::ConvertAsk {
+                            self.conversion = None;
+                        }
+                        self.screen = Screen::Home;
+                    }
+                    Action::Accept => match (self.screen, self.row) {
+                        (Screen::ConvertAsk, 0) => self.start_convert(ctx),
+                        (Screen::Converted, 1) => {
+                            self.screen = Screen::DeleteConfirm;
+                            self.row = 0;
+                        }
+                        (Screen::DeleteConfirm, 1) => {
+                            self.screen = Screen::Home;
+                            self.delete_original(ctx);
+                        }
+                        _ => {
+                            self.conversion = None;
+                            self.screen = Screen::Home;
+                        }
+                    },
+                    _ => {}
+                }
+            }
             Screen::Options | Screen::Confirm | Screen::Settings => {
                 let rows = match self.screen {
                     Screen::Options => self.options_rows().len(),
@@ -350,14 +537,18 @@ impl App {
                         }
                     }
                     Action::Accept => match self.screen {
-                        Screen::Options => match self.row {
-                            0 => {
+                        Screen::Options => match self.options_rows().get(self.row).map(String::as_str) {
+                            Some("Play") => {
                                 self.screen = Screen::Home;
                                 self.play();
                             }
-                            1 => {
+                            Some(r) if r.starts_with("I own this game") => {
                                 let on = !self.games.get(self.sel).is_some_and(|g| g.owned);
                                 self.set_owned(on);
+                            }
+                            Some("Convert to .zar") => {
+                                self.screen = Screen::ConvertAsk;
+                                self.row = 0;
                             }
                             _ => self.screen = Screen::Home,
                         },
@@ -417,10 +608,22 @@ fn pick_folder(title: &str, at: Option<&PathBuf>) -> Option<PathBuf> {
 }
 
 impl eframe::App for App {
+    /// A conversion under way is stopped and waited for, so its partial `.zar` is removed rather
+    /// than left in the games folder.
+    fn on_exit(&mut self) {
+        if let Some(c) = self.conversion.as_mut() {
+            c.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = c.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_scan(&ctx);
         self.poll_running(&ctx);
+        self.poll_conversion(&ctx);
         // (A later start: this window to the front, unless a game is being played over it.)
         if self.front.swap(false, std::sync::atomic::Ordering::SeqCst) && self.screen != Screen::Playing {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -466,7 +669,7 @@ impl App {
             } else if self.cfg.games.is_none() {
                 "Choose the folder with your games in Settings.".to_string()
             } else {
-                format!("No games were found in {}. PriSm5 OS lists .zar archives and game folders there.", self.cfg.games.as_ref().unwrap().display())
+                format!("No games were found in {}. PriSm5 OS lists .zar archives, .pkg packages and game folders there.", self.cfg.games.as_ref().unwrap().display())
             };
             p.text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(30.0 * s), DIM);
         } else {
@@ -492,6 +695,20 @@ impl App {
                     self.act(Action::Accept, &ctx);
                 }
             }
+            Screen::ConvertAsk | Screen::Converted | Screen::DeleteConfirm => {
+                let rows: Vec<(String, String)> = self.convert_rows().into_iter().map(|t| (t, String::new())).collect();
+                let title = match self.screen {
+                    Screen::ConvertAsk => format!("Convert {} to .zar", self.games.get(self.sel).map(|g| g.e.title.clone()).unwrap_or_default()),
+                    Screen::Converted => format!("{} is converted", self.conversion.as_ref().map(|c| c.title.clone()).unwrap_or_default()),
+                    _ => "Delete the original?".to_string(),
+                };
+                let note = self.convert_note();
+                if let Some(i) = self.draw_list(ui, &p, r, s, &title, Some(&note), &rows) {
+                    self.row = i;
+                    self.act(Action::Accept, &ctx);
+                }
+            }
+            Screen::Converting => self.draw_converting(ui, &p, r, s),
             Screen::Settings => {
                 let rows: Vec<(String, String)> = self.settings_rows().into_iter().map(|(a, b)| (a.to_string(), b)).collect();
                 let note = format!("PriSm5 OS {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION);
@@ -679,9 +896,38 @@ impl App {
         }
     }
 
+    /// The conversion's progress: its phase, a bar, the bytes done, Stop.
+    fn draw_converting(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32) {
+        let Some(c) = &self.conversion else { return };
+        let (phase, done, total) = *c.progress.lock().unwrap();
+        let stopping = c.stop.load(Ordering::Relaxed);
+        p.rect_filled(r, 0.0, Color32::from_black_alpha(150));
+        let (w, h) = (1000.0 * s, 330.0 * s);
+        let card = Rect::from_center_size(r.center(), vec2(w, h));
+        p.rect_filled(card, 18.0 * s, Color32::from_rgb(22, 26, 34));
+        p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, format!("Converting {}", c.title), FontId::proportional(34.0 * s), WHITE);
+        let name = c.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let what = if stopping { "Stopping…".to_string() } else { format!("{} ({name})…", phase.text()) };
+        p.text(card.min + vec2(40.0, 112.0) * s, Align2::LEFT_CENTER, what, FontId::proportional(24.0 * s), DIM);
+        let frac = if total > 0 { (done as f32 / total as f32).min(1.0) } else { 0.0 };
+        let bar = Rect::from_min_size(card.min + vec2(40.0, 150.0) * s, vec2(w - 80.0 * s, 22.0 * s));
+        p.rect_filled(bar, 11.0 * s, Color32::from_white_alpha(30));
+        p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())), 11.0 * s, ACCENT);
+        let amount = if total > 0 { format!("{} of {}   ·   {:.0}%", library::size_text(done), library::size_text(total), frac * 100.0) } else { String::new() };
+        p.text(pos2(bar.left(), bar.bottom() + 34.0 * s), Align2::LEFT_CENTER, amount, FontId::proportional(22.0 * s), WHITE);
+        let stop = Rect::from_min_size(pos2(card.left() + 40.0 * s, card.bottom() - 84.0 * s), vec2(220.0, 56.0) * s);
+        p.rect_filled(stop, 28.0 * s, if stopping { Color32::from_white_alpha(30) } else { Color32::from_white_alpha(60) });
+        p.text(stop.center(), Align2::CENTER_CENTER, "Stop", FontId::proportional(24.0 * s), WHITE);
+        if !stopping && ui.interact(stop, egui::Id::unique("stop-convert"), Sense::click()).clicked() {
+            c.stop.store(true, Ordering::Relaxed);
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+
     fn draw_hints(&self, p: &egui::Painter, r: Rect, s: f32) {
         let hints: &[(Glyph, &str)] = match self.screen {
             Screen::Home => &[(Glyph::Cross, "Play"), (Glyph::Triangle, "Options"), (Glyph::Menu, "Settings")],
+            Screen::Converting => &[(Glyph::Circle, "Stop")],
             _ => &[(Glyph::Cross, "Choose"), (Glyph::Circle, "Back")],
         };
         let mut x = r.right() - 90.0 * s;

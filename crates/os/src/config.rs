@@ -9,7 +9,8 @@ pub const FILE: &str = "os.txt";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// The folder with the games: `.zar` archives and game folders, one level down.
+    /// The folder with the games: `.zar` archives, `.pkg` packages and game folders, one level
+    /// down.
     pub games: Option<PathBuf>,
     /// A folder for each game's saves and settings (`<saves>/<game>`, PriSm5's portable layout);
     /// None: PriSm5's own folder, shared by every game (what the setup app and launcher use).
@@ -58,7 +59,7 @@ impl Config {
         let p = |d: &Option<PathBuf>| d.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
         format!(
             "# PriSm5 OS's settings; written by PriSm5 OS (Settings)\n\
-             # games: the folder with the games (.zar archives or game folders)\n\
+             # games: the folder with the games (.zar archives, .pkg packages or game folders)\n\
              # saves: a folder for each game's saves and settings; empty: PriSm5's own folder\n\
              # program: the PriSm5 program; empty: the one beside PriSm5 OS\n\
              games = {}\nsaves = {}\nprogram = {}\nfullscreen = {}\nrecent = {}\n",
@@ -75,6 +76,14 @@ impl Config {
         self.recent.retain(|r| r != name);
         self.recent.insert(0, name.to_string());
         self.recent.truncate(100);
+    }
+
+    /// A game's file renamed (converted into a `.zar`): it keeps its place among the recent ones.
+    pub fn renamed(&mut self, from: &str, to: &str) {
+        self.recent.retain(|r| r != to);
+        for r in self.recent.iter_mut().filter(|r| *r == from) {
+            *r = to.to_string();
+        }
     }
 
     /// The PriSm5 program to start games with.
