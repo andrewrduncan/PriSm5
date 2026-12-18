@@ -3634,7 +3634,7 @@ fn evict_cold_imports() {
     }
     // (What to drop: down to the target; trimming, every one unused for `trim` flips.)
     let excess = if short { used.saturating_add(target).saturating_sub(budget) } else { 0 };
-    let mut flips = if trimming { trim } else if used.saturating_add(urgent) > budget { EVICT_MIN_FLIPS } else { EVICT_COLD_FLIPS };
+    let flips = if trimming { trim } else if used.saturating_add(urgent) > budget { EVICT_MIN_FLIPS } else { EVICT_COLD_FLIPS };
     // (A new generation each pass: windows used before it and batches begun after it then
     // differ, as they do after any burial, so a window cold now is droppable at the next pass
     // once the batches open now are submitted.)
@@ -3647,21 +3647,11 @@ fn evict_cold_imports() {
         return;
     }
     let importing: Vec<(u64, u64)> = IMPORTING.lock().iter().map(|m| (m.start, m.end)).collect();
-    let mut g = SPANS.write();
-    // (The cold ones by their windows' last use, the oldest first, up to `excess` bytes; taken out
-    // by descending index, so that each `swap_remove` moves only an element not chosen.)
     let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
-    let mut cand: Vec<(u32, usize)> = g.iter().enumerate().filter(|(_, s)| droppable(s, flips)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
-    cand.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    let mut chosen: Vec<usize> = Vec::new();
-    let mut sum = 0u64;
-    if short || trimming {
-        // By what dropping frees (`chunks_to_drop`). When the coldest (`flips`) free less than
-        // wanted, the less cold go too, down to `EVICT_MIN_FLIPS`; ageing takes `TRIM_PASS` a pass.
-        let mut steps = vec![flips];
-        if short && EVICT_MIN_FLIPS < flips {
-            steps.push(EVICT_MIN_FLIPS);
-        }
+    // By what dropping frees (`chunks_to_drop`). When the coldest (`flips`) free less than wanted,
+    // the less cold go too, down to `EVICT_MIN_FLIPS`; ageing takes `TRIM_PASS` a pass.
+    let by_chunk = |g: &[Span]| {
+        let want = if trimming { TRIM_PASS } else { excess };
         let held: Vec<Vec<(u64, u64)>> = g
             .iter()
             .enumerate()
@@ -3670,17 +3660,34 @@ fn evict_cold_imports() {
                 if v.is_empty() { vec![(u64::MAX - i as u64, s.end - s.start)] } else { v }
             })
             .collect();
-        let want = if trimming { TRIM_PASS } else { excess };
-        for &f in &steps {
+        let pick = |f: u32| {
             let windows: Vec<(&[(u64, u64)], Option<u32>)> = g.iter().zip(&held).map(|(s, h)| (&h[..], droppable(s, f).then(|| window_idle(s.start, s.end)))).collect();
-            (chosen, sum) = chunks_to_drop(&windows, want);
-            flips = f;
-            if sum >= want {
-                break;
-            }
+            chunks_to_drop(&windows, want)
+        };
+        let (chosen, sum) = pick(flips);
+        if sum >= want || !short || EVICT_MIN_FLIPS >= flips {
+            return (chosen, sum, flips);
         }
+        let (chosen, sum) = pick(EVICT_MIN_FLIPS);
+        (chosen, sum, EVICT_MIN_FLIPS)
+    };
+    // (Cold windows in chunks that others keep are there at every pass: the write lock only when
+    // some chunk can go.)
+    if (short || trimming) && by_chunk(&spans_read()).0.is_empty() {
+        return;
+    }
+    let mut g = SPANS.write();
+    // (The cold ones by their windows' last use, the oldest first, up to `excess` bytes; taken out
+    // by descending index, so that each `swap_remove` moves only an element not chosen.)
+    let mut cand: Vec<(u32, usize)> = g.iter().enumerate().filter(|(_, s)| droppable(s, flips)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
+    cand.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut sum = 0u64;
+    let mut came_to = flips;
+    if short || trimming {
+        (chosen, sum, came_to) = by_chunk(&g);
         // (For the report: the droppable windows at the age it came down to.)
-        cand = g.iter().enumerate().filter(|(_, s)| droppable(s, flips)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
+        cand = g.iter().enumerate().filter(|(_, s)| droppable(s, came_to)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
     } else {
         for &(_, i) in &cand {
             if sum >= excess && chosen.len() >= over_count {
@@ -3690,6 +3697,7 @@ fn evict_cold_imports() {
             chosen.push(i);
         }
     }
+    let flips = came_to;
     chosen.sort_unstable_by(|a, b| b.cmp(a));
     let dead: Vec<Span> = chosen.into_iter().map(|i| g.swap_remove(i)).collect();
     if dead.is_empty() {
