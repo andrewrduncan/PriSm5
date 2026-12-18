@@ -81,6 +81,15 @@ impl State {
             used: 0,
         }
     }
+
+    /// As new, in the memory it has (a history slot marked zero is not read).
+    fn clear(&mut self) {
+        self.prev.iter_mut().for_each(|p| p.fill(0.0));
+        self.prev_zero.fill(true);
+        self.zero.iter_mut().for_each(|z| z.fill(true));
+        self.last4.fill([0.0; 4]);
+        self.pos = 0;
+    }
 }
 
 static STATES: Mutex<Option<HashMap<u64, State>>> = Mutex::new(None);
@@ -102,27 +111,13 @@ fn half_table() -> &'static [f32] {
 /// mappings change. (`guest_readable` takes the memory map's lock each time: a job
 /// asks about 15 times on the title's audio thread, and GTA VI setting up nine reverbs at once
 /// waited long enough for the sound to run dry: a mapping change holds it for up to 68 ms.)
-fn readable(a: u64, n: u64) -> bool {
+pub(super) fn readable(a: u64, n: u64) -> bool {
     a >= 0x10000 && a.checked_add(n).is_some() && crate::mem::readable(a, n)
 }
 
 /// Samples of the block before that an output starts with (module docs).
 fn lead(block: usize) -> usize {
     if block == 1024 { 4 } else { 0 }
-}
-
-/// Diagnosis: each distinct output (the first 64), the bytes written to it and the 16 bytes after
-/// them, which are not.
-fn note_output(at: u64, bytes: u64) {
-    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock();
-    if seen.len() >= 64 || seen.contains(&at) {
-        return;
-    }
-    seen.push(at);
-    drop(seen);
-    let after = if readable(at + bytes, 16) { unsafe { format!("{:016x} {:016x}", rd64(at + bytes), rd64(at + bytes + 8)) } } else { "not readable".into() };
-    crate::info!("acm: output {at:#x}: {bytes:#x} bytes written, after them {after}");
 }
 
 unsafe fn rd64(a: u64) -> u64 {
@@ -168,7 +163,7 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
     let ones: Vec<f32> = if gains_at == 0 { vec![1.0; iparts] } else { Vec::new() };
     let pgain: &[f32] = if gains_at == 0 { &ones } else { unsafe { std::slice::from_raw_parts(gains_at as *const f32, iparts) } };
     // (No partition sizes, a null pointer: every partition whole.)
-    let full = vec![(4 * block) as u16; 2 * iparts];
+    let full = std::cell::OnceCell::new();
     // Per channel: the impulse response (spectra, partition sizes), output.
     let mut ir = Vec::with_capacity(channels);
     let mut outs = Vec::with_capacity(channels);
@@ -187,10 +182,9 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         if let Some((what, _)) = bad.iter().find(|b| b.1) {
             return Err(format!("channel {c}'s {what} not readable (pair {pair:#x}: spectra {spec_at:#x}, sizes {sizes_at:#x}; output {ob:#x}; {iparts} partitions of {block})"));
         }
-        let sizes: &[u16] = if sizes_at == 0 { &full } else { unsafe { std::slice::from_raw_parts(sizes_at as *const u16, 2 * iparts) } };
+        let sizes: &[u16] = if sizes_at == 0 { full.get_or_init(|| vec![(4 * block) as u16; 2 * iparts]) } else { unsafe { std::slice::from_raw_parts(sizes_at as *const u16, 2 * iparts) } };
         ir.push(unsafe { (std::slice::from_raw_parts(spec_at as *const u16, 2 * block * iparts), sizes) });
         outs.push(unsafe { std::slice::from_raw_parts_mut(ob as *mut f32, block + lead(block)) });
-        note_output(ob, 4 * (block + lead(block)) as u64);
     }
     let mut dry = Vec::with_capacity(inputs);
     for i in 0..inputs {
@@ -216,13 +210,13 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         }
         states.remove(&conv)
     };
-    match &st {
+    match &mut st {
         Some(s) if s.block == block && s.parts == parts && s.channels == channels && s.prev.len() == inputs => {
             if reset {
                 if STATS[2].fetch_add(1, Ordering::Relaxed) < 8 {
                     crate::info!("acm: convolver {conv:#x} set up again by the title: its history starts silent");
                 }
-                st = Some(State::new(block, parts, channels, inputs));
+                s.clear();
             }
         }
         _ => {
@@ -428,6 +422,31 @@ mod tests {
                 (x % 20001) as f32 / 10000.0 - 1.0
             })
             .collect()
+    }
+
+    /// A state set up again in place gives what a new one gives.
+    #[test]
+    fn a_cleared_state_is_as_new() {
+        for block in [256, 1024] {
+            let (parts, pgain) = (3usize, [1.0f32, 0.5, 0.25]);
+            let spectra: Vec<u16> = noise(2 * block * parts, 3).iter().map(|&v| to_half(v)).collect();
+            let sizes = vec![4 * block as u16; 2 * parts];
+            let play = |st: &mut State, seed: u64| -> Vec<f32> {
+                (0..5)
+                    .flat_map(|b| {
+                        let input = noise(block, seed + b);
+                        let mut buf = vec![0f32; block + lead(block)];
+                        process(st, &[&input], &[(&spectra[..], &sizes[..])], &pgain, 0.5, &mut [&mut buf[..]], &mut [0.0; 6]);
+                        buf
+                    })
+                    .collect()
+            };
+            let mut used = State::new(block, parts, 1, 1);
+            play(&mut used, 100);
+            used.clear();
+            let (again, new) = (play(&mut used, 7), play(&mut State::new(block, parts, 1, 1), 7));
+            assert!(new.iter().any(|&v| v != 0.0) && again == new);
+        }
     }
 
     /// Several blocks through `process` against the direct convolution of

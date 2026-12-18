@@ -227,15 +227,20 @@ fn convolve(_job: u64, a: [u64; 6]) {
 /// One transform of an FFT job: `samples` real f32 and zeros up to `n` to the packed half-float
 /// spectrum.
 unsafe fn fft_job(n: usize, samples: usize, input: u64, output: u64) {
-    let readable = crate::platform::loader_hooks::guest_readable;
+    use super::acm_conv::readable;
     if !readable(input, 4 * samples as u64) || !readable(output, 2 * n as u64) {
         crate::hle::stub_log("acm: FFT job over unreadable memory left undone", n as i64);
         return;
     }
-    let mut x = vec![0f32; n];
-    x[..samples].copy_from_slice(unsafe { std::slice::from_raw_parts(input as *const f32, samples) });
-    let out = unsafe { std::slice::from_raw_parts_mut(output as *mut u16, n) };
-    let (peak, top) = fft_packed(&x, out);
+    thread_local! {
+        static INPUT: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let (peak, top) = INPUT.with_borrow_mut(|x| {
+        x.clear();
+        x.extend_from_slice(unsafe { std::slice::from_raw_parts(input as *const f32, samples) });
+        x.resize(n, 0.0);
+        fft_packed(x, unsafe { std::slice::from_raw_parts_mut(output as *mut u16, n) })
+    });
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 12 {
         crate::info!("acm: FFT of {n} at {input:#x} -> {output:#x}: {samples} samples read, input peak {peak:.4}, largest bin {top:.4}");
@@ -246,15 +251,21 @@ unsafe fn fft_job(n: usize, samples: usize, input: u64, output: u64) {
 /// largest component.
 fn fft_packed(x: &[f32], out: &mut [u16]) -> (f32, f32) {
     use super::acm_fft::C;
+    thread_local! {
+        static SPECTRUM: std::cell::RefCell<Vec<C>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let n = x.len();
     let fft = super::acm_fft::fft(n);
-    let mut spec = vec![C::default(); n / 2];
-    fft.forward(x, &mut spec);
-    let mut top = 0f32;
-    for (c, o) in spec.iter().zip(out.chunks_exact_mut(2)) {
-        top = top.max(c.re.abs()).max(c.im.abs());
-        (o[0], o[1]) = (to_half(c.re), to_half(c.im));
-    }
+    let top = SPECTRUM.with_borrow_mut(|spec| {
+        spec.resize(n / 2, C::default());
+        fft.forward(x, spec);
+        let mut top = 0f32;
+        for (c, o) in spec.iter().zip(out.chunks_exact_mut(2)) {
+            top = top.max(c.re.abs()).max(c.im.abs());
+            (o[0], o[1]) = (to_half(c.re), to_half(c.im));
+        }
+        top
+    });
     (x.iter().fold(0f32, |m, v| m.max(v.abs())), top)
 }
 
