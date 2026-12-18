@@ -7,6 +7,7 @@ pub mod framewatch;
 pub mod pbin;
 pub mod present;
 pub mod sharpen;
+pub mod video;
 /// (The window is the backend's neutral `gpu::window`; Vulkan code still names it here.)
 pub use super::window;
 

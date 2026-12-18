@@ -1423,7 +1423,8 @@ pub fn register(r: &mut Registry) {
 }
 
 // ---------------------------------------------------------------------------
-// H.264 decoding (OpenH264, compiled in)
+// H.264 decoding: the GPU's decoder through Vulkan Video (`gpu::vk::video`) when it takes the
+// stream, else OpenH264 (compiled in)
 
 /// Where a source's bytes are, for the decoder's own thread (not the title's file callbacks,
 /// which run guest code).
@@ -1471,7 +1472,7 @@ pub mod decode {
             let q = Arc::new((Mutex::new(Q { ready: VecDeque::new(), pos: 0, want: 0, restart: false, stop: false, last: None, failed: false }), Condvar::new()));
             let q2 = q.clone();
             let _ = std::thread::Builder::new().name("avplayer-decode".into()).spawn(move || {
-                if let Err(e) = run(&q2, &data, &avc, width, pitch, height) {
+                if let Err(e) = run(&name, &q2, &data, &avc, width, pitch, height) {
                     crate::warn!("avplayer: decoding '{name}' stopped: {e}; black frames from here");
                     q2.0.lock().unwrap().failed = true;
                     q2.1.notify_all();
@@ -1627,23 +1628,49 @@ pub mod decode {
         out
     }
 
-    fn run(q: &(Mutex<Q>, Condvar), data: &Data, avc: &mp4::Avc, width: u32, pitch: u32, height: u32) -> Result<(), String> {
+    /// A stream's decoder.
+    enum Decoder {
+        /// OpenH264, on this thread.
+        Soft(openh264::decoder::Decoder),
+        /// The GPU's video decoder (Vulkan Video).
+        #[cfg(gpu_vulkan)]
+        Hard(crate::gpu::vk::video::Decoder),
+    }
+
+    /// OpenH264 with the stream's parameter sets. No flush after each sample: with B-frames a
+    /// picture comes out only once the later frames it is shown before have been decoded, and
+    /// a forced flush took pictures out of order and broke the stream ("out of memory", then no
+    /// parameter sets: every frame of a Main-profile movie lost).
+    fn soft_decoder(avc: &mp4::Avc) -> Result<Decoder, String> {
+        use openh264::decoder::{DecoderConfig, Flush};
+        let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+        let mut d = openh264::decoder::Decoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(|e| format!("decoder: {e}"))?;
+        let mut headers = avc.headers.clone();
+        cap_level(&mut headers);
+        d.decode(&headers).map_err(|e| format!("parameter sets: {e}"))?;
+        Ok(Decoder::Soft(d))
+    }
+
+    /// The GPU's decoder when `hardware` and the device and stream allow (`DS_VIDEO_HW=0`: never),
+    /// else OpenH264.
+    fn new_decoder(name: &str, avc: &mp4::Avc, width: u32, pitch: u32, height: u32, hardware: bool) -> Result<Decoder, String> {
+        #[cfg(gpu_vulkan)]
+        if hardware && crate::gpu::vk::video::enabled() {
+            match crate::gpu::vk::video::Decoder::new(&avc.headers, width, pitch, height) {
+                Ok(d) => return Ok(Decoder::Hard(d)),
+                Err(e) => crate::warn!("avplayer: '{name}' decodes on the CPU (OpenH264): no hardware decoding ({e})"),
+            }
+        }
+        let _ = (name, width, pitch, height, hardware);
+        soft_decoder(avc)
+    }
+
+    fn run(name: &str, q: &(Mutex<Q>, Condvar), data: &Data, avc: &mp4::Avc, width: u32, pitch: u32, height: u32) -> Result<(), String> {
         use std::sync::atomic::Ordering::Relaxed;
         let (m, cv) = q;
-        // No flush after each sample: with B-frames a picture comes out only once the later
-        // frames it is shown before have been decoded, and a forced flush took pictures out of
-        // order and broke the stream ("out of memory", then no parameter sets: every frame of a
-        // Main-profile movie lost).
-        let new_decoder = || -> Result<openh264::decoder::Decoder, String> {
-            use openh264::decoder::{Decoder, DecoderConfig, Flush};
-            let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
-            let mut d = Decoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(|e| format!("decoder: {e}"))?;
-            let mut headers = avc.headers.clone();
-            cap_level(&mut headers);
-            d.decode(&headers).map_err(|e| format!("parameter sets: {e}"))?;
-            Ok(d)
-        };
-        let mut dec = new_decoder()?;
+        // (Hardware until it fails once on this stream; then OpenH264 for the rest of it.)
+        let mut hardware = true;
+        let mut dec = new_decoder(name, avc, width, pitch, height, hardware)?;
         let (mut file, mut sample, mut nal) = (None, Vec::new(), Vec::new());
         let n = avc.samples.len() as u64;
         // `pos`: the next sample (decoding order); `shown`: the next picture's frame number
@@ -1664,7 +1691,11 @@ pub mod decode {
                         pos = g.want.saturating_sub(1) / n * n;
                         shown = pos;
                         g.pos = pos;
-                        dec = new_decoder()?;
+                        match &mut dec {
+                            #[cfg(gpu_vulkan)]
+                            Decoder::Hard(h) => h.reset(),
+                            Decoder::Soft(_) => dec = soft_decoder(avc)?,
+                        }
                     }
                     if g.ready.len() < AHEAD && shown < g.want + AHEAD as u64 {
                         break;
@@ -1676,31 +1707,62 @@ pub mod decode {
             sample.resize(len as usize, 0);
             read(data, &mut file, off, &mut sample)?;
             annex_b(&sample, avc.nal_len as usize, &mut nal);
-            cap_level(&mut nal);
             let t = Instant::now();
-            let mut frames = Vec::new();
-            match dec.decode(&nal) {
-                Ok(Some(yuv)) => frames.push(nv12(&yuv, width, pitch, height)),
-                Ok(None) => {}
-                Err(e) => {
-                    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    if LOGGED.fetch_add(1, Relaxed) < 8 {
-                        crate::warn!("avplayer: sample {pos}: {e}");
-                    }
-                }
-            }
             let last = (pos + 1) % n == 0;
-            if last {
-                // The loop's last sample: the pictures still held for reordering, then a fresh
-                // decoder for the next loop.
-                if let Ok(rest) = dec.flush_remaining() {
-                    frames.extend(rest.iter().map(|yuv| nv12(yuv, width, pitch, height)));
+            let mut frames = Vec::new();
+            let failed = match &mut dec {
+                Decoder::Soft(d) => {
+                    cap_level(&mut nal);
+                    match d.decode(&nal) {
+                        Ok(Some(yuv)) => frames.push(nv12(&yuv, width, pitch, height)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                            if LOGGED.fetch_add(1, Relaxed) < 8 {
+                                crate::warn!("avplayer: sample {pos}: {e}");
+                            }
+                        }
+                    }
+                    if last {
+                        // The loop's last sample: the pictures still held for reordering.
+                        if let Ok(rest) = d.flush_remaining() {
+                            frames.extend(rest.iter().map(|yuv| nv12(yuv, width, pitch, height)));
+                        }
+                    }
+                    None
                 }
+                #[cfg(gpu_vulkan)]
+                Decoder::Hard(h) => match h.decode(&nal) {
+                    Ok(f) => {
+                        frames = f;
+                        if last {
+                            // (The held pictures; the decoder is then ready for the next loop.)
+                            frames.extend(h.flush());
+                        }
+                        None
+                    }
+                    Err(e) => Some(e),
+                },
+            };
+            if let Some(e) = failed {
+                // The GPU's decoder refused the stream part way: OpenH264 from this loop's
+                // first frame (it needs the stream from an IDR picture).
+                crate::warn!("avplayer: hardware decoding of '{name}' failed at sample {pos} ({e}); OpenH264 from the loop's start");
+                hardware = false;
+                dec = new_decoder(name, avc, width, pitch, height, hardware)?;
+                pos = pos / n * n;
+                shown = pos;
+                let mut g = m.lock().unwrap();
+                g.ready.clear();
+                g.pos = pos;
+                cv.notify_all();
+                continue;
             }
             STATS[0].fetch_add(frames.len() as u64, Relaxed);
             STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-            if last {
-                dec = new_decoder()?;
+            if last && matches!(dec, Decoder::Soft(_)) {
+                // (A fresh OpenH264 for the next loop.)
+                dec = soft_decoder(avc)?;
             }
             let mut g = m.lock().unwrap();
             if g.restart || g.stop {
