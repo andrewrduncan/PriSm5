@@ -2222,9 +2222,40 @@ static FMT_PENDING: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex
 /// hit" (`Spec::bvh_miss`), so the programs that trace end their walk at once and write their
 /// no-hit results; their outputs stay well defined, where skipping the programs (`DS_SKIP_CS`)
 /// left stale tiles. GTA's three tracing passes cost ~107 ms of GPU time per frame (v104d).
-fn bvh_miss() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_BVH_MISS").is_ok_and(|v| v == "1"))
+/// A list of program addresses in hex (`DS_BVH_MISS=1071ddd200,1071e2b800`) does so for those
+/// alone: the rays that light the scene go on while the dearest passes are off. With every ray
+/// missing, GTA's surfaces get no bounced light: rooms and faces out of the sun are black.
+fn bvh_miss(addr: u64) -> bool {
+    static MISS: std::sync::OnceLock<BvhMiss> = std::sync::OnceLock::new();
+    match MISS.get_or_init(|| BvhMiss::parse(&std::env::var("DS_BVH_MISS").unwrap_or_default())) {
+        BvhMiss::All => true,
+        BvhMiss::Of(list) => list.contains(&addr),
+    }
+}
+
+/// What `DS_BVH_MISS` names.
+#[derive(Debug, PartialEq)]
+enum BvhMiss {
+    All,
+    Of(Vec<u64>),
+}
+
+impl BvhMiss {
+    fn parse(v: &str) -> Self {
+        match v.trim() {
+            "1" => BvhMiss::All,
+            v => BvhMiss::Of(v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).filter(|&a| a != 0).collect()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bvh_miss_names_programs() {
+    assert_eq!(BvhMiss::parse("1"), BvhMiss::All);
+    assert_eq!(BvhMiss::parse(""), BvhMiss::Of(vec![]));
+    assert_eq!(BvhMiss::parse("0"), BvhMiss::Of(vec![]));
+    assert_eq!(BvhMiss::parse("0x1071ddd200, 1071e2b800"), BvhMiss::Of(vec![0x10_71dd_d200, 0x10_71e2_b800]));
 }
 
 /// Whether a program tests rays against a tree (`image_bvh*_intersect_ray`), by its code hash.
@@ -5903,7 +5934,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
     // (`DS_BVH_MISS`: only the programs that trace; every other key stays as it was.)
-    if bvh_miss() {
+    if bvh_miss(addr) {
         spec.bvh_miss = traces(code_hash, &insts);
     }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
