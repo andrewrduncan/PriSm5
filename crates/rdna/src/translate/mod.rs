@@ -7215,7 +7215,9 @@ impl Spec {
             *marks_lean,
             *depth_side == DepthSide::Less,
             *depth_side == DepthSide::Greater,
-            // Bits 38 and 39 have other meanings on the gta-vo branch: spec files stay readable both ways.
+            // Bits 38 to 41 have or had other meanings on the gta branches: spec files stay readable both ways.
+            false,
+            false,
             false,
             false,
             *bvh_hw,
@@ -7483,7 +7485,7 @@ impl Spec {
             sg_appends: f(17),
             known_active: f(18),
             hw_bounds: f(19),
-            bvh_hw: f(40),
+            bvh_hw: f(42),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
