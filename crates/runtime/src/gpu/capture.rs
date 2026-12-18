@@ -1037,13 +1037,21 @@ pub fn draw(cp: &Cp, what: &str) {
                     let words: Vec<String> = (0..n / 4).map(|k| f32::from_bits(unsafe { std::ptr::read_volatile((v.base + 4 * k) as *const u32) })).map(|x| format!("{x}")).collect();
                     let _ = writeln!(s, "      {name} {i} constants @{:#x}: {}", v.base, words.join(" "));
                 }
-                // `DS_CAPTURE_BUFFERS=1`: larger buffers (up to 1 MiB, such as a
+                // `DS_CAPTURE_BUFFERS=1`: larger buffers (up to 2 MiB, such as a
                 // frame's constants) saved once each as `buffers/<address>.bin`,
-                // guest memory as the capture reads it.
+                // guest memory as the capture reads it. Of what the vertex stage reads
+                // through a plain pointer, whose size is not known, the first 4 KiB (an
+                // interface's transforms: where its draws land).
                 if std::env::var("DS_CAPTURE_BUFFERS").ok().as_deref() == Some("1") {
                     for (i, r) in p.resources.iter().enumerate() {
+                        if let (super::shaders::Resolved::Global(a, _), "es") = (r, name) {
+                            if let Some(path) = save_buffer(*a, 4096) {
+                                let _ = writeln!(s, "      {name} {i} global {a:#x} (4096 bytes) saved: {}", path.display());
+                            }
+                            continue;
+                        }
                         let super::shaders::Resolved::Buffer(v) = r else { continue };
-                        let Some(n) = v.byte_size().filter(|&n| n > 256 && n <= 1 << 20) else { continue };
+                        let Some(n) = v.byte_size().filter(|&n| n > 256 && n <= 2 << 20) else { continue };
                         if let Some(path) = save_buffer(v.base, n) {
                             let _ = writeln!(s, "      {name} {i} buffer {:#x} ({n} bytes) saved: {}", v.base, path.display());
                         }
