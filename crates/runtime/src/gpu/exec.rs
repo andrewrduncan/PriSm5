@@ -12254,6 +12254,27 @@ pub fn set_cpu_indirect(on: bool) {
 /// `Spec::addresses`).
 pub static ADDRESSED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether indirect arguments read on the CPU say that nothing runs: a zero among counts a
+/// dispatch can have (beside a larger one they may be words the GPU has not written yet).
+fn no_groups(g: [u32; 3]) -> bool {
+    g.contains(&0) && g[1] <= 0xFFFF && g[2] <= 0xFFFF
+}
+
+#[cfg(test)]
+mod no_groups_tests {
+    use super::no_groups;
+
+    #[test]
+    fn a_zero_count_is_no_dispatch() {
+        assert!(no_groups([0, 1, 1]));
+        assert!(no_groups([0, 0, 0]));
+        assert!(no_groups([5, 0, 1]));
+        assert!(!no_groups([1, 1, 1]));
+        // Not arguments: left to the GPU.
+        assert!(!no_groups([0, 0x1100_0003, 1]));
+    }
+}
+
 /// Dispatches with no groups (left out before their preparation): [direct,
 /// indirect with the arguments read by the CPU].
 pub static ZERO_GROUPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -25158,6 +25179,10 @@ impl Exec {
         if super::homes::overlaps(args, 12) {
             return false;
         }
+        if !force && self.worker_sees_no_groups(args) {
+            ZERO_GROUPS[1].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         if skip_cs(cp) || super::tune::skip_cmds() & 2 != 0 {
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -25183,6 +25208,27 @@ impl Exec {
             self.flush();
         }
         true
+    }
+
+    /// Whether a graphics run's parallel worker can leave out the indirect dispatch with its
+    /// arguments at `args`: no groups, and no GPU work still to write them. The command processor
+    /// leaves such a dispatch out before its preparation; workers prepared and recorded them all,
+    /// and made the pipelines of programs that never run. (GTA VI: ~640 a flip, one per material
+    /// of its ray hits; 53 pipelines of 1 to 3 s each froze it for 54 s at `tune par 8`.)
+    /// What the worker cannot see, a write by an earlier chunk of its run, would need a flush
+    /// before the arguments are read, and a flush ends a graphics run (`Cp::plan_scan`; a compute
+    /// queue's goes on past it: not there). The queue's work before the run was submitted.
+    fn worker_sees_no_groups(&mut self, args: u64) -> bool {
+        if !self.par_worker || self.compute_cp || self.held || self.past_grow || !crate::gpu::cp::guest_readable(args, 12) {
+            return false;
+        }
+        // (Read first: the few that run pay for nothing more.)
+        let g = std::array::from_fn(|k| unsafe { std::ptr::read_volatile((args + 4 * k as u64) as *const u32) });
+        let r = [(args, 12)];
+        no_groups(g) && !self.overlaps_pending(&r) && self.resident_args(args).is_none() && INFLIGHT.latest(&r).is_none() && CP_WRITES.latest(&r).is_none() && {
+            // (A writer that completed between the read and the checks: its values.)
+            no_groups(std::array::from_fn(|k| unsafe { std::ptr::read_volatile((args + 4 * k as u64) as *const u32) }))
+        }
     }
 
     /// `indirect`: the arguments' guest address (the GPU reads the group
