@@ -954,7 +954,14 @@ fn run_gfx(i: usize, keep_ok: bool) {
             Some(p) if r.ps != 0 => Some((stage(r.ps, ps_addr, ps_spec(p, p.lod_measure))?, ps_addr)),
             _ => None,
         };
-        let made = super::exec::precompile_gfx_translations((&vs_tr, vs_addr), ps_tr.as_ref().map(|(t, a)| (&**t, *a)), &r.state, keep_ok);
+        let alive = std::cell::Cell::new(false);
+        let made = super::exec::precompile_gfx_translations((&vs_tr, vs_addr), ps_tr.as_ref().map(|(t, a)| (&**t, *a)), &r.state, keep_ok, &alive);
+        if !alive.get() {
+            super::shaders::release_unused(vs_tr);
+            if let Some((t, _)) = ps_tr {
+                super::shaders::release_unused(t);
+            }
+        }
         if made == Some(true) && r.ps_seen.as_ref().is_some_and(|p| p.lod_measure) {
             GFX_DONE[4].fetch_add(1, Ordering::Relaxed);
         }
@@ -1152,7 +1159,7 @@ fn run(addr: u64) {
         // (Alive only while the store lacks it: later sessions find it there, and most of these
         // programs never run.)
         let alive = keep_alive.as_ref() == Some(&spec);
-        let r = super::shaders::translate_for_spec(addr, spec).and_then(|tr| if alive && !super::exec::compute_pipe_stored(&tr) { super::exec::precompile_translation(&tr, addr) } else { super::exec::precompile_or_warm(&tr, addr, true) }.ok_or_else(|| "pipeline creation failed".to_string()));
+        let r = super::shaders::translate_for_spec(addr, spec).and_then(|tr| if alive && !super::exec::compute_pipe_stored(&tr) { super::exec::precompile_translation(&tr, addr) } else { super::exec::precompile_or_warm_release(tr, addr, true) }.ok_or_else(|| "pipeline creation failed".to_string()));
         match r {
             Ok(true) => {
                 DONE[0].fetch_add(1, Ordering::Relaxed);
@@ -1250,7 +1257,7 @@ fn run_code(h: u64) {
             let _g = super::vk::creating(|| format!("cs {h:#018x} learned spec {n}"));
             #[cfg(gpu_metal)]
             let _ = n;
-            let r = super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm(&tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string()));
+            let r = super::shaders::translate_code_for_spec(&code, h, spec).and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false).ok_or_else(|| "pipeline creation failed".to_string()));
             match r {
                 Ok(true) => {
                     DONE[0].fetch_add(1, Ordering::Relaxed);
