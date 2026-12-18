@@ -1174,10 +1174,22 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     while let Some(b) = work.pop_front() {
         queued[b] = false;
         let mut st = entry[b].clone().unwrap();
+        let noted = |p: &Plan| -> Vec<_> { code[starts[b]..end(b)].iter().filter_map(|i| Some((p.table_loads.get(&i.pc)?.clone(), p.table_offsets.get(&i.pc).cloned()))).collect() };
+        let before = noted(&scratch);
         for ins in &code[starts[b]..end(b)] {
             step(&mut st, ins, &mut scratch, force);
         }
-        scratch = Plan::default();
+        // (Where the s_buffer_loads read stays noted for the blocks after this one, which may
+        // calculate with a loaded word, `list_word`. They are done again if it changes.)
+        scratch = Plan { table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), ..Plan::default() };
+        if visits[b] > 0 && noted(&scratch) != before {
+            for x in 0..starts.len() {
+                if entry[x].is_some() && x != b && !queued[x] {
+                    queued[x] = true;
+                    work.push_back(x);
+                }
+            }
+        }
         if thorough {
             exits[b] = Some(st.clone());
         }
@@ -2246,6 +2258,26 @@ mod tests {
         let table = plan.resources.iter().find_map(|r| r.table).expect("a table");
         let pick = plan.table_picks.get(&table).expect("picked by the records");
         assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0xC, step: 128 }));
+    }
+
+    /// The same with the index masked in a later block than the one loading it, then used in a
+    /// third (GTA VI's lights, which name the texture they project).
+    #[test]
+    fn an_index_masked_in_a_later_block_is_followed() {
+        // s_mov_b32 s16, 0; L: s_lshl_b32 vcc_lo, s16, 9; s_buffer_load_dword s12, s[0:3], 0x4c + vcc_lo;
+        // s_cmp_eq_u32 s8, 0; s_cbranch_scc1 +1; s_nop; s_and_b32 s14, s12, 0xffffff;
+        // s_cbranch_execz +1; s_nop; s_lshl_b32 s13, s14, 5; s_buffer_load_dwordx8 s[20:27], s[4:7], s13;
+        // image_load v30, [v38], s[20:27]; s_add_i32 s16, s16, 1; s_cmp_lt_i32 s16, 6;
+        // s_cbranch_scc1 L; s_endpgm
+        let words = [
+            0xbe90_0380, 0x8f6a_8910, 0xf420_0300, 0xd400_004c, 0xbf06_8008, 0xbf85_0001, 0xbf80_0000, 0x870e_ff0c, 0x00ff_ffff, 0xbf88_0001, 0xbf80_0000, 0x8f0d_850e, 0xf42c_0502, 0x1a00_0000,
+            0xf000_0708, 0x0005_1e26, 0x8110_8110, 0xbf04_8610, 0xbf85_ffee, 0xbf81_0000,
+        ];
+        let plan = analyze(&crate::decode_program(&words).unwrap(), 9, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let table = plan.resources.iter().find_map(|r| r.table).expect("a table");
+        let pick = plan.table_picks.get(&table).expect("picked by the records");
+        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x4C, step: 512 }));
     }
 
     /// A V# used only behind a branch is `conditional` (the program may end without it); one
