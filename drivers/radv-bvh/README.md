@@ -8,8 +8,8 @@ tracing unit for PS5 games, and a script that builds it for use by single progra
 PS5 programs trace rays with one instruction, `image_bvh_intersect_ray`: one ray against one node
 of a tree in the console's format. The program itself walks the tree. AMD cards from RDNA 2 on
 have the same instruction for the same nodes. Vulkan does not offer it: its ray queries only work
-on trees the driver built. So PriSm5 does the test in arithmetic, which is much slower for the
-card. With this patch the driver passes the instruction through and PriSm5 uses it.
+on trees the driver built. So PriSm5 does the test in arithmetic, which costs the
+card more. With this patch the driver passes the instruction through and PriSm5 uses it.
 
 ## What the patch adds
 

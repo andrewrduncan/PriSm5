@@ -7,7 +7,7 @@ PriSm5 translates it in one of two ways (`crates/rdna/src/translate/bvh.rs`):
 - **Arithmetic**, on every card: a function that does the test as the hardware documents it.
 - **The card's own instruction**, where the driver offers `VK_MESAX_shader_bvh_intersect_ray`:
   AMD cards under RADV with the patch in [`drivers/radv-bvh`](../drivers/radv-bvh/README.md).
-  `DS_RT_HW=0` turns it off.
+  `DS_RT_HW=0` turns it off; `tune rt_hw 0` and `1` switch it while the game runs.
 
 The log says which one runs (`ray tests: ...`).
 
@@ -43,3 +43,10 @@ On a Radeon 8060S (RDNA 3.5), of 9.8 million rays:
 | Unexplained | none; one would fail the check |
 
 The rays aim at edges, corners and special values on purpose, so a game sees far fewer of these.
+
+## Speed
+
+On the Radeon 8060S, the card's instruction against the arithmetic: Galactic Racer, parked and switched
+while it ran, 29.6 against 28.5 fps (+3.9 %). Wolverine: 8.7 against 8.3, too noisy to be sure. The node
+tests are a small part of these frames; building the trees and shading what the rays hit are not
+touched. A game that traces more should gain more.
