@@ -4449,11 +4449,14 @@ struct PipeFlight {
     /// (`gpu::precompile`): a thread that waits for the pipeline raises it
     /// (it would otherwise wait behind every normal thread).
     owner: Option<isize>,
+    /// The creating thread's name and when it began (a wait of more than 3 s names them).
+    creator: String,
+    began: std::time::Instant,
 }
 
 impl PipeFlight {
     fn new() -> PipeFlight {
-        PipeFlight { done: Mutex::new(None), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread() }
+        PipeFlight { done: Mutex::new(None), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread(), creator: crate::log::thread_name(), began: std::time::Instant::now() }
     }
 
     /// A thread is about to wait for this pipeline.
@@ -4822,8 +4825,12 @@ fn compute_pipe_with(tr: &std::sync::Arc<super::shaders::Translated>, addr: u64,
         flight.waited();
         let r = {
             let mut d = flight.done.lock();
+            let mut logged = false;
             while d.is_none() {
-                flight.cv.wait(&mut d);
+                if flight.cv.wait_for(&mut d, std::time::Duration::from_secs(3)).timed_out() && !logged && d.is_none() {
+                    logged = true;
+                    crate::warn!("gpu: waiting > 3 s for the compute pipeline of cs {addr:#x} (key {key:#x}), being made on thread '{}' for {} ms", flight.creator, flight.began.elapsed().as_millis());
+                }
             }
             d.clone().unwrap()
         };
