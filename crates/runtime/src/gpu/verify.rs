@@ -192,6 +192,25 @@ fn is_fill(p: &Prepared) -> bool {
 /// (cs 0x107f04fb00, 2026-12-15): not known, each clear was read back after a GPU drain.
 const CONST_FILL: &[&str] = &["v_lshl_add_u32", "v_mov_b32", "buffer_store_format_x", "s_endpgm"];
 
+/// The fill kernel (`FILL`) storing an inline 0 or -1 in all four components instead of s[4:7]
+/// (Wolverine's cs 0x11d0288a00, ~15 dispatches a frame, ~1.1 ms of GPU time on the evo): its
+/// word and destination, as `fill_value`'s. `DS_FILL_INLINE`, on; =0: not known, a dispatch.
+fn inline_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
+    if p.user.len() < 4 || !matches(&p.insts, FILL) || std::env::var("DS_FILL_INLINE").ok().as_deref() == Some("0") {
+        return None;
+    }
+    let (ix, st) = (&p.insts[0], &p.insts[5]);
+    let src = p.insts[1].src(0);
+    if !matches!(src, 128 | 193) || !(0..4).all(|k| p.insts[1 + k].src(0) == src && p.insts[1 + k].vdst() == k as u16) {
+        return None;
+    }
+    if st.buf_srsrc() != 0 || st.vdst() != 0 || st.buf_vaddr() != ix.vdst() || !st.buf_idxen() {
+        return None;
+    }
+    let d = Vsharp::decode(&p.user[0..4]);
+    Some(((d.base, d.num_records as u64 * d.stride.max(1) as u64), if src == 128 { 0 } else { u32::MAX }))
+}
+
 /// The constant fill kernel's word and destination (`CONST_FILL`), through a V# of one 32-bit
 /// component a 4-byte element that stores X unswizzled: every word of the range is the
 /// constant.
@@ -264,7 +283,7 @@ fn cb_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
 /// this way (cs 0x80271be00 in the executable), so the value a fast clear
 /// reads back is known when the dispatch is recorded.
 pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
-    if let Some(f) = const_fill_value(p).or_else(|| cb_fill_value(p)) {
+    if let Some(f) = const_fill_value(p).or_else(|| cb_fill_value(p)).or_else(|| inline_fill_value(p)) {
         return Some(f);
     }
     if p.user.len() < 8 || !is_fill(p) {
