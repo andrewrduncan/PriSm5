@@ -27,8 +27,9 @@ The driver offers them on every card with the instruction (RDNA 2, 3, 3.5 and 4)
 
     drivers/radv-bvh/build.sh [PREFIX]
 
-It fetches Mesa 26.2.4, applies the patch and builds RADV alone, in docker (`HOST=1`: with the
-system's own tools), into `PREFIX` (default `~/.local/share/prism5/radv-bvh`). It needs no root and
+It fetches Mesa 26.2.4, applies the patch and builds RADV alone, in a container of docker or podman
+(on Fedora and Bazzite a Fedora of the same release, elsewhere Ubuntu; `HOST=1`: with the system's
+own tools), into `PREFIX` (default `~/.local/share/prism5/radv-bvh`). It needs no root and
 leaves the system's driver alone. Then, for one program:
 
     VK_DRIVER_FILES=~/.local/share/prism5/radv-bvh/radv-bvh.json prism5 ...
@@ -40,7 +41,7 @@ arithmetic. `prism5 --app GAME --bvh-check 25` compares the two on random rays; 
 ## Files
 
 - `0001-*.patch`: the change, made with `git format-patch` against the tag `mesa-26.2.4`
-- `build.sh`, `Dockerfile`: the build
+- `build.sh`, `Dockerfile` (apt), `Dockerfile.fedora`: the build
 - `radv-bvh.json.in`: the template of the file `VK_DRIVER_FILES` names
 
 ## Licence
