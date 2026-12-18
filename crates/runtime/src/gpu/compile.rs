@@ -77,7 +77,9 @@ const BATCHED_MADE: usize = 12;
 const BATCHED_RT: usize = 13;
 /// Optional stages handed over (`submit_optional`: dispatches' LOD-measuring variants).
 const OPTIONAL: usize = 14;
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// Scanned stages whose descriptors cannot be those of their dispatch (`shaders::scanned_fits`).
+const UNWRITTEN: usize = 15;
+static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 /// Compute programs whose pipeline was created or found present: scans skip
 /// them before their per-scan limit (it filled with programs compiled
@@ -453,6 +455,12 @@ fn run(slot: &Slot) {
     if mode() & 8 != 0 {
         return;
     }
+    // (Descriptors that name formats or image types its instructions cannot have: the tables are
+    // not written yet, and the dispatch will bind others. GTA VI: 5 s of compiling each.)
+    if !shaders::scanned_fits(&p, ((regs.sh(0x213) >> 1) & 0x1F).min(16) as u16) {
+        STATS[UNWRITTEN].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     compile(&p);
 }
 
@@ -623,7 +631,7 @@ pub fn status() -> String {
     let stops: Vec<String> = stops.iter().take(6).map(|(k, n)| format!("{k:#x} {n}")).collect();
     let stops = if stops.is_empty() { String::new() } else { format!(" (by {})", stops.join(", ")) };
     format!(
-        "    pipelines compiled ahead: {} scans at first uses ({} ms; ended by their buffer's end {}, the command limit {}, another packet {}{stops}; {} commands found), {} programs handed to {} workers ({} of them with a pipeline already, for other specs; {} over the per-scan limit) and {} stages prepared at label waits, {} prepared, {} pipelines created ({} ms of compiles), {} present already, {} failed or not prepared; command processors waited {} times for a pipeline in flight ({} ms), {} compiles of one pipeline avoided, {} programs batchable from a run's first dispatch, {} batched forms made in the background ({} handed over; {} run-time variants beside them)\n",
+        "    pipelines compiled ahead: {} scans at first uses ({} ms; ended by their buffer's end {}, the command limit {}, another packet {}{stops}; {} commands found), {} programs handed to {} workers ({} of them with a pipeline already, for other specs; {} over the per-scan limit) and {} stages prepared at label waits, {} prepared, {} pipelines created ({} ms of compiles), {} present already, {} failed or not prepared, {} left out (tables not written yet); command processors waited {} times for a pipeline in flight ({} ms), {} compiles of one pipeline avoided, {} programs batchable from a run's first dispatch, {} batched forms made in the background ({} handed over; {} run-time variants beside them)\n",
         s[SCANS],
         s[SCAN_NS] / 1_000_000,
         SCAN_ENDS[0].load(Ordering::Relaxed),
@@ -640,6 +648,7 @@ pub fn status() -> String {
         s[COMPILE_NS] / 1_000_000,
         s[PRESENT],
         s[FAILED],
+        s[UNWRITTEN],
         waits,
         wait_ns / 1_000_000,
         dups,

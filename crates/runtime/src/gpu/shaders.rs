@@ -2130,7 +2130,7 @@ pub(crate) fn seed_formats(code: u64, specs: &[&[ResSpec]]) {
         let mut multi = false;
         for s in specs {
             if let Some(ResSpec::Buffer { format, dst_sel }) = s.get(i) {
-                if *format != 0 && *format != translate::FORMAT_RT {
+                if translate::rt_format_entry(*format as u16) != 0 {
                     let v = (*format as u32) << 16 | *dst_sel as u32;
                     match one {
                         None => one = Some(v),
@@ -4546,10 +4546,11 @@ thread_local! {
 /// resource, all past 64). Other buffers keep them out of their spec: one
 /// translation whatever the title's descriptors hold there (and a spec a
 /// shader object alone can give, `guess_compute_spec`).
+///
+/// (Until 2026-12-18 a program of more than 64 resources had every buffer marked. GTA VI's
+/// deferred programs have 96 to 135: whatever the format bits of their raw buffers held, unwritten
+/// tables' words included, keyed another 700k-word pipeline, up to 25 of one program in a run.)
 fn format_resources(insts: &[rdna::Inst], plan: &Plan) -> u64 {
-    if plan.resources.len() > 64 {
-        return u64::MAX;
-    }
     let mut m = 0u64;
     for i in insts {
         let Some(n) = i.name() else { continue };
@@ -4572,8 +4573,11 @@ fn format_resources(insts: &[rdna::Inst], plan: &Plan) -> u64 {
 pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resources: &mut [ResSpec]) {
     let d3 = d3_resources(insts, plan);
     let (only2d, only2da) = if dim_by_instructions() { d2_resources(insts, plan) } else { (0, 0) };
+    let formats = format_resources(insts, plan);
     for (i, r) in resources.iter_mut().enumerate() {
         match *r {
+            // (A raw buffer's format is not read: specs learned when it was kept.)
+            ResSpec::Buffer { .. } if formats & (1 << i.min(63)) == 0 => *r = ResSpec::Buffer { format: 0, dst_sel: 0 },
             // (A program's one format kept, as preparations keep it:
             // `seed_formats` from its learned specs.)
             ResSpec::Buffer { format, dst_sel } if format != 0 && format != translate::FORMAT_RT && translate::rt_format_entry(format as u16) != 0 => {
@@ -4598,8 +4602,13 @@ pub(crate) fn key_learned(code: u64, insts: &[rdna::Inst], plan: &Plan, resource
 /// cube or 2D-array instructions, 1D images by 1D ones. Stores written before 2026-12-17 hold specs
 /// taken from reused descriptor tables (`compile::run_batched_rt`), and the driver's compiler
 /// crashed on a program made for one.
+///
+/// Nor can a buffer whose format is read have one that does not exist: GTA VI's dispatches scanned
+/// ahead of execution (`compile::run`) find their tables not written yet.
 pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSpec]) -> bool {
-    insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).all(|i| {
+    let formats = format_resources(insts, plan);
+    let known = |f: u8| f == 0 || f == translate::FORMAT_RT || rdna::format::gfx10(f as u16).is_some();
+    resources.iter().enumerate().all(|(i, r)| !matches!(r, ResSpec::Buffer { format, .. } if formats & (1 << i.min(63)) != 0 && !known(*format))) && insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).all(|i| {
         let Some(&(r, _)) = plan.inst_res.get(&i.pc) else { return true };
         match resources.get(r) {
             Some(ResSpec::Image { dim, .. }) if plan.resources.get(r).is_some_and(|x| x.kind == ResKind::Image) => dim_fits(i.mimg_dim(), *dim),
@@ -4608,10 +4617,37 @@ pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSp
     })
 }
 
+/// `learned_fits` of a compute stage prepared from registers scanned ahead.
+pub(crate) fn scanned_fits(p: &Prepared, user_sgprs: u16) -> bool {
+    stage_plan(p.addr, user_sgprs, 0).map_or(true, |(insts, plan, _)| learned_fits(&insts, &plan, &p.tr.spec.resources))
+}
+
+#[test]
+fn raw_buffers_keep_no_format_past_64_resources() {
+    use rdna::analysis::{analyze, Prov, Resource};
+    // `buffer_load_dword` and `buffer_load_format_x` of two V#s in user data.
+    let words = [0xe030_2000u32, 0x8000_0000, 0xe000_2000, 0x8001_0100, 0xbf81_0000];
+    let insts = rdna::decode_program(&words).unwrap();
+    let mut plan = analyze(&insts, 8, 0);
+    assert!(plan.errors.is_empty() && plan.resources.len() == 2, "{:?}", plan.errors);
+    assert_eq!(format_resources(&insts, &plan), 0b10);
+    let more: Vec<Resource> = (0..70).map(|k| Resource { dwords: vec![Prov::Const(k)], ..plan.resources[0].clone() }).collect();
+    plan.resources.extend(more);
+    assert_eq!(format_resources(&insts, &plan), 0b10, "the same with 72 resources");
+    let buffer = |format, dst_sel| ResSpec::Buffer { format, dst_sel };
+    let mut keyed = vec![buffer(109, 568), buffer(0, 0)];
+    key_learned(1, &insts, &plan, &mut keyed);
+    assert_eq!(keyed, [buffer(0, 0), buffer(0, 0)]);
+    assert!(learned_fits(&insts, &plan, &[buffer(109, 568), buffer(20, 516)]), "the raw one's is not read");
+    assert!(!learned_fits(&insts, &plan, &[buffer(0, 0), buffer(109, 568)]), "no such format");
+    assert_eq!((low_bit(63), low_bit(64), low_bit(120)), (1 << 63, 0, 0));
+}
+
 /// `learned_fits` for an instruction's DIM field.
 fn dim_fits(inst: u32, dim: ImageDim) -> bool {
     match dim {
-        ImageDim::Cube => matches!(inst, 3 | 5),
+        ImageDim::Cube | ImageDim::CubeArray => matches!(inst, 3 | 5),
+        ImageDim::D2Msaa | ImageDim::D2MsaaArray => matches!(inst, 6 | 7),
         ImageDim::D1 | ImageDim::D1Array => matches!(inst, 0 | 4),
         _ => true,
     }
@@ -4622,8 +4658,16 @@ fn learned_images_fit_their_instructions() {
     assert!(dim_fits(3, ImageDim::Cube) && dim_fits(5, ImageDim::Cube), "a cube, and its faces as an array");
     assert!(!dim_fits(1, ImageDim::Cube), "2D coordinates name no face: the crash of 2026-12-17");
     assert!(!dim_fits(1, ImageDim::D1) && !dim_fits(2, ImageDim::D1Array));
+    assert!(!dim_fits(1, ImageDim::CubeArray) && !dim_fits(1, ImageDim::D2MsaaArray) && dim_fits(7, ImageDim::D2MsaaArray));
     assert!(dim_fits(0, ImageDim::D1) && dim_fits(4, ImageDim::D1Array));
     assert!([ImageDim::D2, ImageDim::D2Array, ImageDim::D3].iter().all(|&d| (0..6).all(|i| dim_fits(i, d))), "left to the translation, as before");
+}
+
+/// (The preparation's and the lean preparation's bit of resource `i` in these masks and
+/// `d3_resources`'s: none past 64. They took resource 63's for all of those until 2026-12-18, so a
+/// 2D array there was bound as its first layer wherever resource 63 was a 2D texture.)
+fn low_bit(i: usize) -> u64 {
+    if i < 64 { 1 << i } else { 0 }
 }
 
 /// The resources of `plan` its image instructions address only as 2D, and those they address
@@ -6069,7 +6113,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     && match rec.get_mut() {
                         Some(r) => *r.dim3.get_or_insert_with(|| LOCAL_DIM3.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| d3_resources(&insts, &plan)))),
                         None => LOCAL_DIM3.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| d3_resources(&insts, &plan))),
-                    } & (1 << i.min(63))
+                    } & low_bit(i)
                         != 0
                 {
                     ImageDim::D3OrD2
@@ -6083,7 +6127,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         Some(r) => *r.dim2.get_or_insert_with(|| LOCAL_DIM2.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| d2_resources(&insts, &plan)))),
                         None => LOCAL_DIM2.with(|c| *c.borrow_mut().entry(plan_key).or_insert_with(|| d2_resources(&insts, &plan))),
                     };
-                    let bit = 1u64 << i.min(63);
+                    let bit = low_bit(i);
                     if only2da & bit != 0 {
                         ImageDim::D2Array
                     } else if only2d & bit != 0 {
