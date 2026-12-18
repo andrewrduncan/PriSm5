@@ -36,6 +36,15 @@
 //! without H.264 decode, an unsupported stream (field pictures, 4:2:2, 10-bit, slice groups,
 //! a size beyond the decoder's) or any decode error makes it fall back to OpenH264 for that
 //! stream, with one log line saying why.
+//!
+//! Checked (2026-12-18, Radeon 8060S, RADV, Mesa 26.2.4): a 4K Main-profile movie with B-frames
+//! decodes bit-exact to OpenH264 and ffmpeg (all 1081 frames). A 4K High-profile one (16
+//! reference frames, weighted prediction, long modified reference lists) decodes with errors in
+//! about 40% of its frames, small after some IDR pictures and plainly visible in others;
+//! ffmpeg's own Vulkan decoder on the same driver gives the same pixels, so this is the
+//! driver's or the firmware's, not this translation's. The decoder reports no error for those
+//! pictures (no fallback is triggered). Check another driver with `tests::matches_openh264`
+//! (`DS_TEST_H264_HASH` for whole movies) or ffmpeg `-hwaccel vulkan ... -f framemd5`.
 
 // (The unsafe functions here are thin sequences of Vulkan calls.)
 #![allow(unsafe_op_in_unsafe_fn)]
