@@ -2335,7 +2335,8 @@ pub fn card_room() -> u64 {
         return 0;
     }
     *ROOM.get_or_init(|| {
-        let budget = CTX.get().and_then(|c| c.device_budget()).map_or(0, |(_, b)| b);
+        // (As the driver reports it, not `combined`'s, which leaves a floor.)
+        let budget = CTX.get().and_then(|c| c.heap_budgets()?.0).map_or(0, |(_, b)| b);
         // (Only a card whose heap is near the small cards' line: a 6 GB card's heap is past it,
         // its budget is not, issue #27. An 8 GB card whose budget was low at this first moment,
         // other programs holding memory then, took the small cards' rules for the whole session:
