@@ -638,7 +638,12 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 specs.push(ResSpec::Sampler);
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
-            ResKind::ImageTable => match super::image_table(&mut rd, &lp.plan, plan_key, i, &w, user, insts, addr, stage) {
+            ResKind::ImageTable => match {
+                let t0 = super::table_time_on().then(|| unsafe { core::arch::x86_64::_rdtsc() });
+                let r = super::image_table(&mut rd, &lp.plan, plan_key, i, &w, user, insts, addr, stage);
+                super::table_time(1, t0);
+                r
+            } {
                 // (`DS_LEAN_TABLE`: as the full path resolves them.)
                 Ok((s, r, picked)) => {
                     specs.push(s);

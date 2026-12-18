@@ -4685,7 +4685,11 @@ pub(super) fn image_table<'a>(rd: &mut Reader<'a>, plan: &'a rdna::analysis::Pla
     // Entries that a draw's records name, wherever they lie in the table (a title's
     // thousands of textures).
     let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
+    let tp = table_time_on().then(|| unsafe { core::arch::x86_64::_rdtsc() });
     let picked = pick.map(|l| rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user));
+    if picked.is_some() {
+        table_time(2, tp);
+    }
     let n = picked.as_ref().map_or(n, |p| p.len() as u64);
     if picked.is_some() {
         tbase = Vsharp::decode(w).base;
@@ -4724,6 +4728,28 @@ pub(super) fn image_table<'a>(rd: &mut Reader<'a>, plan: &'a rdna::analysis::Pla
         None => return Err(format!("{stage:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#")),
     };
     Ok((ResSpec::Image { dim, class, depth: false, order: 0 }, Resolved::ImageTable(entries), picked))
+}
+
+/// (Diagnosis, `DS_TABLE_TIME=1`: cycles and calls of `image_table` by caller [full path, lean], and
+/// of the record walks for picked tables among them.)
+static TABLE_TIME: [[std::sync::atomic::AtomicU64; 2]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
+
+pub(super) fn table_time_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TABLE_TIME").ok().as_deref() == Some("1"))
+}
+
+/// Counts an `image_table` call by caller `p` begun at `t0` (`table_time_on`).
+pub(super) fn table_time(p: usize, t0: Option<u64>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(t0) = t0 else { return };
+    TABLE_TIME[p][0].fetch_add(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0), Relaxed);
+    if TABLE_TIME[p][1].fetch_add(1, Relaxed) % 50000 == 49999 {
+        let hz = super::threadcpu::tsc_hz() as f64 / 1e9;
+        let f = |p: usize| (TABLE_TIME[p][1].load(Relaxed), TABLE_TIME[p][0].load(Relaxed) as f64 / hz / TABLE_TIME[p][1].load(Relaxed).max(1) as f64);
+        let (a, b, c) = (f(0), f(1), f(2));
+        crate::info!("image tables: full path {} calls {:.0} ns each; lean {} calls {:.0} ns each; record picks among them {} calls {:.0} ns each", a.0, a.1, b.0, b.1, c.0, c.1);
+    }
 }
 
 fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
@@ -6053,7 +6079,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
             ResKind::ImageTable => {
+                let t0 = table_time_on().then(|| unsafe { core::arch::x86_64::_rdtsc() });
                 let (s, r, picked) = image_table(&mut rd, &plan, plan_key, i, &w, user, &insts, addr, spec.stage)?;
+                table_time(0, t0);
                 spec.resources.push(s);
                 resources.push(r);
                 if let Some(p) = picked {
