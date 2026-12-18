@@ -731,6 +731,10 @@ sysv! {
         acquire_mem(cb, ACB, 0, 0, gcr_cntl, base, size, poll)
     }
     fn sceAgcAcbAcquireMemGetSize() -> u64 { 32 }
+    /// ATOMIC_MEM: header and eight dwords (address, source and compare data, loop interval).
+    /// Titles ask for the size at start-up to lay out their command buffers.
+    fn sceAgcDcbAtomicMemGetSize() -> u64 { 36 }
+    fn sceAgcAcbAtomicMemGetSize() -> u64 { 36 }
     #[allow(clippy::too_many_arguments)]
     fn sceAgcCbReleaseMem(cb: u64, action: u32, gcr: u32, dst: u32, cache_policy: u32, addr: u64, data_sel: u32, data: u64, gds_off: u32, gds_size: u32, int_sel: u32, ctx: u32) -> u64 {
         release_mem(cb, DCB, action, gcr, dst, cache_policy, addr, data_sel, data, gds_off, gds_size, int_sel, ctx)
@@ -960,7 +964,7 @@ pub fn register(r: &mut Registry) {
         sceAgcCbDispatch, sceAgcCbDispatchGetSize, sceAgcDcbDispatchIndirect, sceAgcDcbDispatchIndirectGetSize, sceAgcAcbDispatchIndirect,
         sceAgcAcbDispatchIndirectGetSize,
         sceAgcDcbEventWrite, sceAgcDcbEventWriteGetSize, sceAgcAcbEventWrite, sceAgcAcbEventWriteGetSize, sceAgcDcbAcquireMem,
-        sceAgcDcbAcquireMemGetSize, sceAgcAcbAcquireMem, sceAgcAcbAcquireMemGetSize, sceAgcCbReleaseMem, sceAgcCbReleaseMemGetSize,
+        sceAgcDcbAcquireMemGetSize, sceAgcAcbAcquireMem, sceAgcAcbAcquireMemGetSize, sceAgcDcbAtomicMemGetSize, sceAgcAcbAtomicMemGetSize, sceAgcCbReleaseMem, sceAgcCbReleaseMemGetSize,
         sceAgcCbQueueEndOfPipeActionGetSize, sceAgcQueueEndOfPipeActionPatchAddress, sceAgcQueueEndOfPipeActionPatchData,
         sceAgcDcbWaitRegMem, sceAgcDcbWaitOnAddressGetSize, sceAgcAcbWaitRegMem, sceAgcAcbWaitOnAddressGetSize,
         sceAgcWaitRegMemPatchAddress, sceAgcWaitRegMemPatchReference,

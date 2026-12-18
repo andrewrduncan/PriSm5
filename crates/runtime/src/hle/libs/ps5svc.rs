@@ -424,6 +424,12 @@ sysv! {
 
     /// Which edition this is, the values of the older content library's (`app.rs`: 1 trial,
     /// 3 full): the player's own full game.
+    /// Not a game trial: the full game is installed.
+    fn sceNpEntitlementAccessGetGameTrialsFlag(flag: *mut u32) -> i32 {
+        if flag.is_null() { return 0x817D_0002u32 as i32; }
+        *flag = 0;
+        0
+    }
     fn sceNpEntitlementAccessGetSkuFlag(flag: *mut u32) -> i32 {
         if flag.is_null() { return 0x817D_0002u32 as i32; }
         *flag = SKU_FLAG_FULL;
@@ -564,6 +570,9 @@ sysv! {
         if !code.is_null() { std::ptr::write_bytes(code, 0, 4); }
         NP_ERROR_SIGNED_OUT
     }
+    // Asked with a request id, the user and an output (SAROS); signed out, nothing written.
+    fn sceNpGetAccountAge(req: i32, user: i32, age: *mut u8) -> i32 { NP_ERROR_SIGNED_OUT }
+    fn sceNpGetAccountLanguage2(req: i32, user: i32, lang: *mut u8) -> i32 { NP_ERROR_SIGNED_OUT }
     fn sceNpCreateRequest() -> i32 { next_id() }
     fn sceNpCheckPremium(req: i32, param: u64, result: *mut u8) -> i32 {
         if !result.is_null() { std::ptr::write_bytes(result, 0, 16); }
@@ -632,7 +641,7 @@ pub fn register(r: &mut Registry) {
     r.func_nid("libSceUserServicePlatformPrivacyWs1", "D-CzAxQL0XI", "D-CzAxQL0XI (unnamed)", ds_user_service_platform_privacy as *const () as u64);
     reg!(r, "libSceNpEntitlementAccess", [
         sceNpEntitlementAccessInitialize, sceNpEntitlementAccessGetAddcontEntitlementInfoList,
-        sceNpEntitlementAccessGetAddcontEntitlementInfo, sceNpEntitlementAccessGetSkuFlag,
+        sceNpEntitlementAccessGetAddcontEntitlementInfo, sceNpEntitlementAccessGetSkuFlag, sceNpEntitlementAccessGetGameTrialsFlag,
         sceNpEntitlementAccessRequestUnifiedEntitlementInfoList, sceNpEntitlementAccessPollUnifiedEntitlementInfoList,
         sceNpEntitlementAccessDeleteRequest,
     ]);
@@ -653,7 +662,7 @@ pub fn register(r: &mut Registry) {
         sceHttp2SendRequestAsync, sceHttp2WaitAsync, sceHttp2ReadDataAsync, sceHttp2GetStatusCode, sceHttp2GetResponseContentLength,
         sceHttp2GetAllResponseHeaders,
     ]);
-    reg!(r, "libSceNpManager", [sceNpGetAccountIdA, sceNpGetAccountCountryA, sceNpCreateRequest, sceNpCheckPremium]);
+    reg!(r, "libSceNpManager", [sceNpGetAccountIdA, sceNpGetAccountCountryA, sceNpGetAccountAge, sceNpGetAccountLanguage2, sceNpCreateRequest, sceNpCheckPremium]);
     reg!(r, "libSceSigninDialog", [
         sceSigninDialogInitialize, sceSigninDialogOpen, sceSigninDialogUpdateStatus, sceSigninDialogGetStatus, sceSigninDialogGetResult,
         sceSigninDialogClose, sceSigninDialogTerminate,

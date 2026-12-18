@@ -316,6 +316,9 @@ sysv! {
         *flag = 0;
         0
     }
+    /// Stops the system setting the "skip the notice screen" flag by itself; there is no
+    /// notice screen here.
+    fn sceSystemServiceDisableNoticeScreenSkipFlagAutoSet() -> i32 { 0 }
     fn sceSystemServiceHideSplashScreen() -> i32 {
         crate::info!("sceSystemServiceHideSplashScreen");
         0
@@ -462,7 +465,7 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libSceSystemService", [
         sceSystemServiceGetStatus, sceSystemServiceReceiveEvent, sceSystemServiceParamGetInt,
-        sceSystemServiceParamGetString, sceSystemServiceHideSplashScreen, sceSystemServiceGetDisplaySafeAreaInfo, sceSystemServiceLaunchWebBrowser,
+        sceSystemServiceParamGetString, sceSystemServiceHideSplashScreen, sceSystemServiceDisableNoticeScreenSkipFlagAutoSet, sceSystemServiceGetDisplaySafeAreaInfo, sceSystemServiceLaunchWebBrowser,
         sceSystemServiceGetNoticeScreenSkipFlag, sceSystemServiceGetHdrToneMapLuminance,
     ]);
     reg!(r, "libScePlayGo", [
