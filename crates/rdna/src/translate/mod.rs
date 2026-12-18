@@ -439,6 +439,10 @@ pub struct Spec {
     /// binds such a buffer to end where the checks did, and an empty or
     /// unmapped resource as a null descriptor.
     pub hw_bounds: bool,
+    /// Every `image_bvh*_intersect_ray` runs as the device's own instruction ([`BVH_SET`]) instead
+    /// of the test in arithmetic: the device offers it and reads nodes in the console's format.
+    /// Set only for programs that test rays, so every other translation keeps its key.
+    pub bvh_hw: bool,
     /// Vertex stage of a draw whose arguments the GPU reads (indexed
     /// indirect draws, see the runtime's `DrawArgs::gpu_args`): this SGPR
     /// receives the start instance (`gl_BaseInstance`), as the command
@@ -614,6 +618,14 @@ pub const POS_Z_RAW: u8 = 16;
 /// The host viewport's side for [`POS_SCREEN`] (a power of two: the scaling is exact; at least
 /// any target's size, so the host's viewport clipping cuts nothing a target holds).
 pub const SCREEN_EXTENT: f32 = 16384.0;
+
+/// The extended instruction set of RADV's experimental VK_MESAX_shader_bvh_intersect_ray
+/// (`drivers/radv-bvh`), whose one instruction, [`BVH_INTERSECT_RAY`], is the hardware's
+/// `image_bvh64_intersect_ray` (`Spec::bvh_hw`).
+pub const BVH_SET: &str = "SPV_MESAX_shader_bvh_intersect_ray";
+/// `BvhIntersectRayMESAX`: descriptor (uvec4, one for the subgroup), node pointer (uvec2), extent,
+/// origin, direction, inverse direction; the four result dwords (uvec4).
+pub const BVH_INTERSECT_RAY: u32 = 1;
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
 /// `gpu_res`): per 4 KiB page of [PT_BASE, PT_END) a u64, the device address
@@ -836,6 +848,9 @@ impl std::hash::Hash for Spec {
         }
         if self.hw_bounds {
             0x4842_4E44u32.hash(state);
+        }
+        if self.bvh_hw {
+            0x4256_4857u32.hash(state);
         }
         if self.dom_nest {
             0x444F_4D4Eu32.hash(state);
@@ -1731,6 +1746,8 @@ pub(crate) struct T<'a> {
     pub zero_addr: Option<Word>,
     /// The ray intersection function, once an instruction calls it (`bvh`).
     pub bvh_fn: Option<bvh::BvhFn>,
+    /// [`BVH_SET`]'s import, once an instruction uses it.
+    pub bvh_set: Option<Word>,
     /// `Spec::batched`: this workgroup's x within its command, and its
     /// WorkgroupId as loaded (loaded once in the entry block).
     pub batch_wg: Option<(Word, Word)>,
@@ -3889,6 +3906,7 @@ impl Spec {
             sg_appends: false,
             known_active: false,
             hw_bounds: false,
+            bvh_hw: false,
             base_instance_sgpr: None,
             sgpr_pc: None,
             addresses: false,
@@ -4348,6 +4366,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         volatile_data: false,
         zero_addr: None,
         bvh_fn: None,
+        bvh_set: None,
         batch_wg: None,
         pt_addr: None,
         mirror_addr: None,
@@ -7144,6 +7163,7 @@ impl Spec {
             sg_appends,
             known_active,
             hw_bounds,
+            bvh_hw,
             base_instance_sgpr,
             sgpr_pc,
             addresses,
@@ -7208,6 +7228,12 @@ impl Spec {
             *marks_lean,
             *depth_side == DepthSide::Less,
             *depth_side == DepthSide::Greater,
+            // Bits 38 to 41 have or had other meanings on the gta branches: spec files stay readable both ways.
+            false,
+            false,
+            false,
+            false,
+            *bvh_hw,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -7472,6 +7498,7 @@ impl Spec {
             sg_appends: f(17),
             known_active: f(18),
             hw_bounds: f(19),
+            bvh_hw: f(42),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
@@ -7552,6 +7579,7 @@ pub(crate) mod tests {
         s.sg_appends = b();
         s.known_active = b();
         s.hw_bounds = b();
+        s.bvh_hw = true;
         s.base_instance_sgpr = Some(6);
         s.sgpr_pc = Some(0x140);
         s.addresses = b();
@@ -8836,6 +8864,21 @@ pub(crate) mod tests {
         let module = loader.module();
         assert_eq!(module.functions.len(), 2);
         assert_eq!(module.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::FunctionCall).count(), 4);
+
+        // With the device's own instruction (`Spec::bvh_hw`) each is that one; the function stays
+        // for nodes that lie across two pages. (The set is unknown to spirv-val.)
+        let out = translate(&code, &plan, &Spec { bvh_hw: true, ..cs_spec([64, 1, 1]) }).unwrap();
+        assert!(out.guest_reads && out.warnings.is_empty(), "{:?}", out.warnings);
+        gaps_dump("ray_intersection_hw.spv", &out);
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let module = loader.module();
+        let sets: Vec<_> = module.ext_inst_imports.iter().filter(|i| i.operands[0] == rspirv::dr::Operand::LiteralString(BVH_SET.into())).collect();
+        assert_eq!(sets.len(), 1);
+        let set = rspirv::dr::Operand::IdRef(sets[0].result_id.unwrap());
+        let tests = module.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ExtInst && i.operands[0] == set);
+        assert_eq!(tests.map(|i| i.operands.len()).collect::<Vec<_>>(), [2 + 6; 4]);
+        assert_eq!(module.functions.len(), 2);
     }
 
     /// A look for a hook at a fixed address, as the title's libraries make it, is told from

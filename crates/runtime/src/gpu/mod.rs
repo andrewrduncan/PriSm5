@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 205] = [
+    static ALL: [Tunable; 206] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -252,6 +252,7 @@ pub mod tune {
         Tunable { name: "granule_spans", env: "DS_GRANULE_SPANS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_picks", env: "DS_SHARED_PICKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_cp_copies", env: "DS_FORWARD_CP_COPIES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -371,6 +372,21 @@ pub mod tune {
     /// its readers like a write of the words (`Exec::gpu_cp_copy`); 0: they wait for the copy.
     pub fn forward_cp_copies() -> bool {
         get(204) != 0
+    }
+
+    /// Ray tests run as the device's instruction where it offers one (`Spec::bvh_hw`); 0: in
+    /// arithmetic. Switching translates the programs that trace anew.
+    pub fn rt_hw() -> bool {
+        get(RT_HW) != 0
+    }
+
+    /// `rt_hw`'s place in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
+    const RT_HW: usize = 205;
+
+    #[cfg(test)]
+    #[test]
+    fn rt_hw_reads_its_own_switch() {
+        assert_eq!(ALL[RT_HW].name, "rt_hw");
     }
 
     /// Label promises (`Cp::wait`).
