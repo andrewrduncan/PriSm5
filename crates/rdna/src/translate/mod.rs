@@ -284,7 +284,7 @@ impl DepthSide {
 }
 
 /// Which image tables bind the entries their program was seen to use (`Spec::learn`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Learn {
     No,
     /// Those read at offsets nothing lists.
@@ -999,6 +999,8 @@ pub const PRIVATE_BASE: u32 = 0x7000_0000;
 
 /// Entries of an image table bound as one array of sampled images
 /// (`ResKind::ImageTable`); later entries are not reachable.
+/// Of a table with more, the last bound one is left empty for all past it (63 textures): an entry
+/// more for that would change every translation.
 pub const IMAGE_TABLE_LEN: u32 = 64;
 
 /// Views bound for a storage image whose program selects mip levels
