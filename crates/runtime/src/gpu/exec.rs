@@ -8238,6 +8238,26 @@ fn snap_segment(name: &str) -> Option<(hal::Buffer, *mut u8)> {
 /// Device-local space per batch slot for copies made at the start of the
 /// batch (`Exec::pre_copy`).
 const PRE_SEG: u64 = 64 << 20;
+
+/// `DS_SLOT_SEG_MIB=<n>` (GTA 6 trick, gta-vo): no slot's shadow space or batch-start copy segment
+/// grows past n MiB (a batch needing more ends sooner). Each executor keeps up to `MAX_SLOTS`
+/// slots and each grows to the largest batch it held, shrinking only after `SEG_DECAY` quiet
+/// batches: GTA 6's title load (1-2 flips a second) left 410 of them holding 5.7 GB of video
+/// memory, the card full and the GTT nearly so (2026-12-18).
+fn slot_seg_cap() -> u64 {
+    static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("DS_SLOT_SEG_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&m| m > 0).map_or(u64::MAX, |m| m.next_power_of_two() << 20))
+}
+
+/// The largest shadow space of a slot (`SHADOW_BYTES`, `slot_seg_cap`).
+fn shadow_max() -> u64 {
+    SHADOW_BYTES.min(slot_seg_cap()).max(SHADOW_INIT)
+}
+
+/// The largest batch-start copy segment of a slot (`PRE_SEG`, `slot_seg_cap`).
+fn pre_seg_max() -> u64 {
+    PRE_SEG.min(slot_seg_cap()).max(PRE_INIT)
+}
 static PRE_COPIES: AtomicU64 = AtomicU64::new(0);
 static PRE_BYTES: AtomicU64 = AtomicU64::new(0);
 /// vkCmdCopyBuffer calls recording batch-start copies (`tune pre_merge`).
@@ -15963,7 +15983,7 @@ impl Exec {
     /// in use. False: it is in use and too small (the caller ends the batch
     /// or does without), or no video memory.
     fn shadow_room(&mut self, need: u64) -> bool {
-        if need > SHADOW_BYTES {
+        if need > shadow_max() {
             return false;
         }
         let s = &self.slots[self.cur];
@@ -15971,12 +15991,12 @@ impl Exec {
             return true;
         }
         if need > self.seg_want[0] {
-            self.seg_want[0] = need.next_power_of_two().min(SHADOW_BYTES);
+            self.seg_want[0] = need.next_power_of_two().min(shadow_max());
         }
         if self.shadow_used > 0 {
             return false;
         }
-        let cap = if self.seg_full { SHADOW_BYTES } else { self.seg_want[0] };
+        let cap = if self.seg_full { shadow_max() } else { self.seg_want[0] };
         // (The old buffer freed only once the new one is made: until 2026-11-22 it was freed first,
         // and when video memory refused the new one the slot was left with none while the command
         // being recorded still counted on the old capacity: its next shadowed binding recorded a
@@ -16001,7 +16021,7 @@ impl Exec {
 
     /// The same for the batch-start copy segment (`pre_copy`).
     fn pre_room(&mut self, need: u64) -> bool {
-        if need > PRE_SEG {
+        if need > pre_seg_max() {
             return false;
         }
         let s = &self.slots[self.cur];
@@ -16009,12 +16029,12 @@ impl Exec {
             return true;
         }
         if need > self.seg_want[1] {
-            self.seg_want[1] = need.next_power_of_two().min(PRE_SEG);
+            self.seg_want[1] = need.next_power_of_two().min(pre_seg_max());
         }
         if self.pre_used > 0 {
             return false;
         }
-        let cap = if self.seg_full { PRE_SEG } else { self.seg_want[1] };
+        let cap = if self.seg_full { pre_seg_max() } else { self.seg_want[1] };
         // (As `shadow_room`: the old buffer freed only once the new one is made.)
         match hal::device_buffer(cap, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDEX) {
             Ok((b, m)) => {
