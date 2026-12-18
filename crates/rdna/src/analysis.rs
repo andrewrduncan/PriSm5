@@ -1476,9 +1476,15 @@ fn writes_vgpr(ins: &Inst, v: u16) -> bool {
     let n = match ins.enc {
         // (TFE adds a status; D16 packs two components to a register.)
         Enc::Mubuf if ins.w1 >> 23 & 1 == 0 => match name {
-            "buffer_load_dword" => 1,
-            "buffer_load_dwordx2" => 2,
-            "buffer_load_dwordx3" => 3,
+            "buffer_load_dword" | "buffer_load_format_x" => 1,
+            "buffer_load_dwordx2" | "buffer_load_format_xy" => 2,
+            "buffer_load_dwordx3" | "buffer_load_format_xyz" => 3,
+            _ => 4,
+        },
+        Enc::Global => match name {
+            "global_load_dword" | "global_load_ubyte" | "global_load_sbyte" | "global_load_ushort" | "global_load_sshort" => 1,
+            "global_load_dwordx2" => 2,
+            "global_load_dwordx3" => 3,
             _ => 4,
         },
         Enc::Mimg if (name.starts_with("image_sample") || name == "image_load") && ins.mimg_tfe_lwe() == 0 && !ins.mimg_d16() => ins.mimg_dmask().count_ones().max(1) as u16,
@@ -2314,6 +2320,18 @@ mod tests {
         // In a pool of 1 MB: from the start on, and no further than such lists go.
         assert_eq!((word.count(0, 1 << 20, 0x4000), word.place(2, 0, 1 << 20, 0x4000)), (32, Some(0x47B0)));
         assert_eq!(word.count(0, 0x4800, 0x4000), 7);
+    }
+
+    /// Loads through an address write as many registers as their names say.
+    #[test]
+    fn loads_write_the_registers_they_name() {
+        // global_load_dword v11, v10 (64 bits), null; global_load_dwordx3 v11, v10, null
+        for (word, n) in [(0xdc30_8000u32, 1), (0xdc3c_8000, 3)] {
+            let code = crate::decode_program(&[word, 0x0b7d_000a, 0xbf81_0000]).unwrap();
+            assert!(code[0].enc == Enc::Global, "{:?}", code[0].name());
+            let written: Vec<u16> = (8..20).filter(|&v| writes_vgpr(&code[0], v)).collect();
+            assert_eq!(written, (11..11 + n).collect::<Vec<_>>(), "{:?}", code[0].name());
+        }
     }
 
     /// Two loads from one list of textures at different indices, both before their image
