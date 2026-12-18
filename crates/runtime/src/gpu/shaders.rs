@@ -4655,7 +4655,7 @@ fn refused(plan: &Plan) -> Option<String> {
 
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
 /// table that has no T# to take it from.
-fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
+pub(super) fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
     let dim = insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).find(|i| plan.inst_res.get(&i.pc).is_some_and(|&(x, _)| x == r)).map(|i| i.mimg_dim());
     match dim {
         Some(0) => ImageDim::D1,

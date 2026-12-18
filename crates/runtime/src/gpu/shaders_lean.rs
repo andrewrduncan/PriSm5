@@ -7,9 +7,11 @@
 //! chain nodes, per-resource reads and decode rules, scalar loads) with those facts folded in,
 //! and the translation is found by the stage template's number and the resource specializations
 //! in a small table. The memory reads go through the same reader primitives in the same order,
-//! so the read ranges, words, unread ranges and data loads are the full path's; anything this
-//! path does not handle (image tables, unreadable chains, words without a provenance, diagnoses,
-//! a translation not seen yet on this thread) returns None and the full path runs.
+//! so the read ranges, words, unread ranges and data loads are the full path's. Descriptor words
+//! of draw-time expressions, records or table entries are worked out by the full path's rules
+//! (`shaders::resource_words`, `DS_LEAN_EXPR`). Anything else this path does not handle (image
+//! tables, open or written run-time resources, unreadable chains, words with no provenance at
+//! all, diagnoses, a translation not seen yet on this thread) returns None and the full path runs.
 //! `DS_LEAN_CHECK=1` prepares every stage both ways and compares the results.
 
 use super::super::desc::{Tsharp, Vsharp};
@@ -73,6 +75,10 @@ struct Res {
     /// Some word has no rule here (a draw-time expression, a record's word, a table entry): the
     /// words are resolved by the full path's rules (`shaders::resource_words`, `DS_LEAN_EXPR`).
     delegate: bool,
+    /// An image whose T# a draw picks (its first word a draw-time expression): the dimension of
+    /// its instructions, which a picked T# naming no usable texture is bound with (as a null
+    /// image, as the full path does); None for other resources.
+    null_dim: Option<ImageDim>,
 }
 
 /// A scalar load: `dwords` at `off` from `from`; `data`: `Plan::load_data`.
@@ -282,7 +288,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // the full path resolves through chains this plan does not hold.)
         let no_rule = |p: &Prov| matches!(p, Prov::Unknown | Prov::Table(..) | Prov::Expr(_) | Prov::Record(_));
         let delegate = lean_expr() && r.dwords.len() <= 8 && r.dwords.iter().any(no_rule) && r.dwords.iter().zip(&words).all(|(p, w)| !matches!(w, Word::Bad) || no_rule(p));
-        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate });
+        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, null_dim: (r.kind == ResKind::Image && !r.written && matches!(r.dwords.first(), Some(Prov::Expr(_)))).then(|| super::table_dim(insts, &plan, i)) });
     }
     if compile_loads(&plan, &mut nodes).is_none() {
         if ok {
@@ -595,12 +601,12 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
             ResKind::Image => {
                 let t = Tsharp::decode(&w);
-                // (A picked T# naming no usable texture is a null image with its instructions'
-                // dimension on the full path: left to it.)
-                if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (t.base == 0 || super::super::images::vk_format(t.format).is_none() || ImageDim::from_type(t.ty, t.depth).is_none()) {
-                    FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
-                    fail(resources, res_addrs);
-                    return None;
+                // A material without this texture names none, or one the program does not reach:
+                // a null T#, which reads 0, with its instructions' dimension (as the full path).
+                if let Some(dim) = r.null_dim.filter(|_| r.delegate && (t.base == 0 || super::super::images::vk_format(t.format).is_none() || ImageDim::from_type(t.ty, t.depth).is_none())) {
+                    specs.push(ResSpec::Image { dim, class: translate::NumClass::Float, depth: true, order: 0 });
+                    resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+                    continue;
                 }
                 let Some(dim) = ImageDim::from_type(t.ty, t.depth) else {
                     FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
@@ -1113,6 +1119,11 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
     }
     if STATS[6 + 2 * second as usize].fetch_add(1, Ordering::Relaxed) < 40 {
         crate::info!("lean check: {:?} {:#x}: the {} lean preparation differs in {}", a.stage, a.addr, if second { "second" } else { "first" }, diffs.join(", "));
+        // (`DS_LEAN_CHECK_DETAIL=1`: where the reads lists part.)
+        if a.reads != b.reads && std::env::var_os("DS_LEAN_CHECK_DETAIL").is_some() {
+            let k = a.reads.iter().zip(b.reads.iter()).position(|(x, y)| x != y).unwrap_or(a.reads.len().min(b.reads.len()));
+            crate::info!("lean check detail: reads lean {} full {}; first difference at {k}: lean {:x?} full {:x?}", a.reads.len(), b.reads.len(), &a.reads[k.saturating_sub(1)..(k + 3).min(a.reads.len())], &b.reads[k.saturating_sub(1)..(k + 3).min(b.reads.len())]);
+        }
     }
     false
 }
