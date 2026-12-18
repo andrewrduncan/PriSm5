@@ -2217,6 +2217,27 @@ fn single_format(code: u64, res: usize, format: u8, dst_sel: u16) -> bool {
 /// in the background (`fmt_later`), by (plan key, spec hash); their count.
 /// Until then their preparations take the run-time variant (`fmt_run_time`).
 static FMT_PENDING: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+/// `DS_BVH_MISS=1` (GTA 6 trick, gta-vo): ray tracing off. Every ray-node test
+/// (`image_bvh*_intersect_ray`, emulated in arithmetic: `rdna::translate::bvh`) answers "nothing
+/// hit" (`Spec::bvh_miss`), so the programs that trace end their walk at once and write their
+/// no-hit results; their outputs stay well defined, where skipping the programs (`DS_SKIP_CS`)
+/// left stale tiles. GTA's three tracing passes cost ~107 ms of GPU time per frame (v104d).
+fn bvh_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_BVH_MISS").is_ok_and(|v| v == "1"))
+}
+
+/// Whether a program tests rays against a tree (`image_bvh*_intersect_ray`), by its code hash.
+fn traces(code_hash: u64, insts: &[rdna::Inst]) -> bool {
+    static SEEN: Mutex<Option<std::collections::HashMap<u64, bool>>> = Mutex::new(None);
+    if let Some(&t) = SEEN.lock().get_or_insert_with(Default::default).get(&code_hash) {
+        return t;
+    }
+    let t = insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")));
+    SEEN.lock().get_or_insert_with(Default::default).insert(code_hash, t);
+    t
+}
+
 /// Written null T#s bound as null storage views (`prepare`).
 static NULL_STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FMT_PENDING_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2857,6 +2878,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Compute)),
         addresses: batched,
@@ -3598,6 +3620,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Fragment)),
         addresses: batched,
@@ -4019,6 +4042,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
         base_instance_sgpr: BASE_INSTANCE.with(|c| c.get()).map(|k| 8 + k),
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Vertex)),
         addresses: batched_draw_now(),
@@ -5455,6 +5479,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
         base_instance_sgpr,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Vertex)),
         addresses: false,
@@ -5523,6 +5548,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Fragment)),
         addresses: false,
@@ -5610,6 +5636,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_miss: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Compute)),
         addresses: batched,
@@ -5796,6 +5823,10 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
 
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
+    // (`DS_BVH_MISS`: only the programs that trace; every other key stays as it was.)
+    if bvh_miss() {
+        spec.bvh_miss = traces(code_hash, &insts);
+    }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
     // Diagnostics (DS_PROFILE_GPU with DS_PROFILE_REPEATS=1: hashing every
     // word read and a global set per preparation inflate the prepare times

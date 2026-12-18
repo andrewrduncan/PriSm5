@@ -42,6 +42,21 @@ const MISS: u32 = u32::MAX;
 pub(super) fn intersect(tr: &mut T, ins: &Inst) -> R<()> {
     let (u, f, u64t, v3f, v4u, b) = (tr.t.u32, tr.t.f32, tr.t.u64, tr.t.v3f, tr.t.v4u, tr.t.bool_);
     let wide = ins.name().is_some_and(|n| n.starts_with("image_bvh64"));
+    if tr.spec.bvh_miss {
+        // (`Spec::bvh_miss`: nothing hit, the tree not read. A box node's answer is four empty
+        // places; a triangle's an infinite distance over 1, weights 0, not hit.)
+        let node_lo = tr.vreg(addr_vgpr(ins, 0))?;
+        let (k3, k7, miss) = (tr.u(3), tr.u(7), tr.u(MISS));
+        let kind = e(tr.b.bitwise_and(u, None, node_lo, k7))?;
+        let tri = e(tr.b.u_less_than_equal(b, None, kind, k3))?;
+        let words = [tr.u(f32::INFINITY.to_bits()), tr.u(1.0f32.to_bits()), tr.u(0), tr.u(0)];
+        let vd = ins.vdst() as u32;
+        for (k, w) in words.into_iter().enumerate() {
+            let x = e(tr.b.select(u, None, tri, w, miss))?;
+            tr.set_vreg(vd + k as u32, x)?;
+        }
+        return Ok(());
+    }
     let a16 = ins.mimg_a16();
     let mut regs = (0..).map(|k| addr_vgpr(ins, k));
     let mut next = |tr: &mut T| -> R<Word> { tr.vreg(regs.next().expect("endless")) };

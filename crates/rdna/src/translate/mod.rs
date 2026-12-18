@@ -439,6 +439,10 @@ pub struct Spec {
     /// binds such a buffer to end where the checks did, and an empty or
     /// unmapped resource as a null descriptor.
     pub hw_bounds: bool,
+    /// Every `image_bvh*_intersect_ray` answers "nothing hit" without reading the tree
+    /// (the runtime's `DS_BVH_MISS`, a trick that switches ray tracing off: the program's walk
+    /// ends at its first node, and what it writes is its no-hit result).
+    pub bvh_miss: bool,
     /// Vertex stage of a draw whose arguments the GPU reads (indexed
     /// indirect draws, see the runtime's `DrawArgs::gpu_args`): this SGPR
     /// receives the start instance (`gl_BaseInstance`), as the command
@@ -836,6 +840,9 @@ impl std::hash::Hash for Spec {
         }
         if self.hw_bounds {
             0x4842_4E44u32.hash(state);
+        }
+        if self.bvh_miss {
+            0x4256_484Du32.hash(state);
         }
         if self.dom_nest {
             0x444F_4D4Eu32.hash(state);
@@ -3878,6 +3885,7 @@ impl Spec {
             sg_appends: false,
             known_active: false,
             hw_bounds: false,
+            bvh_miss: false,
             base_instance_sgpr: None,
             sgpr_pc: None,
             addresses: false,
@@ -7134,6 +7142,7 @@ impl Spec {
             sg_appends,
             known_active,
             hw_bounds,
+            bvh_miss,
             base_instance_sgpr,
             sgpr_pc,
             addresses,
@@ -7198,6 +7207,7 @@ impl Spec {
             *marks_lean,
             *depth_side == DepthSide::Less,
             *depth_side == DepthSide::Greater,
+            *bvh_miss,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -7462,6 +7472,7 @@ impl Spec {
             sg_appends: f(17),
             known_active: f(18),
             hw_bounds: f(19),
+            bvh_miss: f(38),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
@@ -7542,6 +7553,7 @@ pub(crate) mod tests {
         s.sg_appends = b();
         s.known_active = b();
         s.hw_bounds = b();
+        s.bvh_miss = b();
         s.base_instance_sgpr = Some(6);
         s.sgpr_pc = Some(0x140);
         s.addresses = b();
