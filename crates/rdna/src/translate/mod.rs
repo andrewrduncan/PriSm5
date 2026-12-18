@@ -7215,6 +7215,9 @@ impl Spec {
             *marks_lean,
             *depth_side == DepthSide::Less,
             *depth_side == DepthSide::Greater,
+            // Bits 38 and 39 have other meanings on the gta-vo branch: spec files stay readable both ways.
+            false,
+            false,
             *bvh_hw,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
@@ -7480,7 +7483,7 @@ impl Spec {
             sg_appends: f(17),
             known_active: f(18),
             hw_bounds: f(19),
-            bvh_hw: f(38),
+            bvh_hw: f(40),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
