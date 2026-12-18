@@ -276,6 +276,11 @@ sysv! {
     /// (ctx, buffer count, buffer descriptor pointers, flags, out batch id)
     fn sceAcmBatchStartBuffers(ctx: u32, count: u32, descs: *const u64, flags: u32, out_id: *mut u32) -> i32 {
         if descs.is_null() { return ERR_INVALID_PARAMETER; }
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+            let used: Vec<u64> = (0..count as usize).map(|i| *descs.add(i) as *const u64).filter(|d| !d.is_null()).map(|d| *d.add(1)).collect();
+            crate::info!("acm: batch of {count} buffer(s) started, bytes used {used:x?}");
+        }
         for i in 0..count as usize {
             let d = *descs.add(i) as *const u64;
             if d.is_null() { return ERR_INVALID_PARAMETER; }
@@ -310,6 +315,25 @@ sysv! {
         let _ = priority;
         0
     }
+    /// An FFT job (export KovqaFbmtsM; roles per public sources): (batch descriptor, size, count,
+    /// input format, input pointers, output format, output pointers, flags). GTA VI transforms
+    /// its reverbs' impulse responses with it (512 points). Not computed yet: the first jobs are
+    /// described, to learn the formats.
+    fn ds_acm_batch_fft(batch: *mut u64, size: u64, count: u64, in_format: u64, inputs: u64, out_format: u64, outputs: u64, flags: u64) -> i32 {
+        if batch.is_null() { return ERR_INVALID_PARAMETER; }
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+            let readable = |a: u64, n: u64| a >= 0x10000 && crate::platform::loader_hooks::guest_readable(a, n);
+            let list = |at: u64| -> String {
+                if !readable(at, 16) { return format!("{at:#x}"); }
+                let p = *(at as *const u64);
+                format!("{at:#x} -> [{p:#x}, {:#x}] {}", *((at + 8) as *const u64), if readable(p, 0x40) { hexdump(p, 0x40) } else { String::new() })
+            };
+            crate::info!("acm: FFT job not computed (batch {:#x}: buffer {:#x}, {:#x} of {:#x} bytes; size {size}, count {}, formats {} -> {}, flags {flags:#x})\n    inputs {}\n    outputs {}",
+                batch as u64, *batch, *batch.add(1), *batch.add(2), count as u32, in_format as u32, out_format as u32, list(inputs), list(outputs));
+        }
+        0
+    }
     /// sceAcm_ConvReverb_SharedInput (export u70oWo92SYQ): appends one convolution job.
     /// (batch descriptor, convolver count, convolvers, input count, input
     /// pointers, input gains, output pointers) -- argument roles inferred from
@@ -319,7 +343,13 @@ sysv! {
         let args = [batch as u64, n_conv, conv, n_in, inputs, gains, outputs];
         dump_job(&args);
         let (data, used, cap) = (*batch, *batch.add(1), *batch.add(2));
-        if used + CONVOLVE_RECORD > cap { return ERR_BUFFER_FULL; }
+        if used + CONVOLVE_RECORD > cap {
+            static FULL: AtomicU32 = AtomicU32::new(0);
+            if FULL.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("acm: no room for a convolution job in batch {:#x}: buffer {data:#x}, {used:#x} of {cap:#x} bytes used", batch as u64);
+            }
+            return ERR_BUFFER_FULL;
+        }
         let rec = (data + used) as *mut u64;
         *rec = OP_DS_CONVOLVE;
         *rec.add(1) = CONVOLVE_RECORD;
@@ -334,4 +364,5 @@ sysv! {
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceAcm", [sceAcmContextCreate, sceAcmContextDestroy, sceAcmBatchStartBuffers, sceAcmBatchWait, sceAcmBatchJobPriority]);
     r.func_nid("libSceAcm", "u70oWo92SYQ", "sceAcm_ConvReverb_SharedInput (convolution job builder)", ds_acm_batch_convolution as *const () as u64);
+    r.func_nid("libSceAcm", "KovqaFbmtsM", "sceAcm_FFT (job builder)", ds_acm_batch_fft as *const () as u64);
 }
