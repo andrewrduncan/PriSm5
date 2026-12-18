@@ -302,7 +302,15 @@ sysv! {
         }
         0
     }
-    /// Unnamed libSceAcm export: appends one convolution job.
+    /// Sets the priority of the batch's following jobs (Wwise's convolution reverb asks before
+    /// adding its jobs). Batches run whole and in order at submission here, so there is no
+    /// queue for a priority to reorder: the call is checked and nothing is appended.
+    fn sceAcmBatchJobPriority(batch: *mut u64, priority: u64) -> i32 {
+        if batch.is_null() { return ERR_INVALID_PARAMETER; }
+        let _ = priority;
+        0
+    }
+    /// sceAcm_ConvReverb_SharedInput (export u70oWo92SYQ): appends one convolution job.
     /// (batch descriptor, convolver count, convolvers, input count, input
     /// pointers, input gains, output pointers) -- argument roles inferred from
     /// the call at eboot+0x1dfcfa1.
@@ -324,6 +332,6 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
-    reg!(r, "libSceAcm", [sceAcmContextCreate, sceAcmContextDestroy, sceAcmBatchStartBuffers, sceAcmBatchWait]);
-    r.func_nid("libSceAcm", "u70oWo92SYQ", "u70oWo92SYQ (unnamed: convolution job builder)", ds_acm_batch_convolution as *const () as u64);
+    reg!(r, "libSceAcm", [sceAcmContextCreate, sceAcmContextDestroy, sceAcmBatchStartBuffers, sceAcmBatchWait, sceAcmBatchJobPriority]);
+    r.func_nid("libSceAcm", "u70oWo92SYQ", "sceAcm_ConvReverb_SharedInput (convolution job builder)", ds_acm_batch_convolution as *const () as u64);
 }

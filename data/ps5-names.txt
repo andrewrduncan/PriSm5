@@ -605,3 +605,5 @@ sceNpGetAccountAge
 sceNpGetAccountLanguage2
 sceTextToSpeech2Speak
 sceVideoOutSetGlobalBlendSpace
+sceAcmBatchJobPriority
+sceAcm_ConvReverb_SharedInput
