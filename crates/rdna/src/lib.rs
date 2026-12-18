@@ -684,7 +684,7 @@ pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
             }
             0x3C => {
                 inst.enc = Enc::Mimg;
-                inst.op = (bits(w0, 18, 7) | (bits(w0, 0, 1) << 7)) as u16;
+                inst.op = mimg_base_op((bits(w0, 18, 7) | (bits(w0, 0, 1) << 7)) as u16);
                 inst.w1 = next(1)?;
                 let nsa = bits(w0, 1, 2) as usize;
                 inst.len = 2 + nsa as u8;
@@ -714,6 +714,28 @@ pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
         }
     }
     Ok(inst)
+}
+
+/// The PS5's `_a` image samples and gathers (`image_sample_a` 0xa0 to `image_gather4_c_b_cl_o_a`
+/// 0xde: bit 7 over the opcode of the same operation without it; only the samples and gathers
+/// that compute their level of detail have one) read as that operation. GTA 6's interface and
+/// title panels sample their textures with `image_sample_a`; left undecoded, its pixel shaders
+/// exported their barycentrics as colour (2026-12-18). (Names as KytyPS5 lists them; what the
+/// variant changes in the hardware's filtering is not known.)
+pub fn mimg_base_op(op: u16) -> u16 {
+    match op {
+        0xa0..=0xdf if matches!(op & 0xf, 0x0 | 0x1 | 0x5 | 0x6 | 0x8 | 0x9 | 0xd | 0xe) => op & 0x7f,
+        _ => op,
+    }
+}
+
+#[test]
+fn ps5_a_samples_read_as_their_base_operation() {
+    assert_eq!(mimg_base_op(0xa0), 0x20, "image_sample_a");
+    assert_eq!(mimg_base_op(0xbe), 0x3e, "image_sample_c_b_cl_o_a");
+    assert_eq!(mimg_base_op(0xc8), 0x48, "image_gather4_c_a");
+    assert_eq!(mimg_base_op(0xa2), 0xa2, "no _a form of the explicit-derivative samples");
+    assert_eq!(mimg_base_op(0xe6), 0xe6, "image_bvh_intersect_ray");
 }
 
 /// Decodes a whole program: up to the first program end (`s_endpgm` and its saved / ordered
