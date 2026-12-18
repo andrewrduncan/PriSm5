@@ -434,7 +434,7 @@ pub fn submit_batched(regs: shaders::StageRegs, wave64: bool) {
 
 fn run(slot: &Slot) {
     let regs = slot.regs();
-    let p = match shaders::prepare_compute(regs, slot.wave64()) {
+    let p = match shaders::with_scanned(|| shaders::prepare_compute(regs, slot.wave64())) {
         Ok(p) if !regs.missed.load(Ordering::Relaxed) => p,
         r => {
             STATS[FAILED].fetch_add(1, Ordering::Relaxed);
@@ -490,6 +490,14 @@ fn compile(p: &Prepared) {
     }
 }
 
+/// `DS_AHEAD_AGAIN=0` (GTA VI): programs with a pipeline are not handed over again for other specs.
+/// Its tables are written only just before their dispatch: the scans found ever new specs that no
+/// dispatch used, and six cores compiled them without a pause.
+fn again_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_AHEAD_AGAIN").ok().as_deref() != Some("0"))
+}
+
 /// Hands the compute stages of a scan (`Cp::prefetch_compiles`, after `ns`
 /// of scanning) to the workers: the first of each program only.
 pub fn submit(slots: Vec<Arc<Slot>>, ns: u64) {
@@ -517,6 +525,9 @@ pub fn submit(slots: Vec<Arc<Slot>>, ns: u64) {
         }
         seen.push(k);
         if known.contains(&addr) {
+            if !again_wanted() {
+                continue;
+            }
             again.push(s);
             continue;
         }

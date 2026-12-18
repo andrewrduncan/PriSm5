@@ -2166,6 +2166,27 @@ pub fn with_fmt_rt<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
+thread_local! {
+    /// Set while `with_scanned` runs.
+    static FMT_SCANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, a preparation from registers scanned ahead of execution, without noting the formats
+/// it meets (`single_format`): its tables may not be written yet. GTA VI's were not, and what they
+/// held made every formatted buffer of its deferred programs one of several formats, so that the
+/// dispatches themselves decoded formats at run time, in this run and (learned) in the next.
+pub(crate) fn with_scanned<T>(f: impl FnOnce() -> T) -> T {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            FMT_SCANNED.with(|c| c.set(false));
+        }
+    }
+    FMT_SCANNED.with(|c| c.set(true));
+    let _off = Off;
+    f()
+}
+
 /// Whether resource `res` of the program with code `code` can be specialized
 /// to `format` and `dst_sel`: the first pair seen for it, or the same as
 /// before; a different one makes it run-time from now on (every thread). A
@@ -2182,6 +2203,9 @@ fn single_format(code: u64, res: usize, format: u8, dst_sel: u16) -> bool {
     }
     let want = (format as u32) << 16 | dst_sel as u32;
     let key = (code, res);
+    if FMT_SCANNED.with(|c| c.get()) {
+        return FMT_SEEN.read().as_ref().and_then(|m| m.get(&key).copied()).is_none_or(|v| v == want);
+    }
     let local = FMT_LOCAL.with(|l| l.borrow().get(&key).copied());
     let seen = match local {
         Some(v) => v,
@@ -4626,7 +4650,21 @@ pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSp
 
 /// `learned_fits` of a compute stage prepared from registers scanned ahead.
 pub(crate) fn scanned_fits(p: &Prepared, user_sgprs: u16) -> bool {
-    stage_plan(p.addr, user_sgprs, 0).map_or(true, |(insts, plan, _)| learned_fits(&insts, &plan, &p.tr.spec.resources))
+    stage_plan(p.addr, user_sgprs, 0).map_or(true, |(insts, plan, _)| {
+        // (No format but a swizzle: no null V#, and none a title makes.)
+        let odd = p.tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: 0, dst_sel } if *dst_sel != 0));
+        !odd && learned_fits(&insts, &plan, &p.tr.spec.resources)
+    })
+}
+
+#[test]
+fn scans_leave_formats_alone() {
+    let code = 0x5CA4_0001;
+    assert!(with_scanned(|| single_format(code, 0, 109, 568)), "nothing seen yet");
+    assert!(single_format(code, 0, 20, 516), "the dispatch's is the first");
+    assert!(!with_scanned(|| single_format(code, 0, 109, 568)));
+    assert!(single_format(code, 0, 20, 516), "and stays the one");
+    assert!(!single_format(code, 0, 5, 4) && !single_format(code, 0, 20, 516), "a dispatch's second one counts");
 }
 
 #[test]
