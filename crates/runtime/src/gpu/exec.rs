@@ -8249,9 +8249,24 @@ fn slot_seg_cap() -> u64 {
     *C.get_or_init(|| std::env::var("DS_SLOT_SEG_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&m| m > 0).map_or(u64::MAX, |m| m.next_power_of_two() << 20))
 }
 
+/// `DS_SHADOW_MIB=<n>` (GTA 6 trick, gta-vo): a slot of the graphics command processor's own
+/// executor (`gpu-gfx`; every executor's at 128 MiB ran video memory out, then the device was
+/// lost) may grow its shadow space to n MiB instead of `SHADOW_BYTES`. GTA 6's graphics batches shadow several
+/// 3.5 MiB windows before its radix sort passes, whose 640 KiB outputs then found the slot's
+/// 32 MiB taken and were written in host memory: 163,840 scattered stores across PCIe a pass.
+fn shadow_bytes() -> u64 {
+    static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("DS_SHADOW_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&m| m > 0).map_or(SHADOW_BYTES, |m| m.next_power_of_two() << 20))
+}
+
 /// The largest shadow space of a slot (`SHADOW_BYTES`, `slot_seg_cap`).
 fn shadow_max() -> u64 {
     SHADOW_BYTES.min(slot_seg_cap()).max(SHADOW_INIT)
+}
+
+/// The largest shadow space of a slot of the executor `name` (`shadow_bytes` for `gpu-gfx`).
+fn shadow_max_of(name: &str) -> u64 {
+    if name == "gpu-gfx" { shadow_bytes().max(SHADOW_INIT) } else { shadow_max() }
 }
 
 /// The largest batch-start copy segment of a slot (`PRE_SEG`, `slot_seg_cap`).
@@ -15983,7 +15998,8 @@ impl Exec {
     /// in use. False: it is in use and too small (the caller ends the batch
     /// or does without), or no video memory.
     fn shadow_room(&mut self, need: u64) -> bool {
-        if need > shadow_max() {
+        let max = shadow_max_of(&self.name);
+        if need > max {
             return false;
         }
         let s = &self.slots[self.cur];
@@ -15991,12 +16007,12 @@ impl Exec {
             return true;
         }
         if need > self.seg_want[0] {
-            self.seg_want[0] = need.next_power_of_two().min(shadow_max());
+            self.seg_want[0] = need.next_power_of_two().min(max);
         }
         if self.shadow_used > 0 {
             return false;
         }
-        let cap = if self.seg_full { shadow_max() } else { self.seg_want[0] };
+        let cap = if self.seg_full { max } else { self.seg_want[0] };
         // (The old buffer freed only once the new one is made: until 2026-11-22 it was freed first,
         // and when video memory refused the new one the slot was left with none while the command
         // being recorded still counted on the old capacity: its next shadowed binding recorded a
