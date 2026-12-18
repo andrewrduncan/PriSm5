@@ -605,13 +605,15 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
     let total: u64 = merged.iter().map(|&(a, b)| b - a).sum::<u64>() + others.iter().map(|r| r.n).sum::<u64>();
     let bytes = (total * 8).max(8);
     let (staging, mem, ptr) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_SRC)?;
-    let mut regions = Vec::with_capacity(merged.len() + others.len());
+    // (The merged spans cannot overlap: one copy command, no barriers between.)
+    let mut whole = Vec::with_capacity(merged.len());
+    let mut regions = Vec::with_capacity(others.len());
     let mut at = 0u64;
     unsafe {
         let words = ptr as *mut u64;
         for &(a, b) in &merged {
             std::ptr::copy_nonoverlapping(entries[a as usize..b as usize].as_ptr(), words.add(at as usize), (b - a) as usize);
-            regions.push((0u32, hal::BufferCopy { src_offset: at * 8, dst_offset: a * 8, size: (b - a) * 8 }));
+            whole.push(hal::BufferCopy { src_offset: at * 8, dst_offset: a * 8, size: (b - a) * 8 });
             at += b - a;
         }
         for &Run { buf, first, n, dev } in &others {
@@ -634,6 +636,10 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         let pools: Vec<hal::Buffer> = LEAVES.lock().pools.iter().map(|p| p.0).collect();
+        if !whole.is_empty() {
+            hal::Cmd::raw(cmd).copy_buffer(staging, t.buf, &whole);
+        }
+        // (The others lie past the table's entries, or in other buffers.)
         let mut done: Vec<(u32, u64, u64)> = Vec::new();
         for (buf, r) in &regions {
             let (a, b) = (r.dst_offset, r.dst_offset + r.size);

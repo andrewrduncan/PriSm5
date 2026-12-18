@@ -71,14 +71,14 @@ fn in_reservation(st: &MemState, mut a: u64, e: u64) -> bool {
 /// its render buffers there; outside the mirror every one of them was read across PCIe, shadowed
 /// or copied into video memory batch after batch (12 ms of GPU time a frame). It asks for a fixed
 /// address, and takes the one it is given back. None: as asked.
-fn mirrored_place(hint: u64, len: u64, align: u64) -> Option<u64> {
+fn mirrored_place(st: &MemState, hint: u64, len: u64, align: u64) -> Option<u64> {
     use crate::gpu::resident::MIRROR_END;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("DS_GTA_LOW_HEAP").is_ok_and(|v| v == "1")) || len < 1 << 30 || hint < MIRROR_END {
         return None;
     }
     // (The mirror's last GiB stays free: its self-tests use its last pages.)
-    MEM.lock().find_free(0x12_0000_0000, mem::align_up(len, PAGE), align.max(2 << 20), MIRROR_END - (1 << 30))
+    st.find_free(0x12_0000_0000, mem::align_up(len, PAGE), align.max(2 << 20), MIRROR_END - (1 << 30))
 }
 
 /// The name of the ranges sceKernelReserveVirtualRange reserves.
@@ -91,7 +91,8 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     let len = mem::align_up(len, PAGE);
     let hint = unsafe { *addr_io };
     let mut st = MEM.lock();
-    let addr = match choose_addr(&st, hint, len, align, flags, kind) {
+    let moved = if kind == VmaKind::Reserved { mirrored_place(&st, hint, len, align) } else { None };
+    let addr = match moved.map_or_else(|| choose_addr(&st, hint, len, align, flags, kind), Ok) {
         Ok(a) => a,
         Err(e) => {
             let at = if flags & MAP_FIXED != 0 { st.find(hint).map(|v| format!("{:?} {:#x}+{:#x} '{}'", v.kind, v.start, v.size, v.name)) } else { None };
@@ -309,9 +310,6 @@ sysv! {
     }
     fn sceKernelReserveVirtualRange(addr: *mut u64, len: u64, flags: i32, align: u64) -> i32 {
         let asked = if addr.is_null() { 0 } else { *addr };
-        if let Some(at) = mirrored_place(asked, len, align) {
-            *addr = at;
-        }
         let r = map_common(addr, len, 0, flags, VmaKind::Reserved, 0, align, RESERVED_NAME);
         if len >= 1 << 30 {
             crate::info!("memory: the title reserves {len:#x} bytes (hint {asked:#x}, flags {flags:#x}, alignment {align:#x}): {r:#x}, at {:#x}", if addr.is_null() { 0 } else { *addr });

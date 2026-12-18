@@ -84,7 +84,6 @@ pub fn toggle_skip_cs(addr: u64) -> bool {
     listed
 }
 
-/// Whether `cp`'s compute shader is on the skip list.
 /// Logs the first skipped dispatch of each program (`DS_SKIP_CS`, `skipcs`).
 fn note_skip(a: u64) {
     static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
@@ -92,6 +91,8 @@ fn note_skip(a: u64) {
         crate::info!("gpu: dispatches of {a:#x} skipped (DS_SKIP_CS / skipcs)");
     }
 }
+
+/// Whether `cp`'s compute shader is on the skip list.
 fn skip_cs(cp: &Cp) -> bool {
     // (`DS_SKIP_CS` too: indirect dispatches with GPU-read arguments come here, not through
     // `Exec::dispatch`.)
@@ -3616,13 +3617,17 @@ fn evict_cold_imports() {
         for &f in &steps {
             groups.clear();
             for (i, s) in g.iter().enumerate() {
-                let (key, bytes) = hal::shared_memory(s.mem).unwrap_or((u64::MAX - i as u64, s.end - s.start));
-                let e = groups.entry(key).or_insert((bytes, u32::MAX, Vec::new(), true));
-                if droppable(s, f) {
-                    e.1 = e.1.min(window_idle(s.start, s.end));
-                    e.2.push(i);
-                } else {
-                    e.3 = false;
+                let drop = droppable(s, f);
+                let own = hal::shared_memory(s.mem).unwrap_or((u64::MAX - i as u64, s.end - s.start));
+                // (A sparse window holds several chunks: it keeps each, or goes with each.)
+                for (key, bytes) in std::iter::once(own).chain(hal::shared_extra(s.buffer).into_iter().filter_map(hal::shared_memory)) {
+                    let e = groups.entry(key).or_insert((bytes, u32::MAX, Vec::new(), true));
+                    if drop {
+                        e.1 = e.1.min(window_idle(s.start, s.end));
+                        e.2.push(i);
+                    } else {
+                        e.3 = false;
+                    }
                 }
             }
             let free: u64 = groups.values().filter(|e| e.3 && !e.2.is_empty()).map(|e| e.0).sum();
@@ -3652,6 +3657,8 @@ fn evict_cold_imports() {
         }
     }
     chosen.sort_unstable_by(|a, b| b.cmp(a));
+    // (A sparse window is in the group of each of its chunks.)
+    chosen.dedup();
     let dead: Vec<Span> = chosen.into_iter().map(|i| g.swap_remove(i)).collect();
     if dead.is_empty() {
         return;

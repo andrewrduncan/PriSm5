@@ -1,5 +1,6 @@
 //! GTA 6 trick (`DS_GTA_FEED_WATCHDOG=1`, for diagnostic and capture runs):
-//! keeps the title's hang watchdog from ending the run.
+//! keeps the title's hang watchdog from ending the run. Linux only (the session loop of
+//! `linux_main.rs` calls it).
 //!
 //! The watchdog (PPSA38500 v01.002.001, a thread looping at eboot+0x847c43e)
 //! sleeps 1 s per round and compares a "last progress" timestamp

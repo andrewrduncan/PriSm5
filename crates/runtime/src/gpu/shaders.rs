@@ -1891,15 +1891,24 @@ fn picks_buffer(code_hash: u64) -> bool {
 
 /// Notes a program of `PICKS_BUFFER`, and logs the first buffers bound for it.
 fn note_picked(code_hash: u64, addr: u64, i: usize, v: &Vsharp) {
-    if !picks_buffer(code_hash) {
+    static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    thread_local! {
+        /// The program this thread noted last.
+        static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    if LAST.with(|l| l.replace(code_hash)) != code_hash && !picks_buffer(code_hash) {
         let mut g = PICKS_BUFFER.lock();
         if !g.contains(&code_hash) {
             g.push(code_hash);
             PICKS_BUFFER_N.store(g.len(), std::sync::atomic::Ordering::Relaxed);
         }
     }
+    if FULL.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock();
+    FULL.store(seen.len() >= 48, std::sync::atomic::Ordering::Relaxed);
     if seen.len() < 48 && !seen.contains(&(addr, v.base)) {
         seen.push((addr, v.base));
         crate::info!("shaders: {addr:#x} writes buffer {i} as its first job names it: {:#x} stride {} records {} format {}", v.base, v.stride, v.num_records, v.format);
@@ -4971,7 +4980,7 @@ fn refused(plan: &Plan) -> Option<String> {
 /// (2026-12-18). Cached per plan.
 fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (Option<ImageDim>, bool) {
     thread_local! {
-        static KEYED: std::cell::RefCell<HashMap<(u64, usize), (Option<ImageDim>, bool)>> = std::cell::RefCell::new(HashMap::new());
+        static KEYED: std::cell::RefCell<HashMap<(u64, usize), (Option<ImageDim>, bool), std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
     }
     if !dim_by_instructions() {
         return (None, false);
@@ -5003,17 +5012,23 @@ fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (O
     k
 }
 
+thread_local! {
+    static TABLE_DIMS: std::cell::RefCell<HashMap<(u64, usize), ImageDim, std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
+}
+
 /// `table_dim`, found once per plan and resource on a thread: it looks through the whole program.
 fn table_dim_kept(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
-    thread_local! {
-        static DIMS: std::cell::RefCell<HashMap<(u64, usize), ImageDim, std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
-    }
-    if let Some(d) = DIMS.with(|m| m.borrow().get(&(plan_key, r)).copied()) {
+    if let Some(d) = table_dim_known(plan_key, r) {
         return d;
     }
     let d = table_dim(insts, plan, r);
-    DIMS.with(|m| m.borrow_mut().insert((plan_key, r), d));
+    TABLE_DIMS.with(|m| m.borrow_mut().insert((plan_key, r), d));
     d
+}
+
+/// What `table_dim_kept` found before on this thread.
+fn table_dim_known(plan_key: u64, r: usize) -> Option<ImageDim> {
+    TABLE_DIMS.with(|m| m.borrow().get(&(plan_key, r)).copied())
 }
 
 /// `DS_ODD_NULL=1` (GTA VI): descriptors that cannot be what the program means do not make
