@@ -1544,6 +1544,11 @@ impl GfxRegs {
         self.base_inst
     }
 
+    /// A point list: the draws a mesh stage takes (`Spec::ngg_mesh`).
+    pub(crate) fn points(&self) -> bool {
+        self.prim & 0x3F == 1
+    }
+
     pub(crate) fn hash64(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.hash(&mut h);
