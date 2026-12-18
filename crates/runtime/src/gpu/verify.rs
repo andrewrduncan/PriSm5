@@ -364,7 +364,12 @@ fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x
     let i = &p.insts;
     // Operands: the counts from s[8:11] at offsets 0 and 4, the pattern load and the store.
     let (ld, st) = (&i[9], &i[11]);
-    if i[2].smem_sbase() != 8 || i[6].smem_sbase() != 8 || i[2].smem_offset() != 0 || i[6].smem_offset() != 4 {
+    // (The first load is the count the thread index is compared with, the second the mask it is
+    // ANDed with: count at +0 and mask at +4 in Ratchet & Clank's build; Wolverine's loads the
+    // count from +4 and the mask from +0, `DS_FILL_EITHER_ORDER`, on; =0: only the first.)
+    let (co, mo) = (i[2].smem_offset(), i[6].smem_offset());
+    let either = std::env::var("DS_FILL_EITHER_ORDER").ok().as_deref() != Some("0");
+    if i[2].smem_sbase() != 8 || i[6].smem_sbase() != 8 || !((co, mo) == (0, 4) || (either && (co, mo) == (4, 0))) {
         return Err("counts not s[8:11] at offsets 0 and 4");
     }
     if ld.buf_srsrc() != 0 || !ld.buf_idxen() || ld.buf_offen() || ld.buf_offset() != 0 || st.buf_srsrc() != 4 || st.buf_vaddr() != 0 || !st.buf_idxen() || st.buf_offen() || st.buf_offset() != 0 {
@@ -396,7 +401,7 @@ fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x
         return Err("counts unreadable");
     }
     let rd = |a: u64| unsafe { std::ptr::read_volatile(a as *const u32) };
-    let (count, mask) = (rd(cb.base) as u64, rd(cb.base + 4) as u64);
+    let (count, mask) = (rd(cb.base + co as u64) as u64, rd(cb.base + mo as u64) as u64);
     let n = threads_x.min(count).min(dst.num_records as u64);
     if n == 0 {
         return Err("nothing to fill");
