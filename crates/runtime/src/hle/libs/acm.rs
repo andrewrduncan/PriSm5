@@ -290,8 +290,9 @@ fn to_half(v: f32) -> u16 {
 }
 
 thread_local! {
-    /// The job records this thread built since its last start of a batch (`run_pending`).
-    static PENDING: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The job records this thread built since its last start of a batch, each with its batch's
+    /// descriptor (`run_pending`).
+    static PENDING: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Most records kept for `run_pending`.
@@ -299,20 +300,33 @@ const MAX_PENDING: usize = 64;
 /// Private opcode of a record already run: {u64 OP_DS_DONE, u64 record bytes, ...}.
 const OP_DS_DONE: u64 = 0x4453_4143_0000_00FF;
 
-fn note_pending(record: u64) {
+fn note_pending(batch: u64, record: u64, used: u64) {
     PENDING.with_borrow_mut(|p| {
+        // (The first job of a batch: one built before in the same place was given up.)
+        if used == 0 {
+            p.retain(|j| j.0 != batch);
+        }
         if p.len() >= MAX_PENDING {
             p.remove(0);
         }
-        p.push(record);
+        p.push((batch, record));
     });
 }
 
 /// GTA VI builds FFT and convolution jobs and then starts a batch of no buffers: the jobs this
-/// thread built since its last start are run, once. (Its call, eboot+0x2737926, has a constant 0 for
+/// thread built for the batch at the head of the list `descs` since its last start are run, once.
+/// Any others are dropped: their memory may be in other use. (Its call, eboot+0x2737926, has a constant 0 for
 /// the count beside a list of one batch; the meaning of that 0 is not known.)
-unsafe fn run_pending() {
-    for rec in PENDING.take() {
+unsafe fn run_pending(descs: *const u64) {
+    let started = if descs.is_null() { 0 } else { unsafe { *descs } };
+    for (batch, rec) in PENDING.take() {
+        if batch != started {
+            static DROPPED: AtomicU32 = AtomicU32::new(0);
+            if DROPPED.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::warn!("acm: a job built for batch {batch:#x} dropped at the start of {started:#x}");
+            }
+            continue;
+        }
         let (op, size) = unsafe { (*(rec as *const u64), *((rec + 8) as *const u64)) };
         if !matches!(op, OP_DS_CONVOLVE | OP_DS_FFT) {
             continue;
@@ -388,7 +402,7 @@ sysv! {
     /// (ctx, buffer count, buffer descriptor pointers, flags, out batch id)
     fn sceAcmBatchStartBuffers(ctx: u32, count: u32, descs: *const u64, flags: u32, out_id: *mut u32) -> i32 {
         if count == 0 {
-            run_pending();
+            run_pending(descs);
         } else {
             PENDING.take();
         }
@@ -465,7 +479,7 @@ sysv! {
         std::ptr::copy_nonoverlapping(inputs, rec.add(4), n as usize);
         std::ptr::copy_nonoverlapping(outputs, rec.add(4 + n as usize), n as usize);
         *batch.add(1) = used + bytes;
-        note_pending(rec as u64);
+        note_pending(batch as u64, rec as u64, used);
         0
     }
     /// sceAcm_ConvReverb_SharedInput (export u70oWo92SYQ): appends one convolution job.
@@ -503,7 +517,7 @@ sysv! {
             }
         }
         *batch.add(1) = used + CONVOLVE_RECORD;
-        note_pending(rec as u64);
+        note_pending(batch as u64, rec as u64, used);
         0
     }
 }
@@ -560,10 +574,16 @@ mod tests {
         unsafe {
             assert_eq!(ds_acm_batch_fft(batch.as_mut_ptr(), 512, 1, 0, list.as_ptr(), 1, list.as_ptr(), 1), 0);
             assert_eq!(buffer[0], OP_DS_FFT);
-            run_pending();
+            run_pending([batch.as_ptr() as u64].as_ptr());
             assert_eq!(buffer[0], OP_DS_DONE);
             assert!(PENDING.take().is_empty());
             assert_eq!(run_buffer(batch.as_ptr()), Ok(()));
+            // Another batch started: the job is neither run nor kept.
+            batch[1] = 0;
+            assert_eq!(ds_acm_batch_fft(batch.as_mut_ptr(), 512, 1, 0, list.as_ptr(), 1, list.as_ptr(), 1), 0);
+            run_pending([0x1234u64].as_ptr());
+            assert_eq!(buffer[0], OP_DS_FFT);
+            assert!(PENDING.take().is_empty());
         }
     }
 

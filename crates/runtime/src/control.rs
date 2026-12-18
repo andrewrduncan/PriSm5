@@ -1539,6 +1539,7 @@ pub fn thread_summary_ex(with_stacks: bool) -> String {
     s.push_str(&audio::status());
     s.push_str(&hle::libs::audio2::status());
     s.push_str(&hle::libs::ajm::status());
+    s.push_str(&hle::libs::acm_conv::status());
     s.push_str(&hle::iostat::status());
     s
 }

@@ -16,7 +16,10 @@
 //! first one shows.
 //!
 //! Other titles use other sizes: GTA VI's blocks are 256 samples (512-point spectra), its set has
-//! no partition gains (a null pointer: all 1). The sizes above are for blocks of 1024.
+//! no partition gains (a null pointer: all 1). The sizes above are for blocks of 1024. Only those
+//! have the 4 samples before an output and the marker (`lead`): for other sizes exactly `block`
+//! samples are written and nothing else of the title's memory is touched. GTA crashed on a heap
+//! header 16 bytes long right after a block of two outputs' size (rig run 20261218-181623).
 //!
 //! Layouts (offsets in bytes):
 //! - convolver: u32 block, u32 partitions (its capacity: 248 where seen,
@@ -85,8 +88,8 @@ static FFT: [std::sync::OnceLock<Fft>; 13] = [const { std::sync::OnceLock::new()
 const MIN_BLOCK: usize = 64;
 const MAX_BLOCK: usize = 4096;
 /// [jobs computed, jobs refused, resets seen, ns computing, jobs whose
-/// outputs were silent without computing]
-pub static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// outputs were silent without computing, ns of the longest job]
+pub static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Levels (diagnostics): dry sum of squares and samples, wet sum of squares
 /// and samples, wet peak, non-finite wet samples replaced by 0.
 static LEVELS: Mutex<[f64; 6]> = Mutex::new([0.0; 6]);
@@ -113,8 +116,42 @@ fn half(h: u16) -> f32 {
     }
 }
 
+/// Ranges found readable (bytes by address). Each check takes the guest memory map's lock, and a
+/// job makes about 15 of them on the title's audio thread, over the same few addresses each time.
+/// Forgotten every 4096 jobs.
+static CHECKED: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
 fn readable(a: u64, n: u64) -> bool {
-    a >= 0x10000 && crate::platform::loader_hooks::guest_readable(a, n)
+    if a < 0x10000 {
+        return false;
+    }
+    if CHECKED.lock().get_or_insert_with(HashMap::new).get(&a).is_some_and(|&l| l >= n) {
+        return true;
+    }
+    let ok = crate::platform::loader_hooks::guest_readable(a, n);
+    if ok {
+        CHECKED.lock().get_or_insert_with(HashMap::new).insert(a, n);
+    }
+    ok
+}
+
+/// Samples of the block before that an output starts with (module docs).
+fn lead(block: usize) -> usize {
+    if block == 1024 { 4 } else { 0 }
+}
+
+/// Diagnosis: each distinct output (the first 64), the bytes written to it and the 16 bytes after
+/// them, which are not.
+fn note_output(at: u64, bytes: u64) {
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
+    if seen.len() >= 64 || seen.contains(&at) {
+        return;
+    }
+    seen.push(at);
+    drop(seen);
+    let after = if readable(at + bytes, 16) { unsafe { format!("{:016x} {:016x}", rd64(at + bytes), rd64(at + bytes + 8)) } } else { "not readable".into() };
+    crate::info!("acm: output {at:#x}: {bytes:#x} bytes written, after them {after}");
 }
 
 unsafe fn rd64(a: u64) -> u64 {
@@ -132,7 +169,9 @@ pub fn run(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let r = unsafe { run_inner(conv, irs, gain, out) };
     STATS[if r.is_ok() { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
-    STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let ns = t0.elapsed().as_nanos() as u64;
+    STATS[3].fetch_add(ns, Ordering::Relaxed);
+    STATS[5].fetch_max(ns, Ordering::Relaxed);
     r
 }
 
@@ -172,14 +211,15 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         let bad = [
             ("spectra", !readable(spec_at, (4 * block * iparts) as u64)),
             ("partition sizes", sizes_at != 0 && !readable(sizes_at, 4 * iparts as u64)),
-            ("output", !readable(ob, 4 * (block as u64 + 4))),
+            ("output", !readable(ob, 4 * (block + lead(block)) as u64)),
         ];
         if let Some((what, _)) = bad.iter().find(|b| b.1) {
             return Err(format!("channel {c}'s {what} not readable (pair {pair:#x}: spectra {spec_at:#x}, sizes {sizes_at:#x}; output {ob:#x}; {iparts} partitions of {block})"));
         }
         let sizes: &[u16] = if sizes_at == 0 { &full } else { unsafe { std::slice::from_raw_parts(sizes_at as *const u16, 2 * iparts) } };
         ir.push(unsafe { (std::slice::from_raw_parts(spec_at as *const u16, 2 * block * iparts), sizes) });
-        outs.push(unsafe { std::slice::from_raw_parts_mut(ob as *mut f32, block + 4) });
+        outs.push(unsafe { std::slice::from_raw_parts_mut(ob as *mut f32, block + lead(block)) });
+        note_output(ob, 4 * (block + lead(block)) as u64);
     }
     let mut dry = Vec::with_capacity(inputs);
     for i in 0..inputs {
@@ -192,7 +232,7 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
     // The state buffer of input 0 (the title clears it at a reset).
     // (Without one there is no reset to see: the history is kept.)
     let state_pair = unsafe { rd64(state_list) };
-    let marker_at = if readable(state_pair, 8) { unsafe { rd64(state_pair) } } else { 0 };
+    let marker_at = if lead(block) != 0 && readable(state_pair, 8) { unsafe { rd64(state_pair) } } else { 0 };
     let reset = readable(marker_at, 8) && unsafe { rd64(marker_at) } != MARKER;
     // The convolver's state, out of the map while it is computed (the
     // title's job workers submit the convolvers' jobs concurrently).
@@ -200,6 +240,9 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
     let mut st = {
         let mut g = STATES.lock();
         let states = g.get_or_insert_with(HashMap::new);
+        if job % 4096 == 0 {
+            CHECKED.lock().take();
+        }
         if job % 1024 == 0 {
             states.retain(|_, s| s.used + 8192 > job);
         }
@@ -235,7 +278,7 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
 }
 
 /// One block: the inputs' `dry` samples in, each channel's output buffer
-/// (`out`: the last block's last 4 samples, then this block) from its
+/// (`out`: what it has over a block of the last block's last samples (at most 4), then this block) from its
 /// impulse response `ir` (packed half-float spectra of 2048 values per
 /// partition, sizes in bytes per partition), partition gains `pgain` and
 /// gain. `lv`: levels (`LEVELS`).
@@ -298,20 +341,21 @@ fn process(st: &mut State, dry: &[&[f32]], ir: &[(&[u16], &[u16])], pgain: &[f32
         } else {
             y.fill(0.0);
         }
-        o[..4].copy_from_slice(&st.last4[c]);
+        let lead = o.len() - block;
+        o[..lead].copy_from_slice(&st.last4[c][4 - lead..]);
         for k in 0..block {
             let v = y[block + k] * gain;
             if v.is_finite() {
-                o[4 + k] = v;
+                o[lead + k] = v;
                 lv[2] += v as f64 * v as f64;
                 lv[4] = lv[4].max(v.abs() as f64);
             } else {
-                o[4 + k] = 0.0;
+                o[lead + k] = 0.0;
                 lv[5] += 1.0;
             }
         }
         lv[3] += block as f64;
-        st.last4[c].copy_from_slice(&o[block..block + 4]);
+        st.last4[c].copy_from_slice(&o[block + lead - 4..]);
     }
 }
 
@@ -381,12 +425,13 @@ pub fn status() -> String {
     let l = *LEVELS.lock();
     let rms = |s: f64, n: f64| (s / n.max(1.0)).sqrt();
     let jobs = format!(
-        "    acm: {} convolution jobs computed ({} silent, {} refused, {} resets), {:.0} us each; dry rms {:.4}, wet rms {:.4} (peak {:.3}, {} non-finite replaced)\n",
+        "    acm: {} convolution jobs computed ({} silent, {} refused, {} resets), {:.0} us each, at most {:.0}; dry rms {:.4}, wet rms {:.4} (peak {:.3}, {} non-finite replaced)\n",
         n(0),
         n(4),
         n(1),
         n(2),
         n(3) as f64 / 1e3 / (n(0) + n(1)).max(1) as f64,
+        n(5) as f64 / 1e3,
         rms(l[0], l[1]),
         rms(l[2], l[3]),
         l[4],
@@ -481,16 +526,17 @@ mod tests {
         for b in 0..blocks {
             let dry = [&input[b * block..(b + 1) * block]];
             let ir: Vec<(&[u16], &[u16])> = spectra.iter().map(|s| (&s[..], &sizes[..])).collect();
-            let mut bufs = vec![vec![0f32; block + 4]; channels];
+            let lead = lead(block);
+            let mut bufs = vec![vec![0f32; block + lead]; channels];
             let mut outs: Vec<&mut [f32]> = bufs.iter_mut().map(|v| &mut v[..]).collect();
             let mut lv = [0f64; 6];
             process(&mut st, &dry, &ir, &pgain, gain, &mut outs, &mut lv);
             for c in 0..channels {
                 if b > 0 {
                     // The last block's last 4 samples come first.
-                    assert_eq!(&bufs[c][..4], &got[c][got[c].len() - 4..]);
+                    assert_eq!(&bufs[c][..lead], &got[c][got[c].len() - lead..]);
                 }
-                got[c].extend_from_slice(&bufs[c][4..]);
+                got[c].extend_from_slice(&bufs[c][lead..]);
             }
         }
         for c in 0..channels {
@@ -538,6 +584,32 @@ mod tests {
             process(&mut st, &[&input], &ir, &pgain, 1.0, &mut outs, &mut lv);
         }
         println!("process ({channels} channels, {iparts} partitions): {:.0} us per job", t.elapsed().as_secs_f64() * 1e6 / 200.0);
+    }
+
+    /// GTA VI's reverbs: 9 convolvers of one channel, 350 partitions of 256, in turn (so each
+    /// finds the caches as the others left them).
+    #[test]
+    #[ignore]
+    fn bench_small_blocks() {
+        let (block, parts) = (256usize, 350usize);
+        let spectra: Vec<Vec<u16>> = (0..9).map(|c| noise(2 * block * parts, 11 + c as u64).iter().map(|&v| to_half(v * 0.01)).collect()).collect();
+        let sizes = vec![(4 * block) as u16; 2 * parts];
+        let pgain = vec![1.0f32; parts];
+        let input = noise(block, 4);
+        let mut states: Vec<State> = (0..9).map(|_| State::new(block, parts, 1, 1)).collect();
+        let mut buf = vec![0f32; block + lead(block)];
+        let mut lv = [0f64; 6];
+        let mut run = |n: usize| {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                for (st, s) in states.iter_mut().zip(&spectra) {
+                    process(st, &[&input], &[(&s[..], &sizes[..])], &pgain, 1.0, &mut [&mut buf[..]], &mut lv);
+                }
+            }
+            t.elapsed().as_secs_f64() * 1e6 / (9 * n) as f64
+        };
+        run(parts);
+        println!("GTA's size: {:.1} us per job", run(400));
     }
 
     #[test]
