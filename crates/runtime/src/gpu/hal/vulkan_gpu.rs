@@ -755,6 +755,7 @@ fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLay
                 bi = crate::gpu::vk::pbin::BinaryInfo { s_type: crate::gpu::vk::pbin::ST_BINARY_INFO, p_next: ci.p_next, binary_count: bs.len() as u32, p_binaries: bs.as_ptr() };
                 ci.p_next = &bi as *const crate::gpu::vk::pbin::BinaryInfo as *const std::ffi::c_void;
             }
+            let _big = crate::gpu::compile::big_permit(code.len());
             let _permit = crate::gpu::compile::driver_permit();
             match c.device.create_compute_pipelines(via.cache, &[ci], None) {
                 Ok(v) => Ok(v[0]),
@@ -983,6 +984,7 @@ fn build_graphics(b: &GfxBuild) -> Result<Built<vk::Pipeline, vk::PipelineLayout
                 bi = crate::gpu::vk::pbin::BinaryInfo { s_type: crate::gpu::vk::pbin::ST_BINARY_INFO, p_next: gpci.p_next, binary_count: bs.len() as u32, p_binaries: bs.as_ptr() };
                 gpci.p_next = &bi as *const crate::gpu::vk::pbin::BinaryInfo as *const std::ffi::c_void;
             }
+            let _big = crate::gpu::compile::big_permit(b.stages.iter().map(|st| st.spirv.len()).sum());
             let _permit = crate::gpu::compile::driver_permit();
             match c.device.create_graphics_pipelines(via.cache, &[gpci], None) {
                 Ok(v) => Ok(v[0]),

@@ -684,6 +684,30 @@ pub fn driver_permit() -> CompilePermit<'static> {
     }
 }
 
+/// Driver compiles of modules this large (SPIR-V words) take a permit of their own. (A
+/// precaution: several of GTA VI's 640k-780k-word compute programs, 4-5 s each, were compiling at
+/// once when the rig ran out of memory, 2026-12-18. Most of that memory was the kept translations,
+/// `shaders::release_unused`; what one compile takes in the driver was not measured.)
+pub const BIG_COMPILE_WORDS: usize = 300_000;
+
+/// A permit for a driver compile of `words` SPIR-V words: none below [`BIG_COMPILE_WORDS`];
+/// above it, at most `DS_BIG_COMPILES` (default 2) at a time.
+pub fn big_permit(words: usize) -> CompilePermit<'static> {
+    static GATE: std::sync::OnceLock<CompileGate> = std::sync::OnceLock::new();
+    if words < BIG_COMPILE_WORDS {
+        return CompilePermit(None);
+    }
+    let gate = GATE.get_or_init(|| {
+        let limit = std::env::var("DS_BIG_COMPILES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(2).min(16);
+        CompileGate { active: Mutex::new(0), wake: Condvar::new(), limit }
+    });
+    BIG_WAITS.fetch_add(1, Ordering::Relaxed);
+    gate.enter()
+}
+
+/// Driver compiles that went through [`big_permit`]'s gate.
+pub static BIG_WAITS: AtomicUsize = AtomicUsize::new(0);
+
 #[cfg(test)]
 mod compile_limit_tests {
     use super::*;
