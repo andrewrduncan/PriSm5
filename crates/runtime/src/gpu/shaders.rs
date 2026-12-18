@@ -2855,6 +2855,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Compute)),
         addresses: batched,
@@ -3004,6 +3005,23 @@ const SG_WAVE_PROGRAMS: &[(u64, &str)] = &[
 /// (with its lane votes), without lockstep, as subgroup waves, with per-subgroup appends. Also for
 /// the specs earlier sessions kept (`precompile::exact_work`): a preparation on a device whose modes
 /// changed then makes the variants its dispatches look up (the review of 2026-11-23 night).
+/// The programs that test rays against a tree (`image_bvh*_intersect_ray`), by code hash.
+static TRACING: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+
+/// Whether a program tests rays against a tree.
+fn traces(code_hash: u64, insts: &[rdna::Inst]) -> bool {
+    *TRACING.lock().get_or_insert_with(HashMap::default).entry(code_hash).or_insert_with(|| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+}
+
+/// Ray tests forced into arithmetic for now (`--bvh-check` runs both ways in one process).
+pub(crate) static BVH_ARITHMETIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether ray tests run as the device's instruction (`Spec::bvh_hw`): the device offers it
+/// (`Translation::bvh_intersect_ray`; `DS_RT_HW=0` keeps the arithmetic).
+fn bvh_hw() -> bool {
+    crate::gpu::hal::translation().bvh_intersect_ray && !BVH_ARITHMETIC.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     spec.per_lane = false;
     spec.lane_votes = false;
@@ -3022,6 +3040,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // Where the device's subgroups can be a program's waves, programs that would need lockstep
     // run each wave as one (the translator decides per program).
     spec.wave_sg64 = spec.stage == rdna::translate::Stage::Compute && crate::gpu::hal::translation().wave64_compute;
+    spec.bvh_hw = bvh_hw() && TRACING.lock().as_ref().is_some_and(|m| m.get(&code_hash) == Some(&true));
 }
 
 /// Whether every compute program runs in the mode the translator picks from its code alone, the
@@ -3151,6 +3170,7 @@ fn note_append(addr: u64, insts: &[rdna::Inst], hash: u64) {
 /// fog scatter per lane, the GI reinsert as subgroup waves: the largest, 1-5 s compiles) never
 /// matched a dispatch.
 pub(crate) fn note_program(code: &[u32], insts: &[rdna::Inst], hash: u64) {
+    traces(hash, insts);
     note_per_lane(0, code, hash);
     note_append(0, insts, hash);
 }
@@ -3596,6 +3616,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Fragment)),
         addresses: batched,
@@ -4017,6 +4038,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_hw: false,
         base_instance_sgpr: BASE_INSTANCE.with(|c| c.get()).map(|k| 8 + k),
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Vertex)),
         addresses: batched_draw_now(),
@@ -5412,6 +5434,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_hw: false,
         base_instance_sgpr,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Vertex)),
         addresses: false,
@@ -5480,6 +5503,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Fragment)),
         addresses: false,
@@ -5567,6 +5591,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         sg_appends: false,
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Compute)),
         addresses: batched,
@@ -5753,6 +5778,8 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
 
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
+    // (Only the programs that trace: every other key stays as it was.)
+    spec.bvh_hw = bvh_hw() && traces(code_hash, &insts);
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
     // Diagnostics (DS_PROFILE_GPU with DS_PROFILE_REPEATS=1: hashing every
     // word read and a global set per preparation inflate the prepare times

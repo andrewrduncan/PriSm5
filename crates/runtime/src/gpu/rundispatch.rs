@@ -68,6 +68,20 @@ fn guest(len: u64, name: &str) -> Result<u64, String> {
     mem::MEM.lock().alloc_internal(len.max(mem::PAGE), prot, name).map_err(|e| format!("guest memory for {name}: {e:?}"))
 }
 
+/// `guest` at an address the guest page table covers, as a title's memory is (the runtime's own lies
+/// above it): for programs that read at addresses they compute.
+fn title_memory(len: u64, name: &str) -> Result<u64, String> {
+    use rdna::translate::{PT_BASE, PT_END};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(PT_BASE);
+    let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
+    let len = len.next_multiple_of(mem::PAGE);
+    let mut m = mem::MEM.lock();
+    let at = m.find_free(NEXT.load(std::sync::atomic::Ordering::Relaxed), len, mem::PAGE, PT_END).ok_or_else(|| format!("no guest addresses for {name}"))?;
+    m.map(at, len, mem::VmaKind::Internal, prot, 0, 0, name).map_err(|e| format!("guest memory for {name}: {e:?}"))?;
+    NEXT.store(at + len, std::sync::atomic::Ordering::Relaxed);
+    Ok(at)
+}
+
 /// Points dword pairs of `user` that address an original buffer at its copy.
 fn rebase(user: &mut [u32], bufs: &[Buffer]) {
     let find = |a: u64| bufs.iter().find(|b| a >= b.orig && a < b.orig + b.len.max(1));
@@ -110,11 +124,35 @@ pub struct Dispatch {
     pub user: Vec<u32>,
     /// (Original address, bytes.)
     pub buffers: Vec<(u64, Vec<u8>)>,
+    /// The program reads the buffers at addresses it computes: they are mapped in the guest page
+    /// table first (in a game a page is mapped there once a read of it missed).
+    pub computes_addresses: bool,
 }
 
 /// COMPUTE_PGM_RSRC1 as the titles run (FLOAT_MODE 0xC0, DX10_CLAMP), with VGPR / SGPR blocks for
 /// any small program.
 pub const RSRC1_TITLE: u32 = 0x3F | 0xF << 6 | 0xC0 << 12 | 1 << 21;
+
+/// Neighbouring guest pages of `Dispatch::computes_addresses` buffers that are apart for the GPU.
+static SPLIT_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Waits for the end-of-pipe write of 1 to `label`.
+fn wait_label(label: u64, cb_mem: u64, dwords: u32) -> Result<(), String> {
+    let t0 = Instant::now();
+    while unsafe { std::ptr::read_volatile(label as *const u32) } != 1 {
+        if t0.elapsed() > Duration::from_secs(30) {
+            let q = super::queue(super::GFX);
+            let lv = unsafe { std::ptr::read_volatile(label as *const u32) };
+            return Err(format!(
+                "dispatch did not complete in 30 s (graphics queue: {} entries queued, {} done; label {lv:#x}; command buffer {cb_mem:#x}, {dwords} dwords)",
+                q.submitted.load(std::sync::atomic::Ordering::SeqCst),
+                q.done.load(std::sync::atomic::Ordering::SeqCst)
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    Ok(())
+}
 
 impl Dispatch {
     /// Parses a `RUN1` request.
@@ -141,7 +179,7 @@ impl Dispatch {
             let bytes: Vec<u8> = r.take(len.div_ceil(4))?.iter().flat_map(|w| w.to_le_bytes()).take(len).collect();
             buffers.push((orig, bytes));
         }
-        Ok(Dispatch { wave64, rsrc1, rsrc2, threads, groups, sized: None, lds, code_orig, code, user, buffers })
+        Ok(Dispatch { wave64, rsrc1, rsrc2, threads, groups, sized: None, lds, code_orig, code, user, buffers, computes_addresses: false })
     }
 
     /// Runs the dispatch on the GPU; the buffers' contents after it.
@@ -151,7 +189,8 @@ impl Dispatch {
         }
         let mut bufs = Vec::with_capacity(self.buffers.len() + 1);
         for (k, (orig, data)) in self.buffers.iter().enumerate() {
-            let at = guest(data.len() as u64, &format!("run-dispatch buffer {k}"))?;
+            let name = format!("run-dispatch buffer {k}");
+            let at = if self.computes_addresses { title_memory(data.len() as u64, &name)? } else { guest(data.len() as u64, &name)? };
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, data.len()) };
             bufs.push(Buffer { orig: *orig, len: data.len() as u64, at });
         }
@@ -189,23 +228,25 @@ impl Dispatch {
         }
         // (The writers moved the upward cursor through the pointer.)
         let dwords = ((unsafe { std::ptr::read_volatile((cbp + 16) as *const u64) } - cb_mem) / 4) as u32;
+        if self.computes_addresses {
+            if super::pagetable::address() == 0 {
+                return Err("no guest page table".into());
+            }
+            for b in &bufs {
+                for page in (b.at..b.at + b.len).step_by(0x1000) {
+                    super::exec::import_missed(page);
+                }
+            }
+            // (The pages a program finds next to each other may be apart for the GPU.)
+            let device = |a: u64| super::exec::window_of(a).map(|(s, _, va)| va + (a - s));
+            let apart = bufs.iter().flat_map(|b| (b.at + 0x1000..b.at + b.len).step_by(0x1000)).filter(|&p| device(p) != device(p - 1).map(|d| d + 1)).count();
+            SPLIT_PAGES.fetch_add(apart as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         super::submit(super::GFX, vec![(cb_mem, dwords)]);
         // Nothing follows (no flip): the command processor completes its recorded work, the
         // label's write included, as a frame replay's quiesce has it.
         super::enqueue(super::GFX, Vec::new(), Some(super::Ctl::Finish));
-        let t0 = Instant::now();
-        while unsafe { std::ptr::read_volatile(label as *const u32) } != 1 {
-            if t0.elapsed() > Duration::from_secs(30) {
-                let q = super::queue(super::GFX);
-                let lv = unsafe { std::ptr::read_volatile(label as *const u32) };
-                return Err(format!(
-                    "dispatch did not complete in 30 s (graphics queue: {} entries queued, {} done; label {lv:#x}; command buffer {cb_mem:#x}, {dwords} dwords)",
-                    q.submitted.load(std::sync::atomic::Ordering::SeqCst),
-                    q.done.load(std::sync::atomic::Ordering::SeqCst)
-                ));
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        }
+        wait_label(label, cb_mem, dwords)?;
         // (The program's copy, last, is not returned.)
         let n = self.buffers.len();
         Ok(bufs[..n].iter().map(|b| unsafe { std::slice::from_raw_parts(b.at as *const u8, b.len as usize) }.to_vec()).collect())
@@ -245,6 +286,7 @@ pub fn conformance() -> i32 {
                 (c::INPUT_BASE, case.input.iter().flat_map(|w| w.to_le_bytes()).collect()),
                 (c::OUTPUT_BASE, vec![c::UNWRITTEN; case.expect.len()].iter().flat_map(|w| w.to_le_bytes()).collect()),
             ],
+            computes_addresses: false,
         };
         // (Per case: PASS, or FAIL and each differing instruction with its count and first
         // difference.)
@@ -265,6 +307,90 @@ pub fn conformance() -> i32 {
     }
     println!("conformance: {} of {} cases pass", cases.len() - failed, cases.len());
     (failed != 0) as i32
+}
+
+/// Rays per dispatch of `bvh_check`.
+const BVH_RAYS: usize = 1 << 15;
+
+/// `prism5 --app <game> --bvh-check <rounds>`: random rays against random nodes
+/// (`rdna::conformance::rays`) by the card's own instruction where the device offers it, in
+/// arithmetic, and interpreted; prints how the answers differ and why
+/// (`rays::Why`). The exit status is 0 when the card's instruction ran and nothing is unexplained.
+pub fn bvh_check(rounds: u32) -> i32 {
+    use rdna::conformance::{self as c, rays};
+    use std::sync::atomic::Ordering::Relaxed;
+    let hw = crate::gpu::hal::translation().bvh_intersect_ray;
+    if !hw {
+        println!("the device does not offer its ray test (or DS_RT_HW=0): only the arithmetic is checked");
+    }
+    let bytes = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let dispatch = |set: &rays::Set| -> Result<Vec<[u32; 4]>, String> {
+        let d = Dispatch {
+            wave64: true,
+            rsrc1: RSRC1_TITLE,
+            rsrc2: set.form.rsrc2(),
+            threads: [rays::THREADS, 1, 1],
+            groups: [(set.tests.len() as u32).div_ceil(rays::THREADS), 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            code: set.form.program(),
+            user: set.form.user_data(set.tests.len()),
+            buffers: vec![(c::INPUT_BASE, bytes(&set.input())), (c::OUTPUT_BASE, bytes(&vec![c::UNWRITTEN; set.tests.len() * rays::OUT_DWORDS])), (rays::TREE_BASE, bytes(&set.tree))],
+            computes_addresses: true,
+        };
+        Ok(words(&d.run()?[1]).chunks(4).map(|w| [w[0], w[1], w[2], w[3]]).collect())
+    };
+    let (mut bad, mut seed, mut across) = (false, 1, 0);
+    let on = [false, true];
+    let mut forms = Vec::new();
+    for wide in on {
+        for a16 in on {
+            for (sorted, weights, grow) in [(true, true, 0), (false, false, 0), (true, true, 6)] {
+                forms.push(rays::Form { wide, a16, sorted, weights, grow });
+            }
+        }
+    }
+    for form in forms {
+        let (mut soft, mut hard) = (rays::Tally::default(), rays::Tally::default());
+        for _ in 0..rounds {
+            let set = rays::Set::random(form, BVH_RAYS, seed);
+            seed += 1;
+            let want = set.interpreted();
+            across += set.across_pages().count();
+            super::shaders::BVH_ARITHMETIC.store(true, Relaxed);
+            let a = dispatch(&set);
+            super::shaders::BVH_ARITHMETIC.store(false, Relaxed);
+            let b = if hw { dispatch(&set).map(Some) } else { Ok(None) };
+            match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    soft.add(&set, &want, &a);
+                    if let Some(b) = b {
+                        hard.add(&set, &a, &b);
+                    }
+                }
+                (a, b) => {
+                    println!("{}: failed: {:?} {:?}", form.name(), a.err(), b.err());
+                    return 1;
+                }
+            }
+        }
+        for (what, t) in [("arithmetic against the interpreter", &soft), ("the card against the arithmetic", &hard)] {
+            if t.tests == 0 {
+                continue;
+            }
+            println!("{}: {what}: {} of {} equal bit for bit", form.name(), t.equal, t.tests);
+            for (k, n) in t.by_kind() {
+                println!("  {n} {k:?}");
+            }
+            for ((k, class), (n, first)) in &t.other {
+                println!("    {n} {k:?}: {class}; first: {first}");
+            }
+        }
+        bad |= [&soft, &hard].iter().any(|t| t.by_kind().contains_key(&rays::Why::Unexplained));
+    }
+    println!("{across} box nodes lay across two pages; {} neighbouring pages of the dispatches' buffers were apart for the GPU", SPLIT_PAGES.load(Relaxed));
+    (bad || !hw) as i32
 }
 
 /// Little-endian words of `bytes`, the last one zero-padded.

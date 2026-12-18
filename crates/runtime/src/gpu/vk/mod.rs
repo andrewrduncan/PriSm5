@@ -764,6 +764,12 @@ fn init_inner() -> Result<(), String> {
         if has_fault {
             dexts.push(ash::ext::device_fault::NAME.as_ptr());
         }
+        if dev_has(BVH_INTERSECT_RAY) {
+            dexts.push(BVH_INTERSECT_RAY.as_ptr());
+            let on = std::env::var("DS_RT_HW").ok().as_deref() != Some("0");
+            BVH_HW.store(on, std::sync::atomic::Ordering::Relaxed);
+            crate::info!("ray tests: {}", if on { "the card's own instruction (VK_MESAX_shader_bvh_intersect_ray; `DS_RT_HW=0` keeps them in arithmetic)" } else { "in arithmetic (DS_RT_HW=0; the driver offers the card's instruction)" });
+        }
         let want_ckpt = std::env::var("DS_GPU_CHECKPOINTS").ok().as_deref() == Some("1");
         let offers = |name: &CStr| want_ckpt && instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == name);
         let ckpt_nv = offers(ash::nv::device_diagnostic_checkpoints::NAME);
@@ -2584,6 +2590,16 @@ pub fn subgroup_partitioned() -> bool {
 /// (`Ctx::wave64_compute`).
 pub fn wave64_compute() -> bool {
     try_ctx().is_some_and(|c| c.wave64_compute)
+}
+
+/// RADV's experimental extension that gives shaders the hardware's ray-node test
+/// (`drivers/radv-bvh`): enabled wherever the driver has it, and used unless `DS_RT_HW=0`.
+const BVH_INTERSECT_RAY: &CStr = c"VK_MESAX_shader_bvh_intersect_ray";
+static BVH_HW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ray-node tests run as the device's instruction (`Translation::bvh_intersect_ray`).
+pub fn bvh_intersect_ray() -> bool {
+    BVH_HW.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Command labels are recorded (DS_GPU_LABELS=1, `Exec::label`).
