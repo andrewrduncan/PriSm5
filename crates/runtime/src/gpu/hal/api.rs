@@ -353,6 +353,9 @@ pub fn caps() -> Caps {
 
 /// Opens the GPU device (`Backend::init`).
 pub fn init() -> Result<(), String> {
+    // (Pages are flagged as held by the mirror only with front end 2: without it translations
+    // leave the mirror out, `rdna::translate::set_mirror_pages`.)
+    rdna::translate::set_mirror_pages(crate::gpu::fe2::wanted());
     super::B::init()
 }
 

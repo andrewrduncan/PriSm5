@@ -1960,7 +1960,9 @@ pub fn set_native_f16(on: bool) {
     NATIVE_F16.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn native_f16() -> bool {
+/// Whether [`set_native_f16`] is on (translations made with it differ: the runtime keys its
+/// translation store by it).
+pub fn native_f16() -> bool {
     NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
