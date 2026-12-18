@@ -156,7 +156,7 @@ fn dump_buffers(args: &[u64; 7], job: u64) {
         // back: where their energy lies in the frame.
         let ir = rd(c);
         if readable(ir, 4 * ib * ip) && ib == 1024 {
-            let fft = super::acm_fft::Fft::new();
+            let fft = super::acm_fft::Fft::new(2048);
             let mut spec = vec![super::acm_fft::C::default(); 1024];
             let mut t = vec![0f32; 2048];
             let mut scratch = vec![super::acm_fft::C::default(); 1024];

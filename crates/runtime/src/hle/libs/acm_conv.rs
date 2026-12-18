@@ -15,6 +15,9 @@
 //! f32; the title only clears them at a reset, which a marker word in the
 //! first one shows.
 //!
+//! Other titles use other sizes: GTA VI's blocks are 256 samples (512-point spectra), its set has
+//! no partition gains (a null pointer: all 1). The sizes above are for blocks of 1024.
+//!
 //! Layouts (offsets in bytes):
 //! - convolver: u32 block, u32 partitions (its capacity: 248 where seen,
 //!   impulse responses of up to that many), u32 inputs, u32 ?, u64 0,
@@ -29,17 +32,18 @@
 //!   +0x10 list of output buffers (4 + block f32: the block before's last 4
 //!   samples, then the block).
 
-use super::acm_fft::{C, Fft, N};
+use super::acm_fft::{C, Fft};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BLOCK: usize = N / 2;
 /// Written into the first state buffer after each job: missing at the next
 /// one when the title reset the reverb.
 const MARKER: u64 = 0x5245_5642_4453_4143; // "CASDBVER"
 
 struct State {
+    /// Samples a block.
+    block: usize,
     parts: usize,
     channels: usize,
     /// Per input: the last block, and the spectra of the last `parts`
@@ -59,12 +63,13 @@ struct State {
 }
 
 impl State {
-    fn new(parts: usize, channels: usize, inputs: usize) -> State {
+    fn new(block: usize, parts: usize, channels: usize, inputs: usize) -> State {
         State {
+            block,
             parts,
             channels,
-            prev: vec![vec![0.0; BLOCK]; inputs],
-            hist: vec![vec![vec![C::default(); BLOCK]; parts]; inputs],
+            prev: vec![vec![0.0; block]; inputs],
+            hist: vec![vec![vec![C::default(); block]; parts]; inputs],
             pos: 0,
             prev_zero: vec![true; inputs],
             zero: vec![vec![true; parts]; inputs],
@@ -75,7 +80,10 @@ impl State {
 }
 
 static STATES: Mutex<Option<HashMap<u64, State>>> = Mutex::new(None);
-static FFT: std::sync::OnceLock<Fft> = std::sync::OnceLock::new();
+/// The transforms by log2 of the block (`MIN_BLOCK..=MAX_BLOCK`).
+static FFT: [std::sync::OnceLock<Fft>; 13] = [const { std::sync::OnceLock::new() }; 13];
+const MIN_BLOCK: usize = 64;
+const MAX_BLOCK: usize = 4096;
 /// [jobs computed, jobs refused, resets seen, ns computing, jobs whose
 /// outputs were silent without computing]
 pub static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -135,7 +143,7 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
     let (block, parts, inputs) = unsafe { (rd32(conv) as usize, rd32(conv + 4) as usize, rd32(conv + 8) as usize) };
     let (iblock, iparts, channels) = unsafe { (rd32(irs) as usize, rd32(irs + 4) as usize, rd32(irs + 8) as usize) };
     let (oblock, ochannels) = unsafe { (rd32(out) as usize, rd32(out + 4) as usize) };
-    if block != BLOCK || iblock != BLOCK || oblock != BLOCK {
+    if !block.is_power_of_two() || !(MIN_BLOCK..=MAX_BLOCK).contains(&block) || iblock != block || oblock != block {
         return Err(format!("block sizes {block}/{iblock}/{oblock}"));
     }
     if parts == 0 || parts > 4096 || iparts == 0 || iparts > parts || inputs == 0 || inputs > 8 || channels == 0 || channels > 16 || ochannels < channels {
@@ -144,10 +152,11 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
     let (state_list, dry_list) = unsafe { (rd64(conv + 0x18), rd64(conv + 0x20)) };
     let (gains_at, ch_list) = unsafe { (rd64(irs + 0x10), rd64(irs + 0x18)) };
     let (_ostate_list, out_list) = unsafe { (rd64(out + 8), rd64(out + 0x10)) };
-    if !readable(state_list, 16 * inputs as u64) || !readable(dry_list, 8 * inputs as u64) || !readable(gains_at, 4 * iparts as u64) || !readable(ch_list, 8 * channels as u64) || !readable(out_list, 8 * channels as u64) {
+    if !readable(state_list, 16 * inputs as u64) || !readable(dry_list, 8 * inputs as u64) || (gains_at != 0 && !readable(gains_at, 4 * iparts as u64)) || !readable(ch_list, 8 * channels as u64) || !readable(out_list, 8 * channels as u64) {
         return Err("lists not readable".into());
     }
-    let pgain: &[f32] = unsafe { std::slice::from_raw_parts(gains_at as *const f32, iparts) };
+    let ones: Vec<f32> = if gains_at == 0 { vec![1.0; iparts] } else { Vec::new() };
+    let pgain: &[f32] = if gains_at == 0 { &ones } else { unsafe { std::slice::from_raw_parts(gains_at as *const f32, iparts) } };
     // Per channel: the impulse response (spectra, partition sizes), output.
     let mut ir = Vec::with_capacity(channels);
     let mut outs = Vec::with_capacity(channels);
@@ -158,19 +167,19 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         }
         let (spec_at, sizes_at) = unsafe { (rd64(pair), rd64(pair + 8)) };
         let ob = unsafe { rd64(out_list + 8 * c as u64) };
-        if !readable(spec_at, 4096 * iparts as u64) || !readable(sizes_at, 4 * iparts as u64) || !readable(ob, 4 * (BLOCK + 4) as u64) {
+        if !readable(spec_at, (4 * block * iparts) as u64) || !readable(sizes_at, 4 * iparts as u64) || !readable(ob, 4 * (block as u64 + 4)) {
             return Err(format!("channel {c}'s impulse response or output not readable"));
         }
-        ir.push(unsafe { (std::slice::from_raw_parts(spec_at as *const u16, 2048 * iparts), std::slice::from_raw_parts(sizes_at as *const u16, 2 * iparts)) });
-        outs.push(unsafe { std::slice::from_raw_parts_mut(ob as *mut f32, BLOCK + 4) });
+        ir.push(unsafe { (std::slice::from_raw_parts(spec_at as *const u16, 2 * block * iparts), std::slice::from_raw_parts(sizes_at as *const u16, 2 * iparts)) });
+        outs.push(unsafe { std::slice::from_raw_parts_mut(ob as *mut f32, block + 4) });
     }
     let mut dry = Vec::with_capacity(inputs);
     for i in 0..inputs {
         let d = unsafe { rd64(dry_list + 8 * i as u64) };
-        if !readable(d, 4 * BLOCK as u64) {
+        if !readable(d, 4 * block as u64) {
             return Err(format!("dry buffer {i} not readable"));
         }
-        dry.push(unsafe { std::slice::from_raw_parts(d as *const f32, BLOCK) });
+        dry.push(unsafe { std::slice::from_raw_parts(d as *const f32, block) });
     }
     // The state buffer of input 0 (the title clears it at a reset).
     let marker_at = unsafe { rd64(rd64(state_list)) };
@@ -187,15 +196,15 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         states.remove(&conv)
     };
     match &st {
-        Some(s) if s.parts == parts && s.channels == channels && s.prev.len() == inputs => {
+        Some(s) if s.block == block && s.parts == parts && s.channels == channels && s.prev.len() == inputs => {
             if reset {
                 STATS[2].fetch_add(1, Ordering::Relaxed);
-                st = Some(State::new(parts, channels, inputs));
+                st = Some(State::new(block, parts, channels, inputs));
             }
         }
         _ => {
-            crate::info!("acm: convolver {conv:#x}: {inputs} input(s), {channels} channel(s), impulse responses of {iparts} of its {parts} partitions of {BLOCK}");
-            st = Some(State::new(parts, channels, inputs));
+            crate::info!("acm: convolver {conv:#x}: {inputs} input(s), {channels} channel(s), impulse responses of {iparts} of its {parts} partitions of {block}");
+            st = Some(State::new(block, parts, channels, inputs));
         }
     }
     let mut st = st.unwrap();
@@ -220,23 +229,24 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
 /// partition, sizes in bytes per partition), partition gains `pgain` and
 /// gain. `lv`: levels (`LEVELS`).
 fn process(st: &mut State, dry: &[&[f32]], ir: &[(&[u16], &[u16])], pgain: &[f32], gain: f32, out: &mut [&mut [f32]], lv: &mut [f64; 6]) {
-    let fft = FFT.get_or_init(Fft::new);
+    let block = st.block;
+    let fft = FFT[block.trailing_zeros() as usize].get_or_init(|| Fft::new(2 * block));
     let parts = st.parts;
     // The inputs' new frames.
     st.pos = (st.pos + 1) % parts;
-    let mut frame = vec![0f32; N];
+    let mut frame = vec![0f32; 2 * block];
     for (i, cur) in dry.iter().enumerate() {
         let energy = cur.iter().map(|&v| v as f64 * v as f64).sum::<f64>();
         lv[0] += energy;
-        lv[1] += BLOCK as f64;
+        lv[1] += block as f64;
         // (Reverb sends are often silent: a frame of zeros has a zero
         // spectrum, so its partitions' products are skipped.)
         let cur_zero = energy == 0.0 && cur.iter().all(|&v| v == 0.0);
         let pos = st.pos;
         st.zero[i][pos] = cur_zero && st.prev_zero[i];
         if !st.zero[i][pos] {
-            frame[..BLOCK].copy_from_slice(&st.prev[i]);
-            frame[BLOCK..].copy_from_slice(cur);
+            frame[..block].copy_from_slice(&st.prev[i]);
+            frame[block..].copy_from_slice(cur);
             fft.forward(&frame, &mut st.hist[i][pos]);
         }
         st.prev[i].copy_from_slice(cur);
@@ -245,7 +255,7 @@ fn process(st: &mut State, dry: &[&[f32]], ir: &[(&[u16], &[u16])], pgain: &[f32
     // Each channel: the sum over partitions of the history times the
     // impulse response's partition (partition by partition, every channel
     // from the same history spectrum).
-    let mut acc = vec![vec![C::default(); BLOCK]; ir.len()];
+    let mut acc = vec![vec![C::default(); block]; ir.len()];
     let mut summed = vec![false; ir.len()];
     for (p, &pg) in pgain.iter().enumerate() {
         let slot = (st.pos + parts - p) % parts;
@@ -253,11 +263,11 @@ fn process(st: &mut State, dry: &[&[f32]], ir: &[(&[u16], &[u16])], pgain: &[f32
             continue;
         }
         for (c, &(spec, sizes)) in ir.iter().enumerate() {
-            let bins = ((sizes[2 * p] as usize) / 4).min(BLOCK);
+            let bins = ((sizes[2 * p] as usize) / 4).min(block);
             if bins == 0 {
                 continue;
             }
-            let h = &spec[2048 * p..2048 * p + 2 * bins];
+            let h = &spec[2 * block * p..2 * block * p + 2 * bins];
             for (x, z) in st.hist.iter().zip(&st.zero) {
                 if !z[slot] {
                     mac(&mut acc[c], &x[slot], h, pg);
@@ -269,8 +279,8 @@ fn process(st: &mut State, dry: &[&[f32]], ir: &[(&[u16], &[u16])], pgain: &[f32
     if !summed.contains(&true) {
         STATS[4].fetch_add(1, Ordering::Relaxed);
     }
-    let mut y = vec![0f32; N];
-    let mut scratch = vec![C::default(); BLOCK];
+    let mut y = vec![0f32; 2 * block];
+    let mut scratch = vec![C::default(); block];
     for (c, o) in out.iter_mut().enumerate() {
         if summed[c] {
             fft.inverse(&acc[c], &mut y, &mut scratch);
@@ -278,8 +288,8 @@ fn process(st: &mut State, dry: &[&[f32]], ir: &[(&[u16], &[u16])], pgain: &[f32
             y.fill(0.0);
         }
         o[..4].copy_from_slice(&st.last4[c]);
-        for k in 0..BLOCK {
-            let v = y[BLOCK + k] * gain;
+        for k in 0..block {
+            let v = y[block + k] * gain;
             if v.is_finite() {
                 o[4 + k] = v;
                 lv[2] += v as f64 * v as f64;
@@ -289,8 +299,8 @@ fn process(st: &mut State, dry: &[&[f32]], ir: &[(&[u16], &[u16])], pgain: &[f32
                 lv[5] += 1.0;
             }
         }
-        lv[3] += BLOCK as f64;
-        st.last4[c].copy_from_slice(&o[BLOCK..BLOCK + 4]);
+        lv[3] += block as f64;
+        st.last4[c].copy_from_slice(&o[block..block + 4]);
     }
 }
 
@@ -378,6 +388,9 @@ pub fn status() -> String {
 mod tests {
     use super::*;
 
+    const BLOCK: usize = 1024;
+    const N: usize = 2 * BLOCK;
+
     /// Nearest half float of `v` (normal range and zero; enough here).
     fn to_half(v: f32) -> u16 {
         if v == 0.0 {
@@ -412,46 +425,52 @@ mod tests {
     /// order in the history and the packed bin 0.
     #[test]
     fn matches_direct_convolution() {
+        for block in [256, 1024] {
+            check_direct(block);
+        }
+    }
+
+    fn check_direct(block: usize) {
         let (parts, iparts, channels, blocks) = (6usize, 4usize, 2usize, 16usize);
-        let fft = Fft::new();
+        let fft = Fft::new(2 * block);
         let pgain = [1.0f32, 0.5, 0.0, 0.25];
         let gain = 0.75f32;
-        let mut spectra = vec![vec![0u16; 2048 * iparts]; channels];
-        let sizes = vec![0x1000u16; 2 * iparts];
+        let mut spectra = vec![vec![0u16; 2 * block * iparts]; channels];
+        let sizes = vec![4 * block as u16; 2 * iparts];
         // The impulse responses as the half-float spectra give them back.
-        let mut h = vec![vec![0f64; BLOCK * iparts]; channels];
+        let mut h = vec![vec![0f64; block * iparts]; channels];
         for c in 0..channels {
-            let taps = noise(BLOCK * iparts, 7 + c as u64);
+            let taps = noise(block * iparts, 7 + c as u64);
             for p in 0..iparts {
-                let mut frame = vec![0f32; N];
-                for k in 0..BLOCK {
-                    frame[k] = taps[p * BLOCK + k] * 0.01;
+                let mut frame = vec![0f32; 2 * block];
+                for k in 0..block {
+                    frame[k] = taps[p * block + k] * 0.01;
                 }
-                let mut spec = vec![C::default(); BLOCK];
+                let mut spec = vec![C::default(); block];
                 fft.forward(&frame, &mut spec);
-                for k in 0..BLOCK {
-                    spectra[c][2048 * p + 2 * k] = to_half(spec[k].re);
-                    spectra[c][2048 * p + 2 * k + 1] = to_half(spec[k].im);
+                for k in 0..block {
+                    spectra[c][2 * block * p + 2 * k] = to_half(spec[k].re);
+                    spectra[c][2 * block * p + 2 * k + 1] = to_half(spec[k].im);
                 }
-                let back: Vec<C> = (0..BLOCK).map(|k| C { re: half(spectra[c][2048 * p + 2 * k]), im: half(spectra[c][2048 * p + 2 * k + 1]) }).collect();
-                let mut t = vec![0f32; N];
-                let mut scratch = vec![C::default(); BLOCK];
+                let back: Vec<C> = (0..block).map(|k| C { re: half(spectra[c][2 * block * p + 2 * k]), im: half(spectra[c][2 * block * p + 2 * k + 1]) }).collect();
+                let mut t = vec![0f32; 2 * block];
+                let mut scratch = vec![C::default(); block];
                 fft.inverse(&back, &mut t, &mut scratch);
-                for k in 0..BLOCK {
-                    h[c][p * BLOCK + k] = t[k] as f64 * pgain[p] as f64;
+                for k in 0..block {
+                    h[c][p * block + k] = t[k] as f64 * pgain[p] as f64;
                 }
             }
         }
         // Sound, a silent stretch longer than the response (its tail ends,
         // then whole jobs are silent), sound again.
-        let mut input = noise(BLOCK * blocks, 3);
-        input[3 * BLOCK + 100..10 * BLOCK].fill(0.0);
-        let mut st = State::new(parts, channels, 1);
+        let mut input = noise(block * blocks, 3);
+        input[3 * block + 100..10 * block].fill(0.0);
+        let mut st = State::new(block, parts, channels, 1);
         let mut got = vec![Vec::new(); channels];
         for b in 0..blocks {
-            let dry = [&input[b * BLOCK..(b + 1) * BLOCK]];
+            let dry = [&input[b * block..(b + 1) * block]];
             let ir: Vec<(&[u16], &[u16])> = spectra.iter().map(|s| (&s[..], &sizes[..])).collect();
-            let mut bufs = vec![vec![0f32; BLOCK + 4]; channels];
+            let mut bufs = vec![vec![0f32; block + 4]; channels];
             let mut outs: Vec<&mut [f32]> = bufs.iter_mut().map(|v| &mut v[..]).collect();
             let mut lv = [0f64; 6];
             process(&mut st, &dry, &ir, &pgain, gain, &mut outs, &mut lv);
@@ -486,11 +505,11 @@ mod tests {
         let sizes = vec![0x1000u16; 2 * iparts];
         let pgain = vec![1.0f32; iparts];
         let input = noise(BLOCK, 4);
-        let mut st = State::new(parts, channels, 1);
+        let mut st = State::new(BLOCK, parts, channels, 1);
         let ir: Vec<(&[u16], &[u16])> = spectra.iter().map(|s| (&s[..], &sizes[..])).collect();
         let mut bufs = vec![vec![0f32; BLOCK + 4]; channels];
         let mut lv = [0f64; 6];
-        let fft = Fft::new();
+        let fft = Fft::new(N);
         let t = std::time::Instant::now();
         let mut spec = vec![C::default(); BLOCK];
         let mut y = vec![0f32; N];
