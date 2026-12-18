@@ -268,7 +268,7 @@ impl App {
         if code != 0 {
             self.toast(format!("{} ended with an error (exit code {code}). Its log: {}", r.title, r.log.display()));
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        come_forward(ctx);
     }
 
     fn settings_rows(&self) -> Vec<(&'static str, String)> {
@@ -628,7 +628,7 @@ impl eframe::App for App {
         if self.front.swap(false, std::sync::atomic::Ordering::SeqCst) && self.screen != Screen::Playing {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            come_forward(&ctx);
         }
         let mut actions: Vec<Action> = self.pad.rx.try_iter().collect();
         actions.extend(self.keyboard(&ctx));
@@ -1048,4 +1048,28 @@ fn clock() -> String {
         }
     }
     String::new()
+}
+
+/// The window to the front with the keyboard. On macOS the app activates itself too: winit's
+/// focus request uses `activateIgnoringOtherApps:`, which macOS 14 and later ignore; `activate`
+/// works when the app that was active yielded to this one (a game PriSm5 OS started does, as
+/// it ends: the runtime's `window::return_to_launcher`).
+fn come_forward(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject};
+        if let Some(class) = AnyClass::get(c"NSApplication") {
+            let app: *mut AnyObject = msg_send![class, sharedApplication];
+            if !app.is_null() {
+                let modern: bool = msg_send![app, respondsToSelector: objc2::sel!(activate)];
+                if modern {
+                    let _: () = msg_send![app, activate];
+                } else {
+                    let _: () = msg_send![app, activateIgnoringOtherApps: true];
+                }
+            }
+        }
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }

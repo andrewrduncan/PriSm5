@@ -33,5 +33,7 @@ sdl3 = { version = "0.22", features = ["use-pkg-config"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sdl3 = { version = "0.22", features = ["build-from-source-static"] }
+# (Coming forward when a game ends: `app::come_forward`.)
+objc2 = "0.6"
 
 # (Windows: the keyboard for now; its controllers come with the Windows build of the game.)

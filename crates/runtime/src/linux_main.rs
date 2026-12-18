@@ -608,9 +608,10 @@ fn run() -> Result<(), String> {
             shutdown(0);
         }
         session_step(3);
-        if !headless && !gpu::window::poll() { info!("SDL window-close received; flushing completed saves"); quit::wait_for_saves(); shutdown(0); }
+        if !headless && !gpu::window::poll() { info!("SDL window-close received; flushing completed saves"); gpu::window::return_to_launcher(); quit::wait_for_saves(); shutdown(0); }
         if quit::REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
             info!("quit: the session ends (the player's Exit Game)");
+            if !headless { gpu::window::return_to_launcher(); }
             quit::wait_for_saves();
             shutdown(0);
         }

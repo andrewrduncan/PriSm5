@@ -26,9 +26,10 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry) -> Result<Child, String> {
     if let Some(dir) = e.path.parent() {
         cmd.env("DS_READONLY_ROOTS", dir).current_dir(program.parent().unwrap_or(dir));
     }
-    if cfg.fullscreen {
-        cmd.env("DS_FULLSCREEN", "1");
-    }
+    // Start games fullscreen chooses only the mode the game opens in; the game's Window Mode
+    // setting (and F11, Cmd+F) still changes it. (DS_FULLSCREEN, given until 2026-12-18, held
+    // the mode for the whole run: Window Mode did nothing.)
+    cmd.env("PRISM5_START_FULLSCREEN", if cfg.fullscreen { "1" } else { "0" });
     // (The game's panel then offers Quit to PriSm5 OS: `panel::launched_by_os`.)
     cmd.env("PRISM5_LAUNCHED_BY", "prism5-os");
     if let Some(home) = cfg.saves_for(e.stem()) {

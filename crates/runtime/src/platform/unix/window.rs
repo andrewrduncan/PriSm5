@@ -557,6 +557,26 @@ fn note_display(window: &sdl3::video::Window) {
     }
 }
 
+/// The session ends and PriSm5 OS started it: the window goes away at once (the saves and
+/// caches are still written behind it), and on macOS this app gives PriSm5 OS (its parent) the
+/// right to come forward: since macOS 14 an app is brought forward only when the active one
+/// yields to it (`yieldActivationToApplication:`), so PriSm5 OS's own request alone did nothing
+/// (2026-12-18). Nothing for a game started otherwise.
+pub fn return_to_launcher() {
+    if !crate::panel::launched_by_os() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    app_menu::yield_to_parent();
+    STATE.with(|cell| {
+        if let Some(s) = cell.borrow_mut().as_mut() {
+            let _ = s.window.set_fullscreen(false);
+            s.window.hide();
+            s.hidden = true;
+        }
+    });
+}
+
 /// Relay-only synthetic window close, delivered through the same SDL event path as the WM.
 pub fn request_close() -> Result<(), String> {
     STATE.with(|cell| {
@@ -572,7 +592,7 @@ pub fn poll() -> bool {
         let Some(s) = s.as_mut() else { return false };
         let requested = REQUESTED_MODE.load(Ordering::Relaxed);
         if !s.hidden && requested != APPLIED_MODE.load(Ordering::Relaxed) {
-            match s.window.set_fullscreen(requested != 0) {
+            match apply_mode(&mut s.window, requested, APPLIED_MODE.load(Ordering::Relaxed)) {
                 Ok(()) => {
                     APPLIED_MODE.store(requested, Ordering::Relaxed);
                     FULLSCREEN.store(requested != 0, Ordering::Relaxed);
@@ -624,18 +644,39 @@ pub fn gaming_session() -> bool {
         || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| v.eq_ignore_ascii_case("gamescope"))
 }
 static APPLIED_MODE: AtomicU32 = AtomicU32::new(0);
+/// The fullscreen kind the keys go back to from the window (1 borderless, 2 exclusive).
+static LAST_FULLSCREEN: AtomicU32 = AtomicU32::new(1);
+/// The window or fullscreen (`Some`), or the other of the two (`None`: the keys); fullscreen is
+/// the last fullscreen kind used.
 pub fn set_fullscreen(on: Option<bool>) {
-    set_window_mode(
-        if on.unwrap_or(REQUESTED_MODE.load(Ordering::Relaxed) == 0) {
-            1
-        } else {
-            0
-        },
-    );
+    let on = on.unwrap_or(REQUESTED_MODE.load(Ordering::Relaxed) == 0);
+    set_window_mode(if on { LAST_FULLSCREEN.load(Ordering::Relaxed) } else { 0 });
 }
+/// 0 windowed, 1 borderless fullscreen, 2 exclusive fullscreen. Linux has no exclusive mode
+/// here (2 is borderless: a Wayland compositor gives a fullscreen window the screen either way).
 pub fn set_window_mode(mode: u32) {
+    let mode = if cfg!(target_os = "macos") { mode.min(2) } else { mode.min(1) };
     MODE_CHOSEN.store(true, Ordering::Relaxed);
-    REQUESTED_MODE.store(mode.min(1), Ordering::Relaxed);
+    if mode != 0 {
+        LAST_FULLSCREEN.store(mode, Ordering::Relaxed);
+    }
+    REQUESTED_MODE.store(mode, Ordering::Relaxed);
+}
+/// UI thread: puts the window in `mode`. Borderless is SDL's fullscreen at the desktop's mode
+/// (on macOS its own Space); exclusive is SDL's fullscreen with a display mode, the desktop's
+/// own (the resolution kept; on macOS the display taken without a Space, no slide). Between the
+/// two kinds the window leaves fullscreen first.
+fn apply_mode(window: &mut sdl3::video::Window, mode: u32, was: u32) -> Result<(), sdl3::Error> {
+    if mode == 0 {
+        return window.set_fullscreen(false);
+    }
+    if was != 0 && was != mode {
+        window.set_fullscreen(false)?;
+        let _ = window.sync();
+    }
+    let exclusive = if mode == 2 { window.get_display().and_then(|d| d.get_mode()).ok() } else { None };
+    window.set_display_mode(exclusive)?;
+    window.set_fullscreen(true)
 }
 pub fn simulate_activation(_active: bool) {}
 pub fn simulate_display_change() {
@@ -924,6 +965,26 @@ mod app_menu {
 
     extern "C-unwind" fn open_settings(_this: *mut NSObject, _cmd: Sel, _sender: *mut AnyObject) {
         REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    /// Lets the parent process (PriSm5 OS) make itself the active app (macOS 14 and later;
+    /// nothing on older systems, where its own request is enough).
+    pub fn yield_to_parent() {
+        let parent = unsafe { libc::getppid() };
+        unsafe {
+            let (Some(app_class), Some(running)) = (AnyClass::get(c"NSApplication"), AnyClass::get(c"NSRunningApplication")) else { return };
+            let app: *mut AnyObject = msg_send![app_class, sharedApplication];
+            let other: *mut AnyObject = msg_send![running, runningApplicationWithProcessIdentifier: parent];
+            if app.is_null() || other.is_null() {
+                crate::info!("focus: PriSm5 OS (process {parent}) not found to hand the screen back to");
+                return;
+            }
+            let can: bool = msg_send![app, respondsToSelector: sel!(yieldActivationToApplication:)];
+            if can {
+                let _: () = msg_send![app, yieldActivationToApplication: other];
+                crate::info!("focus: handed to PriSm5 OS (process {parent})");
+            }
+        }
     }
 
     /// Puts the item in the app menu (on the main thread, after SDL made the menus).

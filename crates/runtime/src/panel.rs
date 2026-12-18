@@ -1314,7 +1314,7 @@ mod tests {
         assert_eq!(offered(win), crate::pcsettings::PANEL_IDS);
         // (A monitor list of one: no row.)
         assert!(!panel_offers("Monitor", 1, win));
-        assert_eq!(panel_option_count("WindowMode", 3, Platform::MacOS), 2);
+        assert_eq!(panel_option_count("WindowMode", 3, Platform::MacOS), 3);
         assert_eq!(panel_option_count("WindowMode", 3, Platform::Linux), 2);
         assert_eq!(panel_option_count("WindowMode", 3, Platform::Windows), 3);
         assert_eq!(panel_option_count("FrameRateLimit", 4, Platform::MacOS), 4);
