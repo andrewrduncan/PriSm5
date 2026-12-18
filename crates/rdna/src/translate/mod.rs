@@ -8513,6 +8513,40 @@ pub(crate) mod tests {
         assert!(bad.is_empty(), "{} of {made} invalid:\n{}", bad.len(), bad.join("\n"));
     }
 
+    /// Samples with gradients take the level a cube's name, and keep to a finest level given.
+    #[test]
+    fn gradients_of_cubes_and_their_clamp() {
+        use crate::tables::*;
+        for (name, dim, rdim, grad, exp2) in [
+            ("image_sample_d", 3, ImageDim::Cube, false, 0),
+            ("image_sample_d_cl", 3, ImageDim::Cube, false, 0),
+            ("image_sample_d", 1, ImageDim::D2, true, 0),
+            ("image_sample_d_cl", 1, ImageDim::D2, true, 1),
+            ("image_sample_d_cl", 2, ImageDim::D2, true, 1),
+        ] {
+            let g = MIMG.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap().0 as u32;
+            let words = [(0x3C << 26) | (g << 18) | (0xF << 8) | (dim << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 12, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 12;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim: rdim, class: NumClass::Float, depth: false, order: 0 },
+                _ => ResSpec::Sampler,
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{name} {rdim:?}: {:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let s = m.all_inst_iter().find(|i| i.class.opcode == spirv::Op::ImageSampleExplicitLod).unwrap();
+            let has = |x: spirv::ImageOperands| s.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::ImageOperands(y) if y.contains(x)));
+            assert_eq!((has(spirv::ImageOperands::GRAD), has(spirv::ImageOperands::LOD)), (grad, !grad), "{name} {rdim:?}");
+            // (GLSL.std.450 29: Exp2.)
+            let n = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ExtInst && matches!(i.operands[1], rspirv::dr::Operand::LiteralExtInstInteger(29))).count();
+            assert_eq!(n, exp2, "{name} {rdim:?}");
+        }
+    }
+
     /// Gathers on a 3D image, which SPIR-V has not, give 0 and a valid module.
     #[test]
     fn gather_on_a_3d_image_is_valid() {

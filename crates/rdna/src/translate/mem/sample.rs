@@ -41,7 +41,9 @@ pub(super) fn grad_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy:
     let size = e(tr.b.image_query_size_lod(sty, None, image, z))?;
     let mut sx = tr.f(0.0);
     let mut sy = tr.f(0.0);
-    for (j, (&gx, &gy)) in dx.iter().zip(dy.iter()).enumerate() {
+    // (A 3D instruction's third gradient names no axis of a 2D image.)
+    let axes = if matches!(rdim, ImageDim::D3 | ImageDim::D3OrD2) { 3 } else { 2 };
+    for (j, (&gx, &gy)) in dx.iter().zip(dy.iter()).take(axes).enumerate() {
         let s = e(tr.b.composite_extract(tr.t.i32, None, size, [j as u32]))?;
         let s = e(tr.b.convert_s_to_f(f, None, s))?;
         let a = e(tr.b.f_mul(f, None, gx, s))?;
@@ -394,6 +396,23 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
         let r = if res_ty == tr.t.v4f { r } else { e(tr.b.bitcast(res_ty, None, r))? };
         return write_result(tr, r);
     }
+    // A sample with gradients and a finest level (the clamp: the mips loaded so far): both
+    // gradients grow by what takes their level up to it, which keeps the ratio of the two.
+    let mut derivs = derivs;
+    if let (Some((dx, dy)), Some(c), true, false) = (&mut derivs, lod_or_clamp, has_cl, cube) {
+        let c = tr.to_f(c)?;
+        let lod = grad_lod(tr, image, rdim, dx, dy)?;
+        // (No gradient at all: a level below every clamp, not minus infinity.)
+        let low = tr.f(-32.0);
+        let lod = tr.glsl2(f, GLOp::NMax, lod, low)?;
+        let up = e(tr.b.f_sub(f, None, c, lod))?;
+        let z = tr.f(0.0);
+        let up = tr.glsl2(f, GLOp::NMax, up, z)?;
+        let k = tr.glsl1(f, GLOp::Exp2, up)?;
+        for g in dx.iter_mut().chain(dy.iter_mut()) {
+            *g = e(tr.b.f_mul(f, None, *g, k))?;
+        }
+    }
     let implicit_ok = tr.spec.stage == Stage::Fragment;
     let mut operands: Vec<Operand> = Vec::new();
     let mut mask = ImageOperands::NONE;
@@ -422,10 +441,18 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
         operands.push(Operand::IdRef(gy));
         explicit = true;
     } else if has_l || has_lz || !implicit_ok || (derivs.is_some() && cube) {
-        if derivs.is_some() {
-            tr.warn(format!("{:#x}: cube derivatives replaced by lod 0", ins.pc));
-        }
-        let lod = if has_l {
+        let lod = if let Some((dx, dy)) = &derivs {
+            // A cube's gradients are those of the place on its face, where SPIR-V's are of the
+            // direction: the level they name, without their anisotropy.
+            let lod = grad_lod(tr, image, rdim, dx, dy)?;
+            match lod_or_clamp {
+                Some(c) => {
+                    let c = tr.to_f(c)?;
+                    tr.glsl2(f, GLOp::NMax, lod, c)?
+                }
+                None => lod,
+            }
+        } else if has_l {
             let v = lod_or_clamp.unwrap();
             tr.to_f(v)?
         } else {
@@ -505,7 +532,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
             tr.warn(format!("{:#x}: sample offset on non-2D image ignored", ins.pc));
         }
     }
-    if has_cl && !has_l {
+    if has_cl && !has_l && derivs.is_none() {
         tr.warn(format!("{:#x}: min-lod clamp ignored", ins.pc));
     }
     let m = if mask == ImageOperands::NONE { None } else { Some(mask) };
@@ -568,7 +595,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     // statistics open blocks of their own).
     if tr.lod_stats_var.is_some() && !gather && !has_c {
         let how = match (&derivs, cube) {
-            (Some((dx, dy)), false) => LodHow::Grad(dx.clone(), dy.clone()),
+            (Some((dx, dy)), _) => LodHow::Grad(dx.clone(), dy.clone()),
             _ if has_l => LodHow::Explicit(lod_or_clamp.unwrap()),
             _ if explicit => LodHow::Base,
             _ => LodHow::Implicit(bias),
