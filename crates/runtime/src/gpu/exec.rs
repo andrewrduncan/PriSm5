@@ -3498,6 +3498,7 @@ const TRIM_SECS: u64 = 60;
 pub(super) fn flips_in(secs: u64) -> Option<u64> {
     static SEEN: Mutex<std::collections::VecDeque<(std::time::Instant, u64)>> = Mutex::new(std::collections::VecDeque::new());
     const KEPT: u64 = 600;
+    let secs = secs.min(KEPT - 10);
     let (now, flip) = (std::time::Instant::now(), super::FRAMES.load(Ordering::Relaxed));
     let mut g = SEEN.lock();
     if g.back().is_none_or(|l| now.duration_since(l.0).as_millis() >= 500) {
@@ -3673,9 +3674,18 @@ fn evict_cold_imports() {
     };
     // (Cold windows in chunks that others keep are there at every pass: the write lock only when
     // some chunk can go.)
-    if (short || trimming) && by_chunk(&spans_read()).0.is_empty() {
-        return;
-    }
+    // (The choice made here, outside the write lock: it asks for each window's chunks under the
+    // chunk list's lock, which is held while one is imported.)
+    let (picked, freed, came_to) = if short || trimming {
+        let g = spans_read();
+        let (c, sum, f) = by_chunk(&g);
+        if c.is_empty() {
+            return;
+        }
+        (c.into_iter().map(|i| (g[i].start, g[i].buffer)).collect(), sum, f)
+    } else {
+        (std::collections::HashSet::new(), 0, flips)
+    };
     let mut g = SPANS.write();
     // (The cold ones by their windows' last use, the oldest first, up to `excess` bytes; taken out
     // by descending index, so that each `swap_remove` moves only an element not chosen.)
@@ -3683,9 +3693,10 @@ fn evict_cold_imports() {
     cand.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     let mut chosen: Vec<usize> = Vec::new();
     let mut sum = 0u64;
-    let mut came_to = flips;
     if short || trimming {
-        (chosen, sum, came_to) = by_chunk(&g);
+        // (Those still listed and still cold: used meanwhile, one stays, and its chunk with it.)
+        chosen = g.iter().enumerate().filter(|(_, s)| picked.contains(&(s.start, s.buffer)) && droppable(s, came_to)).map(|(i, _)| i).collect();
+        sum = freed;
         // (For the report: the droppable windows at the age it came down to.)
         cand = g.iter().enumerate().filter(|(_, s)| droppable(s, came_to)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
     } else {
@@ -16408,7 +16419,6 @@ impl Exec {
         self.effect_writes = Default::default();
         self.eop_unordered = false;
         note_seg_use(self.deferred, self.compute_cp, self.shadow_used, 0);
-        note_ring_use(self.ring_used[0], self.snap_used);
         self.shadow_used = 0;
         self.resident.clear();
         // Segments smaller than the executor now wants, or more than twice
@@ -16692,6 +16702,7 @@ impl Exec {
             self.pending_log.clear();
             self.recording = false;
             self.cur = (self.cur + 1) % self.slots.len();
+            note_ring_use(self.ring_used[0], self.snap_used);
             self.ring_used = [0; 2];
             self.snap_used = 0;
             self.snaps.clear();
@@ -16859,6 +16870,7 @@ impl Exec {
         let want = if self.name == "gpu-gfx" { super::tune::slots_gfx() } else { super::tune::slots() };
         let n = want.clamp(2, self.slot_limit as u64) as usize;
         self.cur = (self.cur + 1) % n;
+        note_ring_use(self.ring_used[0], self.snap_used);
         self.ring_used = [0; 2];
         self.snap_used = 0;
         self.snaps.clear();
@@ -16914,6 +16926,7 @@ impl Exec {
         self.res_mine.clear();
         self.stage_used = 0;
         self.recording = false;
+        note_ring_use(self.ring_used[0], self.snap_used);
         self.ring_used = [0; 2];
         self.snap_used = 0;
         self.snaps.clear();

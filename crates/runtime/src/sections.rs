@@ -483,9 +483,9 @@ unsafe fn zero(at: u64, n: u64) {
 /// Racer maps its new 928 MiB heap at the start of a race (2 ms each once the pages exist). Titles
 /// take direct memory from the bottom up, so a helper keeps the pages up to `AHEAD` past the
 /// highest mapping made, while the machine has memory to spare (`DS_DMEM_AHEAD_MIB`; 0: off, as
-/// on a machine of under 24 GB of RAM, where the pages a title never touches are missed elsewhere).
+/// on a 16 GB machine, where the pages a title never touches are missed elsewhere).
 #[cfg(target_os = "linux")]
-mod ahead {
+pub(crate) mod ahead {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     const AHEAD: u64 = 1 << 30;
@@ -517,8 +517,9 @@ mod ahead {
         WAKE.1.notify_one();
     }
 
-    /// RAM under which no pages are made ahead.
-    const SMALL_MACHINE: u64 = 24 << 30;
+    /// RAM under which no pages are made ahead: between a 16 GB machine's and a 24 GB one's, whose
+    /// `MemTotal` is a little less than what is installed.
+    const SMALL_MACHINE: u64 = 20 << 30;
 
     /// Memory the kernel can give without swapping, bytes.
     fn available() -> u64 {
@@ -526,7 +527,7 @@ mod ahead {
     }
 
     /// A `/proc/meminfo` entry, bytes.
-    fn meminfo(name: &str) -> u64 {
+    pub(crate) fn meminfo(name: &str) -> u64 {
         let m = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         m.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()).unwrap_or(0) << 10
     }

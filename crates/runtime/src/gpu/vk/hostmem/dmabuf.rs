@@ -141,15 +141,15 @@ fn create(ptr: u64, size: u64) -> Result<OwnedFd, String> {
 /// each submission and more pinned memory. 256 since 2026-12-10: against 64 the list went from
 /// 260 to 188 buffers, the kernel's time a submission from 57 to 41 us and the driver's submit
 /// thread from 49% to 35% of a core, at the same fps and RSS (RX 9070 XT, 4K uncapped).
-/// 32 since 2026-12-18: a chunk is given back whole, so 256 MiB ones stayed for the one window in
+/// On machines under 40 GB of RAM (the GTT is half of it by default) 32 since 2026-12-18: a chunk is given back whole, so 256 MiB ones stayed for the one window in
 /// use in each: Demon's Souls pinned 9.2 GB for 2.3 GB of windows used in the last ten seconds.
 /// With 32 and unused ones aged out (`exec::import_trim_flips`) 3.9 GB in ~120 chunks, the GTT
-/// 11.1 -> 5.2 GB, at the same fps (Radeon 8060S); one imported again costs at most 2.6 ms.
+/// 11.1 -> 5.2 GB, fps within the noise of one run each (Radeon 8060S); one imported again costs at most 2.6 ms.
 /// Never over the kernel's limit on one dma-buf (`size_limit`): every chunk would be refused.
 pub fn chunk_bytes() -> u64 {
     static C: OnceLock<u64> = OnceLock::new();
     *C.get_or_init(|| {
-        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(32);
+        let mib = std::env::var("DS_DMABUF_CHUNK_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| if crate::sections::ahead::meminfo("MemTotal:") < 40 << 30 { 32 } else { 256 });
         if mib == 0 || !mib.is_power_of_two() || !(4..=1024).contains(&mib) {
             if mib != 0 {
                 crate::warn!("gpu: DS_DMABUF_CHUNK_MIB={mib} is not a power of two of 4-1024: one dma-buf per import window");
@@ -507,9 +507,7 @@ fn import_sparse(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
         SPARSE_STATS[1].fetch_add(binds.len() as u64, Ordering::Relaxed);
         SPARSE_STATS[3].fetch_add(1, Ordering::Relaxed);
         let mem = used[0];
-        if used.len() > 1 {
-            SPARSE_EXTRA.lock().get_or_insert_with(Default::default).insert(vk::Handle::as_raw(buf), used[1..].to_vec());
-        }
+        SPARSE_EXTRA.lock().get_or_insert_with(Default::default).insert(vk::Handle::as_raw(buf), used[1..].to_vec());
         let va = if c.device_addresses { c.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
         Ok(Some((buf, mem, va)))
     }
