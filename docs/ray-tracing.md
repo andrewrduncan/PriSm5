@@ -50,3 +50,7 @@ On the Radeon 8060S, the card's instruction against the arithmetic: Galactic Rac
 while it ran, 29.6 against 28.5 fps (+3.9 %). Wolverine: 8.7 against 8.3, too noisy to be sure. The node
 tests are a small part of these frames; building the trees and shading what the rays hit are not
 touched. A game that traces more should gain more.
+
+On the RX 9070 XT (RDNA 4), GTA 6's prison window, standing still, switched while it ran: 1.76 against
+1.54 frames a second (+14 %), 476 against 565 ms of GPU time a frame. Nine tenths of that are the five or
+six programs that trace, with the card's test too: what remains is their walk through the tree.
