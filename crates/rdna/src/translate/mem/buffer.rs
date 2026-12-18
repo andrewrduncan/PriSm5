@@ -43,8 +43,7 @@ pub(super) fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     // A V# the program picked: stores through another than the one bound go nowhere.
     if let Some(at) = crate::translate::picked_info_offset(&tr.plan, r) {
         for (k, mask) in [(0, u32::MAX), (1, 0xFFFF)] {
-            let i = tr.u(at + k);
-            let bound = tr.sgpr_raw(i)?;
+            let bound = tr.sgpr_data(at + k)?;
             let own = tr.sreg(ins.buf_srsrc() as u32 + k)?;
             let x = e(tr.b.bitwise_xor(u, None, bound, own))?;
             let m = tr.u(mask);
