@@ -24,13 +24,14 @@ use std::sync::Arc;
 /// Pointer chain nodes a compiled plan holds at most (plans with more take the full path).
 const MAX_NODES: usize = 48;
 
-/// Where a pointer or word comes from: a user-data pair, a chain node's value, or a
-/// program-relative address.
+/// Where a pointer or word comes from: a user-data pair, a chain node's value, a
+/// program-relative address, or two user-data words with bits cleared (`Ptr::Pair`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Root {
     User(u16),
     Node(u16),
     Pc(u64),
+    Pair(u16, u16, u32),
 }
 
 /// A pointer read at `off` from `from` (one structurally distinct `Ptr::Mem` of the plan).
@@ -135,6 +136,13 @@ fn lean_expr() -> bool {
     *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() == Some("1"))
 }
 
+/// `DS_LEAN_PAIR=1`: pointers made of two user-data words (`Ptr::Pair`) are roots of the lean
+/// path's chains and loads; off: their plans take the full path ("scalar loads", "pointer chain").
+fn lean_pair() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() == Some("1"))
+}
+
 fn lean_runtime() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() == Some("1"))
@@ -183,6 +191,8 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
     match p {
         Ptr::User(k) => Some(Root::User(*k)),
         Ptr::Pc(o) => Some(Root::Pc(*o)),
+        // (`DS_LEAN_PAIR=1`: the low and high halves from two user-data words, as `Reader::ptr`.)
+        Ptr::Pair(lo, hi, clear) if lean_pair() => Some(Root::Pair(*lo, *hi, *clear)),
         Ptr::Pair(..) => None,
         Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
             if let Some(i) = nodes.iter().position(|(q, _)| q == p) {
@@ -336,6 +346,7 @@ fn root_val(r: Root, lp: &LeanPlan, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: 
     match r {
         Root::User(k) => Some((*user.get(k as usize)? as u64) | ((*user.get(k as usize + 1)? as u64) << 32)),
         Root::Pc(o) => Some(code_base + o),
+        Root::Pair(lo, hi, clear) => Some((*user.get(lo as usize)? & !clear) as u64 | (*user.get(hi as usize)? as u64 & 0xFFFF) << 32),
         Root::Node(i) => node_val(i as usize, lp, nodes, vals, rd, user, code_base),
     }
 }
@@ -835,6 +846,11 @@ fn jroot(r: Root, nodes: &[(Ptr, Node)], s: &mut JNodes, rd: &mut Reader, code_b
             Some(((lo as u64) | ((hi as u64) << 32), eq))
         }
         Root::Pc(o) => Some((code_base + o, true)),
+        Root::Pair(lo, hi, clear) => {
+            let (l, h) = (*s.user.get(lo as usize)?, *s.user.get(hi as usize)?);
+            let eq = s.first.user.get(lo as usize) == Some(&l) && s.first.user.get(hi as usize) == Some(&h);
+            Some(((l & !clear) as u64 | (h as u64 & 0xFFFF) << 32, eq))
+        }
         Root::Node(i) => {
             let same = jnode(i as usize, nodes, s, rd, code_base)?;
             Some((s.vals[i as usize], same))
