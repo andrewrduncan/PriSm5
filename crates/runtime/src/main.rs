@@ -67,6 +67,7 @@ mod vgdiag;
 mod cullread;
 mod cpudraw;
 mod titlemem;
+mod gtawatch;
 mod textbox;
 mod overlay;
 mod panel;

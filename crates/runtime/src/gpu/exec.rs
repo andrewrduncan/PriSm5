@@ -26424,6 +26424,7 @@ pub fn status() -> String {
         + &crate::placement::status()
         + &crate::titlemem::status()
         + &crate::titlefix::status()
+        + &crate::gtawatch::status()
         + &crate::engine::status()
         + &super::cp::draw_state_line()
         + &draw::draw_diff_line()

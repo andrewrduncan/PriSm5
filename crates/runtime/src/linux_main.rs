@@ -492,6 +492,7 @@ fn run() -> Result<(), String> {
     })).map_err(|e| e.to_string())?;
     let started = std::time::Instant::now();
     let mut reported = 0;
+    let mut watch_second = u64::MAX;
     let heartbeat_period = if platform::write_watch::play_telemetry() { 1 } else { 5 };
     let close_via_window = relay && std::env::var("DS_RELAY_CLOSE_WINDOW").ok().as_deref() == Some("1");
     let mut close_requested = false;
@@ -540,6 +541,10 @@ fn run() -> Result<(), String> {
             }
         }
         let seconds = started.elapsed().as_secs();
+        if seconds != watch_second {
+            watch_second = seconds;
+            crate::gtawatch::tick();
+        }
         if seconds / heartbeat_period > reported {
             reported = seconds / heartbeat_period;
             use std::sync::atomic::Ordering::Relaxed;
