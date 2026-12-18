@@ -1406,8 +1406,9 @@ pub(crate) struct GfxState {
 /// Creates the graphics pipeline of translations made ahead from shader
 /// objects (`gpu::precompile`) with `state`, under the key its draws look
 /// up: Some(true) when created here, Some(false) when it existed or was in
-/// flight, None when creating it failed.
-pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, state: &GfxState, keep_ok: bool) -> Option<bool> {
+/// flight, None when creating it failed. `alive`: set when the pipeline is kept for its draws
+/// (else made into the store only).
+pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, state: &GfxState, keep_ok: bool, alive: &std::cell::Cell<bool>) -> Option<bool> {
     let key = GfxKey {
         vs: vs.0.key,
         ps: ps.map_or(0, |p| p.0.key),
@@ -1424,6 +1425,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
     if gfx_known(hkey) {
+        alive.set(true);
         return Some(false);
     }
     // (One whose compile crashed this driver in an earlier session is left to the draws that
@@ -1452,6 +1454,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
         };
     }
     super::PRECOMPILE_LIVE[3].fetch_add(1, Ordering::Relaxed);
+    alive.set(true);
     let created = std::cell::Cell::new(false);
     gfx_pipe_with(&key, hkey, vs, ps, push_mode, &created).ok().map(|_| created.get())
 }

@@ -4802,6 +4802,16 @@ pub(crate) fn precompile_or_warm(tr: &std::sync::Arc<super::shaders::Translated>
     store_compute_pipeline(tr).ok().map(|_| true)
 }
 
+/// `precompile_or_warm`, then the translation let go unless its pipeline is alive
+/// (`shaders::release_unused`).
+pub(crate) fn precompile_or_warm_release(tr: std::sync::Arc<super::shaders::Translated>, addr: u64, keep_ok: bool) -> Option<bool> {
+    let r = precompile_or_warm(&tr, addr, keep_ok);
+    if !compute_pipe_ready(&tr) {
+        super::shaders::release_unused(tr);
+    }
+    r
+}
+
 /// Whether a compute pipeline of this translation gets a push descriptor
 /// layout (`push_fits` of its stage).
 fn push_fits_tr(tr: &super::shaders::Translated) -> bool {

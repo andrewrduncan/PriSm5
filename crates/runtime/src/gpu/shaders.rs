@@ -4976,6 +4976,60 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, spec: key_spec, packed, spirv_words }
 }
 
+/// The key a translation is kept under in `TRANSLATIONS` (what `translated` made its own from).
+fn kept_key(t: &Translated) -> (u64, u64) {
+    let plan_key = t.program_hash ^ (t.spec.user_sgprs as u64) << 48 ^ (t.spec.user_base as u64) << 56;
+    (plan_key, (plan_key ^ t.key).rotate_right(1))
+}
+
+/// Translations let go by `release_unused`, and those whose store file was not written yet.
+pub(crate) static RELEASED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A pipeline made ahead into the store only, none of it alive (`gpu::precompile`): its
+/// translation leaves `TRANSLATIONS`, and its first use, if one comes, loads it from the
+/// translation store. (GTA VI creates thousands of shader objects at its start, few of which
+/// run: their packed SPIR-V was 6.8 GB of the heap after a minute, 2026-12-18.) Only one the
+/// store's file holds and nothing else uses; one still being written is looked at again by
+/// later calls.
+pub(crate) fn release_unused(t: Arc<Translated>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static WAITING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    let key = kept_key(&t);
+    drop(t);
+    if super::trcache::written(key.0, key.1).is_none() {
+        return;
+    }
+    let mut w = std::mem::take(&mut *WAITING.lock());
+    w.push(key);
+    w.retain(|k| {
+        if super::trcache::written(k.0, k.1) != Some(true) {
+            return true;
+        }
+        // (Nobody can take it while the map is locked: the map's own reference is the last.)
+        let gone = {
+            let mut g = TRANSLATIONS.lock();
+            g.as_mut().and_then(|m| if m.get(k).is_some_and(|t| Arc::strong_count(t) == 1) { m.remove(k) } else { None })
+        };
+        RELEASED[0].fetch_add(gone.is_some() as u64, Relaxed);
+        false
+    });
+    let mut g = WAITING.lock();
+    g.append(&mut w);
+    RELEASED[1].store(g.len() as u64, Relaxed);
+}
+
+#[test]
+fn a_translations_kept_key_follows_from_its_own() {
+    let spec = Spec { user_sgprs: 13, user_base: 8, ..Spec::compute([8, 8, 1]) };
+    let code = [0xBF81_0000u32]; // s_endpgm
+    let insts = rdna::decode_program(&code).expect("decodes");
+    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, Default::default(), gpu_lengths()));
+    let out = translate::translate(&insts, &plan, &spec).expect("translates");
+    let (plan_key, spec_hash) = (0x1234_5678_9ABC_DEF0, 0x8FED_CBA9_8765_4321);
+    let t = translated(&insts, out, &plan, plan_key, spec_hash, spec);
+    assert_eq!(kept_key(&t), (plan_key, spec_hash));
+}
+
 /// `translate_code_for_spec` keeping neither the translation nor its plan,
 /// and quiet (no hitch notes or logs): `--precompile-all` makes thousands,
 /// of which only the pipelines are kept (all translations of the game's
