@@ -495,6 +495,18 @@ impl Backend for Metal {
         let mesh = per_vertex_mesh();
         rdna::translate::BARY_MESH.store(mesh, std::sync::atomic::Ordering::Relaxed);
         rdna::translate::NO_PER_VERTEX.store(!mesh, std::sync::atomic::Ordering::Relaxed);
+        // The translator's device settings, as the Vulkan backend's start-up makes them
+        // (`gpu::vk::init`): the loop watchdog's limit, and f32 -> f16 conversions as the device's
+        // own (MSL's float to half rounds to nearest even, keeps denormals and overflows to
+        // infinity, as V_CVT_F16_F32 does; the fp16 conformance cases check it). Metal has no
+        // f64 arithmetic, no 64-bit image atomics but min and max, and no device clock in
+        // shaders, so those stay off.
+        if let Some(n) = std::env::var("DS_LOOP_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
+            rdna::translate::set_loop_limit(n);
+            crate::info!("gpu: loop watchdog limit {n} blocks per invocation (DS_LOOP_LIMIT)");
+        }
+        rdna::translate::set_native_f16(true);
+        crate::info!("metal: f16 conversions native: {}", rdna::translate::native_f16());
         Ok(())
     }
 
@@ -541,7 +553,9 @@ impl Backend for Metal {
             // (The backend emulates the count with a kernel; left off while bring-up runs the
             // plain paths.)
             draw_indirect_count: false,
-            mesh_shader: false,
+            // (NGG primitive shaders as mesh pipelines, `render::draw_mesh`; Apple7 and later.
+            // DS_MESH=0: off, as on Vulkan.)
+            mesh_shader: std::env::var("DS_MESH").ok().as_deref() != Some("0"),
             min_storage_align: 64,
             pipeline_binaries: false,
             min_uniform_align: 256,
@@ -552,6 +566,7 @@ impl Backend for Metal {
             max_workgroup_bytes: device().dev.maxThreadgroupMemoryLength() as u64,
             // (Metal's depth clip mode clamps or clips, not both.)
             viewport_clamp: false,
+            cheap_batches: false,
             import_align: import_align(),
         }
     }

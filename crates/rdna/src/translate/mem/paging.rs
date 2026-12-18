@@ -197,13 +197,17 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let mapped = e(tr.b.i_not_equal(b, None, entry, z64))?;
     let m = tr.u64c((1u64 << PT_PAGE_SHIFT) - 1);
     let low = e(tr.b.bitwise_and(u64t, None, a, m))?;
+    let address = tr.u64c(!PT_FLAGS);
+    let page_at = e(tr.b.bitwise_and(u64t, None, entry, address))?;
+    let home = e(tr.b.i_add(u64t, None, page_at, low))?;
+    // (No page is ever in the mirror: its own address alone.)
+    if !crate::translate::mirror_pages() {
+        return Ok((home, None, mapped));
+    }
     // (The mirror is the span's: entries outside it carry no flags.)
     let one = tr.u64c(PT_IN_MIRROR);
     let flag = e(tr.b.bitwise_and(u64t, None, entry, one))?;
     let flagged = e(tr.b.i_not_equal(b, None, flag, z64))?;
-    let address = tr.u64c(!PT_FLAGS);
-    let page_at = e(tr.b.bitwise_and(u64t, None, entry, address))?;
-    let home = e(tr.b.i_add(u64t, None, page_at, low))?;
     let base = match tr.mirror_addr {
         Some(x) => x,
         None => load_mirror_address(tr, pt)?,
@@ -536,7 +540,7 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
         let hi = tr.addr_header(3)?;
         let pt = u64_of(tr, lo, hi)?;
         tr.pt_addr = Some(pt);
-        if !tr.spec.pt_linear {
+        if !tr.spec.pt_linear && crate::translate::mirror_pages() {
             tr.mirror_addr = Some(load_mirror_address(tr, pt)?);
         }
     }

@@ -66,7 +66,7 @@
 mod active;
 mod alu;
 mod bvh;
-pub use alu::{native_float, set_native_f16, set_native_float};
+pub use alu::{native_f16, native_float, set_native_f16, set_native_float};
 pub mod gs;
 pub mod mesh;
 mod mem;
@@ -1142,6 +1142,19 @@ pub fn set_high_addresses(on: bool) {
 }
 pub fn high_addresses() -> bool {
     HIGH_ADDRESSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the runtime may flag pages [`PT_IN_MIRROR`] (its front end 2's mirror holds them
+/// current). Off, guest loads take the page's own address and stores go there alone: no load of
+/// the mirror's address, no select and no second store per access (macOS, where front end 2 is
+/// off: those cost Demon's Souls ~4 ms a frame, 2026-12-18). On by default; the runtime sets it
+/// once, before translating.
+static MIRROR_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn set_mirror_pages(on: bool) {
+    MIRROR_PAGES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn mirror_pages() -> bool {
+    MIRROR_PAGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `T::vec_view`'s element count for the view of 64-bit integers.
