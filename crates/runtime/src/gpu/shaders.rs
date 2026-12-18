@@ -5972,9 +5972,13 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
             ResKind::Image => {
                 let mut t = Tsharp::decode(&w);
-                // A material without this texture names none, or one the program does not reach:
-                // a null T#, which reads 0, with its instructions' dimension.
-                if picked && !res.written && (t.base == 0 || super::images::vk_format(t.format).is_none() || ImageDim::from_type(t.ty, t.depth).is_none()) {
+                // A null T# (no address, or a type that is no image's: an unused slot the title
+                // left zero) reads 0, as on the hardware; it is bound with its instructions'
+                // dimension. So is any entry picked from a table that the program does not reach
+                // (a material without this texture), whatever its words. Written images still
+                // need a real one.
+                let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
+                if !res.written && (null || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
                     spec.resources.push(ResSpec::Image { dim: table_dim(&insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
