@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.2.0
+
+### PriSm5 OS
+
+- In the release packages: PriSm5 OS.app beside PriSm5.app on macOS, `prism5-os` beside the game
+  on Linux (not yet on Windows, where the game does not take `--app`). CI builds and tests it on
+  all three.
+- One copy at a time: starting it again brings the open one to the front.
+- The game row fills the screen before it scrolls, with arrows and a count when there are more
+  games than fit.
+- `.pkg` games (debug, "fake" packages of a full game) are listed with their art and play in
+  place, and a folder or `.pkg` game can be converted to a `.zar` (Triangle, then Convert to
+  .zar), checked byte for byte, with the choice to keep or delete the original.
+- When a game started from PriSm5 OS ends, PriSm5 OS comes back to the front (macOS too).
+- Start games fullscreen only chooses how a game opens: its Window Mode setting still changes it.
+
+### In the game
+
+- The in-game menu opens on a Quit tab (Quit Game, or Quit to PriSm5 OS, and Return to Game,
+  with a confirmation); L1 and R1 switch to Settings.
+- macOS: Window Mode offers Fullscreen (the display taken directly, no Space) beside Borderless
+  Fullscreen and Windowed.
+- `.pkg` packages are read in place everywhere a `.zar` is: the setup app, its check, and the
+  game (`prism5-setup --convert` makes a `.zar` from a folder or package). The package reader is
+  PriSm5's own, in Rust (crates/ps5pkg); its sources are credited in THIRD_PARTY.md.
+
+### Games and the shared layer
+
+- Movies: H.264 with B-frames, levels above 5.2, and movies named relative to the engine's
+  folder.
+- Functions and imports newer games need (GTA 6, SAROS), sound queue and AJM fixes, and PlayGo
+  chunks read from the package.
+- GPU: many command processor, memory and texture fixes and speedups; Metal draws NGG primitive
+  shaders as mesh pipelines. Linux builds can use profile-guided optimization.
+- Progress in SAROS, Ghost of Yotei, Marvel's Wolverine and STAR WARS Galactic Racer: see the
+  compatibility list.
+
 ## 0.1.0
 
 The first release of PriSm5. It runs PS5 games natively: on Linux and Windows through Vulkan,
