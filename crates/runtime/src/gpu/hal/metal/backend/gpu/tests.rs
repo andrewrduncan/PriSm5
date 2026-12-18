@@ -1266,6 +1266,7 @@ fn subgroup_votes_match_workgroup_votes() {
         known_active: false,
         hw_bounds: false,
         bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: None,
         addresses: false,

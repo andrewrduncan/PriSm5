@@ -2433,17 +2433,6 @@ fn bvh_miss_names_programs() {
     assert_eq!(BvhMiss::parse("0x1071ddd200, 1071e2b800"), BvhMiss::Of(vec![0x10_71dd_d200, 0x10_71e2_b800]));
 }
 
-/// Whether a program tests rays against a tree (`image_bvh*_intersect_ray`), by its code hash.
-fn traces(code_hash: u64, insts: &[rdna::Inst]) -> bool {
-    static SEEN: Mutex<Option<std::collections::HashMap<u64, bool>>> = Mutex::new(None);
-    if let Some(&t) = SEEN.lock().get_or_insert_with(Default::default).get(&code_hash) {
-        return t;
-    }
-    let t = insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")));
-    SEEN.lock().get_or_insert_with(Default::default).insert(code_hash, t);
-    t
-}
-
 /// Written null T#s bound as null storage views (`prepare`).
 static NULL_STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FMT_PENDING_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3086,6 +3075,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
         bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Compute)),
         addresses: batched,
@@ -3231,6 +3221,20 @@ const SG_WAVE_PROGRAMS: &[(u64, &str)] = &[
     (0x7f89_1d6a_4856_4598, "GI reinsert cs 0x10089f4d00"),
 ];
 
+/// The programs that test rays against a tree (`image_bvh*_intersect_ray`), by code hash.
+static TRACING: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+
+/// Whether a program tests rays against a tree; noted for `apply_modes`.
+pub(crate) fn traces(code_hash: u64, insts: &[rdna::Inst]) -> bool {
+    *TRACING.lock().get_or_insert_with(HashMap::default).entry(code_hash).or_insert_with(|| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+}
+
+/// Whether ray tests run as the device's instruction (`Spec::bvh_hw`): the device offers it
+/// (`Translation::bvh_intersect_ray`; `DS_RT_HW=0` keeps the arithmetic).
+pub(crate) fn bvh_hw() -> bool {
+    crate::gpu::hal::translation().bvh_intersect_ray && super::tune::rt_hw()
+}
+
 /// A compute program's translation modes as this device takes them (`plain_modes`): per lane
 /// (with its lane votes), without lockstep, as subgroup waves, with per-subgroup appends. Also for
 /// the specs earlier sessions kept (`precompile::exact_work`): a preparation on a device whose modes
@@ -3253,6 +3257,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // Where the device's subgroups can be a program's waves, programs that would need lockstep
     // run each wave as one (the translator decides per program).
     spec.wave_sg64 = spec.stage == rdna::translate::Stage::Compute && crate::gpu::hal::translation().wave64_compute;
+    spec.bvh_hw = !spec.bvh_miss && bvh_hw() && TRACING.lock().as_ref().is_some_and(|m| m.get(&code_hash) == Some(&true));
 }
 
 /// Whether every compute program runs in the mode the translator picks from its code alone, the
@@ -3382,6 +3387,7 @@ fn note_append(addr: u64, insts: &[rdna::Inst], hash: u64) {
 /// fog scatter per lane, the GI reinsert as subgroup waves: the largest, 1-5 s compiles) never
 /// matched a dispatch.
 pub(crate) fn note_program(code: &[u32], insts: &[rdna::Inst], hash: u64) {
+    traces(hash, insts);
     note_per_lane(0, code, hash);
     note_append(0, insts, hash);
 }
@@ -3834,6 +3840,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
         bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Fragment)),
         addresses: batched,
@@ -4275,6 +4282,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
         bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: BASE_INSTANCE.with(|c| c.get()).map(|k| 8 + k),
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Vertex)),
         addresses: batched_draw_now(),
@@ -5860,6 +5868,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
         bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Vertex)),
         addresses: false,
@@ -5930,6 +5939,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
         bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Fragment)),
         addresses: false,
@@ -6019,6 +6029,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         known_active: true,
         hw_bounds: super::tune::hw_bounds_on(),
         bvh_miss: false,
+        bvh_hw: false,
         base_instance_sgpr: None,
         sgpr_pc: super::tune::sgpr_pc().then_some(translate::sgpr_pc_offset(Stage::Compute)),
         addresses: batched,
@@ -6207,11 +6218,19 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
 
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
-    // (`DS_BVH_MISS`: only the programs that trace; every other key stays as it was.)
-    if bvh_miss(addr) {
-        spec.bvh_miss = traces(code_hash, &insts);
+    // (Only the programs that trace: every other key stays as it was.)
+    let tracing = traces(code_hash, &insts);
+    // (`DS_BVH_MISS`: the answer is "nothing hit", whoever would have tested.)
+    spec.bvh_miss = tracing && bvh_miss(addr);
+    spec.bvh_hw = tracing && !spec.bvh_miss && bvh_hw();
+    if tracing {
+        // (Named once each way: the profile's lines give programs by address.)
+        static NAMED: Mutex<std::collections::BTreeSet<(u64, bool, bool)>> = Mutex::new(std::collections::BTreeSet::new());
+        if NAMED.lock().insert((addr, spec.bvh_hw, spec.bvh_miss)) {
+            crate::info!("gpu: {:?} program {addr:#x} (code {code_hash:#x}) tests rays: {}", spec.stage, if spec.bvh_miss { "not at all, nothing is hit" } else if spec.bvh_hw { "the card's instruction" } else { "in arithmetic" });
+        }
     }
-        let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
+    let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ShaderPrepare);
     // Diagnostics (DS_PROFILE_GPU with DS_PROFILE_REPEATS=1: hashing every
     // word read and a global set per preparation inflate the prepare times
     // the profile reports): the inputs that would key a cached preparation.

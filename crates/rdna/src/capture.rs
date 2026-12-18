@@ -152,6 +152,8 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         // RDNA_HW_BOUNDS=1: scalar buffer loads unchecked (the device's robustness).
         hw_bounds: std::env::var("RDNA_HW_BOUNDS").ok().as_deref() == Some("1"),
         bvh_miss: false,
+        // RDNA_BVH_HW=1: ray tests as the device's instruction.
+        bvh_hw: std::env::var("RDNA_BVH_HW").ok().as_deref() == Some("1"),
         base_instance_sgpr: None,
         // RDNA_SGPR_PC=1: SGPR data at a push-constant offset (validation).
         sgpr_pc: std::env::var_os("RDNA_SGPR_PC").is_some().then(|| crate::translate::sgpr_pc_offset(u.stage)),

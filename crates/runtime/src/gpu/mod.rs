@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 208] = [
+    static ALL: [Tunable; 209] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -255,6 +255,7 @@ pub mod tune {
         Tunable { name: "picks_span", env: "DS_PICKS_SPAN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_views", env: "DS_TABLE_VIEWS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -380,6 +381,12 @@ pub mod tune {
     /// the entries their programs were seen to use (`tablelearn`); 0: the table's first ones.
     pub fn learn_tables() -> bool {
         get(207) != 0
+    }
+
+    /// Ray tests run as the device's instruction where it offers one (`Spec::bvh_hw`); 0: in
+    /// arithmetic. Switching translates the programs that trace anew.
+    pub fn rt_hw() -> bool {
+        get(208) != 0
     }
 
     /// Label promises (`Cp::wait`).
