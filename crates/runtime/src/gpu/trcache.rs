@@ -214,6 +214,7 @@ fn writer() {
                 let _ = std::fs::remove_file(&tmp);
             }
             PENDING.fetch_sub(1, Ordering::Release);
+            super::shaders::release_written();
         }
     }
 }

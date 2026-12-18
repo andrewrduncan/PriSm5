@@ -4917,33 +4917,48 @@ pub(crate) static RELEASED: [std::sync::atomic::AtomicU64; 2] = [const { std::sy
 /// translation leaves `TRANSLATIONS`, and its first use, if one comes, loads it from the
 /// translation store. (GTA VI creates thousands of shader objects at its start, few of which
 /// run: their packed SPIR-V was 6.8 GB of the heap after a minute, 2026-12-18.) Only one the
-/// store's file holds and nothing else uses; one still being written is looked at again by
-/// later calls.
+/// store's file holds and nothing else uses; one still being written goes once it is
+/// (`release_written`).
 pub(crate) fn release_unused(t: Arc<Translated>) {
-    use std::sync::atomic::Ordering::Relaxed;
-    static WAITING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
     let key = kept_key(&t);
     drop(t);
-    if super::trcache::written(key.0, key.1).is_none() {
-        return;
-    }
-    let mut w = std::mem::take(&mut *WAITING.lock());
-    w.push(key);
-    w.retain(|k| {
-        if super::trcache::written(k.0, k.1) != Some(true) {
-            return true;
+    match super::trcache::written(key.0, key.1) {
+        None => {}
+        Some(true) => let_go(&key),
+        Some(false) => {
+            let mut g = RELEASE_WAITING.lock();
+            g.push_back(key);
+            RELEASED[1].store(g.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        // (Nobody can take it while the map is locked: the map's own reference is the last.)
-        let gone = {
-            let mut g = TRANSLATIONS.lock();
-            g.as_mut().and_then(|m| if m.get(k).is_some_and(|t| Arc::strong_count(t) == 1) { m.remove(k) } else { None })
-        };
-        RELEASED[0].fetch_add(gone.is_some() as u64, Relaxed);
-        false
-    });
-    let mut g = WAITING.lock();
-    g.append(&mut w);
-    RELEASED[1].store(g.len() as u64, Relaxed);
+    }
+}
+
+/// Translations `release_unused` was asked to let go before their file was written.
+static RELEASE_WAITING: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// After the translation store wrote a file (`trcache::writer`): the first few that wait are let go
+/// if theirs is there, else put at the back (files are written about in the order asked for; one
+/// that never could be costs a look now and then).
+pub(super) fn release_written() {
+    for _ in 0..4 {
+        let Some(key) = RELEASE_WAITING.lock().pop_front() else { break };
+        if super::trcache::written(key.0, key.1) == Some(true) {
+            let_go(&key);
+        } else {
+            RELEASE_WAITING.lock().push_back(key);
+        }
+    }
+    RELEASED[1].store(RELEASE_WAITING.lock().len() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Takes a translation nothing else uses out of `TRANSLATIONS`.
+fn let_go(key: &(u64, u64)) {
+    // (Nobody can take it while the map is locked: the map's own reference is the last.)
+    let gone = {
+        let mut g = TRANSLATIONS.lock();
+        g.as_mut().and_then(|m| if m.get(key).is_some_and(|t| Arc::strong_count(t) == 1) { m.remove(key) } else { None })
+    };
+    RELEASED[0].fetch_add(gone.is_some() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[test]
