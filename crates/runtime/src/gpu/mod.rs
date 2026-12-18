@@ -274,12 +274,26 @@ pub mod tune {
         ALL.iter().find(|t| t.name == name).is_some_and(|t| t.value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| if v != UNSET && v > 0 { Some(v - 1) } else { None }).is_ok())
     }
 
+    /// Ceiling (per-title defaults, used when the switch's environment variable is unset):
+    /// `DS_WOLV_ASYNC` (on for Wolverine, PPSA03671; `=0` off): `async_compute` 2, the compute
+    /// queues' batches on a compute-only hardware queue beside the main one. Wolverine's queue 0x20
+    /// (ray tracing trees, light and particle work) then overlaps the graphics queue: median frame
+    /// 61-66 ms vs 85-87 ms on the evo (mean 11.7-11.8 vs 11.4-11.6 fps; spikes take the rest).
+    /// Safe here: its batches already order on the labels both queues use; 80 s of the frame watch
+    /// found no large flash (runs/fw-on vs fw-off).
+    fn title_default(name: &str) -> Option<u64> {
+        match name {
+            "async_compute" if std::env::var("DS_WOLV_ASYNC").ok().as_deref() != Some("0") && crate::hle::libs::savedata::title_id() == "PPSA03671" => Some(2),
+            _ => None,
+        }
+    }
+
     /// The first read of a switch: its environment variable or default.
     #[cold]
     #[inline(never)]
     fn first_get(i: usize) -> u64 {
         let t = &ALL[i];
-        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(t.default);
+        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or_else(|| title_default(t.name).unwrap_or(t.default));
         t.value.store(v, Ordering::Relaxed);
         v
     }
