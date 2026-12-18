@@ -2222,6 +2222,8 @@ fn single_format(code: u64, res: usize, format: u8, dst_sel: u16) -> bool {
 /// in the background (`fmt_later`), by (plan key, spec hash); their count.
 /// Until then their preparations take the run-time variant (`fmt_run_time`).
 static FMT_PENDING: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+/// Written null T#s bound as null storage views (`prepare`).
+static NULL_STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FMT_PENDING_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Keys whose background making failed: made in place from then on (which
 /// reports the error).
@@ -5979,6 +5981,20 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // need a real one.
                 let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
                 if !res.written && (null || picked && super::images::vk_format(t.format).is_none()) {
+                    t = Tsharp::decode(&[0; 8]);
+                    spec.resources.push(ResSpec::Image { dim: table_dim(&insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    resources.push(Resolved::Image(t));
+                    continue;
+                }
+                // A written null T# drops its stores on the hardware (GTA 6's scene resolve,
+                // cs 0x1075ec7a00, leaves an optional output slot zero): bound as a null storage
+                // view where null descriptors are allowed (robustness2), with its instructions'
+                // dimension. Refused before, the whole dispatch was skipped and the frame after
+                // it went black.
+                if res.written && null && super::hal::caps().robust_null {
+                    if NULL_STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                        crate::info!("shaders: {:?} shader {addr:#x} writes image resource {i} through a null T# (type {}): bound as a null storage view, its stores dropped", spec.stage, t.ty);
+                    }
                     t = Tsharp::decode(&[0; 8]);
                     spec.resources.push(ResSpec::Image { dim: table_dim(&insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));

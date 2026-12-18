@@ -23799,6 +23799,14 @@ impl Exec {
                         };
                         bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(dim)?)));
                     }
+                    // (A written null T#, `shaders::prepare`: a null storage view, its stores
+                    // dropped as on the hardware; robustness2's null descriptors.)
+                    (BindingKind::StorageImage(_), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
+                        bound.imgs.push((b.binding, hal::DescKind::StorageImage, hal::image_binding(hal::ImageView::default())));
+                    }
+                    (BindingKind::StorageImageMips(_), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
+                        bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, vec![hal::image_binding(hal::ImageView::default()); rdna::translate::MIP_VIEWS as usize]));
+                    }
                     (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_), Some(Resolved::Image(t))) => {
                         let storage = matches!(b.kind, BindingKind::StorageImage(_));
                         // (A translation keyed by its instructions' dimension, `shaders::d2_resources`:
