@@ -48,6 +48,10 @@ pub fn root_of_res(r: &Resource) -> Option<Root> {
 /// either); words from constants or the program's own data add none. None:
 /// a word comes from a table entry or from nothing the analysis followed.
 pub fn res_roots(r: &Resource) -> Option<Vec<Root>> {
+    // (One of a table's, named by a record the CPU picks for each command.)
+    if r.picked {
+        return None;
+    }
     let mut v = Vec::new();
     for p in &r.dwords {
         let root = match p {

@@ -40,6 +40,23 @@ pub(super) fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
         None => tr.res_info(r, 0)?,
     };
     let addr = e(tr.b.i_add(u, None, addr, bias))?;
+    // A V# the program picked: stores through another than the one bound go nowhere.
+    if let Some(at) = crate::translate::picked_info_offset(&tr.plan, r) {
+        for (k, mask) in [(0, u32::MAX), (1, 0xFFFF)] {
+            let i = tr.u(at + k);
+            let bound = tr.sgpr_raw(i)?;
+            let own = tr.sreg(ins.buf_srsrc() as u32 + k)?;
+            let x = e(tr.b.bitwise_xor(u, None, bound, own))?;
+            let m = tr.u(mask);
+            let x = e(tr.b.bitwise_and(u, None, x, m))?;
+            let z = tr.u(0);
+            let same = e(tr.b.i_equal(tr.t.bool_, None, x, z))?;
+            in_range = Some(match in_range {
+                Some(ok) => e(tr.b.logical_and(tr.t.bool_, None, ok, same))?,
+                None => same,
+            });
+        }
+    }
     match in_range {
         // Beyond every bound range: robust access reads 0, drops writes.
         Some(ok) => {

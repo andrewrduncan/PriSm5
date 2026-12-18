@@ -1417,9 +1417,15 @@ pub fn thread_limit_offset(plan: &Plan) -> u32 {
 /// programs of 5600 instructions with which Marvel's Wolverine shades what its rays hit.
 const FRESH_HEADER_INSTS: usize = 3000;
 
+/// Dword offset of the first two words of the V# bound for buffer resource `r`, one the program
+/// picks (`Resource::picked`): after the thread limits. None for other resources.
+pub fn picked_info_offset(plan: &Plan, r: usize) -> Option<u32> {
+    plan.resources[r].picked.then(|| thread_limit_offset(plan) + 3 + 2 * plan.resources[..r].iter().filter(|x| x.picked).count() as u32)
+}
+
 /// Total dwords of the SGPR data buffer.
 pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
-    thread_limit_offset(plan) + 3
+    thread_limit_offset(plan) + 3 + 2 * plan.resources.iter().filter(|x| x.picked).count() as u32
 }
 
 pub(crate) struct Types {

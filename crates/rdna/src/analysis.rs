@@ -85,6 +85,10 @@ pub struct RecordWord {
     /// (`Prov::Const(0)`: at the start of the buffer). One of a pool's lists, as a rule, whose
     /// end nothing says.
     pub from: Prov,
+    /// A record that the program does read: a value known when the draw is prepared, to which the
+    /// index adds what only the program knows (`Prov::Const(0)`: no such value). A dispatch's first
+    /// job, of a list that holds those of many.
+    pub first: Prov,
 }
 
 impl RecordWord {
@@ -438,6 +442,11 @@ pub struct Resource {
     /// A buffer whose V# is known but for its NUM_RECORDS, which earlier GPU work computed (a
     /// sort's count of keys): the runtime binds a range of its own choosing from the base.
     pub open: bool,
+    /// A buffer that is only written, whose V# the program picks from a table by a word of a
+    /// record (one of a frame's many buffers, named by each of the jobs a dispatch runs): the V#
+    /// the first record names is bound, and only stores through that V# are made
+    /// (`translate::picked_info_offset`).
+    pub picked: bool,
 }
 
 /// The entries of an image table: entry `k`'s T# is `start + k * stride` bytes into the table
@@ -584,9 +593,13 @@ impl Plan {
     }
 
     fn resource(&mut self, mut r: Resource) -> usize {
-        // (A V# or address that varies by lane: known when the program runs.)
+        // (A V# or address that varies by lane: known when the program runs. For a buffer it only
+        // writes, the V# of one record stands for all of them.)
         if matches!(r.kind, ResKind::Buffer | ResKind::Global) && r.dwords.iter().any(of_record) {
-            r.dwords.fill(Prov::Unknown);
+            r.picked = r.kind == ResKind::Buffer && r.written && !r.read && !r.dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..)));
+            if !r.picked {
+                r.dwords.fill(Prov::Unknown);
+            }
         }
         if let Some(i) = self.resources.iter().position(|x| x.kind == r.kind && x.dwords == r.dwords && x.table == r.table && x.layout == r.layout && x.dim == r.dim) {
             let x = &mut self.resources[i];
@@ -639,6 +652,9 @@ struct State {
     records: Vec<(u16, Prov)>,
     /// VGPRs holding one known value in every lane the program started with.
     same: Vec<(u16, Prov)>,
+    /// VGPRs holding a known value plus something else: the first of a dispatch's jobs, plus which
+    /// of them a lane works on.
+    starts: Vec<(u16, Prov)>,
     /// EXEC is as the program started (or all ones): a VGPR write reaches all those lanes.
     full: bool,
     /// SGPR pairs holding EXEC saved while `full`.
@@ -698,6 +714,9 @@ impl State {
         let records = self.records.len();
         self.records.retain(|v| o.records.contains(v));
         changed |= self.records.len() != records;
+        let starts = self.starts.len();
+        self.starts.retain(|v| o.starts.contains(v));
+        changed |= self.starts.len() != starts;
         let saved = self.saved.len();
         self.saved.retain(|r| o.saved.contains(r));
         changed |= self.saved.len() != saved;
@@ -940,10 +959,12 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     // from buffers: an offset made from the draw's constants names one texture, whichever entry of
     // a table of any length, and the plan has that image in place of the table.
     let tables = |p: &Plan| p.resources.iter().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 4 && r.layout.count.is_none() && !r.table.is_some_and(|pc| p.table_picks.contains_key(&pc))).count();
+    // (And for one that writes a buffer whose V# it picks from a table: `Resource::picked`.)
+    let written = |p: &Plan| p.resources.iter().filter(|r| r.runtime && r.written).count();
     let mut follow = false;
-    if tables(&plan) > 0 {
+    if tables(&plan) > 0 || written(&plan) > 0 {
         let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true);
-        if tables(&p) < tables(&plan) && unresolved(&p) <= unresolved(&plan) {
+        if (tables(&p) < tables(&plan) || written(&p) < written(&plan)) && tables(&p) <= tables(&plan) && unresolved(&p) <= unresolved(&plan) {
             (plan, thorough, follow) = (p, true, true);
         }
     }
@@ -1118,7 +1139,7 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool, follow: bool) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), same: Vec::new(), full: true, saved: Vec::new() };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), same: Vec::new(), full: true, saved: Vec::new() };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -1502,8 +1523,42 @@ fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
         let v = ins.src(0).checked_sub(crate::OP_VGPR0)?;
         return st.records.iter().find(|x| x.0 == v).map(|x| x.1.clone());
     }
+    // (Arithmetic on such a word: an index in the low bits of a word of flags.)
+    let made = match (name, ins.enc, ins.ext) {
+        ("v_and_b32" | "v_lshrrev_b32" | "v_mov_b32", Enc::Vop1 | Enc::Vop2, crate::Ext::None) => {
+            let v = if ins.enc == Enc::Vop1 { ins.src(0).checked_sub(crate::OP_VGPR0) } else { Some((ins.w0 >> 9 & 0xFF) as u16) };
+            let word = v.and_then(|v| st.records.iter().find(|x| x.0 == v)).map(|x| x.1.clone());
+            match (word, name) {
+                (Some(w), "v_mov_b32") => Some(w),
+                (Some(w), _) => match src_operand(st, ins, ins.src(0)) {
+                    k @ Prov::Const(_) if name == "v_and_b32" => sop2_expr("s_and_b32", &w, &k),
+                    k @ Prov::Const(_) => sop2_expr("s_lshr_b32", &w, &k),
+                    _ => None,
+                }
+                .map(|e| expr_within(e, true)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    // (And the first of the records a lane's index counts from.)
+    let start = match (name, ins.enc, ins.ext) {
+        ("v_add_u32" | "v_add_nc_u32", Enc::Vop2, crate::Ext::None) => Some(src_operand(st, ins, ins.src(0))).filter(|p| !matches!(p, Prov::Const(_)) && as_expr(p).is_some() && !of_record(p)),
+        _ => None,
+    };
     if !st.records.is_empty() {
         st.records.retain(|&(v, _)| !writes_vgpr(ins, v));
+    }
+    let index = (ins.w1 & 0xFF) as u16;
+    let first = st.starts.iter().find(|x| x.0 == index).map_or(Prov::Const(0), |x| x.1.clone());
+    if !st.starts.is_empty() {
+        st.starts.retain(|&(v, _)| !writes_vgpr(ins, v));
+    }
+    if let Some(w) = made {
+        st.records.push((ins.vdst(), w));
+    }
+    if let Some(p) = start {
+        st.starts.push((ins.vdst(), p));
     }
     let dwords = match name {
         "buffer_load_dword" => 1,
@@ -1519,10 +1574,11 @@ fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
         return None;
     }
     let step = if idxen { 0 } else { 4 };
+    let first = if idxen { first } else { Prov::Const(0) };
     let v: [Prov; 3] = std::array::from_fn(|k| st.get(ins.mem_srsrc() + k as u16));
     let base = buffer_base(&v)?;
     for k in 0..dwords {
-        let word = RecordWord { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: (ins.w0 & 0xFFF) + soffset + 4 * k, step, from: Prov::Const(0) };
+        let word = RecordWord { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: (ins.w0 & 0xFFF) + soffset + 4 * k, step, from: Prov::Const(0), first: first.clone() };
         st.records.push((ins.vdst() + k as u16, Prov::Record(Box::new(word))));
     }
     None
@@ -1542,7 +1598,7 @@ fn list_word(plan: &Plan, p: Prov) -> Prov {
     // (The hardware reads whole dwords.)
     let step = if multiple >= 4 && multiple % 4 == 0 { multiple } else { 4 };
     let (from, step) = plan.table_sums.get(&pc).cloned().unwrap_or((Prov::Const(0), step));
-    Prov::Record(Box::new(RecordWord { base, word1: v[1].clone(), records: v[2].clone(), at: (at & !3) + 4 * k as u32, step, from }))
+    Prov::Record(Box::new(RecordWord { base, word1: v[1].clone(), records: v[2].clone(), at: (at & !3) + 4 * k as u32, step, from, first: Prov::Const(0) }))
 }
 
 /// The known value and the number of which the result of a scalar sum is that plus a multiple
@@ -1961,7 +2017,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         // base is bound as a buffer and read at run time.
                         let dwords = vec![Prov::PtrLo(p.clone(), bias), Prov::PtrHi(p.clone(), bias)];
                         let extent = off.map(|o| o.saturating_add(4 * n));
-                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, layout: TableLayout::default(), dim: 0, runtime: false, open: false });
+                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, layout: TableLayout::default(), dim: 0, runtime: false, open: false, picked: false });
                         plan.inst_res.insert(ins.pc, (r, None));
                         if n == 8 && off.is_none() {
                             // A T#-sized load at a run-time offset (the title's
@@ -2014,7 +2070,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 // a BVH node's address): no binding; the shader reads it from the SGPRs and
                 // the words through the guest page table (`translate::mem::gpu_sbuf`).
                 if !dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..)) || of_record(p)) {
-                    let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false });
+                    let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false, picked: false });
                     plan.inst_res.insert(ins.pc, (r, None));
                 }
                 let followed = plan.buffer_words.get(&ins.pc).filter(|w| st.follow && !w.contains(&Prov::Unknown)).cloned();
@@ -2036,7 +2092,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let store = name.contains("_store") || name.contains("_atomic");
             let atomic = name.contains("_atomic");
             let formatted = name.contains("_format") || ins.enc == Enc::Mtbuf;
-            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false });
+            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false, picked: false });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         // Ray intersection: its descriptor (a BVH's address and size, often built from node
@@ -2075,8 +2131,8 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 _ => None,
             };
             let img = match table {
-                Some((pc, layout, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, layout, dim: ins.mimg_dim() as u8, runtime: false, open: false }),
-                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false }),
+                Some((pc, layout, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, layout, dim: ins.mimg_dim() as u8, runtime: false, open: false, picked: false }),
+                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false, picked: false }),
             };
             let samp = if name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod" {
                 let sb = ins.mimg_ssamp();
@@ -2088,7 +2144,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         p => p,
                     })
                     .collect();
-                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false }))
+                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false, picked: false }))
             } else {
                 None
             };
@@ -2128,7 +2184,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let dwords = vec![st.get(sa), st.get(sa + 1)];
             let store = name.starts_with("global_store") || name.starts_with("global_atomic");
             let atomic = name.starts_with("global_atomic");
-            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false });
+            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false, picked: false });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         _ => {}
@@ -2268,7 +2324,7 @@ mod tests {
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
         let pick = &plan.table_picks[&plan.resources[r].table.unwrap()];
-        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 8, step: 0, from: Prov::Const(0) }));
+        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 8, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
         assert_eq!(pick.base, Ptr::Pair(4, 5, 0));
         assert_eq!(crate::translate::pick_info_offset(&plan, r), Some(crate::translate::lod_info_offset(&plan) + crate::translate::IMAGE_TABLE_LEN));
         // The index in material data that a load as wide as a T# reads, s_buffer_load_dwordx8
@@ -2299,7 +2355,7 @@ mod tests {
             let plan = analyze(&crate::decode_program(&words(7)).unwrap(), 8, 0);
             assert!(plan.errors.is_empty(), "{:?}", plan.errors);
             let pick = &plan.table_picks[&plan.resources.iter().find_map(|r| r.table).unwrap()];
-            assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 8, step, from: Prov::Const(0) }));
+            assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 8, step, from: Prov::Const(0), first: Prov::Const(0) }));
             // A sample of four components writes v11 too: nothing known of it the second time.
             assert!(analyze(&crate::decode_program(&words(15)).unwrap(), 8, 0).table_picks.is_empty());
         }
@@ -2315,11 +2371,37 @@ mod tests {
         let plan = analyze(&crate::decode_program(&words).unwrap(), 16, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         let pick = &plan.table_picks[&plan.resources.iter().find_map(|r| r.table).expect("a table")];
-        let word = RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x790, step: 16, from: Prov::User(14) };
+        let word = RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x790, step: 16, from: Prov::User(14), first: Prov::Const(0) };
         assert_eq!(pick.reg.record(), Some(&word));
         // In a pool of 1 MB: from the start on, and no further than such lists go.
         assert_eq!((word.count(0, 1 << 20, 0x4000), word.place(2, 0, 1 << 20, 0x4000)), (32, Some(0x47B0)));
         assert_eq!(word.count(0, 0x4800, 0x4000), 7);
+    }
+
+    /// A dispatch's jobs, each with the index of the buffer its results go to: the V# of the first
+    /// job is bound, and the output is written as any buffer is.
+    #[test]
+    fn a_buffer_named_by_a_job_is_written() {
+        // v_add_u32 v14, s8, v1; buffer_load_dword v8, v14, s[0:3], 0 offset:8 idxen; v_and_b32 v9, 0xffffff, v8;
+        // v_readfirstlane_b32 s12, v9; s_lshl_b32 s12, s12, 4; s_buffer_load_dwordx4 s[20:23], s[4:7], s12;
+        // buffer_store_dword (or buffer_load_dword) v3, v4, s[20:23], 0 idxen; s_endpgm
+        let plan = |op: u32| {
+            let words = [0x4a1c_0208, 0xe030_2008, 0x8000_080e, 0x3612_10ff, 0x00ff_ffff, 0x7e18_0509, 0x8f0c_840c, 0xf428_0502, 0x1800_0000, op, 0x8005_0304, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let names: Vec<_> = code.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+            assert_eq!((names[0], names[2], names[5]), ("v_add_u32", "v_and_b32", "s_buffer_load_dwordx4"), "{names:?}");
+            analyze(&code, 9, 0)
+        };
+        let p = plan(0xe070_2000);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let r = p.resources.iter().find(|r| r.written).unwrap();
+        assert!(r.picked && !r.runtime, "{r:?}");
+        let Prov::Expr(e) = &r.dwords[0] else { panic!("{r:?}") };
+        let Expr::Buf(l) = &**e else { panic!("{r:?}") };
+        assert_eq!(l.reg.record().map(|w| (w.at, &w.first)), Some((8, &Prov::User(8))));
+        // (One that is read is read through each lane's own V#.)
+        let p = plan(0xe030_2000);
+        assert!(p.resources.iter().any(|r| r.runtime && r.read) && !p.resources.iter().any(|r| r.picked), "{:?}", p.resources);
     }
 
     /// Loads through an address write as many registers as their names say.
@@ -2410,7 +2492,7 @@ mod tests {
         let plan = analyze(&crate::decode_program(&code).unwrap(), 8, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         let pick = &plan.table_picks[&plan.resources.iter().find_map(|r| r.table).expect("a table")];
-        let word = RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x10, step: 4, from: Prov::Const(0) };
+        let word = RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x10, step: 4, from: Prov::Const(0), first: Prov::Const(0) };
         assert_eq!(pick.reg.record(), Some(&word));
         // Three vectors: the list is the last two's eight words.
         assert_eq!(word.count(16 << 16, 3, 0), 8);
@@ -2448,7 +2530,7 @@ mod tests {
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         let table = plan.resources.iter().find_map(|r| r.table).expect("a table");
         let pick = plan.table_picks.get(&table).expect("picked by the records");
-        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0xC, step: 128, from: Prov::Const(0) }));
+        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0xC, step: 128, from: Prov::Const(0), first: Prov::Const(0) }));
     }
 
     /// The same with the index masked in a later block than the one loading it, then used in a
@@ -2468,7 +2550,7 @@ mod tests {
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         let table = plan.resources.iter().find_map(|r| r.table).expect("a table");
         let pick = plan.table_picks.get(&table).expect("picked by the records");
-        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x4C, step: 512, from: Prov::Const(0) }));
+        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x4C, step: 512, from: Prov::Const(0), first: Prov::Const(0) }));
     }
 
     /// A V# used only behind a branch is `conditional` (the program may end without it); one

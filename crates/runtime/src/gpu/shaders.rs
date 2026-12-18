@@ -877,8 +877,8 @@ impl<'a> Reader<'a> {
             Prov::PtrHi(ptr, b) => Some(((self.ptr(ptr, user)? + *b as u64) >> 32) as u32),
             // A value the shader computes before using it (`rdna::analysis::Expr`): its leaves
             // and loads read through this reader, so they are tracked like the other words.
-            Prov::Expr(e) => e.eval(&mut ExprReader { rd: self, user, record: 0 }),
-            Prov::Record(_) => rdna::analysis::ExprEnv::leaf(&mut ExprReader { rd: self, user, record: 0 }, p),
+            Prov::Expr(e) => e.eval(&mut ExprReader { rd: self, user, record: FIRST_RECORD }),
+            Prov::Record(_) => rdna::analysis::ExprEnv::leaf(&mut ExprReader { rd: self, user, record: FIRST_RECORD }, p),
             Prov::Unknown | Prov::Table(..) => None,
         }
     }
@@ -1005,7 +1005,7 @@ impl<'a> Reader<'a> {
             return false;
         }
         let Some(first) = buf_load(&dwords[0]) else { return false };
-        match first.place(4 * dwords.len() as u32, &mut ExprReader { rd: self, user, record: 0 }) {
+        match first.place(4 * dwords.len() as u32, &mut ExprReader { rd: self, user, record: FIRST_RECORD }) {
             Some(Some(at)) => self.ptr(&first.base, user).is_some_and(|b| self.read_into(b + at as u64, out)),
             Some(None) => {
                 out.fill(0);
@@ -1034,6 +1034,9 @@ fn picked_whole(dwords: &[Prov]) -> bool {
     dwords.iter().enumerate().all(|(k, p)| buf_load(p).is_some_and(|l| l.at == first.at.wrapping_add(4 * k as u32) && l.base == first.base && l.reg == first.reg))
 }
 
+/// `ExprReader::record`: the one each word names as read (`RecordWord::first`).
+const FIRST_RECORD: u32 = u32::MAX;
+
 /// `Reader` as the environment of draw-time expressions.
 struct ExprReader<'r, 'a, 'u> {
     rd: &'r mut Reader<'a>,
@@ -1047,7 +1050,8 @@ impl<'a> rdna::analysis::ExprEnv<'a> for ExprReader<'_, 'a, '_> {
         let Prov::Record(w) = p else { return self.rd.eval(p, self.user) };
         // (Past the last record a read gives 0.)
         let (word1, records, from) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?, self.rd.eval(&w.from, self.user)?);
-        let Some(at) = w.place(self.record, word1, records, from) else { return Some(0) };
+        let record = if self.record == FIRST_RECORD { self.rd.eval(&w.first, self.user)? } else { self.record };
+        let Some(at) = w.place(record, word1, records, from) else { return Some(0) };
         let b = self.rd.ptr(&w.base, self.user)?;
         self.rd.u32(b + at)
     }
@@ -1312,7 +1316,7 @@ fn records_name_their_textures_as_read_one_by_one() {
     let mut mem: Vec<u32> = (0..400u32).map(|i| if i % 4 == 1 { i * 7 % 45 } else { 0xFFFF_FFFF }).collect();
     let base = mem.as_ptr() as u64;
     let user = [base as u32, (base >> 32) as u32, 16 << 16, 100];
-    let number = Prov::Record(Box::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0, from: Prov::Const(0) }));
+    let number = Prov::Record(Box::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
     let l = BufLoad {
         base: Ptr::User(0),
         word1: Prov::Const(32 << 16),
@@ -1866,7 +1870,34 @@ fn unbatch_tess_morph_interior() -> bool {
 }
 
 fn cs_batch_enabled(requested: bool, code_hash: u64, unbatch_morph: bool) -> bool {
-    requested && !(unbatch_morph && code_hash == TESS_MORPH_INTERIOR_HASH)
+    requested && !(unbatch_morph && code_hash == TESS_MORPH_INTERIOR_HASH) && !picks_buffer(code_hash)
+}
+
+/// Programs (by code hash) that write a buffer whose V# a record names
+/// (`rdna::analysis::Resource::picked`). Each dispatch binds the V# its own first job names, which
+/// a batch, recorded with its first command's descriptors, does not: they are not batched.
+static PICKS_BUFFER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static PICKS_BUFFER_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn picks_buffer(code_hash: u64) -> bool {
+    PICKS_BUFFER_N.load(std::sync::atomic::Ordering::Relaxed) != 0 && PICKS_BUFFER.lock().contains(&code_hash)
+}
+
+/// Notes a program of `PICKS_BUFFER`, and logs the first buffers bound for it.
+fn note_picked(code_hash: u64, addr: u64, i: usize, v: &Vsharp) {
+    if !picks_buffer(code_hash) {
+        let mut g = PICKS_BUFFER.lock();
+        if !g.contains(&code_hash) {
+            g.push(code_hash);
+            PICKS_BUFFER_N.store(g.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
+    if seen.len() < 48 && !seen.contains(&(addr, v.base)) {
+        seen.push((addr, v.base));
+        crate::info!("shaders: {addr:#x} writes buffer {i} as its first job names it: {:#x} stride {} records {} format {}", v.base, v.stride, v.num_records, v.format);
+    }
 }
 
 #[cfg(test)]
@@ -4508,6 +4539,7 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
                 walk(&w.word1, m);
                 walk(&w.records, m);
                 walk(&w.from, m);
+                walk(&w.first, m);
             }
             Prov::Mem(ptr, _) | Prov::PtrLo(ptr, _) | Prov::PtrHi(ptr, _) => walk_ptr(ptr, m),
             Prov::Expr(e) => e.visit(&mut |leaf, ptr| {
@@ -6277,6 +6309,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         match res.kind {
             ResKind::Buffer => {
                 let mut v = Vsharp::decode(&w);
+                if res.picked {
+                    note_picked(code_hash, addr, i, &v);
+                }
                 if res.open {
                     v.num_records = open_bytes() / (v.stride as u32).max(1);
                 }
@@ -6398,7 +6433,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let l = res.table.and_then(|pc| plan.table_picks.get(&pc)).ok_or_else(|| format!("{:?} shader {addr:#x}: image table {i} is written without a list of its entries", spec.stage))?;
                 let tbase = Vsharp::decode(&w).base;
                 let mut at = rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user);
-                let lead = match l.place(32, &mut ExprReader { rd: &mut rd, user, record: 0 }) {
+                let lead = match l.place(32, &mut ExprReader { rd: &mut rd, user, record: FIRST_RECORD }) {
                     Some(Some(p)) => p,
                     _ => return Err(format!("{:?} shader {addr:#x}: written image table {i} names no entry", spec.stage)),
                 };
@@ -6728,6 +6763,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         // (Past the last one: never at or below an offset.)
         list.fill(u32::MAX);
         list[..p.len()].copy_from_slice(p);
+    }
+    // (The V#s bound for those the program picks.)
+    for (k, r) in resources.iter().enumerate() {
+        if let (Some(at), Resolved::Buffer(v)) = (translate::picked_info_offset(&tr.plan, k), r) {
+            sgpr_data[at as usize..at as usize + 2].copy_from_slice(&v.raw[..2]);
+        }
     }
     // LOD information of the sampled images (hardware LOD statistics).
     for (k, r) in resources.iter().enumerate() {
