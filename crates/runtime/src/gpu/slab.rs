@@ -298,7 +298,11 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27.)
     if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
         if ctx().past_budget(ty, req.size) && super::images::past_budget_to_system() {
-            return system(req).ok_or_else(|| format!("vkAllocateMemory({}): {} (refused: past this process's video memory budget)", req.size, super::vk::SIM_OOM));
+            let m = system(req);
+            // (No room there either: the last of video memory rather than an image not made.)
+            if m.is_some() || !super::vk::fits_in_floor(req.size) {
+                return m.ok_or_else(|| format!("vkAllocateMemory({}): {} (refused: past this process's video memory budget)", req.size, super::vk::SIM_OOM));
+            }
         }
     }
     let memory = match ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {

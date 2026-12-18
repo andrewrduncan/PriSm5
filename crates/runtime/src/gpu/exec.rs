@@ -3485,7 +3485,7 @@ pub static COLD_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// card); dropping the coldest down to 2.5 GiB below the budget each second, a target out of
 /// reach, dropped 13.9 GB and froze it for 9.4 s.
 ///
-/// The margins grow with the heap (`host_margins`): a tenth of the budget, at least those 1 GiB
+/// The margins grow with the heap (`host_margins`): a share of the budget, at least those 1 GiB
 /// (1.5 and 0.5 below). With a 15.5 GiB GTT (32 GB PCs) 1 GiB was not enough: Demon's Souls held
 /// 14.4-15.0 GiB of it for twenty minutes and a submission failed ("Not enough memory for
 /// command submission", the device lost) 790 MiB short of the budget (2026-12-13, RX 9070 XT).
@@ -3493,9 +3493,12 @@ const HOST_ROOM: u64 = 1 << 30;
 const HOST_TARGET: u64 = 1536 << 20;
 const HOST_URGENT: u64 = 512 << 20;
 
+/// A sixth since 2026-12-18: what the kernel moves out of video memory lands in the GTT on top of
+/// this process's own (1.3 GiB within 15 s on a 12 GB RX 6700 XT, whose GTT had 1.4 left).
+///
 /// (room, target, urgent) for a host heap budget of `budget` bytes (`HOST_ROOM`).
 fn host_margins(budget: u64) -> (u64, u64, u64) {
-    let room = (budget / 10).max(HOST_ROOM);
+    let room = (budget / 6).max(HOST_ROOM);
     (room, room + (HOST_TARGET - HOST_ROOM) * room / HOST_ROOM, (HOST_URGENT * room / HOST_ROOM).max(HOST_URGENT))
 }
 
@@ -3503,6 +3506,74 @@ fn host_margins(budget: u64) -> (u64, u64, u64) {
 fn evict_cold_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_EVICT_COLD").ok().as_deref() != Some("0"))
+}
+
+/// Which import windows to drop to free `want` bytes or, short of that, all that can be. Each
+/// window: the shared memories it holds (id, bytes) and the flips it has gone unused, None while it
+/// may not go. Windows bound into one shared memory (a dma-buf chunk, `hal::shared_memories`) free
+/// it only all together: a chunk goes whole, when every window in it may, its bytes counted once;
+/// one window still in use keeps it, and dropping its cold neighbours would free nothing
+/// (2026-12-13: 9.2 GB of windows dropped in a 20-minute session while the heap stayed within
+/// 1 GiB of its budget). The chunks longest unused go first.
+fn chunks_to_drop(windows: &[(&[(u64, u64)], Option<u32>)], want: u64) -> (Vec<usize>, u64) {
+    // Per chunk: its bytes, its latest use (None: kept), its windows.
+    let mut chunks: std::collections::HashMap<u64, (u64, Option<u32>, Vec<usize>)> = std::collections::HashMap::new();
+    for (i, &(held, idle)) in windows.iter().enumerate() {
+        for &(id, bytes) in held {
+            let e = chunks.entry(id).or_insert((bytes, Some(u32::MAX), Vec::new()));
+            e.1 = e.1.zip(idle).map(|(a, b)| a.min(b));
+            e.2.push(i);
+        }
+    }
+    let mut order: Vec<(u32, u64, u64)> = chunks.iter().filter_map(|(&id, e)| Some((e.1?, id, e.0))).collect();
+    order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let (mut out, mut sum) = (Vec::new(), 0u64);
+    for (_, id, bytes) in order {
+        if sum >= want {
+            break;
+        }
+        sum += bytes;
+        out.extend_from_slice(&chunks[&id].2);
+    }
+    // (A window over several chosen chunks once.)
+    out.sort_unstable();
+    out.dedup();
+    (out, sum)
+}
+
+#[test]
+fn chunks_go_whole_and_coldest_first() {
+    const M: u64 = 1 << 20;
+    let (a, b, c, ab) = ([(1, 64 * M)], [(2, 64 * M)], [(3, 64 * M)], [(1, 64 * M), (2, 64 * M)]);
+    let w: Vec<(&[(u64, u64)], Option<u32>)> = vec![(&a, Some(900)), (&b, Some(700)), (&c, Some(800)), (&c, None)];
+    assert_eq!(chunks_to_drop(&w, 1), (vec![0], 64 * M));
+    assert_eq!(chunks_to_drop(&w, u64::MAX), (vec![0, 1], 128 * M), "a chunk with a window in use stays");
+    // A window over two chunks, in use, keeps both; unused it goes once.
+    let w: Vec<(&[(u64, u64)], Option<u32>)> = vec![(&a, Some(900)), (&ab, None), (&c, Some(650))];
+    assert_eq!(chunks_to_drop(&w, u64::MAX), (vec![2], 64 * M));
+    let w: Vec<(&[(u64, u64)], Option<u32>)> = vec![(&a, Some(900)), (&ab, Some(700))];
+    assert_eq!(chunks_to_drop(&w, u64::MAX), (vec![0, 1], 128 * M));
+}
+
+/// The most import memory ageing frees a pass, a second apart (`import_trim_flips`).
+const TRIM_PASS: u64 = 1 << 30;
+/// How long an import goes unused before ageing drops it (dma-bufs; `import_trim_flips`).
+const TRIM_SECS: u64 = 60;
+
+/// The flips of the last `secs` seconds (None: not running that long). Asked once a second or so.
+pub(super) fn flips_in(secs: u64) -> Option<u64> {
+    static SEEN: Mutex<std::collections::VecDeque<(std::time::Instant, u64)>> = Mutex::new(std::collections::VecDeque::new());
+    const KEPT: u64 = 600;
+    let (now, flip) = (std::time::Instant::now(), super::FRAMES.load(Ordering::Relaxed));
+    let mut g = SEEN.lock();
+    if g.back().is_none_or(|l| now.duration_since(l.0).as_millis() >= 500) {
+        g.push_back((now, flip));
+    }
+    while g.front().is_some_and(|f| now.duration_since(f.0).as_secs() > KEPT) {
+        g.pop_front();
+    }
+    let i = g.partition_point(|x| now.duration_since(x.0).as_secs() >= secs);
+    Some(flip.saturating_sub(g.get(i.checked_sub(1)?)?.1))
 }
 
 /// How long a window must have gone unused to be dropped by `evict_cold_imports` (and by every
@@ -3535,7 +3606,8 @@ fn import_cap() -> usize {
 /// Imports dropped for their number (`import_cap`): [windows, bytes, passes that dropped some].
 pub static COUNT_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// `DS_IMPORT_TRIM=<flips>` (default off, 0): every second the listed imports none of whose
+/// `DS_IMPORT_TRIM=<flips>` (0: off; by default the flips of `TRIM_SECS` where guest memory goes
+/// to the GPU as dma-bufs, off elsewhere): every second the listed imports none of whose
 /// windows was used for that many flips (nor by a batch still open: `window_cold`) are dropped,
 /// whatever the heap, as `evict_cold_imports` drops them when it runs short; their pages are
 /// imported again at their next use. Imports pin the title's pages for the GPU (on a Mac a
@@ -3543,8 +3615,13 @@ pub static COUNT_EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// about 1.6 GB of the ~5.4 GB pinned in play sits unused for 600 flips or more (2026-12-11). At
 /// least `EVICT_COLD_FLIPS`.
 fn import_trim_flips() -> u32 {
-    static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }))
+    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let set = *F.get_or_init(|| std::env::var("DS_IMPORT_TRIM").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|f| if f == 0 { 0 } else { f.max(EVICT_COLD_FLIPS) }));
+    #[cfg(all(gpu_vulkan, target_os = "linux"))]
+    let aged = || if super::vk::hostmem::dmabuf::active() { flips_in(TRIM_SECS).map_or(0, |f| (f as u32).max(EVICT_COLD_FLIPS)) } else { 0 };
+    #[cfg(not(all(gpu_vulkan, target_os = "linux")))]
+    let aged = || 0;
+    set.unwrap_or_else(aged)
 }
 
 /// Imports dropped for being unused (`import_trim_flips`): [windows, bytes, passes that dropped
@@ -3644,54 +3721,35 @@ fn evict_cold_imports() {
     cand.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     let mut chosen: Vec<usize> = Vec::new();
     let mut sum = 0u64;
-    if short && !trimming {
-        // Short of room: by what dropping frees. Windows bound into one shared memory (a dma-buf
-        // chunk, `hal::shared_memory`) free it only all together: a chunk goes whole, when every
-        // window in it is droppable, its bytes counted once; one window still in use keeps it, and
-        // dropping its cold neighbours would free nothing (2026-12-13: 9.2 GB of windows dropped
-        // in a 20-minute session while the heap stayed within 1 GiB of its budget). When the
-        // coldest (`flips`) free less than wanted, the less cold go too, down to `EVICT_MIN_FLIPS`.
-        let mut groups: std::collections::HashMap<u64, (u64, u32, Vec<usize>, bool)> = std::collections::HashMap::new();
+    if short || trimming {
+        // By what dropping frees (`chunks_to_drop`). When the coldest (`flips`) free less than
+        // wanted, the less cold go too, down to `EVICT_MIN_FLIPS`; ageing takes `TRIM_PASS` a pass.
         let mut steps = vec![flips];
-        if EVICT_MIN_FLIPS < flips {
+        if short && EVICT_MIN_FLIPS < flips {
             steps.push(EVICT_MIN_FLIPS);
         }
+        let held: Vec<Vec<(u64, u64)>> = g
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let v = hal::shared_memories(s.buffer, s.mem);
+                if v.is_empty() { vec![(u64::MAX - i as u64, s.end - s.start)] } else { v }
+            })
+            .collect();
+        let want = if trimming { TRIM_PASS } else { excess };
         for &f in &steps {
-            groups.clear();
-            for (i, s) in g.iter().enumerate() {
-                let drop = droppable(s, f);
-                let own = hal::shared_memory(s.mem).unwrap_or((u64::MAX - i as u64, s.end - s.start));
-                // (A sparse window holds several chunks: it keeps each, or goes with each.)
-                for (key, bytes) in std::iter::once(own).chain(hal::shared_extra(s.buffer).into_iter().filter_map(hal::shared_memory)) {
-                    let e = groups.entry(key).or_insert((bytes, u32::MAX, Vec::new(), true));
-                    if drop {
-                        e.1 = e.1.min(window_idle(s.start, s.end));
-                        e.2.push(i);
-                    } else {
-                        e.3 = false;
-                    }
-                }
-            }
-            let free: u64 = groups.values().filter(|e| e.3 && !e.2.is_empty()).map(|e| e.0).sum();
+            let windows: Vec<(&[(u64, u64)], Option<u32>)> = g.iter().zip(&held).map(|(s, h)| (&h[..], droppable(s, f).then(|| window_idle(s.start, s.end)))).collect();
+            (chosen, sum) = chunks_to_drop(&windows, want);
             flips = f;
-            if free >= excess {
+            if sum >= want {
                 break;
             }
-        }
-        let mut order: Vec<&(u64, u32, Vec<usize>, bool)> = groups.values().filter(|e| e.3 && !e.2.is_empty()).collect();
-        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        for e in order {
-            if sum >= excess && chosen.len() >= over_count {
-                break;
-            }
-            sum += e.0;
-            chosen.extend_from_slice(&e.2);
         }
         // (For the report: the droppable windows at the age it came down to.)
         cand = g.iter().enumerate().filter(|(_, s)| droppable(s, flips)).map(|(i, s)| (window_idle(s.start, s.end), i)).collect();
     } else {
         for &(_, i) in &cand {
-            if !trimming && sum >= excess && chosen.len() >= over_count {
+            if sum >= excess && chosen.len() >= over_count {
                 break;
             }
             sum += g[i].end - g[i].start;
@@ -3718,7 +3776,7 @@ fn evict_cold_imports() {
     DROP_GEN.fetch_add(1, Ordering::AcqRel);
     CACHE_GEN.fetch_add(1, Ordering::AcqRel);
     drop(g);
-    let bytes: u64 = if short && !trimming { sum } else { dead.iter().map(|d| d.end - d.start).sum() };
+    let bytes: u64 = if short || trimming { sum } else { dead.iter().map(|d| d.end - d.start).sum() };
     let n = dead.len() as u64;
     let counters = if short { &COLD_EVICTED } else if trimming { &TRIM_EVICTED } else { &COUNT_EVICTED };
     if trimming {
@@ -3729,7 +3787,7 @@ fn evict_cold_imports() {
     counters[1].fetch_add(bytes, Ordering::Relaxed);
     if trimming {
         if passes < 10 || passes % 100 == 0 {
-            crate::info!("gpu: {n} imports dropped unused for {flips}+ flips ({} MiB; DS_IMPORT_TRIM; pass {}, {} MiB in all)", bytes >> 20, passes + 1, TRIM_EVICTED[1].load(Ordering::Relaxed) >> 20);
+            crate::info!("gpu: {n} imports dropped unused for {flips}+ flips ({} MiB freed; DS_IMPORT_TRIM; pass {}, {} MiB in all)", bytes >> 20, passes + 1, TRIM_EVICTED[1].load(Ordering::Relaxed) >> 20);
         }
     } else if !short && (passes < 10 || passes % 100 == 0) {
         crate::info!("gpu: {n} cold imports dropped for their number ({listed} listed, at most {cap}; the coldest of {} unused {flips}+ flips, {} MiB; pass {})", cand.len(), bytes >> 20, passes + 1);

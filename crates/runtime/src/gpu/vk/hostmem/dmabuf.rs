@@ -385,8 +385,9 @@ pub fn release_sparse(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
     }
 }
 
-/// The chunks sparse window `buffer` holds besides the one reported as its memory.
-pub fn sparse_extra(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
+/// The chunk memories besides its own that `buffer` (a sparse window) holds, kept
+/// (`release_sparse` takes them).
+pub fn sparse_chunks(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
     SPARSE_EXTRA.lock().as_ref().and_then(|m| m.get(&vk::Handle::as_raw(buffer)).cloned()).unwrap_or_default()
 }
 
