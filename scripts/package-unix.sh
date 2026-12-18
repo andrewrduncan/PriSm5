@@ -115,8 +115,8 @@ readme() {
 PriSm5 $ver - runs PS5 games natively, for $system
 
 Start prism5-setup. On its Game page choose your own copy of a PS5 game, with its executable and
-libraries decrypted: a folder, or a .zar archive of it. The setup app checks it and says what is
-missing; then press Play. Tested so far: Demon's Souls (PPSA01341 or PPSA01342, version
+libraries decrypted: a folder, a .zar archive of it, or a debug (fake) .pkg package. The setup
+app checks it and says what is missing; then press Play. Tested so far: Demon's Souls (PPSA01341 or PPSA01342, version
 01.007.000); other games run on the shared layer alone and are untested.
 
 No game is included. Not affiliated with, endorsed or sponsored by Sony Interactive

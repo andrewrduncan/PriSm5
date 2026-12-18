@@ -76,7 +76,7 @@ impl Xts {
         self.0.decrypt_sector(buf, get_tweak_default(unit as u128));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testpkg"))]
     pub fn encrypt_unit(&self, buf: &mut [u8], unit: u64) {
         self.0.encrypt_sector(buf, get_tweak_default(unit as u128));
     }

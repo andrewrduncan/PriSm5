@@ -49,8 +49,10 @@ mod kraken;
 mod mount;
 mod naps;
 mod pfs;
-#[cfg(test)]
-mod testpkg;
+/// A small synthetic package built byte by byte, for tests here and, with the `testpkg`
+/// feature, for other crates' tests (`testpkg::build`, `testpkg::write`).
+#[cfg(any(test, feature = "testpkg"))]
+pub mod testpkg;
 mod tree;
 
 pub use cnt::Entry;

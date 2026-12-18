@@ -3,9 +3,11 @@
 //! deduplicated-zero blocks; Kraken blocks need real data) and metadata container.
 
 use crate::crypto::{self, DEFAULT_PASSCODE, Xts};
-use crate::pfs::tests::{dirent, superblock};
+use crate::pfs::build::{dirent, superblock};
 use crate::pfs::{DIRENT_DIR, DIRENT_FILE, PLAIN_SEED};
+#[cfg(test)]
 use crate::Package;
+#[cfg(test)]
 use std::path::PathBuf;
 
 const BS: usize = 0x10000;
@@ -265,6 +267,16 @@ pub fn build(encrypt: Option<(bool, bool)>) -> (Vec<u8>, Inner) {
     (file, inner)
 }
 
+/// Writes the synthetic package (its outer image in the clear) to `path`; the inner image's files
+/// (path from the package's root, contents), for checks. Its metadata adds `sce_sys/param.json`
+/// (title id TEST00001), `sce_sys/icon0.png` and `sce_sys/nptitle.dat`.
+pub fn write(path: &std::path::Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    let (bytes, inner) = build(None);
+    std::fs::write(path, bytes)?;
+    Ok(inner.files.into_iter().map(|(p, _, d)| (p.to_string(), d)).collect())
+}
+
+#[cfg(test)]
 fn temp(name: &str, bytes: &[u8]) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ps5pkg-synth-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -273,6 +285,7 @@ fn temp(name: &str, bytes: &[u8]) -> PathBuf {
     p
 }
 
+#[cfg(test)]
 fn check_package(p: &Package, inner: &Inner) {
     assert_eq!(p.content_id(), CID);
     assert_eq!(p.title_id(), "TEST00001");

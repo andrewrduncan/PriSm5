@@ -479,8 +479,10 @@ impl Reader<'_> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Builders of PFS structures for the synthetic test package (`testpkg`), also compiled for
+/// other crates' tests with the `testpkg` feature.
+#[cfg(any(test, feature = "testpkg"))]
+pub(crate) mod build {
     use super::*;
 
     pub fn superblock(mode: u16, bs: u32, dinodes: u64, ndblock: u64, seed: &[u8; 16]) -> Vec<u8> {
@@ -506,6 +508,12 @@ pub(crate) mod tests {
         v[16..16 + name.len()].copy_from_slice(name.as_bytes());
         v
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    pub use super::build::{dirent, superblock};
 
     #[test]
     fn superblock_fields() {

@@ -238,7 +238,8 @@ fn run() -> Result<(), String> {
     game::set_profile(game.profile);
     // Threads that decompress one large read (2 MiB or more) of a `.zar` game. With one, Galactic
     // Racer loaded ~6 s slower from its archive than from its folder (2026-12-17); four read an
-    // archive five times as fast. `DS_ZAR_THREADS=1`: as before.
+    // archive five times as fast. `DS_ZAR_THREADS=1`: as before. A `.pkg` game's Kraken blocks
+    // take the same setting (`dsconfig::zar::set_threads` reaches packages already open).
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     dsconfig::zar::set_threads(std::env::var("DS_ZAR_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or((cores / 4).clamp(1, 4)));
     let paths = PATHS.get_or_init(dsconfig::paths::Paths::current);

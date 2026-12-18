@@ -1,5 +1,7 @@
 //! `.zar` archives of the game: the game folder as one compressed file, read in place, and
-//! written from a folder (the launcher's Compress).
+//! written from a folder (the launcher's Compress) or from any game source (`write_source`, which
+//! `convert` uses to make a `.zar` of a folder or a package). `Archive` is any game archive the
+//! game is read from in place: a `.zar`, or a PS5 package (`.pkg`, read by `ps5pkg`).
 //!
 //! The format (version 1; every number big-endian; the public .zar format's layout, as
 //! docs/PROVENANCE.md records it; this code is the port's own): the files' bytes one after
@@ -48,9 +50,11 @@ static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// Blocks a read needs before its decompression is shared out (2 MiB).
 const PAR_MIN: u64 = 32;
 
-/// How many threads decompress one large read's blocks (1: the reading thread alone).
+/// How many threads decompress one large read's blocks (1: the reading thread alone), for
+/// `.zar` archives and PS5 packages alike (a package uses its own default until this is called).
 pub fn set_threads(n: usize) {
     THREADS.store(n.clamp(1, 16), std::sync::atomic::Ordering::Relaxed);
+    PKG_THREADS.store(n.clamp(1, 16), std::sync::atomic::Ordering::Relaxed);
 }
 
 fn be16(b: &[u8]) -> u16 {
@@ -86,7 +90,8 @@ pub struct DirEntry {
     pub modified: Option<std::time::SystemTime>,
 }
 
-pub struct Archive {
+/// An open `.zar` archive.
+pub struct ZarArchive {
     path: PathBuf,
     size: u64,
     /// The archive file's write time (its entries' own: the format keeps none).
@@ -160,9 +165,9 @@ fn key(path: &str) -> String {
     parts(path).map(|p| p.to_ascii_lowercase()).collect::<Vec<_>>().join("/")
 }
 
-impl Archive {
+impl ZarArchive {
     /// Opens an archive: its footer checked, its offset records, names and tree read.
-    pub fn open(path: &Path) -> io::Result<Archive> {
+    pub fn open(path: &Path) -> io::Result<ZarArchive> {
         let f = File::open(path)?;
         let md = f.metadata()?;
         let size = md.len();
@@ -263,7 +268,7 @@ impl Archive {
                 queue.push_back((c as u32, cp));
             }
         }
-        Ok(Archive {
+        Ok(ZarArchive {
             path: path.to_path_buf(),
             size,
             modified: md.modified().ok(),
@@ -531,10 +536,147 @@ impl SeekReadExact for File {
 }
 
 // ---------------------------------------------------------------------------
+// A game archive: a `.zar` or a PS5 package
+
+/// The PS5 package's own decoding threads for one large read, when `set_threads` was called (0:
+/// the package's default). Packages keep their setting per package, so each read hands it on.
+static PKG_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A game's files in one file, read in place: a `.zar` archive, or a PS5 package (`.pkg`, a
+/// debug or "fake" package; `ps5pkg`). Both answer the same questions (a node per path, its
+/// listing, reads at any offset), so `Source::Zar` and the runtime's mount of the game take
+/// either. Which one a file is follows its extension, as `is_archive_path` decides.
+pub enum Archive {
+    Zar(ZarArchive),
+    Pkg(ps5pkg::Package),
+}
+
+/// Whether `p`'s extension is `.pkg` (letters' case ignored).
+fn is_pkg_path(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
+}
+
+impl Archive {
+    /// Opens a game archive: a PS5 package when its extension is `.pkg`, else a `.zar` archive.
+    pub fn open(path: &Path) -> io::Result<Archive> {
+        if is_pkg_path(path) {
+            ps5pkg::Package::open(path).map(Archive::Pkg)
+        } else {
+            ZarArchive::open(path).map(Archive::Zar)
+        }
+    }
+
+    /// What it is, for the player and logs: ".zar archive" or ".pkg package".
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Archive::Zar(_) => ".zar archive",
+            Archive::Pkg(_) => ".pkg package",
+        }
+    }
+
+    pub fn is_pkg(&self) -> bool {
+        matches!(self, Archive::Pkg(_))
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Archive::Zar(a) => a.path(),
+            Archive::Pkg(p) => p.path(),
+        }
+    }
+
+    /// The archive file's size.
+    pub fn size(&self) -> u64 {
+        match self {
+            Archive::Zar(a) => a.size(),
+            Archive::Pkg(p) => p.size(),
+        }
+    }
+
+    /// The archive file's write time, which its entries report as theirs.
+    pub fn modified(&self) -> Option<std::time::SystemTime> {
+        match self {
+            Archive::Zar(a) => a.modified(),
+            Archive::Pkg(p) => p.modified(),
+        }
+    }
+
+    /// The node at a path from the root (`/` or `\` between names; letters' case ignored).
+    pub fn lookup(&self, path: &str) -> Option<u32> {
+        match self {
+            Archive::Zar(a) => a.lookup(path),
+            Archive::Pkg(p) => p.lookup(path),
+        }
+    }
+
+    pub fn is_file(&self, node: u32) -> bool {
+        match self {
+            Archive::Zar(a) => a.is_file(node),
+            Archive::Pkg(p) => p.is_file(node),
+        }
+    }
+
+    pub fn is_dir(&self, node: u32) -> bool {
+        match self {
+            Archive::Zar(a) => a.is_dir(node),
+            Archive::Pkg(p) => p.is_dir(node),
+        }
+    }
+
+    /// A file's size (0 for a directory).
+    pub fn file_size(&self, node: u32) -> u64 {
+        match self {
+            Archive::Zar(a) => a.file_size(node),
+            Archive::Pkg(p) => p.file_size(node),
+        }
+    }
+
+    /// A directory's entries, in the archive's order.
+    pub fn list(&self, node: u32) -> Vec<DirEntry> {
+        match self {
+            Archive::Zar(a) => a.list(node),
+            Archive::Pkg(p) => p.list(node).into_iter().map(|d| DirEntry { name: d.name, dir: d.dir, size: d.size, modified: d.modified }).collect(),
+        }
+    }
+
+    /// Every file under directory `node`, by its path from there (`/` between names), sorted.
+    pub fn files_under(&self, node: u32) -> Vec<String> {
+        match self {
+            Archive::Zar(a) => a.files_under(node),
+            Archive::Pkg(p) => p.files_under(node),
+        }
+    }
+
+    /// Reads file `node` from `off` into `buf`; the bytes read (fewer at its end).
+    pub fn read_at(&self, node: u32, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Archive::Zar(a) => a.read_at(node, off, buf),
+            Archive::Pkg(p) => {
+                // (A store per read is cheaper than a lock, and `set_threads` may come after the
+                // game was opened, as the runtime calls it.)
+                let n = PKG_THREADS.load(std::sync::atomic::Ordering::Relaxed);
+                if n > 0 {
+                    p.set_threads(n);
+                }
+                p.read_at(node, off, buf)
+            }
+        }
+    }
+
+    /// File `node` whole.
+    pub fn read_all(&self, node: u32) -> io::Result<Vec<u8>> {
+        match self {
+            Archive::Zar(a) => a.read_all(node),
+            Archive::Pkg(p) => p.read_all(node),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The game's files from a folder or an archive
 
-/// Where the game's files come from: a folder, or an archive (from `base`, the archive's folder
-/// that holds the game, "" for its root).
+/// Where the game's files come from: a folder, or an archive, `.zar` or `.pkg` (from `base`, the
+/// archive's folder that holds the game, "" for its root).
 #[derive(Clone)]
 pub enum Source {
     Dir(PathBuf),
@@ -567,14 +709,15 @@ impl SourceFile {
     }
 }
 
-/// Whether `p` names an archive (by its extension; a folder so named is a folder).
+/// Whether `p` names a game archive: a `.zar` archive or a PS5 package (`.pkg`), by its
+/// extension, letters' case ignored (a folder so named is a folder).
 pub fn is_archive_path(p: &Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zar")) && !p.is_dir()
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zar") || e.eq_ignore_ascii_case("pkg")) && !p.is_dir()
 }
 
 impl Source {
-    /// The game at `path`: an archive (`.zar`, the game in its root or in a folder of it that
-    /// holds `sce_sys/param.json`) or a folder.
+    /// The game at `path`: an archive (`.zar` or `.pkg`, the game in its root or in a folder of
+    /// it that holds `sce_sys/param.json`) or a folder.
     pub fn open(path: &Path) -> io::Result<Source> {
         if !is_archive_path(path) {
             return Ok(Source::Dir(path.to_path_buf()));
@@ -602,8 +745,22 @@ impl Source {
         }
     }
 
+    /// Whether the game is read from an archive, a `.zar` or a `.pkg`.
     pub fn is_archive(&self) -> bool {
         matches!(self, Source::Zar { .. })
+    }
+
+    /// Whether the game is read from a PS5 package (`.pkg`).
+    pub fn is_pkg(&self) -> bool {
+        matches!(self, Source::Zar { archive, .. } if archive.is_pkg())
+    }
+
+    /// What the game is, for the player and logs: "folder", ".zar archive" or ".pkg package".
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Source::Dir(_) => "folder",
+            Source::Zar { archive, .. } => archive.kind(),
+        }
     }
 
     /// The folder or archive file it reads.
@@ -789,17 +946,59 @@ struct Node {
     children: Vec<usize>,
 }
 
-/// Writes `out` from folder `src` (its tree as it is, files sorted by path): `level` is zstd's
-/// level (the format's own writer uses 6), `threads` the compressing threads. `progress(done,
-/// total)` is told the input bytes read and returns false to stop (the partial file is removed,
-/// and an `Interrupted` error returned). The archive is written beside `out` and renamed to it
-/// once complete.
-pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
-    #[cfg(unix)]
-    crate::files::archive_output(src, out)?;
-    // The tree, in a stable order: names sorted (the format's order) within each folder.
+/// Where the writer reads a file's bytes: a file of a folder, or a node of an archive.
+enum Input {
+    Host(PathBuf),
+    Node(Arc<Archive>, u32),
+}
+
+impl Input {
+    fn reader(&self) -> io::Result<InputReader<'_>> {
+        Ok(match self {
+            Input::Host(p) => InputReader::Host(File::open(p)?),
+            Input::Node(a, n) => InputReader::Node(a, *n, 0),
+        })
+    }
+}
+
+/// An open `Input`, read from its start to its end.
+enum InputReader<'a> {
+    Host(File),
+    Node(&'a Archive, u32, u64),
+}
+
+impl InputReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            InputReader::Host(f) => f.read(buf),
+            InputReader::Node(a, n, pos) => {
+                let k = a.read_at(*n, *pos, buf)?;
+                *pos += k as u64;
+                Ok(k)
+            }
+        }
+    }
+}
+
+/// The tree to write and its files (node, where its bytes are, size listed).
+type Tree = (Vec<Node>, Vec<(usize, Input, u64)>);
+
+/// A directory's entries in the format's order; two names that differ only in case refused (the
+/// format, like the game, finds names with their case folded).
+fn sorted_entries<T>(mut ents: Vec<(String, T, bool, u64)>, at: &dyn Fn(&str) -> String) -> io::Result<Vec<(String, T, bool, u64)>> {
+    ents.sort_by(|a, b| name_order(&a.0, &b.0));
+    for w in ents.windows(2) {
+        if w[0].0.eq_ignore_ascii_case(&w[1].0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: two names that differ only in case", at(&w[1].0))));
+        }
+    }
+    Ok(ents)
+}
+
+/// Folder `src`'s tree, names sorted (the format's order) within each folder.
+fn folder_tree(src: &Path) -> io::Result<Tree> {
     let mut nodes = vec![Node { name: String::new(), file: None, children: Vec::new() }];
-    let mut files: Vec<(usize, PathBuf, u64)> = Vec::new();
+    let mut files: Vec<(usize, Input, u64)> = Vec::new();
     let mut stack = vec![(0usize, src.to_path_buf())];
     while let Some((at, dir)) = stack.pop() {
         let mut ents: Vec<(String, PathBuf, bool, u64)> = Vec::new();
@@ -809,31 +1008,123 @@ pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress
             let name = e.file_name().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{}: a name that is not Unicode", e.path().display())))?;
             ents.push((name, e.path(), md.is_dir(), md.len()));
         }
-        ents.sort_by(|a, b| name_order(&a.0, &b.0));
-        for w in ents.windows(2) {
-            if w[0].0.eq_ignore_ascii_case(&w[1].0) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: two names that differ only in case", w[1].1.display())));
-            }
-        }
-        for (name, path, is_dir, len) in ents {
+        for (name, path, is_dir, len) in sorted_entries(ents, &|n| dir.join(n).display().to_string())? {
             let i = nodes.len();
             nodes.push(Node { name, file: if is_dir { None } else { Some((0, len)) }, children: Vec::new() });
             nodes[at].children.push(i);
             if is_dir {
                 stack.push((i, path));
             } else {
-                files.push((i, path, len));
+                files.push((i, Input::Host(path), len));
             }
         }
     }
+    Ok((nodes, files))
+}
+
+/// The tree of an archive's folder `base` ("" for its root), names sorted within each folder.
+fn archive_tree(a: &Arc<Archive>, base: &str) -> io::Result<Tree> {
+    let mut nodes = vec![Node { name: String::new(), file: None, children: Vec::new() }];
+    let mut files: Vec<(usize, Input, u64)> = Vec::new();
+    let root = a.lookup(base).filter(|&n| a.is_dir(n)).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{base}: not a folder of the archive")))?;
+    let mut stack = vec![(0usize, root, base.to_string())];
+    while let Some((at, dir, path)) = stack.pop() {
+        let mut ents: Vec<(String, u32, bool, u64)> = Vec::new();
+        for d in a.list(dir) {
+            let cp = if path.is_empty() { d.name.clone() } else { format!("{path}/{}", d.name) };
+            let n = a.lookup(&cp).ok_or_else(|| bad("an entry its listing names is not found"))?;
+            ents.push((d.name, n, d.dir, d.size));
+        }
+        for (name, n, is_dir, len) in sorted_entries(ents, &|n| format!("{}: {path}/{n}", a.path().display()))? {
+            let i = nodes.len();
+            let cp = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
+            nodes.push(Node { name, file: if is_dir { None } else { Some((0, len)) }, children: Vec::new() });
+            nodes[at].children.push(i);
+            if is_dir {
+                stack.push((i, n, cp));
+            } else {
+                files.push((i, Input::Node(a.clone(), n), len));
+            }
+        }
+    }
+    Ok((nodes, files))
+}
+
+/// Writes `out` from folder `src` (its tree as it is, files sorted by path): `level` is zstd's
+/// level (the format's own writer uses 6), `threads` the compressing threads. `progress(done,
+/// total)` is told the input bytes read and returns false to stop (the partial file is removed,
+/// and an `Interrupted` error returned). The archive is written beside `out` and renamed to it
+/// once complete.
+pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
+    #[cfg(unix)]
+    crate::files::archive_output(src, out)?;
+    let tree = folder_tree(src)?;
+    let partial = partial_path(out);
+    let r = write_tree(tree, &partial, level, threads, progress);
+    finish(r, &partial, out)
+}
+
+/// Writes `out` from any game source: a folder as `write_folder` does, or an archive's game
+/// folder (a `.pkg` package's files, or another `.zar`'s), its tree as it is. As `write_folder`:
+/// written beside `out`, renamed once complete, removed on an error or a stop.
+pub fn write_source(src: &Source, out: &Path, level: i32, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
+    if let Source::Dir(d) = src {
+        return write_folder(d, out, level, threads, progress);
+    }
+    #[cfg(unix)]
+    crate::files::archive_output(src.path(), out)?;
+    let partial = partial_path(out);
+    let r = write_source_into(src, &partial, level, threads, progress);
+    finish(r, &partial, out)
+}
+
+/// The name an archive is written under until it is complete (`out` with `.partial` added).
+pub fn partial_path(out: &Path) -> PathBuf {
+    let mut name = out.file_name().unwrap_or_default().to_os_string();
+    name.push(".partial");
+    out.with_file_name(name)
+}
+
+/// Writes the archive of `src` into `file` itself (no rename; removed on an error or a stop).
+/// For `convert`, which checks the archive before it takes its name.
+pub(crate) fn write_source_into(src: &Source, file: &Path, level: i32, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
+    let tree = match src {
+        Source::Dir(d) => folder_tree(d),
+        Source::Zar { archive, base } => archive_tree(archive, base),
+    };
+    let r = tree.and_then(|t| write_tree(t, file, level, threads, progress));
+    if r.is_err() {
+        let _ = std::fs::remove_file(file);
+    }
+    r
+}
+
+/// A finished write: the partial file renamed to `out`, or removed on an error.
+fn finish(r: io::Result<Written>, partial: &Path, out: &Path) -> io::Result<Written> {
+    match r {
+        Ok(stats) => match std::fs::rename(partial, out) {
+            Ok(()) => Ok(stats),
+            Err(e) => {
+                let _ = std::fs::remove_file(partial);
+                Err(e)
+            }
+        },
+        Err(e) => {
+            let _ = std::fs::remove_file(partial);
+            Err(e)
+        }
+    }
+}
+
+/// Writes the archive of `tree` into `partial` (left there, whole or not, for the caller).
+fn write_tree(tree: Tree, partial: &Path, level: i32, threads: usize, progress: &dyn Fn(u64, u64) -> bool) -> io::Result<Written> {
+    let (mut nodes, mut files) = tree;
     // (Files in the order their folders were read, so a folder's files lie together.)
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let total: u64 = files.iter().map(|f| f.2).sum();
-
-    let partial = out.with_extension("zar.partial");
-    let r = (|| -> io::Result<Written> {
+    (|| -> io::Result<Written> {
         let threads = threads.clamp(1, 64);
-        let file = File::create(&partial)?;
+        let file = File::create(partial)?;
         // The data: the blocks numbered in reading order, compressed on `threads` threads (each
         // with its own compressor) while this thread reads on, and written in that order by a
         // writer thread that hashes them. (One after another, the whole game took 300 s on the
@@ -901,8 +1192,8 @@ pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress
                 let mut seq = 0u64;
                 let mut cur: Vec<u8> = Vec::with_capacity(BLOCK);
                 let mut buf = vec![0u8; 8 << 20];
-                for (node, path, _) in &files {
-                    let mut f = File::open(path)?;
+                for (node, input, _) in &files {
+                    let mut f = input.reader()?;
                     let start = offset;
                     loop {
                         let n = f.read(&mut buf)?;
@@ -1039,20 +1330,7 @@ pub fn write_folder(src: &Path, out: &Path, level: i32, threads: usize, progress
         let f = w.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
         Ok(Written { files: files.len() as u64, bytes_in: done, bytes_out: total_size })
-    })();
-    match r {
-        Ok(stats) => match std::fs::rename(&partial, out) {
-            Ok(()) => Ok(stats),
-            Err(e) => {
-                let _ = std::fs::remove_file(&partial);
-                Err(e)
-            }
-        },
-        Err(e) => {
-            let _ = std::fs::remove_file(&partial);
-            Err(e)
-        }
-    }
+    })()
 }
 
 /// The archive's stored integrity hash and the one its bytes give (equal for a sound archive;
@@ -1299,6 +1577,74 @@ mod tests {
             }
         }
         set_threads(1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn packages_are_archives_too() {
+        // A `.pkg` opens as `Archive::Pkg` and answers as a `.zar` does, through `Source` too.
+        let d = tmp("pkg");
+        let pkg = d.join("Game.pkg");
+        let inner = ps5pkg::testpkg::write(&pkg).unwrap();
+        assert!(is_archive_path(&pkg) && is_archive_path(&d.join("x.PKG")) && is_archive_path(&d.join("x.Zar")));
+        assert!(!is_archive_path(&d.join("x.pk")) && !is_archive_path(&d.join("pkg")));
+        std::fs::create_dir_all(d.join("dir.pkg")).unwrap();
+        assert!(!is_archive_path(&d.join("dir.pkg")));
+        let a = Archive::open(&pkg).unwrap();
+        assert!(a.is_pkg() && a.kind() == ".pkg package" && a.path() == pkg);
+        assert_eq!(a.size(), std::fs::metadata(&pkg).unwrap().len());
+        let src = Source::open(&pkg).unwrap();
+        assert!(src.is_archive() && src.is_pkg() && src.kind() == ".pkg package");
+        assert!(matches!(&src, Source::Zar { base, .. } if base.is_empty()));
+        for (p, data) in &inner {
+            assert!(src.is_file(p), "{p}");
+            assert_eq!(src.len(p).unwrap(), data.len() as u64);
+            assert_eq!(&src.read(p).unwrap(), data, "{p}");
+            let f = src.open_file(p).unwrap();
+            let mut b = vec![0u8; 100];
+            let n = f.read_at(7, &mut b).unwrap();
+            assert_eq!(&b[..n], &data[7..107.min(data.len())]);
+        }
+        assert!(src.is_file("SCE_SYS\\PARAM.JSON") && src.is_dir("data") && !src.is_file("data"));
+        assert!(src.read("sce_sys/param.json").unwrap().starts_with(b"{"));
+        assert_eq!(src.modified("eboot.bin"), std::fs::metadata(&pkg).unwrap().modified().ok());
+        // (Listed in the order NTFS lists a folder, as a `.zar`'s.)
+        let names: Vec<String> = src.list("").unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["data", "eboot.bin", "sce_sys", "zeros.bin"]);
+        assert_eq!(src.files_under("data"), ["a.txt"]);
+        // The threads setting reaches packages already open.
+        set_threads(3);
+        assert_eq!(&src.read("eboot.bin").unwrap(), &inner[0].1);
+        set_threads(1);
+        // Not a package: refused with the package reader's reason.
+        std::fs::write(d.join("junk.pkg"), vec![0x55u8; 70_000]).unwrap();
+        let e = Source::open(&d.join("junk.pkg")).err().unwrap().to_string();
+        assert!(e.contains("PS5 package"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn package_written_as_zar() {
+        // `write_source` makes a `.zar` of a package's files as `write_folder` does of a folder's.
+        let d = tmp("pkgw");
+        let pkg = d.join("Game.pkg");
+        let inner = ps5pkg::testpkg::write(&pkg).unwrap();
+        let src = Source::open(&pkg).unwrap();
+        let out = d.join("Game.zar");
+        let w = write_source(&src, &out, 3, 2, &|_, _| true).unwrap();
+        assert_eq!(w.files, src.files_under("").len() as u64);
+        let (stored, computed) = check_hash(&out).unwrap();
+        assert_eq!(stored, computed);
+        let z = Source::open(&out).unwrap();
+        assert!(z.is_archive() && !z.is_pkg() && z.kind() == ".zar archive");
+        for f in src.files_under("") {
+            assert_eq!(z.read(&f).unwrap(), src.read(&f).unwrap(), "{f}");
+        }
+        assert_eq!(&z.read("eboot.bin").unwrap(), &inner[0].1);
+        // Stopped: nothing left.
+        let stopped = d.join("stopped.zar");
+        assert!(write_source(&src, &stopped, 1, 1, &|_, _| false).is_err());
+        assert!(!stopped.exists() && !partial_path(&stopped).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

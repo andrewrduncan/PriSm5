@@ -12,3 +12,7 @@ hmac = "0.12"
 sha2 = "0.10"
 sha3 = "0.10"
 xts-mode = "0.5"
+
+[features]
+# The synthetic test package (`testpkg`) for other crates' tests; never for a program.
+testpkg = []
