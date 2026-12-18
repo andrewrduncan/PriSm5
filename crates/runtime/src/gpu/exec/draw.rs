@@ -621,6 +621,16 @@ fn ctx_reg(cp: &Cp, a: u32) -> u32 {
     cp.reg(Space::Ctx, (a - 0x28000) / 4)
 }
 
+/// The vertex index offset of a draw whose packet carries none (DRAW_INDEX_AUTO,
+/// DRAW_INDEX_2, ...): the first vertex, or the offset added to each index.
+/// RDNA keeps it in GE_INDX_OFFSET (uconfig 0x30928); GCN's VGT_INDX_OFFSET
+/// (context 0x28408) is read as well, one of them being 0. (Checked: GTA VI's
+/// post chain draws its full-screen triangle, a 3-vertex strip, from GE_INDX_OFFSET's 3:
+/// from 0 its corners made half a quad, the upper-left half of every 3D frame black.)
+fn indx_offset(cp: &Cp) -> i32 {
+    cp.reg(Space::Uc, 0x24A).wrapping_add(ctx_reg(cp, 0x28408)) as i32
+}
+
 fn f32r(v: u32) -> f32 {
     f32::from_bits(v)
 }
@@ -2480,7 +2490,7 @@ impl Exec {
             self.scale_ui_layer(cp);
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
-        set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, args.count as u64)) } else { None });
+        set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| indx_offset(cp)).max(0) as u64, args.count as u64)) } else { None });
         let r = self.draw_inner(cp, &args, false);
         set_snap_verts(None);
         self.ui_sub = None;
@@ -4473,7 +4483,7 @@ impl Exec {
             if dyn_before.is_some_and(|b| b != dc.sig()) {
                 delta_mismatch(4, vs.addr, ps_addr);
             }
-            let base_vertex = a.base_vertex.unwrap_or(reg(0x28408) as i32);
+            let base_vertex = a.base_vertex.unwrap_or(indx_offset(cp));
             lap.mark(15);
             // DS_PROFILE_GPU: timestamps around the draw, keyed by its shader.
             let qp = self.slots[self.cur].queries;
@@ -4646,7 +4656,7 @@ impl Exec {
         // Real upscaling's stage B: the title's composite drawn again at the upscaler's size.
         let redone = match self.up_plan.take().filter(|_| ps_addr == super::super::upcomp::SCENE_COMPOSITE_PS) {
             Some(plan) => {
-                let bv = a.base_vertex.unwrap_or(reg(0x28408) as i32);
+                let bv = a.base_vertex.unwrap_or(indx_offset(cp));
                 self.composite_up(plan, &mut bounds, layout, set_layout, push, &colors, &depth, a, bv, ps.as_ref(), vp, (x0, y0, x1, y1))
             }
             None => false,
@@ -4654,7 +4664,7 @@ impl Exec {
         // Frame generation's frame without the HUD: the output pass drawn again with an empty
         // interface layer, and the layer's alpha (`upscale::framegen`).
         let redone = redone || (ps_addr == super::super::uiscale::COMPOSITE_PS && super::super::upscale::framegen::active() && {
-            let bv = a.base_vertex.unwrap_or(reg(0x28408) as i32);
+            let bv = a.base_vertex.unwrap_or(indx_offset(cp));
             self.output_hudless(&mut bounds, layout, set_layout, push, &colors, &depth, a, bv, ps.as_ref(), vp, (x0, y0, x1, y1))
         });
         // Another draw like it can be recorded on the state this one left
@@ -5220,7 +5230,7 @@ impl Exec {
         }
         mark(2);
         // Indices, placed as the full path places them: in the run's buffer.
-        let base_vertex = a.base_vertex.unwrap_or(ctx_reg(cp, 0x28408) as i32);
+        let base_vertex = a.base_vertex.unwrap_or(indx_offset(cp));
         let first = match a.index {
             Some((addr, size)) => {
                 let bytes = a.count as u64 * size as u64;
