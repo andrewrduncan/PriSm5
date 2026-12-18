@@ -2102,7 +2102,8 @@ pub fn mem_owners_line() -> String {
     let chunks = {
         let (c, w, b) = hostmem::dmabuf::chunk_census();
         let st: Vec<u64> = hostmem::dmabuf::CHUNK_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}", b >> 20, st[0], st[1], st[2], st[3])
+        let sp: Vec<u64> = hostmem::dmabuf::SPARSE_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[2], st[3], sp[0], sp[1], sp[3], sp[2])
     };
     #[cfg(not(target_os = "linux"))]
     let chunks = String::new();

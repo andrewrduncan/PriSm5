@@ -345,9 +345,14 @@ pub fn memory_barrier(m: MemoryBarrier) -> vk::MemoryBarrier<'static> {
 pub fn free_buffer(buffer: vk::Buffer, memory: vk::DeviceMemory) {
     use crate::gpu::vk::FreeTracked;
     let c = crate::gpu::vk::ctx();
+    // (A sparse import window holds more chunks than its memory names: given back after the buffer.)
+    let extra = crate::gpu::vk::hostmem::release_sparse(buffer);
     unsafe {
         c.device.destroy_buffer(buffer, None);
         c.device.free_tracked(memory, None);
+        for m in extra {
+            c.device.free_tracked(m, None);
+        }
     }
 }
 
