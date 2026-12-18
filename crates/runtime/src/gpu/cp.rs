@@ -415,6 +415,9 @@ pub struct Cp {
     /// (`take_rewind`: buffer, address).
     pub cur_buf: usize,
     rewind: Option<(usize, u64)>,
+    /// The submission's command buffer being run as the title gave it (start, end): a place
+    /// to go back to in a later buffer must lie in it (`back_in_top`).
+    top: (u64, u64),
 }
 
 /// The recording cost of a parallel run's commands as its workers measured
@@ -2794,6 +2797,7 @@ impl Cp {
             rewind_sub: None,
             more_follows: None,
             next_in_submission: false,
+            top: (0, 0),
             ahead: std::collections::VecDeque::new(),
             cur_ahead: std::cell::RefCell::new([None, None]),
             scan_regs: std::cell::RefCell::new((Vec::new(), Vec::new())),
@@ -2852,9 +2856,21 @@ impl Cp {
     /// queued. (Past a run into the next submission too, `tune past_subs`,
     /// lost 2.8% in the old front end, FINDINGS.md 2026-10-23: longer
     /// stretches held work back from the GPU; removed on 2026-11-01.)
+    ///
+    /// Only when the place to go back to lies in the buffer as the title gave it: one in a
+    /// buffer it called or chained to cannot be returned to from a later buffer (the call's
+    /// way back is gone), and the buffer ran again from its start, its commands twice (SAROS:
+    /// "rewind outside its command buffer", then the GPU stalled).
     fn past_goes_on(&self) -> bool {
         let more = || self.more_follows.as_ref().is_some_and(|f| f());
-        self.depth == 1 && (self.past.as_ref().is_some_and(|p| p.across && (self.next_in_submission || (super::tune::past_subs() && more()))) || (self.past_wait.is_some() && (self.next_in_submission || more())))
+        self.depth == 1
+            && (self.past.as_ref().is_some_and(|p| p.across && (self.next_in_submission || (super::tune::past_subs() && more())))
+                || (self.past_wait.as_ref().is_some_and(|w| self.back_in_top(w.at)) && (self.next_in_submission || more())))
+    }
+
+    /// Whether `a` lies in the submission's command buffer being run (`top`), its end included.
+    fn back_in_top(&self, a: u64) -> bool {
+        a >= self.top.0 && a <= self.top.1
     }
 
     /// Whether what this command processor records now may be recorded
@@ -5100,7 +5116,7 @@ impl Cp {
         let end_unknown = std::mem::take(&mut pr.end_unknown);
         let end = pr.end;
         self.set_chunk_state(&end_state);
-        let across = self.depth == 1;
+        let across = self.depth == 1 && pr.starts.iter().chain([&pr.end]).all(|&a| self.back_in_top(a));
         self.past = Some(Box::new(Past { pr, end_state, end_unknown, across, stack: self.ctx_stack.clone(), markers: self.markers.clone(), pred: self.pred.clone(), fence_pending: self.fence_pending, began: Instant::now() }));
         self.held = Some(Box::new(HeldCp { stop: None, commands: 0 }));
         if let Some(e) = self.exec.as_mut() {
@@ -6690,6 +6706,9 @@ impl Cp {
         self.depth += 1;
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
+        if self.depth == 1 {
+            self.top = (addr, end);
+        }
         if self.shape() {
             crate::info!("cb shape: enter {addr:#x} ({size} dwords), depth {}, next in submission {}{}", self.depth, self.next_in_submission, self.held_tag());
         }
