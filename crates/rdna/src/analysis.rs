@@ -664,8 +664,12 @@ struct State {
     /// VGPRs holding a known value plus something else: the first of a dispatch's jobs, plus which
     /// of them a lane works on. (The masks: as in `records`.)
     starts: Vec<(u16, Prov, Vec<u32>)>,
-    /// The inline constants (as operands) that the program puts in VGPRs, `tested_default`.
-    defaults: std::sync::Arc<HashSet<(u16, u16)>>,
+    /// VGPRs that the program puts inline constants in (the same for all states), and those of
+    /// them written so far.
+    defaulted: std::sync::Arc<Vec<u16>>,
+    written: Vec<u16>,
+    /// What those hold: one constant or, over it, one noted word, `tested_default`.
+    defaults: Vec<Defaulted>,
     /// EXEC, and the SGPR pairs known to hold a part of it or a saved copy, for a run that follows.
     exec: Lanes,
     masks: Vec<(u16, Lanes)>,
@@ -834,10 +838,71 @@ fn held<'a>(list: &'a [(u16, Prov, Vec<u32>)], v: u16, exec: &Lanes) -> Option<&
     list.iter().find(|x| x.0 == v && x.2.iter().any(|m| exec.within.contains(m))).map(|x| &x.1)
 }
 
-/// The VGPR that a compare finds different from a constant the program itself gives it elsewhere:
-/// where a word was put in some lanes over such a default, the lanes that pass are those with the
-/// word. (GTA VI's vertex programs look for their instance so: the index -1, then the one found
-/// in its lanes, then only the lanes whose index is not -1.)
+/// A VGPR that in the lanes of the mask `lanes` holds an inline constant (as an operand), or the
+/// word since noted for it in `State::records` or `starts`.
+#[derive(Clone, PartialEq, Debug)]
+struct Defaulted {
+    vgpr: u16,
+    /// (`UNWRITTEN`: none, the other lanes were never written.)
+    constant: u16,
+    lanes: u32,
+    word: bool,
+}
+
+const UNWRITTEN: u16 = u16::MAX;
+
+/// The constant an instruction puts in its VGPR.
+fn constant_move(ins: &Inst) -> Option<u16> {
+    let plain = ins.enc == Enc::Vop1 && ins.ext == crate::Ext::None && ins.base_name() == Some("v_mov_b32");
+    plain.then(|| ins.src(0)).filter(|k| (128..=208).contains(k))
+}
+
+/// Keeps `State::defaults` after `step_records`. `old`: what was noted for the VGPRs the
+/// instruction writes.
+fn step_defaults(st: &mut State, ins: &Inst, old: &[(u16, Prov)]) {
+    let wrote: Vec<u16> = st.defaulted.iter().copied().filter(|&v| writes_vgpr(ins, v)).collect();
+    for v in wrote {
+        let first = !st.written.contains(&v);
+        if first {
+            st.written.push(v);
+            st.written.sort_unstable();
+        }
+        let at = st.defaults.iter().position(|d| d.vgpr == v);
+        if let Some(k) = constant_move(ins) {
+            // (Again in fewer lanes: still that or the word.)
+            let same = |d: &Defaulted| (d.constant == k || d.constant == UNWRITTEN) && st.exec.within.contains(&d.lanes);
+            if let Some(i) = at.filter(|&i| same(&st.defaults[i])) {
+                st.defaults[i].constant = k;
+                st.defaults[i].word &= st.exec.is != Some(st.defaults[i].lanes);
+            } else {
+                let lanes = st.lanes(ins);
+                st.defaults.retain(|d| d.vgpr != v);
+                st.defaults.push(Defaulted { vgpr: v, constant: k, lanes, word: false });
+                st.defaults.sort_unstable_by_key(|d| d.vgpr);
+            }
+            continue;
+        }
+        let now = st.records.iter().chain(&st.starts).find(|x| x.0 == v).map(|x| &x.1);
+        let Some(i) = at else {
+            if first && now.is_some() {
+                st.defaults.push(Defaulted { vgpr: v, constant: UNWRITTEN, lanes: Lanes::ALL, word: true });
+                st.defaults.sort_unstable_by_key(|d| d.vgpr);
+            }
+            continue;
+        };
+        match now {
+            Some(p) if !st.defaults[i].word || old.iter().any(|o| o.0 == v && o.1 == *p) => st.defaults[i].word = true,
+            _ => {
+                st.defaults.remove(i);
+            }
+        }
+    }
+}
+
+/// The VGPR that a compare finds different from the constant it holds in the lanes without the
+/// word noted for it: those that pass are lanes with the word. (GTA VI's vertex programs look for
+/// their instance so: the index -1, then the one found in its lanes, then only the lanes whose
+/// index is not -1.)
 fn tested_default(st: &State, ins: &Inst) -> Option<u16> {
     let name = ins.base_name().unwrap_or("");
     let cmp = name.strip_prefix("v_cmpx_").or(name.strip_prefix("v_cmp_"))?;
@@ -847,7 +912,7 @@ fn tested_default(st: &State, ins: &Inst) -> Option<u16> {
     let (a, b) = (ins.src(0), ins.src(1));
     let (k, v) = if a < crate::OP_VGPR0 { (a, b) } else { (b, a) };
     let v = v.checked_sub(crate::OP_VGPR0)?;
-    st.defaults.contains(&(v, k)).then_some(v)
+    st.defaults.iter().any(|d| d.vgpr == v && (d.constant == k || d.constant == UNWRITTEN) && st.exec.within.contains(&d.lanes)).then_some(v)
 }
 
 impl State {
@@ -915,6 +980,26 @@ impl State {
             None => false,
         });
         changed |= self.masks.len() != masks;
+        // (A VGPR that one path has not written holds nothing there.)
+        let defaults = self.defaults.clone();
+        self.defaults.retain_mut(|d| match o.defaults.iter().find(|x| x.vgpr == d.vgpr) {
+            Some(x) => {
+                let word = d.word | x.word;
+                if d.constant == UNWRITTEN {
+                    *d = x.clone();
+                }
+                d.word = word;
+                x.constant == UNWRITTEN || d.constant == x.constant && d.lanes == x.lanes
+            }
+            None => !o.written.contains(&d.vgpr),
+        });
+        self.defaults.extend(o.defaults.iter().filter(|d| !self.written.contains(&d.vgpr)).cloned());
+        self.defaults.sort_unstable_by_key(|d| d.vgpr);
+        changed |= self.defaults != defaults;
+        let written = self.written.len();
+        self.written.extend(o.written.iter().filter(|v| !self.written.contains(v)).copied().collect::<Vec<_>>());
+        self.written.sort_unstable();
+        changed |= self.written.len() != written;
         changed |= merge_lanes(&mut self.records, &o.records);
         changed |= merge_lanes(&mut self.starts, &o.starts);
         let saved = self.saved.len();
@@ -948,6 +1033,7 @@ impl State {
     fn rename(&mut self, name: u32) {
         self.exec.forget(name);
         self.masks.iter_mut().for_each(|m| m.1.forget(name));
+        self.defaults.retain(|d| d.lanes & !Lanes::QUADS != name);
         for x in [&mut self.records, &mut self.starts] {
             x.retain_mut(|x| {
                 x.2.retain(|m| m & !Lanes::QUADS != name);
@@ -1387,9 +1473,13 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool, follow: bool) -> Plan {
-    let constant = |i: &Inst| i.enc == Enc::Vop1 && i.ext == crate::Ext::None && i.base_name() == Some("v_mov_b32") && (128..=208).contains(&i.src(0));
-    let defaults = if follow { code.iter().filter(|i| constant(i)).map(|i| (i.vdst(), i.src(0))).collect() } else { HashSet::new() };
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaults: std::sync::Arc::new(defaults), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new() };
+    let mut defaulted: Vec<u16> = if follow { code.iter().filter(|i| constant_move(i).is_some()).map(|i| i.vdst()).collect() } else { Vec::new() };
+    defaulted.sort_unstable();
+    defaulted.dedup();
+    // (The first may hold inputs: those that the program reads before it writes them.)
+    let input = |v: u16| code.iter().find_map(|i| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { writes_vgpr(i, v).then_some(false) }) == Some(true);
+    let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new() };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -1673,7 +1763,14 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     let multiple = result_multiple(st, ins);
     let sum = if st.follow { result_sum(st, ins) } else { None };
     let shared = if st.thorough { step_same(st, ins) } else { None };
-    let record = if st.follow { step_records(st, ins) } else { None };
+    let record = if st.follow {
+        let old: Vec<(u16, Prov)> = st.records.iter().chain(&st.starts).filter(|x| st.defaults.iter().any(|d| d.vgpr == x.0) && writes_vgpr(ins, x.0)).map(|x| (x.0, x.1.clone())).collect();
+        let record = step_records(st, ins);
+        step_defaults(st, ins, &old);
+        record
+    } else {
+        None
+    };
     let (exec, mask) = if st.follow {
         // (EXEC about to be saved has a name by then: words noted under it later outlast its
         // return.)
@@ -2778,14 +2875,16 @@ mod tests {
     fn lanes_tested_for_a_default_have_the_word() {
         // v_mov_b32 v9, -1; buffer_load_dword v8, v14, s[0:3], 0 offset:8 idxen; s_and_saveexec_b64 s[30:31], vcc;
         // v_mov_b32 v9, v8; s_mov_b64 exec, s[30:31]; v_cmp_ne_u32 vcc, K, v9; s_and_b64 exec, exec, vcc; then as above.
-        for (k, known) in [(193, true), (128, false)] {
+        for (k, other, known) in [(193, false, true), (128, false, false), (193, true, false)] {
             let cmp = 0x7c00_0000 | (op_of(crate::tables::VOPC, "v_cmp_lg_u32") << 17) | 9 << 9 | k;
+            // (With another value in some lanes first, v_mov_b32 v9, v20: the test may pass those.)
+            let first = if other { 0x7e12_0314 } else { 0xbf80_0000 };
             let words = [
-                0x7e12_02c1, 0xe030_2008, 0x8000_080e, sop1("s_and_saveexec_b64", 30, 106), 0x7e12_0308, sop1("s_mov_b64", 126, 30), cmp, 0x87fe_6a7e, 0x7e18_0509, 0x8f0c_850c, 0xf42c_0502,
+                0x7e12_02c1, 0xe030_2008, 0x8000_080e, sop1("s_and_saveexec_b64", 30, 106), first, 0x7e12_0308, sop1("s_mov_b64", 126, 30), cmp, 0x87fe_6a7e, 0x7e18_0509, 0x8f0c_850c, 0xf42c_0502,
                 0x1800_0000, 0xf000_0708, 0x0005_1e26, 0xbf81_0000,
             ];
             let code = crate::decode_program(&words).unwrap();
-            assert_eq!(code[6].name(), Some("s_and_b64"));
+            assert_eq!(code[7].name(), Some("s_and_b64"));
             let plan = analyze(&code, 8, 0);
             assert!(plan.errors.is_empty(), "{:?}", plan.errors);
             assert_eq!(!plan.table_picks.is_empty(), known);
