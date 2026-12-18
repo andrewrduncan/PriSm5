@@ -501,7 +501,12 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
         tr.warn(format!("{:#x}: min-lod clamp ignored", ins.pc));
     }
     let m = if mask == ImageOperands::NONE { None } else { Some(mask) };
-    let res = if let (true, Some(zc)) = (manual_cmp, zcmp) {
+    let res = if gather && matches!(rdim, ImageDim::D3 | ImageDim::D3OrD2) {
+        // (SPIR-V gathers from 2D and cube images only; GTA VI's cs 4ee0a5ddfd2fdbe2 gathers 2D
+        // where some dispatches bind a 3D texture. The module was refused, and RADV crashed.)
+        tr.warn(format!("{:#x}: gather on a 3D image reads 0", ins.pc));
+        tr.b.constant_null(res_ty)
+    } else if let (true, Some(zc)) = (manual_cmp, zcmp) {
         let zf = tr.to_f(zc)?;
         // A gather's offset operand (samples had theirs folded into coord).
         let goff = if gather && mask.contains(ImageOperands::OFFSET) { operands.last().cloned() } else { None };

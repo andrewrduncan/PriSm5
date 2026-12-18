@@ -4593,6 +4593,22 @@ fn dim_fits(inst: u32, dim: ImageDim) -> bool {
     }
 }
 
+/// The first image bound as a kind its instructions cannot address sensibly (resource, DIM field,
+/// kind): 2D instructions on a cube, 3D or 1D image, or 3D ones on anything but 3D and 2D.
+fn odd_image(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSpec]) -> Option<(usize, u32, ImageDim)> {
+    insts.iter().filter(|i| i.enc == rdna::Enc::Mimg).find_map(|i| {
+        let &(r, _) = plan.inst_res.get(&i.pc)?;
+        let Some(ResSpec::Image { dim, .. }) = resources.get(r) else { return None };
+        let inst = i.mimg_dim();
+        let odd = match inst {
+            1 | 5 => matches!(dim, ImageDim::D3 | ImageDim::D1 | ImageDim::D1Array) || inst == 1 && matches!(dim, ImageDim::Cube | ImageDim::CubeArray),
+            2 => !matches!(dim, ImageDim::D3 | ImageDim::D2 | ImageDim::D3OrD2),
+            _ => false,
+        };
+        odd.then_some((r, inst, *dim))
+    })
+}
+
 #[test]
 fn learned_images_fit_their_instructions() {
     assert!(dim_fits(3, ImageDim::Cube) && dim_fits(5, ImageDim::Cube), "a cube, and its faces as an array");
@@ -4949,6 +4965,10 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     }
     for w in &out.warnings {
         crate::warn!("{:?} shader {addr:#x}: {w}", spec.stage);
+    }
+    if let Some((r, inst, dim)) = odd_image(insts, plan, &key_spec.resources) {
+        // (A binding the program cannot mean: often a descriptor table read after its reuse.)
+        crate::warn!("{:?} shader {addr:#x} (flip {}): resource {r} is bound as {dim:?}, its instructions address DIM {inst}: {:?}", spec.stage, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), key_spec.resources);
     }
     pc_census(addr, spec.stage, &insts);
     let t = Arc::new(translated(insts, out, plan, plan_key, spec_hash, key_spec));

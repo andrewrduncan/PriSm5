@@ -8405,6 +8405,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// Gathers on a 3D image, which SPIR-V has not, give 0 and a valid module.
+    #[test]
+    fn gather_on_a_3d_image_is_valid() {
+        use crate::tables::*;
+        for name in ["image_gather4_lz", "image_gather4_c_lz", "image_gather4_l"] {
+            let g = MIMG.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap().0 as u32;
+            let words = [(0x3C << 26) | (g << 18) | (1 << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 12, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 12;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D3, class: NumClass::Float, depth: false, order: 0 },
+                _ => ResSpec::Sampler,
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.iter().any(|w| w.contains("gather on a 3D image")), "{name}: {:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+        }
+    }
+
     /// Stores to cubes and cube arrays take three coordinates (x, y, face) by 2D, cube and
     /// 2D-array instructions alike; 2D ones write the first face.
     #[test]
