@@ -4692,7 +4692,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                     return Err(format!("image table {i} is written (storage tables without a list of entries, or with atomics, unsupported)"));
                 }
                 // (Its entries are storage images of one level each.)
-                let other = |x: &&Inst| x.enc == Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i) && !matches!(x.base_name(), Some("image_store" | "image_load"));
+                let other = |x: &&Inst| x.enc == Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i) && !matches!(x.base_name(), Some("image_store" | "image_load" | "image_get_resinfo"));
                 if let Some(x) = code.iter().find(other).filter(|_| storage) {
                     return Err(format!("image table {i} is written, and {:#x}: {} cannot use a storage table", x.pc, x.name().unwrap_or("?")));
                 }
