@@ -15,6 +15,8 @@ PriSm5 OS lists every `.zar` archive and game folder in the games folder (one le
 
 The first time you start a game, PriSm5 OS asks whether you own it and whether the copy was made from it, as the setup app does. It asks once per game. You can change the answer in the game's options.
 
+One PriSm5 OS runs at a time: starting it again (a second shortcut, a second click) brings the one already open to the front, unless a game is being played over it.
+
 ## Controls
 
 | | Controller | Keyboard |

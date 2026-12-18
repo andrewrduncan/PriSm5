@@ -9,6 +9,8 @@
 //! - `--shot <file.png>` writes the screen once the games are read, then closes (layout checks);
 //!   `--shot-after <seconds>`, `--select <n>` (the game chosen), `--screen <home|options|confirm|
 //!   settings|playing>`.
+//!
+//! One runs at a time (`single`): a second start brings the running one to the front and ends.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -17,6 +19,7 @@ mod config;
 mod launch;
 mod library;
 mod pad;
+mod single;
 
 use std::path::PathBuf;
 
@@ -81,8 +84,30 @@ fn main() -> std::process::ExitCode {
         (true, None) => vp.with_inner_size([1280.0, 720.0]),
         (false, None) => vp.with_fullscreen(true),
     };
+    // One PriSm5 OS at a time (screen checks, `--shot`, run beside it).
+    let port_file = single::port_file(&dsconfig::paths::Paths::current().cache);
+    let listener = if shot.is_some() {
+        None
+    } else {
+        match single::claim(&port_file) {
+            Ok(single::Claim::Running) => {
+                println!("PriSm5 OS is already running: it was brought to the front.");
+                return std::process::ExitCode::SUCCESS;
+            }
+            Ok(single::Claim::First(l)) => Some(l),
+            Err(e) => {
+                eprintln!("PriSm5 OS: {e}; a second start will not find this one.");
+                None
+            }
+        }
+    };
+    let port = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
-    match eframe::run_native(TITLE, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, games, shot))))) {
+    let result = eframe::run_native(TITLE, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, games, shot, listener)))));
+    if let Some(p) = port {
+        single::release(&port_file, p);
+    }
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("PriSm5 OS could not open its window: {e}");

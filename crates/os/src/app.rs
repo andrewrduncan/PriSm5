@@ -81,10 +81,12 @@ pub struct App {
     toast: Option<(String, Instant)>,
     shot: Option<Shot>,
     started: Instant,
+    /// A later start asked this one to come to the front (`single`).
+    front: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, games_override: Option<PathBuf>, shot: Option<Shot>) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, games_override: Option<PathBuf>, shot: Option<Shot>, single: Option<std::net::TcpListener>) -> App {
         let ctx = cc.egui_ctx.clone();
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::BLACK;
@@ -96,7 +98,11 @@ impl App {
         }
         let c2 = ctx.clone();
         let pad = pad::start(move || c2.request_repaint());
-        let mut app = App { paths, cfg, games: Vec::new(), scan: None, sel: 0, screen: Screen::Home, row: 0, fade_from: None, fade_since: Instant::now(), pad, running: None, toast: None, shot, started: Instant::now() };
+        let mut app = App { paths, cfg, games: Vec::new(), scan: None, sel: 0, screen: Screen::Home, row: 0, fade_from: None, fade_since: Instant::now(), pad, running: None, toast: None, shot, started: Instant::now(), front: Default::default() };
+        if let Some(l) = single {
+            let c3 = ctx.clone();
+            crate::single::listen(l, app.front.clone(), move || c3.request_repaint());
+        }
         app.rescan(&ctx);
         if app.cfg.games.is_none() {
             app.screen = Screen::Settings;
@@ -408,6 +414,12 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll_scan(&ctx);
         self.poll_running(&ctx);
+        // (A later start: this window to the front, unless a game is being played over it.)
+        if self.front.swap(false, std::sync::atomic::Ordering::SeqCst) && self.screen != Screen::Playing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         let mut actions: Vec<Action> = self.pad.rx.try_iter().collect();
         actions.extend(self.keyboard(&ctx));
         for a in actions {
