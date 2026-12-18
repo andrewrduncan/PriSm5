@@ -29,6 +29,8 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry) -> Result<Child, String> {
     if cfg.fullscreen {
         cmd.env("DS_FULLSCREEN", "1");
     }
+    // (The game's panel then offers Quit to PriSm5 OS: `panel::launched_by_os`.)
+    cmd.env("PRISM5_LAUNCHED_BY", "prism5-os");
     if let Some(home) = cfg.saves_for(e.stem()) {
         std::fs::create_dir_all(&home).map_err(|err| format!("{}: {err}", home.display()))?;
         cmd.env("DSPORT_HOME", home);

@@ -65,7 +65,7 @@ struct Target {
 fn target(format: Format, w: u32, h: u32) -> Target {
     let ds = format.is_depth() || format == Format::S8_UINT;
     let usage = if ds { ImageUsage::DEPTH_TARGET } else { ImageUsage::COLOR_TARGET } | ImageUsage::TRANSFER_SRC | ImageUsage::SAMPLED;
-    let d = ImageDesc { format, dim: ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false };
+    let d = ImageDesc { format, dim: ImageDim::D2, width: w, height: h, depth_or_layers: 1, levels: 1, usage, cube: false, mutable_format: false, block_views: false };
     let (image, _, _) = M::create_image(&d, false).unwrap();
     let aspects = if ds { format.aspects() } else { Aspects::COLOR };
     let vd = ViewDesc {

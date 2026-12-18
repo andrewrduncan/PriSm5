@@ -188,7 +188,7 @@ fn import_alignment_is_the_process_page() {
 }
 
 fn img(format: Format, dim: ImageDim, w: u32, h: u32, n: u32, levels: u32, usage: ImageUsage, cube: bool, mutable_format: bool) -> ImageDesc {
-    ImageDesc { format, dim, width: w, height: h, depth_or_layers: n, levels, usage, cube, mutable_format }
+    ImageDesc { format, dim, width: w, height: h, depth_or_layers: n, levels, usage, cube, mutable_format, block_views: false }
 }
 
 fn view(format: Format, dim: ViewDim, aspects: Aspects, levels: (u32, u32), layers: (u32, u32), usage: ViewUsage, swizzle: [Swizzle; 4]) -> ViewDesc {

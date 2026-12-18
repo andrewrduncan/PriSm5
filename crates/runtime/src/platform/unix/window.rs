@@ -272,7 +272,7 @@ impl State {
                     // menu's Settings… item does not take it first); every key while it is open.
                     if cfg!(target_os = "macos") && cmd && !ctrl && !alt && k == K::Comma {
                         if !repeat {
-                            crate::panel::toggle("Cmd+,");
+                            crate::panel::toggle_settings("Cmd+,");
                         }
                         continue;
                     }
@@ -375,7 +375,7 @@ impl State {
         // (The app menu's Settings… item, macOS.)
         #[cfg(target_os = "macos")]
         if app_menu::REQUESTED.swap(false, Ordering::Relaxed) {
-            crate::panel::toggle("app menu Settings…");
+            crate::panel::toggle_settings("app menu Settings…");
         }
         let visible = self.cursor.visible(self.window.has_mouse_focus(), self.focused,
             self.window.fullscreen_state() != sdl3::video::FullscreenType::Off, self.cursor.last_mouse.elapsed());
