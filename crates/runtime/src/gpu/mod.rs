@@ -3131,7 +3131,7 @@ fn worker(q: &'static Queue, name: &str) {
             }
         }
         timeline::end(&format!("{name} subs"), tl_sub, || format!("sub {} run", batch.index));
-        while let Some((s, buf, addr)) = cp.take_rewind_sub() {
+        while let Some((s, buf, addr, end)) = cp.take_rewind_sub() {
             let Some(k) = kept.iter().position(|x| x.index == s) else {
                 crate::error!("gpu[{name}]: a stretch past a label wait or run was dropped but submission {s} is not kept; going on");
                 break;
@@ -3144,7 +3144,7 @@ fn worker(q: &'static Queue, name: &str) {
             }
             let again: Vec<Kept> = kept[k..].to_vec();
             for (j, x) in again.iter().enumerate() {
-                let from = if j == 0 { Some((buf, addr)) } else { None };
+                let from = if j == 0 { Some((buf, addr, end)) } else { None };
                 run_kept(&mut cp, x, from, name);
                 if cp.rewind_sub_pending() {
                     break;
@@ -3181,13 +3181,13 @@ struct Kept {
 
 /// Runs a kept submission again, from buffer `from.0` at address `from.1`
 /// (a stretch past a label wait was dropped), or whole.
-fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
+fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64, u64)>, name: &str) {
     cp.submitted_at = Some(k.at);
     cp.sub_index = k.index;
     cp.new_submission();
     let nbufs = k.bufs.len();
     let (mut i, mut at) = match from {
-        Some((b, a)) => (b, Some(a)),
+        Some((b, a, e)) => (b, Some((a, e))),
         None => (0, None),
     };
     while i < nbufs {
@@ -3195,12 +3195,11 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
         cp.next_in_submission = i + 1 < nbufs;
         cp.cur_buf = i;
         match at.take() {
-            // (Its end too: a run gone past that ended there, nothing left
-            // of the buffer to run; taken for outside, the buffer ran again
-            // from its start.)
-            Some(a) if a >= addr && a <= addr + 4 * size as u64 => cp.run(a, size - ((a - addr) / 4) as u32),
-            Some(a) => {
-                crate::error!("gpu[{name}]: rewind to {a:#x} outside its command buffer {addr:#x}");
+            // (From the place to its region's end, the buffer's or one it chained to
+            // (`Cp::region`); the end itself too: a run gone past that ended there.)
+            Some((a, e)) if a <= e => cp.run(a, ((e - a) / 4) as u32),
+            Some((a, e)) => {
+                crate::error!("gpu[{name}]: rewind to {a:#x} past its region's end {e:#x}");
                 cp.run(addr, size)
             }
             None => cp.run(addr, size),
@@ -3208,9 +3207,9 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, name: &str) {
         if cp.rewind_sub_pending() {
             return;
         }
-        if let Some((j, a)) = cp.take_rewind() {
+        if let Some((j, a, e)) = cp.take_rewind() {
             i = j;
-            at = Some(a);
+            at = Some((a, e));
             continue;
         }
         i += 1;
@@ -3226,7 +3225,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
     // (Recording past a parallel run may go back to an earlier buffer of
     // the submission: `Cp::take_rewind`.)
     let mut i = 0usize;
-    let mut from: Option<u64> = None;
+    let mut from: Option<(u64, u64)> = None;
     {
         while i < nbufs {
             let (addr, size) = batch.bufs[i];
@@ -3248,15 +3247,20 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
                 }
             }
             match from.take() {
-                Some(a) => cp.run(a, size - ((a - addr) / 4) as u32),
+                // (From the place to its region's end: `Cp::region`.)
+                Some((a, e)) if a <= e => cp.run(a, ((e - a) / 4) as u32),
+                Some((a, e)) => {
+                    crate::error!("gpu[{name}]: rewind to {a:#x} past its region's end {e:#x}");
+                    cp.run(addr, size)
+                }
                 None => cp.run(addr, size),
             }
             if cp.rewind_sub_pending() {
                 return;
             }
-            if let Some((j, a)) = cp.take_rewind() {
+            if let Some((j, a, e)) = cp.take_rewind() {
                 i = j;
-                from = Some(a);
+                from = Some((a, e));
                 continue;
             }
             if let Some(&h) = batch.hashes.get(i) {
