@@ -84,6 +84,24 @@ fn size_limit() -> Option<u64> {
     Some(mb.trim().parse::<u64>().ok()? << 20)
 }
 
+/// The kernel's limit on the pieces of one udmabuf (module parameter `list_limit`, 1024 by
+/// default); None when it cannot be read.
+fn list_limit() -> Option<usize> {
+    static L: OnceLock<Option<usize>> = OnceLock::new();
+    *L.get_or_init(|| std::fs::read_to_string("/sys/module/udmabuf/parameters/list_limit").ok()?.trim().parse().ok())
+}
+
+/// Whether a dma-buf over `ptr..ptr+size` would have more section pieces than the kernel allows
+/// in one (`list_limit`): the kernel refuses it (EINVAL). GTA 6 maps 64 KiB pages of its pools
+/// from scattered offsets: an 80-96 MiB import window was 1280-1536 pieces (2026-12-18).
+pub fn too_many_pieces(ptr: u64, size: u64) -> bool {
+    if !active() {
+        return false;
+    }
+    let Some(limit) = list_limit() else { return false };
+    crate::platform::os::section_pieces(ptr as usize, size as usize).is_some_and(|p| p.len() > limit)
+}
+
 /// Why the kernel refused a udmabuf of `size` bytes, when its size limit is the reason; said once
 /// as a warning: every use of such a range copies it, many times a frame.
 fn over_limit(size: u64) -> String {

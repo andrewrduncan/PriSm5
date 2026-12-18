@@ -90,3 +90,15 @@ pub fn default_import_cap() -> usize {
     }
     0
 }
+
+/// Whether an import of `ptr..ptr+size` would be refused for having more pieces of guest
+/// memory than the platform takes in one (Linux dma-bufs: `dmabuf::too_many_pieces`).
+pub fn too_many_pieces(ptr: u64, size: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    return dmabuf::too_many_pieces(ptr, size);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ptr, size);
+        false
+    }
+}
