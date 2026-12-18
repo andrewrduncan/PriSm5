@@ -1096,6 +1096,7 @@ fn run(addr: u64) {
         // (Keyed as a preparation keys them now.)
         let user_sgprs = ((s.rsrc2 >> 1) & 0x1F).min(16) as u16;
         if let Ok((insts, plan, _)) = super::shaders::stage_plan(addr, user_sgprs, 0) {
+            super::shaders::traces(code_hash, &insts);
             if !fits(code_hash, &insts, &plan, &s) {
                 continue;
             }

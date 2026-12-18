@@ -766,8 +766,8 @@ fn init_inner() -> Result<(), String> {
         }
         if dev_has(BVH_INTERSECT_RAY) {
             dexts.push(BVH_INTERSECT_RAY.as_ptr());
-            let on = std::env::var("DS_RT_HW").ok().as_deref() != Some("0");
-            BVH_HW.store(on, std::sync::atomic::Ordering::Relaxed);
+            let on = super::tune::rt_hw();
+            BVH_HW.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::info!("ray tests: {}", if on { "the card's own instruction (VK_MESAX_shader_bvh_intersect_ray; `DS_RT_HW=0` keeps them in arithmetic)" } else { "in arithmetic (DS_RT_HW=0; the driver offers the card's instruction)" });
         }
         let want_ckpt = std::env::var("DS_GPU_CHECKPOINTS").ok().as_deref() == Some("1");
@@ -2597,7 +2597,7 @@ pub fn wave64_compute() -> bool {
 const BVH_INTERSECT_RAY: &CStr = c"VK_MESAX_shader_bvh_intersect_ray";
 static BVH_HW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Ray-node tests run as the device's instruction (`Translation::bvh_intersect_ray`).
+/// Whether the device offers it (`Translation::bvh_intersect_ray`).
 pub fn bvh_intersect_ray() -> bool {
     BVH_HW.load(std::sync::atomic::Ordering::Relaxed)
 }

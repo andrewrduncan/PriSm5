@@ -3004,18 +3004,15 @@ const SG_WAVE_PROGRAMS: &[(u64, &str)] = &[
 /// The programs that test rays against a tree (`image_bvh*_intersect_ray`), by code hash.
 static TRACING: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
 
-/// Whether a program tests rays against a tree.
-fn traces(code_hash: u64, insts: &[rdna::Inst]) -> bool {
+/// Whether a program tests rays against a tree; noted for `apply_modes`.
+pub(crate) fn traces(code_hash: u64, insts: &[rdna::Inst]) -> bool {
     *TRACING.lock().get_or_insert_with(HashMap::default).entry(code_hash).or_insert_with(|| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
 }
 
-/// Ray tests forced into arithmetic for now (`--bvh-check` runs both ways in one process).
-pub(crate) static BVH_ARITHMETIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Whether ray tests run as the device's instruction (`Spec::bvh_hw`): the device offers it
 /// (`Translation::bvh_intersect_ray`; `DS_RT_HW=0` keeps the arithmetic).
-fn bvh_hw() -> bool {
-    crate::gpu::hal::translation().bvh_intersect_ray && !BVH_ARITHMETIC.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn bvh_hw() -> bool {
+    crate::gpu::hal::translation().bvh_intersect_ray && super::tune::rt_hw()
 }
 
 /// A compute program's translation modes as this device takes them (`plain_modes`): per lane
@@ -5782,9 +5779,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let tracing = traces(code_hash, &insts);
     spec.bvh_hw = bvh_hw() && tracing;
     if tracing {
-        // (Named once each: the profile's lines give programs by address.)
-        static NAMED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
-        if NAMED.lock().insert(addr) {
+        // (Named once each way: the profile's lines give programs by address.)
+        static NAMED: Mutex<std::collections::BTreeSet<(u64, bool)>> = Mutex::new(std::collections::BTreeSet::new());
+        if NAMED.lock().insert((addr, spec.bvh_hw)) {
             crate::info!("gpu: {:?} program {addr:#x} (code {code_hash:#x}) tests rays: {}", spec.stage, if spec.bvh_hw { "the card's instruction" } else { "in arithmetic" });
         }
     }

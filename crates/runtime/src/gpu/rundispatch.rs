@@ -321,7 +321,7 @@ pub fn bvh_check(rounds: u32) -> i32 {
     use std::sync::atomic::Ordering::Relaxed;
     let hw = crate::gpu::hal::translation().bvh_intersect_ray;
     if !hw {
-        println!("the device does not offer its ray test (or DS_RT_HW=0): only the arithmetic is checked");
+        println!("the device does not offer its ray test: only the arithmetic is checked");
     }
     let bytes = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
     let dispatch = |set: &rays::Set| -> Result<Vec<[u32; 4]>, String> {
@@ -358,9 +358,9 @@ pub fn bvh_check(rounds: u32) -> i32 {
             seed += 1;
             let want = set.interpreted();
             across += set.across_pages().count();
-            super::shaders::BVH_ARITHMETIC.store(true, Relaxed);
+            super::tune::set("rt_hw", 0);
             let a = dispatch(&set);
-            super::shaders::BVH_ARITHMETIC.store(false, Relaxed);
+            super::tune::set("rt_hw", 1);
             let b = if hw { dispatch(&set).map(Some) } else { Ok(None) };
             match (a, b) {
                 (Ok(a), Ok(b)) => {
