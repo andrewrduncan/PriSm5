@@ -1479,14 +1479,15 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         queued[b] = false;
         let mut st = entry[b].clone().unwrap();
         let noted = |p: &Plan| -> Vec<_> { code[starts[b]..end(b)].iter().filter_map(|i| Some((p.table_loads.get(&i.pc)?.clone(), p.table_offsets.get(&i.pc).cloned(), p.table_sums.get(&i.pc).cloned()))).collect() };
-        let before = noted(&scratch);
+        // (Only a run that follows reads the notes, `list_word`.)
+        let before = if follow { noted(&scratch) } else { Vec::new() };
         for ins in &code[starts[b]..end(b)] {
             step(&mut st, ins, &mut scratch, force);
         }
         // (Where the s_buffer_loads read stays noted for the blocks after this one, which may
         // calculate with a loaded word, `list_word`. They are done again if it changes.)
         scratch = Plan { table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), ..Plan::default() };
-        if visits[b] > 0 && noted(&scratch) != before {
+        if follow && visits[b] > 0 && noted(&scratch) != before {
             for x in 0..starts.len() {
                 if entry[x].is_some() && x != b && !queued[x] {
                     queued[x] = true;
@@ -1549,9 +1550,18 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     }
     // Final pass over reachable blocks with their converged entry states.
     let mut plan = Plan::default();
+    if follow {
+        // What the loads read, as it was found: a loop's body may come before the load whose word
+        // it calculates with.
+        (plan.table_loads, plan.table_offsets, plan.table_sums) = (scratch.table_loads, scratch.table_offsets, scratch.table_sums);
+    }
     for b in 0..starts.len() {
         let Some(mut st) = entry[b].clone() else { continue };
         for ins in &code[starts[b]..end(b)] {
+            if follow && plan.table_loads.remove(&ins.pc).is_some() {
+                plan.table_offsets.remove(&ins.pc);
+                plan.table_sums.remove(&ins.pc);
+            }
             step(&mut st, ins, &mut plan, force);
         }
     }
@@ -2911,6 +2921,23 @@ mod tests {
         let words = [
             0xbe90_0380, 0x8f6a_8910, 0xf420_0300, 0xd400_004c, 0xbf06_8008, 0xbf85_0001, 0xbf80_0000, 0x870e_ff0c, 0x00ff_ffff, 0xbf88_0001, 0xbf80_0000, 0x8f0d_850e, 0xf42c_0502, 0x1a00_0000,
             0xf000_0708, 0x0005_1e26, 0x8110_8110, 0xbf04_8610, 0xbf85_ffee, 0xbf81_0000,
+        ];
+        let plan = analyze(&crate::decode_program(&words).unwrap(), 9, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let table = plan.resources.iter().find_map(|r| r.table).expect("a table");
+        let pick = plan.table_picks.get(&table).expect("picked by the records");
+        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x4C, step: 512, from: Prov::Const(0), first: Prov::Const(0) }));
+    }
+
+    /// The same with the loop's body before the load in the program: the last pass over it, in
+    /// address order, knows what the load reads all the same.
+    #[test]
+    fn a_list_read_after_the_body_of_its_loop_is_followed() {
+        // s_mov_b32 s16, 0; s_branch C; B: (the body of the loop above); s_cbranch_scc0 E;
+        // C: s_lshl_b32 vcc_lo, s16, 9; s_buffer_load_dword s12, s[0:3], 0x4c + vcc_lo; s_branch B; E: s_endpgm
+        let words = [
+            0xbe90_0380, 0xbf82_000a, 0x870e_ff0c, 0x00ff_ffff, 0x8f0d_850e, 0xf42c_0502, 0x1a00_0000, 0xf000_0708, 0x0005_1e26, 0x8110_8110, 0xbf04_8610, 0xbf84_0004, 0x8f6a_8910, 0xf420_0300,
+            0xd400_004c, 0xbf82_fff2, 0xbf81_0000,
         ];
         let plan = analyze(&crate::decode_program(&words).unwrap(), 9, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
