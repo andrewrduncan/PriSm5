@@ -117,29 +117,12 @@ fn half(h: u16) -> f32 {
     }
 }
 
-/// Ranges found readable (bytes by address). Each check takes the guest memory map's lock, and a
-/// job makes about 15 of them on the title's audio thread, over the same few addresses each time.
-/// Kept until there are 4096 of them: the first check of an address waited milliseconds for that
-/// lock in GTA VI, and the title's heaps stay mapped.
-static CHECKED: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
-
+/// Whether [a, a + n) is mapped guest memory, from what `mem::readable` keeps, and drops as
+/// mappings change. (`guest_readable` takes the memory map's lock each time: a job
+/// asks about 15 times on the title's audio thread, and GTA VI setting up nine reverbs at once
+/// waited long enough for the sound to run dry: a mapping change holds it for up to 68 ms.)
 fn readable(a: u64, n: u64) -> bool {
-    if a < 0x10000 {
-        return false;
-    }
-    if CHECKED.lock().get_or_insert_with(HashMap::new).get(&a).is_some_and(|&l| l >= n) {
-        return true;
-    }
-    let ok = crate::platform::loader_hooks::guest_readable(a, n);
-    if ok {
-        let mut g = CHECKED.lock();
-        let seen = g.get_or_insert_with(HashMap::new);
-        if seen.len() >= 4096 {
-            seen.clear();
-        }
-        seen.insert(a, n);
-    }
-    ok
+    a >= 0x10000 && a.checked_add(n).is_some() && crate::mem::readable(a, n)
 }
 
 /// Samples of the block before that an output starts with (module docs).
@@ -255,7 +238,9 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
     match &st {
         Some(s) if s.block == block && s.parts == parts && s.channels == channels && s.prev.len() == inputs => {
             if reset {
-                STATS[2].fetch_add(1, Ordering::Relaxed);
+                if STATS[2].fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::info!("acm: convolver {conv:#x} set up again by the title: its history starts silent");
+                }
                 st = Some(State::new(block, parts, channels, inputs));
             }
         }
