@@ -4893,7 +4893,7 @@ fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u6
     super::hitch::note_since(super::hitch::Kind::Pipeline, t0, || format!("cs {addr:#x}"));
     let ms = t0.elapsed().as_millis();
     if ms >= 200 {
-        crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms", addr, tr.spirv_len());
+        crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words, key {key:#x}, program {:#x}) took {ms} ms", addr, tr.spirv_len(), tr.program_hash);
     }
     if let Some(first) = temporary.get() {
         let ticket = fastpipe::made();
@@ -23830,7 +23830,13 @@ impl Exec {
                         let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
                         for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
                             let view = match entries.get(k).copied().flatten() {
-                                Some(t) => match im.view(&t, false, frame) {
+                                // (A table keyed by its instructions' dimension, `shaders::table_keyed`:
+                                // 2D textures and 2D arrays in the keyed view.)
+                                Some(t) => match im.view_as(&t, false, frame, match (dim, t.ty) {
+                                    (rdna::translate::ImageDim::D2Array, 9) => Some(hal::ViewDim::D2Array),
+                                    (rdna::translate::ImageDim::D2, 13) => Some(hal::ViewDim::D2),
+                                    _ => None,
+                                }) {
                                     Ok((view, image)) => {
                                         bound.images.push(image);
                                         Some(view)

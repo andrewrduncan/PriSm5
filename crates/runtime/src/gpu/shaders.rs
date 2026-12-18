@@ -4622,6 +4622,47 @@ fn refused(plan: &Plan) -> Option<String> {
     (!on).then(|| format!("resource {i} is written through a descriptor only known when the program runs"))
 }
 
+/// An image table's key by its instructions (`dim_by_instructions`): the dimension when they
+/// address it only as 2D or only as a 2D array, and whether they only sample it (then it is
+/// declared float, and textures of integer formats read 0). GTA 6's bindless tables hold 2D
+/// textures, 2D arrays, cubes and integer textures side by side; keyed by their first usable
+/// entry, its 13-18K-instruction compute programs (600K+ SPIR-V words, 1-2 s each to compile)
+/// came in a new translation nearly every launch and the stored pipelines never served
+/// (2026-12-18). Cached per plan.
+fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (Option<ImageDim>, bool) {
+    thread_local! {
+        static KEYED: std::cell::RefCell<HashMap<(u64, usize), (Option<ImageDim>, bool)>> = std::cell::RefCell::new(HashMap::new());
+    }
+    if !dim_by_instructions() {
+        return (None, false);
+    }
+    if let Some(k) = KEYED.with(|m| m.borrow().get(&(plan_key, r)).copied()) {
+        return k;
+    }
+    let (mut d2, mut d2a, mut other, mut sampled, mut any) = (false, false, false, true, false);
+    for i in insts.iter().filter(|i| i.enc == rdna::Enc::Mimg) {
+        if plan.inst_res.get(&i.pc).is_none_or(|&(x, _)| x != r) {
+            continue;
+        }
+        any = true;
+        match i.mimg_dim() {
+            1 => d2 = true,
+            5 => d2a = true,
+            _ => other = true,
+        }
+        let n = i.name().unwrap_or("");
+        sampled &= n.starts_with("image_sample") || n.starts_with("image_gather");
+    }
+    let dim = match (d2, d2a, other) {
+        (true, false, false) => Some(ImageDim::D2),
+        (false, true, false) => Some(ImageDim::D2Array),
+        _ => None,
+    };
+    let k = (dim, any && sampled);
+    KEYED.with(|m| m.borrow_mut().insert((plan_key, r), k));
+    k
+}
+
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
 /// table that has no T# to take it from.
 fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
@@ -6001,6 +6042,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let mut entries = Vec::with_capacity(n as usize);
                 let mut first: Option<(ImageDim, u16)> = None;
                 let mut null = true;
+                // (Keyed by its instructions where they address it only as 2D or only as a 2D
+                // array, `table_keyed`: 2D textures and 2D arrays both serve, in the keyed view.)
+                let (keyed, sampled) = table_keyed(plan_key, &insts, &plan, i);
+                let want_class = sampled.then_some(rdna::translate::NumClass::Float);
                 for k in 0..n {
                     let a = match &picked {
                         // (The second T# of a load of two, `TableLayout::of`.)
@@ -6015,7 +6060,16 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         super::lodstats::note(&t.raw);
                     }
                     let dim = ImageDim::from_type(t.ty, t.depth);
-                    let usable = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
+                    let fits = match keyed {
+                        Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
+                        None => first.is_none_or(|(fd, _)| Some(fd) == dim),
+                    };
+                    let class_fits = match (want_class, first) {
+                        (Some(c), _) => num_class(t.format) == c,
+                        (None, Some((_, f))) => num_class(t.format) == num_class(f),
+                        (None, None) => true,
+                    };
+                    let usable = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some() && fits && class_fits;
                     if !usable && stop {
                         break;
                     }
@@ -6024,12 +6078,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     }
                     entries.push(usable.then_some(t));
                 }
-                let (dim, class) = match first {
-                    Some((dim, format)) => (dim, num_class(format)),
+                let (dim, class) = match (keyed, first) {
+                    (Some(k), Some((_, format))) => (k, want_class.unwrap_or(num_class(format))),
+                    (Some(k), None) => (k, want_class.unwrap_or(rdna::translate::NumClass::Float)),
+                    (None, Some((dim, format))) => (dim, num_class(format)),
                     // Nothing but null T#s, which read 0 (records without a texture, such as
                     // lights that project none): the dimension is the instructions'.
-                    None if null || picked.is_some() => (table_dim(&insts, &plan, i), rdna::translate::NumClass::Float),
-                    None => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
+                    (None, None) if null || picked.is_some() => (table_dim(&insts, &plan, i), rdna::translate::NumClass::Float),
+                    (_, None) => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
                 };
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
