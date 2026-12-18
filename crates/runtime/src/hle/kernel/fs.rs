@@ -1174,4 +1174,41 @@ mod archive_tests {
         assert_eq!(vfs_open("/app0/new", O_CREAT | O_RDWR, 0), sce(EROFS));
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn real_package_mount() {
+        // A real package mounted as /app0, as `--app <file.pkg>` mounts it, without starting the
+        // game: `PRISM5_PKG_MOUNT_TEST=<file.pkg>` (skipped without it). Its executable is read
+        // through the mount, whole and at an offset, and matches the package's own reads.
+        let Some(pkg) = std::env::var_os("PRISM5_PKG_MOUNT_TEST") else { return };
+        if std::env::var_os("PRISM5_PKG_MOUNT_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::kernel::fs::archive_tests::real_package_mount", "--nocapture"])
+                .env("PRISM5_PKG_MOUNT_CHILD", "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            return;
+        }
+        use super::*;
+        const O_RDONLY: i32 = 0;
+        crate::hle::kernel::time::init();
+        let src = Source::open(std::path::Path::new(&pkg)).unwrap();
+        assert!(src.is_pkg());
+        mount_game("/app0", &src);
+        let t = std::time::Instant::now();
+        let eboot = read_file("/app0/eboot.bin").unwrap();
+        let took = t.elapsed();
+        assert_eq!(eboot, src.read("eboot.bin").unwrap());
+        assert!(eboot.starts_with(b"\x7fELF") || dsconfig::self_file::is_self(&eboot[..4]), "{:02x?}", &eboot[..4]);
+        let fd = vfs_open("/app0/eboot.bin", O_RDONLY, 0);
+        assert!(fd >= 0);
+        let mut b = vec![0u8; 1 << 20];
+        let off = eboot.len() as u64 / 2;
+        let n = pread_fd(fd, &mut b, off).unwrap();
+        assert_eq!(&b[..n], &eboot[off as usize..off as usize + n]);
+        assert_eq!(vfs_close(fd), 0);
+        assert!(read_file("/app0/sce_sys/param.json").unwrap().starts_with(b"{"));
+        assert_eq!(vfs_open("/app0/eboot.bin", O_WRONLY, 0), sce(EROFS));
+        println!("mounted {} as /app0: eboot.bin {} bytes ({:02x?}...) read in {:.2} s", src.display(), eboot.len(), &eboot[..4], took.as_secs_f64());
+    }
 }
