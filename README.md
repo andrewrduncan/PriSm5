@@ -138,6 +138,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 ## More
 
 - [Install, update and uninstall](docs/install.md)
+- [PriSm5 OS](docs/prism5-os.md): a console-style home screen for all your games
 - [Controls](docs/controls.md)
 - [Settings and saves](docs/settings.md)
 - [System requirements](docs/requirements.md)

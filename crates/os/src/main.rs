@@ -1,0 +1,92 @@
+//! prism5-os: PriSm5 OS, a console-style home screen for PriSm5. Point it at a folder of games
+//! (`.zar` archives or game folders) and it shows them as tiles with each game's own art (from
+//! the player's copy), started with a controller. The other way to play is the setup app's
+//! standalone apps, one per game (docs/prism5-os.md).
+//!
+//! - `prism5-os` opens fullscreen; `--windowed` in a window.
+//! - `--games <folder>` looks there this time (Settings keeps the folder otherwise).
+//! - `--list [folder]` prints the games it finds, with their pictures, and exits.
+//! - `--shot <file.png>` writes the screen once the games are read, then closes (layout checks);
+//!   `--shot-after <seconds>`, `--select <n>` (the game chosen), `--screen <home|options|confirm|
+//!   settings|playing>`.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod app;
+mod config;
+mod launch;
+mod library;
+mod pad;
+
+use std::path::PathBuf;
+
+pub const TITLE: &str = "PriSm5 OS";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn usage() -> std::process::ExitCode {
+    eprintln!("usage: prism5-os [--windowed] [--games <folder>] [--list [folder]] [--shot <file.png> [--shot-after <s>] [--select <n>] [--screen <home|options|confirm|settings|playing>]] [--version]");
+    std::process::ExitCode::from(2)
+}
+
+fn main() -> std::process::ExitCode {
+    let mut args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned());
+    let (mut windowed, mut games, mut shot) = (false, None::<PathBuf>, None::<app::Shot>);
+    let mut size = None::<[f32; 2]>;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--version" => {
+                println!("prism5-os {VERSION}");
+                return std::process::ExitCode::SUCCESS;
+            }
+            "--windowed" => windowed = true,
+            "--games" => match args.next() {
+                Some(g) => games = Some(g.into()),
+                None => return usage(),
+            },
+            "--list" => {
+                let dir = args.next().map(PathBuf::from).or_else(|| config::Config::load(&dsconfig::paths::Paths::current()).games);
+                let Some(dir) = dir else {
+                    eprintln!("No games folder: give one, or choose it in Settings.");
+                    return std::process::ExitCode::FAILURE;
+                };
+                for p in library::candidates(&dir) {
+                    let e = library::read(&p);
+                    let pic = |i: &Option<setup_core::icon::Rgba>| i.as_ref().map_or("none".to_string(), |i| format!("{}x{}", i.w, i.h));
+                    println!("{} | {} | {} {} | icon {} | background {}{}", e.file, e.title, e.id, e.version, pic(&e.icon), pic(&e.background), e.problem.map(|p| format!(" | {p}")).unwrap_or_default());
+                }
+                return std::process::ExitCode::SUCCESS;
+            }
+            "--shot" => match args.next() {
+                Some(f) => shot = Some(app::Shot { file: f.into(), after: std::time::Duration::ZERO, select: 0, screen: app::Screen::Home }),
+                None => return usage(),
+            },
+            "--shot-after" | "--select" | "--screen" | "--size" => {
+                let (Some(v), Some(s)) = (args.next(), shot.as_mut()) else { return usage() };
+                match a.as_str() {
+                    "--shot-after" => s.after = std::time::Duration::from_secs_f64(v.parse().unwrap_or(0.0)),
+                    "--select" => s.select = v.parse().unwrap_or(0),
+                    "--size" => size = v.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])),
+                    _ => match app::Screen::from_name(&v) {
+                        Some(x) => s.screen = x,
+                        None => return usage(),
+                    },
+                }
+            }
+            _ => return usage(),
+        }
+    }
+    let mut vp = eframe::egui::ViewportBuilder::default().with_title(TITLE).with_app_id("prism5-os").with_min_inner_size([640.0, 360.0]);
+    vp = match (windowed || shot.is_some(), size) {
+        (_, Some(s)) => vp.with_inner_size(s),
+        (true, None) => vp.with_inner_size([1280.0, 720.0]),
+        (false, None) => vp.with_fullscreen(true),
+    };
+    let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    match eframe::run_native(TITLE, options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, games, shot))))) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("PriSm5 OS could not open its window: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

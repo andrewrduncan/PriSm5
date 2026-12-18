@@ -1,0 +1,60 @@
+//! A game's start from PriSm5 OS: PriSm5 with `--app <archive or folder>`, the games folder
+//! read-only, fullscreen when chosen, its own saves folder when there is one (PriSm5's portable
+//! layout, `DSPORT_HOME`), and its output kept in `<cache>/os-logs/<game>.log`.
+
+use crate::config::Config;
+use crate::library::Entry;
+use dsconfig::paths::Paths;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+
+/// The log of the game's last start from here.
+pub fn log_file(paths: &Paths, e: &Entry) -> PathBuf {
+    paths.cache.join("os-logs").join(format!("{}.log", e.stem()))
+}
+
+pub fn start(cfg: &Config, paths: &Paths, e: &Entry) -> Result<Child, String> {
+    if cfg!(windows) {
+        return Err("PriSm5 OS starts games on Linux and macOS for now. On Windows, use the launcher.".into());
+    }
+    let program = cfg.program_for(paths);
+    if !program.is_file() {
+        return Err(format!("PriSm5 was not found at {}. Choose it in Settings.", program.display()));
+    }
+    let mut cmd = Command::new(&program);
+    cmd.arg("--app").arg(&e.path);
+    if let Some(dir) = e.path.parent() {
+        cmd.env("DS_READONLY_ROOTS", dir).current_dir(program.parent().unwrap_or(dir));
+    }
+    if cfg.fullscreen {
+        cmd.env("DS_FULLSCREEN", "1");
+    }
+    if let Some(home) = cfg.saves_for(e.stem()) {
+        std::fs::create_dir_all(&home).map_err(|err| format!("{}: {err}", home.display()))?;
+        cmd.env("DSPORT_HOME", home);
+    }
+    if cfg!(target_os = "macos") {
+        cmd.env("ROSETTA_ADVERTISE_AVX", "1");
+    }
+    // (Steam's overlay library, when Steam started this app, is kept out of the game's Vulkan.)
+    if let Some(pre) = std::env::var_os("LD_PRELOAD") {
+        let kept: Vec<String> = pre.to_string_lossy().split([':', ' ']).filter(|l| !l.is_empty() && !l.contains("gameoverlayrenderer")).map(String::from).collect();
+        if kept.is_empty() { cmd.env_remove("LD_PRELOAD") } else { cmd.env("LD_PRELOAD", kept.join(":")) };
+    }
+    let log = log_file(paths, e);
+    if let Some(d) = log.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    match std::fs::File::create(&log) {
+        Ok(f) => {
+            let f2 = f.try_clone().map_err(|err| err.to_string())?;
+            cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+        }
+        Err(_) => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    cmd.stdin(Stdio::null());
+    setup_core::launch::raise_open_files();
+    cmd.spawn().map_err(|err| format!("Could not start {}: {err}", program.display()))
+}

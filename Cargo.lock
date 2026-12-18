@@ -2442,6 +2442,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "os"
+version = "0.1.0"
+dependencies = [
+ "dsconfig",
+ "eframe",
+ "libc",
+ "rfd",
+ "sdl3",
+ "serde_json",
+ "setup-core",
+]
+
+[[package]]
 name = "os_pipe"
 version = "1.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

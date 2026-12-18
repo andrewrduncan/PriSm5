@@ -23,6 +23,13 @@ tested on Windows hardware.
 - Prepare shaders: compiles a game's shaders in the background, with progress, time left, Stop
   and resume, so play starts without compile stutter.
 
+### PriSm5 OS
+
+- A console-style home screen for all your games (`prism5-os`, Linux first): a row of tiles with
+  each game's own icon and background from your copy, recently played first, Play and the game's
+  options with a controller, Settings for the games folder, a saves folder of each game's own,
+  and the PriSm5 program. The other way to play stays the setup app's one app per game.
+
 ### In the game
 
 - Nothing is added to the game any more: the PC tab in its SETTINGS screen, the trophy pop-up
