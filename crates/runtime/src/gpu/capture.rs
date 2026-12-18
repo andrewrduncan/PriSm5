@@ -218,8 +218,6 @@ pub fn save_program(a: u64) -> Option<std::path::PathBuf> {
     std::fs::write(&path, bytes).ok().map(|_| path)
 }
 
-/// Saves `n` guest bytes at `a` as `buffers/<address>.bin` in the run folder,
-/// once per address (`DS_CAPTURE_BUFFERS`).
 /// `DS_CAPTURE_INDICES=1`: a captured indexed draw's indices (`buffers/<addr>.bin`).
 pub fn save_indices(a: u64, n: u64) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -228,9 +226,19 @@ pub fn save_indices(a: u64, n: u64) {
     }
 }
 
+/// Whether `n` bytes at `a` are more than was saved of that address before; notes them if so.
+fn more_than_saved(saved: &mut std::collections::HashMap<u64, u64>, a: u64, n: u64) -> bool {
+    let had = saved.entry(a).or_insert(0);
+    let more = n > *had;
+    *had = n.max(*had);
+    more
+}
+
+/// Saves `n` guest bytes at `a` as `buffers/<address>.bin` in the run folder, once per address, and
+/// again for more bytes of it (`DS_CAPTURE_BUFFERS`).
 fn save_buffer(a: u64, n: u64) -> Option<std::path::PathBuf> {
-    static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
-    if !SAVED.lock().get_or_insert_with(Default::default).insert(a) || !crate::gpu::cp::guest_readable(a, n) {
+    static SAVED: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
+    if !crate::gpu::cp::guest_readable(a, n) || !more_than_saved(SAVED.lock().get_or_insert_with(Default::default), a, n) {
         return None;
     }
     let dir = crate::run_dir()?.join("buffers");
@@ -1045,8 +1053,10 @@ pub fn draw(cp: &Cp, what: &str) {
                 if std::env::var("DS_CAPTURE_BUFFERS").ok().as_deref() == Some("1") {
                     for (i, r) in p.resources.iter().enumerate() {
                         if let (super::shaders::Resolved::Global(a, _), "es") = (r, name) {
-                            if let Some(path) = save_buffer(*a, 4096) {
-                                let _ = writeln!(s, "      {name} {i} global {a:#x} (4096 bytes) saved: {}", path.display());
+                            // (Less where the mapping ends before.)
+                            let n = (4..=12).rev().map(|k| 1u64 << k).find(|&n| crate::gpu::cp::guest_readable(*a, n));
+                            if let Some((n, path)) = n.and_then(|n| Some((n, save_buffer(*a, n)?))) {
+                                let _ = writeln!(s, "      {name} {i} global {a:#x} ({n} bytes) saved: {}", path.display());
                             }
                             continue;
                         }
@@ -1288,4 +1298,18 @@ pub fn dispatch(cp: &Cp, what: &str) {
         }
     }
     c.text.push_str(&s);
+}
+
+#[cfg(test)]
+mod saved_tests {
+    /// A pointer's few bytes do not keep the buffer at the same address from being saved.
+    #[test]
+    fn a_larger_piece_of_an_address_is_saved_again() {
+        let mut saved = Default::default();
+        assert!(super::more_than_saved(&mut saved, 0x1000, 4096));
+        assert!(!super::more_than_saved(&mut saved, 0x1000, 4096));
+        assert!(super::more_than_saved(&mut saved, 0x1000, 1 << 20));
+        assert!(!super::more_than_saved(&mut saved, 0x1000, 4096));
+        assert!(super::more_than_saved(&mut saved, 0x2000, 16));
+    }
 }
