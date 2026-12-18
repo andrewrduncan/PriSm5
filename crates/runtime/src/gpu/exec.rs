@@ -10977,6 +10977,34 @@ struct SlotReset {
 /// as their executor.
 static SLOT_MEM: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// `DS_SLOT_VRAM_MIB=<n>` (GTA 6 trick, gta-vo): the shadows and batch-start copy segments of all
+/// executors' batch slots together grow to at most n MiB; past it a slot keeps what it has and a
+/// binding that needs more takes the fallback it takes when the device refuses (guest memory's own
+/// import). Every executor (graphics, its parallel recorders, seven async compute queues) keeps up
+/// to 12 slots of its own; with GTA's GPU far behind they all fill, and their 4.5-7.3 GB put video
+/// memory over its budget (16.8-18.7 of 16.3 GB, 3,890-475,000 failed allocations, 30,000 texture
+/// re-uploads in 200 s: v104d/e).
+fn slot_vram_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("DS_SLOT_VRAM_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m > 0).map(|m| m << 20))
+}
+
+/// Growth refused by `DS_SLOT_VRAM_MIB`.
+static SLOT_BUDGET_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a slot segment may grow from `old` to `cap` bytes under `DS_SLOT_VRAM_MIB`.
+fn slot_budget_ok(cap: u64, old: u64) -> bool {
+    let Some(limit) = slot_vram_cap() else { return true };
+    let now = SLOT_MEM[1].load(Ordering::Relaxed) + SLOT_MEM[2].load(Ordering::Relaxed);
+    if now + cap.saturating_sub(old) <= limit {
+        return true;
+    }
+    if SLOT_BUDGET_REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+        crate::info!("gpu: batch slots' shadows and copy segments at {} MiB: growth past DS_SLOT_VRAM_MIB={} refused", now >> 20, limit >> 20);
+    }
+    false
+}
+
 /// The most a batch used of its slot's shadow and batch-start copy
 /// segments, by executor role (graphics, compute queues, parallel
 /// workers): [shadow bytes, copy bytes] (sizing the segments).
@@ -16013,6 +16041,9 @@ impl Exec {
             return false;
         }
         let cap = if self.seg_full { max } else { self.seg_want[0] };
+        if !slot_budget_ok(cap, self.slots[self.cur].shadow_cap) {
+            return false;
+        }
         // (The old buffer freed only once the new one is made: until 2026-11-22 it was freed first,
         // and when video memory refused the new one the slot was left with none while the command
         // being recorded still counted on the old capacity: its next shadowed binding recorded a
@@ -16051,6 +16082,9 @@ impl Exec {
             return false;
         }
         let cap = if self.seg_full { pre_seg_max() } else { self.seg_want[1] };
+        if !slot_budget_ok(cap, self.slots[self.cur].pre_cap) {
+            return false;
+        }
         // (As `shadow_room`: the old buffer freed only once the new one is made.)
         match hal::device_buffer(cap, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDEX) {
             Ok((b, m)) => {
