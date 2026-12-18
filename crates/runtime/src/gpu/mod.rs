@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 205] = [
+    static ALL: [Tunable; 206] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -252,6 +252,7 @@ pub mod tune {
         Tunable { name: "granule_spans", env: "DS_GRANULE_SPANS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_picks", env: "DS_SHARED_PICKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_cp_copies", env: "DS_FORWARD_CP_COPIES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "picks_span", env: "DS_PICKS_SPAN", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1203,6 +1204,13 @@ pub mod tune {
     #[inline]
     pub fn label_latency() -> std::time::Duration {
         std::time::Duration::from_micros(get(84))
+    }
+
+    /// The words a draw's texture picks were made from are compared a run of them at a time
+    /// (`Reader::picks_unchanged`); 0: each looked up by itself (for A/B).
+    #[inline]
+    pub fn picks_span() -> bool {
+        get(205) != 0
     }
 
     /// Pipelines made ahead from learned specs (`gpu::precompile`): 1 learns

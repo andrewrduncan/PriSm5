@@ -910,7 +910,7 @@ impl<'a> Reader<'a> {
         PICK_STATS[0].fetch_add(1, Relaxed);
         if let Some(k) = &key {
             let known = picks_get(hash).filter(|m| m.key == *k).and_then(|m| {
-                if !env.rd.unchanged(&m.reads, &m.words) {
+                if !env.rd.picks_unchanged(&m) {
                     PICK_STATS[2].fetch_add(1, Relaxed);
                     return None;
                 }
@@ -951,9 +951,42 @@ impl<'a> Reader<'a> {
         self.reads.extend_from_slice(&reads);
         self.words.extend_from_slice(&words);
         if let Some(key) = key.filter(|_| whole) {
-            picks_put(hash, RecordPicks { key, reads, words, picks: v.clone() });
+            let runs = read_runs(&reads);
+            picks_put(hash, RecordPicks { key, reads, words, runs, picks: v.clone() });
         }
         v
+    }
+
+    /// Whether the words `m` was made from are still the same (`unchanged`), each run of them
+    /// looked up once (`tune picks_span`): draws of GTA VI name their textures in ~150 words
+    /// apart from each other, and asking for each was a sixth of its graphics thread.
+    fn picks_unchanged(&mut self, m: &RecordPicks) -> bool {
+        if !super::tune::picks_span() || super::tune::fast_read() != 1 {
+            return self.unchanged(&m.reads, &m.words);
+        }
+        let (mut at, mut words) = (0, &m.words[..]);
+        for r in &m.runs {
+            let reads = &m.reads[at..r.end];
+            at = r.end;
+            let n: usize = reads.iter().map(|r| (r.1 / 4) as usize).sum();
+            let clear = self.readable(r.lo, r.hi - r.lo) && self.fwd.clear_of(r.lo, r.hi);
+            let same = clear.then(|| same_words(reads, words));
+            // (A copy recorded meanwhile: asked word by word.)
+            match same {
+                Some(rest) if self.fwd.clear_of(r.lo, r.hi) => match rest {
+                    Some(rest) => words = rest,
+                    None => return false,
+                },
+                _ => {
+                    let Some((want, after)) = words.split_at_checked(n) else { return false };
+                    if !self.unchanged(reads, want) {
+                        return false;
+                    }
+                    words = after;
+                }
+            }
+        }
+        true
     }
 
     /// Whether the words at `reads` are still `words`, as this reader would take them.
@@ -965,21 +998,13 @@ impl<'a> Reader<'a> {
     /// The dwords of a descriptor read whole from a buffer at one run-time offset
     /// (`rdna::analysis::BufLoad`), that offset evaluated once; false: not of that form, or not
     /// readable.
-    fn picked(&mut self, dwords: &'a [Prov], user: &[u32], out: &mut [u32]) -> bool {
-        fn load(p: &Prov) -> Option<&rdna::analysis::BufLoad> {
-            match p {
-                Prov::Expr(e) => match &**e {
-                    rdna::analysis::Expr::Buf(l) => Some(l),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        let Some(first) = load(&dwords[0]) else { return false };
-        let same = |(k, p): (usize, &Prov)| load(p).is_some_and(|l| l.at == first.at.wrapping_add(4 * k as u32) && l.base == first.base && l.reg == first.reg);
-        if !dwords.iter().enumerate().all(same) {
+    ///
+    /// `whole`: that the descriptor is of that form (`picked_whole`), when known.
+    fn picked(&mut self, dwords: &'a [Prov], whole: Option<bool>, user: &[u32], out: &mut [u32]) -> bool {
+        if !whole.unwrap_or_else(|| picked_whole(dwords)) {
             return false;
         }
+        let Some(first) = buf_load(&dwords[0]) else { return false };
         match first.place(4 * dwords.len() as u32, &mut ExprReader { rd: self, user, record: 0 }) {
             Some(Some(at)) => self.ptr(&first.base, user).is_some_and(|b| self.read_into(b + at as u64, out)),
             Some(None) => {
@@ -989,6 +1014,24 @@ impl<'a> Reader<'a> {
             None => false,
         }
     }
+}
+
+/// The buffer load a descriptor's dword is.
+fn buf_load(p: &Prov) -> Option<&rdna::analysis::BufLoad> {
+    match p {
+        Prov::Expr(e) => match &**e {
+            rdna::analysis::Expr::Buf(l) => Some(l),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a descriptor's dwords are read one after the other at one run-time offset
+/// (`Reader::picked`).
+fn picked_whole(dwords: &[Prov]) -> bool {
+    let Some(first) = dwords.first().and_then(buf_load) else { return false };
+    dwords.iter().enumerate().all(|(k, p)| buf_load(p).is_some_and(|l| l.at == first.at.wrapping_add(4 * k as u32) && l.base == first.base && l.reg == first.reg))
 }
 
 /// `Reader` as the environment of draw-time expressions.
@@ -1045,7 +1088,82 @@ struct RecordPicks {
     key: Vec<u64>,
     reads: Vec<(u64, u64)>,
     words: Vec<u32>,
+    /// `read_runs` of `reads`.
+    runs: Vec<ReadRun>,
     picks: Vec<u32>,
+}
+
+/// Neighbouring ranges of a list of reads: the span they lie in and where they end in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadRun {
+    lo: u64,
+    hi: u64,
+    end: usize,
+}
+
+/// `reads` as runs of ranges at most 64 KiB apart: whether a run may be read is asked once.
+fn read_runs(reads: &[(u64, u64)]) -> Vec<ReadRun> {
+    const GAP: u64 = 64 << 10;
+    let mut v: Vec<ReadRun> = Vec::new();
+    for (i, &(a, n)) in reads.iter().enumerate() {
+        match v.last_mut() {
+            Some(r) if a + n + GAP >= r.lo && a <= r.hi + GAP => {
+                r.lo = r.lo.min(a);
+                r.hi = r.hi.max(a + n);
+                r.end = i + 1;
+            }
+            _ => v.push(ReadRun { lo: a, hi: a + n, end: i + 1 }),
+        }
+    }
+    v
+}
+
+/// Whether guest memory holds `words` at `reads` (all of it readable); the words left over.
+fn same_words<'w>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
+    let mut rest = words;
+    for &(a, n) in reads {
+        let (want, after) = rest.split_at_checked((n / 4) as usize)?;
+        for (j, &w) in want.iter().enumerate() {
+            // SAFETY: readable, as the caller checked.
+            if unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) } != w {
+                return None;
+            }
+        }
+        rest = after;
+    }
+    Some(rest)
+}
+
+#[cfg(test)]
+mod read_run_tests {
+    use super::*;
+
+    #[test]
+    fn ranges_near_each_other_are_one_run() {
+        let far = 0x100_0000;
+        let v = read_runs(&[(0x1000, 4), (0x1040, 4), (0x800, 8), (far, 4), (far + 64, 4)]);
+        assert_eq!(v, [ReadRun { lo: 0x800, hi: 0x1044, end: 3 }, ReadRun { lo: far, hi: far + 68, end: 5 }]);
+        assert!(read_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_changed_word_is_seen_wherever_it_lies() {
+        let mut mem: Vec<u32> = (0..64).collect();
+        let at = |m: &Vec<u32>, i: usize| m.as_ptr() as u64 + 4 * i as u64;
+        let reads = [(at(&mem, 0), 8), (at(&mem, 20), 4), (at(&mem, 40), 12)];
+        let words = [0, 1, 20, 40, 41, 42];
+        assert_eq!(same_words(&reads, &words), Some(&[][..]));
+        for i in [1, 20, 42] {
+            let was = std::mem::replace(&mut mem[i], 99);
+            assert_eq!(same_words(&reads, &words), None);
+            mem[i] = was;
+        }
+        // (A word nobody read may change.)
+        mem[21] = 7;
+        assert_eq!(same_words(&reads, &words), Some(&[][..]));
+        // Fewer words than the ranges hold: not the same.
+        assert_eq!(same_words(&reads, &words[..5]), None);
+    }
 }
 
 thread_local! {
@@ -5876,6 +5994,8 @@ struct PlanRec {
     /// `d2_resources` (2D-addressed, 2D-array-addressed).
     dim2: Option<(u64, u64)>,
     cmp: Option<u64>,
+    /// The resources of `picked_whole` (a bit each, the first 64).
+    whole: Option<u64>,
     last_tr: Option<Arc<Local<Translated>>>,
     /// The stage template number `last_tr`'s spec came from (0: unknown).
     last_tmpl: u64,
@@ -6113,7 +6233,13 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         let block = plan.blocks.get(i).copied().unwrap_or(false) && src.is_some_and(|b| rd.read_into(b, &mut w[..n]));
         // (A T# picked from an array by the draw's constants: its offset worked out once.)
         let picked = res.kind == ResKind::Image && matches!(res.dwords[0], Prov::Expr(_));
-        if !block && !(picked && rd.picked(&res.dwords, user, &mut w[..n])) {
+        let whole = if !picked || low_bit(i) == 0 {
+            None
+        } else {
+            // (Fixed for a plan: comparing the dwords' expressions cost each draw more than the read.)
+            rec.get_mut().map(|r| *r.whole.get_or_insert_with(|| plan.resources.iter().enumerate().filter(|(_, r)| picked_whole(&r.dwords)).fold(0, |m, (k, _)| m | low_bit(k))) & low_bit(i) != 0)
+        };
+        if !block && !(picked && rd.picked(&res.dwords, whole, user, &mut w[..n])) {
             for (k, p) in res.dwords.iter().enumerate() {
                 match rd.eval(p, user) {
                     Some(v) => w[k] = v,

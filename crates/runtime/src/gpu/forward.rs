@@ -444,6 +444,15 @@ impl Memo {
         (end <= self.lo || self.hi <= addr) && GEN.load(Ordering::Acquire) == self.generation
     }
 
+    /// Whether no copy recorded and not yet run writes into [lo, hi) now (the memo taken again
+    /// when it is an older one).
+    pub fn clear_of(&mut self, lo: u64, hi: u64) -> bool {
+        if GEN.load(Ordering::Acquire) != self.generation {
+            self.take();
+        }
+        self.misses(lo, hi)
+    }
+
     /// Taken again (the generation read first: a change meanwhile leaves it behind, and
     /// the next read takes the full path).
     #[inline(never)]
