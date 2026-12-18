@@ -143,11 +143,45 @@ pub(super) fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) ->
         let u = tr.to_u(val)?;
         return tr.set_vreg(ins.vdst() as u32, u);
     }
-    // Each vertex's value: a per-vertex input array, or without fragment
-    // barycentrics three flat inputs the geometry shader writes
-    // (`gs::bary_gs`: vertex 0's at the location itself).
+    let vars = vertex_vars(tr, loc);
+    let vert = |tr: &mut T, k: u32| -> R<Word> { vertex_value(tr, vars, k, chan) };
+    let val = if ins.base_name() == Some("v_interp_mov_f32") {
+        match ins.intrp_vsrc() & 3 {
+            2 => vert(tr, 0)?,
+            sel => {
+                let x = vert(tr, sel as u32 + 1)?;
+                if raw {
+                    x
+                } else {
+                    let p0 = vert(tr, 0)?;
+                    e(tr.b.f_sub(f, None, x, p0))?
+                }
+            }
+        }
+    } else if flat {
+        vert(tr, 0)?
+    } else {
+        // (The pair the guest's (i, j) came from: LINEAR_* reads, `linear_interps`.)
+        let (pv, lv) = tr.bary.ok_or("per-vertex attribute without barycentrics")?;
+        let pv = if tr.linear_pcs.contains(&ins.pc) { lv } else { pv };
+        let mut acc = tr.f(0.0);
+        for k in 0..3 {
+            let w = e(tr.b.composite_extract(f, None, pv, [k]))?;
+            let x = vert(tr, k)?;
+            acc = tr.glsl3(f, GLOp::Fma, w, x, acc)?;
+        }
+        acc
+    };
+    let u = tr.to_u(val)?;
+    tr.set_vreg(ins.vdst() as u32, u)
+}
+
+/// Each vertex's value of location `loc`: a per-vertex input array, or without fragment
+/// barycentrics three flat inputs the geometry shader writes (`gs::bary_gs`: vertex 0's at the
+/// location itself).
+fn vertex_vars(tr: &mut T, loc: u32) -> Result<Word, [Word; 3]> {
     let gs_at = tr.bary_io.as_ref().and_then(|io| io.per_vertex.iter().find(|(l, _)| *l == loc).map(|(_, m)| *m));
-    let vars: Result<Word, [Word; 3]> = match gs_at {
+    match gs_at {
         Some(more) => Err(match tr.per_vertex_gs.get(&loc) {
             Some(&v) => v,
             None => {
@@ -180,53 +214,103 @@ pub(super) fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) ->
                 v
             }
         }),
-    };
+    }
+}
+
+/// Vertex `k`'s channel `chan` of `vertex_vars`. (The per-vertex array's constants in their old
+/// order: translations with fragment barycentrics keep their SPIR-V, and their stored pipelines
+/// their fingerprints.)
+fn vertex_value(tr: &mut T, vars: Result<Word, [Word; 3]>, k: u32, chan: u32) -> R<Word> {
+    let f = tr.t.f32;
     let pf = tr.b.type_pointer(None, StorageClass::Input, f);
-    // (The per-vertex array's constants in their old order: translations
-    // with fragment barycentrics keep their SPIR-V, and their stored
-    // pipelines their fingerprints.)
-    let vert = |tr: &mut T, k: u32| -> R<Word> {
-        let p = match vars {
-            Ok(arr) => {
-                let kk = tr.u(k);
-                let kc = tr.u(chan);
-                e(tr.b.access_chain(pf, None, arr, [kk, kc]))?
-            }
-            Err(v) => {
-                let kc = tr.u(chan);
-                e(tr.b.access_chain(pf, None, v[k as usize], [kc]))?
-            }
-        };
-        e(tr.b.load(f, None, p, None, []))
+    let p = match vars {
+        Ok(arr) => {
+            let kk = tr.u(k);
+            let kc = tr.u(chan);
+            e(tr.b.access_chain(pf, None, arr, [kk, kc]))?
+        }
+        Err(v) => {
+            let kc = tr.u(chan);
+            e(tr.b.access_chain(pf, None, v[k as usize], [kc]))?
+        }
     };
-    let val = if ins.base_name() == Some("v_interp_mov_f32") {
-        match ins.intrp_vsrc() & 3 {
-            2 => vert(tr, 0)?,
-            sel => {
-                let x = vert(tr, sel as u32 + 1)?;
-                if raw {
-                    x
-                } else {
-                    let p0 = vert(tr, 0)?;
-                    e(tr.b.f_sub(f, None, x, p0))?
+    e(tr.b.load(f, None, p, None, []))
+}
+
+/// The VOP3 16-bit interpolations (`Inst::interp16`): `v_interp_p1ll_f16` /
+/// `v_interp_p1lv_f16` give the attribute's half (its 32-bit channel holds two, the high one
+/// when the instruction says so) interpolated as f32, `v_interp_p2_f16` the same as f16 into
+/// one half of its destination (the high one with op_sel's destination bit), the other kept.
+/// As with `interp`, the host does the barycentric arithmetic: each vertex's half is unpacked and
+/// weighted (`per_vertex_locations` reads these locations per vertex). GTA 6's interface and
+/// title draws interpolate their packed attributes so (1535 of each in its first minute,
+/// 2026-12-18).
+pub fn interp16(tr: &mut T, ins: &Inst) -> R<()> {
+    let (attr, chan, high) = ins.interp16().ok_or("not a 16-bit interpolation")?;
+    let f = tr.t.f32;
+    let p2 = ins.base_name().is_some_and(|n| n.starts_with("v_interp_p2"));
+    let pi = tr.spec.ps_inputs.get(attr as usize).copied();
+    tr.params = tr.params.max(attr + 1);
+    let located = crate::translate::attr_location(tr.spec, attr);
+    let val = match (pi.and_then(|p| p.default), located) {
+        (Some(d), _) => {
+            let c = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]][d as usize & 3][chan as usize];
+            tr.f(c)
+        }
+        (None, None) => tr.f(0.0),
+        (None, Some((loc, flat))) => {
+            let per_vertex = !crate::translate::no_per_vertex() || tr.bary_io.is_some();
+            let half = |tr: &mut T, x: Word| -> R<Word> {
+                let u = e(tr.b.bitcast(tr.t.u32, None, x))?;
+                let v2 = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, u)?;
+                e(tr.b.composite_extract(f, None, v2, [high as u32]))
+            };
+            match (per_vertex, tr.bary) {
+                (true, Some((pv, lv))) if !flat => {
+                    let vars = vertex_vars(tr, loc);
+                    let w = if tr.linear_pcs.contains(&ins.pc) { lv } else { pv };
+                    let mut acc = tr.f(0.0);
+                    for k in 0..3 {
+                        let wk = e(tr.b.composite_extract(f, None, w, [k]))?;
+                        let x = vertex_value(tr, vars, k, chan)?;
+                        let h = half(tr, x)?;
+                        acc = tr.glsl3(f, GLOp::Fma, wk, h, acc)?;
+                    }
+                    acc
+                }
+                (true, _) => {
+                    let vars = vertex_vars(tr, loc);
+                    let x = vertex_value(tr, vars, 0, chan)?;
+                    half(tr, x)?
+                }
+                (false, _) => {
+                    tr.warn(format!("{:#x}: 16-bit interpolation without per-vertex inputs", ins.pc));
+                    tr.f(0.0)
                 }
             }
         }
-    } else if flat {
-        vert(tr, 0)?
-    } else {
-        // (The pair the guest's (i, j) came from: LINEAR_* reads, `linear_interps`.)
-        let (pv, lv) = tr.bary.ok_or("per-vertex attribute without barycentrics")?;
-        let pv = if tr.linear_pcs.contains(&ins.pc) { lv } else { pv };
-        let mut acc = tr.f(0.0);
-        for k in 0..3 {
-            let w = e(tr.b.composite_extract(f, None, pv, [k]))?;
-            let x = vert(tr, k)?;
-            acc = tr.glsl3(f, GLOp::Fma, w, x, acc)?;
-        }
-        acc
     };
-    let u = tr.to_u(val)?;
+    if !p2 {
+        let u = tr.to_u(val)?;
+        return tr.set_vreg(ins.vdst() as u32, u);
+    }
+    // The f16 result into its half of the destination.
+    let z = tr.f(0.0);
+    let pair = e(tr.b.composite_construct(tr.t.v2f, None, [val, z]))?;
+    let packed = tr.glsl1(tr.t.u32, GLOp::PackHalf2x16, pair)?;
+    let old = tr.vreg(ins.vdst() as u32)?;
+    let to_high = ins.w0 >> 14 & 1 != 0;
+    let u = if to_high {
+        let sh = tr.u(16);
+        let hi = e(tr.b.shift_left_logical(tr.t.u32, None, packed, sh))?;
+        let m = tr.u(0xffff);
+        let lo = e(tr.b.bitwise_and(tr.t.u32, None, old, m))?;
+        e(tr.b.bitwise_or(tr.t.u32, None, hi, lo))?
+    } else {
+        let m = tr.u(0xffff_0000);
+        let hi = e(tr.b.bitwise_and(tr.t.u32, None, old, m))?;
+        e(tr.b.bitwise_or(tr.t.u32, None, hi, packed))?
+    };
     tr.set_vreg(ins.vdst() as u32, u)
 }
 

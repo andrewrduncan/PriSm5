@@ -39,7 +39,7 @@ pub(super) use export::export;
 pub(super) use global::{global, guest_global, scratch};
 pub(super) use image::image;
 pub(super) use inputs::stage_inputs;
-pub(super) use interp::interp;
+pub(super) use interp::{interp, interp16};
 pub(super) use lds::ds;
 pub(super) use runs::{page_runs, Member, Span};
 pub(super) use smem::{smem, smem_dwords};
