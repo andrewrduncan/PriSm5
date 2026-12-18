@@ -2,6 +2,7 @@ pub fn patch_main(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     crate::text_hooks::install_text_hooks(p, ranges);
     crate::engine::init(p.base, p.image);
     crate::titlefix::apply(p, ranges);
+    crate::gtaslots::apply(p.image);
 }
 pub fn frame_count() -> u64 {
     crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed)
