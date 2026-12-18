@@ -81,6 +81,10 @@ pub struct App {
     toast: Option<(String, Instant)>,
     shot: Option<Shot>,
     started: Instant,
+    /// When the games folder was read through (`--shot` waits for the row to settle after it).
+    scanned: Option<Instant>,
+    /// The first tile in view: the row scrolls only once it is fuller than the window.
+    first: usize,
     /// A later start asked this one to come to the front (`single`).
     front: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -98,7 +102,7 @@ impl App {
         }
         let c2 = ctx.clone();
         let pad = pad::start(move || c2.request_repaint());
-        let mut app = App { paths, cfg, games: Vec::new(), scan: None, sel: 0, screen: Screen::Home, row: 0, fade_from: None, fade_since: Instant::now(), pad, running: None, toast: None, shot, started: Instant::now(), front: Default::default() };
+        let mut app = App { paths, cfg, games: Vec::new(), scan: None, sel: 0, screen: Screen::Home, row: 0, fade_from: None, fade_since: Instant::now(), pad, running: None, toast: None, shot, started: Instant::now(), first: 0, scanned: None, front: Default::default() };
         if let Some(l) = single {
             let c3 = ctx.clone();
             crate::single::listen(l, app.front.clone(), move || c3.request_repaint());
@@ -142,6 +146,7 @@ impl App {
         if !done {
             self.scan = Some(rx);
         } else {
+            self.scanned = Some(Instant::now());
             if let Some(s) = &self.shot {
                 self.sel = s.select.min(self.games.len().saturating_sub(1));
                 self.screen = s.screen;
@@ -383,7 +388,9 @@ impl App {
     }
 
     fn take_shot(&mut self, ctx: &egui::Context) {
-        let ready = self.scan.is_none() && self.shot.as_ref().is_some_and(|s| self.started.elapsed() >= s.after);
+        // (After the games are read, the row's moves end before the picture: half a second.)
+        let settled = self.cfg.games.is_none() || self.scanned.is_some_and(|t| t.elapsed() >= Duration::from_millis(500));
+        let ready = self.scan.is_none() && settled && self.shot.as_ref().is_some_and(|s| self.started.elapsed() >= s.after);
         if !ready {
             ctx.request_repaint();
             return;
@@ -562,19 +569,33 @@ impl App {
     fn draw_tiles(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f32) {
         let (small, big, gap) = (136.0 * s, 184.0 * s, 18.0 * s);
         let step = small + gap;
-        let scroll = ui.ctx().animate_value_with_time(egui::Id::unique("scroll"), self.sel as f32, 0.18);
         let (left, top) = (r.left() + 90.0 * s, r.top() + 112.0 * s);
+        let n = self.games.len();
+        // The tiles that fit whole (the chosen one is the bigger): the row stays put until there
+        // are more, then moves just enough to keep the chosen one in view.
+        let room = (r.right() - 90.0 * s - left).max(big);
+        let fit = (((room - big) / step).floor() as usize + 1).max(1);
+        if self.sel < self.first {
+            self.first = self.sel;
+        } else if self.sel >= self.first + fit {
+            self.first = self.sel + 1 - fit;
+        }
+        self.first = self.first.min(n.saturating_sub(fit));
+        let scroll = ui.ctx().animate_value_with_time(egui::Id::unique("scroll"), self.first as f32, 0.18);
+        let chosen = ui.ctx().animate_value_with_time(egui::Id::unique("chosen"), self.sel as f32, 0.12);
         let mut clicked = None;
         for (i, g) in self.games.iter().enumerate() {
             let pos = i as f32 - scroll;
-            if pos < -2.0 || left + pos * step > r.right() {
+            // (Out of view: tiles before the first and past the last that fits, faded while moving.)
+            let fade = if pos < 0.0 { (1.0 + pos).clamp(0.0, 1.0) } else { (fit as f32 - pos).clamp(0.0, 1.0) };
+            if fade <= 0.0 {
                 continue;
             }
-            let near = (1.0 - pos.abs()).clamp(0.0, 1.0);
+            let near = (1.0 - (i as f32 - chosen).abs()).clamp(0.0, 1.0);
             let size = small + (big - small) * near;
-            let x = left + pos * step + if pos > 0.0 { (big - small) * pos.min(1.0) } else { 0.0 };
+            let after = (i as f32 - chosen).clamp(0.0, 1.0);
+            let x = left + pos * step + (big - small) * after;
             let tile = Rect::from_min_size(pos2(x, top), vec2(size, size));
-            let fade = if pos < 0.0 { (1.0 + pos).clamp(0.0, 1.0) } else { 1.0 };
             let alpha = |a: f32| ((a * fade) * 255.0) as u8;
             let grey = g.e.problem.is_some();
             match &g.icon {
@@ -591,9 +612,25 @@ impl App {
             if i == self.sel {
                 p.rect_stroke(tile.expand(5.0 * s), 12.0 * s, Stroke::new(3.0 * s, WHITE), egui::StrokeKind::Outside);
             }
-            if self.screen == Screen::Home && ui.interact(tile, egui::Id::unique(("tile", i)), Sense::click()).clicked() {
+            if self.screen == Screen::Home && fade >= 1.0 && ui.interact(tile, egui::Id::unique(("tile", i)), Sense::click()).clicked() {
                 clicked = Some(i);
             }
+        }
+        // More games either side: an arrow at that end of the row, and where the chosen one is.
+        let mid = top + small / 2.0;
+        let arrow = |x: f32, right: bool| {
+            let (w, h) = (12.0 * s, 22.0 * s);
+            let pts = if right { vec![pos2(x, mid - h), pos2(x + w, mid), pos2(x, mid + h)] } else { vec![pos2(x + w, mid - h), pos2(x, mid), pos2(x + w, mid + h)] };
+            p.add(egui::Shape::line(pts, Stroke::new(3.0 * s, WHITE)));
+        };
+        if self.first > 0 {
+            arrow(left - 46.0 * s, false);
+        }
+        if self.first + fit < n {
+            arrow(left + (fit - 1) as f32 * step + big + 26.0 * s, true);
+        }
+        if n > fit {
+            p.text(pos2(left, top + big + 18.0 * s), Align2::LEFT_TOP, format!("{} / {n}", self.sel + 1), FontId::proportional(20.0 * s), DIM);
         }
         if let Some(i) = clicked {
             if i == self.sel { self.play() } else { self.select(i) }
