@@ -703,6 +703,8 @@ sysv! {
     fn pthread_rwlock_destroy(rw: *mut u64) -> i32 { if !rw.is_null() { *rw = 0; } 0 }
     fn pthread_rwlock_rdlock(rw: *mut u64) -> i32 { match rw_from(rw) { Ok(l) => l.rdlock(None, false), Err(e) => e } }
     fn pthread_rwlock_wrlock(rw: *mut u64) -> i32 { match rw_from(rw) { Ok(l) => l.wrlock(None, false), Err(e) => e } }
+    fn pthread_rwlock_tryrdlock(rw: *mut u64) -> i32 { match rw_from(rw) { Ok(l) => l.rdlock(None, true), Err(e) => e } }
+    fn pthread_rwlock_trywrlock(rw: *mut u64) -> i32 { match rw_from(rw) { Ok(l) => l.wrlock(None, true), Err(e) => e } }
     fn pthread_rwlock_unlock(rw: *mut u64) -> i32 { match rw_from(rw) { Ok(l) => l.unlock(), Err(e) => e } }
 
     // Semaphores
@@ -1038,7 +1040,8 @@ pub fn register(r: &mut Registry) {
         pthread_mutex_init, pthread_mutex_destroy, pthread_mutex_lock, pthread_mutex_trylock, pthread_mutex_timedlock,
         pthread_mutex_unlock, pthread_cond_init, pthread_cond_destroy, pthread_cond_wait, pthread_cond_timedwait,
         pthread_cond_signal, pthread_cond_broadcast, pthread_rwlock_init, pthread_rwlock_destroy,
-        pthread_rwlock_rdlock, pthread_rwlock_wrlock, pthread_rwlock_unlock, sem_init, sem_destroy, sem_wait,
+        pthread_rwlock_rdlock, pthread_rwlock_wrlock, pthread_rwlock_tryrdlock, pthread_rwlock_trywrlock,
+        pthread_rwlock_unlock, sem_init, sem_destroy, sem_wait,
         sem_timedwait, sem_trywait, sem_post, sem_getvalue,
     ]);
 }

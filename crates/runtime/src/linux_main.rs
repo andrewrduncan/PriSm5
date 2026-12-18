@@ -484,6 +484,8 @@ fn run() -> Result<(), String> {
             *((params + 8) as *mut u64) = params + 64;
             std::ptr::copy_nonoverlapping(c"eboot.bin".as_ptr(), (params + 64) as *mut _, 10);
         }
+        // {argc, argv[0], argv[1] = NULL}: argv starts at params + 8.
+        hle::kernel::misc::set_args(params + 8);
         info!("entering eboot at {}", loader::describe_addr(eboot.entry));
         let result = thread::run_entry(guest, eboot.entry, params, hle::kernel::misc::rtld_exit_fn());
         info!("eboot returned {result:#x}");

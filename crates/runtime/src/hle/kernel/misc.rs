@@ -10,6 +10,13 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 static FALLBACK_ERRNO: AtomicI32 = AtomicI32::new(0);
 pub static HEAP_API: AtomicU64 = AtomicU64::new(0);
 pub static SDK_VERSION: AtomicU64 = AtomicU64::new(0);
+/// Guest address of the argument vector the eboot's entry received (`{argv[0], NULL}`).
+static ARGV: AtomicU64 = AtomicU64::new(0);
+
+/// Notes where the entry's argument vector is, for `getargc`/`getargv`.
+pub fn set_args(argv: u64) {
+    ARGV.store(argv, Ordering::Relaxed);
+}
 
 /// SceKernelModuleInfoEx (0x1A8 bytes).
 #[repr(C)]
@@ -208,6 +215,12 @@ sysv! {
     /// PS5 Pro ("Trinity") mode: this port presents a base PS5, so the title
     /// takes its base-console paths (and its non-`_trinity` shader variants).
     fn sceKernelIsTrinityMode() -> i32 { 0 }
+    /// Whether the console can run in PS5 Pro ("Trinity") mode at all (GTA 6 asks once at start
+    /// and keeps the answer): no, as with `sceKernelIsTrinityMode`.
+    fn sceKernelHasTrinityMode() -> i32 { 0 }
+    /// The program's argument count and vector, as main received them (`set_args`).
+    fn getargc() -> i32 { if ARGV.load(Ordering::Relaxed) == 0 { 0 } else { 1 } }
+    fn getargv() -> u64 { ARGV.load(Ordering::Relaxed) }
     fn sceKernelGetCompiledSdkVersion(ver: *mut u32) -> i32 {
         if ver.is_null() { return sce(EINVAL); }
         *ver = SDK_VERSION.load(Ordering::Relaxed) as u32;
@@ -306,7 +319,7 @@ pub fn register(r: &mut Registry) {
         __error, __tls_get_addr, __stack_chk_fail, sceKernelGetProcParam, _sceKernelRtldSetApplicationHeapAPI,
         sceKernelGetModuleInfoFromAddr, sceKernelGetModuleInfoForUnwind, sceKernelGetModuleInfo,
         sceKernelGetModuleList, __elf_phdr_match_addr, __pthread_cxa_finalize, _is_signal_return, sceKernelIsNeoMode,
-        sceKernelHasNeoMode, sceKernelIsTrinityMode, sceKernelGetCompiledSdkVersion, sceKernelGetCpumode, sceKernelDebugRaiseException,
+        sceKernelHasNeoMode, sceKernelIsTrinityMode, sceKernelHasTrinityMode, getargc, getargv, sceKernelGetCompiledSdkVersion, sceKernelGetCpumode, sceKernelDebugRaiseException,
         sceKernelDebugRaiseExceptionOnReleaseMode, sceKernelInstallExceptionHandler, sceKernelRemoveExceptionHandler, sceKernelRaiseException, _exit, getpid, getppid, signal, sigaction, sigfillset,
         sigemptyset, sigaddset, sigdelset, sigprocmask, _sigprocmask, getrusage, sysctl,
         sceKernelGetSanitizerMallocReplaceExternal, sceKernelGetSanitizerNewReplaceExternal,

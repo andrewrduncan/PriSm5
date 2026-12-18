@@ -256,6 +256,13 @@ sysv! {
     fn scePthreadAttrGetaffinity(attr: *mut u64, mask: *mut u64) -> i32 {
         match attr_ref(attr) { Some(a) => { *mask = a.affinity; 0 } None => sce(EINVAL) }
     }
+    /// A thread-attribute setter whose name is not known (export Dk6FC-TI+7Q). SAROS calls it
+    /// between scePthreadAttrSetschedparam and scePthreadCreate with the attribute object and a
+    /// small value (16). Until its meaning is known the call is accepted and the value ignored
+    /// (a setting it would apply, such as a core or a scheduling class, is not modelled).
+    fn attr_set_unnamed(attr: *mut u64, value: u64) -> i32 {
+        match attr_ref(attr) { Some(_) => { let _ = value; 0 } None => sce(EINVAL) }
+    }
     fn scePthreadAttrSetguardsize(attr: *mut u64, size: u64) -> i32 {
         match attr_ref(attr) { Some(a) => { a.guard_size = size; 0 } None => sce(EINVAL) }
     }
@@ -457,4 +464,5 @@ pub fn register(r: &mut Registry) {
         pthread_detach, pthread_once, pthread_key_create, pthread_key_delete, pthread_getspecific,
         pthread_setspecific, pthread_yield, sched_yield, pthread_create_name_np,
     ]);
+    r.func_nid("libkernel", "Dk6FC-TI+7Q", "scePthreadAttrSet? (Dk6FC-TI+7Q)", attr_set_unnamed as *const () as usize as u64);
 }
