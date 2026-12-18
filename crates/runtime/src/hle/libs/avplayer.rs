@@ -910,15 +910,30 @@ unsafe extern "sysv64" fn event_thread(arg: u64, _unused: u64) -> u64 {
 /// file callbacks).
 fn source_data(path: &str) -> Option<Data> {
     use crate::hle::kernel::fs::{guest_meta, Found};
-    let mut tries = vec![path.to_string()];
-    if !path.starts_with('/') {
-        tries.push(format!("/app0/{path}"));
-    }
-    tries.into_iter().find_map(|t| match guest_meta(&t) {
+    source_tries(path).into_iter().find_map(|t| match guest_meta(&t) {
         Some((Found::Host(h), m)) if !m.is_dir => Some(Data::Host(h)),
         Some((Found::Zar(a, node), m)) if !m.is_dir => Some(Data::Zar(a, node)),
         _ => None,
     })
+}
+
+/// The guest paths a source may be at, in order.
+fn source_tries(path: &str) -> Vec<String> {
+    let mut tries = vec![path.to_string()];
+    if !path.starts_with('/') {
+        tries.push(format!("/app0/{path}"));
+        // Relative to the engine's own folder (Unreal Engine titles name movies
+        // "../../../<project>/Content/Movies/..." from /app0/<engine>/Binaries/PS5): the same
+        // file from the game's root, which the climb out of a deeper folder reaches.
+        let mut rest = path;
+        while let Some(r) = rest.strip_prefix("../").or_else(|| rest.strip_prefix("./")) {
+            rest = r;
+        }
+        if rest.len() != path.len() {
+            tries.push(format!("/app0/{rest}"));
+        }
+    }
+    tries
 }
 
 /// The source's header, through the title's file callbacks when it gave them, else the game's
@@ -1650,6 +1665,14 @@ pub mod decode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_engine_relative_movie_is_also_looked_for_from_the_game_root() {
+        let t = super::source_tries("../../../guest/Content/Movies/Logos.mp4");
+        assert_eq!(t.last().unwrap(), "/app0/guest/Content/Movies/Logos.mp4");
+        assert_eq!(super::source_tries("/app0/m.mp4"), vec!["/app0/m.mp4".to_string()]);
+        assert_eq!(super::source_tries("m.mp4"), vec!["m.mp4".to_string(), "/app0/m.mp4".to_string()]);
+    }
+
     use super::mp4::{self, Media};
     use super::{Clock, Schedule};
 
