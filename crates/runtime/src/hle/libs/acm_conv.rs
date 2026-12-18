@@ -17,9 +17,10 @@
 //!
 //! Other titles use other sizes: GTA VI's blocks are 256 samples (512-point spectra), its set has
 //! no partition gains (a null pointer: all 1). The sizes above are for blocks of 1024. Only those
-//! have the 4 samples before an output and the marker (`lead`): for other sizes exactly `block`
-//! samples are written and nothing else of the title's memory is touched. A heap header
-//! follows GTA's outputs directly (rig run 20261218-184324): 4 samples more overwrote it.
+//! have the 4 samples before an output (`lead`). GTA's code (eboot+0x838ee80 and +0x838f370 set a
+//! reverb up, +0x78a123 copies its outputs) allocates an output's state and the output as two
+//! blocks of samples in one piece and copies from the output's first sample: 4 more overwrote the
+//! heap header after it. Its state buffers are cleared at each set-up, so the marker works there.
 //!
 //! Layouts (offsets in bytes):
 //! - convolver: u32 block, u32 partitions (its capacity: 248 where seen,
@@ -238,7 +239,7 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
     // The state buffer of input 0 (the title clears it at a reset).
     // (Without one there is no reset to see: the history is kept.)
     let state_pair = unsafe { rd64(state_list) };
-    let marker_at = if lead(block) != 0 && readable(state_pair, 8) { unsafe { rd64(state_pair) } } else { 0 };
+    let marker_at = if readable(state_pair, 8) { unsafe { rd64(state_pair) } } else { 0 };
     let reset = readable(marker_at, 8) && unsafe { rd64(marker_at) } != MARKER;
     // The convolver's state, out of the map while it is computed (the
     // title's job workers submit the convolvers' jobs concurrently).
