@@ -7324,6 +7324,8 @@ impl Spec {
             *depth_side == DepthSide::Greater,
             *bvh_miss,
             *learn == Learn::Tables,
+            // Bit 40: `bvh_hw` on the gta-rt branch, whose spec files are in use.
+            false,
             *learn == Learn::Pools,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
@@ -7579,7 +7581,7 @@ impl Spec {
             mip_views: f(8),
             lod_stats: f(9),
             lod_lean: f(10),
-            learn: if f(40) { Learn::Pools } else if f(39) { Learn::Tables } else { Learn::No },
+            learn: if f(41) { Learn::Pools } else if f(39) { Learn::Tables } else { Learn::No },
             early_tests: f(11),
             early_ok: f(12),
             depth_side: DepthSide::of(f(36) as u32 | (f(37) as u32) << 1),
@@ -7702,6 +7704,10 @@ pub(crate) mod tests {
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
         let d = cs_spec([8, 8, 1]);
         assert_eq!(Spec::from_words(&d.to_words()).as_ref(), Some(&d));
+        for learn in [Learn::No, Learn::Tables, Learn::Pools] {
+            let one = Spec { learn, ..cs_spec([64, 1, 1]) };
+            assert_eq!(Spec::from_words(&one.to_words()).as_ref(), Some(&one));
+        }
         assert!(Spec::from_words("s1 c 2").is_none());
         assert!(Spec::from_words(&format!("{w} extra")).is_none());
     }
