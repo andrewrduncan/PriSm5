@@ -503,6 +503,16 @@ impl Inst {
     pub fn intrp_vsrc(&self) -> u16 {
         bits(self.w0, 0, 8) as u16
     }
+    /// The VOP3 16-bit interpolations (`v_interp_p1ll_f16`, `v_interp_p1lv_f16`,
+    /// `v_interp_p2_f16`): attribute, channel and whether they read its high half, which their
+    /// SRC0 field holds (bits 0-5, 6-7 and 8).
+    pub fn interp16(&self) -> Option<(u32, u32, bool)> {
+        if self.enc != Enc::Vop3 || !matches!(self.op, 0x342 | 0x343 | 0x35a) {
+            return None;
+        }
+        let s = bits(self.w1, 0, 9);
+        Some((s & 63, (s >> 6) & 3, (s >> 8) & 1 != 0))
+    }
 }
 
 /// VOP3 opcode space: VOP3-only ops, VOPC (0x000..), VOP2 (0x100..),

@@ -3734,6 +3734,8 @@ fn per_vertex_locations(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
         }
     }
     out.extend(kinds.into_iter().filter(|(_, (f, s))| *f && *s).map(|(l, _)| l));
+    // (Packed 16-bit attributes, `mem::interp16`: each vertex's halves unpacked, then weighted.)
+    out.extend(code.iter().filter_map(|i| i.interp16()).filter_map(|(a, _, _)| attr_location(spec, a)).filter(|(_, flat)| !flat).map(|(l, _)| l));
     out
 }
 
@@ -7074,6 +7076,7 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
             alu::scalar(tr, ins)?;
             own_lane_exec(tr, ins)
         }
+        Enc::Vop3 if ins.interp16().is_some() => mem::interp16(tr, ins),
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => alu::vector(tr, ins),
         Enc::Smem => mem::smem(tr, ins),
         Enc::Vintrp => mem::interp(tr, ins),
