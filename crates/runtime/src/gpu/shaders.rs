@@ -564,10 +564,24 @@ fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
             return Ok((p.insts.clone(), p.hash));
         }
     }
-    let insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
+    let mut insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
     let last = insts.last().ok_or("empty program")?;
     let words = (last.pc / 4 + last.len as u32) as usize;
-    let hash = hash_words(&code[..words.min(code.len())]);
+    let mut hash = hash_words(&code[..words.min(code.len())]);
+    // Ceiling trick `DS_CLOCK_SPIN` (`rdna::clockspin`): GPU waits for a time end at once. The
+    // rewritten program is another program: its own hash, so translations of the two never mix.
+    if rdna::clockspin::enabled() {
+        let n = rdna::clockspin::elide(&mut insts);
+        if n > 0 {
+            hash ^= 0xC10C_5717_0000_0000 | n as u64;
+            static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap();
+            if !seen.contains(&addr) {
+                seen.push(addr);
+                crate::info!("clock wait in program {addr:#x}: {n} loop(s) end at once (DS_CLOCK_SPIN=1 keeps them)");
+            }
+        }
+    }
     note_per_lane(addr, &code[..words.min(code.len())], hash);
     note_append(addr, &insts, hash);
     let insts = Arc::new(insts);
