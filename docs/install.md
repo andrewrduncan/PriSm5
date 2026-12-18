@@ -17,7 +17,7 @@ See [System requirements](requirements.md) for what was tested.
 1. Download `PriSm5-<version>.zip` from the [latest release](https://github.com/andrewrduncan/PriSm5/releases/latest).
 2. Right click the zip, choose **Extract All...**, and pick a folder, for example 'C:\Games\PriSm5'.
 3. Start 'prism5-launcher.exe'. If Windows says "Windows protected your PC" (the programs are not code-signed), click **More info**, then **Run anyway**.
-4. On **Game**, choose the game folder with **Folder...**, or a .zar archive of it with **.zar file...**. The launcher checks it and says what is missing.
+4. On **Game**, choose the game folder with **Folder...**, or a .zar archive of it with **.zar/.pkg...**. The launcher checks it and says what is missing.
 5. Click **Play**. The first time, the launcher prepares the game's shaders before the game starts: the game plays a new game and its levels by itself in the background, hidden and silent, to learn them. This takes about an hour once on a fast PC and longer on others, and the launcher says how long. It can be stopped and continued later, and turned off on the **Shaders** page. On battery, Play starts the game without preparing: plug in the PC, then press **Play** or **Prepare now**.
 
 ## Save disk space with a .zar archive
@@ -29,7 +29,9 @@ The launcher can pack the game folder into one .zar archive, which the game read
 3. When it is done, the launcher offers to play from the archive. Prepared shaders, settings and saves carry over.
 4. Once the game runs from the archive, delete the game folder yourself to free its space. Keep it if you want to switch back with **Folder...**.
 
-An archive made by another tool should work too if it holds the game folder (the one with eboot.bin and sce_sys) at its top or one folder down. Choose it with **.zar file...**.
+An archive made by another tool should work too if it holds the game folder (the one with eboot.bin and sce_sys) at its top or one folder down. Choose it with **.zar/.pkg...**.
+
+**PS5 packages (.pkg).** PriSm5 also reads a debug ("fake") package of a full game in place, with its executable and libraries decrypted: choose it like a .zar archive. Retail packages (encrypted with a key that is not available) and patch or update images are not supported. The setup app (**Convert to .zar...**, or `prism5-setup --convert <file.pkg>`) and PriSm5 OS (the game's options) convert a package into a .zar archive, checked byte for byte against the package, which is kept until you delete it. The archive can be larger than the package.
 
 **What you trade.** Measured on the tested PC (Ryzen 9 5900X, RTX 4090, both copies on the same NVMe drive):
 

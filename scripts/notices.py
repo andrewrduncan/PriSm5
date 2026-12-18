@@ -15,7 +15,8 @@ license file it ships; where a crate offers a choice, MIT is used. Then the vend
 (LibAtrac9, minimp3, the mimalloc allocator libmimalloc-sys builds, the zstd library zstd-sys
 builds), Mesa addrlib's notice for
 the surface layout tables, the MIT notice of the earlier native port much of the runtime derives
-from, and the Rust standard library's notices (the toolchain's COPYRIGHT-library.html), each
+from, the GPL projects the PS5 package reader (crates/ps5pkg, in every program through dsconfig)
+was ported from, and the Rust standard library's notices (the toolchain's COPYRIGHT-library.html), each
 distinct notice text once. The Microsoft C runtime linked statically needs no notice.
 """
 import html
@@ -324,6 +325,28 @@ license files.
 """
 
 
+# The projects crates/ps5pkg (the PS5 package reader, linked into every program through dsconfig)
+# is a port of. They are GPL, as PriSm5 is, so no other license text is needed; their copyright
+# lines and sources are kept here as each ported module keeps them.
+PS5PKG_NOTICE = """\
+crates/ps5pkg reads PS5 game packages (.pkg). It is a Rust port of the reading side of the
+package engine of Packwright (src/Packwright.Pkg), Copyright (c) 2026 itsmemac, GPL-3.0,
+https://github.com/itsmemac/Packwright, a modified version of PS5 PKG Tool by pearlxcore,
+GPL-3.0, https://github.com/pearlxcore/PS5PkgTool.
+
+The engine builds on the format work and source of LibProsperoPKG ("LibProsperoPkg - A library
+for building and inspecting PS5 packages. Copyright (C) 2026 SvenGDK"), GPL-3.0-or-later,
+https://github.com/SvenGDK/LibProsperoPKG, which contains code derived from LibOrbisPkg by
+maxton, GPL-3.0, https://github.com/maxton/LibOrbisPkg.
+
+The Kraken decoder (crates/ps5pkg/src/kraken.rs) follows the "ooz" decoder by Powzix, GPL-3.0,
+https://github.com/powzix/ooz, as LibProsperoPKG translated it.
+
+These projects are licensed under the GNU General Public License, version 3 (LibProsperoPKG:
+version 3 or any later version), the license of PriSm5 itself (LICENSE).
+"""
+
+
 def egui_fonts_notice(crates):
     """The fonts egui compiles into the setup app (epaint_default_fonts), each with its own
     license file from that crate: Ubuntu Light (Ubuntu Font Licence 1.0), Hack (its MIT-style
@@ -383,8 +406,10 @@ def main():
     sdl = sdl_notice(meta, a.sdl_license) if 'prism5' in PROGRAMS or a.sdl_license else None
     if sdl:
         sections.append(('SDL3: the window, input and sound of the game', sdl))
+    ps5pkg = ('PS5 package reading (crates/ps5pkg): the GPL projects it was ported from', PS5PKG_NOTICE)
     if 'prism5' not in PROGRAMS:
         sections += [('zstd (built by zstd-sys): the game read from and written to a .zar archive', zstd_notice(meta)),
+                     ps5pkg,
                      ('The Rust standard library', rust_std_section())]
         write(intro, sections)
         return
@@ -401,6 +426,7 @@ def main():
          'Copyright (C) 2007-2024 Advanced Micro Devices, Inc. All rights reserved.\n\n' + MIT_TEXT),
         ('The earlier native port much of crates/runtime, crates/sce-elf and crates/rdna derives from',
          'Copyright (c) 2026 SulphurS16 and the Bloodborne native port contributors\n\n' + MIT_TEXT),
+        ps5pkg,
         ('The Rust standard library', rust_std_section()),
     ]
     write(intro, sections)

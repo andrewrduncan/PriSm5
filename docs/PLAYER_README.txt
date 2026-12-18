@@ -39,7 +39,8 @@ Getting started
 2. Start prism5-launcher.exe. If Windows says "Windows protected your PC", click
    "More info", then "Run anyway". The programs are not code-signed.
 3. On the Game page, choose the game folder (Folder...) or a .zar archive of it
-   (.zar file...). The launcher checks it and says what is missing.
+   (.zar/.pkg...). The launcher checks it and says what is missing. A debug (fake) .pkg
+   package of the game works too; retail packages and patch images do not.
 4. Click Play. The first time, the launcher prepares the game's shaders before the game
    starts. This takes about an hour once on a fast PC, longer on others (the Shaders page
    says how long). You can turn it off on the Shaders page.

@@ -3,7 +3,8 @@
 The port's own code is licensed under the GNU General Public License, version 3 or (at your
 option) any later version ([LICENSE](LICENSE)). The components below keep their own licenses,
 all of which allow their use in a program under the GPL version 3 (MIT, Apache-2.0, ISC, BSD,
-Zlib, 0BSD, CC0, and the SIL Open Font License 1.1 for the bundled fonts).
+Zlib, 0BSD, CC0, and the SIL Open Font License 1.1 for the bundled fonts; the GPL itself for the
+projects `crates/ps5pkg` was ported from).
 
 ## Rust crates (fetched by Cargo, not included; versions pinned in `Cargo.lock`)
 
@@ -18,6 +19,7 @@ Zlib, 0BSD, CC0, and the SIL Open Font License 1.1 for the bundled fonts).
 | serde_json | reading the game's `param.json` | MIT OR Apache-2.0 |
 | ab_glyph / ab_glyph_rasterizer / owned_ttf_parser | libSceFont: font outlines, glyph metrics and coverage rasterizing | Apache-2.0 |
 | mimalloc / libmimalloc-sys | the memory allocator (libmimalloc-sys builds Microsoft's mimalloc C sources bundled in it) | MIT |
+| aes / cbc / xts-mode / hmac / sha2 / sha3 (with cipher, digest and their RustCrypto dependencies) | PS5 packages: the debug key derivation and the decryption of the outer image and protected metadata (`crates/ps5pkg`) | MIT OR Apache-2.0 |
 | zstd / zstd-safe / zstd-sys | the game read from a `.zar` archive and the launcher's Compress (zstd-sys builds Meta's zstd C sources bundled in it) | BSD-3-Clause (zstd-sys: BSD-3-Clause AND BSD-2-Clause; the zstd library: BSD-3-Clause) |
 | cc (build dependency) | compiles the vendored C sources below and mimalloc | MIT OR Apache-2.0 |
 
@@ -33,6 +35,11 @@ Their dependencies are MIT and/or Apache-2.0, except libloading (ISC, used by as
 | Noto Sans Regular and Bold, Noto Sans CJK Regular (a collection: Japanese, Korean, Simplified and Traditional Chinese), Noto Sans Arabic Regular, Noto Sans Thai Regular (Google and the Noto Project Authors; CJK: Adobe) | `third_party/noto-fonts` (unmodified, from notofonts/notofonts.github.io and notofonts/noto-cjk) | compiled into `prism5`: the substitutes for the PS5 system fonts (libSceFont; bold CJK, Arabic and Thai by emboldening) | OFL-1.1 (`third_party/noto-fonts/OFL-*.txt`) |
 | Mesa addrlib's gfx10 swizzle patterns and layout logic (Advanced Micro Devices, Inc.) | `crates/runtime/src/gpu/swizzle_tables.rs` (tables generated from `gfx10SwizzlePattern.h`), `crates/runtime/src/gpu/tiling.rs` (a re-implementation) | the GPU's texture and surface layouts | MIT |
 | The earlier native port by the same author | much of `crates/runtime`, `crates/sce-elf` and `crates/rdna` derives from it | the loader, system library layers and shader translator | MIT ("Copyright (c) 2026 SulphurS16 and the Bloodborne native port contributors") |
+| Packwright (itsmemac), its package engine `src/Packwright.Pkg`: <https://github.com/itsmemac/Packwright> | `crates/ps5pkg` (a Rust port of its reading side; each module names the files it was ported from) | PS5 packages (`.pkg`) read in place | GPL-3.0 ("Copyright (c) 2026 itsmemac") |
+| PS5 PKG Tool (pearlxcore), of which Packwright is a modified version: <https://github.com/pearlxcore/PS5PkgTool> | `crates/ps5pkg`, through Packwright | the package engine's origin | GPL-3.0 |
+| LibProsperoPKG (SvenGDK): <https://github.com/SvenGDK/LibProsperoPKG> | `crates/ps5pkg`, through Packwright (the format work and source: the PFS reader, the key derivation and decryption, the Kraken decoder's C# translation) | PS5 package format and decoding | GPL-3.0-or-later ("Copyright (C) 2026 SvenGDK") |
+| LibOrbisPkg (maxton): <https://github.com/maxton/LibOrbisPkg> | `crates/ps5pkg`, through LibProsperoPKG (code derived from it in the PFS structures and reader and the crypto helpers: `pfs.rs`, `crypto.rs`) | PS4/PS5 package structures and keys | GPL-3.0 |
+| ooz (Powzix): <https://github.com/powzix/ooz> | `crates/ps5pkg/src/kraken.rs` (the Kraken decoder, as LibProsperoPKG translated it, checked against ooz's `kraken.cpp`) | the Kraken-compressed blocks of packages | GPL-3.0 |
 | License texts of crates that ship none | `third_party/licenses` | read by `scripts/notices.py` | iced-x86: MIT (its repository's text), rspirv and spirv: Apache-2.0 (the license text) |
 
 ## In the programs built from this repository

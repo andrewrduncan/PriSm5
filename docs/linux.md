@@ -20,8 +20,9 @@ target/release/prism5 --app /path/to/PPSA01341-app0
 ```
 
 The second command starts a resizable window with real audio. Alternatively, export
-`DS_GAME_DIR` and run `target/release/prism5`. `--app` also accepts a `.zar` archive, read
-without extraction into the game tree. Plain ELF files and SELF containers with decrypted
+`DS_GAME_DIR` and run `target/release/prism5`. `--app` also accepts a `.zar` archive or a
+debug (fake) `.pkg` package, read without extraction into the game tree (read-only, as a
+folder). Retail packages and patch images are not supported. Plain ELF files and SELF containers with decrypted
 segments work in folders or archives; encrypted or compressed SELF segments are unsupported.
 NVIDIA is preferred when several GPUs are available. SDL selects Wayland or X11;
 `SDL_VIDEO_DRIVER=wayland` or `SDL_VIDEO_DRIVER=x11` selects one explicitly.
