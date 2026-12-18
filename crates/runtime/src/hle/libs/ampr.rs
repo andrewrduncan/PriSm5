@@ -952,18 +952,19 @@ fn release_pages(a: &mut Amm, pages: Vec<(u64, u64, u64, bool)>) {
     }
 }
 
-/// Unmaps [va, va+size): its own pages are released, the range is reserved again (or,
-/// for PRT, left readable as zeros).
+/// Unmaps [va, va+size): its own pages are released and the range is reserved again.
+///
+/// For PRT (`MapAsPrt`, `UnmapToPrt`) the range stays reserved too: a PRT page without memory
+/// behind it holds nothing until `AllocatePaForPrt` (`amm_alloc_prt`) backs it, and titles map
+/// PRT ranges far larger than memory (GTA 6: 24 GiB at 0x40000000000 for its streaming
+/// textures), which committed host memory, even read-only zeros, could not hold. On the PS5
+/// the GPU reads such pages as zeros; the CPU is not meant to touch them.
 fn amm_unmap(a: &mut Amm, va: u64, size: u64, prt: bool) -> Result<(), i32> {
     let pages = owned_take(a, va, size);
     release_pages(a, pages);
     let mut m = MEM.lock();
     m.unmap_range(va, va + size);
-    let r = if prt {
-        m.map(va, size, VmaKind::Flexible, mem::PROT_CPU_READ | mem::PROT_GPU_READ, 0, 0, "amm-prt")
-    } else {
-        m.map(va, size, VmaKind::Reserved, 0, 0, 0, "amm")
-    };
+    let r = m.map(va, size, VmaKind::Reserved, 0, 0, 0, if prt { "amm-prt" } else { "amm" });
     r.map(|_| ()).map_err(|e| {
         crate::warn!("amm: unmap {va:#x}+{size:#x}: re-reserving failed: {e:?}");
         ENOMEM
@@ -1058,7 +1059,7 @@ fn amm_protect(va: u64, size: u64, prot: i32, mask: i32) -> Result<(), i32> {
     Ok(())
 }
 
-/// PRT pages without memory behind them read as zeros; AllocatePaForPrt backs them.
+/// Backs PRT pages with memory (`amm_unmap` leaves a PRT range reserved, nothing behind it).
 fn amm_alloc_prt(a: &mut Amm, va: u64, size: u64, mtype: i32, prot: i32) -> Result<(), i32> {
     let pieces: Vec<(u64, u64, bool)> = MEM.lock().vmas_over(va, va + size).map(|v| (v.start.max(va), v.end().min(va + size), v.kind == VmaKind::Direct)).collect();
     for (s, e, backed) in pieces {

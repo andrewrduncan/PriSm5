@@ -506,6 +506,20 @@ fn vblank_thread() {
     }
 }
 
+/// `sceVideoOutClose`: the port is free again (0), or the handle names no open port.
+fn close_port(handle: i32) -> i32 {
+    if handle != 1 {
+        return ERR_INVALID_HANDLE;
+    }
+    match PORT.lock().take() {
+        Some(_) => {
+            crate::info!("sceVideoOutClose(1)");
+            0
+        }
+        None => ERR_INVALID_HANDLE,
+    }
+}
+
 fn port<R>(handle: i32, f: impl FnOnce(&mut Port) -> R) -> Result<R, i32> {
     if handle != 1 {
         return Err(ERR_INVALID_HANDLE);
@@ -626,11 +640,26 @@ sysv! {
             gamma: 1.0,
         });
         drop(g);
-        crate::thread::spawn_host("vblank", 1 << 20, Box::new(vblank_thread)).expect("vblank thread");
+        // One vblank thread for the process: it idles while no port is open (a title may close
+        // the port and open it again; a second thread would tick the vblanks twice as often).
+        static VBLANK_THREAD: std::sync::Once = std::sync::Once::new();
+        VBLANK_THREAD.call_once(|| {
+            crate::thread::spawn_host("vblank", 1 << 20, Box::new(vblank_thread)).expect("vblank thread");
+        });
         crate::info!("sceVideoOutOpen -> 1");
         1
     }
-    fn sceVideoOutClose(h: i32) -> i32 { port(h, |_| 0).unwrap_or_else(|e| e) }
+    /// Closes the port, so the next `sceVideoOutOpen` gets it again (GTA 6 opens the port to
+    /// read the output's status, closes it, and opens it for good later in its start-up).
+    fn sceVideoOutClose(h: i32) -> i32 { close_port(h) }
+    /// The colour space the display blends system overlays in (GTA 6 passes 0, the default).
+    /// We draw no system overlays over the title's picture, so only the handle is checked.
+    fn sceVideoOutSetGlobalBlendSpace(h: i32, space: i32) -> i32 {
+        port(h, |_| {
+            crate::info!("sceVideoOutSetGlobalBlendSpace({space})");
+            0
+        }).unwrap_or_else(|e| e)
+    }
     fn sceVideoOutSetFlipRate(h: i32, rate: i32) -> i32 {
         port(h, |p| {
             p.flip_rate = rate.clamp(0, 2) as u32;
@@ -839,6 +868,7 @@ pub fn register(r: &mut Registry) {
     r.func_nid("libSceVideoOutVrrStatus", "kP2L8t3j-aM", "VideoOutVrrStatus kP2L8t3j-aM", videoout_vrr_status_setup as *const () as usize as u64);
     r.func_nid("libSceVideoOutVrrStatus", "gWT7X8H0bYs", "VideoOutVrrStatus gWT7X8H0bYs", videoout_vrr_status_get as *const () as usize as u64);
     reg!(r, "libSceVideoOut", [
+        sceVideoOutSetGlobalBlendSpace,
         sceVideoOutAllowOutputResolutionWqhdDetection,
         sceVideoOutInitializeOutputOptions, sceVideoOutIsOutputSupported, sceVideoOutConfigureOutput,
         sceVideoOutVrrPegToFixedRate, sceVideoOutVrrUnpegFromFixedRate,
@@ -1169,6 +1199,35 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     }
 }
 
+
+#[cfg(all(test, unix))]
+mod close_tests {
+    #[test]
+    fn a_closed_port_is_free_to_open_again() {
+        assert_eq!(super::close_port(1), super::ERR_INVALID_HANDLE); // nothing open
+        *super::PORT.lock() = Some(super::Port {
+            buffers: [None; 16],
+            sets: [None; 16],
+            flip_rate: 0,
+            pending: Default::default(),
+            count: 0,
+            process_time: 0,
+            tsc: 0,
+            flip_arg: 0,
+            submit_tsc: 0,
+            current: -1,
+            last_flip_vblank: 0,
+            vblanks: 0,
+            vblank_time: 0,
+            vblank_tsc: 0,
+            gamma: 1.0,
+        });
+        assert_eq!(super::close_port(2), super::ERR_INVALID_HANDLE); // not our handle
+        assert_eq!(super::close_port(1), 0);
+        assert!(super::PORT.lock().is_none()); // the next open finds it free
+        assert_eq!(super::close_port(1), super::ERR_INVALID_HANDLE);
+    }
+}
 
 #[cfg(all(test, unix))]
 mod shot_lifetime_tests {
