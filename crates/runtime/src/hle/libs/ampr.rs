@@ -801,8 +801,15 @@ const AMM_MULTIMAP: u64 = 32 << 30;
 const AMM_ALIGN: u64 = 64 << 30;
 /// Where the search for the range starts: above the title's own (low) reservations.
 const AMM_HINT: u64 = 0x400_0000_0000;
-const REC_AMM: u64 = 0x28;
-const REC_AMM_SHORT: u64 = 0x18;
+/// AMM records, packed (titles size their command buffers for the SDK's records without asking,
+/// `sceAmprAmmMeasure*` unused: GTA 6 fills a 0x10100-byte buffer with over 2,000 PRT backings
+/// a batch, which 0x28- and 0x20-byte records overflowed; its later commands failed, then an
+/// allocator assert). The first word: opcode (byte 0), memory type (i8, byte 1), protection
+/// (u16, bytes 2..4), size in pages (u32, bytes 4..8); then the address, and in a full record
+/// a second address (direct memory, a remap's source, a protection mask).
+const REC_AMM: u64 = 0x18;
+/// An AMM record without a second address (`REC_AMM`).
+const REC_AMM_SHORT: u64 = 0x10;
 const AMM_QUEUE: u32 = 12;
 
 mod amm_op {
@@ -1073,22 +1080,58 @@ fn amm_alloc_prt(a: &mut Amm, va: u64, size: u64, mtype: i32, prot: i32) -> Resu
 }
 
 fn amm_record(cb: u64, opc: u8, va: u64, second: u64, size: u64, mtype: i32, prot: i32) -> i32 {
-    let mut rec = [0u8; REC_AMM as usize];
-    rec[0] = opc;
-    rec[8..16].copy_from_slice(&va.to_le_bytes());
-    rec[16..24].copy_from_slice(&second.to_le_bytes());
-    rec[24..32].copy_from_slice(&size.to_le_bytes());
-    rec[32..36].copy_from_slice(&mtype.to_le_bytes());
-    rec[36..40].copy_from_slice(&prot.to_le_bytes());
-    append(cb, &rec)
+    let rec = amm_encode(opc, va, second, size, mtype, prot);
+    append(cb, &rec[..amm_len(opc) as usize])
 }
 
 fn amm_record_short(cb: u64, opc: u8, va: u64, size: u64) -> i32 {
-    let mut rec = [0u8; REC_AMM_SHORT as usize];
+    amm_record(cb, opc, va, 0, size, 0, 0)
+}
+
+/// The records without a second address (`REC_AMM_SHORT`).
+fn amm_short(opc: u8) -> bool {
+    matches!(opc, amm_op::UNMAP | amm_op::MAP_AS_PRT | amm_op::UNMAP_TO_PRT | amm_op::ALLOC_PA_PRT | amm_op::MAP)
+}
+
+fn amm_len(opc: u8) -> u64 {
+    if amm_short(opc) { REC_AMM_SHORT } else { REC_AMM }
+}
+
+/// An AMM record (`REC_AMM`; its first `REC_AMM_SHORT` bytes when `amm_short`).
+fn amm_encode(opc: u8, va: u64, second: u64, size: u64, mtype: i32, prot: i32) -> [u8; REC_AMM as usize] {
+    let mut rec = [0u8; REC_AMM as usize];
     rec[0] = opc;
+    rec[1] = mtype as i8 as u8;
+    rec[2..4].copy_from_slice(&(prot as u16).to_le_bytes());
+    rec[4..8].copy_from_slice(&((size / PAGE) as u32).to_le_bytes());
     rec[8..16].copy_from_slice(&va.to_le_bytes());
-    rec[16..24].copy_from_slice(&size.to_le_bytes());
-    append(cb, &rec)
+    rec[16..24].copy_from_slice(&second.to_le_bytes());
+    rec
+}
+
+/// (opcode, memory type, protection, size, address, second address) of a record.
+fn amm_decode(rec: &[u8]) -> (u8, i32, i32, u64, u64, u64) {
+    let u = |o: usize| u64::from_le_bytes(rec[o..o + 8].try_into().unwrap());
+    let second = if rec.len() >= REC_AMM as usize { u(16) } else { 0 };
+    let pages = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as u64;
+    (rec[0], rec[1] as i8 as i32, u16::from_le_bytes([rec[2], rec[3]]) as i32, pages * PAGE, u(8), second)
+}
+
+#[cfg(test)]
+mod amm_record_tests {
+    use super::*;
+
+    /// A PRT backing takes 0x10 bytes (4,096 in a 64 KiB buffer) and keeps its fields; a record
+    /// with a second address 0x18.
+    #[test]
+    fn records_are_packed_and_keep_their_fields() {
+        let rec = amm_encode(amm_op::ALLOC_PA_PRT, 0x4004_af90_000, 0, 0x10000, 0xc, 0xf2);
+        assert_eq!(amm_len(amm_op::ALLOC_PA_PRT), 0x10);
+        assert_eq!(amm_decode(&rec[..0x10]), (amm_op::ALLOC_PA_PRT, 0xc, 0xf2, 0x10000, 0x4004_af90_000, 0));
+        let rec = amm_encode(amm_op::MAP_DIRECT, 0x4060_0000_000, 0x1_9b60_0000, 0xe91_0000, -1, 0x33);
+        assert_eq!(amm_len(amm_op::MAP_DIRECT), 0x18);
+        assert_eq!(amm_decode(&rec), (amm_op::MAP_DIRECT, -1, 0x33, 0xe91_0000, 0x4060_0000_000, 0x1_9b60_0000));
+    }
 }
 
 fn amm_range_ok(va: u64, size: u64) -> bool {
@@ -1097,26 +1140,22 @@ fn amm_range_ok(va: u64, size: u64) -> bool {
 
 /// Runs one AMM record; returns its length.
 fn amm_execute(opc: u8, rec: &[u8]) -> Result<u64, i32> {
-    let u = |o: usize| u64::from_le_bytes(rec[o..o + 8].try_into().unwrap());
-    let i = |o: usize| i32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
-    let short = matches!(opc, amm_op::UNMAP | amm_op::MAP_AS_PRT | amm_op::UNMAP_TO_PRT);
-    let len = if short { REC_AMM_SHORT } else { REC_AMM };
+    let len = amm_len(opc);
     if (rec.len() as u64) < len {
         return Err(EINVAL);
     }
+    let (_, mtype, prot, size, va, second) = amm_decode(&rec[..len as usize]);
     let mut a = AMM.lock();
-    let va = u(8);
-    let size = if short { u(16) } else { u(24) };
     amm_check(&mut a, va, size)?;
     match opc {
-        amm_op::MAP => amm_map(&mut a, va, size, i(32), i(36), None)?,
-        amm_op::MAP_DIRECT => amm_map(&mut a, va, size, i(32), i(36), Some(u(16)))?,
+        amm_op::MAP => amm_map(&mut a, va, size, mtype, prot, None)?,
+        amm_op::MAP_DIRECT => amm_map(&mut a, va, size, mtype, prot, Some(second))?,
         amm_op::UNMAP => amm_unmap(&mut a, va, size, false)?,
-        amm_op::REMAP | amm_op::REMAP_INTO_PRT => amm_remap(&mut a, va, u(16), size, i(36), false)?,
-        amm_op::MULTIMAP => amm_remap(&mut a, va, u(16), size, i(36), true)?,
-        amm_op::PROTECT | amm_op::MTYPE_PROTECT => amm_protect(va, size, i(36), u(16) as i32)?,
+        amm_op::REMAP | amm_op::REMAP_INTO_PRT => amm_remap(&mut a, va, second, size, prot, false)?,
+        amm_op::MULTIMAP => amm_remap(&mut a, va, second, size, prot, true)?,
+        amm_op::PROTECT | amm_op::MTYPE_PROTECT => amm_protect(va, size, prot, second as i32)?,
         amm_op::MAP_AS_PRT | amm_op::UNMAP_TO_PRT => amm_unmap(&mut a, va, size, true)?,
-        amm_op::ALLOC_PA_PRT => amm_alloc_prt(&mut a, va, size, i(32), i(36))?,
+        amm_op::ALLOC_PA_PRT => amm_alloc_prt(&mut a, va, size, mtype, prot)?,
         _ => return Err(EINVAL),
     }
     Ok(len)
@@ -1254,7 +1293,7 @@ sysv! {
         amm_record_short(cb, amm_op::UNMAP_TO_PRT, va, size)
     }
     fn sceAmprAmmMeasureAmmCommandSizeMap(va: u64, size: u64, mtype: i32, prot: i32) -> u64 {
-        if amm_range_ok(va, size) { REC_AMM } else { err64(EINVAL) }
+        if amm_range_ok(va, size) { REC_AMM_SHORT } else { err64(EINVAL) }
     }
     fn sceAmprAmmMeasureAmmCommandSizeMapWithGpuMaskId(va: u64, size: u64, mtype: i32, prot: i32, mask_id: u8) -> u64 {
         sceAmprAmmMeasureAmmCommandSizeMap(va, size, mtype, prot)
@@ -1296,7 +1335,7 @@ sysv! {
         if amm_range_ok(va, size) { REC_AMM_SHORT } else { err64(EINVAL) }
     }
     fn sceAmprAmmMeasureAmmCommandSizeAllocatePaForPrt(va: u64, size: u64, mtype: i32, prot: i32) -> u64 {
-        if amm_range_ok(va, size) { REC_AMM } else { err64(EINVAL) }
+        if amm_range_ok(va, size) { REC_AMM_SHORT } else { err64(EINVAL) }
     }
     /// Direct memory for the title (usage 0) or for AMM's pool (usage 1, "auto").
     fn sceAmprAmmGiveDirectMemory(start: i64, end: i64, size: u64, align: u64, usage: i32, out: *mut i64) -> i32 {
