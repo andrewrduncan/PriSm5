@@ -747,6 +747,8 @@ pub(super) fn mip_in_range(tr: &mut T, ins: &Inst, lod: Word) -> R<Word> {
 /// invocation; clamped to the bound entries).
 pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> {
     let u = tr.t.u32;
+    // (The instruction's own load, of those the table stands for.)
+    let pc = tr.plan.inst_tables.get(&ins.pc).copied().unwrap_or(pc);
     let layout = tr.plan.resources[r].layout;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;

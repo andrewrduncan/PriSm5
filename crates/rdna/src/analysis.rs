@@ -510,6 +510,9 @@ pub struct Plan {
     /// Per such load: its immediate offset, its whole offset when constant, and a number its
     /// offset register is known to be a multiple of (`TableLayout::of`).
     pub table_offsets: HashMap<u32, (u32, Option<u32>, u32)>,
+    /// By image instruction: the table load its T# came from, where the table is listed under
+    /// another load of the same list of textures (`Resource::table`). Each has its own index.
+    pub inst_tables: HashMap<u32, u32>,
     /// Of those s_buffer_loads, the ones at a known value plus a multiple of a number
     /// (`State::sums`).
     pub table_sums: HashMap<u32, (Prov, u32)>,
@@ -622,6 +625,8 @@ struct State {
     /// SGPRs not otherwise known that hold a known value plus a multiple of a number: a list's
     /// start in a pool plus an index times its entries' size.
     sums: Vec<(u16, Prov, u32)>,
+    /// By first SGPR: the s_buffer_load of eight dwords that last filled them.
+    loaded: Vec<(u16, u32)>,
     /// The thorough run (`analyze_opts`): values that differ where the two sides of a branch
     /// join become a select (`Joins`), masked pointers are followed, and values the lanes share
     /// through VGPRs.
@@ -684,6 +689,9 @@ impl State {
         let sums = self.sums.len();
         self.sums.retain(|v| o.sums.contains(v));
         changed |= self.sums.len() != sums;
+        let loaded = self.loaded.len();
+        self.loaded.retain(|v| o.loaded.contains(v));
+        changed |= self.loaded.len() != loaded;
         let same = self.same.len();
         self.same.retain(|v| o.same.contains(v));
         changed |= self.same.len() != same;
@@ -737,6 +745,9 @@ impl State {
             }
             if !self.sums.is_empty() {
                 self.sums.retain(|m| m.0 != r);
+            }
+            if !self.loaded.is_empty() {
+                self.loaded.retain(|l| !(l.0..l.0 + 8).contains(&r));
             }
         }
     }
@@ -1107,7 +1118,7 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool, follow: bool) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), thorough, follow, records: Vec::new(), same: Vec::new(), full: true, saved: Vec::new() };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), same: Vec::new(), full: true, saved: Vec::new() };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -2004,6 +2015,9 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 for k in 0..n {
                     st.set(d + k as u16, followed.as_ref().map_or(Prov::Table(ins.pc, k as u8), |w| w[k as usize].clone()));
                 }
+                if n == 8 && followed.is_some() {
+                    st.loaded.push((d, ins.pc));
+                }
             } else {
                 for k in 0..n {
                     st.set(d + k as u16, Prov::Unknown);
@@ -2036,6 +2050,11 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 if let (Some(pc), Prov::Expr(e)) = (load, &dwords[0]) {
                     if let Expr::Buf(l) = &**e {
                         plan.table_picks.insert(pc, (**l).clone());
+                        // (Loads of the same list share a table, not their index into it: a
+                        // terrain's layers, one after another.)
+                        if let Some(&(_, own)) = st.loaded.iter().find(|x| x.0 == base).filter(|x| x.1 != pc) {
+                            plan.inst_tables.insert(ins.pc, own);
+                        }
                         dwords = (0..8).map(|k| Prov::Table(pc, k)).collect();
                     }
                 }
@@ -2295,6 +2314,27 @@ mod tests {
         // In a pool of 1 MB: from the start on, and no further than such lists go.
         assert_eq!((word.count(0, 1 << 20, 0x4000), word.place(2, 0, 1 << 20, 0x4000)), (32, Some(0x47B0)));
         assert_eq!(word.count(0, 0x4800, 0x4000), 7);
+    }
+
+    /// Two loads from one list of textures at different indices, both before their image
+    /// instructions: one table, each instruction with the index of its own load.
+    #[test]
+    fn loads_of_one_list_keep_their_indices() {
+        // buffer_load_dword v8, v14, s[0:3], 0 offset:8 idxen; v_readfirstlane_b32 s12, v8; s_lshl_b32 s12, s12, 5;
+        // s_buffer_load_dwordx8 s[20:27], s[4:7], s12; (the same with v15 and s[28:35];)
+        // image_load v30, [v38], s[20:27]; image_load v30, [v38], s[28:35]; s_endpgm
+        let words = [
+            0xe030_2008, 0x8000_080e, 0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xe030_2008, 0x8000_080f, 0x7e18_0508, 0x8f0c_850c, 0xf42c_0702, 0x1800_0000, 0xf000_0708, 0x0005_1e26, 0xf000_0708,
+            0x0007_1e26, 0xbf81_0000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 1);
+        let loads: Vec<u32> = code.iter().filter(|i| i.base_name() == Some("s_buffer_load_dwordx8")).map(|i| i.pc).collect();
+        let images: Vec<u32> = code.iter().filter(|i| i.enc == Enc::Mimg).map(|i| i.pc).collect();
+        assert_eq!(plan.resources.iter().find_map(|r| r.table), Some(loads[0]));
+        assert_eq!((plan.inst_tables.get(&images[0]), plan.inst_tables.get(&images[1])), (None, Some(&loads[1])));
     }
 
     /// Lights name their projected texture in their record, cubes for point lights and 2D ones for

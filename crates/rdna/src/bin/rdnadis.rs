@@ -56,6 +56,11 @@ fn main() {
         for (pc, r, s) in uses {
             println!("use {pc:#x}: resource {r}{}", s.map(|x| format!(", sampler {x}")).unwrap_or_default());
         }
+        let mut own: Vec<_> = plan.inst_tables.iter().collect();
+        own.sort();
+        for (pc, load) in own {
+            println!("index of {pc:#x}: from the load {load:#x}");
+        }
         let mut picks: Vec<_> = plan.table_picks.iter().collect();
         picks.sort_by_key(|p| p.0);
         for (pc, l) in picks {
