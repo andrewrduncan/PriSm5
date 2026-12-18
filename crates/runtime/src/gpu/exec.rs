@@ -92,7 +92,49 @@ fn note_skip(a: u64) {
         crate::info!("gpu: dispatches of {a:#x} skipped (DS_SKIP_CS / skipcs)");
     }
 }
+/// FNV-1a of a program's first 256 code bytes: a name for it that does not depend on where the
+/// title loaded it (Galactic Racer's programs move between runs).
+fn code_hash(a: u64) -> Option<u64> {
+    if !super::cp::valid(a, 256) {
+        return None;
+    }
+    let code = unsafe { std::slice::from_raw_parts(a as *const u8, 256) };
+    Some(code.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3)))
+}
+
+/// Ceiling: compute programs not dispatched, by code hash. `DS_SKIP_HASH=h1,h2,...` (development),
+/// plus the title's defaults (`title_skips`).
+fn hash_skip(a: u64) -> bool {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let mut v: Vec<u64> = std::env::var("DS_SKIP_HASH").map(|v| v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+        v.extend(title_skips());
+        v
+    });
+    let mode = super::tune::hash_skip();
+    if list.is_empty() || mode == 0 || (mode == 2 && super::capture::flips() % 2 == 0) {
+        return false;
+    }
+    static BY_ADDR: parking_lot::Mutex<Option<HashMap<u64, bool>>> = parking_lot::Mutex::new(None);
+    *BY_ADDR.lock().get_or_insert_with(HashMap::new).entry(a).or_insert_with(|| {
+        let Some(h) = code_hash(a) else { return false };
+        let hit = list.contains(&h);
+        if hit {
+            crate::info!("gpu: program {a:#x} (hash {h:#x}) not dispatched (DS_SKIP_HASH or a title default)");
+        }
+        hit
+    })
+}
+
+/// Programs a title's ceiling switches leave out (none yet).
+fn title_skips() -> Vec<u64> {
+    Vec::new()
+}
+
 fn skip_cs(cp: &Cp) -> bool {
+    if hash_skip(cs_addr(cp)) {
+        return true;
+    }
     // (`DS_SKIP_CS` too: indirect dispatches with GPU-read arguments come here, not through
     // `Exec::dispatch`.)
     static ENV: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
