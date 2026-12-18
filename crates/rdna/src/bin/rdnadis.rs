@@ -41,6 +41,9 @@ fn main() {
         let plan = rdna::analysis::analyze_opts(&insts, users, base, gpu, false);
         for (i, r) in plan.resources.iter().enumerate() {
             println!("resource {i}: {:?} read {} written {}", r.kind, r.read, r.written);
+            if let Some(pc) = r.table {
+                println!("    table loaded at {pc:#x}, DIM {}, {}", r.dim, if plan.table_picks.contains_key(&pc) { "entries picked" } else { "entries from its start" });
+            }
             for (k, d) in r.dwords.iter().enumerate() {
                 println!("    dword {k}: {d:?}");
             }

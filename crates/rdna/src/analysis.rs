@@ -1185,7 +1185,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         left[b] = Some(st);
         for &sb in &succ[b] {
             // A join waits for both sides, then selects between their values by the branch's
-            // condition; a value that changes when a side is done again is unknown.
+            // condition (as the sides leave them now, see above).
             let joined = match joins.as_ref().and_then(|j| j.of[sb]) {
                 Some((head, t, f)) => {
                     let (Some(h), Some(t), Some(f)) = (&exits[head], &exits[t], &exits[f]) else { continue };
@@ -1207,10 +1207,11 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 None => None,
             };
             let changed = match (&mut entry[sb], joined) {
-                (Some(old), Some(next)) => old.merge(&next),
+                (Some(old), Some(next)) if visits[sb] >= REVISITS => old.merge(&next),
                 (old, Some(next)) => {
+                    let changed = old.as_ref() != Some(&next);
                     *old = Some(next);
-                    true
+                    changed
                 }
                 (Some(old), None) if visits[sb] >= REVISITS => old.merge(left[b].as_ref().unwrap()),
                 (old, None) => {
@@ -2226,6 +2227,25 @@ mod tests {
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 1, "{:?}", plan.resources);
         assert!(!plan.resources.iter().any(|r| r.kind == ResKind::Image));
+    }
+
+    /// A loop over records, each with a texture's index, used where an `if` inside the loop has
+    /// joined again (GTA VI's layered materials): the table's entries are those the records name.
+    #[test]
+    fn an_index_loaded_in_a_loop_outlives_an_if() {
+        // s_mov_b32 s16, 0; L: s_lshl_b32 vcc_lo, s16, 7; s_buffer_load_dword s12, s[0:3], 0xc + vcc_lo;
+        // s_cmp_eq_u32 s8, 0; s_cbranch_scc1 +1; s_nop; s_lshl_b32 s13, s12, 5;
+        // s_buffer_load_dwordx8 s[20:27], s[4:7], s13; image_load v30, [v38], s[20:27];
+        // s_add_i32 s16, s16, 1; s_cmp_lt_i32 s16, 6; s_cbranch_scc1 L; s_endpgm
+        let words = [
+            0xbe90_0380, 0x8f6a_8710, 0xf420_0300, 0xd400_000c, 0xbf06_8008, 0xbf85_0001, 0xbf80_0000, 0x8f0d_850c, 0xf42c_0502, 0x1a00_0000, 0xf000_0708, 0x0005_1e26, 0x8110_8110, 0xbf04_8610,
+            0xbf85_fff2, 0xbf81_0000,
+        ];
+        let plan = analyze(&crate::decode_program(&words).unwrap(), 9, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let table = plan.resources.iter().find_map(|r| r.table).expect("a table");
+        let pick = plan.table_picks.get(&table).expect("picked by the records");
+        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0xC, step: 128 }));
     }
 
     /// A V# used only behind a branch is `conditional` (the program may end without it); one
