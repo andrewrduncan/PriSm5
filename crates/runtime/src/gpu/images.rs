@@ -11482,7 +11482,18 @@ impl Images {
                         }
                     }
                     per_mip = first.is_some();
-                    cmp = match first {
+                    // One-row float4 tables (gradient ramps): eight of the GPU copy's texels.
+                    if m.height == 1 && e == 16 && m.width >= 8 {
+                        let px: Vec<String> = (0..8u32)
+                            .map(|j| {
+                                let i = (j * (m.width - 1) / 7) as usize * 16;
+                                let f = |o: usize| f32::from_le_bytes(data[i + o..i + o + 4].try_into().unwrap());
+                                format!("({:.2} {:.2} {:.2} {:.2})", f(0), f(4), f(8), f(12))
+                            })
+                            .collect();
+                        cmp.push_str(&format!("; texels {}", px.join(" ")));
+                    }
+                    cmp = cmp + &match first {
                         None => format!("; equal to the guest data ({total} elements)"),
                         Some(i) => format!(
                             "; {differ} of {total} elements ({}%) differ from the guest data detiled now, first at element {},{}",
