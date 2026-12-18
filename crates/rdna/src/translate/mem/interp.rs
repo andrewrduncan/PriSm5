@@ -266,6 +266,13 @@ pub fn interp16(tr: &mut T, ins: &Inst) -> R<()> {
                 e(tr.b.composite_extract(f, None, v2, [high as u32]))
             };
             match (per_vertex, tr.bary) {
+                // (Flat everywhere: an ordinary flat input.)
+                _ if flat && !tr.per_vertex_locs.contains(&loc) => {
+                    let var = attr_input(tr, attr)?.ok_or("no input for the attribute")?;
+                    let v = e(tr.b.load(tr.t.v4f, None, var, None, []))?;
+                    let x = e(tr.b.composite_extract(f, None, v, [chan]))?;
+                    half(tr, x)?
+                }
                 (true, Some((pv, lv))) if !flat => {
                     let vars = vertex_vars(tr, loc);
                     let w = if tr.linear_pcs.contains(&ins.pc) { lv } else { pv };
@@ -294,6 +301,13 @@ pub fn interp16(tr: &mut T, ins: &Inst) -> R<()> {
         let u = tr.to_u(val)?;
         return tr.set_vreg(ins.vdst() as u32, u);
     }
+    // (CLAMP; this opcode has no output multiplier.)
+    let val = if ins.w0 >> 15 & 1 != 0 {
+        let (zero, one) = (tr.f(0.0), tr.f(1.0));
+        tr.glsl3(f, GLOp::NClamp, val, zero, one)?
+    } else {
+        val
+    };
     // The f16 result into its half of the destination.
     let z = tr.f(0.0);
     let pair = e(tr.b.composite_construct(tr.t.v2f, None, [val, z]))?;

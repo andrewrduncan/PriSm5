@@ -284,7 +284,7 @@ impl DepthSide {
 }
 
 /// Which image tables bind the entries their program was seen to use (`Spec::learn`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Learn {
     No,
     /// Those read at offsets nothing lists.
@@ -1014,6 +1014,8 @@ pub const PRIVATE_BASE: u32 = 0x7000_0000;
 
 /// Entries of an image table bound as one array of sampled images
 /// (`ResKind::ImageTable`); later entries are not reachable.
+/// Of a table with more, the last bound one is left empty for all past it (63 textures): an entry
+/// more for that would change every translation.
 pub const IMAGE_TABLE_LEN: u32 = 64;
 
 /// Views bound for a storage image whose program selects mip levels
@@ -3793,6 +3795,14 @@ fn linear_interps(code: &[Inst], spec: &Spec) -> (BTreeSet<u32>, BTreeSet<u32>, 
                 }
                 kill(&mut origin, ins.vdst(), 1);
             }
+            Enc::Vop3 if ins.interp16().is_some() => {
+                // (Its i or j is SRC1. The location is read per vertex whatever the pair.)
+                let o = ins.src(1).checked_sub(256).and_then(|v| origin[v as usize & 255]);
+                if o.is_some_and(|o| (4..=6).contains(&bit_of[o as usize])) {
+                    pcs.insert(ins.pc);
+                }
+                kill(&mut origin, ins.vdst(), 1);
+            }
             Enc::Vop1 if name == "v_mov_b32" && ins.src(0) >= 256 => {
                 origin[ins.vdst() as usize] = origin[(ins.src(0) - 256) as usize];
             }
@@ -3871,6 +3881,11 @@ fn bary_gs_io(code: &[Inst], spec: &Spec, pv: &BTreeSet<u32>) -> Option<gs::Bary
     let mut used: u32 = if spec.batched { 1 << BATCH_VARYING } else { 0 };
     for i in code.iter().filter(|i| i.enc == Enc::Vintrp) {
         if let Some((loc, _)) = attr_location(spec, i.intrp_attr()) {
+            used |= 1u32.checked_shl(loc).unwrap_or(0);
+        }
+    }
+    for (a, _, _) in code.iter().filter_map(|i| i.interp16()) {
+        if let Some((loc, _)) = attr_location(spec, a) {
             used |= 1u32.checked_shl(loc).unwrap_or(0);
         }
     }
@@ -4707,6 +4722,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 let storage = r.written;
                 if storage && (pick_info_offset(&tr.plan, i).is_none() || atomic_res.contains(&i)) {
                     return Err(format!("image table {i} is written (storage tables without a list of entries, or with atomics, unsupported)"));
+                }
+                // (Its entries are storage images of one level each.)
+                let other = |x: &&Inst| x.enc == Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i) && !matches!(x.base_name(), Some("image_store" | "image_load" | "image_get_resinfo"));
+                if let Some(x) = code.iter().find(other).filter(|_| storage) {
+                    return Err(format!("image table {i} is written, and {:#x}: {} cannot use a storage table", x.pc, x.name().unwrap_or("?")));
                 }
                 let (dim, class) = (*dim, *class);
                 let sampled_ty = match class {
@@ -9796,6 +9816,40 @@ pub(crate) mod tests {
         let (_, only2, mixed2) = linear_interps(&code2, &spec);
         assert!(only2.is_empty());
         assert_eq!(mixed2.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    /// The 16-bit interpolations: with LINEAR_CENTER (i, j) they are weighted in screen space, a
+    /// CLAMP holds, and a flat attribute is an ordinary flat input.
+    #[test]
+    fn packed_interpolation_knows_linear_clamp_and_flat() {
+        // v_interp_p1ll_f16 vD, attrA.x, vI; v_interp_p2_f16 vD, attrA.x, vJ, vD (clamp)
+        let pair = |d: u32, a: u32, i: u32, clamp: u32| [0xd742_0000 | d, a | (256 + i) << 9, 0xd75a_0000 | clamp << 15 | d, a | (256 + i + 1) << 9 | (256 + d) << 18];
+        // attr0 with v2-v3 (linear), clamped; attr1 with v0-v1; exp mrt0 v4, v5, v4, v5 done vm; s_endpgm
+        let words = [&pair(4, 0, 2, 1)[..], &pair(5, 1, 0, 0), &[0xf800_180f, 0x0504_0504, 0xbf81_0000]].concat();
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code.iter().filter_map(|i| i.interp16()).collect::<Vec<_>>(), [(0, 0, false), (0, 0, false), (1, 0, false), (1, 0, false)]);
+        let mut spec = ps_spec(&[(0, false), (1, false)]);
+        spec.ps_input_addr = 0x22;
+        assert_eq!(linear_interps(&code, &spec).0.into_iter().collect::<Vec<_>>(), [0, 8]);
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&out.spirv), vec![(0, true, false), (1, true, false)]);
+        let clamps = |s: &[u32]| {
+            let (mut i, mut n) = (5, 0);
+            while i < s.len() {
+                // (OpExtInst NClamp.)
+                n += (s[i] & 0xFFFF == 12 && s[i + 4] == 81) as u32;
+                i += (s[i] >> 16) as usize;
+            }
+            n
+        };
+        let plain = [&pair(4, 0, 2, 0)[..], &words[4..]].concat();
+        let plain = translate(&crate::decode_program(&plain).unwrap(), &plan, &spec).unwrap();
+        assert_eq!(clamps(&out.spirv), clamps(&plain.spirv) + 1);
+        let mut spec = ps_spec(&[(0, true), (1, false)]);
+        spec.ps_input_addr = 0x22;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&out.spirv), vec![(0, false, true), (1, true, false)]);
     }
 
     /// The same program without fragment barycentrics (`Spec::bary_gs`): each

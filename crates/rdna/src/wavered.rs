@@ -909,7 +909,7 @@ pub fn slot_reads(code: &[Inst]) -> crate::HashSet<u32> {
 }
 
 /// Conservative: whether `i` may read VGPR `v`.
-fn reads_vgpr(i: &Inst, v: u16) -> bool {
+pub(crate) fn reads_vgpr(i: &Inst, v: u16) -> bool {
     match i.enc {
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => false,
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {

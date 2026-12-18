@@ -522,6 +522,9 @@ pub struct Plan {
     /// By image instruction: the table load its T# came from, where the table is listed under
     /// another load of the same list of textures (`Resource::table`). Each has its own index.
     pub inst_tables: HashMap<u32, u32>,
+    /// By image instruction: the loads its T# may come from, by the path taken. They all note
+    /// their index for it, and its own address stands for them in `inst_tables`.
+    pub joined_loads: HashMap<u32, Vec<u32>>,
     /// Of those s_buffer_loads, the ones at a known value plus a multiple of a number
     /// (`State::sums`).
     pub table_sums: HashMap<u32, (Prov, u32)>,
@@ -545,6 +548,10 @@ pub struct Plan {
     /// result put into a record whose other words the program leaves alone. None: anywhere in the
     /// buffer. (For V#s that neither swizzle nor add the thread id.)
     pub store_spans: Vec<Option<(u32, u32)>>,
+    /// Per resource that `open_lengths` left open: the NUM_RECORDS its V#s had before, all of them
+    /// (the longest counts). Their words say how far the program writes, for who can read them
+    /// without waiting. Empty: not known. No entries at all in a plan without such resources.
+    pub lengths: Vec<Vec<Prov>>,
     /// Per entry of `loads`: data only (no dword it reads is a descriptor
     /// dword or a pointer; see `data_only_loads`). Such words may reach the
     /// shader by another route than the CPU reading them (the runtime copies
@@ -638,8 +645,9 @@ struct State {
     /// SGPRs not otherwise known that hold a known value plus a multiple of a number: a list's
     /// start in a pool plus an index times its entries' size.
     sums: Vec<(u16, Prov, u32)>,
-    /// By first SGPR: the s_buffer_load of eight dwords that last filled them.
-    loaded: Vec<(u16, u32)>,
+    /// By first SGPR: the s_buffer_load of eight dwords that last filled them, or after a join
+    /// those of its paths, in rising order.
+    loaded: Vec<(u16, Vec<u32>)>,
     /// The thorough run (`analyze_opts`): values that differ where the two sides of a branch
     /// join become a select (`Joins`), masked pointers are followed, and values the lanes share
     /// through VGPRs.
@@ -648,13 +656,25 @@ struct State {
     /// known (`analyze_opts`): an index in a material's constants that picks the T# from the
     /// array of all of a title's textures.
     follow: bool,
-    /// VGPRs holding a word of the buffer record each lane reads (`Prov::Record`).
-    records: Vec<(u16, Prov)>,
+    /// VGPRs holding a word of the buffer record each lane reads (`Prov::Record`), with the
+    /// masks whose lanes all do (`Lanes`): `held` while EXEC lies in one of them.
+    records: Vec<(u16, Prov, Vec<u32>)>,
     /// VGPRs holding one known value in every lane the program started with.
     same: Vec<(u16, Prov)>,
     /// VGPRs holding a known value plus something else: the first of a dispatch's jobs, plus which
-    /// of them a lane works on.
-    starts: Vec<(u16, Prov)>,
+    /// of them a lane works on. (The masks: as in `records`.)
+    starts: Vec<(u16, Prov, Vec<u32>)>,
+    /// VGPRs that the program puts inline constants in (the same for all states), and those of
+    /// them written so far.
+    defaulted: std::sync::Arc<Vec<u16>>,
+    written: Vec<u16>,
+    /// What those hold: one constant or, over it, one noted word, `tested_default`.
+    defaults: Vec<Defaulted>,
+    /// T#s half copied to other SGPRs, as `loaded`, with a bit per dword that is there.
+    copies: Vec<(u16, Vec<u32>, u8)>,
+    /// EXEC, and the SGPR pairs known to hold a part of it or a saved copy, for a run that follows.
+    exec: Lanes,
+    masks: Vec<(u16, Lanes)>,
     /// EXEC is as the program started (or all ones): a VGPR write reaches all those lanes.
     full: bool,
     /// SGPR pairs holding EXEC saved while `full`.
@@ -663,6 +683,238 @@ struct State {
 
 fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// A lane mask by the masks it lies within, each named by the instruction that made it (as it last
+/// ran), 0 the lanes the program started with or more. What a VGPR was given in some lanes it holds
+/// in the first active one as long as EXEC lies within the mask of then: in a loop over the values
+/// of the lanes that puts a saved EXEC back, but not after the end of an `if` in which it was set.
+#[derive(Clone, PartialEq, Debug)]
+struct Lanes {
+    within: Vec<u32>,
+    /// The one of them that is the mask itself.
+    is: Option<u32>,
+}
+
+impl Lanes {
+    const ALL: u32 = 0;
+    /// In a name: the lanes of all quads that the mask of the rest of the name has one of.
+    const QUADS: u32 = 1 << 31;
+    fn all() -> Lanes {
+        Lanes { within: vec![Lanes::ALL], is: Some(Lanes::ALL) }
+    }
+    fn unknown() -> Lanes {
+        Lanes { within: vec![Lanes::ALL], is: None }
+    }
+    /// Whether every lane of it is in `o`.
+    fn inside(&self, o: &Lanes) -> bool {
+        o.is.is_some_and(|m| self.within.contains(&m))
+    }
+    /// The mask `name` made of the lanes in both.
+    fn both(&self, o: &Lanes, name: u32) -> Lanes {
+        let mut within = self.within.clone();
+        within.extend(o.within.iter().filter(|m| !self.within.contains(m)));
+        within.push(name);
+        Lanes { within, is: Some(name) }
+    }
+    /// Either of two; whether it changed.
+    fn merge(&mut self, o: &Lanes) -> bool {
+        let n = self.within.len();
+        self.within.retain(|m| o.within.contains(m));
+        let other = self.is.is_some() && self.is != o.is;
+        if other {
+            self.is = None;
+        }
+        other || self.within.len() != n
+    }
+    /// The mask `name` made of the lanes in either.
+    fn either(&self, o: &Lanes, name: u32) -> Lanes {
+        let mut within: Vec<u32> = self.within.iter().copied().filter(|m| o.within.contains(m)).collect();
+        within.push(name);
+        Lanes { within, is: Some(name) }
+    }
+    /// The lanes of its quads (s_wqm): the same mask whenever it is made of the same one.
+    fn quads(&self) -> Lanes {
+        let mut within = vec![Lanes::ALL];
+        within.extend(self.within.iter().map(|m| m | Lanes::QUADS));
+        within.dedup();
+        Lanes { within, is: self.is.map(|m| m | Lanes::QUADS) }
+    }
+    /// The name `m` goes to a new mask: this one is no longer known to lie in it.
+    fn forget(&mut self, m: u32) {
+        self.within.retain(|&x| x & !Lanes::QUADS != m);
+        self.is = self.is.filter(|&x| x & !Lanes::QUADS != m);
+    }
+}
+
+/// The name of the mask an instruction makes.
+fn mask_name(ins: &Inst) -> u32 {
+    ins.pc + 1
+}
+
+/// What an instruction makes of lane masks (`State::masks`): EXEC after it, if it writes it, and
+/// the mask it puts in an SGPR pair.
+fn step_masks(st: &State, ins: &Inst) -> (Option<Lanes>, Option<(u16, Lanes)>) {
+    let full = ins.base_name().unwrap_or("");
+    let exec = crate::OP_EXEC_LO;
+    if full.starts_with("v_cmpx") {
+        return (Some(st.exec.both(&st.exec, mask_name(ins))), None);
+    }
+    if full.starts_with("v_cmp_") {
+        // (Lanes that are off get 0.)
+        let d = if ins.enc == Enc::Vopc { ins.sdwa_sdst().unwrap_or(crate::OP_VCC_LO) } else { ins.vdst() };
+        return (None, Some((d, st.exec.both(&st.exec, mask_name(ins)))));
+    }
+    let scalar = matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk);
+    let Some(name) = full.strip_suffix("_b64").or(full.strip_suffix("_b32")).filter(|_| scalar) else {
+        // (Others that write EXEC: nothing known.)
+        return ((scalar && (exec..exec + 2).contains(&ins.sdst())).then(Lanes::unknown), None);
+    };
+    let of = |op: u16| match op {
+        126 => Some(st.exec.clone()),
+        193 => Some(Lanes::all()),
+        _ => st.masks.iter().find(|m| m.0 == op).map(|m| m.1.clone()),
+    };
+    let new = mask_name(ins);
+    // The lanes of both, where one at least is known.
+    let both = |a: Option<Lanes>, b: Option<Lanes>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.both(&b, new)),
+        (Some(a), None) | (None, Some(a)) => Some(a.both(&a, new)),
+        _ => None,
+    };
+    let a = || of(ins.ssrc0());
+    let some = |l: Option<Lanes>| Some(l.unwrap_or_else(Lanes::unknown));
+    if let Some(op) = name.strip_suffix("_saveexec").or(name.strip_suffix("_wrexec")) {
+        let after = match op {
+            "s_and" => both(Some(st.exec.clone()), a()),
+            "s_andn1" => both(Some(st.exec.clone()), None),
+            "s_andn2" => both(a(), None),
+            _ => None,
+        };
+        let kept = if name.ends_with("_wrexec") { after.clone() } else { Some(st.exec.clone()) };
+        return (some(after), kept.map(|l| (ins.sdst(), l)));
+    }
+    let made = match name {
+        "s_mov" => a(),
+        "s_wqm" => a().map(|l| l.quads()),
+        "s_and" => both(a(), of(ins.ssrc1())),
+        "s_andn2" => both(a(), None),
+        // (The other side of an `if`, and its end.)
+        "s_or" | "s_xor" => match (a(), of(ins.ssrc1())) {
+            (Some(a), Some(b)) => match (a.inside(&b), b.inside(&a)) {
+                (true, _) if name == "s_or" => Some(b),
+                (_, true) if name == "s_or" => Some(a),
+                (true, _) => Some(b.both(&b, new)),
+                (_, true) => Some(a.both(&a, new)),
+                _ => Some(a.either(&b, new)),
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    if (exec..exec + 2).contains(&ins.sdst()) {
+        // (Half of a pair: nothing known.)
+        return (some(made.filter(|_| ins.sdst() == exec && (full.ends_with("_b64") || !st.mask_pairs))), None);
+    }
+    (None, made.filter(|_| full.ends_with("_b64") || !st.mask_pairs).map(|l| (ins.sdst(), l)))
+}
+
+/// What two paths both hold (`State::records`), in the masks that both name.
+fn merge_lanes(a: &mut Vec<(u16, Prov, Vec<u32>)>, b: &[(u16, Prov, Vec<u32>)]) -> bool {
+    let mut changed = false;
+    a.retain_mut(|x| {
+        let Some(o) = b.iter().find(|o| o.0 == x.0 && o.1 == x.1) else {
+            changed = true;
+            return false;
+        };
+        let n = x.2.len();
+        x.2.retain(|m| o.2.contains(m));
+        changed |= x.2.len() != n;
+        !x.2.is_empty()
+    });
+    changed
+}
+
+/// What VGPR `v` holds in all lanes of EXEC, of `State::records` or `starts`.
+fn held<'a>(list: &'a [(u16, Prov, Vec<u32>)], v: u16, exec: &Lanes) -> Option<&'a Prov> {
+    list.iter().find(|x| x.0 == v && x.2.iter().any(|m| exec.within.contains(m))).map(|x| &x.1)
+}
+
+/// A VGPR that in the lanes of the mask `lanes` holds an inline constant (as an operand), or the
+/// word since noted for it in `State::records` or `starts`.
+#[derive(Clone, PartialEq, Debug)]
+struct Defaulted {
+    vgpr: u16,
+    /// (`UNWRITTEN`: none, the other lanes were never written.)
+    constant: u16,
+    lanes: u32,
+    word: bool,
+}
+
+const UNWRITTEN: u16 = u16::MAX;
+
+/// The constant an instruction puts in its VGPR.
+fn constant_move(ins: &Inst) -> Option<u16> {
+    let plain = ins.enc == Enc::Vop1 && ins.ext == crate::Ext::None && ins.base_name() == Some("v_mov_b32");
+    plain.then(|| ins.src(0)).filter(|k| (128..=208).contains(k))
+}
+
+/// Keeps `State::defaults` after `step_records`. `old`: what was noted for the VGPRs the
+/// instruction writes.
+fn step_defaults(st: &mut State, ins: &Inst, old: &[(u16, Prov)]) {
+    let wrote: Vec<u16> = st.defaulted.iter().copied().filter(|&v| writes_vgpr(ins, v)).collect();
+    for v in wrote {
+        let first = !st.written.contains(&v);
+        if first {
+            st.written.push(v);
+            st.written.sort_unstable();
+        }
+        let at = st.defaults.iter().position(|d| d.vgpr == v);
+        if let Some(k) = constant_move(ins) {
+            // (Again in fewer lanes: still that or the word.)
+            let same = |d: &Defaulted| (d.constant == k || d.constant == UNWRITTEN) && st.exec.within.contains(&d.lanes);
+            if let Some(i) = at.filter(|&i| same(&st.defaults[i])) {
+                st.defaults[i].constant = k;
+                st.defaults[i].word &= st.exec.is != Some(st.defaults[i].lanes);
+            } else {
+                let lanes = st.lanes(ins);
+                st.defaults.retain(|d| d.vgpr != v);
+                st.defaults.push(Defaulted { vgpr: v, constant: k, lanes, word: false });
+                st.defaults.sort_unstable_by_key(|d| d.vgpr);
+            }
+            continue;
+        }
+        let now = st.records.iter().chain(&st.starts).find(|x| x.0 == v).map(|x| &x.1);
+        let Some(i) = at else {
+            if first && now.is_some() {
+                st.defaults.push(Defaulted { vgpr: v, constant: UNWRITTEN, lanes: Lanes::ALL, word: true });
+                st.defaults.sort_unstable_by_key(|d| d.vgpr);
+            }
+            continue;
+        };
+        match now {
+            Some(p) if !st.defaults[i].word || old.iter().any(|o| o.0 == v && o.1 == *p) => st.defaults[i].word = true,
+            _ => {
+                st.defaults.remove(i);
+            }
+        }
+    }
+}
+
+/// The VGPR that a compare finds different from the constant it holds in the lanes without the
+/// word noted for it: those that pass are lanes with the word. (GTA VI's vertex programs look for
+/// their instance so: the index -1, then the one found in its lanes, then only the lanes whose
+/// index is not -1.)
+fn tested_default(st: &State, ins: &Inst) -> Option<u16> {
+    let name = ins.base_name().unwrap_or("");
+    let cmp = name.strip_prefix("v_cmpx_").or(name.strip_prefix("v_cmp_"))?;
+    if !matches!(cmp, "lg_u32" | "ne_u32" | "lg_i32" | "ne_i32") || ins.ext != crate::Ext::None {
+        return None;
+    }
+    let (a, b) = (ins.src(0), ins.src(1));
+    let (k, v) = if a < crate::OP_VGPR0 { (a, b) } else { (b, a) };
+    let v = v.checked_sub(crate::OP_VGPR0)?;
+    st.defaults.iter().any(|d| d.vgpr == v && (d.constant == k || d.constant == UNWRITTEN) && st.exec.within.contains(&d.lanes)).then_some(v)
 }
 
 impl State {
@@ -706,17 +958,55 @@ impl State {
         self.sums.retain(|v| o.sums.contains(v));
         changed |= self.sums.len() != sums;
         let loaded = self.loaded.len();
-        self.loaded.retain(|v| o.loaded.contains(v));
+        self.loaded.retain_mut(|v| match o.loaded.iter().find(|x| x.0 == v.0) {
+            Some(x) => {
+                let n = v.1.len();
+                v.1.extend(x.1.iter().filter(|pc| !v.1.contains(pc)).copied().collect::<Vec<_>>());
+                v.1.sort_unstable();
+                changed |= v.1.len() != n;
+                true
+            }
+            None => false,
+        });
         changed |= self.loaded.len() != loaded;
         let same = self.same.len();
         self.same.retain(|v| o.same.contains(v));
         changed |= self.same.len() != same;
-        let records = self.records.len();
-        self.records.retain(|v| o.records.contains(v));
-        changed |= self.records.len() != records;
-        let starts = self.starts.len();
-        self.starts.retain(|v| o.starts.contains(v));
-        changed |= self.starts.len() != starts;
+        changed |= self.exec.merge(&o.exec);
+        let masks = self.masks.len();
+        self.masks.retain_mut(|m| match o.masks.iter().find(|x| x.0 == m.0) {
+            Some(x) => {
+                changed |= m.1.merge(&x.1);
+                true
+            }
+            None => false,
+        });
+        changed |= self.masks.len() != masks;
+        // (A VGPR that one path has not written holds nothing there.)
+        let defaults = self.defaults.clone();
+        self.defaults.retain_mut(|d| match o.defaults.iter().find(|x| x.vgpr == d.vgpr) {
+            Some(x) => {
+                let word = d.word | x.word;
+                if d.constant == UNWRITTEN {
+                    *d = x.clone();
+                }
+                d.word = word;
+                x.constant == UNWRITTEN || d.constant == x.constant && d.lanes == x.lanes
+            }
+            None => !o.written.contains(&d.vgpr),
+        });
+        self.defaults.extend(o.defaults.iter().filter(|d| !self.written.contains(&d.vgpr)).cloned());
+        self.defaults.sort_unstable_by_key(|d| d.vgpr);
+        changed |= self.defaults != defaults;
+        let written = self.written.len();
+        self.written.extend(o.written.iter().filter(|v| !self.written.contains(v)).copied().collect::<Vec<_>>());
+        self.written.sort_unstable();
+        changed |= self.written.len() != written;
+        let copies = self.copies.len();
+        self.copies.retain(|c| o.copies.contains(c));
+        changed |= self.copies.len() != copies;
+        changed |= merge_lanes(&mut self.records, &o.records);
+        changed |= merge_lanes(&mut self.starts, &o.starts);
         let saved = self.saved.len();
         self.saved.retain(|r| o.saved.contains(r));
         changed |= self.saved.len() != saved;
@@ -744,6 +1034,30 @@ impl State {
         }
         j
     }
+    /// Gives the name of a mask made before to the one `name`d now.
+    fn rename(&mut self, name: u32) {
+        self.exec.forget(name);
+        self.masks.iter_mut().for_each(|m| m.1.forget(name));
+        self.defaults.retain(|d| d.lanes & !Lanes::QUADS != name);
+        for x in [&mut self.records, &mut self.starts] {
+            x.retain_mut(|x| {
+                x.2.retain(|m| m & !Lanes::QUADS != name);
+                !x.2.is_empty()
+            });
+        }
+    }
+    /// The name of EXEC as it is.
+    fn lanes(&mut self, ins: &Inst) -> u32 {
+        if let Some(m) = self.exec.is {
+            return m;
+        }
+        // (Not the name of a mask the instruction makes.)
+        let name = mask_name(ins) + 1;
+        self.rename(name);
+        self.exec.within.push(name);
+        self.exec.is = Some(name);
+        name
+    }
     fn get(&self, r: u16) -> Prov {
         match r {
             0..=127 => self.s[r as usize].clone(),
@@ -759,6 +1073,10 @@ impl State {
             if !self.saved.is_empty() {
                 self.saved.retain(|&x| x != r && x + 1 != r);
             }
+            if !self.masks.is_empty() {
+                let pairs = self.mask_pairs;
+                self.masks.retain(|x| x.0 != r && (!pairs || x.0 + 1 != r));
+            }
             if !self.mult.is_empty() {
                 self.mult.retain(|m| m.0 != r);
             }
@@ -767,6 +1085,10 @@ impl State {
             }
             if !self.loaded.is_empty() {
                 self.loaded.retain(|l| !(l.0..l.0 + 8).contains(&r));
+            }
+            if !self.copies.is_empty() {
+                self.copies.iter_mut().filter(|c| (c.0..c.0 + 8).contains(&r)).for_each(|c| c.2 &= !(1 << (r - c.0)));
+                self.copies.retain(|c| c.2 != 0);
             }
         }
     }
@@ -962,9 +1284,10 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     // (And for one that writes a buffer whose V# it picks from a table: `Resource::picked`.)
     let written = |p: &Plan| p.resources.iter().filter(|r| r.runtime && r.written).count();
     let mut follow = false;
-    if tables(&plan) > 0 || written(&plan) > 0 {
+    // (Or with a descriptor still not resolved: a T# that both sides of a branch load from a list.)
+    if tables(&plan) > 0 || written(&plan) > 0 || !plan.errors.is_empty() {
         let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true);
-        if (tables(&p) < tables(&plan) || written(&p) < written(&plan)) && tables(&p) <= tables(&plan) && unresolved(&p) <= unresolved(&plan) {
+        if (tables(&p) < tables(&plan) || written(&p) < written(&plan) || p.errors.len() < plan.errors.len()) && tables(&p) <= tables(&plan) && unresolved(&p) <= unresolved(&plan) {
             (plan, thorough, follow) = (p, true, true);
         }
     }
@@ -984,7 +1307,27 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     if p2.errors.len() > plan.errors.len() || thorough && unresolved(&p2) > unresolved(&plan) {
         return with_data(plan);
     }
-    with_data(p2)
+    let mut p2 = with_data(p2);
+    if lengths {
+        p2.lengths = lengths_before(&p2, &plan);
+    }
+    p2
+}
+
+/// `Plan::lengths` of `open` from `closed`, the plan of the same program with its lengths.
+fn lengths_before(open: &Plan, closed: &Plan) -> Vec<Vec<Prov>> {
+    let mut v: Vec<Option<Vec<Prov>>> = open.resources.iter().map(|r| (r.open && r.kind == ResKind::Buffer).then(Vec::new)).collect();
+    for (pc, &(r, _)) in &open.inst_res {
+        let Some(known) = v[r].as_mut() else { continue };
+        let was = closed.inst_res.get(pc).map(|&(c, _)| &closed.resources[c]);
+        match was.filter(|c| c.kind == ResKind::Buffer && !c.open && !c.runtime && c.dwords.len() == 4 && !matches!(c.dwords[2], Prov::Unknown | Prov::Table(..))) {
+            Some(c) if !known.contains(&c.dwords[2]) => known.push(c.dwords[2].clone()),
+            Some(_) => {}
+            // (One not known: none of them says how far.)
+            None => v[r] = None,
+        }
+    }
+    v.into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// `Plan::store_spans`.
@@ -1139,7 +1482,13 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool, follow: bool) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), same: Vec::new(), full: true, saved: Vec::new() };
+    let mut defaulted: Vec<u16> = if follow { code.iter().filter(|i| constant_move(i).is_some()).map(|i| i.vdst()).collect() } else { Vec::new() };
+    defaulted.sort_unstable();
+    defaulted.dedup();
+    // (The first may hold inputs: those that the program reads before it writes them.)
+    let input = |v: u16| code.iter().find_map(|i| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { writes_vgpr(i, v).then_some(false) }) == Some(true);
+    let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new() };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -1229,14 +1578,15 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         queued[b] = false;
         let mut st = entry[b].clone().unwrap();
         let noted = |p: &Plan| -> Vec<_> { code[starts[b]..end(b)].iter().filter_map(|i| Some((p.table_loads.get(&i.pc)?.clone(), p.table_offsets.get(&i.pc).cloned(), p.table_sums.get(&i.pc).cloned()))).collect() };
-        let before = noted(&scratch);
+        // (Only a run that follows reads the notes, `list_word`.)
+        let before = if follow { noted(&scratch) } else { Vec::new() };
         for ins in &code[starts[b]..end(b)] {
             step(&mut st, ins, &mut scratch, force);
         }
         // (Where the s_buffer_loads read stays noted for the blocks after this one, which may
         // calculate with a loaded word, `list_word`. They are done again if it changes.)
         scratch = Plan { table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), ..Plan::default() };
-        if visits[b] > 0 && noted(&scratch) != before {
+        if follow && visits[b] > 0 && noted(&scratch) != before {
             for x in 0..starts.len() {
                 if entry[x].is_some() && x != b && !queued[x] {
                     queued[x] = true;
@@ -1299,9 +1649,18 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     }
     // Final pass over reachable blocks with their converged entry states.
     let mut plan = Plan::default();
+    if follow {
+        // What the loads read, as it was found: a loop's body may come before the load whose word
+        // it calculates with.
+        (plan.table_loads, plan.table_offsets, plan.table_sums) = (scratch.table_loads, scratch.table_offsets, scratch.table_sums);
+    }
     for b in 0..starts.len() {
         let Some(mut st) = entry[b].clone() else { continue };
         for ins in &code[starts[b]..end(b)] {
+            if follow && plan.table_loads.remove(&ins.pc).is_some() {
+                plan.table_offsets.remove(&ins.pc);
+                plan.table_sums.remove(&ins.pc);
+            }
             step(&mut st, ins, &mut plan, force);
         }
     }
@@ -1413,8 +1772,56 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     let multiple = result_multiple(st, ins);
     let sum = if st.follow { result_sum(st, ins) } else { None };
     let shared = if st.thorough { step_same(st, ins) } else { None };
-    let record = if st.follow { step_records(st, ins) } else { None };
+    let record = if st.follow {
+        let old: Vec<(u16, Prov)> = st.records.iter().chain(&st.starts).filter(|x| st.defaults.iter().any(|d| d.vgpr == x.0) && writes_vgpr(ins, x.0)).map(|x| (x.0, x.1.clone())).collect();
+        let record = step_records(st, ins);
+        step_defaults(st, ins, &old);
+        record
+    } else {
+        None
+    };
+    let copied = if st.loaded.is_empty() { None } else { copied_load(st, ins) };
+    let (exec, mask) = if st.follow {
+        // (EXEC about to be saved has a name by then: words noted under it later outlast its
+        // return.)
+        if matches!(ins.enc, Enc::Sop1 | Enc::Sop2) {
+            st.lanes(ins);
+        }
+        step_masks(st, ins)
+    } else {
+        (None, None)
+    };
     step_values(st, ins, plan, force);
+    if exec.is_some() || mask.is_some() {
+        let name = mask_name(ins);
+        // (What the new masks lie in was said before this instruction ran again.)
+        let fresh = |mut l: Lanes| {
+            if l.is == Some(name) {
+                l.within.retain(|&m| m != name);
+                l.within.push(name);
+            }
+            l
+        };
+        st.rename(name);
+        if let Some(l) = exec {
+            st.exec = fresh(l);
+        }
+        if let Some(v) = tested_default(st, ins) {
+            st.records.iter_mut().chain(&mut st.starts).filter(|x| x.0 == v).for_each(|x| x.2.push(name));
+        }
+        st.masks.extend(mask.map(|(r, l)| (r, fresh(l))));
+    }
+    if let Some((base, loads, bits)) = copied {
+        let i = st.copies.iter().position(|c| c.0 == base && c.1 == loads).unwrap_or_else(|| {
+            st.copies.push((base, loads, 0));
+            st.copies.len() - 1
+        });
+        st.copies[i].2 |= bits;
+        if st.copies[i].2 == 0xFF {
+            let (base, loads, _) = st.copies.remove(i);
+            st.loaded.push((base, loads));
+        }
+    }
     if let Some(v) = record {
         st.set(ins.vdst(), v);
     }
@@ -1431,6 +1838,20 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
     if let Some((from, m)) = sum.filter(|_| st.get(ins.sdst()) == Prov::Unknown) {
         st.sums.push((ins.sdst(), from, m));
     }
+}
+
+/// The dwords of a loaded T# (`State::loaded`) that a move copies: the first SGPR of the copy, the
+/// loads, and a bit for each of them.
+fn copied_load(st: &State, ins: &Inst) -> Option<(u16, Vec<u32>, u8)> {
+    let n = match ins.base_name() {
+        Some("s_mov_b32") if ins.enc == Enc::Sop1 => 1,
+        Some("s_mov_b64") if ins.enc == Enc::Sop1 => 2,
+        _ => return None,
+    };
+    let (from, to) = (ins.ssrc0(), ins.sdst());
+    let (base, loads) = st.loaded.iter().find(|l| l.0 <= from && from + n <= l.0 + 8)?;
+    let at = from - base;
+    Some((to.checked_sub(at)?, loads.clone(), ((1u16 << n) - 1 << at) as u8))
 }
 
 /// Whether a scalar ALU instruction leaves SCC as it was: the moves and selects, and (in a
@@ -1521,13 +1942,13 @@ fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
     let name = ins.base_name().unwrap_or("");
     if name == "v_readfirstlane_b32" {
         let v = ins.src(0).checked_sub(crate::OP_VGPR0)?;
-        return st.records.iter().find(|x| x.0 == v).map(|x| x.1.clone());
+        return held(&st.records, v, &st.exec).cloned();
     }
     // (Arithmetic on such a word: an index in the low bits of a word of flags.)
     let made = match (name, ins.enc, ins.ext) {
         ("v_and_b32" | "v_lshrrev_b32" | "v_mov_b32", Enc::Vop1 | Enc::Vop2, crate::Ext::None) => {
             let v = if ins.enc == Enc::Vop1 { ins.src(0).checked_sub(crate::OP_VGPR0) } else { Some((ins.w0 >> 9 & 0xFF) as u16) };
-            let word = v.and_then(|v| st.records.iter().find(|x| x.0 == v)).map(|x| x.1.clone());
+            let word = v.and_then(|v| held(&st.records, v, &st.exec)).cloned();
             match (word, name) {
                 (Some(w), "v_mov_b32") => Some(w),
                 (Some(w), _) => match src_operand(st, ins, ins.src(0)) {
@@ -1547,18 +1968,20 @@ fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
         _ => None,
     };
     if !st.records.is_empty() {
-        st.records.retain(|&(v, _)| !writes_vgpr(ins, v));
+        st.records.retain(|&(v, ..)| !writes_vgpr(ins, v));
     }
     let index = (ins.w1 & 0xFF) as u16;
-    let first = st.starts.iter().find(|x| x.0 == index).map_or(Prov::Const(0), |x| x.1.clone());
+    let first = held(&st.starts, index, &st.exec).cloned().unwrap_or(Prov::Const(0));
     if !st.starts.is_empty() {
-        st.starts.retain(|&(v, _)| !writes_vgpr(ins, v));
+        st.starts.retain(|&(v, ..)| !writes_vgpr(ins, v));
     }
     if let Some(w) = made {
-        st.records.push((ins.vdst(), w));
+        let part = st.lanes(ins);
+        st.records.push((ins.vdst(), w, vec![part]));
     }
     if let Some(p) = start {
-        st.starts.push((ins.vdst(), p));
+        let part = st.lanes(ins);
+        st.starts.push((ins.vdst(), p, vec![part]));
     }
     let dwords = match name {
         "buffer_load_dword" => 1,
@@ -1577,9 +2000,10 @@ fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
     let first = if idxen { first } else { Prov::Const(0) };
     let v: [Prov; 3] = std::array::from_fn(|k| st.get(ins.mem_srsrc() + k as u16));
     let base = buffer_base(&v)?;
+    let part = st.lanes(ins);
     for k in 0..dwords {
         let word = RecordWord { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: (ins.w0 & 0xFFF) + soffset + 4 * k, step, from: Prov::Const(0), first: first.clone() };
-        st.records.push((ins.vdst() + k as u16, Prov::Record(Box::new(word))));
+        st.records.push((ins.vdst() + k as u16, Prov::Record(Box::new(word)), vec![part]));
     }
     None
 }
@@ -2078,7 +2502,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                     st.set(d + k as u16, followed.as_ref().map_or(Prov::Table(ins.pc, k as u8), |w| w[k as usize].clone()));
                 }
                 if n == 8 && followed.is_some() {
-                    st.loaded.push((d, ins.pc));
+                    st.loaded.push((d, vec![ins.pc]));
                 }
             } else {
                 for k in 0..n {
@@ -2114,8 +2538,15 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         plan.table_picks.insert(pc, (**l).clone());
                         // (Loads of the same list share a table, not their index into it: a
                         // terrain's layers, one after another.)
-                        if let Some(&(_, own)) = st.loaded.iter().find(|x| x.0 == base).filter(|x| x.1 != pc) {
-                            plan.inst_tables.insert(ins.pc, own);
+                        match st.loaded.iter().find(|x| x.0 == base).map(|x| &x.1[..]) {
+                            Some(&[own]) if own != pc => {
+                                plan.inst_tables.insert(ins.pc, own);
+                            }
+                            Some(all) if all.len() > 1 => {
+                                plan.inst_tables.insert(ins.pc, ins.pc);
+                                plan.joined_loads.insert(ins.pc, all.to_vec());
+                            }
+                            _ => {}
                         }
                         dwords = (0..8).map(|k| Prov::Table(pc, k)).collect();
                     }
@@ -2437,6 +2868,101 @@ mod tests {
         assert_eq!((plan.inst_tables.get(&images[0]), plan.inst_tables.get(&images[1])), (None, Some(&loads[1])));
     }
 
+    /// The second T# copied to other registers: its copy keeps its index too.
+    #[test]
+    fn a_copied_texture_keeps_its_index() {
+        // `loads_of_one_list_keep_their_indices`, then s_mov_b64 s[40:41], s[28:29] and so on; the
+        // second image_load from s[40:47].
+        let mut words = vec![0xe030_2008, 0x8000_080e, 0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xe030_2008, 0x8000_080f, 0x7e18_0508, 0x8f0c_850c, 0xf42c_0702, 0x1800_0000];
+        words.extend((0..4).map(|k| sop1("s_mov_b64", 40 + 2 * k, 28 + 2 * k)));
+        words.extend([0xf000_0708, 0x0005_1e26, 0xf000_0708, 0x000a_1e26, 0xbf81_0000]);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let loads: Vec<u32> = code.iter().filter(|i| i.base_name() == Some("s_buffer_load_dwordx8")).map(|i| i.pc).collect();
+        let images: Vec<u32> = code.iter().filter(|i| i.enc == Enc::Mimg).map(|i| i.pc).collect();
+        assert_eq!((plan.inst_tables.get(&images[0]), plan.inst_tables.get(&images[1])), (None, Some(&loads[1])));
+    }
+
+    /// The T# of one list loaded on both sides of a branch, each at an index of its own: the image
+    /// instruction after the join takes the index of the load that ran.
+    #[test]
+    fn a_join_of_two_loads_keeps_both_indices() {
+        // s_cbranch_scc0 B; A: (as `loads_of_one_list_keep_their_indices`, the record of v14); s_branch J; B: (that of
+        // v15, into the same registers); J: image_load v30, [v38], s[20:27]; s_endpgm
+        let side = |v: u32| [0xe030_2008, 0x8000_0800 | v, 0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000];
+        let words = [&[0xbf84_0007][..], &side(14), &[0xbf82_0006], &side(15), &[0xf000_0708, 0x0005_1e26, 0xbf81_0000]].concat();
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let loads: Vec<u32> = code.iter().filter(|i| i.base_name() == Some("s_buffer_load_dwordx8")).map(|i| i.pc).collect();
+        let image = code.iter().find(|i| i.enc == Enc::Mimg).unwrap().pc;
+        assert_eq!((plan.table_picks.len(), loads.len()), (1, 2));
+        assert_eq!((plan.joined_loads.get(&image), plan.inst_tables.get(&image)), (Some(&loads), Some(&image)));
+    }
+
+    /// A record's word that a masked move puts in some lanes is not what the first lane holds once
+    /// the others are back on; read while they are off, it is.
+    #[test]
+    fn words_moved_in_some_lanes_stay_there() {
+        // buffer_load_dword v8, v14, s[0:3], 0 offset:8 idxen; s_and_saveexec_b64 s[30:31], vcc; v_mov_b32 v9, v8;
+        // (s_mov_b64 exec, s[30:31];) v_readfirstlane_b32 s12, v9; s_lshl_b32 s12, s12, 5;
+        // s_buffer_load_dwordx8 s[20:27], s[4:7], s12; image_load v30, [v38], s[20:27]; s_endpgm
+        for back in [false, true] {
+            let mut words = vec![0xe030_2008, 0x8000_080e, sop1("s_and_saveexec_b64", 30, 106), 0x7e12_0308];
+            if back {
+                words.push(sop1("s_mov_b64", 126, 30));
+            }
+            words.extend([0x7e18_0509, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xf000_0708, 0x0005_1e26, 0xbf81_0000]);
+            let plan = analyze(&crate::decode_program(&words).unwrap(), 8, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            assert_eq!(plan.table_picks.is_empty(), back);
+        }
+    }
+
+    /// A default, a record's word over it in some lanes, then only the lanes without the default:
+    /// the word again. Compared with another constant it is not.
+    #[test]
+    fn lanes_tested_for_a_default_have_the_word() {
+        // v_mov_b32 v9, -1; buffer_load_dword v8, v14, s[0:3], 0 offset:8 idxen; s_and_saveexec_b64 s[30:31], vcc;
+        // v_mov_b32 v9, v8; s_mov_b64 exec, s[30:31]; v_cmp_ne_u32 vcc, K, v9; s_and_b64 exec, exec, vcc; then as above.
+        for (k, other, known) in [(193, false, true), (128, false, false), (193, true, false)] {
+            let cmp = 0x7c00_0000 | (op_of(crate::tables::VOPC, "v_cmp_lg_u32") << 17) | 9 << 9 | k;
+            // (With another value in some lanes first, v_mov_b32 v9, v20: the test may pass those.)
+            let first = if other { 0x7e12_0314 } else { 0xbf80_0000 };
+            let words = [
+                0x7e12_02c1, 0xe030_2008, 0x8000_080e, sop1("s_and_saveexec_b64", 30, 106), first, 0x7e12_0308, sop1("s_mov_b64", 126, 30), cmp, 0x87fe_6a7e, 0x7e18_0509, 0x8f0c_850c, 0xf42c_0502,
+                0x1800_0000, 0xf000_0708, 0x0005_1e26, 0xbf81_0000,
+            ];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[7].name(), Some("s_and_b64"));
+            let plan = analyze(&code, 8, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            assert_eq!(!plan.table_picks.is_empty(), known);
+        }
+    }
+
+    /// The same in a loop over the values of the lanes, which ends with the EXEC of before it: the
+    /// word is still the first lane's after it, and after a compare of it has narrowed EXEC.
+    #[test]
+    fn words_of_records_outlast_a_loop_over_the_lanes() {
+        // buffer_load_dword v8, v14, s[0:3], 0 offset:8 idxen; s_mov_b64 s[28:29], exec;
+        // L: v_readfirstlane_b32 vcc_lo, v8; v_cmp_eq_u32 vcc, vcc_lo, v8; s_and_saveexec_b64 s[30:31], vcc;
+        // s_andn2_b64 exec, s[30:31], vcc; s_cbranch_execnz L; s_mov_b64 exec, s[28:29];
+        // v_cmp_eq_u32 vcc, 0, v8; s_mov_b64 exec, vcc; then as above.
+        let words = [
+            0xe030_2008, 0x8000_080e, sop1("s_mov_b64", 28, 126), 0x7ed4_0508, 0x7d84_106a, sop1("s_and_saveexec_b64", 30, 106), 0x8afe_6a1e, 0xbf89_fffb, sop1("s_mov_b64", 126, 28),
+            0x7d84_1080, sop1("s_mov_b64", 126, 106), 0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xf000_0708, 0x0005_1e26, 0xbf81_0000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().filter_map(|i| i.name()).collect();
+        assert_eq!(names[2..9], ["v_readfirstlane_b32", "v_cmp_eq_u32", "s_and_saveexec_b64", "s_andn2_b64", "s_cbranch_execnz", "s_mov_b64", "v_cmp_eq_u32"]);
+        assert_eq!(code.iter().find_map(|i| i.branch_target()), Some(code[2].pc));
+        let plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.table_picks.len(), 1);
+    }
+
     /// Lights name their projected texture in their record, cubes for point lights and 2D ones for
     /// spots, in one table: each dimension is a resource of its own, with the same entries picked.
     #[test]
@@ -2545,6 +3071,23 @@ mod tests {
         let words = [
             0xbe90_0380, 0x8f6a_8910, 0xf420_0300, 0xd400_004c, 0xbf06_8008, 0xbf85_0001, 0xbf80_0000, 0x870e_ff0c, 0x00ff_ffff, 0xbf88_0001, 0xbf80_0000, 0x8f0d_850e, 0xf42c_0502, 0x1a00_0000,
             0xf000_0708, 0x0005_1e26, 0x8110_8110, 0xbf04_8610, 0xbf85_ffee, 0xbf81_0000,
+        ];
+        let plan = analyze(&crate::decode_program(&words).unwrap(), 9, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let table = plan.resources.iter().find_map(|r| r.table).expect("a table");
+        let pick = plan.table_picks.get(&table).expect("picked by the records");
+        assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x4C, step: 512, from: Prov::Const(0), first: Prov::Const(0) }));
+    }
+
+    /// The same with the loop's body before the load in the program: the last pass over it, in
+    /// address order, knows what the load reads all the same.
+    #[test]
+    fn a_list_read_after_the_body_of_its_loop_is_followed() {
+        // s_mov_b32 s16, 0; s_branch C; B: (the body of the loop above); s_cbranch_scc0 E;
+        // C: s_lshl_b32 vcc_lo, s16, 9; s_buffer_load_dword s12, s[0:3], 0x4c + vcc_lo; s_branch B; E: s_endpgm
+        let words = [
+            0xbe90_0380, 0xbf82_000a, 0x870e_ff0c, 0x00ff_ffff, 0x8f0d_850e, 0xf42c_0502, 0x1a00_0000, 0xf000_0708, 0x0005_1e26, 0x8110_8110, 0xbf04_8610, 0xbf84_0004, 0x8f6a_8910, 0xf420_0300,
+            0xd400_004c, 0xbf82_fff2, 0xbf81_0000,
         ];
         let plan = analyze(&crate::decode_program(&words).unwrap(), 9, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
@@ -2829,6 +3372,10 @@ mod tests {
         assert!(gpu.loads.is_empty() && gpu.errors.is_empty(), "{:?} {:?}", gpu.loads, gpu.errors);
         let r = gpu.resources.iter().find(|r| r.written).unwrap();
         assert!(r.open && !r.runtime && r.dwords[..2] == [Prov::User(2), Prov::User(3)], "{r:?}");
+        // (What it was stays known, for who can read it.)
+        let at = gpu.resources.iter().position(|r| r.open).unwrap();
+        assert!(matches!(gpu.lengths[at].as_slice(), [Prov::Mem(Ptr::User(0), 0x10)]), "{:?}", gpu.lengths);
+        assert!(cpu.lengths.is_empty());
         // One more than the count (s_add_i32 s10, s10, 1 after the load): the same.
         let words = [0xf400_0280, 0xfa00_0010, 0x810a_810a, 0xbe88_0302, 0xbe89_0303, 0xbe8b_03ff, 0x16204, 0xe070_2000, 0x8002_0001, 0xbf81_0000];
         let code = crate::decode_program(&words).unwrap();

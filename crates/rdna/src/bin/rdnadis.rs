@@ -62,7 +62,10 @@ fn main() {
         let mut own: Vec<_> = plan.inst_tables.iter().collect();
         own.sort();
         for (pc, load) in own {
-            println!("index of {pc:#x}: from the load {load:#x}");
+            match plan.joined_loads.get(pc) {
+                Some(all) => println!("index of {pc:#x}: from whichever of the loads {all:x?} ran"),
+                None => println!("index of {pc:#x}: from the load {load:#x}"),
+            }
         }
         let mut picks: Vec<_> = plan.table_picks.iter().collect();
         picks.sort_by_key(|p| p.0);

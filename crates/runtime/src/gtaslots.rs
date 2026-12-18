@@ -5,7 +5,7 @@
 //! table of streamed items. Each "not there" path clears r11 and goes on to read `[r11 + 0x2c]`:
 //! the title crashed at 45 s, after the press at its title screen, in 3 of 8 runs of 2026-12-18.
 //! An entry without data (that byte 0) makes the function return with nothing done; now a missing
-//! one does too. The three ways to the crash jump to, or are, a `ret`; nothing else changes.
+//! one does too. Applied on Linux only (`platform/unix/loader_hooks.rs`). The three ways to the crash jump to, or are, a `ret`; nothing else changes.
 
 /// What is expected where, and what replaces it (module-relative).
 const EDITS: [(usize, &[u8], &[u8]); 3] = [
