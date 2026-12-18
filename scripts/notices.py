@@ -12,7 +12,7 @@ where the package carries it) and write beside the package.
 The crates are the ones linked into the two programs for the Windows target (`cargo metadata`
 with Cargo.lock: normal dependencies, without proc-macros and build-time crates), each with the
 license file it ships; where a crate offers a choice, MIT is used. Then the vendored C code
-(LibAtrac9, minimp3, the mimalloc allocator libmimalloc-sys builds, the zstd library zstd-sys
+(LibAtrac9, minimp3, libopus, the mimalloc allocator libmimalloc-sys builds, the zstd library zstd-sys
 builds), Mesa addrlib's notice for
 the surface layout tables, the MIT notice of the earlier native port much of the runtime derives
 from, and the Rust standard library's notices (the toolchain's COPYRIGHT-library.html), each
@@ -393,6 +393,7 @@ def main():
         ('zstd (built by zstd-sys): the game read from and written to a .zar archive', zstd_notice(meta)),
         ('LibAtrac9 (third_party/libatrac9): ATRAC9 decoding', read(ROOT / 'third_party/libatrac9/LICENSE')),
         ('minimp3 (third_party/minimp3): MP3 decoding (CC0, no notice required)', read(ROOT / 'third_party/minimp3/LICENSE')),
+        ('libopus (third_party/libopus): Opus decoding', read(ROOT / 'third_party/libopus/COPYING')),
         ('Noto Sans, Noto Sans CJK, Noto Sans Arabic and Noto Sans Thai (third_party/noto-fonts): the fonts compiled in '
          'for the PS5 system fonts (libSceFont), under the SIL Open Font License 1.1',
          '\n\n'.join(f'{name}:\n\n' + read(ROOT / 'third_party/noto-fonts' / f'OFL-{name.replace(" ", "")}.txt')
