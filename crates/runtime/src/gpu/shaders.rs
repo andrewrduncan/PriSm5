@@ -4978,6 +4978,16 @@ fn refused(plan: &Plan) -> Option<String> {
     if !plan.errors.is_empty() {
         return Some(plan.errors.join("; "));
     }
+    // `DS_PICKED_WRITES=1` (GTA VI): programs run that write a buffer whose V# they pick from a
+    // list, through the first one only, the stores through any other dropped
+    // (`Resource::picked`). Right where each draw has one such buffer; a dispatch whose jobs each
+    // have their own would lose all but the first one's.
+    static PICKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(i) = plan.resources.iter().position(|r| r.picked)
+        && !*PICKED.get_or_init(|| std::env::var("DS_PICKED_WRITES").is_ok_and(|v| v == "1"))
+    {
+        return Some(format!("resource {i} is written through a descriptor picked from a list (DS_PICKED_WRITES)"));
+    }
     let i = plan.resources.iter().position(|r| r.runtime && r.written)?;
     let on = *WRITES.get_or_init(|| std::env::var("DS_RUNTIME_BUFFER_WRITES").is_ok_and(|v| v == "1"));
     (!on).then(|| format!("resource {i} is written through a descriptor only known when the program runs"))
