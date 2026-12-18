@@ -5823,8 +5823,13 @@ fn wait_lazy() -> bool {
 /// VK_AMD_buffer_marker where the driver has it.
 fn eop_marker() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_EOP_MARKER").ok().as_deref() == Some("1") && super::vk::ctx().marker.is_some())
+    #[cfg(gpu_vulkan)]
+    return *ON.get_or_init(|| std::env::var("DS_EOP_MARKER").ok().as_deref() == Some("1") && super::vk::ctx().marker.is_some());
+    // (Metal has no buffer marker: the barrier path.)
+    #[cfg(not(gpu_vulkan))]
+    return *ON.get_or_init(|| false);
 }
+
 
 /// `DS_SKIP_FREE=1`: the title's barrier before a dispatch that touches nothing the work since the
 /// last full barrier wrote, and writes nothing it read (`Exec::dispatch_hazard`), is not recorded.
@@ -21406,7 +21411,11 @@ impl Exec {
             if eop_marker() && !after_scatter && !self.since_draws && (1..=2).contains(&data.len()) && from.is_none() && !super::zk::clears(a, bytes) {
                 for (b, at) in [Some((buffer, a - start)), fe2_mirror].into_iter().flatten() {
                     for (k, &v) in data.iter().enumerate().rev() {
+                        #[cfg(gpu_vulkan)]
                         super::vk::defer::write_marker(cmd, b, at + 4 * k as u64, v);
+                        // (`eop_marker` is off without Vulkan's buffer marker.)
+                        #[cfg(not(gpu_vulkan))]
+                        unreachable!("eop_marker without Vulkan: {cmd:?} {b:?} {at} {k} {v}");
                     }
                 }
                 EOP_LIGHT[1].fetch_add(1, Ordering::Relaxed);

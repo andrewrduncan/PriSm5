@@ -2686,7 +2686,7 @@ fn back_granule() -> u64 {
             static AUTO: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             // (The card's size as `vk::card_size` sees it: under `DS_SIM_VRAM_MIB` the smaller
             // card's single pages, as on a real one.)
-            *AUTO.get_or_init(|| if super::hal::card_size() >= super::slab::BIG_CARD { 16 } else { 1 })
+            *AUTO.get_or_init(|| if super::hal::card_size() >= super::hal::BIG_CARD { 16 } else { 1 })
         }
         g => g.clamp(1, 4096).next_power_of_two(),
     }
