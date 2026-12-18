@@ -65,6 +65,10 @@ struct Res {
     written: bool,
     /// Globals: the bytes their constant-offset loads read (`Resource::extent`).
     extent: Option<u64>,
+    /// A buffer whose V# the program takes from its registers when it runs (`Resource::runtime`;
+    /// read-only here: written ones are refused by the full path); `formatted`: read with format
+    /// conversion (the translation's run-time format then).
+    runtime: Option<bool>,
 }
 
 /// A scalar load: `dwords` at `off` from `from`; `data`: `Plan::load_data`.
@@ -101,6 +105,8 @@ pub(super) struct LeanPlan {
     cmp: u64,
     /// The plan supports the lean path (no image tables, no errors).
     ok: bool,
+    /// Why not (`WHY_NAMES`), the first reason found.
+    why: u8,
     hints: Cell<[u32; 3]>,
     trs: RefCell<Vec<TrEntry>>,
     /// The next entry `learn` replaces when `trs` is full.
@@ -112,6 +118,16 @@ pub(super) struct LeanPlan {
     /// the thread's format-memo generation and the answer.
     single: RefCell<Vec<Option<(u32, u64, bool)>>>,
 }
+
+fn lean_runtime() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() != Some("0"))
+}
+
+/// Preparations left to the full path by the plan's reason: [-, plan errors, image table, runtime
+/// resource, open resource, pointer chain too deep, scalar loads not compiled].
+static WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const WHY_NAMES: [&str; 7] = ["-", "plan errors", "image table", "runtime resource", "open resource", "pointer chain", "scalar loads"];
 
 /// Translations kept per plan (round robin).
 const TRS_PER_PLAN: usize = 16;
@@ -192,14 +208,24 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let mut nodes: Vec<(Ptr, Node)> = Vec::new();
     let mut res = Vec::with_capacity(plan.resources.len());
     let mut ok = plan.errors.is_empty();
+    let mut why: u8 = if ok { 0 } else { 1 };
     for (i, r) in plan.resources.iter().enumerate() {
-        if r.kind == ResKind::ImageTable || r.runtime || r.open {
+        // (Ceiling, `DS_LEAN_RUNTIME`, on; =0 off: read-only runtime buffers take the lean path.
+        // Wolverine: 90% of the preparations left to the full path, 2.3 us there vs 0.9 here.)
+        let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
+        if r.kind == ResKind::ImageTable || (r.runtime && !runtime_ok) || r.open {
+            if ok {
+                why = if r.kind == ResKind::ImageTable { 2 } else if r.runtime { 3 } else { 4 };
+            }
             ok = false;
         }
         let first = match r.dwords.first() {
             Some(Prov::Mem(p, off)) => match root_of(p, &mut nodes) {
                 Some(rt) => Some((rt, *off)),
                 None => {
+                    if ok {
+                        why = 5;
+                    }
                     ok = false;
                     None
                 }
@@ -210,9 +236,12 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         for (k, p) in r.dwords.iter().take(8).enumerate() {
             words[k] = word_of(p, &mut nodes);
         }
-        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64) });
+        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted) });
     }
     if compile_loads(&plan, &mut nodes).is_none() {
+        if ok {
+            why = 6;
+        }
         ok = false;
     }
     let has_buffers = plan.resources.iter().any(|r| r.kind == ResKind::Buffer);
@@ -232,6 +261,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         dim2,
         cmp,
         ok,
+        why,
         hints: Cell::new(super::READ_HINTS.with(|h| h.borrow().get(&key).copied().unwrap_or([0; 3]))),
         trs: RefCell::new(Vec::new()),
         next: Cell::new(0),
@@ -418,6 +448,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let lp = plan_for(plan_key, insts, stage)?;
     if !lp.ok {
         STATS[1].fetch_add(1, Ordering::Relaxed);
+        WHY[lp.why as usize & 7].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
@@ -470,7 +501,10 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         match r.kind {
             ResKind::Buffer => {
                 let v = Vsharp::decode(&w);
-                let (format, dst_sel) = if lp.fmt_mask & (1 << i.min(63)) == 0 {
+                let (format, dst_sel) = if let Some(formatted) = r.runtime {
+                    // (As the full path: its V# is in the program's registers, format included.)
+                    if formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
+                } else if lp.fmt_mask & (1 << i.min(63)) == 0 {
                     (0, 0)
                 } else if compute && translate::rt_format_entry(v.format as u16) != 0 {
                     let want = (v.format as u32) << 16 | v.dst_sel as u32;
@@ -1047,8 +1081,10 @@ pub fn status() -> String {
     if s.iter().all(|&x| x == 0) {
         return timing;
     }
+    let why: Vec<String> = (1..7).map(|k| format!("{} {}", WHY_NAMES[k], WHY[k].load(Ordering::Relaxed))).collect();
     format!(
-        "    lean stage preparations (`tune lean`): {} made here, left to the full path: {} unsupported plans, {} translations not in the table, {} unreadable or unevaluable, {} diagnoses; checked {}, differing {} (equal at a second lean read {}, still differing {})\n",
+        "    lean stage preparations (`tune lean`; unsupported by reason: {}): {} made here, left to the full path: {} unsupported plans, {} translations not in the table, {} unreadable or unevaluable, {} diagnoses; checked {}, differing {} (equal at a second lean read {}, still differing {})\n",
+        why.join(", "),
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]
     ) + &timing
 }
