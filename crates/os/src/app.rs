@@ -533,7 +533,8 @@ impl App {
         let x = r.left() + 90.0 * s;
         let g = p.text(pos2(x, y), Align2::LEFT_CENTER, "Games", FontId::proportional(30.0 * s), WHITE);
         p.line_segment([pos2(x, y + 24.0 * s), pos2(g.right(), y + 24.0 * s)], Stroke::new(3.0 * s, WHITE));
-        p.text(pos2(g.right() + 40.0 * s, y), Align2::LEFT_CENTER, "PriSm5 OS", FontId::proportional(30.0 * s), DIM);
+        // (Games is the only tab until there is a second, such as media: no label that looks like
+        // one to move to.)
         let right = r.right() - 90.0 * s;
         let clock = p.text(pos2(right, y), Align2::RIGHT_CENTER, clock(), FontId::proportional(30.0 * s), WHITE);
         let pads = self.pad.connected.load(std::sync::atomic::Ordering::Relaxed);
