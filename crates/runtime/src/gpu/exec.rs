@@ -398,7 +398,7 @@ pub(super) fn reset_import_window() {
 pub(super) fn import_window_line() -> String {
     let v: Vec<u64> = IMPORT_WIN.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    guest-memory imports in the window: {} ({} MiB, {} ms, longest {} ms); span-list lock waits {} ({} ms); span caches cleared {} times; imports dropped for a mapping change while in progress {}; written ranges imported alone after their window failed {} ({} failed too); imports failed at once after a refusal {}; windows narrowed for too many pieces {}\n",
+        "    guest-memory imports in the window: {} ({} MiB, {} ms, longest {} ms); span-list lock waits {} ({} ms); span caches cleared {} times; imports dropped for a mapping change while in progress {}; written ranges imported alone after their window failed {} ({} failed too); imports failed at once after a refusal {}\n",
         v[0],
         v[1] >> 20,
         v[2] / 1_000_000,
@@ -409,8 +409,7 @@ pub(super) fn import_window_line() -> String {
         IMPORTS_RACED.load(Ordering::Relaxed),
         NARROW_IMPORTS[0].load(Ordering::Relaxed),
         NARROW_IMPORTS[1].load(Ordering::Relaxed),
-        REFUSED_FAST.load(Ordering::Relaxed),
-        NARROWED_PIECES.load(Ordering::Relaxed)
+        REFUSED_FAST.load(Ordering::Relaxed)
     )
 }
 
@@ -4185,9 +4184,6 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
     reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, false);
 }
 
-/// Import windows narrowed to their binding for having too many pieces of guest memory.
-static NARROWED_PIECES: AtomicU64 = AtomicU64::new(0);
-
 /// Import windows replaced by a window over them (`retire_contained`).
 static UNION_RETIRED: AtomicU64 = AtomicU64::new(0);
 
@@ -4334,17 +4330,6 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
             return Some(None);
         };
         alias = crate::sections::alias_of(0, slot);
-    }
-    // A window over more pieces of guest memory than one import may have (Linux: udmabuf's
-    // `list_limit`, 1024 by default) is narrowed to the binding: the whole window would be refused
-    // and every binding in it bound as zeros (GTA 6's 64 KiB pool pages: 80-96 MiB windows of
-    // 1280-1536 pieces, the buffers in them 24 MiB; the screen went black, 2026-12-18).
-    if super::vk::hostmem::too_many_pieces(start + alias, end - start) {
-        let (s, e) = ((base & !(a - 1)).max(vs), (base + size).next_multiple_of(a).min(ve));
-        if s < e && (s, e) != (start, end) {
-            NARROWED_PIECES.fetch_add(1, Ordering::Relaxed);
-            (start, end) = (s, e);
-        }
     }
     // A window the driver refused lately fails at once (`REFUSED`).
     if !WRITTEN_IMPORT.with(|c| c.get()) && refused_lately(start, end) {
