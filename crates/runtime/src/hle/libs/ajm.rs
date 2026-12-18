@@ -150,6 +150,8 @@ struct Instance {
     /// Output encoding: 0 s16, 1 s32, 2 f32.
     encoding: u32,
     max_channels: u32,
+    /// Channels and sample rate of the last frame decoded (the format sideband).
+    format: (u32, u32),
     decoder: Decoder,
     total_decoded: u64,
     gapless_total: u32,
@@ -172,6 +174,16 @@ impl Drop for Decoder {
                 Decoder::None => {}
             }
         }
+    }
+}
+
+/// The decoder an instance has before any initialize job. MP3 has no parameters (each frame's
+/// header says all), so it decodes from the start: GTA VI never initializes its MP3 instances, and
+/// every one of their jobs was refused as not initialized.
+fn initial_decoder(codec: u32) -> Decoder {
+    match codec {
+        CODEC_MP3 => Decoder::Mp3 { handle: unsafe { ds_mp3_new() } },
+        _ => Decoder::None,
     }
 }
 
@@ -602,6 +614,9 @@ unsafe fn decode(inst: &mut Instance, input: &[u8], out_cap: usize, multiple: bo
                     break;
                 }
                 channels = info.channels.max(1) as usize;
+                if samples > 0 {
+                    inst.format = (channels as u32, info.hz as u32);
+                }
                 let need = samples as usize * channels * bps;
                 if out_cap - o.produced < need {
                     break;
@@ -746,7 +761,7 @@ unsafe fn run_job(p: u64) -> i32 {
             DECODE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let fmt = match &inst.decoder {
                 Decoder::At9 { info, .. } | Decoder::At9Multi { info, .. } => (info.channels as u32, info.sampling_rate as u32),
-                _ => (2, 48000),
+                _ => inst.format,
             };
             (o, (fmt, inst.encoding, inst.total_decoded, inst.gapless_total, inst.gapless_skip, inst.skipped))
         };
@@ -850,9 +865,7 @@ unsafe fn control_job(p: u64) {
                         }
                     }
                     CODEC_MP3 => {
-                        if matches!(inst.decoder, Decoder::None) {
-                            inst.decoder = Decoder::Mp3 { handle: ds_mp3_new() };
-                        }
+                        inst.decoder = initial_decoder(CODEC_MP3);
                         inst.total_decoded = 0;
                         inst.skipped = 0;
                         0
@@ -869,7 +882,7 @@ unsafe fn control_job(p: u64) {
                         Decoder::At9 { info, .. } | Decoder::At9Multi { info, .. } => {
                             init_at9(inst, info.config);
                         }
-                        Decoder::Mp3 { .. } => inst.decoder = Decoder::Mp3 { handle: ds_mp3_new() },
+                        Decoder::Mp3 { .. } => inst.decoder = initial_decoder(CODEC_MP3),
                         Decoder::None => {}
                     }
                     0
@@ -937,9 +950,10 @@ sysv! {
         let inst = Instance {
             codec,
             parse_riff: codec == CODEC_AT9 && flags & (1 << 32) != 0,
+            format: (2, 48000),
             encoding: ((flags >> 7) & 7) as u32,
             max_channels: (flags & 0x7F) as u32,
-            decoder: Decoder::None,
+            decoder: initial_decoder(codec),
             total_decoded: 0,
             gapless_total: 0,
             gapless_skip: 0,
@@ -1113,6 +1127,24 @@ pub fn register(r: &mut Registry) {
 mod tests {
     use super::*;
 
+    fn instance(codec: u32, max_channels: u32) -> Instance {
+        Instance { codec, parse_riff: false, format: (2, 48000), encoding: 0, max_channels, decoder: initial_decoder(codec), total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false }
+    }
+
+    /// An MP3 instance decodes without an initialize job: three silent mono frames (MPEG-1 layer
+    /// 3, 56 kbit/s, 32 kHz, 252 bytes each: the kind GTA VI gives) make 3 x 1152 samples.
+    #[test]
+    fn mp3_needs_no_initialize_job() {
+        let mut frame = vec![0u8; 252];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x48, 0xc4]);
+        let input: Vec<u8> = frame.iter().copied().cycle().take(3 * 252).collect();
+        let mut inst = instance(CODEC_MP3, 1);
+        let mut out = Vec::new();
+        let o = unsafe { decode(&mut inst, &input, 9216, true, &mut out) };
+        assert_eq!((o.result, o.consumed, o.produced, o.frames), (0, 756, 3 * 1152 * 2, 3));
+        assert_eq!((inst.format, inst.total_decoded), ((1, 32000), 3 * 1152));
+    }
+
     /// Diagnosis: decodes an input an ATRAC9 decode error saved
     /// (`ajm_fail_<k>.bin`) with the 4 configuration bytes it was decoded
     /// with, or with the configuration of its own .at9 header when it has one,
@@ -1131,7 +1163,7 @@ mod tests {
         }
         let mut start = 0usize;
         if input.len() > 12 && &input[..4] == b"RIFF" {
-            let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, encoding: 0, max_channels: 2, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
+            let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, format: (2, 48000), encoding: 0, max_channels: 2, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
             match unsafe { parse_at9_riff(&mut inst, &input) } {
                 Ok(data) => {
                     start = data;
@@ -1151,7 +1183,7 @@ mod tests {
             // a reused instance carries into the next stream).
             if let Ok(pre) = std::env::var("DS_AT9_PRE") {
                 let pre = std::fs::read(pre).expect("DS_AT9_PRE");
-                let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, encoding: 0, max_channels: 2, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
+                let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, format: (2, 48000), encoding: 0, max_channels: 2, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
                 let data = parse_at9_riff(&mut inst, &pre).expect("DS_AT9_PRE's RIFF header");
                 if let Decoder::At9 { info, .. } = &inst.decoder {
                     let mut c = info.config;
@@ -1302,7 +1334,7 @@ mod tests {
                     let len = input.len();
                     input.resize(len + INPUT_SLACK, 0);
                     input.truncate(len);
-                    let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, encoding: 0, max_channels: 16, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
+                    let mut inst = Instance { codec: CODEC_AT9, parse_riff: true, format: (2, 48000), encoding: 0, max_channels: 16, decoder: Decoder::None, total_decoded: 0, gapless_total: 0, gapless_skip: 0, skipped: 0, ops: Vec::new(), reported: false };
                     let mut out = Vec::with_capacity(1 << 20);
                     let (mut off, mut n) = (0usize, 0u64);
                     while off < len {
