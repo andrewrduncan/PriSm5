@@ -4,8 +4,10 @@
 # work folder is written, and no root is needed. It ends with the line that makes one program use
 # the driver.
 #   WORK=DIR   sources and build files (default ~/.cache/prism5/radv-bvh; may be deleted afterwards)
-#   HOST=1     build with this system's own tools instead of in docker
-#   BASE=IMAGE the docker image to build on (default ubuntu:26.04; an apt distribution)
+#   HOST=1     build with this system's own tools instead of in a container
+#   ENGINE=E   docker or podman (default: whichever is there, docker first)
+#   BASE=IMAGE the image to build on: an apt distribution or a Fedora (default: this system's own
+#              release on Fedora and its relatives, Bazzite too; ubuntu:26.04 elsewhere)
 #   JOBS=N     processors to use (default all)
 set -euo pipefail
 TAG=mesa-26.2.4
@@ -31,8 +33,16 @@ BUILD='
 if [ -n "${HOST:-}" ]; then
   S=$WORK/mesa B=$WORK/build P=$PREFIX J=$JOBS bash -ec "$BUILD"
 else
-  docker build -t prism5-radv-build --build-arg BASE="${BASE:-ubuntu:26.04}" - < "$HERE/Dockerfile"
-  docker run --rm --cpus "$JOBS" -u "$(id -u):$(id -g)" -e HOME=/tmp -e S=/src -e B=/build -e P=/out -e J="$JOBS" \
+  ENGINE=${ENGINE:-$(command -v docker >/dev/null && echo docker || echo podman)}
+  command -v "$ENGINE" >/dev/null || { echo "neither docker nor podman is here; HOST=1 builds with this system's tools" >&2; exit 1; }
+  if [ -z "${BASE:-}" ]; then
+    BASE=$(. /etc/os-release; case " $ID ${ID_LIKE:-} " in *" fedora "*) echo "registry.fedoraproject.org/fedora:$VERSION_ID";; *) echo docker.io/library/ubuntu:26.04;; esac)
+  fi
+  FILE=Dockerfile; case "$BASE" in *fedora*) FILE=Dockerfile.fedora;; esac
+  # (podman without root: the files written belong to the caller, and SELinux labels stay as they are.)
+  case "$(basename "$ENGINE")" in podman*) AS=(--userns=keep-id --security-opt label=disable);; *) AS=(--cpus "$JOBS");; esac
+  "$ENGINE" build -t prism5-radv-build --build-arg BASE="$BASE" - < "$HERE/$FILE"
+  "$ENGINE" run --rm "${AS[@]}" -u "$(id -u):$(id -g)" -e HOME=/tmp -e S=/src -e B=/build -e P=/out -e J="$JOBS" \
     -v "$WORK/mesa:/src:ro" -v "$WORK/build:/build" -v "$PREFIX:/out" prism5-radv-build bash -ec "$BUILD"
 fi
 sed "s#@PREFIX@#$PREFIX#" "$HERE/radv-bvh.json.in" > "$PREFIX/radv-bvh.json"
