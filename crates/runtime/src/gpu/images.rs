@@ -3519,6 +3519,7 @@ pub fn maybe_evict() {
         }
     }
     OVER_HIGH.store(budget > 0 && used > high, Relaxed);
+    age_out(frame, ms, used > budget / 2);
     // (Room again under the low mark, no pressure: textures in system memory move back, as many
     // as fit under it, `PROMOTE_MAX` a check at most: evicted, they come back to video memory at
     // their next use.)
@@ -3609,6 +3610,56 @@ pub fn maybe_evict() {
     }
     super::exec::bury_images(out.0);
 }
+
+/// Textures long unused leave the cache whatever the room (`DS_IMAGE_AGE_S`: their age in seconds,
+/// 0: never; by default `AGE_SECS`, with under half the budget used `AGE_SECS_ROOMY`): they are
+/// copies of guest memory, uploaded again at their next use. And textures in system memory while
+/// the GTT alone is short (`vk::gtt_short`), the longest unused first. Every `AGE_EVERY_MS`, at
+/// most `AGE_PASS` bytes.
+fn age_out(frame: u64, ms: u64, filling: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SECS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if ms < LAST.load(Relaxed) + AGE_EVERY_MS || purgeable() {
+        return;
+    }
+    LAST.store(ms, Relaxed);
+    let set = *SECS.get_or_init(|| std::env::var("DS_IMAGE_AGE_S").ok().and_then(|v| v.trim().parse().ok()));
+    let secs = set.unwrap_or(if filling { AGE_SECS } else { AGE_SECS_ROOMY });
+    let age = if secs == 0 { None } else { super::exec::flips_in(secs).map(|f| f.max(EVICT_AGE)) };
+    #[cfg(gpu_vulkan)]
+    let gtt = super::vk::gtt_short().filter(|_| hal::memory_stats().system_bytes > 0);
+    #[cfg(not(gpu_vulkan))]
+    let gtt: Option<u64> = None;
+    if age.is_none() && gtt.is_none() {
+        return;
+    }
+    let Some(mut g) = IMAGES.try_lock() else { return };
+    let Some(im) = g.as_mut() else { return };
+    let mut out = age.map_or(Vec::new(), |a| im.drop_textures(frame, a, AGE_PASS, false));
+    let aged = out.len() as u64;
+    if let Some(want) = gtt {
+        out.extend(im.drop_textures(frame, EVICT_AGE_PRESSURE, want, true));
+    }
+    drop(g);
+    if out.is_empty() {
+        return;
+    }
+    let bytes = |v: &[Evicted]| v.iter().map(|e| e.bytes).sum::<u64>();
+    let (a, b) = out.split_at(aged as usize);
+    for (k, v) in [(0, aged), (1, bytes(a)), (2, b.len() as u64), (3, bytes(b))] {
+        AGED[k].fetch_add(v, Relaxed);
+    }
+    super::exec::bury_images(out);
+}
+
+const AGE_EVERY_MS: u64 = 1000;
+const AGE_SECS: u64 = 60;
+const AGE_SECS_ROOMY: u64 = 240;
+const AGE_PASS: u64 = 256 << 20;
+/// [textures dropped for their age, their bytes, dropped from system memory for want of GTT,
+/// their bytes] (`age_out`).
+pub static AGED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Two GPU timestamps for an upload's command buffer: when the GPU reached
 /// it and when it finished (`exec::batch_stamps`; null without them).
@@ -10079,6 +10130,30 @@ impl Images {
             .collect()
     }
 
+    /// Drops textures unused for `age` flips or more, the longest first, until `want` bytes of them
+    /// are gone; only those in system memory with `system`. (Never what guest memory does not hold:
+    /// `evict`.)
+    fn drop_textures(&mut self, frame: u64, age: u64, want: u64, system: bool) -> Vec<Evicted> {
+        let mut cands: Vec<(u64, ImageKey)> = self
+            .map
+            .iter()
+            .filter(|(k, i)| !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= age && (!system || <hal::B as hal::Backend>::in_system(&i.mem)))
+            .map(|(k, i)| (i.used.get(), *k))
+            .collect();
+        cands.sort_unstable_by_key(|c| c.0);
+        let (mut out, mut freed) = (Vec::new(), 0u64);
+        for (_, k) in cands {
+            if freed >= want {
+                break;
+            }
+            if let Some((e, bytes, _)) = self.drop_image(&k) {
+                freed += bytes;
+                out.push(e);
+            }
+        }
+        out
+    }
+
     pub fn evict(&mut self, frame: u64, want: u64) -> (Vec<Evicted>, u64, usize) {
         // (Not a texture holding blocks GPU work wrote through block views (`gpu_parts`): guest
         // memory never holds those, so a re-upload after eviction would lose them, as evicting the
@@ -12398,7 +12473,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds; [dropped unused, bytes, dropped from system memory for the GTT, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
@@ -12406,6 +12481,7 @@ impl Images {
             EVICTED[0].load(Relaxed),
             EVICTED[1].load(Relaxed) >> 20,
             EVICTED[2].load(Relaxed),
+            AGED.each_ref().map(|c| c.load(Relaxed)),
             self.uploads,
             self.reuploads,
             self.upload_bytes >> 20,

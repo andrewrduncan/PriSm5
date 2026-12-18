@@ -385,6 +385,12 @@ pub fn release_sparse(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
     }
 }
 
+/// The chunk memories besides its own that `buffer` (a sparse window) holds, kept
+/// (`release_sparse` takes them).
+pub fn sparse_chunks(buffer: vk::Buffer) -> Vec<vk::DeviceMemory> {
+    SPARSE_EXTRA.lock().as_ref().and_then(|m| m.get(&vk::Handle::as_raw(buffer)).cloned()).unwrap_or_default()
+}
+
 /// `ptr..ptr+size` as a sparse buffer bound page by page into its pieces' chunks; None when it
 /// cannot be (one piece within a chunk: `import_chunked`; pieces not on the sparse page size; no
 /// sparse buffers; a memory type).
