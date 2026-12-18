@@ -6281,6 +6281,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     if let Some(k) = repeat_key {
         let tr = &prepared.tr;
         let bytes = note_repeat(spec.stage, k, &prepared.reads);
+        {
+            use std::hash::Hash;
+            let mut sh = super::fx::FxHasher::default();
+            spec.hash(&mut sh);
+            super::reuse_census::note(stat_slot(spec.stage), addr, std::hash::Hasher::finish(&sh), &user[..(spec.user_sgprs as usize).min(user.len())], &prepared.reads);
+        }
         let deps = user_deps(&tr.plan);
         let mut h = super::fx::FxHasher::default();
         h.write_u64(addr);

@@ -13548,6 +13548,7 @@ pub fn shader_profile() -> String {
     s.push_str(&crate::mem::ww_lines());
     s.push_str(&sync_steps_line());
     s.push_str(&shaders::repeats_line());
+    s.push_str(&super::reuse_census::line());
     s.push_str(&phases_line("dispatch", &CS_PHASES, ["prepare and waits", "textures, pipeline", "bindings"]));
     s.push_str(&place_lines());
     s.push_str(&cs_cpu_lines());
