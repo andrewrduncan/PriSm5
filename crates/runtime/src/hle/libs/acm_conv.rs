@@ -36,7 +36,7 @@
 //!   +0x10 list of output buffers (4 + block f32: the block before's last 4
 //!   samples, then the block).
 
-use super::acm_fft::{C, Fft};
+use super::acm_fft::{C, fft, half};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,8 +84,6 @@ impl State {
 }
 
 static STATES: Mutex<Option<HashMap<u64, State>>> = Mutex::new(None);
-/// The transforms by log2 of the block (`MIN_BLOCK..=MAX_BLOCK`).
-static FFT: [std::sync::OnceLock<Fft>; 13] = [const { std::sync::OnceLock::new() }; 13];
 const MIN_BLOCK: usize = 64;
 const MAX_BLOCK: usize = 4096;
 /// [jobs computed, jobs refused, resets seen, ns computing, jobs whose
@@ -98,23 +96,6 @@ static LEVELS: Mutex<[f64; 6]> = Mutex::new([0.0; 6]);
 fn half_table() -> &'static [f32] {
     static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
     T.get_or_init(|| (0..=u16::MAX).map(half).collect())
-}
-
-fn half(h: u16) -> f32 {
-    let s = if h >> 15 != 0 { -1.0 } else { 1.0 };
-    let e = ((h >> 10) & 0x1F) as i32;
-    let m = (h & 0x3FF) as f32;
-    s * match e {
-        0 => m * 2f32.powi(-24),
-        31 => {
-            if m == 0.0 {
-                f32::INFINITY
-            } else {
-                f32::NAN
-            }
-        }
-        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
-    }
 }
 
 /// Whether [a, a + n) is mapped guest memory, from what `mem::readable` keeps, and drops as
@@ -273,7 +254,7 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
 /// gain. `lv`: levels (`LEVELS`).
 fn process(st: &mut State, dry: &[&[f32]], ir: &[(&[u16], &[u16])], pgain: &[f32], gain: f32, out: &mut [&mut [f32]], lv: &mut [f64; 6]) {
     let block = st.block;
-    let fft = FFT[block.trailing_zeros() as usize].get_or_init(|| Fft::new(2 * block));
+    let fft = fft(2 * block);
     let parts = st.parts;
     // The inputs' new frames.
     st.pos = (st.pos + 1) % parts;
@@ -431,26 +412,11 @@ pub fn status() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::acm_fft::{Fft, to_half};
     use super::*;
 
     const BLOCK: usize = 1024;
     const N: usize = 2 * BLOCK;
-
-    /// Nearest half float of `v` (normal range and zero; enough here).
-    fn to_half(v: f32) -> u16 {
-        if v == 0.0 {
-            return 0;
-        }
-        let s = if v < 0.0 { 0x8000u16 } else { 0 };
-        let a = v.abs();
-        let e = a.log2().floor() as i32;
-        if e < -14 {
-            return s | ((a / 2f32.powi(-24)).round() as u16).min(0x3FF);
-        }
-        let m = ((a / 2f32.powi(e) - 1.0) * 1024.0).round() as u32;
-        let (e, m) = if m == 1024 { (e + 1, 0) } else { (e, m) };
-        s | (((e + 15) as u16) << 10) | m as u16
-    }
 
     fn noise(n: usize, seed: u64) -> Vec<f32> {
         let mut x = seed;

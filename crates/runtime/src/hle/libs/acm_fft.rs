@@ -124,9 +124,57 @@ impl Fft {
     }
 }
 
+/// The transform of `n` points (a power of two, 4 to 8192), made once.
+pub fn fft(n: usize) -> &'static Fft {
+    static ALL: [std::sync::OnceLock<Fft>; 14] = [const { std::sync::OnceLock::new() }; 14];
+    ALL[n.trailing_zeros() as usize].get_or_init(|| Fft::new(n))
+}
+
+/// IEEE half to f32.
+pub fn half(h: u16) -> f32 {
+    let s = if h >> 15 != 0 { -1.0 } else { 1.0 };
+    let e = ((h >> 10) & 0x1F) as i32;
+    let m = (h & 0x3FF) as f32;
+    s * match e {
+        0 => m * 2f32.powi(-24),
+        31 => {
+            if m == 0.0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// f32 to the nearest half (ties to even); past the range the largest finite half, NaN to 0.
+pub fn to_half(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0;
+    }
+    let s = if v.is_sign_negative() { 0x8000u16 } else { 0 };
+    let a = v.abs().min(65504.0);
+    if a < 2f32.powi(-14) {
+        return s | (a * 2f32.powi(24)).round_ties_even() as u16;
+    }
+    // Rounded at the half's last bit by the bits below it; a carry goes on into the exponent.
+    let b = a.to_bits();
+    let (kept, rest) = ((b >> 13) - (112 << 10), b & 0x1FFF);
+    s | (kept + (rest > 0x1000 || (rest == 0x1000 && kept & 1 == 1)) as u32).min(0x7BFF) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn halves_round_trip() {
+        for h in (0..0x7C00u16).chain(0x8000..0xFC00) {
+            assert_eq!(to_half(half(h)), h, "{h:#x}");
+        }
+        assert_eq!((to_half(1.0 + 1.0 / 2048.0), to_half(1.0 + 3.0 / 2048.0), to_half(1e9), to_half(f32::NAN)), (0x3C00, 0x3C02, 0x7BFF, 0));
+    }
 
     #[test]
     fn round_trip_and_known_spectrum() {

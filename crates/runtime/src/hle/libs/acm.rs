@@ -18,6 +18,7 @@
 //! (`acm_conv`; `tune acm_reverb 0` / `DS_ACM_REVERB=0`: left undone, the
 //! dry stand-in of before).
 
+use super::acm_fft::{half, to_half};
 use crate::hle::Registry;
 use crate::{reg, sysv};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -190,21 +191,6 @@ fn dump_buffers(args: &[u64; 7], job: u64) {
     crate::info!("{s}");
 }
 
-/// IEEE half to f32.
-fn half(h: u16) -> f32 {
-    let s = ((h >> 15) & 1) as u32;
-    let e = ((h >> 10) & 0x1F) as i32;
-    let m = (h & 0x3FF) as u32;
-    let v = if e == 0 {
-        (m as f32) * 2f32.powi(-24)
-    } else if e == 31 {
-        if m == 0 { f32::INFINITY } else { f32::NAN }
-    } else {
-        (1.0 + m as f32 / 1024.0) * 2f32.powi(e - 15)
-    };
-    if s == 1 { -v } else { v }
-}
-
 /// The reverb computed (`tune acm_reverb`, default on).
 fn reverb_on() -> bool {
     crate::platform::loader_hooks::acm_reverb()
@@ -259,10 +245,9 @@ unsafe fn fft_job(n: usize, samples: usize, input: u64, output: u64) {
 /// The packed spectrum of the real samples `x` in half floats; returns the largest sample and the
 /// largest component.
 fn fft_packed(x: &[f32], out: &mut [u16]) -> (f32, f32) {
-    use super::acm_fft::{C, Fft};
-    static FFTS: [std::sync::OnceLock<Fft>; 14] = [const { std::sync::OnceLock::new() }; 14];
+    use super::acm_fft::C;
     let n = x.len();
-    let fft = FFTS[n.trailing_zeros() as usize].get_or_init(|| Fft::new(n));
+    let fft = super::acm_fft::fft(n);
     let mut spec = vec![C::default(); n / 2];
     fft.forward(x, &mut spec);
     let mut top = 0f32;
@@ -271,22 +256,6 @@ fn fft_packed(x: &[f32], out: &mut [u16]) -> (f32, f32) {
         (o[0], o[1]) = (to_half(c.re), to_half(c.im));
     }
     (x.iter().fold(0f32, |m, v| m.max(v.abs())), top)
-}
-
-/// f32 to the nearest half (ties to even); past the range the largest finite half, NaN to 0.
-fn to_half(v: f32) -> u16 {
-    if v.is_nan() {
-        return 0;
-    }
-    let s = if v.is_sign_negative() { 0x8000u16 } else { 0 };
-    let a = v.abs().min(65504.0);
-    if a < 2f32.powi(-14) {
-        return s | (a * 2f32.powi(24)).round_ties_even() as u16;
-    }
-    // Rounded at the half's last bit by the bits below it; a carry goes on into the exponent.
-    let b = a.to_bits();
-    let (kept, rest) = ((b >> 13) - (112 << 10), b & 0x1FFF);
-    s | (kept + (rest > 0x1000 || (rest == 0x1000 && kept & 1 == 1)) as u32).min(0x7BFF) as u16
 }
 
 thread_local! {
@@ -531,14 +500,6 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn halves_round_trip() {
-        for h in (0..0x7C00u16).chain(0x8000..0xFC00) {
-            assert_eq!(to_half(half(h)), h, "{h:#x}");
-        }
-        assert_eq!((to_half(1.0 + 1.0 / 2048.0), to_half(1.0 + 3.0 / 2048.0), to_half(1e9), to_half(f32::NAN)), (0x3C00, 0x3C02, 0x7BFF, 0));
-    }
 
     /// FFT and convolution records go through a batch buffer; the lists they were built from may
     /// be gone by then.
