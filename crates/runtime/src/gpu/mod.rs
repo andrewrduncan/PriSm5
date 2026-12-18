@@ -378,7 +378,7 @@ pub mod tune {
 
     /// Texture tables with more entries than are bound, read at offsets only the GPU knows, bind
     /// the entries their programs were seen to use (`tablelearn`); 0: the table's first ones. 2:
-    /// also in compute programs where the offsets come from more records than are looked at.
+    /// also where the offsets come from more records than are looked at.
     pub fn learn_tables() -> u64 {
         get(207)
     }

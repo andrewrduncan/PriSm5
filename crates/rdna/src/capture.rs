@@ -138,7 +138,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         lod_lean: std::env::var_os("RDNA_LOD_LEAN").is_some(),
         learn: match std::env::var("RDNA_LEARN").ok().as_deref() {
             None => crate::translate::Learn::No,
-            Some("2") if u.stage == Stage::Compute => crate::translate::Learn::Pools,
+            Some("2") => crate::translate::Learn::Pools,
             Some(_) => crate::translate::Learn::Tables,
         },
         early_tests: false,

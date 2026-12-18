@@ -6588,8 +6588,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // thousands of textures).
                 let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
                 // (Of more records than are looked at: those the program was seen to read.)
-                let pool = spec.stage == Stage::Compute
-                    && super::tune::learn_tables() > 1
+                let pool = super::tune::learn_tables() > 1
                     && translate::learned_table(&plan, i, translate::Learn::Pools)
                     && pick.is_some_and(|l| rd.record_count(l, user) > RECORDS);
                 let picked = pick.filter(|_| !pool).map(|l| rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user));
