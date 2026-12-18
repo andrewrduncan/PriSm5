@@ -85,8 +85,27 @@ pub fn toggle_skip_cs(addr: u64) -> bool {
 }
 
 /// Whether `cp`'s compute shader is on the skip list.
+/// Logs the first skipped dispatch of each program (`DS_SKIP_CS`, `skipcs`).
+fn note_skip(a: u64) {
+    static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+    if SEEN.lock().get_or_insert_with(Default::default).insert(a) {
+        crate::info!("gpu: dispatches of {a:#x} skipped (DS_SKIP_CS / skipcs)");
+    }
+}
 fn skip_cs(cp: &Cp) -> bool {
-    SKIP_CS_ANY.load(Ordering::Acquire) && SKIP_CS.lock().as_ref().is_some_and(|s| s.contains(&cs_addr(cp)))
+    // (`DS_SKIP_CS` too: indirect dispatches with GPU-read arguments come here, not through
+    // `Exec::dispatch`.)
+    static ENV: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var("DS_SKIP_CS").map(|v| v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
+    if !env.is_empty() && env.contains(&cs_addr(cp)) {
+        note_skip(cs_addr(cp));
+        return true;
+    }
+    let hit = SKIP_CS_ANY.load(Ordering::Acquire) && SKIP_CS.lock().as_ref().is_some_and(|s| s.contains(&cs_addr(cp)));
+    if hit {
+        note_skip(cs_addr(cp));
+    }
+    hit
 }
 
 fn cs_addr(cp: &Cp) -> u64 {
@@ -24119,8 +24138,16 @@ impl Exec {
         // dropped (what reads their output then sees what was there before).
         static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
         let skip = SKIP.get_or_init(|| std::env::var("DS_SKIP_CS").map(|v| v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
-        if !skip.is_empty() && skip.contains(&cs_addr(cp)) {
-            return;
+        if !skip.is_empty() {
+            let a = cs_addr(cp);
+            if skip.contains(&a) {
+                note_skip(a);
+                return;
+            }
+            static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+            if SEEN.lock().get_or_insert_with(Default::default).insert(a) && crate::log::elapsed_ms() > 100_000.0 {
+                crate::info!("gpu: DS_SKIP_CS: dispatch of {a:#x} not in the list (first seen after 100 s)");
+            }
         }
         self.join_ts[0] = tsc();
         self.join_fast_done = false;
