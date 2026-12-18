@@ -92,7 +92,49 @@ fn note_skip(a: u64) {
         crate::info!("gpu: dispatches of {a:#x} skipped (DS_SKIP_CS / skipcs)");
     }
 }
+/// Ceiling trick `DS_WOLV_NO_RT` (Wolverine, PPSA03671; on, `=0` off): ray tracing off, as a
+/// graphics setting would turn it off. The programs that trace rays (reflections and the other
+/// `bvh_intersect` users) and the bottom-level tree updates that feed them are not dispatched.
+/// Safe because nothing else reads the trees, and the passes that read the traces' output fall back
+/// to their screen-space terms (the picture keeps its lighting, fire and wet-ground reflections:
+/// runs/r-off1, r-off2). Evo: 7.7 -> 11.0-11.3 fps (GPU work, ~35 ms a frame; carries to a
+/// GPU-bound machine). Matched by a hash of each program's first 256 bytes, not its address.
+const WOLV_RT_PROGRAMS: [u64; 10] = [
+    0x4776026e6ed9c90d, // 0x11d049aa00: reflection rays (the largest, ~5.3 ms on the evo)
+    0xce72aab52068115d, // 0x11d040c900
+    0x22279f5926a3b72e, // 0x11d040e200
+    0x89f9b98a1320c367, // 0x11d0488a00
+    0xa2ae5aaa0fce0503, // 0x11d04bb900
+    0xa936064de992eb01, // 0x11d04a6000
+    0xd68ffba157413962, // 0x809939400: BLAS update (queue 0x20)
+    0xc8618ea0e43a3b7c, // 0x809939700: BLAS update
+    0x2852c379c21f7159, // 0x809939900: BLAS update
+    0x966fe3cd1fe93f58, // 0x809936c00: BLAS update
+];
+fn wolv_no_rt(a: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_WOLV_NO_RT").ok().as_deref() != Some("0") && crate::hle::libs::savedata::title_id() == "PPSA03671") {
+        return false;
+    }
+    static BY_ADDR: parking_lot::Mutex<Option<HashMap<u64, bool>>> = parking_lot::Mutex::new(None);
+    *BY_ADDR.lock().get_or_insert_with(HashMap::new).entry(a).or_insert_with(|| {
+        if !super::cp::valid(a, 256) {
+            return false;
+        }
+        let code = unsafe { std::slice::from_raw_parts(a as *const u8, 256) };
+        let h = code.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+        let hit = WOLV_RT_PROGRAMS.contains(&h);
+        if hit {
+            crate::info!("gpu: program {a:#x} (hash {h:#x}) not dispatched: ray tracing off (DS_WOLV_NO_RT)");
+        }
+        hit
+    })
+}
+
 fn skip_cs(cp: &Cp) -> bool {
+    if wolv_no_rt(cs_addr(cp)) {
+        return true;
+    }
     // (`DS_SKIP_CS` too: indirect dispatches with GPU-read arguments come here, not through
     // `Exec::dispatch`.)
     static ENV: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
