@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 207] = [
+    static ALL: [Tunable; 208] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -254,6 +254,7 @@ pub mod tune {
         Tunable { name: "forward_cp_copies", env: "DS_FORWARD_CP_COPIES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "picks_span", env: "DS_PICKS_SPAN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_views", env: "DS_TABLE_VIEWS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -373,6 +374,12 @@ pub mod tune {
     /// its readers like a write of the words (`Exec::gpu_cp_copy`); 0: they wait for the copy.
     pub fn forward_cp_copies() -> bool {
         get(204) != 0
+    }
+
+    /// Texture tables with more entries than are bound, read at offsets only the GPU knows, bind
+    /// the entries their programs were seen to use (`tablelearn`); 0: the table's first ones.
+    pub fn learn_tables() -> bool {
+        get(207) != 0
     }
 
     /// Label promises (`Cp::wait`).
@@ -2359,6 +2366,7 @@ pub mod reconv;
 pub mod trcache;
 pub mod pool;
 pub mod lodstats;
+pub mod tablelearn;
 #[cfg_attr(gpu_metal, path = "off/pstats.rs")]
 pub mod pstats;
 pub mod ranges;

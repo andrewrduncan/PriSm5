@@ -1253,6 +1253,7 @@ fn subgroup_votes_match_workgroup_votes() {
         mip_views: true,
         lod_stats: false,
         lod_lean: false,
+        learn: false,
         early_tests: false,
         ngg_mesh: false,
         early_ok: false,

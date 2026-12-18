@@ -364,6 +364,11 @@ pub struct Spec {
     /// the statistics cost the vista 4% of its GPU time as one min and one
     /// add on one address per bank and subgroup (FINDINGS.md 2026-10-30).
     pub lod_lean: bool,
+    /// Image tables with more entries than are bound and no list of records to pick them
+    /// ([`learned_table`]) bind the entries the program was seen to use: each has the list of
+    /// their offsets ([`learn_info_offset`]), and a lane that finds its own missing reads the
+    /// last entry (none) and notes the offset in `BindingKind::Missed`.
+    pub learn: bool,
     /// Pixel stage: the depth and stencil tests run before the shader
     /// (DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER, D3D's [earlydepthstencil]), so
     /// fragments that fail them do not run it and its image and buffer stores
@@ -825,6 +830,9 @@ impl std::hash::Hash for Spec {
         self.mip_views.hash(state);
         self.lod_stats.hash(state);
         self.lod_lean.hash(state);
+        if self.learn {
+            0x4C45_4152u32.hash(state);
+        }
         self.early_tests.hash(state);
         if self.early_ok {
             0x4541_524Cu32.hash(state);
@@ -966,6 +974,16 @@ pub const LOD_COUNT_SLOTS: u32 = 8;
 /// counts of sampling lanes (dwords 256 + 256 * slot + bank; slot 0 alone
 /// without `Spec::lod_lean`).
 pub const LOD_STATS_DWORDS: u32 = 256 + 256 * LOD_COUNT_SLOTS;
+/// Slots of the binding for table entries found missing (`Spec::learn`).
+pub const MISSED_SLOTS: u32 = 1024;
+/// Its dwords: the number of notes since the CPU last looked, one unused, then per slot the
+/// table's number and the offset.
+pub const MISSED_DWORDS: u32 = 2 + 2 * MISSED_SLOTS;
+
+/// The slot a note goes to (the CPU drops one found in another: half of it is another note's).
+pub fn missed_slot(table: u32, off: u32) -> u32 {
+    ((off >> 2).wrapping_mul(0x9E37_79B1) ^ table.wrapping_mul(0x85EB_CA6B)) >> 22
+}
 /// LOD information of a sampled image, filled from its T# when binding
 /// (resource info dword 0 of an image; one dword per entry of an image
 /// table from [`lod_info_offset`]): counting enabled (T# word 5 bit 25,
@@ -1065,6 +1083,8 @@ pub enum BindingKind {
     Watchdog,
     /// u32 array of LOD_STATS_DWORDS: the LOD statistics (`Spec::lod_stats`).
     LodStats,
+    /// u32 array of MISSED_DWORDS: offsets of table entries not bound (`Spec::learn`).
+    Missed,
     /// A buffer resource read through its device address (`Spec::addresses`):
     /// no descriptor (its `binding` is unused); the runtime places it as a
     /// `Buffer` and writes the address block.
@@ -1428,6 +1448,24 @@ pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
     thread_limit_offset(plan) + 3 + 2 * plan.resources.iter().filter(|x| x.picked).count() as u32
 }
 
+/// Whether the entries of image table resource `r` are learned under `Spec::learn`: a table in a
+/// V#'s range that is read at offsets nothing lists.
+pub fn learned_table(plan: &Plan, r: usize) -> bool {
+    let x = &plan.resources[r];
+    x.kind == ResKind::ImageTable && !x.written && x.dwords.len() == 4 && x.layout.count.is_none() && !picked_table(plan, x)
+}
+
+/// Dword offset of learned table `r`'s list under `Spec::learn`: IMAGE_TABLE_LEN offsets as
+/// `pick_info_offset`'s, then the table's number (0: its misses are not noted). After all else.
+pub fn learn_info_offset(plan: &Plan, r: usize) -> Option<u32> {
+    learned_table(plan, r).then(|| sgpr_data_dwords(plan) + (IMAGE_TABLE_LEN + 1) * (0..r).filter(|&k| learned_table(plan, k)).count() as u32)
+}
+
+/// Dwords of the lists of `learn_info_offset`.
+pub fn learn_dwords(plan: &Plan) -> u32 {
+    (IMAGE_TABLE_LEN + 1) * (0..plan.resources.len()).filter(|&k| learned_table(plan, k)).count() as u32
+}
+
 pub(crate) struct Types {
     pub bool_: Word,
     pub u32: Word,
@@ -1706,6 +1744,7 @@ pub(crate) struct T<'a> {
     pub dump_buf: Option<Word>,
     /// The LOD-statistics binding (`Spec::lod_stats`).
     pub lod_stats_var: Option<Word>,
+    pub missed_var: Option<Word>,
     /// gl_HelperInvocation (fragment LOD statistics skip helper lanes).
     pub helper_var: Option<Word>,
     pub wg_id: Option<Word>,
@@ -3886,6 +3925,7 @@ impl Spec {
             mip_views: true,
             lod_stats: false,
             lod_lean: false,
+            learn: false,
             early_tests: false,
             early_ok: false,
             depth_side: DepthSide::Any,
@@ -4342,6 +4382,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         stop_at: None,
         dump_buf: None,
         lod_stats_var: None,
+        missed_var: None,
         helper_var: None,
         wg_id: None,
         vertex_ids: None,
@@ -4408,7 +4449,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = sgpr_data_dwords(plan);
+    let sgpr_dwords = sgpr_data_dwords(plan) + if spec.learn { learn_dwords(plan) } else { 0 };
     let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
     let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
     let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
@@ -4451,6 +4492,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         let bnd = tr.alloc_binding(BindingKind::LodStats);
         tr.decorate_binding(v, bnd);
         tr.lod_stats_var = Some(v);
+    }
+    if spec.learn && (0..plan.resources.len()).any(|r| learned_table(plan, r)) {
+        let v = tr.sb_var();
+        let bnd = tr.alloc_binding(BindingKind::Missed);
+        tr.decorate_binding(v, bnd);
+        tr.missed_var = Some(v);
     }
     // Images whose instructions select a mip level (bound one view per level
     // when they are storage images).
@@ -7149,6 +7196,7 @@ impl Spec {
             mip_views,
             lod_stats,
             lod_lean,
+            learn,
             early_tests,
             early_ok,
             depth_side,
@@ -7225,6 +7273,7 @@ impl Spec {
             *depth_side == DepthSide::Less,
             *depth_side == DepthSide::Greater,
             *bvh_miss,
+            *learn,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -7479,6 +7528,7 @@ impl Spec {
             mip_views: f(8),
             lod_stats: f(9),
             lod_lean: f(10),
+            learn: f(39),
             early_tests: f(11),
             early_ok: f(12),
             depth_side: DepthSide::of(f(36) as u32 | (f(37) as u32) << 1),
@@ -7561,6 +7611,7 @@ pub(crate) mod tests {
         s.mip_views = b();
         s.lod_stats = b();
         s.lod_lean = b();
+        s.learn = true;
         s.early_tests = b();
         s.early_ok = b();
         s.per_lane = b();
@@ -9099,6 +9150,33 @@ pub(crate) mod tests {
         assert_eq!((load.0, load.1, load.2), (false, true, 0));
         assert_eq!((store.0, store.1, store.2), (true, false, 1));
         assert!(store.3 > load.3, "the store's offset is compared with the list: {load:?} {store:?}");
+    }
+
+    /// Under `Spec::learn` a table without a list compares the offset with the learned ones and
+    /// notes one it does not find; without it, nothing changes.
+    #[test]
+    fn tables_learn_the_entries_they_miss() {
+        // v_readfirstlane_b32 s12, v8; s_lshl_b32 s12, s12, 5; s_buffer_load_dwordx8 s[20:27], s[4:7], s12;
+        // image_load v30, [v38], s[20:27]; s_endpgm
+        let words = [0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xf000_0708, 0x0005_1e26, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        assert_eq!(learn_info_offset(&plan, r), Some(sgpr_data_dwords(&plan)));
+        assert_eq!(learn_dwords(&plan), IMAGE_TABLE_LEN + 1);
+        let module = |learn: bool| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.learn = learn;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let count = |op| m.all_inst_iter().filter(|i| i.class.opcode == op).count();
+            (out.bindings.iter().any(|b| b.kind == BindingKind::Missed), count(spirv::Op::AtomicIAdd))
+        };
+        assert_eq!(module(false), (false, 0));
+        assert_eq!(module(true), (true, 1));
     }
 
     /// `RDNA_TRY_DIR=<dir>` (development): every compute program `*.bin` there analysed with

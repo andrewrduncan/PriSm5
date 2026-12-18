@@ -1254,6 +1254,8 @@ struct Fixed {
     /// Hardware LOD statistics measured by the sampling instructions
     /// (`BindingKind::LodStats`; `lodstats`).
     lodstats: hal::Buffer,
+    /// Table entries the GPU found missing (`BindingKind::Missed`; `tablelearn`), host visible.
+    missed: hal::Buffer,
     /// Copies of them made by GetLodStats packets (lodstats::RING slots),
     /// host visible.
     lod_readback: hal::Buffer,
@@ -2073,6 +2075,9 @@ fn fixed() -> &'static Fixed {
         let (watchdog, _, watchdog_ptr) = hal::host_buffer(rdna::translate::WATCHDOG_DWORDS as u64 * 4, usage).expect("watchdog buffer");
         unsafe { std::ptr::write_bytes(watchdog_ptr, 0, rdna::translate::WATCHDOG_DWORDS as usize * 4) };
         WATCHDOG_PTR.store(watchdog_ptr as *mut u32, Ordering::SeqCst);
+        let (missed, _, missed_ptr) = hal::host_buffer(super::tablelearn::BYTES, usage).expect("missed entries buffer");
+        unsafe { std::ptr::write_bytes(missed_ptr, 0, super::tablelearn::BYTES as usize) };
+        super::tablelearn::set_notes(missed_ptr as *mut u32);
         // Zero-initialize the dummy buffer once (the GDS is zeroed above).
         {
             let pool = hal::create_cmd_pool(hal::Queue::Main, false).expect("pool");
@@ -2091,7 +2096,7 @@ fn fixed() -> &'static Fixed {
             hal::destroy_fence(fence);
             hal::destroy_cmd_pool(pool);
         }
-        Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va: hal::buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, import_align: hal::caps().import_align }
+        Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va: hal::buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
     })
 }
 
@@ -4732,7 +4737,7 @@ pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) ->
             })*
         };
     }
-    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, partial, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo);
+    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, partial, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo);
     if a.resources.len() != b.resources.len() {
         d.push(format!("resources {:?} -> {:?}", a.resources, b.resources));
     } else {
@@ -5569,7 +5574,7 @@ pub fn record_bench(capture: &str, shader: Option<u64>) -> i32 {
 
 fn descriptor_type(k: BindingKind) -> hal::DescKind {
     match k {
-        BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Address(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks | BindingKind::LdsSlices => hal::DescKind::StorageBuffer,
+        BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Address(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Missed | BindingKind::Marks | BindingKind::LdsSlices => hal::DescKind::StorageBuffer,
         BindingKind::SgprUniform => hal::DescKind::UniformBuffer,
         BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::ImageArray(_) => hal::DescKind::SampledImage,
         BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::StorageImageArray(_) => hal::DescKind::StorageImage,
@@ -8861,6 +8866,7 @@ fn releaser_thread(q: usize) {
             let tl = super::timeline::mark();
             collect_timestamps(r.bq, r.queries, &r.shaders, &r.name, r.seq, &r.segs, &r.ops);
             check_watchdog(&r.name, &r.shaders);
+            super::tablelearn::collect();
             super::timeline::end(release_track, tl, || format!("release diagnostics #{}", r.seq));
             let ms = r.submitted.elapsed().as_millis();
             if ms >= 250 {
@@ -23860,6 +23866,7 @@ impl Exec {
                     BindingKind::Debug => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.debug, offset: 0, range: rdna::translate::DUMP_DWORDS as u64 * 4 })),
                     BindingKind::Watchdog => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.watchdog, offset: 0, range: rdna::translate::WATCHDOG_DWORDS as u64 * 4 })),
                     BindingKind::LodStats => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.lodstats, offset: 0, range: super::lodstats::SLOT_BYTES })),
+                    BindingKind::Missed => bound.bufs.push((b.binding, hal::BufferRange { buffer: fx.missed, offset: 0, range: super::tablelearn::BYTES })),
                     BindingKind::Marks => bound.bufs.push((
                         b.binding,
                         match super::resident::marks_for(self.batch_c) {
@@ -26637,6 +26644,7 @@ pub fn status() -> String {
         + &draw::delta_line()
         + &draw::prep_repeat_line()
         + &shaders::record_picks_line()
+        + &super::tablelearn::line()
         + &draw::batch_line()
         + &super::xwait::status()
         + &super::xwait::critpath_status()
