@@ -6644,20 +6644,28 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // Entries that a draw's records name, wherever they lie in the table (a title's
                 // thousands of textures).
                 let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
+                // (The offset of entry `k` as the program's load has it; none: before any of its.)
+                let l = &res.layout;
+                let offset = |k: u64| u32::try_from(l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64).ok();
+                // A table with no more entries than are bound is listed whole: what its records
+                // name may be more than was followed (records the GPU writes, or too many).
+                let whole = res.dwords.len() == 4 && !res.written && !cut;
                 // (Of more records than are looked at: those the program was seen to read.)
-                let pool = super::tune::learn_tables() > 1
+                let pool = !whole
+                    && super::tune::learn_tables() > 1
                     && translate::learned_table(&plan, i, translate::Learn::Pools)
                     && pick.is_some_and(|l| rd.record_count(l, user) > RECORDS);
-                let picked = pick.filter(|_| !pool).map(|l| rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user));
+                let picked = pick.filter(|_| !pool).map(|l| match whole {
+                    true => (0..n).filter_map(offset).collect(),
+                    false => rd.record_picks((plan_key, res.table.unwrap_or(0)), l, user),
+                });
                 let learn = translate::learned_table(&plan, i, translate::Learn::Tables);
                 let mut number = 0;
                 let picked = match picked {
                     None if pool || cut && learn && super::tune::learn_tables() > 0 => {
                         let v = Vsharp::decode(&w);
-                        let l = &res.layout;
                         let entries = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
-                        let at = |k: u64| u32::try_from(l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64).ok();
-                        let (k, p) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, at));
+                        let (k, p) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset));
                         number = k;
                         if pool {
                             spec.learn = translate::Learn::Pools;
