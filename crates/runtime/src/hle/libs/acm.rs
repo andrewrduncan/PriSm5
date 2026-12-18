@@ -28,9 +28,14 @@ const ERR_BUFFER_FULL: i32 = 0x8194_0004u32 as i32;
 /// Title-written status record (see module docs).
 const OP_STATUS: u64 = 0x0B;
 /// Private opcode of the convolution job records written by the builder:
-/// {u64 OP_DS_CONVOLVE, u64 record bytes, 7 x u64 builder arguments}.
+/// {u64 OP_DS_CONVOLVE, u64 record bytes, 6 x u64 builder arguments, a word, 3 x u64 values of
+/// the argument lists}.
 const OP_DS_CONVOLVE: u64 = 0x4453_4143_0000_0001; // "DSAC" | 1
-const CONVOLVE_RECORD: u64 = 9 * 8;
+const CONVOLVE_RECORD: u64 = 12 * 8;
+/// Private opcode of the FFT job records: {u64 OP_DS_FFT, u64 record bytes, u64 size, u64 count,
+/// count input pointers, count output pointers}. The lists are copied at the build: GTA VI's are
+/// on its stack.
+const OP_DS_FFT: u64 = 0x4453_4143_0000_0002; // "DSAC" | 2
 
 static NEXT_BATCH: AtomicU32 = AtomicU32::new(1);
 /// Diagnostics: when the recent batches were started (ns, by id modulo 64)
@@ -232,6 +237,55 @@ fn convolve(_job: u64, a: [u64; 6]) {
     }
 }
 
+/// One transform of an FFT job: `n` real f32 samples to the packed half-float spectrum.
+unsafe fn fft_job(n: usize, input: u64, output: u64) {
+    let readable = crate::platform::loader_hooks::guest_readable;
+    if !readable(input, 4 * n as u64) || !readable(output, 2 * n as u64) {
+        crate::hle::stub_log("acm: FFT job over unreadable memory left undone", n as i64);
+        return;
+    }
+    let (x, out) = unsafe { (std::slice::from_raw_parts(input as *const f32, n), std::slice::from_raw_parts_mut(output as *mut u16, n)) };
+    let (peak, top) = fft_packed(x, out);
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 12 {
+        let second = x[n / 2..].iter().filter(|v| **v != 0.0).count();
+        crate::info!("acm: FFT of {n} at {input:#x} -> {output:#x}: input peak {peak:.4}, {second} samples of the second half not zero, largest bin {top:.4}");
+    }
+}
+
+/// The packed spectrum of the real samples `x` in half floats; returns the largest sample and the
+/// largest component.
+fn fft_packed(x: &[f32], out: &mut [u16]) -> (f32, f32) {
+    use super::acm_fft::{C, Fft};
+    static FFTS: [std::sync::OnceLock<Fft>; 14] = [const { std::sync::OnceLock::new() }; 14];
+    let n = x.len();
+    let fft = FFTS[n.trailing_zeros() as usize].get_or_init(|| Fft::new(n));
+    let mut spec = vec![C::default(); n / 2];
+    fft.forward(x, &mut spec);
+    let mut top = 0f32;
+    for (c, o) in spec.iter().zip(out.chunks_exact_mut(2)) {
+        top = top.max(c.re.abs()).max(c.im.abs());
+        (o[0], o[1]) = (to_half(c.re), to_half(c.im));
+    }
+    (x.iter().fold(0f32, |m, v| m.max(v.abs())), top)
+}
+
+/// f32 to the nearest half (ties to even); past the range the largest finite half, NaN to 0.
+fn to_half(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0;
+    }
+    let s = if v.is_sign_negative() { 0x8000u16 } else { 0 };
+    let a = v.abs().min(65504.0);
+    if a < 2f32.powi(-14) {
+        return s | (a * 2f32.powi(24)).round_ties_even() as u16;
+    }
+    // Rounded at the half's last bit by the bits below it; a carry goes on into the exponent.
+    let b = a.to_bits();
+    let (kept, rest) = ((b >> 13) - (112 << 10), b & 0x1FFF);
+    s | (kept + (rest > 0x1000 || (rest == 0x1000 && kept & 1 == 1)) as u32).min(0x7BFF) as u16
+}
+
 /// Executes the records of one batch buffer descriptor.
 unsafe fn run_buffer(desc: *const u64) -> Result<(), String> {
     let (data, used) = unsafe { (*desc, *desc.add(1)) };
@@ -259,6 +313,14 @@ unsafe fn run_buffer(desc: *const u64) -> Result<(), String> {
                 convolve(job, [w(2), w(3), w(4), w(5), w(6), w(7)]);
                 off += size;
             }
+            OP_DS_FFT => {
+                let w = |i: u64| unsafe { *((rec + 8 * i) as *const u64) };
+                let (size, n, count) = (w(1), w(2) as usize, w(3));
+                for k in 0..count {
+                    unsafe { fft_job(n, w(4 + k), w(4 + count + k)) };
+                }
+                off += size;
+            }
             other => return Err(format!("unknown record opcode {other:#x} at +{off:#x} (buffer {data:#x}, {used:#x} bytes)")),
         }
     }
@@ -277,7 +339,7 @@ sysv! {
     fn sceAcmBatchStartBuffers(ctx: u32, count: u32, descs: *const u64, flags: u32, out_id: *mut u32) -> i32 {
         if descs.is_null() { return ERR_INVALID_PARAMETER; }
         static LOGGED: AtomicU32 = AtomicU32::new(0);
-        if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+        if count > 0 && LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
             let used: Vec<u64> = (0..count as usize).map(|i| *descs.add(i) as *const u64).filter(|d| !d.is_null()).map(|d| *d.add(1)).collect();
             crate::info!("acm: batch of {count} buffer(s) started, bytes used {used:x?}");
         }
@@ -317,21 +379,34 @@ sysv! {
     }
     /// An FFT job (export KovqaFbmtsM; roles per public sources): (batch descriptor, size, count,
     /// input format, input pointers, output format, output pointers, flags). GTA VI transforms
-    /// its reverbs' impulse responses with it (512 points). Not computed yet: the first jobs are
-    /// described, to learn the formats.
-    fn ds_acm_batch_fft(batch: *mut u64, size: u64, count: u64, in_format: u64, inputs: u64, out_format: u64, outputs: u64, flags: u64) -> i32 {
-        if batch.is_null() { return ERR_INVALID_PARAMETER; }
+    /// its reverbs' impulse responses with it: 512 points, formats 0 -> 1, flags 1, taken as real
+    /// f32 samples to the packed half-float spectra the convolver reads (`acm_fft`), unscaled.
+    /// Other formats are reported and left undone.
+    fn ds_acm_batch_fft(batch: *mut u64, size: i32, count: i32, in_format: i32, inputs: *const u64, out_format: i32, outputs: *const u64, flags: u32) -> i32 {
+        if batch.is_null() || inputs.is_null() || outputs.is_null() || count <= 0 || count > 1024 { return ERR_INVALID_PARAMETER; }
+        let (data, used, cap) = (*batch, *batch.add(1), *batch.add(2));
         static LOGGED: AtomicU32 = AtomicU32::new(0);
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
-            let readable = |a: u64, n: u64| a >= 0x10000 && crate::platform::loader_hooks::guest_readable(a, n);
-            let list = |at: u64| -> String {
-                if !readable(at, 16) { return format!("{at:#x}"); }
-                let p = *(at as *const u64);
-                format!("{at:#x} -> [{p:#x}, {:#x}] {}", *((at + 8) as *const u64), if readable(p, 0x40) { hexdump(p, 0x40) } else { String::new() })
-            };
-            crate::info!("acm: FFT job not computed (batch {:#x}: buffer {:#x}, {:#x} of {:#x} bytes; size {size}, count {}, formats {} -> {}, flags {flags:#x})\n    inputs {}\n    outputs {}",
-                batch as u64, *batch, *batch.add(1), *batch.add(2), count as u32, in_format as u32, out_format as u32, list(inputs), list(outputs));
+            crate::info!("acm: FFT job: {used:#x} of {cap:#x} bytes used; size {size}, count {count}, formats {in_format} -> {out_format}, flags {flags:#x}; first input {:#x}, output {:#x}", *inputs, *outputs);
         }
+        if (in_format, out_format) != (0, 1) || !(64..=8192).contains(&size) || !(size as u32).is_power_of_two() {
+            crate::hle::stub_log("acm: FFT job of an unknown form left undone", size as i64);
+            return 0;
+        }
+        let n = count as u64;
+        let bytes = 8 * (4 + 2 * n);
+        if used + bytes > cap {
+            crate::hle::stub_log("acm: no room for an FFT job in its batch", bytes as i64);
+            return ERR_BUFFER_FULL;
+        }
+        let rec = (data + used) as *mut u64;
+        *rec = OP_DS_FFT;
+        *rec.add(1) = bytes;
+        *rec.add(2) = size as u64;
+        *rec.add(3) = n;
+        std::ptr::copy_nonoverlapping(inputs, rec.add(4), n as usize);
+        std::ptr::copy_nonoverlapping(outputs, rec.add(4 + n as usize), n as usize);
+        *batch.add(1) = used + bytes;
         0
     }
     /// sceAcm_ConvReverb_SharedInput (export u70oWo92SYQ): appends one convolution job.
@@ -356,6 +431,18 @@ sysv! {
         for (i, a) in args.iter().enumerate().skip(1) {
             *rec.add(1 + i) = *a;
         }
+        // One set, gain and output: their values are kept in the record and the pointers made to
+        // point there (words 5, 6, 7 hold the pointers, so the values follow them). The title's
+        // are in its stack frame, which is gone when the batch starts (GTA VI).
+        if n_in == 1 && inputs != 0 && gains != 0 && outputs != 0 {
+            *rec.add(8) = 1;
+            *rec.add(9) = *(inputs as *const u64);
+            *rec.add(10) = *(gains as *const u32) as u64;
+            *rec.add(11) = *(outputs as *const u64);
+            for k in 0..3 {
+                *rec.add(5 + k) = rec.add(9 + k) as u64;
+            }
+        }
         *batch.add(1) = used + CONVOLVE_RECORD;
         0
     }
@@ -365,4 +452,51 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceAcm", [sceAcmContextCreate, sceAcmContextDestroy, sceAcmBatchStartBuffers, sceAcmBatchWait, sceAcmBatchJobPriority]);
     r.func_nid("libSceAcm", "u70oWo92SYQ", "sceAcm_ConvReverb_SharedInput (convolution job builder)", ds_acm_batch_convolution as *const () as u64);
     r.func_nid("libSceAcm", "KovqaFbmtsM", "sceAcm_FFT (job builder)", ds_acm_batch_fft as *const () as u64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halves_round_trip() {
+        for h in (0..0x7C00u16).chain(0x8000..0xFC00) {
+            assert_eq!(to_half(half(h)), h, "{h:#x}");
+        }
+        assert_eq!((to_half(1.0 + 1.0 / 2048.0), to_half(1.0 + 3.0 / 2048.0), to_half(1e9), to_half(f32::NAN)), (0x3C00, 0x3C02, 0x7BFF, 0));
+    }
+
+    /// FFT and convolution records go through a batch buffer; the lists they were built from may
+    /// be gone by then.
+    #[test]
+    fn records_keep_their_lists() {
+        let mut buffer = vec![0u64; 64];
+        let mut batch = [buffer.as_mut_ptr() as u64, 0, 512];
+        let mut lists = [[0x11u64, 0x22, 0x33], [0x44, 0x55, 0x66]];
+        assert_eq!(unsafe { ds_acm_batch_fft(batch.as_mut_ptr(), 512, 3, 0, lists[0].as_ptr(), 1, lists[1].as_ptr(), 1) }, 0);
+        let mut one = [0x77u64, 1.0f32.to_bits() as u64, 0x88];
+        let at = |p: &[u64; 3], i: usize| &p[i] as *const u64 as u64;
+        assert_eq!(unsafe { ds_acm_batch_convolution(batch.as_mut_ptr(), 1, 0x99, 1, at(&one, 0), at(&one, 1), at(&one, 2)) }, 0);
+        unsafe {
+            std::ptr::write_volatile(&mut lists, [[0; 3]; 2]);
+            std::ptr::write_volatile(&mut one, [0; 3]);
+        }
+        assert_eq!(buffer[..10], [OP_DS_FFT, 80, 512, 3, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let c = &buffer[10..22];
+        assert_eq!((c[0], c[1], c[2], c[3], c[4]), (OP_DS_CONVOLVE, CONVOLVE_RECORD, 1, 0x99, 1));
+        let v = |p: u64| unsafe { *(p as *const u64) };
+        assert_eq!((v(c[5]), v(c[6]), v(c[7]), batch[1]), (0x77, 0x3F80_0000, 0x88, 80 + CONVOLVE_RECORD));
+        assert_eq!(unsafe { ds_acm_batch_fft(batch.as_mut_ptr(), 512, 100, 0, at(&one, 0) as *const u64, 1, at(&one, 0) as *const u64, 1) }, ERR_BUFFER_FULL);
+    }
+
+    #[test]
+    fn impulse_has_a_flat_spectrum() {
+        let mut x = vec![0f32; 512];
+        x[0] = 0.5;
+        let mut out = vec![0u16; 512];
+        assert_eq!(fft_packed(&x, &mut out), (0.5, 0.5));
+        // Bin 0 holds DC and Nyquist, every other bin 0.5 + 0i.
+        assert_eq!((half(out[0]), half(out[1])), (0.5, 0.5));
+        assert!(out[2..].chunks(2).all(|c| half(c[0]) == 0.5 && half(c[1]).abs() < 1e-6));
+    }
 }

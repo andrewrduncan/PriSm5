@@ -203,7 +203,8 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
             }
         }
         _ => {
-            crate::info!("acm: convolver {conv:#x}: {inputs} input(s), {channels} channel(s), impulse responses of {iparts} of its {parts} partitions of {block}");
+            crate::info!("acm: convolver {conv:#x}: {inputs} input(s), {channels} channel(s), impulse responses of {iparts} of its {parts} partitions of {block}; first channel's partition sizes {:x?}, largest value of the first partition {:.4}",
+                &ir[0].1[..ir[0].1.len().min(8)], ir[0].0[..2 * block].iter().fold(0f32, |m, &v| m.max(half(v).abs())));
             st = Some(State::new(block, parts, channels, inputs));
         }
     }
