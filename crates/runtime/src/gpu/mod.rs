@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 211] = [
+    static ALL: [Tunable; 212] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -258,6 +258,7 @@ pub mod tune {
         Tunable { name: "open_lengths", env: "DS_OPEN_LENGTHS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "still_reads", env: "DS_STILL_READS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "share_outside", env: "DS_SHARE_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gpu_clock", env: "DS_GPU_CLOCK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -403,6 +404,11 @@ pub mod tune {
     #[inline]
     pub fn share_outside() -> bool {
         get(210) != 0
+    }
+
+    /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak.
+    pub fn gpu_clock() -> u64 {
+        get(211)
     }
 
     /// Label promises (`Cp::wait`).

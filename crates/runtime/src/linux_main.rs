@@ -585,6 +585,7 @@ fn run() -> Result<(), String> {
         if seconds != watch_second {
             watch_second = seconds;
             crate::gtawatch::tick();
+            gpu::vk::clocks::follow();
         }
         if seconds / heartbeat_period > reported {
             reported = seconds / heartbeat_period;

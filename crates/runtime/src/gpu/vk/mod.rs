@@ -1,5 +1,7 @@
 //! Vulkan device context shared by the renderer and the presenter.
 
+#[cfg(target_os = "linux")]
+pub mod clocks;
 pub mod defer;
 pub mod hostmem;
 pub mod markers;
