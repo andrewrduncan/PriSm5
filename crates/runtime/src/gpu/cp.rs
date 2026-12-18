@@ -1284,6 +1284,16 @@ pub fn gpu_clock() -> u64 {
     // written as commands are translated, so a title that sets its render size by its GPU time
     // sees our CPU time.
     static DIV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // Ceiling experiment `DS_GPU_TIME_MUL=<n>`: the time since the last flip counts n times (a title
+    // that sets its render size by its GPU time sees n times more of it).
+    static MUL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let mul = *MUL.get_or_init(|| std::env::var("DS_GPU_TIME_MUL").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
+    if mul > 1 {
+        // Monotonic: from the scaled value at the last flip (it runs ahead of real time).
+        let (fr, fs) = *MUL_FLIP.lock();
+        let (fr, fs) = if fr == 0 { (now, now) } else { (fr.min(now), fs) };
+        return fs + (now - fr) * mul;
+    }
     match *DIV.get_or_init(|| std::env::var("DS_GPU_TIME_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(1)) {
         0 | 1 => now,
         n => {
@@ -1301,7 +1311,14 @@ fn clock_start() -> Instant {
 /// `gpu_clock` unscaled at the last flip (`DS_GPU_TIME_DIV`).
 static FLIP_CLOCK: AtomicU64 = AtomicU64::new(0);
 
+/// (real clock, scaled clock) at the last flip (`DS_GPU_TIME_MUL`).
+static MUL_FLIP: parking_lot::Mutex<(u64, u64)> = parking_lot::Mutex::new((0, 0));
+
 fn note_flip_clock() {
+    if std::env::var_os("DS_GPU_TIME_MUL").is_some() {
+        let s = gpu_clock();
+        *MUL_FLIP.lock() = (real_clock(), s);
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("DS_GPU_TIME_DIV").is_some()) {
         // (From the scaled clock, real time goes on: never backwards.)
