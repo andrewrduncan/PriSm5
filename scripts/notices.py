@@ -2,7 +2,7 @@ r"""Writes THIRD_PARTY_NOTICES.txt: the license notices of the third-party code 
 prism5.exe and prism5-launcher.exe (this project's own code: LICENSE).
 
     python -I scripts\notices.py
-    python3 -I scripts/notices.py --target aarch64-apple-darwin --programs setup,prism5 --out <file>
+    python3 -I scripts/notices.py --target aarch64-apple-darwin --programs setup,os,prism5 --out <file>
 
 Without options: the Windows package's programs (prism5, launcher) for x86_64-pc-windows-msvc
 into THIRD_PARTY_NOTICES.txt. The macOS and Linux packages (scripts/package-unix.sh) name their
@@ -32,7 +32,7 @@ OUT = ROOT / 'THIRD_PARTY_NOTICES.txt'
 TARGET = 'x86_64-pc-windows-msvc'
 PROGRAMS = ('prism5', 'launcher')
 # The programs' shipped names in the notices' title.
-SHIPPED = {'prism5': 'prism5', 'launcher': 'prism5-launcher', 'setup': 'prism5-setup'}
+SHIPPED = {'prism5': 'prism5', 'launcher': 'prism5-launcher', 'setup': 'prism5-setup', 'os': 'prism5-os'}
 # The game's (third_party) C code and derived code are in these notices only with prism5.
 EXTRA = []
 # Where a crate offers several licenses, the first of these it offers is used.

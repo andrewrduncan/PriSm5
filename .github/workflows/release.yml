@@ -1,5 +1,9 @@
 # The player packages for Windows, Linux and macOS (docs/setup-app.md, "CI").
 #
+# - PriSm5 OS (the home screen, docs/prism5-os.md) is in the macOS package (PriSm5 OS.app
+#   beside PriSm5.app) and the Linux one (prism5-os), from scripts/package-unix.sh. Not yet in
+#   the Windows package: it starts games with --app, which the Windows game does not take.
+#
 # - Windows and Linux on GitHub's runners; macOS on the project's own Mac mini, a self-hosted
 #   runner labelled [self-hosted, macOS, ARM64] (docs/setup-app-runner.md registers it).
 # - The repository is public, so this workflow has NO pull_request trigger: a pull request

@@ -57,6 +57,6 @@ prism5-os [--windowed] [--games <folder>] [--list [folder]]
 
 ## Status
 
-The first version runs on Linux. macOS should work but is untested. On Windows it shows your games, but it can't start them yet: use the launcher. To come: a music and video tab, trophies, and the game's own trailer and theme music where the copy holds them.
+The first version runs on Linux and macOS. It comes in the release packages: `prism5-os` beside the game in the Linux package, and **PriSm5 OS.app** beside PriSm5.app in the macOS disk image. On Windows it shows your games, but it can't start them yet, so it is not in the Windows package: use the launcher. To come: a music and video tab, trophies, and the game's own trailer and theme music where the copy holds them.
 
 The look is PriSm5's own take on a console home screen: its own layout, the egui default fonts and button shapes drawn by PriSm5. It uses nothing of Sony's. The game art shown is the player's own, from their copy.
