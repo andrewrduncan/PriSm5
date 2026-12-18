@@ -4535,6 +4535,13 @@ thread_local! {
     static HOLD_CLASS: std::cell::Cell<u8> = const { std::cell::Cell::new(255) };
 }
 
+/// The shortest hold the census counts (`DS_HOLDS_US`, default 200): 0 counts all of them, whose sum
+/// is what the recording workers wait for.
+fn holds_floor() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| std::env::var("DS_HOLDS_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(200) * 1000)
+}
+
 fn holds_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("DS_IMAGE_HOLDS").ok().as_deref(), Some("1" | "2")))
@@ -6302,7 +6309,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     }
     if let Some(t) = held_from {
         let ns = t.elapsed().as_nanos() as u64;
-        if ns >= 200_000 {
+        if ns >= holds_floor() {
             use std::sync::atomic::Ordering::Relaxed;
             let h = &HOLDS[hold_class()];
             h[0].fetch_add(1, Relaxed);
