@@ -4691,6 +4691,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 if storage && (pick_info_offset(&tr.plan, i).is_none() || atomic_res.contains(&i)) {
                     return Err(format!("image table {i} is written (storage tables without a list of entries, or with atomics, unsupported)"));
                 }
+                // (Its entries are storage images of one level each.)
+                let other = |x: &&Inst| x.enc == Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i) && !matches!(x.base_name(), Some("image_store" | "image_load"));
+                if let Some(x) = code.iter().find(other).filter(|_| storage) {
+                    return Err(format!("image table {i} is written, and {:#x}: {} cannot use a storage table", x.pc, x.name().unwrap_or("?")));
+                }
                 let (dim, class) = (*dim, *class);
                 let sampled_ty = match class {
                     NumClass::Float => tr.t.f32,
