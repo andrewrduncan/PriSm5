@@ -1113,7 +1113,7 @@ pub fn draw(cp: &Cp, what: &str) {
     let blends: Vec<String> = (0..8u32).filter(|i| (mask >> (4 * i)) & 0xF != 0).map(|i| format!("{i}:{:#x}", ctx(0x28780 + 4 * i))).collect();
     let _ = writeln!(
         s,
-        "    state vte {:#x} clip {:#x} su_sc_mode {:#x} sc_mode0 {:#x} aa {:#x} win_off {:#x} | screen_sc {:#x}..{:#x} generic_sc {:#x}..{:#x} vport_sc {:#x}..{:#x} zrange {}..{} | db_render {:#x} db_shader {:#x} alpha_to_mask {:#x} depth_ctl {:#x} stencil_ctl {:#x} ref {:#x}/{:#x} z_read {:#x} s_info {:#x} | target_mask {mask:#x} blend [{}] blend_color ({}, {}, {}, {}) | index_type {:#x} instances {} reset_en {:#x} gb_clip {}/{}",
+        "    state vte {:#x} clip {:#x} su_sc_mode {:#x} sc_mode0 {:#x} aa {:#x} win_off {:#x} | screen_sc {:#x}..{:#x} generic_sc {:#x}..{:#x} vport_sc {:#x}..{:#x} zrange {}..{} | db_render {:#x} db_shader {:#x} alpha_to_mask {:#x} depth_ctl {:#x} stencil_ctl {:#x} ref {:#x}/{:#x} z_read {:#x} s_info {:#x} | target_mask {mask:#x} blend [{}] blend_color ({}, {}, {}, {}) | index_type {:#x} instances {} reset_en {:#x} indx_offset {:#x} ge_indx_offset {:#x} gb_clip {}/{}",
         ctx(0x28818),
         ctx(0x28810),
         ctx(0x28814),
@@ -1145,6 +1145,8 @@ pub fn draw(cp: &Cp, what: &str) {
         cp.reg(Space::Uc, 0x243),
         cp.num_instances(),
         ctx(0x28A94),
+        ctx(0x28408),
+        cp.reg(Space::Uc, 0x24A),
         f(0x28BE8),
         f(0x28BF0)
     );
