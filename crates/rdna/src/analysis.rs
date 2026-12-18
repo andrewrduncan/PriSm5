@@ -522,6 +522,9 @@ pub struct Plan {
     /// By image instruction: the table load its T# came from, where the table is listed under
     /// another load of the same list of textures (`Resource::table`). Each has its own index.
     pub inst_tables: HashMap<u32, u32>,
+    /// By image instruction: the loads its T# may come from, by the path taken. They all note
+    /// their index for it, and its own address stands for them in `inst_tables`.
+    pub joined_loads: HashMap<u32, Vec<u32>>,
     /// Of those s_buffer_loads, the ones at a known value plus a multiple of a number
     /// (`State::sums`).
     pub table_sums: HashMap<u32, (Prov, u32)>,
@@ -642,8 +645,9 @@ struct State {
     /// SGPRs not otherwise known that hold a known value plus a multiple of a number: a list's
     /// start in a pool plus an index times its entries' size.
     sums: Vec<(u16, Prov, u32)>,
-    /// By first SGPR: the s_buffer_load of eight dwords that last filled them.
-    loaded: Vec<(u16, u32)>,
+    /// By first SGPR: the s_buffer_load of eight dwords that last filled them, or after a join
+    /// those of its paths, in rising order.
+    loaded: Vec<(u16, Vec<u32>)>,
     /// The thorough run (`analyze_opts`): values that differ where the two sides of a branch
     /// join become a select (`Joins`), masked pointers are followed, and values the lanes share
     /// through VGPRs.
@@ -710,7 +714,16 @@ impl State {
         self.sums.retain(|v| o.sums.contains(v));
         changed |= self.sums.len() != sums;
         let loaded = self.loaded.len();
-        self.loaded.retain(|v| o.loaded.contains(v));
+        self.loaded.retain_mut(|v| match o.loaded.iter().find(|x| x.0 == v.0) {
+            Some(x) => {
+                let n = v.1.len();
+                v.1.extend(x.1.iter().filter(|pc| !v.1.contains(pc)).copied().collect::<Vec<_>>());
+                v.1.sort_unstable();
+                changed |= v.1.len() != n;
+                true
+            }
+            None => false,
+        });
         changed |= self.loaded.len() != loaded;
         let same = self.same.len();
         self.same.retain(|v| o.same.contains(v));
@@ -966,9 +979,10 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     // (And for one that writes a buffer whose V# it picks from a table: `Resource::picked`.)
     let written = |p: &Plan| p.resources.iter().filter(|r| r.runtime && r.written).count();
     let mut follow = false;
-    if tables(&plan) > 0 || written(&plan) > 0 {
+    // (Or with a descriptor still not resolved: a T# that both sides of a branch load from a list.)
+    if tables(&plan) > 0 || written(&plan) > 0 || !plan.errors.is_empty() {
         let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true);
-        if (tables(&p) < tables(&plan) || written(&p) < written(&plan)) && tables(&p) <= tables(&plan) && unresolved(&p) <= unresolved(&plan) {
+        if (tables(&p) < tables(&plan) || written(&p) < written(&plan) || p.errors.len() < plan.errors.len()) && tables(&p) <= tables(&plan) && unresolved(&p) <= unresolved(&plan) {
             (plan, thorough, follow) = (p, true, true);
         }
     }
@@ -2102,7 +2116,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                     st.set(d + k as u16, followed.as_ref().map_or(Prov::Table(ins.pc, k as u8), |w| w[k as usize].clone()));
                 }
                 if n == 8 && followed.is_some() {
-                    st.loaded.push((d, ins.pc));
+                    st.loaded.push((d, vec![ins.pc]));
                 }
             } else {
                 for k in 0..n {
@@ -2138,8 +2152,15 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         plan.table_picks.insert(pc, (**l).clone());
                         // (Loads of the same list share a table, not their index into it: a
                         // terrain's layers, one after another.)
-                        if let Some(&(_, own)) = st.loaded.iter().find(|x| x.0 == base).filter(|x| x.1 != pc) {
-                            plan.inst_tables.insert(ins.pc, own);
+                        match st.loaded.iter().find(|x| x.0 == base).map(|x| &x.1[..]) {
+                            Some(&[own]) if own != pc => {
+                                plan.inst_tables.insert(ins.pc, own);
+                            }
+                            Some(all) if all.len() > 1 => {
+                                plan.inst_tables.insert(ins.pc, ins.pc);
+                                plan.joined_loads.insert(ins.pc, all.to_vec());
+                            }
+                            _ => {}
                         }
                         dwords = (0..8).map(|k| Prov::Table(pc, k)).collect();
                     }
@@ -2459,6 +2480,23 @@ mod tests {
         let images: Vec<u32> = code.iter().filter(|i| i.enc == Enc::Mimg).map(|i| i.pc).collect();
         assert_eq!(plan.resources.iter().find_map(|r| r.table), Some(loads[0]));
         assert_eq!((plan.inst_tables.get(&images[0]), plan.inst_tables.get(&images[1])), (None, Some(&loads[1])));
+    }
+
+    /// The T# of one list loaded on both sides of a branch, each at an index of its own: the image
+    /// instruction after the join takes the index of the load that ran.
+    #[test]
+    fn a_join_of_two_loads_keeps_both_indices() {
+        // s_cbranch_scc0 B; A: (as `loads_of_one_list_keep_their_indices`, the record of v14); s_branch J; B: (that of
+        // v15, into the same registers); J: image_load v30, [v38], s[20:27]; s_endpgm
+        let side = |v: u32| [0xe030_2008, 0x8000_0800 | v, 0x7e18_0508, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000];
+        let words = [&[0xbf84_0007][..], &side(14), &[0xbf82_0006], &side(15), &[0xf000_0708, 0x0005_1e26, 0xbf81_0000]].concat();
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let loads: Vec<u32> = code.iter().filter(|i| i.base_name() == Some("s_buffer_load_dwordx8")).map(|i| i.pc).collect();
+        let image = code.iter().find(|i| i.enc == Enc::Mimg).unwrap().pc;
+        assert_eq!((plan.table_picks.len(), loads.len()), (1, 2));
+        assert_eq!((plan.joined_loads.get(&image), plan.inst_tables.get(&image)), (Some(&loads), Some(&image)));
     }
 
     /// Lights name their projected texture in their record, cubes for point lights and 2D ones for
