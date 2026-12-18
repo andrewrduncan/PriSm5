@@ -991,6 +991,37 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Resource `i`'s descriptor words, one by one through `rd` (when not read as one block): the
+/// full path's rules, shared with the lean path's for words it has no rule of its own for
+/// (`shaders_lean`, `DS_LEAN_EXPR`). Err: the word that could not be resolved.
+pub(super) fn resource_words<'a>(rd: &mut Reader<'a>, plan: &'a rdna::analysis::Plan, i: usize, user: &[u32], w: &mut [u32; 8]) -> Result<(), usize> {
+    let res = &plan.resources[i];
+    let n = res.dwords.len().min(8);
+    // (A T# picked from an array by the draw's constants: its offset worked out once.)
+    let picked = res.kind == ResKind::Image && matches!(res.dwords[0], Prov::Expr(_));
+    if picked && rd.picked(&res.dwords, user, &mut w[..n]) {
+        return Ok(());
+    }
+    for (k, p) in res.dwords.iter().enumerate() {
+        match rd.eval(p, user) {
+            Some(v) => w[k] = v,
+            // A buffer the program only reaches through a branch, behind a pointer to
+            // nothing: this draw does not take the branch (on the console the read
+            // would fault), so a null descriptor serves.
+            None if plan.conditional.get(i).copied().unwrap_or(false) && matches!(res.kind, ResKind::Buffer | ResKind::Global | ResKind::Sampler) => {
+                *w = [0; 8];
+                break;
+            }
+            None if picked => {
+                *w = [0; 8];
+                break;
+            }
+            None => return Err(k),
+        }
+    }
+    Ok(())
+}
+
 /// `Reader` as the environment of draw-time expressions.
 struct ExprReader<'r, 'a, 'u> {
     rd: &'r mut Reader<'a>,
@@ -5845,25 +5876,11 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         // A descriptor in consecutive words: one block read.
         let n = res.dwords.len().min(8);
         let block = plan.blocks.get(i).copied().unwrap_or(false) && src.is_some_and(|b| rd.read_into(b, &mut w[..n]));
-        // (A T# picked from an array by the draw's constants: its offset worked out once.)
+        // (A T# picked from an array by the draw's constants, `resource_words`.)
         let picked = res.kind == ResKind::Image && matches!(res.dwords[0], Prov::Expr(_));
-        if !block && !(picked && rd.picked(&res.dwords, user, &mut w[..n])) {
-            for (k, p) in res.dwords.iter().enumerate() {
-                match rd.eval(p, user) {
-                    Some(v) => w[k] = v,
-                    // A buffer the program only reaches through a branch, behind a pointer to
-                    // nothing: this draw does not take the branch (on the console the read
-                    // would fault), so a null descriptor serves.
-                    None if plan.conditional.get(i).copied().unwrap_or(false) && matches!(res.kind, ResKind::Buffer | ResKind::Global | ResKind::Sampler) => {
-                        w = [0; 8];
-                        break;
-                    }
-                    None if picked => {
-                        w = [0; 8];
-                        break;
-                    }
-                    None => return Err(format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({p:?})", spec.stage)),
-                }
+        if !block {
+            if let Err(k) = resource_words(&mut rd, &plan, i, user, &mut w) {
+                return Err(format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({:?})", spec.stage, res.dwords[k]));
             }
         }
         match res.kind {
