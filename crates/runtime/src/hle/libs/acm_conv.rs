@@ -18,8 +18,8 @@
 //! Other titles use other sizes: GTA VI's blocks are 256 samples (512-point spectra), its set has
 //! no partition gains (a null pointer: all 1). The sizes above are for blocks of 1024. Only those
 //! have the 4 samples before an output and the marker (`lead`): for other sizes exactly `block`
-//! samples are written and nothing else of the title's memory is touched. GTA crashed on a heap
-//! header 16 bytes long right after a block of two outputs' size (rig run 20261218-181623).
+//! samples are written and nothing else of the title's memory is touched. A heap header
+//! follows GTA's outputs directly (rig run 20261218-184324): 4 samples more overwrote it.
 //!
 //! Layouts (offsets in bytes):
 //! - convolver: u32 block, u32 partitions (its capacity: 248 where seen,
@@ -118,7 +118,8 @@ fn half(h: u16) -> f32 {
 
 /// Ranges found readable (bytes by address). Each check takes the guest memory map's lock, and a
 /// job makes about 15 of them on the title's audio thread, over the same few addresses each time.
-/// Forgotten every 4096 jobs.
+/// Kept until there are 4096 of them: the first check of an address waited milliseconds for that
+/// lock in GTA VI, and the title's heaps stay mapped.
 static CHECKED: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 
 fn readable(a: u64, n: u64) -> bool {
@@ -130,7 +131,12 @@ fn readable(a: u64, n: u64) -> bool {
     }
     let ok = crate::platform::loader_hooks::guest_readable(a, n);
     if ok {
-        CHECKED.lock().get_or_insert_with(HashMap::new).insert(a, n);
+        let mut g = CHECKED.lock();
+        let seen = g.get_or_insert_with(HashMap::new);
+        if seen.len() >= 4096 {
+            seen.clear();
+        }
+        seen.insert(a, n);
     }
     ok
 }
@@ -240,9 +246,6 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
     let mut st = {
         let mut g = STATES.lock();
         let states = g.get_or_insert_with(HashMap::new);
-        if job % 4096 == 0 {
-            CHECKED.lock().take();
-        }
         if job % 1024 == 0 {
             states.retain(|_, s| s.used + 8192 > job);
         }
