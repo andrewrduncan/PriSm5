@@ -71,7 +71,7 @@ struct Res {
     /// conversion (the translation's run-time format then).
     runtime: Option<bool>,
     /// Some word has no rule here (a draw-time expression, a record's word, a table entry): the
-    /// words are resolved by the full path's rules (`shaders::resource_words`, `DS_LEAN_EXPR=1`).
+    /// words are resolved by the full path's rules (`shaders::resource_words`, `DS_LEAN_EXPR`).
     delegate: bool,
 }
 
@@ -125,33 +125,45 @@ pub(super) struct LeanPlan {
     plan: Arc<Plan>,
 }
 
-/// `DS_LEAN_EXPR=1`: a resource with words of draw-time expressions, records or table entries
-/// takes the lean path, those words resolved by the full path's rules (`shaders::resource_words`).
-/// Off: the whole preparation takes the full path. STAR WARS Galactic Racer: ~1M preparations a
-/// run (about a quarter of them) fell back so.
+// The lean path's coverage switches. DS_LEAN_EXPR, DS_LEAN_PAIR and DS_LEAN_RUNTIME were added
+// switched off (rec-speed, 2026-12-18) and are on by default since, at Andrew's decision after
+// alternating on/off runs on the evo with all three together: Wolverine +10.5% (8.52 vs 7.71 fps
+// over 4 pairs, ~10-20 ms less graphics-thread CPU a frame), Demon's Souls and STAR WARS Galactic
+// Racer unchanged; DS_LEAN_CHECK found no difference left after a second read in any of them.
+// Each can still be turned off with `=0`; the preparations it covered then take the full path.
+
+/// `DS_LEAN_EXPR` (on by default; `=0` off): a resource whose descriptor words come from
+/// draw-time expressions, records or table entries still takes the lean (fast) path; just those
+/// words are worked out by the full path's rules (`shaders::resource_words`). Off: the whole
+/// preparation takes the full path. STAR WARS Galactic Racer: ~1M preparations a run (about a
+/// quarter) fell back so.
+fn lean_expr() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() != Some("0"))
+}
+
+/// `DS_LEAN_PAIR` (on by default; `=0` off): a pointer the program builds from two user-data
+/// words (low and high halves, `Ptr::Pair`) can start the lean path's pointer chains and loads.
+/// Off: such plans take the full path ("scalar loads", "pointer chain"; Wolverine 553k a run).
+fn lean_pair() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() != Some("0"))
+}
+
+/// `DS_LEAN_RUNTIME` (on by default; `=0` off): read-only buffers whose descriptor the program
+/// holds in its registers at run time take the lean path. Off: their plans take the full path
+/// (Wolverine: 90% of the preparations it left to the full path, 2.3 us there vs 0.9 lean).
+fn lean_runtime() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() != Some("0"))
+}
+
 /// `DS_LEAN_TABLE=1` (off by default): plans with image tables take the lean path, their entries
 /// resolved by the full path's rules (`shaders::image_table`). Wolverine: 264k of 333k preparations
 /// left to the full path a run were for image tables (rec-speed).
 fn lean_table() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_LEAN_TABLE").ok().as_deref() == Some("1"))
-}
-
-fn lean_expr() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() == Some("1"))
-}
-
-/// `DS_LEAN_PAIR=1`: pointers made of two user-data words (`Ptr::Pair`) are roots of the lean
-/// path's chains and loads; off: their plans take the full path ("scalar loads", "pointer chain").
-fn lean_pair() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() == Some("1"))
-}
-
-fn lean_runtime() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() == Some("1"))
 }
 
 /// Lean preparations that fell back as unreadable or unevaluable, by where: [a resource's
@@ -197,7 +209,7 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
     match p {
         Ptr::User(k) => Some(Root::User(*k)),
         Ptr::Pc(o) => Some(Root::Pc(*o)),
-        // (`DS_LEAN_PAIR=1`: the low and high halves from two user-data words, as `Reader::ptr`.)
+        // (`DS_LEAN_PAIR`: the low and high halves from two user-data words, as `Reader::ptr`.)
         Ptr::Pair(lo, hi, clear) if lean_pair() => Some(Root::Pair(*lo, *hi, *clear)),
         Ptr::Pair(..) => None,
         Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
@@ -248,7 +260,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let mut ok = plan.errors.is_empty();
     let mut why: u8 = if ok { 0 } else { 1 };
     for (i, r) in plan.resources.iter().enumerate() {
-        // (`DS_LEAN_RUNTIME=1`: read-only runtime buffers take the lean path.
+        // (`DS_LEAN_RUNTIME`, on by default: read-only runtime buffers take the lean path.
         // Wolverine: 90% of the preparations left to the full path, 2.3 us there vs 0.9 here.)
         let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
         if (r.kind == ResKind::ImageTable && !lean_table()) || (r.runtime && !runtime_ok) || r.open {
