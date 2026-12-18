@@ -6482,6 +6482,7 @@ impl Images {
             usage: hal::ImageUsage::SAMPLED | hal::ImageUsage::TRANSFER_DST | hal::ImageUsage::TRANSFER_SRC,
             cube: false,
             mutable_format: true,
+            block_views: false,
         };
         let t0 = std::time::Instant::now();
         let Some((image, mem, at, whole)) = hal::metal::backend::create_image_without_top(&d, drop)? else { return Ok(None) };

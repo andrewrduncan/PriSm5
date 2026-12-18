@@ -5823,7 +5823,17 @@ fn wait_lazy() -> bool {
 /// VK_AMD_buffer_marker where the driver has it.
 fn eop_marker() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_EOP_MARKER").ok().as_deref() == Some("1") && super::vk::ctx().marker.is_some())
+    // (Metal has no buffer marker: Vulkan only.)
+    *ON.get_or_init(|| cfg!(gpu_vulkan) && std::env::var("DS_EOP_MARKER").ok().as_deref() == Some("1") && eop_marker_device())
+}
+
+#[cfg(gpu_vulkan)]
+fn eop_marker_device() -> bool {
+    super::vk::ctx().marker.is_some()
+}
+#[cfg(not(gpu_vulkan))]
+fn eop_marker_device() -> bool {
+    false
 }
 
 /// `DS_SKIP_FREE=1`: the title's barrier before a dispatch that touches nothing the work since the
@@ -21406,7 +21416,10 @@ impl Exec {
             if eop_marker() && !after_scatter && !self.since_draws && (1..=2).contains(&data.len()) && from.is_none() && !super::zk::clears(a, bytes) {
                 for (b, at) in [Some((buffer, a - start)), fe2_mirror].into_iter().flatten() {
                     for (k, &v) in data.iter().enumerate().rev() {
+                        #[cfg(gpu_vulkan)]
                         super::vk::defer::write_marker(cmd, b, at + 4 * k as u64, v);
+                        #[cfg(not(gpu_vulkan))]
+                        let _ = (cmd, b, at, k, v);
                     }
                 }
                 EOP_LIGHT[1].fetch_add(1, Ordering::Relaxed);
