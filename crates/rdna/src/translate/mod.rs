@@ -8405,6 +8405,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// Stores to cubes and cube arrays take three coordinates (x, y, face) by 2D, cube and
+    /// 2D-array instructions alike; 2D ones write the first face.
+    #[test]
+    fn cube_stores_take_a_face() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let store = MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_store")).unwrap().0 as u32;
+        for dim in [1, 3, 5] {
+            for res in [ImageDim::Cube, ImageDim::CubeArray] {
+                let words = [(0x3C << 26) | (store << 18) | (0xF << 8) | (dim << 3), 4 << 8, 0xBF81_0000];
+                let code = crate::decode_program(&words).unwrap();
+                let plan = crate::analysis::analyze(&code, 8, 0);
+                let mut spec = cs_spec([64, 1, 1]);
+                spec.user_sgprs = 8;
+                spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: res, class: NumClass::Float, depth: false, order: 0 }).collect();
+                let out = translate(&code, &plan, &spec).unwrap();
+                assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+                let m = rspirv::dr::load_words(&out.spirv).unwrap();
+                let insts: Vec<_> = m.types_global_values.iter().chain(m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter()))).collect();
+                let def = |id| *insts.iter().find(|i| i.result_id == Some(id)).unwrap();
+                let write = insts.iter().find(|i| i.class.opcode == Op::ImageWrite).unwrap();
+                let coord = def(write.operands[1].unwrap_id_ref());
+                assert_eq!(coord.operands.len(), 3, "DIM {dim} on {res:?}");
+                let face = def(coord.operands[2].unwrap_id_ref());
+                if dim == 1 {
+                    assert_eq!((face.class.opcode, face.operands[0].unwrap_literal_bit32()), (Op::Constant, 0));
+                } else {
+                    assert_ne!(face.class.opcode, Op::Constant);
+                }
+                spirv_val(&out.spirv).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn cube_fetch_alias_does_not_change_following_cube_sample() {
         use crate::tables::*;

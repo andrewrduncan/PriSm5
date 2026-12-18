@@ -129,7 +129,22 @@ pub(super) fn int_coord(tr: &mut T, idim: ImageDim, rdim: ImageDim, cs: Vec<Word
             xy.push(tr.i(0));
         }
     }
-    if is_array(rdim) {
+    if matches!(rdim, ImageDim::Cube | ImageDim::CubeArray) {
+        // A cube written (or read as storage) takes (x, y, face) whatever addresses it, a cube
+        // array's face counting through its cubes: the instruction's face or layer, else the
+        // first. (GTA VI stores with 2D coordinates to a cube: with two of them the module was
+        // invalid and RADV's compiler crashed.)
+        let face = if idim == ImageDim::Cube { xy.get(2).copied() } else { layer };
+        xy.truncate(2);
+        while xy.len() < 2 {
+            xy.push(tr.i(0));
+        }
+        let face = match face {
+            Some(l) => l,
+            None => tr.i(0),
+        };
+        xy.push(face);
+    } else if is_array(rdim) {
         let l = match layer {
             Some(l) => l,
             None => tr.i(0),
