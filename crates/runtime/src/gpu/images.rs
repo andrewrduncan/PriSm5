@@ -895,6 +895,28 @@ pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(h
     }
 }
 
+thread_local! {
+    /// The views `Images::dummy_view` gave this thread, by dimension (made once, never dropped).
+    static DUMMY_VIEWS: std::cell::RefCell<[Option<hal::ImageView>; 5]> = const { std::cell::RefCell::new([None; 5]) };
+}
+
+/// The dimension of the view bound for an image without a texture, whose program declares `dim`.
+fn dummy_dim(dim: rdna::translate::ImageDim) -> hal::ViewDim {
+    use rdna::translate::ImageDim as D;
+    match dim {
+        D::D1 | D::D2 | D::D2Msaa => hal::ViewDim::D2,
+        D::D1Array | D::D2Array | D::D2MsaaArray => hal::ViewDim::D2Array,
+        D::Cube => hal::ViewDim::Cube,
+        D::CubeArray => hal::ViewDim::CubeArray,
+        D::D3 | D::D3OrD2 => hal::ViewDim::D3,
+    }
+}
+
+/// `Images::dummy_view` from this thread's memo.
+pub fn dummy_hit(dim: rdna::translate::ImageDim) -> Option<hal::ImageView> {
+    DUMMY_VIEWS.with(|c| c.borrow()[dummy_dim(dim) as usize])
+}
+
 /// `DS_TSHARP_DIFF=1` (diagnosis): a T# this thread's view memo did not
 /// hold is compared with the last one it saw at the same base address; the
 /// dwords that differ are counted (`tsharp_diff_line`) and the first 24
@@ -8027,15 +8049,11 @@ impl Images {
 
     /// A 1x1 zero image view of a dimension (unused image table entries).
     pub fn dummy_view(&mut self, dim: rdna::translate::ImageDim) -> Result<hal::ImageView, String> {
-        use rdna::translate::ImageDim as D;
-        let (vt, layers, ty3d) = match dim {
-            D::D1 | D::D2 | D::D2Msaa => (hal::ViewDim::D2, 1, false),
-            D::D1Array | D::D2Array | D::D2MsaaArray => (hal::ViewDim::D2Array, 1, false),
-            D::Cube => (hal::ViewDim::Cube, 6, false),
-            D::CubeArray => (hal::ViewDim::CubeArray, 6, false),
-            D::D3 | D::D3OrD2 => (hal::ViewDim::D3, 1, true),
-        };
+        let vt = dummy_dim(dim);
+        let layers = if matches!(vt, hal::ViewDim::Cube | hal::ViewDim::CubeArray) { 6 } else { 1 };
+        let ty3d = vt == hal::ViewDim::D3;
         if let Some(&v) = self.dummies.get(&vt) {
+            DUMMY_VIEWS.with(|c| c.borrow_mut()[vt as usize] = Some(v));
             return Ok(v);
         }
         let key = ImageKey { base: 0, format: hal::Format::R8G8B8A8_UNORM, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };

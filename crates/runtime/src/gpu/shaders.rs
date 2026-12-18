@@ -4941,6 +4941,19 @@ fn table_keyed(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> (O
     k
 }
 
+/// `table_dim`, found once per plan and resource on a thread: it looks through the whole program.
+fn table_dim_kept(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
+    thread_local! {
+        static DIMS: std::cell::RefCell<HashMap<(u64, usize), ImageDim, std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
+    }
+    if let Some(d) = DIMS.with(|m| m.borrow().get(&(plan_key, r)).copied()) {
+        return d;
+    }
+    let d = table_dim(insts, plan, r);
+    DIMS.with(|m| m.borrow_mut().insert((plan_key, r), d));
+    d
+}
+
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
 /// table that has no T# to take it from.
 fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
@@ -6311,7 +6324,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
                 if !res.written && (null || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
-                    spec.resources.push(ResSpec::Image { dim: table_dim(&insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    spec.resources.push(ResSpec::Image { dim: table_dim_kept(plan_key, &insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
                 }
@@ -6325,7 +6338,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         crate::info!("shaders: {:?} shader {addr:#x} writes image resource {i} through a null T# (type {}): bound as a null storage view, its stores dropped", spec.stage, t.ty);
                     }
                     t = Tsharp::decode(&[0; 8]);
-                    spec.resources.push(ResSpec::Image { dim: table_dim(&insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                    spec.resources.push(ResSpec::Image { dim: table_dim_kept(plan_key, &insts, &plan, i), class: rdna::translate::NumClass::Float, depth: true, order: 0 });
                     resources.push(Resolved::Image(t));
                     continue;
                 }
@@ -6471,7 +6484,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     (None, Some((dim, format))) => (dim, num_class(format)),
                     // Nothing but null T#s, which read 0 (records without a texture, such as
                     // lights that project none): the dimension is the instructions'.
-                    (None, None) if null || mixed || picked.is_some() => (table_dim(&insts, &plan, i), rdna::translate::NumClass::Float),
+                    (None, None) if null || mixed || picked.is_some() => (table_dim_kept(plan_key, &insts, &plan, i), rdna::translate::NumClass::Float),
                     (_, None) => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
                 };
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });

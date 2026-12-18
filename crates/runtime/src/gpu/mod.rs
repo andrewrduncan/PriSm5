@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 206] = [
+    static ALL: [Tunable; 207] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -253,6 +253,7 @@ pub mod tune {
         Tunable { name: "shared_picks", env: "DS_SHARED_PICKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "forward_cp_copies", env: "DS_FORWARD_CP_COPIES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "picks_span", env: "DS_PICKS_SPAN", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "table_views", env: "DS_TABLE_VIEWS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1211,6 +1212,13 @@ pub mod tune {
     #[inline]
     pub fn picks_span() -> bool {
         get(205) != 0
+    }
+
+    /// Stages with tables of textures or null ones bind them from their thread's memos like
+    /// other images (`exec::table_hits`); 0: under the image cache's lock (for A/B).
+    #[inline]
+    pub fn table_views() -> bool {
+        get(206) != 0
     }
 
     /// Pipelines made ahead from learned specs (`gpu::precompile`): 1 learns
