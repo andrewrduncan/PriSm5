@@ -43,7 +43,7 @@ pub fn guest_readable(a: u64, len: u64) -> bool {
     true
 }
 pub fn acm_reverb() -> bool {
-    std::env::var("DS_ACM_REVERB").ok().as_deref() != Some("0")
+    crate::gpu::tune::acm_reverb()
 }
 
 pub fn desktop_size() -> (i32, i32) {
