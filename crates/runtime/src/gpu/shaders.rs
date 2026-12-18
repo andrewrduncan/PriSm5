@@ -5010,6 +5010,41 @@ fn table_dim_kept(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) ->
     d
 }
 
+/// `DS_ODD_NULL=1` (GTA VI): descriptors that cannot be what the program means do not make
+/// variants of it. Its material programs load every descriptor a material may have, at places that
+/// hold other data for most materials, and use those the material has. Each random format and type
+/// was a variant of its own: 322 programs of up to 14,000 instructions learned 2,050 new variants in
+/// one run, at 1 to 7 s each, and draws and dispatches waited for them. With it a sampled texture of
+/// a shape its instructions cannot address, of no format, or of integers where they only sample, is
+/// bound as none (`no_texture_of`, `table_keyed`), and
+/// compute programs of `MANY_RESOURCES` decode their buffers' formats as they run.
+fn odd_null() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_ODD_NULL").is_ok_and(|v| v == "1"))
+}
+const MANY_RESOURCES: usize = 32;
+/// Textures bound as none by `odd_null`.
+pub static ODD_NULLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether instructions that address `inst` cannot mean a texture of dimension `t`. (2D and its
+/// arrays, cubes and their arrays, and 2D for 3D are combinations titles use. `table_dim` gives
+/// 2D for multisampled instructions too.)
+fn no_texture_of(inst: ImageDim, t: ImageDim) -> bool {
+    use ImageDim::*;
+    match inst {
+        D2 | D2Array | Cube | CubeArray => matches!(t, D1 | D1Array | D3),
+        D3 | D3OrD2 => matches!(t, D1 | D1Array | D2Msaa | D2MsaaArray),
+        _ => false,
+    }
+}
+
+#[test]
+fn shapes_no_instruction_means() {
+    use ImageDim::*;
+    assert!(no_texture_of(D2, D1Array) && no_texture_of(D2Array, D3) && no_texture_of(D3, D2MsaaArray));
+    assert!(!no_texture_of(D2, D2Array) && !no_texture_of(D3, D2) && !no_texture_of(Cube, D2Array) && !no_texture_of(D1, D1) && !no_texture_of(D2, D2Msaa));
+}
+
 /// The dimension the image instructions of resource `r` address (their DIM field), for an image
 /// table that has no T# to take it from.
 fn table_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
@@ -6298,6 +6333,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let mut learned: Vec<(usize, Vec<u32>, u32)> = Vec::new();
     let mut bound_whole: Vec<usize> = Vec::new();
     spec.learn = false;
+    let many = plan.resources.len() >= MANY_RESOURCES && odd_null();
     for (i, res) in plan.resources.iter().enumerate() {
         let mut w = [0u32; 8];
         let src = match res.dwords.first() {
@@ -6356,6 +6392,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     if res.formatted { (translate::FORMAT_RT, 0) } else { (0, 0) }
                 } else if fmt_mask & (1 << i.min(63)) == 0 {
                     (0, 0)
+                } else if many && spec.stage == Stage::Compute && (v.format == 0 || v.format > 77 || translate::rt_format_entry(v.format as u16) != 0) {
+                    // (Format 0 and those past 77, images' alone, have no entry in the decoder's
+                    // table: they read 0.)
+                    (translate::FORMAT_RT, 0)
                 } else if spec.stage == Stage::Compute && translate::rt_format_entry(v.format as u16) != 0 {
                     if fmt_census_on() {
                         fmt_census_note(code_hash, addr, i, v.format as u16, v.dst_sel as u16);
@@ -6410,6 +6450,25 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     continue;
                 }
                 let dim = ImageDim::from_type(t.ty, t.depth).ok_or_else(|| format!("{:?} shader {addr:#x}: image resource {i} has type {}", spec.stage, t.ty))?;
+                // (Every image, where `d2_resources` knows the first 64.)
+                let mut by_inst = None;
+                if !res.written && odd_null() {
+                    let inst = table_dim_kept(plan_key, &insts, &plan, i);
+                    let (keyed, sampled) = table_keyed(plan_key, &insts, &plan, i);
+                    let shape = match keyed {
+                        Some(_) => matches!(dim, ImageDim::D2 | ImageDim::D2Array),
+                        None => !no_texture_of(inst, dim),
+                    };
+                    let class = !sampled || num_class(t.format) == rdna::translate::NumClass::Float;
+                    if !shape || !class || super::images::vk_format(t.format).is_none() {
+                        ODD_NULLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        spec.resources.push(ResSpec::Image { dim: inst, class: rdna::translate::NumClass::Float, depth: true, order: 0 });
+                        resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+                        continue;
+                    }
+                    by_inst = keyed;
+                }
+                let dim = by_inst.unwrap_or(dim);
                 // (Compute: addressed as 3D by its instructions, sampled, a
                 // 2D or 3D texture: one translation for both, FINDINGS.md
                 // 2026-11-02 evening.)
@@ -6571,7 +6630,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let dim = ImageDim::from_type(t.ty, t.depth);
                     let fits = match keyed {
                         Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
-                        None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)),
+                        None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(table_dim_kept(plan_key, &insts, &plan, i), d))),
                     };
                     let class_fits = match (want_class, first) {
                         (Some(c), _) => num_class(t.format) == c,

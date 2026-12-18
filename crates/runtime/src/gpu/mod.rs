@@ -4039,6 +4039,10 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&exec::status());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());
+    let odd = shaders::ODD_NULLS.load(std::sync::atomic::Ordering::Relaxed);
+    if odd != 0 {
+        s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
+    }
     s.push_str(&markers::line());
     s.push_str(&gpures::status());
     s.push_str(&profile_summary());
