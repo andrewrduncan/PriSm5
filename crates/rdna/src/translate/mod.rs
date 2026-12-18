@@ -4508,8 +4508,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             (ResKind::Image, Some(ResSpec::Image { dim, class, depth, .. })) => {
                 let (dim, class, depth) = (*dim, *class, *depth);
                 // (A float image with 32-bit atomics: its raw bits, `image_atomic_float_res`.)
-                let class = if class == NumClass::Float && r.written && i < 64 && atomic_float & (1 << i) != 0 { NumClass::Uint } else { class };
-                let wide = i < 64 && atomic64 & (1 << i) != 0 && class != NumClass::Float;
+                // (And one with 64-bit atomics: its texel's two dwords, `image_atomic64_res`. GTA VI's
+                // hair keeps the nearest strand's motion vectors by a 64-bit umax on a 32_32_FLOAT
+                // image.)
+                let class = if class == NumClass::Float && r.written && i < 64 && (atomic_float | atomic64) & (1 << i) != 0 { NumClass::Uint } else { class };
+                let wide = i < 64 && atomic64 & (1 << i) != 0;
                 let sampled_ty = match class {
                     _ if wide => {
                         tr.b.extension("SPV_EXT_shader_image_int64");
@@ -10014,6 +10017,9 @@ pub(crate) mod tests {
         assert_eq!(v1.get(), 0x1234_3C00);
     }
 
+    /// Held by the tests that set the process-wide `set_image_int64_atomics`.
+    static INT64_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// 64-bit image atomics (umax dmask 0x3, swap, cmpswap dmask 0xF; a visibility buffer's
     /// depth-and-id max) with `image_int64_atomics`: an R64ui image, 64-bit texel pointers and
     /// atomics, loads and stores of 64-bit texels, valid SPIR-V; without it, the 32-bit form as
@@ -10039,6 +10045,7 @@ pub(crate) mod tests {
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 8;
         spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false, order: 0 }).collect();
+        let _switch = INT64_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         set_image_int64_atomics(true);
         let o = translate(&code, &plan, &spec);
         let mask = image_atomic64_res(&code, &plan);
@@ -10057,6 +10064,39 @@ pub(crate) mod tests {
         assert!(caps.contains(&(rspirv::spirv::Capability::Int64ImageEXT as u32)));
         spirv_val(&o.spirv).unwrap();
         gaps_dump("image_atomics64.spv", &o);
+    }
+
+    /// A 64-bit umax on a float image (32_32_FLOAT: motion vectors kept by a depth in the high
+    /// dword): the same R64ui image and atomic as on an integer one, none left out.
+    #[test]
+    fn image_atomic64_on_a_float_image() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let umax = MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_atomic_umax")).unwrap().0 as u32;
+        let words = [(0x3C << 26) | (umax << 18) | (3 << 8) | (1 << 3), 4 << 8, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        assert!(is_image_atomic64(&code[0]));
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }).collect();
+        let _switch = INT64_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        set_image_int64_atomics(true);
+        let o = translate(&code, &plan, &spec);
+        set_image_int64_atomics(false);
+        let o = o.unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        let (mut r64, mut umaxes) = (false, 0);
+        let mut i = 5;
+        while i < o.spirv.len() {
+            let op = o.spirv[i] & 0xFFFF;
+            r64 |= op == Op::TypeImage as u32 && o.spirv[i + 8] == rspirv::spirv::ImageFormat::R64ui as u32;
+            umaxes += (op == Op::AtomicUMax as u32) as u32;
+            i += ((o.spirv[i] >> 16) as usize).max(1);
+        }
+        assert!(r64, "the image is not declared R64ui");
+        assert_eq!(umaxes, 1);
+        spirv_val(&o.spirv).unwrap();
     }
 
     /// D16 formatted buffer loads and stores (two 16-bit halves per VGPR; `_hi` the high half of
