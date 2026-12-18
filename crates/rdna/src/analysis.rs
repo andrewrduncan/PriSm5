@@ -421,6 +421,9 @@ pub struct Resource {
     pub extent: Option<u32>,
     /// Image tables: where the entries lie in the table and which one a load picks.
     pub layout: TableLayout,
+    /// Image tables: the DIM field of the instructions that read it. A table read as 2D and as
+    /// cubes is a resource for each: a binding holds images of one dimension. 0 for the others.
+    pub dim: u8,
     /// A buffer whose V# is only known when the program runs (one of an array of
     /// V#s, or of structures holding them, picked by a loop): `dwords` are zeros, and the
     /// shader takes the V# from the instruction's SGPRs and goes through the guest page table.
@@ -572,7 +575,7 @@ impl Plan {
         if matches!(r.kind, ResKind::Buffer | ResKind::Global) && r.dwords.iter().any(of_record) {
             r.dwords.fill(Prov::Unknown);
         }
-        if let Some(i) = self.resources.iter().position(|x| x.kind == r.kind && x.dwords == r.dwords && x.table == r.table && x.layout == r.layout) {
+        if let Some(i) = self.resources.iter().position(|x| x.kind == r.kind && x.dwords == r.dwords && x.table == r.table && x.layout == r.layout && x.dim == r.dim) {
             let x = &mut self.resources[i];
             x.written |= r.written;
             x.read |= r.read;
@@ -1843,7 +1846,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         // base is bound as a buffer and read at run time.
                         let dwords = vec![Prov::PtrLo(p.clone(), bias), Prov::PtrHi(p.clone(), bias)];
                         let extent = off.map(|o| o.saturating_add(4 * n));
-                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, layout: TableLayout::default(), runtime: false, open: false });
+                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, layout: TableLayout::default(), dim: 0, runtime: false, open: false });
                         plan.inst_res.insert(ins.pc, (r, None));
                         if n == 8 && off.is_none() {
                             // A T#-sized load at a run-time offset (the title's
@@ -1892,7 +1895,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 // a BVH node's address): no binding; the shader reads it from the SGPRs and
                 // the words through the guest page table (`translate::mem::gpu_sbuf`).
                 if !dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..)) || of_record(p)) {
-                    let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false });
+                    let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false });
                     plan.inst_res.insert(ins.pc, (r, None));
                 }
                 let followed = plan.buffer_words.get(&ins.pc).filter(|w| st.follow && !w.contains(&Prov::Unknown)).cloned();
@@ -1911,7 +1914,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let store = name.contains("_store") || name.contains("_atomic");
             let atomic = name.contains("_atomic");
             let formatted = name.contains("_format") || ins.enc == Enc::Mtbuf;
-            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false });
+            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         // Ray intersection: its descriptor (a BVH's address and size, often built from node
@@ -1945,8 +1948,8 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 _ => None,
             };
             let img = match table {
-                Some((pc, layout, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, layout, runtime: false, open: false }),
-                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false }),
+                Some((pc, layout, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, layout, dim: ins.mimg_dim() as u8, runtime: false, open: false }),
+                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false }),
             };
             let samp = if name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod" {
                 let sb = ins.mimg_ssamp();
@@ -1958,7 +1961,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         p => p,
                     })
                     .collect();
-                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false }))
+                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false }))
             } else {
                 None
             };
@@ -1998,7 +2001,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let dwords = vec![st.get(sa), st.get(sa + 1)];
             let store = name.starts_with("global_store") || name.starts_with("global_atomic");
             let atomic = name.starts_with("global_atomic");
-            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, layout: TableLayout::default(), runtime: false, open: false });
+            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime: false, open: false });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         _ => {}
@@ -2155,6 +2158,29 @@ mod tests {
         other.insert(2, 0x7e10_0280); // v_mov_b32 v8, 0
         let plan = analyze(&crate::decode_program(&other).unwrap(), 8, 0);
         assert!(plan.table_picks.is_empty());
+    }
+
+    /// Lights name their projected texture in their record, cubes for point lights and 2D ones for
+    /// spots, in one table: each dimension is a resource of its own, with the same entries picked.
+    #[test]
+    fn a_table_of_two_dimensions_is_two_resources() {
+        // `instance_records_pick_textures`, the load and the image_load twice: the second as a
+        // cube (DIM 3), the third as 2D again (DIM 1).
+        let load = [0xf42c_0502, 0x1800_0000];
+        let mut words = vec![0xe030_2008, 0x8000_080e, 0x7e18_0508, 0x900c_920c, 0x8f0c_850c];
+        for dim in [1u32, 3, 1] {
+            words.extend(load);
+            words.extend([0xf000_0700 | dim << 3, 0x0005_1e26]);
+        }
+        words.push(0xbf81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let tables: Vec<_> = plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable).collect();
+        assert_eq!(tables.iter().map(|(_, r)| r.dim).collect::<Vec<_>>(), [1, 3]);
+        assert!(tables.iter().all(|(i, _)| crate::translate::pick_info_offset(&plan, *i).is_some()));
+        let of: Vec<_> = code.iter().filter(|i| i.enc == Enc::Mimg).map(|i| plan.inst_res[&i.pc].0).collect();
+        assert_eq!(of, [tables[0].0, tables[1].0, tables[0].0]);
     }
 
     /// A loop over a list of texture indices in a constant buffer, packed four to a vector as a
