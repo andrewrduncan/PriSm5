@@ -2066,7 +2066,57 @@ fn repeat_stats_on() -> bool {
 /// A stage's preparation through the lean lane when it is on (`tune lean`, `lean::prepare`),
 /// else (or for what it leaves) through `prepare`; `DS_LEAN_CHECK=1` makes both and compares.
 #[allow(clippy::too_many_arguments)]
+/// Ceiling (`DS_PREP_REPEAT=1`, off by default: no measurable gain): a pixel stage preparation with the same program, user
+/// data and incoming spec as the thread's previous one, in the same frame and with the memory map
+/// and GPU image generations unchanged, is that one again (its reads still synchronized by the
+/// caller). Wolverine: 45% of pixel preparations repeat the previous one, and the census
+/// (`DS_PROFILE_REPEATS`) found every such repeat read the same bytes; one costs ~32 us
+/// (descriptor tables of ~1,750 words in ~570 ranges).
+fn prep_repeat_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PREP_REPEAT").ok().as_deref() == Some("1") && crate::hle::libs::savedata::title_id() == "PPSA03671")
+}
+
+thread_local! {
+    static PREP_LAST: std::cell::RefCell<Option<(u64, u64, Prepared)>> = const { std::cell::RefCell::new(None) };
+}
+static PREP_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64, tkey: u64) -> Result<Prepared, String> {
+    if spec.stage == Stage::Fragment && prep_repeat_on() {
+        use std::hash::{Hash, Hasher};
+        let mut h = super::fx::FxHasher::default();
+        h.write_u64(addr);
+        h.write_u64(code_hash);
+        h.write_u64(tkey);
+        for &w in &user[..(spec.user_sgprs as usize).min(user.len())] {
+            h.write_u32(w);
+        }
+        spec.hash(&mut h);
+        let key = h.finish();
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let (mg, ig) = (crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire), super::images::GPU_IMAGES_GEN.load(std::sync::atomic::Ordering::Acquire));
+        let hit = PREP_LAST.with(|c| match &*c.borrow() {
+            Some((k, f, p)) if *k == key && *f == frame && p.map_gen == mg && p.images_gen == ig => Some(p.clone()),
+            _ => None,
+        });
+        if let Some(p) = hit {
+            let n = PREP_REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() && n >= 1 << 16 {
+                crate::info!("gpu: {n} pixel stage preparations reused as repeats of the previous one (DS_PREP_REPEAT)");
+            }
+            return Ok(p);
+        }
+        let r = prepare_stage_inner(addr, insts, code_hash, user, spec, tmpl, tkey);
+        if let Ok(p) = &r {
+            PREP_LAST.with(|c| *c.borrow_mut() = Some((key, frame, p.clone())));
+        }
+        return r;
+    }
+    prepare_stage_inner(addr, insts, code_hash, user, spec, tmpl, tkey)
+}
+
+fn prepare_stage_inner(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64, tkey: u64) -> Result<Prepared, String> {
     if tkey == 0 || !super::tune::lean() || repeat_stats_on() {
         let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         let r = prepare(addr, insts, code_hash, user, spec, tmpl);
