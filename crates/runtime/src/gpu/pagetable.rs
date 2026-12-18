@@ -428,6 +428,24 @@ pub fn point_at_mirror(want: u32, ep: u32) {
     if !made() || va == 0 || va != MIRROR_AT.load(Ordering::Relaxed) || !mirror_entries() || !super::fe2::on() {
         return;
     }
+    // Ceiling trick `DS_MIRROR_ONCE=1` (off by default): one check a flip for the same wanted epoch.
+    // Wolverine runs ~4 ray tracing dispatches a frame on the graphics queue and ~15 on queue 0x20
+    // that read through the table; each check walked every mirrored chunk (0.6-2.3 ms of the
+    // recording thread each). What they read through the table is the ray tracing trees, which
+    // its GPU builds (in the mirror, flagged at the first check of the flip); CPU writes to them
+    // within a flip are not expected. Risk: a CPU write between two dispatches of one flip is read
+    // from the mirror's older copy until the next flip.
+    if mirror_once() {
+        let flip = super::FRAMES.load(Ordering::Relaxed);
+        let key = flip << 32 | want as u64;
+        if ONCE_KEY.swap(key, Ordering::AcqRel) == key {
+            let n = ONCE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            if n % 2000 == 0 {
+                crate::info!("gpu: {} mirror checks skipped as repeats within a flip (DS_MIRROR_ONCE; {} made)", n + 1, MIRROR_STATS[0].load(Ordering::Relaxed));
+            }
+            return;
+        }
+    }
     let t0 = std::time::Instant::now();
     let first_of = |at: u64| (at - PT_BASE) >> PT_PAGE_SHIFT;
     // (Chunks whose pages changed, with their bits: looked up without the locks, which the takes
@@ -451,6 +469,14 @@ pub fn point_at_mirror(want: u32, ep: u32) {
         MIRROR_STATS[k].fetch_add(v, Ordering::Relaxed);
     }
 }
+
+fn mirror_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MIRROR_ONCE").ok().as_deref() == Some("1"))
+}
+/// The last (flip, wanted epoch) checked; checks skipped by `DS_MIRROR_ONCE`.
+static ONCE_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
+pub static ONCE_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Queues the flags of the pages that changed: per chunk its first page, what its bits reflect, the
 /// bits.
