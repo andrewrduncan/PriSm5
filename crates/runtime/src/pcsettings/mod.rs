@@ -305,12 +305,13 @@ pub fn panel_offers(id: &str, options: usize, host: PanelHost) -> bool {
     }
 }
 
-/// How many of a setting's options (a prefix) the panel offers on `platform`: macOS's and
-/// Linux's window has windowed and borderless fullscreen, not Windows' exclusive mode
-/// (`platform::unix::window::set_window_mode`).
+/// How many of a setting's options (a prefix) the panel offers on `platform`: Linux's window
+/// has windowed and borderless fullscreen, not Windows' exclusive mode; macOS has all three
+/// (borderless: fullscreen in its own Space; Fullscreen: the display taken directly, no Space:
+/// `platform::unix::window::set_window_mode`).
 pub fn panel_option_count(id: &str, options: usize, platform: Platform) -> usize {
     match (id, platform) {
-        ("WindowMode", Platform::MacOS | Platform::Linux) => options.min(2),
+        ("WindowMode", Platform::Linux) => options.min(2),
         _ => options,
     }
 }
@@ -501,8 +502,21 @@ pub fn apply() {
     // `DS_FULLSCREEN` (0, 1 or 2; test runs) holds over the setting for the whole run, not only
     // at the window's opening: until 2026-12-01 the first application here turned a test's
     // window (`DS_FULLSCREEN=0`) into the dev settings' exclusive fullscreen on the user's screen.
+    // `PRISM5_START_FULLSCREEN` (PriSm5 OS's Start games fullscreen) only chooses the mode the
+    // game opens in: a fullscreen one (the player's own fullscreen kind, else borderless) or the
+    // window. It becomes the setting, so the panel shows it and the player changes it as ever.
+    // (Until 2026-12-18 PriSm5 OS gave DS_FULLSCREEN, which held, and Window Mode did nothing.)
     static WINDOW_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     let forced = std::env::var("DS_FULLSCREEN").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    if forced.is_none() && WINDOW_MODE.load(std::sync::atomic::Ordering::Relaxed) == u32::MAX {
+        if let Some(start) = std::env::var("PRISM5_START_FULLSCREEN").ok().map(|v| v.trim() == "1") {
+            let own = get("WindowMode").unwrap_or(0);
+            let m = start_mode(start, own);
+            if m != own {
+                let _ = store::set_by_name("Setting_PC_WindowMode", &m.to_string());
+            }
+        }
+    }
     if let Some(m) = forced.or_else(|| get("WindowMode")) {
         if WINDOW_MODE.swap(m, std::sync::atomic::Ordering::Relaxed) != m {
             crate::gpu::window::set_window_mode(m.min(2));
@@ -630,6 +644,16 @@ pub fn region_param(own: i32) -> i32 {
     }
 }
 
+/// The mode a game opens in when PriSm5 OS says fullscreen or not (`start`): the player's
+/// own fullscreen kind (borderless or exclusive), else borderless; or the window.
+fn start_mode(start: bool, own: u32) -> u32 {
+    match (start, own) {
+        (false, _) => 0,
+        (true, 1 | 2) => own,
+        (true, _) => 1,
+    }
+}
+
 /// The PC tab's Window Mode (0 windowed, 1 borderless, 2 exclusive fullscreen).
 pub fn window_mode() -> Option<u32> {
     store::value("Setting_PC_WindowMode")
@@ -688,6 +712,15 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
 
 #[cfg(test)]
 mod frame_generation_tests {
+    /// PriSm5 OS's Start games fullscreen keeps the player's fullscreen kind; off, the window.
+    #[test]
+    fn start_mode_keeps_the_players_fullscreen_kind() {
+        assert_eq!(super::start_mode(true, 0), 1);
+        assert_eq!(super::start_mode(true, 1), 1);
+        assert_eq!(super::start_mode(true, 2), 2);
+        assert_eq!(super::start_mode(false, 2), 0);
+    }
+
     /// Linux keeps its FSR3 row whatever the Streamline side says (`gpu::framegen`; the 0.1.10
     /// merge's filter hid it, and the bench replays ran without frame generation).
     #[test]

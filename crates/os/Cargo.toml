@@ -1,0 +1,39 @@
+[package]
+name = "os"
+version.workspace = true
+description = "PriSm5 OS: a console-style home screen for PriSm5 (egui): your games folder shown as tiles with each game's own art, played with a controller (docs/prism5-os.md)"
+edition.workspace = true
+license.workspace = true
+# (eframe 0.38 and rfd 0.18 need a newer Rust than the workspace's floor, as for the setup app.)
+rust-version = "1.92"
+
+[[bin]]
+name = "prism5-os"
+path = "src/main.rs"
+
+[dependencies]
+dsconfig = { path = "../dsconfig" }
+setup-core = { path = "../setup-core" }
+serde_json = "1"
+# The window, as the setup app's (egui with wgpu). Default fonts compiled in: THIRD_PARTY_NOTICES.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+# The folder pickers in Settings (Linux: the XDG desktop portal).
+rfd = "0.18"
+
+[dev-dependencies]
+# The synthetic PS5 package for the test of packages in the games folder.
+ps5pkg = { path = "../ps5pkg", features = ["testpkg"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Controllers through SDL3, as the game reads them (the same mappings and DualSense support).
+[target.'cfg(target_os = "linux")'.dependencies]
+sdl3 = { version = "0.22", features = ["use-pkg-config"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sdl3 = { version = "0.22", features = ["build-from-source-static"] }
+# (Coming forward when a game ends: `app::come_forward`.)
+objc2 = "0.6"
+
+# (Windows: the keyboard for now; its controllers come with the Windows build of the game.)

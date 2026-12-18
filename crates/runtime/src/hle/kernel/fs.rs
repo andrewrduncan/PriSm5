@@ -3,8 +3,9 @@
 //! `/app0` layers the update tree over the base tree and is read-only. Writable
 //! mounts live under the project's local-data runtime directory. Paths are
 //! normalized component by component and can never escape a mount root. The
-//! game can also be a `.zar` archive (`mount_game`): its files are read from it
-//! in place, decompressed into the title's buffers (`Kind::Zar`).
+//! game can also be an archive, a `.zar` or a PS5 package (`.pkg`), mounted the
+//! same way (`mount_game`, `dsconfig::zar::Archive`): its files are read from it
+//! in place, decompressed into the title's buffers (`Kind::Zar`), read-only.
 
 use super::errno::*;
 use super::{posix_ret, sce};
@@ -30,7 +31,8 @@ pub const O_DIRECTORY: i32 = 0x20000;
 pub struct Mount {
     pub prefix: String,
     pub layers: Vec<PathBuf>,
-    /// The game's archive and its folder in it ("" for its root): read-only, no host layers.
+    /// The game's archive (`.zar` or `.pkg`) and its folder in it ("" for its root): read-only,
+    /// no host layers.
     pub zar: Option<(Arc<Archive>, String)>,
     pub writable: bool,
 }
@@ -47,7 +49,7 @@ pub fn mount_game(prefix: &str, src: &Source) {
     match src {
         Source::Dir(p) => mount(prefix, vec![p.clone()], false),
         Source::Zar { archive, base } => {
-            crate::info!("mount {prefix} -> the archive {} (its folder '{base}') writable=false", archive.path().display());
+            crate::info!("mount {prefix} -> the {} {} (its folder '{base}') writable=false", archive.kind(), archive.path().display());
             add_mount(Mount { prefix: prefix.to_string(), layers: Vec::new(), zar: Some((archive.clone(), base.clone())), writable: false });
         }
     }
@@ -1131,5 +1133,82 @@ mod archive_tests {
         assert!(matches!(guest_meta(path), Some((Found::Zar(_, _), CachedMeta { size: 160_000, .. }))));
         assert_eq!(vfs_close(fd), 0);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mounted_package_reads_and_refuses_writes() {
+        // A game started from a `.pkg` is mounted as a `.zar` is: the same archive mount, read-only.
+        if std::env::var_os("PRISM5_PACKAGE_VFS_TEST").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::kernel::fs::archive_tests::mounted_package_reads_and_refuses_writes", "--nocapture"])
+                .env("PRISM5_PACKAGE_VFS_TEST", "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        use super::*;
+        const O_RDONLY: i32 = 0;
+        crate::hle::kernel::time::init();
+        let root = std::env::temp_dir().join(format!("prism5-vfs-pkg-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pkg = root.join("Game.pkg");
+        let files = ps5pkg::testpkg::write(&pkg).unwrap();
+        let eboot = &files.iter().find(|f| f.0 == "eboot.bin").unwrap().1;
+        let src = Source::open(&pkg).unwrap();
+        assert!(src.is_pkg());
+        mount_game("/app0", &src);
+        // The executable, as the loader and the guest read it, whole and at an offset.
+        assert_eq!(&read_file("/app0/eboot.bin").unwrap(), eboot);
+        assert_eq!(&read_file("/app0/EBOOT.BIN").unwrap(), eboot);
+        let fd = vfs_open("/app0/eboot.bin", O_RDONLY, 0);
+        assert!(fd >= 0);
+        let mut data = vec![0u8; 100_000];
+        assert_eq!(pread_fd(fd, &mut data, 200_000).unwrap(), 100_000);
+        assert_eq!(&data[..], &eboot[200_000..300_000]);
+        assert!(matches!(guest_meta("/app0/eboot.bin"), Some((Found::Zar(_, _), CachedMeta { size: 300_000, .. }))));
+        assert_eq!(vfs_close(fd), 0);
+        // The metadata's title files under sce_sys, beside the inner image's own.
+        assert!(read_file("/app0/sce_sys/param.json").unwrap().starts_with(b"{"));
+        assert_eq!(read_file("/app0/sce_sys/about.txt").unwrap(), b"about this");
+        // Read-only, as every game mount.
+        assert_eq!(vfs_open("/app0/eboot.bin", O_WRONLY, 0), sce(EROFS));
+        assert_eq!(vfs_open("/app0/new", O_CREAT | O_RDWR, 0), sce(EROFS));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn real_package_mount() {
+        // A real package mounted as /app0, as `--app <file.pkg>` mounts it, without starting the
+        // game: `PRISM5_PKG_MOUNT_TEST=<file.pkg>` (skipped without it). Its executable is read
+        // through the mount, whole and at an offset, and matches the package's own reads.
+        let Some(pkg) = std::env::var_os("PRISM5_PKG_MOUNT_TEST") else { return };
+        if std::env::var_os("PRISM5_PKG_MOUNT_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::kernel::fs::archive_tests::real_package_mount", "--nocapture"])
+                .env("PRISM5_PKG_MOUNT_CHILD", "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            return;
+        }
+        use super::*;
+        const O_RDONLY: i32 = 0;
+        crate::hle::kernel::time::init();
+        let src = Source::open(std::path::Path::new(&pkg)).unwrap();
+        assert!(src.is_pkg());
+        mount_game("/app0", &src);
+        let t = std::time::Instant::now();
+        let eboot = read_file("/app0/eboot.bin").unwrap();
+        let took = t.elapsed();
+        assert_eq!(eboot, src.read("eboot.bin").unwrap());
+        assert!(eboot.starts_with(b"\x7fELF") || dsconfig::self_file::is_self(&eboot[..4]), "{:02x?}", &eboot[..4]);
+        let fd = vfs_open("/app0/eboot.bin", O_RDONLY, 0);
+        assert!(fd >= 0);
+        let mut b = vec![0u8; 1 << 20];
+        let off = eboot.len() as u64 / 2;
+        let n = pread_fd(fd, &mut b, off).unwrap();
+        assert_eq!(&b[..n], &eboot[off as usize..off as usize + n]);
+        assert_eq!(vfs_close(fd), 0);
+        assert!(read_file("/app0/sce_sys/param.json").unwrap().starts_with(b"{"));
+        assert_eq!(vfs_open("/app0/eboot.bin", O_WRONLY, 0), sce(EROFS));
+        println!("mounted {} as /app0: eboot.bin {} bytes ({:02x?}...) read in {:.2} s", src.display(), eboot.len(), &eboot[..4], took.as_secs_f64());
     }
 }

@@ -19,7 +19,8 @@ A window with the pages on the left and a bar along the bottom (Play, Open logs,
 line). The pages are the Win32 launcher's pages, kept so that players and docs carry over:
 
 1. **Game** (the first page, marked "to do" until a game passes its check). The player types
-   or picks a folder (**Folder...**) or a `.zar` archive (**.zar file...**). It is checked on
+   or picks a folder (**Folder...**), a `.zar` archive or a debug `.pkg` package (**.zar or
+   .pkg file...**; retail packages and patch images are refused with the reason). It is checked on
    a thread of its own (the check reads the executable): title PPSA01341 or PPSA01342,
    version 01.007.000, the decrypted `eboot.bin` and the two libraries, the data folders.
    The result is the runtime's own wording (`dsconfig::game::Problem`): green when it is
@@ -28,6 +29,14 @@ line). The pages are the Win32 launcher's pages, kept so that players and docs c
    Two boxes then ask what the player owns: the game (Play and Install wait for it) and, if
    they have it, its add-on content. Both are off until ticked, and kept by game in `owned.txt`
    (`dsconfig::owned`).
+   A folder or package that was checked offers **Convert to .zar...** (`dsconfig::convert`): a
+   save dialog (beside the game, named after it, by default), then the conversion on a thread
+   with its progress and **Stop**. The archive is written as `<name>.zar.partial`, every file is
+   compared byte for byte with the original, and only then is it renamed. The original is kept;
+   **Use the .zar** checks the new archive and keeps it as the game.
+   `prism5-setup --convert <folder or .pkg> [--out <file.zar>] [--threads N]` does the same
+   without the window (exit 0 done, 12 stopped by Ctrl+C, 1 failed). `prism5-setup --check
+   <folder, .zar or .pkg>` checks a game without the window.
    Below that, **This computer** / **This Mac**: processor, memory and advice for this
    system (Windows: memory and page file; Linux: the open-files limit; Mac: Apple silicon,
    Rosetta 2, the game's ~22 GB of memory). Windows also has the **safe mode for one start**
@@ -92,7 +101,8 @@ administrator rights, which the player can change (another folder, an external d
 | Windows | `%LOCALAPPDATA%\Programs\PriSm5\<Game name>\` | The game, `prism5.exe`, its `upscalers\`, `icon.ico` (the icon at 256x256); a Start menu shortcut `PriSm5\<Game name>.lnk` (made through PowerShell's `WScript.Shell`). |
 
 The game goes in as **Compact** (a `.zar` archive, about two thirds of the folder; the
-default) or a **Folder copy**; a game chosen as a `.zar` is copied as it is. The page shows the
+default) or a **Folder copy**; a game chosen as a `.zar` is copied as it is, and one chosen as
+a `.pkg` always goes in Compact, its files written into the install's `.zar`. The page shows the
 room needed and the free space there, and refuses when it does not fit (1 GB kept free). The
 install is made in `.<name>.installing` beside the target with progress and Cancel, moved into
 place when complete, checked with the game's check, then its menu entry is made; a cancel or a
@@ -114,8 +124,9 @@ else param.json's title, else the title id, made safe for file names.
   manager (`open`), PNG files of a window (`png`). Both the setup app and the Win32 launcher
   call it.
 - `crates/dsconfig` stays what the game shares with both (paths, the game folder's checks,
-  saves, `.zar` archives). Changes there are small separate commits that keep `prism5`
-  building.
+  saves, game archives: `.zar` archives and `.pkg` packages through `zar::Archive`, the
+  conversion into a `.zar` in `convert`). Changes there are small separate commits that keep
+  `prism5` building. `crates/ps5pkg` reads packages in place.
 
 **Why a new crate rather than porting the launcher in place.** The launcher is ~7,000 lines
 written against Win32 (control ids, `HWND`s, message boxes and timers run through every page)

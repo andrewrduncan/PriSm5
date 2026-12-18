@@ -1,6 +1,6 @@
 # Checks on every push and pull request, on GitHub's own runners only (never the self-hosted
-# Mac: see release.yml and docs/setup-app.md). The setup app and its shared logic build and
-# their tests pass on Windows, Linux and macOS; the Windows launcher builds.
+# Mac: see release.yml and docs/setup-app.md). The setup app, PriSm5 OS and their shared logic
+# build and their tests pass on Windows, Linux and macOS; the Windows launcher builds.
 name: CI
 
 on:
@@ -50,6 +50,21 @@ jobs:
       - name: Tests (setup-core, dsconfig)
         shell: bash
         run: cargo test --locked -p setup-core -p dsconfig
+      # PriSm5 OS (crates/os, the home screen): built and tested on all three; packaged for macOS
+      # and Linux (release.yml). Linux reads controllers through SDL3, built as release.yml does.
+      - name: SDL3 (Linux, for PriSm5 OS)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: scripts/ci-sdl3-linux.sh
+      - name: PriSm5 OS (build, tests, its game list without a window)
+        shell: bash
+        run: |
+          cargo test --locked -p os
+          cargo build --locked -p os
+          exe=target/debug/prism5-os
+          [ -f "$exe.exe" ] && exe="$exe.exe"
+          "$exe" --version
+          "$exe" --list "$RUNNER_TEMP"
       - name: Smoke test (no window)
         shell: bash
         run: |

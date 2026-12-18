@@ -93,6 +93,7 @@ The Mac is harder than a PC in ways that do not go away with tuning:
 - Trophies recorded as achievements.
 - On Windows, a launcher that checks your game files, sets the display before the game starts, prepares the shaders ahead (the game plays itself in the background, hidden and silent, once: about an hour on a fast PC, longer on others), backs up, restores and imports saves, offers a safe mode, and (once PriSm5's releases are signed) updates PriSm5 when you choose. A cross-platform setup app is taking its place.
 - The game can also be one .zar archive, about two thirds of the folder's size and read in place. The launcher makes one from your game folder ([what you trade](docs/install.md#save-disk-space-with-a-zar-archive)).
+- A debug (fake) PS5 package (.pkg) of a game is read in place too, and the setup app and PriSm5 OS convert one into a .zar. Retail packages and patch images are not supported.
 
 ## Performance
 
@@ -138,6 +139,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 ## More
 
 - [Install, update and uninstall](docs/install.md)
+- [PriSm5 OS](docs/prism5-os.md): a console-style home screen for all your games
 - [Controls](docs/controls.md)
 - [Settings and saves](docs/settings.md)
 - [System requirements](docs/requirements.md)
@@ -148,5 +150,9 @@ Goals, roughly in order. They are aims, not promises or dates.
 - [License](docs/license.md)
 
 PriSm5 is free software under the GNU General Public License version 3 or later, with an additional permission for DLSS and XeSS. See [License](docs/license.md).
+
+## Credits
+
+PriSm5's reader of PS5 packages (`crates/ps5pkg`) is a Rust port of the package engine of [Packwright](https://github.com/itsmemac/Packwright) by itsmemac (GPL-3.0), a modified version of [PS5 PKG Tool](https://github.com/pearlxcore/PS5PkgTool) by pearlxcore (GPL-3.0). It builds on the format work and source of [LibProsperoPKG](https://github.com/SvenGDK/LibProsperoPKG) by SvenGDK (GPL-3.0-or-later), which contains code derived from [LibOrbisPkg](https://github.com/maxton/LibOrbisPkg) by maxton (GPL-3.0). Its Kraken decoder follows [ooz](https://github.com/powzix/ooz) by Powzix (GPL-3.0). The other third-party components and their licenses are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 Please don't share game files, keys, decrypted files or download links in this project's issues or on the Discord.

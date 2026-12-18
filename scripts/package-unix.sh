@@ -6,9 +6,13 @@
 #            Contents/MacOS/prism5         the game (x86_64 with the Metal backend, runs
 #                                             under Rosetta 2)
 #            Contents/Resources/              PriSm5.icns, README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
+#          and PriSm5 OS.app, the same with prism5-os (the home screen, docs/prism5-os.md)
+#          in place of the setup app (a copy of the game beside it: it starts the one beside it)
 #   Linux: dist/PriSm5-<version>-linux-x86_64.tar.gz holding PriSm5-<version>/:
-#            prism5-setup, prism5, lib/libSDL3.so.0 (the game finds it by its rpath),
-#            README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
+#            prism5-setup, prism5-os, prism5, lib/libSDL3.so.0 (the game and PriSm5 OS find it
+#            by their rpath), README.txt, LICENSE, THIRD_PARTY_NOTICES.txt
+#   (Windows has no PriSm5 OS yet: it starts games with --app, which the Windows game does not
+#   take.)
 #
 # Only these files go in (an allowlist): nothing of the game, no keys, saves, caches or logs.
 # Nothing is compiled on the player's machine; the game's files are read at run time from the
@@ -66,15 +70,19 @@ remap="--remap-path-prefix=$root=ds --remap-path-prefix=$cargo_home=cargo --rema
 cmap="-ffile-prefix-map=$root=ds -ffile-prefix-map=$cargo_home=cargo -ffile-prefix-map=$HOME=home"
 export CFLAGS="${CFLAGS:-} $cmap" CXXFLAGS="${CXXFLAGS:-} $cmap"
 if [ "$build" = 1 ]; then
-  RUSTFLAGS="$remap" cargo build --locked --profile "$profile" --target "$setup_target" --target-dir "$target_dir" -p setup
+  ui_flags="$remap"
+  # (Linux: PriSm5 OS reads controllers through the package's libSDL3, as the game does.)
+  [ "$os" = linux ] && ui_flags="$ui_flags -C link-arg=-Wl,-rpath,\$ORIGIN/lib"
+  RUSTFLAGS="$ui_flags" cargo build --locked --profile "$profile" --target "$setup_target" --target-dir "$target_dir" -p setup -p os
   game_flags="$remap"
   # (Linux: the package's own libSDL3 in lib/ beside the game.)
   [ "$os" = linux ] && game_flags="$game_flags -C link-arg=-Wl,-rpath,\$ORIGIN/lib"
   RUSTFLAGS="$game_flags" cargo build --locked --profile "$profile" --target "$game_target" --target-dir "$target_dir" -p prism5 ${game_features[@]+"${game_features[@]}"}
 fi
 setup_bin="$target_dir/$setup_target/$profile/prism5-setup"
+os_bin="$target_dir/$setup_target/$profile/prism5-os"
 game_bin="$target_dir/$game_target/$profile/prism5"
-for f in "$setup_bin" "$game_bin"; do [ -f "$f" ] || { echo "missing $f"; exit 1; }; done
+for f in "$setup_bin" "$os_bin" "$game_bin"; do [ -f "$f" ] || { echo "missing $f"; exit 1; }; done
 
 # The packaged programs must not name this machine's folders or user (after their debug
 # information went into the symbols beside the package: macOS keeps the object files' paths in
@@ -102,7 +110,7 @@ mkdir -p "$stage"
 
 notices() {
   local out="$1"
-  local args=(--programs setup,prism5 --target "$game_target" --out "$out" ${lenient[@]+"${lenient[@]}"})
+  local args=(--programs setup,os,prism5 --target "$game_target" --out "$out" ${lenient[@]+"${lenient[@]}"})
   [ "$os" = linux ] && args+=(--sdl-license "${SDL_LICENSE:?SDL_LICENSE must name the LICENSE.txt of the bundled SDL3}")
   "$python" -I scripts/notices.py "${args[@]}"
 }
@@ -114,9 +122,10 @@ readme() {
   cat <<EOF
 PriSm5 $ver - runs PS5 games natively, for $system
 
-Start prism5-setup. On its Game page choose your own copy of a PS5 game, with its executable and
-libraries decrypted: a folder, or a .zar archive of it. The setup app checks it and says what is
-missing; then press Play. Tested so far: Demon's Souls (PPSA01341 or PPSA01342, version
+Start prism5-setup (PriSm5.app on a Mac). On its Game page choose your own copy of a PS5 game, with its executable and
+libraries decrypted: a folder, a .zar archive of it, or a debug (fake) .pkg package. The setup
+app checks it and says what is missing; then press Play. Or start PriSm5 OS (prism5-os, PriSm5 OS.app
+on a Mac), a home screen for a controller: it shows the games in a folder you choose as tiles. Tested so far: Demon's Souls (PPSA01341 or PPSA01342, version
 01.007.000); other games run on the shared layer alone and are untested.
 
 No game is included. Not affiliated with, endorsed or sponsored by Sony Interactive
@@ -128,49 +137,7 @@ EOF
 }
 
 if [ "$os" = macos ]; then
-  app="$stage/PriSm5.app"
-  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-  cp "$setup_bin" "$app/Contents/MacOS/prism5-setup"
-  cp "$game_bin" "$app/Contents/MacOS/prism5"
-  # The debug information into dSYM bundles beside the package, then out of the programs.
-  for f in prism5-setup prism5; do
-    dsymutil "$app/Contents/MacOS/$f" -o "$symbols/$f.dSYM"
-    strip -S "$app/Contents/MacOS/$f"
-  done
-  check_paths "$app/Contents/MacOS/prism5-setup" "$app/Contents/MacOS/prism5"
-  cp assets/prism5.icns "$app/Contents/Resources/PriSm5.icns"
-  cp LICENSE "$app/Contents/Resources/LICENSE"
-  readme > "$app/Contents/Resources/README.txt"
-  notices "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
-  cat > "$app/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>PriSm5</string>
-  <key>CFBundleDisplayName</key><string>PriSm5</string>
-  <key>CFBundleIdentifier</key><string>io.github.andrewrduncan.prism5</string>
-  <key>CFBundleVersion</key><string>$ver</string>
-  <key>CFBundleShortVersionString</key><string>$ver</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleExecutable</key><string>prism5-setup</string>
-  <key>CFBundleIconFile</key><string>PriSm5</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>NSHighResolutionCapable</key><true/>
-</dict>
-</plist>
-EOF
-  # Allowlist.
-  expected="Contents/Info.plist
-Contents/MacOS/prism5
-Contents/MacOS/prism5-setup
-Contents/Resources/LICENSE
-Contents/Resources/PriSm5.icns
-Contents/Resources/README.txt
-Contents/Resources/THIRD_PARTY_NOTICES.txt"
-  got="$(cd "$app" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"
-  [ "$got" = "$expected" ] || { echo "unexpected files in the app: $got"; exit 1; }
-  # Signing: the inner programs first, then the bundle (no --deep).
+  # Signing identity: ad hoc, or the Developer ID (hardened runtime, the game's entitlements).
   identity="${MACOS_SIGN_IDENTITY:--}"
   kc=()
   [ -n "${MACOS_SIGN_KEYCHAIN:-}" ] && kc=(--keychain "$MACOS_SIGN_KEYCHAIN")
@@ -181,21 +148,64 @@ Contents/Resources/THIRD_PARTY_NOTICES.txt"
     sign=(codesign --force --sign "$identity" ${kc[@]+"${kc[@]}"} --timestamp --options runtime)
     game_sign=("${sign[@]}" --entitlements scripts/macos/prism5.entitlements)
   fi
-  "${game_sign[@]}" "$app/Contents/MacOS/prism5"
-  "${sign[@]}" "$app/Contents/MacOS/prism5-setup"
-  "${sign[@]}" "$app"
-  codesign --verify --strict "$app"
   notarize() { # <file>: submitted, waited for, refused unless Apple accepts it
     xcrun notarytool submit "$1" --keychain-profile "$MACOS_NOTARY_PROFILE" ${kc[@]+"${kc[@]}"} --wait --timeout 1h --output-format json > "$symbols/notary.json"
     grep -q '"status" *: *"Accepted"' "$symbols/notary.json" || { cat "$symbols/notary.json"; echo "notarization of $1 failed"; exit 1; }
   }
-  if [ "$identity" != - ] && [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
-    # The app itself, so it opens without asking once it is copied out of the disk image.
-    ditto -c -k --keepParent "$app" "$symbols/PriSm5-notarize.zip"
-    notarize "$symbols/PriSm5-notarize.zip"
-    rm -f "$symbols/PriSm5-notarize.zip"
-    xcrun stapler staple "$app"
-  fi
+  # bundle <app name> <its program> <built program> <bundle id>: an app with the program and the
+  # game beside it, signed (the inner programs first, then the bundle; no --deep) and notarized.
+  bundle() {
+    local name="$1" exe="$2" bin="$3" id="$4"
+    local app="$stage/$name.app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cp "$bin" "$app/Contents/MacOS/$exe"
+    cp "$game_bin" "$app/Contents/MacOS/prism5"
+    # The debug information into dSYM bundles beside the package (the game's once), then out.
+    dsymutil "$app/Contents/MacOS/$exe" -o "$symbols/$exe.dSYM"
+    [ -d "$symbols/prism5.dSYM" ] || dsymutil "$app/Contents/MacOS/prism5" -o "$symbols/prism5.dSYM"
+    strip -S "$app/Contents/MacOS/$exe" "$app/Contents/MacOS/prism5"
+    check_paths "$app/Contents/MacOS/$exe" "$app/Contents/MacOS/prism5"
+    cp assets/prism5.icns "$app/Contents/Resources/PriSm5.icns"
+    cp LICENSE "$app/Contents/Resources/LICENSE"
+    readme > "$app/Contents/Resources/README.txt"
+    notices "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+    cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>$name</string>
+  <key>CFBundleDisplayName</key><string>$name</string>
+  <key>CFBundleIdentifier</key><string>$id</string>
+  <key>CFBundleVersion</key><string>$ver</string>
+  <key>CFBundleShortVersionString</key><string>$ver</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleExecutable</key><string>$exe</string>
+  <key>CFBundleIconFile</key><string>PriSm5</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+EOF
+    # Allowlist.
+    local expected got
+    expected="$(printf '%s\n' Contents/Info.plist Contents/MacOS/prism5 "Contents/MacOS/$exe" Contents/Resources/LICENSE Contents/Resources/PriSm5.icns Contents/Resources/README.txt Contents/Resources/THIRD_PARTY_NOTICES.txt | LC_ALL=C sort)"
+    got="$(cd "$app" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"
+    [ "$got" = "$expected" ] || { echo "unexpected files in $name.app: $got"; exit 1; }
+    "${game_sign[@]}" "$app/Contents/MacOS/prism5"
+    "${sign[@]}" "$app/Contents/MacOS/$exe"
+    "${sign[@]}" "$app"
+    codesign --verify --strict "$app"
+    if [ "$identity" != - ] && [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
+      # The app itself, so it opens without asking once it is copied out of the disk image.
+      ditto -c -k --keepParent "$app" "$symbols/notarize.zip"
+      notarize "$symbols/notarize.zip"
+      rm -f "$symbols/notarize.zip"
+      xcrun stapler staple "$app"
+    fi
+  }
+  bundle PriSm5 prism5-setup "$setup_bin" io.github.andrewrduncan.prism5
+  bundle "PriSm5 OS" prism5-os "$os_bin" io.github.andrewrduncan.prism5.os
   ln -s /Applications "$stage/Applications"
   out="$dist/PriSm5-$ver-macos.dmg"
   rm -f "$out"
@@ -212,25 +222,29 @@ else
   dir="$stage/PriSm5-$ver"
   mkdir -p "$dir/lib"
   cp "$setup_bin" "$dir/prism5-setup"
+  cp "$os_bin" "$dir/prism5-os"
   cp "$game_bin" "$dir/prism5"
   # The debug information into files beside the package (linked by a debuglink), then out.
-  for f in prism5-setup prism5; do
+  for f in prism5-setup prism5-os prism5; do
     objcopy --only-keep-debug "$dir/$f" "$symbols/$f.debug"
     objcopy --strip-debug --add-gnu-debuglink="$symbols/$f.debug" "$dir/$f"
   done
-  check_paths "$dir/prism5-setup" "$dir/prism5"
+  check_paths "$dir/prism5-setup" "$dir/prism5-os" "$dir/prism5"
   libdir="$(pkg-config --variable=libdir sdl3)"
   cp -L "$libdir/libSDL3.so.0" "$dir/lib/libSDL3.so.0"
   cp LICENSE "$dir/LICENSE"
   readme > "$dir/README.txt"
   notices "$dir/THIRD_PARTY_NOTICES.txt"
   # The game must find the package's SDL3.
-  if ! readelf -d "$dir/prism5" | grep -q 'R.*PATH.*\$ORIGIN/lib'; then echo "the game has no \$ORIGIN/lib rpath"; exit 1; fi
+  for f in prism5 prism5-os; do
+    if ! readelf -d "$dir/$f" | grep -q 'R.*PATH.*\$ORIGIN/lib'; then echo "$f has no \$ORIGIN/lib rpath"; exit 1; fi
+  done
   expected="LICENSE
 README.txt
 THIRD_PARTY_NOTICES.txt
 lib/libSDL3.so.0
 prism5
+prism5-os
 prism5-setup"
   got="$(cd "$dir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"
   [ "$got" = "$expected" ] || { echo "unexpected files in the package: $got"; exit 1; }

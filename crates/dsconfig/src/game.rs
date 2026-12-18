@@ -4,7 +4,8 @@
 //! holds) is held to it: Demon's Souls (PPSA01341 or PPSA01342) at version 01.007.000 is the
 //! first. The runtime checks the same at start and the setup app and launcher when a folder is
 //! chosen; all show `Problem`'s text. The game can also be a `.zar` archive of that folder
-//! (`zar`, since 2026-11-23), read in place.
+//! (`zar`, since 2026-11-23) or a PS5 package (`.pkg`, a debug or "fake" package, since
+//! 2026-12-18), read in place.
 
 use crate::zar::Source;
 use std::path::{Path, PathBuf};
@@ -117,9 +118,9 @@ impl std::fmt::Debug for Source {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Problem {
     NotFound,
-    /// An archive without the game's folder in its root or one folder down.
+    /// An archive (`.zar` or `.pkg`) without the game's folder in its root or one folder down.
     NotFoundInArchive,
-    /// An archive that could not be opened (its reason).
+    /// An archive (`.zar` or `.pkg`) that could not be opened (its reason, which names the kind).
     Archive(String),
     /// A profiled game at another version: (this copy's, the profile's).
     Version(String, String),
@@ -138,8 +139,8 @@ impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Problem::NotFound => write!(f, "No PS5 game files were found in this folder. Choose the folder that holds eboot.bin and sce_sys."),
-            Problem::NotFoundInArchive => write!(f, "No PS5 game files were found in this .zar archive. It must hold the folder with eboot.bin and sce_sys."),
-            Problem::Archive(e) => write!(f, "This .zar archive could not be read ({e})."),
+            Problem::NotFoundInArchive => write!(f, "No PS5 game files were found in this archive. A .zar archive or .pkg package must hold the game's eboot.bin and sce_sys."),
+            Problem::Archive(e) => write!(f, "This game file could not be read ({e})."),
             Problem::Version(v, want) => write!(f, "This is version {v} of the game. PriSm5's fixes for it were made for version {want}."),
             Problem::Param(e) => write!(f, "The game's sce_sys/param.json could not be read ({e})."),
             Problem::NoExecutable => write!(f, "The game's eboot.bin is missing."),
@@ -158,6 +159,8 @@ fn has_param(d: &Path) -> bool {
 
 /// The application folder at or under `dir`: `dir` itself, its `PPSA01341-app0` or
 /// `PPSA01342-app0`, or one folder further down (a dump's folder holding the application folder).
+/// Folders only: a game archive (`.zar` or `.pkg`, `zar::is_archive_path`) is the game itself and
+/// is opened with `Source::open`, which finds the game's folder inside it.
 pub fn locate(dir: &Path) -> Option<PathBuf> {
     if has_param(dir) {
         return Some(dir.to_path_buf());
@@ -231,7 +234,7 @@ pub fn param_from(src: &Source) -> Result<(String, String), Problem> {
     Ok((id, ver))
 }
 
-/// Checks the game folder at or under `dir`, or the archive `dir` (`.zar`).
+/// Checks the game folder at or under `dir`, or the archive `dir` (`.zar` or `.pkg`).
 pub fn check(dir: &Path) -> Result<Game, Problem> {
     let source = if crate::zar::is_archive_path(dir) {
         let s = Source::open(dir).map_err(|e| Problem::Archive(e.to_string()))?;
@@ -551,6 +554,29 @@ mod tests {
         std::fs::write(tmp.join("junk.zar"), b"not an archive at all, just text, long enough for a footer........................................................................................................").unwrap();
         assert!(matches!(check(&tmp.join("junk.zar")), Err(Problem::Archive(_))));
         assert!(!Problem::NotFoundInArchive.to_string().contains(';'));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn packages() {
+        let tmp = std::env::temp_dir().join(format!("dsconfig-game-pkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // The synthetic package's param.json has a title id and no version: opened, its game
+        // found in it, then held to param.json as a folder is.
+        let pkg = tmp.join("Game.PKG");
+        ps5pkg::testpkg::write(&pkg).unwrap();
+        assert_eq!(check(&pkg).unwrap_err(), Problem::Param("no contentVersion".into()));
+        // Not a package: the reader's reason.
+        std::fs::write(tmp.join("junk.pkg"), vec![0x55u8; 70_000]).unwrap();
+        match check(&tmp.join("junk.pkg")) {
+            Err(Problem::Archive(e)) => assert!(e.contains("not a PS5 package"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        // A whole game in a package: the folder game's files, as a package would hold them, are
+        // tested through the `.zar` path (`archives`); here the kind is told apart.
+        let g = Source::open(&pkg).unwrap();
+        assert!(g.is_pkg());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }
