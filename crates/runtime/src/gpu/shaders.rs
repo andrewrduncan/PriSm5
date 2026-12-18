@@ -2260,6 +2260,11 @@ fn tmpl_key(spec: &Spec) -> u64 {
     s.code_base = 0;
     let mut h = super::fx::FxHasher::default();
     s.hash(&mut h);
+    // (Which programs trace is known in `prepare` only: without this a program met before a live
+    // switch of `rt_hw` would keep the translation it had.)
+    if bvh_hw() {
+        h.write_u32(0x4256_4857);
+    }
     h.finish() | 1
 }
 
@@ -3230,9 +3235,33 @@ const SG_WAVE_PROGRAMS: &[(u64, &str)] = &[
 /// The programs that test rays against a tree (`image_bvh*_intersect_ray`), by code hash.
 static TRACING: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
 
+thread_local! {
+    /// `TRACING` as this thread has seen it: every full preparation asks.
+    static LOCAL_TRACING: std::cell::RefCell<super::fx::Map<u64, bool>> = std::cell::RefCell::new(super::fx::Map::default());
+}
+
 /// Whether a program tests rays against a tree; noted for `apply_modes`.
 pub(crate) fn traces(code_hash: u64, insts: &[rdna::Inst]) -> bool {
-    *TRACING.lock().get_or_insert_with(HashMap::default).entry(code_hash).or_insert_with(|| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+    LOCAL_TRACING.with(|c| {
+        *c.borrow_mut().entry(code_hash).or_insert_with(|| {
+            *TRACING.lock().get_or_insert_with(HashMap::default).entry(code_hash).or_insert_with(|| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+        })
+    })
+}
+
+/// Whether a program is known to test rays (`traces` was asked before, on any thread).
+fn known_to_trace(code_hash: u64) -> bool {
+    LOCAL_TRACING.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(&t) = c.get(&code_hash) {
+            return t;
+        }
+        let t = TRACING.lock().as_ref().and_then(|m| m.get(&code_hash).copied());
+        if let Some(t) = t {
+            c.insert(code_hash, t);
+        }
+        t == Some(true)
+    })
 }
 
 /// Whether ray tests run as the device's instruction (`Spec::bvh_hw`): the device offers it
@@ -3263,7 +3292,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // Where the device's subgroups can be a program's waves, programs that would need lockstep
     // run each wave as one (the translator decides per program).
     spec.wave_sg64 = spec.stage == rdna::translate::Stage::Compute && crate::gpu::hal::translation().wave64_compute;
-    spec.bvh_hw = !spec.bvh_miss && bvh_hw() && TRACING.lock().as_ref().is_some_and(|m| m.get(&code_hash) == Some(&true));
+    spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
 }
 
 /// Whether every compute program runs in the mode the translator picks from its code alone, the

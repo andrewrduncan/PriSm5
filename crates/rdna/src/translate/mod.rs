@@ -7731,6 +7731,9 @@ pub(crate) mod tests {
             let one = Spec { learn, ..cs_spec([64, 1, 1]) };
             assert_eq!(Spec::from_words(&one.to_words()).as_ref(), Some(&one));
         }
+        for one in [Spec { bvh_hw: true, ..cs_spec([64, 1, 1]) }, Spec { bvh_miss: true, ..cs_spec([64, 1, 1]) }] {
+            assert_eq!(Spec::from_words(&one.to_words()).as_ref(), Some(&one));
+        }
         assert!(Spec::from_words("s1 c 2").is_none());
         assert!(Spec::from_words(&format!("{w} extra")).is_none());
     }
