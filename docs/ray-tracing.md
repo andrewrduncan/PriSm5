@@ -29,7 +29,7 @@ that later generations gave a meaning stay zero, as RDNA 2 asks for.
 `prism5 --app GAME --bvh-check N` runs N rounds of random rays and nodes through the interpreter,
 the arithmetic and the card, for both forms, 16-bit directions and three descriptors. It checks
 every difference against the same test in 64 bits and names the reason (`rdna::conformance::rays::Why`).
-On a Radeon 8060S (RDNA 3.5), of 9.8 million rays:
+On a Radeon 8060S (RDNA 3.5) and, with the same counts for the card, on an RX 9070 XT (RDNA 4), of 9.8 million rays:
 
 | Reason | Meaning |
 |---|---|

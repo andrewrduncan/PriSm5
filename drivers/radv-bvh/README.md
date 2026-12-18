@@ -21,7 +21,7 @@ card more. With this patch the driver passes the instruction through and PriSm5 
 
 Both are experimental and registered nowhere (MESAX: Mesa, experimental). They may change or go.
 The driver offers them on every card with the instruction (RDNA 2, 3, 3.5 and 4). Tested on RDNA
-3.5 only (Radeon 8060S).
+3.5 (Radeon 8060S) and RDNA 4 (RX 9070 XT): `--bvh-check 25` ends with status 0 on both.
 
 ## Build and use
 
