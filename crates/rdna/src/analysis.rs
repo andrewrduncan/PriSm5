@@ -1419,7 +1419,7 @@ fn step_same(st: &mut State, ins: &Inst) -> Option<Prov> {
         _ => None,
     };
     if !st.same.is_empty() {
-        st.same.retain(|&(v, _)| crate::translate::vgpr_def(ins, v).is_none());
+        st.same.retain(|&(v, _)| !writes_vgpr(ins, v));
     }
     if let Some(p) = made {
         st.same.push((ins.vdst(), p));
@@ -1434,6 +1434,25 @@ fn step_same(st: &mut State, ins: &Inst) -> Option<Prov> {
     None
 }
 
+/// Whether an instruction may write VGPR `v`: `vgpr_def`, which takes four registers for any
+/// load, with the count of the plain loads and samples known (a load into v10 leaves the index
+/// in v11).
+fn writes_vgpr(ins: &Inst, v: u16) -> bool {
+    let name = ins.base_name().unwrap_or("");
+    let n = match ins.enc {
+        // (TFE adds a status; D16 packs two components to a register.)
+        Enc::Mubuf if ins.w1 >> 23 & 1 == 0 => match name {
+            "buffer_load_dword" => 1,
+            "buffer_load_dwordx2" => 2,
+            "buffer_load_dwordx3" => 3,
+            _ => 4,
+        },
+        Enc::Mimg if (name.starts_with("image_sample") || name == "image_load") && ins.mimg_tfe_lwe() == 0 && !ins.mimg_d16() => ins.mimg_dmask().count_ones().max(1) as u16,
+        _ => 4,
+    };
+    crate::translate::vgpr_def(ins, v).is_some() && (n == 4 || v < ins.vdst() + n)
+}
+
 /// Words of buffer records in VGPRs (`State::records`): loaded by index, and read back with
 /// v_readfirstlane_b32, whose result this returns. A program that does so has every lane of a
 /// wave agree on the value, but not every lane of the draw.
@@ -1444,7 +1463,7 @@ fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
         return st.records.iter().find(|x| x.0 == v).map(|x| x.1.clone());
     }
     if !st.records.is_empty() {
-        st.records.retain(|&(v, _)| crate::translate::vgpr_def(ins, v).is_none());
+        st.records.retain(|&(v, _)| !writes_vgpr(ins, v));
     }
     let dwords = match name {
         "buffer_load_dword" => 1,
@@ -1453,16 +1472,17 @@ fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
         "buffer_load_dwordx4" => 4,
         _ => return None,
     };
-    // (Indexed, without an offset register.)
+    // (By index, or by a byte offset into a list of words: any of them from the immediate on.)
     let (idxen, offen) = (ins.w0 >> 13 & 1 != 0, ins.w0 >> 12 & 1 != 0);
     let Prov::Const(soffset) = st.get((ins.w1 >> 24) as u16) else { return None };
-    if ins.enc != Enc::Mubuf || !idxen || offen {
+    if ins.enc != Enc::Mubuf || idxen == offen {
         return None;
     }
+    let step = if idxen { 0 } else { 4 };
     let v: [Prov; 3] = std::array::from_fn(|k| st.get(ins.mem_srsrc() + k as u16));
     let base = buffer_base(&v)?;
     for k in 0..dwords {
-        let word = RecordWord { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: (ins.w0 & 0xFFF) + soffset + 4 * k, step: 0 };
+        let word = RecordWord { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: (ins.w0 & 0xFFF) + soffset + 4 * k, step };
         st.records.push((ins.vdst() + k as u16, Prov::Record(Box::new(word))));
     }
     None
@@ -2188,6 +2208,24 @@ mod tests {
         other.insert(2, 0x7e10_0280); // v_mov_b32 v8, 0
         let plan = analyze(&crate::decode_program(&other).unwrap(), 8, 0);
         assert!(plan.table_picks.is_empty());
+    }
+
+    /// Two indices loaded next to each other, each read back in a loop of its own after samples
+    /// into the registers before them (GTA VI's terrain layers); by index, and by byte offset.
+    #[test]
+    fn indices_outlive_loads_into_other_registers() {
+        // buffer_load_dword v11, v14, s[0:3], 0 offset:8 idxen; buffer_load_dword v10, (the same) offset:12;
+        // L: v_readfirstlane_b32 s12, v11; s_lshl_b32 s12, s12, 5; s_buffer_load_dwordx8 s[20:27], s[4:7], s12;
+        // image_load v8, [v38], s[20:27] dmask:0x7; s_cbranch_execnz L; s_endpgm
+        for (by, step) in [(0x2000, 0), (0x1000, 4)] {
+            let words = |dmask: u32| [0xe030_0008 | by, 0x8000_0b0e, 0xe030_000c | by, 0x8000_0a0e, 0x7e18_050b, 0x8f0c_850c, 0xf42c_0502, 0x1800_0000, 0xf000_0008 | dmask << 8, 0x0005_0826, 0xbf89_fff9, 0xbf81_0000];
+            let plan = analyze(&crate::decode_program(&words(7)).unwrap(), 8, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            let pick = &plan.table_picks[&plan.resources.iter().find_map(|r| r.table).unwrap()];
+            assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 8, step }));
+            // A sample of four components writes v11 too: nothing known of it the second time.
+            assert!(analyze(&crate::decode_program(&words(15)).unwrap(), 8, 0).table_picks.is_empty());
+        }
     }
 
     /// Lights name their projected texture in their record, cubes for point lights and 2D ones for
