@@ -283,6 +283,17 @@ impl DepthSide {
     }
 }
 
+/// Which image tables bind the entries their program was seen to use (`Spec::learn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Learn {
+    No,
+    /// Those read at offsets nothing lists.
+    Tables,
+    /// Those too whose offsets come from any record of a buffer: a pool of thousands, of which a
+    /// program that shades what its rays hit reads a few.
+    Pools,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub stage: Stage,
@@ -368,7 +379,7 @@ pub struct Spec {
     /// ([`learned_table`]) bind the entries the program was seen to use: each has the list of
     /// their offsets ([`learn_info_offset`]), and a lane that finds its own missing reads the
     /// last entry (none) and notes the offset in `BindingKind::Missed`.
-    pub learn: bool,
+    pub learn: Learn,
     /// Pixel stage: the depth and stencil tests run before the shader
     /// (DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER, D3D's [earlydepthstencil]), so
     /// fragments that fail them do not run it and its image and buffer stores
@@ -872,8 +883,8 @@ impl std::hash::Hash for Spec {
         self.mip_views.hash(state);
         self.lod_stats.hash(state);
         self.lod_lean.hash(state);
-        if self.learn {
-            0x4C45_4152u32.hash(state);
+        if self.learn != Learn::No {
+            (0x4C45_4151u32 + self.learn as u32).hash(state);
         }
         self.early_tests.hash(state);
         if self.early_ok {
@@ -1494,21 +1505,27 @@ pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
 }
 
 /// Whether the entries of image table resource `r` are learned under `Spec::learn`: a table in a
-/// V#'s range that is read at offsets nothing lists.
-pub fn learned_table(plan: &Plan, r: usize) -> bool {
+/// V#'s range that is read at offsets nothing lists, and with `Learn::Pools` one whose records may
+/// be any of a buffer's (`RecordWord::from` and `first` are 0).
+pub fn learned_table(plan: &Plan, r: usize, learn: Learn) -> bool {
     let x = &plan.resources[r];
-    x.kind == ResKind::ImageTable && !x.written && x.dwords.len() == 4 && x.layout.count.is_none() && !picked_table(plan, x)
+    let table = learn != Learn::No && x.kind == ResKind::ImageTable && !x.written && x.dwords.len() == 4 && x.layout.count.is_none();
+    let pool = || {
+        let w = x.table.and_then(|pc| plan.table_picks.get(&pc)).and_then(|l| l.reg.record());
+        w.is_some_and(|w| w.from == crate::analysis::Prov::Const(0) && w.first == crate::analysis::Prov::Const(0))
+    };
+    table && (!picked_table(plan, x) || learn == Learn::Pools && pool())
 }
 
 /// Dword offset of learned table `r`'s list under `Spec::learn`: IMAGE_TABLE_LEN offsets as
 /// `pick_info_offset`'s, then the table's number (0: its misses are not noted). After all else.
-pub fn learn_info_offset(plan: &Plan, r: usize) -> Option<u32> {
-    learned_table(plan, r).then(|| sgpr_data_dwords(plan) + (IMAGE_TABLE_LEN + 1) * (0..r).filter(|&k| learned_table(plan, k)).count() as u32)
+pub fn learn_info_offset(plan: &Plan, r: usize, learn: Learn) -> Option<u32> {
+    learned_table(plan, r, learn).then(|| sgpr_data_dwords(plan) + (IMAGE_TABLE_LEN + 1) * (0..r).filter(|&k| learned_table(plan, k, learn)).count() as u32)
 }
 
 /// Dwords of the lists of `learn_info_offset`.
-pub fn learn_dwords(plan: &Plan) -> u32 {
-    (IMAGE_TABLE_LEN + 1) * (0..plan.resources.len()).filter(|&k| learned_table(plan, k)).count() as u32
+pub fn learn_dwords(plan: &Plan, learn: Learn) -> u32 {
+    (IMAGE_TABLE_LEN + 1) * (0..plan.resources.len()).filter(|&k| learned_table(plan, k, learn)).count() as u32
 }
 
 pub(crate) struct Types {
@@ -3974,7 +3991,7 @@ impl Spec {
             mip_views: true,
             lod_stats: false,
             lod_lean: false,
-            learn: false,
+            learn: Learn::No,
             early_tests: false,
             early_ok: false,
             depth_side: DepthSide::Any,
@@ -4501,7 +4518,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = sgpr_data_dwords(plan) + if spec.learn { learn_dwords(plan) } else { 0 };
+    let sgpr_dwords = sgpr_data_dwords(plan) + learn_dwords(plan, spec.learn);
     let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
     let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
     let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
@@ -4545,7 +4562,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.decorate_binding(v, bnd);
         tr.lod_stats_var = Some(v);
     }
-    if spec.learn && (0..plan.resources.len()).any(|r| learned_table(plan, r)) {
+    if (0..plan.resources.len()).any(|r| learned_table(plan, r, spec.learn)) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Missed);
         tr.decorate_binding(v, bnd);
@@ -7326,7 +7343,8 @@ impl Spec {
             *depth_side == DepthSide::Less,
             *depth_side == DepthSide::Greater,
             *bvh_miss,
-            *learn,
+            *learn == Learn::Tables,
+            *learn == Learn::Pools,
             *bvh_hw,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
@@ -7582,7 +7600,7 @@ impl Spec {
             mip_views: f(8),
             lod_stats: f(9),
             lod_lean: f(10),
-            learn: f(39),
+            learn: if f(40) { Learn::Pools } else if f(39) { Learn::Tables } else { Learn::No },
             early_tests: f(11),
             early_ok: f(12),
             depth_side: DepthSide::of(f(36) as u32 | (f(37) as u32) << 1),
@@ -7594,7 +7612,7 @@ impl Spec {
             known_active: f(18),
             hw_bounds: f(19),
             bvh_miss: f(38),
-            bvh_hw: f(40),
+            bvh_hw: f(41),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
@@ -7666,7 +7684,7 @@ pub(crate) mod tests {
         s.mip_views = b();
         s.lod_stats = b();
         s.lod_lean = b();
-        s.learn = true;
+        s.learn = Learn::Pools;
         s.early_tests = b();
         s.early_ok = b();
         s.per_lane = b();
@@ -9300,21 +9318,28 @@ pub(crate) mod tests {
         let code = crate::decode_program(&words).unwrap();
         let plan = crate::analysis::analyze(&code, 8, 0);
         let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
-        assert_eq!(learn_info_offset(&plan, r), Some(sgpr_data_dwords(&plan)));
-        assert_eq!(learn_dwords(&plan), IMAGE_TABLE_LEN + 1);
-        let module = |learn: bool| {
+        assert_eq!(learn_info_offset(&plan, r, Learn::Tables), Some(sgpr_data_dwords(&plan)));
+        assert_eq!((learn_dwords(&plan, Learn::Tables), learn_dwords(&plan, Learn::No)), (IMAGE_TABLE_LEN + 1, 0));
+        // buffer_load_dword v8, v14, s[0:3], 8 idxen before: records name the entry.
+        let picked = [&[0xe030_2008, 0x8000_080e][..], &words].concat();
+        let module = |words: &[u32], learn: Learn| {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
             let mut spec = cs_spec([64, 1, 1]);
             spec.user_sgprs = 8;
             spec.learn = learn;
-            spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 }).collect();
+            let of = |k: &ResKind| if *k == ResKind::ImageTable { ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } };
+            spec.resources = plan.resources.iter().map(|r| of(&r.kind)).collect();
             let out = translate(&code, &plan, &spec).unwrap();
             spirv_val(&out.spirv).unwrap();
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
             let count = |op| m.all_inst_iter().filter(|i| i.class.opcode == op).count();
             (out.bindings.iter().any(|b| b.kind == BindingKind::Missed), count(spirv::Op::AtomicIAdd))
         };
-        assert_eq!(module(false), (false, 0));
-        assert_eq!(module(true), (true, 1));
+        assert_eq!(module(&words, Learn::No), (false, 0));
+        assert_eq!(module(&words, Learn::Tables), (true, 1));
+        assert_eq!(module(&picked, Learn::Tables), (false, 0));
+        assert_eq!(module(&picked, Learn::Pools), (true, 1));
     }
 
     /// `RDNA_TRY_DIR=<dir>` (development): every compute program `*.bin` there analysed with

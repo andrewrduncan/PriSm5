@@ -758,7 +758,7 @@ pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> 
     let layout = tr.plan.resources[r].layout;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
-    let learned = if tr.spec.learn { crate::translate::learn_info_offset(&tr.plan, r) } else { None };
+    let learned = crate::translate::learn_info_offset(&tr.plan, r, tr.spec.learn);
     if let Some(list) = learned.or(crate::translate::pick_info_offset(&tr.plan, r)) {
         // The entries' offsets in rising order: the last one not past this offset, halving
         // (an offset not listed, which the draw's records do not name, gets another's entry).
@@ -827,7 +827,7 @@ fn same_offset(tr: &mut T, list: u32, idx: Word, off: Word) -> R<Word> {
 /// table's number and the offset in `BindingKind::Missed`, once while the note stands there.
 fn note_missed(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<()> {
     let Some(missed) = tr.missed_var else { return Ok(()) };
-    let Some(list) = crate::translate::learn_info_offset(&tr.plan, r) else { return Ok(()) };
+    let Some(list) = crate::translate::learn_info_offset(&tr.plan, r, tr.spec.learn) else { return Ok(()) };
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     let idx = table_index(tr, ins, r, pc)?;
     let pc = tr.plan.inst_tables.get(&ins.pc).copied().unwrap_or(pc);

@@ -254,7 +254,7 @@ pub mod tune {
         Tunable { name: "forward_cp_copies", env: "DS_FORWARD_CP_COPIES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "picks_span", env: "DS_PICKS_SPAN", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "table_views", env: "DS_TABLE_VIEWS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "learn_tables", env: "DS_LEARN_TABLES", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
@@ -378,9 +378,10 @@ pub mod tune {
     }
 
     /// Texture tables with more entries than are bound, read at offsets only the GPU knows, bind
-    /// the entries their programs were seen to use (`tablelearn`); 0: the table's first ones.
-    pub fn learn_tables() -> bool {
-        get(207) != 0
+    /// the entries their programs were seen to use (`tablelearn`); 0: the table's first ones. 2:
+    /// also where the offsets come from more records than are looked at.
+    pub fn learn_tables() -> u64 {
+        get(207)
     }
 
     /// Ray tests run as the device's instruction where it offers one (`Spec::bvh_hw`); 0: in
@@ -4046,6 +4047,10 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&exec::status());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());
+    let odd = shaders::ODD_NULLS.load(std::sync::atomic::Ordering::Relaxed);
+    if odd != 0 {
+        s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
+    }
     s.push_str(&markers::line());
     s.push_str(&gpures::status());
     s.push_str(&profile_summary());

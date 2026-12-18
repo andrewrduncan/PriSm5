@@ -17875,6 +17875,10 @@ impl Exec {
             hi
         } else {
             let (_, mapped_end) = crate::mem::readable_span(base)?;
+            // (That run ends after 64 mappings. GTA VI maps its render heap in pieces of 64 KiB:
+            // its 50 MiB pool of vertices was placed for 4 MiB, and what lay past them was neither
+            // brought into the mirror nor written back.)
+            let mapped_end = if mapped_end < end { crate::mem::readable_to(mapped_end, end) } else { mapped_end };
             end.next_multiple_of(PAGE).min(mapped_end.next_multiple_of(PAGE))
         };
         super::fe2::probe_ns(super::fe2::P_SPAN_NS, ps);
