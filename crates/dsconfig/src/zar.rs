@@ -45,7 +45,7 @@ const STORED_CODEC: u8 = 0;
 const ZSTD_CODEC: u8 = 1;
 const GDEFLATE_CODEC: u8 = 2;
 /// A batch decoder for full GDeflate tiles, in archive order.
-pub type GDeflateBatch = dyn Fn(&[&[u8]], &mut [u8]) -> io::Result<()>;
+pub type GDeflateBatch<'a> = dyn Fn(&[&[u8]], &mut [u8]) -> io::Result<()> + 'a;
 type OffsetRecord = (u64, [u16; PER_RECORD], [u8; PER_RECORD]);
 const ROOT_NAME: u32 = 0x7FFF_FFFF;
 /// Decompressed blocks kept for reads that take part of a block (16 MiB).
@@ -403,7 +403,7 @@ impl ZarArchive {
     /// Blocks `first..first + count` decompressed into `out` (`count` blocks long): their stored
     /// bytes, which lie together, taken with one read, then decompressed straight into `out` (on
     /// several threads for a large read: `set_threads`).
-    fn load_run(&self, first: u64, count: u64, out: &mut [u8], gpu: Option<&GDeflateBatch>) -> io::Result<()> {
+    fn load_run(&self, first: u64, count: u64, out: &mut [u8], gpu: Option<&GDeflateBatch<'_>>) -> io::Result<()> {
         if count == 1 {
             return self.load_block(first, out);
         }
@@ -519,7 +519,7 @@ impl ZarArchive {
 
     /// APR may provide a GPU decoder for large reads. Partial blocks and CPU
     /// callers retain the cache and normal decoder.
-    pub fn read_at_with_gdeflate(&self, node: u32, off: u64, buf: &mut [u8], gpu: Option<&GDeflateBatch>) -> io::Result<usize> {
+    pub fn read_at_with_gdeflate(&self, node: u32, off: u64, buf: &mut [u8], gpu: Option<&GDeflateBatch<'_>>) -> io::Result<usize> {
         let e = *self.tree.get(node as usize).filter(|e| e.file).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not a file in the archive"))?;
         if off >= e.b {
             return Ok(0);
@@ -1456,6 +1456,51 @@ mod tests {
         }
         std::fs::create_dir_all(root.join("emptydir")).unwrap();
         files
+    }
+
+    #[test]
+    fn gdeflate_batch_and_cpu_fallback() {
+        let d = tmp("gdeflate-batch");
+        let src = d.join("game");
+        std::fs::create_dir_all(&src).unwrap();
+        // The first file misaligns the large file. Its leading and trailing
+        // shared blocks use zstd/stored; full interior blocks use GDeflate.
+        std::fs::write(src.join("a"), b"prefix").unwrap();
+        let mut data = vec![17u8; 40 * BLOCK];
+        let mut seed = 0x12345678u32;
+        for b in &mut data[10*BLOCK..12*BLOCK] {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *b = seed as u8;
+        }
+        std::fs::write(src.join("b"), &data).unwrap();
+        let out = d.join("game.zar");
+        write_source_into(&Source::open(&src).unwrap(), &out, 1, 2, true, &|_, _| true).unwrap();
+        let zar = ZarArchive::open(&out).unwrap();
+        assert!(zar.records.iter().any(|(_, _, tags)| tags.contains(&GDEFLATE_CODEC)));
+        assert!(zar.records.iter().any(|(_, _, tags)| tags.contains(&STORED_CODEC)));
+        assert!(zar.records.iter().any(|(_, _, tags)| tags.contains(&ZSTD_CODEC)));
+        let calls = std::cell::Cell::new(0);
+        let batch = |tiles: &[&[u8]], out: &mut [u8]| {
+            calls.set(calls.get() + 1);
+            for (tile, block) in tiles.iter().zip(out.chunks_exact_mut(BLOCK)) {
+                crate::gdeflate::decode(tile, block)?;
+            }
+            Ok(())
+        };
+        let mut got = vec![0; data.len()];
+        let node = zar.lookup("b").unwrap();
+        assert_eq!(zar.read_at_with_gdeflate(node, 0, &mut got, Some(&batch)).unwrap(), data.len());
+        assert_eq!(got, data);
+        assert!(calls.get() >= 2);
+        let failing = |_: &[&[u8]], out: &mut [u8]| {
+            out.fill(0);
+            Err(io::Error::other("simulated GPU failure"))
+        };
+        assert_eq!(zar.read_at_with_gdeflate(node, 0, &mut got, Some(&failing)).unwrap(), data.len());
+        assert_eq!(got, data);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
