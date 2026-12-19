@@ -1077,6 +1077,7 @@ This happens when other software takes that range. Restart the PC and try again.
     // review of 2026-11-21.)
     if cfg.pb_check.as_deref() != Some("probe") {
         gpu::trcache::set_dir(cache_root.join("translations"));
+        gpu::fixedva::set_dir(cache_root.clone());
     }
     // DS_SPECS=<file name under the cache, or a path>: where the shader
     // programs' learned specs and code are kept (`gpu::precompile`).

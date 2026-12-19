@@ -579,6 +579,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
         crate::error!("precompile all: Vulkan: {e}");
         return 2;
     }
+    super::fixedva::init();
     let t_all = Instant::now();
     let (progs, recipes, total_words) = work_list(src, threads);
     let all = progs.len() + recipes.len();
@@ -1412,6 +1413,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         crate::error!("compile bench: Vulkan: {e}");
         return 2;
     }
+    super::fixedva::init();
     // DS_CB_BUNDLES=1: the game's own compute programs (the particle
     // bundles' and the engine's shader files) instead of the learned ones,
     // each with the spec guessed from its shader object: what compiling

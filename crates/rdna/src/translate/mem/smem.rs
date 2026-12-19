@@ -14,8 +14,10 @@ pub(in crate::translate) fn smem_dwords(name: &str) -> u32 {
 pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
     // (glc loads: coherent across workgroups, `T::volatile_loads`.)
     tr.volatile_loads = ins.glc();
+    tr.scalar_load = !ins.glc() && !tr.drops_scalar_cache;
     let r = smem_inner(tr, ins);
     tr.volatile_loads = false;
+    tr.scalar_load = false;
     r
 }
 

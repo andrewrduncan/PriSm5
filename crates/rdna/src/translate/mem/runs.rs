@@ -174,9 +174,8 @@ pub(super) fn span(tr: &mut T, a: Word, bytes: u32, act: Word) -> R<Span> {
 /// The `n` dwords from byte `at` of a run.
 pub(super) fn span_dwords(tr: &mut T, s: Span, at: u32, n: u32) -> R<Vec<Word>> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
-    let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
     let read = |tr: &mut T, dev: Word| -> R<Word> {
-        let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
+        let p = tr.guest_access_ptr(u, dev)?;
         let (ma, ops) = aligned(4);
         e(tr.b.load(u, None, p, vol(tr, ma), ops))
     };

@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) fn dword_ptr(tr: &mut T, var: Word, idx: Word) -> R<Word> {
+    let var = if tr.scalar_load { tr.scalar_view(var) } else { var };
     let z = tr.u(0);
     e(tr.b.access_chain(tr.t.sb_u32, None, var, [z, idx]))
 }
@@ -44,17 +45,9 @@ pub(super) fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) ->
     let inr = e(tr.b.logical_and(b, None, fits, le))?;
     let o = e(tr.b.u_convert(u64t, None, off))?;
     let a = e(tr.b.i_add(u64t, None, base, o))?;
-    let z = match tr.zero_addr {
-        Some(z) => z,
-        None => {
-            let zlo = tr.addr_header(0)?;
-            let zhi = tr.addr_header(1)?;
-            u64_of(tr, zlo, zhi)?
-        }
-    };
+    let z = zero_page(tr)?;
     let a = e(tr.b.select(u64t, None, inr, a, z))?;
-    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
-    let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+    let p = tr.guest_access_ptr(ty, a)?;
     Ok((p, inr))
 }
 

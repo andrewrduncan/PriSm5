@@ -131,6 +131,22 @@ impl Aperture {
     }
 }
 
+/// Whether an access goes to guest memory: its lane is active (`act`) and its address in none of
+/// `apertures`; None where that is not asked (no aperture, or [`bvh::paths`](crate::translate::bvh::paths)
+/// leaves the way off).
+fn outside(tr: &mut T, apertures: &[Aperture], act: Word) -> R<Option<Word>> {
+    if apertures.is_empty() || !tr.spec.bvh_hw || crate::translate::bvh::paths() & 1 == 0 {
+        return Ok(None);
+    }
+    let b = tr.t.bool_;
+    let mut go = act;
+    for ap in apertures {
+        let out = e(tr.b.logical_not(b, None, ap.inside))?;
+        go = e(tr.b.logical_and(b, None, go, out))?;
+    }
+    Ok(Some(go))
+}
+
 pub(super) fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let kind = name.strip_prefix("global_").or_else(|| name.strip_prefix("flat_")).unwrap_or(name);
@@ -138,7 +154,10 @@ pub(super) fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
     if tr.page_runs.contains_key(&ins.pc) {
         let n = smem_dwords(name);
         let act = tr.active()?;
-        if let Some(vals) = run_dwords(tr, ins.pc, n, act, &mut |tr, min| guest_address_at(tr, ins, min))? {
+        if let Some(mut vals) = run_dwords(tr, ins.pc, n, act, &mut |tr, min| guest_address_at(tr, ins, min))? {
+            if n == 2 && tr.bvh_lists.contains(&ins.pc) {
+                crate::translate::bvh::entry_or_end(tr, &mut vals)?;
+            }
             for (j, v) in vals.into_iter().enumerate() {
                 tr.set_vreg(ins.vdst() as u32 + j as u32, v)?;
             }
@@ -170,7 +189,32 @@ pub(super) fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
     if let Some(k) = kind.strip_prefix("load_") {
         let rdst = ins.vdst() as u32;
         if let Some(n) = dwords(k) {
-            let (mut vals, all) = guest_dwords(tr, a4, n, None)?;
+            let (mut vals, all) = match outside(tr, &apertures, act)? {
+                // (Not read where no lane's address is a guest one.)
+                Some(go) => {
+                    let mut tys = vec![u; n as usize];
+                    tys.push(b);
+                    let (z, t) = (tr.u(0), tr.bool_c(true));
+                    let mut v = either(
+                        tr,
+                        go,
+                        &tys,
+                        &mut |tr| {
+                            let (mut v, all) = guest_dwords(tr, a4, n, None)?;
+                            v.push(all);
+                            Ok(v)
+                        },
+                        &mut |_| {
+                            let mut v = vec![z; n as usize];
+                            v.push(t);
+                            Ok(v)
+                        },
+                    )?;
+                    let all = v.pop().ok_or("no values")?;
+                    (v, all)
+                }
+                None => guest_dwords(tr, a4, n, None)?,
+            };
             let mut miss = e(tr.b.logical_not(b, None, all))?;
             for (j, v) in vals.iter_mut().enumerate() {
                 for ap in &apertures {
@@ -178,6 +222,9 @@ pub(super) fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
                     let x = e(tr.b.load(u, None, p, None, []))?;
                     *v = e(tr.b.select(u, None, ap.inside, x, *v))?;
                 }
+            }
+            if n == 2 && tr.bvh_lists.contains(&ins.pc) {
+                crate::translate::bvh::entry_or_end(tr, &mut vals)?;
             }
             for (j, v) in vals.into_iter().enumerate() {
                 tr.set_vreg(rdst + j as u32, v)?;
@@ -225,17 +272,24 @@ pub(super) fn guest_global_inner(tr: &mut T, ins: &Inst) -> R<()> {
                     Ok(())
                 })?;
             }
-            for (j, v) in vals.into_iter().enumerate() {
-                let aj = at(tr, j as u32)?;
-                for (p, ok_) in guest_store_ptrs(tr, aj)? {
-                    let go = e(tr.b.logical_and(b, None, act, ok_))?;
-                    tr.guarded(go, &mut |tr| {
-                        let (ma, ops) = aligned(4);
-                        ok(tr.b.store(p, v, ma, ops))
-                    })?;
+            let go = outside(tr, &apertures, act)?;
+            let mut guest = |tr: &mut T| -> R<()> {
+                for (j, &v) in vals.iter().enumerate() {
+                    let aj = at(tr, j as u32)?;
+                    for (p, ok_) in guest_store_ptrs(tr, aj)? {
+                        let go = e(tr.b.logical_and(b, None, act, ok_))?;
+                        tr.guarded(go, &mut |tr| {
+                            let (ma, ops) = aligned(4);
+                            ok(tr.b.store(p, v, ma, ops))
+                        })?;
+                    }
                 }
-            }
-            return Ok(());
+                Ok(())
+            };
+            return match go {
+                Some(go) => tr.guarded(go, &mut guest),
+                None => guest(tr),
+            };
         }
         // Bytes and shorts: their bits of the dword, set by two atomics (other lanes may write
         // the dword's other bytes at the same time).

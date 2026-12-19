@@ -224,7 +224,7 @@ fn table() -> Option<&'static Table> {
                 return None;
             }
             let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST;
-            let (buf, _mem, va) = match hal::device_buffer_addressed(BYTES, usage) {
+            let (buf, _mem, va) = match hal::device_buffer_fixed(super::fixedva::Slot::Table, BYTES, usage) {
                 Ok(x) => x,
                 Err(e) => {
                     crate::warn!("gpu: guest page table ({} MiB): {e}", BYTES >> 20);
