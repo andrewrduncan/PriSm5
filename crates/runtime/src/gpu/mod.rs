@@ -4089,6 +4089,7 @@ pub fn profile_report() -> String {
     s.push_str(&cp::past_wait_status());
     s.push_str(&par::status());
     s.push_str(&images::memo_stats_line());
+    s.push_str(&exec::locked_binds_line());
     s.push_str(&exec::pre_window_line());
     if !exec::profiling_on() {
         // (With DS_PROFILE_GPU=1 the shader profile has them.)

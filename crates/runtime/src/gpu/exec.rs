@@ -6942,6 +6942,32 @@ thread_local! {
     pub(crate) static RESOLVE_SITE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
 }
 
+/// The binding that sent a stage's bindings under the image cache's lock (`Exec::bind_stage`):
+/// the memo loop stops at the first one it cannot take from this thread's memos.
+#[derive(Clone, Copy)]
+enum LockedBind {
+    View,
+    Dummy,
+    Sampler,
+    Table,
+    Storage,
+    Cube,
+    Array,
+    Floor,
+}
+
+/// By `LockedBind`: stages bound under the image cache's lock.
+static LOCKED_BINDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The census of `LOCKED_BINDS`, for the status.
+pub fn locked_binds_line() -> String {
+    let v = LOCKED_BINDS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!(
+        "    stages bound under the image cache's lock, by the first binding the memos missed: sampled view {}, null view {}, sampler {}, texture table {}, storage image {}, cube faces {}, other image array {}, floored samplers {}\n",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]
+    )
+}
+
 /// Whether a fill of [base, base + len) (`f`) covers the first dword of the metadata at `meta`:
 /// one fill of an allocation may give several images' metadata their clear (Codex C9).
 fn fill_covers(f: (u64, u64), meta: u64) -> bool {
@@ -25338,6 +25364,7 @@ impl Exec {
         // Sampled images and samplers from this thread's memos when every
         // one of them is there (no lock); else one image-cache lock for all.
         // Into the recycled vectors (only images and samplers fill them).
+        let mut cause = LockedBind::View;
         let memo = {
             let mut all = true;
             let tables = super::tune::table_views();
@@ -25355,6 +25382,7 @@ impl Exec {
                         Some(v) => bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(v))),
                         None => {
                             all = false;
+                            cause = LockedBind::Dummy;
                             break;
                         }
                     },
@@ -25368,6 +25396,7 @@ impl Exec {
                         }
                         None => {
                             all = false;
+                            cause = LockedBind::View;
                             break;
                         }
                     },
@@ -25375,6 +25404,7 @@ impl Exec {
                         Some(smp) => bound.imgs.push((b.binding, hal::DescKind::Sampler, hal::sampler_binding(smp))),
                         None => {
                             all = false;
+                            cause = LockedBind::Sampler;
                             break;
                         }
                     },
@@ -25392,11 +25422,17 @@ impl Exec {
                         }
                         None => {
                             all = false;
+                            cause = LockedBind::Table;
                             break;
                         }
                     },
                     (BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_), _) => {
                         all = false;
+                        cause = match b.kind {
+                            BindingKind::CubeFaces(_) => LockedBind::Cube,
+                            BindingKind::ImageArray(_) => LockedBind::Array,
+                            _ => LockedBind::Storage,
+                        };
                         break;
                     }
                     _ => {}
@@ -25404,8 +25440,15 @@ impl Exec {
             }
             // (Textures without their top levels, `images::dropped`: their samplers keep off those
             // levels; a texel read of one goes the long way, which makes it whole.)
-            all && (!super::images::dropping() || floor_samplers(&found.tr.out, &found.resources, &mut bound, None).unwrap_or(false))
+            let floored = !all || !super::images::dropping() || floor_samplers(&found.tr.out, &found.resources, &mut bound, None).unwrap_or(false);
+            if all && !floored {
+                cause = LockedBind::Floor;
+            }
+            all && floored
         };
+        if !memo {
+            LOCKED_BINDS[cause as usize].fetch_add(1, Ordering::Relaxed);
+        }
         self.bind_note = Some((gens, memo));
         if memo {
             return Ok(bound);

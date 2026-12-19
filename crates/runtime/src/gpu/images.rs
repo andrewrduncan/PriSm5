@@ -975,16 +975,23 @@ pub fn reset_memo_stats() {
 }
 
 /// One profile line on the per-thread memos.
+/// View memos made for one call (`view_as`), by why no tracked image was found: [the T# has no
+/// key, no image under its key, the key's image is gone, the view is of another image than the
+/// GPU-written one at the key (exact), than the GPU-written one an alias or depth lookup named,
+/// than the CPU-uploaded one at the key].
+static ONE_CALL: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 pub fn memo_stats_line() -> String {
     let s: Vec<u64> = MEMO_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     format!(
-        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, made for one call (no tracked region known: aliases, new images) {}, an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
+        "    image memos: views hit {}, missed {} (not memoized {}, other frame {}, GPU-written images changed {}, made for one call (no tracked region known: aliases, new images) {} (no key, none under it, its image gone, another than the GPU-written one at the key, than the GPU-written one an alias named, than the uploaded one at the key: {:?}), an image at the address changed {}, write tracking changed {}); GPU-written images' generation moved by: {}; keys hit {}, missed {}; generations since reset: image cache {}, write tracking {} (forced dirty, page not writable, CPU write fault, host write, GPU write, remap: {:?})\n",
         s[0],
         s[1] + s[2] + s[3] + s[4] + s[7] + s[8],
         s[1],
         s[2],
         s[3],
         s[8],
+        ONE_CALL.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)),
         s[7],
         s[4],
         GPU_GEN_CAUSES
@@ -12966,7 +12973,8 @@ impl Images {
         // The region of the image found (an alias of another format, or a
         // GPU-written image, has none): known before the lookup, or the
         // entry is good for this call only.
-        let found = key.and_then(|k| self.lookup(&k, false)).and_then(|(k, _)| self.map.get(&k)).filter(|i| i.image == r.1);
+        let looked = key.map(|k| self.lookup(&k, false));
+        let found = looked.flatten().and_then(|(k, _)| self.map.get(&k)).filter(|i| i.image == r.1);
         let region = found.and_then(|i| i.source_gen);
         let live = found.is_some_and(|i| self.rewritten.get(&i.key).is_some_and(|w| w.live(frame)));
         // A view onto a GPU-written image at the T#'s own address under another key (a format
@@ -12975,6 +12983,19 @@ impl Images {
         // every change of such an image moves. (Made for one call before: ~215 full lookups a
         // flip under the lock in GTA VI, bud1.)
         let gpu_alias = found.is_none() && memo_gpu_alias() && self.by_base.get(&t.base).is_some_and(|ks| ks.iter().any(|k| self.map.get(k).is_some_and(|i| i.image == r.1 && i.gpu_written)));
+        if found.is_none() && !gpu_alias {
+            // (Why: no key, no image under it, or another image than the view's.)
+            let why = match looked {
+                None => 0,
+                Some(None) => 1,
+                Some(Some((k, how))) => match self.map.get(&k) {
+                    None => 2,
+                    Some(i) if i.gpu_written => 3 + (how != "exact") as usize,
+                    Some(_) => 5,
+                },
+            };
+            ONE_CALL[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let stale = live || (found.is_none() && !gpu_alias) || region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
         let m = ViewMemo { frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, view: r.0, image: r.1, used: r.2 };
         if self.view_memo.len() >= MEMO_CAP {
