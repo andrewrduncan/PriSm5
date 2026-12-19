@@ -39,7 +39,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Astro Bot](#astro-bot) | PPSA21567 | 01.019.000 | **In game** | 2026-12-16 | RX 9070 XT | 60, opening scenes (RX 9070 XT) |
 | [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | PPSA01474 | 01.005.003 | **In game** | 2026-12-16 | RX 9070 XT | About 25, city street (RX 9070 XT) |
 | [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | 01.001.005 | **In game** | 2026-12-17 | RX 9070 XT, Radeon 8060S | 14, Trask Outpost (RX 9070 XT) |
-| [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game**, on a development branch only | 2026-12-19 | RX 9070 XT | With ray tracing: about 11 at the cell window, up to 15 walking in the cell (RX 9070 XT) |
+| [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game**, on a development branch only | 2026-12-19 | RX 9070 XT | With ray tracing: 10.8 at the cell window, up to 15 moving around in the cell (RX 9070 XT) |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-17 | Radeon 8060S | Up to 6, opening cutscene (Radeon 8060S) |
 | [SAROS](#saros) | PPSA07631 | 01.005.002 | **Menus** | 2026-12-18 | RX 9070 XT | 60, language screen (RX 9070 XT) |
 
@@ -107,7 +107,7 @@ Any other PS5 game can be chosen, but it is untested.
 
 - **How far it gets:** the intro video, the start screen, the pause menu and settings, the opening cutscenes and gameplay in the prison opening: the cell, the corridor and the common room. One run, driven by hand with ray tracing off, went on through the office cutscene into the next chapter's outdoor cutscenes (2026-12-19). Nothing after that has been tested.
 - **Ray tracing:** the game is built around it for its lighting, so it is on by default in that branch. On AMD it uses the card's own ray tests through a patched RADV driver; other Vulkan devices do the same tests with ordinary shader arithmetic, which is slower.
-- **Frame rate:** on the RX 9070 XT with ray tracing on, about 11 fps standing at the cell window, up to 15 while moving around in the cell and about 10 in the corridor (2026-12-19). With it off, 13 to 17 fps at the window. The picture is 3840x2160, drawn by the game at 2560x1440. The intro video and start screen run at 30.
+- **Frame rate:** on the RX 9070 XT with ray tracing on, 10.8 fps standing at the cell window, up to 15 while moving around in the cell and about 10 in the corridor (2026-12-19). With it off, 13 to 17 fps at the window. The picture is 3840x2160, drawn by the game at 2560x1440. The intro video and start screen run at 30.
 - **Known problems:** it is slow throughout, and the opening cutscenes run at 1 to 5 fps. With ray tracing off, eyes glow white, window glow is too strong and floors and corners show blotches; with it on, the glow and the blotches in the cell are gone, and the rest has not been checked yet.
 - **Builds:** development builds of 2026-12-18 and 2026-12-19.
 
@@ -134,4 +134,4 @@ Any other PS5 game can be chosen, but it is untested.
 
 ## Tell us about a game
 
-See [how to report a bug](report-a-bug.md). Please don't share game files, keys or download links.
+Open a [compatibility report](https://github.com/andrewrduncan/PriSm5/issues/new?template=compatibility_report.yml), also when everything works. For a fault, see [how to report a bug](report-a-bug.md). Please don't share game files, keys or download links.

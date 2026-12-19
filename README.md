@@ -16,7 +16,7 @@ PriSm5 is not tied to one game. The PS5 system layer, the graphics translation a
 | God of War Sons of Sparta | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight | 60 (the game's limit), Cyclops fight |
 | STAR WARS: Galactic Racer | PPSA28416 | 01.003.001 | In game: races can be driven, with stutter at crashes | 60 (the game's limit) parked; about 48 driving |
 | Marvel's Wolverine | PPSA03671 | 01.001.005 | In game: the intro and the first fights | 14, Trask Outpost |
-| Grand Theft Auto VI | PPSA38500 | 01.002.001 | On a development branch, not in `main` or a release yet: in game, the prison opening, with menus, settings and cutscenes | On that branch, ray tracing on: about 11 at the cell window, up to 15 walking in the cell |
+| Grand Theft Auto VI | PPSA38500 | 01.002.001 | On a development branch, not in `main` or a release yet: in game, the prison opening, with menus, settings and cutscenes | On that branch, ray tracing on: 10.8 at the cell window, up to 15 moving around in the cell |
 | Astro Bot | PPSA21567 | 01.019.000 | In game: the first steps after the opening | 60, opening scenes |
 | Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark, with faulty collisions | About 25, city street |
 | Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work; the opening cutscene runs but is too dark and very slow | Up to 6 in the opening cutscene (Radeon 8060S); gameplay not reached |
@@ -44,6 +44,12 @@ Captured from PriSm5's own game window (more in the [compatibility list](docs/co
 The [compatibility list](docs/compatibility.md) says what each status means, what was tested, when and on which machine, and the known problems. The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
 
 Apart from Demon's Souls, these games have only run on Linux and have no profile yet. Any other PS5 game can be chosen too: like them, it runs on the shared layer alone, with no fixes of its own, and the setup says it is untested. A game gets a profile (its title ids, its tested version and any fixes it needs) once it has been dumped and played.
+
+### Which games first
+
+PriSm5's work goes first to PS5 exclusives and to the biggest titles. As of December 2026, Demon's Souls, Astro Bot, Marvel's Wolverine, Ghost of Yōtei, SAROS and God of War Sons of Sparta have no official PC version, and Grand Theft Auto VI is out on consoles only so far. These games can't be had on a PC any other official way. They also use much of what makes the console special: ray tracing, the GPU's own instructions, its sound and its video decoding. The fixes they need go into the shared layer where possible, so they carry over to other games.
+
+It is an order of work, not a limit. Galactic Racer and Ratchet & Clank: Rift Apart also have PC versions, and their PS5 releases are tested here too.
 
 PriSm5 began as a fork of [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and the Regaliant contributors, a Windows port of Demon's Souls, and builds on their work under the same license.
 
@@ -156,6 +162,10 @@ Goals, roughly in order. They are aims, not promises or dates.
 - Mod support: a mods folder whose files the game loads in place of its own, so mods never change your game files.
 - Online play: messages, bloodstains, co-op and invasions through a community server. This is the biggest goal and the furthest off.
 
+## Contributing
+
+PriSm5 is developed by its author alone for now, and code contributions (pull requests, patches) are not accepted. Issues are how you can help: [bug reports, compatibility reports and ideas](CONTRIBUTING.md) are welcome.
+
 ## More
 
 - [Install, update and uninstall](docs/install.md)
@@ -167,6 +177,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 - [PS5 GPU coverage](docs/gpu-coverage.md)
 - [How it works](docs/how-it-works.md)
 - [Building from source](docs/building.md)
+- [Contributing](CONTRIBUTING.md)
 - [License](docs/license.md)
 
 PriSm5 is free software under the GNU General Public License version 3 or later, with an additional permission for DLSS and XeSS. See [License](docs/license.md).
