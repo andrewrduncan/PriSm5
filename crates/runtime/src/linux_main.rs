@@ -163,6 +163,7 @@ fn run() -> Result<(), String> {
     let mut run_dispatch: Option<PathBuf> = None;
     let mut conformance = false;
     let mut bvh_check = None;
+    let mut dispatch_bench = false;
     let mut prepare = None;
     let mut prepare_seconds = None;
     let mut prepare_stage = None;
@@ -187,6 +188,7 @@ fn run() -> Result<(), String> {
                 compile_bench = Some(v);
             }
             Some("--conformance") => conformance = true,
+            Some("--dispatch-bench") => dispatch_bench = true,
             Some("--bvh-check") => bvh_check = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())).filter(|&n| n > 0 && n <= 10_000).ok_or("--bvh-check needs 1..10000 rounds")?),
             Some("--run-dispatch") => run_dispatch = Some(PathBuf::from(args.next().ok_or("--run-dispatch needs a request directory")?)),
             Some("--prepare-shaders") => prepare = Some(args.next().and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())).filter(|&n| n > 0 && n <= 64).ok_or("--prepare-shaders needs 1..64 compiler threads")?),
@@ -269,8 +271,8 @@ fn run() -> Result<(), String> {
     if audio_check { audio::smoke_test()?; println!("SDL audio silence queue consumed"); return Ok(()); }
     if precompile.is_some() && (headless || load_only || relay) { return Err("--precompile-all requires the GPU and cannot be combined with --headless, --load-only or --relay-newgame".into()); }
     if compile_bench.is_some() && (headless || load_only || relay || precompile.is_some()) { return Err("--compile-bench requires the GPU and runs alone".into()); }
-    if (run_dispatch.is_some() || conformance || bvh_check.is_some()) && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some()) { return Err("--run-dispatch, --conformance and --bvh-check require the GPU and run alone".into()); }
-    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || bvh_check.is_some() { offscreen = true; }
+    if (run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench) && (headless || load_only || relay || precompile.is_some() || compile_bench.is_some()) { return Err("--run-dispatch, --conformance, --bvh-check and --dispatch-bench require the GPU and run alone".into()); }
+    if precompile.is_some() || pb_check.is_some() || compile_bench.is_some() || run_dispatch.is_some() || conformance || bvh_check.is_some() || dispatch_bench { offscreen = true; }
     if offscreen && headless { return Err("--offscreen and --headless are mutually exclusive".into()); }
     if offscreen { unsafe { std::env::set_var("DS_LINUX_HIDDEN", "1"); } }
     if relay {
@@ -440,6 +442,14 @@ fn run() -> Result<(), String> {
     }
     if conformance {
         shutdown(gpu::rundispatch::conformance());
+    }
+    #[cfg(gpu_vulkan)]
+    if dispatch_bench {
+        shutdown(gpu::dispbench::run());
+    }
+    #[cfg(not(gpu_vulkan))]
+    if dispatch_bench {
+        return Err("--dispatch-bench needs the Vulkan build".into());
     }
     if let Some(rounds) = bvh_check {
         shutdown(gpu::rundispatch::bvh_check(rounds));
