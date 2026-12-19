@@ -10414,7 +10414,9 @@ impl Images {
         // memory never holds those, so a re-upload after eviction would lose them, as evicting the
         // images the GPU wrote lost 4-2's architecture, 2026-10-19. Added 2026-11-22 small hours;
         // the 7 GB tours could not measure it either way: TRIED.md.)
-        let demote = under_pressure() && hal::system_can_take(1 << 20);
+        // (`tune evict_short`: the short age under pressure also when system memory has no room for
+        // what comes back. Without it the long one then, 120 flips: 20 s of GTA VI on the water.)
+        let demote = under_pressure() && (super::tune::evict_short() || hal::system_can_take(1 << 20));
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
