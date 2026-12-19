@@ -2684,6 +2684,16 @@ mod meta_now_tests {
 }
 
 #[cfg(test)]
+mod evict_age_tests {
+    /// The eviction ages follow the flip rate below 30 a second, and are the constants above it.
+    #[test]
+    fn evict_age_follows_a_low_rate() {
+        assert_eq!([None, Some(400), Some(120), Some(12), Some(0)].map(|f| super::age_at(false, f)), [120, 120, 120, 12, 8]);
+        assert_eq!([None, Some(60), Some(3), Some(0)].map(|f| super::age_at(true, f)), [30, 30, 4, 4]);
+    }
+}
+
+#[cfg(test)]
 mod retire_tests {
     use super::{MOVED_AGE, MOVED_FROM, RETIRE_AGE, retire_age};
 
@@ -2931,6 +2941,20 @@ static EVICTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::
 /// broke every level (the title maps its direct memory again with its
 /// contents; 2026-10-19).
 const EVICT_AGE: u64 = 120;
+
+/// `EVICT_AGE` (under pressure `EVICT_AGE_PRESSURE`) at the rate of the last seconds: the flips
+/// of 4 s (1 s), at least 8 (4), never more than the constant. At 30 flips a second and above the
+/// constants themselves. GTA VI at 2-3 flips a second, 2026-12-19: 120 flips were 40-60 s, every
+/// texture of a drive through the city counted as in use, and video memory filled to its budget
+/// with the eviction's mark 2 GB below.
+fn evict_age(pressure: bool) -> u64 {
+    age_at(pressure, super::exec::flips_in(if pressure { 1 } else { 4 }))
+}
+
+fn age_at(pressure: bool, flips: Option<u64>) -> u64 {
+    let (least, most) = if pressure { (4, EVICT_AGE_PRESSURE) } else { (8, EVICT_AGE) };
+    flips.map_or(most, |f| f.clamp(least, most))
+}
 
 /// Cold uploaded textures parked with purgeable memory (`Images::park_cold`), which the OS may
 /// take under memory pressure. On by default where the backend has purgeable memory (Metal);
@@ -10302,10 +10326,11 @@ impl Images {
         // images the GPU wrote lost 4-2's architecture, 2026-10-19. Added 2026-11-22 small hours;
         // the 7 GB tours could not measure it either way: TRIED.md.)
         let demote = under_pressure() && hal::system_can_take(1 << 20);
+        let (age, short) = (evict_age(false), evict_age(true));
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !<hal::B as hal::Backend>::in_system(&i.mem) && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE })
+            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !<hal::B as hal::Backend>::in_system(&i.mem) && demote { short } else { age })
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         let superseded = self.superseded(frame);
