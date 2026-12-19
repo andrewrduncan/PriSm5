@@ -110,6 +110,8 @@ pub(super) fn take(kind: usize) -> Result<(hal::Buffer, hal::Memory, *mut u8), S
 
 /// Snapshot segments of other sizes than `SEGS[SNAPS]`, given back: (bytes, segment).
 static BIG: Mutex<Vec<(u64, Seg)>> = Mutex::new(Vec::new());
+/// Of `take_big`: [given back ones taken, made at their use, ns making those, the longest].
+static BIG_USES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// A snapshot segment of `size` bytes, for one snapshot too large for the usual: one given back, or
 /// made now.
@@ -119,9 +121,16 @@ pub(super) fn take_big(size: u64) -> Result<(hal::Buffer, hal::Memory, *mut u8),
         g.iter().position(|b| b.0 == size).map(|i| g.swap_remove(i).1)
     };
     if let Some((b, m, p)) = got {
+        BIG_USES[0].fetch_add(1, Ordering::Relaxed);
         return Ok((b, m, p as *mut u8));
     }
-    hal::upload_buffer(size, hal::BufUsage::STORAGE | hal::BufUsage::INDEX)
+    let t = std::time::Instant::now();
+    let made = hal::upload_buffer(size, hal::BufUsage::STORAGE | hal::BufUsage::INDEX)?;
+    let ns = t.elapsed().as_nanos() as u64;
+    BIG_USES[1].fetch_add(1, Ordering::Relaxed);
+    BIG_USES[2].fetch_add(ns, Ordering::Relaxed);
+    BIG_USES[3].fetch_max(ns, Ordering::Relaxed);
+    Ok(made)
 }
 
 /// A snapshot segment of `size` bytes from `take` or `take_big` that no batch uses any more.
@@ -135,6 +144,7 @@ pub(super) fn line() -> String {
         let v = USES[kind].each_ref().map(|c| c.load(Ordering::Relaxed));
         format!("{} taken from the reserve ({} left), {} made at their use in {} ms (longest {} ms)", v[0], FREE[kind].lock().len(), v[1], v[2] / 1_000_000, v[3] / 1_000_000)
     };
+    let big = BIG_USES.each_ref().map(|c| c.load(Ordering::Relaxed));
     let state = ["off", "being filled", "filled", "ended early"][FILL[0].load(Ordering::Relaxed).min(3) as usize];
-    format!("    slots' system memory (`tune seg_reserve`, {state}, {} ms, {} staging buffers): snapshot segments {}; rings {}\n", FILL[1].load(Ordering::Relaxed), FILL[2].load(Ordering::Relaxed), part(SNAPS), part(RINGS))
+    format!("    slots' system memory (`tune seg_reserve`, {state}, {} ms, {} staging buffers): snapshot segments {}; rings {}; larger snapshot segments {} taken again, {} made at their use in {} ms (longest {} ms)\n", FILL[1].load(Ordering::Relaxed), FILL[2].load(Ordering::Relaxed), part(SNAPS), part(RINGS), big[0], big[1], big[2] / 1_000_000, big[3] / 1_000_000)
 }
