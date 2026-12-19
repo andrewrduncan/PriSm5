@@ -10656,13 +10656,14 @@ impl Images {
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         cands.sort_unstable_by_key(|c| c.0);
-        let (mut out, mut freed) = (Vec::new(), 0u64);
+        let (mut out, mut freed, now) = (Vec::new(), 0u64, std::time::Instant::now());
         for (_, k) in cands {
             if freed >= want {
                 break;
             }
             if let Some((e, bytes, _)) = self.drop_image(&k) {
                 freed += bytes;
+                self.evicted_at.insert(k, now);
                 out.push(e);
             }
         }
