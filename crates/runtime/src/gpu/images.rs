@@ -1016,14 +1016,36 @@ pub fn sampler_hit_floored(s: [u32; 4], compare: bool, floor: u8) -> Option<hal:
     tls(|m| m.samplers.get(&(s, compare, extra)).copied())
 }
 
-/// Views of textures made without their top levels (`dropped`) where views have no least level
-/// of detail (Metal): the levels from the view's first that hold no memory. The samplers they
-/// are sampled with keep off them (`Images::sampler_floored`, `exec`'s bindings).
+/// Where views have no least level of detail (Metal): the level of detail, from the view's first
+/// level and in sixteenths, its sampling keeps off - the levels of a texture made without its top
+/// levels (`dropped`) that hold no memory, and the T#'s MIN_LOD (where its mips' streaming stops
+/// the sampling). The samplers they are sampled with keep off them (`Images::sampler_floored`,
+/// `exec`'s bindings).
 static VIEW_FLOOR: parking_lot::RwLock<Option<HashMap<hal::ImageView, u8>>> = parking_lot::RwLock::new(None);
+/// A view has a floor (`VIEW_FLOOR`): the bindings look for them.
+static FLOORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The levels from `v`'s first its sampling must keep off (`VIEW_FLOOR`; 0: none).
+/// Whether any view has a floor (`view_floor`).
+pub fn floors_on() -> bool {
+    FLOORS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Views being destroyed: their floors go (a later view may take the same handle).
+pub fn forget_floors<'a>(views: impl IntoIterator<Item = &'a hal::ImageView>) {
+    if !floors_on() {
+        return;
+    }
+    if let Some(m) = VIEW_FLOOR.write().as_mut() {
+        for v in views {
+            m.remove(v);
+        }
+    }
+}
+
+/// The level of detail from `v`'s first level its sampling keeps off, in sixteenths
+/// (`VIEW_FLOOR`; 0: none).
 pub fn view_floor(v: hal::ImageView) -> u8 {
-    if !dropping() {
+    if !floors_on() {
         return 0;
     }
     VIEW_FLOOR.read().as_ref().and_then(|m| m.get(&v).copied()).unwrap_or(0)
@@ -12586,9 +12608,9 @@ impl Images {
             if depth { swz } else { layout.view_swizzle(swz) }
         };
         // (The T#'s MIN_LOD, 4.8 fixed point in the resource's mips: where its streaming stops
-        // the sampling, `vk::Ctx::view_min_lod`. Part of the view key: the same image is bound
-        // with other clamps as its mips stream in.)
-        let min_lod = if storage || !hal::caps().view_min_lod { 0 } else { t.min_lod };
+        // the sampling, `vk::Ctx::view_min_lod`; without it, the view's samplers', `VIEW_FLOOR`.
+        // Part of the view key: the same image is bound with other clamps as its mips stream in.)
+        let min_lod = if storage { 0 } else { t.min_lod };
         let vkey = (fmt, vt, t.base_level, levels.saturating_sub(t.base_level).max(1), base_layer, layer_count, swz, (storage as u32) | (stencil as u32) << 1 | (min_lod << 8));
         if storage {
             self.write_seq += 1;
@@ -12690,8 +12712,13 @@ impl Images {
             hal::B::create_view(img.image, &d).map_err(|e| format!("{e} ({vkey:?})"))?
         };
         img.views.insert(vkey, v);
-        if no_top && !hal::caps().view_min_lod {
-            VIEW_FLOOR.write().get_or_insert_with(Default::default).insert(v, (gone - base_level) as u8);
+        if (no_top || min_lod != 0) && !hal::caps().view_min_lod {
+            // (From the view's first level, in sixteenths rounded up: never below the clamp.)
+            let floor = ((lod - base_level as f32) * 16.0).ceil().clamp(0.0, 255.0) as u8;
+            if floor > 0 {
+                VIEW_FLOOR.write().get_or_insert_with(Default::default).insert(v, floor);
+                FLOORS.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Ok((v, img.image, img.used))
     }
@@ -12702,8 +12729,8 @@ impl Images {
         self.sampler_floored(s, compare_use, 0)
     }
 
-    /// `sampler` whose least level of detail is at least `floor`: for views whose first `floor`
-    /// levels hold no memory (`view_floor`). Its key's top byte.
+    /// `sampler` whose least level of detail is at least `floor` sixteenths: for views whose first
+    /// levels hold no memory or whose T# clamps them (`view_floor`). Its key's top byte.
     pub fn sampler_floored(&mut self, s: [u32; 4], compare_use: bool, floor: u8) -> Result<hal::Sampler, String> {
         // The PC filtering and the surfaces' extra level-of-detail bias below the title's own
         // render size (`sampler_key_extra`), read once: the key and the sampler agree.
@@ -12769,8 +12796,8 @@ impl Images {
                 7 => hal::CompareOp::Always,
                 _ => hal::CompareOp::Never,
             }),
-            min_lod: min_lod.max(floor as f32),
-            max_lod: if mip == 0 || mip0_only() { min_lod.max(floor as f32) + 0.25 } else { max_lod.max(min_lod).max(floor as f32) },
+            min_lod: min_lod.max(floor as f32 / 16.0),
+            max_lod: if mip == 0 || mip0_only() { min_lod.max(floor as f32 / 16.0) + 0.25 } else { max_lod.max(min_lod).max(floor as f32 / 16.0) },
             border,
         };
         let v = <hal::B as hal::Backend>::create_sampler(&desc)?;

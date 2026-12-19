@@ -795,6 +795,9 @@ fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, 
     if let Some(c) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return Ok(c.clone());
     }
+    // (Big programs a few at a time, and `DS_COMPILE_WORKERS`, as on Vulkan: `compile::big_permit`.)
+    let _big = crate::gpu::compile::big_permit(spirv.len());
+    let _permit = crate::gpu::compile::driver_permit();
     let store = super::super::store::global();
     let msl = store.to_msl(spirv, dispatch_base)?;
     if msl.stage != shader::Stage::Compute {
