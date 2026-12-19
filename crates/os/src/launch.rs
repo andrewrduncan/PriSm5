@@ -2,7 +2,7 @@
 //! read-only, fullscreen when chosen, its own saves folder when there is one (PriSm5's portable
 //! layout, `DSPORT_HOME`), and its output kept in `<cache>/os-logs/<game>.log`.
 
-use crate::config::Config;
+use crate::config::{saves_in_games, Config};
 use crate::library::Entry;
 use dsconfig::paths::Paths;
 use std::path::PathBuf;
@@ -24,6 +24,10 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry) -> Result<Child, String> {
     let mut cmd = Command::new(&program);
     cmd.arg("--app").arg(&e.path);
     if let Some(dir) = e.path.parent() {
+        // (Whatever way the folders came: an older settings file, `--games`.)
+        if cfg.saves.as_ref().is_some_and(|s| saves_in_games(s, dir)) {
+            return Err("The saves folder is inside the games folder, which games cannot write to. Choose another saves folder in Settings.".into());
+        }
         cmd.env("DS_READONLY_ROOTS", dir).current_dir(program.parent().unwrap_or(dir));
     }
     // Start games fullscreen chooses only the mode the game opens in; the game's Window Mode
