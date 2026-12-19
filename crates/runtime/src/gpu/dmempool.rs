@@ -238,7 +238,7 @@ fn outside(a: u64, e: u64) -> bool {
 static LATE: (parking_lot::Mutex<Vec<(u64, u64)>>, parking_lot::Condvar) = (parking_lot::Mutex::new(Vec::new()), parking_lot::Condvar::new());
 
 /// Hands ranges to the helper (started by the first; it takes `MEM` itself, so callers may hold it).
-fn late(ranges: &[(u64, u64)]) {
+pub(super) fn late(ranges: &[(u64, u64)]) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     LATE.0.lock().extend_from_slice(ranges);
     LATE.1.notify_one();
