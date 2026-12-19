@@ -9903,6 +9903,11 @@ impl Images {
     /// clears pending on metadata inside it read `v` (after `note_writes`
     /// for the same dispatch, which marked them unknown).
     pub fn note_meta_fill(&mut self, base: u64, len: u64, v: u32) {
+        self.note_meta_fill_but(base, len, v, None);
+    }
+
+    /// `note_meta_fill`, leaving out the images in `skip`.
+    fn note_meta_fill_but(&mut self, base: u64, len: u64, v: u32, skip: Option<&std::collections::HashSet<ImageKey>>) {
         if plain_clear_code(v) {
             mark_filled(base);
         }
@@ -9911,6 +9916,9 @@ impl Images {
             return;
         }
         for (meta, key, layers) in self.meta_reach(base, base.saturating_add(len), true) {
+            if skip.is_some_and(|s| s.contains(&key)) {
+                continue;
+            }
             if trace_clears() {
                 crate::info!("trace clears: {:#x} ({:?} {}x{}) pending: fill {base:#x}+{len:#x} of {v:#x} covers its metadata {meta:#x} (layers {layers:#x}) (for flip {}, {})", key.base, key.format, key.width, key.height, crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1, std::thread::current().name().unwrap_or("?"));
             }
@@ -9946,11 +9954,13 @@ impl Images {
     /// where the stretch stopped at that use, `waited`).
     pub fn apply_held_fills(&mut self, fills: &[HeldFill], used: &std::collections::HashSet<ImageKey>) {
         for f in fills {
-            if !f.waited && self.meta_reach(f.base, f.base.saturating_add(f.len), true).iter().any(|(_, k, _)| used.contains(k)) {
-                continue;
-            }
-            self.note_meta_fill(f.base, f.len, f.word);
-            if f.doubted {
+            // (An image the held work drew to without this fill's clear keeps what it drew; the
+            // other images the fill reaches get their clear: one fill of an allocation may cover
+            // several targets' metadata, Codex C9.)
+            let skip = (!f.waited).then_some(used);
+            let first_used = skip.is_some_and(|u| self.meta_reach(f.base, f.base.saturating_add(4), true).iter().any(|(_, k, _)| u.contains(k)));
+            self.note_meta_fill_but(f.base, f.len, f.word, skip);
+            if f.doubted && !first_used {
                 self.note_meta_writes(&[(f.base, 4)]);
             }
         }

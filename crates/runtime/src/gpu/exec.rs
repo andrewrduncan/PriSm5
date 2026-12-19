@@ -6942,6 +6942,31 @@ thread_local! {
     pub(crate) static RESOLVE_SITE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
 }
 
+/// Whether a fill of [base, base + len) (`f`) covers the first dword of the metadata at `meta`:
+/// one fill of an allocation may give several images' metadata their clear (Codex C9).
+fn fill_covers(f: (u64, u64), meta: u64) -> bool {
+    meta >= f.0 && meta.saturating_add(4) <= f.0.saturating_add(f.1)
+}
+
+/// Whether metadata in `metas` (a chunk's) lies in one of `fills` (another chunk's) and in none of
+/// `before` (the fills the work before the run made, which every chunk saw).
+fn missed_fill(mut fills: impl Iterator<Item = (u64, u64)>, metas: &HashSet<u64>, before: &[(u64, u64)]) -> bool {
+    !metas.is_empty() && fills.any(|f| metas.iter().any(|&m| fill_covers(f, m) && !before.iter().any(|&b| fill_covers(b, m))))
+}
+
+#[cfg(test)]
+#[test]
+fn a_fill_covers_every_metadata_inside_it() {
+    let f = (0x1000, 0x4000);
+    assert!(fill_covers(f, 0x1000) && fill_covers(f, 0x3000) && fill_covers(f, 0x4ffc));
+    assert!(!fill_covers(f, 0xffc) && !fill_covers(f, 0x4ffd) && !fill_covers(f, 0x5000));
+    // C9: one fill of [M, M+0x4000), a chunk binds a target whose metadata is M+0x2000.
+    let metas: HashSet<u64> = [0x3000].into_iter().collect();
+    assert!(missed_fill([f].into_iter(), &metas, &[]));
+    assert!(!missed_fill([f].into_iter(), &metas, &[(0x3000, 0x100)]), "the work before the run filled it");
+    assert!(!missed_fill([(0x8000, 0x100)].into_iter(), &metas, &[]));
+}
+
 impl Exec {
     fn tap_cs(&mut self, p: &Prepared, bound: &Bound) {
         let list = tap_list();
@@ -15200,7 +15225,7 @@ pub struct Exec {
     held_run_writes: Option<std::sync::Arc<super::ranges::Ranges>>,
     held_run_keys: Option<std::sync::Arc<HashMap<super::images::ImageKey, u8>>>,
     /// And the blocks that work filled (`held_fills`).
-    held_run_fills: Option<std::sync::Arc<[u64]>>,
+    held_run_fills: Option<std::sync::Arc<[(u64, u64)]>>,
     /// The metadata the held run's fast-cleared images were bound with, and the images, found
     /// at the chunk's first use (`claim_meta`: once a chunk, not a draw).
     held_run_metas: Option<Vec<(u64, super::images::ImageKey)>>,
@@ -24089,7 +24114,7 @@ impl Exec {
     /// command processor's held executor past a label wait does (its image notes its own, its
     /// CPU reads, placed ranges and uploaded pages kept for the stretch's checks), and stops on
     /// a CPU read of `writes` or a use of an image in `keys` (the held work before the run).
-    pub fn held_chunk_begin(&mut self, writes: std::sync::Arc<super::ranges::Ranges>, keys: std::sync::Arc<HashMap<super::images::ImageKey, u8>>, fills: std::sync::Arc<[u64]>) {
+    pub fn held_chunk_begin(&mut self, writes: std::sync::Arc<super::ranges::Ranges>, keys: std::sync::Arc<HashMap<super::images::ImageKey, u8>>, fills: std::sync::Arc<[(u64, u64)]>) {
         self.held = true;
         self.past_grow = true;
         self.held_reset();
@@ -24180,9 +24205,10 @@ impl Exec {
         self.held_clears.keys().map(|k| (*k, 0)).chain(self.held_over.iter().map(|k| (*k, 1))).collect()
     }
 
-    /// The blocks it filled that no image was known to have as metadata (`par::Run::held_fills`).
-    pub fn held_fill_blocks(&self) -> std::sync::Arc<[u64]> {
-        self.held_fills.iter().map(|f| f.base).collect()
+    /// The blocks it filled that no image was known to have as metadata (`par::Run::held_fills`):
+    /// [base, base + len) each, as one fill may cover several images' metadata (Codex C9).
+    pub fn held_fill_blocks(&self) -> std::sync::Arc<[(u64, u64)]> {
+        self.held_fills.iter().map(|f| (f.base, f.len)).collect()
     }
 
     /// Whether the block at `meta` was filled in this held stretch or in the held work before its
@@ -24194,17 +24220,17 @@ impl Exec {
         }
         self.held_metas.insert(meta);
         let mut own = false;
-        for f in self.held_fills.iter_mut().filter(|f| f.base == meta) {
+        for f in self.held_fills.iter_mut().filter(|f| fill_covers((f.base, f.len), meta)) {
             f.waited = true;
             own = true;
         }
-        own || self.held_run_fills.as_ref().is_some_and(|f| f.contains(&meta))
+        own || self.held_run_fills.as_ref().is_some_and(|f| f.iter().any(|&r| fill_covers(r, meta)))
     }
 
     /// Whether a chunk of a held run names metadata that an earlier chunk of the run filled
     /// (neither saw the other; `before`: the fills of the work before the run, which it saw).
-    pub fn chunk_missed_fill(&self, h: &HeldChunk, before: &[u64]) -> bool {
-        !h.metas.is_empty() && self.held_fills.iter().any(|f| h.metas.contains(&f.base) && !before.contains(&f.base))
+    pub fn chunk_missed_fill(&self, h: &HeldChunk, before: &[(u64, u64)]) -> bool {
+        missed_fill(self.held_fills.iter().map(|f| (f.base, f.len)), &h.metas, before)
     }
 
     /// The metadata this held executor's commands named.
