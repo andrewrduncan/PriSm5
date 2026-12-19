@@ -400,6 +400,15 @@ pub fn encode(data: &[u8]) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     #[test]
+    fn reference_dynamic_tile() {
+        let packed = include_bytes!("gdeflate-tests/reference-dynamic.tile");
+        let expected: Vec<_> = (0..65536).map(|i| ((i / 64) ^ (i % 16)) as u8).collect();
+        let mut decoded = vec![0; expected.len()];
+        decode(packed, &mut decoded).unwrap();
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
     fn round_trip() {
         let mut seed = 42u32;
         let random: Vec<_> = (0..65536)
