@@ -7973,7 +7973,7 @@ fn flush_for_line(flips: u64) -> String {
             format!("{} for {who} {:.2} ms ({:.2}; last {:#x}+{:#x})", if why.is_empty() { "sync" } else { why }, per(x[1]) / 1e6, per(x[0]), x[2], x[3])
         })
         .collect();
-    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?})\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair))
+    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh ({} checked inline); CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?})\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_INLINE.load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair))
 }
 
 fn flush_site_lines(flips: u64) -> String {
@@ -8702,6 +8702,17 @@ fn clamp_pipe() -> Result<&'static MergePipe, String> {
 const ARGS_SLOTS: u64 = 1 << 15;
 /// Indirect draws that took their arguments on the GPU: plain, indexed, mesh.
 pub(super) static ARGS_ON_GPU: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// GPU argument records made inline after their writer in the same batch.
+static ARGS_INLINE: AtomicU64 = AtomicU64::new(0);
+
+/// Experiment: keep a culling dispatch and the draw that reads its arguments
+/// in one batch. The argument check runs after the dispatch, before the
+/// indirect command, with barriers on both sides.
+fn args_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DRAW_ARGS_INLINE").ok().as_deref() == Some("1"))
+}
+
 /// Single indirect draws whose CPU read of their arguments waited for GPU work (profiled runs only),
 /// [count, microseconds] by why they did not take them on the GPU: the draw's registers take words
 /// of them (`p(1)`), its vertex shader has an instance offset slot, a capture or argument check, no
@@ -20742,20 +20753,23 @@ impl Exec {
         if !open && INFLIGHT.latest(&r).is_none() {
             return false;
         }
-        // (What this batch writes comes after its prologue.)
+        // (What this batch writes comes after its prologue; the inline
+        // experiment can instead check the arguments in command order.)
         if open {
             if self.deferred {
                 return false;
             }
-            self.submit_for("draw arguments");
+            if !args_inline() {
+                self.submit_for("draw arguments");
+            }
         }
         true
     }
 
-    /// A record `rdna::kernels::draw_args` makes, in this batch's prologue, of the indirect
-    /// arguments at guest `a`: the buffer, its offset there and its device address.
+    /// Record the checked indirect arguments at guest `a` in the prologue or
+    /// inline after their writer: the buffer, its offset and device address.
     pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32) -> Result<(hal::Buffer, u64, u64), String> {
-        args_pipe()?;
+        let pipe = args_pipe()?;
         let bytes = if kind == rdna::kernels::ARGS_INDEXED { 20 } else { 16 };
         let (_, off, _) = self.fe2_place(a, bytes, false).ok_or_else(|| format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)"))?;
         let src = super::resident::mirror_address() + off;
@@ -20770,8 +20784,23 @@ impl Exec {
         let at = self.args_next % ARGS_SLOTS * each;
         self.args_next += 1;
         let dst = va + at;
-        let _ = self.open_pre();
-        self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, 0]);
+        let words = [src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, 0];
+        // Placement or the draw's other dependencies may already have
+        // submitted the writer. In that case the usual prologue still works.
+        if args_inline() && self.pending.overlaps(a, bytes) {
+            self.end_rendering_then_barrier();
+            let cmd = hal::Cmd::raw(self.cmd());
+            cmd.bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+            let pc: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+            cmd.push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc);
+            cmd.dispatch(1, 1, 1);
+            self.dyncache.cs_pipeline = pipe.pipeline;
+            self.barrier();
+            ARGS_INLINE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let _ = self.open_pre();
+            self.pre_args.push(words);
+        }
         ARGS_ON_GPU[kind as usize].fetch_add(1, Ordering::Relaxed);
         Ok((buf, at, dst))
     }
