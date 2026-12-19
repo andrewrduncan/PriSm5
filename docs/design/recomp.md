@@ -81,6 +81,19 @@ for stores, with plain accesses for the stack (`rsp`/`rbp`-relative: pushes, spi
 which no other thread reads), as FEX-Emu does. That is correct by construction. Relaxing stores
 further (only in functions that synchronise) is a later, measured optimisation.
 
+**Alignment.** `ldapr`/`stlr` (and the atomics) fault on an access that crosses a 16-byte
+boundary, which x86 does without complaint (packed structures, byte buffers). Every ordered
+access is translated with a `nop` beside it. The first time one faults, the handler
+(`rt::fix_unaligned`) does the access itself and rewrites that site in place: a plain `ldur`
+followed by `dmb ishld`, or `dmb ishst` then a plain `stur`. That keeps x86's order at any
+alignment, and the site never faults again. The barrier goes in first, so code another thread
+runs mid-patch is right at every step. The blob is mapped `MAP_JIT` (at its fixed place, by
+hint) and written with `pthread_jit_write_protect_np`, which affects only the writing thread.
+Measured on a libc bignum loop whose data sat at an odd address: trapping on every access cost
+6 s (2.3 M faults); patched, the loop takes 190 ms, against Rosetta's 160 ms. The two barriers
+are that difference, and they are needed. Split atomics (`lock` on a value across 16 bytes)
+are rarer: they are done in the handler under one lock, every time.
+
 ## The translator
 
 ### Back end: our own arm64 emitter, not C or Cranelift
@@ -102,20 +115,44 @@ Considered:
 (with the carry inverted after subtraction, `cfinv` where needed); PF and AF are computed only
 when read, from the last result kept aside.
 
-### Calls, returns and the stack
+### A module's translation (`translate.rs`)
 
-- The guest stack is real: `call` pushes the guest return address, pushes and pops go to guest
-  memory, so the title's unwinder (`.eh_frame`), backtraces and anything that reads its stack
-  see what they would on x86.
-- A guest `call` to a known function is also a host `bl`; a guest `ret` compares the popped
-  address with the one its host frame expects and returns natively when they match (nearly
-  always). When they don't (`longjmp`, exceptions, fiber switches, return-address tricks), it
-  goes to a slow path that unwinds the host stack to the frame matching the guest stack pointer
-  and continues at the translation of the popped address.
-- Indirect calls and jumps look the guest address up in a table of translated entry points;
-  jump tables found by analysis are translated to direct dispatch.
-- Code analysis did not find (and anything not in `.eh_frame` that is reached) is translated at
-  run time by the same emitter and added to the per-title cache.
+One blob of arm64 per module, placed right after the module's image (its length rounded up to
+1 MiB). Guest addresses in the code are PC-relative (`adr`, or `adrp` and `add`), so the blob
+needs no relocation wherever the image is loaded.
+
+- **What is translated.** The units are the functions `.eh_frame` lists, each cut where it runs
+  into code already started. Regions reached by direct branches from outside any function (the
+  PLT) are found by recursive descent. The entry points are:
+  - every function start and call return site;
+  - every code address taken by `lea rip` or by a relocation;
+  - every jump-table target;
+  - the image entry.
+
+  DeS: eboot.bin's 7.33 M instructions in 130,886 functions (plus 1,161 regions) give 63 MiB of
+  arm64 (2.26 words each) in 1.2 s. No branch target is left unbound and no instruction is left
+  untranslated, in any of the three modules.
+- **Calls and returns.** The guest stack is real: `call` pushes the guest return address, so
+  the title's unwinder, backtraces and anything that reads its stack see what they would on x86.
+  - A `call` also pushes a pair on the host stack (the guest return address, the host one) and
+    does a `bl`.
+  - `ret` pops both, compares, and does a native `ret` when they match, without touching the
+    flags.
+  - When they don't match (`longjmp`, exceptions, fibers, return-address tricks), `ret_miss`
+    looks a few pairs deeper for the address and drops the pairs above it. Failing that, it
+    goes through `dispatch`.
+  - A sentinel pair marks where the host entered guest code.
+- **Indirect branches** go through `dispatch`: a per-thread cache of 65,536 entries (guest
+  address to host address) in front of `rt::resolve`, which searches the loaded modules.
+- **Jump tables** are found from the table's base (the last `lea rip` of the register) and
+  bounded by the `cmp`/`ja` before the jump (through copies) or by an `and` mask. They become
+  direct branches. DeS: 1,503 in eboot.bin, all of libc's 181. Jumps through pointer tables
+  the analysis can't bound use `dispatch`.
+- **Flags** are kept only where read: a backward liveness pass per unit. A call clobbers them
+  (the ABI), as do `ret` and a jump to another function.
+- `pcmap` maps each host word back to its guest instruction, for faults.
+- Code analysis did not find is translated at run time by the same emitter and added to the
+  per-title cache (step 4).
 
 ### Imports and HLE
 
@@ -140,6 +177,27 @@ Intel's manuals. Each needs checking on real x86 (the rig's Ryzen) before it is 
 - `fnstenv`: Rosetta tags every register in use "zero" and does not write the pointers.
 - `fxtract` of zero on a full stack: Rosetta also reports ZE.
 - MXCSR exception flags are not kept (no title found reading them).
+- MXCSR exception masks: Rosetta keeps them all set (0x1f80) whatever `ldmxcsr` loads.
+- `ldmxcsr` of reserved bits: x86 faults (#GP), and so do we; Rosetta ignores them.
+- `fldenv`/`fxrstor` of a status word with error summary or busy set: Rosetta clears both, as
+  we do (we raise no unmasked x87 exceptions). Real x86 keeps them and faults at the next x87
+  instruction.
+- `fprem1` with a quotient of 2^63 or more (exponents 63 apart): Rosetta's remainder is wrong
+  (for some), ours is exact (checked against exact rational arithmetic).
+- `vsqrtss xmm2, xmm1, xmm1` in libc's `acosf` gave xmm2's old upper lanes under Rosetta, where
+  the manual says xmm1's. The instruction alone tests right under Rosetta in every form; only
+  in that code does it differ.
+
+`recomp fntest <game> [--module M]` does the same for whole functions: it calls every function
+of a module (libc by default) with random arguments, on our translation and in the oracle,
+and compares how each call ended (return, a call to an import, a fault, a signal, out of time)
+and the state after it (registers, flags, x87, the arguments' memory, the module's data). It
+skips functions that reach thread-local storage (`fs`), which neither side sets up. DeS's libc:
+2,709 functions over 8 seeds × 21,672 calls. Every call ends the same way and leaves the same
+state, except the Rosetta cases above: `ldmxcsr` and `fprem1` are recognised and counted
+apart, and the `vsqrtss` case shows once. Timeouts are a matter of speed, not of what is done:
+ours gets twice the oracle's time, and the oracle is retried with eight times when only it ran
+out.
 
 ### Instructions left to the interpreter
 
@@ -157,7 +215,9 @@ back (`glue::call_host`, the path HLE bridges will use too).
    forms, 269k states). The x87, SSE4.2 string compares, SSE4a, cpuid and rdtsc go through
    the interpreter. `cpuid` describes a Zen 2 with what we translate; the guest TSC counts at
    1 GHz (the native runtime's `sceKernelGetTscFrequency` must say so).
-3. **Whole-module translation**: functions, jump tables, the PLT, the per-title cache on disk.
+3. **Whole-module translation** (translation done 2026-12-19; the cache on disk is left for
+   step 4): functions, jump tables, the PLT, calls and returns, dispatch, unaligned accesses.
+   Every function of DeS's libc matches x86 under `recomp fntest`.
 4. **The native runtime**: the runtime building for aarch64-apple-darwin with the title running
    (the `mac-gpu-process` branch builds the GPU-only modes already), guest memory moved up, the
    HLE bridges, threads, TLS (`fs`), signals and guest exceptions, fibers.

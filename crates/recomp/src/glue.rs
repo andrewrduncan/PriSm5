@@ -77,6 +77,17 @@ pub fn guest_fpcr(a: &mut Asm, d: u32, mxcsr: u32, t: u32) {
 /// `field` offset, with the guest's whole state in the `Cpu` across it (the function may
 /// change any of it) and the host's FPCR while it runs.
 pub fn call_host(a: &mut Asm, field: u32, arg: u64) {
+    call_host_with(a, field, |a| a.mov_imm(true, 1, arg));
+}
+
+/// [`call_host`] with the argument (x1) set by `arg`.
+pub fn call_host_with(a: &mut Asm, field: u32, arg: impl FnOnce(&mut Asm)) {
+    call_host_full(a, field, arg, None);
+}
+
+/// [`call_host_with`], and when `trap` is given: if the function returns non-zero, `brk #trap`
+/// (with the guest's state as it left it).
+pub fn call_host_full(a: &mut Asm, field: u32, arg: impl FnOnce(&mut Asm), trap: Option<u16>) {
     let [t0, t1, t2, t3, ..] = host::T;
     // (lr: translated code's own return address.)
     a.stp_pre(29, 30, 31, -16);
@@ -84,13 +95,24 @@ pub fn call_host(a: &mut Asm, field: u32, arg: u64) {
     store_regs(a);
     a.msr_fpcr(crate::a64::ZR);
     a.mov(true, 0, host::CPU);
-    a.mov_imm(true, 1, arg);
+    arg(a);
     a.ldr(Size::X, t0, host::CPU, field as i64);
     a.blr(t0);
+    // (x22 is callee-saved, and nothing below uses it.)
+    let status = host::T[5];
+    if trap.is_some() {
+        a.mov(true, status, 0);
+    }
     a.ldr(Size::W, t0, host::CPU, off::MXCSR as i64);
     guest_fpcr(a, t2, t0, t3);
     a.msr_fpcr(t2);
     load_flags(a, t0, t2, t3);
     load_regs(a);
     a.ldp_post(29, 30, 31, 16);
+    if let Some(code) = trap {
+        let ok = a.label();
+        a.cbz(true, status, ok);
+        a.brk(code);
+        a.bind(ok);
+    }
 }

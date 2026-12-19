@@ -29,9 +29,9 @@ impl Oracle {
 
     /// Runs the encoded instruction on `cpu` and `mem`; the state after it.
     pub fn run(&mut self, code: &[u8], cpu: &Cpu, mem: &[u8]) -> std::io::Result<(Cpu, Vec<u8>)> {
-        let mut req = vec![0u8; 16];
-        req[0] = code.len() as u8;
-        req[1..1 + code.len()].copy_from_slice(code);
+        let mut req = vec![0u8; 17];
+        req[1] = code.len() as u8;
+        req[2..2 + code.len()].copy_from_slice(code);
         req.extend_from_slice(cpu.as_bytes());
         req.extend_from_slice(mem);
         self.inp.write_all(&req)?;
@@ -39,6 +39,66 @@ impl Oracle {
         let mut resp = vec![0u8; off::SIZE as usize + TEST_MEM_SIZE];
         self.out.read_exact(&mut resp)?;
         Ok((Cpu::from_bytes(&resp), resp[off::SIZE as usize..].to_vec()))
+    }
+
+    /// Loads a module's image (relocated for `FN_IMAGE`) for function calls; `writable` its
+    /// ranges put back before each call.
+    pub fn load_image(&mut self, img: &[u8], writable: &[(u64, u64)]) -> std::io::Result<()> {
+        let mut req = vec![1u8];
+        req.extend_from_slice(&(img.len() as u64).to_le_bytes());
+        req.extend_from_slice(img);
+        req.extend_from_slice(&(writable.len() as u64).to_le_bytes());
+        for (a, b) in writable {
+            req.extend_from_slice(&a.to_le_bytes());
+            req.extend_from_slice(&b.to_le_bytes());
+        }
+        self.inp.write_all(&req)?;
+        self.inp.flush()?;
+        let mut ack = [0u8; 1];
+        self.out.read_exact(&mut ack)
+    }
+
+    /// How long a call may run in the oracle before it counts as a timeout.
+    pub fn set_timeout(&mut self, ms: u64) -> std::io::Result<()> {
+        let mut req = vec![4u8];
+        req.extend_from_slice(&ms.to_le_bytes());
+        self.inp.write_all(&req)?;
+        self.inp.flush()?;
+        let mut ack = [0u8; 1];
+        self.out.read_exact(&mut ack)
+    }
+
+    /// Maps `bytes` read-only at `at` in the oracle.
+    pub fn mirror(&mut self, at: u64, bytes: &[u8]) -> std::io::Result<()> {
+        let mut req = vec![3u8];
+        req.extend_from_slice(&at.to_le_bytes());
+        req.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        req.extend_from_slice(bytes);
+        self.inp.write_all(&req)?;
+        self.inp.flush()?;
+        let mut ack = [0u8; 1];
+        self.out.read_exact(&mut ack)
+    }
+
+    /// Calls the function at `rip` (in the loaded image) on `cpu` and the window `win`: the
+    /// signal that stopped it (0: it returned) and where, the state after, the window after and
+    /// a hash of the image's writable ranges.
+    pub fn call(&mut self, rip: u64, cpu: &Cpu, win: &[u8]) -> std::io::Result<(i32, u64, Cpu, Vec<u8>, u64)> {
+        let mut req = vec![2u8];
+        req.extend_from_slice(&rip.to_le_bytes());
+        req.extend_from_slice(cpu.as_bytes());
+        req.extend_from_slice(win);
+        self.inp.write_all(&req)?;
+        self.inp.flush()?;
+        let mut head = [0u8; 12];
+        self.out.read_exact(&mut head)?;
+        let mut c = vec![0u8; off::SIZE as usize];
+        self.out.read_exact(&mut c)?;
+        let mut w = vec![0u8; win.len()];
+        self.out.read_exact(&mut w)?;
+        let mut h = [0u8; 8];
+        self.out.read_exact(&mut h)?;
+        Ok((i32::from_le_bytes(head[0..4].try_into().unwrap()), u64::from_le_bytes(head[4..12].try_into().unwrap()), Cpu::from_bytes(&c), w, u64::from_le_bytes(h)))
     }
 }
 
@@ -224,23 +284,51 @@ fn arrange(i: &Instruction, rng: &mut Rng) -> Option<(Instruction, Cpu, Vec<u8>)
             }
         }
     }
-    // Division: a divisor that isn't zero and a dividend whose quotient fits.
+    // Division: a divisor that isn't zero and a dividend whose quotient fits, over the whole
+    // range (a dividend wider than the divisor included: 128-bit for the 64-bit forms).
     if matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv) {
         let bits = if i.op_kind(0) == OpKind::Memory { i.memory_size().size() as u32 * 8 } else { i.op_register(0).size() as u32 * 8 };
-        let d = 1 + rng.below(if bits == 8 { 0x7f } else { 0x7fff });
-        let q = rng.below(1 << (bits.min(32) - 2)) & (crate::lift::mask(bits) >> 16).max(0xff);
-        let r = rng.below(d);
-        let dividend = d * q + r;
+        let signed = i.mnemonic() == Mnemonic::Idiv;
+        let m = crate::lift::mask(bits) as u128;
+        // Sizes vary: small, mid, full.
+        let pick = |rng: &mut Rng| -> u128 {
+            let v = (rng.next() as u128) & m;
+            match rng.below(3) {
+                0 => v & 0xff,
+                1 => v >> (bits / 2),
+                _ => v,
+            }
+        };
+        let (d, n) = if signed {
+            let sx = |v: u128| ((v << (128 - bits)) as i128) >> (128 - bits);
+            let d = sx(pick(rng).max(1));
+            let d = if d == 0 { 1 } else { d };
+            let q = sx(pick(rng));
+            let r0 = (pick(rng) as i128).rem_euclid(d.abs());
+            let n0 = d * q;
+            let n = if n0 >= 0 { n0 + r0 } else { n0 - r0 };
+            // (Must give q back, and fit twice the width.)
+            if n / d != q || n >= 1i128 << (2 * bits - 1) || n < -(1i128 << (2 * bits - 1)) {
+                return None;
+            }
+            (d as u128 & m, n as u128)
+        } else {
+            let d = pick(rng).max(1);
+            let q = pick(rng);
+            let r = pick(rng) % d;
+            (d, d * q + r)
+        };
+        let d = d as u64;
         match i.op_kind(0) {
             OpKind::Register => {
                 let g = i.op_register(0);
-                let n = g.full_register() as usize - Register::RAX as usize;
+                let k = g.full_register() as usize - Register::RAX as usize;
                 if matches!(g, Register::AH | Register::CH | Register::DH | Register::BH) {
-                    cpu.gpr[n] = (cpu.gpr[n] & !0xff00) | d << 8;
+                    cpu.gpr[k] = (cpu.gpr[k] & !0xff00) | d << 8;
                 } else {
-                    cpu.gpr[n] = (cpu.gpr[n] & !crate::lift::mask(bits)) | d;
+                    cpu.gpr[k] = (cpu.gpr[k] & !crate::lift::mask(bits)) | d;
                 }
-                if n == 0 || n == 2 {
+                if k == 0 || k == 2 {
                     return None;
                 }
             }
@@ -249,15 +337,17 @@ fn arrange(i: &Instruction, rng: &mut Rng) -> Option<(Instruction, Cpu, Vec<u8>)
                 mem[t..t + bits as usize / 8].copy_from_slice(&d.to_le_bytes()[..bits as usize / 8]);
             }
         }
+        let n_lo = (n & m) as u64;
+        let n_hi = ((n >> bits) & m) as u64;
         match bits {
-            8 => cpu.gpr[0] = (cpu.gpr[0] & !0xffff) | dividend,
+            8 => cpu.gpr[0] = (cpu.gpr[0] & !0xffff) | (n & 0xffff) as u64,
             16 => {
-                cpu.gpr[0] = (cpu.gpr[0] & !0xffff) | (dividend & 0xffff);
-                cpu.gpr[2] = (cpu.gpr[2] & !0xffff) | (dividend >> 16);
+                cpu.gpr[0] = (cpu.gpr[0] & !0xffff) | n_lo;
+                cpu.gpr[2] = (cpu.gpr[2] & !0xffff) | n_hi;
             }
             _ => {
-                cpu.gpr[0] = dividend;
-                cpu.gpr[2] = 0;
+                cpu.gpr[0] = n_lo;
+                cpu.gpr[2] = n_hi;
             }
         }
     }
@@ -298,6 +388,15 @@ fn x87_state(i: &Instruction, cpu: &mut Cpu, rng: &mut Rng) {
         }
     }
     x[4] = ftw;
+    if let Ok(v) = std::env::var("RECOMP_X87_SEED") {
+        // (Experiments: "se0:sig0,se1:sig1" as st(0), st(1).)
+        for (k, p) in v.split(',').enumerate() {
+            let (se, sig) = p.split_once(':').unwrap();
+            let v = crate::f80::F80 { se: u16::from_str_radix(se, 16).unwrap(), sig: u64::from_str_radix(sig, 16).unwrap() };
+            let at = 32 + 16 * ((top as usize + k) & 7);
+            x[at..at + 10].copy_from_slice(&v.to_bytes());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -455,7 +554,10 @@ pub fn run_tests(oracle: &mut Oracle, insns: &[Instruction], per: usize, states:
                 let bytes = enc.take_buffer();
                 debug_assert_eq!(n, bytes.len());
                 let mut a = Asm::new();
-                let lifted = Lifter::new(&mut a, flag::ARITH).lift(&ins);
+                // Every other state with the flags dead after it (the translation may then skip
+                // them: they aren't compared).
+                let flags_live = ok_states % 2 == 1;
+                let lifted = Lifter::new(&mut a, if flags_live { flag::ARITH } else { 0 }).lift(&ins);
                 if let Err(e) = lifted {
                     t.unsupported += 1;
                     if t.first_unsupported.is_none() {
@@ -485,7 +587,12 @@ pub fn run_tests(oracle: &mut Oracle, insns: &[Instruction], per: usize, states:
                 got.rip = want.rip;
                 let d = match trapped {
                     Some(sig) => Some(format!("  the translation stopped on signal {sig}\n")),
-                    None => diff(&ins, &cpu, &want, &got, &wmem, mem),
+                    None => {
+                        if !flags_live {
+                            got.rflags = (got.rflags & !flag::ARITH) | (want.rflags & flag::ARITH);
+                        }
+                        diff(&ins, &cpu, &want, &got, &wmem, mem)
+                    }
                 };
                 match d {
                     None => t.pass += 1,

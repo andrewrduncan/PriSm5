@@ -15,6 +15,9 @@ pub mod glue;
 pub mod f80;
 pub mod interp;
 pub mod inventory;
+pub mod translate;
+pub mod rt;
+pub mod fntest;
 
 #[path = "../../runtime/src/ehframe.rs"]
 pub mod ehframe;

@@ -1819,6 +1819,12 @@ impl Lifter<'_> {
             self.store(ad, T0, 32);
         } else {
             self.load(ad, T0, 32);
+            // Reserved bits set: #GP.
+            let ok = self.a.label();
+            self.a.lsr_imm(false, T1, T0, 16);
+            self.a.cbz(false, T1, ok);
+            self.a.brk(crate::translate::BRK_GP);
+            self.a.bind(ok);
             self.a.str(Size::W, T0, host::CPU, off::MXCSR as i64);
             super::guest_fpcr(self.a, T1, T0, T2);
             self.a.msr_fpcr(T1);

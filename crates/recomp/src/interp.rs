@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 /// Whether translated code leaves `i` to the interpreter.
 pub fn supports(i: &Instruction) -> bool {
     use Mnemonic as M;
-    if matches!(i.mnemonic(), M::Cpuid | M::Rdtsc | M::Rdtscp) {
+    if matches!(i.mnemonic(), M::Cpuid | M::Rdtsc | M::Rdtscp | M::Fxsave | M::Fxsave64 | M::Fxrstor | M::Fxrstor64) {
         return true;
     }
     if matches!(i.mnemonic(), M::Pcmpistri | M::Pcmpestri | M::Pcmpistrm | M::Pcmpestrm | M::Vpcmpistri | M::Vpcmpestri | M::Vpcmpistrm | M::Vpcmpestrm | M::Insertq | M::Extrq) {
@@ -23,16 +23,55 @@ pub fn supports(i: &Instruction) -> bool {
 ///
 /// # Safety
 /// `cpu` points to the running thread's `Cpu`; `rip` to guest code.
-pub unsafe extern "C" fn entry(cpu: *mut Cpu, rip: u64) {
+/// Returns 0, or [`DIVIDE_ERROR`] for x86's #DE (the caller traps).
+pub unsafe extern "C" fn entry(cpu: *mut Cpu, rip: u64) -> u64 {
     let cpu = unsafe { &mut *cpu };
     let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, 15) };
     let mut d = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
     let i = d.decode();
     cpu.rip = rip + i.len() as u64;
-    if let Err(e) = exec(cpu, &i) {
-        eprintln!("recomp interpreter: {i}: {e}");
-        std::process::abort();
+    match exec(cpu, &i) {
+        Ok(()) => 0,
+        Err(e) if e == DE => DIVIDE_ERROR,
+        Err(e) => {
+            eprintln!("recomp interpreter: {i}: {e}");
+            std::process::abort();
+        }
     }
+}
+
+const DE: &str = "#DE";
+/// [`entry`]'s result for a divide error.
+pub const DIVIDE_ERROR: u64 = 1;
+
+/// 64-bit div/idiv with a dividend wider than 64 bits (rdx:rax), which translated code leaves
+/// to here: the quotient must fit 64 bits, or #DE.
+fn div64(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
+    let s = if i.op0_kind() == OpKind::Memory { u64::from_le_bytes(rd(ea(cpu, i))) } else { gpr(cpu, i.op0_register()) };
+    let n = (cpu.gpr[2] as u128) << 64 | cpu.gpr[0] as u128;
+    if s == 0 {
+        return Err(DE.into());
+    }
+    if i.mnemonic() == Mnemonic::Div {
+        let q = n / s as u128;
+        if q >> 64 != 0 {
+            return Err(DE.into());
+        }
+        cpu.gpr[0] = q as u64;
+        cpu.gpr[2] = (n % s as u128) as u64;
+    } else {
+        let (n, s) = (n as i128, s as i64 as i128);
+        if n == i128::MIN && s == -1 {
+            return Err(DE.into());
+        }
+        let q = n / s;
+        if q != q as i64 as i128 {
+            return Err(DE.into());
+        }
+        cpu.gpr[0] = q as u64;
+        cpu.gpr[2] = (n % s) as u64;
+    }
+    Ok(())
 }
 
 fn gpr(cpu: &Cpu, r: Register) -> u64 {
@@ -231,9 +270,9 @@ fn arith(op: Op, d: F80, s: F80, c: Ctl, f: &mut u16) -> F80 {
 fn compare(x: &mut Fpu, a: F80, b: F80, quiet: bool) -> Option<Ordering> {
     let r = f80::cmp(a, b);
     if r.is_none() && (!quiet || a.is_snan() || b.is_snan() || a.is_unsupported() || b.is_unsupported()) {
+        // (An invalid operation outranks a denormal operand: that isn't reported with it.)
         x.f |= fl::IE;
-    }
-    if a.is_denormal() || b.is_denormal() {
+    } else if a.is_denormal() || b.is_denormal() {
         x.f |= fl::DE;
     }
     r
@@ -261,6 +300,38 @@ pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
             if i.mnemonic() == M::Rdtscp {
                 // (TSC_AUX: the processor number, 0.)
                 cpu.gpr[1] = 0;
+            }
+            return Ok(());
+        }
+        M::Div | M::Idiv => return div64(cpu, i),
+        M::Fxsave | M::Fxsave64 => {
+            // The x87 part as kept (the last instruction's pointers as zero), MXCSR and its
+            // mask, xmm0-15; the reserved and available bytes are left alone.
+            let a = ea(cpu, i);
+            let mut b = [0u8; 416];
+            b[0..160].copy_from_slice(&cpu.x87);
+            b[6..24].fill(0);
+            b[24..28].copy_from_slice(&cpu.mxcsr.to_le_bytes());
+            b[28..32].copy_from_slice(&0xffffu32.to_le_bytes());
+            for (k, x) in cpu.xmm.iter().enumerate() {
+                b[160 + 16 * k..168 + 16 * k].copy_from_slice(&x[0].to_le_bytes());
+                b[168 + 16 * k..176 + 16 * k].copy_from_slice(&x[1].to_le_bytes());
+            }
+            wr(a, &b);
+            return Ok(());
+        }
+        M::Fxrstor | M::Fxrstor64 => {
+            let a = ea(cpu, i);
+            let b: [u8; 416] = rd(a);
+            cpu.x87[0..6].copy_from_slice(&b[0..6]);
+            cpu.x87[32..160].copy_from_slice(&b[32..160]);
+            // (Error summary and busy cleared, as fldenv.)
+            let fsw = u16::from_le_bytes([b[2], b[3]]);
+            cpu.x87[2..4].copy_from_slice(&(fsw & !0x8080).to_le_bytes());
+            cpu.mxcsr = u32::from_le_bytes(b[24..28].try_into().unwrap()) & 0xffff;
+            for (k, x) in cpu.xmm.iter_mut().enumerate() {
+                x[0] = u64::from_le_bytes(b[160 + 16 * k..168 + 16 * k].try_into().unwrap());
+                x[1] = u64::from_le_bytes(b[168 + 16 * k..176 + 16 * k].try_into().unwrap());
             }
             return Ok(());
         }
@@ -294,9 +365,7 @@ pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
                 x.f |= fl::IE;
                 v.quiet()
             } else {
-                if !mem && v.is_denormal() {
-                    x.f |= fl::DE;
-                }
+                // (No denormal exception from an 80-bit source: a register or m80.)
                 v
             };
             x.f &= !fl::C1;
@@ -585,7 +654,9 @@ pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
             x.fcw = (u16::from_le_bytes([e[0], e[1]]) & 0x1f3f) | 0x40;
             let fsw = u16::from_le_bytes([e[4], e[5]]);
             x.move_top((fsw >> 11) as u32 & 7);
-            x.fsw = fsw;
+            // (Error summary and busy cleared: unmasked exceptions aren't raised, as under
+            // Rosetta. Real x86 keeps them, and faults at the next x87 instruction.)
+            x.fsw = fsw & !0x8080;
             let t = u16::from_le_bytes([e[8], e[9]]);
             x.ftw = (0..8).fold(0u8, |a, p| a | (((t >> (2 * p)) & 3 != 3) as u8) << p);
             x.f = x.fsw & fl::C1;

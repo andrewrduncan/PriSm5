@@ -39,15 +39,29 @@ pub struct Cpu {
     /// `extern "C" fn(cpu: *mut Cpu, rip: u64)` (it runs the instruction at `rip` and leaves
     /// `rip` past it).
     pub interp: u64,
+    /// The host function translated code calls for a guest address it has no translation of
+    /// at hand: `extern "C" fn(cpu: *mut Cpu, _: u64)`, the guest address in `target` on entry,
+    /// the host address to continue at in `target` on return.
+    pub resolve: u64,
+    /// This thread's cache of guest addresses and their translations ([`LOOKUP_ENTRIES`]
+    /// pairs of guest address, host address), filled by `resolve`.
+    pub lookup: u64,
+    /// The guest address being resolved, then its translation.
+    pub target: u64,
+    /// The host stack pointer where the host entered guest code (for leaving it on a fault).
+    pub host_sp: u64,
     pub _pad2: u64,
 }
+
+/// Entries in a thread's lookup cache (a power of two).
+pub const LOOKUP_ENTRIES: usize = 1 << 16;
 
 impl Default for Cpu {
     fn default() -> Cpu {
         let mut x87 = [0u8; 160];
         // finit: FCW 0x37f, the stack empty.
         x87[0..2].copy_from_slice(&0x37fu16.to_le_bytes());
-        Cpu { gpr: [0; 16], rflags: 0x202, rip: 0, fs_base: 0, mxcsr: 0x1f80, _pad: 0, xmm: [[0; 2]; 16], ymm_hi: [[0; 2]; 16], x87, interp: 0, _pad2: 0 }
+        Cpu { gpr: [0; 16], rflags: 0x202, rip: 0, fs_base: 0, mxcsr: 0x1f80, _pad: 0, xmm: [[0; 2]; 16], ymm_hi: [[0; 2]; 16], x87, interp: 0, resolve: 0, lookup: 0, target: 0, host_sp: 0, _pad2: 0 }
     }
 }
 
@@ -61,7 +75,11 @@ pub mod off {
     pub const YMM_HI: u32 = 416;
     pub const X87: u32 = 672;
     pub const INTERP: u32 = 832;
-    pub const SIZE: u32 = 848;
+    pub const RESOLVE: u32 = 840;
+    pub const LOOKUP: u32 = 848;
+    pub const TARGET: u32 = 856;
+    pub const HOST_SP: u32 = 864;
+    pub const SIZE: u32 = 880;
 }
 
 const _: () = assert!(std::mem::size_of::<Cpu>() == off::SIZE as usize);
@@ -104,3 +122,13 @@ pub const TEST_MEM: u64 = 0x100_0000_0000;
 pub const TEST_MEM_SIZE: usize = 0x1000;
 /// Where the instruction under test sits in the oracle (its `rip`).
 pub const TEST_RIP: u64 = TEST_MEM + 0x10_0800;
+
+/// The function tests' layout, in both processes: where the module's image is loaded,
+/// the window of memory a function's arguments point into (its stack at the top), the guest
+/// address a tested function returns to (the oracle's way back), and the one every import
+/// is bound to.
+pub const FN_IMAGE: u64 = 0x200_0000_0000;
+pub const FN_WINDOW: u64 = TEST_MEM + 0x20_0000;
+pub const FN_WINDOW_SIZE: usize = 0x2_0000;
+pub const FN_EXIT: u64 = TEST_MEM + 0x10_0c00;
+pub const FN_IMPORT: u64 = TEST_MEM + 0x10_0f00;

@@ -679,6 +679,12 @@ pub fn extract(a: F80, f: &mut u16) -> (F80, F80) {
     (from_int((e - BIAS) as i64), F80 { se: (s as u16) << 15 | BIAS as u16, sig: m })
 }
 
+thread_local! {
+    /// Set when an operation gives a result Rosetta 2 is known to get wrong (so a comparison
+    /// with it there means nothing): fprem1 with a quotient of 2^63 or more.
+    pub static ROSETTA_DIFFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// fprem (`ieee` false: the quotient truncated) and fprem1 (rounded to nearest): the
 /// remainder, the quotient's low three bits, and whether the reduction is partial.
 pub fn rem(a: F80, b: F80, ieee: bool, f: &mut u16) -> (F80, u8, bool) {
@@ -722,6 +728,9 @@ pub fn rem(a: F80, b: F80, ieee: bool, f: &mut u16) -> (F80, u8, bool) {
     }
     let num = (ma as u128) << d;
     let mut q = num / mb as u128;
+    if ieee && q >= 1 << 63 {
+        ROSETTA_DIFFERS.set(true);
+    }
     let mut r = num % mb as u128;
     let mut sign = sa;
     if ieee && (2 * r > mb as u128 || (2 * r == mb as u128 && q & 1 == 1)) {

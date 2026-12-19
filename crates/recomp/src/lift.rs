@@ -104,9 +104,36 @@ pub struct Lifter<'a> {
     pub track_upper: bool,
     /// Lifting a legacy SSE instruction rewritten as its VEX form: the upper halves are kept.
     legacy: bool,
+    /// When translating a module: instructions' addresses are offsets in the module's image,
+    /// and this code's word 0 sits at this offset from the image's start (guest addresses are
+    /// made relative to the code, so the translation works wherever the module is loaded).
+    /// None: addresses are absolute (the single-instruction tests).
+    pub guest_pc: Option<u64>,
 }
 
-fn cond_of(cc: ConditionCode) -> Option<Cond> {
+/// `brk` immediate of x86's divide error (#DE).
+pub const BRK_DE: u16 = 0xde;
+
+/// Guest address `g` into `d`: absolute, or (`blob` given: `g` an offset in the image whose
+/// translation's word 0 sits at offset `blob`) relative to this point of the code.
+pub fn guest_addr(a: &mut Asm, d: u32, g: u64, blob: Option<u64>) {
+    let Some(blob) = blob else {
+        a.mov_imm(true, d, g);
+        return;
+    };
+    let here = blob + 4 * a.len() as u64;
+    let delta = g as i64 - here as i64;
+    if (-(1 << 20)..1 << 20).contains(&delta) {
+        a.adr_off(d, delta);
+    } else {
+        a.adrp(d, (g >> 12) as i64 - (here >> 12) as i64);
+        if g & 0xfff != 0 {
+            a.add_imm(true, d, d, (g & 0xfff) as u32);
+        }
+    }
+}
+
+pub(crate) fn cond_of(cc: ConditionCode) -> Option<Cond> {
     Some(match cc {
         ConditionCode::o => Cond::Vs,
         ConditionCode::no => Cond::Vc,
@@ -150,7 +177,7 @@ impl Alu {
 
 impl<'a> Lifter<'a> {
     pub fn new(a: &'a mut Asm, live: u64) -> Lifter<'a> {
-        Lifter { a, live, track_upper: true, legacy: false }
+        Lifter { a, live, track_upper: true, legacy: false, guest_pc: None }
     }
 
     fn live(&self, f: u64) -> bool {
@@ -171,7 +198,7 @@ impl<'a> Lifter<'a> {
     fn addr(&mut self, i: &Instruction) -> R<Addr> {
         let a = &mut *self.a;
         if i.memory_base() == Register::RIP {
-            a.mov_imm(true, TA, i.memory_displacement64());
+            guest_addr(a, TA, i.memory_displacement64(), self.guest_pc);
             return Ok(Addr { reg: TA, off: 0, stack: false });
         }
         if i.memory_base() == Register::EIP || (i.memory_base() != Register::None && !i.memory_base().is_gpr64()) {
@@ -256,13 +283,18 @@ impl<'a> Lifter<'a> {
                 let r = self.apply_off(ad);
                 self.a.ldr(size, t, r, 0);
             }
-        } else if ad.off == 0 {
-            self.a.ldapr(size, t, ad.reg);
-        } else if (-256..256).contains(&ad.off) {
-            self.a.ldapur(size, t, ad.reg, ad.off as i32);
         } else {
-            let r = self.apply_off(ad);
-            self.a.ldapr(size, t, r);
+            if ad.off == 0 {
+                self.a.ldapr(size, t, ad.reg);
+            } else if (-256..256).contains(&ad.off) {
+                self.a.ldapur(size, t, ad.reg, ad.off as i32);
+            } else {
+                let r = self.apply_off(ad);
+                self.a.ldapr(size, t, r);
+            }
+            // Room for a barrier: where the access faults on alignment it becomes a plain one
+            // and this `dmb ishld` (rt::fix_unaligned).
+            self.a.nop();
         }
     }
 
@@ -275,13 +307,16 @@ impl<'a> Lifter<'a> {
                 let r = self.apply_off(ad);
                 self.a.str(size, t, r, 0);
             }
-        } else if ad.off == 0 {
-            self.a.stlr(size, t, ad.reg);
-        } else if (-256..256).contains(&ad.off) {
-            self.a.stlur(size, t, ad.reg, ad.off as i32);
         } else {
-            let r = self.apply_off(ad);
-            self.a.stlr(size, t, r);
+            let r = if ad.off == 0 || (-256..256).contains(&ad.off) { ad.reg } else { self.apply_off(ad) };
+            // Room for a barrier: where the access faults on alignment this becomes
+            // `dmb ishst` and the access a plain one (rt::fix_unaligned).
+            self.a.nop();
+            if r == ad.reg && ad.off != 0 {
+                self.a.stlur(size, t, ad.reg, ad.off as i32);
+            } else {
+                self.a.stlr(size, t, r);
+            }
         }
     }
 
@@ -361,6 +396,16 @@ impl<'a> Lifter<'a> {
         if (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory) { Ok(Some(self.addr(i)?)) } else { Ok(None) }
     }
 
+    /// Operand 0 (a 64-bit register or memory: an indirect branch's target) into `t`.
+    pub(crate) fn operand0_into(&mut self, i: &Instruction, t: u32) -> R<()> {
+        let ad = self.mem_addr_if_any(i)?;
+        let r = self.read(i, 0, ad, t)?;
+        if r != t {
+            self.a.mov(true, t, r);
+        }
+        Ok(())
+    }
+
     // --- Flags --------------------------------------------------------------------------
 
     /// PF from the low byte of `r` (bits from `lsb`), into PFAF, if PF is live.
@@ -429,7 +474,8 @@ impl<'a> Lifter<'a> {
     pub fn lift(&mut self, i: &Instruction) -> R<()> {
         use Mnemonic as M;
         if crate::interp::supports(i) {
-            crate::glue::call_host(self.a, off::INTERP, i.ip());
+            let pc = self.guest_pc;
+            crate::glue::call_host_with(self.a, off::INTERP, |a| guest_addr(a, 1, i.ip(), pc));
             return Ok(());
         }
         if Self::is_string(i) {
@@ -448,7 +494,7 @@ impl<'a> Lifter<'a> {
             M::Nop => Ok(()),
             // (Privileged: in user code, a fault.)
             M::Hlt => {
-                self.a.brk(0xf4);
+                self.a.brk(crate::translate::BRK_GP);
                 Ok(())
             }
             M::Pause => {
@@ -606,7 +652,10 @@ impl<'a> Lifter<'a> {
         let x64 = d.bits == 64;
         let t = if d.bits >= 32 { d.host } else { T0 };
         if i.memory_base() == Register::RIP {
-            a.mov_imm(x64, t, i.memory_displacement64());
+            guest_addr(a, t, i.memory_displacement64(), self.guest_pc);
+            if !x64 {
+                a.mov(false, t, t);
+            }
         } else {
             match (base, index) {
                 (Some(b), Some(x)) => {
@@ -668,6 +717,42 @@ impl<'a> Lifter<'a> {
             xb = match b_ {
                 Some(b) => b,
                 None => {
+                    // An immediate arm64 takes as it is (and no PF or AF to compute from it).
+                    let plain = !self.live(flag::PF) && !self.live(flag::AF);
+                    let flags = want != 0 || matches!(op, Alu::Cmp | Alu::Test);
+                    let a = &mut *self.a;
+                    let done = plain
+                        && match op {
+                            Alu::Add if immv < 0x1000 => {
+                                if flags { a.adds_imm(x64, r, xa, immv as u32) } else { a.add_imm(x64, r, xa, immv as u32) }
+                                true
+                            }
+                            Alu::Sub | Alu::Cmp if immv < 0x1000 => {
+                                if flags { a.subs_imm(x64, r, xa, immv as u32) } else { a.sub_imm(x64, r, xa, immv as u32) }
+                                true
+                            }
+                            Alu::And | Alu::Test if crate::a64::logical_imm(immv, x64).is_some() => {
+                                if flags { a.ands_imm(x64, r, xa, immv) } else { a.and_imm(x64, r, xa, immv) }
+                                true
+                            }
+                            Alu::Or | Alu::Xor if crate::a64::logical_imm(immv, x64).is_some() => {
+                                if op == Alu::Or { a.orr_imm(x64, r, xa, immv) } else { a.eor_imm(x64, r, xa, immv) }
+                                if flags {
+                                    a.tst(x64, r, r);
+                                }
+                                true
+                            }
+                            _ => false,
+                        };
+                    if done {
+                        if self.live(flag::CF) && (op == Alu::Add || op.logic()) {
+                            self.a.cfinv();
+                        }
+                        if op.writes() && !direct {
+                            self.write(i, 0, ad, T2)?;
+                        }
+                        return Ok(());
+                    }
                     self.a.mov_imm(x64, T1, immv);
                     T1
                 }
@@ -781,6 +866,12 @@ impl<'a> Lifter<'a> {
         let use_reg = one >= 4096;
         if use_reg {
             self.a.mov_imm(false, T1, one as u64);
+        }
+        // Nothing after reads the operand: straight into a wide register destination.
+        if !flags && !narrow && i.op_kind(0) == OpKind::Register && !use_reg {
+            let d = gpr(i.op_register(0)).unwrap().host;
+            if inc { self.a.add_imm(w, d, x, one) } else { self.a.sub_imm(w, d, x, one) }
+            return Ok(());
         }
         match (inc, flags, use_reg) {
             (true, true, false) => self.a.adds_imm(w, T2, x, one),
@@ -976,6 +1067,24 @@ impl<'a> Lifter<'a> {
         };
         let x64 = bits == 64;
         let is_imm = i.op_kind(1) != OpKind::Register;
+        // A count that is a constant and flags nobody reads: just the shift.
+        if is_imm && self.live & flag::ARITH == 0 && (i.immediate(1) as u32) & cmask != 0 {
+            let n = (i.immediate(1) as u32) & cmask;
+            let direct = bits >= 32 && i.op_kind(0) == OpKind::Register;
+            let d = if direct { gpr(i.op_register(0)).unwrap().host } else { T2 };
+            // (A narrow operand is extended to 32 bits, so a count past its width still gives
+            // its bits: zeros, or copies of the sign for sar.)
+            let ww = x64;
+            match (left, arith) {
+                (true, _) => self.a.lsl_imm(ww, d, v, n),
+                (false, false) => self.a.lsr_imm(ww, d, v, n),
+                (false, true) => self.a.asr_imm(ww, d, v, n),
+            }
+            if !direct {
+                self.write(i, 0, ad, T2)?;
+            }
+            return Ok(());
+        }
         let skip = self.a.label();
         if is_imm {
             let n = (i.immediate(1) as u32) & cmask;
@@ -1190,6 +1299,11 @@ impl<'a> Lifter<'a> {
             (x, T1)
         };
         let flags = self.live & (flag::CF | flag::OF) != 0;
+        if !flags && bits >= 32 {
+            // (The other flags are undefined: left as they are.)
+            self.a.mul(bits == 64, d.host, x, y);
+            return Ok(());
+        }
         match bits {
             64 => {
                 if flags {
@@ -1325,6 +1439,8 @@ impl<'a> Lifter<'a> {
         let saved = self.save_nzcv(flag::ARITH);
         let trap = self.a.label();
         let done = self.a.label();
+        // A zero divisor: #DE.
+        self.a.cbz(bits == 64, s, trap);
         match bits {
             32 => {
                 // edx:eax as one 64-bit dividend; the quotient must fit 32 bits.
@@ -1336,6 +1452,7 @@ impl<'a> Lifter<'a> {
                     self.a.msub(true, T3, T2, T1, T0);
                     self.a.sxtw(T4, T2);
                     self.a.cmp(true, T4, T2);
+                    // (The one 64-bit overflow, INT64_MIN / -1, leaves T2 = INT64_MIN: caught.)
                 } else {
                     self.a.mov(false, T1, s);
                     self.a.udiv(true, T2, T0, T1);
@@ -1348,42 +1465,66 @@ impl<'a> Lifter<'a> {
                 self.a.mov(false, rdx, T3);
             }
             64 => {
-                let w = bits == 64;
-                // The quotient must fit: rdx must extend rax.
+                // rdx:rax / s. When the dividend fits 64 bits, here; else (rare: 128-bit
+                // arithmetic) in the interpreter.
+                let wide = self.a.label();
                 if signed {
-                    self.a.subs_sh(w, ZR, rdx, rax, Shift::Asr, bits - 1);
+                    self.a.subs_sh(true, ZR, rdx, rax, Shift::Asr, 63);
+                    self.a.b_cond(Cond::Ne, wide);
+                    // INT64_MIN / -1 overflows.
+                    let ok = self.a.label();
+                    self.a.adds_imm(true, ZR, s, 1);
+                    self.a.b_cond(Cond::Ne, ok);
+                    self.a.mov_imm(true, T0, 1 << 63);
+                    self.a.cmp(true, rax, T0);
+                    self.a.b_cond(Cond::Eq, trap);
+                    self.a.bind(ok);
+                    self.a.sdiv(true, T2, rax, s);
                 } else {
-                    self.a.cmp(w, rdx, ZR);
+                    self.a.cmp(true, rdx, s);
+                    self.a.b_cond(Cond::Hs, trap);
+                    self.a.cbnz(true, rdx, wide);
+                    self.a.udiv(true, T2, rax, s);
                 }
-                self.a.b_cond(Cond::Ne, trap);
-                if signed { self.a.sdiv(w, T2, rax, s) } else { self.a.udiv(w, T2, rax, s) }
-                self.a.msub(w, rdx, T2, s, rax);
-                self.a.mov(w, rax, T2);
+                self.a.msub(true, rdx, T2, s, rax);
+                self.a.mov(true, rax, T2);
+                self.a.b(done);
+                self.a.bind(wide);
+                let pc = self.guest_pc;
+                crate::glue::call_host_full(self.a, off::INTERP, |a| guest_addr(a, 1, i.ip(), pc), Some(BRK_DE));
             }
             16 => {
-                // dx:ax / s.
+                // dx:ax / s; the quotient must fit 16 bits.
                 self.a.uxth(T0, rax);
                 self.a.bfi(false, T0, rdx, 16, 16);
                 if signed {
                     self.a.sxth(false, T1, s);
                     self.a.sdiv(false, T2, T0, T1);
+                    self.a.sxth(false, T4, T2);
                 } else {
                     self.a.udiv(false, T2, T0, s);
+                    self.a.uxth(T4, T2);
                 }
+                self.a.cmp(false, T4, T2);
+                self.a.b_cond(Cond::Ne, trap);
                 self.a.msub(false, T3, T2, if signed { T1 } else { s }, T0);
                 self.a.bfi(true, rax, T2, 0, 16);
                 self.a.bfi(true, rdx, T3, 0, 16);
             }
             _ => {
-                // ax / s: al = quotient, ah = remainder.
+                // ax / s: al = quotient, ah = remainder; the quotient must fit 8 bits.
                 if signed {
                     self.a.sxth(false, T0, rax);
                     self.a.sxtb(false, T1, s);
                     self.a.sdiv(false, T2, T0, T1);
+                    self.a.sxtb(false, T4, T2);
                 } else {
                     self.a.uxth(T0, rax);
                     self.a.udiv(false, T2, T0, s);
+                    self.a.uxtb(T4, T2);
                 }
+                self.a.cmp(false, T4, T2);
+                self.a.b_cond(Cond::Ne, trap);
                 self.a.msub(false, T3, T2, if signed { T1 } else { s }, T0);
                 self.a.bfi(true, rax, T2, 0, 8);
                 self.a.bfi(true, rax, T3, 8, 8);
@@ -1391,7 +1532,7 @@ impl<'a> Lifter<'a> {
         }
         self.a.b(done);
         self.a.bind(trap);
-        self.a.brk(0xde);
+        self.a.brk(BRK_DE);
         self.a.bind(done);
         self.restore_nzcv(saved, flag::ARITH);
         Ok(())

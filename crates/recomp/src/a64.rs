@@ -626,6 +626,16 @@ impl Asm {
     pub fn str(&mut self, size: Size, t: u32, n: u32, off: i64) {
         self.ls_off(size, 0, t, n, off);
     }
+    /// `str t, [n, #off]!` (pre-index, `off` in -256..256).
+    pub fn str_pre(&mut self, size: Size, t: u32, n: u32, off: i32) {
+        debug_assert!((-256..256).contains(&off));
+        self.emit(0x3800_0c00 | (size as u32) << 30 | ((off as u32) & 0x1ff) << 12 | n << 5 | t);
+    }
+    /// `ldr t, [n], #off` (post-index, `off` in -256..256).
+    pub fn ldr_post(&mut self, size: Size, t: u32, n: u32, off: i32) {
+        debug_assert!((-256..256).contains(&off));
+        self.emit(0x3840_0400 | (size as u32) << 30 | ((off as u32) & 0x1ff) << 12 | n << 5 | t);
+    }
     pub fn ldr_reg(&mut self, size: Size, t: u32, n: u32, m: u32, scaled: bool) {
         self.ls_reg(size, 1, t, n, m, scaled);
     }
@@ -1264,6 +1274,22 @@ impl Asm {
     pub fn ret(&mut self) {
         self.emit(0xd65f_03c0);
     }
+    /// `adr d, #bytes` (from this instruction, within 1 MiB).
+    pub fn adr_off(&mut self, d: u32, bytes: i64) {
+        debug_assert!((-(1 << 20)..1 << 20).contains(&bytes));
+        let b = bytes as u32;
+        self.emit(0x1000_0000 | (b & 3) << 29 | ((b >> 2) & 0x7_ffff) << 5 | d);
+    }
+    /// `adrp d, #pages` (4 KiB pages from this instruction's page, within 4 GiB).
+    pub fn adrp(&mut self, d: u32, pages: i64) {
+        debug_assert!((-(1 << 20)..1 << 20).contains(&pages));
+        let p = pages as u32;
+        self.emit(0x9000_0000 | (p & 3) << 29 | ((p >> 2) & 0x7_ffff) << 5 | d);
+    }
+    /// Where `l` is bound (a word offset), if it is.
+    pub fn label_pos(&self, l: Label) -> Option<u32> {
+        self.labels[l.0 as usize]
+    }
     /// `adr d, label`.
     pub fn adr(&mut self, d: u32, l: Label) {
         self.fix(l, Fix::Adr, 0x1000_0000 | d);
@@ -1464,6 +1490,12 @@ mod tests {
         t(&mut a, &|a| a.stp_pre(29, 30, 31, -16), "stp x29, x30, [sp, #-16]!");
         t(&mut a, &|a| a.ldp_post(29, 30, 31, 16), "ldp x29, x30, [sp], #16");
         t(&mut a, &|a| a.ldp(1, 2, 3, 24), "ldp x1, x2, [x3, #24]");
+        t(&mut a, &|a| a.str_pre(Size::X, 16, 4, -8), "str x16, [x4, #-8]!");
+        t(&mut a, &|a| a.ldr_post(Size::X, 16, 4, 8), "ldr x16, [x4], #8");
+        t(&mut a, &|a| a.adr_off(1, -12), "adr x1, #-12");
+        t(&mut a, &|a| a.adr_off(1, 0x7ffff), "adr x1, #0x7ffff");
+        t(&mut a, &|a| a.adrp(2, 3), "adrp x2, #0x3000");
+        t(&mut a, &|a| a.adrp(2, -0x10001), "adrp x2, #-0x10001000");
         t(&mut a, &|a| a.ldr_q(1, 2, 32), "ldr q1, [x2, #32]");
         t(&mut a, &|a| a.str_q(31, 27, 160), "str q31, [x27, #160]");
         t(&mut a, &|a| a.ldopal(AtomicOp::Add, Size::X, 1, 2, 3), "ldaddal x1, x2, [x3]");

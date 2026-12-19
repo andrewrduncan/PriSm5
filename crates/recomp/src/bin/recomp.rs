@@ -60,6 +60,116 @@ fn coverage(src: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `recomp translate <game> [--module M|all]`: whole modules translated; what came out.
+fn translate(a: &[String]) -> Result<(), String> {
+    let src = Path::new(&a[0]);
+    let opt = |k: &str| a.iter().position(|x| x == k).and_then(|p| a.get(p + 1)).cloned();
+    let member = opt("--module").unwrap_or_else(|| "all".into());
+    let members = if member == "all" { game_modules(src)? } else { member.split(',').map(String::from).collect() };
+    for m in &members {
+        let img = recomp::image::Image::from_file(read_module(src, m)?).map_err(|e| format!("{m}: {e}"))?;
+        let t = std::time::Instant::now();
+        let tr = recomp::translate::translate(&img).map_err(|e| format!("{m}: {e}"))?;
+        let s = &tr.stats;
+        println!(
+            "{m}: {} functions (+{} regions outside them), {} instructions -> {:.1} MiB of arm64 ({:.2} words each) in {:.2?}",
+            s.functions,
+            s.extra_regions,
+            s.instructions,
+            tr.code.len() as f64 * 4.0 / 1048576.0,
+            tr.code.len() as f64 / s.instructions.max(1) as f64,
+            t.elapsed()
+        );
+        println!(
+            "  entry points {}, jump tables {}, jumps through pointers {}, other indirect jumps {}, branch targets not translated {}, instructions not translated {}",
+            tr.entries.len(),
+            s.jump_tables,
+            s.got_jumps,
+            s.jump_tables_unresolved,
+            s.targets_unbound,
+            s.untranslated_count()
+        );
+        for (c, (k, ex)) in &s.untranslated {
+            println!("  {k:>7} {c}: {ex}");
+        }
+    }
+    Ok(())
+}
+
+/// `recomp dis <game> <module> <address> [count] [back]`: the module's code there, decoded
+/// (from `back` bytes before the address).
+fn dis(a: &[String]) -> Result<(), String> {
+    let img = recomp::image::Image::from_file(read_module(Path::new(&a[0]), &a[1])?)?;
+    let at = u64::from_str_radix(a[2].trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
+    let n: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(16);
+    let back: u64 = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let s = at - back;
+    let f = img.functions()?.into_iter().find(|f| f.0 <= at && at < f.1);
+    println!("(function: {f:x?})");
+    let mut d = iced_x86::Decoder::with_ip(64, &img.bytes[s as usize..], s, iced_x86::DecoderOptions::NONE);
+    for _ in 0..n {
+        let i = d.decode();
+        let bytes: String = img.bytes[i.ip() as usize..i.next_ip() as usize].iter().map(|b| format!("{b:02x}")).collect();
+        println!("{}{:#x}  {bytes:<24} {i}", if i.ip() == at { ">" } else { " " }, i.ip());
+    }
+    Ok(())
+}
+
+/// `hostdis <game> <module> <hexaddr> [count]`: the translation of `count` guest instructions
+/// from the address, each followed by its arm64 (through clang and llvm-objdump).
+fn hostdis(a: &[String]) -> Result<(), String> {
+    let img = recomp::image::Image::from_file(read_module(Path::new(&a[0]), &a[1])?)?;
+    let at = u64::from_str_radix(a[2].trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
+    let n: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(16);
+    let tr = recomp::translate::translate(&img)?;
+    let mut d = iced_x86::Decoder::with_ip(64, &img.bytes[at as usize..], at, iced_x86::DecoderOptions::NONE);
+    let ips: Vec<iced_x86::Instruction> = (0..n).map(|_| d.decode()).collect();
+    let end = ips.last().map_or(at, |i| i.next_ip());
+    // Words of the instructions in [at, end), in blob order.
+    let mut asm = String::from(".text\n");
+    let mut marks = Vec::new();
+    for (k, e) in tr.pcmap.iter().enumerate() {
+        let g = e.1 as u64;
+        if g < at || g >= end {
+            continue;
+        }
+        let next = tr.pcmap.get(k + 1).map_or(tr.code.len() as u32, |n| n.0);
+        marks.push((e.0, g));
+        asm += &format!("// guest {g:#x}\n");
+        for w in e.0..next {
+            asm += &format!(".inst {:#010x}\n", tr.code[w as usize]);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("recomp-hostdis-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let (s, o) = (dir.join("a.s"), dir.join("a.o"));
+    std::fs::write(&s, asm).map_err(|e| e.to_string())?;
+    let ok = std::process::Command::new("clang").args(["-c", "-target", "arm64-apple-macos", "-o"]).arg(&o).arg(&s).status().map_err(|e| e.to_string())?;
+    if !ok.success() {
+        return Err("clang failed".into());
+    }
+    let out = std::process::Command::new("objdump").args(["-d", "--no-show-raw-insn"]).arg(&o).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains(':') && l.starts_with(' ')).collect();
+    let mut li = 0;
+    let base = marks.first().map_or(0, |m| m.0);
+    for (k, &(w, g)) in marks.iter().enumerate() {
+        let i = ips.iter().find(|i| i.ip() == g);
+        println!("{g:#x}  {}", i.map_or(String::new(), |i| i.to_string()));
+        let next = marks.get(k + 1).map_or(u32::MAX, |m| m.0);
+        let words = tr.pcmap.iter().find(|e| e.0 == w).map(|_| ()).map_or(0, |_| 0);
+        let _ = words;
+        let count = if next == u32::MAX { lines.len() - li } else { (next - w) as usize };
+        for l in &lines[li..(li + count).min(lines.len())] {
+            println!("        {}", l.split_once(':').map_or(*l, |x| x.1).trim());
+        }
+        li += count;
+        let _ = base;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let r = match a.first().map(String::as_str) {
@@ -67,7 +177,30 @@ fn main() {
         Some("difftest") if a.len() >= 2 => difftest(&a[1..]),
         Some("coverage") if a.len() >= 2 => coverage(Path::new(&a[1])),
         Some("lift") if a.len() >= 2 => lift_hex(&a[1..]),
-        _ => Err("usage: recomp inventory <game archive|folder|module> [module path]\n       recomp difftest <game> [--module M] [--only MNEMONIC] [--per N] [--states N] [--seed N] [--oracle PATH]".into()),
+        Some("translate") if a.len() >= 2 => translate(&a[1..]),
+        Some("dis") if a.len() >= 4 => dis(&a[1..]),
+        Some("hostdis") if a.len() >= 4 => hostdis(&a[1..]),
+        Some("relocs") if a.len() >= 3 => {
+            let img = recomp::image::Image::from_file(read_module(Path::new(&a[1]), &a[2]).unwrap()).unwrap();
+            let at = a.get(3).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+            for r in img.relocs.iter().filter(|r| at.is_none_or(|x| x == r.offset)) {
+                println!("{:#x} {:?} {:+#x} {}", r.offset, r.symbol, r.addend, r.name);
+            }
+            Ok(())
+        }
+        Some("fntest") if a.len() >= 2 => fntest(&a[1..]),
+        _ => Err([
+            "usage: recomp inventory <game archive|folder|module> [module path]",
+            "       recomp coverage <game>",
+            "       recomp difftest <game> [--module M|all] [--only MNEMONIC] [--per N] [--states N] [--seed N] [--oracle PATH]",
+            "       recomp translate <game> [--module M|all]",
+            "       recomp fntest <game> [--module M] [--limit N] [--states N] [--seed N] [--only ADDR]",
+            "       recomp dis <game> <module> <hex address> [count] [back]",
+            "       recomp hostdis <game> <module> <hex address> [count]",
+            "       recomp relocs <game> <module> [hex offset]",
+            "env: RECOMP_DUMP, RECOMP_TIME, RECOMP_TIMEOUT_MS, RECOMP_PROGRESS (fntest); RECOMP_X87_SEED (difftest)",
+        ]
+        .join("\n")),
     };
     if let Err(e) = r {
         eprintln!("{e}");
@@ -129,6 +262,39 @@ fn difftest(a: &[String]) -> Result<(), String> {
     let ok = rows.iter().filter(|(_, t)| t.fail == 0 && t.unsupported == 0).count();
     println!("mnemonics {} (all passing {ok}), forms {forms}; states pass {pass}, fail {fail}; unsupported forms {unsup} ({:.1?})", rows.len(), t.elapsed());
     Ok(())
+}
+
+/// `recomp fntest <game> [--module M] [--limit N] [--states N] [--seed N] [--only ADDR]`:
+/// whole functions of a module run translated and under x86, compared.
+#[cfg(target_arch = "aarch64")]
+fn fntest(a: &[String]) -> Result<(), String> {
+    let src = Path::new(&a[0]);
+    let opt = |k: &str| a.iter().position(|x| x == k).and_then(|p| a.get(p + 1)).cloned();
+    let member = opt("--module").unwrap_or_else(|| "sce_module/libc.prx".into());
+    let limit: usize = opt("--limit").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let states: usize = opt("--states").and_then(|v| v.parse().ok()).unwrap_or(8);
+    let seed: u64 = opt("--seed").and_then(|v| v.parse().ok()).unwrap_or(0x9e37_79b9);
+    let only = opt("--only").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+    let exe = std::env::current_exe().unwrap();
+    let oracle = exe.parent().unwrap().parent().unwrap().join("x86_64-apple-darwin/release/recomp-oracle");
+    let mut o = recomp::difftest::Oracle::spawn(&oracle).map_err(|e| format!("{}: {e}", oracle.display()))?;
+    let img = recomp::image::Image::from_file(read_module(src, &member)?)?;
+    let t = std::time::Instant::now();
+    let mut l = recomp::fntest::load(img, &mut o)?;
+    let r = recomp::fntest::run(&mut l, &mut o, limit, states, seed, only);
+    for f in &r.failures {
+        println!("FAIL {f}");
+    }
+    println!(
+        "{member}: {} functions called {} times ({} skipped: thread-local storage); same in both: {:?}; where Rosetta isn't x86 {}; ended differently {}, state differed {} ({} functions) in {:.1?}",
+        r.functions, r.calls, r.skipped_fs, r.same, r.rosetta, r.ended_differently, r.differed, r.failing_functions, t.elapsed()
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn fntest(_: &[String]) -> Result<(), String> {
+    Err("fntest runs on arm64".into())
 }
 
 #[cfg(not(target_arch = "aarch64"))]
