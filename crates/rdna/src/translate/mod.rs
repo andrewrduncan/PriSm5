@@ -971,6 +971,12 @@ impl std::hash::Hash for Spec {
         if scalar_reads() {
             0x5343_5244u32.hash(state);
         }
+        if crate::wavemask::exec_values() {
+            0x4558_5641u32.hash(state);
+        }
+        if mem::buf_runs() != 0 {
+            (0x4252_554Eu32, mem::buf_runs()).hash(state);
+        }
         if let Some(a) = fixed_addresses() {
             (0x4649_5841u32, a, address_checks()).hash(state);
         }
@@ -2021,6 +2027,12 @@ pub(crate) struct T<'a> {
     /// (`mem::pt_translate_on`), then its answer.
     pub next_page: Option<Word>,
     pub rt_vsharp: Option<RtVsharp>,
+    /// While a buffer load of a run is translated (`mem::buf_span`): the run's pages, the offset in
+    /// the V#'s range it begins at (u32), and its length in bytes.
+    pub rt_span: Option<(mem::Span, Word, u32)>,
+    /// `DS_TR_COUNTS=1`: per mnemonic, the guest instructions translated and the SPIR-V
+    /// instructions they made ([`spirv_counts`]).
+    pub counts: HashMap<String, (u32, u32)>,
     pub consts64: HashMap<u64, Word>,
 }
 
@@ -4726,6 +4738,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         one_piece: None,
         next_page: None,
         rt_vsharp: None,
+        rt_span: None,
+        counts: HashMap::default(),
         consts64: HashMap::default(),
     };
     for n in &plan.notes {
@@ -5318,7 +5332,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.warn("dispatcher translation (calls or computed jumps)".into());
         emit_dispatch_loop(&mut tr, code, &starts)?;
     } else if starts.len() == 1 {
-        tr.page_runs = mem::page_runs(code.iter());
+        tr.page_runs = mem::page_runs(code.iter(), &|i| mem::run_load(&tr, i));
         for ins in code {
             if ins.is_endpgm() {
                 break;
@@ -5425,6 +5439,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     if tr.wave_sg {
         tr.b.module_processed(WAVE_SUBGROUPS_MARK);
+    }
+    if spirv_counts() {
+        print_spirv_counts(&tr, code.len());
     }
     let spirv = tr.b.module().assemble();
     let (sampler_images, lod_free) = sampled_images(code, plan);
@@ -5850,7 +5867,10 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
         && one_wave
         && !uses_lds
         && std::env::var("DS_MASK_VALUES").ok().as_deref() != Some("0")
-        && (crate::wavemask::reads_mask_values_except(code, spec.wave64, sg_ballots) || crate::wavemask::lane_arith_exec(code) || crate::wavemask::lane_patterns(code, spec.wave64));
+        && (crate::wavemask::reads_mask_values_except(code, spec.wave64, sg_ballots)
+            || crate::wavemask::lane_arith_exec(code)
+            || crate::wavemask::lane_patterns(code, spec.wave64)
+            || crate::wavemask::starts_exec_value(code, spec.wave64));
     // A single wave whose cross-lane operations sit in code its invocations
     // may not all run (since 2026-11-02, when the mask analysis stopped
     // reading unused source fields: such programs left lockstep then).
@@ -6595,7 +6615,7 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
 fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
     // LDS accesses of other blocks are unknown here.
     tr.lds_state = 3;
-    tr.page_runs = mem::page_runs(code.iter().filter(|i| (start..end).contains(&i.pc)));
+    tr.page_runs = mem::page_runs(code.iter().filter(|i| (start..end).contains(&i.pc)), &|i| mem::run_load(tr, i));
     tr.page_spans.clear();
     let mut next_pc = PC_EXIT;
     let mut terminated = false;
@@ -6633,7 +6653,12 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
                 let mut body = |tr: &mut T| {
                     tr.reset_vcache();
                     tr.lane_guard = true;
+                    // (A run's pages looked up inside the guard are no values after it.)
+                    let before: Option<crate::HashSet<u32>> = (mem::buf_runs() != 0).then(|| tr.page_spans.keys().copied().collect());
                     let r = run.iter().try_for_each(|&i| translate_inst(tr, &code[i]));
+                    if let Some(before) = before {
+                        tr.page_spans.retain(|k, _| before.contains(k));
+                    }
                     tr.lane_guard = false;
                     tr.reset_vcache();
                     r
@@ -7426,9 +7451,53 @@ pub(crate) fn pc_address(tr: &mut T, pc: u32) -> R<(Word, Word)> {
     Ok((lo, hi))
 }
 
+/// `DS_TR_COUNTS=1`: every translation prints, per mnemonic, how many SPIR-V instructions its
+/// guest instructions made (to stderr; for finding what makes a translation long).
+fn spirv_counts() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_TR_COUNTS").ok().as_deref() == Some("1"))
+}
+
+/// The SPIR-V instructions in the functions' blocks so far.
+fn spirv_len(tr: &T) -> u32 {
+    tr.b.module_ref().functions.iter().flat_map(|f| f.blocks.iter()).map(|b| b.instructions.len() as u32).sum()
+}
+
+/// What [`spirv_counts`] prints: the mnemonics by the SPIR-V instructions they made, and what
+/// lies outside every guest instruction (block heads, the dispatch, guards) as `other`.
+fn print_spirv_counts(tr: &T, guest: usize) {
+    let total = spirv_len(tr);
+    let mut rows: Vec<(&String, &(u32, u32))> = tr.counts.iter().collect();
+    rows.sort_by_key(|r| (std::cmp::Reverse(r.1 .1), r.0.clone()));
+    let inside: u32 = rows.iter().map(|r| r.1 .1).sum();
+    let mut line = format!("spirv counts: {guest} guest instructions, {total} SPIR-V, other {}", total - inside.min(total));
+    for (name, (n, made)) in rows {
+        line.push_str(&format!("; {name} {n}x {made}"));
+    }
+    eprintln!("{line}");
+}
+
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
-    translate_one(tr, ins)?;
+    if spirv_counts() {
+        let before = spirv_len(tr);
+        let r = translate_one(tr, ins);
+        // (Loads by how they reach memory: `:rt` through the guest page table, `:run` so and in
+        // a run.)
+        let mut name = ins.name().unwrap_or("?").to_string();
+        if tr.page_runs.contains_key(&ins.pc) {
+            name.push_str(":run");
+        } else if matches!(ins.enc, crate::Enc::Mubuf | crate::Enc::Mtbuf) && tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| mem::gpu_resolved(tr, r)) {
+            name.push_str(":rt");
+        }
+        let made = spirv_len(tr).saturating_sub(before);
+        let c = tr.counts.entry(name).or_default();
+        c.0 += 1;
+        c.1 += made;
+        r?;
+    } else {
+        translate_one(tr, ins)?;
+    }
     match tr.wave_red.get(&ins.pc).copied() {
         Some(WaveRed::Input { op, vgpr, var }) => {
             let x = tr.vreg(vgpr as u32)?;
@@ -9667,6 +9736,71 @@ pub(crate) mod tests {
         assert!(translate(&code, &plan, &spec).unwrap().warnings.is_empty());
     }
 
+    /// The 64-bit loads (four to a page lookup) of a program whose buffers are read through V#s
+    /// in its registers, with `DS_BUF_RUNS` = `on`.
+    fn table_loads(words: &[u32], on: u32) -> usize {
+        let words: Vec<u32> = words.iter().copied().chain([0xbf810000]).collect();
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 28);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 4;
+        spec.resources = plan.resources.iter().map(|x| ResSpec::Buffer { format: if x.runtime { FORMAT_RT } else { 0 }, dst_sel: 0 }).collect();
+        mem::BUF_RUNS_TEST.with(|c| c.set(on));
+        let out = translate(&code, &plan, &spec);
+        mem::BUF_RUNS_TEST.with(|c| c.set(0));
+        let out = out.unwrap();
+        assert!(out.guest_reads, "no guest reads with {on}");
+        assert!(out.warnings.is_empty(), "with {on}: {:?}", out.warnings);
+        spirv_val(&out.spirv).unwrap();
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
+        m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+    }
+
+    /// `DS_BUF_RUNS=1`: the loads through one V# of the program's registers, by one index, look
+    /// their pages up once, and none looks up the V#'s base.
+    #[test]
+    fn buffer_loads_through_one_runtime_vsharp_share_a_lookup() {
+        // (The program of `buffers_from_descriptor_arrays_are_read_at_run_time`, and with
+        // buffer_load_dwordx4 v4, v0, s[32:35], 0 offset:16 idxen as a third load.)
+        let two = vec![0x936aff2b, 0xc4, 0xf428080e, 0xd4000000, 0xe0042000, 0x80080100, 0xe0302000, 0x80080300];
+        let three: Vec<u32> = two.iter().copied().chain([0xe0382010, 0x80080400]).collect();
+        assert_eq!(crate::decode_program(&three).unwrap().last().unwrap().name(), Some("buffer_load_dwordx4"));
+        let (two0, two1, three0, three1) = (table_loads(&two, 0), table_loads(&two, 1), table_loads(&three, 0), table_loads(&three, 1));
+        let all = format!("two loads {two0} without, {two1} with; three {three0} without, {three1} with");
+        assert!(two1 < two0, "{all}");
+        assert_eq!(three1, two1, "a third load adds no lookup: {all}");
+        assert!(three0 > two0, "{all}");
+    }
+
+    /// `DS_BUF_RUNS=2`: two scalar loads through a V# of the program's registers share their
+    /// lookup too.
+    #[test]
+    fn scalar_loads_through_one_runtime_vsharp_share_a_lookup() {
+        // (The program of `runtime_vsharp_scalar_loads_go_through_the_page_table`, and
+        // s_buffer_load_dword s10, s[4:7], 0x18 after its load.)
+        let words = [0x7e080500, 0x7e0a0501, 0xbe8603ff, 0x00000100, 0xbe8703ff, 0x00016204, 0xf4240202, 0xfa000010, 0xf4200282, 0xfa000018, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names[4..6], ["s_buffer_load_dwordx2", "s_buffer_load_dword"], "{names:?}");
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let loads = |on: u32| {
+            mem::BUF_RUNS_TEST.with(|c| c.set(on));
+            let out = translate(&code, &plan, &cs_spec([64, 1, 1]));
+            mem::BUF_RUNS_TEST.with(|c| c.set(0));
+            let out = out.unwrap();
+            assert!(out.guest_reads && out.warnings.is_empty(), "with {on}: {:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
+            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+        };
+        let (off, on) = (loads(0), loads(2));
+        assert!(on < off, "{on} with, {off} without");
+    }
+
     /// An image table that is written: storage images, those a list of records names, each store
     /// made only where its offset is one of the list's.
     #[test]
@@ -9911,7 +10045,7 @@ pub(crate) mod tests {
         }
         // s_load_dword s8, s[4:5], 0 and 0x1000: more than a page. (global_load's whole offset range
         // is one: offset:0x7fc and offset:-0x800.)
-        let m = |words: &[u32]| mem::page_runs(crate::decode_program(words).unwrap().iter());
+        let m = |words: &[u32]| mem::page_runs(crate::decode_program(words).unwrap().iter(), &|_| false);
         assert_eq!(m(&[wide, one, two].concat()).len(), 3);
         assert!(m(&[0xf4000202, 0xfa000000, 0xf4000202, 0xfa001000]).is_empty());
         assert_eq!(m(&[0xdc3087fc, 0x087d0000, 0xdc308800, 0x097d0000]).len(), 2);

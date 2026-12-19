@@ -601,6 +601,14 @@ fn not_values(code: &[Inst], fx: &mut [Fx]) {
 /// followed through spill slots and through EXEC (a compare's mask made EXEC by a saveexec and
 /// counted there is read as a value as much as from its register), reads that are none taken out.
 fn native_effects(code: &[Inst], fx: &mut [Fx]) {
+    exec_props(code, fx);
+    follow_slots(code, fx);
+    not_values(code, fx);
+}
+
+/// Masks followed through EXEC: a saveexec makes EXEC of its source and of EXEC, lane by lane,
+/// and saves the EXEC there was.
+fn exec_props(code: &[Inst], fx: &mut [Fx]) {
     for (i, f) in code.iter().zip(fx.iter_mut()) {
         let name = i.base_name().unwrap_or("");
         if i.enc == Enc::Sop1 && (name.contains("saveexec") || name.contains("wrexec")) {
@@ -612,8 +620,29 @@ fn native_effects(code: &[Inst], fx: &mut [Fx]) {
             f.prop(OP_EXEC_LO, i.sdst(), w);
         }
     }
-    follow_slots(code, fx);
-    not_values(code, fx);
+}
+
+/// `DS_EXEC_VALUES=1` (part of every program's key): a mask counts as read as a value also where
+/// it is read so after a saveexec made it EXEC (`s_and_saveexec_b64 s0, vcc` then
+/// `s_bcnt1_i32_b64 s1, exec`), and so does the EXEC a program starts with
+/// ([`starts_exec_value`]). Without it such a program runs with each lane holding its own bit
+/// alone and counts 1 (the conformance case "scalars between vector code"). Off until a census
+/// says which programs it moves into lockstep.
+pub(crate) fn exec_values() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_EXEC_VALUES").ok().as_deref() == Some("1"))
+}
+
+/// With [`exec_values`]: whether the EXEC a program starts with may be read as a value (counted,
+/// searched, copied to a register that is).
+pub(crate) fn starts_exec_value(code: &[Inst], wave64: bool) -> bool {
+    if !exec_values() || code.is_empty() {
+        return false;
+    }
+    let mut fx: Vec<Fx> = code.iter().map(|i| value_effects(i, wave64)).collect();
+    exec_props(code, &mut fx);
+    let (_, start) = live_defs(code, &fx, false, &|_| false);
+    start[EXEC] || start[EXEC + 1]
 }
 
 /// Whether the EXEC a program starts with may be read as a value (counted, its lowest lane taken)
@@ -858,6 +887,8 @@ fn analyze(code: &[Inst], wave64: bool, values_only: bool, partial: bool) -> Has
     let mut fx: Vec<Fx> = code.iter().map(|i| if values_only { value_effects(i, wave64) } else { effects_opts(i, wave64, partial) }).collect();
     if values_only && crate::translate::native_waves() {
         native_effects(code, &mut fx);
+    } else if values_only && exec_values() {
+        exec_props(code, &mut fx);
     }
     // (Partial EXEC: a forward EXEC branch over EXEC-masked instructions is
     // decided without the mask, `translate::masked_skip`.)

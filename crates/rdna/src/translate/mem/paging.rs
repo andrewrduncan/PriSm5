@@ -413,6 +413,20 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     let lim = e(tr.b.i_sub(u, None, v.range, nb))?;
     let le = e(tr.b.u_less_than_equal(b, None, off, lim))?;
     let inr = e(tr.b.logical_and(b, None, fits, le))?;
+    // (A load of a run, `buf_span`: from the run's pages, where the table maps nothing the zero
+    // page; an access the run does not hold, which there should not be, reads as out of range.)
+    if let Some((s, off0, len)) = tr.rt_span.filter(|x| bytes <= x.2) {
+        let rel = e(tr.b.i_sub(u, None, off, off0))?;
+        let last = tr.u(len - bytes);
+        let held = e(tr.b.u_less_than_equal(b, None, rel, last))?;
+        let inr = e(tr.b.logical_and(b, None, inr, held))?;
+        let dev = span_byte(tr, s, rel)?;
+        let z = zero_page(tr)?;
+        let a = e(tr.b.select(u64t, None, inr, dev, z))?;
+        let a = checked_address(tr, a)?;
+        let p = tr.guest_access_ptr(ty, a)?;
+        return Ok((p, inr));
+    }
     let o = e(tr.b.u_convert(u64t, None, off))?;
     let ga = e(tr.b.i_add(u64t, None, v.base, o))?;
     // (A V# only in the program's registers has no binding, so no address entry either: the
@@ -521,7 +535,7 @@ pub(super) fn check_rt_base(tr: &mut T, v: crate::translate::RtVsharp) -> R<()> 
 
 /// Whether resource `r` is GPU-resolved (`Spec::gpu_res`)
 /// or has its V# only in the program's registers (`Resource::runtime`).
-pub(super) fn gpu_resolved(tr: &T, r: usize) -> bool {
+pub(in crate::translate) fn gpu_resolved(tr: &T, r: usize) -> bool {
     r < 64 && tr.spec.gpu_res & (1u64 << r) != 0 || tr.plan.resources[r].runtime
 }
 
@@ -600,7 +614,10 @@ pub(super) fn gpu_sbuf(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     let a = e(tr.b.i_add(u64t, None, base, o64))?;
     let am = tr.u64c(!3);
     let a = e(tr.b.bitwise_and(u64t, None, a, am))?;
-    let (vals, _) = guest_dwords(tr, a, n, None)?;
+    let vals = match sbuf_run(tr, ins, n, a)? {
+        Some(vals) => vals,
+        None => guest_dwords(tr, a, n, None)?.0,
+    };
     for (j, v) in vals.into_iter().enumerate() {
         let past = tr.u64c(4 * (j as u64 + 1));
         let end = e(tr.b.i_add(u64t, None, o64, past))?;

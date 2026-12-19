@@ -168,10 +168,16 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
     let var = tr.buffers[&r];
     if gpu_resolved(tr, r) {
         let v = rt_vsharp(tr, r, ins.buf_srsrc() as u32)?;
-        check_rt_base(tr, v)?;
+        // (A run's lookup reports what it misses itself.)
+        if !tr.page_runs.contains_key(&ins.pc) {
+            check_rt_base(tr, v)?;
+        }
         tr.rt_vsharp = Some(v);
     }
     let addr = buffer_addr(tr, ins, r)?;
+    if let Some(v) = tr.rt_vsharp {
+        buf_span(tr, ins, v, addr)?;
+    }
     let (vfmt, dst_sel) = match tr.spec.resources.get(r) {
         Some(ResSpec::Buffer { format, dst_sel }) => (*format as u16, *dst_sel),
         _ => (0, 0xFAC), // identity swizzle
@@ -187,6 +193,7 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
     }
     let res = mem_access(tr, ins, name.trim_start_matches('t'), r, var, addr, fmt, dst_sel);
     tr.rt_vsharp = None;
+    tr.rt_span = None;
     tr.rt_word3 = None;
     res
 }
