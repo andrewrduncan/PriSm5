@@ -1863,7 +1863,7 @@ impl Ctx {
 
     /// Whether a block of the mirror, `size` bytes of memory type `ty`, is refused, and why. A
     /// placement without its mirror page reads zeros, where an image past the budget goes to
-    /// system memory: so the mirror may use video memory's floor (`mirror_in_floor`), and another
+    /// system memory: so the mirror may use video memory's floor (`floor_holds`), and another
     /// owner's refusal for the budget alone does not refuse it, only the driver's (or
     /// `DS_SIM_VRAM_MIB`'s) own failure. GTA VI on a 16 GB card, 2026-12-19: 210 placements read
     /// as zeros at 14,615 of a budget of 14,624 MiB, the floor's 976 MiB beside it free.
@@ -1887,7 +1887,7 @@ impl Ctx {
         // would not count, and a burst of them pass the heap itself.)
         self.device_budget();
         let [du, db, free, margin] = [0, 1, 4, 5].map(|k| COMBINED[k].load(Relaxed));
-        if mirror_in_floor(du, db, free, margin, size) {
+        if floor_holds(du, db, free, margin, size) {
             MIRROR_IN_FLOOR.fetch_add(1, Relaxed);
             return None;
         }
@@ -2164,8 +2164,11 @@ pub fn mem_owners_line() -> String {
     let chunks = {
         let (c, w, b) = hostmem::dmabuf::chunk_census();
         let st: Vec<u64> = hostmem::dmabuf::CHUNK_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        let gb = crate::sections::GIVEN_BACK.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) >> 20);
+        let wait = crate::sections::giving_back();
+        let hl = hostmem::dmabuf::HOLE_STATS.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) >> 20);
         let sp: Vec<u64> = hostmem::dmabuf::SPARSE_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[2], st[3], sp[0], sp[1], sp[3], sp[2])
+        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}; pages never touched before made by imports {} MiB, {} of them in the window asked for; released guest memory given back {} MiB direct ({} of it never mapped: pages imports made), {} anonymous, {} waiting for its age, {} for its imports (longest step {} us){}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[2], st[3], hl[0], hl[1], gb[0], crate::sections::UNTOUCHED_BACK.load(std::sync::atomic::Ordering::Relaxed) >> 20, gb[1], wait[0] >> 20, wait[1] >> 20, hostmem::dmabuf::GIVE_BACK_LONGEST_US.load(std::sync::atomic::Ordering::Relaxed), if crate::sections::want_back() { "" } else { ", kept: memory to spare" }, sp[0], sp[1], sp[3], sp[2])
     };
     #[cfg(not(target_os = "linux"))]
     let chunks = String::new();
@@ -2281,21 +2284,23 @@ pub fn gtt_short() -> Option<u64> {
 }
 
 /// Whether `size` bytes still fit in video memory itself at the last reading, its floor
-/// (`Ctx::combined`) taken: for an image that system memory refused, which would not be made.
+/// (`Ctx::combined`) taken: for an image that system memory refused, which would not be made. As
+/// the mirror's blocks there, 256 MiB stay free, and of both heaps' room the margin: with the GTT
+/// full too it is what keeps the device.
 pub fn fits_in_floor(size: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let [du, db, margin] = [0, 1, 5].map(|k| COMBINED[k].load(Relaxed));
-    margin != 0 && du + size + (128 << 20) <= db
+    let [du, db, free, margin] = [0, 1, 4, 5].map(|k| COMBINED[k].load(Relaxed));
+    floor_holds(du, db, free, margin, size)
 }
 
-/// What of video memory's floor the mirror leaves free.
-const MIRROR_KEEPS: u64 = 256 << 20;
+/// What of video memory's floor the mirror and images leave free.
+const FLOOR_KEEPS: u64 = 256 << 20;
 
-/// Whether the mirror may take `size` bytes more out of video memory's floor, by the two heaps'
-/// reading (`COMBINED`): `MIRROR_KEEPS` of the heap's `db` stays free past its use `du`, and of
+/// Whether the mirror, or an image, may take `size` bytes more out of video memory's floor, by the two heaps'
+/// reading (`COMBINED`): `FLOOR_KEEPS` of the heap's `db` stays free past its use `du`, and of
 /// both heaps' `free` room the `margin`. Never without a margin (not Linux: there is no floor).
-fn mirror_in_floor(du: u64, db: u64, free: u64, margin: u64, size: u64) -> bool {
-    margin != 0 && du + size + MIRROR_KEEPS <= db && free >= margin + size
+fn floor_holds(du: u64, db: u64, free: u64, margin: u64, size: u64) -> bool {
+    margin != 0 && du + size + FLOOR_KEEPS <= db && free >= margin + size
 }
 
 /// The two heaps' room as `Ctx::combined` last saw it, and a warning when it is short (at most
@@ -3626,15 +3631,25 @@ impl Ctx {
 
 #[cfg(test)]
 mod validation_switch_tests {
-    /// The mirror goes into video memory's floor down to `MIRROR_KEEPS`, within both heaps' room
+    /// The mirror goes into video memory's floor down to `FLOOR_KEEPS`, within both heaps' room
     /// (the figures of GTA VI's prologue, 2026-12-19, first).
     #[test]
     fn the_mirror_may_use_the_floor() {
         let m = |v: u64| v << 20;
-        assert!(super::mirror_in_floor(m(14_773), m(15_600), m(5_300), m(1_607), m(64)));
-        assert!(!super::mirror_in_floor(m(15_290), m(15_600), m(5_300), m(1_607), m(64)));
-        assert!(!super::mirror_in_floor(m(14_773), m(15_600), m(1_650), m(1_607), m(64)));
-        assert!(!super::mirror_in_floor(m(1_000), m(15_600), m(5_300), 0, m(64)));
+        assert!(super::floor_holds(m(14_773), m(15_600), m(5_300), m(1_607), m(64)));
+        assert!(!super::floor_holds(m(15_290), m(15_600), m(5_300), m(1_607), m(64)));
+        assert!(!super::floor_holds(m(14_773), m(15_600), m(1_650), m(1_607), m(64)));
+        assert!(!super::floor_holds(m(1_000), m(15_600), m(5_300), 0, m(64)));
+    }
+
+    /// The last of video memory, by GTA VI's black world (2026-12-19) and its neighbours.
+    #[test]
+    fn the_floor_holds_a_texture() {
+        let m = |v: u64| v << 20;
+        assert!(super::floor_holds(m(14_831), m(15_591), m(2_900), m(1_607), 768));
+        assert!(!super::floor_holds(m(15_340), m(15_591), m(2_900), m(1_607), m(1)));
+        assert!(!super::floor_holds(m(14_831), m(15_591), m(1_607), m(1_607), 768), "the margin of both heaps");
+        assert!(!super::floor_holds(m(1_000), m(15_591), m(9_000), 0, 768), "no floor there");
     }
 
     #[test]

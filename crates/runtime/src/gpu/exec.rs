@@ -1014,6 +1014,7 @@ fn reap_spans() {
     reap_dead_spans();
     import_age_census();
     evict_cold_imports();
+    give_back_guest();
     let t_spans = t.elapsed();
     reap_dead_images();
     reap_dead_pipes();
@@ -3649,6 +3650,27 @@ fn note_trim_reimport(base: u64, end: u64, took: std::time::Duration) {
     TRIM_REIMPORTS[2].fetch_max(ns, Ordering::Relaxed);
     if n < 10 || n % 100 == 0 || ns > 5_000_000 {
         crate::info!("gpu: pages the trim dropped imported again ({:#x}..{:#x}, {:.2} ms; {} so, longest {:.2} ms)", base, end, ns as f64 / 1e6, n + 1, TRIM_REIMPORTS[2].load(Ordering::Relaxed) as f64 / 1e6);
+    }
+}
+
+/// Four times a second, while memory is wanted (`sections::want_back`): pages of memory the title
+/// released leave RAM (`sections::give_back`), up to 64 MiB a turn (MB-14: a turn shuts imports
+/// out a step at a time and holds up this thread). On machines with memory to spare they stay, as
+/// pages made again at the next use cost a recording thread ~21 ms per 256 MiB (MB-15).
+fn give_back_guest() {
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        {
+            let mut l = LAST.lock();
+            if l.is_some_and(|t| t.elapsed().as_millis() < 250) {
+                return;
+            }
+            *l = Some(std::time::Instant::now());
+        }
+        if crate::sections::want_back() {
+            super::vk::hostmem::dmabuf::give_back(64 << 20);
+        }
     }
 }
 
@@ -6586,7 +6608,10 @@ fn global_barrier(cmd: hal::CmdBuffer) {
 }
 
 /// SGPR data ring space per slot.
-const RING_SEG: u64 = 4 << 20;
+///
+/// 2 MiB since 2026-12-19 (4 before): of 473K batches of Demon's Souls 35 used over 1 MiB and none
+/// over 2; a command that does not fit submits the batch first (`fits` in `reserve`).
+pub(super) const RING_SEG: u64 = 2 << 20;
 /// A slot's SGPR data ring in video memory (`tune ring_vram`): its size,
 /// the most this process holds of them in the CPU-visible heap (its room
 /// kept at BAR_RESERVE, as the snapshots' is), and how much it holds.
@@ -8443,7 +8468,15 @@ pub(super) static INDEX_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// driver logged an out-of-memory error and lost the GPU (FINDINGS.md
 /// 2026-11-10 evening). A batch's snapshots are small (~100 bytes on
 /// average; index buffers up to `snap_index`).
-const SNAP_SEG: u64 = 4 << 20;
+///
+/// 512 KiB since 2026-12-19 (4 MiB before, 456 MiB of system memory over all slots): no batch of
+/// Demon's Souls used over 128 KiB. A slot whose segment fills gets one of `SNAP_SEG_BIG` (the old
+/// size) at its next batch (`SNAPS_GROWN`): what did not fit is bound where it is (`SNAPS_FULL`), for
+/// constants the driver cannot import read as zeros (MB-12), so a title that needs more keeps it.
+pub(super) const SNAP_SEG: u64 = 512 << 10;
+const SNAP_SEG_BIG: u64 = 4 << 20;
+/// Slots whose snapshot segment grew to `SNAP_SEG_BIG`.
+static SNAPS_GROWN: AtomicU64 = AtomicU64::new(0);
 /// The most snapshot space this process keeps in the CPU-visible video heap
 /// (`snap_segment`); the rest is in system memory.
 const BAR_SNAP_CAP: u64 = 32 << 20;
@@ -8457,21 +8490,22 @@ static BAR_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// this process holds at most BAR_SNAP_CAP there and the heap keeps
 /// BAR_RESERVE free, else system memory the GPU reads across PCIe. None
 /// only when neither can be had.
-fn snap_segment(name: &str) -> Option<(hal::Buffer, *mut u8)> {
+fn snap_segment(name: &str, size: u64) -> Option<SnapSeg> {
     let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDEX;
-    let before = BAR_SNAP_BYTES.fetch_add(SNAP_SEG, Ordering::Relaxed);
-    if before + SNAP_SEG <= BAR_SNAP_CAP && hal::bar_room().is_none_or(|r| r >= SNAP_SEG + BAR_RESERVE) {
-        if let Ok((b, _m, p)) = hal::bar_buffer(SNAP_SEG, usage) {
-            SLOT_MEM[3].fetch_add(SNAP_SEG, Ordering::Relaxed);
-            return Some((b, p));
+    let before = BAR_SNAP_BYTES.fetch_add(size, Ordering::Relaxed);
+    if before + size <= BAR_SNAP_CAP && hal::bar_room().is_none_or(|r| r >= size + BAR_RESERVE) {
+        if let Ok((b, m, p)) = hal::bar_buffer(size, usage) {
+            SLOT_MEM[3].fetch_add(size, Ordering::Relaxed);
+            return Some(SnapSeg { buf: b, mem: m, ptr: p, size, bar: true });
         }
     }
-    BAR_SNAP_BYTES.fetch_sub(SNAP_SEG, Ordering::Relaxed);
-    const { assert!(SNAP_SEG == super::segreserve::SEG && RING_SEG == super::segreserve::SEG) };
-    match super::segreserve::take(super::segreserve::SNAPS) {
-        Ok((b, p)) => {
-            SLOT_MEM[6].fetch_add(SNAP_SEG, Ordering::Relaxed);
-            Some((b, p))
+    BAR_SNAP_BYTES.fetch_sub(size, Ordering::Relaxed);
+    // (One set aside for it, `segreserve`; a grown one is made here.)
+    let made = if size == SNAP_SEG { super::segreserve::take(super::segreserve::SNAPS) } else { hal::upload_buffer(size, usage) };
+    match made {
+        Ok((b, m, p)) => {
+            SLOT_MEM[6].fetch_add(size, Ordering::Relaxed);
+            Some(SnapSeg { buf: b, mem: m, ptr: p, size, bar: false })
         }
         Err(e) => {
             crate::warn!("gpu[{name}]: no memory for buffer snapshots ({e})");
@@ -8479,6 +8513,28 @@ fn snap_segment(name: &str) -> Option<(hal::Buffer, *mut u8)> {
         }
     }
 }
+/// A slot's snapshot segment (`snap_segment`).
+#[derive(Clone, Copy)]
+struct SnapSeg {
+    buf: hal::Buffer,
+    mem: hal::Memory,
+    ptr: *mut u8,
+    size: u64,
+    /// In the CPU-visible video heap (`BAR_SNAP_BYTES`).
+    bar: bool,
+}
+
+impl SnapSeg {
+    /// Frees it; the slot's batches that used it are complete.
+    fn free(self) {
+        SLOT_MEM[if self.bar { 3 } else { 6 }].fetch_sub(self.size, Ordering::Relaxed);
+        if self.bar {
+            BAR_SNAP_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+        }
+        hal::free_buffer(self.buf, self.mem);
+    }
+}
+
 /// Device-local space per batch slot for copies made at the start of the
 /// batch (`Exec::pre_copy`).
 const PRE_SEG: u64 = 64 << 20;
@@ -11206,7 +11262,9 @@ struct Slot {
     wb_counts: Option<(hal::Buffer, *mut u8)>,
     /// Read-only buffer snapshots (SNAP_SEG, allocated on first use: video
     /// memory the CPU writes or system memory, `snap_segment`).
-    snap: Option<(hal::Buffer, *mut u8)>,
+    snap: Option<SnapSeg>,
+    /// Its segment filled in a batch: one of `SNAP_SEG_BIG` at the next.
+    snap_grow: bool,
     /// Device-local shadow space (working and pristine copies), `shadow_cap`
     /// bytes, made on first use (`Exec::shadow_room`; null before).
     shadow: hal::Buffer,
@@ -11317,6 +11375,117 @@ fn note_seg_use(deferred: bool, compute: bool, shadow: u64, pre: u64) {
 /// 1 MiB, 2 MiB, more (sizing `RING_SEG` and `SNAP_SEG`).
 static RING_USE: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
 
+/// `DS_RING_CHECK=1` (diagnosis): commands whose SGPR data does not reach their slot's ring. Each
+/// batch starts with its ring zeroed up to what earlier ones used, so that a command reading data
+/// never written there finds zeros (an address block of zeros loads from address 0 and loses the
+/// device) and not an earlier command's. Address blocks are checked as they are bound, and the lost
+/// batch's as they stand in the ring (`lost`).
+pub(crate) mod ringcheck {
+    use super::*;
+
+    struct Ring {
+        /// The end of the data written so far, ever.
+        high: usize,
+        /// (program, offset, address block's dword, dwords, whether the program may read it)
+        cmds: Vec<(u64, u64, usize, usize, bool)>,
+        name: String,
+    }
+    static RINGS: Mutex<Option<HashMap<usize, Ring>>> = Mutex::new(None);
+
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_RING_CHECK").ok().as_deref() == Some("1"))
+    }
+
+    /// `DS_RING_FILL=1` (diagnosis): a new slot's ring holds `FILL` + offset in each 64-bit word, so
+    /// that an address read from data never written there names itself in the GPU's fault.
+    pub const FILL: u64 = 0x5A00_0000_0000;
+    pub fn fill() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_RING_FILL").ok().as_deref() == Some("1"))
+    }
+
+    /// A batch starts on the ring at `ptr` (nothing of it in use).
+    pub fn begin(ptr: *mut u8, seg: u64) {
+        let mut g = RINGS.lock();
+        if let Some(r) = g.get_or_insert_with(HashMap::new).get_mut(&(ptr as usize)) {
+            unsafe { std::ptr::write_bytes(ptr, 0, r.high.min(seg as usize)) };
+            r.cmds.clear();
+        }
+    }
+
+    /// The ring at `ptr` is used up to `end`.
+    pub fn used(name: &str, ptr: *mut u8, end: u64) {
+        let mut g = RINGS.lock();
+        let r = g.get_or_insert_with(HashMap::new).entry(ptr as usize).or_insert_with(|| Ring { high: 0, cmds: Vec::new(), name: name.to_string() });
+        r.high = r.high.max(end as usize);
+    }
+
+    /// The header and the entries of the address block at `d`: what is wrong with them.
+    fn wrong(d: &[u32], at: usize) -> Option<String> {
+        let zero = d[at] as u64 | (d[at + 1] as u64) << 32;
+        (zero != fixed().zero_va).then(|| format!("zero page {zero:#x}, not {:#x}", fixed().zero_va))
+    }
+
+    pub fn bound(name: &str, p: &Prepared, ptr: *mut u8, off: u64) {
+        let at = rdna::translate::addr_info_offset(&p.tr.plan) as usize;
+        let (spec, out) = (&p.tr.spec, &p.tr.out);
+        let entries: Vec<usize> = out.bindings.iter().filter_map(|b| if let BindingKind::Address(i) = b.kind { Some(i) } else { None }).collect();
+        let reads = spec.addresses || spec.gpu_loads != 0 || spec.gpu_res != 0 || out.guest_reads || !entries.is_empty();
+        let d = &p.sgpr_data;
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let mut say = |what: String| {
+            if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+                crate::error!("ring check: gpu[{name}] program {:#x} ({} dwords, address block at {at}): {what}", p.addr, d.len());
+            }
+        };
+        if d.len() < at + 4 {
+            say("no address block".into());
+            return;
+        }
+        if reads {
+            if let Some(w) = wrong(d, at) {
+                say(w);
+            }
+        }
+        for i in entries {
+            let e = at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
+            if d.len() < e + 3 {
+                say(format!("no entry {i}"));
+            } else if d[e] as u64 | (d[e + 1] as u64) << 32 < 1 << 20 {
+                say(format!("entry {i}: address {:#x}, {} bytes", d[e] as u64 | (d[e + 1] as u64) << 32, d[e + 2]));
+            }
+        }
+        if let Some(r) = RINGS.lock().as_mut().and_then(|g| g.get_mut(&(ptr as usize))) {
+            r.cmds.push((p.addr, off, at, d.len(), reads));
+        }
+    }
+
+    /// The device was lost: the address blocks as they stand in the rings.
+    pub fn lost() {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !on() || ONCE.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let g = RINGS.lock();
+        let Some(g) = g.as_ref() else { return };
+        let (mut n, mut bad) = (0, 0);
+        for (&ptr, r) in g {
+            for &(addr, off, at, len, reads) in &r.cmds {
+                n += 1;
+                let d = unsafe { std::slice::from_raw_parts((ptr as *const u8).add(off as usize) as *const u32, len) };
+                if let Some(w) = wrong(d, at).filter(|_| reads) {
+                    bad += 1;
+                    if bad <= 32 {
+                        crate::error!("ring check: gpu[{}] program {addr:#x} at {off:#x} in its ring: {w}", r.name);
+                    }
+                }
+            }
+        }
+        crate::error!("ring check: the device was lost; {n} commands' data in {} rings looked at, {bad} wrong", g.len());
+    }
+}
+
 fn note_ring_use(ring: u64, snap: u64) {
     for (h, n) in RING_USE.iter().zip([ring, snap]) {
         if n > 0 {
@@ -11391,9 +11560,14 @@ impl Slot {
             };
             // SGPR data in system memory: a copy in video memory, read by
             // every invocation, made no measurable difference (`tune ring_vram`).
-            let (ring, ring_ptr) = super::segreserve::take(super::segreserve::RINGS)?;
+            let (ring, _mem, ring_ptr) = super::segreserve::take(super::segreserve::RINGS)?;
             SLOT_MEM[0].fetch_add(1, Ordering::Relaxed);
             SLOT_MEM[5].fetch_add(RING_SEG, Ordering::Relaxed);
+            if ringcheck::fill() {
+                for k in 0..RING_SEG / 8 {
+                    unsafe { (ring_ptr as *mut u64).add(k as usize).write(ringcheck::FILL + 8 * k) };
+                }
+            }
             Ok(Slot {
                 cmd,
                 gcmd: cmd,
@@ -11420,6 +11594,7 @@ impl Slot {
                 rings: [Some((ring, ring_ptr)), None],
                 wb_counts: None,
                 snap: None,
+                snap_grow: false,
                 shadow: hal::Buffer::default(),
                 shadow_mem: hal::Memory::default(),
                 shadow_cap: 0,
@@ -16776,6 +16951,13 @@ impl Exec {
         }
         self.recording = true;
         self.dyncache = Default::default();
+        if ringcheck::on() && self.ring_used == [0; 2] {
+            for (k, r) in self.slots[self.cur].rings.iter().enumerate() {
+                if let Some((_, ptr)) = *r {
+                    ringcheck::begin(ptr, ring_seg(k));
+                }
+            }
+        }
         self.begun_at = std::time::Instant::now();
         self.begun_mark = super::timeline::mark();
         self.begun_cycles = if self.begun_mark.is_some() { super::threadcpu::own_cycles() } else { 0 };
@@ -22426,7 +22608,7 @@ impl Exec {
         }
         let al = base & !15;
         let n = (base - al + size).next_multiple_of(4);
-        if self.slots[self.cur].snap.is_some() && self.snap_used.next_multiple_of(self.ring_align) + n > SNAP_SEG {
+        if self.slots[self.cur].snap.is_some_and(|s| self.snap_used.next_multiple_of(self.ring_align) + n > s.size) {
             return 7;
         }
         if !super::cp::guest_readable(al, n) {
@@ -22451,12 +22633,30 @@ impl Exec {
         }
         let al = base & !15;
         let bias = base - al;
-        if let (true, Some(&at), Some((buf, _))) = (reuse, self.snaps.get(&(base, size)), self.slots[self.cur].snap) {
+        if let (true, Some(&at), Some(s)) = (reuse, self.snaps.get(&(base, size)), self.slots[self.cur].snap) {
             SNAPS_REUSED.fetch_add(1, Ordering::Relaxed);
-            return Some((buf, at, bias));
+            return Some((s.buf, at, bias));
+        }
+        // (Grown before this batch's first snapshot: none of its commands reads the old one, and
+        // the slot's earlier batches are complete.)
+        if self.slots[self.cur].snap_grow && self.snap_used == 0 && self.snaps.is_empty() {
+            self.slots[self.cur].snap_grow = false;
+            if let Some(old) = self.slots[self.cur].snap.take() {
+                old.free();
+            }
+            match snap_segment(&self.name, SNAP_SEG_BIG) {
+                Some(s) => {
+                    self.slots[self.cur].snap = Some(s);
+                    SNAPS_GROWN.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {
+                    self.snap_failed = true;
+                    return None;
+                }
+            }
         }
         if self.slots[self.cur].snap.is_none() {
-            match snap_segment(&self.name) {
+            match snap_segment(&self.name, SNAP_SEG) {
                 Some(s) => self.slots[self.cur].snap = Some(s),
                 None => {
                     self.snap_failed = true;
@@ -22464,12 +22664,14 @@ impl Exec {
                 }
             }
         }
-        let (buf, ptr) = self.slots[self.cur].snap?;
-        let seg = SNAP_SEG;
+        let SnapSeg { buf, ptr, size: seg, .. } = self.slots[self.cur].snap?;
         let n = (bias + size).next_multiple_of(4);
         let off = self.snap_used.next_multiple_of(self.ring_align);
         if off + n > seg {
             SNAPS_FULL.fetch_add(1, Ordering::Relaxed);
+            if seg < SNAP_SEG_BIG {
+                self.slots[self.cur].snap_grow = true;
+            }
             return None;
         }
         if !super::cp::guest_readable(al, n) {
@@ -22506,6 +22708,11 @@ impl Exec {
             return None;
         }
         self.ring_used[which] = off + bytes;
+        if ringcheck::on() {
+            if let Some((_, ptr)) = self.slots[self.cur].rings[which] {
+                ringcheck::used(&self.name, ptr, off + bytes);
+            }
+        }
         Some(off)
     }
 
@@ -24643,6 +24850,9 @@ impl Exec {
         let len = bytes.len() as u64;
         let off = if ubo && !window { self.ring_alloc_at(which, len.next_multiple_of(16), self.ubo_align) } else { self.ring_alloc(which, len) }.ok_or("SGPR data ring exhausted")?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring_ptr.add(off as usize), bytes.len()) };
+        if ringcheck::on() {
+            ringcheck::bound(&self.name, p, ring_ptr, off);
+        }
         // With `Spec::sgpr_pc` the whole ring, the stage adding its offset
         // (the binding then stays the same for the batch).
         let (at, range) = if pc.is_some() { (0, ring_seg(which)) } else { (off, len) };
@@ -27268,11 +27478,12 @@ pub fn status() -> String {
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
         }
         + &format!(
-            "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space, {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",
+            "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space ({} slots' segments grown), {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",
             SNAPS.load(Ordering::Relaxed),
             SNAP_COPIED.load(Ordering::Relaxed) >> 20,
             SNAPS_REUSED.load(Ordering::Relaxed),
             SNAPS_FULL.load(Ordering::Relaxed),
+            SNAPS_GROWN.load(Ordering::Relaxed),
             UNIMPORTABLE_SNAPS.load(Ordering::Relaxed),
             INDEX_SNAPS.load(Ordering::Relaxed),
             INDEX_SNAP_BYTES.load(Ordering::Relaxed) >> 20,

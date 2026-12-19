@@ -46,6 +46,11 @@ impl Mem {
         self.slab == SYS
     }
 
+    /// The slab it is a range of, if any.
+    pub fn slab(&self) -> Option<u32> {
+        (self.slab != OWN && self.slab != SYS).then_some(self.slab)
+    }
+
     /// Its size, bytes.
     pub fn bytes(&self) -> u64 {
         self.size
@@ -299,10 +304,20 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
         if ctx().past_budget(ty, req.size) && super::images::past_budget_to_system() {
             let m = system(req);
-            // (No room there either: the last of video memory rather than an image not made.)
-            if m.is_some() || !super::vk::fits_in_floor(req.size) {
-                return m.ok_or_else(|| format!("vkAllocateMemory({}): {} (refused: past this process's video memory budget)", req.size, super::vk::SIM_OOM));
+            // (No room there either: the last of video memory rather than an image not made. Not
+            // through `Ctx::refuse_alloc`: the request past the budget has just opened its window,
+            // which refused every one of these, 768 bytes too.)
+            if let Some(m) = m {
+                return Ok(m);
             }
+            let r = in_floor(ty, req.size);
+            if let Ok(m) = &r {
+                STATS[9].fetch_add(1, Relaxed);
+                STATS[10].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                STATS[2].fetch_add(1, Relaxed);
+                STATS[3].fetch_add(m.size, Relaxed);
+            }
+            return r;
         }
     }
     let memory = match ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
@@ -317,6 +332,51 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     Ok(Mem { memory, offset: 0, size: req.size, slab: OWN, ty })
 }
 
+/// [images made out of video memory's floor, their bytes, refused there].
+static IN_FLOOR: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Memory of `size` bytes for an image out of video memory's floor (`vk::fits_in_floor`), the two
+/// heaps read anew. A failure of the driver itself refuses these for a second.
+fn in_floor(ty: u32, size: u64) -> Result<Mem, String> {
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    let refused = |why: &str| {
+        IN_FLOOR[2].fetch_add(1, Relaxed);
+        Err(format!("vkAllocateMemory({size}): {} (refused: {why})", super::vk::SIM_OOM))
+    };
+    let failed = FAILED.load(Relaxed);
+    if failed != 0 && clock_ms() < failed + 1000 {
+        return refused("the driver had no video memory moments ago");
+    }
+    // (The heaps read anew every 20 ms, as `Ctx::past_budget` does; what went out since counts.)
+    static READ: AtomicU64 = AtomicU64::new(0);
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    let now = clock_ms();
+    if now >= READ.load(Relaxed) + 20 {
+        READ.store(now, Relaxed);
+        SINCE.store(0, Relaxed);
+        ctx().device_budget();
+    }
+    let asked = SINCE.fetch_add(size, Relaxed) + size;
+    if ctx().sim_alloc_fails(ty, size) || !super::vk::fits_in_floor(asked) {
+        SINCE.fetch_sub(size.min(SINCE.load(Relaxed)), Relaxed);
+        return refused("past this process's video memory budget and its floor");
+    }
+    let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
+    match unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai) } {
+        Ok(memory) => {
+            super::vk::track_mem(memory, Some("images in video memory's floor"), std::panic::Location::caller(), size, ctx().is_local(ty));
+            IN_FLOOR[0].fetch_add(1, Relaxed);
+            IN_FLOOR[1].fetch_add(size, Relaxed);
+            Ok(Mem { memory, offset: 0, size, slab: OWN, ty })
+        }
+        Err(e) => {
+            FAILED.store(clock_ms(), Relaxed);
+            ctx().note_alloc_fail(ty, size);
+            Err(format!("vkAllocateMemory({size}): {e}"))
+        }
+    }
+}
+
 /// An image's memory in system memory, video memory being full (`vk::SYSTEM_STATS`): slower for
 /// the GPU to read and write, where an image not made leaves its draws out or wrong.
 fn system(req: vk::MemoryRequirements) -> Option<Mem> {
@@ -328,6 +388,11 @@ fn system(req: vk::MemoryRequirements) -> Option<Mem> {
     super::vk::SYSTEM_PEAK.fetch_max(now, Relaxed);
     super::vk::SYSTEM_COUNT.fetch_add(1, Relaxed);
     Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: NO_TYPE })
+}
+
+/// The largest image a slab takes, bytes (None: no slabs).
+pub fn largest() -> Option<u64> {
+    on().then(|| slab_size() / 8)
 }
 
 /// Memory for an image with requirements `req` (bound at `offset` of `memory`); with
@@ -357,18 +422,18 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else { return own(req) };
     let align = req.alignment.max(1);
     let mut g = STATE.lock();
-    if g.failing() {
-        drop(g);
-        return own(req);
-    }
-    // In the first slab with room (first fit).
-    let found = g.slabs.iter_mut().enumerate().find_map(|(i, s)| {
-        let s = s.as_mut().filter(|s| s.ty == ty)?;
-        s.carve(req.size, align).map(|at| (i, s.memory, at))
-    });
+    // In the first slab with room (first fit). (Also while no new slab is to be had, `failing`:
+    // until 2026-12-19 the slabs there are were not looked at then, for 10 s after each failure, so
+    // with the card full the room of evicted textures went to nobody. GTA VI's world turned black,
+    // 10.8 million refusals with up to 3.6 GB free in its slabs, and came back once it was paused.)
+    let found = carve_in(&mut g.slabs, ty, req.size, align);
     if let Some((i, memory, at)) = found {
         drop(g);
         return Ok(placed(i, memory, at, req.size));
+    }
+    if g.failing() {
+        drop(g);
+        return own(req);
     }
     // (A texture under pressure: system memory before a new slab.)
     if system_first {
@@ -421,6 +486,23 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     want_spare(&mut g, ty);
     drop(g);
     Ok(placed(i, memory, at, req.size))
+}
+
+/// Room for `size` bytes in the first of `slabs` of memory type `ty` that has it: (its number, its
+/// memory, where).
+fn carve_in(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64) -> Option<(usize, ash::vk::DeviceMemory, u64)> {
+    slabs.iter_mut().enumerate().find_map(|(i, s)| {
+        let s = s.as_mut().filter(|s| s.ty == ty)?;
+        s.carve(size, align).map(|at| (i, s.memory, at))
+    })
+}
+
+/// Whether some slab has `size` bytes free in one piece, or that much was kept of a freed image
+/// (`KEPT`): an image of about that size costs no new video memory, whatever was refused moments
+/// ago.
+pub fn has_room(size: u64) -> bool {
+    let slab = on() && size <= slab_size() / 8 && STATE.lock().slabs.iter().flatten().any(|s| s.free.iter().any(|&(_, n)| n >= size));
+    slab || keeping() && KEPT.lock().iter().any(|k| k.size >= size)
 }
 
 fn placed(i: usize, memory: ash::vk::DeviceMemory, at: u64, size: u64) -> Mem {
@@ -535,7 +617,7 @@ pub fn status() -> String {
     let used: u64 = slabs.iter().map(|s| s.used).sum();
     let hole = slabs.iter().flat_map(|s| s.free.iter().map(|f| f.1)).max().unwrap_or(0);
     format!(
-        "image memory: {} images in {} slabs of {} MiB ({} MiB, {} MiB of it used, largest hole {} MiB; {} spare), {} with their own ({} MiB; {} MiB kept of freed ones, {} images took such memory ({} MiB), {} given back); slabs made {} ({} on the thread that needed one, {} ms; the helper's {} ms), freed {}; allocations of their own {} ({} ms); the driver required one of their own for {} images, preferred it for {}",
+        "image memory: {} images in {} slabs of {} MiB ({} MiB, {} MiB of it used, largest hole {} MiB; {} spare), {} with their own ({} MiB; {} MiB kept of freed ones, {} images took such memory ({} MiB), {} given back); slabs made {} ({} on the thread that needed one, {} ms; the helper's {} ms), freed {}; allocations of their own {} ({} ms); the driver required one of their own for {} images, preferred it for {}; out of video memory's floor: [images, bytes, refused] {:?}",
         st[0],
         slabs.len(),
         slab_size() >> 20,
@@ -557,13 +639,29 @@ pub fn status() -> String {
         st[9],
         st[10] / 1_000_000,
         DEDICATED[0].load(Relaxed),
-        DEDICATED[1].load(Relaxed)
+        DEDICATED[1].load(Relaxed),
+        IN_FLOOR.each_ref().map(|c| c.load(Relaxed))
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Room freed in a slab is found again whether or not a new slab can be had: the first slab of
+    /// the right memory type with a hole large enough.
+    #[test]
+    fn freed_room_is_taken_again() {
+        let mut slabs = [Some(slab(1 << 20)), None, Some(slab(1 << 20))];
+        let first = slabs[0].as_mut().unwrap();
+        first.carve(1 << 20, 1).unwrap();
+        slabs[2].as_mut().unwrap().carve(1 << 20, 1).unwrap();
+        assert!(carve_in(&mut slabs, 0, 4096, 256).is_none());
+        slabs[2].as_mut().unwrap().release(8192, 4096);
+        assert!(carve_in(&mut slabs, 1, 4096, 256).is_none(), "another memory type");
+        assert_eq!(carve_in(&mut slabs, 0, 4096, 256).map(|f| (f.0, f.2)), Some((2, 8192)));
+        assert!(carve_in(&mut slabs, 0, 4096, 256).is_none());
+    }
 
     fn slab(size: u64) -> Slab {
         Slab { memory: ash::vk::DeviceMemory::default(), ty: 0, size, used: 0, free: vec![(0, size)] }
