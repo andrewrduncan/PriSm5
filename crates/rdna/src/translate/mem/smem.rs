@@ -28,6 +28,14 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
     // Dynamic-offset s_load from a known base: read through its binding
     // (same path as s_buffer_load).
     let dynamic_load = name.starts_with("s_load_dword") && !tr.plan.inst_load.contains_key(&ins.pc) && tr.plan.inst_res.contains_key(&ins.pc);
+    if let Some(&u0) = tr.plan.user_reloads.get(&ins.pc) {
+        // The stage's user SGPRs read back through the user-data address (`Plan::user_reloads`).
+        for j in 0..smem_dwords(name) {
+            let v = if u0 + j < tr.spec.user_sgprs as u32 { tr.sgpr_data(u0 + j)? } else { tr.u(0) };
+            tr.set_sreg(d + j, v)?;
+        }
+        return Ok(());
+    }
     if name.starts_with("s_load_dword") && !dynamic_load {
         let n = smem_dwords(name);
         let Some(&k) = tr.plan.inst_load.get(&ins.pc) else {
