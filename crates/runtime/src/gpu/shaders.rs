@@ -5499,11 +5499,15 @@ fn believed_count(addr: u64, plan: &Plan, i: usize, user: &[u32], v: &Vsharp) ->
     if v.stride == 0 || !super::tune::count_cap() {
         return v.num_records;
     }
-    COUNT_CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nth = COUNT_CAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // (Once per program and resource, whether the card still writes that word: then the count was
     // read too early. And each time it does, up to 40.)
     static TOLD: Mutex<Option<HashMap<(u64, usize), ()>>> = Mutex::new(None);
     static EARLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // (Looked at for the first 4096, then one in 64: later programs are still named.)
+    if nth >= 4096 && nth % 64 != 0 {
+        return (OPEN_MOST / v.stride as u64) as u32;
+    }
     let first = TOLD.lock().get_or_insert_with(HashMap::new).insert((addr, i), ()).is_none();
     let early = EARLY.load(std::sync::atomic::Ordering::Relaxed) < 40;
     if first || early {
