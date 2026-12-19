@@ -12,6 +12,73 @@ use crate::{Enc, Inst};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use crate::HashMap;
 
+/// A part of a provenance, shared by its copies: the analysis copies and compares the values of all
+/// registers at every block, and with boxes it spent most of its time on their nested parts (a
+/// third of a second for a program of 16,000 instructions). Never changed once made.
+pub struct Shared<T>(std::sync::Arc<T>);
+
+impl<T> Shared<T> {
+    pub fn new(v: T) -> Shared<T> {
+        Shared(std::sync::Arc::new(v))
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    #[inline]
+    fn clone(&self) -> Shared<T> {
+        Shared(self.0.clone())
+    }
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: PartialEq> PartialEq for Shared<T> {
+    #[inline]
+    fn eq(&self, o: &Shared<T>) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &o.0) || *self.0 == *o.0
+    }
+}
+
+impl<T: Eq> Eq for Shared<T> {}
+
+/// (As the value: what is hashed or printed does not say that it is shared.)
+impl<T: std::hash::Hash> std::hash::Hash for Shared<T> {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        (**self).hash(h)
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_parts_are_their_values() {
+    let make = || Prov::Expr(Shared::new(Expr::Bin(BinOp::Add, Shared::new(Expr::Leaf(Prov::User(1))), Shared::new(Expr::Leaf(Prov::Const(4))))));
+    let (a, b) = (make(), make());
+    // Made apart or copied: equal, with one hash, and printed as before.
+    assert_eq!(a, b);
+    assert_eq!(a, a.clone());
+    assert_ne!(a, Prov::Expr(Shared::new(Expr::Leaf(Prov::User(1)))));
+    let hash = |p: &Prov| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        p.hash(&mut h);
+        h.finish()
+    };
+    assert_eq!(hash(&a), hash(&b));
+    assert_eq!(format!("{a:?}"), "Expr(Bin(Add, Leaf(User(1)), Leaf(Const(4))))");
+}
+
 /// Source of a 64-bit pointer used by scalar loads.
 #[derive(Clone, Debug, Eq, Hash)]
 pub enum Ptr {
@@ -22,10 +89,10 @@ pub enum Ptr {
     /// bits, or other data above the address.
     Pair(u16, u16, u32),
     /// Pointer loaded from memory: dword pair at `offset` from another pointer.
-    Mem(Box<Ptr>, u32),
+    Mem(Shared<Ptr>, u32),
     /// The buffer address of a V# in memory: the 48 bits in its first two words (the stride and
     /// other fields above them cleared), read at `offset` from another pointer.
-    Base(Box<Ptr>, u32),
+    Base(Shared<Ptr>, u32),
     /// Program-relative address (s_getpc_b64): byte offset from the
     /// program's first instruction, resolved with the address of the copy
     /// that runs (the title loads the same program at several addresses).
@@ -66,10 +133,10 @@ pub enum Prov {
     Table(u32, u8),
     /// A dword the shader computes from dwords resolved at draw time (`Expr`):
     /// evaluated on the CPU when the draw is prepared.
-    Expr(Box<Expr>),
+    Expr(Shared<Expr>),
     /// A word of one of a buffer's records, which one only the running program knows (the instance
     /// a pixel belongs to, the turn of a loop over a list). Every record's is a value it may have.
-    Record(Box<RecordWord>),
+    Record(Shared<RecordWord>),
 }
 
 /// The dword at byte `at` of a record of a V#'s buffer: its address, and its dwords 1 (stride)
@@ -174,20 +241,20 @@ pub enum CmpOp {
 pub enum Expr {
     /// A dword the analysis resolves directly: `Prov::User`, `Const` or `Mem`.
     Leaf(Prov),
-    Bin(BinOp, Box<Expr>, Box<Expr>),
+    Bin(BinOp, Shared<Expr>, Shared<Expr>),
     /// s_bfe_u32: bits [off, off + width) of the value, off = spec[4:0], width = spec[22:16]
     /// (at most 32; 0 gives 0).
-    Bfe(Box<Expr>, Box<Expr>),
+    Bfe(Shared<Expr>, Shared<Expr>),
     /// s_bfe_u64 of the pair (lo, hi): off = spec[5:0], width = spec[22:16] (at most 64);
     /// the result's high half when `.3`.
-    Bfe64(Box<Expr>, Box<Expr>, Box<Expr>, bool),
+    Bfe64(Shared<Expr>, Shared<Expr>, Shared<Expr>, bool),
     /// s_cselect_b32 on the comparison of `.1` with the constant `.2`: `.3` when it holds,
     /// else `.4`.
-    Select(CmpOp, Box<Expr>, u32, Box<Expr>, Box<Expr>),
+    Select(CmpOp, Shared<Expr>, u32, Shared<Expr>, Shared<Expr>),
     /// The dword at pointer `.0` plus `.1` plus `.2` bytes (an s_load at a run-time offset).
-    Load(Ptr, u32, Box<Expr>),
+    Load(Ptr, u32, Shared<Expr>),
     /// A dword an s_buffer_load reads at a run-time offset.
-    Buf(Box<BufLoad>),
+    Buf(Shared<BufLoad>),
 }
 
 /// The dword at `at` plus `reg` bytes in the buffer of a V# the analysis knows: its address, and
@@ -363,7 +430,7 @@ fn expr_within(e: Expr, thorough: bool) -> Prov {
     }
     match e.eval(&mut Consts) {
         Some(c) => Prov::Const(c),
-        None => Prov::Expr(Box::new(e)),
+        None => Prov::Expr(Shared::new(e)),
     }
 }
 
@@ -374,7 +441,7 @@ fn sop2_expr(name: &str, a: &Prov, b: &Prov) -> Option<Expr> {
         return None;
     }
     let (x, y) = (as_expr(a)?, as_expr(b)?);
-    let bin = |op, x, y| Expr::Bin(op, Box::new(x), Box::new(y));
+    let bin = |op, x, y| Expr::Bin(op, Shared::new(x), Shared::new(y));
     let shl_add = |n: u32, x, y| bin(BinOp::Add, bin(BinOp::Shl, x, Expr::Leaf(Prov::Const(n))), y);
     Some(match name {
         "s_lshl_b32" => bin(BinOp::Shl, x, y),
@@ -384,7 +451,7 @@ fn sop2_expr(name: &str, a: &Prov, b: &Prov) -> Option<Expr> {
         "s_xor_b32" => bin(BinOp::Xor, x, y),
         "s_add_u32" | "s_add_i32" => bin(BinOp::Add, x, y),
         "s_mul_i32" => bin(BinOp::Mul, x, y),
-        "s_bfe_u32" => Expr::Bfe(Box::new(x), Box::new(y)),
+        "s_bfe_u32" => Expr::Bfe(Shared::new(x), Shared::new(y)),
         "s_lshl1_add_u32" => shl_add(1, x, y),
         "s_lshl2_add_u32" => shl_add(2, x, y),
         "s_lshl3_add_u32" => shl_add(3, x, y),
@@ -861,8 +928,8 @@ fn constant_move(ins: &Inst) -> Option<u16> {
 
 /// Keeps `State::defaults` after `step_records`. `old`: what was noted for the VGPRs the
 /// instruction writes.
-fn step_defaults(st: &mut State, ins: &Inst, old: &[(u16, Prov)]) {
-    let wrote: Vec<u16> = st.defaulted.iter().copied().filter(|&v| writes_vgpr(ins, v)).collect();
+fn step_defaults(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, old: &[(u16, Prov)]) {
+    let wrote: Vec<u16> = st.defaulted.iter().copied().filter(|v| writes.contains(v)).collect();
     for v in wrote {
         let first = !st.written.contains(&v);
         if first {
@@ -1028,7 +1095,7 @@ impl State {
         for ((a, b), x) in t.s.iter().zip(&f.s).zip(j.s.iter_mut()) {
             if a != b {
                 if let (Some(a), Some(b)) = (as_expr(a), as_expr(b)) {
-                    *x = expr_within(Expr::Select(cond.0, Box::new(cond.1.clone()), cond.2, Box::new(a), Box::new(b)), true);
+                    *x = expr_within(Expr::Select(cond.0, Shared::new(cond.1.clone()), cond.2, Shared::new(a), Shared::new(b)), true);
                 }
             }
         }
@@ -1127,7 +1194,7 @@ impl State {
     fn ptr(&self, r: u16) -> Option<(Ptr, u32)> {
         match (self.get(r), self.get(r + 1)) {
             (Prov::User(a), Prov::User(b)) if b == a + 1 => Some((Ptr::User(a), 0)),
-            (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && o2 == o + 4 => Some((Ptr::Mem(Box::new(p), o), 0)),
+            (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && o2 == o + 4 => Some((Ptr::Mem(Shared::new(p), o), 0)),
             (Prov::PtrLo(p, b), Prov::PtrHi(q, b2)) if p == q && b == b2 => Some((p, b)),
             (lo, hi) if self.thorough => self.moved_ptr(&lo, &hi).map(|p| (p, 0)),
             _ => None,
@@ -1142,7 +1209,7 @@ fn buffer_base(v: &[Prov]) -> Option<Ptr> {
     }
     match (&v[0], &v[1]) {
         (Prov::User(a), Prov::User(b)) => Some(Ptr::Pair(*a, *b, 0)),
-        (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && *o2 == o + 4 => Some(Ptr::Base(Box::new(p.clone()), *o)),
+        (Prov::Mem(p, o), Prov::Mem(q, o2)) if p == q && *o2 == o + 4 => Some(Ptr::Base(Shared::new(p.clone()), *o)),
         _ => None,
     }
 }
@@ -1156,7 +1223,7 @@ fn buffer_words(v: &[Prov], off: Option<u32>, imm: u32, reg: Option<Expr>, n: u3
         (Some(o), _) => Some((0..n).map(|k| Prov::Mem(base.clone(), o.wrapping_add(4 * k))).collect()),
         (None, Some(reg)) => {
             let load = |k| BufLoad { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: imm.wrapping_add(4 * k), reg: reg.clone() };
-            Some((0..n).map(|k| expr_within(Expr::Buf(Box::new(load(k))), true)).collect())
+            Some((0..n).map(|k| expr_within(Expr::Buf(Shared::new(load(k))), true)).collect())
         }
         _ => None,
     }
@@ -1486,7 +1553,8 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     defaulted.sort_unstable();
     defaulted.dedup();
     // (The first may hold inputs: those that the program reads before it writes them.)
-    let input = |v: u16| code.iter().find_map(|i| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { writes_vgpr(i, v).then_some(false) }) == Some(true);
+    let writes: Vec<std::ops::Range<u16>> = code.iter().map(written_vgprs).collect();
+    let input = |v: u16| code.iter().zip(&writes).find_map(|(i, w)| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { w.contains(&v).then_some(false) }) == Some(true);
     let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
     let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new() };
     for i in 0..user_sgprs.min(32) {
@@ -1573,15 +1641,14 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     queued[0] = true;
     let mut scratch = Plan::default();
     let joins = thorough.then(|| Joins::new(&succ));
-    let mut exits: Vec<Option<State>> = vec![None; if thorough { starts.len() } else { 0 }];
     while let Some(b) = work.pop_front() {
         queued[b] = false;
         let mut st = entry[b].clone().unwrap();
         let noted = |p: &Plan| -> Vec<_> { code[starts[b]..end(b)].iter().filter_map(|i| Some((p.table_loads.get(&i.pc)?.clone(), p.table_offsets.get(&i.pc).cloned(), p.table_sums.get(&i.pc).cloned()))).collect() };
         // (Only a run that follows reads the notes, `list_word`.)
         let before = if follow { noted(&scratch) } else { Vec::new() };
-        for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins, &mut scratch, force);
+        for (ins, w) in code[starts[b]..end(b)].iter().zip(&writes[starts[b]..end(b)]) {
+            step(&mut st, ins, w, &mut scratch, force);
         }
         // (Where the s_buffer_loads read stays noted for the blocks after this one, which may
         // calculate with a loaded word, `list_word`. They are done again if it changes.)
@@ -1594,9 +1661,6 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 }
             }
         }
-        if thorough {
-            exits[b] = Some(st.clone());
-        }
         visits[b] += 1;
         left[b] = Some(st);
         for &sb in &succ[b] {
@@ -1604,7 +1668,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
             // condition (as the sides leave them now, see above).
             let joined = match joins.as_ref().and_then(|j| j.of[sb]) {
                 Some((head, t, f)) => {
-                    let (Some(h), Some(t), Some(f)) = (&exits[head], &exits[t], &exits[f]) else { continue };
+                    let (Some(h), Some(t), Some(f)) = (&left[head], &left[t], &left[f]) else { continue };
                     let on = match code[end(head) - 1].name() {
                         Some("s_cbranch_scc1") => Some(true),
                         Some("s_cbranch_scc0") => Some(false),
@@ -1656,12 +1720,12 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     }
     for b in 0..starts.len() {
         let Some(mut st) = entry[b].clone() else { continue };
-        for ins in &code[starts[b]..end(b)] {
+        for (ins, w) in code[starts[b]..end(b)].iter().zip(&writes[starts[b]..end(b)]) {
             if follow && plan.table_loads.remove(&ins.pc).is_some() {
                 plan.table_offsets.remove(&ins.pc);
                 plan.table_sums.remove(&ins.pc);
             }
-            step(&mut st, ins, &mut plan, force);
+            step(&mut st, ins, w, &mut plan, force);
         }
     }
     plan.blocks = plan
@@ -1768,14 +1832,14 @@ fn wave32_by_code(code: &[Inst]) -> bool {
 }
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
-fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>) {
+fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Plan, force: &HashSet<u32>) {
     let multiple = result_multiple(st, ins);
     let sum = if st.follow { result_sum(st, ins) } else { None };
-    let shared = if st.thorough { step_same(st, ins) } else { None };
+    let shared = if st.thorough { step_same(st, ins, writes) } else { None };
     let record = if st.follow {
-        let old: Vec<(u16, Prov)> = st.records.iter().chain(&st.starts).filter(|x| st.defaults.iter().any(|d| d.vgpr == x.0) && writes_vgpr(ins, x.0)).map(|x| (x.0, x.1.clone())).collect();
-        let record = step_records(st, ins);
-        step_defaults(st, ins, &old);
+        let old: Vec<(u16, Prov)> = st.records.iter().chain(&st.starts).filter(|x| st.defaults.iter().any(|d| d.vgpr == x.0) && writes.contains(&x.0)).map(|x| (x.0, x.1.clone())).collect();
+        let record = step_records(st, ins, writes);
+        step_defaults(st, ins, writes, &old);
         record
     } else {
         None
@@ -1866,7 +1930,7 @@ fn keeps_scc(name: &str, thorough: bool) -> bool {
 /// Values all lanes share in VGPRs (`State::same`): a descriptor's words copied there and read
 /// back with v_readfirstlane_b32, whose result this returns. Runs before the instruction's SGPR
 /// effects.
-fn step_same(st: &mut State, ins: &Inst) -> Option<Prov> {
+fn step_same(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>) -> Option<Prov> {
     let name = ins.base_name().unwrap_or("");
     let known = |st: &State, op: u16| match op.checked_sub(crate::OP_VGPR0) {
         Some(v) => st.same.iter().find(|x| x.0 == v).map(|x| x.1.clone()),
@@ -1895,7 +1959,7 @@ fn step_same(st: &mut State, ins: &Inst) -> Option<Prov> {
         _ => None,
     };
     if !st.same.is_empty() {
-        st.same.retain(|&(v, _)| !writes_vgpr(ins, v));
+        st.same.retain(|(v, _)| !writes.contains(v));
     }
     if let Some(p) = made {
         st.same.push((ins.vdst(), p));
@@ -1910,10 +1974,11 @@ fn step_same(st: &mut State, ins: &Inst) -> Option<Prov> {
     None
 }
 
-/// Whether an instruction may write VGPR `v`: `vgpr_def`, which takes four registers for any
-/// load, with the count of the plain loads and samples known (a load into v10 leaves the index
-/// in v11).
-fn writes_vgpr(ins: &Inst, v: u16) -> bool {
+/// The VGPRs an instruction may write: `vgpr_defs`, which takes four registers for any load, with
+/// the count of the plain loads and samples known (a load into v10 leaves the index in v11).
+/// (It goes by the instruction's name: `run` asks once an instruction, not at every visit.)
+fn written_vgprs(ins: &Inst) -> std::ops::Range<u16> {
+    let Some((defs, _)) = crate::translate::vgpr_defs(ins) else { return 0..0 };
     let name = ins.base_name().unwrap_or("");
     let n = match ins.enc {
         // (TFE adds a status; D16 packs two components to a register.)
@@ -1932,13 +1997,13 @@ fn writes_vgpr(ins: &Inst, v: u16) -> bool {
         Enc::Mimg if (name.starts_with("image_sample") || name == "image_load") && ins.mimg_tfe_lwe() == 0 && !ins.mimg_d16() => ins.mimg_dmask().count_ones().max(1) as u16,
         _ => 4,
     };
-    crate::translate::vgpr_def(ins, v).is_some() && (n == 4 || v < ins.vdst() + n)
+    defs.start..if n == 4 { defs.end } else { defs.end.min(ins.vdst() + n) }
 }
 
 /// Words of buffer records in VGPRs (`State::records`): loaded by index, and read back with
 /// v_readfirstlane_b32, whose result this returns. A program that does so has every lane of a
 /// wave agree on the value, but not every lane of the draw.
-fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
+fn step_records(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>) -> Option<Prov> {
     let name = ins.base_name().unwrap_or("");
     if name == "v_readfirstlane_b32" {
         let v = ins.src(0).checked_sub(crate::OP_VGPR0)?;
@@ -1968,12 +2033,12 @@ fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
         _ => None,
     };
     if !st.records.is_empty() {
-        st.records.retain(|&(v, ..)| !writes_vgpr(ins, v));
+        st.records.retain(|(v, ..)| !writes.contains(v));
     }
     let index = (ins.w1 & 0xFF) as u16;
     let first = held(&st.starts, index, &st.exec).cloned().unwrap_or(Prov::Const(0));
     if !st.starts.is_empty() {
-        st.starts.retain(|&(v, ..)| !writes_vgpr(ins, v));
+        st.starts.retain(|(v, ..)| !writes.contains(v));
     }
     if let Some(w) = made {
         let part = st.lanes(ins);
@@ -2003,7 +2068,7 @@ fn step_records(st: &mut State, ins: &Inst) -> Option<Prov> {
     let part = st.lanes(ins);
     for k in 0..dwords {
         let word = RecordWord { base: base.clone(), word1: v[1].clone(), records: v[2].clone(), at: (ins.w0 & 0xFFF) + soffset + 4 * k, step, from: Prov::Const(0), first: first.clone() };
-        st.records.push((ins.vdst() + k as u16, Prov::Record(Box::new(word)), vec![part]));
+        st.records.push((ins.vdst() + k as u16, Prov::Record(Shared::new(word)), vec![part]));
     }
     None
 }
@@ -2022,7 +2087,7 @@ fn list_word(plan: &Plan, p: Prov) -> Prov {
     // (The hardware reads whole dwords.)
     let step = if multiple >= 4 && multiple % 4 == 0 { multiple } else { 4 };
     let (from, step) = plan.table_sums.get(&pc).cloned().unwrap_or((Prov::Const(0), step));
-    Prov::Record(Box::new(RecordWord { base, word1: v[1].clone(), records: v[2].clone(), at: (at & !3) + 4 * k as u32, step, from, first: Prov::Const(0) }))
+    Prov::Record(Shared::new(RecordWord { base, word1: v[1].clone(), records: v[2].clone(), at: (at & !3) + 4 * k as u32, step, from, first: Prov::Const(0) }))
 }
 
 /// The known value and the number of which the result of a scalar sum is that plus a multiple
@@ -2260,7 +2325,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 // + the carry of a + b.
                 ("s_addc_u32", _, _) => match (carry.clone(), as_expr(&a), as_expr(&b)) {
                     (Some((la, lb)), Some(x), Some(y)) => {
-                        let bin = |op, x, y| Expr::Bin(op, Box::new(x), Box::new(y));
+                        let bin = |op, x, y| Expr::Bin(op, Shared::new(x), Shared::new(y));
                         expr_prov(bin(BinOp::Add, bin(BinOp::Add, x, y), bin(BinOp::Carry, la, lb)))
                     }
                     _ => Prov::Unknown,
@@ -2288,8 +2353,8 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 ("s_lshl4_add_u32", Prov::Const(x), Prov::Const(y)) => Prov::Const((x << 4).wrapping_add(*y)),
                 ("s_pack_ll_b32_b16", Prov::Const(x), Prov::Const(y)) => Prov::Const((x & 0xFFFF) | (y << 16)),
                 ("s_andn2_b32", _, _) if thorough => {
-                    let not = as_expr(&b).map(|y| Expr::Bin(BinOp::Xor, Box::new(y), Box::new(Expr::Leaf(Prov::Const(u32::MAX)))));
-                    as_expr(&a).zip(not).map_or(Prov::Unknown, |(x, y)| expr_prov(Expr::Bin(BinOp::And, Box::new(x), Box::new(y))))
+                    let not = as_expr(&b).map(|y| Expr::Bin(BinOp::Xor, Shared::new(y), Shared::new(Expr::Leaf(Prov::Const(u32::MAX)))));
+                    as_expr(&a).zip(not).map_or(Prov::Unknown, |(x, y)| expr_prov(Expr::Bin(BinOp::And, Shared::new(x), Shared::new(y))))
                 }
                 ("s_pack_ll_b32_b16", _, Prov::Const(0)) if st.thorough => sop2_expr("s_and_b32", &a, &Prov::Const(0xFFFF)).map_or(Prov::Unknown, expr_prov),
                 // s_and_b32 hi, ptr_hi, 0xffff (address masking keeps the pointer)
@@ -2297,9 +2362,9 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 // s_cselect_b32 on a comparison with a constant (or the same value either way).
                 ("s_cselect_b32", _, _) if a == b && a != Prov::Unknown => a.clone(),
                 ("s_cselect_b32", _, _) => match (&scc, as_expr(&a), as_expr(&b)) {
-                    (Some((c, x, k)), Some(t), Some(f)) => expr_prov(Expr::Select(*c, Box::new(x.clone()), *k, Box::new(t), Box::new(f))),
+                    (Some((c, x, k)), Some(t), Some(f)) => expr_prov(Expr::Select(*c, Shared::new(x.clone()), *k, Shared::new(t), Shared::new(f))),
                     _ => match (&a, &b) {
-                        (Prov::Record(x), Prov::Record(y)) => x.either(y).map_or(Prov::Unknown, |w| Prov::Record(Box::new(w))),
+                        (Prov::Record(x), Prov::Record(y)) => x.either(y).map_or(Prov::Unknown, |w| Prov::Record(Shared::new(w))),
                         _ => Prov::Unknown,
                     },
                 },
@@ -2323,7 +2388,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 let parts = (as_expr(&a), as_expr(&hi), as_expr(&b));
                 match parts {
                     (Some(lo), Some(hi), Some(spec)) => {
-                        let half = |h| expr_prov(Expr::Bfe64(Box::new(lo.clone()), Box::new(hi.clone()), Box::new(spec.clone()), h));
+                        let half = |h| expr_prov(Expr::Bfe64(Shared::new(lo.clone()), Shared::new(hi.clone()), Shared::new(spec.clone()), h));
                         st.set(d, half(false));
                         st.set(d + 1, half(true));
                     }
@@ -2343,10 +2408,10 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                     _ => Prov::Unknown,
                 };
                 let (ah, bh) = (high(ins.ssrc0(), &a), high(ins.ssrc1(), &b));
-                let leaf = |k: u32| Box::new(Expr::Leaf(Prov::Const(k)));
+                let leaf = |k: u32| Shared::new(Expr::Leaf(Prov::Const(k)));
                 let words = match (name, as_expr(&a).zip(as_expr(&ah)), &b) {
                     ("s_cselect_b64", Some((al, ah)), _) => as_expr(&b).zip(as_expr(&bh)).zip(scc.clone()).map(|((bl, bh), (c, x, k))| {
-                        let pick = |t, f| Expr::Select(c, Box::new(x.clone()), k, Box::new(t), Box::new(f));
+                        let pick = |t, f| Expr::Select(c, Shared::new(x.clone()), k, Shared::new(t), Shared::new(f));
                         (pick(al, bl), pick(ah, bh))
                     }),
                     (_, Some((al, ah)), Prov::Const(k)) if (1..32).contains(&(k & 63)) => {
@@ -2354,8 +2419,8 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         let left = name == "s_lshl_b64";
                         let (to, from) = if left { (BinOp::Shl, BinOp::Shr) } else { (BinOp::Shr, BinOp::Shl) };
                         let (near, far) = if left { (al, ah) } else { (ah, al) };
-                        let alone = Expr::Bin(to, Box::new(near.clone()), leaf(k));
-                        let both = Expr::Bin(BinOp::Or, Box::new(Expr::Bin(to, Box::new(far), leaf(k))), Box::new(Expr::Bin(from, Box::new(near), leaf(32 - k))));
+                        let alone = Expr::Bin(to, Shared::new(near.clone()), leaf(k));
+                        let both = Expr::Bin(BinOp::Or, Shared::new(Expr::Bin(to, Shared::new(far), leaf(k))), Shared::new(Expr::Bin(from, Shared::new(near), leaf(32 - k))));
                         Some(if left { (alone, both) } else { (both, alone) })
                     }
                     _ => None,
@@ -2458,7 +2523,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         } else if let Some(e) = off_expr.filter(|_| !force.contains(&ins.pc)) {
                             let at = bias.wrapping_add(ins.smem_offset() as u32);
                             for k in 0..n {
-                                st.set(d + k as u16, expr_prov(Expr::Load(p.clone(), at.wrapping_add(4 * k), Box::new(e.clone()))));
+                                st.set(d + k as u16, expr_prov(Expr::Load(p.clone(), at.wrapping_add(4 * k), Shared::new(e.clone()))));
                             }
                         } else {
                             for k in 0..n {
@@ -2696,14 +2761,14 @@ mod tests {
             assert!(plan.errors.is_empty(), "{:?}", plan.errors);
             plan.resources.iter().find(|r| r.kind == ResKind::Sampler).unwrap().dwords.clone()
         };
-        let base = Ptr::Base(Box::new(Ptr::User(0)), 0x40);
+        let base = Ptr::Base(Shared::new(Ptr::User(0)), 0x40);
         assert_eq!(sampler(&words), (0..4).map(|k| Prov::Mem(base.clone(), 0x20 + 4 * k)).collect::<Vec<_>>());
         // The offset in user data 4 (s12): 0 past the end of the buffer.
         let mut user = words;
         user[5] = 0x1800_0020;
         let word = |o| Prov::Mem(Ptr::User(0), o);
         let load = |k: u32| BufLoad { base: base.clone(), word1: word(0x44), records: word(0x48), at: 0x20 + 4 * k, reg: Expr::Leaf(Prov::User(4)) };
-        let at = |k: u32| Prov::Expr(Box::new(Expr::Buf(Box::new(load(k)))));
+        let at = |k: u32| Prov::Expr(Shared::new(Expr::Buf(Shared::new(load(k)))));
         assert_eq!(sampler(&user), (0..4).map(at).collect::<Vec<_>>());
         // v_readfirstlane_b32 s12, v0 before it: known only when the program runs.
         let mut lane = vec![0x7e18_0500];
@@ -2842,7 +2907,7 @@ mod tests {
         for (word, n) in [(0xdc30_8000u32, 1), (0xdc3c_8000, 3)] {
             let code = crate::decode_program(&[word, 0x0b7d_000a, 0xbf81_0000]).unwrap();
             assert!(code[0].enc == Enc::Global, "{:?}", code[0].name());
-            let written: Vec<u16> = (8..20).filter(|&v| writes_vgpr(&code[0], v)).collect();
+            let written: Vec<u16> = (8..20).filter(|v| written_vgprs(&code[0]).contains(v)).collect();
             assert_eq!(written, (11..11 + n).collect::<Vec<_>>(), "{:?}", code[0].name());
         }
     }
@@ -3467,7 +3532,7 @@ mod tests {
 
     #[test]
     fn expressions_clamp_odd_fields() {
-        let c = |x: u32| Box::new(Expr::Leaf(Prov::Const(x)));
+        let c = |x: u32| Shared::new(Expr::Leaf(Prov::Const(x)));
         let mem = HashMap::default();
         let mut env = Mem { user: &[], mem: &mem };
         for x in [0u32, 1, 31, 32, 33, 63, 64, 0x7f, 0x80, u32::MAX] {
@@ -3493,11 +3558,11 @@ mod tests {
     fn expressions_past_the_depth_limit_stay_unknown() {
         let mut e = Expr::Leaf(Prov::User(0));
         for _ in 0..EXPR_MAX_DEPTH {
-            e = Expr::Bin(BinOp::Add, Box::new(e), Box::new(Expr::Leaf(Prov::User(1))));
+            e = Expr::Bin(BinOp::Add, Shared::new(e), Shared::new(Expr::Leaf(Prov::User(1))));
         }
         assert_eq!(expr_prov(e), Prov::Unknown);
         // Constants fold.
-        let c = Expr::Bin(BinOp::Shl, Box::new(Expr::Leaf(Prov::Const(3))), Box::new(Expr::Leaf(Prov::Const(4))));
+        let c = Expr::Bin(BinOp::Shl, Shared::new(Expr::Leaf(Prov::Const(3))), Shared::new(Expr::Leaf(Prov::Const(4))));
         assert_eq!(expr_prov(c), Prov::Const(48));
     }
 

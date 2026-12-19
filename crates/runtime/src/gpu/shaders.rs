@@ -1354,13 +1354,13 @@ fn records_name_their_textures_as_read_one_by_one() {
     let mut mem: Vec<u32> = (0..400u32).map(|i| if i % 4 == 1 { i * 7 % 45 } else { 0xFFFF_FFFF }).collect();
     let base = mem.as_ptr() as u64;
     let user = [base as u32, (base >> 32) as u32, 16 << 16, 100];
-    let number = Prov::Record(Box::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
+    let number = Prov::Record(rdna::analysis::Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
     let l = BufLoad {
         base: Ptr::User(0),
         word1: Prov::Const(32 << 16),
         records: Prov::Const(40),
         at: 0,
-        reg: Expr::Bin(BinOp::Shl, Box::new(Expr::Leaf(number)), Box::new(Expr::Leaf(Prov::Const(5)))),
+        reg: Expr::Bin(BinOp::Shl, rdna::analysis::Shared::new(Expr::Leaf(number)), rdna::analysis::Shared::new(Expr::Leaf(Prov::Const(5)))),
     };
     let reader = || {
         let mut rd = Reader::new(0);
