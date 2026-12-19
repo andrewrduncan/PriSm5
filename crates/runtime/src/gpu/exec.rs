@@ -8488,6 +8488,10 @@ fn begin_stats_line() -> String {
 pub static GPU_CP_REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Batches submitted because the GPU had [nothing, one batch] left to run (`Exec::gpu_hungry`).
 static FED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `tune feed_by` 1: the card's completed batch as last read and when (us); checks at which the
+/// card had [nothing, one batch] left while the count of every numbered batch said two or more.
+static FEED_DONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FED_BY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// With `left` submitted batches unfinished: the microseconds an open batch records before it is
 /// sent to keep the GPU running (None: there is work enough). Sending one costs some 20 us here;
@@ -14840,7 +14844,15 @@ pub fn shader_profile() -> String {
         let list: Vec<String> = v.iter().map(|((q, why), n)| format!("{q} {why} {n}")).collect();
         let f = FIX_STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
         let fed = FED.each_ref().map(|c| c.load(Ordering::Relaxed));
-        s.push_str(&format!("    batches sent because the GPU had nothing left {}, one batch left {} (`DS_FEED_GPU`)\n", fed[0], fed[1]));
+        let by = FED_BY.each_ref().map(|c| c.load(Ordering::Relaxed));
+        s.push_str(&format!(
+            "    batches sent because the GPU had nothing left {}, one batch left {} (`DS_FEED_GPU`); `tune feed_by` {}: checks where the card itself had nothing left {}, one batch {}, while two or more numbered batches were unfinished\n",
+            fed[0],
+            fed[1],
+            super::tune::feed_by(),
+            by[0],
+            by[1]
+        ));
         let c = CLAMPED_HOW.each_ref().map(|c| c.load(Ordering::Relaxed));
         s.push_str(&format!("    indirect dispatch sizes clamped in a prologue {}, among dispatches with one barrier {}, with two {} (`DS_CLAMP_EARLY`)\n", c[0], c[1], c[2]));
         s.push_str(&format!("    submissions ended at a batch a thread waited for {} (`DS_SPLIT_AWAITED`)\n", SPLIT_AWAITED.load(Ordering::Relaxed)));
@@ -23059,7 +23071,27 @@ impl Exec {
     /// Whether the GPU has run out of work, or is about to, with the open batch recorded for long
     /// enough to be worth sending (`feed_after`).
     fn gpu_hungry(&self) -> bool {
-        let left = NEXT_SEQ.load(Ordering::Acquire).saturating_sub(done_seq() + 1);
+        let next = NEXT_SEQ.load(Ordering::Acquire);
+        let left = if super::tune::feed_by() == 1 {
+            // (The card's own count: what Vulkan has and the timeline has not passed.)
+            let now = super::hitch::now_us();
+            let mut done = FEED_DONE[0].load(Ordering::Relaxed);
+            if now.wrapping_sub(FEED_DONE[1].load(Ordering::Relaxed)) >= 20 {
+                FEED_DONE[1].store(now, Ordering::Relaxed);
+                done = batch_value();
+                FEED_DONE[0].store(done, Ordering::Relaxed);
+            }
+            let submitted = LAST_MAIN_SUBMITTED.load(Ordering::Relaxed);
+            let waiting = (next.saturating_sub(1) > submitted) as u64;
+            let own = submitted.saturating_sub(done) + waiting;
+            let all = next.saturating_sub(done_seq() + 1);
+            if own < 2 && all >= 2 {
+                FED_BY[own as usize].fetch_add(1, Ordering::Relaxed);
+            }
+            own
+        } else {
+            next.saturating_sub(done_seq() + 1)
+        };
         let hungry = feed_after(left).is_some_and(|us| feed_gpu() && self.begun_at.elapsed() >= std::time::Duration::from_micros(us));
         if hungry {
             FED[(left != 0) as usize].fetch_add(1, Ordering::Relaxed);

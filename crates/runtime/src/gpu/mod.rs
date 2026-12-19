@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 236] = [
+    static ALL: [Tunable; 237] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -283,6 +283,7 @@ pub mod tune {
         Tunable { name: "cond_narrow", env: "DS_COND_NARROW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -573,6 +574,19 @@ pub mod tune {
     const COND_NARROW: usize = 233;
     const ODD_COPIES: usize = 234;
     const TR_SET: usize = 235;
+    const FEED_BY: usize = 236;
+
+    /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
+    /// recording batch early. 0: every numbered batch not completed here (the completion
+    /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
+    /// the batches handed to Vulkan that the card has not finished (its timeline's value, read
+    /// at most every 20 us), plus one while any waits at the submission thread: a batch whose
+    /// CPU effects lag, or a number given out and not yet submitted, no longer counts as work
+    /// the card has (review C5, 2026-12-19). Live.
+    #[inline]
+    pub fn feed_by() -> u64 {
+        get(FEED_BY)
+    }
 
     /// A command processor's read of memory that only batches it submitted before still write
     /// waits for the latest of them (`Exec::own_writer_alone`); 0: for all of its work, the batch
@@ -689,6 +703,7 @@ pub mod tune {
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
         assert_eq!(ALL[TR_SET].name, "tr_set");
+        assert_eq!(ALL[FEED_BY].name, "feed_by");
     }
 
     #[cfg(test)]
