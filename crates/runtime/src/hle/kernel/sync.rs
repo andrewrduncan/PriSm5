@@ -59,6 +59,21 @@ struct TitleWords {
     _words: [std::sync::atomic::AtomicU32; 14],
 }
 
+/// Ownership and operations that can still take the mutex after parking.
+#[derive(Default)]
+struct GMutexState {
+    owner: u64,
+    depth: u32,
+    lock_waiters: usize,
+    cond_waiters: usize,
+}
+
+impl GMutexState {
+    fn can_reuse(&self) -> bool {
+        self.owner == 0 && self.depth == 0 && self.lock_waiters == 0 && self.cond_waiters == 0
+    }
+}
+
 #[repr(C)]
 pub struct GMutex {
     magic: u64,
@@ -67,7 +82,7 @@ pub struct GMutex {
     /// handle of the title's may still read these.)
     kind: std::sync::atomic::AtomicI32,
     name: Mutex<String>,
-    state: Mutex<(u64, u32)>, // (owner thread id, recursion count)
+    state: Mutex<GMutexState>,
     cv: Condvar,
     /// Destroyed by the title and not handed out again yet.
     retired: std::sync::atomic::AtomicBool,
@@ -88,7 +103,7 @@ struct MutexAttr {
 
 impl GMutex {
     fn new(kind: i32, name: &str) -> &'static GMutex {
-        // (One the title destroyed `RETIRED_AGE` ago or more, if no thread holds it.)
+        // (One the title destroyed `RETIRED_AGE` ago or more, if no operation still holds it.)
         let old = {
             let mut r = RETIRED.lock();
             match r.front() {
@@ -101,15 +116,25 @@ impl GMutex {
         };
         if let Some(p) = old {
             let m: &'static GMutex = unsafe { &*(p as *const GMutex) };
-            let idle = m.state.try_lock().is_some_and(|s| s.0 == 0);
-            // (One still held stays out of use for good, as every destroyed one did before.)
-            if idle {
-                m.reset_for_reuse(kind, name);
+            // (One still held or waited on stays out of use for good, as every destroyed one did before.)
+            if m.try_reuse(kind, name) {
                 MUTEXES_REUSED.fetch_add(1, Ordering::Relaxed);
                 return m;
             }
         }
-        Box::leak(Box::new(GMutex { magic: MUTEX_MAGIC, title: TitleWords::default(), kind: std::sync::atomic::AtomicI32::new(kind), name: Mutex::new(name.to_string()), state: Mutex::new((0, 0)), cv: Condvar::new(), retired: std::sync::atomic::AtomicBool::new(false) }))
+        Box::leak(Box::new(GMutex { magic: MUTEX_MAGIC, title: TitleWords::default(), kind: std::sync::atomic::AtomicI32::new(kind), name: Mutex::new(name.to_string()), state: Mutex::new(GMutexState::default()), cv: Condvar::new(), retired: std::sync::atomic::AtomicBool::new(false) }))
+    }
+
+    /// Check ownership and parked operations under the same guard used by
+    /// lock, release_all and reacquire. Keep it until the new life is published.
+    fn try_reuse(&self, kind: i32, name: &str) -> bool {
+        let Some(state) = self.state.try_lock() else { return false };
+        if !state.can_reuse() {
+            return false;
+        }
+        self.reset_for_reuse(kind, name);
+        drop(state);
+        true
     }
 
     /// Reinitialize the title-visible words just as for a new mutex.
@@ -128,10 +153,10 @@ impl GMutex {
     pub fn lock(&self, deadline: Option<Instant>, try_only: bool) -> i32 {
         let me = tid();
         let mut s = self.state.lock();
-        if s.0 == me {
+        if s.owner == me {
             return match self.kind.load(Ordering::Relaxed) {
                 MUTEX_RECURSIVE => {
-                    s.1 += 1;
+                    s.depth += 1;
                     0
                 }
                 // (The console's thread library (FreeBSD's) fails an adaptive mutex's relock by
@@ -148,37 +173,40 @@ impl GMutex {
                 }
             };
         }
-        let mut _w = None;
-        while s.0 != 0 {
+        if s.owner != 0 {
             if try_only {
                 return EBUSY;
             }
-            if _w.is_none() {
-                _w = Some(crate::thread::waiting("mutex", self as *const _ as u64, Some(mutex_detail)));
-            }
-            match deadline {
-                Some(d) => {
-                    if crate::hle::kernel::guest_exception::wait_until(&self.cv, &mut s, Some(d)) && s.0 != 0 {
-                        super::note_timeout("mutex", self as *const _ as u64, &self.name.lock().clone(), 0);
-                        return ETIMEDOUT;
+            s.lock_waiters += 1;
+            let _w = crate::thread::waiting("mutex", self as *const _ as u64, Some(mutex_detail));
+            while s.owner != 0 {
+                match deadline {
+                    Some(d) => {
+                        if crate::hle::kernel::guest_exception::wait_until(&self.cv, &mut s, Some(d)) && s.owner != 0 {
+                            s.lock_waiters -= 1;
+                            super::note_timeout("mutex", self as *const _ as u64, &self.name.lock().clone(), 0);
+                            return ETIMEDOUT;
+                        }
                     }
+                    None => crate::hle::kernel::guest_exception::wait(&self.cv, &mut s),
                 }
-                None => crate::hle::kernel::guest_exception::wait(&self.cv, &mut s),
             }
+            s.lock_waiters -= 1;
         }
-        *s = (me, 1);
+        s.owner = me;
+        s.depth = 1;
         0
     }
 
     pub fn unlock(&self) -> i32 {
         let me = tid();
         let mut s = self.state.lock();
-        if s.0 != me {
+        if s.owner != me {
             return EPERM;
         }
-        s.1 -= 1;
-        if s.1 == 0 {
-            s.0 = 0;
+        s.depth -= 1;
+        if s.depth == 0 {
+            s.owner = 0;
             drop(s);
             self.cv.notify_one();
         }
@@ -189,11 +217,15 @@ impl GMutex {
     fn release_all(&self) -> Result<u32, i32> {
         let me = tid();
         let mut s = self.state.lock();
-        if s.0 != me {
+        if s.owner != me {
             return Err(EPERM);
         }
-        let n = s.1;
-        *s = (0, 0);
+        let n = s.depth;
+        // Pin before releasing ownership, until this condition waiter has
+        // restored its ownership even if the condition wait times out.
+        s.cond_waiters += 1;
+        s.owner = 0;
+        s.depth = 0;
         drop(s);
         self.cv.notify_one();
         Ok(n)
@@ -202,11 +234,13 @@ impl GMutex {
     fn reacquire(&self, count: u32) {
         let me = tid();
         let mut s = self.state.lock();
-        let _w = if s.0 != 0 { Some(crate::thread::waiting("mutex (after cond wait)", self as *const _ as u64, Some(mutex_detail))) } else { None };
-        while s.0 != 0 {
+        let _w = if s.owner != 0 { Some(crate::thread::waiting("mutex (after cond wait)", self as *const _ as u64, Some(mutex_detail))) } else { None };
+        while s.owner != 0 {
             crate::hle::kernel::guest_exception::wait(&self.cv, &mut s);
         }
-        *s = (me, count);
+        s.owner = me;
+        s.depth = count;
+        s.cond_waiters -= 1;
     }
 }
 
@@ -214,15 +248,15 @@ fn mutex_detail(p: u64) -> String {
     let m = unsafe { &*(p as *const GMutex) };
     let name = m.name.try_lock().map_or("?".to_string(), |n| n.clone());
     match m.state.try_lock() {
-        Some(s) if s.0 != 0 => format!("'{name}' owned by thread {} (depth {})", crate::thread::name_of(s.0), s.1),
+        Some(s) if s.owner != 0 => format!("'{name}' owned by thread {} (depth {})", crate::thread::name_of(s.owner), s.depth),
         Some(_) => format!("'{name}' (free)"),
         None => format!("'{name}'"),
     }
 }
 
 /// Mutexes the title destroyed, with when: handed out again by `GMutex::new` after `RETIRED_AGE`
-/// if no thread holds them then. Demon's Souls makes and destroys ~230 a second and none was
-/// ever let go (leak1 2026-12-19). Never freed (MB-18): a stale copy of the title's handle then
+/// if no thread holds or waits on them then. Demon's Souls makes and destroys ~230 a second and
+/// none was ever let go (leak1 2026-12-19). Never freed (MB-18): a stale copy of the title's handle then
 /// names a valid mutex, as it always did, not freed memory; the live objects are bounded by the
 /// most the title had at once plus `RETIRED_AGE` of destroys.
 static RETIRED: Mutex<std::collections::VecDeque<(Instant, u64)>> = Mutex::new(std::collections::VecDeque::new());
@@ -1170,5 +1204,116 @@ mod title_words_tests {
             assert_eq!(m.lock(None, false), 0);
             assert_eq!(m.unlock(), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod mutex_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn condition_wait_pins_an_unowned_mutex_until_reacquire() {
+        let m = GMutex::new(MUTEX_RECURSIVE, "condition");
+        assert_eq!(m.lock(None, false), 0);
+        assert_eq!(m.lock(None, false), 0);
+        m.retired.store(true, Ordering::Release);
+        let count = m.release_all().unwrap();
+        assert_eq!(count, 2);
+        {
+            let s = m.state.lock();
+            assert_eq!(s.owner, 0);
+            assert_eq!(s.depth, 0);
+            assert_eq!(s.cond_waiters, 1);
+        }
+        assert!(!m.try_reuse(MUTEX_ERRORCHECK, "new"));
+        m.reacquire(count);
+        {
+            let s = m.state.lock();
+            assert_eq!(s.owner, tid());
+            assert_eq!(s.depth, 2);
+            assert_eq!(s.cond_waiters, 0);
+            assert!(!s.can_reuse());
+        }
+        assert_eq!(m.unlock(), 0);
+        assert_eq!(m.unlock(), 0);
+        assert!(m.try_reuse(MUTEX_ERRORCHECK, "new"));
+    }
+
+    #[test]
+    fn parked_locker_pins_an_unowned_mutex_until_acquisition() {
+        let m = GMutex::new(MUTEX_ERRORCHECK, "locker");
+        // Host-only test threads have the same fallback tid. Model the
+        // distinct guest owner, then release it while the host waiter parks.
+        {
+            let mut s = m.state.lock();
+            s.owner = 1;
+            s.depth = 1;
+        }
+        m.retired.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let waiter = std::thread::spawn(move || {
+            let result = m.lock(Some(deadline), false);
+            if result == 0 {
+                assert_eq!(m.state.lock().lock_waiters, 0);
+                assert_eq!(m.unlock(), 0);
+            }
+            result
+        });
+        loop {
+            let mut s = m.state.lock();
+            if s.lock_waiters == 1 {
+                s.owner = 0;
+                s.depth = 0;
+                // The reuse predicate is evaluated under this same lock.
+                assert!(!s.can_reuse());
+                break;
+            }
+            drop(s);
+            assert!(Instant::now() < deadline, "locker never parked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        m.cv.notify_one();
+        assert_eq!(waiter.join().unwrap(), 0);
+        assert!(m.try_reuse(MUTEX_RECURSIVE, "new"));
+    }
+
+    #[test]
+    fn timed_locker_releases_its_pin() {
+        let m = GMutex::new(MUTEX_ERRORCHECK, "timed locker");
+        {
+            let mut s = m.state.lock();
+            s.owner = 1;
+            s.depth = 1;
+        }
+        assert_eq!(m.lock(None, true), EBUSY);
+        assert_eq!(m.state.lock().lock_waiters, 0);
+        assert_eq!(m.lock(Some(Instant::now()), false), ETIMEDOUT);
+        {
+            let mut s = m.state.lock();
+            assert_eq!(s.lock_waiters, 0);
+            assert_eq!(s.owner, 1);
+            s.owner = 0;
+            s.depth = 0;
+        }
+        assert!(m.try_reuse(MUTEX_ERRORCHECK, "new"));
+    }
+
+    #[test]
+    fn condition_timeout_restores_recursion_and_releases_pin() {
+        let m = GMutex::new(MUTEX_RECURSIVE, "timed condition");
+        assert_eq!(m.lock(None, false), 0);
+        assert_eq!(m.lock(None, false), 0);
+        let mut slot = 0u64;
+        let c = unsafe { cond_from(&mut slot).unwrap() };
+        assert_eq!(c.wait(m, Some(Instant::now())), ETIMEDOUT);
+        {
+            let s = m.state.lock();
+            assert_eq!(s.owner, tid());
+            assert_eq!(s.depth, 2);
+            assert_eq!(s.cond_waiters, 0);
+        }
+        assert_eq!(m.unlock(), 0);
+        assert_eq!(m.unlock(), 0);
+        assert!(m.try_reuse(MUTEX_ERRORCHECK, "new"));
     }
 }
