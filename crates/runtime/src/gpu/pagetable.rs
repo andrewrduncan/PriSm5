@@ -115,7 +115,69 @@ struct Leaves {
     pools: Vec<(hal::Buffer, u64)>,
     /// Per 2 MiB block that has one, its leaf's number.
     of: std::collections::HashMap<u64, u64>,
-    failed: bool,
+    /// When no buffer could be made last (`GROW_AGAIN` until the next try).
+    failed: Option<std::time::Instant>,
+    /// Blocks mapped meanwhile, which got no leaf: pointed at again once there are leaves.
+    short: std::collections::BTreeSet<u64>,
+}
+
+/// Leaf buffers made at the first leaf: 16 GiB of guest memory's (GTA VI has 11 GiB of its streamed
+/// heap mapped after 150 s), while video memory has room.
+const FIRST_POOLS: usize = 8;
+const GROW_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl Leaves {
+    /// Makes room for a leaf (`make`: a buffer of `POOL_LEAVES` and its device address, in host
+    /// memory when told so). False: there is none now. (Until 2026-12-19 one refusal, as video
+    /// memory ran full for a moment, ended it for good: what GTA VI mapped from then on had no
+    /// entries, its rays read nothing there 4 billion times, 20261219-044116.)
+    fn grow(&mut self, now: std::time::Instant, mut make: impl FnMut(bool) -> Result<(hal::Buffer, u64), String>) -> bool {
+        if self.failed.is_some_and(|t| now.duration_since(t) < GROW_AGAIN) {
+            return false;
+        }
+        let want = if self.pools.is_empty() { FIRST_POOLS } else { 1 };
+        let had = self.pools.len();
+        while self.pools.len() < had + want {
+            match make(false) {
+                Ok(p) => self.pools.push(p),
+                Err(_) if self.pools.len() > had => break,
+                Err(e) => match make(true) {
+                    Ok(p) => {
+                        crate::info!("gpu: guest page table leaves in host memory: {e}");
+                        self.pools.push(p);
+                        break;
+                    }
+                    Err(h) => {
+                        if self.failed.is_none() {
+                            crate::warn!("gpu: guest page table leaves: {e}; in host memory: {h}; tried again");
+                        }
+                        self.failed = Some(now);
+                        return false;
+                    }
+                },
+            }
+        }
+        self.failed = None;
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn leaves_grow_again_after_a_refusal() {
+    let (mut l, t) = (Leaves::default(), std::time::Instant::now());
+    let got = |at| Ok((hal::Buffer::default(), at));
+    assert!(!l.grow(t, |_| Err("full".into())));
+    assert!(!l.grow(t + GROW_AGAIN / 2, |_| got(1)), "not tried at every mapping");
+    let mut n = 0;
+    let part = |host| {
+        n += 1;
+        if n <= 3 && !host { got(n) } else { Err("full".into()) }
+    };
+    assert!(l.grow(t + GROW_AGAIN, part));
+    assert_eq!(l.pools.len(), 3, "those it could get");
+    assert!(l.grow(t + GROW_AGAIN, |host| if host { got(9) } else { Err("full".into()) }));
+    assert_eq!((l.pools.len(), l.pools[3].1), (4, 9), "in host memory when video memory is full");
 }
 
 static LEAVES: std::sync::LazyLock<Mutex<Leaves>> = std::sync::LazyLock::new(Default::default);
@@ -163,16 +225,22 @@ fn outside_runs(l: &mut Leaves, runs: &mut Vec<Run>, guest: u64, len: u64, dev: 
             None => {
                 let x = l.of.len() as u64;
                 if x == l.pools.len() as u64 * POOL_LEAVES {
-                    if l.failed {
+                    let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
+                    let made = l.grow(std::time::Instant::now(), |host| {
+                        if host {
+                            hal::host_buffer(POOL_LEAVES * LEAF * 8, usage).map(|(b, _mem, _)| (b, hal::buffer_address(b)))
+                        } else {
+                            hal::device_buffer_addressed(POOL_LEAVES * LEAF * 8, usage).map(|(b, _mem, va)| (b, va))
+                        }
+                    });
+                    if !made {
+                        l.short.insert(block);
                         continue;
                     }
-                    match hal::device_buffer_addressed(POOL_LEAVES * LEAF * 8, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC) {
-                        Ok((b, _mem, va)) => l.pools.push((b, va)),
-                        Err(e) => {
-                            crate::warn!("gpu: guest page table leaves: {e}");
-                            l.failed = true;
-                            continue;
-                        }
+                    // (On the helper's thread, after this update.)
+                    let short: Vec<(u64, u64)> = std::mem::take(&mut l.short).into_iter().map(|b| (b << PT_DIR_SHIFT, (b + 1) << PT_DIR_SHIFT)).collect();
+                    if !short.is_empty() {
+                        super::dmempool::late(&short);
                     }
                 }
                 l.of.insert(block, x);
