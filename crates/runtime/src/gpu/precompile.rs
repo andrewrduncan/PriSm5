@@ -961,6 +961,11 @@ fn run_gfx(i: usize, keep_ok: bool) {
             if let Some((t, _)) = ps_tr {
                 super::shaders::release_unused(t);
             }
+        } else {
+            super::shaders::keep_live(&vs_tr);
+            if let Some((t, _)) = &ps_tr {
+                super::shaders::keep_live(t);
+            }
         }
         if made == Some(true) && r.ps_seen.as_ref().is_some_and(|p| p.lod_measure) {
             GFX_DONE[4].fetch_add(1, Ordering::Relaxed);
