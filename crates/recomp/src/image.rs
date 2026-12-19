@@ -50,3 +50,20 @@ impl Image {
         Ok(f)
     }
 }
+
+impl Image {
+    /// Every instruction of every function, decoded in order.
+    pub fn instructions(&self) -> Result<Vec<iced_x86::Instruction>, String> {
+        let mut out = Vec::new();
+        for (s, e) in self.functions()? {
+            let mut d = iced_x86::Decoder::with_ip(64, &self.bytes[s as usize..e as usize], s, iced_x86::DecoderOptions::NONE);
+            while d.can_decode() {
+                let i = d.decode();
+                if !i.is_invalid() {
+                    out.push(i);
+                }
+            }
+        }
+        Ok(out)
+    }
+}

@@ -9,4 +9,5 @@ rust-version.workspace = true
 [dependencies]
 dsconfig = { path = "../dsconfig" }
 sce-elf = { path = "../sce-elf" }
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "code_asm", "instr_info", "fast_fmt"] }
+libc = "0.2"

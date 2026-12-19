@@ -5,7 +5,12 @@
 //! `.eh_frame`), every instruction decoded, and an inventory of what a translation has to cover
 //! (indirect branches, instruction sets, atomics, segment use).
 
+pub mod a64;
+pub mod difftest;
+pub mod exec;
+pub mod state;
 pub mod image;
+pub mod lift;
 pub mod inventory;
 
 #[path = "../../runtime/src/ehframe.rs"]

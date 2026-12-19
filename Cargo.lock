@@ -2939,6 +2939,7 @@ version = "0.1.0"
 dependencies = [
  "dsconfig",
  "iced-x86",
+ "libc",
  "sce-elf",
 ]
 
