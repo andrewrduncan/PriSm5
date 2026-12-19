@@ -1309,6 +1309,9 @@ fn records_of_one_material_are_looked_up_once() {
     assert_eq!(l.reg.record_key(), Some(&key));
     // (No load behind the record's word: nothing to save.)
     assert_eq!(key.record_key(), None);
+    // (Nothing of a branch, which the draw may not take.)
+    let cond = Expr::Select(rdna::analysis::CmpOp::Eq, Box::new(int(1)), 1, Box::new(int(3)), Box::new(l.reg.clone()));
+    assert_eq!(cond.record_key(), None);
     let reader = || {
         let mut rd = Reader::new(0);
         rd.spans[0] = (r, r + 240);

@@ -271,11 +271,17 @@ impl Expr {
                     (false, true) => &**b,
                     _ => return key,
                 },
-                Expr::Bfe64(a, b, c, _) | Expr::Select(_, a, _, b, c) => match (a.record().is_some(), b.record().is_some(), c.record().is_some()) {
+                Expr::Bfe64(a, b, c, _) => match (a.record().is_some(), b.record().is_some(), c.record().is_some()) {
                     (true, false, false) => &**a,
                     (false, true, false) => &**b,
                     (false, false, true) => &**c,
                     _ => return key,
+                },
+                // (Only by what is compared: of the two values, one is never read, and may be
+                // unreadable.)
+                Expr::Select(_, a, _, b, c) => match b.record().is_some() || c.record().is_some() {
+                    true => return key,
+                    false => &**a,
                 },
                 Expr::Load(_, _, a) => {
                     key = Some(&**a);
