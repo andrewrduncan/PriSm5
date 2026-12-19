@@ -1,6 +1,7 @@
-//! A game's start from PriSm5 OS: PriSm5 with `--app <archive or folder>`, the games folder
-//! read-only, fullscreen when chosen, its own saves folder when there is one (PriSm5's portable
-//! layout, `DSPORT_HOME`), and its output kept in `<cache>/os-logs/<game>.log`.
+//! A game's start from PriSm5 OS: PriSm5 with `--app <archive or folder>` (on every system), the
+//! games folder read-only, fullscreen when chosen, its own saves folder when os.txt still names
+//! per-game folders (PriSm5's portable layout, `DSPORT_HOME`), and its output kept in
+//! `<cache>/os-logs/<game>.log`.
 
 use crate::config::Config;
 use crate::library::Entry;
@@ -13,10 +14,10 @@ pub fn log_file(paths: &Paths, e: &Entry) -> PathBuf {
     paths.cache.join("os-logs").join(format!("{}.log", e.stem()))
 }
 
-pub fn start(cfg: &Config, paths: &Paths, e: &Entry) -> Result<Child, String> {
-    if cfg!(windows) {
-        return Err("PriSm5 OS starts games on Linux and macOS for now. On Windows, use the launcher.".into());
-    }
+/// Starts the game `e`. `home_screen`: started from PriSm5 OS's home screen, which it goes back
+/// to (the game's panel offers Quit to PriSm5 OS); else from a shortcut (`prism5-os --play`, a
+/// Steam entry), where quitting ends it.
+pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool) -> Result<Child, String> {
     let program = cfg.program_for(paths);
     if !program.is_file() {
         return Err(format!("PriSm5 was not found at {}. Choose it in Settings.", program.display()));
@@ -31,7 +32,9 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry) -> Result<Child, String> {
     // the mode for the whole run: Window Mode did nothing.)
     cmd.env("PRISM5_START_FULLSCREEN", if cfg.fullscreen { "1" } else { "0" });
     // (The game's panel then offers Quit to PriSm5 OS: `panel::launched_by_os`.)
-    cmd.env("PRISM5_LAUNCHED_BY", "prism5-os");
+    if home_screen {
+        cmd.env("PRISM5_LAUNCHED_BY", "prism5-os");
+    }
     if let Some(home) = cfg.saves_for(e.stem()) {
         std::fs::create_dir_all(&home).map_err(|err| format!("{}: {err}", home.display()))?;
         cmd.env("DSPORT_HOME", home);

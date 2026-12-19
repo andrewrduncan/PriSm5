@@ -81,7 +81,8 @@ pub fn list(saves: &Path) -> Vec<Save> {
             continue;
         }
         for title in subdirs(&user) {
-            for save in subdirs(&title) {
+            // (Hidden folders, such as the game's `.staging` for a save being written, are not saves.)
+            for save in subdirs(&title).into_iter().filter(|d| !name(d).starts_with('.')) {
                 let changed = newest_time(&save, 4).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| dsconfig::stamp_of(d.as_secs() as i64));
                 v.push(Save { title: name(&title), name: name(&save), dir: save, changed });
             }
@@ -247,6 +248,7 @@ mod tests {
         std::fs::write(save.join("USR-DATA"), "now").unwrap();
         std::fs::write(save.join("later.bin"), "x").unwrap();
         std::fs::create_dir_all(saves.join("notes")).unwrap();
+        std::fs::create_dir_all(saves.join("1").join("PPSA01341").join(".staging")).unwrap();
         let bk = backups_root(&saves).join("1").join("PPSA01341").join("SAVEDATA0PlayerProfile0");
         std::fs::create_dir_all(bk.join("20261101-100000")).unwrap();
         std::fs::write(bk.join("20261101-100000").join("USR-DATA"), "old").unwrap();

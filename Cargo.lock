@@ -2529,6 +2529,7 @@ dependencies = [
  "sdl3",
  "serde_json",
  "setup-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

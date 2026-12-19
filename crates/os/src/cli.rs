@@ -1,0 +1,221 @@
+//! What `prism5-os` does without its window (what was the setup app's command line):
+//!
+//! - `--check <folder, .zar or .pkg>`: the game's check, said; exit 0 when it passes.
+//! - `--convert <folder or .pkg> [--out <file.zar>] [--threads N]`: Convert to .zar (beside the game
+//!   unless `--out` says where; checked byte for byte, the original kept); exit 0 done, 12 stopped
+//!   by Ctrl+C, 1 failed.
+//! - `--prepare <folder, .zar or .pkg> [--threads N] [--tour]`: the game's shaders prepared, as
+//!   Prepare shaders does (its progress printed; its result kept for the page); exit 0 prepared,
+//!   12 stopped (run again to resume), 1 failed.
+//! - `--play <folder, .zar or .pkg>`: the game started as the home screen starts it (the same
+//!   settings, saves and program), without the home screen, waited for; its exit code is this
+//!   one's. Steam entries made by Add to Steam start games this way.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+pub fn check(args: &mut impl Iterator<Item = String>) -> ExitCode {
+    let Some(dir) = args.next() else {
+        eprintln!("--check needs a game folder, .zar archive or .pkg package");
+        return ExitCode::from(2);
+    };
+    let c = setup_core::game::check(Path::new(&dir));
+    println!("{}", c.text);
+    if c.ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// `--convert <game folder or .pkg> [--out <file.zar>] [--threads N]`: Convert to .zar without the
+/// window (`dsconfig::convert`), beside the game unless `--out` says where; its progress printed.
+/// The game is checked first and the result printed. Exit 0 converted, 12 stopped (Ctrl+C; nothing
+/// kept), 1 failed, 2 usage.
+pub fn convert(args: &mut impl Iterator<Item = String>) -> ExitCode {
+    use dsconfig::convert::{self as cv, Phase};
+    let usage = || {
+        eprintln!("usage: prism5-os --convert <game folder or .pkg> [--out <file.zar>] [--threads N]");
+        ExitCode::from(2)
+    };
+    let (mut game, mut out, mut threads) = (None::<PathBuf>, None::<PathBuf>, cv::default_threads());
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--out" => match args.next() {
+                Some(o) => out = Some(PathBuf::from(o)),
+                None => return usage(),
+            },
+            "--threads" => match args.next().and_then(|n| n.parse().ok()).filter(|n| (1..=64).contains(n)) {
+                Some(n) => threads = n,
+                None => return usage(),
+            },
+            s if s.starts_with("--") => return usage(),
+            _ if game.is_none() => game = Some(PathBuf::from(a)),
+            _ => return usage(),
+        }
+    }
+    let Some(game) = game else { return usage() };
+    // (Checked first and its result said; a game that does not pass is still converted as it is,
+    // since the conversion only copies its files.)
+    let checked = setup_core::game::check(&game);
+    println!("{}", checked.text);
+    let src = match &checked.game {
+        Ok(g) => g.source.clone(),
+        Err(_) => match crate::library::source(&game) {
+            Ok(s) => {
+                println!("(It is converted as it is.)");
+                s
+            }
+            Err(e) => {
+                eprintln!("Nothing to convert: {e}.");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    if !cv::convertible(&src) {
+        eprintln!("This game is a .zar archive already.");
+        return ExitCode::FAILURE;
+    }
+    let out = out.unwrap_or_else(|| cv::zar_beside(src.path()));
+    println!("Converting {} ({}) into {} with {threads} threads.", src.display(), src.kind(), out.display());
+    let stop = setup_core::shaders::stop_on_signals();
+    let last = std::sync::Mutex::new((None::<Phase>, std::time::Instant::now()));
+    let started = std::time::Instant::now();
+    let r = cv::convert(&src, &out, threads, &|phase, done, total| {
+        let mut l = last.lock().unwrap();
+        // (A line when a phase starts, then one every two seconds, and the last.)
+        if l.0 != Some(phase) || l.1.elapsed().as_secs() >= 2 || done == total {
+            let pct = if total > 0 { 100.0 * done as f64 / total as f64 } else { 100.0 };
+            println!("[{:.0} s] {}: {} of {}, {pct:.0}%", started.elapsed().as_secs_f64(), phase.text(), setup_core::gb(done), setup_core::gb(total));
+            *l = (Some(phase), std::time::Instant::now());
+        }
+        !stop.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    match r {
+        Ok(w) => {
+            println!("Done in {:.0} s: {} ({} files, {} read, {} written), checked byte for byte against the original. The original was kept.", started.elapsed().as_secs_f64(), out.display(), w.files, setup_core::gb(w.bytes_in), setup_core::gb(w.bytes_out));
+            ExitCode::SUCCESS
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            eprintln!("Stopped; nothing of the archive was kept.");
+            ExitCode::from(12)
+        }
+        Err(e) => {
+            eprintln!("The conversion did not finish: {e}. Nothing of the archive was kept.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--prepare <game> [--threads N] [--tour]`: Prepare shaders without the window, with the page's
+/// choices unless given; exit 0 prepared, 12 stopped (Ctrl+C pauses; run again to resume), 1
+/// failed.
+pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
+    use setup_core::shaders as sh;
+    let paths = dsconfig::paths::Paths::current();
+    let mut options = sh::Options::load(&paths);
+    let mut game = None::<PathBuf>;
+    let usage = || {
+        eprintln!("usage: prism5-os --prepare <game folder, .zar or .pkg> [--threads N] [--tour]");
+        ExitCode::from(2)
+    };
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--threads" => match args.next().and_then(|n| n.parse().ok()).filter(|n| (1..=64).contains(n)) {
+                Some(n) => options.threads = Some(n),
+                None => return usage(),
+            },
+            "--tour" => options.tour = true,
+            s if s.starts_with("--") => return usage(),
+            _ if game.is_none() => game = Some(PathBuf::from(a)),
+            _ => return usage(),
+        }
+    }
+    // (The game chosen in the setup app before 0.3, game.txt, when none is given.)
+    let Some(dir) = game.or_else(|| paths.chosen_game()) else { return usage() };
+    let checked = setup_core::game::check(&dir);
+    let game = match checked.game {
+        Ok(g) => g,
+        Err(_) => {
+            eprintln!("{}", checked.text);
+            return ExitCode::FAILURE;
+        }
+    };
+    if options.tour && !sh::tour_offered(&game) {
+        eprintln!("This game has no level tour here; preparing without it.");
+    }
+    let request = sh::Request { app: game.app.clone(), title_id: game.id.clone(), threads: options.threads_for(setup_core::pc::threads()), tour: options.tour && sh::tour_offered(&game) };
+    println!("Preparing shaders for {} with {} threads{}.", game.id, request.threads, if request.tour { " and the level tour" } else { "" });
+    let stop_asked = sh::stop_on_signals();
+    let mut job = match sh::Job::start(&paths, request, || {}) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("Could not start preparing: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (mut eta, mut stage, mut last_line) = (sh::Eta::default(), String::new(), String::new());
+    let mut tick = std::time::Instant::now();
+    let (code, stderr) = loop {
+        if let Some(end) = job.ended() {
+            break end;
+        }
+        if stop_asked.load(std::sync::atomic::Ordering::Relaxed) && !job.stopping() {
+            println!("Stopping: the programs being compiled finish; preparing again resumes.");
+            job.stop(&paths);
+        }
+        // (A quarter-second wait for a stop, a line every two seconds.)
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if tick.elapsed().as_secs() < 2 {
+            continue;
+        }
+        tick = std::time::Instant::now();
+        let Some(p) = sh::read_progress(&paths, &job.request.title_id) else { continue };
+        let (done, all) = p.measure.filter(|m| m.1 > 0).unwrap_or((p.done, p.all));
+        if p.stage != stage {
+            eta = sh::Eta::default();
+            stage = p.stage.clone();
+        }
+        let t = job.started.elapsed().as_secs_f64();
+        eta.push(t, done, all);
+        let left = eta.left().map_or(String::new(), |s| format!(", about {} left", sh::duration_text(s)));
+        let line = format!("{} (step {} of {}): {} of {}, {:.0}%{left}", sh::stage_text(&p.stage), p.step, p.steps, p.done, p.all, 100.0 * p.fraction());
+        if line != last_line {
+            println!("[{}] {line}", sh::duration_text(t));
+            last_line = line;
+        }
+    };
+    let run = job.finish(&paths, code, &stderr);
+    let _ = run.save(&paths, &sh::build_stamp(&paths));
+    println!("{}", run.text());
+    match run.result {
+        sh::Result_::Prepared => ExitCode::SUCCESS,
+        sh::Result_::Stopped => ExitCode::from(12),
+        sh::Result_::Failed(_) => ExitCode::FAILURE,
+    }
+}
+
+/// `--play <game>`: the game started as the home screen starts it and waited for.
+pub fn play(args: &mut impl Iterator<Item = String>) -> ExitCode {
+    let Some(path) = args.next().map(PathBuf::from) else {
+        eprintln!("--play needs a game folder, .zar archive or .pkg package");
+        return ExitCode::from(2);
+    };
+    let paths = dsconfig::paths::Paths::current();
+    let cfg = crate::config::Config::load(&paths);
+    let e = crate::library::read(&path);
+    if let Some(p) = &e.problem {
+        eprintln!("{} cannot be started: {p}", e.title);
+        return ExitCode::FAILURE;
+    }
+    if e.id.is_empty() || !dsconfig::owned::Owned::load(&paths, &e.id).game {
+        eprintln!("{}: say in PriSm5 OS (the game's options) that you own this game first.", e.title);
+        return ExitCode::FAILURE;
+    }
+    match crate::launch::start(&cfg, &paths, &e, false) {
+        Ok(mut child) => {
+            let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+            ExitCode::from(code.clamp(0, 255) as u8)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

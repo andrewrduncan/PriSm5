@@ -36,4 +36,6 @@ sdl3 = { version = "0.22", features = ["build-from-source-static"] }
 # (Coming forward when a game ends: `app::come_forward`.)
 objc2 = "0.6"
 
-# (Windows: the keyboard for now; its controllers come with the Windows build of the game.)
+# (The top bar's clock.)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }

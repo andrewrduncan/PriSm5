@@ -1,7 +1,8 @@
-//! prism5-os: PriSm5 OS, a console-style home screen for PriSm5. Point it at a folder of games
-//! (`.zar` archives or game folders) and it shows them as tiles with each game's own art (from
-//! the player's copy), started with a controller. The other way to play is the setup app's
-//! standalone apps, one per game (docs/prism5-os.md).
+//! prism5-os: PriSm5 OS, PriSm5's one app. Point it at a folder of games (`.zar` archives, `.pkg`
+//! packages or game folders) and it shows them as tiles with each game's own art (from the
+//! player's copy), started with a controller. It also does what the setup app did: a game's
+//! options install it as an app of this system, add it to Steam, prepare its shaders and look
+//! after its saves; Settings has the display settings games start with (docs/prism5-os.md).
 //!
 //! - `prism5-os` opens fullscreen; `--windowed` in a window.
 //! - `--games <folder>` looks there this time (Settings keeps the folder otherwise).
@@ -10,16 +11,23 @@
 //!   `--shot-after <seconds>`, `--select <n>` (the game chosen), `--screen <home|options|confirm|
 //!   settings|playing>`.
 //!
+//! - `--check`, `--convert`, `--prepare`, `--play <game>`: without the window (`cli`).
+//!
 //! One runs at a time (`single`): a second start brings the running one to the front and ends.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod cli;
 mod config;
+mod jobs;
 mod launch;
 mod library;
+mod menu;
 mod pad;
+mod pages;
 mod single;
+mod steam_ui;
 
 use std::path::PathBuf;
 
@@ -27,7 +35,11 @@ pub const TITLE: &str = "PriSm5 OS";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> std::process::ExitCode {
-    eprintln!("usage: prism5-os [--windowed] [--games <folder>] [--list [folder]] [--shot <file.png> [--shot-after <s>] [--select <n>] [--screen <home|options|confirm|settings|playing>]] [--version]");
+    eprintln!(
+        "usage: prism5-os [--windowed] [--games <folder>] [--list [folder]] [--shot <file.png> [--shot-after <s>] [--select <n>] [--screen <name>] [--size <w>x<h>]] [--version]\n       \
+         prism5-os --check <game> | --convert <game> [--out <file.zar>] [--threads N] | --prepare <game> [--threads N] [--tour] | --play <game>\n       \
+         (<game>: a game folder, .zar archive or .pkg package; screens: home, options, confirm, settings, display, computer, saves, install, shaders, playing, convert)"
+    );
     std::process::ExitCode::from(2)
 }
 
@@ -41,6 +53,10 @@ fn main() -> std::process::ExitCode {
                 println!("prism5-os {VERSION}");
                 return std::process::ExitCode::SUCCESS;
             }
+            "--check" => return cli::check(&mut args),
+            "--convert" => return cli::convert(&mut args),
+            "--prepare" => return cli::prepare(&mut args),
+            "--play" => return cli::play(&mut args),
             "--windowed" => windowed = true,
             "--games" => match args.next() {
                 Some(g) => games = Some(g.into()),
