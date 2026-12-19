@@ -39,7 +39,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Astro Bot](#astro-bot) | PPSA21567 | 01.019.000 | **In game** | 2026-12-16 | RX 9070 XT | 60, opening scenes (RX 9070 XT) |
 | [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | PPSA01474 | 01.005.003 | **In game** | 2026-12-16 | RX 9070 XT | About 25, city street (RX 9070 XT) |
 | [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | 01.001.005 | **In game** | 2026-12-17 | RX 9070 XT, Radeon 8060S | 14, Trask Outpost (RX 9070 XT) |
-| [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game**, on a development branch only | 2026-12-19 | RX 9070 XT | With ray tracing: about 12 at the cell window, up to 15 moving around in the cell (RX 9070 XT) |
+| [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game** | 2026-12-19 | RX 9070 XT | With ray tracing, on a development branch: about 12 at the cell window, up to 15 moving around in the cell (RX 9070 XT) |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-17 | Radeon 8060S | Up to 6, opening cutscene (Radeon 8060S) |
 | [SAROS](#saros) | PPSA07631 | 01.005.002 | **Menus** | 2026-12-18 | RX 9070 XT | 60, language screen (RX 9070 XT) |
 
@@ -96,17 +96,18 @@ Any other PS5 game can be chosen, but it is untested.
 
 - **How far it gets:** the title screen, menus, the intro and free play at Trask Outpost, with a fight of two minutes (2026-12-16). It was read from a .zar archive throughout.
 - **Frame rate:** about 5 fps on the Radeon 8060S, and 11 to 12.5 on the RX 9070 XT standing at the start of Trask Outpost (2026-12-17; 7.6 to 7.9 the same morning, 3 to 6 before that), then 14.4 with a change later that day (`5998c3f6`). Fights with many enemies and explosions are slower. In a first run the screen stays black for up to half a minute at a time while shaders are translated and compiled.
-- **Known problems:** the sound stopped for good after about 145 seconds in one run; the cause is not known. Its gaps while the frame rate is low are nearly gone (0.6 seconds of the first two minutes, 10 before; 2026-12-17). Some plants may be missing: a vertex program that bends foliage writes to one of several images, which is not supported yet. Single frames of the boot movies are still green. Sound in Vorbis and Opus is silent, because neither is decoded yet. Scenes with the picture blurred show the seams of their tiles and small black squares. The longest ray tracing programs lost the graphics card in 10 of 13 runs until they were made to check the addresses they read (2026-12-16); the cause is not known, and a freeze around the title screen was still seen in some runs after that.
+- **Known problems:** the sound stopped for good after about 145 seconds in one run; the cause is not known. Its gaps while the frame rate is low are nearly gone (0.6 seconds of the first two minutes, 10 before; 2026-12-17). Some plants may be missing: a vertex program that bends foliage writes to one of several images, which is not supported yet. Single frames of the boot movies are still green. Sound in Vorbis is silent, because it is not decoded yet. Scenes with the picture blurred show the seams of their tiles and small black squares. The longest ray tracing programs lost the graphics card in 10 of 13 runs until they were made to check the addresses they read (2026-12-16); the cause is not known, and a freeze around the title screen was still seen in some runs after that.
 - **Builds:** `de726066`, `29ef23c7`, `7a7b95eb`, `5b2dc40d`, `9d9eb5dc`.
 
 ### Grand Theft Auto VI
 
 <img src="images/games/gta-6-1.jpg" alt="Grand Theft Auto VI: the prison corridor, with ray tracing" width="400"> <img src="images/games/gta-6-2.jpg" alt="Grand Theft Auto VI: the cell window, with ray tracing" width="400">
 
-**This work is on a development branch and not in `main` or any release yet.** What follows is what that branch does.
+The support is in `main` and not in a release yet. Its speed, pictures and checks below are from a development branch that is ahead of `main`; `main` itself has not been measured with this game.
 
 - **How far it gets:** the intro video, the start screen, the pause menu and settings, the opening cutscenes and gameplay in the prison opening: the cell, the corridor and the common room. One run, driven by hand with ray tracing off, went on through the office cutscene into the next chapter's outdoor cutscenes (2026-12-19). Nothing after that has been tested.
-- **Ray tracing:** the game is built around it for its lighting, so it is on by default in that branch. On AMD it uses the card's own ray tests through a patched RADV driver; other Vulkan devices do the same tests with ordinary shader arithmetic, which is slower.
+- **Ray tracing:** the game is built around it for its lighting, so it is on by default in the development branch. On AMD it uses the card's own ray tests through a patched RADV driver; other Vulkan devices do the same tests with ordinary shader arithmetic, which is slower.
+- **Setting it needs:** start it with `DS_GTA_SLOT_FIX=1` in the environment. Without it the game crashed shortly after its title screen in 3 of 8 runs (2026-12-18). The setting edits a few bytes of the game's code in memory, so it is off by default.
 - **Frame rate:** on the RX 9070 XT with ray tracing on, about 12 fps standing at the cell window (10.8 with PriSm5's GPU profiling on), up to 15 while moving around in the cell and about 10 in the corridor (2026-12-19). With it off, 13 to 17 fps at the window. The picture is 3840x2160, drawn by the game at 2560x1440. The intro video and start screen run at 30.
 - **Known problems:** it is slow throughout. The opening cutscenes run at 1 to 5 fps while shaders are compiled, and parts of a scene can arrive late: the bar's room was missing for the first seconds of its cutscene. The first start with a new build or graphics driver compiles for minutes. With ray tracing on, the common room is dark apart from its lit walls; whether that is right is not known. With it off, eyes glow white, windows glow orange and floors show blotches; with it on, these are gone in the scenes compared (2026-12-19). The outdoor scenes have not been checked with it on.
 - **Builds:** development builds of 2026-12-18 and 2026-12-19.
@@ -128,7 +129,7 @@ Any other PS5 game can be chosen, but it is untested.
 - **Frame rate:** 60 fps at the language screen and about 26 fps while movies play, on the RX 9070 XT (2026-12-18).
 - **Known problems:**
   - The 4K opening cinematic stays black. The game waits for the movie frame that matches its clock, and the software H.264 decoder manages about 40 of the movie's 60 frames a second, so the cinematic is skipped when it ends. The logo movie plays at about half speed for the same reason. A hardware decoder is in progress.
-  - Some sounds are missing: an ATRAC9 stream whose header names channel layout 7, and Opus and Vorbis streams, are not decoded yet.
+  - Some sounds are missing: an ATRAC9 stream whose header names channel layout 7, and Vorbis streams, are not decoded yet.
   - One shader instruction encoding is not translated yet.
 - **Builds:** `f453a958`.
 

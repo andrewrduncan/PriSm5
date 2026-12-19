@@ -30,7 +30,8 @@
   thread's own memo, program analysis that shares its parts and is made once per program.
 - Video memory: batch-start copies go back while it is short. Buffers whose length only the GPU
   knows are bound up to that length.
-- Workarounds for GTA 6 are in, off unless asked for; the game is not listed as supported.
+- Grand Theft Auto VI's support is in: the shared layer's part is always on, its own workarounds only
+  when asked for (`DS_GTA_SLOT_FIX=1` avoids a crash at its title screen). See docs/compatibility.md.
 
 ### The app and packages
 

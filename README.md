@@ -18,7 +18,7 @@ We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)
 | God of War Sons of Sparta | PPSA28997 | 01.008.001 | In game: tested up to the Cyclops fight | 60 (the game's limit), Cyclops fight |
 | STAR WARS: Galactic Racer | PPSA28416 | 01.003.001 | In game: races can be driven, with stutter at crashes | 60 (the game's limit) parked; about 48 driving |
 | Marvel's Wolverine | PPSA03671 | 01.001.005 | In game: the intro and the first fights | 14, Trask Outpost |
-| Grand Theft Auto VI | PPSA38500 | 01.002.001 | On a development branch, not in `main` or a release yet: in game, the prison opening, with menus, settings and cutscenes | On that branch, ray tracing on: about 12 at the cell window, up to 15 moving around in the cell |
+| Grand Theft Auto VI | PPSA38500 | 01.002.001 | In game (in `main`, not in a release yet): the prison opening, with menus, settings and cutscenes | With ray tracing, on a development branch: about 12 at the cell window, up to 15 moving around in the cell |
 | Astro Bot | PPSA21567 | 01.019.000 | In game: the first steps after the opening | 60, opening scenes |
 | Ratchet & Clank: Rift Apart | PPSA01474 | 01.005.003 | In game: a city street, slow and too dark, with faulty collisions | About 25, city street |
 | Ghost of Yōtei | PPSA26344 | 02.002.000 | Menus: setup screens work; the opening cutscene runs but is too dark and very slow | Up to 6 in the opening cutscene (Radeon 8060S); gameplay not reached |
@@ -38,7 +38,7 @@ Captured from PriSm5's own game window (more in the [compatibility list](docs/co
 <td align="center"><img src="docs/images/games/wolverine-1.jpg" alt="Marvel's Wolverine running in PriSm5" width="400"><br>Marvel's Wolverine</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/gta-6-1.jpg" alt="Grand Theft Auto VI (development branch) running in PriSm5" width="400"><br>Grand Theft Auto VI (development branch)</td>
+<td align="center"><img src="docs/images/games/gta-6-1.jpg" alt="Grand Theft Auto VI running in PriSm5" width="400"><br>Grand Theft Auto VI</td>
 <td align="center"><img src="docs/images/games/galactic-racer-2.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"><br>STAR WARS: Galactic Racer</td>
 </tr>
 </table>
