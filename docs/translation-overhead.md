@@ -30,6 +30,14 @@ console's kinds.
    writes: 15 reads of 115 registers are 1,700 instructions in one lighting program.
 5. **Conversions.** Float to integer took seven instructions to saturate as the hardware does,
    which the card's own instruction does already.
+6. **Scalar reads as vector loads.** RADV makes a scalar load only of a read that is said to be
+   read only. Nothing said so: every page table lookup was a vector load, and what is computed from
+   it stayed in vector registers. For bound buffers one store anywhere in the program, our own
+   watchdog's record included, had the same effect on the constants.
+7. **Addresses read anew.** Programs of 3,000 and more instructions read the page table's, the
+   mirror's and the zero page's address again at every lookup (a net under a fault of RADV 26.2.4
+   with spilled registers): 2,400 loads in a shading program of 16,000 instructions. Programs that
+   long take about half of the compute time of GTA VI's first playable scene.
 
 ## Switches
 
@@ -40,6 +48,11 @@ console's kinds.
 | `DS_NATIVE_MASKS=1` | programs that stay in lockstep, with waves as subgroups: whole masks, inverse ballots, longer lane guards |
 | `DS_TR_NATIVE_FLOAT=1023` | adds bit 512 (conversions) to the default parts |
 | `DS_UNDEF_REGS=1` | VGPRs of compute programs start without a value instead of zero |
+| `DS_SCALAR_READS=1` | table entries and what scalar loads read are said to be read only |
+| `DS_FIXED_ADDRS=1` | the three addresses are the same in every session and constants in the programs |
+
+`DS_SCALAR_READS` moves values into scalar registers, and more of them spill. It belongs together
+with `DS_FIXED_ADDRS`, which keeps the addresses out of registers.
 
 `DS_NATIVE_WAVES` must refuse what a lane cannot know from its own bit: masks or EXEC counted,
 computed with, stored, or made from a pattern of lanes. The conformance case "lanes swapped" found a
@@ -47,5 +60,26 @@ hole in that (a compare's mask counted after passing through a saveexec).
 
 ## Results
 
-See the table at the end of this note's commit; taken with the LOD statistics off, as seven of eight
-dispatches run.
+Before and after, the seven switches of the table all on; the 45 programs are the dearest with a
+known specialization, the first 16 shown. Weighted by each program's share of the time on the card
+before: instructions 0.83, vector arithmetic 0.72, vector memory 0.69 of what they were. These are
+static counts with a made-up set of fixed addresses. **The time on the card is not measured yet.**
+
+| program | instructions | vector arithmetic | vector memory | spilled SGPRs |
+|---|---|---|---|---|
+| 1071ac6400 | 4825 → 3831 | 2376 → 1500 | 152 → 91 | 0 → 0 |
+| 1075defc00 | 97833 → 87764 | 42201 → 25559 | 4423 → 2872 | 320 → 149 |
+| 107325a800 | 16698 → 15162 | 8462 → 6083 | 523 → 286 | 88 → 16 |
+| 1073171e00 | 14138 → 14631 | 7076 → 4630 | 358 → 268 | 236 → 143 |
+| 1075ec7a00 | 2415 → 1988 | 1233 → 947 | 117 → 74 | 0 → 0 |
+| 1071cc4c00 | 5539 → 3860 | 2653 → 1906 | 241 → 164 | 20 → 0 |
+| 1073868000 | 100730 → 82327 | 45373 → 35734 | 6055 → 2760 | 1374 → 1033 |
+| 10730bb600 | 21265 → 15059 | 8849 → 7770 | 645 → 562 | 299 → 23 |
+| 1073afd600 | 101030 → 81969 | 45807 → 35348 | 6032 → 2746 | 1383 → 1018 |
+| 1072080800 | 22839 → 16898 | 8694 → 5891 | 985 → 760 | 721 → 120 |
+| 1071ddd200 | 51554 → 45797 | 22867 → 20013 | 2802 → 2542 | 0 → 0 |
+| 1071d6fa00 | 3110 → 1791 | 1797 → 976 | 69 → 50 | 0 → 0 |
+| 10743bde00 | 90968 → 78950 | 42928 → 34205 | 3477 → 2632 | 1564 → 803 |
+| 1071d48800 | 17196 → 15167 | 8417 → 7151 | 795 → 719 | 0 → 0 |
+| 10731e4800 | 7043 → 5747 | 2070 → 1396 | 1255 → 1126 | 25 → 0 |
+| 1073167a00 | 11466 → 12683 | 6012 → 3885 | 300 → 213 | 221 → 117 |
