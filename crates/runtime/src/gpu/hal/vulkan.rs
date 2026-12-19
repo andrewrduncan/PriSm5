@@ -665,6 +665,11 @@ pub const fn view_type(d: super::ViewDim) -> vk::ImageViewType {
     }
 }
 
+/// Chain the extension structure only if its device feature is enabled.
+fn with_view_min_lod<'a>(ci: vk::ImageViewCreateInfo<'a>, ml: &'a mut vk::ImageViewMinLodCreateInfoEXT<'_>, enabled: bool) -> vk::ImageViewCreateInfo<'a> {
+    if enabled && ml.min_lod != 0.0 { ci.push_next(ml) } else { ci }
+}
+
 impl super::Backend for Vulkan {
     type Buffer = vk::Buffer;
     type Memory = vk::DeviceMemory;
@@ -812,7 +817,7 @@ impl super::Backend for Vulkan {
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(restrict.unwrap_or_default());
         let ci = if restrict.is_some() { ci.push_next(&mut usage) } else { ci };
         let mut ml = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(d.min_lod);
-        let ci = if d.min_lod != 0.0 { ci.push_next(&mut ml) } else { ci };
+        let ci = with_view_min_lod(ci, &mut ml, crate::gpu::vk::ctx().view_min_lod);
         unsafe { crate::gpu::vk::ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("image view: {e}"))
     }
 
@@ -917,6 +922,15 @@ fn create_image(d: &super::ImageDesc, system_first: bool) -> Result<(vk::Image, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_min_lod_requires_the_enabled_feature() {
+        for (enabled, lod, chained) in [(false, 4.0, false), (true, 4.0, true), (true, 0.0, false)] {
+            let mut ml = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(lod);
+            let ci = with_view_min_lod(vk::ImageViewCreateInfo::default(), &mut ml, enabled);
+            assert_eq!(!ci.p_next.is_null(), chained);
+        }
+    }
 
     #[test]
     fn every_flag_maps() {
