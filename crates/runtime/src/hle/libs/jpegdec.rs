@@ -9,8 +9,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 static SHOWN: AtomicU32 = AtomicU32::new(0);
 
+/// A guest pointer worth reading: guest memory the map knows, or the guest stacks (0xfb..), which
+/// `mem::readable` does not answer for.
+fn ok(a: u64, n: u64) -> bool {
+    a >= 0x10000 && (crate::mem::readable(a, n) || (0xfb_0000_0000..0xfc_0000_0000).contains(&a))
+}
+
 fn hex(a: u64, n: u64) -> String {
-    if a < 0x10000 || !crate::mem::readable(a, n) {
+    if !ok(a, n) {
         return "-".into();
     }
     let b = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
@@ -19,13 +25,13 @@ fn hex(a: u64, n: u64) -> String {
 
 /// The qwords of [a, a+64) that point at a JPEG stream.
 fn jpeg_refs(a: u64) -> String {
-    if a < 0x10000 || !crate::mem::readable(a, 64) {
+    if !ok(a, 64) {
         return String::new();
     }
     let mut s = String::new();
     for i in 0..8 {
         let p = unsafe { std::ptr::read_unaligned((a + 8 * i) as *const u64) };
-        if p >= 0x10000 && crate::mem::readable(p, 4) {
+        if ok(p, 4) {
             let b = unsafe { std::slice::from_raw_parts(p as *const u8, 4) };
             if b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff {
                 s += &format!(" [+{:#x} -> JPEG at {p:#x}]", 8 * i);
@@ -60,7 +66,7 @@ sysv! {
     }
     fn sceJpegDecCreate(a0: u64, a1: u64, a2: u64, a3: u64) -> i32 {
         probe("Create", &[a0, a1, a2, a3]);
-        if a3 >= 0x10000 && crate::mem::readable(a3, 8) {
+        if ok(a3, 8) {
             *(a3 as *mut u64) = 1;
         }
         0
@@ -71,10 +77,30 @@ sysv! {
     }
     fn sceJpegDecParseHeader(a0: u64, a1: u64, a2: u64, a3: u64) -> i32 {
         probe("ParseHeader", &[a0, a1, a2, a3]);
+        // (Guess, to see what Decode is given next: arg0 {u64 stream, u32 size, ..}; arg1 the
+        // image info, width and height in its first words.)
+        if ok(a0, 16) && ok(a1, 16) {
+            let (data, size) = (*(a0 as *const u64), *((a0 + 8) as *const u32));
+            if ok(data, size as u64) && size > 0 {
+                let bytes = std::slice::from_raw_parts(data as *const u8, size as usize);
+                let mut d = zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes));
+                if d.decode_headers().is_ok() {
+                    if let Some(i) = d.info() {
+                        crate::info!("libSceJpegDec probe: stream {data:#x}+{size:#x}: {}x{} components {}", i.width, i.height, i.components);
+                        for (k, v) in [i.width as u32, i.height as u32, i.width as u32, i.height as u32].into_iter().enumerate() {
+                            *((a1 + 4 * k as u64) as *mut u32) = v;
+                        }
+                    }
+                }
+            }
+        }
         0
     }
     fn sceJpegDecDecode(a0: u64, a1: u64, a2: u64, a3: u64) -> i32 {
         probe("Decode", &[a0, a1, a2, a3]);
+        if ok(a1, 64) {
+            crate::info!("libSceJpegDec probe: Decode param +0x40: {}", hex(a1 + 64, 64));
+        }
         0
     }
 }
