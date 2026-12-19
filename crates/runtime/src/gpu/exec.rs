@@ -1418,6 +1418,23 @@ fn alias_window(mine: (u64, u64), others: &[(u64, u64)]) -> Option<(u64, u64)> {
     }
 }
 
+/// What the first written buffer of window `w` was given (None: `w` is new): its others get the
+/// same, all one copy or all in place. (Each asked for room itself until 2026-12-19. All recording
+/// threads share one limit, so one could be refused and the next, microseconds later, not: its
+/// copy, merged after the dispatch, then undid what the first had stored in place.)
+fn agreed<T: Copy>(placed: &[((u64, u64), T)], w: (u64, u64)) -> Option<T> {
+    placed.iter().find(|p| p.0 == w).map(|p| p.1)
+}
+
+#[cfg(test)]
+#[test]
+fn views_over_each_other_are_placed_alike() {
+    let w = (0x1000, 0x140c);
+    assert_eq!(agreed::<Option<u32>>(&[], w), None, "the first one asks");
+    assert_eq!(agreed(&[(w, None::<u32>)], w), Some(None), "refused: the others are not asked again");
+    assert_eq!(agreed(&[((0, 8), None), (w, Some(7))], w), Some(Some(7)));
+}
+
 #[cfg(test)]
 #[test]
 fn written_buffers_over_each_other_are_one_window() {
@@ -7502,10 +7519,10 @@ fn cull_census(p: &Prepared) {
     }
 }
 
-/// The dimension a translation declares for image resource `i`.
-fn spec_dim(spec: &rdna::translate::Spec, i: usize) -> Option<rdna::translate::ImageDim> {
+/// The dimension and number class a translation declares for image resource `i`.
+fn spec_image(spec: &rdna::translate::Spec, i: usize) -> Option<(rdna::translate::ImageDim, rdna::translate::NumClass)> {
     match spec.resources.get(i) {
-        Some(rdna::translate::ResSpec::Image { dim, .. }) => Some(*dim),
+        Some(rdna::translate::ResSpec::Image { dim, class, .. }) => Some((*dim, *class)),
         _ => None,
     }
 }
@@ -7522,8 +7539,8 @@ fn table_view_dim(dim: rdna::translate::ImageDim, t: &super::desc::Tsharp) -> Op
 /// An image table's bindings from this thread's memos, its images added to `images`; None when
 /// one is not there.
 fn table_hits(spec: &rdna::translate::Spec, i: usize, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>) -> Option<Vec<hal::ImageBinding>> {
-    let dim = spec_dim(spec, i)?;
-    let none = hal::image_binding(super::images::dummy_hit(dim)?);
+    let (dim, class) = spec_image(spec, i)?;
+    let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
     let mut infos = vec![none; rdna::translate::IMAGE_TABLE_LEN as usize];
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t {
@@ -24173,6 +24190,9 @@ impl Exec {
         // The slot's shadow space (grown to what this executor's batches
         // need: `shadow_room` below).
         let mut seg = self.slots[self.cur].shadow_cap;
+        // The windows of written buffers over each other met so far (`alias_window`), with the copy
+        // they share (None: written in place).
+        let mut views_placed = Vec::new();
         let fx = fixed();
         BIND_PLACE.with(|f| f.set(place_class(if self.deferred { 2 } else if self.acb50 { 3 } else if self.compute_cp { 1 } else { 0 }, self.batch_shaders.len())));
         let mut clk = BindClock::start();
@@ -24600,7 +24620,11 @@ impl Exec {
                                         Some((w, atomic))
                                     });
                                     // (Their memory in one import; else all are written in place.)
+                                    // (What the first of them was given holds for the others, `agreed`.)
                                     let one = alias.and_then(|((lo, hi), atomic)| {
+                                        if let Some(first) = agreed(&views_placed, (lo, hi)) {
+                                            return first;
+                                        }
                                         let (b, s, e) = self::span(lo, hi - lo)?;
                                         let at = (lo - s) & !(align - 1);
                                         Some((b, at, (hi - s - at).next_multiple_of(4).min(e - s - at), s + at, (lo - s - at, hi - lo), atomic))
@@ -24667,6 +24691,11 @@ impl Exec {
                                         if let Some(sb) = scratch_buffer() {
                                             placement = Placement::Scratch;
                                             info = hal::BufferRange { buffer: sb, offset: 0, range };
+                                        }
+                                    }
+                                    if let Some((w, _)) = alias {
+                                        if agreed(&views_placed, w).is_none() {
+                                            views_placed.push((w, one.filter(|_| matches!(placement, Placement::Shadow | Placement::ShadowReused))));
                                         }
                                     }
                                     BindClock::mark(&mut clk, 8);
@@ -24842,7 +24871,7 @@ impl Exec {
                         bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(hal::ImageView::default())));
                     }
                     // (A null T#: the view of its declared dimension, as below.)
-                    (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if tables && t.raw == [0; 8] => match spec_dim(&found.tr.spec, i).and_then(super::images::dummy_hit) {
+                    (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if tables && t.raw == [0; 8] => match spec_image(&found.tr.spec, i).and_then(super::images::dummy_hit) {
                         Some(v) => bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(v))),
                         None => {
                             all = false;
@@ -24917,11 +24946,8 @@ impl Exec {
                     }
                     // (A null T#, `shaders::prepare`: a texture the draw's material does not have.)
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if t.raw == [0; 8] => {
-                        let dim = match found.tr.spec.resources.get(i) {
-                            Some(rdna::translate::ResSpec::Image { dim, .. }) => *dim,
-                            _ => return Err("image without a dimension".into()),
-                        };
-                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(dim)?)));
+                        let declared = spec_image(&found.tr.spec, i).ok_or("image without a dimension")?;
+                        bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(im.dummy_view(declared)?)));
                     }
                     // (A written null T#, `shaders::prepare`: a null storage view, its stores
                     // dropped as on the hardware; robustness2's null descriptors.)
@@ -24976,10 +25002,7 @@ impl Exec {
                     }
                     (BindingKind::ImageArray(_), Some(Resolved::ImageTable(entries))) => {
                         // (The translation's dimension: a table may hold null T#s only.)
-                        let dim = match b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)) {
-                            Some(rdna::translate::ResSpec::Image { dim, .. }) => *dim,
-                            _ => return Err("image table without a dimension".into()),
-                        };
+                        let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
                         let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
                         for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
                             let view = match entries.get(k).copied().flatten() {
@@ -24999,7 +25022,7 @@ impl Exec {
                             };
                             let view = match view {
                                 Some(v) => v,
-                                None => im.dummy_view(dim)?,
+                                None => im.dummy_view((dim, class))?,
                             };
                             infos.push(hal::image_binding(view));
                         }

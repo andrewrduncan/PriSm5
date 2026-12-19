@@ -903,16 +903,31 @@ pub fn read_entry(guest: u64) -> Option<u64> {
     }
 }
 
+/// Whether one of `runs` gives entry `at` of buffer `buf` (`Run::buf`) an address.
+fn is_queued(runs: &[Run], buf: u32, at: u64) -> bool {
+    runs.iter().any(|r| r.buf == buf && r.dev > KNOWN_ON && (r.first..r.first + r.n).contains(&at))
+}
+
+#[cfg(test)]
+#[test]
+fn a_queued_update_is_found() {
+    let runs = [Run { buf: 1, first: 10, n: 4, dev: 0 }, Run { buf: 2, first: 10, n: 4, dev: 0x1_0000 }];
+    assert!(is_queued(&runs, 2, 10) && is_queued(&runs, 2, 13));
+    assert!(!is_queued(&runs, 2, 14) && !is_queued(&runs, 1, 10), "past its end; a clear");
+}
+
 /// Diagnosis (`ptaudit`): the leaves outside the table's span as the GPU sees them, each entry
 /// against the direct memory mapped there now: right, missing, leading elsewhere, left over where
-/// nothing is mapped; the directory's entries against the leaves. (Updates still queued or running
-/// show as wrong: what a second audit finds again is not that.)
+/// nothing is mapped; the directory's entries against the leaves. (A missing entry whose update is
+/// still queued is counted as such: while a title loads there are thousands. Others may show as wrong
+/// for a change made during the audit: what a second one finds again is not that.)
 pub fn audit_outside() -> String {
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return "no guest page table".into() };
     let (pools, of) = {
         let l = LEAVES.lock();
         (l.pools.clone(), l.of.clone())
     };
+    let mut queued = PENDING.lock().clone();
     let read = |buf: hal::Buffer, at: u64, bytes: u64| -> Result<Vec<u64>, String> {
         let (hb, hm, hp) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST)?;
         let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: at, dst_offset: 0, size: bytes }]));
@@ -933,6 +948,8 @@ pub fn audit_outside() -> String {
         Ok(v) => v,
         Err(e) => return e,
     };
+    queued.extend(PENDING.lock().iter().copied());
+    let mut coming = 0u64;
     let (mut right, mut windows, mut missing, mut other, mut left, mut lost) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut first: Vec<String> = Vec::new();
     let mut blocks: Vec<(u64, u64)> = of.into_iter().collect();
@@ -957,6 +974,10 @@ pub fn audit_outside() -> String {
                     windows += 1;
                     continue;
                 }
+                (_, 0) if is_queued(&queued, pool as u32 + 1, k * LEAF + i as u64) => {
+                    coming += 1;
+                    continue;
+                }
                 (_, 0) => {
                     missing += 1;
                     "missing"
@@ -976,7 +997,7 @@ pub fn audit_outside() -> String {
         }
     }
     let none = super::dmempool::outside_blocks().into_iter().filter(|b| blocks.binary_search_by_key(b, |x| x.0).is_err()).count();
-    format!("outside the span {} leaves: {right} entries right, {windows} through an import window, {missing} missing, {other} elsewhere, {left} left over; {lost} leaves the directory does not name, {none} blocks with direct memory without a leaf; first: {}", blocks.len(), first.join(", "))
+    format!("outside the span {} leaves: {right} entries right, {windows} through an import window, {coming} with their update still queued, {missing} missing, {other} elsewhere, {left} left over; {lost} leaves the directory does not name, {none} blocks with direct memory without a leaf; first: {}", blocks.len(), first.join(", "))
 }
 
 /// Status line ("" before the table is made).
