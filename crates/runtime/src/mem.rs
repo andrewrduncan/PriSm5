@@ -4011,6 +4011,9 @@ impl MemState {
         if phys_carry() {
             drop_parked(start, end);
         }
+        if crate::sections::on() || (mixed() && crate::sections::ready()) {
+            crate::sections::dmem_released(start, len);
+        }
     }
 
     pub fn dmem_used(&self) -> u64 {

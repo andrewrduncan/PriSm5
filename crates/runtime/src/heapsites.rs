@@ -5,6 +5,10 @@
 //! inside the allocator) under a spin lock; allocations made before `main`
 //! read the variable go untracked, and frees of untracked blocks are
 //! ignored.
+//!
+//! Linux: smaller blocks too, one in `SAMPLE` addresses, each counted `SAMPLE` times over
+//! (`tracked_at`), so a site's live bytes are whole; the sites are logged as offsets in the
+//! binary (`addr2line -e prism5 -fi`), beside what the C heap holds and what it keeps free.
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -67,6 +71,78 @@ pub fn tracked(size: usize) -> bool {
     m != 0 && size >= m
 }
 
+/// Linux: blocks under the least tracked size are sampled, one in this many addresses.
+#[cfg(target_os = "linux")]
+const SAMPLE: u64 = 64;
+
+/// How many blocks a tracked one of `size` bytes stands for.
+fn weight(size: usize) -> u64 {
+    #[cfg(target_os = "linux")]
+    if size < MIN.load(Ordering::Relaxed) {
+        return SAMPLE;
+    }
+    let _ = size;
+    1
+}
+
+/// Whether the block of `size` bytes at `p` is tracked: by its size, or by its address (the
+/// same answer when it is freed).
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn tracked_at(p: *mut u8, size: usize) -> bool {
+    let m = MIN.load(Ordering::Relaxed);
+    m != 0 && (size >= m || ((p as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % SAMPLE == 0)
+}
+
+/// The C heap (glibc; the graphics driver's too): what its arenas and mappings hold, what is in
+/// use, what they keep free.
+#[cfg(target_os = "linux")]
+fn c_heap() -> String {
+    let m = unsafe { libc::mallinfo2() };
+    let t = TRIMS.each_ref().map(|a| a.load(Ordering::Relaxed));
+    format!("\n    glibc: arenas {} MiB, in use {} MiB, kept free {} MiB (top {} MiB), mapped alone {} MiB; trims {} (free {} MiB before them in all, longest {} us)", m.arena >> 20, m.uordblks >> 20, m.fordblks >> 20, m.keepcost >> 20, m.hblkhd >> 20, t[0], t[1] >> 20, t[2])
+}
+
+/// `trim_c_heap`: [trims, bytes kept free before them, longest us].
+#[cfg(target_os = "linux")]
+static TRIMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Every 30 s, while glibc keeps `TRIM_OVER` or more free in its arenas: their free pages go back
+/// to the system (`malloc_trim`). glibc returns them only from the top of the main arena by
+/// itself, so what the many threads' arenas freed stayed resident: Demon's Souls' RssAnon rose
+/// 1.0 -> 1.9 GB in 11 minutes, 0.25 GB of it live, the rest kept free (leak1, 2026-12-19).
+/// `DS_HEAP_TRIM=0`: off.
+#[cfg(target_os = "linux")]
+pub fn start_trim() {
+    const TRIM_OVER: usize = 96 << 20;
+    if std::env::var("DS_HEAP_TRIM").ok().as_deref() == Some("0") {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("heap-trim".into()).spawn(|| {
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let free = unsafe { libc::mallinfo2() }.fordblks;
+            if free < TRIM_OVER {
+                continue;
+            }
+            let anon = || std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("RssAnon:")?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok())).unwrap_or(0) >> 10;
+            let before = anon();
+            let t = std::time::Instant::now();
+            unsafe { libc::malloc_trim(0) };
+            let us = t.elapsed().as_micros() as u64;
+            let gone = before.saturating_sub(anon());
+            let n = TRIMS[0].fetch_add(1, Ordering::Relaxed);
+            TRIMS[1].fetch_add(free as u64, Ordering::Relaxed);
+            TRIMS[2].fetch_max(us, Ordering::Relaxed);
+            if n < 3 || n % 20 == 0 {
+                let after = unsafe { libc::mallinfo2() };
+                crate::info!("heap: trim {}: {} MiB kept free in glibc's arenas, RssAnon {before} MiB less {gone} in {us} us (arenas {} MiB, in use {} MiB)", n + 1, free >> 20, after.arena >> 20, after.uordblks >> 20);
+            }
+        }
+    });
+}
+
 /// A tracked block was allocated at `p` (frames taken here).
 #[cold]
 pub fn note_alloc(p: *mut u8, size: usize) {
@@ -115,9 +191,10 @@ pub fn note_alloc(p: *mut u8, size: usize) {
         if e.0 == EMPTY || e.0 == GONE {
             *e = (p as usize, size, s as u32 + 1);
             let st = &mut t.sites[s];
-            st.live += size as u64;
-            st.count += 1;
-            st.allocs += 1;
+            let w = weight(size);
+            st.live += size as u64 * w;
+            st.count += w;
+            st.allocs += w;
             unlock();
             return;
         }
@@ -140,8 +217,9 @@ pub fn note_free(p: *mut u8) {
         }
         if e.0 == p as usize {
             let st = &mut t.sites[e.2 as usize - 1];
-            st.live = st.live.saturating_sub(e.1 as u64);
-            st.count = st.count.saturating_sub(1);
+            let w = weight(e.1);
+            st.live = st.live.saturating_sub(e.1 as u64 * w);
+            st.count = st.count.saturating_sub(w);
             t.ptrs[k] = (GONE, 0, 0);
             unlock();
             return;
@@ -152,12 +230,15 @@ pub fn note_free(p: *mut u8) {
     MISSED[1].fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(not(target_os = "linux"))]
 unsafe extern "C" {
     fn mi_stats_print_out(out: Option<unsafe extern "C" fn(*const std::ffi::c_char, *mut std::ffi::c_void)>, arg: *mut std::ffi::c_void);
 }
 
+#[cfg(not(target_os = "linux"))]
 static MI_TEXT: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
 
+#[cfg(not(target_os = "linux"))]
 unsafe extern "C" fn mi_out(msg: *const std::ffi::c_char, _arg: *mut std::ffi::c_void) {
     if msg.is_null() {
         return;
@@ -166,8 +247,16 @@ unsafe extern "C" fn mi_out(msg: *const std::ffi::c_char, _arg: *mut std::ffi::c
     MI_TEXT.lock().push_str(&t);
 }
 
+/// Where this program is loaded (its symbols' offsets count from there).
+#[cfg(target_os = "linux")]
+fn image_base() -> u64 {
+    let mut i: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { libc::dladdr(report as *const () as _, &mut i) } != 0 { i.dli_fbase as u64 } else { 0 }
+}
+
 /// mimalloc's own statistics (its OS-level lines: what it reserved,
 /// committed, reset and purged).
+#[cfg(not(target_os = "linux"))]
 fn mi_lines() -> String {
     MI_TEXT.lock().clear();
     unsafe { mi_stats_print_out(Some(mi_out), std::ptr::null_mut()) };
@@ -180,7 +269,7 @@ fn mi_lines() -> String {
 
 /// Logs the largest sites by live bytes.
 pub fn report() {
-    const TOP: usize = 16;
+    const TOP: usize = if cfg!(target_os = "linux") { 60 } else { 16 };
     let mut top = [NO_SITE; TOP];
     let (mut live, mut count, nsites);
     {
@@ -212,11 +301,21 @@ pub fn report() {
         MISSED[1].load(Ordering::Relaxed)
     );
     for s in top.iter().filter(|s| s.hash != 0 && s.live > 0) {
+        #[cfg(target_os = "linux")]
+        {
+            let at: Vec<String> = s.frames[..s.n as usize].iter().map(|&f| format!("{:x}", (f as u64).wrapping_sub(image_base()))).collect();
+            out.push_str(&format!("\n    site {:016x} {:.1} MiB {} blocks {} allocated @ {}", s.hash, s.live as f64 / (1u64 << 20) as f64, s.count, s.allocs, at.join(" ")));
+            continue;
+        }
         // (The frames past the allocator's own.)
+        #[cfg(not(target_os = "linux"))]
+        {
         let names: Vec<String> = s.frames[..s.n as usize].iter().map(|&f| crate::exception::host_symbol(f as u64)).filter(|n| !(n.contains("alloc::") || n.contains("GuardedAlloc") || n.contains("heap::") || n.contains("mi_") || n.contains("__rust"))).take(7).collect();
         out.push_str(&format!("\n    {:.1} MiB in {} blocks ({} allocated): {}", s.live as f64 / (1u64 << 20) as f64, s.count, s.allocs, names.join(" < ")));
+        }
     }
-    // (Linux's heap is the C library's: no mimalloc there.)
+    #[cfg(target_os = "linux")]
+    out.push_str(&c_heap());
     #[cfg(windows)]
     out.push_str(&mi_lines());
     crate::info!("{out}");
@@ -229,7 +328,7 @@ pub fn start() {
     crate::info!("heap sites: tracking live host allocations of at least {min} bytes (DS_HEAP_SITES)");
     let _ = std::thread::Builder::new().name("heap-sites".into()).spawn(|| {
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_secs(if cfg!(target_os = "linux") { 30 } else { 20 }));
             report();
         }
     });

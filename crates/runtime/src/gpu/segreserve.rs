@@ -1,7 +1,7 @@
 //! System memory for the batch slots and the upload staging, taken while the process starts
 //! (`tune seg_reserve`).
 //!
-//! A slot's snapshot segment and its ring (4 MiB each) were allocated when the slot first needed
+//! A slot's snapshot segment and its ring (4 MiB each then) were allocated when the slot first needed
 //! them, and staging buffers when the pool had none: in the middle of play, with system memory
 //! full and fragmented, one such call took the driver 0.1-2.7 s, and other allocations, imports
 //! and submissions did not get through until it returned (GTA 6's diner cutscene, v156d
@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const SNAPS: usize = 0;
 pub(super) const RINGS: usize = 1;
-/// Bytes of both kinds' buffers.
-pub(super) const SEG: u64 = 4 << 20;
+/// Bytes of a buffer, by kind.
+pub(super) const SEGS: [u64; 2] = [super::exec::SNAP_SEG, super::exec::RING_SEG];
 /// What the host heap must have free (its budget less its use) for a buffer to be set aside.
 const KEEP_FREE: u64 = 3 << 30;
 
@@ -31,9 +31,9 @@ static FILL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn make(kind: usize) -> Result<Seg, String> {
     let (b, m, p) = if kind == SNAPS {
-        hal::upload_buffer(SEG, hal::BufUsage::STORAGE | hal::BufUsage::INDEX)?
+        hal::upload_buffer(SEGS[kind], hal::BufUsage::STORAGE | hal::BufUsage::INDEX)?
     } else {
-        hal::host_buffer(SEG, hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT)?
+        hal::host_buffer(SEGS[kind], hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT)?
     };
     MADE[kind].fetch_add(1, Ordering::Relaxed);
     Ok((b, m, p as usize))
@@ -90,22 +90,22 @@ fn fill(want: u64) {
     crate::info!("gpu: system memory set aside for batch slots in {ms} ms{}: {} snapshot segments, {} rings, {} staging buffers (`tune seg_reserve` {want})", if full { "" } else { ", ended early" }, FREE[SNAPS].lock().len(), FREE[RINGS].lock().len(), FILL[2].load(Ordering::Relaxed));
 }
 
-/// A buffer of `kind` (`SEG` bytes, mapped), kept by its slot for good: one set aside, or made now.
-pub(super) fn take(kind: usize) -> Result<(hal::Buffer, *mut u8), String> {
+/// A buffer of `kind` (`SEGS` bytes, mapped), its slot's from here on: one set aside, or made now.
+pub(super) fn take(kind: usize) -> Result<(hal::Buffer, hal::Memory, *mut u8), String> {
     start();
     let got = FREE[kind].lock().pop();
     let u = &USES[kind];
-    if let Some((b, _m, p)) = got {
+    if let Some((b, m, p)) = got {
         u[0].fetch_add(1, Ordering::Relaxed);
-        return Ok((b, p as *mut u8));
+        return Ok((b, m, p as *mut u8));
     }
     let t = std::time::Instant::now();
-    let (b, _m, p) = make(kind)?;
+    let (b, m, p) = make(kind)?;
     let ns = t.elapsed().as_nanos() as u64;
     u[1].fetch_add(1, Ordering::Relaxed);
     u[2].fetch_add(ns, Ordering::Relaxed);
     u[3].fetch_max(ns, Ordering::Relaxed);
-    Ok((b, p as *mut u8))
+    Ok((b, m, p as *mut u8))
 }
 
 /// Status part (always: with the switch off it tells what the calls cost).

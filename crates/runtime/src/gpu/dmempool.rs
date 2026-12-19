@@ -1,7 +1,8 @@
 //! Direct memory imported once (`DS_IMPORT_ONCE=1`, Linux, section-backed memory).
 //!
 //! All of the title's direct memory is one memory file whose offset is the physical address
-//! (`sections`), and nothing ever punches pages out of it. So each chunk of the file is
+//! (`sections`), and no page a GPU import holds is ever punched out of it (`sections::give_back`
+//! keeps what the dma-bufs pin; a host-pointer import turns it off). So each chunk of the file is
 //! imported for the GPU once, through a view of the port's own that is never unmapped or
 //! protected, and the guest page table is pointed at the chunk holding a page's physical
 //! address: a remap changes table entries and makes no driver call.

@@ -515,7 +515,7 @@ pub mod tune {
         get(GROUP_PICKS)
     }
 
-    /// How many batch slots' system memory (a snapshot segment and a ring, 8 MiB a slot) is set
+    /// How many batch slots' system memory (a snapshot segment and a ring, 2.5 MiB a slot) is set
     /// aside once, with 144 MiB of upload staging, when the first slot is made (`segreserve`). To
     /// be set before the start (`DS_SEG_RESERVE`): set later, it is filled then, with the stalls
     /// it is to avoid. GTA 6 uses ~280. 0: each is allocated at its first use.

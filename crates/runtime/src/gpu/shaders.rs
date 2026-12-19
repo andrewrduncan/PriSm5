@@ -1262,6 +1262,17 @@ struct RecordPicks {
     picks: Vec<u32>,
 }
 
+impl RecordPicks {
+    fn bytes(&self) -> usize {
+        64 + self.key.capacity() * 8 + self.reads.capacity() * 16 + self.words.capacity() * 4 + self.picks.capacity() * 4
+    }
+}
+
+/// Bytes a cache of `RecordPicks` keeps at most (a thread's, or one shard of the shared one in
+/// four of it) before it starts again: kept by count only, Demon's Souls' grew by ~8 MiB a minute
+/// for good (their words: tables of thousands of records; leak1 2026-12-19).
+const PICKS_BYTES: usize = 16 << 20;
+
 /// Neighbouring ranges of a list of reads: the span they lie in and where they end in the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadRun {
@@ -1337,7 +1348,9 @@ mod read_run_tests {
 
 thread_local! {
     static RECORD_PICKS: std::cell::RefCell<HashMap<u64, Arc<RecordPicks>, std::hash::BuildHasherDefault<super::fx::FxHasher>>> = std::cell::RefCell::new(HashMap::default());
+    static RECORD_PICKS_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+static SHARED_PICKS_BYTES: [std::sync::atomic::AtomicUsize; 16] = [const { std::sync::atomic::AtomicUsize::new(0) }; 16];
 
 /// `RecordPicks` of every recording thread (`tune shared_picks`), in shards by hash: the parallel
 /// workers take a frame's draws in other shares each frame, so a thread's own answers mostly
@@ -1355,22 +1368,34 @@ fn picks_get(hash: u64) -> Option<Arc<RecordPicks>> {
 /// Keeps an answer for `hash` (`record_picks`).
 fn picks_put(hash: u64, m: RecordPicks) {
     // (Wolverine's frames ask for ~2500 tables.)
+    let n = m.bytes();
     let m = Arc::new(m);
     if super::tune::shared_picks() {
-        let mut g = SHARED_PICKS[(hash >> 60) as usize].lock();
+        let shard = (hash >> 60) as usize;
+        let mut g = SHARED_PICKS[shard].lock();
         let c = g.get_or_insert_with(HashMap::default);
-        if c.len() >= 16384 / 4 {
+        let b = &SHARED_PICKS_BYTES[shard];
+        if c.len() >= 16384 / 4 || b.load(std::sync::atomic::Ordering::Relaxed) + n > PICKS_BYTES / 4 {
             c.clear();
+            b.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        c.insert(hash, m);
+        if let Some(old) = c.insert(hash, m) {
+            b.fetch_sub(old.bytes().min(b.load(std::sync::atomic::Ordering::Relaxed)), std::sync::atomic::Ordering::Relaxed);
+        }
+        b.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     RECORD_PICKS.with(|c| {
         let mut c = c.borrow_mut();
-        if c.len() >= 16384 {
+        let mut b = RECORD_PICKS_BYTES.get();
+        if c.len() >= 16384 || b + n > PICKS_BYTES {
             c.clear();
+            b = 0;
         }
-        c.insert(hash, m);
+        if let Some(old) = c.insert(hash, m) {
+            b = b.saturating_sub(old.bytes());
+        }
+        RECORD_PICKS_BYTES.set(b + n);
     });
 }
 
@@ -6064,7 +6089,7 @@ pub(crate) fn release_unused(t: Arc<Translated>) {
         Some(true) => let_go(&key),
         Some(false) => {
             let mut g = RELEASE_WAITING.lock();
-            g.push_back(key);
+            g.push_back((key, 0));
             RELEASED[1].store(g.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -6081,18 +6106,21 @@ pub(crate) fn keep_live(t: &Translated) {
 }
 
 /// Translations `release_unused` was asked to let go before their file was written.
-static RELEASE_WAITING: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+/// (With the looks taken at each: one whose file never comes, a failed write, leaves after
+/// `RELEASE_LOOKS` and stays in memory, MB-17.)
+static RELEASE_WAITING: Mutex<std::collections::VecDeque<((u64, u64), u8)>> = Mutex::new(std::collections::VecDeque::new());
+const RELEASE_LOOKS: u8 = 16;
 
 /// After the translation store wrote a file (`trcache::writer`): the first few that wait are let go
 /// if theirs is there, else put at the back (files are written about in the order asked for; one
 /// that never could be costs a look now and then).
 pub(super) fn release_written() {
     for _ in 0..4 {
-        let Some(key) = RELEASE_WAITING.lock().pop_front() else { break };
+        let Some((key, looks)) = RELEASE_WAITING.lock().pop_front() else { break };
         if super::trcache::written(key.0, key.1) == Some(true) {
             let_go(&key);
-        } else {
-            RELEASE_WAITING.lock().push_back(key);
+        } else if looks < RELEASE_LOOKS {
+            RELEASE_WAITING.lock().push_back((key, looks + 1));
         }
     }
     RELEASED[1].store(RELEASE_WAITING.lock().len() as u64, std::sync::atomic::Ordering::Relaxed);
