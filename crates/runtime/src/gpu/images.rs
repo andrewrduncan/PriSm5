@@ -5248,6 +5248,11 @@ fn mark_filled(meta: u64) {
     filled_slot(meta).store(meta, std::sync::atomic::Ordering::Release);
 }
 
+/// Whether T# `t`'s metadata was filled and no reader has taken that yet (`take_filled`).
+pub(super) fn is_filled(t: &Tsharp) -> bool {
+    t.metadata().is_some_and(|m| filled_slot(m).load(std::sync::atomic::Ordering::Acquire) == m)
+}
+
 /// Whether T# `t`'s metadata was filled since the last call for it that said so.
 pub(super) fn take_filled(t: &Tsharp) -> bool {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
@@ -5262,8 +5267,11 @@ fn a_fill_is_taken_once_by_its_own_image() {
     let m = t.metadata().expect("a compressed target");
     mark_filled(m + 0x1000);
     assert!(!take_filled(&t), "another block's fill");
+    assert!(!is_filled(&t));
     mark_filled(m);
+    assert!(is_filled(&t) && is_filled(&t), "a parallel recorder's look leaves it to the command processor");
     assert!(take_filled(&t) && !take_filled(&t));
+    assert!(!is_filled(&t));
 }
 
 /// Whether every byte of metadata word `w` is the DCC code of a colour that needs no registers
@@ -8910,6 +8918,35 @@ impl Images {
         Some(true)
     }
 
+    /// The word metadata block `meta` was last filled with, and whether a later write's range covers
+    /// it. The fill: noted under no image, or under another that had this metadata before (it keeps
+    /// its clear: either may be the one the title means).
+    fn clear_known(&self, meta: u64, now: u64) -> Option<(u32, bool)> {
+        match self.loose_fills.get(&meta).filter(|f| f.recent(now)) {
+            Some(f) => Some((f.word, f.doubted)),
+            None => self.pending_clears.values().find(|v| v.0 == meta && v.3 == 0).and_then(|v| v.1.map(|w| (w, false)).or(v.2.map(|w| (w, true)))),
+        }
+    }
+
+    /// For a parallel recorder, which cannot take a clear (`claim_cleared`: it would be recorded
+    /// before the work ahead of the recorder's): whether T# `t`, whose metadata was filled
+    /// (`is_filled`), has one to be taken, so that the command is left to the command processor.
+    ///
+    /// GTA VI's cutscene, 2026-12-19: a worker was first at a draw storing into four screen-sized
+    /// images just cleared by their metadata. They were made from what guest memory held there, and
+    /// tiles of garbage stayed over the picture from then on. Where the command processor came
+    /// first, in the runs before and after, it took the clears.
+    pub(super) fn clear_waits(&self, t: &Tsharp) -> bool {
+        let Some(meta) = t.metadata() else { return false };
+        if !self.reads_guest(t) {
+            // (The GPU's already: its fills are noted as its clears. Not asked for again.)
+            take_filled(t);
+            return false;
+        }
+        let known = self.clear_known(meta, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        known.is_some_and(|(w, _)| plain_clear_code(w)) && Self::key_of(t).is_some_and(|k| clearable(&k, t))
+    }
+
     /// An image about to be read whose metadata was last filled with the code of a plain colour,
     /// and which nothing was drawn into since: a fast clear of a target no draw then reached (a
     /// translucency layer with nothing in view). It is made the GPU's with that clear pending, as
@@ -8918,21 +8955,15 @@ impl Images {
     pub(super) fn claim_cleared(&mut self, t: &Tsharp) -> bool {
         let Some(meta) = t.metadata() else { return false };
         let Some(key) = Self::key_of(t).filter(|k| clearable(k, t)) else { return false };
-        if self.lookup(&key, false).is_some_and(|(k, _)| self.map.get(&k).is_some_and(|i| i.gpu_written)) {
+        if !self.reads_guest(t) {
             return false;
         }
         let count = |k: usize| {
             CLEARED_READS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             k == 0
         };
-        // The fill: noted under no image, or under another that had this metadata before (it
-        // keeps its clear: either may be the one the title means).
         let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        let found = match self.loose_fills.get(&meta).filter(|f| f.recent(now)) {
-            Some(f) => Some((f.word, f.doubted)),
-            None => self.pending_clears.values().find(|v| v.0 == meta && v.3 == 0).and_then(|v| v.1.map(|w| (w, false)).or(v.2.map(|w| (w, true)))),
-        };
-        let Some((word, doubted)) = found else { return count(1) };
+        let Some((word, doubted)) = self.clear_known(meta, now) else { return count(1) };
         if !plain_clear_code(word) {
             return count(2);
         }

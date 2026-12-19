@@ -21622,9 +21622,16 @@ impl Exec {
         }
         // An image cleared by its metadata and never drawn into is read as that clear also when
         // nothing writes its memory any more: else the old bytes there were uploaded for it.
-        if super::tune::cleared_reads() >= 3 && !self.held && !self.deferred {
+        // (A parallel recorder leaves the command to the command processor: `clear_waits`.)
+        if super::tune::cleared_reads() >= 3 {
+            let parallel = self.held || self.deferred;
             for (_, t) in textures {
-                if super::images::take_filled(t) {
+                if parallel {
+                    if super::images::is_filled(t) && super::images::with(|im| im.clear_waits(t)) {
+                        self.stop("image cleared by its metadata alone");
+                        return false;
+                    }
+                } else if super::images::take_filled(t) {
                     super::images::with(|im| im.reads_guest(t) && im.claim_cleared(t));
                 }
             }
