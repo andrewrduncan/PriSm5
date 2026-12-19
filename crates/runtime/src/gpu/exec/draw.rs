@@ -3304,7 +3304,8 @@ impl Exec {
             2 => (hal::Topology::LineList, 1, false),
             3 => (hal::Topology::LineStrip, 1, false),
             4 => (hal::Topology::TriangleList, 2, false),
-            5 => (hal::Topology::TriangleFan, 2, false),
+            // DI_PT_POLYGON (0x15): a convex polygon, filled as the fan of its first vertex.
+            5 | 0x15 => (hal::Topology::TriangleFan, 2, false),
             6 => (hal::Topology::TriangleStrip, 2, false),
             // Agc rect list (7, see PROVENANCE) and the hardware RECTLIST.
             7 | 0x11 => (hal::Topology::TriangleList, 2, true),
