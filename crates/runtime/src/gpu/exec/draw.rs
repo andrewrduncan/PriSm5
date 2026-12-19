@@ -866,10 +866,56 @@ fn vs_dump_take(addr: u64) -> bool {
     true
 }
 
-/// Whether `skipvs`, `vslist` or `vsdump` is on: the repeat and GPU-append fast paths are then left
+/// `psdump <hex ps> [n]` (control, diagnosis): the pixel program whose next n draws write what
+/// the CPU holds of their buffers and pointers to the run directory (the address, draws left).
+static PS_DUMP: parking_lot::Mutex<(u64, u32)> = parking_lot::Mutex::new((0, 0));
+static PS_DUMP_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_ps_dump(addr: u64, n: u32) {
+    *PS_DUMP.lock() = (addr, n);
+    PS_DUMP_ANY.store(n > 0, Ordering::Relaxed);
+}
+
+/// One draw of the asked dump: `psdump-<flip>-<draws left>-res<N>-<base>.bin` per resource (a
+/// buffer's stride times its records up to 4 MiB; a pointer's first 4 KiB, or less where the
+/// mapping ends). Guest memory as the draw is recorded: what the GPU wrote is there only as far
+/// as it was written back.
+fn ps_dump(p: &Prepared) {
+    let left = {
+        let mut g = PS_DUMP.lock();
+        if g.0 != p.addr || g.1 == 0 {
+            return;
+        }
+        g.1 -= 1;
+        PS_DUMP_ANY.store(g.1 > 0, Ordering::Relaxed);
+        g.1
+    };
+    let Some(dir) = crate::run_dir() else { return };
+    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    let mut names = Vec::new();
+    for (i, r) in p.resources.iter().enumerate() {
+        let (base, len, what) = match r {
+            Resolved::Buffer(v) => (v.base, (v.stride.max(1) as u64 * v.num_records as u64).min(4 << 20), format!("stride {}, {} records", v.stride, v.num_records)),
+            Resolved::Global(a, _) => (*a, (4..=12).rev().map(|k| 1u64 << k).find(|&n| crate::gpu::cp::guest_readable(*a, n)).unwrap_or(0), "global".to_string()),
+            _ => continue,
+        };
+        if len == 0 || !crate::gpu::cp::guest_readable(base, len) {
+            names.push(format!("res{i} {base:#x} not readable ({what})"));
+            continue;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) };
+        let name = format!("psdump-{flip}-{left:03}-res{i}-{base:x}.bin");
+        if std::fs::write(dir.join(&name), bytes).is_ok() {
+            names.push(format!("{name} ({what})"));
+        }
+    }
+    crate::info!("psdump: ps {:#x}, flip {flip}, {left} draws left: {}", p.addr, names.join(", "));
+}
+
+/// Whether `skipvs`, `vslist`, `vsdump` or `psdump` is on: the repeat and GPU-append fast paths are then left
 /// out, so every draw reaches `draw_inner`'s check (`skipvs` missed most draws without it).
 fn diag_full_path() -> bool {
-    SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed)
+    SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed)
 }
 
 pub fn toggle_skip_vs(addr: u64) -> bool {
@@ -4086,6 +4132,9 @@ impl Exec {
                 TRACE_DRAW.with(|c| c.set(true));
                 trace_ps_binding(p, &b, notes[k], a);
                 TRACE_DRAW.with(|c| c.set(false));
+            }
+            if k == 1 && PS_DUMP_ANY.load(Ordering::Relaxed) {
+                ps_dump(p);
             }
             // (`DS_DECAL_CHECK=<hex image base>`: the read-only buffers of draws whose pixel stage
             // stores to that image, as the CPU holds them now and where they are bound, for
