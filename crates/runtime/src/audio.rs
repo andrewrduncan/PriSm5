@@ -249,6 +249,10 @@ pub fn push_stream(id: usize, grain: Vec<f32>, depth: usize) {
     push_stream_ch(id, grain, 2, depth)
 }
 
+/// The output device took nothing for half a second (`push_stream_ch`); grains let go unheard.
+static DEVICE_STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNHEARD_GRAINS: AtomicU64 = AtomicU64::new(0);
+
 /// Queues one grain of `channels` interleaved channels on stream `id` (as `push_stream`).
 pub fn push_stream_ch(id: usize, grain: Vec<f32>, channels: usize, depth: usize) {
     // (The title mixes in its job system: any of its 13 job workers pushes
@@ -258,8 +262,23 @@ pub fn push_stream_ch(id: usize, grain: Vec<f32>, channels: usize, depth: usize)
     let mut s = m.streams.lock();
     ensure(&mut s, id);
     let _w = if s[id].grains.len() >= depth.max(1) { Some(crate::thread::waiting("audio output queue", id as u64, None)) } else { None };
+    // (A device that stops taking sound must not stop the title: its mixing thread sat here for
+    // good when the display changed mode under a run and the sink went with it, and the whole
+    // game waited for that thread (GTA VI, 2026-12-19, logs/hang-wv1). After half a second
+    // without room the oldest grain is let go unheard, and from then on one a grain's own time,
+    // so the title keeps its pace; the device taking sound again ends it.)
+    let own = std::time::Duration::from_micros((grain.len() / channels.max(1)) as u64 * 1_000_000 / RATE as u64).max(std::time::Duration::from_millis(1));
     while s[id].grains.len() >= depth.max(1) {
-        m.cv.wait(&mut s);
+        let patience = if DEVICE_STALLED.load(Ordering::Relaxed) { own } else { std::time::Duration::from_millis(500) };
+        if !m.cv.wait_for(&mut s, patience).timed_out() {
+            DEVICE_STALLED.store(false, Ordering::Relaxed);
+        } else if s[id].grains.len() >= depth.max(1) {
+            if !DEVICE_STALLED.swap(true, Ordering::Relaxed) {
+                crate::warn!("audio: the output device took no sound for {} ms: stream {id}'s grains are let go unheard until it does", patience.as_millis());
+            }
+            s[id].grains.pop_front();
+            UNHEARD_GRAINS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     s[id].pushed += (grain.len() / channels.max(1)) as u64;
     let peak = grain.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -274,9 +293,10 @@ pub fn status() -> String {
     let Some(m) = MIXER.get() else { return String::new() };
     let Some(s) = m.streams.try_lock() else { return String::new() };
     let mut out = format!(
-        "    audio: {:.1} s played, {:.2} s underrun\n",
+        "    audio: {:.1} s played, {:.2} s underrun; {} grain(s) let go unheard while the device took none\n",
         PLAYED_FRAMES.load(Ordering::Relaxed) as f64 / RATE as f64,
-        UNDERRUN_FRAMES.load(Ordering::Relaxed) as f64 / RATE as f64
+        UNDERRUN_FRAMES.load(Ordering::Relaxed) as f64 / RATE as f64,
+        UNHEARD_GRAINS.load(Ordering::Relaxed)
     );
     for (i, st) in s.iter().enumerate() {
         out.push_str(&format!(
@@ -517,10 +537,15 @@ pub use host::{initialize, smoke_test};
 mod movie_tests {
     // The actual v1 queue and mixer, with no output device or sleeps. A 1024-frame device
     // consumption causes up to three 480-frame mixes before Bink's producer runs again.
+    /// The tests share the mixer (every stream is mixed into every output): one at a time.
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn movie_grains_survive_device_refill_bursts() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         // Initialize only the queue: a real/null output thread would race our synthetic clock.
-        assert!(super::MIXER.set(super::Mixer { streams: parking_lot::Mutex::new(Vec::new()), cv: parking_lot::Condvar::new() }).is_ok());
+        // (Whichever test of this module comes first sets it.)
+        let _ = super::MIXER.set(super::Mixer { streams: parking_lot::Mutex::new(Vec::new()), cv: parking_lot::Condvar::new() });
         let id = super::new_stream();
         let depth = super::legacy_queue_depth(256);
         let mut out = [0.0; 960];
@@ -537,5 +562,25 @@ mod movie_tests {
         assert_eq!(streams[id].dry_frames, 0);
         eprintln!("movie queue: 100 device refill bursts, 144000 frames, depth={depth}, gaps={} frames", streams[id].dry_frames);
         streams[id] = super::Stream::default();
+    }
+    /// A device that takes nothing does not hold a producer for good: after half a second the
+    /// oldest grain goes unheard, then one a grain's time.
+    #[test]
+    fn a_stalled_device_does_not_stop_the_producer() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = super::MIXER.set(super::Mixer { streams: parking_lot::Mutex::new(Vec::new()), cv: parking_lot::Condvar::new() });
+        let id = 9usize;
+        let before = super::UNHEARD_GRAINS.load(std::sync::atomic::Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        for _ in 0..6 {
+            super::push_stream(id, vec![0.5; 512], 2);
+        }
+        // Two fit; the third waits the half second, the rest a grain's time (5.3 ms) each.
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+        assert!(t.elapsed() >= std::time::Duration::from_millis(450), "{:?}", t.elapsed());
+        assert_eq!(super::UNHEARD_GRAINS.load(std::sync::atomic::Ordering::Relaxed) - before, 4);
+        assert_eq!(super::queued_grains(id), 2);
+        super::DEVICE_STALLED.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::mixer().streams.lock()[id] = super::Stream::default();
     }
 }
