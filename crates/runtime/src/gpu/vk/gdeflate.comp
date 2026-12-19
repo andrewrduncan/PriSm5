@@ -61,7 +61,7 @@ void put(uint pos, uint value) {
     atomicOr(output_words[base + 1 + pos / 4], value << ((pos % 4) * 8));
 }
 uint get_byte(uint pos) {
-    return (output_words[base + 1 + pos / 4] >> ((pos % 4) * 8)) & 255;
+    return (atomicOr(output_words[base + 1 + pos / 4], 0) >> ((pos % 4) * 8)) & 255;
 }
 void main() {
     uint tile = gl_WorkGroupID.x;
