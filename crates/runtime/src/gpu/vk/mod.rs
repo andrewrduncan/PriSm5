@@ -1886,7 +1886,10 @@ impl Ctx {
         if !self.past_budget(ty, size) {
             return None;
         }
-        if fits_in_floor(size) {
+        // (And within what both heaps keep free together, `combined`: past it the kernel has nowhere
+        // to move video memory to, and a submission is refused.)
+        let [free, margin] = [4, 5].map(|k| COMBINED[k].load(Relaxed));
+        if fits_in_floor(size) && free >= margin + size {
             MIRROR_IN_FLOOR.fetch_add(1, Relaxed);
             return None;
         }
