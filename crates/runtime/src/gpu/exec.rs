@@ -8662,13 +8662,18 @@ pub(super) static INDEX_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// average; index buffers up to `snap_index`).
 ///
 /// 512 KiB since 2026-12-19 (4 MiB before, 456 MiB of system memory over all slots): no batch of
-/// Demon's Souls used over 128 KiB. A slot whose segment fills gets one of `SNAP_SEG_BIG` (the old
-/// size) at its next batch (`SNAPS_GROWN`): what did not fit is bound where it is (`SNAPS_FULL`), for
-/// constants the driver cannot import read as zeros (MB-12), so a title that needs more keeps it.
+/// Demon's Souls used over 128 KiB. A batch that fills its segment takes a further one of the same
+/// size (`SNAPS_MORE`), given back for any slot's use once the batch is complete. Until later that
+/// day the slot grew to 4 MiB instead, for good: GTA VI's 307 slots held 1,200 MiB though 1 batch in
+/// 30 needed over 512 KiB, and each was allocated in the middle of play: 4 MiB in one piece is what
+/// a fragmented system has to compact its memory for, and the GPU's work stood still meanwhile (11
+/// of them 0.15-1.8 s in a 15 minute drive).
 pub(super) const SNAP_SEG: u64 = 512 << 10;
-const SNAP_SEG_BIG: u64 = 4 << 20;
-/// Slots whose snapshot segment grew to `SNAP_SEG_BIG`.
-static SNAPS_GROWN: AtomicU64 = AtomicU64::new(0);
+/// The largest single snapshot: one over `SNAP_SEG` has a segment of its own size
+/// (`segreserve::take_big`).
+const SNAP_MOST: u64 = 4 << 20;
+/// Further segments taken by batches that filled theirs.
+static SNAPS_MORE: AtomicU64 = AtomicU64::new(0);
 /// The most snapshot space this process keeps in the CPU-visible video heap
 /// (`snap_segment`); the rest is in system memory.
 const BAR_SNAP_CAP: u64 = 32 << 20;
@@ -8692,8 +8697,12 @@ fn snap_segment(name: &str, size: u64) -> Option<SnapSeg> {
         }
     }
     BAR_SNAP_BYTES.fetch_sub(size, Ordering::Relaxed);
-    // (One set aside for it, `segreserve`; a grown one is made here.)
-    let made = if size == SNAP_SEG { super::segreserve::take(super::segreserve::SNAPS) } else { hal::upload_buffer(size, usage) };
+    snap_system(name, size)
+}
+
+/// A segment of `size` bytes in system memory: one set aside or given back (`segreserve`), else made.
+fn snap_system(name: &str, size: u64) -> Option<SnapSeg> {
+    let made = if size == SNAP_SEG { super::segreserve::take(super::segreserve::SNAPS) } else { super::segreserve::take_big(size) };
     match made {
         Ok((b, m, p)) => {
             SLOT_MEM[6].fetch_add(size, Ordering::Relaxed);
@@ -8704,6 +8713,21 @@ fn snap_segment(name: &str, size: u64) -> Option<SnapSeg> {
             None
         }
     }
+}
+
+/// The size of the segment for a snapshot of `n` bytes when the batch's is full; None: too large.
+fn snap_more_size(n: u64) -> Option<u64> {
+    (n <= SNAP_MOST).then(|| n.next_power_of_two().max(SNAP_SEG))
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_snapshot_segment_is_followed_by_a_small_one() {
+    assert_eq!(snap_more_size(4), Some(SNAP_SEG));
+    assert_eq!(snap_more_size(SNAP_SEG), Some(SNAP_SEG));
+    assert_eq!(snap_more_size(SNAP_SEG + 4), Some(2 * SNAP_SEG));
+    assert_eq!(snap_more_size(SNAP_MOST), Some(SNAP_MOST));
+    assert_eq!(snap_more_size(SNAP_MOST + 4), None);
 }
 /// A slot's snapshot segment (`snap_segment`).
 #[derive(Clone, Copy)]
@@ -8717,13 +8741,11 @@ struct SnapSeg {
 }
 
 impl SnapSeg {
-    /// Frees it; the slot's batches that used it are complete.
-    fn free(self) {
-        SLOT_MEM[if self.bar { 3 } else { 6 }].fetch_sub(self.size, Ordering::Relaxed);
-        if self.bar {
-            BAR_SNAP_BYTES.fetch_sub(self.size, Ordering::Relaxed);
-        }
-        hal::free_buffer(self.buf, self.mem);
+    /// Hands a segment of `snap_system` on to the next that asks; the batch that used it is complete.
+    fn give_back(self) {
+        debug_assert!(!self.bar);
+        SLOT_MEM[6].fetch_sub(self.size, Ordering::Relaxed);
+        super::segreserve::give((self.buf, self.mem, self.ptr as usize), self.size);
     }
 }
 
@@ -11486,8 +11508,9 @@ struct Slot {
     /// Read-only buffer snapshots (SNAP_SEG, allocated on first use: video
     /// memory the CPU writes or system memory, `snap_segment`).
     snap: Option<SnapSeg>,
-    /// Its segment filled in a batch: one of `SNAP_SEG_BIG` at the next.
-    snap_grow: bool,
+    /// The segments its batch filled before `snap`, the slot's own first; given back at the next
+    /// batch's first snapshot.
+    snap_full: Vec<SnapSeg>,
     /// Device-local shadow space (working and pristine copies), `shadow_cap`
     /// bytes, made on first use (`Exec::shadow_room`; null before).
     shadow: hal::Buffer,
@@ -11921,7 +11944,7 @@ impl Slot {
                 rings: [Some((ring, ring_ptr)), None],
                 wb_counts: None,
                 snap: None,
-                snap_grow: false,
+                snap_full: Vec::new(),
                 shadow: hal::Buffer::default(),
                 shadow_mem: hal::Memory::default(),
                 shadow_cap: 0,
@@ -14746,7 +14769,9 @@ pub struct Exec {
     /// range.
     snap_used: u64,
     snap_failed: bool,
-    snaps: super::fx::Map<(u64, u64), u64>,
+    snaps: super::fx::Map<(u64, u64), (hal::Buffer, u64)>,
+    /// Bytes of the segments this batch filled (`Slot::snap_full`).
+    snap_before: u64,
     /// Batch-start copies (`pre_copy`): space used in the current slot's
     /// buffer, whether the slot's prologue is being recorded, allocation
     /// failure, and the copies of the batch by guest range.
@@ -16805,6 +16830,7 @@ impl Exec {
                 snap_used: 0,
                 snap_failed: false,
                 snaps: Default::default(),
+                snap_before: 0,
                 pre_used: 0,
                 pre_open: false,
                 pre_failed: false,
@@ -17761,7 +17787,7 @@ impl Exec {
             self.pending_log.clear();
             self.recording = false;
             self.cur = (self.cur + 1) % self.slots.len();
-            note_ring_use(self.ring_used[0], self.snap_used);
+            note_ring_use(self.ring_used[0], std::mem::take(&mut self.snap_before) + self.snap_used);
             self.ring_used = [0; 2];
             self.snap_used = 0;
             self.snaps.clear();
@@ -17929,7 +17955,7 @@ impl Exec {
         let want = if self.name == "gpu-gfx" { super::tune::slots_gfx() } else { super::tune::slots() };
         let n = want.clamp(2, self.slot_limit as u64) as usize;
         self.cur = (self.cur + 1) % n;
-        note_ring_use(self.ring_used[0], self.snap_used);
+        note_ring_use(self.ring_used[0], std::mem::take(&mut self.snap_before) + self.snap_used);
         self.ring_used = [0; 2];
         self.snap_used = 0;
         self.snaps.clear();
@@ -17985,7 +18011,7 @@ impl Exec {
         self.res_mine.clear();
         self.stage_used = 0;
         self.recording = false;
-        note_ring_use(self.ring_used[0], self.snap_used);
+        note_ring_use(self.ring_used[0], std::mem::take(&mut self.snap_before) + self.snap_used);
         self.ring_used = [0; 2];
         self.snap_used = 0;
         self.snaps.clear();
@@ -23120,7 +23146,7 @@ impl Exec {
         }
         let al = base & !15;
         let n = (base - al + size).next_multiple_of(4);
-        if self.slots[self.cur].snap.is_some_and(|s| self.snap_used.next_multiple_of(self.ring_align) + n > s.size) {
+        if n > SNAP_MOST {
             return 7;
         }
         if !super::cp::guest_readable(al, n) {
@@ -23145,27 +23171,17 @@ impl Exec {
         }
         let al = base & !15;
         let bias = base - al;
-        if let (true, Some(&at), Some(s)) = (reuse, self.snaps.get(&(base, size)), self.slots[self.cur].snap) {
+        if let (true, Some(&(buf, at))) = (reuse, self.snaps.get(&(base, size))) {
             SNAPS_REUSED.fetch_add(1, Ordering::Relaxed);
-            return Some((s.buf, at, bias));
+            return Some((buf, at, bias));
         }
-        // (Grown before this batch's first snapshot: none of its commands reads the old one, and
-        // the slot's earlier batches are complete.)
-        if self.slots[self.cur].snap_grow && self.snap_used == 0 && self.snaps.is_empty() {
-            self.slots[self.cur].snap_grow = false;
-            if let Some(old) = self.slots[self.cur].snap.take() {
-                old.free();
-            }
-            match snap_segment(&self.name, SNAP_SEG_BIG) {
-                Some(s) => {
-                    self.slots[self.cur].snap = Some(s);
-                    SNAPS_GROWN.fetch_add(1, Ordering::Relaxed);
-                }
-                None => {
-                    self.snap_failed = true;
-                    return None;
-                }
-            }
+        // (This batch's first snapshot: the slot's earlier batches are complete, the further
+        // segments of the last go back.)
+        if self.snap_used == 0 && self.snap_before == 0 && !self.slots[self.cur].snap_full.is_empty() {
+            let mut full = std::mem::take(&mut self.slots[self.cur].snap_full);
+            let own = full.remove(0);
+            full.extend(self.slots[self.cur].snap.replace(own));
+            full.into_iter().for_each(SnapSeg::give_back);
         }
         if self.slots[self.cur].snap.is_none() {
             match snap_segment(&self.name, SNAP_SEG) {
@@ -23176,19 +23192,26 @@ impl Exec {
                 }
             }
         }
-        let SnapSeg { buf, ptr, size: seg, .. } = self.slots[self.cur].snap?;
         let n = (bias + size).next_multiple_of(4);
-        let off = self.snap_used.next_multiple_of(self.ring_align);
-        if off + n > seg {
-            SNAPS_FULL.fetch_add(1, Ordering::Relaxed);
-            if seg < SNAP_SEG_BIG {
-                self.slots[self.cur].snap_grow = true;
-            }
-            return None;
-        }
+        // (Asked before a further segment is taken: one taken has a snapshot in it.)
         if !super::cp::guest_readable(al, n) {
             return None;
         }
+        let mut off = self.snap_used.next_multiple_of(self.ring_align);
+        if off + n > self.slots[self.cur].snap?.size {
+            let Some(more) = snap_more_size(n).and_then(|size| snap_system(&self.name, size)) else {
+                SNAPS_FULL.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            SNAPS_MORE.fetch_add(1, Ordering::Relaxed);
+            let slot = &mut self.slots[self.cur];
+            slot.snap_full.extend(slot.snap.replace(more));
+            // (Never 0 with segments in `snap_full`, also when the first was too small from its
+            // start: the batch is told by it from the slot's last.)
+            self.snap_before += self.snap_used.max(1);
+            off = 0;
+        }
+        let SnapSeg { buf, ptr, .. } = self.slots[self.cur].snap?;
         self.snap_used = off + n;
         let at = off;
         unsafe { std::ptr::copy_nonoverlapping(al as *const u8, ptr.add(at as usize), n as usize) };
@@ -23202,7 +23225,7 @@ impl Exec {
         // that must be taken anew each time is never looked up: front end
         // 2's tiny buffers, ~5,300 a flip at the vista.)
         if reuse {
-            self.snaps.insert((base, size), at);
+            self.snaps.insert((base, size), (buf, at));
         }
         Some((buf, at, bias))
     }
@@ -28027,12 +28050,12 @@ pub fn status() -> String {
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),
         }
         + &format!(
-            "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space ({} slots' segments grown), {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",
+            "    buffer snapshots in VRAM: {} ({} MiB), {} reused, {} not for lack of space ({} further segments taken by batches that filled theirs), {} for memory that cannot be imported; draws with snapshotted indices {} ({} MiB); batch-start copies {} ({} MiB), {} reused, {} not for lack of space; on the copy queue {} ({} MiB)\n",
             SNAPS.load(Ordering::Relaxed),
             SNAP_COPIED.load(Ordering::Relaxed) >> 20,
             SNAPS_REUSED.load(Ordering::Relaxed),
             SNAPS_FULL.load(Ordering::Relaxed),
-            SNAPS_GROWN.load(Ordering::Relaxed),
+            SNAPS_MORE.load(Ordering::Relaxed),
             UNIMPORTABLE_SNAPS.load(Ordering::Relaxed),
             INDEX_SNAPS.load(Ordering::Relaxed),
             INDEX_SNAP_BYTES.load(Ordering::Relaxed) >> 20,

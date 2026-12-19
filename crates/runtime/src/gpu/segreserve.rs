@@ -108,6 +108,27 @@ pub(super) fn take(kind: usize) -> Result<(hal::Buffer, hal::Memory, *mut u8), S
     Ok((b, m, p as *mut u8))
 }
 
+/// Snapshot segments of other sizes than `SEGS[SNAPS]`, given back: (bytes, segment).
+static BIG: Mutex<Vec<(u64, Seg)>> = Mutex::new(Vec::new());
+
+/// A snapshot segment of `size` bytes, for one snapshot too large for the usual: one given back, or
+/// made now.
+pub(super) fn take_big(size: u64) -> Result<(hal::Buffer, hal::Memory, *mut u8), String> {
+    let got = {
+        let mut g = BIG.lock();
+        g.iter().position(|b| b.0 == size).map(|i| g.swap_remove(i).1)
+    };
+    if let Some((b, m, p)) = got {
+        return Ok((b, m, p as *mut u8));
+    }
+    hal::upload_buffer(size, hal::BufUsage::STORAGE | hal::BufUsage::INDEX)
+}
+
+/// A snapshot segment of `size` bytes from `take` or `take_big` that no batch uses any more.
+pub(super) fn give(seg: Seg, size: u64) {
+    if size == SEGS[SNAPS] { FREE[SNAPS].lock().push(seg) } else { BIG.lock().push((size, seg)) }
+}
+
 /// Status part (always: with the switch off it tells what the calls cost).
 pub(super) fn line() -> String {
     let part = |kind: usize| {
