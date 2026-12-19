@@ -3838,7 +3838,8 @@ fn stream() {
         let Some(im) = g.as_mut() else { return };
         if walk {
             st.walked = ms;
-            let secs = |s: u64| super::exec::flips_in(s).unwrap_or(s * 1000 / st.flip_ms.max(1));
+            let flip_ms = st.flip_ms.max(1);
+            let secs = |s: u64| super::exec::flips_in(s).unwrap_or(s * 1000 / flip_ms);
             let ([a, b, c], [d, e]) = rs::IN_USE;
             let ages = [a, b, c, secs(d), secs(e)];
             // (Kept longer while what goes comes back: `residency::keep_flips`.)
