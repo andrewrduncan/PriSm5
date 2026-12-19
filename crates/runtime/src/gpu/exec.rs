@@ -10827,9 +10827,6 @@ pub static HOLDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// Holds for a parallel run's parts (`tune submit_hold_run`): [holds that waited for them with
 /// the main queue behind by one submission only, microseconds of those waits].
 pub static RUN_HOLDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Holds behind one unfinished submission (`tune submit_hold_one`): [holds, batches they
-/// submitted together].
-pub static ONE_HOLDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn note_main_submission(last: u64) {
     if profiling() {
@@ -10873,17 +10870,10 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
     // work on, and the run's parts come within the time its chunks take to record.)
     let run_limit = std::time::Duration::from_micros(super::tune::submit_hold_run().min(hold));
     let mut for_run: Option<std::time::Instant> = None;
-    // (`tune submit_hold_one`: behind one unfinished submission too, for at most that long: the
-    // GPU has that submission to work on, and a batch that comes meanwhile saves the gap between
-    // two submissions.)
-    let one_limit = std::time::Duration::from_micros(super::tune::submit_hold_one().min(hold));
-    let mut for_one = false;
     let why = loop {
         let behind = main_unfinished();
         let run_due = behind == 1 && !run_limit.is_zero() && t.elapsed() < run_limit && super::par::parts_due();
-        let one_due = behind == 1 && t.elapsed() < one_limit;
-        for_one |= one_due && !run_due;
-        if behind < 2 && !run_due && !one_due {
+        if behind < 2 && !run_due {
             if let Some(t0) = for_run {
                 // (The last chunk's batch is queued before the chunk is posted.)
                 let mut q = SUBMIT_Q.lock();
@@ -10914,10 +10904,6 @@ fn hold_for_more(jobs: &mut Vec<(u64, SubmitJob)>, max: usize) {
         let n = q.len().min(max - jobs.len());
         jobs.extend(q.drain(..n));
     };
-    if held && for_one {
-        ONE_HOLDS[0].fetch_add(1, Ordering::Relaxed);
-        ONE_HOLDS[1].fetch_add(jobs.len() as u64, Ordering::Relaxed);
-    }
     if held {
         HOLDS[0].fetch_add(1, Ordering::Relaxed);
         HOLDS[1].fetch_add(jobs.len() as u64, Ordering::Relaxed);
@@ -27188,7 +27174,7 @@ pub fn status() -> String {
             FUSED[2].load(Ordering::Relaxed)
         )
         + &format!(
-            "    submission holds (`tune submit_hold` {} us): {} holds with {} batches; ended by the main queue down to one unfinished submission {}, a waiter {}, the time limit {}, the group's size {}; {} ms held in all; for a parallel run's parts behind one submission (`tune submit_hold_run` {} us): {} holds, {} ms; behind one submission (`tune submit_hold_one` {} us): {} holds with {} batches\n",
+            "    submission holds (`tune submit_hold` {} us): {} holds with {} batches; ended by the main queue down to one unfinished submission {}, a waiter {}, the time limit {}, the group's size {}; {} ms held in all; for a parallel run's parts behind one submission (`tune submit_hold_run` {} us): {} holds, {} ms\n",
             super::tune::submit_hold(),
             HOLDS[0].load(Ordering::Relaxed),
             HOLDS[1].load(Ordering::Relaxed),
@@ -27199,10 +27185,7 @@ pub fn status() -> String {
             HOLDS[6].load(Ordering::Relaxed) / 1000,
             super::tune::submit_hold_run(),
             RUN_HOLDS[0].load(Ordering::Relaxed),
-            RUN_HOLDS[1].load(Ordering::Relaxed) / 1000,
-            super::tune::submit_hold_one(),
-            ONE_HOLDS[0].load(Ordering::Relaxed),
-            ONE_HOLDS[1].load(Ordering::Relaxed)
+            RUN_HOLDS[1].load(Ordering::Relaxed) / 1000
         )
         + &format!(
             "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions, {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
