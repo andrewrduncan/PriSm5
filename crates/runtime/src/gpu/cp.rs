@@ -388,6 +388,9 @@ pub struct Cp {
     /// The frame `run_costs` was last pruned in (at most once a frame: a
     /// vista's runs keep it above its bound).
     run_costs_pruned: u64,
+    /// `tune par_cut`: by a run's signature, the command its chunk dropped at its turn began
+    /// with (the run ends before it when planned again) and the frame that was noted in.
+    run_cuts: HashMap<u64, (usize, u64)>,
     /// Its state while it records past a run or a label wait into held
     /// batches (`past_start`; None: recording as usual).
     pub(super) held: Option<Box<HeldCp>>,
@@ -607,7 +610,13 @@ struct ParRun {
     held: bool,
     /// Its stretch settled before all its chunks were collected (`past_wait_settle`).
     unheld: Option<Box<Unheld>>,
+    /// The signature of the whole run it is, or is the first part of (`tune par_cut`; 0: its
+    /// dropped chunks are not noted).
+    cut_sig: u64,
 }
+
+/// How many frames a run's cut is kept (`Cp::run_cuts`).
+const CUT_FRAMES: u64 = 600;
 
 /// A held run whose stretch settled before all its chunks were collected (`Cp::
 /// past_wait_settle`): its remaining chunks go to the GPU as they are collected, each checked as
@@ -2853,6 +2862,7 @@ impl Cp {
             hs_until: (0, 0),
             run_costs: HashMap::new(),
             run_costs_pruned: u64::MAX,
+            run_cuts: HashMap::new(),
             last_wait_gpu: false,
             last_wait_kind: b'-',
             last_wait_func: 0,
@@ -3890,7 +3900,7 @@ impl Cp {
     /// The planner's scan of the run at `from` (`par_plan`, `plan_ahead`): its commands up to
     /// the first packet a run cannot hold. Label waits' reads are prepared and runs'
     /// timestamps written as it passes them (`run_pass`).
-    fn plan_scan(&mut self, f: &Fetched, from: u64, end: u64) -> PlanScan {
+    fn plan_scan(&mut self, f: &Fetched, from: u64, end: u64, max: usize) -> PlanScan {
         // The run's commands, its end and the indirect arguments read in it.
         let mut ends: Vec<u64> = Vec::new();
         let mut args: Vec<(u64, u64)> = Vec::new();
@@ -3985,7 +3995,7 @@ impl Cp {
                     }
                     _ => {}
                 }
-                if ends.len() >= PAR_MAX {
+                if ends.len() >= max {
                     why = 0x131;
                     break next;
                 }
@@ -4213,7 +4223,7 @@ impl Cp {
     fn plan_ahead(&mut self, f: &Fetched, from: u64, end: u64) -> bool {
         let t = Instant::now();
         self.pre_plan = None;
-        let scan = self.plan_scan(f, from, end);
+        let scan = self.plan_scan(f, from, end, PAR_MAX);
         let n = scan.ends.len();
         let par_min = super::par::graphics_min();
         let chunk_min = (par_min / 3).clamp(super::tune::par_chunk(), PAR_CHUNK_MIN);
@@ -4260,13 +4270,32 @@ impl Cp {
         // Inside a stretch past a label wait (`held_runs_ok`): a held run (`par::Run::held`).
         let held_run = self.held.is_some();
         // A plan made ahead at the stop "next run" (`plan_ahead`), taken when it is this run's.
-        let (scan, ahead) = match self.take_pre_plan(from, end, held_run) {
+        let (mut scan, ahead) = match self.take_pre_plan(from, end, held_run) {
             Some(p) => {
                 let p = *p;
                 (p.scan, Some(p.chunks))
             }
-            None => (self.plan_scan(f, from, end), None),
+            None => (self.plan_scan(f, from, end, PAR_MAX), None),
         };
+        // `tune par_cut`: a run a chunk of which was dropped at its turn before ends before that
+        // chunk's first command, as at the command limit (`PAR_MAX`): scanned again up to
+        // there. (Noted under the whole run's signature, `par_collect`; a note lasts
+        // `CUT_FRAMES` frames, then the run is tried whole once more.)
+        let mut cut_sig = 0;
+        if ahead.is_none() && self.main_gfx && !self.compute && !held_run && super::tune::par_cut() {
+            cut_sig = scan.sig;
+            let frame = super::FRAMES.load(Ordering::Relaxed);
+            match self.run_cuts.get(&cut_sig).copied() {
+                Some((_, noted)) if frame > noted + CUT_FRAMES => {
+                    self.run_cuts.remove(&cut_sig);
+                }
+                Some((cut, _)) if cut > 0 && cut < scan.ends.len() => {
+                    scan = self.plan_scan(f, from, end, cut);
+                    super::par::CUTS[1].fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
         let PlanScan { ends, mut args, cpu_args, passed, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         let n = ends.len();
@@ -4516,7 +4545,7 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig });
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
     }
@@ -4556,6 +4585,22 @@ impl Cp {
         tw.end(&self.name, || "wait: parallel chunk".into());
         // (Before the run ends below.)
         let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
+        // `tune par_cut`: the chunk was dropped at its turn (`par::commit`): its run ends before
+        // it from now on.
+        if let Some(pr) = self.par.as_ref().filter(|p| p.cut_sig != 0 && done.stopped == p.starts.get(i).copied() && matches!(done.why, "uploads over earlier writes" | "CPU reads of earlier writes")) {
+            if let Some(&first) = pr.firsts.get(i).filter(|&&c| c > 0) {
+                let frame = super::FRAMES.load(Ordering::Relaxed);
+                if self.run_cuts.len() > 1024 {
+                    self.run_cuts.retain(|_, c| c.1 + CUT_FRAMES >= frame);
+                }
+                let sig = pr.cut_sig;
+                let e = self.run_cuts.entry(sig).or_insert((first, frame));
+                if first <= e.0 {
+                    *e = (first, frame);
+                }
+                super::par::CUTS[0].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         match self.par.as_mut() {
             Some(pr) if last => {
                 if self.main_gfx && super::runprobe::on() {

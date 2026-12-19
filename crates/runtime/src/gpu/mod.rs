@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 218] = [
+    static ALL: [Tunable; 219] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -265,6 +265,7 @@ pub mod tune {
         Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -463,6 +464,16 @@ pub mod tune {
         get(SUBMIT_HOLD_RUN)
     }
 
+    /// A graphics run one of whose chunks was dropped at its turn (it read or uploaded over an
+    /// earlier part's write, `par::commit`: recorded by its worker for nothing, then again by
+    /// the command processor while the chunks after it wait) ends before that chunk's first
+    /// command when it is planned again (`Cp::par_plan`): the commands from there are the next
+    /// run's, planned once the writer is submitted. 0: runs end only where the stream ends them.
+    #[inline]
+    pub fn par_cut() -> bool {
+        get(PAR_CUT) != 0
+    }
+
     /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
@@ -471,6 +482,7 @@ pub mod tune {
     const PAR_CHUNK: usize = 215;
     const PAR_WAKE: usize = 216;
     const SUBMIT_HOLD_RUN: usize = 217;
+    const PAR_CUT: usize = 218;
 
     #[cfg(test)]
     #[test]
@@ -482,6 +494,7 @@ pub mod tune {
         assert_eq!(ALL[PAR_CHUNK].name, "par_chunk");
         assert_eq!(ALL[PAR_WAKE].name, "par_wake");
         assert_eq!(ALL[SUBMIT_HOLD_RUN].name, "submit_hold_run");
+        assert_eq!(ALL[PAR_CUT].name, "par_cut");
     }
 
     /// Label promises (`Cp::wait`).

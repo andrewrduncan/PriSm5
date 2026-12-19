@@ -514,6 +514,9 @@ pub static TURN_NS: AtomicU64 = AtomicU64::new(0);
 static PHASE_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static STARTS: AtomicU64 = AtomicU64::new(0);
 pub static CANCELLED: AtomicU64 = AtomicU64::new(0);
+/// Runs cut where a chunk was dropped at its turn before (`tune par_cut`): [cuts noted, runs
+/// planned up to one].
+pub static CUTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The workers' idle census ([graphics, compute] x [wake-ups from their idle
 /// sleep, of them finding no run (the pool's word wakes every idle worker),
 /// their own cycles in runs, of them waiting for chunks' turns]; the cycles
@@ -919,7 +922,7 @@ impl Worker {
 /// Clears the statistics (`profile reset`: the status line and the profile
 /// report then cover the window).
 pub fn reset_stats() {
-    for c in [&RUNS, &CHUNKS, &STOPS, &COMMANDS, &WAIT_NS, &TURN_NS, &CANCELLED, &STARTS, &super::cp::PAR_COSTED] {
+    for c in [&RUNS, &CHUNKS, &STOPS, &COMMANDS, &WAIT_NS, &TURN_NS, &CANCELLED, &STARTS, &super::cp::PAR_COSTED, &CUTS[0], &CUTS[1]] {
         c.store(0, Ordering::Relaxed);
     }
     for c in &PHASE_NS {
@@ -1028,7 +1031,7 @@ pub fn status() -> String {
     let whole = format!("    whole-run recording: enabled {}, runs {}, commands {} (first chunk handed to workers; ordered primary batches)\n",
         whole_run(), WHOLE_RUNS.load(Ordering::Relaxed), WHOLE_COMMANDS.load(Ordering::Relaxed));
     past + &whole + &format!(
-        "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled; main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
+        "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled, {} cut where a chunk was dropped before ({} such places noted); main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
         super::cp::PAR_COSTED.load(Ordering::Relaxed),
         CHUNKS.load(Ordering::Relaxed),
         COMMANDS.load(Ordering::Relaxed),
@@ -1036,6 +1039,8 @@ pub fn status() -> String {
         STOPS.load(Ordering::Relaxed),
         why.join(", "),
         CANCELLED.load(Ordering::Relaxed),
+        CUTS[1].load(Ordering::Relaxed),
+        CUTS[0].load(Ordering::Relaxed),
         WAIT_NS.load(Ordering::Relaxed) / 1_000_000,
         main_weight(),
         TURN_NS.load(Ordering::Relaxed) / 1_000_000,
