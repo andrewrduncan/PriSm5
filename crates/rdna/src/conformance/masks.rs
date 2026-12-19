@@ -30,6 +30,10 @@ impl Rng {
 const DATA: [u16; 6] = [3, 4, 5, 6, 7, 8];
 const MASKS: [u16; 3] = [20, 22, 24];
 const SCALARS: [u16; 4] = [30, 31, 32, 33];
+/// Output slots: the registers, the masks and the condition code at the end; then the stores of
+/// the middle.
+const SLOTS: u32 = 11;
+const STORES: u32 = 8;
 const COMPARES: [&str; 6] = ["v_cmp_gt_u32", "v_cmp_lt_u32", "v_cmp_ge_u32", "v_cmp_le_u32", "v_cmp_eq_u32", "v_cmp_lg_u32"];
 
 struct Gen {
@@ -38,6 +42,9 @@ struct Gen {
     /// Masks are also counted (`s_bcnt1_i32`): a mask read as a value.
     values: bool,
     kinds: u32,
+    threads: u32,
+    /// Output slots stored to in the middle of the program, of [`STORES`].
+    stored: u32,
 }
 
 impl Gen {
@@ -79,8 +86,11 @@ impl Gen {
         }
     }
     fn step(&mut self, a: &mut Asm, depth: u32) {
-        let top = if depth < 2 { 20 } else { 16 };
-        let kind = self.rng.below(top);
+        // (No part of the lanes or branch more than two deep: a load, a store or a first lane.)
+        let kind = self.rng.below(26);
+        let kind = if depth >= 2 && (16..20).contains(&kind) { kind + 4 } else { kind };
+        // (Loops are not nested, nor inside a part of the lanes: a sum there.)
+        let kind = if depth > 0 && kind >= 24 { 0 } else { kind };
         // (`DS_CONF_MASK_KINDS`, diagnosis: a bit per kind of step; one left out is a sum.)
         let kind = if self.kinds >> kind & 1 != 0 { kind } else { 0 };
         match kind {
@@ -153,6 +163,58 @@ impl Gen {
                     a.sop2(&self.m("s_or"), OP_EXEC_LO, Code(OP_EXEC_LO), S(8 + 2 * depth as u16));
                 }
             }
+            // A load from the input at an address of the lane's own making.
+            20 | 23 => {
+                let (d, v) = (self.data(), self.data());
+                a.vop2("v_and_b32", 9, I(31), v);
+                a.vop2("v_lshlrev_b32", 9, I(2), 9);
+                a.mubuf("buffer_load_dword", d, 9, 0, I(0), 0, true, false);
+                a.sopp("s_waitcnt", 0);
+            }
+            // A store by the lanes that are on, to a slot of its own.
+            21 => {
+                if self.stored < STORES {
+                    let v = self.data();
+                    a.mubuf("buffer_store_dword", v, 1, 4, I(0), ((SLOTS + self.stored) * self.threads * 4) as u16, true, false);
+                    self.stored += 1;
+                }
+            }
+            22 => {
+                let (d, v) = (self.rng.pick(&SCALARS), self.data());
+                a.vop1("v_readfirstlane_b32", d, V(v));
+            }
+            // A waterfall: the lanes with the first lane's value run the steps together, then the
+            // lanes with the next one's, until none is left.
+            24 => {
+                let v = self.rng.pick(&[2, 3, 4, 5]);
+                a.sop1(&self.m("s_mov"), 14, Code(OP_EXEC_LO));
+                a.sop1(&self.m("s_mov"), 16, Code(OP_EXEC_LO));
+                let top = a.words().len() as i32;
+                a.vop1("v_readfirstlane_b32", 35, V(v));
+                a.vopc("v_cmpx_eq_u32", S(35), v);
+                let n = 1 + self.rng.below(4);
+                self.steps(a, n, 2);
+                a.sop2(&self.m("s_andn2"), 16, S(16), Code(OP_EXEC_LO));
+                a.sop1(&self.m("s_mov"), OP_EXEC_LO, S(16));
+                a.sopp("s_cbranch_execnz", (top - (a.words().len() as i32 + 1)) as i16 as u16);
+                a.sop1(&self.m("s_mov"), OP_EXEC_LO, S(14));
+            }
+            // A loop of at most three rounds that lanes leave by a compare.
+            25 => {
+                a.sop1(&self.m("s_mov"), 14, Code(OP_EXEC_LO));
+                a.sop1("s_mov_b32", 34, I(3));
+                let top = a.words().len() as i32;
+                let n = 1 + self.rng.below(4);
+                self.steps(a, n, 2);
+                let (name, s, v) = (self.rng.pick(&COMPARES), self.against(), self.rng.pick(&[2, 3, 4, 5]));
+                a.vopc(name, s, v);
+                a.sop2(&self.m("s_andn2"), OP_EXEC_LO, Code(OP_EXEC_LO), Code(OP_VCC_LO));
+                a.sopp("s_cbranch_scc0", 3);
+                a.sop2("s_sub_u32", 34, S(34), I(1));
+                a.sopc("s_cmp_lg_u32", S(34), I(0));
+                a.sopp("s_cbranch_scc1", (top - (a.words().len() as i32 + 1)) as i16 as u16);
+                a.sop1(&self.m("s_mov"), OP_EXEC_LO, S(14));
+            }
             // A forward branch over a few steps.
             _ => {
                 let mut body = Asm::new();
@@ -171,7 +233,7 @@ fn case(seed: u64, wave64: bool, values: bool, waves: u32) -> Case {
     let lanes: u32 = if wave64 { 64 } else { 32 };
     let threads = lanes * waves;
     let var = |name: &str, or: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
-    let mut g = Gen { rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), wave64, values, kinds: var("DS_CONF_MASK_KINDS", u32::MAX) };
+    let mut g = Gen { rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), wave64, values, kinds: var("DS_CONF_MASK_KINDS", u32::MAX), threads, stored: 0 };
     let mut a = Asm::new();
     // v1 = lane * 4, v2 = input[lane].
     a.vop2("v_lshlrev_b32", 1, I(2), 0);
@@ -206,7 +268,8 @@ fn case(seed: u64, wave64: bool, values: bool, waves: u32) -> Case {
     a.vop1("v_mov_b32", 9, Code(OP_SCC));
     store(&mut a, 9, DATA.len() + masks.len());
     a.end();
-    let slots = DATA.len() + masks.len() + 1;
+    let slots = (SLOTS + STORES) as usize;
+    assert_eq!(DATA.len() + masks.len() + 1, SLOTS as usize);
     let input: Vec<u32> = (0..threads).map(|l| (l * 37 + seed as u32 * 11 + 5) % 101).collect();
     let name = format!("masks {seed}{}, wave{lanes}{}", if values { " counted" } else { "" }, if waves > 1 { format!(" x {waves}") } else { String::new() });
     let mut c = Case { name, wave64, waves, lds: 0, code: a.words(), input, expect: vec![UNWRITTEN; slots * threads as usize], slots: vec![] };
@@ -223,7 +286,9 @@ pub fn cases() -> Vec<Case> {
     let mut v = Vec::new();
     for seed in 1..=seeds {
         for wave64 in [false, true] {
-            v.push(case(seed, wave64, seed % 4 == 0, if seed % 8 == 3 { 2 } else { 1 }));
+            // (`DS_CONF_MASK_VALUES=1`, diagnosis: every case counts its masks, `=2` in two waves.)
+            let all = std::env::var("DS_CONF_MASK_VALUES").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+            v.push(case(seed, wave64, seed % 4 == 0 || all != 0, if seed % 8 == 3 || all == 2 { 2 } else { 1 }));
         }
     }
     v
