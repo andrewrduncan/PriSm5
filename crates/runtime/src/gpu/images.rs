@@ -4153,15 +4153,15 @@ impl Steps {
 }
 
 thread_local! {
-    static STEPS: std::cell::Cell<Option<Steps>> = const { std::cell::Cell::new(None) };
+    static UPLOAD_STEPS: std::cell::Cell<Option<Steps>> = const { std::cell::Cell::new(None) };
 }
 
 fn steps_begin(now: std::time::Instant) {
-    STEPS.with(|s| s.set(Some(Steps::new(now))));
+    UPLOAD_STEPS.with(|s| s.set(Some(Steps::new(now))));
 }
 
 fn step_ends(now: std::time::Instant, name: &'static str) {
-    STEPS.with(|c| {
+    UPLOAD_STEPS.with(|c| {
         if let Some(mut s) = c.get() {
             s.end(now, name);
             c.set(Some(s));
@@ -4170,7 +4170,7 @@ fn step_ends(now: std::time::Instant, name: &'static str) {
 }
 
 fn steps_text() -> String {
-    STEPS.with(|c| c.get()).map_or(String::new(), |s| s.text())
+    UPLOAD_STEPS.with(|c| c.get()).map_or(String::new(), |s| s.text())
 }
 
 #[cfg(test)]
