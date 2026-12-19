@@ -481,6 +481,8 @@ fn run() -> Result<(), String> {
     gpu::fixedva::set_dir(shaders.clone());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     crate::native::set_cache_dir(shaders.join("code").join(&game.id));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::native::set_title(&game.id);
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
     // `--translation-corpus <file>` (ARCH-SPEC M0): every learned spec translated afresh, before
     // anything starts making pipelines ahead.
