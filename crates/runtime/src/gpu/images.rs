@@ -6560,12 +6560,13 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     REUPLOAD_CAUSE.with(|c| c.set(0));
     // Hashed once the bytes were read, outside the guest-reader lock (their
     // page checks take the mapping table's).
-    // Write-watch scrubbing does not sample image hashes: they only tell later whether a GPU write
-    // changed anything. A re-upload that copied nothing left the image as it was, and the hashes
-    // it has stay its own (`commit_refresh`).
-    // (69 % of GTA VI's 961,160 re-uploads copied nothing; hashing asks page by page whether the
-    // texture is mapped, up to 34 ms, and bindings wait for it, 2026-12-19.)
-    let no_hash = !job.first && super::tune::tex_scrub_mode() == 2 && prepared.as_ref().is_ok_and(|p| p.copy.is_none());
+    // Write-watch scrubbing does not sample image hashes. Invalidate the
+    // baseline on commit so later GPU writes or a scrub-mode change recheck.
+    // (Not the old hashes kept, nor for every re-upload that copied nothing: parts are also passed
+    // over where the GPU wrote or nothing is mapped, so the old ones no longer told what guest
+    // memory holds, and the next GPU write nearby uploaded it over the image. GTA VI, 2026-12-19:
+    // tiles of garbage over the whole screen, more with time.)
+    let no_hash = supersede && super::tune::tex_scrub_mode() == 2 && prepared.as_ref().is_ok_and(|p| p.copy.is_none());
     if no_hash {
         REMAP_SUPERSEDE[2].fetch_add(1, Relaxed);
     }
@@ -11271,9 +11272,7 @@ impl Images {
             }
             s[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         }
-        if !unchanged {
-            self.map.get_mut(&job.key).unwrap().hashes = hashes;
-        }
+        self.map.get_mut(&job.key).unwrap().hashes = hashes;
         Ok(())
     }
 
