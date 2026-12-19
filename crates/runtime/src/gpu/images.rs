@@ -4419,7 +4419,8 @@ impl Batched {
     fn reap(&mut self, max_bytes: u64) {
         while let Some(&(_, fence, _, _, batch)) = self.inflight.front() {
             // (A lost device: nothing more runs, and a batch whose submission failed never signals.
-            // Its buffers are done: review GH-41.)
+            // Its buffers are done: review GH-41. Every failed batch submission sets it: the
+            // submit paths' `fail` calls `exec::lose_device`.)
             let lost = super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed);
             let done = lost
                 || match batch {
