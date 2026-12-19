@@ -30,6 +30,10 @@ pub(in crate::translate) fn buf_runs() -> u32 {
     if BUF_RUNS_TEST.with(|c| c.get()) != 0 {
         return BUF_RUNS_TEST.with(|c| c.get());
     }
+    let set = crate::translate::tr_set_now();
+    if set & crate::translate::tr_set::GIVEN != 0 {
+        return set / crate::translate::tr_set::BUF_RUNS & 3;
+    }
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("DS_BUF_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }

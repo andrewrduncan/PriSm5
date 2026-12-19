@@ -1261,6 +1261,7 @@ fn subgroup_votes_match_workgroup_votes() {
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
+        tr_set: 0,
         sg_waves: false,
         sg_appends: false,
         known_active: false,

@@ -2031,7 +2031,10 @@ pub fn set_native_float(on: bool) {
 
 /// The native parts ([`Native`]'s bits); translations with others differ.
 pub fn native_float() -> u32 {
-    NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed)
+    let parts = NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed);
+    // (A given set, `Spec::tr_set`: every part, where the device's instructions are on at all.)
+    let set = crate::translate::tr_set_now();
+    if parts != 0 && set & crate::translate::tr_set::GIVEN != 0 && set & crate::translate::tr_set::NATIVE_FLOAT != 0 { 1023 } else { parts }
 }
 
 fn native(part: Native) -> bool {

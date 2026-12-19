@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 235] = [
+    static ALL: [Tunable; 236] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -282,6 +282,7 @@ pub mod tune {
         Tunable { name: "own_narrow", env: "DS_OWN_NARROW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "cond_narrow", env: "DS_COND_NARROW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -571,6 +572,7 @@ pub mod tune {
     const OWN_NARROW: usize = 232;
     const COND_NARROW: usize = 233;
     const ODD_COPIES: usize = 234;
+    const TR_SET: usize = 235;
 
     /// A command processor's read of memory that only batches it submitted before still write
     /// waits for the latest of them (`Exec::own_writer_alone`); 0: for all of its work, the batch
@@ -594,6 +596,19 @@ pub mod tune {
     #[inline]
     pub fn odd_copies() -> bool {
         get(ODD_COPIES) != 0
+    }
+
+    /// The translation switches as one live set (`rdna::translate::tr_set`'s bits, in every spec
+    /// made from then on: `Spec::tr_set`), so that one session compares translations of its
+    /// programs. 0: as the environment's switches say. 1: every one of them off. 1023: all on
+    /// (2 native waves, 4 native masks, 8 registers start undefined, 16 scalar reads, 32 no
+    /// SGPRs in the watchdog's record, 64 every native float part, 128 the fixed addresses,
+    /// 256 and 512 `DS_BUF_RUNS`). The fixed addresses need `DS_FIXED_ADDRS=1` at the start;
+    /// the bit then says whether programs use them. A program is translated and compiled anew
+    /// the first time it is used under a set, and found again after.
+    #[inline]
+    pub fn tr_set() -> u32 {
+        get(TR_SET) as u32
     }
 
     /// Under video-memory pressure textures go after the short age whether or not system memory
@@ -673,6 +688,7 @@ pub mod tune {
         assert_eq!(ALL[OWN_NARROW].name, "own_narrow");
         assert_eq!(ALL[COND_NARROW].name, "cond_narrow");
         assert_eq!(ALL[ODD_COPIES].name, "odd_copies");
+        assert_eq!(ALL[TR_SET].name, "tr_set");
     }
 
     #[cfg(test)]

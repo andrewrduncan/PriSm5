@@ -432,6 +432,10 @@ pub struct Spec {
     /// LDS: each subgroup then gives its lanes the wave's results. The
     /// runtime decides per program (its list of verified programs).
     pub lockstep_off: bool,
+    /// The translation switches this spec is translated with ([`tr_set`]'s bits), where the
+    /// session gives them itself (the runtime's `tune tr_set`, which changes while a title runs);
+    /// 0: as the environment says. Not kept with a stored spec.
+    pub tr_set: u32,
     /// Compute, wave-mask mode: subgroup waves (see the module
     /// documentation): each subgroup a wave of its own, no workgroup
     /// barriers. For wave64 programs without LDS whose lane-0 elections,
@@ -840,6 +844,61 @@ pub fn fma_contract() -> bool {
     *ON.get_or_init(|| std::env::var("DS_FMA_CONTRACT").ok().as_deref() == Some("1"))
 }
 
+/// [`Spec::tr_set`]'s bits.
+pub mod tr_set {
+    /// The set is given: every switch below is as its bit says, whatever the environment says.
+    pub const GIVEN: u32 = 1;
+    /// `DS_NATIVE_WAVES=1`.
+    pub const NATIVE_WAVES: u32 = 2;
+    /// `DS_NATIVE_MASKS=1`.
+    pub const NATIVE_MASKS: u32 = 4;
+    /// `DS_UNDEF_REGS=1`.
+    pub const UNDEF_REGS: u32 = 8;
+    /// `DS_SCALAR_READS=1`.
+    pub const SCALAR_READS: u32 = 16;
+    /// `DS_WATCHDOG_SGPRS=0`.
+    pub const NO_WATCHDOG_SGPRS: u32 = 32;
+    /// `DS_TR_NATIVE_FLOAT=1023`, where the device's float instructions are on at all.
+    pub const NATIVE_FLOAT: u32 = 64;
+    /// The fixed addresses, where the session has them (`DS_FIXED_ADDRS=1` at its start); without
+    /// the bit the program loads them.
+    pub const FIXED_ADDRS: u32 = 128;
+    /// `DS_BUF_RUNS`'s two bits, from this one up.
+    pub const BUF_RUNS: u32 = 256;
+    /// Every switch on.
+    pub const ALL: u32 = 1023;
+}
+
+thread_local! {
+    /// The [`Spec::tr_set`] of the spec being hashed or translated on this thread.
+    static TR_SET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with the translation switches as `set` says ([`Spec::tr_set`]): the switches are read
+/// all over the translator, and a spec made under one set may be translated on another thread
+/// after the session's set changed.
+pub fn with_tr_set<R>(set: u32, f: impl FnOnce() -> R) -> R {
+    struct Back(u32);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            TR_SET.with(|c| c.set(self.0));
+        }
+    }
+    let _back = Back(TR_SET.with(|c| c.replace(set)));
+    f()
+}
+
+/// The set in force on this thread (0: none given, the environment's switches).
+pub(crate) fn tr_set_now() -> u32 {
+    TR_SET.with(|c| c.get())
+}
+
+/// What the set in force says of one of its switches, if a set is given.
+fn tr_set_says(bit: u32) -> Option<bool> {
+    let s = tr_set_now();
+    (s & tr_set::GIVEN != 0).then_some(s & bit != 0)
+}
+
 /// Translation variable (`DS_NATIVE_WAVES=1`; off by default): a workgroup of one wave runs on the
 /// device's own EXEC, without lockstep, where its subgroup is the wave ([`Spec::wave_sg64`]), for
 /// waves of 32 lanes as well as 64 and for programs that use LDS ([`wave_subgroup_plan`]). In
@@ -853,6 +912,9 @@ pub fn native_waves() -> bool {
     if let Some(v) = NATIVE_WAVES_HERE.with(|c| c.get()) {
         return v;
     }
+    if let Some(v) = tr_set_says(tr_set::NATIVE_WAVES) {
+        return v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_WAVES").ok().as_deref() == Some("1"))
 }
@@ -862,6 +924,9 @@ pub fn native_waves() -> bool {
 /// cannot mean anything by one it has not written; zeros made each a value the driver carries
 /// through every loop and select until the first real write. Part of every spec's hash.
 pub fn undef_regs() -> bool {
+    if let Some(v) = tr_set_says(tr_set::UNDEF_REGS) {
+        return v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_UNDEF_REGS").ok().as_deref() == Some("1"))
 }
@@ -876,6 +941,9 @@ pub fn native_masks() -> bool {
     if let Some(v) = NATIVE_WAVES_HERE.with(|c| c.get()) {
         return v;
     }
+    if let Some(v) = tr_set_says(tr_set::NATIVE_MASKS) {
+        return v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_MASKS").ok().as_deref() == Some("1"))
 }
@@ -888,6 +956,20 @@ thread_local! {
 
 impl std::hash::Hash for Spec {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        with_tr_set(self.tr_set, || self.hash_as_set(state))
+    }
+}
+
+impl Spec {
+    /// The hash, the switches as [`Spec::tr_set`] says: a given set hashes as the environment's
+    /// same switches do, so both share their translations.
+    fn hash_as_set<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        // (The float parts are not in the hash otherwise: they are the session's, and in the
+        // stored translation's name.)
+        if self.tr_set & tr_set::GIVEN != 0 && self.tr_set & tr_set::NATIVE_FLOAT != 0 {
+            0x5452_4e46_u32.hash(state);
+        }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
         }
@@ -1342,6 +1424,9 @@ pub fn set_fixed_addresses(a: FixedAddresses) {
 }
 
 pub fn fixed_addresses() -> Option<FixedAddresses> {
+    if tr_set_says(tr_set::FIXED_ADDRS) == Some(false) {
+        return None;
+    }
     FIXED_ADDRESSES.get().copied()
 }
 
@@ -1351,6 +1436,9 @@ pub fn fixed_addresses() -> Option<FixedAddresses> {
 /// in vector registers, and with them all that is computed from them: the address of the next
 /// lookup, its checks, the V# it gives.
 fn scalar_reads() -> bool {
+    if let Some(v) = tr_set_says(tr_set::SCALAR_READS) {
+        return v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_SCALAR_READS").is_ok_and(|v| v == "1"))
 }
@@ -1459,6 +1547,9 @@ pub fn watchdog_vgprs() -> bool {
 /// program is done with fill the card's, and where lanes branch on their own each takes a VGPR and
 /// moves around the branches. Part of every spec's hash.
 pub fn watchdog_sgprs() -> bool {
+    if let Some(v) = tr_set_says(tr_set::NO_WATCHDOG_SGPRS) {
+        return !v;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_WATCHDOG_SGPRS").ok().as_deref() != Some("0"))
 }
@@ -4316,6 +4407,7 @@ impl Spec {
             per_lane: false,
             lane_votes: false,
             lockstep_off: false,
+            tr_set: 0,
             sg_waves: false,
             sg_appends: false,
             known_active: false,
@@ -4351,6 +4443,10 @@ impl Spec {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    with_tr_set(spec.tr_set, || translate_as_set(code, plan, spec))
+}
+
+fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // An NGG primitive shader making its own primitives: translated as a workgroup of
     // `mesh::NGG_THREADS` threads, then made a mesh stage (`Spec::ngg_mesh`).
     if spec.ngg_mesh && spec.stage == Stage::Vertex {
@@ -5646,6 +5742,10 @@ fn plain_lds(name: &str) -> bool {
 /// not all run ([`divergent_lane_ops`]) by kind (`readlane`, `readfirstlane`, `dpp`,
 /// `permlane`, `swizzle`).
 pub fn lockstep_census(spec: &Spec, code: &[Inst]) -> String {
+    with_tr_set(spec.tr_set, || lockstep_census_as_set(spec, code))
+}
+
+fn lockstep_census_as_set(spec: &Spec, code: &[Inst]) -> String {
     let (lockstep, one_wave) = lockstep_mode(spec, code, &crate::HashSet::default());
     let uses_lds = code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
     let mask_values = one_wave && !uses_lds && crate::wavemask::reads_mask_values_except(code, spec.wave64, &crate::HashSet::default());
@@ -7764,6 +7864,8 @@ impl Spec {
             per_lane,
             lane_votes,
             lockstep_off,
+            // (The session's, live: a stored spec is of the environment's switches.)
+            tr_set: _,
             sg_waves,
             sg_appends,
             known_active,
@@ -8101,6 +8203,7 @@ impl Spec {
             per_lane: f(13),
             lane_votes: f(14),
             lockstep_off: f(15),
+            tr_set: 0,
             sg_waves: f(16),
             sg_appends: f(17),
             known_active: f(18),
@@ -9684,6 +9787,39 @@ pub(crate) mod tests {
         let code = crate::decode_program(&words).unwrap();
         assert_eq!(code[5].branch_target(), Some(8), "{:?}", code[5].name());
         assert_eq!(bvh::list_reads(&code).into_iter().collect::<Vec<_>>(), [32]);
+    }
+
+    /// A spec's own set of translation switches decides its hash and stays with the thread only
+    /// while it is hashed or translated: no set and a given empty set hash alike where the
+    /// environment sets no switch, each switch of a given set changes the hash, and a set without
+    /// its `GIVEN` bit says nothing.
+    #[test]
+    fn a_specs_switch_set_is_its_own() {
+        use std::hash::{Hash, Hasher};
+        let h = |set: u32| {
+            let mut s = Spec::compute([8, 8, 1]);
+            s.tr_set = set;
+            let mut x = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut x);
+            x.finish()
+        };
+        let mut seen = vec![h(tr_set::GIVEN)];
+        for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::SCALAR_READS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3] {
+            let x = h(tr_set::GIVEN | bit);
+            assert!(!seen.contains(&x), "bit {bit}");
+            seen.push(x);
+            assert_eq!(h(bit), h(0), "bit {bit} without GIVEN");
+        }
+        assert_eq!(tr_set_now(), 0);
+        with_tr_set(tr_set::GIVEN | tr_set::NATIVE_WAVES | tr_set::BUF_RUNS * 3, || {
+            assert!(native_waves() && !native_masks() && watchdog_sgprs() && mem::buf_runs() == 3);
+            assert_eq!(h(tr_set::GIVEN), seen[0], "a spec's set, not the thread's");
+            assert!(native_waves(), "the set comes back after a spec's hash");
+        });
+        assert_eq!(tr_set_now(), 0);
+        if std::env::vars().all(|(k, _)| !k.starts_with("DS_")) {
+            assert_eq!(h(0), seen[0]);
+        }
     }
 
     /// A look for a hook at a fixed address, as the title's libraries make it, is told from
