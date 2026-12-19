@@ -711,7 +711,6 @@ sysv! {
             name: cstr(name).chars().take(31).collect(),
             entry, arg_init, ctx, ctx_size, started: false, running: false, arg_on_run_ptr: 0, guard_reported: false,
         };
-        let rsp = prepare_stack(fiber, &f);
         if ctx_size >= GUARD_MIN_CONTEXT {
             for i in 0..GUARD_WORDS {
                 *((ctx + i * 8) as *mut u64) = GUARD_WORD;
@@ -719,6 +718,9 @@ sysv! {
         }
         std::ptr::write_bytes(fiber as *mut u8, 0, 0x100);
         *(fiber as *mut u64) = FIBER_MAGIC;
+        // (After the object is cleared: it keeps the host stack's base, `OBJ_ALT_BASE`, which
+        // `sceFiberFinalize` frees.)
+        let rsp = prepare_stack(fiber, &f);
         *((fiber + OBJ_RSP) as *mut u64) = rsp;
         crate::info!("fiber {fiber:#x} '{}' entry {} ctx {ctx:#x}+{ctx_size:#x}", f.name, crate::loader::describe_addr(entry));
         with(|m| m.insert(fiber, f));

@@ -40,19 +40,20 @@ macro_rules! sysv {
 #[macro_export]
 macro_rules! sysv {
     ( $( $(#[$m:meta])* fn $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) $( -> $ret:ty )? $body:block )* ) => {
-        $( $crate::sysv_one! { { $(#[$m])* } $name { $( -> $ret )? } $body [] [] [] $( $arg : $ty , )* } )*
+        $( $crate::sysv_one! { { $(#[$m])* } $name { $( -> $ret )? } $body [] [] [] [] $( $arg : $ty , )* } )*
     };
 }
 
-/// One `sysv!` function (native arm64): its parameters placed one by one ([all as declared
-/// for the signature] [those narrowed from a slot] [a token per parameter so far]).
+/// One `sysv!` function (native arm64): its parameters placed one by one ([as the signature
+/// has them] [register ones narrowed] [stack ones narrowed] [a token per parameter so far]).
 #[cfg(not(target_arch = "x86_64"))]
 #[macro_export]
 macro_rules! sysv_one {
-    ({ $(#[$m:meta])* } $name:ident { $($ret:tt)* } $body:block [ $( $p:ident : $pt:ty , )* ] [ $( $w:ident : $wt:ty , )* ] [ $($n:tt)* ]) => {
+    ({ $(#[$m:meta])* } $name:ident { $($ret:tt)* } $body:block [ $( $p:ident : $pt:ty , )* ] [ $( $r:ident : $rt:ty , )* ] [ $( $w:ident : $wt:ty , )* ] [ $($n:tt)* ]) => {
         $(#[$m])*
         #[allow(non_snake_case, unused_variables, unused_unsafe, clippy::missing_safety_doc, clippy::too_many_arguments)]
         pub unsafe extern "C" fn $name( $( $p : $pt ),* ) $($ret)* {
+            $( let $r: $rt = $crate::hle::GuestReg::from_reg($r); )*
             $( let $w: $wt = $crate::hle::GuestSlot::from_slot($w); )*
             let __traced = $crate::log::TRACE_HLE.load(std::sync::atomic::Ordering::Relaxed)
                 && $crate::hle::trace_call(stringify!($name), &[ $( $crate::hle::ArgFmt::fmt_arg(&$p) ),* ]);
@@ -67,12 +68,50 @@ macro_rules! sysv_one {
             __r
         }
     };
-    ({ $($m:tt)* } $name:ident { $($ret:tt)* } $body:block [ $($p:tt)* ] [ $($w:tt)* ] [ _ _ _ _ _ _ _ _ $($n:tt)* ] $arg:ident : $ty:ty , $($rest:tt)*) => {
-        $crate::sysv_one! { { $($m)* } $name { $($ret)* } $body [ $($p)* $arg : <$ty as $crate::hle::GuestSlot>::Slot , ] [ $($w)* $arg : $ty , ] [ _ _ _ _ _ _ _ _ $($n)* _ ] $($rest)* }
+    ({ $($m:tt)* } $name:ident { $($ret:tt)* } $body:block [ $($p:tt)* ] [ $($r:tt)* ] [ $($w:tt)* ] [ _ _ _ _ _ _ _ _ $($n:tt)* ] $arg:ident : $ty:ty , $($rest:tt)*) => {
+        $crate::sysv_one! { { $($m)* } $name { $($ret)* } $body [ $($p)* $arg : <$ty as $crate::hle::GuestSlot>::Slot , ] [ $($r)* ] [ $($w)* $arg : $ty , ] [ _ _ _ _ _ _ _ _ $($n)* _ ] $($rest)* }
     };
-    ({ $($m:tt)* } $name:ident { $($ret:tt)* } $body:block [ $($p:tt)* ] [ $($w:tt)* ] [ $($n:tt)* ] $arg:ident : $ty:ty , $($rest:tt)*) => {
-        $crate::sysv_one! { { $($m)* } $name { $($ret)* } $body [ $($p)* $arg : $ty , ] [ $($w)* ] [ $($n)* _ ] $($rest)* }
+    ({ $($m:tt)* } $name:ident { $($ret:tt)* } $body:block [ $($p:tt)* ] [ $($r:tt)* ] [ $($w:tt)* ] [ $($n:tt)* ] $arg:ident : $ty:ty , $($rest:tt)*) => {
+        $crate::sysv_one! { { $($m)* } $name { $($ret)* } $body [ $($p)* $arg : <$ty as $crate::hle::GuestReg>::Reg , ] [ $($r)* $arg : $ty , ] [ $($w)* ] [ $($n)* _ ] $($rest)* }
     };
+}
+
+/// A parameter type as it comes in a register (`sysv!` on native arm64): an integer narrower
+/// than 32 bits (or a bool) in a 32-bit one, narrowed in the function. Apple's arm64 convention
+/// has the caller extend such an argument to 32 bits, which System V doesn't ask of the guest.
+pub trait GuestReg: Sized {
+    type Reg;
+    fn from_reg(r: Self::Reg) -> Self;
+}
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! reg_narrow { ($($t:ty),*) => { $( impl GuestReg for $t { type Reg = u32; #[inline(always)] fn from_reg(r: u32) -> $t { r as $t } } )* } }
+#[cfg(not(target_arch = "x86_64"))]
+reg_narrow!(u8, u16, i8, i16);
+#[cfg(not(target_arch = "x86_64"))]
+impl GuestReg for bool {
+    type Reg = u32;
+    #[inline(always)]
+    fn from_reg(r: u32) -> bool {
+        r as u8 != 0
+    }
+}
+macro_rules! reg_self { ($($t:ty),*) => { $( impl GuestReg for $t { type Reg = $t; #[inline(always)] fn from_reg(r: $t) -> $t { r } } )* } }
+#[cfg(target_arch = "x86_64")]
+reg_self!(u8, u16, i8, i16, bool);
+reg_self!(u32, u64, usize, i32, i64, isize, f32, f64);
+impl<T> GuestReg for *const T {
+    type Reg = *const T;
+    #[inline(always)]
+    fn from_reg(r: *const T) -> *const T {
+        r
+    }
+}
+impl<T> GuestReg for *mut T {
+    type Reg = *mut T;
+    #[inline(always)]
+    fn from_reg(r: *mut T) -> *mut T {
+        r
+    }
 }
 
 /// A parameter type's guest slot (`sysv!` on native arm64).

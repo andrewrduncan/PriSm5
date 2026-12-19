@@ -37,6 +37,9 @@ const ROOM: u64 = 16 << 20;
 static CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 pub fn set_cache_dir(dir: std::path::PathBuf) {
+    // (The translator's key read now, at start-up, before a rebuild could replace the
+    // executable under a run that translates later.)
+    translator_key();
     if std::fs::create_dir_all(&dir).is_ok() {
         let _ = CACHE_DIR.set(dir);
     }
@@ -60,7 +63,7 @@ pub fn translate(elf: &[u8], name: &str) -> Result<Translated, String> {
     let tk = translator_key();
     let key = recomp::cache::hash(elf, tk);
     let file = CACHE_DIR.get().filter(|_| tk != 0).map(|d| d.join(format!("{}-{key:016x}.bin", std::path::Path::new(name).file_name().map_or("module".into(), |n| n.to_string_lossy()))));
-    if let Some(tr) = file.as_deref().and_then(|f| recomp::cache::load(f, key)) {
+    if let Some(tr) = file.as_deref().and_then(|f| recomp::cache::load(f, key, recomp::translate::blob_offset(&img))) {
         crate::info!("{name}: translation loaded ({} KiB) in {:.2?}", 4 * tr.code.len() / 1024, t.elapsed());
         let more = recomp::translate::More::new(img).map_err(|e| format!("{name}: {e}"))?;
         return Ok(Translated { tr, more: std::sync::Mutex::new(Some(Box::new(more))) });
@@ -134,6 +137,26 @@ pub fn bind_hle() {
 struct Guest {
     cpu: Box<Cpu>,
     _lookup: Box<[[u64; 2]]>,
+    stack: Stack,
+}
+
+/// A title thread's stack: its mapping (guard page first), unmapped when the thread ends (it
+/// ends on its host stack, `thread::ds_guest_thread_exit`).
+struct Stack {
+    base: u64,
+    len: u64,
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.base as *mut libc::c_void, self.len as usize) };
+    }
+}
+
+/// The calling title thread's stack as (lowest address, size), guard page excluded: what the
+/// title asks its thread's attributes for (`thread::current_stack`).
+pub fn guest_stack() -> Option<(u64, u64)> {
+    GUEST.try_with(|g| g.borrow().as_ref().map(|g| (g.stack.base + crate::mem::PAGE, g.stack.len - crate::mem::PAGE))).ok().flatten()
 }
 
 thread_local! {
@@ -156,7 +179,7 @@ pub fn enter_thread(tp: u64, stack: u64) {
     cpu.resolve = recomp::rt::resolve as *const () as u64;
     cpu.lookup = lookup.as_mut_ptr() as u64;
     recomp::native::set_current(&mut *cpu);
-    GUEST.with(|g| *g.borrow_mut() = Some(Guest { cpu, _lookup: lookup }));
+    GUEST.with(|g| *g.borrow_mut() = Some(Guest { cpu, _lookup: lookup, stack: Stack { base: base as u64, len: stack + guard } }));
 }
 
 /// Calls title function `entry` on this thread with integer arguments `args`; its rax. The
@@ -172,6 +195,15 @@ pub fn call_on_stack(entry: u64, args: &[u64], top: u64) -> u64 {
 }
 
 fn call_on(entry: u64, args: &[u64], top: Option<u64>) -> u64 {
+    // A host function given where the title's would be (a guest thread of the runtime's own,
+    // AvPlayer's event thread; a callback of ours): called as itself (`guest!` functions are
+    // plain C here), on this host stack.
+    if !recomp::rt::is_guest(entry) {
+        assert!(args.len() <= 6, "a host function called as guest code with {} arguments", args.len());
+        let a = |i: usize| args.get(i).copied().unwrap_or(0);
+        let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
+        return f(a(0), a(1), a(2), a(3), a(4), a(5));
+    }
     let cpu: *mut Cpu = GUEST.with(|g| {
         let mut g = g.borrow_mut();
         if g.is_none() {

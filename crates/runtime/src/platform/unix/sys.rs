@@ -474,17 +474,19 @@ pub unsafe fn gregs<'a>(uc: *const libc::ucontext_t) -> &'a mut [i64] {
     }
     // Native arm64: the title's registers as its translation keeps them (guest register i in
     // x<i>), in x86-64's order, rip the guest instruction the faulting host one belongs to (the
-    // host address if none: host code). A copy: writes to it change nothing. (One for all
-    // threads: a report's; two at once may mix.)
+    // host address if none: host code). A copy: writes to it change nothing. (One per thread:
+    // faults on two threads at once don't share it.)
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        static mut VIEW: [i64; 21] = [0; 21];
+        thread_local! {
+            static VIEW: std::cell::UnsafeCell<[i64; 21]> = const { std::cell::UnsafeCell::new([0; 21]) };
+        }
         unsafe {
             let ss = &(*(*uc).uc_mcontext).__ss;
             let x = |i: usize| ss.__x[i] as i64;
             let pc = ss.__pc;
             let rip = recomp::rt::guest_pc(pc).unwrap_or(pc);
-            let v = &mut *std::ptr::addr_of_mut!(VIEW);
+            let v = &mut *VIEW.with(|v| v.get());
             *v = [x(0), x(3), x(1), x(2), x(7), x(6), x(5), x(4), x(8), x(9), x(10), x(11), x(12), x(13), x(14), x(15), rip as i64, 0, 0, 0, 0];
             &mut v[..]
         }

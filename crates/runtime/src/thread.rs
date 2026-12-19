@@ -338,6 +338,11 @@ pub fn movie_playing() -> bool {
 /// The calling thread's stack as (lowest address, size): guest threads run on their host
 /// thread's stack, so this is the stack a title asks its own thread's attributes for.
 pub fn current_stack() -> Option<(u64, u64)> {
+    // (Native arm64: title code runs on a stack of its own, `native::enter_thread`.)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(s) = crate::native::guest_stack() {
+        return Some(s);
+    }
     #[cfg(target_os = "linux")]
     unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();

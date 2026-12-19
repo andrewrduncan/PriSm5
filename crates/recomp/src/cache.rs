@@ -50,8 +50,11 @@ pub fn save(path: &Path, key: u64, t: &Translation) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// The translation at `path` if it is one under `key`.
-pub fn load(path: &Path, key: u64) -> Option<Translation> {
+/// The translation at `path` if it is one under `key`, made for a blob at `blob` (the module's
+/// `translate::blob_offset`). Beyond its checksum, a file whose parts don't fit together (an
+/// entry point, stub or pc-map word outside its code, entry points out of order) is not one:
+/// its code is going to run.
+pub fn load(path: &Path, key: u64, blob: u64) -> Option<Translation> {
     let b = std::fs::read(path).ok()?;
     if b.len() < 8 * 17 {
         return None;
@@ -71,14 +74,18 @@ pub fn load(path: &Path, key: u64) -> Option<Translation> {
     if h[0] != MAGIC || h[1] != key {
         return None;
     }
+    if h[2] != blob {
+        return None;
+    }
     let stubs = Stubs { dispatch: h[3] as u32, enter: h[4] as u32, exit: h[5] as u32, fail: h[6] as u32, ret_miss: h[7] as u32 };
     let mut stats = Stats { functions: h[8] as usize, extra_regions: h[9] as usize, instructions: h[10] as usize, jump_tables: h[11] as usize, ..Default::default() };
     if h[12] > 0 {
         stats.untranslated.insert("(cached)".into(), (h[12] as usize, String::new()));
     }
-    let (nc, ne, np) = (h[13] as usize, h[14] as usize, h[15] as usize);
+    let (nc, ne, np) = (usize::try_from(h[13]).ok()?, usize::try_from(h[14]).ok()?, usize::try_from(h[15]).ok()?);
     let rest = &body[16 * 8..];
-    if rest.len() != 4 * nc + 12 * ne + 8 * np {
+    let want = nc.checked_mul(4)?.checked_add(ne.checked_mul(12)?)?.checked_add(np.checked_mul(8)?)?;
+    if rest.len() != want || [h[3], h[4], h[5], h[6], h[7]].iter().any(|&w| w >= nc as u64) {
         return None;
     }
     let u32_at = |o: usize| u32::from_le_bytes(rest[o..o + 4].try_into().unwrap());
@@ -86,7 +93,11 @@ pub fn load(path: &Path, key: u64) -> Option<Translation> {
     let e0 = 4 * nc;
     let entries = (0..ne).map(|k| (u64::from_le_bytes(rest[e0 + 12 * k..e0 + 12 * k + 8].try_into().unwrap()), u32_at(e0 + 12 * k + 8))).collect();
     let p0 = e0 + 12 * ne;
-    let pcmap = (0..np).map(|k| (u32_at(p0 + 8 * k), u32_at(p0 + 8 * k + 4))).collect();
+    let pcmap: Vec<(u32, u32)> = (0..np).map(|k| (u32_at(p0 + 8 * k), u32_at(p0 + 8 * k + 4))).collect();
+    let entries: Vec<(u64, u32)> = entries;
+    if entries.iter().any(|e| e.1 as usize >= nc || e.0 >= blob) || entries.windows(2).any(|w| w[0].0 >= w[1].0) || pcmap.iter().any(|p| p.0 as usize >= nc) {
+        return None;
+    }
     Some(Translation { code, blob_offset: h[2], entries, stubs, stats, pcmap })
 }
 
@@ -97,7 +108,7 @@ mod tests {
     #[test]
     fn a_translation_comes_back_whole() {
         let t = Translation {
-            code: vec![1, 2, 3, 0xd503_201f],
+            code: vec![1, 2, 3, 0xd503_201f, 0],
             blob_offset: 0x10_0000,
             entries: vec![(0x40, 2), (0x80, 3)],
             stubs: Stubs { dispatch: 0, enter: 1, exit: 2, fail: 3, ret_miss: 4 },
@@ -108,15 +119,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.bin");
         save(&p, 42, &t).unwrap();
-        let u = load(&p, 42).unwrap();
+        let u = load(&p, 42, 0x10_0000).unwrap();
         assert_eq!((u.code, u.blob_offset, u.entries, u.pcmap), (t.code, t.blob_offset, t.entries, t.pcmap));
         assert_eq!((u.stubs.ret_miss, u.stats.functions), (4, 7));
-        assert!(load(&p, 43).is_none(), "another key");
+        assert!(load(&p, 43, 0x10_0000).is_none(), "another key");
+        assert!(load(&p, 42, 0x20_0000).is_none(), "another placement");
         let mut b = std::fs::read(&p).unwrap();
         let n = b.len();
         b[200 % n] ^= 1;
         std::fs::write(&p, &b).unwrap();
-        assert!(load(&p, 42).is_none(), "damaged");
+        assert!(load(&p, 42, 0x10_0000).is_none(), "damaged");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

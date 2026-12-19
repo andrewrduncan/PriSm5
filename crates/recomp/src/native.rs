@@ -76,13 +76,19 @@ fn shared(ret_miss: u64, key: u64) -> Vec<u32> {
     let mut a = Asm::new();
     let (rsp, cpu) = (host::gpr(4), host::CPU);
     // Frame: [0, 64) the stack arguments, [64, 128) x3 x4 x5 x12 x13 x14 x15 and the guest's
-    // FPCR.
-    a.sub_imm(true, SP, SP, 128);
+    // FPCR, [128, 144) its MXCSR and x87 control word. (Those two are in the thread's `Cpu`,
+    // which the thread's fibers share: a fiber switched away from in the call gets its own
+    // back with its FPCR, as the x86 switch keeps them per fiber.)
+    a.sub_imm(true, SP, SP, 144);
     a.stp(3, 4, SP, 64);
     a.stp(5, 12, SP, 80);
     a.stp(13, 14, SP, 96);
     a.mrs_fpcr(17);
     a.stp(15, 17, SP, 112);
+    a.ldr(Size::W, 17, cpu, off::MXCSR as i64);
+    a.str(Size::W, 17, SP, 128);
+    a.ldr(Size::H, 17, cpu, off::X87 as i64);
+    a.str(Size::H, 17, SP, 136);
     a.str(Size::X, rsp, cpu, (off::GPR + 8 * 4) as i64);
     // (The guest's stack arguments: the 7th and 8th go in x6 and x7, the rest on the host's
     // stack.)
@@ -103,19 +109,27 @@ fn shared(ret_miss: u64, key: u64) -> Vec<u32> {
     a.ldp(6, 7, 20, 8);
     // (The host's FPCR: x28 holds it while guest code runs.)
     a.msr_fpcr(28);
+    // (Barriers around the host function: its plain accesses of guest memory stay after the
+    // guest's before it and before the guest's after it, as x86's order has them.)
+    a.dmb_ish();
     a.blr(19);
+    a.dmb_ish();
     a.mov(true, host::gpr(2), 1);
     // The thread's `Cpu` (this may be another thread than the call came from): its pthread
     // key's slot, from the thread's TSD base (TPIDRRO_EL0; its low 3 bits aren't the base's).
     a.emit(0xd53b_d060 | 16); // mrs x16, tpidrro_el0
     a.and_imm(true, 16, 16, !7u64);
     a.ldr(Size::X, cpu, 16, 8 * key as i64);
+    a.ldr(Size::W, 16, SP, 128);
+    a.str(Size::W, 16, cpu, off::MXCSR as i64);
+    a.ldr(Size::H, 16, SP, 136);
+    a.str(Size::H, 16, cpu, off::X87 as i64);
     a.ldp(15, 17, SP, 112);
     a.msr_fpcr(17);
     a.ldp(13, 14, SP, 96);
     a.ldp(5, 12, SP, 80);
     a.ldp(3, 4, SP, 64);
-    a.add_imm(true, SP, SP, 128);
+    a.add_imm(true, SP, SP, 144);
     // ret: the guest return address popped, then the host-stack pair.
     let miss: Label = a.label();
     a.ldr_post(Size::X, 16, rsp, 8);

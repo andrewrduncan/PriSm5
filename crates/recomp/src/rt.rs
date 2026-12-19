@@ -130,6 +130,12 @@ pub fn guest_pc(pc: u64) -> Option<u64> {
     (p > 0).then(|| m.base + m.pcmap[p - 1].1 as u64)
 }
 
+/// Whether `g` is the title's: in a loaded module, or bound to a host function for guest code
+/// ([`special`]). Anything else a host is asked to run as guest code is a host function.
+pub fn is_guest(g: u64) -> bool {
+    SPECIAL.read().unwrap().as_ref().is_some_and(|s| s.contains_key(&g)) || MODULES.read().unwrap().iter().any(|m| g >= m.base && g < m.base + m.span)
+}
+
 /// The translation of guest address `g`, if one is loaded.
 pub fn find(g: u64) -> Option<u64> {
     if let Some(&h) = SPECIAL.read().unwrap().as_ref().and_then(|s| s.get(&g)) {
@@ -189,7 +195,7 @@ fn more(g: u64) -> Option<u64> {
     if let Some(h) = find(g) {
         return Some(h);
     }
-    let (k, chunk, at) = {
+    let (base, chunk, at) = {
         let mods = MODULES.read().unwrap();
         let k = mods.iter().position(|m| g >= m.base && g < m.base + m.span && m.more.is_some())?;
         let m = &mods[k];
@@ -209,10 +215,12 @@ fn more(g: u64) -> Option<u64> {
             unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
             return None;
         }
-        (k, chunk, at)
+        (m.base, chunk, at)
     };
+    // (By its base again: modules may have been unregistered meanwhile. Run-time translations
+    // themselves are one at a time, `ONE`: its room is as it was.)
     let mut mods = MODULES.write().unwrap();
-    let m = &mut mods[k];
+    let m = mods.iter_mut().find(|m| m.base == base)?;
     let blob = m.code - m.base;
     unsafe { write_code(m.base + at, &chunk.code) };
     let w0 = ((at - blob) / 4) as u32;
@@ -248,6 +256,10 @@ pub static UNALIGNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
+    thread_local! {
+        /// The access last run again (a second fault there is not the race).
+        static RETRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
     UNALIGNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     use std::sync::atomic::{AtomicBool, Ordering, fence};
     static SPLIT: AtomicBool = AtomicBool::new(false);
@@ -277,6 +289,9 @@ pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
                 0x08e0_fc00 => (Op::Cas, 0),
                 0x38e0_8000 => (Op::Rmw(4), 0),
                 v if v & !0x7000 == 0x38e0_0000 && (v >> 12) & 7 <= 3 => (Op::Rmw((v >> 12) & 7), 0),
+                // (Another thread's fault at this access backpatched it after this one faulted
+                // (`backpatch`: a plain `ldur`/`stur` now): run it again, once.)
+                _ if matches!(w & 0x3fe0_0c00, 0x3840_0000 | 0x3800_0000) && RETRIED.replace(*pc) != *pc => return true,
                 _ => return false,
             },
         },

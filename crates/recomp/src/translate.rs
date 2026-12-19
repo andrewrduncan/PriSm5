@@ -239,7 +239,17 @@ fn reaching(f: &mut InstructionInfoFactory, insns: &[Instruction], at: usize, r:
 ///
 /// `any`: where the table's address can't be told, every table the unit could mean (each
 /// address it loads into the register): the addresses the jump may go to, not a table.
-fn jump_table(insns: &[Instruction], k: usize, img: &Image, relative: &HashMap<u64, u64>, is_insn: &dyn Fn(u64) -> bool, edges: &[(usize, usize)], any: bool) -> Option<Vec<u64>> {
+///
+/// With the targets, whether they are known to be all of them: false when the table's address
+/// was the nearest write's (a guess) or its length unknown (entries read while they land on
+/// instructions). Flag liveness takes only a complete list as the jump's successors.
+fn jump_table(insns: &[Instruction], k: usize, img: &Image, relative: &HashMap<u64, u64>, is_insn: &dyn Fn(u64) -> bool, edges: &[(usize, usize)], any: bool) -> Option<(Vec<u64>, bool)> {
+    let complete = std::cell::Cell::new(true);
+    jump_table_inner(insns, k, img, relative, is_insn, edges, any, &complete).map(|t| (t, complete.get()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn jump_table_inner(insns: &[Instruction], k: usize, img: &Image, relative: &HashMap<u64, u64>, is_insn: &dyn Fn(u64) -> bool, edges: &[(usize, usize)], any: bool, complete: &std::cell::Cell<bool>) -> Option<Vec<u64>> {
     let f = &mut InstructionInfoFactory::new();
     let j = &insns[k];
     let same = |a: Register, b: Register| a != Register::None && b != Register::None && a.full_register() == b.full_register();
@@ -336,6 +346,7 @@ fn jump_table(insns: &[Instruction], k: usize, img: &Image, relative: &HashMap<u
                 }
             }
             _ => {
+                complete.set(false);
                 for e in 0..4096 {
                     match entry(e) {
                         Some(t) if is_insn(t) => out.push(t),
@@ -390,6 +401,7 @@ fn jump_table(insns: &[Instruction], k: usize, img: &Image, relative: &HashMap<u
     }
     // Else (the flow still not known) the nearest write before it in the code, as compilers
     // place it.
+    complete.set(false);
     let b = lea_of(&insns[writer(f, insns, at, base, 256)?])?;
     if addend.is_some_and(|(w, c)| !same(c, base) && writer(f, insns, w, c, 256).and_then(|v| lea_of(&insns[v]).or_else(|| copy_of(&insns[v]).and_then(|r| writer(f, insns, v, r, 256).and_then(|u| lea_of(&insns[u]))))) != Some(b)) {
         return None;
@@ -429,6 +441,8 @@ struct Analysed {
     insns: Vec<Instruction>,
     live_out: Vec<u64>,
     tables: HashMap<usize, Vec<u64>>,
+    /// The tables whose targets may not be all of them (`jump_table`).
+    partial: HashSet<usize>,
     /// Where the indirect jumps not resolved may go (each table the unit could mean): entry
     /// points, for `dispatch` to find.
     maybe: Vec<u64>,
@@ -441,15 +455,19 @@ fn analyse(insns: Vec<Instruction>, img: &Image, relative: &HashMap<u64, u64>, s
     // (Again while more are found: code reached only through one table can hold another's
     // base.)
     let mut tables: HashMap<usize, Vec<u64>> = HashMap::new();
+    let mut partial: HashSet<usize> = HashSet::new();
     let mut edges: Vec<(usize, usize)> = Vec::new();
     loop {
         let before = tables.len();
         for k in 0..n {
             if insns[k].flow_control() == FlowControl::IndirectBranch
                 && !tables.contains_key(&k)
-                && let Some(t) = jump_table(&insns, k, img, relative, &is_insn, &edges, false)
+                && let Some((t, complete)) = jump_table(&insns, k, img, relative, &is_insn, &edges, false)
             {
                 edges.extend(t.iter().filter_map(|&g| pos(g)).map(|p| (k, p)));
+                if !complete {
+                    partial.insert(k);
+                }
                 tables.insert(k, t);
             }
         }
@@ -478,8 +496,8 @@ fn analyse(insns: Vec<Instruction>, img: &Image, relative: &HashMap<u64, u64>, s
                     FlowControl::ConditionalBranch => fall() | target(i.near_branch_target()),
                     FlowControl::UnconditionalBranch => target(i.near_branch_target()),
                     FlowControl::IndirectBranch => match tables.get(&k) {
-                        Some(ts) => ts.iter().fold(0, |a, &t| a | target(t)),
-                        None => flag::ARITH,
+                        Some(ts) if !partial.contains(&k) => ts.iter().fold(0, |a, &t| a | target(t)),
+                        _ => flag::ARITH,
                     },
                     _ => 0,
                 }
@@ -499,12 +517,12 @@ fn analyse(insns: Vec<Instruction>, img: &Image, relative: &HashMap<u64, u64>, s
     for k in 0..n {
         if insns[k].flow_control() == FlowControl::IndirectBranch
             && !tables.contains_key(&k)
-            && let Some(t) = jump_table(&insns, k, img, relative, &is_insn, &edges, true)
+            && let Some((t, _)) = jump_table(&insns, k, img, relative, &is_insn, &edges, true)
         {
             maybe.extend(t);
         }
     }
-    Analysed { insns, live_out, tables, maybe }
+    Analysed { insns, live_out, tables, partial, maybe }
 }
 
 /// Decodes from `seed` along every path (outside the functions `inside` covers): code reached
@@ -913,6 +931,12 @@ pub fn translate(img: &Image) -> Result<Translation, String> {
         Err(p) => ip < funcs[p - 1].1,
     };
     let relative = relative_values(img);
+    // (The loader relocates after the translation is made, which reads the image as the file
+    // has it: a relocation in a function's instructions would leave the translation with the
+    // unrelocated value. Position-independent modules have none; one that has is refused.)
+    if let Some(r) = img.relocs.iter().find(|r| inside(r.offset) || inside(r.offset + 7)) {
+        return Err(format!("a relocation in code at {:#x} ({}): text relocations are not translated", r.offset, r.name));
+    }
 
     // Pass 1: the units (functions, cut where they run into code translated before them,
     // and the code outside them reached by branches), the labels every branch needs, and the
