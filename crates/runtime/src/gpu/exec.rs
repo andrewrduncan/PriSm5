@@ -6956,13 +6956,25 @@ enum LockedBind {
     Floor,
 }
 
+/// Of stages bound under the image cache's lock: [sampled views, texture tables] taken there from
+/// this thread's memos (`memo_in_lock`).
+static LOCKED_MEMO_HITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a stage bound under the image cache's lock takes the sampled views and texture tables
+/// its thread's memos hold from them, as the memo loop does (`DS_MEMO_IN_LOCK=0`: all resolved
+/// under the lock, as before).
+fn memo_in_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MEMO_IN_LOCK").map_or(true, |v| v != "0"))
+}
+
 /// By `LockedBind`: stages bound under the image cache's lock.
 static LOCKED_BINDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// `LOCKED_BINDS` emptied with the memo stats (`images::reset_memo_stats`): counted in profiled
 /// runs only, in the same window (Codex C40).
 pub fn reset_locked_binds() {
-    for c in &LOCKED_BINDS {
+    for c in LOCKED_BINDS.iter().chain(LOCKED_MEMO_HITS.iter()) {
         c.store(0, Ordering::Relaxed);
     }
 }
@@ -6971,8 +6983,10 @@ pub fn reset_locked_binds() {
 pub fn locked_binds_line() -> String {
     let v = LOCKED_BINDS.each_ref().map(|c| c.load(Ordering::Relaxed));
     format!(
-        "    stages bound under the image cache's lock, by the first binding the memos missed: sampled view {}, null view {}, sampler {}, texture table {}, storage image {}, cube faces {}, other image array {}, floored samplers {}\n",
-        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]
+        "    stages bound under the image cache's lock, by the first binding the memos missed: sampled view {}, null view {}, sampler {}, texture table {}, storage image {}, cube faces {}, other image array {}, floored samplers {}; taken from the memos there (`DS_MEMO_IN_LOCK`): sampled views {}, texture tables {}\n",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+        LOCKED_MEMO_HITS[0].load(Ordering::Relaxed),
+        LOCKED_MEMO_HITS[1].load(Ordering::Relaxed)
     )
 }
 
@@ -25503,6 +25517,8 @@ impl Exec {
         // re-uploads of textures the title rewrote detiled after it).
         let mut failed: Vec<String> = Vec::new();
         BindClock::mark(&mut clk, 10);
+        let memo_in_lock = memo_in_lock();
+        let mut seen_in_lock = SeenViews::default();
         super::images::defer_refreshes();
         let r: Result<(), String> = super::images::with(|im| {
             for b in &found.tr.out.bindings {
@@ -25530,6 +25546,22 @@ impl Exec {
                         let want = keyed_view(&found.tr.spec, b, t);
                         // (A texture without its top levels read outside a sampler's clamp: made
                         // whole first, `images::dropped`.)
+                        // (A sampled view this thread's memo holds, as the memo loop above takes it: the
+                        // stage came here for another binding, and the lock is held as briefly as
+                        // possible; hp, v182: 49 % of locked stages came for a storage image.)
+                        if !storage && memo_in_lock && matches!(b.kind, BindingKind::Image(_) | BindingKind::ImageAlt(_)) && !super::images::dropping() {
+                            if let Some((view, image)) = super::images::view_hit(t, want, frame) {
+                                if profiling_on() {
+                                    LOCKED_MEMO_HITS[0].fetch_add(1, Ordering::Relaxed);
+                                }
+                                bound.imgs.push((b.binding, hal::DescKind::SampledImage, hal::image_binding(view)));
+                                bound.images.push(image);
+                                if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
+                                    bound.stencil_views.push(image);
+                                }
+                                continue;
+                            }
+                        }
                         if !storage && super::images::dropping() && b.kind_resource().is_some_and(|i| i < 64 && found.tr.out.lod_free & (1 << i) != 0) {
                             im.whole_for_texels(t);
                         }
@@ -25569,6 +25601,16 @@ impl Exec {
                     (BindingKind::ImageArray(_), Some(Resolved::ImageTable(entries))) => {
                         // (The translation's dimension: a table may hold null T#s only.)
                         let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
+                        // (From this thread's memos when all its entries are there, as above.)
+                        if memo_in_lock && super::tune::table_views() {
+                            if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, entries, frame, &mut bound.images, &mut seen_in_lock)) {
+                                if profiling_on() {
+                                    LOCKED_MEMO_HITS[1].fetch_add(1, Ordering::Relaxed);
+                                }
+                                bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos));
+                                continue;
+                            }
+                        }
                         let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
                         for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
                             let view = match entries.get(k).copied().flatten() {
