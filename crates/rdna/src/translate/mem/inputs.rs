@@ -39,6 +39,9 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             }
             tr.set_vreg_raw(8, i)?;
             tr.vertex_ids = Some((v, i));
+            if let Some(t) = crate::translate::tess::Tess::unpack(tr.spec.tess).filter(|t| t.mode == crate::translate::tess::MODE_DS) {
+                tess_ds_inputs(tr, v, t)?;
+            }
         }
         Stage::Fragment => {
             let fc = tr.input(tr.t.v4f, Some(BuiltIn::FragCoord), None);
@@ -218,6 +221,9 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             if tr.spec.ngg_mesh {
                 ngg_inputs(tr, idx)?;
             }
+            if let Some(t) = crate::translate::tess::Tess::unpack(tr.spec.tess).filter(|t| t.mode == crate::translate::tess::MODE_HS) {
+                tess_hs_inputs(tr, idx, w, t)?;
+            }
         }
     }
     Ok(())
@@ -346,6 +352,146 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     tr.set_vreg_raw(5, vid)?;
     tr.set_vreg_raw(8, inst)?;
     Ok(())
+}
+
+/// `Spec::tess` HS pass ([`crate::translate::tess`]): the merged LS-HS stage's registers for
+/// thread `idx` of workgroup `wg` (the pass's threadgroup `wg.x`), from the pass's parameter
+/// SGPRs (first patch, patches, index buffer address low/high, base vertex): s2 = the
+/// threadgroup's off-chip slot, s3 = merged wave info (this wave's LS threads in [7:0], HS
+/// threads in [15:8], the wave in [27:24], the waves in [31:28]), s4 = its tessellation factors'
+/// offset, s5 = 0; HS thread t: v0 = patch id, v1 = relative patch [7:0] | control point
+/// [12:8]; LS thread t: v2 = vertex id (the index of input control point t, plus the base
+/// vertex), v3 = t (relative auto id), v4 = 0, v5 = instance 0.
+pub(super) fn tess_hs_inputs(tr: &mut T, idx: Word, wg: Word, t: crate::translate::tess::Tess) -> R<()> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let p = t.param_sgpr;
+    let first = tr.sreg(p)?;
+    let total = tr.sreg(p + 1)?;
+    let ia_lo = tr.sreg(p + 2)?;
+    let ia_hi = tr.sreg(p + 3)?;
+    let base_vertex = tr.sreg(p + 4)?;
+    let tgx = e(tr.b.composite_extract(u, None, wg, [0]))?;
+    let kppt = tr.u(t.ppt);
+    let tg_first_rel = e(tr.b.i_mul(u, None, tgx, kppt))?;
+    let tg_first = e(tr.b.i_add(u, None, first, tg_first_rel))?;
+    // Patches in this threadgroup: min(ppt, total - tgx * ppt).
+    let left = e(tr.b.i_sub(u, None, total, tg_first_rel))?;
+    let here = e(tr.b.ext_inst(u, None, tr.glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(left), Operand::IdRef(kppt)]))?;
+    let kin = tr.u(t.in_cp);
+    let kout = tr.u(t.out_cp);
+    let ls_n = e(tr.b.i_mul(u, None, here, kin))?;
+    let hs_n = e(tr.b.i_mul(u, None, here, kout))?;
+    let w = if tr.spec.wave64 { 64 } else { 32 };
+    let waves = t.threads(w) / w;
+    let kshift = tr.u(w.trailing_zeros());
+    let wave = e(tr.b.shift_right_logical(u, None, idx, kshift))?;
+    let kw = tr.u(w);
+    let wave_base = e(tr.b.i_mul(u, None, wave, kw))?;
+    let z = tr.u(0);
+    let count = |tr: &mut T, n: Word| -> R<Word> {
+        let past = e(tr.b.u_greater_than_equal(b, None, wave_base, n))?;
+        let left = e(tr.b.i_sub(u, None, n, wave_base))?;
+        let left = e(tr.b.ext_inst(u, None, tr.glsl, rspirv::spirv::GlslStd450Op::UMin as u32, [Operand::IdRef(left), Operand::IdRef(kw)]))?;
+        e(tr.b.select(u, None, past, z, left))
+    };
+    let ls_c = count(tr, ls_n)?;
+    let hs_c = count(tr, hs_n)?;
+    let k8 = tr.u(8);
+    let k24 = tr.u(24);
+    let hs_c = e(tr.b.shift_left_logical(u, None, hs_c, k8))?;
+    let wv = e(tr.b.shift_left_logical(u, None, wave, k24))?;
+    let s3 = e(tr.b.bitwise_or(u, None, ls_c, hs_c))?;
+    let s3 = e(tr.b.bitwise_or(u, None, s3, wv))?;
+    let nw = tr.u(waves << 28);
+    let s3 = e(tr.b.bitwise_or(u, None, s3, nw))?;
+    tr.set_sreg(3, s3)?;
+    let ks = tr.u(t.slot_log2);
+    let s2 = e(tr.b.shift_left_logical(u, None, tgx, ks))?;
+    tr.set_sreg(2, s2)?;
+    let ktf = tr.u(t.ppt * t.tf_bytes);
+    let s4 = e(tr.b.i_mul(u, None, tgx, ktf))?;
+    tr.set_sreg(4, s4)?;
+    tr.set_sreg(5, z)?;
+    // HS thread: its patch and control point.
+    let rel = e(tr.b.u_div(u, None, idx, kout))?;
+    let cp = e(tr.b.u_mod(u, None, idx, kout))?;
+    let pid = e(tr.b.i_add(u, None, tg_first, rel))?;
+    tr.set_vreg_raw(0, pid)?;
+    let cp8 = e(tr.b.shift_left_logical(u, None, cp, k8))?;
+    let v1 = e(tr.b.bitwise_or(u, None, rel, cp8))?;
+    tr.set_vreg_raw(1, v1)?;
+    // LS thread: input control point `idx` of the threadgroup.
+    let lrel = e(tr.b.u_div(u, None, idx, kin))?;
+    let lcp = e(tr.b.u_mod(u, None, idx, kin))?;
+    let lp = e(tr.b.i_add(u, None, tg_first, lrel))?;
+    let k = e(tr.b.i_mul(u, None, lp, kin))?;
+    let k = e(tr.b.i_add(u, None, k, lcp))?;
+    let vid = if t.index_size == 2 || t.index_size == 4 {
+        let u64t = tr.t.u64;
+        let base = access::u64_of(tr, ia_lo, ia_hi)?;
+        let ksz = tr.u(t.index_size);
+        let off = e(tr.b.i_mul(u, None, k, ksz))?;
+        let off = e(tr.b.u_convert(u64t, None, off))?;
+        let a = e(tr.b.i_add(u64t, None, base, off))?;
+        let m4 = tr.u64c(!3u64);
+        let a4 = e(tr.b.bitwise_and(u64t, None, a, m4))?;
+        let (ptr, _) = global::guest_ptr(tr, a4, u)?;
+        let (ma, ops) = access::aligned(4);
+        let word = e(tr.b.load(u, None, ptr, ma, ops))?;
+        if t.index_size == 2 {
+            let k3 = tr.u64c(3);
+            let lowb = e(tr.b.bitwise_and(u64t, None, a, k3))?;
+            let lowb = e(tr.b.u_convert(u, None, lowb))?;
+            let sh = e(tr.b.i_mul(u, None, lowb, k8))?;
+            let k16 = tr.u(16);
+            e(tr.b.bit_field_u_extract(u, None, word, sh, k16))?
+        } else {
+            word
+        }
+    } else {
+        k
+    };
+    let vid = e(tr.b.i_add(u, None, vid, base_vertex))?;
+    tr.set_vreg_raw(2, vid)?;
+    tr.set_vreg_raw(3, idx)?;
+    tr.set_vreg_raw(4, z)?;
+    tr.set_vreg_raw(5, z)?;
+    Ok(())
+}
+
+/// `Spec::tess` DS pass ([`crate::translate::tess`]): the domain stage's registers for vertex
+/// `vid` of the pass's triangle list (patch `vid / verts_per_patch`, its corner the rest), from
+/// the pass's first patch (its parameter SGPR): v5/v6 = (u, v), v7 = the patch's relative id in
+/// its threadgroup, v8 = patch id, s4 = the threadgroup's off-chip slot.
+pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::Tess) -> R<()> {
+    let (u, b, f) = (tr.t.u32, tr.t.bool_, tr.t.f32);
+    let first = tr.sreg(t.param_sgpr)?;
+    let kv = tr.u(t.verts_per_patch());
+    let pi = e(tr.b.u_div(u, None, vid, kv))?;
+    let c = e(tr.b.u_mod(u, None, vid, kv))?;
+    let corners = t.corners();
+    let (mut cu, mut cv) = (tr.f(corners[0].0), tr.f(corners[0].1));
+    for (k, &(x, y)) in corners.iter().enumerate().skip(1) {
+        let kk = tr.u(k as u32);
+        let is = e(tr.b.i_equal(b, None, c, kk))?;
+        let fx = tr.f(x);
+        let fy = tr.f(y);
+        cu = e(tr.b.select(f, None, is, fx, cu))?;
+        cv = e(tr.b.select(f, None, is, fy, cv))?;
+    }
+    let cu = tr.to_u(cu)?;
+    let cv = tr.to_u(cv)?;
+    tr.set_vreg_raw(5, cu)?;
+    tr.set_vreg_raw(6, cv)?;
+    let kppt = tr.u(t.ppt);
+    let tgx = e(tr.b.u_div(u, None, pi, kppt))?;
+    let rel = e(tr.b.u_mod(u, None, pi, kppt))?;
+    tr.set_vreg_raw(7, rel)?;
+    let pid = e(tr.b.i_add(u, None, first, pi))?;
+    tr.set_vreg_raw(8, pid)?;
+    let ks = tr.u(t.slot_log2);
+    let s4 = e(tr.b.shift_left_logical(u, None, tgx, ks))?;
+    tr.set_sreg(4, s4)
 }
 
 // ---------------------------------------------------------------------------
