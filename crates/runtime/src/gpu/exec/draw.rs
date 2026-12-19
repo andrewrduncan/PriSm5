@@ -104,6 +104,10 @@ pub(super) fn steps_split_line() -> String {
 /// instance), none of the last eight pairs].
 static PAIR_CENSUS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Buffer-delta draws whose rendering instance had ended by the time they were recorded
+/// (`draw_inner`): begun again for them.
+static DELTA_AGAIN: AtomicU64 = AtomicU64::new(0);
+
 /// What a full draw's targets, pipeline and hazard check gave, that a
 /// buffer-delta draw right after it takes over (`DrawDelta`).
 #[derive(Clone, Copy)]
@@ -315,8 +319,8 @@ pub(super) fn delta_line() -> String {
         String::new()
     };
     empty + &format!(
-        "    buffer-delta draws: {} of {} candidates (refused: modes {}, translations or indices {}, images or samplers {}, image lookups {}, clears or reloads pending {}, textures {}, rendering instance {}); stages binding the draw before's images and samplers {}, looking them up {}{verified}{costs}\n",
-        d[1], d[0], d[2], d[3], d[4], d[5], d[6], d[7], d[8], b[0], b[1]
+        "    buffer-delta draws: {} of {} candidates (refused: modes {}, translations or indices {}, images or samplers {}, image lookups {}, clears or reloads pending {}, textures {}, rendering instance {}; {} with the instance begun again); stages binding the draw before's images and samplers {}, looking them up {}{verified}{costs}\n",
+        d[1], d[0], d[2], d[3], d[4], d[5], d[6], d[7], d[8], DELTA_AGAIN.load(Relaxed), b[0], b[1]
     )
 }
 
@@ -4162,10 +4166,17 @@ impl Exec {
         }
         let t_bind = since(t0);
         // (A buffer-delta draw keeps the instance: the draw before it
-        // neither sampled nor stored an attachment of it.)
+        // neither sampled nor stored an attachment of it. Unless its own preparation ended it: a
+        // batch without room left for it is submitted (`reserve`), and the next command buffer
+        // has neither the instance nor any dynamic state. Both are made again then, as a full
+        // draw's.)
+        let ended = self.rendering.is_none();
+        if ended && delta.is_some() {
+            DELTA_AGAIN.fetch_add(1, Ordering::Relaxed);
+        }
         if fg_composite { self.end_rendering(); }
         let mut touches = true;
-        if delta.is_none() {
+        if delta.is_none() || ended {
             // Rendering instance: reuse it while the attachments stay the same
             // and no attachment is both written and sampled in it (Vulkan's
             // rule for an image that is an attachment and a descriptor at once;
@@ -4211,7 +4222,7 @@ impl Exec {
             if super::super::passmap::armed() {
                 super::super::passmap::draw(&self.name, vs.addr, ps.as_ref(), &colors, &depth, !same);
             }
-            if (!same || feedback) && expect.is_some() {
+            if (!same || feedback) && !ended && expect.is_some() {
                 delta_mismatch(3, vs.addr, ps_addr);
             }
             if samples_attachment && same {
@@ -4329,7 +4340,7 @@ impl Exec {
             }
             super::bind_descriptors(cmd, hal::BindPoint::Graphics, layout, set, &bounds, &mut dc.pushed[0], rebound);
             super::push_sgpr_bases(cmd, layout, false, &bounds);
-            if delta.is_none() {
+            if delta.is_none() || ended {
                 let mut sc = hal::Rect { x: x0, y: y0, width: (x1 - x0) as u32, height: (y1 - y0) as u32 };
                 // Diagnosis (control `tiny <ps>`): those draws cover one pixel
                 // (their vertex work stays, pixel work goes).
@@ -4489,7 +4500,7 @@ impl Exec {
                     return Ok(true);
                 }
             }
-            if dyn_before.is_some_and(|b| b != dc.sig()) {
+            if !ended && dyn_before.is_some_and(|b| b != dc.sig()) {
                 delta_mismatch(4, vs.addr, ps_addr);
             }
             let base_vertex = a.base_vertex.unwrap_or(reg(0x28408) as i32);
