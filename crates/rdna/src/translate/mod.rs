@@ -978,7 +978,7 @@ impl std::hash::Hash for Spec {
             0x4256_4857u32.hash(state);
             bvh::paths().hash(state);
         }
-        if bvh::list_end() {
+        if bvh::list_end(self) {
             0x4256_4C45u32.hash(state);
         }
         if self.dom_nest {
@@ -4719,7 +4719,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         zero_addr: None,
         bvh_fn: None,
         bvh_set: None,
-        bvh_lists: if bvh::list_end() { bvh::list_reads(code) } else { Default::default() },
+        bvh_lists: if bvh::list_end(spec) { bvh::list_reads(code) } else { Default::default() },
         batch_wg: None,
         pt_addr: None,
         mirror_addr: None,
