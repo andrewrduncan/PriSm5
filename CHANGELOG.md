@@ -18,10 +18,28 @@
 - MP3 sound decodes without an initialize job; the command processor submits before a REWIND
   stall; programs with more than 64 resources and pixel stages by target format share fewer
   translations wrongly; precompiled translations take less memory.
+- A draw whose pixel stage does nothing runs without one, whatever pixel program the registers
+  still hold (`tune noop_ps 0`: as before).
+- A buffer a program writes through two views at once is written in place, so one view's copy no
+  longer undoes the other's stores. Words a program reads beside the ones it writes count for the
+  barriers.
+- Image tables picked by records and pools, written image tables, 64-bit image atomics on float
+  images, clip and cull distances, gathers on 3D images and stores to cube images are translated.
+- Opus sound decodes (libopus); the audio convolution (ACM) runs FFT and reverb jobs.
+- Faster recording: textures of a stage looked up together, per-draw questions answered from each
+  thread's own memo, program analysis that shares its parts and is made once per program.
+- Video memory: batch-start copies go back while it is short. Buffers whose length only the GPU
+  knows are bound up to that length.
+- Grand Theft Auto VI's support is in: the shared layer's part is always on, its own workarounds only
+  when asked for (`DS_GTA_SLOT_FIX=1` avoids a crash at its title screen). See docs/compatibility.md.
 
-### PriSm5 OS and packages
+### The app and packages
 
-- The controller acts only while PriSm5 OS has the focus; `--games` no longer replaces the saved
+- The app is called PriSm5 now (it was PriSm5 OS), with a new icon. On a Mac it is PriSm5.app:
+  delete the old PriSm5 OS.app, and add games again that you had added to Steam without
+  installing them, as those entries start the old app. Program names, settings, saves and
+  prepared shaders stay where they are.
+- The controller acts only while PriSm5 has the focus; `--games` no longer replaces the saved
   games folder; a saves folder inside the games folder is refused (games could not start).
 - Moving the shader cache folder and Uninstall PriSm5 wait for every running game, also one
   started from Steam or the Start menu, and never touch the games folder or installed games.
@@ -30,7 +48,7 @@
   they are, and an installed game is not uninstalled while saves are kept in its folder.
 - "Stop using per-game folders" asks first, and Settings can turn them on again.
 - `--play` (what Steam entries run) says why a game did not start, and a crash is no longer
-  reported as success. Windows: PriSm5 OS has its icon, a Monitor choice, and prints in a terminal.
+  reported as success. Windows: PriSm5 has its icon, a Monitor choice, and prints in a terminal.
 - Packages read in order are read ahead fully, for several files at once; a damaged package with
   a huge block count is refused instead of stopping a debug build.
 

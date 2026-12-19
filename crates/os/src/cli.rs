@@ -110,7 +110,7 @@ pub fn prepare(args: &mut impl Iterator<Item = String>) -> ExitCode {
     use setup_core::shaders as sh;
     let paths = dsconfig::paths::Paths::current();
     if let Some(why) = setup_core::cachemove::problem(&paths) {
-        eprintln!("{why} Open PriSm5 OS to wait for it or to use the default folder.");
+        eprintln!("{why} Open PriSm5 to wait for it or to use the default folder.");
         return ExitCode::FAILURE;
     }
     let mut options = sh::Options::load(&paths);
@@ -208,7 +208,7 @@ pub fn play(args: &mut impl Iterator<Item = String>) -> ExitCode {
     // (A recorded shader cache folder that is not there is never replaced in silence: PriSm5 OS's
     // window asks about it.)
     if let Some(why) = setup_core::cachemove::problem(&paths) {
-        return not_played(&format!("{why} Open PriSm5 OS to wait for it or to use the default folder."));
+        return not_played(&format!("{why} Open PriSm5 to wait for it or to use the default folder."));
     }
     let cfg = crate::config::Config::load(&paths);
     let e = crate::library::read(&path);
@@ -216,7 +216,7 @@ pub fn play(args: &mut impl Iterator<Item = String>) -> ExitCode {
         return not_played(&format!("{} cannot be started: {p}", e.title));
     }
     if e.id.is_empty() || !dsconfig::owned::Owned::load(&paths, &e.id).game {
-        return not_played(&format!("{}: say in PriSm5 OS (the game's options) that you own this game first.", e.title));
+        return not_played(&format!("{}: say in PriSm5 (the game's options) that you own this game first.", e.title));
     }
     match crate::launch::start(&cfg, &paths, &e, false, false) {
         Ok(mut child) => {

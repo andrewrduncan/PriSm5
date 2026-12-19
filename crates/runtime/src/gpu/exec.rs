@@ -5990,9 +5990,8 @@ fn wait_lazy() -> bool {
 }
 
 /// `tune eop_marker`: end-of-pipe labels after dispatches are written with
-/// VK_AMD_buffer_marker where the driver has it.
+/// VK_AMD_buffer_marker where the driver has it (Vulkan only: Metal has no buffer marker).
 fn eop_marker() -> bool {
-    // (Metal has no buffer marker: Vulkan only.)
     super::tune::eop_marker() && eop_marker_device()
 }
 

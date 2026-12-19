@@ -167,7 +167,7 @@ every shader the game's translation store knows (`--precompile-all` in a child, 
 each invocation, what the store holds skipped in moments); `--prepare-tour` (the wrapper passes
 it) adds the new game and the level tour, for games whose profile has one. `--prepare-root DIR`
 keeps the state elsewhere, and `<root>/status.txt` names the running stage and its progress
-file (PriSm5 OS's Shaders page uses both).
+file (the app's Shaders page uses both).
 
 Progress and checkpoints are in `prepare/linux-full` under the cache directory. Stage health
 files, not exit 0 alone, confirm completion of `newgame`, `compile` and the three tour parts.
