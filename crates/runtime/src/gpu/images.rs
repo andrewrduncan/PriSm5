@@ -13448,7 +13448,7 @@ impl Images {
                 layers: layer_count,
             },
             usage: if storage { hal::ViewUsage::Storage } else { hal::ViewUsage::Sampled },
-            min_lod: if min_lod != 0 || no_top { lod } else { 0.0 },
+            min_lod: if hal::caps().view_min_lod && (min_lod != 0 || no_top) { lod } else { 0.0 },
         };
         let v = {
             use hal::Backend;

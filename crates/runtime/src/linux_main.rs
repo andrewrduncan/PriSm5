@@ -505,7 +505,6 @@ fn run() -> Result<(), String> {
     if prepare_stage.is_some() { prepplay::start(); }
     if relay { prepplay::start_relay(relay_continue)?; }
     if !headless {
-        heapsites::start();
         heapsites::start_trim();
         std::thread::Builder::new().name("linux-gpu-diagnostics".into()).spawn(|| {
             log::set_thread_name("linux-gpu-diagnostics");
