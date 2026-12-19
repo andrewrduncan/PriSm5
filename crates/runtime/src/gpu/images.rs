@@ -3884,6 +3884,17 @@ fn staging_take(size: u64) -> Result<Staging, String> {
     Ok(Staging { buf, mem, ptr, cap: 64 << 10 << k })
 }
 
+/// A free staging buffer of class `k` made for the pool ahead of its use (`segreserve`).
+pub(super) fn staging_reserve(k: usize) -> bool {
+    let Ok((buf, mem, ptr)) = hal::host_buffer(64 << 10 << k, hal::BufUsage::TRANSFER_SRC) else { return false };
+    let mut g = STAGING_POOL.lock();
+    let p = g.get_or_insert_with(|| StagingPool { free: Default::default(), bytes: 0, owned: HashMap::default() });
+    p.owned.insert(buf, (k, ptr as usize));
+    p.free[k].push((buf, mem, ptr as usize));
+    p.bytes += 64 << 10 << k;
+    true
+}
+
 /// Gives a staging buffer back once the GPU is done with it: to the pool's
 /// free list if it is the pool's and the list has room, else frees it.
 fn staging_free(buf: hal::Buffer, mem: hal::Memory) {
@@ -3892,7 +3903,8 @@ fn staging_free(buf: hal::Buffer, mem: hal::Memory) {
         if let Some(p) = g.as_mut() {
             if let Some(&(k, ptr)) = p.owned.get(&buf) {
                 let n = 64u64 << 10 << k;
-                if p.bytes + n <= STAGING_POOL_MAX {
+                // (With memory set aside, what the pool made stays: it would be allocated again.)
+                if p.bytes + n <= if super::tune::seg_reserve() != 0 { 4 * STAGING_POOL_MAX } else { STAGING_POOL_MAX } {
                     p.free[k].push((buf, mem, ptr));
                     p.bytes += n;
                     return;

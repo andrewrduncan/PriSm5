@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 224] = [
+    static ALL: [Tunable; 225] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -271,6 +271,7 @@ pub mod tune {
         Tunable { name: "eop_marker", env: "DS_EOP_MARKER", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "group_picks", env: "DS_GROUP_PICKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "open_grow", env: "DS_OPEN_GROW", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "seg_reserve", env: "DS_SEG_RESERVE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -506,6 +507,15 @@ pub mod tune {
         get(GROUP_PICKS)
     }
 
+    /// How many batch slots' system memory (a snapshot segment and a ring, 8 MiB a slot) is set
+    /// aside once, with 144 MiB of upload staging, when the first slot is made (`segreserve`). To
+    /// be set before the start (`DS_SEG_RESERVE`): set later, it is filled then, with the stalls
+    /// it is to avoid. GTA 6 uses ~280. 0: each is allocated at its first use.
+    #[inline]
+    pub fn seg_reserve() -> u64 {
+        get(SEG_RESERVE)
+    }
+
     /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
@@ -528,6 +538,7 @@ pub mod tune {
     pub fn open_grow() -> bool {
         get(OPEN_GROW) != 0
     }
+    const SEG_RESERVE: usize = 224;
 
     #[cfg(test)]
     #[test]
@@ -545,6 +556,7 @@ pub mod tune {
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
         assert_eq!(ALL[GROUP_PICKS].name, "group_picks");
         assert_eq!(ALL[OPEN_GROW].name, "open_grow");
+        assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
     }
 
     /// Label promises (`Cp::wait`).
@@ -2540,6 +2552,7 @@ pub mod homes;
 pub mod resident;
 #[cfg(gpu_vulkan)]
 pub mod slab;
+mod segreserve;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
@@ -4206,6 +4219,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&exec::status());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());
+    s.push_str(&segreserve::line());
     s.push_str(&still::line());
     let odd = shaders::ODD_NULLS.load(std::sync::atomic::Ordering::Relaxed);
     let open = exec::OPEN_WRITTEN.each_ref().map(|c| c.load(Ordering::Relaxed));

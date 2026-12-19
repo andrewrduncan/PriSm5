@@ -8306,8 +8306,9 @@ fn snap_segment(name: &str) -> Option<(hal::Buffer, *mut u8)> {
         }
     }
     BAR_SNAP_BYTES.fetch_sub(SNAP_SEG, Ordering::Relaxed);
-    match hal::upload_buffer(SNAP_SEG, usage) {
-        Ok((b, _m, p)) => {
+    const { assert!(SNAP_SEG == super::segreserve::SEG && RING_SEG == super::segreserve::SEG) };
+    match super::segreserve::take(super::segreserve::SNAPS) {
+        Ok((b, p)) => {
             SLOT_MEM[6].fetch_add(SNAP_SEG, Ordering::Relaxed);
             Some((b, p))
         }
@@ -11190,7 +11191,7 @@ impl Slot {
             };
             // SGPR data in system memory: a copy in video memory, read by
             // every invocation, made no measurable difference (`tune ring_vram`).
-            let (ring, _mem, ring_ptr) = hal::host_buffer(RING_SEG, hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT)?;
+            let (ring, ring_ptr) = super::segreserve::take(super::segreserve::RINGS)?;
             SLOT_MEM[0].fetch_add(1, Ordering::Relaxed);
             SLOT_MEM[5].fetch_add(RING_SEG, Ordering::Relaxed);
             Ok(Slot {
