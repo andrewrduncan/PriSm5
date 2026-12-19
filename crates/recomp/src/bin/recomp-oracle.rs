@@ -10,9 +10,10 @@
 //!   byte.
 //! - 2, a function call: the function's address (u64), a `Cpu` (its `rsp` in the window, the
 //!   return address [`FN_EXIT`] on its stack) and the [`FN_WINDOW_SIZE`] bytes at [`FN_WINDOW`].
-//!   The writable ranges are put back as loaded first. Reply: the signal that stopped the call
-//!   (i32, 0 if it returned) and where (u64), the `Cpu`, the window and a hash of the writable
-//!   ranges.
+//!   The writable ranges are as loaded (each call puts back what it wrote). Reply: the signal
+//!   that stopped the call (i32, 0 if it returned) and where (u64), the `Cpu`, the window, a
+//!   hash of what the call changed in the writable ranges, and the address of the fault that
+//!   stopped it (u64, 0 for none).
 //!
 //! - 3, memory to map read-only (what the other process has mapped near the image, so the two
 //!   see the same memory): its address (u64), length (u64) and bytes. Reply: a byte.
@@ -41,6 +42,8 @@ mod oracle {
     static RUNNING: AtomicBool = AtomicBool::new(false);
     static STOPPED_BY: AtomicI32 = AtomicI32::new(0);
     static STOPPED_AT: AtomicU64 = AtomicU64::new(0);
+    /// The address a fault was on (si_addr).
+    static FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
 
     /// A signal in a called function: recorded, and the function left through the way back.
     extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
@@ -60,6 +63,7 @@ mod oracle {
             let mc = (*uc).uc_mcontext;
             STOPPED_BY.store(sig, Ordering::SeqCst);
             STOPPED_AT.store((*mc).__ss.__rip, Ordering::SeqCst);
+            FAULT_ADDR.store((*info).si_addr as u64, Ordering::SeqCst);
             (*mc).__ss.__rip = BACK;
         }
     }
@@ -285,6 +289,7 @@ mod oracle {
                     set_fx(&c);
                     STOPPED_BY.store(0, Ordering::SeqCst);
                     STOPPED_AT.store(0, Ordering::SeqCst);
+                    FAULT_ADDR.store(0, Ordering::SeqCst);
                     recomp::dirty::arm();
                     RUNNING.store(true, Ordering::SeqCst);
                     set_timer(timeout_ms);
@@ -299,6 +304,7 @@ mod oracle {
                     stdout.write_all(cpu.as_bytes()).unwrap();
                     stdout.write_all(unsafe { std::slice::from_raw_parts(FN_WINDOW as *const u8, FN_WINDOW_SIZE) }).unwrap();
                     stdout.write_all(&h.to_le_bytes()).unwrap();
+                    stdout.write_all(&FAULT_ADDR.load(Ordering::SeqCst).to_le_bytes()).unwrap();
                 }
                 4 => {
                     let Some(ms) = u64_in(&mut stdin) else { return };

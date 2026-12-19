@@ -10,7 +10,7 @@
 use crate::difftest::Oracle;
 use crate::exec::run_at;
 use crate::image::Image;
-use crate::state::{Cpu, FN_EXIT, FN_IMAGE, FN_IMPORT, FN_WINDOW, FN_WINDOW_SIZE};
+use crate::state::{Cpu, FN_EXIT, FN_IMAGE, FN_IMPORT, FN_WINDOW, FN_WINDOW_SIZE, TEST_MEM};
 use crate::translate::{Translation, translate};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -250,6 +250,11 @@ pub struct Report {
     /// Calls that differ where Rosetta isn't x86: an `ldmxcsr` of reserved bits (x86 faults,
     /// Rosetta ignores them), an `fprem1` with a quotient of 2^63 or more (Rosetta's is wrong).
     pub rosetta: usize,
+    /// Calls that read the clock or the CPU's identity (cpuid), which differ between processes.
+    pub read_host: usize,
+    /// Calls that jumped outside the module's code, or that faulted on x86 at an address this
+    /// process has memory of its own at.
+    pub outside_code: usize,
     pub differed: usize,
     pub failures: Vec<String>,
     /// Functions with any failing call.
@@ -257,7 +262,18 @@ pub struct Report {
 }
 
 /// Calls up to `limit` functions of the loaded module (from `first`), `states` times each.
-pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, seed: u64, only: Option<u64>) -> Report {
+/// Whether `a` is mapped here, outside what both processes map alike (the image, the
+/// translation, the window, the test pages).
+fn host_only(a: u64) -> bool {
+    if a == 0 || (a >= TEST_MEM && a < TEST_MEM + 0x40_0000) || (a >= FN_IMAGE && a < FN_IMAGE + (1 << 32)) {
+        return false;
+    }
+    // (mincore fails on memory that isn't mapped.)
+    let mut v = 0i8;
+    unsafe { libc::mincore((a & !0x3fff) as *mut _, 1, &mut v as *mut i8 as *mut _) == 0 }
+}
+
+pub fn run(l: &mut Loaded, oracle: &mut Oracle, skip: usize, limit: usize, states: usize, seed: u64, only: Option<u64>) -> Report {
     // A call's time in the oracle (RECOMP_TIMEOUT_MS, 250 ms by default).
     let base_ms: i64 = std::env::var("RECOMP_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(250);
     if oracle.set_timeout(base_ms as u64).is_err() {
@@ -269,7 +285,7 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, see
     let names: HashMap<u64, &str> = l.img.symbols.iter().map(|(n, a)| (*a, n.as_str())).collect();
     let funcs = l.img.functions().unwrap_or_default();
     let window = unsafe { std::slice::from_raw_parts_mut(FN_WINDOW as *mut u8, FN_WINDOW_SIZE) };
-    for &(f, _) in funcs.iter().filter(|f| only.is_none_or(|o| o == f.0)).take(limit) {
+    for &(f, _) in funcs.iter().filter(|f| only.is_none_or(|o| o == f.0)).skip(skip).take(limit) {
         if fs.contains(&f) {
             rep.skipped_fs += 1;
             continue;
@@ -317,6 +333,7 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, see
             let t = libc::itimerval { it_interval: libc::timeval { tv_sec: 0, tv_usec: 0 }, it_value: libc::timeval { tv_sec: ms / 1000, tv_usec: ((ms % 1000) * 1000) as i32 } };
             unsafe { libc::setitimer(libc::ITIMER_REAL, &t, std::ptr::null_mut()) };
             crate::f80::ROSETTA_DIFFERS.set(false);
+            crate::interp::READ_HOST.set(false);
             let t1 = std::time::Instant::now();
             crate::dirty::arm();
             let r = run_at(&mut got, FN_IMAGE + l.tr.blob_offset + 4 * l.tr.stubs.enter as u64);
@@ -359,6 +376,32 @@ pub fn run(l: &mut Loaded, oracle: &mut Oracle, limit: usize, states: usize, see
             }
             rep.calls += 1;
             let name = names.get(&f).copied().unwrap_or("");
+            // Calls that read the clock or the CPU's identity: not comparable.
+            if crate::interp::READ_HOST.get() {
+                rep.read_host += 1;
+                continue;
+            }
+            // x86 faulted where we had memory of our own (the two processes' maps differ away
+            // from what the test sets up): not comparable.
+            if wend == End::Fault && gend != End::Fault && host_only(oracle.fault_addr) {
+                rep.outside_code += 1;
+                continue;
+            }
+            // A jump outside the module's functions (into its headers or data): x86 runs
+            // whatever is there; we have nothing translated (the runtime will translate it
+            // then). Not comparable either.
+            if let Some(m) = miss
+                && m >= FN_IMAGE
+                && m < FN_IMAGE + l.tr.blob_offset
+                && {
+                    let o = m - FN_IMAGE;
+                    let p = funcs.partition_point(|f| f.0 <= o);
+                    !(l.img.code.0..l.img.code.1).contains(&o) || p == 0 || o >= funcs[p - 1].1
+                }
+            {
+                rep.outside_code += 1;
+                continue;
+            }
             if wend != gend && gend == End::Fault && wend == End::Returned && {
                 let code = FN_IMAGE + l.tr.blob_offset;
                 let pc = crate::exec::trapped_at();

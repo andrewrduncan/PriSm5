@@ -197,7 +197,7 @@ fn main() {
             "       recomp coverage <game>",
             "       recomp difftest <game> [--module M|all] [--only MNEMONIC] [--per N] [--states N] [--seed N] [--oracle PATH]",
             "       recomp translate <game> [--module M|all]",
-            "       recomp fntest <game> [--module M] [--limit N] [--states N] [--seed N] [--only ADDR]",
+            "       recomp fntest <game> [--module M] [--skip N] [--limit N] [--states N] [--seed N] [--only ADDR]",
             "       recomp dis <game> <module> <hex address> [count] [back]",
             "       recomp hostdis <game> <module> <hex address> [count]",
             "       recomp relocs <game> <module> [hex offset]",
@@ -284,13 +284,14 @@ fn fntest(a: &[String]) -> Result<(), String> {
     let img = recomp::image::Image::from_file(read_module(src, &member)?)?;
     let t = std::time::Instant::now();
     let mut l = recomp::fntest::load(img, &mut o)?;
-    let r = recomp::fntest::run(&mut l, &mut o, limit, states, seed, only);
+    let skip: usize = opt("--skip").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let r = recomp::fntest::run(&mut l, &mut o, skip, limit, states, seed, only);
     for f in &r.failures {
         println!("FAIL {f}");
     }
     println!(
-        "{member}: {} functions called {} times ({} skipped: thread-local storage); same in both: {:?}; where Rosetta isn't x86 {}; ended differently {}, state differed {} ({} functions) in {:.1?}",
-        r.functions, r.calls, r.skipped_fs, r.same, r.rosetta, r.ended_differently, r.differed, r.failing_functions, t.elapsed()
+        "{member}: {} functions called {} times ({} skipped: thread-local storage); same in both: {:?}; where Rosetta isn't x86 {}; not comparable (clock or cpuid {}, jumped outside the code {}); ended differently {}, state differed {} ({} functions) in {:.1?}",
+        r.functions, r.calls, r.skipped_fs, r.same, r.rosetta, r.read_host, r.outside_code, r.ended_differently, r.differed, r.failing_functions, t.elapsed()
     );
     Ok(())
 }

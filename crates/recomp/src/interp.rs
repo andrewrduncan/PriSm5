@@ -288,12 +288,19 @@ fn cc_of(r: Option<Ordering>) -> (bool, bool, bool) {
     }
 }
 
+thread_local! {
+    /// Set when the guest reads the clock or asks what the CPU is: what follows can't be
+    /// compared with another process (or with Rosetta, whose CPU is another).
+    pub static READ_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
     use Mnemonic as M;
     match i.mnemonic() {
         M::Pcmpistri | M::Pcmpestri | M::Pcmpistrm | M::Pcmpestrm | M::Vpcmpistri | M::Vpcmpestri | M::Vpcmpistrm | M::Vpcmpestrm => return pcmpstr(cpu, i),
         M::Insertq | M::Extrq => return sse4a(cpu, i),
         M::Rdtsc | M::Rdtscp => {
+            READ_HOST.set(true);
             let t = tsc();
             cpu.gpr[0] = t & 0xffff_ffff;
             cpu.gpr[2] = t >> 32;
@@ -336,6 +343,7 @@ pub fn exec(cpu: &mut Cpu, i: &Instruction) -> Result<(), String> {
             return Ok(());
         }
         M::Cpuid => {
+            READ_HOST.set(true);
             let r = cpuid(cpu.gpr[0] as u32, cpu.gpr[1] as u32);
             for (k, v) in [0, 3, 1, 2].into_iter().zip(r) {
                 cpu.gpr[k] = v as u64;

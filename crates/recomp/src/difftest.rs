@@ -17,6 +17,8 @@ pub struct Oracle {
     _child: Child,
     inp: ChildStdin,
     out: ChildStdout,
+    /// The address the last call's fault was on (0: none).
+    pub fault_addr: u64,
 }
 
 impl Oracle {
@@ -24,7 +26,7 @@ impl Oracle {
         let mut child = Command::new(path).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let inp = child.stdin.take().unwrap();
         let out = child.stdout.take().unwrap();
-        Ok(Oracle { _child: child, inp, out })
+        Ok(Oracle { _child: child, inp, out, fault_addr: 0 })
     }
 
     /// Runs the encoded instruction on `cpu` and `mem`; the state after it.
@@ -98,6 +100,9 @@ impl Oracle {
         self.out.read_exact(&mut w)?;
         let mut h = [0u8; 8];
         self.out.read_exact(&mut h)?;
+        let mut fa = [0u8; 8];
+        self.out.read_exact(&mut fa)?;
+        self.fault_addr = u64::from_le_bytes(fa);
         Ok((i32::from_le_bytes(head[0..4].try_into().unwrap()), u64::from_le_bytes(head[4..12].try_into().unwrap()), Cpu::from_bytes(&c), w, u64::from_le_bytes(h)))
     }
 }
