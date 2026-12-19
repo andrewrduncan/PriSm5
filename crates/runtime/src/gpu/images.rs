@@ -4258,7 +4258,9 @@ struct Batched {
     pool: hal::CmdPool,
     /// The open command buffer, its fence, the staging it reads, its bytes.
     open: Option<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64)>,
-    inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64)>,
+    /// In flight: as `open`, and the main queue's batch it went first in (`uploads_for`; None: a
+    /// submission of its own, done when its fence is).
+    inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64, Option<u64>)>,
     spare: Vec<(hal::CmdBuffer, hal::Fence)>,
 }
 
@@ -4397,7 +4399,7 @@ impl Batched {
         super::exec::sent_unstamped();
         match hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)) {
             Ok(()) => {
-                self.inflight.push_back((cmd, fence, held, bytes));
+                self.inflight.push_back((cmd, fence, held, bytes, None));
                 BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             Err(e) => {
@@ -4415,8 +4417,11 @@ impl Batched {
     /// Frees what completed command buffers held, waiting for the oldest
     /// while more than `max_bytes` are recorded or in flight.
     fn reap(&mut self, max_bytes: u64) {
-        while let Some(&(_, fence, _, _)) = self.inflight.front() {
-            let done = hal::fence_status(fence).unwrap_or(true);
+        while let Some(&(_, fence, _, _, batch)) = self.inflight.front() {
+            let done = match batch {
+                Some(seq) => super::exec::batch_value() >= seq,
+                None => hal::fence_status(fence).unwrap_or(true),
+            };
             if !done {
                 let bytes: u64 = self.inflight.iter().map(|x| x.3).sum::<u64>() + self.open.as_ref().map_or(0, |o| o.3);
                 if bytes <= max_bytes {
@@ -4424,10 +4429,17 @@ impl Batched {
                 }
                 BATCHED_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let t0 = std::time::Instant::now();
-                hal::wait_fence_done(fence, 10_000_000_000).ok();
+                match batch {
+                    Some(seq) => {
+                        hal::wait_timeline(hal::timelines().batches, seq, 10_000_000_000).ok();
+                    }
+                    None => {
+                        hal::wait_fence_done(fence, 10_000_000_000).ok();
+                    }
+                }
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("batched texture uploads in flight ({} MiB)", bytes >> 20));
             }
-            let Some((cmd, fence, held, _)) = self.inflight.pop_front() else { break };
+            let Some((cmd, fence, held, _, _)) = self.inflight.pop_front() else { break };
             free_batched(held);
             {
                 hal::reset_fence(fence).ok();
@@ -4475,6 +4487,44 @@ fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &d
 /// Submits the shared upload command buffer to the main queue if one is
 /// open (`tune upload_batch`: ahead of every batch, `exec::submit_batch`,
 /// and of the cache's own submissions), and frees what completed ones held.
+/// Whether texture uploads recorded batched go first in the next main-queue batch's submission
+/// (`uploads_for`) instead of a submission of their own (`DS_UPLOAD_RIDE=0`). On their own, the
+/// card ended its batch, ran the upload and started the next one later: in GTA 6 (v182 hp) that was
+/// the largest share of the GPU's idle time, 10.96 s in 27,154 gaps of ~0.4 ms (rt, 18:02Z).
+fn upload_ride() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_UPLOAD_RIDE").ok().as_deref() != Some("0"))
+}
+
+/// The open batched uploads as a command buffer to go first in the main queue's submission of batch
+/// `seq` (the one that signals it), as page table updates do (`pagetable::pending_for`); None: none
+/// open, or they were submitted by themselves (`flush_uploads`: switch off, or a compute queue).
+pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
+    if !upload_ride() || hal::timelines().compute.is_some() {
+        flush_uploads();
+        return None;
+    }
+    let _trace = super::timeline::section("submit uploads");
+    if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let mut g = BATCHED.lock();
+    let b = g.as_mut()?;
+    let ride = b.open.take().map(|(cmd, fence, held, bytes)| {
+        hal::end(cmd).ok();
+        super::exec::sent_unstamped();
+        b.inflight.push_back((cmd, fence, held, bytes, Some(seq)));
+        BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        UPLOADS_RODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cmd
+    });
+    b.reap(u64::MAX);
+    ride
+}
+
+/// Command buffers of batched uploads that went first in a batch's submission (`uploads_for`).
+pub static UPLOADS_RODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn flush_uploads() {
     let _trace = super::timeline::section("submit uploads");
     if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
@@ -13363,7 +13413,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers, {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
@@ -13391,6 +13441,7 @@ impl Images {
             UPLOAD_WAITS.load(Relaxed),
             BATCHED_STATS[0].load(Relaxed),
             BATCHED_STATS[1].load(Relaxed),
+            UPLOADS_RODE.load(Relaxed),
             BATCHED_STATS[2].load(Relaxed),
             UPLOAD_TABLE[0].load(Relaxed),
             UPLOAD_TABLE[2].load(Relaxed),
