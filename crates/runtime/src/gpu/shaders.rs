@@ -4952,7 +4952,7 @@ pub(crate) fn release_unused(t: Arc<Translated>) {
         Some(true) => let_go(&key),
         Some(false) => {
             let mut g = RELEASE_WAITING.lock();
-            g.push_back(key);
+            g.push_back((key, 0));
             RELEASED[1].store(g.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -4969,18 +4969,21 @@ pub(crate) fn keep_live(t: &Translated) {
 }
 
 /// Translations `release_unused` was asked to let go before their file was written.
-static RELEASE_WAITING: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+/// (With the looks taken at each: one whose file never comes, a failed write, leaves after
+/// `RELEASE_LOOKS` and stays in memory, MB-17.)
+static RELEASE_WAITING: Mutex<std::collections::VecDeque<((u64, u64), u8)>> = Mutex::new(std::collections::VecDeque::new());
+const RELEASE_LOOKS: u8 = 16;
 
 /// After the translation store wrote a file (`trcache::writer`): the first few that wait are let go
 /// if theirs is there, else put at the back (files are written about in the order asked for; one
 /// that never could be costs a look now and then).
 pub(super) fn release_written() {
     for _ in 0..4 {
-        let Some(key) = RELEASE_WAITING.lock().pop_front() else { break };
+        let Some((key, looks)) = RELEASE_WAITING.lock().pop_front() else { break };
         if super::trcache::written(key.0, key.1) == Some(true) {
             let_go(&key);
-        } else {
-            RELEASE_WAITING.lock().push_back(key);
+        } else if looks < RELEASE_LOOKS {
+            RELEASE_WAITING.lock().push_back((key, looks + 1));
         }
     }
     RELEASED[1].store(RELEASE_WAITING.lock().len() as u64, std::sync::atomic::Ordering::Relaxed);
