@@ -4216,7 +4216,7 @@ impl Cp {
         let scan = self.plan_scan(f, from, end);
         let n = scan.ends.len();
         let par_min = super::par::graphics_min();
-        let chunk_min = (par_min / 3).clamp(16, PAR_CHUNK_MIN);
+        let chunk_min = (par_min / 3).clamp(super::tune::par_chunk(), PAR_CHUNK_MIN);
         let chunks = ((super::par::workers() + 1) * super::par::split()).min(n / chunk_min);
         if n < par_min || chunks < 2 {
             self.par_skip = (end, scan.run_end);
@@ -4272,7 +4272,7 @@ impl Cp {
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
-        let chunk_min = (par_min / 3).clamp(16, PAR_CHUNK_MIN);
+        let chunk_min = (par_min / 3).clamp(super::tune::par_chunk(), PAR_CHUNK_MIN);
         let chunks = ((k + 1) * super::par::split()).min(n / chunk_min);
         // (A held run's parts within its stretch's share: `fe2::RUN_CHUNKS`.)
         let chunks = if held_run { chunks.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { chunks };

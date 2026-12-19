@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 215] = [
+    static ALL: [Tunable; 216] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -262,6 +262,7 @@ pub mod tune {
         Tunable { name: "rt_hw", env: "DS_RT_HW", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_still", env: "DS_MIRROR_STILL", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "noop_ps", env: "DS_NOOP_PS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_chunk", env: "DS_PAR_CHUNK", default: 16, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -434,11 +435,19 @@ pub mod tune {
         get(NOOP_PS) != 0
     }
 
+    /// The fewest commands of a parallel run's chunk when `par_min` is low (`cp::par_plan`: a
+    /// third of the run's threshold, not under this). Runs shorter than twice it stay serial.
+    #[inline]
+    pub fn par_chunk() -> usize {
+        (get(PAR_CHUNK) as usize).clamp(2, 64)
+    }
+
     /// Their places in `ALL`. (Branches that add switches take the same numbers: the test catches it.)
     const GPU_CLOCK: usize = 211;
     const RT_HW: usize = 212;
     const MIRROR_STILL: usize = 213;
     const NOOP_PS: usize = 214;
+    const PAR_CHUNK: usize = 215;
 
     #[cfg(test)]
     #[test]
@@ -447,6 +456,7 @@ pub mod tune {
         assert_eq!(ALL[RT_HW].name, "rt_hw");
         assert_eq!(ALL[MIRROR_STILL].name, "mirror_still");
         assert_eq!(ALL[NOOP_PS].name, "noop_ps");
+        assert_eq!(ALL[PAR_CHUNK].name, "par_chunk");
     }
 
     /// Label promises (`Cp::wait`).
