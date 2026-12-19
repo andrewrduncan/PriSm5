@@ -4796,9 +4796,7 @@ impl Cp {
             run.stale_writes.lock().extend(w);
         }
         run.grant(i);
-        let tw = super::timeline::wait_start();
-        let (done, waited) = run.collect(i);
-        tw.end(&self.name, || "wait: parallel chunk".into());
+        let (done, waited) = run.collect(i, &self.name, || "wait: parallel chunk".into());
         // (Before the run ends below.)
         let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
         // `tune par_cut`: the chunk was dropped at its turn (`par::commit`): its run ends before
@@ -5479,9 +5477,7 @@ impl Cp {
             let i = pr.next;
             pr.next += 1;
             pr.run.grant(i);
-            let tw = super::timeline::wait_start();
-            let (done, waited) = pr.run.collect(i);
-            tw.end(&self.name, || format!("wait: parallel chunk (settling at {why})"));
+            let (done, waited) = pr.run.collect(i, &self.name, || format!("wait: parallel chunk (settling at {why})"));
             pr.waited_ns += waited;
             if let (Some(seq), Some(e)) = (done.last, self.exec.as_mut()) {
                 e.depend_on(seq, false);
