@@ -132,10 +132,18 @@ impl Ranges {
 
     /// Whether [a, a + n) overlaps the union.
     pub fn overlaps(&self, a: u64, n: u64) -> bool {
-        if n == 0 || self.by_start.is_empty() || !self.filter_may(a, n) {
+        if n == 0 || self.by_start.is_empty() {
             return false;
         }
         let end = a.saturating_add(n);
+        // One range: the exact check is cheaper than hashing the pages.
+        if self.by_start.len() == 1 {
+            let (&s, &e) = self.by_start.first_key_value().unwrap();
+            return s < end && e > a;
+        }
+        if !self.filter_may(a, n) {
+            return false;
+        }
         // Only the last range starting before `end` can reach past `a`.
         self.by_start.range(..end).next_back().is_some_and(|(_, &e)| e > a)
     }
@@ -304,6 +312,13 @@ impl SeqRanges {
 
     /// The latest batch after `done` that writes into any of `reads`.
     pub fn latest(&self, reads: &[(u64, u64)], done: u64) -> Option<u64> {
+        let (&last, r) = self.by_seq.last_key_value()?;
+        if last <= done || reads.is_empty() {
+            return None;
+        }
+        if self.by_seq.len() == 1 {
+            return r.overlaps_any(reads).then_some(last);
+        }
         if !self.may_overlap(reads, done) {
             return None;
         }
