@@ -2046,7 +2046,8 @@ fn refill_spare(m: &Mirror) {
     // (Not inside the refusal window after a failure, `Ctx::refuse_alloc`: every placement over
     // pages not yet backed comes here, and while memory was out each made a failing driver call.)
     // (Nor past this process's budget, `Ctx::past_budget`: issue #27.)
-    if !c.refuse_alloc(m.mem_type, BLOCK) && !c.past_budget(m.mem_type, BLOCK) {
+    // (Both as the mirror is asked, its blocks from the floor too: `Ctx::mirror_refused`.)
+    if c.mirror_refused(m.mem_type, BLOCK).is_none() {
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(m.mem_type);
         let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
@@ -2186,13 +2187,10 @@ fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
     let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(m.mem_type);
     let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
     let ta = std::time::Instant::now();
-    // (The refusal window after a failure and `DS_SIM_VRAM_MIB`: `Ctx::refuse_alloc`.)
-    if c.refuse_alloc(m.mem_type, BLOCK) {
-        return Err(format!("vkAllocateMemory (mirror block): {} (refused: video memory ran out moments ago, or DS_SIM_VRAM_MIB)", super::vk::SIM_OOM));
-    }
-    // (Past this process's budget: refused rather than overcommitting the card, issue #27.)
-    if c.past_budget(m.mem_type, BLOCK) {
-        return Err(format!("vkAllocateMemory (mirror block): {} (refused: past this process's video memory budget)", super::vk::SIM_OOM));
+    // (The window after a failure, `DS_SIM_VRAM_MIB`, and past this process's budget and its
+    // floor: refused rather than overcommitting the card, issue #27.)
+    if let Some(why) = c.mirror_refused(m.mem_type, BLOCK) {
+        return Err(format!("vkAllocateMemory (mirror block): {} ({why})", super::vk::SIM_OOM));
     }
     let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai) }.map_err(|e| {
         c.note_alloc_fail(m.mem_type, BLOCK);
