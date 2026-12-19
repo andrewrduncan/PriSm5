@@ -3308,8 +3308,8 @@ fn standin_drop(mut drop: u32, tail_first: u32, tail: u64, level_bytes: impl Fn(
 /// Keys whose cached image is a stand-in (`standin`), made whole again by `stream`.
 static STANDING: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
 /// [no stand-in possible (kind, reserve full, bind failed), past `STANDINS_A_FLIP`, made, made
-/// whole again].
-static STANDIN_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// whole again, not dropped when due (tried again)].
+static STANDIN_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 thread_local! {
     /// This thread makes a texture's memory (`create_texture`), not a render target's.
@@ -3886,14 +3886,23 @@ fn stream() {
                 v.iter().for_each(|k| _ = s.remove(k));
                 v
             });
+            // (One still cached as a stand-in that could not be dropped now: tried again later.)
+            let mut again = Vec::new();
             for key in keys {
-                if dropped(&key) == 0 {
+                if dropped(&key) == 0 || !im.map.contains_key(&key) {
                     continue;
                 }
-                if let Some((e, _, _)) = im.drop_image(&key) {
-                    STANDIN_STATS[3].fetch_add(1, Relaxed);
-                    out.push(e);
+                match im.drop_image(&key) {
+                    Some((e, _, _)) => {
+                        STANDIN_STATS[3].fetch_add(1, Relaxed);
+                        out.push(e);
+                    }
+                    None => again.push(key),
                 }
+            }
+            if !again.is_empty() {
+                STANDIN_STATS[4].fetch_add(again.len() as u64, Relaxed);
+                STANDING.lock().get_or_insert_with(Default::default).extend(again);
             }
         }
         drop(g);
@@ -3925,7 +3934,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}); lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}); lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -3967,6 +3976,7 @@ fn stream() {
             n(&STANDIN_STATS[0]),
             n(&STANDIN_STATS[1]),
             n(&STANDIN_STATS[3]),
+            n(&STANDIN_STATS[4]),
             rs::HELD_US.swap(0, Relaxed)
         );
     }
