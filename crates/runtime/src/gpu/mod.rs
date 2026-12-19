@@ -546,7 +546,7 @@ pub mod tune {
         get(OPEN_GROW) != 0
     }
     const SEG_RESERVE: usize = 224;
-    /// A V# the program built with a count of all ones from memory is bound with 64 MiB
+    /// A V# the program built with a count from memory past belief is bound with 64 MiB
     /// (`shaders::believed_count`); 0: to the end of the mapping.
     pub fn count_cap() -> bool {
         get(COUNT_CAP) != 0
@@ -4270,7 +4270,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     }
     let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
     if capped != 0 {
-        s.push_str(&format!("    buffers whose count in memory was all ones, bound with 64 MiB (`tune count_cap`): {capped}\n"));
+        s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
