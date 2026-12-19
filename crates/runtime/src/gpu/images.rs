@@ -2946,9 +2946,9 @@ const EVICT_AGE: u64 = 120;
 /// of 4 s (1 s), at least 8 (4), never more than the constant. At 30 flips a second and above the
 /// constants themselves. GTA VI at 2-3 flips a second, 2026-12-19: 120 flips were 40-60 s, every
 /// texture of a drive through the city counted as in use, and video memory filled to its budget
-/// with the eviction's mark 2 GB below.
+/// with the eviction's mark 2 GB below. (`tune evict_by_time`; off: the constants.)
 fn evict_age(pressure: bool) -> u64 {
-    age_at(pressure, super::exec::flips_in(if pressure { 1 } else { 4 }))
+    age_at(pressure, if super::tune::evict_by_time() { super::exec::flips_in(if pressure { 1 } else { 4 }) } else { None })
 }
 
 fn age_at(pressure: bool, flips: Option<u64>) -> u64 {
