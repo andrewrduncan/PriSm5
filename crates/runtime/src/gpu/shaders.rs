@@ -2679,6 +2679,11 @@ fn tmpl_key(spec: &Spec) -> u64 {
     if bvh_hw() {
         h.write_u32(0x4256_4857);
     }
+    // (And `rays` likewise.)
+    match super::tune::rays() {
+        0 => {}
+        v => h.write_u32(0x5241_5900 | (v != 1) as u32),
+    }
     h.finish() | 1
 }
 
@@ -2825,7 +2830,12 @@ static FMT_PENDING: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex
 /// A list of program addresses in hex (`DS_BVH_MISS=1071ddd200,1071e2b800`) does so for those
 /// alone: the rays that light the scene go on while the dearest passes are off. With every ray
 /// missing, GTA's surfaces get no bounced light: rooms and faces out of the sun are black.
+/// `tune rays` 1 / 2 overrides it live, to compare one view with rays and without.
 fn bvh_miss(addr: u64) -> bool {
+    match super::tune::rays() {
+        0 => {}
+        v => return v != 1,
+    }
     static MISS: std::sync::OnceLock<BvhMiss> = std::sync::OnceLock::new();
     match MISS.get_or_init(|| BvhMiss::parse(&std::env::var("DS_BVH_MISS").unwrap_or_default())) {
         BvhMiss::All => true,
