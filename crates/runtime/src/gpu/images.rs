@@ -3457,11 +3457,15 @@ pub fn pressure_line() -> String {
         return split + &top;
     }
     split + &top + &format!(
-        "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements without the mirror (then a fallback: {} bindings through the guest memory's import, {} read as zeros after every fallback), {} images not made\n",
+        "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements without the mirror (then a fallback: {} bindings through the guest memory's import, {} read as zeros after every fallback), {} images not made; room made for such at once {} times, {} textures, {} MiB ({} times the cache was busy)\n",
         ZERO_PLACEMENTS.load(std::sync::atomic::Ordering::Relaxed),
         BINDINGS_FALLBACK[0].load(std::sync::atomic::Ordering::Relaxed),
         BINDINGS_FALLBACK[1].load(std::sync::atomic::Ordering::Relaxed),
-        IMAGE_FAILS.load(std::sync::atomic::Ordering::Relaxed)
+        IMAGE_FAILS.load(std::sync::atomic::Ordering::Relaxed),
+        ROOM_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
+        ROOM_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
+        ROOM_STATS[2].load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        ROOM_STATS[3].load(std::sync::atomic::Ordering::Relaxed)
     )
 }
 
@@ -3541,6 +3545,45 @@ fn retire_age(held: u64) -> u64 {
     if held >= MOVED_FROM { MOVED_AGE } else { RETIRE_AGE }
 }
 
+/// The largest image not made since the last `make_room`, bytes (about; 0: none).
+static ROOM_WANTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `make_room`: [rounds, textures dropped, their bytes, rounds the cache stayed busy].
+static ROOM_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// How often it runs (the memory is free once the batches naming the textures are done), the
+/// flips a texture must have gone unused, the least and most bytes a round, and how long it waits
+/// for the cache.
+const ROOM_EVERY_MS: u64 = 250;
+const ROOM_AGE: u64 = 3;
+const ROOM_BYTES: (u64, u64) = (128 << 20, 512 << 20);
+const ROOM_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// An image was refused memory, its draws are left out: the longest unused textures go now,
+/// whatever their age, so that a later try finds room (`DS_EVICT_ON_REFUSAL=0`: not). The checks
+/// below come every `EVICT_CHECK_MS`, are lost when the cache is busy, as it is in play, and spare
+/// what was used within `EVICT_AGE`: GTA VI's world turned black on a 16 GB card after 47 minutes
+/// and came back when the game was paused (2026-12-19).
+fn make_room(frame: u64, ms: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if ROOM_WANTED.load(Relaxed) == 0 || ms < LAST.load(Relaxed) + ROOM_EVERY_MS || !*ON.get_or_init(|| std::env::var("DS_EVICT_ON_REFUSAL").map_or(true, |v| v.trim() != "0")) {
+        return;
+    }
+    let Some(mut g) = IMAGES.try_lock_for(ROOM_WAIT) else {
+        ROOM_STATS[3].fetch_add(1, Relaxed);
+        return;
+    };
+    let Some(im) = g.as_mut() else { return };
+    LAST.store(ms, Relaxed);
+    let want = ROOM_WANTED.swap(0, Relaxed).saturating_mul(2).clamp(ROOM_BYTES.0, ROOM_BYTES.1);
+    let (out, freed) = im.evict_longest_unused(frame, want);
+    drop(g);
+    for (c, v) in ROOM_STATS.iter().zip([1, out.len() as u64, freed]) {
+        c.fetch_add(v, Relaxed);
+    }
+    super::exec::bury_images(out);
+}
+
 /// When this process uses more video memory than `tune vram_high` percent of
 /// the device-local budget, evicts the least recently used images until
 /// about `vram_low` percent (completion thread, at most every
@@ -3558,6 +3601,7 @@ pub fn maybe_evict() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + EVICT_CHECK_MS;
     let frame = super::FRAMES.load(Relaxed);
+    make_room(frame, ms);
     static LAST_RETIRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ms >= LAST_RETIRE.load(Relaxed) + RETIRE_CHECK_MS && hal::keeps_image_memory() {
         LAST_RETIRE.store(ms, Relaxed);
@@ -6730,6 +6774,7 @@ impl Images {
                 crate::warn!("images: creating an image failed: {e}");
             }
             *LAST_IMAGE_FAIL.lock() = Some(key);
+            ROOM_WANTED.fetch_max((key.width as u64 * key.height as u64 * key.layers.max(1) as u64).saturating_mul(4).max(1), std::sync::atomic::Ordering::Relaxed);
         }
         r
     }
@@ -10318,6 +10363,29 @@ impl Images {
             }
         }
         out
+    }
+
+    /// Drops the longest unused textures in video memory, `ROOM_AGE` flips or more, until `want`
+    /// bytes are gone: (the images, their bytes). (Never what guest memory does not hold: `evict`.)
+    fn evict_longest_unused(&mut self, frame: u64, want: u64) -> (Vec<Evicted>, u64) {
+        let mut cands: Vec<(u64, ImageKey)> = self
+            .map
+            .iter()
+            .filter(|(k, i)| !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && !<hal::B as hal::Backend>::in_system(&i.mem) && frame.saturating_sub(i.used.get()) >= ROOM_AGE)
+            .map(|(k, i)| (i.used.get(), *k))
+            .collect();
+        cands.sort_unstable_by_key(|c| c.0);
+        let (mut out, mut freed) = (Vec::new(), 0u64);
+        for (_, k) in cands {
+            if freed >= want {
+                break;
+            }
+            if let Some((e, bytes, _)) = self.drop_image(&k) {
+                freed += bytes;
+                out.push(e);
+            }
+        }
+        (out, freed)
     }
 
     pub fn evict(&mut self, frame: u64, want: u64) -> (Vec<Evicted>, u64, usize) {
