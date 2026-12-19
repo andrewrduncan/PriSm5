@@ -39,7 +39,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Astro Bot](#astro-bot) | PPSA21567 | 01.019.000 | **In game** | 2026-12-16 | RX 9070 XT | 60, opening scenes (RX 9070 XT) |
 | [Ratchet & Clank: Rift Apart](#ratchet--clank-rift-apart) | PPSA01474 | 01.005.003 | **In game** | 2026-12-16 | RX 9070 XT | About 25, city street (RX 9070 XT) |
 | [Marvel's Wolverine](#marvels-wolverine) | PPSA03671 | 01.001.005 | **In game** | 2026-12-17 | RX 9070 XT, Radeon 8060S | 14, Trask Outpost (RX 9070 XT) |
-| [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game**, on a development branch only | 2026-12-19 | RX 9070 XT | With ray tracing: 10.8 at the cell window, up to 15 moving around in the cell (RX 9070 XT) |
+| [Grand Theft Auto VI](#grand-theft-auto-vi) | PPSA38500 | 01.002.001 | **In game**, on a development branch only | 2026-12-19 | RX 9070 XT | With ray tracing: about 12 at the cell window, up to 15 moving around in the cell (RX 9070 XT) |
 | [Ghost of Yōtei](#ghost-of-yōtei) | PPSA26344 | 02.002.000 | **Menus** | 2026-12-17 | Radeon 8060S | Up to 6, opening cutscene (Radeon 8060S) |
 | [SAROS](#saros) | PPSA07631 | 01.005.002 | **Menus** | 2026-12-18 | RX 9070 XT | 60, language screen (RX 9070 XT) |
 
@@ -107,8 +107,8 @@ Any other PS5 game can be chosen, but it is untested.
 
 - **How far it gets:** the intro video, the start screen, the pause menu and settings, the opening cutscenes and gameplay in the prison opening: the cell, the corridor and the common room. One run, driven by hand with ray tracing off, went on through the office cutscene into the next chapter's outdoor cutscenes (2026-12-19). Nothing after that has been tested.
 - **Ray tracing:** the game is built around it for its lighting, so it is on by default in that branch. On AMD it uses the card's own ray tests through a patched RADV driver; other Vulkan devices do the same tests with ordinary shader arithmetic, which is slower.
-- **Frame rate:** on the RX 9070 XT with ray tracing on, 10.8 fps standing at the cell window, up to 15 while moving around in the cell and about 10 in the corridor (2026-12-19). With it off, 13 to 17 fps at the window. The picture is 3840x2160, drawn by the game at 2560x1440. The intro video and start screen run at 30.
-- **Known problems:** it is slow throughout, and the opening cutscenes run at 1 to 5 fps. With ray tracing off, eyes glow white, window glow is too strong and floors and corners show blotches; with it on, the glow and the blotches in the cell are gone, and the rest has not been checked yet.
+- **Frame rate:** on the RX 9070 XT with ray tracing on, about 12 fps standing at the cell window (10.8 with PriSm5's GPU profiling on), up to 15 while moving around in the cell and about 10 in the corridor (2026-12-19). With it off, 13 to 17 fps at the window. The picture is 3840x2160, drawn by the game at 2560x1440. The intro video and start screen run at 30.
+- **Known problems:** it is slow throughout. The opening cutscenes run at 1 to 5 fps while shaders are compiled, and parts of a scene can arrive late: the bar's room was missing for the first seconds of its cutscene. The first start with a new build or graphics driver compiles for minutes. With ray tracing on, the common room is dark apart from its lit walls; whether that is right is not known. With it off, eyes glow white, windows glow orange and floors show blotches; with it on, these are gone in the scenes compared (2026-12-19). The outdoor scenes have not been checked with it on.
 - **Builds:** development builds of 2026-12-18 and 2026-12-19.
 
 ### Ghost of Yōtei
@@ -118,7 +118,7 @@ Any other PS5 game can be chosen, but it is untested.
 - **How far it gets:** the boot movies, the brightness screen, the difficulty and graphics setup screens, and the opening cutscene, whose characters and scenery now have their right shapes. It ran for 300 seconds without losing the graphics card. The title menu has not been reached. A crash at the start, over a sound stream whose header names a layout the decoder does not know, is fixed (2026-12-17).
 - **Frame rate:** 1 to 6 fps in the opening cutscene on the Radeon 8060S (2026-12-16). Three runs of 137 seconds on 2026-12-17 reached the opening cutscene with no errors, at 2 to 3 fps.
 - **Known problems:** the sky is black, the mountains are flat grey, and the characters are only partly lit. Tessellated geometry is skipped, and five shader programs are refused. Some runs freeze for good in the opening cutscene (about one run in nine: 5 of 45 on 2026-12-17, with older and newer builds alike): the game waits for one of its own jobs that never finishes, and the cause is not known.
-- **Builds:** `29ef23c7`; the graphics notes are from `df0305da` (a development commit). It needs its base edition marked as owned in its options in PriSm5 OS ([Linux guide](linux.md)).
+- **Builds:** `29ef23c7`; the graphics notes are from `df0305da` (a development commit). It needs its base edition marked as owned in its options in the PriSm5 app ([Linux guide](linux.md)).
 
 ### SAROS
 

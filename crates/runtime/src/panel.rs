@@ -138,7 +138,7 @@ pub fn launched_by_os() -> bool {
 pub fn quit_items(os: bool) -> [(&'static str, &'static str); QUIT_ITEMS] {
     [
         if os {
-            ("Quit to PriSm5 OS", "Ends the game and goes back to PriSm5 OS. Progress since the game's last save is lost.")
+            ("Quit to PriSm5", "Ends the game and goes back to your games. Progress since the game's last save is lost.")
         } else {
             ("Quit Game", "Ends the game and closes its window. Progress since the game's last save is lost.")
         },
@@ -1281,7 +1281,7 @@ mod tests {
     #[test]
     fn the_quit_item_names_prism5_os_when_it_started_the_game() {
         assert_eq!(quit_items(false)[0].0, "Quit Game");
-        assert_eq!(quit_items(true)[0].0, "Quit to PriSm5 OS");
+        assert_eq!(quit_items(true)[0].0, "Quit to PriSm5");
     }
 
     #[test]

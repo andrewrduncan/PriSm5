@@ -39,13 +39,33 @@ body:
       label: Frame rate
       description: With the place in the game and the resolution. Leave it empty if you don't know.
       placeholder: "About 45 fps in the first level, 4K"
+  - type: dropdown
+    id: gpu_vendor
+    attributes:
+      label: Graphics card maker
+      description: PriSm5 is tested mainly on AMD cards. Reports from NVIDIA and Intel cards are especially welcome.
+      options:
+        - NVIDIA
+        - AMD
+        - Intel
+        - Apple
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and driver version
+      description: On Linux with AMD or Intel, the driver (RADV, for example) and the Mesa version. "vulkaninfo --summary" shows them.
+      placeholder: "GeForce RTX 4070, driver 610.88"
+    validations:
+      required: true
   - type: textarea
     id: machine
     attributes:
-      label: Machine
+      label: Rest of the machine
       value: |
         Operating system (on Linux, the distribution):
-        Graphics card and driver (on Linux, with the Mesa version):
         Processor:
         Memory (RAM):
     validations:
@@ -61,4 +81,4 @@ body:
     id: extras
     attributes:
       label: Screenshots and log file
-      description: Optional. Drag them here. Show only the game's window.
+      description: Drag them here. Optional, but the log file helps a lot with NVIDIA and Intel cards ([where it is](https://github.com/andrewrduncan/PriSm5/blob/main/docs/report-a-bug.md)). Show only the game's window in pictures, and look through the log for personal details first.

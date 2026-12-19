@@ -1,7 +1,7 @@
 [package]
 name = "os"
 version.workspace = true
-description = "PriSm5 OS: a console-style home screen for PriSm5 (egui): your games folder shown as tiles with each game's own art, played with a controller (docs/prism5-os.md)"
+description = "PriSm5's app: a console-style home screen (egui): your games folder shown as tiles with each game's own art, played with a controller (docs/prism5-os.md)"
 edition.workspace = true
 license.workspace = true
 # (eframe 0.38 and rfd 0.18 need a newer Rust than the workspace's floor, as for the setup app.)
