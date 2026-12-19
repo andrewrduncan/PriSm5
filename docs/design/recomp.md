@@ -286,16 +286,25 @@ back (`glue::call_host`, the path HLE bridges will use too).
      runtime's cycle counter one clock (the generic timer in nanoseconds: the title had been
      told the counter's 24 MHz while reading nanoseconds, and its GPU queues deadlocked).
      **Demon's Souls reaches gameplay natively** (`run-to-gameplay.py`, 108 s), rendering
-     right, at 9 fps (x86 under Rosetta: 27).
+     right, at 9 fps then (15 after the stack-argument fix below).
      Code the analysis missed is translated when first reached (`rt::more`, `More`): from
      the address on until it meets translated code, into room kept after the blob (16 MiB),
      its entry points added to the module's. Demon's Souls reaches gameplay without any.
-   - Performance, measured on equal terms: with the title fixes off (`DS_TITLEFIX=0`), native
-     9.0 fps against Rosetta's 8.2. The x86 build's 27 fps comes from the title fix that sets
-     the render size (720p and MetalFX), which patches x86 code and doesn't run natively; the
-     profile has the GPU as the limit. Open: those title fixes natively (their patches and
-     trampolines translated, hooks bound as bridges) or render size as a translation
-     variable without patching.
+   - Performance. Title fixes are not ported natively: they patch one title's code, and the
+     translator and the native runtime stay generic (no title-specific code). Native gains come
+     from the runtime and the translation themselves.
+     - 2026-12-19: HLE functions with more than 8 arguments read their stack arguments wrong.
+       The guest passes each in an 8-byte slot, while Apple's arm64 convention packs a callee's
+       stack arguments at their own sizes; `sceAgcCbReleaseMem`'s INT_SEL then came out set,
+       every end-of-pipe write became an interrupt the CPU performs after the GPU's work, and
+       the frame was a chain of ~100 GPU → CPU → GPU round trips (GPU busy 26%). `sysv!` now
+       takes the 9th parameter on in a 64-bit slot on non-x86 builds: **native 8.2 → 15.0
+       fps** (gameplay reached at 49 s instead of 82-110 s).
+     - On equal terms the x86 build reaches 21 fps with only the job-worker title fix
+       (`DS_TITLEFIX_OFF=<name parts>` leaves fixes out for such comparisons); under Rosetta
+       the title's 13 spinning job workers starve the GPU front end. Natively the machine stays
+       ~70% idle in gameplay, so that fix is not what native lacks; a generic `pause` back-off
+       and higher QoS for the front end's threads were tried and gave nothing (reverted).
    - Translations are kept on disk per title (`recomp::cache`; the shader cache's `code/<title>`),
      keyed by the module's bytes and the translator executable's, and checked whole when
      read: Demon's Souls' modules translate in 1.8 s on the first start and load in 90 ms

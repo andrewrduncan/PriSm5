@@ -115,6 +115,29 @@ fn dis(a: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `imm <game> <module> <mask> <value>`: the instructions of the module's functions with an
+/// immediate `i` where `i & mask == value`, and their functions.
+fn imm(a: &[String]) -> Result<(), String> {
+    let img = recomp::image::Image::from_file(read_module(Path::new(&a[0]), &a[1])?)?;
+    let hex = |v: &str| u64::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|e| e.to_string());
+    let (mask, want) = (hex(&a[2])?, hex(&a[3])?);
+    for f in img.functions()? {
+        let mut d = iced_x86::Decoder::with_ip(64, &img.bytes[f.0 as usize..f.1 as usize], f.0, iced_x86::DecoderOptions::NONE);
+        while d.can_decode() {
+            let i = d.decode();
+            let hit = (0..i.op_count()).any(|k| {
+                use iced_x86::OpKind::*;
+                matches!(i.op_kind(k), Immediate8 | Immediate16 | Immediate32 | Immediate64 | Immediate8to16 | Immediate8to32 | Immediate8to64 | Immediate32to64)
+                    && i.immediate(k) & mask == want
+            });
+            if hit {
+                println!("{:#x} (function {:#x})  {i}", i.ip(), f.0);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `guestpc <game> <module> <hex offset>...`: the guest address each offset of the module's
 /// translated code (from the image base, as loaded: a host pc minus the base) comes from.
 fn guestpc(a: &[String]) -> Result<(), String> {
@@ -198,6 +221,7 @@ fn main() {
         Some("lift") if a.len() >= 2 => lift_hex(&a[1..]),
         Some("translate") if a.len() >= 2 => translate(&a[1..]),
         Some("dis") if a.len() >= 4 => dis(&a[1..]),
+        Some("imm") if a.len() >= 5 => imm(&a[1..]),
         Some("hostdis") if a.len() >= 4 => hostdis(&a[1..]),
         Some("guestpc") if a.len() >= 4 => guestpc(&a[1..]),
         Some("relocs") if a.len() >= 3 => {
@@ -219,6 +243,7 @@ fn main() {
             "       recomp translate <game> [--module M|all]",
             "       recomp fntest <game> [--module M] [--skip N] [--limit N] [--states N] [--seed N] [--only ADDR]",
             "       recomp dis <game> <module> <hex address> [count] [back]",
+            "       recomp imm <game> <module> <hex mask> <hex value>  (instructions with an immediate i: i & mask == value)",
             "       recomp hostdis <game> <module> <hex address> [count]",
             "       recomp guestpc <game> <module> <hex offset of translated code>...",
             "       recomp relocs <game> <module> [hex offset]",

@@ -649,6 +649,11 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         if f.only_with.is_some_and(|v| v.split('|').all(unmet)) {
             continue;
         }
+        // (`DS_TITLEFIX_OFF=<name part>,...` (diagnosis): the fixes whose names hold one left out.)
+        if std::env::var("DS_TITLEFIX_OFF").is_ok_and(|v| v.split(',').any(|x| !x.is_empty() && f.name.contains(x))) {
+            crate::info!("title fix '{}': left out (DS_TITLEFIX_OFF)", f.name);
+            continue;
+        }
         if p.image.get(f.offset..f.offset + f.from.0).map(fnv1a) != Some(f.from.1) {
             crate::warn!("title fix '{}': unexpected bytes at eboot+{:#x} (another title version?); not applied", f.name, f.offset);
             continue;

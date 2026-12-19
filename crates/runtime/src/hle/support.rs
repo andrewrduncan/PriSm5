@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 /// Defines HLE functions with the System V ABI and optional entry tracing.
 /// Called on a fiber's own (title-sized) stack, the body runs on the
 /// fiber's host stack (see `libs::fiber`).
+#[cfg(target_arch = "x86_64")]
 #[macro_export]
 macro_rules! sysv {
     ( $( $(#[$m:meta])* fn $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) $( -> $ret:ty )? $body:block )* ) => {
@@ -25,6 +26,91 @@ macro_rules! sysv {
             }
         } )*
     };
+}
+
+/// `sysv!` where the guest's calls come through `recomp::native`'s bridges (native arm64): the
+/// 9th parameter on (which may be passed on the stack) in a whole 64-bit slot, narrowed in the
+/// function. The guest passes every stack argument in an 8-byte slot, and the bridge copies
+/// them so, while Apple's arm64 convention packs a callee's stack arguments at their own sizes:
+/// a 10th argument, a u32 after a u32, was read from the 9th's upper half (2026-12-19:
+/// `sceAgcCbReleaseMem`'s INT_SEL came out set, and every end-of-pipe write became an
+/// interrupt the CPU performs after the GPU's work, ~100 a frame in a chain). An argument in a
+/// register is the same widened (its upper half, which System V leaves undefined, dropped).
+#[cfg(not(target_arch = "x86_64"))]
+#[macro_export]
+macro_rules! sysv {
+    ( $( $(#[$m:meta])* fn $name:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) $( -> $ret:ty )? $body:block )* ) => {
+        $( $crate::sysv_one! { { $(#[$m])* } $name { $( -> $ret )? } $body [] [] [] $( $arg : $ty , )* } )*
+    };
+}
+
+/// One `sysv!` function (native arm64): its parameters placed one by one ([all as declared
+/// for the signature] [those narrowed from a slot] [a token per parameter so far]).
+#[cfg(not(target_arch = "x86_64"))]
+#[macro_export]
+macro_rules! sysv_one {
+    ({ $(#[$m:meta])* } $name:ident { $($ret:tt)* } $body:block [ $( $p:ident : $pt:ty , )* ] [ $( $w:ident : $wt:ty , )* ] [ $($n:tt)* ]) => {
+        $(#[$m])*
+        #[allow(non_snake_case, unused_variables, unused_unsafe, clippy::missing_safety_doc, clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $name( $( $p : $pt ),* ) $($ret)* {
+            $( let $w: $wt = $crate::hle::GuestSlot::from_slot($w); )*
+            let __traced = $crate::log::TRACE_HLE.load(std::sync::atomic::Ordering::Relaxed)
+                && $crate::hle::trace_call(stringify!($name), &[ $( $crate::hle::ArgFmt::fmt_arg(&$p) ),* ]);
+            let __body = move || $($ret)* { unsafe { $body } };
+            $crate::hle::kernel::guest_exception::hle_enter();
+            let __r = match $crate::hle::libs::fiber::on_fiber_stack() {
+                Some(fiber) => unsafe { $crate::hle::libs::fiber::on_host_stack(fiber, __body) },
+                None => __body(),
+            };
+            $crate::hle::kernel::guest_exception::hle_exit();
+            if __traced { $crate::hle::trace_return(stringify!($name), &__r); }
+            __r
+        }
+    };
+    ({ $($m:tt)* } $name:ident { $($ret:tt)* } $body:block [ $($p:tt)* ] [ $($w:tt)* ] [ _ _ _ _ _ _ _ _ $($n:tt)* ] $arg:ident : $ty:ty , $($rest:tt)*) => {
+        $crate::sysv_one! { { $($m)* } $name { $($ret)* } $body [ $($p)* $arg : <$ty as $crate::hle::GuestSlot>::Slot , ] [ $($w)* $arg : $ty , ] [ _ _ _ _ _ _ _ _ $($n)* _ ] $($rest)* }
+    };
+    ({ $($m:tt)* } $name:ident { $($ret:tt)* } $body:block [ $($p:tt)* ] [ $($w:tt)* ] [ $($n:tt)* ] $arg:ident : $ty:ty , $($rest:tt)*) => {
+        $crate::sysv_one! { { $($m)* } $name { $($ret)* } $body [ $($p)* $arg : $ty , ] [ $($w)* ] [ $($n)* _ ] $($rest)* }
+    };
+}
+
+/// A parameter type's guest slot (`sysv!` on native arm64).
+pub trait GuestSlot: Sized {
+    type Slot;
+    fn from_slot(s: Self::Slot) -> Self;
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! slot_int { ($($t:ty),*) => { $( impl GuestSlot for $t { type Slot = u64; #[inline(always)] fn from_slot(s: u64) -> $t { s as $t } } )* } }
+#[cfg(not(target_arch = "x86_64"))]
+slot_int!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+#[cfg(not(target_arch = "x86_64"))]
+impl GuestSlot for bool {
+    type Slot = u64;
+    #[inline(always)]
+    fn from_slot(s: u64) -> bool {
+        s as u8 != 0
+    }
+}
+/// (Types that are their own slot: on x86-64 all of them.)
+macro_rules! slot_self { ($($t:ty),*) => { $( impl GuestSlot for $t { type Slot = $t; #[inline(always)] fn from_slot(s: $t) -> $t { s } } )* } }
+#[cfg(target_arch = "x86_64")]
+slot_self!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, bool);
+slot_self!(f32, f64);
+impl<T> GuestSlot for *const T {
+    type Slot = *const T;
+    #[inline(always)]
+    fn from_slot(s: *const T) -> *const T {
+        s
+    }
+}
+impl<T> GuestSlot for *mut T {
+    type Slot = *mut T;
+    #[inline(always)]
+    fn from_slot(s: *mut T) -> *mut T {
+        s
+    }
 }
 
 /// `sysv!` for functions that must run on the caller's stack (fiber
