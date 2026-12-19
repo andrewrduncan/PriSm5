@@ -198,6 +198,20 @@ pub mod linux {
 
     static ARENA_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// MI_OPTION_DISALLOW_OS_ALLOC is a number of mimalloc's option enum (the crate's name for it
+    /// needs a feature whose dependency the locked build does not have): this mimalloc must refuse
+    /// a block when it is set and no arena was given (any other option set leaves the block to the
+    /// system). mimalloc is not this test process's heap, and no other test uses it.
+    #[test]
+    fn mimallocs_option_17_disallows_system_memory() {
+        unsafe extern "C" {
+            fn mi_malloc(size: usize) -> *mut u8;
+        }
+        unsafe { mi_option_set(MI_OPTION_DISALLOW_OS_ALLOC, 1) };
+        let p = unsafe { mi_malloc(64) };
+        assert!(p.is_null(), "mimalloc gave a block from the system with option {MI_OPTION_DISALLOW_OS_ALLOC} set: it is not disallow_os_alloc in this version");
+    }
+
     /// Whether mimalloc takes new blocks.
     pub fn on() -> bool {
         ON.load(Ordering::Acquire)
