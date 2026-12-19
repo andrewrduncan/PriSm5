@@ -8231,7 +8231,7 @@ fn flush_for_line(flips: u64) -> String {
             format!("{} for {who} {:.2} ms ({:.2}; last {:#x}+{:#x})", if why.is_empty() { "sync" } else { why }, per(x[1]) / 1e6, per(x[0]), x[2], x[3])
         })
         .collect();
-    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed))
+    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh; waited for on the CPU, by why not: registers take its words {}, an instance offset slot {}, capture or check {}, no index size {}, the executor {}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_REFUSED[0].load(Ordering::Relaxed), ARGS_REFUSED[1].load(Ordering::Relaxed), ARGS_REFUSED[2].load(Ordering::Relaxed), ARGS_REFUSED[3].load(Ordering::Relaxed), ARGS_REFUSED[4].load(Ordering::Relaxed))
 }
 
 fn flush_site_lines(flips: u64) -> String {
@@ -9001,6 +9001,11 @@ fn clamp_pipe() -> Result<&'static MergePipe, String> {
 const ARGS_SLOTS: u64 = 1 << 15;
 /// Indirect draws that took their arguments on the GPU: plain, indexed, mesh.
 pub(super) static ARGS_ON_GPU: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Single indirect draws that waited on the CPU for GPU work still writing their arguments, by why
+/// they did not take them on the GPU: the draw's registers take words of them (`p(1)`), its vertex
+/// shader has an instance offset slot, a capture or argument check, no index size, the executor
+/// (held, past a label wait, a deferred run's open batch, the path off, outside the mirror).
+pub(super) static ARGS_REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn args_on_gpu() -> bool {
     super::tune::draw_args_gpu() && super::fe2::on() && super::resident::mirror_address() != 0 && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
@@ -22586,6 +22591,11 @@ impl Exec {
     /// `overlaps_pending` without pruning (a shared borrow).
     fn overlaps_pending_ro(&self, reads: &[(u64, u64)]) -> bool {
         self.pending.overlaps_any(reads) || self.inflight.latest(reads, done_seq()).is_some() || self.closed_overlap(reads)
+    }
+
+    /// Whether recorded or unfinished work of this executor writes into `reads` (no wait).
+    pub(super) fn writes_pending(&mut self, reads: &[(u64, u64)]) -> bool {
+        self.overlaps_pending(reads)
     }
 
     fn overlaps_pending(&mut self, reads: &[(u64, u64)]) -> bool {
