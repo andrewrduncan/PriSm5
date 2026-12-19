@@ -673,3 +673,219 @@ fn lds_between_waves(wave64: bool) -> Case {
     expect.extend((0..lanes).map(|l| 2 * count(l & 3)));
     Case { name: format!("LDS between several waves, wave{lanes}"), wave64, waves: 4, lds: 512, code: a.words(), input, expect, slots: vec![] }
 }
+
+#[cfg(test)]
+mod wave64_regressions {
+    use super::*;
+    use crate::translate::{self, Output};
+    use rspirv::spirv::Op;
+
+    // Run the same assembled program through both the interpreter and the
+    // two device capability configurations. The SPIR-V assertions below
+    // check the lowering; only the interpreter runs the reference outputs.
+    fn translate_case(case: &Case, native: bool) -> Output {
+        let expected = super::super::run_emu(case).unwrap();
+        assert_eq!(expected, case.expect, "{}: interpreter", case.name);
+        let code = crate::decode_program(&case.code).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = translate::tests::cs_spec([case.threads(), 1, 1]);
+        spec.wave64 = true;
+        spec.wave_sg64 = native;
+        spec.user_sgprs = 8;
+        spec.cs_rsrc2 = case.rsrc2();
+        let old = translate::NATIVE_WAVES_HERE.with(|c| c.replace(Some(native)));
+        let result = translate::translate(&code, &plan, &spec);
+        translate::NATIVE_WAVES_HERE.with(|c| c.set(old));
+        let out = result.unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        translate::tests::spirv_val(&out.spirv).unwrap();
+        out
+    }
+
+    fn has_op(out: &Output, op: Op) -> bool {
+        let mut i = 5;
+        while i < out.spirv.len() {
+            let header = out.spirv[i];
+            if header & 0xffff == op as u32 {
+                return true;
+            }
+            i += (header >> 16) as usize;
+        }
+        false
+    }
+
+    /// C33: a 32-bit EXEC write changes exactly one half of a wave64.
+    #[test]
+    fn exec_half_writes() {
+        let mut a = Asm::new();
+        prologue(&mut a);
+        let lo = crate::OP_EXEC_LO;
+        let hi = crate::OP_EXEC_HI;
+        let stages = [(lo, 0, 2), (hi, 0, 0), (lo, -1, 1), (hi, -1, 3), (hi, 0, 1), (lo, 0, 0), (hi, -1, 2)];
+        let input: Vec<u32> = (100..164).collect();
+        let mut expect = unwritten(stages.len() as u32, 64);
+        for (slot, (reg, value, halves)) in stages.into_iter().enumerate() {
+            a.sop1("s_mov_b32", reg, I(value));
+            store(&mut a, 2, slot as u32, 64);
+            for lane in 0..64 {
+                if halves & (1 << (lane / 32)) != 0 {
+                    expect[slot * 64 + lane] = input[lane];
+                }
+            }
+        }
+        a.end();
+        let case = Case { name: "C33 EXEC half writes".into(), wave64: true, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] };
+        for native in [false, true] {
+            translate_case(&case, native);
+        }
+    }
+
+    // C34/C36: lane 37 is the first active lane, so reading lane 0 or
+    // the first lane of each independent subgroup produces a wrong result.
+    // With two waves the other wave has no active lanes and skips the block.
+    fn upper_mask(waves: u32) -> Case {
+        let threads = 64 * waves;
+        let mut a = Asm::new();
+        prologue(&mut a);
+        a.vopc("v_cmp_lt_u32", I(36), 2);
+        a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(crate::OP_VCC_LO));
+        let mut block = Asm::new();
+        block.vop1("v_readfirstlane_b32", 8, V(2));
+        block.sop1("s_bcnt1_i32_b64", 9, S(crate::OP_EXEC_LO));
+        block.vop1("v_mov_b32", 3, S(8));
+        block.vop1("v_mov_b32", 4, S(9));
+        rank(&mut block, 5, crate::OP_EXEC_LO, true);
+        for slot in 0..3 {
+            store(&mut block, 3 + slot, slot as u32, threads);
+        }
+        let block = block.words();
+        if waves > 1 {
+            a.sopp("s_cbranch_execz", block.len() as u16);
+        }
+        a.raw(&block);
+        a.end();
+        let input = (0..threads).map(|lane| if lane < 64 { lane } else { 0 }).collect();
+        let mut expect = unwritten(3, threads);
+        for lane in 37..64 {
+            expect[lane] = 37;
+            expect[threads as usize + lane] = 27;
+            expect[2 * threads as usize + lane] = lane as u32 - 37;
+        }
+        Case { name: format!("upper-only ballot and first lane, {waves} waves"), wave64: true, waves, lds: 0, code: a.words(), input, expect, slots: vec![] }
+    }
+
+    #[test]
+    fn upper_only_ballot_rank_and_readfirstlane() {
+        let case = upper_mask(1);
+        let portable = translate_case(&case, false);
+        assert!(!portable.sg_waves);
+        assert!(has_op(&portable, Op::ControlBarrier));
+        let native = translate_case(&case, true);
+        assert!(native.sg_waves, "{:?}", native.warnings);
+        assert!(has_op(&native, Op::GroupNonUniformBallot));
+        assert!(has_op(&native, Op::GroupNonUniformBallotFindLSB));
+    }
+
+    #[test]
+    fn divergent_wave_readfirstlane_broadcasts() {
+        let case = upper_mask(2);
+        let code = crate::decode_program(&case.code).unwrap();
+        let read = code.iter().find(|i| i.name() == Some("v_readfirstlane_b32")).unwrap();
+        assert!(!crate::uniform::analyze(&code).is_uniform(read.pc), "first-lane read must be in a workgroup-divergent block");
+        translate_case(&case, false);
+        let native = translate_case(&case, true);
+        assert!(native.sg_waves, "{:?}", native.warnings);
+        assert!(has_op(&native, Op::GroupNonUniformBallotFindLSB), "C36: first-active lane must be broadcast within the executing wave");
+    }
+
+    /// C30: widening EXEC in one block also affects the cross-lane
+    /// instruction in its successor, before the divergent region joins.
+    #[test]
+    #[ignore = "C30: EXEC widening analysis forgets predecessor blocks"]
+    fn widening_survives_basic_block_boundary() {
+        let mut a = Asm::new();
+        prologue(&mut a);
+        a.vop2("v_and_b32", 3, I(1), 0);
+        a.vopc("v_cmpx_eq_u32", I(1), 3);
+        let mut block = Asm::new();
+        block.sop1("s_mov_b64", crate::OP_EXEC_LO, I(-1));
+        block.sopp("s_branch", 0);
+        block.vop1("v_readfirstlane_b32", 8, V(2));
+        block.vop1("v_mov_b32", 3, S(8));
+        store(&mut block, 3, 0, 64);
+        let block = block.words();
+        a.sopp("s_cbranch_execz", block.len() as u16);
+        a.raw(&block);
+        a.end();
+        let case = Case { name: "C30 EXEC widening across a branch".into(), wave64: true, waves: 1, lds: 0, code: a.words(), input: (100..164).collect(), expect: vec![100; 64], slots: vec![] };
+        translate_case(&case, false);
+        translate_case(&case, true);
+        let code = crate::decode_program(&case.code).unwrap();
+        let read = code.iter().find(|i| i.name() == Some("v_readfirstlane_b32")).unwrap();
+        assert!(translate::whole_wave_pcs(&code).contains(&read.pc), "widened EXEC must reach the successor block");
+    }
+
+    /// C34: a read of lane 32 or 63 must address the same guest wave,
+    /// including in workgroups containing four guest waves.
+    fn indexed_reads(divergent: bool) -> Case {
+        let threads = 256;
+        let mut a = Asm::new();
+        prologue(&mut a);
+        let mut block = Asm::new();
+        let mut expect = Vec::new();
+        let input: Vec<u32> = (0..threads).map(|l| if divergent && (64..128).contains(&l) { 0 } else { 1000 + l }).collect();
+        for (slot, lane) in [0, 31, 32, 63].into_iter().enumerate() {
+            block.vop3("v_readlane_b32", 8, &[V(2), I(lane)], Mods::default());
+            block.vop1("v_mov_b32", 3, S(8));
+            store(&mut block, 3, slot as u32, threads);
+            expect.extend((0..threads).map(|l| {
+                if divergent && (64..128).contains(&l) { UNWRITTEN } else { input[((l & !63) + lane as u32) as usize] }
+            }));
+        }
+        let block = block.words();
+        if divergent {
+            a.vopc("v_cmpx_lt_u32", I(0), 2);
+            a.sopp("s_cbranch_execz", block.len() as u16);
+        }
+        a.raw(&block);
+        a.end();
+        Case { name: format!("C34 indexed reads across wave64 halves, divergent={divergent}"), wave64: true, waves: 4, lds: 0, code: a.words(), input, expect, slots: vec![] }
+    }
+
+    #[test]
+    fn readlane_crosses_subgroup_halves() {
+        let case = indexed_reads(false);
+        for out in [translate_case(&case, false), translate_case(&case, true)] {
+            assert!(!out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup")), "{:?}", out.warnings);
+        }
+    }
+
+    #[test]
+    #[ignore = "C34: divergent wave64 lane reads fall back to 32-lane subgroups"]
+    fn divergent_readlane_crosses_subgroup_halves() {
+        let case = indexed_reads(true);
+        let portable = translate_case(&case, false);
+        let native = translate_case(&case, true);
+        let half_reads = |out: &Output| out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
+        assert!(!half_reads(&portable) && !half_reads(&native), "C34: portable {:?}; native {:?}", portable.warnings, native.warnings);
+    }
+
+    /// C24: FF1 of an ordinary scalar constant is an index, not an EXEC
+    /// ballot. It selects lane 5 from every lane's copy of the same wave.
+    #[test]
+    #[ignore = "C24: scalar FF1 is incorrectly lowered as a lane-mask ballot"]
+    fn ff1_of_scalar_is_not_a_ballot() {
+        let mut a = Asm::new();
+        prologue(&mut a);
+        a.sop1("s_mov_b32", 8, I(32));
+        a.sop1("s_ff1_i32_b32", 9, S(8));
+        a.vop3("v_readlane_b32", 10, &[V(2), S(9)], Mods::default());
+        a.vop1("v_mov_b32", 3, S(10));
+        store(&mut a, 3, 0, 64);
+        a.end();
+        let case = Case { name: "C24 FF1 scalar source".into(), wave64: true, waves: 1, lds: 0, code: a.words(), input: (0..64).collect(), expect: vec![5; 64], slots: vec![] };
+        let portable = translate_case(&case, false);
+        let native = translate_case(&case, true);
+        let ballot = |out: &Output| has_op(out, Op::GroupNonUniformBallotFindLSB);
+        assert!(!ballot(&portable) && !ballot(&native), "C24: scalar FF1 became a ballot (portable {}, native {})", ballot(&portable), ballot(&native));
+    }
+}

@@ -482,6 +482,22 @@ mod tests {
         assert_eq!(known(&words), vec![0x00, 0x04, 0x0c, 0x14, 0x18]);
     }
 
+    /// C33: clearing EXEC_HI must remove the known-active fact even in
+    /// the per-invocation representation, where only EXEC_LO holds a bit.
+    #[test]
+    #[ignore = "C33: per-invocation active analysis overlooks EXEC_HI clears"]
+    fn wave64_exec_hi_clear_is_not_known_active() {
+        use crate::asm::{Asm, Src::*};
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", OP_EXEC_HI, I(0));
+        a.vop1("v_mov_b32", 1, I(1));
+        a.end();
+        let words = a.words();
+        assert!(!known(&words).contains(&4), "upper lanes are inactive");
+        let code = crate::decode_program(&words).unwrap();
+        assert!(!wave_active(&code, true).contains(&4));
+    }
+
     /// Whole masks: past an execz some lane is on, not every one; the saved mask restores all.
     /// EXEC = 1 is lane 0 alone, -1 every lane.
     #[test]
