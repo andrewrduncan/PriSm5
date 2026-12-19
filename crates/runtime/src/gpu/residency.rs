@@ -63,9 +63,12 @@ pub const LEFT: u64 = 256 * MIB;
 /// the next slab, and emptying one after the other must not become a wheel.
 pub const LEFT_MS: u64 = 1000;
 
-/// The slab to empty, of [(its bytes in use, whether all its images may go)]: the least used.
-pub fn emptiest(slabs: impl Iterator<Item = (u32, u64, bool)>) -> Option<(u32, u64)> {
-    slabs.filter(|s| s.2).min_by_key(|s| (s.1, s.0)).map(|s| (s.0, s.1))
+/// The slabs that may be emptied, of (its number, its images' bytes, whether all of them may go):
+/// the least used first.
+pub fn emptiest(slabs: impl Iterator<Item = (u32, u64, bool)>) -> Vec<(u32, u64)> {
+    let mut v: Vec<(u32, u64)> = slabs.filter(|s| s.2).map(|s| (s.0, s.1)).collect();
+    v.sort_unstable_by_key(|s| (s.1, s.0));
+    v
 }
 
 /// How long a dropped image's memory takes to come free, by the time between flips: about three
@@ -174,8 +177,8 @@ mod tests {
 
     #[test]
     fn the_least_used_slab_that_can_go_is_emptied() {
-        assert_eq!(emptiest([(0, 90, true), (1, 10, false), (2, 40, true), (3, 40, true)].into_iter()), Some((2, 40)));
-        assert_eq!(emptiest([(0, 90, false)].into_iter()), None);
+        assert_eq!(emptiest([(0, 90, true), (1, 10, false), (2, 40, true), (3, 40, true)].into_iter()), [(2, 40), (3, 40), (0, 90)]);
+        assert!(emptiest([(0, 90, false)].into_iter()).is_empty());
     }
 
     #[test]

@@ -10724,7 +10724,9 @@ impl Images {
                     s.1 &= may(k, i);
                 }
             }
-            if let Some((n, _)) = rs::emptiest(slabs.into_iter().map(|(n, (b, all))| (n, b, all))).filter(|&(n, b)| super::slab::close(n, b)) {
+            // (The first that closes: one with dropped images in it, not free yet, does not.)
+            let order = rs::emptiest(slabs.into_iter().map(|(n, (b, all))| (n, b, all)));
+            if let Some((n, _)) = order.into_iter().find(|&(n, b)| super::slab::close(n, b)) {
                 out.extend(self.map.iter().filter(|(_, i)| i.mem.slab() == Some(n)).map(|(k, _)| *k));
                 rs::FOR_DRIVER[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
