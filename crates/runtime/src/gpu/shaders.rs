@@ -21,19 +21,22 @@ static PROGRAMS: Mutex<Option<HashMap<u64, Program>>> = Mutex::new(None);
 static PLANS: Mutex<Option<HashMap<u64, Arc<Plan>>>> = Mutex::new(None);
 static TRANSLATIONS: Mutex<Option<HashMap<(u64, u64), Arc<Translated>>>> = Mutex::new(None);
 
-/// The plans being made now (`plan_once`).
-static PLANNING: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+/// The plans being made now (`plan_once`), with their maker if it is a precompile thread.
+static PLANNING: Mutex<Option<HashMap<u64, Option<isize>>>> = Mutex::new(None);
 static PLANNED: parking_lot::Condvar = parking_lot::Condvar::new();
 
 /// The plan `key` of `PLANS`, made by `make` when it is not there: by one thread, the others that
 /// want it meanwhile wait for it. (Several preparations of a new program start together; each
 /// analysed it, for up to half a second: 26 to 41 of the ~280 large programs of GTA VI's opening.)
-/// `make` takes no lock.
+/// `make` takes no lock. A waiter raises a precompile thread making it (`precompile::boost`), as
+/// for pipelines: it runs at the lowest priority.
 fn plan_once(key: u64, make: impl FnOnce() -> Plan) -> Arc<Plan> {
     struct Making(u64);
     impl Drop for Making {
         fn drop(&mut self) {
-            PLANNING.lock().remove(&self.0);
+            if let Some(m) = PLANNING.lock().as_mut() {
+                m.remove(&self.0);
+            }
             PLANNED.notify_all();
         }
     }
@@ -43,8 +46,16 @@ fn plan_once(key: u64, make: impl FnOnce() -> Plan) -> Arc<Plan> {
         if let Some(p) = PLANS.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
             return p;
         }
-        if g.insert(key) {
-            break;
+        match g.get_or_insert_with(HashMap::new).entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(super::precompile::boostable_thread());
+                break;
+            }
+            std::collections::hash_map::Entry::Occupied(o) => {
+                if let Some(h) = *o.get() {
+                    super::precompile::boost(h);
+                }
+            }
         }
         PLANNED.wait(&mut g);
     }
