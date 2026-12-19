@@ -200,6 +200,10 @@ pub fn give_back(most: u64) -> u64 {
     let mut done = 0;
     while done < most {
         let Some(_alone) = PINNING.try_write() else { break };
+        // A fallback host import may have completed since the first check.
+        if HOST_USED.load(Ordering::Acquire) {
+            break;
+        }
         let t = std::time::Instant::now();
         let mut held: Vec<(u64, u64, u64, u64)> = ALONE.lock().values().flatten().copied().collect();
         let cb = chunk_bytes();

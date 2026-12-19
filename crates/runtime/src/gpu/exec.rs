@@ -3661,6 +3661,10 @@ fn note_trim_reimport(base: u64, end: u64, took: std::time::Duration) {
 fn give_back_guest() {
     #[cfg(all(target_os = "linux", gpu_vulkan))]
     {
+        // Host-pointer imports are not tracked in the dma-buf pin lists.
+        if !super::vk::try_ctx().is_some_and(|c| c.hostmem) {
+            return;
+        }
         static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         {
             let mut l = LAST.lock();
