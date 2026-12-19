@@ -282,6 +282,7 @@ fn kind_code(k: BindingKind) -> (u8, usize) {
         BindingKind::LdsSlices => (17, 0),
         BindingKind::StorageImageArray(i) => (18, i),
         BindingKind::Missed => (19, 0),
+        BindingKind::CubeFacesArray(i) => (20, i),
     }
 }
 
@@ -307,6 +308,7 @@ fn kind_of(tag: u8, i: usize) -> Option<BindingKind> {
         17 => BindingKind::LdsSlices,
         18 => BindingKind::StorageImageArray(i),
         19 => BindingKind::Missed,
+        20 => BindingKind::CubeFacesArray(i),
         _ => return None,
     })
 }

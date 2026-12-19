@@ -25,8 +25,10 @@ texels; no float round-trip, filtering, or replacement data is involved.
 For gfx10 cube integer loads the third coordinate is `slice * 6 + face`, as
 specified in the [AMD RDNA ISA guide](https://gpuopen.com/wp-content/uploads/2019/08/RDNA_Shader_ISA_7July2019.pdf).
 A 2D load uses face zero; an array load retains its layer. Explicit LOD stays
-explicit. Cube storage/table forms that cannot use this sampled alias return a
-translation error instead of emitting an invalid cube fetch.
+explicit. A table of cubes gets a table of the same entries as 2D-array views
+(`BindingKind::CubeFacesArray`), indexed as the table is. Cube storage images
+cannot use this sampled alias and return a translation error instead of
+emitting an invalid cube fetch.
 
 This is a shared SPIR-V correction, not a Windows translation-policy change.
 The translator source hash changes, so translations are regenerated. Pipeline

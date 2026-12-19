@@ -5897,7 +5897,7 @@ fn descriptor_type(k: BindingKind) -> hal::DescKind {
     match k {
         BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Address(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Missed | BindingKind::Marks | BindingKind::LdsSlices => hal::DescKind::StorageBuffer,
         BindingKind::SgprUniform => hal::DescKind::UniformBuffer,
-        BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::ImageArray(_) => hal::DescKind::SampledImage,
+        BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_) => hal::DescKind::SampledImage,
         BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::StorageImageArray(_) => hal::DescKind::StorageImage,
         BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => hal::DescKind::Sampler,
     }
@@ -5907,7 +5907,7 @@ fn descriptor_type(k: BindingKind) -> hal::DescKind {
 /// level are arrays).
 fn binding_count(k: BindingKind) -> u32 {
     match k {
-        BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_) => rdna::translate::IMAGE_TABLE_LEN,
+        BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_) | BindingKind::CubeFacesArray(_) => rdna::translate::IMAGE_TABLE_LEN,
         BindingKind::StorageImageMips(_) => rdna::translate::MIP_VIEWS,
         _ => 1,
     }
@@ -7628,6 +7628,8 @@ fn spec_image(spec: &rdna::translate::Spec, i: usize) -> Option<(rdna::translate
 /// The view an entry of an image table declared as `dim` is bound with, where not its own.
 fn table_view_dim(dim: rdna::translate::ImageDim, t: &super::desc::Tsharp) -> Option<hal::ViewDim> {
     match (dim, t.ty) {
+        // (`BindingKind::CubeFacesArray`: a table of cubes read as 2D arrays.)
+        (rdna::translate::ImageDim::D2Array, 11) => Some(hal::ViewDim::D2Array),
         (rdna::translate::ImageDim::D2Array, 9) => Some(hal::ViewDim::D2Array),
         (rdna::translate::ImageDim::D2, 13) => Some(hal::ViewDim::D2),
         _ => None,
@@ -7638,10 +7640,12 @@ fn table_view_dim(dim: rdna::translate::ImageDim, t: &super::desc::Tsharp) -> Op
 /// dispatches bind 15-34 tables of one buffer, ~330 entries naming ~120 images.
 type SeenViews = super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal::ImageView>;
 
-/// An image table's bindings from this thread's memos, its images added to `images` (once a
-/// command: `seen`); None when one is not there.
-fn table_hits(spec: &rdna::translate::Spec, i: usize, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews) -> Option<Vec<hal::ImageBinding>> {
+/// An image table's bindings from this thread's memos (`faces`: a table of cubes as 2D arrays,
+/// `BindingKind::CubeFacesArray`), its images added to `images` (once a command: `seen`); None
+/// when one is not there.
+fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews) -> Option<Vec<hal::ImageBinding>> {
     let (dim, class) = spec_image(spec, i)?;
+    let dim = if faces { rdna::translate::ImageDim::D2Array } else { dim };
     let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
     let mut infos = vec![none; rdna::translate::IMAGE_TABLE_LEN as usize];
     for (info, t) in infos.iter_mut().zip(entries) {
@@ -7694,7 +7698,7 @@ fn floor_samplers(out: &rdna::translate::Output, resources: &[super::shaders::Re
     let floor_of_res = |res: usize| -> u8 {
         out.bindings
             .iter()
-            .filter(|b| matches!(b.kind, BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::ImageArray(i) if i == res))
+            .filter(|b| matches!(b.kind, BindingKind::Image(i) | BindingKind::ImageAlt(i) | BindingKind::ImageArray(i) | BindingKind::CubeFacesArray(i) if i == res))
             .filter_map(|b| floors.iter().find(|f| f.0 == b.binding).map(|f| f.1))
             .max()
             .unwrap_or(0)
@@ -25315,7 +25319,7 @@ impl Exec {
             // (A command's tables: each T# looked up once, a table listing the same entries as one
             // before it takes that one's bindings.)
             let mut seen = SeenViews::default();
-            let mut done_tables: Vec<(usize, usize)> = Vec::new();
+            let mut done_tables: Vec<(usize, bool, usize)> = Vec::new();
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
@@ -25351,14 +25355,16 @@ impl Exec {
                     },
                     // Tables of textures too (`tune table_views`): most of GTA VI's materials read
                     // theirs from one, up to 64 views looked up under the cache's lock for each draw.
-                    (BindingKind::ImageArray(i), Some(Resolved::ImageTable(entries))) if tables => match done_tables
-                        .iter()
-                        .find(|&&(j, _)| spec_image(&found.tr.spec, j) == spec_image(&found.tr.spec, i) && matches!(found.resources.get(j), Some(Resolved::ImageTable(e)) if e == entries))
-                        .map(|&(_, at)| bound.img_arrays[at].2.clone())
-                        .or_else(|| table_hits(&found.tr.spec, i, entries, frame, &mut bound.images, &mut seen))
-                    {
+                    (BindingKind::ImageArray(i) | BindingKind::CubeFacesArray(i), Some(Resolved::ImageTable(entries))) if tables => match {
+                        let faces = matches!(b.kind, BindingKind::CubeFacesArray(_));
+                        done_tables
+                            .iter()
+                            .find(|&&(j, f, _)| f == faces && spec_image(&found.tr.spec, j) == spec_image(&found.tr.spec, i) && matches!(found.resources.get(j), Some(Resolved::ImageTable(e)) if e == entries))
+                            .map(|&(_, _, at)| bound.img_arrays[at].2.clone())
+                            .or_else(|| table_hits(&found.tr.spec, i, faces, entries, frame, &mut bound.images, &mut seen))
+                    } {
                         Some(infos) => {
-                            done_tables.push((i, bound.img_arrays.len()));
+                            done_tables.push((i, matches!(b.kind, BindingKind::CubeFacesArray(_)), bound.img_arrays.len()));
                             bound.img_arrays.push((b.binding, hal::DescKind::SampledImage, infos));
                         }
                         None => {
@@ -25366,7 +25372,7 @@ impl Exec {
                             break;
                         }
                     },
-                    (BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_), _) => {
+                    (BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_) | BindingKind::StorageImageArray(_), _) => {
                         all = false;
                         break;
                     }
@@ -25459,9 +25465,11 @@ impl Exec {
                         let smp = im.sampler(*sm, compare)?;
                         bound.imgs.push((b.binding, hal::DescKind::Sampler, hal::sampler_binding(smp)));
                     }
-                    (BindingKind::ImageArray(_), Some(Resolved::ImageTable(entries))) => {
-                        // (The translation's dimension: a table may hold null T#s only.)
+                    (BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_), Some(Resolved::ImageTable(entries))) => {
+                        // (The translation's dimension: a table may hold null T#s only. A table of
+                        // cubes' faces: its entries as 2D arrays.)
                         let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
+                        let dim = if matches!(b.kind, BindingKind::CubeFacesArray(_)) { rdna::translate::ImageDim::D2Array } else { dim };
                         let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
                         for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
                             let view = match entries.get(k).copied().flatten() {
@@ -25532,7 +25540,7 @@ impl Exec {
                         bound.stored.push(image);
                         bound.img_arrays.push((b.binding, hal::DescKind::StorageImage, infos));
                     }
-                    (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_), _) => return Err("binding/resource mismatch".into()),
+                    (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_) | BindingKind::CubeFacesArray(_) | BindingKind::StorageImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_), _) => return Err("binding/resource mismatch".into()),
                     _ => {}
                 }
             }
