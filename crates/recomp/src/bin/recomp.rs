@@ -120,10 +120,14 @@ fn dis(a: &[String]) -> Result<(), String> {
 fn guestpc(a: &[String]) -> Result<(), String> {
     let img = recomp::image::Image::from_file(read_module(Path::new(&a[0]), &a[1])?)?;
     let tr = recomp::translate::translate(&img)?;
+    let fns = img.functions()?;
     for v in &a[2..] {
         let o = u64::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
         match o.checked_sub(tr.blob_offset).map(|c| tr.guest_of((c / 4) as u32)) {
-            Some(Some(g)) => println!("{o:#x}: guest {g:#x} (code +{:#x})", o - tr.blob_offset),
+            Some(Some(g)) => {
+                let f = fns.iter().find(|f| f.0 <= g && g < f.1).map_or(String::from("-"), |f| format!("{:#x}", f.0));
+                println!("{o:#x}: guest {g:#x} function {f} (code +{:#x})", o - tr.blob_offset)
+            }
             _ => println!("{o:#x}: not in the translated code"),
         }
     }
