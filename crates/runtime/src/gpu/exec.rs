@@ -4775,7 +4775,7 @@ static ASYNC_FAILED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static ASYNC_WORKERS: AtomicU64 = AtomicU64::new(0);
 pub static ASYNC_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The error of a dispatch left out while its pipeline compiles.
-pub(super) const ASYNC_PENDING: &str = "a particle program's pipeline compiles in the background (its dispatches are left out until then)";
+pub(super) const ASYNC_PENDING: &str = "a program's pipeline compiles in the background (its dispatches are left out until then)";
 
 /// Whether the background compile of a prepared stage's pipeline is queued
 /// (its dispatches are left out until it is made; each would scan the
@@ -4869,7 +4869,7 @@ fn async_worker(name: String) {
 pub fn async_line() -> String {
     let v: Vec<u64> = ASYNC_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    particle programs (`async_particles`): {} known from the game files; {} dispatches left out while their pipeline compiled, {} pipelines made in the background ({:.1} s), {} failed; {} queued now\n",
+        "    programs compiled in the background (`async_particles`, `async_big`): {} particle programs known from the game files; {} dispatches left out while their pipeline compiled, {} pipelines made in the background ({:.1} s), {} failed; {} queued now\n",
         super::particles::known(),
         v[0],
         v[1],
@@ -26746,7 +26746,10 @@ impl Exec {
                 // later; effects whose state persists break (FINDINGS.md
                 // 2026-10-24).
                 let mode = super::tune::async_particles();
-                if mode != 0 && super::shaders::program_hash(p.addr).is_ok_and(|h| super::particles::in_background(h, mode == 1)) && compile_in_background(&p) {
+                // (`tune async_big`: a program of so many words likewise, whatever it does.)
+                let big = super::tune::async_big();
+                let apart = (big != 0 && p.tr.spirv_len() >= big) || (mode != 0 && super::shaders::program_hash(p.addr).is_ok_and(|h| super::particles::in_background(h, mode == 1)));
+                if apart && compile_in_background(&p) {
                     ASYNC_STATS[0].fetch_add(1, Ordering::Relaxed);
                     return Err(ASYNC_PENDING.into());
                 }
