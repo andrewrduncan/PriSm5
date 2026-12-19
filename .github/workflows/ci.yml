@@ -49,7 +49,7 @@ jobs:
         run: cargo build --locked -p launcher
       - name: Tests (setup-core, dsconfig)
         shell: bash
-        run: cargo test --locked -p setup-core -p dsconfig
+        run: cargo test --locked -p setup-core -p dsconfig -p ps5pkg
       # PriSm5 OS (crates/os, the home screen): built and tested on all three; packaged for macOS
       # and Linux (release.yml). Linux reads controllers through SDL3, built as release.yml does.
       - name: SDL3 (Linux, for PriSm5 OS)
