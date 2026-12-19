@@ -203,7 +203,9 @@ fn unsupported(tr: &mut T, ins: &Inst) {
 
 /// The VGPR with number `idx` (its low 8 bits) of those in `regs` (ascending, alike above `bit`,
 /// not empty): a tree of selects on the index's bits, from `bit` down. Another number gives one of
-/// them: nothing in the program writes that register.
+/// them: nothing in the program writes that register. Where the index is one value for the
+/// subgroup (native waves: M0 as the hardware holds it), the tree's upper levels branch on it:
+/// seven scalar branches for the 115 vector selects GTA VI's lighting programs had a read.
 fn select_vreg(tr: &mut T, idx: Word, regs: &[u32], bit: u32) -> R<Word> {
     if let [r] = regs {
         return tr.vreg(*r);
@@ -211,6 +213,24 @@ fn select_vreg(tr: &mut T, idx: Word, regs: &[u32], bit: u32) -> R<Word> {
     let (low, high) = regs.split_at(regs.partition_point(|r| r >> bit & 1 == 0));
     match (low, high) {
         (some, []) | ([], some) => select_vreg(tr, idx, some, bit - 1),
+        _ if tr.native_wave && regs.len() > 4 => {
+            let (u, bt) = (tr.t.u32, tr.t.bool_);
+            let (m, z) = (tr.u(1 << bit), tr.u(0));
+            let x = e(tr.b.bitwise_and(u, None, idx, m))?;
+            let set = e(tr.b.i_not_equal(bt, None, x, z))?;
+            let (then, other, merge) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::DONT_FLATTEN))?;
+            ok(tr.b.branch_conditional(set, then, other, []))?;
+            let mut ways = Vec::new();
+            for (label, side) in [(then, high), (other, low)] {
+                e(tr.b.begin_block(Some(label)))?;
+                let v = select_vreg(tr, idx, side, bit - 1)?;
+                ways.push((v, tr.current_label()?));
+                ok(tr.b.branch(merge))?;
+            }
+            e(tr.b.begin_block(Some(merge)))?;
+            e(tr.b.phi(u, None, ways))
+        }
         _ => {
             let a = if bit == 0 { tr.vreg(low[0])? } else { select_vreg(tr, idx, low, bit - 1)? };
             let b = if bit == 0 { tr.vreg(high[0])? } else { select_vreg(tr, idx, high, bit - 1)? };
@@ -1982,6 +2002,10 @@ enum Native {
     FlushFma = 128,
     /// As `Flush`, of min3, max3 and med3.
     FlushThree = 256,
+    /// f32 to 32-bit integers: the instruction saturates and gives 0 for a NaN, as the console's
+    /// (its driver passes SPIR-V's conversions through; what those leave undefined past the range
+    /// is then the instruction's). Seven instructions otherwise. Not among [`NATIVE_PARTS`] yet.
+    Convert = 512,
 }
 
 /// The parts used where nothing else is asked for: all.
@@ -3090,6 +3114,11 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         "v_cvt_u32_f32" | "v_cvt_i32_f32" | "v_cvt_rpi_i32_f32" | "v_cvt_flr_i32_f32" => {
             let a = fsrc(tr, ins, &v, 0)?;
             let r = match name {
+                "v_cvt_u32_f32" if native(Native::Convert) => e(tr.b.convert_f_to_u(u, None, a))?,
+                "v_cvt_i32_f32" if native(Native::Convert) => {
+                    let x = e(tr.b.convert_f_to_s(i, None, a))?;
+                    tr.to_u(x)?
+                }
                 "v_cvt_u32_f32" => {
                     let z = tr.f(0.0);
                     let mx = tr.f(4294967040.0);

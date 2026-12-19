@@ -59,7 +59,7 @@ pub struct Mods {
 }
 
 /// The opcode of mnemonic `name` in `t` (an entry may list aliases as `a/b`).
-fn opcode(t: Table, name: &str) -> u16 {
+pub(crate) fn opcode(t: Table, name: &str) -> u16 {
     t.iter()
         .find(|(_, n)| n.split('/').any(|x| x == name))
         .map(|&(op, _)| op)

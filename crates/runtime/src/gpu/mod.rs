@@ -2538,6 +2538,7 @@ pub mod rundispatch;
 pub mod compile;
 pub mod pacing;
 pub mod pagetable;
+pub mod fixedva;
 pub mod defer;
 pub mod present;
 #[cfg(gpu_metal)]

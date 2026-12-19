@@ -1,0 +1,134 @@
+//! The zero page, the guest page table and the mirror at the same device addresses in every session
+//! (`DS_FIXED_ADDRS=1`), so that programs hold them as constants
+//! (`rdna::translate::set_fixed_addresses`) instead of loading them from their data's header. Long
+//! programs load them anew at every lookup (`rdna`'s `FRESH_HEADER_INSTS`, the net under a fault of
+//! RADV's register spilling): 2,400 vector loads in one of Grand Theft Auto VI's shading programs.
+//!
+//! The addresses are asked for again as Vulkan's capture and replay of device addresses has it: the
+//! first session keeps the opaque addresses it got in `<shaders>/fixed-addresses-<device's cache
+//! uuid>`, later ones allocate with them. Where the driver refuses one, the buffer gets a new one,
+//! which is kept in its place (the programs are then translated and compiled again: the addresses
+//! are part of their keys).
+//!
+//! `DS_FIXED_ADDRS=bench`: made-up addresses, for measuring compiled code only (nothing may run).
+
+use parking_lot::Mutex;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// What lies at a fixed address: an index into the kept file's lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Zero = 0,
+    Table = 1,
+    Mirror = 2,
+}
+
+/// Opaque addresses of a buffer's memory and of the buffer (0: none).
+pub type Opaque = (u64, u64);
+
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+/// The device offers capture and replay of addresses, and it is switched on.
+static REPLAY: AtomicBool = AtomicBool::new(false);
+/// Opaque addresses to ask for, and those got.
+static KEPT: Mutex<Option<[Opaque; 3]>> = Mutex::new(None);
+
+/// Where the addresses are kept (set once at startup).
+pub fn set_dir(shaders: PathBuf) {
+    let _ = DIR.set(shaders);
+}
+
+/// `DS_FIXED_ADDRS` asks for fixed addresses.
+pub fn wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "1"))
+}
+
+pub fn set_replay(on: bool) {
+    REPLAY.store(on, Ordering::Release);
+}
+
+/// Buffers may be made at addresses asked for.
+pub fn replay() -> bool {
+    REPLAY.load(Ordering::Acquire)
+}
+
+fn file() -> Option<PathBuf> {
+    let uuid: String = super::hal::identity().cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
+    DIR.get().map(|d| d.join(format!("fixed-addresses-{uuid}")))
+}
+
+/// The kept file's text: one line a slot, the memory's and the buffer's opaque address.
+fn parse(text: &str) -> [Opaque; 3] {
+    let mut out = [(0, 0); 3];
+    for (o, l) in out.iter_mut().zip(text.lines()) {
+        let mut w = l.split_whitespace().map(|w| u64::from_str_radix(w, 16).unwrap_or(0));
+        *o = (w.next().unwrap_or(0), w.next().unwrap_or(0));
+    }
+    out
+}
+
+fn text(slots: &[Opaque; 3]) -> String {
+    slots.iter().map(|(m, b)| format!("{m:x} {b:x}\n")).collect()
+}
+
+/// The opaque addresses to make `slot`'s buffer with (0: any).
+pub fn want(slot: Slot) -> Opaque {
+    KEPT.lock().get_or_insert_with(|| file().and_then(|f| std::fs::read_to_string(f).ok()).map_or([(0, 0); 3], |t| parse(&t)))[slot as usize]
+}
+
+/// Keeps the opaque addresses `slot`'s buffer was made with.
+pub fn got(slot: Slot, at: Opaque) {
+    let mut kept = KEPT.lock();
+    let slots = kept.get_or_insert([(0, 0); 3]);
+    if slots[slot as usize] == at {
+        return;
+    }
+    crate::info!("gpu: fixed addresses: {slot:?} at {:#x} / {:#x} (kept before: {:#x} / {:#x})", at.0, at.1, slots[slot as usize].0, slots[slot as usize].1);
+    slots[slot as usize] = at;
+    if let Some(f) = file() {
+        let tmp = f.with_extension(format!("{}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, text(slots)).and_then(|()| std::fs::rename(&tmp, &f)) {
+            crate::warn!("gpu: fixed addresses: {}: {e}", f.display());
+        }
+    }
+}
+
+/// Makes the buffers and tells the translator their addresses: after the device and the mirror are
+/// made, before the first translation.
+pub fn init() {
+    if std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "bench") {
+        crate::warn!("gpu: DS_FIXED_ADDRS=bench: programs hold made-up addresses; they must not run");
+        rdna::translate::set_fixed_addresses(rdna::translate::FixedAddresses { zero: 0xffff_8010_0020_0000, table: 0xffff_8011_4000_0000, mirror: 0xffff_8020_0000_0000 });
+        return;
+    }
+    if !wanted() {
+        return;
+    }
+    let mirror = super::resident::mirror_address();
+    if !replay() || mirror == 0 {
+        crate::warn!("gpu: DS_FIXED_ADDRS: off ({})", if replay() { "no mirror" } else { "the device does not offer addresses asked for" });
+        return;
+    }
+    let a = rdna::translate::FixedAddresses { zero: super::exec::zero_page_address(), table: super::pagetable::address(), mirror };
+    if a.zero == 0 || a.table == 0 {
+        crate::warn!("gpu: DS_FIXED_ADDRS: off (no page table)");
+        return;
+    }
+    crate::info!("gpu: programs hold the addresses of the zero page {:#x}, the page table {:#x} and the mirror {:#x}", a.zero, a.table, a.mirror);
+    rdna::translate::set_fixed_addresses(a);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_addresses_read_back() {
+        let s = [(0xffff_8000_1234_0000, 0), (1, 2), (0, 0xffff_9000_0000_0000)];
+        assert_eq!(parse(&text(&s)), s);
+        assert_eq!(parse(""), [(0, 0); 3]);
+        assert_eq!(parse("12 zz\n\nff"), [(0x12, 0), (0, 0), (0xff, 0)]);
+    }
+}

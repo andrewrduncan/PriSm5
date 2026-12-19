@@ -632,7 +632,7 @@ fn touches(i: &Inst, sim: &Sim, saved: u16, wave64: bool) -> bool {
 
 /// Conservative: whether `i` may read SGPR `r` (any scalar source field naming it or a range
 /// from it).
-fn reads_sgpr(i: &Inst, r: u16) -> bool {
+pub(crate) fn reads_sgpr(i: &Inst, r: u16) -> bool {
     // (Operands of 64-bit forms span two SGPRs; M0-relative moves read any.)
     let n = i.base_name().unwrap_or("");
     if n.is_empty() || n.contains("movrel") {
@@ -906,6 +906,23 @@ pub fn slot_reads(code: &[Inst]) -> crate::HashSet<u32> {
         }
     }
     out
+}
+
+/// [`reads_vgpr`] and [`writes_vgpr`] of any instruction, memory operands by [`mem_vgpr_rw`].
+pub(crate) fn vgpr_rw(i: &Inst, v: u16) -> (bool, bool) {
+    match i.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem => (false, false),
+        // (SDWA: bits 23 and 31 say which sources are SGPRs; VOP2's field of source 1 reads as a VGPR.)
+        Enc::Vop2 | Enc::Vopc if matches!(i.ext, Ext::Sdwa(d) if crate::bits(d, 31, 1) != 0) => {
+            let Ext::Sdwa(d) = i.ext else { unreachable!() };
+            let w = if i.base_name().is_none_or(|n| n.contains("64")) { 2 } else { 1 };
+            let s0 = crate::bits(d, 0, 8) as u16;
+            let r0 = crate::bits(d, 23, 1) == 0 && s0 <= v && v < s0 + w;
+            (r0 || accumulates(i) && i.vdst() <= v && v < i.vdst() + w, writes_vgpr(i, v))
+        }
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => (reads_vgpr(i, v), writes_vgpr(i, v)),
+        _ => mem_vgpr_rw(i, v),
+    }
 }
 
 /// Conservative: whether `i` may read VGPR `v`.

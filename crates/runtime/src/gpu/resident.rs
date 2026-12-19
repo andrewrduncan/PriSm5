@@ -2309,7 +2309,22 @@ fn make_mirror() -> Result<Mirror, String> {
     if c.families.len() > 1 {
         bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&c.families);
     }
-    let buf = unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} GiB): {e}", size >> 30))?;
+    let create = |at: Option<u64>| {
+        let mut info = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(at.unwrap_or(0));
+        let bi = if at.is_some() { bi.flags(bi.flags | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY).push_next(&mut info) } else { bi };
+        unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} GiB): {e}", size >> 30))
+    };
+    let buf = if super::fixedva::replay() {
+        use super::fixedva::{Slot, got, want};
+        let buf = create(Some(want(Slot::Mirror).1)).or_else(|e| {
+            crate::warn!("resident: the mirror not at its kept address: {e}");
+            create(Some(0))
+        })?;
+        got(Slot::Mirror, (0, unsafe { c.device.get_buffer_opaque_capture_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) }));
+        buf
+    } else {
+        create(None)?
+    };
     let req = unsafe { c.device.get_buffer_memory_requirements(buf) };
     let Some(mem_type) = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
         unsafe { c.device.destroy_buffer(buf, None) };

@@ -386,6 +386,7 @@ fn run() -> Result<(), String> {
     if pb_check.as_deref() == Some("probe") { gpu::pcache::set_read_only(); }
     gpu::pcache::set_dir(shaders.join("pipelines"));
     gpu::trcache::set_dir(shaders.join("translations"));
+    gpu::fixedva::set_dir(shaders.clone());
     gpu::precompile::set_store(shaders.join("shader-specs.txt"));
     gpu::capture::init_from_env();
     info!("Linux whole-run recording: {}", gpu::par::whole_run());

@@ -34,6 +34,10 @@ const _: () = assert!(PT_DIR == PAGES * 8 + 256);
 const LEAF: u64 = 1 << (PT_DIR_SHIFT - PT_PAGE_SHIFT);
 /// Leaves made at a time (4 MiB, mapping 2 GiB of guest memory).
 const POOL_LEAVES: u64 = 1024;
+/// Bytes the pools and the table are longer than their entries: programs load an entry together
+/// with the one behind it (`rdna`'s `load_entries`) and drop the second where it belongs to another
+/// leaf, and behind the last one too nothing unmapped may lie.
+const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
@@ -166,7 +170,7 @@ fn outside_runs(l: &mut Leaves, runs: &mut Vec<Run>, guest: u64, len: u64, dev: 
                     if l.failed {
                         continue;
                     }
-                    match hal::device_buffer_addressed(POOL_LEAVES * LEAF * 8, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC) {
+                    match hal::device_buffer_addressed(POOL_LEAVES * LEAF * 8 + PAST, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC) {
                         Ok((b, _mem, va)) => l.pools.push((b, va)),
                         Err(e) => {
                             crate::warn!("gpu: guest page table leaves: {e}");
@@ -265,7 +269,7 @@ fn table() -> Option<&'static Table> {
                 return None;
             }
             let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST;
-            let (buf, _mem, va) = match hal::device_buffer_addressed(BYTES, usage) {
+            let (buf, _mem, va) = match hal::device_buffer_fixed(super::fixedva::Slot::Table, BYTES + PAST, usage) {
                 Ok(x) => x,
                 Err(e) => {
                     crate::warn!("gpu: guest page table ({} MiB): {e}", BYTES >> 20);

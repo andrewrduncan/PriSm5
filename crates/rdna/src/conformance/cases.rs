@@ -239,10 +239,169 @@ fn packed_constant() -> Case {
     Case { name: "packed inline constant".into(), wave64: false, waves: 1, lds: 0, code: a.words(), input: vec![0x3C00_3C00; 32], expect, slots: Vec::new() }
 }
 
+/// One wave as compilers write large programs: registers spilled to LDS lane by lane
+/// (`ds_write_addtid_b32`), a compare's mask spilled to a VGPR's lanes and used again later,
+/// spills inside an `if` that some lanes leave, and a waterfall loop (the first lane left gives its
+/// value, the lanes holding it take it and clear themselves from the mask).
+/// Slots: the input back from the spill; 3 x input where the spilled mask is set, input + 7
+/// elsewhere; 100 x passes + value of the waterfall; the spill made in the `if`.
+fn spills_and_waterfall(wave64: bool) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let (exec, vcc) = (crate::OP_EXEC_LO, crate::OP_VCC_LO);
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.sop1("s_mov_b32", 124, I(16)); // M0: the spills' base
+    a.ds("ds_write_addtid_b32", 0, 0, 2, 0, 16);
+    a.vop1("v_mov_b32", 6, I(0));
+    a.ds("ds_write_addtid_b32", 0, 0, 6, 0, 16 + 256);
+    a.vopc("v_cmp_gt_u32", I(50), 2);
+    a.vop3("v_writelane_b32", 20, &[S(vcc), I(3)], Mods::default());
+    if wave64 {
+        a.vop3("v_writelane_b32", 20, &[S(vcc + 1), I(4)], Mods::default());
+    }
+    // if (input < 50) { spill input + 1 }
+    let mut then = Asm::new();
+    then.vop2("v_add_u32", 3, I(1), 2);
+    then.ds("ds_write_addtid_b32", 0, 0, 3, 0, 16 + 256);
+    let then = then.words();
+    a.sop1(&format!("s_and_saveexec_b{lanes}"), 8, S(vcc));
+    a.sopp("s_cbranch_execz", then.len() as u16);
+    a.raw(&then);
+    a.sop1(&mask_op("s_mov", wave64), exec, S(8));
+    a.vop2("v_add_u32", 5, I(7), 2);
+    a.vop3("v_mul_lo_u32", 3, &[I(3), V(2)], Mods::default());
+    a.vop1("v_mov_b32", 2, I(0));
+    a.ds("ds_read_addtid_b32", 4, 0, 0, 0, 16);
+    a.sopp("s_waitcnt", 0);
+    // The waterfall over input & 3.
+    a.vop2("v_and_b32", 7, I(3), 4);
+    a.vop1("v_mov_b32", 8, I(0));
+    a.sop1(&mask_op("s_mov", wave64), 10, S(exec));
+    let top = a.words().len();
+    a.sop1(if wave64 { "s_ff1_i32_b64" } else { "s_ff1_i32_b32" }, 14, S(10));
+    a.vop3("v_readlane_b32", 15, &[V(7), S(14)], Mods::default());
+    a.vop3("v_cmp_eq_u32", 12, &[S(15), V(7)], Mods::default());
+    a.sop1(&format!("s_and_saveexec_b{lanes}"), 16, S(12));
+    a.vop2("v_add_u32", 8, L(100), 8);
+    a.vop2("v_add_u32", 8, S(15), 8);
+    a.sop2(&mask_op("s_andn2", wave64), 10, S(10), S(12));
+    a.sop1(&mask_op("s_mov", wave64), exec, S(16));
+    let back = top as i32 - (a.words().len() as i32 + 1);
+    a.sopp("s_cbranch_scc1", back as i16 as u16);
+    // The mask from its spill.
+    a.vop3("v_readlane_b32", 18, &[V(20), I(3)], Mods::default());
+    if wave64 {
+        a.vop3("v_readlane_b32", 19, &[V(20), I(4)], Mods::default());
+    }
+    a.vop3("v_cndmask_b32", 9, &[V(5), V(3), S(18)], Mods::default());
+    a.ds("ds_read_addtid_b32", 10, 0, 0, 0, 16 + 256);
+    a.sopp("s_waitcnt", 0);
+    for (slot, v) in [4, 9, 8, 10].into_iter().enumerate() {
+        store(&mut a, v, slot as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| (l * 37 + 5) % 101).collect();
+    let mut expect = input.clone();
+    expect.extend(input.iter().map(|&x| if x < 50 { 3 * x } else { x + 7 }));
+    expect.extend(input.iter().map(|&x| 100 + (x & 3)));
+    expect.extend(input.iter().map(|&x| if x < 50 { x + 1 } else { 0 }));
+    Case { name: format!("spills by lane and a waterfall, wave{lanes}"), wave64, waves: 1, lds: 1024, code: a.words(), input, expect, slots: vec![] }
+}
+
+/// Registers read by an index (`v_movrels_b32`) in a waterfall loop over the index, as lighting
+/// programs read a small table they keep in registers; LDS beside it. The table's entry `i` is
+/// three registers holding 100 x input + 3 x i + k.
+fn relative_reads(wave64: bool) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let exec = crate::OP_EXEC_LO;
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.sop1("s_mov_b32", 124, I(16)); // M0: the spill's base
+    a.ds("ds_write_addtid_b32", 0, 0, 2, 0, 16);
+    a.vop3("v_mul_lo_u32", 3, &[L(100), V(2)], Mods::default());
+    for k in 0..15 {
+        a.vop2("v_add_u32", 10 + k, I(k as i32), 3);
+    }
+    a.vop3("v_mul_hi_u32", 4, &[V(2), L(0x3333_3334)], Mods::default()); // input / 5
+    a.vop3("v_mul_lo_u32", 4, &[I(5), V(4)], Mods::default());
+    a.vop2("v_sub_u32", 4, V(2), 4); // input % 5
+    a.vop3("v_mul_lo_u32", 4, &[I(3), V(4)], Mods::default());
+    a.sop1(&mask_op("s_mov", wave64), 20, S(exec));
+    let top = a.words().len();
+    a.vop1("v_readfirstlane_b32", 8, V(4));
+    a.vopc("v_cmpx_eq_u32", S(8), 4);
+    a.sop1("s_mov_b32", 124, S(8));
+    for k in 0..3 {
+        a.vop1("v_movrels_b32", 30 + k, V(10 + k));
+    }
+    a.sop2(&mask_op("s_andn2", wave64), 20, S(20), S(exec));
+    a.sop1(&mask_op("s_mov", wave64), exec, S(20));
+    let back = top as i32 - (a.words().len() as i32 + 1);
+    a.sopp("s_cbranch_execnz", back as i16 as u16);
+    a.sop1(&mask_op("s_mov", wave64), exec, I(-1));
+    a.sop1("s_mov_b32", 124, I(16));
+    a.ds("ds_read_addtid_b32", 33, 0, 0, 0, 16);
+    a.sopp("s_waitcnt", 0);
+    for k in 0..4 {
+        store(&mut a, 30 + k, k as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| (l * 37 + 5) % 101).collect();
+    let mut expect = Vec::new();
+    for k in 0..3 {
+        expect.extend(input.iter().map(|&x| 100 * x + 3 * (x % 5) + k));
+    }
+    expect.extend(&input);
+    Case { name: format!("relative reads in a waterfall, wave{lanes}"), wave64, waves: 1, lds: 1024, code: a.words(), input, expect, slots: vec![] }
+}
+
+/// Scalar code between vector code that some lanes skip, in a program that counts a lane mask
+/// (whole masks: lockstep or the wave as a subgroup): a scalar written between two vector
+/// instructions is seen by the second and not by the first, and every lane sees it after.
+fn scalars_between(wave64: bool) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let exec = crate::OP_EXEC_LO;
+    let mut a = Asm::new();
+    prologue(&mut a);
+    for v in 3..7 {
+        a.vop1("v_mov_b32", v, I(9));
+    }
+    a.sop1("s_mov_b32", 30, I(1));
+    a.vopc("v_cmp_gt_u32", I(50), 2);
+    a.sop1(if wave64 { "s_and_saveexec_b64" } else { "s_and_saveexec_b32" }, 8, S(crate::OP_VCC_LO));
+    a.vop2("v_add_u32", 3, S(30), 2); // input + 1
+    a.sop1("s_mov_b32", 31, I(5)); // (read by nothing before it: may go first)
+    a.vop2("v_add_u32", 4, S(31), 3); // input + 6
+    a.sop2("s_add_u32", 30, S(30), I(6)); // (read before: may not)
+    a.vop2("v_add_u32", 5, S(30), 4); // input + 13
+    a.vop2("v_lshlrev_b32", 5, I(1), 5);
+    a.sop1(if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" }, 32, S(exec));
+    a.vop1("v_mov_b32", 6, S(32));
+    a.vop2("v_add_u32", 6, S(31), 6);
+    a.vop2("v_add_u32", 6, S(30), 6); // lanes on + 12
+    a.sop1(&mask_op("s_mov", wave64), exec, S(8));
+    a.sop2("s_add_u32", 33, S(30), S(31));
+    a.vop1("v_mov_b32", 7, S(33)); // 12 in every lane
+    for k in 0..5 {
+        store(&mut a, 3 + k, k as u32, lanes);
+    }
+    a.end();
+    let input: Vec<u32> = (0..lanes).map(|l| (l * 37 + 5) % 101).collect();
+    let on = input.iter().filter(|&&x| x < 50).count() as u32;
+    let mut expect = Vec::new();
+    for f in [|x: u32, _: u32| x + 1, |x, _| x + 6, |x, _| 2 * (x + 13), |_, on| on + 12] {
+        expect.extend(input.iter().map(|&x| if x < 50 { f(x, on) } else { 9 }));
+    }
+    expect.extend(input.iter().map(|_| 12));
+    Case { name: format!("scalars between vector code, wave{lanes}"), wave64, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
 pub(super) fn all() -> Vec<Case> {
     let mut v = vec![swizzle(false), swizzle(true), writelane(), packed_constant(), compare_lg(), formatted_store(), early_end(), scratch()];
     v.extend([append_of_several_waves(false), append_of_several_waves(true), lds_between_waves(false), lds_between_waves(true)]);
     v.extend([scattered_stores(false), scattered_stores(true)]);
+    v.extend([spills_and_waterfall(false), spills_and_waterfall(true)]);
+    v.extend([relative_reads(false), relative_reads(true), scalars_between(false), scalars_between(true)]);
     for waves in [1, 4] {
         v.extend([swaps_between_lanes(false, waves), swaps_between_lanes(true, waves)]);
     }

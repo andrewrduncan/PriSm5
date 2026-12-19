@@ -80,7 +80,9 @@ fn main() {
     // --masks <file.bin>...: per program, whether it uses LDS and whether a
     // compare mask is read as a value (wave64 / wave32), i.e. whether a
     // single-wave compute dispatch of it runs in wave-mask mode.
+    // (RDNA_WAVE32=1: the reads listed are a wave32's.)
     if files.first().is_some_and(|f| f == "--masks") {
+        let wide = std::env::var("RDNA_WAVE32").ok().as_deref() != Some("1");
         for f in &files[1..] {
             let bytes = std::fs::read(f).expect("read shader");
             let code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -89,7 +91,12 @@ fn main() {
                 continue;
             };
             let lds = insts.iter().any(|i| i.enc == rdna::Enc::Ds && !i.ds_gds());
-            let mut pcs: Vec<u32> = rdna::wavemask::mask_value_writes(&insts, true).into_iter().collect();
+            let at = |pc: u32| insts.iter().find(|i| i.pc == pc).map_or(String::new(), |i| format!("{:?} {:08x}", i.name(), i.w0));
+            if let Some(pc) = rdna::wavemask::lane_pattern_at(&insts, wide) {
+                println!("    a pattern of lanes at {pc:#x}: {}", at(pc));
+            }
+            println!("    EXEC computed with: {}", rdna::wavemask::lane_arith_exec(&insts));
+            let mut pcs: Vec<u32> = rdna::wavemask::mask_value_writes(&insts, wide).into_iter().collect();
             pcs.sort();
             let pcs: Vec<String> = pcs.iter().map(|p| format!("{p:#x}")).collect();
             println!("{f}: lds {lds} mask values {} / {} [{}]", rdna::wavemask::reads_mask_values(&insts, true), rdna::wavemask::reads_mask_values(&insts, false), pcs.join(" "));
@@ -103,8 +110,11 @@ fn main() {
             println!("    divergent cross-lane operations {} [{}]", xl.len(), xl.iter().take(8).cloned().collect::<Vec<_>>().join(" "));
             let kept: Vec<String> = rdna::translate::divergent_lane_ops(&insts).iter().map(|p| format!("{p:#x}")).collect();
             println!("    of them keeping a single wave in lockstep {} [{}]", kept.len(), kept.iter().take(8).cloned().collect::<Vec<_>>().join(" "));
+            let ww = rdna::translate::whole_wave_pcs(&insts);
+            let ww: Vec<String> = rdna::translate::divergent_lane_ops(&insts).iter().filter(|p| ww.contains(p)).map(|p| format!("{p:#x}")).collect();
+            println!("    of them in whole-wave code {} [{}]", ww.len(), ww.iter().cloned().collect::<Vec<_>>().join(" "));
             // Where each such mask is read whole (the first read in address order).
-            for (w, r) in rdna::wavemask::mask_value_reads(&insts, true) {
+            for (w, r) in rdna::wavemask::mask_value_reads(&insts, wide) {
                 let show = |pc: u32| insts.iter().find(|i| i.pc == pc).map(|i| format!("{pc:#x} {}", rdna::disasm(i))).unwrap_or_default();
                 println!("    {} -> {}", show(w), r.map(show).unwrap_or_else(|| "(not found in address order)".into()));
             }

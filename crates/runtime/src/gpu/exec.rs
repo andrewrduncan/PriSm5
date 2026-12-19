@@ -755,6 +755,7 @@ pub fn enabled() -> bool {
                 super::reconv::check();
                 super::reconv::nan_check();
                 super::resident::init();
+                super::fixedva::init();
                 super::fe2::init();
                 super::resident::section_test_maybe();
                 super::resident::mixed_test_maybe();
@@ -2132,13 +2133,18 @@ fn lds_slices() -> hal::Buffer {
     })
 }
 
+/// The zero page's device address.
+pub(super) fn zero_page_address() -> u64 {
+    fixed().zero_va
+}
+
 fn fixed() -> &'static Fixed {
     FIXED.get_or_init(|| {
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
         let (gds, _, gds_ptr) = hal::host_buffer((rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as u64, usage).expect("GDS buffer");
         unsafe { std::ptr::write_bytes(gds_ptr, 0, (rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as usize) };
         let (dummy, _) = hal::device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
-        let (zero, _) = hal::device_buffer(ZERO_PAGE_BYTES, usage).expect("zero page");
+        let (zero, _, _) = hal::device_buffer_fixed(super::fixedva::Slot::Zero, ZERO_PAGE_BYTES, usage).expect("zero page");
         let (debug, _, debug_ptr) = hal::host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
         if super::shaders::vs_outlier().is_some() {
             unsafe { std::ptr::write_bytes(debug_ptr, 0, rdna::translate::DUMP_DWORDS as usize * 4) };
