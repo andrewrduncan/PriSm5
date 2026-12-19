@@ -1436,6 +1436,7 @@ fn a_batch_takes_the_smallest_segment_that_fits() {
     assert_eq!(pick(9, 16), None, "the large one is left for those that need it");
     assert_eq!(pick(9, u64::MAX), Some(0));
     assert_eq!(pick(64, u64::MAX), None);
+    assert_eq!(seg_pick([4u64, 2, 2, 8].into_iter(), 2, 8), Some(2), "of equal ones the newest");
 }
 
 #[cfg(test)]
@@ -11525,9 +11526,10 @@ fn seg_pool_on() -> bool {
 }
 
 /// Which of the pooled segments of `caps` bytes a batch takes that wants `want` bytes: the
-/// smallest of at least that size, and of at most `most`.
+/// smallest of at least that size, and of at most `most`; of equal ones the last come back, so
+/// that those the batches do without grow old (`SEG_POOL_AGE`).
 fn seg_pick(caps: impl Iterator<Item = u64>, want: u64, most: u64) -> Option<usize> {
-    caps.enumerate().filter(|&(_, c)| c >= want && c <= most).min_by_key(|&(_, c)| c).map(|(i, _)| i)
+    caps.enumerate().filter(|&(_, c)| c >= want && c <= most).min_by_key(|&(i, c)| (c, std::cmp::Reverse(i))).map(|(i, _)| i)
 }
 
 fn seg_take(which: usize, want: u64, most: u64) -> Option<Seg> {
@@ -17037,6 +17039,7 @@ impl Exec {
                 SEG_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
                 true
             }
+            Err(_) if self.pooled_any(0, need) => true,
             Err(e) => {
                 // (Once a message: the other PC's log had 5,918 of these lines in one session.)
                 self.report(format!("no video memory for shadows ({e})"));
@@ -17079,6 +17082,7 @@ impl Exec {
                 SEG_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
                 true
             }
+            Err(_) if self.pooled_any(1, need) => true,
             Err(e) => {
                 // (Once a message: tried again each batch since 2026-11-22, a refusal logged each
                 // time made 271,582 lines in one 3.5 GB tour.)
@@ -17123,9 +17127,20 @@ impl Exec {
             }
         }
         let Some(seg) = seg else { return false };
+        self.swap_seg(which, seg);
+        true
+    }
+
+    /// Video memory refused a segment: any pooled one of the `need` bytes this batch must have.
+    fn pooled_any(&mut self, which: usize, need: u64) -> bool {
+        let Some(seg) = seg_pool_on().then(|| seg_take(which, need, u64::MAX)).flatten() else { return false };
+        self.swap_seg(which, seg);
+        true
+    }
+
+    fn swap_seg(&mut self, which: usize, seg: Seg) {
         self.free_slot_seg(which);
         self.slots[self.cur].put_seg(which, seg);
-        true
     }
 
     fn begin(&mut self) {
