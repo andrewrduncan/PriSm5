@@ -203,8 +203,9 @@ Measured (2026-12-19, evo, simulated cards, DeS 300 s and Galactic Racer 240 s; 
   imports 4.4 GB, system memory for want of video memory 0.4 GB. The title needs more than the
   two together hold, so moving between them trades one refusal for another, and about 256 MiB of
   what moved was drawn again within 2 flips. Residency cannot make this case whole; what could is
-  less held in all (the mirror's copy of guest memory, which the imports also map) — a matter of
-  duplication, not of residency. The switch stays, off, for a card whose system side has room.
+  less held in all, and that is not duplication: counted page by page, none of the mirror's
+  bytes lie over guest memory an import maps (0 MiB in Galactic Racer and Demon's Souls at 8 GB);
+  the two hold different memory, as designed. The switch stays, off, for a card whose system side has room.
 - Galactic Racer at the PR #1 tester's limits (11.8 GB video memory, 15.9 GB for the GPU from
   system memory): whole with residency off and on. On: least room 212 MiB against 0, hitches 108
   against 238, frame rate within a run's noise (21.5 against 23.4). Every drop was of a GPU-written
