@@ -3800,7 +3800,7 @@ struct Streaming {
     list: Vec<(super::residency::Class, u64, ImageKey)>,
     /// Bytes at the last walk: [textures, GPU-written], the images, and the textures' bytes used
     /// within the ages of `residency::IN_USE`.
-    held: [u64; 3],
+    held: [u64; 5],
     in_use: [u64; 5],
     said: u64,
     /// Memory freed for the driver (`residency::LEFT`): not back yet, and when the next may go.
@@ -3824,7 +3824,7 @@ fn stream() {
     use std::sync::atomic::Ordering::Relaxed;
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ST: Mutex<Streaming> =
-        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 3], in_use: [0; 5], said: 0, going: None, next: 0, keep: 3, kept_at: 0, seen: [0; 2], long_at: 0, long_seen: [0; 2] });
+        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 5], in_use: [0; 5], said: 0, going: None, next: 0, keep: 3, kept_at: 0, seen: [0; 2], long_at: 0, long_seen: [0; 2] });
     let on = super::tune::residency();
     if !on && !*LOG.get_or_init(|| std::env::var("DS_RESIDENCY_LOG").is_ok_and(|v| v.trim() == "1")) {
         return;
@@ -3990,7 +3990,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}, too large for the room {}); lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} (unused 5 s {}, not in block views {}) mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; made at the last {} of {} (freeing {} us); not made {}; in system memory {}; stand-ins {} ({} MiB now; reserve full {}, none possible {}, past a flip's {}, made whole {}, put off {}, not for its kind {}, too large for the room {}); lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -4000,6 +4000,8 @@ fn stream() {
             mib(st.in_use[3]),
             mib(st.in_use[4]),
             mib(st.held[1]),
+            mib(st.held[3]),
+            mib(st.held[4]),
             mib(super::resident::mirror_bytes().unwrap_or(0)),
             mib(super::exec::slot_device_bytes()),
             st.held[2],
@@ -11029,9 +11031,9 @@ impl Images {
     /// used within each of `ages` flips. `rewritten`: the flips a texture written over whole must
     /// have gone unused to go before others; `keep`: the flips any must have gone unused. (An unmap says nothing of
     /// an image the GPU wrote: `EVICT_AGE`.)
-    fn streamable(&self, frame: u64, rewritten: u64, keep: u64, ages: [u64; 5]) -> (Vec<(super::residency::Class, u64, ImageKey)>, [u64; 3], [u64; 5]) {
+    fn streamable(&self, frame: u64, rewritten: u64, keep: u64, ages: [u64; 5]) -> (Vec<(super::residency::Class, u64, ImageKey)>, [u64; 5], [u64; 5]) {
         use super::residency::Class;
-        let (mut held, mut in_use) = ([0, 0, self.map.len() as u64], [0; 5]);
+        let (mut held, mut in_use) = ([0, 0, self.map.len() as u64, 0, 0], [0; 5]);
         let idle: Vec<(&ImageKey, &Image)> = self
             .map
             .iter()
@@ -11040,6 +11042,13 @@ impl Images {
                 let idle = frame.saturating_sub(i.used.get());
                 if !i.gpu_written {
                     in_use.iter_mut().zip(ages).filter(|(_, a)| idle <= *a).for_each(|(u, _)| *u += i.bytes);
+                } else if idle > ages[4] && !<hal::B as hal::Backend>::in_system(&i.mem) {
+                    // (What copying out (docs/design/texture-residency.md 3.5) could free: the GPU's
+                    // images in video memory unused 5 s, and of them those not in block views.)
+                    held[3] += i.bytes;
+                    if i.gpu_parts.is_empty() {
+                        held[4] += i.bytes;
+                    }
                 }
                 !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && idle >= super::residency::KEEP_FLIPS
             })
