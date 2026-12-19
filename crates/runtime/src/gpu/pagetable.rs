@@ -197,18 +197,59 @@ enum Landed {
     Batch(u64),
 }
 
-/// Updates still running: (command buffer, when it has run, staging
-/// buffer, its memory), freed then.
+/// A buffer an update copies its entries from, mapped. Kept for later updates once its own has run:
+/// GTA VI sends 97,000 updates in seven minutes, 3.5 KiB each on average, and each had a buffer
+/// made and freed. Such a call took the driver 0.4-1.2 s at times while the title loaded, on the
+/// thread that submits (v164b, v165h1, 2026-12-19).
+#[derive(Clone, Copy)]
+struct Staging {
+    buf: hal::Buffer,
+    mem: hal::Memory,
+    ptr: usize,
+    size: u64,
+}
+
+/// Staging buffers made (status).
+static STAGING_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The size made for an update of `bytes`: powers of two from 64 KiB.
+fn staging_size(bytes: u64) -> u64 {
+    bytes.next_power_of_two().max(64 << 10)
+}
+
+/// The smallest spare buffer that holds `bytes`.
+fn staging_fit(sizes: impl Iterator<Item = u64>, bytes: u64) -> Option<usize> {
+    sizes.enumerate().filter(|&(_, n)| n >= bytes).min_by_key(|&(_, n)| n).map(|(i, _)| i)
+}
+
+/// Whether a buffer of `size` is kept beside spare ones of `held` bytes: 32 MiB of them at most.
+fn staging_kept(held: u64, size: u64) -> bool {
+    held + size <= 32 << 20
+}
+
+#[cfg(test)]
+#[test]
+fn an_updates_staging_is_used_again() {
+    assert_eq!((staging_size(8), staging_size(65_537), staging_size(6 << 20)), (64 << 10, 128 << 10, 8 << 20));
+    let spare = [8 << 20, 64 << 10, 128 << 10];
+    assert_eq!(staging_fit(spare.into_iter(), 3_500), Some(1), "the smallest that holds it");
+    assert_eq!(staging_fit(spare.into_iter(), 65_537), Some(2));
+    assert_eq!(staging_fit(spare.into_iter(), 9 << 20), None);
+    assert!(staging_kept(24 << 20, 8 << 20) && !staging_kept(25 << 20, 8 << 20) && !staging_kept(0, 64 << 20));
+}
+
+/// Updates still running: (command buffer, when it has run, staging buffer), freed or kept then.
 struct Flight {
     cmd: hal::CmdBuffer,
     landed: Landed,
-    staging: hal::Buffer,
-    mem: hal::Memory,
+    staging: Staging,
 }
 
 struct Updater {
     pool: hal::CmdPool,
     flights: Vec<Flight>,
+    /// Staging buffers of updates that have run, for the next ones.
+    spare: Vec<Staging>,
 }
 
 static UPDATER: Mutex<Option<Updater>> = Mutex::new(None);
@@ -558,8 +599,8 @@ pub(super) fn pending_for(seq: u64, cwait: u64) -> Result<Option<hal::CmdBuffer>
     }
     let _trace = super::timeline::section("record pagetable");
     let mut u = UPDATER.lock();
-    let Some((cmd, staging, mem)) = record_pending(&mut u)? else { return Ok(None) };
-    u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Batch(seq), staging, mem });
+    let Some((cmd, staging)) = record_pending(&mut u)? else { return Ok(None) };
+    u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Batch(seq), staging });
     Ok(Some(cmd))
 }
 
@@ -570,19 +611,19 @@ pub(super) fn pending_for(seq: u64, cwait: u64) -> Result<Option<hal::CmdBuffer>
 pub(super) fn submit_pending(cwait: u64) -> Result<(), String> {
     let _trace = super::timeline::section("submit pagetable");
     let mut u = UPDATER.lock();
-    let Some((cmd, staging, mem)) = record_pending(&mut u)? else { return Ok(()) };
+    let Some((cmd, staging)) = record_pending(&mut u)? else { return Ok(()) };
     let fence = hal::create_fence(false).map_err(|e| format!("page table fence: {e}"))?;
     match hal::timelines().compute {
         Some(t) if cwait > hal::timeline_value(t) => hal::submit(hal::Queue::Main, &[cmd], &[(t, cwait, hal::Wait::All)], &[], Some(fence))?,
         _ => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence))?,
     }
-    u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Fence(fence), staging, mem });
+    u.as_mut().ok_or("no page table updater")?.flights.push(Flight { cmd, landed: Landed::Fence(fence), staging });
     Ok(())
 }
 
-/// The queued updates recorded: the command buffer, the buffer it copies from and its memory
-/// (None: none queued). Frees the earlier ones that have run.
-fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal::Buffer, hal::Memory)>, String> {
+/// The queued updates recorded: the command buffer and the buffer it copies from (None: none
+/// queued). Frees the earlier ones that have run, their buffers kept for the next.
+fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Staging)>, String> {
     if !made() {
         return Ok(None);
     }
@@ -595,12 +636,13 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
         Some(x) => x,
         None => {
             let pool = hal::create_cmd_pool(hal::Queue::Main, true).map_err(|e| format!("page table pool: {e}"))?;
-            u.insert(Updater { pool, flights: Vec::new() })
+            u.insert(Updater { pool, flights: Vec::new(), spare: Vec::new() })
         }
     };
     // Earlier updates that completed: freed.
     let batches = super::exec::batch_value();
-    up.flights.retain(|f| {
+    let Updater { pool, flights, spare } = up;
+    flights.retain(|f| {
         let done = match f.landed {
             Landed::Fence(fence) => hal::fence_status(fence).unwrap_or(false),
             Landed::Batch(seq) => batches >= seq,
@@ -609,8 +651,12 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
             if let Landed::Fence(fence) = f.landed {
                 hal::destroy_fence(fence);
             }
-            hal::free_cmds(up.pool, &[f.cmd]);
-            hal::free_buffer(f.staging, f.mem);
+            hal::free_cmds(*pool, &[f.cmd]);
+            if staging_kept(spare.iter().map(|s| s.size).sum(), f.staging.size) {
+                spare.push(f.staging);
+            } else {
+                hal::free_buffer(f.staging.buf, f.staging.mem);
+            }
         }
         !done
     });
@@ -643,13 +689,22 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
     }
     let total: u64 = merged.iter().map(|&(a, b)| b - a).sum::<u64>() + others.iter().map(|r| r.n).sum::<u64>();
     let bytes = (total * 8).max(8);
-    let (staging, mem, ptr) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_SRC)?;
+    let from = match staging_fit(spare.iter().map(|s| s.size), bytes) {
+        Some(i) => spare.swap_remove(i),
+        None => {
+            let size = staging_size(bytes);
+            let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_SRC)?;
+            STAGING_MADE.fetch_add(1, Ordering::Relaxed);
+            Staging { buf, mem, ptr: ptr as usize, size }
+        }
+    };
+    let staging = from.buf;
     // (The merged spans cannot overlap: one copy command, no barriers between.)
     let mut whole = Vec::with_capacity(merged.len());
     let mut regions = Vec::with_capacity(others.len());
     let mut at = 0u64;
     unsafe {
-        let words = ptr as *mut u64;
+        let words = from.ptr as *mut u64;
         for &(a, b) in &merged {
             std::ptr::copy_nonoverlapping(entries[a as usize..b as usize].as_ptr(), words.add(at as usize), (b - a) as usize);
             whole.push(hal::BufferCopy { src_offset: at * 8, dst_offset: a * 8, size: (b - a) * 8 });
@@ -664,7 +719,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
             at += n;
         }
     }
-    let cmd = hal::allocate_cmds(up.pool, 1).map_err(|e| format!("page table command buffer: {e}"))?[0];
+    let cmd = hal::allocate_cmds(*pool, 1).map_err(|e| format!("page table command buffer: {e}"))?[0];
     {
         hal::begin(cmd, true).ok();
         // Later runs of the same pages win: copies in order, each behind
@@ -697,7 +752,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, hal
     }
     STATS[2].fetch_add(1, Ordering::Relaxed);
     STATS[3].fetch_add(bytes, Ordering::Relaxed);
-    Ok(Some((cmd, staging, mem)))
+    Ok(Some((cmd, from)))
 }
 
 /// Reads through unmapped pages the shaders counted, and the last one's
@@ -851,11 +906,12 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
         STATS[3].load(Ordering::Relaxed) >> 10,
+        STAGING_MADE.load(Ordering::Relaxed),
         super::exec::REIMPORTS.load(Ordering::Relaxed),
         super::exec::REIMPORT_NS.load(Ordering::Relaxed) / 1_000_000,
         super::exec::REIMPORTS_SKIPPED.load(Ordering::Relaxed),
