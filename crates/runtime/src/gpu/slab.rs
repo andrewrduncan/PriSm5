@@ -64,11 +64,16 @@ struct Slab {
     used: u64,
     /// Free ranges (offset, length) by offset, neighbours merged.
     free: Vec<(u64, u64)>,
+    /// Being emptied (`close`): takes no image, and goes back to the driver once empty.
+    closed: bool,
 }
 
 impl Slab {
     /// First fit of `size` bytes aligned to `align`.
     fn carve(&mut self, size: u64, align: u64) -> Option<u64> {
+        if self.closed {
+            return None;
+        }
         let i = self.free.iter().position(|&(o, n)| o.next_multiple_of(align) + size <= o + n)?;
         let (o, n) = self.free[i];
         let at = o.next_multiple_of(align);
@@ -490,7 +495,7 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
         }
     };
     STATS[4].fetch_add(1, Relaxed);
-    let mut s = Slab { memory, ty, size, used: 0, free: vec![(0, size)] };
+    let mut s = Slab { memory, ty, size, used: 0, free: vec![(0, size)], closed: false };
     let at = s.carve(req.size, align).expect("an image an eighth of a slab fits an empty one");
     let i = match g.slabs.iter().position(Option::is_none) {
         Some(i) => {
@@ -520,7 +525,7 @@ fn carve_in(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64) -> Optio
 /// (`KEPT`): an image of about that size costs no new video memory, whatever was refused moments
 /// ago.
 pub fn has_room(size: u64) -> bool {
-    let slab = on() && size <= slab_size() / 8 && STATE.lock().slabs.iter().flatten().any(|s| s.free.iter().any(|&(_, n)| n >= size));
+    let slab = on() && size <= slab_size() / 8 && STATE.lock().slabs.iter().flatten().any(|s| !s.closed && s.free.iter().any(|&(_, n)| n >= size));
     slab || keeping() && KEPT.lock().iter().any(|k| k.size >= size)
 }
 
@@ -596,7 +601,7 @@ pub fn free(m: Mem) {
     }
     // Empty: the spare of its type if there is none, else freed.
     let s = g.slabs[m.slab as usize].take().unwrap();
-    if !g.spare.iter().any(|x| x.0 == s.ty) {
+    if !s.closed && !g.spare.iter().any(|x| x.0 == s.ty) {
         g.spare.push((s.ty, s.memory));
         return;
     }
@@ -625,6 +630,14 @@ pub fn idle_bytes() -> u64 {
     holes + g.spare.len() as u64 * slab_size() + kept_bytes()
 }
 
+/// Slab `i` takes no more images, so that it goes back to the driver whole, if `bytes`, those of
+/// the images the caller is about to drop, are all that is in it (`images::stream`).
+pub fn close(i: u32, bytes: u64) -> bool {
+    let mut g = STATE.lock();
+    let s = g.slabs.get_mut(i as usize).and_then(|s| s.as_mut()).filter(|s| !s.closed && s.used == bytes);
+    s.map(|s| s.closed = true).is_some()
+}
+
 /// `idle_bytes` in pieces that hold an image of `size` bytes, and only as many of those as fit: the
 /// room there is for images of that size without new video memory.
 pub fn room_for(size: u64) -> u64 {
@@ -633,7 +646,7 @@ pub fn room_for(size: u64) -> u64 {
         return kept_bytes();
     }
     let g = STATE.lock();
-    let holes: u64 = g.slabs.iter().flatten().flat_map(|s| s.free.iter()).map(|&(_, n)| n / size * size).sum();
+    let holes: u64 = g.slabs.iter().flatten().filter(|s| !s.closed).flat_map(|s| s.free.iter()).map(|&(_, n)| n / size * size).sum();
     holes + g.spare.len() as u64 * slab_size() + kept_bytes()
 }
 
@@ -680,6 +693,16 @@ pub fn status() -> String {
 mod tests {
     use super::*;
 
+    /// A slab being emptied takes nothing, whatever is freed in it.
+    #[test]
+    fn a_closed_slab_takes_no_image() {
+        let mut slabs = [Some(slab(1 << 20)), Some(slab(1 << 20))];
+        slabs[0].as_mut().unwrap().carve(1 << 20, 1).unwrap();
+        slabs[0].as_mut().unwrap().closed = true;
+        slabs[0].as_mut().unwrap().release(0, 8192);
+        assert_eq!(carve_in(&mut slabs, 0, 4096, 256).map(|f| f.0), Some(1));
+    }
+
     /// Room freed in a slab is found again whether or not a new slab can be had: the first slab of
     /// the right memory type with a hole large enough.
     #[test]
@@ -696,7 +719,7 @@ mod tests {
     }
 
     fn slab(size: u64) -> Slab {
-        Slab { memory: ash::vk::DeviceMemory::default(), ty: 0, size, used: 0, free: vec![(0, size)] }
+        Slab { memory: ash::vk::DeviceMemory::default(), ty: 0, size, used: 0, free: vec![(0, size)], closed: false }
     }
 
     #[test]

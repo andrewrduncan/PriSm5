@@ -3731,6 +3731,9 @@ struct Streaming {
     held: [u64; 3],
     in_use: [u64; 5],
     said: u64,
+    /// Memory freed for the driver (`residency::LEFT`): not back yet, and when the next may go.
+    going: Option<super::exec::QuietTicket>,
+    next: u64,
 }
 
 /// Keeps video memory's headroom (`tune residency`): each flip the images missing to it go, what
@@ -3741,7 +3744,7 @@ fn stream() {
     use std::sync::atomic::Ordering::Relaxed;
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ST: Mutex<Streaming> =
-        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 3], in_use: [0; 5], said: 0 });
+        Mutex::new(Streaming { flip: 0, flip_at: 0, flip_ms: 33, rate: rs::Rate::new(), walked: 0, list: Vec::new(), held: [0; 3], in_use: [0; 5], said: 0, going: None, next: 0 });
     let on = super::tune::residency();
     if !on && !*LOG.get_or_init(|| std::env::var("DS_RESIDENCY_LOG").is_ok_and(|v| v.trim() == "1")) {
         return;
@@ -3761,14 +3764,29 @@ fn stream() {
     let holds = super::slab::room_for(rs::size());
     #[cfg(not(gpu_vulkan))]
     let holds = hal::idle_image_bytes();
-    let room = rs::room(budget.saturating_sub(raw), hal::idle_image_bytes(), holds);
+    let left = budget.saturating_sub(raw);
+    let room = rs::room(left, hal::idle_image_bytes(), holds);
     let dying = super::exec::dying_image_bytes();
     let due = rs::due(room, dying, headroom);
+    // (What uses no hole in a slab needs memory of the driver's: short of that, what was kept of
+    // freed images and the spare slab go first, then `free_for_driver`.)
+    if st.going.as_mut().is_some_and(super::exec::quiet_done) {
+        (st.going, st.next) = (None, ms + rs::LEFT_MS);
+    }
+    let short = if on && st.going.is_none() && ms >= st.next { rs::LEFT.saturating_sub(left) } else { 0 };
+    if short > 0 {
+        hal::trim_image_memory(short);
+        #[cfg(gpu_vulkan)]
+        super::slab::trim_spares();
+    }
     let walk = ms >= st.walked + if on { rs::WALK_MS } else { 1000 };
     let listed = st.list.last().is_some_and(|c| c.0 == rs::Class::Unmapped);
-    if walk || on && (listed || due > 0 && !st.list.is_empty()) {
+    if walk || short > 0 || on && (listed || due > 0 && !st.list.is_empty()) {
         // (Recording threads hold the cache most of the time: a short wait, or nothing ever goes.)
-        let Some(mut g) = IMAGES.try_lock_for(ROOM_WAIT) else { return };
+        let Some(mut g) = IMAGES.try_lock_for(ROOM_WAIT) else {
+            rs::BUSY.fetch_add(1, Relaxed);
+            return;
+        };
         let t0 = std::time::Instant::now();
         let Some(im) = g.as_mut() else { return };
         if walk {
@@ -3779,6 +3797,19 @@ fn stream() {
             (st.list, st.held, st.in_use) = im.streamable(frame, secs(rs::REWRITTEN_S).max(rs::KEEP_FLIPS), ages);
         }
         let (mut out, mut freed, mut gone) = (Vec::new(), 0u64, Vec::new());
+        let mut stuck = false;
+        if short > 0 {
+            for key in im.free_for_driver(frame, &st.list, short) {
+                if let Some((e, bytes, _)) = im.drop_image(&key) {
+                    freed += bytes;
+                    gone.push(key);
+                    out.push(e);
+                }
+            }
+            stuck = out.is_empty();
+            st.next = ms + rs::LEFT_MS;
+        }
+        let for_driver = !out.is_empty();
         while on && out.len() < rs::A_FLIP_IMAGES {
             let Some(&(class, used, key)) = st.list.last() else { break };
             if freed >= due && class != rs::Class::Unmapped {
@@ -3805,6 +3836,9 @@ fn stream() {
         rs::HELD_US.fetch_max(t0.elapsed().as_micros() as u64, Relaxed);
         rs::BYTES.fetch_add(freed, Relaxed);
         super::exec::bury_images(out);
+        if for_driver {
+            st.going = Some(super::exec::quiet_ticket());
+        }
         if walk || !gone.is_empty() {
             let mut m = STREAMED.lock();
             let m = m.get_or_insert_with(Default::default);
@@ -3814,12 +3848,12 @@ fn stream() {
             m.extend(gone.into_iter().map(|k| (k, ms)));
             STREAMED_LEN.store(m.len() as u64, Relaxed);
         }
-        if on && freed < due {
-            rs::EMPTY.fetch_add(1, Relaxed);
-            // (Nothing left to go and little room: the mirror gives its cold pages back sooner.)
-            if room < headroom / 4 {
-                note_pressure();
-            }
+        // (Not a flip that stopped at `A_FLIP_IMAGES` with more to go.)
+        let none = on && freed < due && st.list.is_empty();
+        rs::EMPTY.fetch_add(none as u64, Relaxed);
+        // (Nothing left to go and little room: the mirror gives its cold pages back sooner.)
+        if none && room < headroom / 4 || stuck && left < rs::LEFT / 4 {
+            note_pressure();
         }
     }
     if ms >= st.said + 1000 {
@@ -3827,7 +3861,7 @@ fn stream() {
         let mib = |b: u64| b >> 20;
         let n = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed);
         crate::info!(
-            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; not made {}; in system memory {}; lock {} us",
+            "residency: flip {frame}: {} of {} MiB; textures {} (used within 2 flips {}, 10 {}, 30 {}, 1 s {}, 5 s {}) GPU-written {} mirror {} slots {} ({} images); room {} (left {}, idle in slabs {}, {} of it for {} KiB; dying {}) headroom {}; made {} MiB/s at most; dropped unmapped {} rewritten {} superseded {} unused {} ({} MiB), again {}, none left {}; for the driver {} and {} slabs; cache busy {}; not made {}; in system memory {}; lock {} us",
             mib(raw),
             mib(budget),
             mib(st.held[0]),
@@ -3841,6 +3875,7 @@ fn stream() {
             mib(super::exec::slot_device_bytes()),
             st.held[2],
             mib(room),
+            mib(left),
             mib(hal::idle_image_bytes()),
             mib(holds),
             rs::size() >> 10,
@@ -3854,6 +3889,9 @@ fn stream() {
             mib(n(&rs::BYTES)),
             n(&rs::AGAIN),
             n(&rs::EMPTY),
+            n(&rs::FOR_DRIVER[0]),
+            n(&rs::FOR_DRIVER[1]),
+            n(&rs::BUSY),
             n(&IMAGE_FAILS),
             mib(hal::memory_stats().system_bytes),
             rs::HELD_US.swap(0, Relaxed)
@@ -3947,9 +3985,10 @@ pub fn maybe_evict() {
     // evicts the scene's own textures every half second.
     let streaming = super::tune::residency();
     if streaming {
-        // (`stream` keeps the room; textures move back from system memory past twice the least of
-        // it, and new ones go there only with next to none left.)
-        (high, low) = (budget.saturating_sub(64 << 20), budget.saturating_sub(512 << 20));
+        // (`stream` keeps the room; textures move back from system memory only well past the most it
+        // keeps, or the two would work against each other, and new ones go there only with next to
+        // none left.)
+        (high, low) = (budget.saturating_sub(64 << 20), budget.saturating_sub(super::residency::headroom(u64::MAX, 1000, budget) + (256 << 20)));
     }
     let margin = super::tune::vram_others() << 20;
     if margin != 0 {
@@ -10650,6 +10689,44 @@ impl Images {
                 freed += bytes;
                 self.aged.insert(k, frame);
                 out.push(e);
+            }
+        }
+        out
+    }
+
+    /// The textures to drop for `short` bytes the driver must have back (`residency::LEFT`): of
+    /// `list` (the first to go last) those with memory of their own, the longest unused first; when
+    /// they do not cover it all of the least used slab whose images may all go, which then takes no
+    /// more. Nothing the last `KEEP_FLIPS` used.
+    fn free_for_driver(&self, frame: u64, list: &[(super::residency::Class, u64, ImageKey)], short: u64) -> Vec<ImageKey> {
+        use super::residency as rs;
+        let may = |k: &ImageKey, i: &Image| {
+            !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(k) && frame.saturating_sub(i.used.get()) >= rs::KEEP_FLIPS
+        };
+        let (mut out, mut bytes) = (Vec::new(), 0u64);
+        for (_, _, k) in list.iter().rev() {
+            if bytes >= short || out.len() >= rs::A_FLIP_IMAGES {
+                break;
+            }
+            if let Some(i) = self.map.get(k).filter(|i| may(k, i) && !in_slab(&i.mem) && !<hal::B as hal::Backend>::in_system(&i.mem)) {
+                bytes += i.bytes;
+                out.push(*k);
+            }
+        }
+        rs::FOR_DRIVER[0].fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(gpu_vulkan)]
+        if bytes < short {
+            let mut slabs: HashMap<u32, (u64, bool)> = HashMap::default();
+            for (k, i) in self.map.iter() {
+                if let Some(n) = i.mem.slab() {
+                    let s = slabs.entry(n).or_insert((0, true));
+                    s.0 += i.mem.bytes();
+                    s.1 &= may(k, i);
+                }
+            }
+            if let Some((n, _)) = rs::emptiest(slabs.into_iter().map(|(n, (b, all))| (n, b, all))).filter(|&(n, b)| super::slab::close(n, b)) {
+                out.extend(self.map.iter().filter(|(_, i)| i.mem.slab() == Some(n)).map(|(k, _)| *k));
+                rs::FOR_DRIVER[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         out

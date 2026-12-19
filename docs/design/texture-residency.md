@@ -77,6 +77,12 @@ a share of the card:
 
 Room past that goes unused on purpose: it is where a burst (a turn of the camera, a cut) lands.
 
+A second figure stands beside it: what the driver itself has **left**, at least 256 MiB. The mirror's
+blocks, batch slots and images over an eighth of a slab cannot use a hole in one, and half of the
+holes counting as room would hide a full card from them. When it is short (at most once a second):
+the memory kept of freed images and the spare slab go back, then textures with memory of their own,
+then all of the least used slab whose images may all go; that slab takes no more images meanwhile.
+
 ### 3.2 A little every flip
 At each flip, off the thread that records: if `room` is under the headroom, drop the difference, at
 most 64 MiB or 256 images a flip. Under half of it, 256 MiB. The order:

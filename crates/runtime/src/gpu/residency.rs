@@ -56,6 +56,18 @@ pub fn room(left: u64, idle: u64, holds: u64) -> u64 {
     left + holds.min(idle).max(idle / 2)
 }
 
+/// What the driver must have left for what uses no hole in a slab (the mirror's blocks, batch slots,
+/// large images), bytes.
+pub const LEFT: u64 = 256 * MIB;
+/// Memory is freed for the driver at most this often, ms: a slab given back can be taken again by
+/// the next slab, and emptying one after the other must not become a wheel.
+pub const LEFT_MS: u64 = 1000;
+
+/// The slab to empty, of [(its bytes in use, whether all its images may go)]: the least used.
+pub fn emptiest(slabs: impl Iterator<Item = (u32, u64, bool)>) -> Option<(u32, u64)> {
+    slabs.filter(|s| s.2).min_by_key(|s| (s.1, s.0)).map(|s| (s.0, s.1))
+}
+
 /// How long a dropped image's memory takes to come free, by the time between flips: about three
 /// flips (the batches in flight), 250 ms to 1 s.
 pub fn free_ms(flip_ms: u64) -> u64 {
@@ -115,6 +127,11 @@ impl Rate {
     }
 }
 
+/// For the log: [textures with memory of their own dropped for the driver, slabs emptied for it],
+/// and the flips that did not get the cache.
+pub static FOR_DRIVER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub static BUSY: AtomicU64 = AtomicU64::new(0);
+
 /// For the log: [dropped by class ..4], their bytes, dropped in vain (`AGAIN_MS`), flips that found
 /// nothing to drop, the longest hold of the cache's lock (us, since the last line).
 pub static DROPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -153,6 +170,12 @@ mod tests {
         assert_eq!(room(100, 0, 0), 100);
         assert_eq!(room(100, 1000, 900), 1000);
         assert_eq!(room(100, 1000, 10), 600, "cut up: half");
+    }
+
+    #[test]
+    fn the_least_used_slab_that_can_go_is_emptied() {
+        assert_eq!(emptiest([(0, 90, true), (1, 10, false), (2, 40, true), (3, 40, true)].into_iter()), Some((2, 40)));
+        assert_eq!(emptiest([(0, 90, false)].into_iter()), None);
     }
 
     #[test]
