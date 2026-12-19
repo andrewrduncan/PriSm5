@@ -3921,6 +3921,7 @@ impl Batched {
     fn submit_open(&mut self) {
         let Some((cmd, fence, held, bytes)) = self.open.take() else { return };
         hal::end(cmd).ok();
+        super::exec::sent_unstamped();
         match hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)) {
             Ok(()) => {
                 self.inflight.push_back((cmd, fence, held, bytes));
@@ -4151,15 +4152,15 @@ impl Steps {
 }
 
 thread_local! {
-    static STEPS: std::cell::Cell<Option<Steps>> = const { std::cell::Cell::new(None) };
+    static UPLOAD_STEPS: std::cell::Cell<Option<Steps>> = const { std::cell::Cell::new(None) };
 }
 
 fn steps_begin(now: std::time::Instant) {
-    STEPS.with(|s| s.set(Some(Steps::new(now))));
+    UPLOAD_STEPS.with(|s| s.set(Some(Steps::new(now))));
 }
 
 fn step_ends(now: std::time::Instant, name: &'static str) {
-    STEPS.with(|c| {
+    UPLOAD_STEPS.with(|c| {
         if let Some(mut s) = c.get() {
             s.end(now, name);
             c.set(Some(s));
@@ -4168,7 +4169,7 @@ fn step_ends(now: std::time::Instant, name: &'static str) {
 }
 
 fn steps_text() -> String {
-    STEPS.with(|c| c.get()).map_or(String::new(), |s| s.text())
+    UPLOAD_STEPS.with(|c| c.get()).map_or(String::new(), |s| s.text())
 }
 
 #[cfg(test)]
@@ -6863,6 +6864,7 @@ impl Images {
             f(cmd);
             stamp(cmd, qp, 1);
             hal::end(cmd).ok();
+            super::exec::sent_unstamped();
             let r = match wait {
                 Some((sem, v)) => hal::submit(hal::Queue::Main, &[cmd], &[(sem, v, hal::Wait::All)], &[], Some(fence)),
                 None => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)),
@@ -6905,6 +6907,7 @@ impl Images {
             f(self.cmd);
             stamp(self.cmd, self.qp, 1);
             hal::end(self.cmd).ok();
+            super::exec::sent_unstamped();
             let r = match wait {
                 Some((sem, v)) => hal::submit(hal::Queue::Main, &[self.cmd], &[(sem, v, hal::Wait::All)], &[], Some(self.fence)),
                 None => hal::submit(hal::Queue::Main, &[self.cmd], &[], &[], Some(self.fence)),
