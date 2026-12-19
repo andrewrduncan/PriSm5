@@ -102,6 +102,7 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
                 Operand::BuiltIn(BuiltIn::BaseInstance) => Kind::BaseInstance,
                 Operand::BuiltIn(BuiltIn::BaseVertex) => Kind::BaseVertex,
                 Operand::BuiltIn(BuiltIn::Position) => Kind::Position,
+                Operand::BuiltIn(d @ (BuiltIn::ClipDistance | BuiltIn::CullDistance)) => Kind::Distances(d),
                 ref o => return Err(format!("mesh: vertex stage built-in {o:?} not supported")),
             }
         } else if let Some(l) = deco(&m, id, Decoration::Location) {
@@ -212,13 +213,17 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
         b.decorate(v, Decoration::NonWritable, []);
     }
 
-    // Mesh outputs: positions, triangle indices, culling.
+    // Mesh outputs: positions and the distances that clip or cull, triangle indices, culling.
+    let distances: Vec<(u32, u32, BuiltIn)> = vars.iter().filter_map(|v| if let Kind::Distances(d) = v.kind { Some((v.id, v.pointee, d)) } else { None }).collect();
     let per_vertex_block = {
         let id = b.id();
-        let s = b.type_struct_id(Some(id), [v4]);
+        let s = b.type_struct_id(Some(id), std::iter::once(v4).chain(distances.iter().map(|d| d.1)));
         b.decorate(s, Decoration::Block, []);
         b.member_decorate(s, 0, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
         b.member_decorate(s, 0, Decoration::Invariant, []);
+        for (k, d) in distances.iter().enumerate() {
+            b.member_decorate(s, k as u32 + 1, Decoration::BuiltIn, [Operand::BuiltIn(d.2)]);
+        }
         s
     };
     let verts_ty = fresh_array(&mut b, per_vertex_block, n_v);
@@ -423,6 +428,9 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
         let p = e(b.access_chain(p_out_v4, None, mesh_verts, [li, k0]))?;
         b.store(p, val, None, []).map_err(|e| format!("mesh: {e}"))?;
     }
+    for (k, &(src, ty, _)) in distances.iter().enumerate() {
+        copy_distances(&mut b, src, StorageClass::Private, ty, mesh_verts, li, k as u32 + 1)?;
+    }
     let f0 = b.constant_bit32(f32t, 0);
     let f1 = b.constant_bit32(f32t, 1.0f32.to_bits());
     let zero4 = b.constant_composite(v4, [f0, f0, f0, f0]);
@@ -500,6 +508,29 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
     b.execution_mode(main, ExecutionMode::OutputPrimitivesEXT, [np]);
     b.execution_mode(main, ExecutionMode::OutputTrianglesEXT, []);
     Ok(b.module().assemble())
+}
+
+/// Copies the distances array `src` (storage class `sc`, array type `ty`) into member `member` of
+/// mesh vertex `li`, one element at a time: MSL keeps a mesh stage's outputs in threadgroup
+/// memory, where an array is not assignable whole.
+fn copy_distances(b: &mut Builder, src: u32, sc: StorageClass, ty: u32, mesh_verts: u32, li: u32, member: u32) -> Result<(), String> {
+    let e = |r: Result<u32, rspirv::dr::Error>| r.map_err(|e| format!("mesh: {e}"));
+    let m = b.module_ref();
+    let arr = m.types_global_values.iter().find(|i| i.result_id == Some(ty) && i.class.opcode == Op::TypeArray).ok_or("mesh: distances are not an array")?;
+    let (elem, len_id) = (arr.operands[0].unwrap_id_ref(), arr.operands[1].unwrap_id_ref());
+    let len = m.types_global_values.iter().find(|i| i.result_id == Some(len_id) && i.class.opcode == Op::Constant).map(|i| i.operands[0].unwrap_literal_bit32()).ok_or("mesh: distances of no constant length")?;
+    let u32t = b.type_int(32, 0);
+    let p_src = b.type_pointer(None, sc, elem);
+    let p_out = b.type_pointer(None, StorageClass::Output, elem);
+    let km = b.constant_bit32(u32t, member);
+    for i in 0..len {
+        let ki = b.constant_bit32(u32t, i);
+        let p = e(b.access_chain(p_src, None, src, [ki]))?;
+        let v = e(b.load(elem, None, p, None, []))?;
+        let p = e(b.access_chain(p_out, None, mesh_verts, [li, km, ki]))?;
+        b.store(p, v, None, []).map_err(|e| format!("mesh: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Threads of an NGG subgroup run as a mesh workgroup (`Spec::ngg_mesh`): the console's largest
@@ -865,11 +896,7 @@ pub fn ngg_to_mesh(words: &[u32]) -> Result<Vec<u32>, String> {
         let p = b.access_chain(p_out_v4, None, mesh_verts, [li, k0]).map_err(er)?;
         b.store(p, val, None, []).map_err(er)?;
         for (k, &(src, ty, _)) in distances.iter().enumerate() {
-            let val = b.load(ty, None, src, None, []).map_err(er)?;
-            let p_out = b.type_pointer(None, StorageClass::Output, ty);
-            let member = c(b, k as u32 + 1);
-            let p = b.access_chain(p_out, None, mesh_verts, [li, member]).map_err(er)?;
-            b.store(p, val, None, []).map_err(er)?;
+            copy_distances(b, src, StorageClass::Private, ty, mesh_verts, li, k as u32 + 1).map_err(|e| format!("ngg {e}"))?;
         }
         for &(ov, src, elem) in &params {
             let val = b.load(elem, None, src, None, []).map_err(er)?;

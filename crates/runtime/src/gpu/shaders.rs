@@ -4682,16 +4682,24 @@ fn mesh_wanted(addr: u64, n: usize) -> bool {
 const PA_CL_VS_OUT_CNTL: u32 = 0x2881C;
 
 /// `Spec::pos_xform` for the state of `cp`: the window transform's part, and the distances that
-/// clip or cull (`translate::clip_bits`) where the device has both.
+/// clip or cull (`translate::clip_bits`) where the device takes them (cull distances as clip
+/// distances where it has clip distances alone, `CULL_AS_CLIP`).
 fn vertex_xform<R: RegRead + ?Sized>(cp: &R) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
     let x = super::exec::draw::pos_xform(cp.ctx(0x28818), cp.ctx(0x28810), cp.ctx(0x2843C));
     let clip = translate::clip_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
-    if clip != 0 && CLIP_DISTANCES.load(std::sync::atomic::Ordering::Relaxed) { x | clip } else { x }
+    if clip == 0 || !CLIP_DISTANCES.load(Relaxed) {
+        return x;
+    }
+    x | if CULL_AS_CLIP.load(Relaxed) { translate::cull_as_clip(clip) } else { clip }
 }
 
 /// Whether the device takes clip and cull distances (set when it is made; `DS_CLIP_DISTANCES=0`:
 /// off).
 pub static CLIP_DISTANCES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the device has clip distances but no cull distances (Metal), so the ones that cull are
+/// written as ones that clip (`translate::cull_as_clip`).
+pub static CULL_AS_CLIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u32) -> Spec {
     let user_sgprs = user_count(rsrc2);

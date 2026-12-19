@@ -1,7 +1,7 @@
 //! Graphics on the real GPU (run with `MTL_DEBUG_LAYER=1` too). Shaders: `draw.vert`,
 //! `draw.frag`, `rect.frag` here; the per-vertex fixture is tools/metal-checks/mesh-vertex
 //! (`vs.vert` -> pv_vs.spv, `ref.frag` -> pv_ref.spv, `mesh.frag` -> pv_mesh.spv, compiled with
-//! `glslangValidator -V --target-env vulkan1.3`).
+//! `glslangValidator -V --target-env vulkan1.3`); `clip.hlsl` -> clip_vs.spv (its header says how).
 
 use super::*;
 use crate::gpu::hal::{
@@ -16,6 +16,7 @@ const RECT_FS: &[u8] = include_bytes!("rect_fs.spv");
 const PV_VS: &[u8] = include_bytes!("pv_vs.spv");
 const PV_REF: &[u8] = include_bytes!("pv_ref.spv");
 const PV_MESH: &[u8] = include_bytes!("pv_mesh.spv");
+const CLIP_VS: &[u8] = include_bytes!("clip_vs.spv");
 
 fn words(b: &[u8]) -> Vec<u32> {
     b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -627,6 +628,45 @@ fn per_vertex_mesh_route() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+/// A clip distance (the vertex's x) cuts the left half of a full-screen triangle, in a vertex
+/// pipeline and through the per-vertex mesh route (`vertex_to_mesh`), with the vertices read from
+/// a storage buffer in both.
+#[test]
+fn clip_distances_in_both_routes() {
+    let (w, h) = (64, 64);
+    let f32x4 = Format::R32G32B32A32_SFLOAT;
+    let (vs, refs, meshfs) = (words(CLIP_VS), words(PV_REF), words(PV_MESH));
+    let io = BaryIo { per_vertex: vec![(1, [20, 21])], bary: [24, 25] };
+    let ps_in = super::locations(&meshfs, StorageClass::Input).unwrap();
+    let gs = rdna::translate::gs::bary_gs(0b11, ps_in, &io, false);
+    let blends = [no_blend(), no_blend()];
+    let b = [BindingDesc { binding: 0, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::VERTEX }];
+    let vertex = gfx(&[(StageKind::Vertex, &vs), (StageKind::Fragment, &refs)], &[f32x4, f32x4], &blends, Format::UNDEFINED, &b, 0);
+    let mesh = gfx(&[(StageKind::Vertex, &vs), (StageKind::Geometry, &gs), (StageKind::Fragment, &meshfs)], &[f32x4, f32x4], &blends, Format::UNDEFINED, &b, 0);
+    let v = vertices(&full(0.5, GREEN));
+    let t = [target(f32x4, w, h), target(f32x4, w, h)];
+    for (name, p) in [("vertex", &vertex), ("mesh", &mesh)] {
+        let mut out = None;
+        one_shot(|c| {
+            let clear = ClearColor::Float([-7.0; 4]);
+            let colors = [Some(ColorAttachment { view: t[0].view, load: LoadOp::Clear, clear }), Some(ColorAttachment { view: t[1].view, load: LoadOp::Clear, clear })];
+            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: w, height: h } });
+            M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
+            M::push_bindings(c, BindPoint::Graphics, p.layout, &[(0, DescKind::StorageBuffer, M::buffer_range(v.buffer, 0, v.size))], &[]);
+            M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
+            M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });
+            M::set_topology(c, Topology::TriangleList);
+            M::draw(c, 3, 1, 0, 0);
+            M::end_rendering(c);
+            out = Some(t[0].read_back(c, Aspects::COLOR, 16));
+        });
+        let px = read::<f32>(&out.unwrap());
+        let drawn = |x: u32, y: u32| px[((y * w + x) * 4 + 3) as usize] != -7.0;
+        let (left, right) = ((0..h).filter(|&y| (0..w / 2 - 1).any(|x| drawn(x, y))).count(), (0..h).filter(|&y| (w / 2 + 1..w).all(|x| drawn(x, y))).count());
+        assert_eq!((left, right), (0, h as usize), "{name}: rows drawn left of x = 0, rows drawn whole right of it");
+    }
+}
+
 /// Every graphics stage of the title-screen capture (`METAL_SPV_IN`, default
 /// ~/Games/prism5-mac/spv-title) through `to_msl` and Metal: vertex stages as vertex-only
 /// pipelines and as mesh stages (`vertex_to_mesh`), pixel stages as functions.
@@ -695,6 +735,14 @@ fn title_graphics_stages() {
 /// (`Spec::ngg_mesh`), draws through the NGG mesh route: the triangle's pixels and no others.
 #[test]
 fn ngg_primitive_shader_draws_its_triangle() {
+    // And with a distance 0.5 - x that culls, written as one that clips (Metal), the part right of
+    // NDC x = 0.5 cut.
+    for distance in [false, true] {
+        ngg_triangle(distance);
+    }
+}
+
+fn ngg_triangle(distance: bool) {
     use rdna::asm::{Asm, Mods, Src::*};
     use rdna::translate::mesh::{NGG_PUSH_BYTES, NGG_PUSH_OFFSET, NGG_THREADS};
     let mut a = Asm::new();
@@ -713,8 +761,16 @@ fn ngg_primitive_shader_draws_its_triangle() {
     a.vop1("v_mov_b32", 9, I(0));
     a.vop1("v_mov_b32", 10, I(0));
     a.vop1("v_mov_b32", 11, Code(242));
-    // exp prim v7 done; exp param0 v8-v11; exp pos0 v1-v4 done.
-    a.raw(&[0xF800_0941, 0x0000_0007, 0xF800_020F, 0x0B0A_0908, 0xF800_08CF, 0x0403_0201]);
+    // (0.5: inline constant 240.)
+    a.vop2("v_sub_f32", 12, Code(240), 1);
+    // exp prim v7 done; exp param0 v8-v11; exp pos0 v1-v4 done (or: exp pos0 v1-v4; exp pos1 v12,
+    // off, off, off done).
+    a.raw(&[0xF800_0941, 0x0000_0007, 0xF800_020F, 0x0B0A_0908]);
+    if distance {
+        a.raw(&[0xF800_00CF, 0x0403_0201, 0xF800_08D1, 0x0000_000C]);
+    } else {
+        a.raw(&[0xF800_08CF, 0x0403_0201]);
+    }
     a.end();
     let code = rdna::decode_program(&a.words()).unwrap();
     assert!(rdna::translate::mesh::makes_primitives(&code));
@@ -723,6 +779,10 @@ fn ngg_primitive_shader_draws_its_triangle() {
     spec.stage = rdna::translate::Stage::Vertex;
     spec.user_sgprs = 8;
     spec.ngg_mesh = true;
+    if distance {
+        // (PA_CL_VS_OUT_CNTL: distance 0 culls, the first distance vector exported.)
+        spec.pos_xform = rdna::translate::cull_as_clip(rdna::translate::clip_bits(0x40_0100));
+    }
     let out = rdna::translate::translate(&code, &plan, &spec).unwrap_or_else(|e| panic!("{e:?}"));
     // (Its user data and the like: storage buffers of zeros.)
     let (_, layout, _) = shader::reflect(&out.spirv).unwrap();
@@ -778,6 +838,12 @@ fn ngg_primitive_shader_draws_its_triangle() {
         let b = read::<u8>(&out.unwrap());
         // (NDC (0, 0), (1, 0), (2, 1): x in [0, 1], 0 <= y <= x / 2, 1/16 of the target.)
         let drawn: Vec<(u32, u32)> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| px(&b, w, x, y)[3] != 0).collect();
+        if distance {
+            // (Half the triangle: x in [0, 0.5].)
+            assert!((10..=30).contains(&drawn.len()), "distance, indirect {indirect}: {} pixels drawn", drawn.len());
+            assert!(drawn.iter().all(|&(x, _)| x <= w * 3 / 4), "distance, indirect {indirect}: pixels right of x = 0.5");
+            continue;
+        }
         assert!((40..=90).contains(&drawn.len()), "indirect {indirect}: {} pixels drawn", drawn.len());
         assert!(drawn.iter().all(|&(x, _)| x >= w / 2), "indirect {indirect}: pixels left of the centre");
         assert!(drawn.iter().all(|&(x, y)| px(&b, w, x, y) == [255, 0, 0, 255]), "indirect {indirect}: not the exported red");

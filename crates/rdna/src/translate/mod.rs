@@ -650,6 +650,14 @@ pub fn clip_bits(vs_out_cntl: u32) -> u32 {
     }
 }
 
+/// [`clip_bits`] with the distances that cull made distances that clip, for devices that have
+/// clip distances alone (Metal: MSL has no cull distance). A triangle all of whose corners are
+/// behind such a distance is gone either way; one that crosses it is cut at the crossing instead
+/// of drawn whole.
+pub fn cull_as_clip(bits: u32) -> u32 {
+    bits & !0x00FF_0000 | bits >> 8 & 0xFF00
+}
+
 /// For position export `n` (1..4) under `Spec::pos_xform` `x`: the first of the four distances it
 /// holds, None when it holds something else.
 fn clip_export(x: u32, n: u32) -> Option<u32> {
@@ -8694,6 +8702,23 @@ pub(crate) mod tests {
             assert_eq!(module(0x40_0100, mesh), (false, true, 0));
             assert_eq!(module(0x40_0102, mesh), (true, true, 0));
         }
+        // Clip distances alone (Metal): the ones that cull clip, in the same places.
+        assert_eq!(cull_as_clip(clip_bits(0x40_0102)), clip_bits(0x40_0003));
+        assert_eq!(cull_as_clip(clip_bits(0xC0_0011)), clip_bits(0xC0_0011));
+        assert_eq!(cull_as_clip(clip_bits(0xE0_1000)), clip_bits(0xE0_0010));
+        let module_x = |x: u32| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.pos_xform = x;
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let builtin = |b| m.annotations.iter().any(|a| a.operands.contains(&rspirv::dr::Operand::BuiltIn(b)));
+            (builtin(BuiltIn::ClipDistance), builtin(BuiltIn::CullDistance), out.warnings.len())
+        };
+        assert_eq!(module_x(cull_as_clip(clip_bits(0x40_0100))), (true, false, 0));
+        assert_eq!(module_x(cull_as_clip(clip_bits(0x40_0102))), (true, false, 0));
     }
 
     /// Gathers on a 3D image, which SPIR-V has not, give 0 and a valid module.
