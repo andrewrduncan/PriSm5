@@ -3558,7 +3558,7 @@ fn retire_age(held: u64) -> u64 {
 /// The largest image refused memory since the last `make_room`, bytes (about; 0: none): [one that
 /// fits in an image slab, one that needs memory of its own].
 static ROOM_WANTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-/// Images refused and not made since (at most `REFUSED_MAX` kept), and how many those are.
+/// Images refused and not made since (begun anew at `REFUSED_MAX`), and how many those are.
 static REFUSED: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
 static REFUSED_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const REFUSED_MAX: usize = 4096;
@@ -3597,13 +3597,17 @@ fn note_refused(key: ImageKey) {
     use std::sync::atomic::Ordering::Relaxed;
     let block = if is_compressed(key.format) { 16 } else { 1 };
     let bytes = (key.width as u64 * key.height as u64 * key.layers.max(1) as u64 * texel_bytes(key.format) as u64 / block).max(1);
+    // (The smaller levels: a third more.)
+    let bytes = if key.levels > 1 { bytes + bytes / 3 } else { bytes };
     let own = slab_share().is_some_and(|n| bytes > n);
     ROOM_WANTED[own as usize].fetch_max(bytes, Relaxed);
     let mut g = REFUSED.lock();
     let set = g.get_or_insert_with(Default::default);
-    if set.len() < REFUSED_MAX {
-        set.insert(key);
+    // (Full of images nobody asks for any more: begun anew, so that those asked for now count.)
+    if set.len() >= REFUSED_MAX {
+        set.clear();
     }
+    set.insert(key);
     REFUSED_LEN.store(set.len() as u64, Relaxed);
 }
 
