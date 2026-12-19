@@ -425,7 +425,8 @@ pub mod tune {
         get(210) != 0
     }
 
-    /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak.
+    /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak, 5 its own
+    /// with short spells of peak when it sinks (`vk::clocks::Kicks`).
     pub fn gpu_clock() -> u64 {
         get(GPU_CLOCK)
     }

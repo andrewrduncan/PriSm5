@@ -6515,6 +6515,14 @@ fn note_run_order(seams: &[super::defer::Seams]) {
 /// is idle while the batch timeline is there.
 static LAST_MAIN_SUBMITTED: AtomicU64 = AtomicU64::new(0);
 
+/// The status line of the card's clock (`vk::clocks`; Linux).
+fn clock_line() -> String {
+    #[cfg(all(target_os = "linux", gpu_vulkan))]
+    return super::vk::clocks::status();
+    #[cfg(not(all(target_os = "linux", gpu_vulkan)))]
+    String::new()
+}
+
 /// The last batch submitted to the graphics queue.
 pub fn submitted_seq() -> u64 {
     LAST_MAIN_SUBMITTED.load(Ordering::Relaxed)
@@ -27633,6 +27641,7 @@ pub fn status() -> String {
         + &slot_mem_line()
         + &clear_pass_line()
         + &super::images::pressure_line()
+        + &clock_line()
         + &super::upmerge::status_line()
         + &super::upcomp::status_line()
         + &hal::memory_status_lines()[1]
