@@ -8,8 +8,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{fence, AtomicBool, Ordering};
 
-/// Pages of a thread's ring, a power of two (32,000 samples).
-const RING_PAGES: usize = 128;
+/// Pages of a thread's ring, a power of two: two seconds of samples (the kernel allows each user
+/// only so much memory for them).
+const RING_PAGES: usize = 32;
 const PAGE: usize = 4096;
 /// Samples a second and thread.
 const RATE: u64 = 4000;
@@ -157,7 +158,7 @@ pub fn start(prefix: &str, seconds: u64, name: &str, dir: std::path::PathBuf, fl
         return Err("a sampling is still running".into());
     }
     let mut rings = Vec::new();
-    let mut err = None;
+    let (mut err, mut left) = (None, 0);
     for e in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
         let Some(tid) = e.file_name().to_str().and_then(|t| t.parse::<i32>().ok()) else { continue };
         let Ok(comm) = std::fs::read_to_string(e.path().join("comm")) else { continue };
@@ -165,7 +166,10 @@ pub fn start(prefix: &str, seconds: u64, name: &str, dir: std::path::PathBuf, fl
         if comm.starts_with(prefix) {
             match Ring::open(tid, comm, what) {
                 Ok(r) => rings.push(r),
-                Err(e) => err = Some(e),
+                Err(e) => {
+                    err = Some(e);
+                    left += 1;
+                }
             }
         }
     }
@@ -174,6 +178,10 @@ pub fn start(prefix: &str, seconds: u64, name: &str, dir: std::path::PathBuf, fl
         return Err(err.map_or(format!("no thread's name begins with {prefix}"), |e| format!("perf_event_open: {e}")));
     }
     let n = rings.len();
+    let left = err.map_or(String::new(), |e| format!("; {left} THREADS LEFT OUT ({e})"));
+    if !left.is_empty() {
+        crate::warn!("cpusample: {n} threads sampled{left}");
+    }
     struct Send_(Vec<Ring>);
     // SAFETY: the rings' mappings belong to whoever holds them.
     unsafe impl Send for Send_ {}
@@ -193,7 +201,7 @@ pub fn start(prefix: &str, seconds: u64, name: &str, dir: std::path::PathBuf, fl
         lost += rings.iter().zip(&mut counts).map(|(r, c)| r.drain(c)).sum::<u64>();
         let mods = modules();
         let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-        let mut s = format!("# {exe}\n# {name}, {RATE} samples a second and thread, {seconds} s from flip {flip}, {lost} lost\n");
+        let mut s = format!("# {exe}\n# {name}, {RATE} samples a second and thread, {seconds} s from flip {flip}, {lost} lost{left}\n");
         let mut total = 0u64;
         for (r, c) in rings.iter().zip(&counts) {
             for (ip, n) in c.iter().collect::<BTreeMap<_, _>>() {
