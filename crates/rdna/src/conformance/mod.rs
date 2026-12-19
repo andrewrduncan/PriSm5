@@ -16,6 +16,7 @@
 //! - `valu16`: the same for f16 and 16-bit integer instructions (op_sel, packed math).
 
 mod cases;
+pub mod masks;
 pub mod rays;
 pub mod valu;
 pub mod valu16;
@@ -97,9 +98,14 @@ pub fn raw_buffer(base: u64, bytes: u32) -> [u32; 4] {
 
 /// Every case.
 pub fn cases() -> Vec<Case> {
+    // (`DS_CONF_ONLY_MASKS=1`, diagnosis: the generated mask cases alone, with many seeds.)
+    if std::env::var("DS_CONF_ONLY_MASKS").is_ok_and(|v| v == "1") {
+        return masks::cases();
+    }
     let mut v = cases::all();
     v.extend(valu::cases());
     v.extend(valu16::cases());
+    v.extend(masks::cases());
     v
 }
 
@@ -293,7 +299,8 @@ mod tests {
                     use crate::Enc::{Mubuf, Sopp, Vop1, Vop2};
                     let apart = code.iter().all(|i| matches!(i.enc, Mubuf | Sopp | Vop1 | Vop2));
                     let native_group = out.warnings.iter().any(|w| w.contains("not in lockstep"));
-                    if c.waves > 1 && !out.sg_waves && !native_group && !apart {
+                    // (The generated mask cases: what the card says, `prism5 --conformance`.)
+                    if c.waves > 1 && !out.sg_waves && !native_group && !apart && !c.name.starts_with("masks ") {
                         failures.push(format!("{}: waves without whole masks: {:?}", c.name, out.warnings));
                     }
                     // (Its LDS in order without workgroup barriers: the wave is one subgroup.)

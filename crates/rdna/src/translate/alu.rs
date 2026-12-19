@@ -2012,6 +2012,8 @@ enum Native {
 
 /// The parts used where nothing else is asked for: all.
 const NATIVE_PARTS: u32 = 511;
+/// The parts of a given set with its conversions' bit ([`native_float`]).
+pub(super) const NATIVE_PARTS_CONVERT: u32 = NATIVE_PARTS | Native::Convert as u32;
 
 static NATIVE_FLOAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -2042,13 +2044,36 @@ pub(super) fn native_convert() -> bool {
     native(Native::Convert)
 }
 
+/// The session's native parts (`DS_TR_NATIVE_FLOAT` on this device), whatever set is in force.
+pub fn native_float_session() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = NATIVE_FLOAT_HERE.with(|c| c.get()) {
+        return v;
+    }
+    session_parts()
+}
+
+fn session_parts() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = NATIVE_SESSION_HERE.with(|c| c.get()) {
+        return v;
+    }
+    NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The session's parts for one test's thread (a given set still chooses its own).
+    pub(crate) static NATIVE_SESSION_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The native parts ([`Native`]'s bits); translations with others differ.
 pub fn native_float() -> u32 {
     #[cfg(test)]
     if let Some(v) = NATIVE_FLOAT_HERE.with(|c| c.get()) {
         return v;
     }
-    let parts = NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed);
+    let parts = session_parts();
     // (A given set, `Spec::tr_set`, where the device's instructions are on at all: the default
     // parts, and with its bit the conversions too, whatever `DS_TR_NATIVE_FLOAT` asked for at the
     // start: both sides of a comparison are what their sets say.)
@@ -3679,7 +3704,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             // wave's masks, an append done per subgroup its subgroup's.
             let m = usrc(tr, ins, &v, 0)?;
             let b = usrc(tr, ins, &v, 1)?;
-            let m = if tr.wave_masks || tr.sg.ranks.contains(&ins.pc) {
+            // (An inline constant is a number, never a compare's mask: 1 counts lane 0 for every
+            // lane above it.)
+            let number = (129..=208).contains(&v.src[0]) || v.src[0] == 255;
+            let m = if tr.wave_masks || tr.sg.ranks.contains(&ins.pc) || number {
                 m
             } else {
                 let one = tr.u(1);

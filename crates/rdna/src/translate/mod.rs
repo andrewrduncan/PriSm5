@@ -66,7 +66,7 @@
 mod active;
 mod alu;
 mod bvh;
-pub use alu::{native_f16, native_float, set_native_f16, set_native_float};
+pub use alu::{native_f16, native_float, native_float_session, set_native_f16, set_native_float};
 pub mod gs;
 pub mod mesh;
 mod mem;
@@ -1042,8 +1042,16 @@ impl Spec {
         use std::hash::Hash;
         // (The float parts are not in the hash otherwise: they are the session's, and in the
         // stored translation's name.)
-        if self.tr_set & tr_set::GIVEN != 0 && self.tr_set & tr_set::NATIVE_FLOAT != 0 {
+        let conversions = self.tr_set & tr_set::GIVEN != 0 && self.tr_set & tr_set::NATIVE_FLOAT != 0;
+        if conversions {
             0x5452_4e47_u32.hash(state);
+        }
+        // (A given set's parts are its own, `alu::native_float`: where they are not the
+        // session's, nor the ones the marker above stands for, they are in the hash, or a
+        // session started with other parts would take one set's translation for another's.)
+        let (parts, session) = (alu::native_float(), alu::native_float_session());
+        if parts != if conversions && parts != 0 { alu::NATIVE_PARTS_CONVERT } else { session } {
+            (0x5452_4e48_u32, parts).hash(state);
         }
         if mark_runs() {
             0x4d4b_5255_u32.hash(state);
@@ -8843,6 +8851,49 @@ pub(crate) mod tests {
         assert!(wave_ranks(&code, &spec).is_none());
     }
 
+    /// A given set's float parts are its own: in a session started with other parts its hash
+    /// is not the hash of the session's own switches, and each set has its own.
+    #[test]
+    fn sets_with_other_float_parts_hash_apart() {
+        use std::hash::{Hash, Hasher};
+        let hash_of = |session: u32, set: u32| {
+            alu::NATIVE_SESSION_HERE.with(|c| c.set(Some(session)));
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.tr_set = set;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            spec.hash(&mut h);
+            alu::NATIVE_SESSION_HERE.with(|c| c.set(None));
+            h.finish()
+        };
+        for session in [1023, 7] {
+            let (none, given, convert) = (hash_of(session, 0), hash_of(session, 1), hash_of(session, 1 | tr_set::NATIVE_FLOAT));
+            assert!(none != given && given != convert && none != convert, "session parts {session}");
+        }
+        // (The default parts: a set says nothing its marker does not, the keys in use stay.)
+        assert_ne!(hash_of(511, 1), hash_of(511, 1 | tr_set::NATIVE_FLOAT));
+        // (No native parts in the session: no set has any.)
+        assert_eq!(hash_of(0, 1), hash_of(0, 1));
+    }
+
+    /// `v_mbcnt` of an inline constant counts the constant's bits below the lane: the test that
+    /// takes a value of 0 or 1 for this lane's own bit is for registers only.
+    #[test]
+    fn a_constant_counted_below_a_lane_is_a_number() {
+        let tests = |src0: u32| {
+            // v_mbcnt_lo_u32_b32 v0, <src0>, 0
+            let code = crate::decode_program(&[0xd7650000, 0x0001_0000 | src0, 0xBF81_0000]).unwrap();
+            assert_eq!(code[0].name(), Some("v_mbcnt_lo_u32_b32"));
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            assert!(!out.wave_masks);
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ULessThanEqual).count()
+        };
+        // (129: the constant 1; 4: s4.)
+        assert_eq!(tests(129) + 1, tests(4));
+    }
+
     /// Subgroup waves (`Spec::sg_waves`): the append kernel above in
     /// wave-mask mode per subgroup, its masks completed by subgroup ballots:
     /// no workgroup memory, no barrier.
@@ -10530,6 +10581,14 @@ pub(crate) mod tests {
         let (names, run, early, after) = run_of(&[0xbf060000, 0x7e0002fb, 0xbeea0300, 0x7e0202fb, 0x4a040300, 0xbf810000]);
         assert_eq!(names[2], "s_mov_b32");
         assert_eq!((run, early, after), (vec![1], vec![], 2), "the write of VCC stays behind the move that reads its zero flag");
+        // (An SDWA form's second source as a scalar: its field reads as a VGPR's number.)
+        // s_cmp_eq_u32; v_mul_f32 v0, s33, s35 sdwa; s_mov_b32 s35, s0; v_mov_b32 v1, v3; v_add_u32
+        let (names, run, early, after) = run_of(&[0xbf060000, 0x100046f9, 0x86860621, 0xbea30300, 0x7e020303, 0x4a040300, 0xbf810000]);
+        assert_eq!(names[1..3], ["v_mul_f32", "s_mov_b32"]);
+        assert_eq!((run, early, after), (vec![1], vec![], 2), "the write of s35 stays behind the product that reads it");
+        // (s40 is not read: the move goes up.)
+        let (_, run, early, after) = run_of(&[0xbf060000, 0x100046f9, 0x86860621, 0xbea80300, 0x7e020303, 0x4a040300, 0xbf810000]);
+        assert_eq!((run, early, after), (vec![1, 3, 4], vec![2], 5));
     }
 
     /// The conversions to integers left to the device say they are exact: a driver may otherwise

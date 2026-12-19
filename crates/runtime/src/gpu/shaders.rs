@@ -4016,11 +4016,22 @@ fn tr_set_in_force() -> u32 {
     if !rdna::translate::has_fixed_addresses() {
         set &= !(bit::FIXED_ADDRS | bit::SCALAR_READS);
     }
+    // (Scalar reads are of fixed addresses: without that bit in the set the translator leaves
+    // them off, `rdna::translate::scalar_reads`.)
+    if set & bit::FIXED_ADDRS == 0 {
+        set &= !bit::SCALAR_READS;
+    }
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     let pair = (asked as u64) << 32 | set as u64;
     if SAID.swap(pair, std::sync::atomic::Ordering::Relaxed) != pair {
-        let floats = if set & bit::NATIVE_FLOAT != 0 { "all native float parts" } else { "the default native float parts" };
-        crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; no fixed addresses in this session: their bit and scalar reads' are off" } else { "" });
+        let floats = if rdna::translate::native_float_session() == 0 {
+            "no native float parts in this session"
+        } else if set & bit::NATIVE_FLOAT != 0 {
+            "all native float parts"
+        } else {
+            "the default native float parts"
+        };
+        crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; fixed addresses, and scalar reads without them, are off" } else { "" });
     }
     set
 }

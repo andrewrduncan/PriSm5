@@ -1,0 +1,230 @@
+//! Generated cases of lane masks: compares, the scalar code that combines their masks, selects
+//! by them, the condition code read by vector code, EXEC saved, narrowed and given back, and
+//! forward branches over all of it, in a random order from a seed. The interpreter gives what
+//! each must store. (Written after a hoisted scalar compare overtook a read of the condition
+//! code in a title's programs: no hand-written case had the order.)
+
+use super::{Case, UNWRITTEN};
+use crate::asm::{Asm, Mods, Src, Src::*};
+use crate::{OP_EXEC_LO, OP_SCC, OP_VCC_LO};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as u32
+    }
+    fn below(&mut self, n: u32) -> u32 {
+        self.next() % n
+    }
+    fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len() as u32) as usize]
+    }
+}
+
+/// Data VGPRs, mask SGPR pairs and data SGPRs of a generated program (v1, v2: the prologue's;
+/// s8: EXEC saved; s0-s7: the buffers).
+const DATA: [u16; 6] = [3, 4, 5, 6, 7, 8];
+const MASKS: [u16; 3] = [20, 22, 24];
+const SCALARS: [u16; 4] = [30, 31, 32, 33];
+const COMPARES: [&str; 6] = ["v_cmp_gt_u32", "v_cmp_lt_u32", "v_cmp_ge_u32", "v_cmp_le_u32", "v_cmp_eq_u32", "v_cmp_lg_u32"];
+
+struct Gen {
+    rng: Rng,
+    wave64: bool,
+    /// Masks are also counted (`s_bcnt1_i32`): a mask read as a value.
+    values: bool,
+    kinds: u32,
+}
+
+impl Gen {
+    fn m(&self, op: &str) -> String {
+        format!("{op}_b{}", if self.wave64 { 64 } else { 32 })
+    }
+    fn data(&mut self) -> u16 {
+        self.rng.pick(&DATA)
+    }
+    /// A vector instruction's first source: a VGPR, a data SGPR, a constant or the condition code.
+    fn source(&mut self) -> Src {
+        match self.rng.below(8) {
+            0..=2 => V(self.data()),
+            3 | 4 => S(self.rng.pick(&SCALARS)),
+            5 => I(self.rng.below(40) as i32),
+            6 => V(2),
+            _ => Code(OP_SCC),
+        }
+    }
+    /// A mask to read: one of the pairs, VCC or EXEC.
+    fn mask(&mut self) -> Src {
+        match self.rng.below(6) {
+            0 => Code(OP_VCC_LO),
+            1 => Code(OP_EXEC_LO),
+            _ => S(self.rng.pick(&MASKS)),
+        }
+    }
+    /// What a compare is against: small numbers (the inputs are below 128) or a register.
+    fn against(&mut self) -> Src {
+        match self.rng.below(4) {
+            0 => S(self.rng.pick(&SCALARS)),
+            1 => V(self.data()),
+            _ => I(self.rng.below(64) as i32),
+        }
+    }
+    fn steps(&mut self, a: &mut Asm, n: u32, depth: u32) {
+        for _ in 0..n {
+            self.step(a, depth);
+        }
+    }
+    fn step(&mut self, a: &mut Asm, depth: u32) {
+        let top = if depth < 2 { 20 } else { 16 };
+        let kind = self.rng.below(top);
+        // (`DS_CONF_MASK_KINDS`, diagnosis: a bit per kind of step; one left out is a sum.)
+        let kind = if self.kinds >> kind & 1 != 0 { kind } else { 0 };
+        match kind {
+            0..=3 => {
+                let name = self.rng.pick(&["v_add_u32", "v_xor_b32", "v_and_b32", "v_or_b32", "v_sub_u32"]);
+                let (d, s, v) = (self.data(), self.source(), self.data());
+                a.vop2(name, d, s, v);
+            }
+            4 => {
+                let (name, s, v) = (self.rng.pick(&COMPARES), self.against(), self.rng.pick(&[2, 3, 4, 5]));
+                a.vopc(name, s, v);
+            }
+            5 | 6 => {
+                let (name, d, s, v) = (self.rng.pick(&COMPARES), self.rng.pick(&MASKS), self.against(), self.rng.pick(&[2, 3, 4, 5]));
+                a.vop3(name, d, &[s, V(v)], Mods::default());
+            }
+            7 | 8 => {
+                let name = self.rng.pick(&["s_and", "s_or", "s_xor", "s_andn2", "s_orn2", "s_nand", "s_nor", "s_xnor"]);
+                let d = if self.rng.below(5) == 0 { OP_VCC_LO } else { self.rng.pick(&MASKS) };
+                let (x, y) = (self.mask(), self.mask());
+                a.sop2(&self.m(name), d, x, y);
+            }
+            9 => {
+                let (d, s, v) = (self.data(), self.source(), self.data());
+                a.vop2("v_cndmask_b32", d, s, v);
+            }
+            10 | 11 => {
+                let (d, x, y, m) = (self.data(), V(self.data()), V(self.data()), self.mask());
+                a.vop3("v_cndmask_b32", d, &[x, y, m], Mods::default());
+            }
+            12 => {
+                let name = self.rng.pick(&["s_cmp_lt_u32", "s_cmp_eq_u32", "s_cmp_gt_u32", "s_bitcmp1_b32", "s_bitcmp0_b32"]);
+                let (s, n) = (self.rng.pick(&SCALARS), self.rng.below(24) as i32);
+                a.sopc(name, S(s), I(n));
+            }
+            13 | 14 => {
+                let (d, s, n) = (self.rng.pick(&SCALARS), self.rng.pick(&SCALARS), self.rng.below(9) as i32 + 1);
+                match self.rng.below(4) {
+                    0 => a.sop1("s_mov_b32", d, I(n)),
+                    1 => a.sop2("s_add_u32", d, S(s), I(n)),
+                    2 => a.sop2("s_xor_b32", d, S(s), I(n)),
+                    _ => a.sop2("s_cselect_b32", d, S(s), I(n)),
+                }
+            }
+            15 => {
+                if self.values {
+                    let (d, m) = (self.rng.pick(&SCALARS), self.mask());
+                    a.sop1(&format!("s_bcnt1_i32_b{}", if self.wave64 { 64 } else { 32 }), d, m);
+                } else {
+                    let (d, v) = (self.data(), self.data());
+                    a.vop2("v_lshlrev_b32", d, I(1), v);
+                }
+            }
+            // A part of the lanes: EXEC saved, narrowed by a mask or a compare, and given back.
+            16 | 17 => {
+                if self.rng.below(3) == 0 {
+                    a.sop1(&self.m("s_mov"), 8 + 2 * depth as u16, Code(OP_EXEC_LO));
+                    let (name, s, v) = (self.rng.pick(&COMPARES).replace("v_cmp_", "v_cmpx_"), self.against(), self.rng.pick(&[2, 3, 4, 5]));
+                    a.vopc(&name, s, v);
+                } else {
+                    let m = self.mask();
+                    let name = self.rng.pick(&["s_and_saveexec", "s_andn2_saveexec"]);
+                    a.sop1(&self.m(name), 8 + 2 * depth as u16, m);
+                }
+                let n = 2 + self.rng.below(5);
+                self.steps(a, n, depth + 1);
+                if self.rng.below(2) == 0 {
+                    a.sop1(&self.m("s_mov"), OP_EXEC_LO, S(8 + 2 * depth as u16));
+                } else {
+                    a.sop2(&self.m("s_or"), OP_EXEC_LO, Code(OP_EXEC_LO), S(8 + 2 * depth as u16));
+                }
+            }
+            // A forward branch over a few steps.
+            _ => {
+                let mut body = Asm::new();
+                let n = 1 + self.rng.below(4);
+                self.steps(&mut body, n, depth + 1);
+                let name = self.rng.pick(&["s_cbranch_vccz", "s_cbranch_vccnz", "s_cbranch_scc0", "s_cbranch_scc1", "s_cbranch_execz"]);
+                let w = body.words();
+                a.sopp(name, w.len() as u16);
+                a.raw(&w);
+            }
+        }
+    }
+}
+
+fn case(seed: u64, wave64: bool, values: bool, waves: u32) -> Case {
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let threads = lanes * waves;
+    let var = |name: &str, or: u32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let mut g = Gen { rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), wave64, values, kinds: var("DS_CONF_MASK_KINDS", u32::MAX) };
+    let mut a = Asm::new();
+    // v1 = lane * 4, v2 = input[lane].
+    a.vop2("v_lshlrev_b32", 1, I(2), 0);
+    a.mubuf("buffer_load_dword", 2, 1, 0, I(0), 0, true, false);
+    a.sopp("s_waitcnt", 0);
+    for (k, &v) in DATA.iter().enumerate() {
+        a.vop3("v_mul_lo_u32", v, &[V(2), L(2 * k as u32 + 3)], Mods::default());
+        a.vop2("v_and_b32", v, L(127), v);
+    }
+    for (k, &s) in SCALARS.iter().enumerate() {
+        a.sop1("s_mov_b32", s, I(11 * k as i32 + 5));
+    }
+    for (k, &m) in MASKS.iter().enumerate() {
+        a.vop3(COMPARES[k], m, &[I(20 * k as i32 + 30), V(DATA[k])], Mods::default());
+    }
+    a.vopc("v_cmp_gt_u32", I(40), 2);
+    a.sopc("s_cmp_lt_u32", S(30), I(9));
+    // (`DS_CONF_MASK_STEPS`, diagnosis: the first steps alone.)
+    let n = (18 + g.rng.below(14)).min(var("DS_CONF_MASK_STEPS", u32::MAX));
+    g.steps(&mut a, n, 0);
+    // Every lane stores its registers and, as 0 or 1, its bit of each mask.
+    a.sop1(&g.m("s_mov"), OP_EXEC_LO, I(-1));
+    let store = |a: &mut Asm, v: u16, slot: usize| a.mubuf("buffer_store_dword", v, 1, 4, I(0), (slot as u32 * threads * 4) as u16, true, false);
+    for (k, &v) in DATA.iter().enumerate() {
+        store(&mut a, v, k);
+    }
+    let masks = [S(MASKS[0]), S(MASKS[1]), S(MASKS[2]), Code(OP_VCC_LO)];
+    for (k, &m) in masks.iter().enumerate() {
+        a.vop3("v_cndmask_b32", 9, &[I(0), I(1), m], Mods::default());
+        store(&mut a, 9, DATA.len() + k);
+    }
+    a.vop1("v_mov_b32", 9, Code(OP_SCC));
+    store(&mut a, 9, DATA.len() + masks.len());
+    a.end();
+    let slots = DATA.len() + masks.len() + 1;
+    let input: Vec<u32> = (0..threads).map(|l| (l * 37 + seed as u32 * 11 + 5) % 101).collect();
+    let name = format!("masks {seed}{}, wave{lanes}{}", if values { " counted" } else { "" }, if waves > 1 { format!(" x {waves}") } else { String::new() });
+    let mut c = Case { name, wave64, waves, lds: 0, code: a.words(), input, expect: vec![UNWRITTEN; slots * threads as usize], slots: vec![] };
+    c.expect = super::run_emu(&c).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+    c
+}
+
+/// The generated cases: `DS_CONF_MASK_SEEDS` seeds (none by default: the programs are not all of
+/// the forms a compiler writes, and a translation that takes each lane for a wave of its own
+/// does not hold for those), each for both wave sizes, every fourth with its masks counted,
+/// every eighth in two waves.
+pub fn cases() -> Vec<Case> {
+    let seeds: u64 = std::env::var("DS_CONF_MASK_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut v = Vec::new();
+    for seed in 1..=seeds {
+        for wave64 in [false, true] {
+            v.push(case(seed, wave64, seed % 4 == 0, if seed % 8 == 3 { 2 } else { 1 }));
+        }
+    }
+    v
+}
