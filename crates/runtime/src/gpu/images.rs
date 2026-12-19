@@ -878,27 +878,6 @@ pub fn memo_stats_line() -> String {
     )
 }
 
-/// The dummy views made so far, by view dimension (`Images::dummy_view`; they live as long as the
-/// image cache), for readers without the cache's lock (`dummy_hit`).
-static DUMMY_VIEWS: [std::sync::OnceLock<hal::ImageView>; 5] = [const { std::sync::OnceLock::new() }; 5];
-
-/// A dummy image's view dimension, layers and whether it is 3D, for a translation's `dim`.
-fn dummy_shape(dim: rdna::translate::ImageDim) -> (hal::ViewDim, u32, bool) {
-    use rdna::translate::ImageDim as D;
-    match dim {
-        D::D1 | D::D2 | D::D2Msaa => (hal::ViewDim::D2, 1, false),
-        D::D1Array | D::D2Array | D::D2MsaaArray => (hal::ViewDim::D2Array, 1, false),
-        D::Cube => (hal::ViewDim::Cube, 6, false),
-        D::CubeArray => (hal::ViewDim::CubeArray, 6, false),
-        D::D3 | D::D3OrD2 => (hal::ViewDim::D3, 1, true),
-    }
-}
-
-/// `Images::dummy_view` without the cache's lock: None until it was made once.
-pub fn dummy_hit(dim: rdna::translate::ImageDim) -> Option<hal::ImageView> {
-    DUMMY_VIEWS[dummy_shape(dim).0 as usize].get().copied()
-}
-
 /// `Images::view_as` from this thread's memo (sampled views only).
 pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(hal::ImageView, hal::Image)> {
     let any_frame = scrubbing();
@@ -916,6 +895,28 @@ pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(h
     } else {
         None
     }
+}
+
+thread_local! {
+    /// The views `Images::dummy_view` gave this thread, by dimension (made once, never dropped).
+    static DUMMY_VIEWS: std::cell::RefCell<[Option<hal::ImageView>; 5]> = const { std::cell::RefCell::new([None; 5]) };
+}
+
+/// The dimension of the view bound for an image without a texture, whose program declares `dim`.
+fn dummy_dim(dim: rdna::translate::ImageDim) -> hal::ViewDim {
+    use rdna::translate::ImageDim as D;
+    match dim {
+        D::D1 | D::D2 | D::D2Msaa => hal::ViewDim::D2,
+        D::D1Array | D::D2Array | D::D2MsaaArray => hal::ViewDim::D2Array,
+        D::Cube => hal::ViewDim::Cube,
+        D::CubeArray => hal::ViewDim::CubeArray,
+        D::D3 | D::D3OrD2 => hal::ViewDim::D3,
+    }
+}
+
+/// `Images::dummy_view` from this thread's memo.
+pub fn dummy_hit(dim: rdna::translate::ImageDim) -> Option<hal::ImageView> {
+    DUMMY_VIEWS.with(|c| c.borrow()[dummy_dim(dim) as usize])
 }
 
 /// `DS_TSHARP_DIFF=1` (diagnosis): a T# this thread's view memo did not
@@ -8273,9 +8274,11 @@ impl Images {
 
     /// A 1x1 zero image view of a dimension (unused image table entries).
     pub fn dummy_view(&mut self, dim: rdna::translate::ImageDim) -> Result<hal::ImageView, String> {
-        let (vt, layers, ty3d) = dummy_shape(dim);
+        let vt = dummy_dim(dim);
+        let layers = if matches!(vt, hal::ViewDim::Cube | hal::ViewDim::CubeArray) { 6 } else { 1 };
+        let ty3d = vt == hal::ViewDim::D3;
         if let Some(&v) = self.dummies.get(&vt) {
-            let _ = DUMMY_VIEWS[vt as usize].set(v);
+            DUMMY_VIEWS.with(|c| c.borrow_mut()[vt as usize] = Some(v));
             return Ok(v);
         }
         let key = ImageKey { base: 0, format: hal::Format::R8G8B8A8_UNORM, width: 1, height: 1, layers, levels: 1, ty3d, cube: layers == 6 };
@@ -8292,7 +8295,6 @@ impl Images {
         };
         let v = hal::B::create_view(image, &d).map_err(|e| format!("dummy view {vt:?}: {e}"))?;
         self.dummies.insert(vt, v);
-        let _ = DUMMY_VIEWS[vt as usize].set(v);
         Ok(v)
     }
 

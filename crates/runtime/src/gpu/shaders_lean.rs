@@ -7,11 +7,9 @@
 //! chain nodes, per-resource reads and decode rules, scalar loads) with those facts folded in,
 //! and the translation is found by the stage template's number and the resource specializations
 //! in a small table. The memory reads go through the same reader primitives in the same order,
-//! so the read ranges, words, unread ranges and data loads are the full path's. Descriptor words
-//! of draw-time expressions, records or table entries are worked out by the full path's rules
-//! (`shaders::resource_words`, `DS_LEAN_EXPR`). Anything else this path does not handle (image
-//! tables, open or written run-time resources, unreadable chains, words with no provenance at
-//! all, diagnoses, a translation not seen yet on this thread) returns None and the full path runs.
+//! so the read ranges, words, unread ranges and data loads are the full path's; anything this
+//! path does not handle (image tables, unreadable chains, words without a provenance, diagnoses,
+//! a translation not seen yet on this thread) returns None and the full path runs.
 //! `DS_LEAN_CHECK=1` prepares every stage both ways and compares the results.
 
 use super::super::desc::{Tsharp, Vsharp};
@@ -73,12 +71,8 @@ struct Res {
     /// conversion (the translation's run-time format then).
     runtime: Option<bool>,
     /// Some word has no rule here (a draw-time expression, a record's word, a table entry): the
-    /// words are resolved by the full path's rules (`shaders::resource_words`, `DS_LEAN_EXPR`).
+    /// words are resolved by the full path's rules (`shaders::resource_words`, `DS_LEAN_EXPR=1`).
     delegate: bool,
-    /// An image whose T# a draw picks (its first word a draw-time expression): the dimension of
-    /// its instructions, which a picked T# naming no usable texture is bound with (as a null
-    /// image, as the full path does); None for other resources.
-    null_dim: Option<ImageDim>,
     /// `super::picked_whole` of its words.
     whole: bool,
 }
@@ -133,34 +127,29 @@ pub(super) struct LeanPlan {
     plan: Arc<Plan>,
 }
 
-// The lean path's coverage switches. DS_LEAN_EXPR, DS_LEAN_PAIR and DS_LEAN_RUNTIME were added
-// switched off (rec-speed, 2026-12-18) and are on by default since, at Andrew's decision after
-// alternating on/off runs on the evo with all three together: Wolverine +10.5% (8.52 vs 7.71 fps
-// over 4 pairs, ~10-20 ms less graphics-thread CPU a frame), Demon's Souls and STAR WARS Galactic
-// Racer unchanged; DS_LEAN_CHECK found no difference left after a second read in any of them.
-// Each can still be turned off with `=0`; the preparations it covered then take the full path.
+// The lean path's coverage switches DS_LEAN_EXPR, DS_LEAN_PAIR and DS_LEAN_RUNTIME were added
+// switched off (2026-12-18) and are on by default since, at Andrew's decision after alternating
+// on/off runs on the evo with all three together: Wolverine +10.5% (8.52 vs 7.71 fps over 4
+// pairs), Demon's Souls and STAR WARS Galactic Racer unchanged; DS_LEAN_CHECK clean in all three.
 
-/// `DS_LEAN_EXPR` (on by default; `=0` off): a resource whose descriptor words come from
-/// draw-time expressions, records or table entries still takes the lean (fast) path; just those
-/// words are worked out by the full path's rules (`shaders::resource_words`). Off: the whole
-/// preparation takes the full path. STAR WARS Galactic Racer: ~1M preparations a run (about a
-/// quarter) fell back so.
+/// `DS_LEAN_EXPR` (on by default; `=0` off): a resource with words of draw-time expressions, records or table entries
+/// takes the lean path, those words resolved by the full path's rules (`shaders::resource_words`).
+/// Off: the whole preparation takes the full path. STAR WARS Galactic Racer: ~1M preparations a
+/// run (about a quarter of them) fell back so.
 fn lean_expr() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_LEAN_EXPR").ok().as_deref() != Some("0"))
 }
 
-/// `DS_LEAN_PAIR` (on by default; `=0` off): a pointer the program builds from two user-data
-/// words (low and high halves, `Ptr::Pair`) can start the lean path's pointer chains and loads.
-/// Off: such plans take the full path ("scalar loads", "pointer chain"; Wolverine 553k a run).
+/// `DS_LEAN_PAIR` (on by default; `=0` off): pointers made of two user-data words (`Ptr::Pair`) are roots of the lean
+/// path's chains and loads; off: their plans take the full path ("scalar loads", "pointer chain").
 fn lean_pair() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() != Some("0"))
 }
 
 /// `DS_LEAN_RUNTIME` (on by default; `=0` off): read-only buffers whose descriptor the program
-/// holds in its registers at run time take the lean path. Off: their plans take the full path
-/// (Wolverine: 90% of the preparations it left to the full path, 2.3 us there vs 0.9 lean).
+/// holds in its registers at run time take the lean path; off: their plans take the full path.
 fn lean_runtime() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_LEAN_RUNTIME").ok().as_deref() != Some("0"))
@@ -209,7 +198,7 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
     match p {
         Ptr::User(k) => Some(Root::User(*k)),
         Ptr::Pc(o) => Some(Root::Pc(*o)),
-        // (`DS_LEAN_PAIR`: the low and high halves from two user-data words, as `Reader::ptr`.)
+        // (`DS_LEAN_PAIR=1`: the low and high halves from two user-data words, as `Reader::ptr`.)
         Ptr::Pair(lo, hi, clear) if lean_pair() => Some(Root::Pair(*lo, *hi, *clear)),
         Ptr::Pair(..) => None,
         Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
@@ -260,7 +249,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let mut ok = plan.errors.is_empty();
     let mut why: u8 = if ok { 0 } else { 1 };
     for (i, r) in plan.resources.iter().enumerate() {
-        // (`DS_LEAN_RUNTIME`, on by default: read-only runtime buffers take the lean path.
+        // (`DS_LEAN_RUNTIME=1`: read-only runtime buffers take the lean path.
         // Wolverine: 90% of the preparations left to the full path, 2.3 us there vs 0.9 here.)
         let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
         if r.kind == ResKind::ImageTable || (r.runtime && !runtime_ok) || r.open || r.picked {
@@ -290,7 +279,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // the full path resolves through chains this plan does not hold.)
         let no_rule = |p: &Prov| matches!(p, Prov::Unknown | Prov::Table(..) | Prov::Expr(_) | Prov::Record(_));
         let delegate = lean_expr() && r.dwords.len() <= 8 && r.dwords.iter().any(no_rule) && r.dwords.iter().zip(&words).all(|(p, w)| !matches!(w, Word::Bad) || no_rule(p));
-        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), null_dim: (r.kind == ResKind::Image && !r.written && matches!(r.dwords.first(), Some(Prov::Expr(_)))).then(|| super::table_dim(insts, &plan, i)) });
+        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords) });
     }
     if compile_loads(&plan, &mut nodes).is_none() {
         if ok {
@@ -606,12 +595,12 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
             ResKind::Image => {
                 let t = Tsharp::decode(&w);
-                // A material without this texture names none, or one the program does not reach:
-                // a null T#, which reads 0, with its instructions' dimension (as the full path).
-                if let Some(dim) = r.null_dim.filter(|_| r.delegate && (t.base == 0 || super::super::images::vk_format(t.format).is_none() || ImageDim::from_type(t.ty, t.depth).is_none())) {
-                    specs.push(ResSpec::Image { dim, class: translate::NumClass::Float, depth: true, order: 0 });
-                    resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
-                    continue;
+                // (A picked T# naming no usable texture is a null image with its instructions'
+                // dimension on the full path: left to it.)
+                if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (t.base == 0 || super::super::images::vk_format(t.format).is_none() || ImageDim::from_type(t.ty, t.depth).is_none()) {
+                    FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
+                    fail(resources, res_addrs);
+                    return None;
                 }
                 // (None bound, as the full path has it: `ResKind::Image` in `prepare`. The
                 // dimension is known once that path met such a slot of this program.)
@@ -1136,11 +1125,6 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
     }
     if STATS[6 + 2 * second as usize].fetch_add(1, Ordering::Relaxed) < 40 {
         crate::info!("lean check: {:?} {:#x}: the {} lean preparation differs in {}", a.stage, a.addr, if second { "second" } else { "first" }, diffs.join(", "));
-        // (`DS_LEAN_CHECK_DETAIL=1`: where the reads lists part.)
-        if a.reads != b.reads && std::env::var_os("DS_LEAN_CHECK_DETAIL").is_some() {
-            let k = a.reads.iter().zip(b.reads.iter()).position(|(x, y)| x != y).unwrap_or(a.reads.len().min(b.reads.len()));
-            crate::info!("lean check detail: reads lean {} full {}; first difference at {k}: lean {:x?} full {:x?}", a.reads.len(), b.reads.len(), &a.reads[k.saturating_sub(1)..(k + 3).min(a.reads.len())], &b.reads[k.saturating_sub(1)..(k + 3).min(b.reads.len())]);
-        }
     }
     false
 }
