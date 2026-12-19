@@ -984,6 +984,69 @@ fn release_pages(a: &mut Amm, pages: Vec<(u64, u64, u64, bool)>) {
     }
 }
 
+/// The last AMM operations (diagnosis): a shader's read of unmapped memory is told apart by what
+/// took the memory away and whether the GPU had work of before then left (`history::of`).
+pub mod history {
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    const KEPT: usize = 1 << 15;
+
+    #[derive(Clone, Copy)]
+    struct Op {
+        what: &'static str,
+        va: u64,
+        size: u64,
+        /// The other address of a remap (0: none).
+        other: u64,
+        at: Instant,
+        /// The last batch submitted and the last completed then.
+        batches: (u64, u64),
+    }
+
+    static OPS: Mutex<VecDeque<Op>> = Mutex::new(VecDeque::new());
+
+    pub(super) fn note(what: &'static str, va: u64, size: u64, other: u64) {
+        let batches = (crate::gpu::exec::submitted_seq(), crate::gpu::exec::completed_seq());
+        let mut g = OPS.lock();
+        if g.len() >= KEPT {
+            g.pop_front();
+        }
+        g.push_back(Op { what, va, size, other, at: Instant::now(), batches });
+    }
+
+    /// The last four operations over `addr`, the newest first, in words.
+    pub fn of(addr: u64) -> String {
+        let g = OPS.lock();
+        let list: Vec<String> = g
+            .iter()
+            .rev()
+            .filter(|o| (o.va..o.va + o.size).contains(&addr))
+            .take(4)
+            .map(|o| {
+                let other = if o.other == 0 { String::new() } else { format!(" with {:#x}", o.other) };
+                format!("{} {:#x}+{:#x}{other} {} ms ago (batch {} submitted, {} completed)", o.what, o.va, o.size, o.at.elapsed().as_millis(), o.batches.0, o.batches.1)
+            })
+            .collect();
+        if list.is_empty() { format!("no AMM operation over it among the last {}", g.len()) } else { list.join("; ") }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn operations_over_an_address_newest_first() {
+        // (An address range no other test uses: the list is the process's.)
+        let va = 0x7_1230_0000;
+        assert!(of(va).starts_with("no AMM operation"));
+        note("map", va, 0x2_0000, 0);
+        note("unmap", va + 0x1_0000, 0x1_0000, 0);
+        assert_eq!(of(va).matches("ago").count(), 1);
+        let both = of(va + 0x1_0000);
+        assert!(both.starts_with("unmap") && both.contains("; map"), "{both}");
+        assert!(of(va + 0x2_0000).starts_with("no AMM operation"), "the end is not inside");
+    }
+}
+
 /// Unmaps [va, va+size): its own pages are released and the range is reserved again.
 ///
 /// For PRT (`MapAsPrt`, `UnmapToPrt`) the range stays reserved too: a PRT page without memory
@@ -992,6 +1055,7 @@ fn release_pages(a: &mut Amm, pages: Vec<(u64, u64, u64, bool)>) {
 /// textures), which committed host memory, even read-only zeros, could not hold. On the PS5
 /// the GPU reads such pages as zeros; the CPU is not meant to touch them.
 fn amm_unmap(a: &mut Amm, va: u64, size: u64, prt: bool) -> Result<(), i32> {
+    history::note(if prt { "unmap to PRT" } else { "unmap" }, va, size, 0);
     let pages = owned_take(a, va, size);
     release_pages(a, pages);
     let mut m = MEM.lock();
@@ -1005,6 +1069,7 @@ fn amm_unmap(a: &mut Amm, va: u64, size: u64, prt: bool) -> Result<(), i32> {
 
 fn amm_map(a: &mut Amm, va: u64, size: u64, mtype: i32, prot: i32, direct: Option<u64>) -> Result<(), i32> {
     amm_unmap(a, va, size, false)?;
+    history::note("map", va, size, 0);
     let hp = amm_prot(prot);
     if let Some(dmem) = direct {
         return MEM.lock().map(va, size, VmaKind::Direct, hp, dmem, mtype, "amm-direct").map(|_| ()).map_err(|e| {
@@ -1060,6 +1125,10 @@ fn direct_pieces(va: u64, size: u64) -> Result<Vec<(u64, u64, u64, i32)>, i32> {
 fn amm_remap(a: &mut Amm, dst: u64, src: u64, size: u64, prot: i32, alias: bool) -> Result<(), i32> {
     let pieces = direct_pieces(src, size)?;
     amm_unmap(a, dst, size, false)?;
+    history::note(if alias { "alias made" } else { "moved to here" }, dst, size, src);
+    if !alias {
+        history::note("moved away", src, size, dst);
+    }
     let hp = amm_prot(prot);
     for &(off, phys, len, mtype) in &pieces {
         MEM.lock().map(dst + off, len, VmaKind::Direct, hp, phys, mtype, if alias { "amm-alias" } else { "amm" }).map_err(|e| {

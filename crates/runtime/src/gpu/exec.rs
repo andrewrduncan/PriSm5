@@ -6515,6 +6515,11 @@ fn note_run_order(seams: &[super::defer::Seams]) {
 /// is idle while the batch timeline is there.
 static LAST_MAIN_SUBMITTED: AtomicU64 = AtomicU64::new(0);
 
+/// The last batch submitted to the graphics queue.
+pub fn submitted_seq() -> u64 {
+    LAST_MAIN_SUBMITTED.load(Ordering::Relaxed)
+}
+
 // Linux FG snapshot retirement uses the sequence of already-numbered driver replay.
 // Immediate recording (including an early defer flush) deliberately returns None.
 #[cfg(unix)]
