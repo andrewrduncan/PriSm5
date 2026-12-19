@@ -1428,6 +1428,18 @@ fn agreed<T: Copy>(placed: &[((u64, u64), T)], w: (u64, u64)) -> Option<T> {
 
 #[cfg(test)]
 #[test]
+fn a_batch_takes_the_smallest_segment_that_fits() {
+    let caps = [32u64, 2, 8, 4];
+    let pick = |want, most| seg_pick(caps.iter().copied(), want, most);
+    assert_eq!(pick(2, 8), Some(1));
+    assert_eq!(pick(3, 12), Some(3));
+    assert_eq!(pick(9, 16), None, "the large one is left for those that need it");
+    assert_eq!(pick(9, u64::MAX), Some(0));
+    assert_eq!(pick(64, u64::MAX), None);
+}
+
+#[cfg(test)]
+#[test]
 fn views_over_each_other_are_placed_alike() {
     let w = (0x1000, 0x140c);
     assert_eq!(agreed::<Option<u32>>(&[], w), None, "the first one asks");
@@ -9225,6 +9237,11 @@ fn releaser_thread(q: usize) {
                     hal::reset_desc_pool(x.desc_pool);
                 }
                 host_qreset(x.bq);
+                for (k, seg) in x.segs.into_iter().enumerate() {
+                    if let Some(seg) = seg {
+                        seg_give(k, seg);
+                    }
+                }
                 x.state.store(0, Ordering::Release);
             }
         }
@@ -11460,6 +11477,8 @@ struct SlotReset {
     /// The slot's batch-stamp queries (reset on the CPU: `host_qreset`).
     bq: hal::QueryPool,
     state: std::sync::Arc<AtomicU64>,
+    /// The batch's shadow and batch-start copy segments, for the pool (`seg_give`).
+    segs: [Option<Seg>; 2],
 }
 
 /// Batch slots made and the buffers they hold (status line `batch slots`):
@@ -11479,6 +11498,87 @@ static SLOT_MEM: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 fn slot_vram_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| std::env::var("DS_SLOT_VRAM_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m > 0).map(|m| m << 20))
+}
+
+/// A slot's shadow (0) or batch-start copy (1) segment: its buffer, memory, bytes.
+#[derive(Clone, Copy)]
+struct Seg {
+    buf: hal::Buffer,
+    mem: hal::Memory,
+    cap: u64,
+}
+
+/// Segments whose batch completed, by kind, with when they came back (oldest first): the next
+/// batch of any executor that needs one takes it (`Exec::shadow_room`, `pre_room`). Until
+/// 2026-12-19 each slot kept its own for good: GTA VI's 290 slots held 1.5 GiB of them, at
+/// `DS_SLOT_VRAM_MIB`, and 41,638 copies were refused for room, with few batches unfinished at a
+/// time. `DS_SEG_POOL=0`: as before.
+static SEG_POOL: Mutex<[Vec<(Seg, std::time::Instant)>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+/// [segments made, taken from the pool, freed for room or age].
+static SEG_POOL_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// A segment nothing took for this long is freed.
+const SEG_POOL_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn seg_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SEG_POOL").map_or(true, |v| v != "0"))
+}
+
+/// Which of the pooled segments of `caps` bytes a batch takes that wants `want` bytes: the
+/// smallest of at least that size, and of at most `most`.
+fn seg_pick(caps: impl Iterator<Item = u64>, want: u64, most: u64) -> Option<usize> {
+    caps.enumerate().filter(|&(_, c)| c >= want && c <= most).min_by_key(|&(_, c)| c).map(|(i, _)| i)
+}
+
+fn seg_take(which: usize, want: u64, most: u64) -> Option<Seg> {
+    let mut g = SEG_POOL.lock();
+    let i = seg_pick(g[which].iter().map(|x| x.0.cap), want, most)?;
+    SEG_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    Some(g[which].remove(i).0)
+}
+
+/// A segment no batch uses any more: for the next one. Those nothing took for `SEG_POOL_AGE` go.
+fn seg_give(which: usize, seg: Seg) {
+    let now = std::time::Instant::now();
+    let old: Vec<Seg> = {
+        let mut g = SEG_POOL.lock();
+        g[which].push((seg, now));
+        let n = g[which].iter().take_while(|x| now.duration_since(x.1) > SEG_POOL_AGE).count();
+        g[which].drain(..n).map(|x| x.0).collect()
+    };
+    SEG_POOL_STATS[2].fetch_add(old.len() as u64, Ordering::Relaxed);
+    for o in old {
+        seg_free(which, o);
+    }
+}
+
+fn seg_free(which: usize, seg: Seg) {
+    hal::note_gpu_freed(seg.buf);
+    hal::free_buffer(seg.buf, seg.mem);
+    SLOT_MEM[1 + which].fetch_sub(seg.cap, Ordering::Relaxed);
+}
+
+/// Frees pooled segments, the oldest of either kind first, until `cap` more bytes fit under
+/// `DS_SLOT_VRAM_MIB` or none is left (they are too small for the batch that asks).
+fn seg_make_room(cap: u64) {
+    let Some(limit) = slot_vram_cap() else { return };
+    while SLOT_MEM[1].load(Ordering::Relaxed) + SLOT_MEM[2].load(Ordering::Relaxed) + cap > limit {
+        let old = {
+            let mut g = SEG_POOL.lock();
+            let Some(k) = (0..2).filter(|&k| !g[k].is_empty()).min_by_key(|&k| g[k][0].1) else { return };
+            (k, g[k].remove(0).0)
+        };
+        SEG_POOL_STATS[2].fetch_add(1, Ordering::Relaxed);
+        seg_free(old.0, old.1);
+    }
+}
+
+/// The pool's part of the `batch slots` line.
+fn seg_pool_part() -> String {
+    let v: Vec<u64> = SEG_POOL_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let g = SEG_POOL.lock();
+    let mib = |k: usize| g[k].iter().map(|x| x.0.cap).sum::<u64>() >> 20;
+    format!("segments waiting for a batch {} ({} MiB of shadows, {} MiB of copies), made {}, taken again {}, freed for room or age {}, growth refused {}", g[0].len() + g[1].len(), mib(0), mib(1), v[0], v[1], v[2], SLOT_BUDGET_REFUSED.load(Ordering::Relaxed))
 }
 
 /// Growth refused by `DS_SLOT_VRAM_MIB`.
@@ -11670,6 +11770,26 @@ fn slot_mem_line() -> String {
 }
 
 impl Slot {
+    /// The slot's shadow (0) or batch-start copy (1) segment, taken out of it.
+    fn take_seg(&mut self, which: usize) -> Option<Seg> {
+        if which == 0 {
+            let buf = std::mem::take(&mut self.shadow);
+            let (mem, cap) = (std::mem::take(&mut self.shadow_mem), std::mem::take(&mut self.shadow_cap));
+            (buf != hal::Buffer::default()).then_some(Seg { buf, mem, cap })
+        } else {
+            let buf = self.pre_buf.take()?;
+            Some(Seg { buf, mem: std::mem::take(&mut self.pre_mem), cap: std::mem::take(&mut self.pre_cap) })
+        }
+    }
+
+    fn put_seg(&mut self, which: usize, seg: Seg) {
+        if which == 0 {
+            (self.shadow, self.shadow_mem, self.shadow_cap) = (seg.buf, seg.mem, seg.cap);
+        } else {
+            (self.pre_buf, self.pre_mem, self.pre_cap) = (Some(seg.buf), seg.mem, seg.cap);
+        }
+    }
+
     fn new(xqueue: Option<hal::Queue>, cqueue: Option<hal::Queue>) -> Result<Slot, String> {
         let sizes: Vec<(hal::DescKind, u32)> = POOL_TYPES.iter().copied().zip(POOL_LIMITS[1..].iter().copied()).collect();
         let make_pool = |q: hal::Queue| hal::create_cmd_pool(q, true);
@@ -16898,6 +17018,9 @@ impl Exec {
             return false;
         }
         let cap = if self.seg_full { max } else { self.seg_want[0] };
+        if self.pooled_room(0, cap, need) {
+            return true;
+        }
         if !slot_budget_ok(cap, self.slots[self.cur].shadow_cap) {
             return false;
         }
@@ -16911,6 +17034,7 @@ impl Exec {
                 let s = &mut self.slots[self.cur];
                 (s.shadow, s.shadow_mem, s.shadow_cap) = (b, m, cap);
                 SLOT_MEM[1].fetch_add(cap, Ordering::Relaxed);
+                SEG_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
                 true
             }
             Err(e) => {
@@ -16939,6 +17063,9 @@ impl Exec {
             return false;
         }
         let cap = if self.seg_full { pre_seg_max() } else { self.seg_want[1] };
+        if self.pooled_room(1, cap, need) {
+            return true;
+        }
         if !slot_budget_ok(cap, self.slots[self.cur].pre_cap) {
             return false;
         }
@@ -16949,6 +17076,7 @@ impl Exec {
                 let s = &mut self.slots[self.cur];
                 (s.pre_buf, s.pre_mem, s.pre_cap) = (Some(b), m, cap);
                 SLOT_MEM[2].fetch_add(cap, Ordering::Relaxed);
+                SEG_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
                 true
             }
             Err(e) => {
@@ -16965,21 +17093,39 @@ impl Exec {
     /// only while no batch can use it (the slot's last batch completed,
     /// nothing of this batch recorded into it).
     fn free_slot_seg(&mut self, which: usize) {
-        let s = &mut self.slots[self.cur];
-        if which == 0 && s.shadow != hal::Buffer::default() {
-            hal::note_gpu_freed(s.shadow);
-            hal::free_buffer(s.shadow, s.shadow_mem);
-            SLOT_MEM[1].fetch_sub(s.shadow_cap, Ordering::Relaxed);
-            (s.shadow, s.shadow_mem, s.shadow_cap) = (hal::Buffer::default(), hal::Memory::default(), 0);
-        }
-        if which == 1 {
-            if let Some(b) = s.pre_buf.take() {
-                hal::note_gpu_freed(b);
-                hal::free_buffer(b, s.pre_mem);
-                SLOT_MEM[2].fetch_sub(s.pre_cap, Ordering::Relaxed);
-                (s.pre_mem, s.pre_cap) = (hal::Memory::default(), 0);
+        if let Some(seg) = self.slots[self.cur].take_seg(which) {
+            if seg_pool_on() {
+                seg_give(which, seg);
+            } else {
+                seg_free(which, seg);
             }
         }
+    }
+
+    /// A segment out of the pool for the current slot: of the `cap` bytes this executor's batches
+    /// want, or, when no more memory may be taken for one, of the `need` bytes this one must have.
+    /// The slot's own, too small and not used by this batch, goes back.
+    fn pooled_room(&mut self, which: usize, cap: u64, need: u64) -> bool {
+        if !seg_pool_on() {
+            return false;
+        }
+        // (One far larger is left for the batches that need it, while there is room.)
+        let mut seg = seg_take(which, cap, 4 * cap);
+        if seg.is_none() {
+            let s = &self.slots[self.cur];
+            let old = if which == 0 { s.shadow_cap } else { s.pre_cap };
+            let full = slot_vram_cap().is_some_and(|l| SLOT_MEM[1].load(Ordering::Relaxed) + SLOT_MEM[2].load(Ordering::Relaxed) + cap.saturating_sub(old) > l);
+            if full {
+                seg = seg_take(which, need, u64::MAX);
+                if seg.is_none() {
+                    seg_make_room(cap.saturating_sub(old));
+                }
+            }
+        }
+        let Some(seg) = seg else { return false };
+        self.free_slot_seg(which);
+        self.slots[self.cur].put_seg(which, seg);
+        true
     }
 
     fn begin(&mut self) {
@@ -17241,6 +17387,7 @@ impl Exec {
         // that, are made again at their first use in this batch (the slot
         // is free here).
         let (want, scap, pcap) = (self.seg_want, self.slots[self.cur].shadow_cap, self.slots[self.cur].pre_cap);
+        // (With the pool a slot has segments here only after a batch that was dropped.)
         if scap != 0 && (scap < want[0] || scap > 2 * want[0]) {
             self.free_slot_seg(0);
         }
@@ -17265,7 +17412,9 @@ impl Exec {
     fn slot_reset(&mut self, i: usize) -> Option<SlotReset> {
         let s = &mut self.slots[i];
         s.reset_pending = true;
-        Some(SlotReset { pools: [s.cpool, s.xcpool, s.ccpool], desc_pool: s.desc_pool, fence: s.fence, bq: s.bq, state: s.reset_state.clone() })
+        // (Recorded whole: nothing names the slot's segments after this but its command buffers.)
+        let segs = if seg_pool_on() { [s.take_seg(0), s.take_seg(1)] } else { [None; 2] };
+        Some(SlotReset { pools: [s.cpool, s.xcpool, s.ccpool], desc_pool: s.desc_pool, fence: s.fence, bq: s.bq, state: s.reset_state.clone(), segs })
     }
 
     /// Creates the current slot when the rotation reached one not made yet
@@ -27621,6 +27770,7 @@ pub fn status() -> String {
         super::cp::sync_summary()
     ) + &super::images::IMAGES.try_lock().and_then(|g| g.as_ref().map(|i| i.status())).unwrap_or_default()
         + &slot_mem_line()
+        + &format!("    batch slots' {}\n", seg_pool_part())
         + &clear_pass_line()
         + &super::images::pressure_line()
         + &super::upmerge::status_line()
