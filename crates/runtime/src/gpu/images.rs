@@ -5277,7 +5277,9 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     let narrow = precise && !gpu && !upload_check()
         && REUPLOAD_CAUSE.with(|c| matches!(c.get(), 1 | 2)) && remap_candidate_queries();
     let mut saved = 0;
-    let (table_whole, table_parts) = {
+    let (table_whole, table_parts) = if super::cp::valid(t.base, size) && crate::mem::map_readable(t.base, size) {
+        (true, Vec::new())
+    } else {
         // (The parts asked about, and which they are.)
         let (mut ask, mut which) = (Vec::with_capacity(n_parts), Vec::with_capacity(n_parts));
         for i in 0..n_parts {

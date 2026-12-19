@@ -1052,10 +1052,12 @@ pub fn mapped(a: u64, len: u64) -> bool {
 pub fn host_readable(a: u64, len: u64) -> bool {
     // (The map's "readable" stands, as for `readable`: any access bit makes the host's pages
     // readable, `win_prot`.)
-    if crate::gpu::tune::r2() && rg_readable(a, len) == Some(true) {
-        return true;
-    }
-    MEM.lock().host_readable(a, len)
+    map_readable(a, len) || MEM.lock().host_readable(a, len)
+}
+
+/// Whether the readability map alone calls [a, a + len) readable (no lock; false: ask the table).
+pub fn map_readable(a: u64, len: u64) -> bool {
+    crate::gpu::tune::r2() && rg_readable(a, len) == Some(true)
 }
 
 /// `host_readable` of [a, a + len) and, when that is not readable as a whole, of each of `parts`
@@ -1064,11 +1066,7 @@ pub fn host_readable(a: u64, len: u64) -> bool {
 /// unmaps its streamed memory all the time: taking the lock for each of a texture's dozen parts,
 /// the slow uploads spent 13 ms on average here (154 of them in four minutes, 2026-12-19).
 pub fn host_readable_parts(a: u64, len: u64, parts: &[(u64, u64)]) -> (bool, Vec<bool>) {
-    let by_map = |a: u64, n: u64| crate::gpu::tune::r2() && rg_readable(a, n) == Some(true);
-    if by_map(a, len) {
-        return (true, Vec::new());
-    }
-    let mut known: Vec<bool> = parts.iter().map(|&(a, n)| by_map(a, n)).collect();
+    let mut known: Vec<bool> = parts.iter().map(|&(a, n)| map_readable(a, n)).collect();
     let st = MEM.lock();
     if st.host_readable(a, len) {
         return (true, Vec::new());
